@@ -136,7 +136,7 @@ impl State {
                 .get(&self.height)
                 .is_some_and(|block| self.in_progress.is_some() || block.allocations.is_empty()),
         );
-        let future_rows = (self.max_native_height() as usize)
+        let future_rows = (self.lifetime_native_height() as usize)
             .checked_sub(self.blocks.len())
             .and_then(|n| n.checked_add(pending_current))
             .ok_or(Reject::Bounds)?;
@@ -263,7 +263,7 @@ impl State {
             },
             self.config.epoch_blocks(),
             if self.config.live_registry() {
-                self.max_native_height() as usize
+                self.lifetime_native_height() as usize
             } else {
                 MAX_BLOCKS
             },

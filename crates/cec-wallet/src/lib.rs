@@ -48,6 +48,12 @@ mod dpos_b10_p5_tests;
     feature = "local-fault-tests"
 ))]
 mod dpos_b10_p6_tests;
+#[cfg(all(
+    test,
+    feature = "pndr-local-network-candidate",
+    feature = "local-fault-tests"
+))]
+mod dpos_b10_p7_tests;
 #[cfg(feature = "pndr-local-network-candidate")]
 pub mod dpos_genesis;
 #[cfg(feature = "pndr-local-network-candidate")]

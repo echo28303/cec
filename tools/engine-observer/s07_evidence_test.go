@@ -395,6 +395,16 @@ func s07Block(f *s03Fixture, raw []byte) (interface{}, error) {
 	if descriptor, err := readNativeDescriptorSelection(f.genesis); err == nil && ((descriptor.Schema == b10IntegratedSchema && descriptor.Staking.Profile == b10IntegratedProfile) || (descriptor.Schema == b10SupplyVestingLocalSchema && descriptor.Staking.Profile == b10SupplyVestingLocalProfile) || (descriptor.Schema == b10SupplyVestingF1LocalSchema && descriptor.Staking.Profile == b10SupplyVestingF1LocalProfile)) && request.Height > b10P3ResumeMaximumHeight {
 		return nil, errors.New("B10_P3_NATIVE_HEIGHT_BOUND")
 	}
+	if descriptor, err := readNativeDescriptorSelection(f.genesis); err == nil && descriptor.Schema == b10LifetimeSchema && descriptor.Staking.Profile == b10LifetimeProfile {
+		if request.Height > 32 {
+			return nil, errors.New("B10_P7_AGGREGATE_HEIGHT_BOUND")
+		}
+		if request.Height > 16 && !f.lifetimeSelected {
+			if err := b10P7CheckRetainedSelection(f); err != nil {
+				return nil, err
+			}
+		}
+	}
 	appHash, err := llwrHash(request.Header)
 	if err != nil || f.height == 0 && !bytes.Equal(appHash, f.genesis.AppHash) {
 		return nil, errors.New("S07_HEADER_APP_HASH")
@@ -638,6 +648,8 @@ func s07RunFixture(t *testing.T, root string, input io.Reader, output io.Writer)
 			response, err = b05F1ResumeH2(&f, raw)
 		case "resume_b08_original_first_block":
 			response, err = b08ResumeOriginalFirstBlock(&f, raw)
+		case "resume_b10_p7_exact_prefix":
+			response, err = b10P7ResumeExactPrefix(&f, raw)
 		case "resume_b10_p6_exact_prefix":
 			response, err = b10P6ResumeExactPrefix(&f, raw)
 		case "resume_b10_p5_exact_prefix":

@@ -3,6 +3,7 @@ use monetary_state::{EconomicDebit, EconomicDebitKind};
 use scheduler::{
     BlockRecord, ExitResult, ObservedEvidence, PoolAccrual, Request, RequestMode, Scheduled,
 };
+const LIFETIME_MAGIC: &[u8; 8] = b"CECSTK\x1d\x00";
 const ADMISSION_MAGIC: &[u8; 8] = b"CECSTK\x1c\x00";
 const CONTINUITY_MAGIC: &[u8; 8] = b"CECSTK\x1b\x00";
 const LIVE_REGISTRY_MAGIC: &[u8; 8] = b"CECSTK\x1a\x00";
@@ -328,7 +329,7 @@ impl State {
                 self.pools.len().min(32)
             },
             self.config.epoch_blocks(),
-            self.max_native_height() as usize,
+            self.lifetime_native_height() as usize,
         )?;
         let extra = if self.config.pr01_h() {
             monetary_capacity::s07_evidence_capacity_bytes(self.pools.len())?
@@ -364,6 +365,13 @@ impl State {
             extra
         })
         .and_then(|n| n.checked_add(operational))
+        .and_then(|n| {
+            n.checked_add(if self.config.bounded_lifetime() {
+                1 + crate::lifetime::BODY_BYTES + 32
+            } else {
+                0
+            })
+        })
         .and_then(|n| {
             n.checked_add(if self.config.admission_deadlines() {
                 4 + self.config.admission_marker_limit() * (32 + 8)
@@ -425,7 +433,9 @@ impl State {
             .as_ref()
             .map(|e| e.for_state_height(self.height))
             .filter(|e| self.height > e.anchor().height);
-        let mut b = if self.config.admission_deadlines() {
+        let mut b = if self.config.bounded_lifetime() {
+            LIFETIME_MAGIC
+        } else if self.config.admission_deadlines() {
             ADMISSION_MAGIC
         } else if self.config.authority_continuity() {
             CONTINUITY_MAGIC
@@ -456,6 +466,16 @@ impl State {
         b.extend(self.genesis.artifact_identity());
         b.extend(self.genesis.partition().state_digest());
         b.extend(config_bytes(self.config));
+        if self.config.bounded_lifetime() {
+            match &self.lifetime_selection {
+                None => b.push(0),
+                Some(selected) => {
+                    b.push(1);
+                    b.extend(selected.transition.body().map_err(|_| Reject::Encoding)?);
+                    b.extend(selected.selecting_block);
+                }
+            }
+        }
         if self.config.admission_deadlines() {
             encode_admission_permissions(
                 &mut b,
@@ -944,7 +964,9 @@ impl State {
         let magic = r.take(8)?;
         if config.live_registry()
             && magic
-                != if config.admission_deadlines() {
+                != if config.bounded_lifetime() {
+                    LIFETIME_MAGIC
+                } else if config.admission_deadlines() {
                     ADMISSION_MAGIC
                 } else if config.authority_continuity() {
                     CONTINUITY_MAGIC
@@ -969,7 +991,9 @@ impl State {
         };
         if extension.is_none()
             && magic
-                != if config.admission_deadlines() {
+                != if config.bounded_lifetime() {
+                    LIFETIME_MAGIC
+                } else if config.admission_deadlines() {
                     ADMISSION_MAGIC
                 } else if config.authority_continuity() {
                     CONTINUITY_MAGIC
@@ -1003,6 +1027,19 @@ impl State {
             || r.take(72)? != config_bytes(config)
         {
             return Err(Reject::Context);
+        }
+        if config.bounded_lifetime() {
+            s.lifetime_selection = match r.take(1)?[0] {
+                0 => None,
+                1 => Some(crate::lifetime::SelectedContinuation {
+                    transition: crate::lifetime::Transition::decode_body(
+                        r.take(crate::lifetime::BODY_BYTES)?,
+                    )
+                    .map_err(|_| Reject::Encoding)?,
+                    selecting_block: r.id()?,
+                }),
+                _ => return Err(Reject::Encoding),
+            };
         }
         if config.admission_deadlines() {
             s.admission_permissions =
@@ -1606,7 +1643,7 @@ impl State {
     fn authority_history_slots(&self) -> usize {
         history_slots_with_max(
             self.config.epoch_blocks(),
-            self.max_native_height() as usize,
+            self.lifetime_native_height() as usize,
         ) + usize::from(self.config.removal_history())
             + if self.config.pr01_h() {
                 // Each selected identity can add only its first E01 correction.

@@ -695,7 +695,7 @@ impl Node {
         // B10 current admission has no fixed-member native-history source.
         // Its normal node remains constructible; history must use the selected
         // independently authenticated offline observer path.
-        if descriptor.dpos_b10_integrated_local() {
+        if descriptor.dpos_b10_unified_local() {
             return Err(Code::WrongProfile);
         }
         let p3 = descriptor.dpos_reward_only();

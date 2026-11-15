@@ -281,7 +281,7 @@ impl State {
                             .routine_snapshot_including(height)?
                             .checked_add(2)
                             .ok_or(Reject::Bounds)?;
-                        if e > self.config.initial_height + self.max_native_height() - 1 {
+                        if e > self.config.initial_height + self.lifetime_native_height() - 1 {
                             return Err(Reject::Bounds);
                         }
                         row.consensus = *new_key;
@@ -313,7 +313,7 @@ impl State {
                             > self
                                 .config
                                 .initial_height
-                                .checked_add(self.max_native_height() - 1)
+                                .checked_add(self.lifetime_native_height() - 1)
                                 .ok_or(Reject::Bounds)?
                         {
                             return Err(Reject::Bounds);

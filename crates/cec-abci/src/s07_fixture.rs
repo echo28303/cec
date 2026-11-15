@@ -382,6 +382,29 @@ impl Driver {
             cec_core::pndr_dpos_b10_p6_binding::MAX_NATIVE_HEIGHT,
         )
     }
+    /// Fresh P7 custody stays in its sole declared primary.
+    pub fn with_b10_p7(binary: &Path, root: &Path, timeout: Duration) -> Self {
+        assert_eq!(
+            root,
+            Path::new(cec_core::pndr_dpos_b10_p7_binding::RUN_ROOT).join("public")
+        );
+        Self::with_retained_timeout(binary, root, timeout)
+    }
+    pub fn with_b10_p7_retained_timeout(binary: &Path, root: &Path, timeout: Duration) -> Self {
+        Self::with_b10_p7(binary, root, timeout)
+    }
+    /// Reconcile every original P7 signing decision before continuing that custody.
+    pub fn with_b10_p7_continuation(binary: &Path, root: &Path, timeout: Duration) -> Self {
+        Self::with_b10_supply_vesting_continuation(
+            binary,
+            root,
+            timeout,
+            cec_core::pndr_dpos_b10_p7_binding::RUN_ROOT,
+            "resume_b10_p7_exact_prefix",
+            "same-b10-p7-lifetime-01-complete-prefix",
+            cec_core::pndr_dpos_b10_p7_binding::MAX_NATIVE_HEIGHT,
+        )
+    }
     fn with_b10_supply_vesting_continuation(
         binary: &Path,
         root: &Path,

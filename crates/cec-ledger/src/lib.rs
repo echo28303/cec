@@ -4,6 +4,7 @@ pub mod admission;
 pub mod descriptor;
 pub mod evidence_verifier;
 pub mod fee_market;
+pub mod lifetime;
 pub mod native_context;
 #[doc(hidden)]
 pub mod native_verifier;
@@ -1502,6 +1503,9 @@ impl Ledger {
         let mut reader = Reader::new(raw, self.descriptor.limits().max_checkpoint_bytes)?;
         let body = reader.bytes(self.descriptor.limits().max_checkpoint_bytes)?;
         reader.finish()?;
+        if body.starts_with(lifetime::TAG) {
+            return lifetime::Transition::decode_body(body)?.identity();
+        }
         if admission::is_body(body) {
             if !self.descriptor.admission_deadlines_enabled() {
                 return Err(LedgerError::UnsupportedKind);

@@ -1534,3 +1534,26 @@ OPEN; B09 stays closed at approved observation-only Choice1. Signed component
 history is not elapsed live consensus, physical durability, stable public
 configuration or readiness. Source/support publication is separate; no main
 synchronization, P7, T01–T04, deployment or activation is selected.
+
+### 2026-11-15 UTC — B10-P7 finite authenticated continuation, PARTIAL
+
+The [P7 maintained contract and evidence](dpos-b10-lifetime-continuation.md)
+implements a new inactive two-window selection, aggregate reservation and real
+native H15 transition / H16 anchor. Its single retained primary carries the
+original H11/D11 partially reserved Transfer across the H16 boundary to once-only
+H18 completion, preserves a genuine live claim and nonzero genesis rights, and
+passes actual DB-write interruption/reopen, all-old/all-target handover,
+successor exhausted-quota refusal, F20/signed H21/H22 authority and normal
+production-feature replay/refusal checks. Original setup/collector failures,
+private decisions, custody and the declined owner's locks remain retained.
+
+**P7 remains PARTIAL.** Finite H32 termination cannot guarantee unchanged dormant
+vesting/claim/time-dependent escrow completion; a supported route beyond that
+endpoint is absent. Total WAL/index/page/snapshot/owner/operational retention and
+backpressure are also unestablished. Preserved bytes and a small completed payment
+do not close either requirement. No family is silently disabled or clock shortened.
+
+Full B10 remains incomplete: **1 backend + 4 testnet outcomes remain**. Required
+caller/X01/provider joins, D07, D04 and final public D05 remain visible and OPEN.
+B09 stays at approved observation-only Choice1. Stop before P8, T01–T04, release,
+main synchronization or activation; no wider acceptance or waiver is inferred.

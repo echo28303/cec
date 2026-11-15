@@ -149,6 +149,24 @@ impl NamProfileFiles {
                     deadline,
                 )?);
             }
+            if permit.get("schema_version").and_then(|v| v.as_str())
+                == Some(cec_core::pndr_dpos_b10_p7_binding::AUTHORIZATION_SCHEMA)
+            {
+                // This executable selects one exact local primary independently
+                // of the incoming permit; the protocol identity has no path.
+                return Ok(ApplicationGenesis::load_b10_lifetime_local_with_cancel(
+                    helper,
+                    engine_genesis,
+                    expected_engine_sha256,
+                    expected_config_hash,
+                    self.artifacts.clone(),
+                    &self.trust,
+                    authorization,
+                    Path::new(cec_core::pndr_dpos_b10_p7_binding::RUN_ROOT),
+                    cancel,
+                    deadline,
+                )?);
+            }
             #[cfg(not(feature = "pndr-local-network-candidate"))]
             {
                 let _ = authorization;

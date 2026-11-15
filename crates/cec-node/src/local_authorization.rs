@@ -192,27 +192,43 @@ fn validate_topology_routes(
 /// The current financial snapshot service has no live engine topology in its
 /// permit. This public configuration check never opens a key or writer; startup
 /// separately joins the actual opened signer and transport key before serving.
-fn validate_integrated_snapshot_configuration(
+fn validate_current_snapshot_configuration(
     config: &Config,
     genesis: &ApplicationGenesis,
     manifest: &Value,
 ) -> Result<()> {
-    use cec_core::pndr_dpos_b10_p6_binding as selected;
     let descriptor = genesis.ledger().descriptor();
-    let root = Path::new(selected::RUN_ROOT);
+    let (run_root, authorization_schema, history_schema, members) =
+        if descriptor.dpos_b10_lifetime_local() {
+            use cec_core::pndr_dpos_b10_p7_binding as selected;
+            (
+                selected::RUN_ROOT,
+                selected::AUTHORIZATION_SCHEMA,
+                "cec-dpos-b10-lifetime-financial-history-v1",
+                selected::MEMBERS,
+            )
+        } else if descriptor.dpos_b10_integrated_local() {
+            use cec_core::pndr_dpos_b10_p6_binding as selected;
+            (
+                selected::RUN_ROOT,
+                selected::AUTHORIZATION_SCHEMA,
+                "cec-dpos-b10-integrated-financial-history-v1",
+                selected::MEMBERS,
+            )
+        } else {
+            return Err(Code::WrongProfile);
+        };
+    let root = Path::new(run_root);
     let history = config
         .current_financial_history
         .as_ref()
         .ok_or(Code::WrongProfile)?;
-    history.check_selection(
-        selected::RUN_ROOT,
-        "cec-dpos-b10-integrated-financial-history-v1",
-    )?;
+    history.check_selection(run_root, history_schema)?;
     cec_api::id(&history.independent_pin_sha256_hex)?;
-    if !descriptor.dpos_b10_integrated_local()
+    if !descriptor.dpos_b10_unified_local()
         || !descriptor.network_admission_allowed()
-        || descriptor.members().len() != selected::MEMBERS
-        || manifest["schema_version"] != selected::AUTHORIZATION_SCHEMA
+        || descriptor.members().len() != members
+        || manifest["schema_version"] != authorization_schema
         || manifest["run_root"].as_str() != root.to_str()
         || config.current_financial_history.is_none()
         || config.dpos_b04_financial_history.is_some()
@@ -244,7 +260,7 @@ fn validate_integrated_snapshot_configuration(
     let nodes = manifest["nodes"].as_array().ok_or(Code::WrongNetwork)?;
     let api_address = config.api_address.to_string();
     if nodes.is_empty()
-        || nodes.len() > selected::MEMBERS
+        || nodes.len() > members
         || nodes
             .iter()
             .filter(|node| node["api_address"].as_str() == Some(api_address.as_str()))
@@ -311,8 +327,8 @@ pub(crate) fn validate_configuration(config: &Config, genesis: &ApplicationGenes
         .local_pndr_authorization()
         .ok_or(Code::FastPathDisabled)?
         .manifest();
-    if descriptor.dpos_b10_integrated_local() || config.current_financial_history.is_some() {
-        return validate_integrated_snapshot_configuration(config, genesis, manifest);
+    if descriptor.dpos_b10_unified_local() || config.current_financial_history.is_some() {
+        return validate_current_snapshot_configuration(config, genesis, manifest);
     }
     let nodes = manifest["nodes"].as_array().ok_or(Code::WrongNetwork)?;
     let b06_snapshot = config.selected_financial_history()?.is_some();

@@ -131,6 +131,28 @@ impl FinancialState {
         }
         Ok(latest.map(|(_, root)| root))
     }
+    // Certificates enter this map only through current validation or complete
+    // guarded replay. Mere candidate knowledge is not a prepaid duty.
+    fn retained_reserve_completion(&self, tx: Id, payment: &[u8]) -> bool {
+        self.dependencies.get(&tx).is_some_and(|old| {
+            old.payment == payment
+                && old
+                    .certificates
+                    .get(&Phase::Reserve)
+                    .is_some_and(|rc| !rc.is_empty())
+        })
+    }
+    fn known_original_count(&self) -> Result<usize, StoreError> {
+        self.authored
+            .len()
+            .checked_add(
+                self.dependencies
+                    .keys()
+                    .filter(|tx| !self.authored.contains(*tx))
+                    .count(),
+            )
+            .ok_or(StoreError::Limit)
+    }
     pub(super) fn has_original_candidate_history(&self, tx: Id) -> bool {
         self.dependencies.contains_key(&tx)
             || self.authored.contains(&tx)
@@ -159,6 +181,8 @@ pub struct FinancialHandoverStatus {
     pub max_journal_bytes: u64,
     pub completed_handovers: u8,
     pub remaining_handovers: usize,
+    /// Monotonic verified original IDs, including imported financial duties.
+    pub lifetime_known_originals: usize,
 }
 /// Public safety knowledge only; no input opening, witness or private journal
 /// record is returned. This query does not learn or install a dependency.
@@ -713,11 +737,18 @@ impl State {
     /// SHARE and one live Reserve lane per pool. Monetary application remains
     /// with the common reducer, including its distinct post-reward phase.
     pub(super) fn p8_completion(&self, payment: &CheckedPayment) -> Result<bool, StoreError> {
+        if self.ledger.descriptor().dpos_b10_lifetime_local()
+            && self
+                .financial
+                .retained_reserve_completion(*payment.tx_id(), payment.bytes())
+        {
+            return Ok(true);
+        }
         // The integrated fresh-work ceiling must not strand an already prepaid
         // escrow resolution. Verification still owns beneficiary, backing,
         // maturity, proof and current input eligibility; this only classifies
         // the exact existing completion debt at the locked current state.
-        if self.ledger.descriptor().dpos_b10_integrated_local() {
+        if self.ledger.descriptor().dpos_b10_unified_local() {
             let candidate = payment.nam_candidate().ok_or(StoreError::Integrity)?;
             if let Some(resolution) =
                 swap_completion_row(candidate, true)?.filter(|row| row.retained_resolution)
@@ -995,6 +1026,14 @@ impl State {
         );
         if let Some(payment) = checked.and_then(|v| v.payment.as_ref()) {
             let tx = *payment.tx_id();
+            // Capture the P7 classification BEFORE this request merges a new
+            // certificate. A first Publish cannot manufacture its own prior
+            // lifetime allocation from the certificate in that same request.
+            let prior_completion = if self.ledger.descriptor().dpos_b10_lifetime_local() {
+                Some(self.p8_completion(payment)?)
+            } else {
+                None
+            };
             if matches!(event, Event::Receipt(_)) {
                 self.financial.completing = self
                     .financial
@@ -1047,7 +1086,10 @@ impl State {
                 });
                 self.financial.new_optional = !carried && self.financial.authored.insert(tx);
                 self.financial.completing = !self.financial.new_optional;
-                if self.p8_completion(payment)? {
+                if match prior_completion {
+                    Some(value) => value,
+                    None => self.p8_completion(payment)?,
+                } {
                     self.financial.new_optional = false;
                     self.financial.completing = true;
                 }
@@ -1890,11 +1932,23 @@ impl Inner {
         // immutable lifetime counter reset when fresh admission closes.
         check_fresh_optional_capacity(
             next.financial.new_optional,
-            next.financial.authored.len(),
-            next.ledger
-                .descriptor()
-                .dpos_b10_integrated_fresh_work_limit(),
+            if next.ledger.descriptor().dpos_b10_lifetime_local() {
+                // Imported originals keep their first allocation. A handover
+                // cannot make a carried duty look like unused fresh-work room.
+                next.financial.known_original_count()?
+            } else {
+                next.financial.authored.len()
+            },
+            next.ledger.descriptor().dpos_b10_unified_fresh_work_limit(),
         )?;
+        if next.financial.new_optional
+            && next
+                .ledger
+                .staking()
+                .is_some_and(|s| !s.lifetime_fresh_work_allowed())
+        {
+            return Err(StoreError::Busy);
+        }
         next.check_financial_completion_horizon()?;
         let capacity = handover_capacity(&next.ledger);
         let mut global = 0usize;
@@ -2127,7 +2181,7 @@ pub(super) fn financial_headroom(ledger: &Ledger, transitions: usize) -> Result<
         .height()
         .saturating_add(1)
         .saturating_sub(staking.config().initial_height);
-    let blocks = staking.max_native_height().saturating_sub(processed);
+    let blocks = staking.lifetime_native_height().saturating_sub(processed);
     // Keep all four encoded copies. The native encoder's field counts bound
     // emitted bytes more tightly than its unchanged outer parsing envelope.
     let per_native_block = h(staking
@@ -2218,6 +2272,7 @@ impl DurableWriter {
             .financial
             .installed_root(handover_capacity(&g.state.ledger))?;
         Ok(FinancialHandoverStatus {
+            lifetime_known_originals: g.state.financial.known_original_count()?,
             effective: if g.state.local.financial_authority_suspended() {
                 None
             } else {
@@ -3516,6 +3571,54 @@ fn check_p8_dependency_capacity_with_local_limit(
 #[cfg(test)]
 mod p8_capacity_tests {
     use super::*;
+    #[test]
+    fn p7_only_previously_verified_reserve_dependency_is_prepaid() {
+        // Classification DATA; validation/replay owns cryptographic RC validity.
+        let tx = [1; 32];
+        let mut facts = FinancialState::default();
+        facts.dependencies.insert(
+            tx,
+            Dependency {
+                payment: vec![1],
+                certificates: BTreeMap::new(),
+            },
+        );
+        assert!(!facts.retained_reserve_completion(tx, &[1]));
+        let old = facts.clone();
+        facts
+            .dependencies
+            .get_mut(&tx)
+            .unwrap()
+            .certificates
+            .insert(Phase::Reserve, vec![2]);
+        assert!(!old.retained_reserve_completion(tx, &[1]));
+        assert!(facts.retained_reserve_completion(tx, &[1]));
+        assert!(!facts.retained_reserve_completion(tx, &[3]));
+        assert!(!facts.retained_reserve_completion([3; 32], &[1]));
+    }
+
+    #[test]
+    fn p7_imported_original_keeps_aggregate_allocation_without_renewal() {
+        let mut facts = FinancialState::default();
+        facts.authored.insert([1; 32]);
+        facts.dependencies.insert([1; 32], Dependency::default());
+        facts.dependencies.insert([2; 32], Dependency::default());
+        assert_eq!(facts.known_original_count().unwrap(), 2);
+        check_fresh_optional_capacity(true, facts.known_original_count().unwrap(), Some(2))
+            .unwrap();
+        // A third otherwise fresh original is counted prospectively before any
+        // intent/signature. Existing exact typed completion is still exempt.
+        facts.authored.insert([3; 32]);
+        facts.dependencies.insert([3; 32], Dependency::default());
+        assert_eq!(facts.known_original_count().unwrap(), 3);
+        assert!(matches!(
+            check_fresh_optional_capacity(true, facts.known_original_count().unwrap(), Some(2)),
+            Err(StoreError::Busy)
+        ));
+        check_fresh_optional_capacity(false, facts.known_original_count().unwrap(), Some(2))
+            .unwrap();
+    }
+
     #[test]
     fn p6_fresh_work_boundary_retains_completion_and_existing_capacity() {
         // DATA arithmetic. The genuine writer/refusal/reopen case supplies the

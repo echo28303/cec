@@ -2136,7 +2136,11 @@ impl PndrOwnerBackend {
                 != (services.genesis().ledger().descriptor().dpos_s06_local()
                     || services.genesis().ledger().descriptor().dpos_b06_local()
                     || services.genesis().ledger().descriptor().dpos_b04_local()
-                    || services.genesis().ledger().descriptor().dpos_b10_integrated_local())
+                    || services
+                        .genesis()
+                        .ledger()
+                        .descriptor()
+                        .dpos_b10_unified_local())
             || config.requests.as_ref().is_some_and(|requests| {
                 requests.config.incoming_floor.network != contact.context.network
             })
@@ -3808,7 +3812,7 @@ impl PndrOwnerBackend {
                     || !(descriptor.dpos_s06_local()
                         || descriptor.dpos_b06_local()
                         || descriptor.dpos_b04_local()
-                        || descriptor.dpos_b10_integrated_local())
+                        || descriptor.dpos_b10_unified_local())
                 {
                     return Err(WalletError::Network);
                 }

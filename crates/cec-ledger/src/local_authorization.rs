@@ -31,6 +31,8 @@ impl LocalPndrAuthorization {
                 != cec_core::pndr_dpos_b10_p5_binding::AUTHORIZATION_SCHEMA
             && self.manifest["schema_version"]
                 != cec_core::pndr_dpos_b10_p6_binding::AUTHORIZATION_SCHEMA
+            && self.manifest["schema_version"]
+                != cec_core::pndr_dpos_b10_p7_binding::AUTHORIZATION_SCHEMA
         {
             return None;
         }
@@ -47,6 +49,8 @@ impl LocalPndrAuthorization {
             != cec_core::pndr_dpos_b10_p5_binding::AUTHORIZATION_SCHEMA
             && self.manifest["schema_version"]
                 != cec_core::pndr_dpos_b10_p6_binding::AUTHORIZATION_SCHEMA
+            && self.manifest["schema_version"]
+                != cec_core::pndr_dpos_b10_p7_binding::AUTHORIZATION_SCHEMA
         {
             return None;
         }
@@ -80,6 +84,30 @@ impl Ledger {
         raw: &[u8],
         expected_root: &Path,
     ) -> Result<()> {
+        if !self.descriptor().dpos_b10_integrated_local() {
+            return Err(LedgerError::Descriptor);
+        }
+        let authorization = LocalPndrAuthorization::verify_integrated(
+            raw,
+            self.descriptor(),
+            self.context().config,
+            self.genesis_hash(),
+            self.height(),
+            expected_root,
+        )?;
+        Arc::make_mut(&mut self.descriptor).local_authorization = Some(Arc::new(authorization));
+        Ok(())
+    }
+
+    /// Exact prospective lifetime context; no historical profile is extended.
+    pub fn authorize_dpos_b10_lifetime_local(
+        &mut self,
+        raw: &[u8],
+        expected_root: &Path,
+    ) -> Result<()> {
+        if !self.descriptor().dpos_b10_lifetime_local() {
+            return Err(LedgerError::Descriptor);
+        }
         let authorization = LocalPndrAuthorization::verify_integrated(
             raw,
             self.descriptor(),
@@ -582,6 +610,16 @@ impl LocalPndrAuthorization {
         expected_root: &Path,
     ) -> Result<Self> {
         use cec_core::pndr_dpos_b10_p6_binding as selected;
+        let (schema, profile) = if descriptor.dpos_b10_lifetime_local() {
+            (
+                cec_core::pndr_dpos_b10_p7_binding::AUTHORIZATION_SCHEMA,
+                cec_core::pndr_dpos_b10_p7_binding::profile(),
+            )
+        } else if descriptor.dpos_b10_integrated_local() {
+            (selected::AUTHORIZATION_SCHEMA, selected::profile())
+        } else {
+            return Err(LedgerError::Descriptor);
+        };
         // Canonicalization concerns only the separately selected operational root.
         // No descriptor/protocol identity contains this path.
         let canonical =
@@ -611,15 +649,15 @@ impl LocalPndrAuthorization {
                 "nodes",
             ],
         )?;
-        if !descriptor.dpos_b10_integrated_local()
-            || height != 0
-            || m["schema_version"] != selected::AUTHORIZATION_SCHEMA
+        if height != 0
+            || m["schema_version"] != schema
             || descriptor::text(&m["run_root"])? != root
-            || descriptor::hex_id(&m["local_profile_hex"])? != selected::profile()
+            || descriptor::hex_id(&m["local_profile_hex"])? != profile
             || descriptor.members().len() != selected::MEMBERS
             || !descriptor.nam_genesis().partition().is_dpos()
             || !descriptor.staking_config().is_some_and(|c| {
-                c.admission_deadlines_integrated()
+                c.integrated_admission()
+                    && c.local_profile == profile
                     && c.initial_height == selected::INITIAL_HEIGHT
                     && c.epoch_blocks() == selected::EPOCH_BLOCKS
             })

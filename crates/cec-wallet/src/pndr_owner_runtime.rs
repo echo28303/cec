@@ -119,6 +119,10 @@ fn local_api_endpoint(
         || if manifest["schema_version"] == "cec-dpos-i5-local-network-authorization-v1" {
             nodes.len() != 1
         } else if manifest["schema_version"]
+            == cec_core::pndr_dpos_b10_p7_binding::AUTHORIZATION_SCHEMA
+        {
+            nodes.is_empty() || nodes.len() > cec_core::pndr_dpos_b10_p7_binding::MEMBERS
+        } else if manifest["schema_version"]
             == cec_core::pndr_dpos_b10_p6_binding::AUTHORIZATION_SCHEMA
         {
             nodes.is_empty() || nodes.len() > cec_core::pndr_dpos_b10_p6_binding::MEMBERS
@@ -216,7 +220,12 @@ impl CheckedLocalSelection {
             .local_pndr_authorization()
             .ok_or(Error::Configuration)?;
         let descriptor = genesis.ledger().descriptor();
-        let expected_schema = if descriptor.dpos_b10_integrated_local() {
+        let expected_schema = if descriptor.dpos_b10_lifetime_local() {
+            if !descriptor.network_admission_allowed() || permit.b10_owner().is_none() {
+                return Err(Error::Configuration);
+            }
+            cec_core::pndr_dpos_b10_p7_binding::AUTHORIZATION_SCHEMA
+        } else if descriptor.dpos_b10_integrated_local() {
             if !descriptor.network_admission_allowed() || permit.b10_owner().is_none() {
                 return Err(Error::Configuration);
             }
@@ -799,13 +808,17 @@ fn check_selected_runtime_workers_with_custody(
     custody: Option<&dyn ProtectedRuntimeCustody>,
 ) -> Result<()> {
     let descriptor = genesis.ledger().descriptor();
-    if descriptor.dpos_b10_integrated_local() {
+    if descriptor.dpos_b10_unified_local() {
         let permit = descriptor
             .local_pndr_authorization()
             .filter(|_| descriptor.network_admission_allowed())
             .ok_or(Error::Configuration)?;
-        if permit.manifest()["schema_version"]
-            != cec_core::pndr_dpos_b10_p6_binding::AUTHORIZATION_SCHEMA
+        let expected_schema = if descriptor.dpos_b10_lifetime_local() {
+            cec_core::pndr_dpos_b10_p7_binding::AUTHORIZATION_SCHEMA
+        } else {
+            cec_core::pndr_dpos_b10_p6_binding::AUTHORIZATION_SCHEMA
+        };
+        if permit.manifest()["schema_version"] != expected_schema
             || permit.b10_owner().is_none()
             || !["owner_root", "claimant_root"].iter().any(|field| {
                 permit.manifest()[*field].as_str().is_some_and(|root| {
@@ -1774,7 +1787,7 @@ fn compose_after_genesis(
     let staking_config = if genesis.ledger().descriptor().dpos_s06_local()
         || genesis.ledger().descriptor().dpos_b06_local()
         || genesis.ledger().descriptor().dpos_b04_local()
-        || genesis.ledger().descriptor().dpos_b10_integrated_local()
+        || genesis.ledger().descriptor().dpos_b10_unified_local()
     {
         let ReleaseSettings::Local { api_address, .. } = &config.release else {
             return Err(Error::Configuration);
@@ -2581,6 +2594,21 @@ impl OwnerRuntimeHandle {
                 let manifest: serde_json::Value =
                     serde_json::from_slice(&raw).map_err(|_| Error::Configuration)?;
                 if manifest["schema_version"]
+                    == cec_core::pndr_dpos_b10_p7_binding::AUTHORIZATION_SCHEMA
+                {
+                    ApplicationGenesis::load_b10_lifetime_local_with_cancel(
+                        &helper.path,
+                        &config.engine_genesis.path,
+                        engine_sha,
+                        expected_context.config,
+                        profile.artifacts(),
+                        profile.trust(),
+                        &raw,
+                        Path::new(cec_core::pndr_dpos_b10_p7_binding::RUN_ROOT),
+                        Arc::new(AtomicBool::new(false)),
+                        deadline,
+                    )
+                } else if manifest["schema_version"]
                     == cec_core::pndr_dpos_b10_p6_binding::AUTHORIZATION_SCHEMA
                 {
                     ApplicationGenesis::load_b10_integrated_local_with_cancel(

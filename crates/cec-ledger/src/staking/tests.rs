@@ -3139,3 +3139,9 @@ mod b10_p5_profile_tests;
 
 #[path = "b10_p6_profile_tests.rs"]
 mod b10_p6_profile_tests;
+
+#[path = "b10_p7_profile_tests.rs"]
+mod b10_p7_profile_tests;
+
+#[path = "lifetime_tests.rs"]
+mod lifetime_tests;

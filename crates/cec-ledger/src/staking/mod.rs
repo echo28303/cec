@@ -7,6 +7,7 @@ mod emergency_removal;
 mod entry;
 mod evidence;
 mod horizon;
+mod lifetime;
 mod live;
 #[cfg(test)]
 mod live_commission_tests;
@@ -99,26 +100,33 @@ impl Config {
         self.local_profile == live_registry_profile() || self.authority_continuity()
     }
     pub fn admission_deadlines(self) -> bool {
-        self.admission_deadlines_integrated()
+        self.integrated_admission()
             || self.local_profile == cec_core::pndr_dpos_b10_binding::profile()
             || self.admission_deadlines_p2()
             || self.admission_deadlines_p3()
             || self.admission_deadlines_p4()
             || self.admission_deadlines_p5()
     }
+    /// Exact prospective lifetime context; never extends a used P6 instance.
+    pub fn bounded_lifetime(self) -> bool {
+        self.local_profile == cec_core::pndr_dpos_b10_p7_binding::profile()
+    }
+    pub fn integrated_admission(self) -> bool {
+        self.bounded_lifetime() || self.admission_deadlines_integrated()
+    }
     pub fn admission_deadlines_integrated(self) -> bool {
         self.local_profile == cec_core::pndr_dpos_b10_p6_binding::profile()
     }
     pub fn owner_claim_admission(self) -> bool {
-        self.admission_deadlines_integrated()
+        self.integrated_admission()
             || self.admission_deadlines_p2()
             || self.admission_deadlines_p3()
     }
     pub fn supply_vesting_admission(self) -> bool {
-        self.admission_deadlines_integrated() || self.admission_deadlines_p3()
+        self.integrated_admission() || self.admission_deadlines_p3()
     }
     pub fn native_swap_admission(self) -> bool {
-        self.admission_deadlines_integrated() || self.admission_deadlines_p5()
+        self.integrated_admission() || self.admission_deadlines_p5()
     }
     pub fn admission_deadlines_p2(self) -> bool {
         self.local_profile == cec_core::pndr_dpos_b10_p2_binding::profile()
@@ -134,7 +142,9 @@ impl Config {
         self.local_profile == cec_core::pndr_dpos_b10_p5_binding::profile()
     }
     pub fn admission_marker_limit(self) -> usize {
-        if self.admission_deadlines_integrated() {
+        if self.bounded_lifetime() {
+            cec_core::pndr_dpos_b10_p7_binding::MAX_ADMISSION_MARKERS
+        } else if self.integrated_admission() {
             cec_core::pndr_dpos_b10_p6_binding::MAX_ADMISSION_MARKERS
         } else if self.admission_deadlines_p5() {
             cec_core::pndr_dpos_b10_p5_binding::MAX_ADMISSION_MARKERS
@@ -312,6 +322,7 @@ pub struct State {
     config: Config,
     operational_extension: Option<cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension>,
     binding: Id,
+    lifetime_selection: Option<crate::lifetime::SelectedContinuation>,
     pools: BTreeMap<Id, PoolAccount>,
     live: BTreeMap<Id, LiveCandidate>,
     controls: BTreeMap<Id, ControlReceipt>,
@@ -567,6 +578,7 @@ impl State {
             live,
             controls: BTreeMap::new(),
             admission_permissions: BTreeMap::new(),
+            lifetime_selection: None,
             commitments: vec![],
             spent: BTreeSet::new(),
             consumed: BTreeSet::new(),
@@ -617,7 +629,33 @@ impl State {
     ) -> Option<&cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension> {
         self.operational_extension.as_ref()
     }
+    /// The aggregate allocation is reserved before the first signature. Window
+    /// selection changes eligibility, never journal/dependency credit or quotas.
+    pub fn lifetime_native_height(&self) -> u64 {
+        if self.config.bounded_lifetime() {
+            cec_core::pndr_dpos_b10_p7_binding::MAX_NATIVE_HEIGHT
+        } else {
+            self.max_native_height()
+        }
+    }
+    pub fn lifetime_selection(&self) -> Option<&crate::lifetime::SelectedContinuation> {
+        self.lifetime_selection.as_ref()
+    }
+    pub fn lifetime_fresh_work_allowed(&self) -> bool {
+        !self.config.bounded_lifetime()
+            || cec_core::pndr_dpos_b10_p7_binding::fresh_work_allowed(
+                self.height,
+                self.lifetime_selection.is_some(),
+            )
+    }
     pub fn max_native_height(&self) -> u64 {
+        if self.config.bounded_lifetime() {
+            return if self.lifetime_selection.is_some() {
+                cec_core::pndr_dpos_b10_p7_binding::MAX_NATIVE_HEIGHT
+            } else {
+                cec_core::pndr_dpos_b10_p7_binding::FIRST_WINDOW_MAX_HEIGHT
+            };
+        }
         if self.config.admission_deadlines_integrated() {
             return cec_core::pndr_dpos_b10_p6_binding::MAX_NATIVE_HEIGHT;
         }
@@ -1065,6 +1103,7 @@ impl State {
     fn validate(&self) -> Result<()> {
         self.config.validate()?;
         self.validate_admission_permissions()?;
+        self.validate_lifetime_selection()?;
         self.validate_live_registry()?;
         self.validate_completion_counters()?;
         if self.in_progress.is_none() && !self.halted_no_eligible {

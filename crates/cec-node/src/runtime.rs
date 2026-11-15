@@ -607,7 +607,7 @@ where
         || config.dpos_b04_financial_history.is_some()
             != genesis.ledger().descriptor().dpos_b04_local()
         || config.current_financial_history.is_some()
-            && !genesis.ledger().descriptor().dpos_b10_integrated_local()
+            && !genesis.ledger().descriptor().dpos_b10_unified_local()
         || config.selected_financial_history()?.is_some()
             && (create || !genesis.ledger().descriptor().network_admission_allowed())
     {
@@ -661,8 +661,8 @@ where
         // The distinctly bound P5 domain retains eight complete all-four
         // handovers. Its prospective completion credit exceeds the ordinary
         // writer's 16GiB budget; no other profile's limit changes.
-        max_journal_bytes: if genesis.ledger().descriptor().dpos_b10_integrated_local() {
-            // P6 uses the same selected sixteen-GiB budget as its original
+        max_journal_bytes: if genesis.ledger().descriptor().dpos_b10_unified_local() {
+            // P6/P7 use the selected sixteen-GiB budget of their original
             // writers. No older domain's larger execution allowance is inherited.
             WriterResourceLimits::default().max_journal_bytes
         } else if genesis.ledger().descriptor().dpos_native_financial()
@@ -724,7 +724,7 @@ where
                 genesis.ledger().clone(),
                 resources,
             )
-        } else if genesis.ledger().descriptor().dpos_b10_integrated_local() {
+        } else if genesis.ledger().descriptor().dpos_b10_unified_local() {
             let selected = config
                 .current_financial_history
                 .as_ref()
@@ -1166,7 +1166,7 @@ where
     });
     println!(
         "{}",
-        serde_json::json!({"status":"READY","api_address":api.as_ref().map(|server| server.address),"private_api_unix_enabled":private_api.is_some(),"config_hash_hex":hex::encode(node.context.config),"mode":if node.descriptor.dpos_b10_integrated_local()&&node.b06_financial.is_some(){"current-inactive-financial-snapshot"}else if node.descriptor.dpos_b04_local(){"b04-local-financial-snapshot"}else if node.b06_financial.is_some(){"b06-local-financial-snapshot"}else{"cec"},"consensus_ready":node.b06_financial.is_none()&&node.admission.service.fresh_ready()})
+        serde_json::json!({"status":"READY","api_address":api.as_ref().map(|server| server.address),"private_api_unix_enabled":private_api.is_some(),"config_hash_hex":hex::encode(node.context.config),"mode":if node.descriptor.dpos_b10_unified_local()&&node.b06_financial.is_some(){"current-inactive-financial-snapshot"}else if node.descriptor.dpos_b04_local(){"b04-local-financial-snapshot"}else if node.b06_financial.is_some(){"b06-local-financial-snapshot"}else{"cec"},"consensus_ready":node.b06_financial.is_none()&&node.admission.service.fresh_ready()})
     );
     let final_requested = loop {
         tokio::select! {

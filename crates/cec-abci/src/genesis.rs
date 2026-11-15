@@ -110,6 +110,7 @@ enum ObserverProfile {
     B10ConditionalLocal,
     B10SwapLocal,
     B10IntegratedLocal,
+    B10LifetimeLocal,
     B04Local,
     SwapsS04,
     SwapsS08,
@@ -838,6 +839,62 @@ impl ApplicationGenesis {
             .ledger
             .authorize_dpos_b10_integrated_local(authorization, expected_root)?;
         // Every P6 observer/fixture begins with the exact retained signed
+        // history source. This authenticates each native input; it supplies no
+        // current-time or financial signing authority.
+        let history = expected_root.join("public/blocks");
+        if history.canonicalize().ok().as_deref() != Some(history.as_path()) {
+            return Err(BootstrapError::Contract);
+        }
+        let verifier = cec_ledger::evidence_verifier::EvidenceVerifier::from_pinned(
+            genesis
+                .native_executable()
+                .ok_or(BootstrapError::Contract)?,
+            engine_genesis,
+            &history,
+            expected_engine_sha256,
+        )?;
+        genesis.ledger.bind_evidence_verifier(Arc::new(verifier))?;
+        check_control(&cancel, deadline)?;
+        Ok(genesis)
+    }
+
+    /// Production-feature P7 loading with independently supplied local root.
+    pub fn load_b10_lifetime_local_with_cancel(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+        expected_root: &Path,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, BootstrapError> {
+        let selected_genesis = expected_root.join("engine/config/genesis.json");
+        if !expected_root.is_absolute()
+            || expected_root.canonicalize().ok().as_deref() != Some(expected_root)
+            || engine_genesis != selected_genesis
+            || engine_genesis.canonicalize().ok().as_deref() != Some(engine_genesis)
+        {
+            return Err(BootstrapError::Contract);
+        }
+        let mut genesis = Self::load_nam_with_observer(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            cancel.clone(),
+            deadline,
+            ObserverProfile::B10LifetimeLocal,
+        )?;
+        check_control(&cancel, deadline)?;
+        genesis
+            .ledger
+            .authorize_dpos_b10_lifetime_local(authorization, expected_root)?;
+        // Every P7 observer/fixture begins with the exact retained signed
         // history source. This authenticates each native input; it supplies no
         // current-time or financial signing authority.
         let history = expected_root.join("public/blocks");
@@ -2324,6 +2381,37 @@ impl ApplicationGenesis {
         )
     }
 
+    /// Exact inactive P7 semantics; the local root supplies separate permit context.
+    pub fn load_b10_lifetime_local(
+        helper: &Path,
+        engine_genesis: &Path,
+        blocks_directory: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+        expected_root: &Path,
+    ) -> Result<Self, BootstrapError> {
+        if blocks_directory != expected_root.join("public/blocks")
+            || blocks_directory.canonicalize().ok().as_deref() != Some(blocks_directory)
+        {
+            return Err(BootstrapError::Contract);
+        }
+        Self::load_b10_lifetime_local_with_cancel(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            authorization,
+            expected_root,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
+        )
+    }
+
     /// Bind the normal callback's byte source before this exact admitted B10
     /// genesis advances. RPC supplies public evidence, never financial authority.
     pub fn bind_b10_local_rpc(
@@ -2556,6 +2644,13 @@ impl ApplicationGenesis {
                     deadline,
                 )?
             }
+            ObserverProfile::B10LifetimeLocal => {
+                NativeExecutable::pin_b10_lifetime_local_controlled(
+                    helper,
+                    cancel.clone(),
+                    deadline,
+                )?
+            }
             ObserverProfile::B10SwapLocal => {
                 NativeExecutable::pin_b10_swap_local_controlled(helper, cancel.clone(), deadline)?
             }
@@ -2672,6 +2767,7 @@ impl ApplicationGenesis {
                     | ObserverProfile::B10ConditionalLocal
                     | ObserverProfile::B10SwapLocal
                     | ObserverProfile::B10IntegratedLocal
+                    | ObserverProfile::B10LifetimeLocal
                     | ObserverProfile::B10Local
                     | ObserverProfile::B08Local
                     | ObserverProfile::B07Local
@@ -2730,6 +2826,7 @@ impl ApplicationGenesis {
                 | ObserverProfile::B10ConditionalLocal
                 | ObserverProfile::B10SwapLocal
                 | ObserverProfile::B10IntegratedLocal
+                | ObserverProfile::B10LifetimeLocal
                 | ObserverProfile::B10Local
                 | ObserverProfile::B08Local
                 | ObserverProfile::B07Local
@@ -2746,6 +2843,8 @@ impl ApplicationGenesis {
                     != ledger.descriptor().dpos_b10_swap_local()
                 || matches!(observer, ObserverProfile::B10IntegratedLocal)
                     != ledger.descriptor().dpos_b10_integrated_local()
+                || matches!(observer, ObserverProfile::B10LifetimeLocal)
+                    != ledger.descriptor().dpos_b10_lifetime_local()
                 || matches!(
                     observer,
                     ObserverProfile::B10SupplyVestingLocal

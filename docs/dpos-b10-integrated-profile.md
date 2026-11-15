@@ -159,3 +159,7 @@ Simplification: one checked current selection/shared family predicates, one mixe
 fixture reusing P4 helpers, and one actual native helper build lock. Existing
 financial accounting, permission storage and retained formats keep their duties.
 Stop before P7 or a D07 policy decision.
+
+Prospective finite continuation is described in [B10-P7](dpos-b10-lifetime-continuation.md).
+P7 demonstrates one authenticated boundary but remains PARTIAL at whole-lifetime
+terminal-right and total retained-disk scope; this does not extend the used P6 context.

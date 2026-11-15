@@ -81,6 +81,8 @@ use cec_core::conditional::{ConditionalBinding, ConditionalEntry, FeeGroup};
 use cec_node::component_fixture::ComponentCluster;
 #[path = "dpos_b10_p6_fixture.rs"]
 mod integrated;
+#[path = "dpos_b10_p7_fixture.rs"]
+mod lifetime;
 #[path = "dpos_b10_p4_retained.rs"]
 mod retained;
 static WORK_END: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
@@ -221,40 +223,59 @@ fn role(value: &Value) -> caller::Role {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "one exact fresh owner-approved P4 primary and pinned normal roles"]
 async fn genuine_conditional_admission_and_signed_replay() {
-    run_primary(false).await;
+    run_primary(false, false).await;
 }
 pub(crate) async fn run_integrated_primary() {
-    run_primary(true).await;
+    run_primary(true, false).await;
 }
 pub(crate) fn collect_integrated_current_trust() {
     integrated::collect_current_trust();
 }
-async fn run_primary(integrated: bool) {
+pub(crate) async fn run_lifetime_primary() {
+    run_primary(true, true).await;
+}
+pub(crate) fn lifetime_work_deadline() -> Instant {
+    *WORK_END
+        .get()
+        .expect("original P7 invocation work deadline")
+}
+async fn run_primary(integrated: bool, lifetime: bool) {
     use cec_core::pndr_dpos_b10_p6_binding as p6;
+    use cec_core::pndr_dpos_b10_p7_binding as p7;
     let started = Instant::now();
     WORK_END.set(started + Duration::from_secs(780)).unwrap();
-    let prefix = if integrated {
+    let prefix = if lifetime {
+        "CEC_B10_P7"
+    } else if integrated {
         "CEC_B10_P6"
     } else {
         "CEC_B10_P4"
     };
     let root = PathBuf::from(std::env::var_os(format!("{prefix}_AREA")).expect("selected primary"));
-    let run_root = if integrated {
+    let run_root = if lifetime {
+        p7::RUN_ROOT
+    } else if integrated {
         p6::RUN_ROOT
     } else {
         selected::RUN_ROOT
     };
-    let schema = if integrated {
+    let schema = if lifetime {
+        p7::DESCRIPTOR_SCHEMA
+    } else if integrated {
         p6::DESCRIPTOR_SCHEMA
     } else {
         selected::DESCRIPTOR_SCHEMA
     };
-    let permit_schema = if integrated {
+    let permit_schema = if lifetime {
+        p7::AUTHORIZATION_SCHEMA
+    } else if integrated {
         p6::AUTHORIZATION_SCHEMA
     } else {
         selected::AUTHORIZATION_SCHEMA
     };
-    let profile = if integrated {
+    let profile = if lifetime {
+        p7::profile()
+    } else if integrated {
         p6::profile()
     } else {
         selected::profile()
@@ -270,7 +291,15 @@ async fn run_primary(integrated: bool) {
         continue_original(root, helper, producer, started).await;
         return;
     }
-    if integrated && std::env::var_os("CEC_B10_P6_CONTINUE_H0").is_some() {
+    if lifetime && std::env::var_os("CEC_B10_P7_CONTINUE_F14").is_some() {
+        lifetime::continue_f14(root, helper, producer, started).await;
+        return;
+    }
+    if lifetime && std::env::var_os("CEC_B10_P7_CONTINUE_H0").is_some() {
+        lifetime::continue_h0(root, helper, producer, started).await;
+        return;
+    }
+    if integrated && !lifetime && std::env::var_os("CEC_B10_P6_CONTINUE_H0").is_some() {
         integrated::continue_h0(root, helper, producer, started).await;
         return;
     }
@@ -280,18 +309,22 @@ async fn run_primary(integrated: bool) {
     let proxy_address = proxy_listener.local_addr().unwrap();
     let max_candidate = cec_nam::operation::MAX_CANDIDATE;
     let max_marker = 2 * max_candidate + cec_core::conditional::MAX_CERTIFICATE_BYTES + 24;
-    if integrated {
+    if lifetime {
+        lifetime::workload_preflight();
+    } else if integrated {
         integrated::workload_preflight();
     } else {
         workload_preflight();
     }
     retain_json(
         &root.join("EXECUTION-STARTED.json"),
-        &json!({"schema":if integrated {"cec-b10-p6-fresh-v1"} else {"cec-b10-p4-fresh-v1"},"runtime_seconds":900,"cleanup_seconds":120,"scope":"signed-offline component, not live consensus","helper_sha256":hex::encode(Sha256::digest(fs::read(&helper).unwrap())),"producer_sha256":hex::encode(Sha256::digest(fs::read(&producer).unwrap()))}),
+        &json!({"schema":if lifetime {"cec-b10-p7-fresh-v1"} else if integrated {"cec-b10-p6-fresh-v1"} else {"cec-b10-p4-fresh-v1"},"runtime_seconds":900,"cleanup_seconds":120,"scope":"signed-offline component, not live consensus","helper_sha256":hex::encode(Sha256::digest(fs::read(&helper).unwrap())),"producer_sha256":hex::encode(Sha256::digest(fs::read(&producer).unwrap()))}),
     );
     retain_json(
         &root.join("EXECUTION-BOUNDS.json"),
-        &if integrated {
+        &if lifetime {
+            lifetime::bounds()
+        } else if integrated {
             integrated::bounds()
         } else {
             json!({
@@ -330,7 +363,13 @@ async fn run_primary(integrated: bool) {
     let successor = SigningKey::from_bytes(&fresh(&custody, "unused-successor.seed"));
     let seed = zeroize::Zeroizing::new(fresh(&custody, "owner.seed"));
     let spend = crate::nam_spending_secret(&seed).unwrap();
-    let bond = fresh_field(&custody, "bond.secret");
+    let bond = if lifetime {
+        let bond = crate::nam_spending_secret(&seed).unwrap();
+        retain(&custody.join("bond.secret"), &bond.bytes());
+        bond
+    } else {
+        fresh_field(&custody, "bond.secret")
+    };
     let owner = FieldBytes::from_field(note::owner(spend.field()).unwrap());
     let keys = financial::OperationalEntryFixtureKeys {
         operators: &operators,
@@ -446,7 +485,9 @@ async fn run_primary(integrated: bool) {
     let authorization = cec_core::cj::encode(&permit).unwrap();
     retain(&root.join("authorization.json"), &authorization);
     let mut authorized = initial.clone();
-    if integrated {
+    if lifetime {
+        lifetime::check_selection(&mut authorized, &authorization, &root);
+    } else if integrated {
         integrated::check_selection(&mut authorized, &authorization, &root);
     } else {
         authorized
@@ -499,11 +540,19 @@ async fn run_primary(integrated: bool) {
         );
     }
 
-    let mut driver = signed::Driver::with_retained_timeout(
-        &producer,
-        &root.join("public"),
-        Duration::from_secs(780),
-    );
+    let mut driver = if lifetime {
+        signed::Driver::with_b10_p7_retained_timeout(
+            &producer,
+            &root.join("public"),
+            Duration::from_secs(780),
+        )
+    } else {
+        signed::Driver::with_retained_timeout(
+            &producer,
+            &root.join("public"),
+            Duration::from_secs(780),
+        )
+    };
     let initial_powers = powers(&initial, 1);
     let validators = native.iter().map(|key| json!({"seed_hex":hex::encode(key.to_bytes()),"power":initial_powers.iter().find(|p| p.consensus == key.verifying_key().to_bytes()).unwrap().power})).collect::<Vec<_>>();
     let app_state = EngineAppState {
@@ -524,7 +573,19 @@ async fn run_primary(integrated: bool) {
     let rpc = signed::PublicRpc::new(root.join("public/blocks"));
     // The offline verifier remains separately selected for signed replay;
     // actual ABCI callbacks use only the pinned local signed-history RPC.
-    let mut operational_genesis = if integrated {
+    let mut operational_genesis = if lifetime {
+        ApplicationGenesis::load_b10_lifetime_local(
+            &helper,
+            &engine,
+            &root.join("public/blocks"),
+            id(&init["genesis_sha256"]),
+            initial.context().config,
+            artifacts.clone(),
+            &fixture.trust,
+            &authorization,
+            &root,
+        )
+    } else if integrated {
         ApplicationGenesis::load_b10_integrated_local(
             &helper,
             &engine,
@@ -606,7 +667,24 @@ async fn run_primary(integrated: bool) {
         finish_handover(&history);
     }
     println!("B10_BASIC_GATES_PASS H1 H5 H10 integrated={integrated}");
-    if integrated {
+    if lifetime {
+        lifetime::run_trace(
+            history,
+            fixture.artifacts.clone(),
+            fixture.trust,
+            initial,
+            init,
+            authorization,
+            *seed,
+            finalizer,
+            issuer,
+            target_seed,
+            started,
+            api_listener,
+            proxy_listener,
+        )
+        .await;
+    } else if integrated {
         integrated::run_trace(
             history,
             fixture.artifacts.clone(),
