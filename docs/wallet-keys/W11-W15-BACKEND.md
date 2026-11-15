@@ -5,7 +5,7 @@
 S00 establishes this implementation map and a normal Rust host preflight. The
 foundation target is a trusted native host, bounded private projections and the
 existing sole financial engine. **Thirty mapped records are not thirty delivered
-features. No S01–S12 implementation or runtime qualification is claimed here.**
+features. S01 adds the pure exact-amount foundation; S02–S12 remain unimplemented.**
 
 | Identity | Selected value |
 | --- | --- |
@@ -43,9 +43,9 @@ exact answer timestamps. Do not invent those or use the archive date as a vote d
 The pinned [question map](https://github.com/echo28303/cec-wallet-design/blob/4a673c87f0e84fb5ffa4fa323fb8faefa9110cbf/docs/interview/QUESTION-MAP.md)
 owns residual original scope. Matching live/original numbers need not match meaning.
 
-All implementation rows remain **PLANNED** at S00. Linked owners below identify
-existing primitives and evidence, not already implemented W11–W15 APIs. Reentry is
-only through a separately selected named slice with the dependencies below met.
+S01 implements the amount foundation described below. Remaining consumers and
+all other slices stay **PLANNED**. Reentry requires a separately selected named
+slice with its dependencies met. Recorded choice labels and scopes are unchanged.
 
 | Live ID | Recorded choice | Exact approved scope | Existing owner/reuse | Remaining work / planned reentry |
 | --- | --- | --- | --- | --- |
@@ -53,14 +53,14 @@ only through a separately selected named slice with the dependencies below met.
 | L-W11.02 | A | expandable accounting explanation for reservations, awaiting-availability, staking, swaps, other restrictions. | [Restrictions](#restrictions) | Non-overlapping restriction explanation and coverage; S03 (PLANNED). |
 | L-W11.03 | A | last-verified amounts visible with explicit freshness/coverage qualification. | [Host / funds](#host-and-observation) | Coherent observation cut and last-verified display qualification; S02 (PLANNED). |
 | L-W11.04 | A | independently safe operations during partial synchronization, guarded otherwise. | [Host / restrictions](#host-and-observation) | Scope-specific safe action advice under current owning gates; S02, S03 (PLANNED). |
-| L-W11.05 | C | asset amounts only initially; no fiat pricing. | [Amounts / assets](#amounts) | Per-asset native projections; no fiat implementation selected; S01, S02, S04 (PLANNED). |
+| L-W11.05 | C | asset amounts only initially; no fiat pricing. | [Amounts / assets](#amounts) | S01 scalar foundation implemented; per-asset portfolio consumers S02/S04 PLANNED; no fiat. |
 | L-W11.06 | A | remember per-installation Hide Amounts preference; exact financial reviews remain visible. | [Privacy](#privacy) | Installation-local remembered preference; exact consent stays visible; S11 (PLANNED). |
-| L-W12.01 | Prior protocol fact; no new vote | native CEC precision zero; one CEC equals one atomic unit. | [Amounts](#amounts) | Preserve the existing denomination in the new display boundary; S01 (PLANNED). |
-| L-W12.02 | B | full grouped numbers by default, no compact abbreviations. | [Amounts](#amounts) | Full-digit grouped formatter; S01 (PLANNED). |
-| L-W12.03 | A | preserve exact meaningful decimal digits, omit unnecessary trailing zeros for assets allowing fractions. | [Amounts / assets](#amounts) | Exact display conversion using authenticated precision; S01, S04 (PLANNED). |
-| L-W12.04 | A | full numeric amount entry and strict parsing; no K/M/B/T shorthand initially. | [Amounts](#amounts) | Strict full-numeric display-input parser without rounding; S01 (PLANNED). |
-| L-W12.05 | A | monetary arithmetic in local native backend, exact monetary strings at frontend boundary. | [Amounts / host](#amounts) | Checked native totals and exact monetary strings in new projections; S01, S12 (PLANNED). |
-| L-W12.06 | A | copy ungrouped exact amount by default, explicit amount-with-asset alternative. | [Amounts](#amounts) | Ungrouped exact copy and explicit asset-bearing variant; S01 (PLANNED). |
+| L-W12.01 | Prior protocol fact; no new vote | native CEC precision zero; one CEC equals one atomic unit. | [Amounts](#amounts) | Precision-zero CEC boundary implemented in S01. |
+| L-W12.02 | B | full grouped numbers by default, no compact abbreviations. | [Amounts](#amounts) | Full-digit grouped formatter implemented in S01. |
+| L-W12.03 | A | preserve exact meaningful decimal digits, omit unnecessary trailing zeros for assets allowing fractions. | [Amounts / assets](#amounts) | Exact conversion/registry selection implemented in S01; authenticated asset acquisition S04 PLANNED. |
+| L-W12.04 | A | full numeric amount entry and strict parsing; no K/M/B/T shorthand initially. | [Amounts](#amounts) | Strict full-numeric parser implemented in S01. |
+| L-W12.05 | A | monetary arithmetic in local native backend, exact monetary strings at frontend boundary. | [Amounts / host](#amounts) | S01 typed exact scalar/projection implemented; family adapters S03/S12 PLANNED. |
+| L-W12.06 | A | copy ungrouped exact amount by default, explicit amount-with-asset alternative. | [Amounts](#amounts) | Both exact copy forms implemented in S01; original accessibility/export scope remains open. |
 | L-W13.01 | A | CEC, actually held assets and user-followed assets, not every admitted asset. | [Assets / personal records](#assets) | Held/followed list and deliberate protected follow preference; S04 (PLANNED). |
 | L-W13.02 | B | familiar names ordinarily, identity detail emphasized on unfamiliar/conflicting assets and always inspectable. | [Assets](#assets) | Full identity and truthful familiarity/conflict treatment; S04 (PLANNED). |
 | L-W13.03 | A | authenticated asset information; no arbitrary enrichment initially. | [Assets](#assets) | Authenticated fact projection with explicit unavailable friendly metadata; S04 (PLANNED). |
@@ -122,16 +122,63 @@ positive `u64`; `fee` permits zero within `u64`. The
 [`pndr_api` amount/fee codecs](../../crates/cec-wallet/src/pndr_api.rs) are reusable
 exact boundaries, not a complete grouped/fractional display parser.
 
-CEC precision is zero: one CEC is one atomic unit. Other supported native asset
-precision must come from the authenticated registry (currently 0–9). S01 must
-provide exact full grouped display, meaningful fractional digits without unnecessary
-trailing zeros, strict full-numeric input and ungrouped exact copy plus explicit
-asset-bearing copy. Keep checked `u128` totals distinct from bounded note/fee
-values. No float, JavaScript monetary Number, unchecked narrowing, exponent,
-K/M/B/T interpretation, ambiguous locale guess or rounding may cross the new
-boundary. Every monetary field, including nested DPoS/swap quantities, needs a
-lossless native interpretation and canonical string projection. Missing precision
-means unavailable denomination. Complete locale/speech design remains later.
+The public normal-build [`native_amounts`](../../crates/cec-wallet/src/native_amounts.rs)
+module supplies S01's pure foundation. `Amount` wraps `Atomic`, retains every u128
+atom and uses `Atomic::{parse,note,fee}` for canonical decoding and explicit checked
+narrowing. Its serde boundary accepts/emits canonical atomic **strings only**;
+required numeric/float/bool/null substitutes refuse. Optional unavailable values
+remain `None`, never zero. Heights/counts/precision retain their nonmonetary types.
+Existing command codecs and original wire encodings are unchanged.
+
+`Precision::new` range-checks DATA against `supply::MAX_PRECISION` (0–9);
+`format` returns grouped `display` and ungrouped denominated `copy`. Integer
+quotient/remainder conversion preserves all meaningful fractional digits and strips
+only trailing fractional zeros. `parse` accepts a mandatory canonical whole part,
+either ungrouped or comma groups of three (first group 1–3 nonzero-leading digits),
+with an optional dot and 1..precision fractional ASCII digits. Precision zero
+refuses any dot. Input is bounded at 64 bytes before normalization. Signs,
+whitespace, Unicode/lookalikes/control characters, leading-zero variants, malformed
+grouping, exponents, shorthand, excess precision (including extra zeros), overflow,
+`.5` and `1.` refuse. No trimming, rounding, float or locale inference occurs.
+This comma/dot grammar is a bounded engineering convention, not a recovered locale
+vote. Display parsing and canonical atomic parsing are separate boundaries.
+
+`Denomination::select` obtains precision from `Registry` using all 32 asset bytes
+and compares its context to the independently expected native `Context`. CEC's
+zero ID is valid and requires native precision zero; unknown tokens, wrong context,
+out-of-range precision and conflicting CEC metadata refuse. The native owner must
+already authenticate the registry and independently select the context: decoding
+or comparing synthetic DATA does not authenticate chain state. The helper grants no
+session, spendability, balance disclosure or spending right. Lock/publication and
+fresh financial authority remain with their existing native owners.
+
+`Denomination::project` supplies typed canonical `atoms`, labeled presentation,
+precision, full asset identity and explicit copy-with-asset. Default copy is exact
+**denominated units**, without commas; the explicit form is `value CEC` or
+`value asset:<full lowercase 64-hex ID>`. It is human-readable DATA, not a payment
+URI or clipboard service. CEC fee conversion stays separate from token units.
+There is no cross-asset total or automatic conversion.
+
+S01 result: **S01_EXACT_AMOUNTS_AND_NATIVE_BOUNDARY_PASS**, pure native-library/
+component scope. On 2026-11-15 the isolated normal consumer compiled in 53.113 s
+and its compiler-selected executable ran **10 tests: 10 passed, 0 failed/ignored/
+filtered**, under the 120-second watchdog (0.006 s process time). The checks cover
+63 independent fixed vectors, every precision 0–9, u128 maximum and overflow,
+strict grammar/refusals, note/CEC-fee caps, registry/context selection, exact copy,
+nested string serialization and unchanged public command codecs without dispatch.
+All CEC dependency artifacts had ordinary non-test profiles and no
+`local-fault-tests`; only the external test harness had test cfg. Scoped rustfmt,
+diff checks, decision-label/scope and documentation link checks passed. A bounded
+independent static review found no material defect. This proves amount DATA
+behavior, with no ledger authentication or financial execution claim.
+
+S01 focused external-consumer provenance is recorded in the
+[S01 summary](https://github.com/echo28303/cec-support/blob/codex/w11-w15/reports/CEC-W11-W15/S01/SUMMARY.md).
+The maintained [`exact_amounts` test](../../crates/cec-wallet/tests/exact_amounts.rs)
+uses ordinary production dependencies and deterministic DATA fixtures. Portfolio
+acquisition (S02), family-specific staking/swap projections (S03/S12), authenticated
+asset acquisition (S04), GUI integration and complete locale/speech/export remain
+later work. No fiat service is selected.
 
 ### Funds
 
@@ -326,11 +373,12 @@ removed; inheritance and PNDR economics stay deferred.
 ## Planned slices and stop boundaries
 
 Dependencies below are from the master SLICES.json, not authorization to run them.
-All S01–S12 remain **PLANNED / NOT_RUN**. Each requires its own selected packet.
+S01 is implemented at pure library/component scope. S02–S12 remain
+**PLANNED / NOT_RUN** and require their own selected packets.
 
 | Slice | Required predecessors | Outcome |
 | --- | --- | --- |
-| S01 | S00 | Exact amounts, parsing, formatting and copy |
+| S01 | S00 | Implemented: pure exact amounts, parsing, formatting and copy |
 | S02 | S00, S01 | Coherent ordinary balances and freshness |
 | S03 | S01, S02 | Restrictions and action advice |
 | S04 | S01, S02, S03 | Authenticated assets/detail |
@@ -343,7 +391,7 @@ All S01–S12 remain **PLANNED / NOT_RUN**. Each requires its own selected packe
 | S11 | S01, S02, S05, S07 | Installation display privacy |
 | S12 | S01–S11 | Normal native host composition and honest handoff |
 
-S01 and S05 can later proceed independently under selected authority and coordinated
+S05 may later proceed under separate selected authority and coordinated
 file/build ownership. Missing normal-build capability blocks dependent paths;
 unresolved current context, ownership, trust, monetary/privacy/signing/recovery
 guarantees stop the affected consequential action. Continue independent authorized
@@ -387,4 +435,5 @@ Earlier financial/recovery/platform evidence remains at each linked recorded sco
 No S15 campaign, historical wallet state, provider, chain, signer, payment, physical
 factor or GUI ran in S00. No managed artifact, private runtime root or clock was
 selected. Simplification is reuse of the unchanged host and owning primitives,
-with one maintained map and one support summary. **Stop before S01.**
+with one maintained map and one support summary. S00 stopped before S01; the
+separately selected S01 foundation above stops before S02.

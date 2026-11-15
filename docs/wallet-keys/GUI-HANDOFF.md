@@ -402,6 +402,19 @@ acknowledgment and the owner handle's stop/join cleanup result are distinct.
 Control/Snapshot job cancellation concerns those explicit proof/export jobs,
 not an uncertain payment.
 
+### W11–W15 S01 pure amount caller
+
+Use public `cec_wallet::native_amounts` for exact display/input/copy and canonical
+string monetary projection; the [amount contract](W11-W15-BACKEND.md#amounts)
+documents its grammar and native registry/context preconditions. Authenticate the
+registry and select the expected context in the native owner before denomination
+selection. Default copy contains ungrouped denominated units; explicit asset copy
+uses CEC or the full token ID. Neither projection nor decoding grants spending or
+private publication authority. Keep Lock concealment and exact consent with the
+existing host. S01 is a pure library/component result: portfolio acquisition,
+family adapters, GUI, clipboard, speech/accessibility and broader export remain
+later work. Stop before S02.
+
 ### Exact values and response meanings
 
 In [pndr_api](../../crates/cec-wallet/src/pndr_api.rs), `PaymentLeg.amount` and
