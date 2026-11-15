@@ -1557,3 +1557,20 @@ Full B10 remains incomplete: **1 backend + 4 testnet outcomes remain**. Required
 caller/X01/provider joins, D07, D04 and final public D05 remain visible and OPEN.
 B09 stays at approved observation-only Choice1. Stop before P8, T01–T04, release,
 main synchronization or activation; no wider acceptance or waiver is inferred.
+
+### 2026-11-15 UTC — B10-P7-R1 lifetime decision proposed, not adopted
+
+The [R1 lifetime decision proposal](dpos-b10-lifetime-decision.md) recommends
+exact-history/provisioned growth for a future initial synthetic-testnet decision,
+with one unselected prospective bounded-representation alternative. It traces the
+existing acceptance versus compact-construction assumptions, growing retention
+and query work, current codec/journal/handover limits, resource-conditioned
+progress, exact UNAPPROVED amendment wording and one gated implementation work
+order. This is architecture review only; no policy table or owner decision is
+changed. Original P7, feasibility and G1 findings/coverage remain untouched.
+
+**R1 REVIEW_READY — proposal only. P7 PARTIAL; successor implementation/run NO-GO;
+1 backend + 4 testnet outcomes remain.** Independent genesis validity and private
+signing continuity remain required. D04, final public D05 and D07 remain OPEN;
+B09 remains accepted Choice 1 observation-only. No implementation, run, prefix
+pruning, main merge, qualification, release or activation follows automatically.
