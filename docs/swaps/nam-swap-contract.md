@@ -2,7 +2,9 @@
 
 [S09 offers](s09-offers.md) defines signed public discovery, private current-NAM
 negotiation and durable whole-fill selection through the existing owner/CLI.
-Its P1 evidence stops before a funded journey and does not complete whole S09.
+S09 is complete at its selected local CLI/IPC scope. The
+[S18 integration map](s18-integration.md) records the joined baseline, selected
+payout receipts and the remaining handover/liveness/recovery gate.
 
 S01 supplies bilateral signed terms and independent trade approval. S03 connects
 protected native escrow proofs to common monetary verification, certificates,

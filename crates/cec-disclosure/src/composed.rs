@@ -3,7 +3,7 @@
 use crate::{
     AuthenticatedReceipt, ReceiptError, SelectedOutputDisclosureV1,
     control::{self, Attachment, ControlBinding, ControlError, Mode, VerifiedControl},
-    verify_receipt,
+    verify_transfer_receipt,
 };
 use cec_abci::{
     genesis::ApplicationGenesis,
@@ -146,7 +146,7 @@ pub fn observe_later_spent(
         .encode()
         .map_err(|error| LaterObservationError::Receipt(ReceiptError::Association(error)))?;
     let receipt =
-        verify_receipt(&bytes, later, expected).map_err(LaterObservationError::Receipt)?;
+        verify_transfer_receipt(&bytes, later, expected).map_err(LaterObservationError::Receipt)?;
     // Cut/anchor fields deliberately differ. Every underlying selected-output,
     // owner, context, commitment and inclusion-location field must remain exact.
     if receipt.disclosure() != original_receipt.disclosure()
@@ -213,7 +213,7 @@ pub fn verify_control(
     replay: &VerifiedReplay,
     expected: &ApplicationGenesis,
 ) -> Result<AuthenticatedControl, ControlVerificationError> {
-    let receipt = verify_receipt(disclosure_bytes, replay, expected)
+    let receipt = verify_transfer_receipt(disclosure_bytes, replay, expected)
         .map_err(ControlVerificationError::Receipt)?;
     let binding = receipt_binding(&receipt);
     let attachment =

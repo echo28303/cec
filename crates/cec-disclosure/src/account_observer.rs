@@ -10,7 +10,7 @@ use crate::{
     account_view_wire::{self, ReadScope},
     control,
     observation_cache::{self, CacheKey, Identity, ObservationCache},
-    observe_later_spent, verify_control, verify_receipt,
+    observe_later_spent, verify_control, verify_transfer_receipt,
 };
 use cec_abci::{genesis::ApplicationGenesis, observer::VerifiedReplay};
 use cec_crypto::pndr_nd1;
@@ -422,7 +422,7 @@ impl Verified {
                                             opening: payload.opening.clone(),
                                         };
                                         status = ObjectStatus::ReceiptPending;
-                                        if let Ok(receipt) = verify_receipt(
+                                        if let Ok(receipt) = verify_transfer_receipt(
                                             &record.encode().map_err(|_| Error::Encoding)?,
                                             h,
                                             g,

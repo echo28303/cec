@@ -63,6 +63,11 @@ pub struct DisclosurePreview {
     pub transaction_id: [u8; 32],
     pub output_index: u16,
     pub role: DisclosureRole,
+    /// Derived from the exact selected candidate. Swap support is receipt-only.
+    pub origin: cec_disclosure::ReceiptOrigin,
+    /// Swap previews require F = R - 1 and the authenticated signed successor R.
+    pub cut_height: Option<u64>,
+    pub anchor_height: Option<u64>,
     pub asset_id: [u8; 32],
     pub atomic_amount: String,
     pub commitment: [u8; 32],
@@ -90,6 +95,18 @@ impl DisclosurePreview {
                 .atomic_amount
                 .parse::<u64>()
                 .is_ok_and(|n| n > 0 && n.to_string() == self.atomic_amount)
+            && match self.origin {
+                cec_disclosure::ReceiptOrigin::Transfer => {
+                    self.cut_height.is_none() && self.anchor_height.is_none()
+                }
+                _ => {
+                    self.output_index == 0
+                        && !self.selector.include_change()
+                        && self
+                            .cut_height
+                            .is_some_and(|f| f > 0 && f.checked_add(1) == self.anchor_height)
+                }
+            }
             && self.complete_opening_disclosed
             && self
                 .disclosed_fields
@@ -352,6 +369,9 @@ mod tests {
             transaction_id: record.transaction,
             output_index: 0,
             role: DisclosureRole::OutgoingRecipient,
+            origin: cec_disclosure::ReceiptOrigin::Transfer,
+            cut_height: None,
+            anchor_height: None,
             asset_id: record.opening.asset,
             atomic_amount: u64::MAX.to_string(),
             commitment: record.opening.commitment().unwrap().bytes(),

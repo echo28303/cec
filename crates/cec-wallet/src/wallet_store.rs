@@ -2845,3 +2845,11 @@ fn valid_scope(scope: &[Id]) -> bool {
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
 #[path = "dpos_mixed_tests.rs"]
 mod dpos_mixed_tests;
+
+#[cfg(all(
+    test,
+    feature = "local-fault-tests",
+    feature = "pndr-local-network-candidate"
+))]
+#[path = "swaps_s18_receipts_tests.rs"]
+mod s18_receipts_tests;

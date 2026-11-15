@@ -1997,18 +1997,37 @@ impl ApplicationGenesis {
         trusted: &InitializationTrust,
         authorization: &[u8],
     ) -> Result<Self, BootstrapError> {
-        let mut genesis = Self::load_evidence_component(
-            helper,
-            engine_genesis,
-            blocks_directory,
-            expected_engine_sha256,
-            expected_config_hash,
-            artifacts,
-            trusted,
-            ObserverProfile::B10Local,
-        )?;
-        genesis.ledger.authorize_dpos_b10_local(authorization)?;
-        Ok(genesis)
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        {
+            // Keep the public API available to read-only consumers while refusing
+            // local financial authority before helper execution in this build.
+            let _ = (
+                helper,
+                engine_genesis,
+                blocks_directory,
+                expected_engine_sha256,
+                expected_config_hash,
+                artifacts,
+                trusted,
+                authorization,
+            );
+            Err(BootstrapError::Contract)
+        }
+        #[cfg(feature = "pndr-local-network-candidate")]
+        {
+            let mut genesis = Self::load_evidence_component(
+                helper,
+                engine_genesis,
+                blocks_directory,
+                expected_engine_sha256,
+                expected_config_hash,
+                artifacts,
+                trusted,
+                ObserverProfile::B10Local,
+            )?;
+            genesis.ledger.authorize_dpos_b10_local(authorization)?;
+            Ok(genesis)
+        }
     }
 
     /// P2 owner coverage has a distinct descriptor, permit and native helper.
@@ -2022,20 +2041,39 @@ impl ApplicationGenesis {
         trusted: &InitializationTrust,
         authorization: &[u8],
     ) -> Result<Self, BootstrapError> {
-        let mut genesis = Self::load_evidence_component(
-            helper,
-            engine_genesis,
-            blocks_directory,
-            expected_engine_sha256,
-            expected_config_hash,
-            artifacts,
-            trusted,
-            ObserverProfile::B10OwnerLocal,
-        )?;
-        genesis
-            .ledger
-            .authorize_dpos_b10_owner_local(authorization)?;
-        Ok(genesis)
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        {
+            // Keep the public API available to read-only consumers while refusing
+            // local financial authority before helper execution in this build.
+            let _ = (
+                helper,
+                engine_genesis,
+                blocks_directory,
+                expected_engine_sha256,
+                expected_config_hash,
+                artifacts,
+                trusted,
+                authorization,
+            );
+            Err(BootstrapError::Contract)
+        }
+        #[cfg(feature = "pndr-local-network-candidate")]
+        {
+            let mut genesis = Self::load_evidence_component(
+                helper,
+                engine_genesis,
+                blocks_directory,
+                expected_engine_sha256,
+                expected_config_hash,
+                artifacts,
+                trusted,
+                ObserverProfile::B10OwnerLocal,
+            )?;
+            genesis
+                .ledger
+                .authorize_dpos_b10_owner_local(authorization)?;
+            Ok(genesis)
+        }
     }
 
     /// P3 supply/vesting has its own exact descriptor, permit and helper pin.
@@ -2049,20 +2087,39 @@ impl ApplicationGenesis {
         trusted: &InitializationTrust,
         authorization: &[u8],
     ) -> Result<Self, BootstrapError> {
-        let mut genesis = Self::load_evidence_component(
-            helper,
-            engine_genesis,
-            blocks_directory,
-            expected_engine_sha256,
-            expected_config_hash,
-            artifacts,
-            trusted,
-            ObserverProfile::B10SupplyVestingLocal,
-        )?;
-        genesis
-            .ledger
-            .authorize_dpos_b10_supply_vesting_local(authorization)?;
-        Ok(genesis)
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        {
+            // Keep the public API available to read-only consumers while refusing
+            // local financial authority before helper execution in this build.
+            let _ = (
+                helper,
+                engine_genesis,
+                blocks_directory,
+                expected_engine_sha256,
+                expected_config_hash,
+                artifacts,
+                trusted,
+                authorization,
+            );
+            Err(BootstrapError::Contract)
+        }
+        #[cfg(feature = "pndr-local-network-candidate")]
+        {
+            let mut genesis = Self::load_evidence_component(
+                helper,
+                engine_genesis,
+                blocks_directory,
+                expected_engine_sha256,
+                expected_config_hash,
+                artifacts,
+                trusted,
+                ObserverProfile::B10SupplyVestingLocal,
+            )?;
+            genesis
+                .ledger
+                .authorize_dpos_b10_supply_vesting_local(authorization)?;
+            Ok(genesis)
+        }
     }
 
     /// Independently selected fresh P3 F1 descriptor, permit and normal helper.
@@ -2076,20 +2133,39 @@ impl ApplicationGenesis {
         trusted: &InitializationTrust,
         authorization: &[u8],
     ) -> Result<Self, BootstrapError> {
-        let mut genesis = Self::load_evidence_component(
-            helper,
-            engine_genesis,
-            blocks_directory,
-            expected_engine_sha256,
-            expected_config_hash,
-            artifacts,
-            trusted,
-            ObserverProfile::B10SupplyVestingF1Local,
-        )?;
-        genesis
-            .ledger
-            .authorize_dpos_b10_supply_vesting_local(authorization)?;
-        Ok(genesis)
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        {
+            // Keep the public API available to read-only consumers while refusing
+            // local financial authority before helper execution in this build.
+            let _ = (
+                helper,
+                engine_genesis,
+                blocks_directory,
+                expected_engine_sha256,
+                expected_config_hash,
+                artifacts,
+                trusted,
+                authorization,
+            );
+            Err(BootstrapError::Contract)
+        }
+        #[cfg(feature = "pndr-local-network-candidate")]
+        {
+            let mut genesis = Self::load_evidence_component(
+                helper,
+                engine_genesis,
+                blocks_directory,
+                expected_engine_sha256,
+                expected_config_hash,
+                artifacts,
+                trusted,
+                ObserverProfile::B10SupplyVestingF1Local,
+            )?;
+            genesis
+                .ledger
+                .authorize_dpos_b10_supply_vesting_local(authorization)?;
+            Ok(genesis)
+        }
     }
 
     /// Bind the normal callback's byte source before this exact admitted B10
@@ -2215,9 +2291,11 @@ impl ApplicationGenesis {
         )
     }
 
-    /// Disposable signed Swaps fixture loader. This retains the normal native
-    /// observer/genesis validators and deliberately carries no local effect grant.
-    #[cfg(feature = "local-fault-tests")]
+    /// Read-only disposable signed Swaps fixture loader. This retains the normal
+    /// native observer/genesis validators and independently pinned initialization.
+    /// It accepts only the exact closed freshness descriptor with network admission
+    /// disabled and carries no local effect grant. Exposing public history loading
+    /// does not authorize application, wallet or financial service effects.
     #[allow(clippy::too_many_arguments)]
     pub fn load_swaps_freshness_component(
         helper: &Path,

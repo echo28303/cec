@@ -1,5 +1,6 @@
 use cec_disclosure::{
-    DisclosureError, SELECTED_OUTPUT_DISCLOSURE_V1_LEN, SelectedOutputDisclosureV1, check_candidate,
+    DisclosureError, ReceiptOrigin, SELECTED_OUTPUT_DISCLOSURE_V1_LEN, SelectedOutputDisclosureV1,
+    check_candidate, receipt_origin,
 };
 use cec_nam::{
     dpos::{Action, ReserveSelection, Statement},
@@ -398,4 +399,176 @@ fn unproved_matching_pairs_only_establish_opening_matches_candidate() {
     .unwrap();
     assert!(different.disclosure() == &disclosure);
     assert!(different.disclosure().transaction != checked.disclosure().transaction);
+}
+
+// These canonical Swap statements intentionally retain opaque fake proof bytes:
+// association has no authority to assert monetary validity or finality.
+fn swap_fixture(branch: cec_nam::swap::Branch) -> (SelectedOutputDisclosureV1, Candidate) {
+    use cec_nam::swap::{Branch, Statement as SwapStatement};
+    let (mut record, mut candidate) = fixture();
+    record.output_index = 0;
+    let payout = record.opening.commitment().unwrap();
+    let escrow = field(51);
+    let statement = SwapStatement {
+        context: record.context.identity(),
+        profile: [52; 32],
+        native_bindings: [53; 32],
+        refund_after: 100,
+        intent: field(54),
+        branch,
+        root: field(19),
+        escrow,
+        consumption: field(55),
+        fee: 7,
+        nullifiers: vec![field(55)],
+        outputs: if branch == Branch::Funding {
+            vec![escrow, payout]
+        } else {
+            vec![payout, field(56)]
+        },
+        preimage: (branch == Branch::Claim).then_some([57; 32]),
+    };
+    // Fund consumes ordinary inputs, never its protected escrow nullifier.
+    let mut statement = statement;
+    if branch == Branch::Funding {
+        statement.nullifiers = vec![field(23)];
+    }
+    candidate.body = statement.body(record.context.clone()).unwrap();
+    record.transaction = candidate.identity().unwrap();
+    (record, candidate)
+}
+
+#[test]
+fn native_swap_receipt_origin_is_canonical_payout_zero_only() {
+    use cec_nam::swap::Branch;
+    for (branch, origin) in [
+        (Branch::Claim, ReceiptOrigin::SwapClaim),
+        (Branch::Refund, ReceiptOrigin::SwapRefund),
+    ] {
+        let (record, candidate) = swap_fixture(branch);
+        let checked = check_candidate(
+            &record.encode().unwrap(),
+            &candidate.encode().unwrap(),
+            &record.context,
+        )
+        .unwrap();
+        assert_eq!(checked.origin(), origin);
+        assert_eq!(checked.disclosure().output_index, 0);
+        assert_eq!(record.encode().unwrap().len(), 274);
+        // Nonzero slots refuse even when they hold an ordinary output.
+        for index in [1, 2, u16::MAX] {
+            assert_eq!(
+                receipt_origin(&candidate, index),
+                Err(DisclosureError::OutputIndex)
+            );
+        }
+        // Stronger consumers use this explicit guard, including receipt-only
+        // fixed snapshots and reusable account scanning.
+        assert_eq!(
+            origin.require_transfer(),
+            Err(DisclosureError::UnsupportedKind)
+        );
+        let mut changed = record.clone();
+        changed.opening.rho = field(58);
+        refusal(
+            &changed,
+            &candidate,
+            &record.context,
+            DisclosureError::CommitmentMismatch,
+        );
+        let mut wrong_context = record.context.clone();
+        wrong_context.genesis[0] ^= 1;
+        refusal(
+            &record,
+            &candidate,
+            &wrong_context,
+            DisclosureError::ContextMismatch,
+        );
+        let mut changed = candidate.clone();
+        changed.proof[0] ^= 1;
+        refusal(
+            &record,
+            &changed,
+            &record.context,
+            DisclosureError::TransactionMismatch,
+        );
+        // Coherently changing opaque proof bytes still provides only association.
+        let mut coherent = record.clone();
+        coherent.transaction = changed.identity().unwrap();
+        assert_eq!(
+            check_candidate(
+                &coherent.encode().unwrap(),
+                &changed.encode().unwrap(),
+                &record.context
+            )
+            .unwrap()
+            .origin(),
+            origin
+        );
+    }
+    let (record, candidate) = fixture();
+    assert_eq!(
+        receipt_origin(&candidate, record.output_index),
+        Ok(ReceiptOrigin::Transfer)
+    );
+    assert_eq!(ReceiptOrigin::Transfer.require_transfer(), Ok(()));
+    let (mut record, candidate) = swap_fixture(Branch::Funding);
+    for index in [0, 1] {
+        record.output_index = index;
+        // Index 0 is protected C; index 1 is the matching ordinary opening.
+        refusal(
+            &record,
+            &candidate,
+            &record.context,
+            DisclosureError::UnsupportedKind,
+        );
+    }
+}
+
+#[test]
+fn malformed_or_crossed_native_swap_statements_cannot_appoint_receipt_origin() {
+    use cec_nam::swap::{Branch, Statement as SwapStatement};
+    let (_, candidate) = swap_fixture(Branch::Claim);
+    for mutation in 0..9 {
+        let mut changed = candidate.clone();
+        match mutation {
+            0 => changed.body.outputs.swap(0, 1),
+            1 => changed.body.outputs.clear(),
+            2 => changed.body.fee += 1,
+            _ => {
+                let Kind::Swap { statement } = &mut changed.body.kind else {
+                    unreachable!()
+                };
+                match mutation {
+                    3 => statement.push(0),
+                    4 => statement[13] = b'1', // Unsupported statement version.
+                    5 => {
+                        statement.pop();
+                    }
+                    6 => statement[14] ^= 1, // Wrong full NAM context digest.
+                    7 => statement[14 + 3 * 32 + 8 + 32] = 99, // Unknown branch.
+                    _ => {
+                        let mut decoded = SwapStatement::decode(statement).unwrap();
+                        decoded.branch = Branch::Refund;
+                        decoded.preimage = None;
+                        // Public branch change is syntactically valid; the old
+                        // body/transaction must still refuse exact association.
+                        *statement = decoded.encode().unwrap();
+                        let (record, _) = swap_fixture(Branch::Claim);
+                        refusal(
+                            &record,
+                            &changed,
+                            &record.context,
+                            DisclosureError::TransactionMismatch,
+                        );
+                        continue;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            receipt_origin(&changed, 0),
+            Err(DisclosureError::InvalidCandidate)
+        );
+    }
 }

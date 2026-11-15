@@ -62,6 +62,9 @@ use std::{
 };
 use zeroize::Zeroize;
 
+#[path = "pndr_disclosure_selection.rs"]
+pub(crate) mod disclosure_selection;
+
 #[path = "swap_owner_bitcoin.rs"]
 pub(crate) mod bitcoin;
 #[path = "swap_claim_continuation.rs"]
@@ -3023,272 +3026,17 @@ impl PndrOwnerBackend {
         }
         Ok(ResponseStatus::Accepted)
     }
-    /// Historical disclosure reads deliberately never call spending eligibility,
-    /// reconciliation, import, witnesses or financial response persistence.
+    /// Historical owner reads share one guarded resolver with no financial jobs.
     fn selected_disclosure(
         &mut self,
         selector: &DisclosureSelector,
     ) -> Result<(DisclosurePreview, zeroize::Zeroizing<Vec<u8>>)> {
-        if !selector.valid() {
-            return Err(WalletError::Request);
-        }
-        self.disclosure_read_guard()?;
-        let generation = self.wallet.store.generation();
-        let context = self.view.context();
-        let genesis = self.view.genesis_hash();
-        let nam_context = self.view.network_descriptor().nam_context().clone();
-        let (tx, retained) = match selector {
-            DisclosureSelector::Outgoing {
-                workflow_id,
-                output_index,
-                include_change,
-            } => {
-                let operation = self
-                    .wallet
-                    .store
-                    .pndr_workflow_operation(workflow_id)?
-                    .ok_or(WalletError::UnknownOperation)?;
-                // Supply, conditional/control and genesis origins have no S03 receipt.
-                operation.payment_quote()?;
-                let outbox = self
-                    .wallet
-                    .store
-                    .pndr_outbox(&operation.native_command)?
-                    .ok_or(WalletError::UnknownOperation)?;
-                let selected = outbox
-                    .outputs
-                    .get(usize::from(*output_index))
-                    .ok_or(WalletError::Note)?;
-                if selected.role != if *include_change { 2 } else { 1 }
-                    || selected.role == 1 && selected.leg.is_none()
-                    || selected.role == 2 && selected.leg.is_some()
-                {
-                    return Err(WalletError::Request);
-                }
-                let payload = cec_nam::private::Payload::decode(&selected.payload)
-                    .map_err(|_| WalletError::Note)?;
-                if payload.transaction != outbox.tx
-                    || payload.output_index != *output_index
-                    || payload.context != nam_context.identity()
-                    || payload.association.purpose != cec_nam::private::KeyPurpose::Delivery
-                {
-                    return Err(WalletError::Note);
-                }
-                (
-                    outbox.tx,
-                    Some((payload.opening.clone(), outbox.bytes.clone())),
-                )
-            }
-            DisclosureSelector::Incoming { transaction_id, .. } => (*transaction_id, None),
-        };
-        let (height, index) = self
-            .view
-            .applied(&tx)
-            .map_err(|_| WalletError::History)?
-            .ok_or(WalletError::NotSynchronized)?;
-        let location = self
-            .wallet
-            .store
-            .payment_position(&tx)?
-            .ok_or(WalletError::NotSynchronized)?;
-        if location.global_index >= self.view.payment_count() {
-            return Err(WalletError::History);
-        }
-        let row = self
-            .view
-            .payment(location.global_index)
-            .map_err(|_| WalletError::History)?;
-        if row.tx != tx
-            || row.height != height
-            || row.index != index
-            || location.height != height
-            || location.index != index
-            || location.first_position != row.first_position
-        {
-            return Err(WalletError::History);
-        }
-        // A cached row is DATA, not an unchecked monetary authority.
-        let candidate = cec_nam::operation::Candidate::decode(&row.payment)
-            .map_err(|_| WalletError::Artifact)?;
-        if candidate.body.kind != cec_nam::operation::Kind::Transfer {
-            return Err(WalletError::Request);
-        }
-        let payment = cec_nam::proof::Verifier::new(
-            nam_context.clone(),
-            self.view.network_descriptor().nam_artifacts(),
-        )
-        .map_err(|_| WalletError::Artifact)?
-        .verify(&row.payment)
-        .map_err(|_| WalletError::Crypto)?;
-        if payment.identity() != tx
-            || payment.body().context != nam_context
-            || !self
-                .view
-                .accepted_root(&payment.body().root.bytes())
-                .map_err(|_| WalletError::History)?
-        {
-            return Err(WalletError::History);
-        }
-        let output_index = selector.output_index();
-        let commitment = payment
-            .body()
-            .outputs
-            .get(usize::from(output_index))
-            .ok_or(WalletError::Note)?
-            .bytes();
-        let position = row
-            .first_position
-            .checked_add(u64::from(output_index))
-            .ok_or(WalletError::Arithmetic)?;
-        if self
-            .view
-            .commitment(position)
-            .map_err(|_| WalletError::History)?
-            != commitment
-        {
-            return Err(WalletError::History);
-        }
-        let (opening, role) = if let Some((opening, bytes)) = retained {
-            if bytes != row.payment {
-                return Err(WalletError::History);
-            }
-            (
-                opening,
-                if selector.include_change() {
-                    DisclosureRole::Change
-                } else {
-                    DisclosureRole::OutgoingRecipient
-                },
-            )
-        } else {
-            let nf = self
-                .wallet
-                .store
-                .pndr_imported_nullifier_at_position(position)?
-                .ok_or(WalletError::Note)?;
-            let mut note = self.wallet.store.nam_note(&nf)?.ok_or(WalletError::Note)?;
-            // Do not leave a second raw opening alive during subsequent checks.
-            let opening_result = note.opening();
-            note.opening.zeroize();
-            let opening = opening_result?;
-            let association = self.wallet.store.pndr_association(&nf)?;
-            DisclosureLocation {
-                context,
-                genesis,
-                tx,
-                output_index,
-                position,
-                commitment,
-                height,
-                state: self
-                    .view
-                    .state_hash_at(height)
-                    .map_err(|_| WalletError::History)?,
-            }
-            .check_import(
-                nf,
-                &note,
-                association.as_ref(),
-                selector.include_change(),
-            )?;
-            if opening.owner != self.wallet.nam_owner()?
-                || opening
-                    .nullifier(self.wallet.nam_secret()?.field())
-                    .map_err(|_| WalletError::Note)?
-                    .bytes()
-                    != nf
-            {
-                return Err(WalletError::Note);
-            }
-            (
-                opening,
-                if note.internal {
-                    DisclosureRole::Change
-                } else {
-                    DisclosureRole::IncomingOutput
-                },
-            )
-        };
-        if opening.commitment().map_err(|_| WalletError::Note)?.bytes() != commitment {
-            return Err(WalletError::Note);
-        }
-        let record = cec_disclosure::SelectedOutputDisclosureV1 {
-            context: nam_context,
-            transaction: tx,
-            output_index,
-            opening,
-        };
-        let bytes = record.encode().map_err(|_| WalletError::Note)?;
-        // Bind the canonical record, exact source/role and stable owner context;
-        // an unrelated authenticated history advance need not invalidate it.
-        let preview_digest = selection_digest(
+        disclosure_selection::select(
+            &mut self.wallet,
+            &mut self.view,
             selector,
-            role,
-            &bytes,
-            context,
-            genesis,
             self.contact.own_root,
-        );
-        let preview = DisclosurePreview {
-            selector: selector.clone(),
-            transaction_id: tx,
-            output_index,
-            role,
-            asset_id: record.opening.asset,
-            atomic_amount: record.opening.amount.to_string(),
-            commitment,
-            owner_field: record.opening.owner.bytes(),
-            network: context.network,
-            config: context.config,
-            profile: context.profile,
-            genesis,
-            disclosed_fields: DISCLOSED_FIELDS.iter().map(|s| (*s).to_owned()).collect(),
-            complete_opening_disclosed: true,
-            preview_digest,
-        };
-        self.wallet
-            .store
-            .check_joint_selection(self.view.selection_hash())?;
-        if generation != self.wallet.store.generation() {
-            return Err(WalletError::History);
-        }
-        Ok((preview, bytes))
-    }
-    fn disclosure_read_guard(&mut self) -> Result<()> {
-        self.wallet
-            .store
-            .check_joint_selection(self.view.selection_hash())?;
-        let context = self.view.context();
-        let genesis = self.view.genesis_hash();
-        let meta = self.wallet.store.metadata()?;
-        let binding = meta.binding.as_ref().ok_or(WalletError::NotSynchronized)?;
-        if context.profile != self.view.network_descriptor().nam_context().proof
-            || meta.network != context.network
-            || meta.profile != context.profile
-            || binding.config != context.config
-            || binding.genesis != genesis
-        {
-            return Err(WalletError::Network);
-        }
-        if meta.seed_only_guard || meta.contradiction_guard {
-            return Err(WalletError::RecoveryGuarded);
-        }
-        if meta.public_scan_count != self.view.payment_count()
-            || [&meta.observed_floor, &meta.private_floor]
-                .into_iter()
-                .any(|floor| {
-                    floor.as_ref().is_none_or(|floor| {
-                        floor.height != self.view.height()
-                            || floor.state_hash != self.view.state_hash()
-                    })
-                })
-        {
-            return Err(WalletError::NotSynchronized);
-        }
-        self.view
-            .state_hash_at(self.view.height())
-            .map_err(|_| WalletError::History)?;
-        Ok(())
+        )
     }
     fn prepare_control(&mut self, request: ControlRequest) -> Result<ControlPlan> {
         let (r, _) = self
@@ -3304,6 +3052,10 @@ impl PndrOwnerBackend {
         require_owner: bool,
     ) -> Result<ControlPlan> {
         let (selection, bytes) = self.selected_disclosure(&request.selector)?;
+        selection
+            .origin
+            .require_transfer()
+            .map_err(|_| WalletError::Request)?;
         let record = cec_disclosure::SelectedOutputDisclosureV1::decode(&bytes)
             .map_err(|_| WalletError::Note)?;
         // Role labels and knowledge of a recipient opening grant no control.
@@ -3716,16 +3468,15 @@ impl PndrOwnerBackend {
                 selector,
                 preview_digest,
             } => {
-                let (preview, record) = self.selected_disclosure(&selector)?;
-                if preview.preview_digest != preview_digest {
-                    return Err(WalletError::Request);
-                }
-                let mut response = RuntimeResponse::new(ResponseStatus::Observed);
-                response.disclosure_export = Some(DisclosureExport {
-                    selector,
+                let export = disclosure_selection::export(
+                    &mut self.wallet,
+                    &mut self.view,
+                    &selector,
+                    self.contact.own_root,
                     preview_digest,
-                    record: record.to_vec(),
-                });
+                )?;
+                let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+                response.disclosure_export = Some(export);
                 Ok(response)
             }
             TypedRuntimeCommand::Pause | TypedRuntimeCommand::Resume => {

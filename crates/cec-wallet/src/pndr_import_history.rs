@@ -309,6 +309,35 @@ fn create_fresh_inner(
     )
 }
 
+/// Disposable receipt fixtures may retain their actual privately received
+/// openings before the ordinary completed-replay selection audits them. The
+/// callback cannot manufacture the opaque public completion or skip its audit.
+#[cfg(all(
+    test,
+    feature = "local-fault-tests",
+    feature = "pndr-recovery-candidate"
+))]
+pub(crate) fn qualification_initialize_pndr_with_private(
+    mut store: WalletStore,
+    genesis: &ApplicationGenesis,
+    mut completed: CompletedReplay,
+    pages: &Path,
+    private: impl FnOnce(&mut WalletStore, &mut CompletedReplay) -> Result<()>,
+) -> Result<WalletV2> {
+    require_nam_import()?;
+    if genesis.ledger().height() != 0 {
+        return Err(WalletError::Network);
+    }
+    store.begin_initial_scan()?;
+    stage_nam_genesis_notes(&mut store, genesis, &mut completed)?;
+    private(&mut store, &mut completed)?;
+    stage_public_effects(&mut store, genesis, completed, pages)?;
+    let wallet = WalletV2::from_store(store);
+    VerifiedIncremental::restore(genesis, wallet.store.joint_head()?, pages)
+        .map_err(|_| WalletError::History)?;
+    Ok(wallet)
+}
+
 fn create_fresh_inner_with_control(
     wallet_dir: &Path,
     keyring_dir: &Path,

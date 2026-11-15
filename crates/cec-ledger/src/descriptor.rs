@@ -101,9 +101,10 @@ impl NetworkDescriptor {
         let core_commission = v["schema_version"] == "cec-network-dpos-s05-p2-core-v1";
         let swaps_s05 = v["schema_version"] == "cec-network-swaps-s05-local-v1";
         let swaps_s06 = v["schema_version"] == "cec-network-swaps-s06-local-v1";
+        // Public signed-history readers may recognize the closed fixture. It
+        // remains categorically ineligible for network admission below.
         let swaps_s08 = v["schema_version"] == "cec-network-swaps-s08-local-v1"
-            || (cfg!(feature = "local-fault-tests")
-                && v["schema_version"] == "cec-network-swaps-freshness-component-v1");
+            || v["schema_version"] == "cec-network-swaps-freshness-component-v1";
         let swaps_s09 = v["schema_version"] == "cec-network-swaps-s09-local-v1";
         let swaps_s07 = v["schema_version"] == "cec-network-swaps-s07-local-v1";
         let swaps_s04 = v["schema_version"] == "cec-network-swaps-s04-local-v1";
@@ -735,9 +736,9 @@ impl NetworkDescriptor {
     pub fn dpos_native_financial(&self) -> bool {
         self.staking.is_some_and(|c| c.native_financial())
     }
-    /// Exact disposable signed fixture namespace, unavailable to normal builds.
+    /// Exact disposable signed-history fixture namespace. Recognition grants no
+    /// effects; network admission is always disabled, including normal builds.
     /// Its schema participates in the authenticated descriptor/config digest.
-    #[cfg(feature = "local-fault-tests")]
     pub fn swaps_freshness_component(&self) -> bool {
         cj::parse(&self.raw, MAX_DESCRIPTOR_BYTES).is_ok_and(|value| {
             value["schema_version"] == "cec-network-swaps-freshness-component-v1"
@@ -1248,7 +1249,6 @@ impl NetworkDescriptor {
         self.policy
     }
     pub fn network_admission_allowed(&self) -> bool {
-        #[cfg(feature = "local-fault-tests")]
         if self.swaps_freshness_component() {
             return false;
         }

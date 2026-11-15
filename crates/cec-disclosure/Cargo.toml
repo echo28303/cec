@@ -13,7 +13,7 @@ sha2.workspace = true
 age = { version = "=0.12.1", default-features = false }
 cec-abci = { path = "../cec-abci" }
 cec-core = { path = "../cec-core" }
-cec-crypto = { path = "../cec-crypto" }
+cec-crypto = { path = "../cec-crypto", features = ["pndr-private-candidate"] }
 cec-nam = { path = "../cec-nam" }
 chacha20poly1305 = { version = "=0.10.1", default-features = false, features = ["alloc"] }
 rand_core = { version = "=0.6.4", features = ["getrandom"] }

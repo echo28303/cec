@@ -18,10 +18,10 @@ use zeroize::Zeroizing;
 
 const HELP: &str = "cec-disclosure verify --disclosure FILE --profile DIR --native-helper FILE \
 --genesis FILE --genesis-sha256 HEX --config-hash HEX --blocks DIR --height R \
-[--local-authorization FILE] \
+[--local-authorization FILE | --swaps-freshness-component] \
 [--control-proof FILE --challenge HEX --control-mode control-only|nullifier]\n\n\
 Uses independently selected public initialization and signed history. R >= 2; \
-the selected Transfer must be included by F = R - 1. No wallet or owner service \
+the selected Transfer or native Swap payout0 must be included by F = R - 1. No wallet or owner service \
 is required. The 274-byte file alone is not a consensus proof.\n\n\
 Receipt-only verifies the monetary-checked output through F. The optional group \
 requires a separate owner-knowledge proof and an independently expected 32-byte \
@@ -94,6 +94,7 @@ const FLAGS: &[&str] = &[
     "--control-proof",
     "--challenge",
     "--control-mode",
+    "--swaps-freshness-component",
 ];
 
 fn options(
@@ -107,16 +108,24 @@ fn options(
         if !FLAGS.contains(&key.as_str()) {
             return Err("ARGUMENTS");
         }
-        let value = args
-            .next()
-            .filter(|v| !v.is_empty() && v.len() <= 4096)
-            .ok_or("ARGUMENTS")?;
+        let value = if key == "--swaps-freshness-component" {
+            "true".to_owned()
+        } else {
+            args.next()
+                .filter(|v| !v.is_empty() && v.len() <= 4096)
+                .ok_or("ARGUMENTS")?
+        };
         if values.insert(key, value).is_some() {
             return Err("ARGUMENTS");
         }
     }
     if FLAGS[..8].iter().any(|k| !values.contains_key(*k)) {
         return Err("ARGUMENTS");
+    }
+    if values.contains_key("--swaps-freshness-component")
+        && values.contains_key("--local-authorization")
+    {
+        return Err("TRUST_SELECTION");
     }
     let control_count = ["--control-proof", "--challenge", "--control-mode"]
         .iter()
@@ -185,16 +194,36 @@ fn load_history(
     let deadline = Instant::now() + Duration::from_secs(120);
     let helper = Path::new(&values["--native-helper"]);
     let engine = Path::new(&values["--genesis"]);
-    let genesis = profile
-        .load_application(
+    let genesis = if values.contains_key("--swaps-freshness-component") {
+        if authorization.is_some() {
+            return Err("TRUST_SELECTION".into());
+        }
+        // Explicit closed read-only fixture selection; the exact descriptor,
+        // compiled profile material and helper/genesis pins remain independently
+        // checked. This factory creates no local effect or admission grant.
+        ApplicationGenesis::load_swaps_freshness_component(
             helper,
             engine,
             engine_sha,
             config,
-            authorization.as_ref().map(|v| v.as_slice()),
+            profile.artifacts(),
+            profile.trust(),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             deadline,
         )
-        .map_err(|_| "TRUST")?;
+        .map_err(|_| "TRUST")?
+    } else {
+        profile
+            .load_application(
+                helper,
+                engine,
+                engine_sha,
+                config,
+                authorization.as_ref().map(|v| v.as_slice()),
+                deadline,
+            )
+            .map_err(|_| "TRUST")?
+    };
     let replay = VerifiedReplay::replay_until(
         &genesis,
         helper,
@@ -323,6 +352,7 @@ fn verify(values: BTreeMap<String, String>) -> Result<serde_json::Value, String>
         "schema":"cec-authenticated-receipt-report-v1", "status":"AUTHENTICATED_RECEIPT",
         "asset_id":hex::encode(record.opening.asset), "atomic_amount":record.opening.amount.to_string(),
         "transaction_id":hex::encode(record.transaction), "output_index":record.output_index,
+        "origin":receipt.origin().as_str(), "origin_scope":"selected-historical-receipt",
         "commitment":hex::encode(receipt.commitment()),
         "inclusion_height":receipt.committed_height().to_string(), "transaction_index":receipt.transaction_index(),
         "append_position":receipt.position().to_string(),
@@ -332,7 +362,7 @@ fn verify(values: BTreeMap<String, String>) -> Result<serde_json::Value, String>
         "engine_genesis_sha256":hex::encode(receipt.engine_genesis_sha256()),
         "nam_context":{"bootstrap":hex::encode(record.context.bootstrap), "genesis":hex::encode(record.context.genesis),
             "proof":hex::encode(record.context.proof), "policy":hex::encode(record.context.policy)},
-        "claim":"selected monetary-checked ordinary Transfer output accepted through cut F, covered by authenticated native successor R",
+        "claim":"selected monetary-checked ordinary output accepted through cut F, covered by authenticated native successor R; origin identifies Transfer or receipt-only native Swap payout; no current spendability or external delivery claim",
         "unchecked":["identity","owner_control","unspent_status","spendability","balance","completeness","provenance","freshness_after_cut"]
     });
     if let Some(checked) = controlled {
@@ -562,6 +592,17 @@ mod tests {
         .map(str::to_owned)
         .to_vec();
         assert!(options(base.clone().into_iter()).is_ok());
+        let mut component = base.clone();
+        component.push("--swaps-freshness-component".into());
+        assert!(options(component.clone().into_iter()).is_ok());
+        let mut duplicate = component.clone();
+        duplicate.push("--swaps-freshness-component".into());
+        assert!(options(duplicate.into_iter()).is_err());
+        component.extend(["--local-authorization".into(), "permit".into()]);
+        assert_eq!(
+            options(component.into_iter()).err(),
+            Some("TRUST_SELECTION")
+        );
         for suffix in [
             vec!["--control-proof", "c"],
             vec!["--challenge", "00"],

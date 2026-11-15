@@ -286,6 +286,13 @@ fn disclosure_preview_value(preview: crate::pndr_disclosure::DisclosurePreview) 
         value[field] = json!(hex::encode(bytes));
     }
     value["status"] = json!("SELECTED_DISCLOSURE_PREVIEW");
+    if preview.origin != cec_disclosure::ReceiptOrigin::Transfer {
+        value["claim"] = json!("selected_finalized_native_payout_receipt_only");
+        value["current_spendability"] = json!("NOT_ESTABLISHED");
+        value["notice"] = json!(
+            "Export reveals this payout's complete ordinary opening. It establishes no current balance, owner control, external settlement or whole-trade recovery; stronger viewing modes do not support this Swap origin."
+        );
+    }
     Ok(value)
 }
 

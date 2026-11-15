@@ -510,8 +510,9 @@ two-copy protection still covers C, participant data, ordinary outputs and owner
 recovery dependencies before release. The original opening/rho is reused on
 reopen. See the [native swap contract](../../docs/swaps/nam-swap-contract.md)
 and [original-kit recovery](PNDR-OWNER-SETUP.md#s04-original-kit-swap-recovery).
-VIEW's ordinary-Transfer disclosure remains separate; swap disclosure is a
-future integration seam, not an authorization granted by this owner API.
+Selected finalized Claim/Refund payout receipts use the same disclosure API
+below. VIEW's control, spent-status, snapshots/grants and reusable account views
+retain their Transfer-only origin boundary.
 
 ### Selected local current-NAM external connection
 
@@ -954,6 +955,26 @@ implicitly exports siblings or change. Native CEC and admitted NAM assets use
 the actual 32-byte asset ID and integer atomic amount. Unsupported origins,
 missing openings or mismatched authenticated associations refuse. Historical
 export does not require the note to remain currently spendable.
+
+S18-P1 additionally supports the native Swap Claim or Refund's ordinary payout
+at output index **0**, with `--include-change false`. Outgoing selection resolves
+the exact retained resolution workflow and its audited outbox; incoming selection
+resolves the exact imported payout association. Both preview and export require
+inclusion through an authenticated cut **F = R - 1** with its signed successor
+**R**. Pending proofs, prepared workflows and acknowledgements cannot export.
+Swap Fund (including ordinary change), protected escrow C, other Swap indexes
+and unsupported origins refuse. Ordinary Transfer selection keeps its existing
+behavior, including explicitly selected change.
+
+The private preview adds `origin` (`transfer`, `swap_claim`, `swap_refund`) and
+Swap `cut_height`/`anchor_height`. Its CLI labels Swap support as a selected
+historical payout receipt with current spendability unestablished. The 274-byte
+receipt grammar is unchanged: its transaction ID binds the exact candidate;
+independent verification derives the origin again. Control/nullifier proofs,
+snapshots/grants and reusable account scanning remain Transfer-only. No escrow
+opening, private trade, preimage, key or sibling output is exported. A Claim's
+preimage may already be in its public transaction; receipt privacy does not hide
+that public linkage. See the [S18 integration map](../../docs/swaps/s18-integration.md).
 
 ```sh
 cec-wallet disclosure-preview --socket /ABS/PRIVATE/owner.sock \
