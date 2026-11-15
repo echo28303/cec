@@ -6,6 +6,7 @@ use super::swaps_s09_resident::{
 };
 use super::*;
 use crate::native_session::NativeWallet;
+use crate::protected_setup::SelectedOwner;
 use age::secrecy::ExposeSecret;
 
 fn folder(run: &Run) -> PathBuf {
@@ -128,11 +129,37 @@ pub(super) fn prepare(
         n == 0 && run.swaps_s18_journey(),
         "S18_ALICE_RETENTION_CUSTODY_REQUIRED",
     )?;
-    let (parent_sha256, _, _) = parent(run, false)?;
     let selected = ck(
         wallet.selected(session),
         "S18_RETENTION_CURRENT_SELECTED_ALICE",
     )?;
+    prepare_selected(run, selected)
+}
+
+/// Authenticate only Alice's local protected custody, before any fixture
+/// service is bootstrapped. No current-owner actor or provider is opened.
+pub(super) fn prepare_offline(run: &Run) -> Check {
+    need(
+        run.swaps_s18_journey(),
+        "S18_ALICE_RETENTION_CUSTODY_REQUIRED",
+    )?;
+    let created: Value = ck(
+        serde_json::from_slice(&read(&run.root.join("create-result.json"), 16384)?),
+        "S18_RETENTION_CREATED_OWNERS",
+    )?;
+    need(
+        created == json!({"status":"PASS","owners":4,"authenticated_genesis":true}),
+        "S18_RETENTION_ALL_FOUR_OWNERS_CREATED",
+    )?;
+    run.s09_with_selected(0, |selected, _| prepare_selected(run, selected).map(|_| ()))
+}
+
+fn prepare_selected(run: &Run, selected: &SelectedOwner) -> Check<Value> {
+    need(
+        run.swaps_s18_journey(),
+        "S18_ALICE_RETENTION_CUSTODY_REQUIRED",
+    )?;
+    let (parent_sha256, _, _) = parent(run, false)?;
     need(
         selected.directory() == run.owner(0),
         "S18_RETENTION_EXACT_ALICE_ACCOUNT",

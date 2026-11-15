@@ -345,6 +345,8 @@ fn native_swaps_s18_phase() {
                 )?,
             ),
             "create" => run.create(),
+            "continue-create" => run.s18_continue_create(),
+            "prepare-retention" => super::swaps_s18_retention::prepare_offline(&run),
             "protect" => run.protect(),
             "contacts" => run.contacts(),
             "config" => {

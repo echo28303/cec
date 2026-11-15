@@ -7,7 +7,10 @@ component, encrypted storage and local Unix IPC/compiled CLI. The separately
 selected S18-P2 implementation below composes the local BTC/CEC handover/recovery
 route. Its original r1 reached native H1 and then stopped on a controller timing
 write failure: P2 is **BLOCKED/PARTIAL**, and whole S18 remains **OPEN**. P1
-evidence does not establish P2 acceptance.
+evidence does not establish P2 acceptance. The five subsequently authorized
+continuations are now consumed. They established both epoch gates and local Core
+setup, then stopped during protected owner enrollment at the archive worker's
+`uid-map` namespace gate. Providers and swap funding remain **NOT_RUN**.
 
 The selected component passed: CEC Claim100, NAM Refund100, actual onward
 Claim spend98 plus fee2, six monetary effects and24 CEC fees at cut F6/signed R7.
@@ -39,6 +42,49 @@ That correction caused no service restart or new parent and does not qualify
 the unfinished live stages. The single sanitized
 [S18-P2 report](https://github.com/echo28303/cec-support/blob/codex/swaps-s01/reports/CEC-SWAPS/S18-P2/SUMMARY.md)
 owns the actual failure, checked scope, artifact origins and cleanup record.
+
+### Five authorized continuations
+
+The owner's later grant, “I authorize 5 more continuations,” selected at most
+five continuations of this same retained r1. Each consumed an exclusive numbered
+marker and an immutable corrected-source/artifact selection. All retained the
+original genesis, keys, signing histories, clock origin, work cutoff and parent
+deadline; no new parent or funded journey was created. The original failure and
+its cleanup were preserved, with separate continuation captures and cleanup rows.
+
+| Continuation | Actual result |
+| --- | --- |
+| 1 | Stopped before native restart because the original hold-channel record correctly refused replacement. Later records use the continuation number. |
+| 2 | Native restart PASS; actual H1/H5/H10 gates PASS and public history through H11 captured. The normal history server rejected a lease above its 21,600-second maximum before Core setup. |
+| 3 | The normal history server rejected selected DATA files with mode 0600 before native restart. Selected owned public history is now frozen to its required 0400 mode. |
+| 4 | Retained native restart and epoch gates PASS; fresh local Core setup PASS. Owner-zero initialization succeeded, but protected archive enrollment refused the missing exact S18 authority mapping. |
+| 5 | An explicitly selected fixture-host successor reached the corrected protected enrollment boundary. Its fresh worker namespace then refused `uid-map`; no provider or financial operation followed. |
+
+The source correction adds exact S18 protected archive scopes and all four
+service routes. `continue-create` uses the existing authenticated pre-enrollment
+binding for owner zero, retaining its initialized custody; it never initializes
+that owner again. Other owners follow the ordinary creation path. Offline
+retention-key preparation now precedes provider bootstrap and shares the existing
+protected-custody implementation. Native/BTC engines, normal consumers, proof
+identity, all three Cargo locks and the enrolled genesis remain unchanged.
+The selected successor fixture host passed six focused S18 tests; the current
+controller passed five tests, including exact integer continuation slots,
+contiguous use markers, consumed/exhausted admission refusal and read-only joins.
+
+The remaining namespace gate is **BLOCKED**. The current mapped UID-zero
+controller and the protected worker's fresh user namespace do not compose.
+Inert probes found that using a nonzero mapped UID after complete capability
+drop allows the worker, but the existing same-user-namespace private-PID wrapper
+then refuses startup. A source-only capability addition does not establish the
+recovered wallet's zero-capability path. No capability or worker-isolation check
+was relaxed, and no complete namespace correction is claimed. Resolve this
+composition before any further live continuation under new owner authority.
+
+Every continuation completed owned cleanup without errors or deadline overrun;
+no owned services remain. The original signing state, Core data, partial owner
+custody and all failure evidence remain retained. All five slots are spent.
+Financial handover, protective recovery, receipt, onward spending and final
+accounting remain **NOT_RUN** in the live journey.
 
 ## P1 joined baseline and scope
 
@@ -121,7 +167,8 @@ campaign controller.
 ## S18-P2 exact local profile and custody
 
 The sections below describe implemented contracts. Their funded handover,
-recovery and receipt paths were not reached by the stopped original r1.
+recovery and receipt paths were not reached by the original r1 or its five
+authorized continuations.
 
 The selected source remains this `codex/swaps-s01` worktree; the single new
 private root is
@@ -310,9 +357,10 @@ The normal wallet, node and independent verifier executables are built without
 that test target; no fault selector is selected for live S18. This does not turn
 the harness artifact into a normal production binary. Current focused
 kernel/Rust and normal compiled-CLI transport checks are PASS at their stated
-component scope. The original r1 subsequently completed preparation and native
-startup to H1, then stopped as recorded above. No funded or recovery stage ran;
-the remaining live criteria stay **NOT_RUN**.
+component scope. The original r1 and the later five continuations stopped as
+recorded above. Native epoch gates and Core setup passed during those
+continuations; no funded or recovery stage ran. The remaining live financial
+criteria stay **NOT_RUN**.
 
 The selected one-run command contract is:
 
@@ -320,18 +368,21 @@ The selected one-run command contract is:
 python3 -B scripts/swaps-s18.py run --root /media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S18-P2/r1
 ```
 
-The actual parser exposes `default-plan`, `prepare` and `run`; `run --help`
-verifies the command syntax above. The original r1 command has now been used
+The parser exposes `default-plan`, `prepare`, `run`, `select-continuation` and
+`continue`; `run --help` verifies the command syntax above. The original r1 command has now been used
 for the bounded attempt above. It requires the prepared `offline-validation.json`
 and an absent original `controller-parent.json`; reissuing it at the existing
-r1 now refuses the retained parent. Help output and the timing correction grant
-no restart, resume, fresh parent, r2 or unused funded retry.
+r1 now refuses the retained parent. The later five-continuation grant is fully
+consumed; its selector refuses another admission. Help output and source
+corrections grant no additional execution authority.
 
 The live dispatch must reuse only that frozen prepared selection and consume the
-sole original parent before the first selected service spawn. No resume command,
-r2 or fresh funded retry is granted. Its progressive gates require one committed
+sole original parent before the first selected service spawn. The bounded
+continuation commands preserve that parent and require an unused authorized
+slot; none remains. No r2 or fresh funded retry is granted. The progressive gates require one committed
 block, one five-block epoch and two epochs before expensive owner/provider/proof
-setup. The original attempt reached H1 only; both epoch gates remain NOT_RUN.
+setup. The original attempt reached H1 only; continuation 2 passed both epoch
+gates and continuation 4 reused that prefix after a normal retained restart.
 
 | Independent operational limit | Selected ceiling |
 | --- | ---: |
@@ -363,10 +414,10 @@ controllers and mutable readiness assertions are not imported into S18.
 
 | Original criterion | Current evidence boundary |
 | --- | --- |
-| A01: selected swap crosses actual authority handover with original obligations/accounting intact | PARTIAL: original r1 preparation and all-four native H1 startup PASS. Epoch gates, original Fund, genuine DPoS power transition and financial handover NOT_RUN. H1 is not swap/handover acceptance. |
+| A01: selected swap crosses actual authority handover with original obligations/accounting intact | PARTIAL: preparation, retained native restart, H1/H5/H10 gates and local Core setup PASS. Original Fund, genuine DPoS power transition and financial handover NOT_RUN. |
 | A02: measured financial liveness and actually available protective recovery | P2 financial liveness/recovery NOT_RUN. Native progress, component timestamps and compiled interfaces do not establish current financial readiness or available cold recovery. |
 | A03: authorized selected disclosure without spending authority, early secrets or false balance claims | PASS at P1's recorded signed-offline receipt scope. P2 live receipt/approval/ordinary onward composition NOT_RUN. |
-| A04: representative composed route/recovery and changed-interface refusals with honest provenance | Composed live route/recovery NOT_RUN. Focused component checks and the timing correction's two regressions PASS at their recorded scope; the original controller failure and normal cleanup remain retained. |
+| A04: representative composed route/recovery and changed-interface refusals with honest provenance | Composed live route/recovery NOT_RUN. Six successor-host and five current controller checks PASS at their component scope. All original and continuation failures remain retained; owned cleanup PASS. Protected enrollment remains BLOCKED at the namespace gate. |
 
 Every required old/target operator and the timely approving owner must remain
 available for the selected local cooperative result. This does not establish a
@@ -375,8 +426,8 @@ criteria together may yield
 `S18_P2_LOCAL_BTC_HANDOVER_AND_APPROVED_RECOVERY_PASS`; whole S18 may then close
 only at `COMPLETE_AT_SELECTED_LOCAL_BTC_CEC_COOPERATIVE_SCOPE` with its stated
 assumptions. Neither success label is claimed: P2 remains BLOCKED/PARTIAL and
-whole S18 remains OPEN. The stopped original parent and remaining unused
-financial work do not supply authority for another execution.
+whole S18 remains OPEN. All five continuations are consumed. The stopped
+original parent and unused financial work do not supply further authority.
 
 S09 remains `COMPLETE_AT_SELECTED_LOCAL_CLI_IPC_SCOPE`. S10–S17 remain
 `SKIPPED_BY_OWNER`, never passed. S08 slot26 and S09-P2 attempt5 remain unused.

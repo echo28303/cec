@@ -310,13 +310,26 @@ def _bindings(journey, values):
     for key in ('source_head', 'source_tree', 'support_head', 'design_head'):
         value = source[key]
         need(type(value) is str and len(value) == 40 and all(c in '0123456789abcdef' for c in value), 'FULL40_SOURCE_PIN')
-    for directory, expression, expected in ((C, 'HEAD', source['source_head']),
-            (C, 'HEAD^{tree}', source['source_tree']), (C.parent / 'swaps-s01-support', 'HEAD', source['support_head'])):
+    continuation = getattr(journey, 'continuation_selection', None)
+    if continuation is not None:
+        # The original compiled roles and original parent remain immutable.
+        # A separately hash-selected controller correction owns only its
+        # declared Python source and current checkout/patch identities.
+        import sys
+        controller = sys.modules[type(journey).__module__]
+        checked = controller.continuation_binding(journey.continuation_path,
+            journey.continuation_sha256, admission=False)
+        need(checked == continuation, 'SAME_CONTROLLER_CONTINUATION_SELECTION')
+        current = continuation['corrected_source']
+    else:
+        current = source
+    for directory, expression, expected in ((C, 'HEAD', current['source_head']),
+            (C, 'HEAD^{tree}', current['source_tree']), (C.parent / 'swaps-s01-support', 'HEAD', current['support_head'])):
         need(subprocess.check_output(['git', 'rev-parse', expression], cwd=directory, text=True).strip() == expected,
              'CURRENT_SOURCE_PIN')
-    need(_digest(subprocess.check_output(['git', 'diff', '--binary', 'HEAD'], cwd=C)) == source['patch_sha256'],
+    need(_digest(subprocess.check_output(['git', 'diff', '--binary', 'HEAD'], cwd=C)) == current['patch_sha256'],
          'SELECTED_SOURCE_PATCH')
-    for relative, row in source['source_files'].items():
+    for relative, row in current['source_files'].items():
         need(_digest((C / relative).read_bytes()) == row['sha256'], 'SELECTED_SOURCE_FILE')
     for relative, digest in source['cargo_locks'].items():
         need(_digest((C / relative).read_bytes()) == digest, 'SELECTED_CARGO_LOCK')

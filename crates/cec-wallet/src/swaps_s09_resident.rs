@@ -192,6 +192,26 @@ impl Run {
         })
     }
     pub(super) fn s09_create_owner(&self, n: usize) -> Check {
+        self.s09_create_owner_inner(n, false)
+    }
+    /// Resume only the authenticated S18 owner-zero failure before the archive
+    /// backend was enrolled. The custody API rejects every other saved phase.
+    pub(super) fn s18_continue_create(&self) -> Check {
+        need(self.swaps_s18_journey(), "S18_CONTINUE_CREATE_EXACT_SCOPE")?;
+        self.s09_create_owner_inner(0, true)?;
+        for n in 1..self.protected_owner_count() {
+            self.s09_create_owner(n)?;
+        }
+        save(
+            &self.root.join("create-result.json"),
+            &json!({"status":"PASS","owners":self.protected_owner_count(),"authenticated_genesis":true}),
+        )
+    }
+    fn s09_create_owner_inner(&self, n: usize, resume_pre_enrollment: bool) -> Check {
+        need(
+            !resume_pre_enrollment || (self.swaps_s18_journey() && n == 0),
+            "S18_CONTINUE_CREATE_OWNER_ZERO_ONLY",
+        )?;
         self.s09_with_environment(|env| {
             let pass = password(&self.root, n)?;
             let m = meta(&self.root, n)?;
@@ -200,7 +220,20 @@ impl Run {
                 ProtectedSetup::open(&vault(&self.root, n), id, credential(&pass)),
                 "S09_PROTECTED_OPEN",
             )?;
-            let binding = self.s09_binding(n, env)?;
+            let binding = if resume_pre_enrollment {
+                ck(
+                    setup
+                        .resume_pre_enrollment_binding(&self.request(n), env)
+                        .inspect_err(|error| {
+                            eprintln!(
+                                "S18_PROTECTED_RESUME_PRE_ENROLLMENT owner={n} class={error}"
+                            );
+                        }),
+                    "S18_PROTECTED_RESUME_PRE_ENROLLMENT",
+                )?
+            } else {
+                self.s09_binding(n, env)?
+            };
             let authenticated_owner = ck(setup.public_owner(), "S09_AUTHENTICATED_SETUP_OWNER")?;
             let mut wrong_owner = authenticated_owner;
             wrong_owner[0] ^= 1;
@@ -211,18 +244,26 @@ impl Run {
                 ),
                 "S09_WRONG_PROTECTED_OWNER_MUST_REFUSE",
             )?;
-            ck(
-                setup
-                    .initialize(credential(&pass), &binding, &self.request(n), env)
-                    .inspect_err(|error| {
-                        // WalletError displays closed error codes only. Keep
-                        // custody, request bytes and credentials out of logs.
-                        eprintln!("S09_PROTECTED_INITIALIZE owner={n} class={error}");
-                    }),
-                "S09_PROTECTED_INITIALIZE",
-            )?;
+            if !resume_pre_enrollment {
+                ck(
+                    setup
+                        .initialize(credential(&pass), &binding, &self.request(n), env)
+                        .inspect_err(|error| {
+                            // WalletError displays closed error codes only. Keep
+                            // custody, request bytes and credentials out of logs.
+                            eprintln!("S09_PROTECTED_INITIALIZE owner={n} class={error}");
+                        }),
+                    "S09_PROTECTED_INITIALIZE",
+                )?;
+            }
             let selected = ck(
-                setup.enroll(credential(&pass), &binding, &self.request(n), env),
+                setup
+                    .enroll(credential(&pass), &binding, &self.request(n), env)
+                    .inspect_err(|error| {
+                        // Only the owner ordinal and closed WalletError class;
+                        // no custody, credential or request contents escape.
+                        eprintln!("S09_PROTECTED_ENROLL owner={n} class={error}");
+                    }),
                 "S09_PROTECTED_ENROLL",
             )?;
             need(

@@ -144,6 +144,17 @@ def require_pre_provider_enrollment(root):
     markers = ['provider-plan', 'provider-setup-plan', 'provider-setup-inputs',
                'setup-result.json', 'p', 'q', 'r', 'service-a', 'service-b',
                'domain-a', 'domain-b', 'session-a', 'session-b', 'session-c']
+    if root in SWAPS_S18_ROOTS:
+        # S18 allocates empty future tmpfs mountpoints before native startup.
+        # Their existence alone is not provider enrollment. Populated paths or
+        # any actual provider/funding marker still forbid missing custody.
+        for name in ('p', 'q', 'r', 'validator3', 'public-contacts', 'service-inputs'):
+            path = root / name
+            if path.exists():
+                need(path.is_dir() and not path.is_symlink() and path.resolve() == path
+                     and path.stat().st_uid == os.geteuid() and path.stat().st_mode & 0o777 == 0o700
+                     and not any(path.iterdir()), 'S18_PRE_PROVIDER_MOUNTPOINT_NOT_EMPTY')
+        markers = [name for name in markers if name not in ('p', 'q', 'r')]
     need(not any(os.path.lexists(root/name) for name in markers)
          and not any(root.glob('funding*')) and not any(root.glob('provider-*.plan')),
          'MISSING_FUNDING_CUSTODY_AFTER_PROVIDER_ENROLLMENT')
