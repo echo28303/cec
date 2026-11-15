@@ -51,6 +51,281 @@ pub(super) fn check_journal_headroom(
     }
     Ok(())
 }
+/// Finite additional-space quote for the current retained interval. Existing
+/// files remain; free-space observation is not an exclusive physical reserve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RetainedSpaceQuote {
+    bytes: u64,
+    inodes: u64,
+}
+#[derive(Clone, Copy)]
+struct RetainedStoreSample {
+    sst_bytes: u64,
+    mem_bytes: u64,
+    sst_files: u64,
+}
+fn retained_store_sample(store: &Store) -> Result<RetainedStoreSample, StoreError> {
+    let mut sample = RetainedStoreSample {
+        sst_bytes: 0,
+        mem_bytes: 0,
+        sst_files: 0,
+    };
+    for name in std::iter::once("default").chain(crate::COLUMN_FAMILIES.iter().copied()) {
+        let cf = store.db.cf_handle(name).ok_or(StoreError::Layout)?;
+        let sst = store
+            .db
+            .property_int_value_cf(&cf, rocksdb::properties::TOTAL_SST_FILES_SIZE)?
+            .ok_or(StoreError::Busy)?;
+        let mem = store
+            .db
+            .property_int_value_cf(&cf, rocksdb::properties::CUR_SIZE_ALL_MEM_TABLES)?
+            .ok_or(StoreError::Busy)?;
+        sample.sst_bytes = sample.sst_bytes.checked_add(sst).ok_or(StoreError::Limit)?;
+        sample.mem_bytes = sample.mem_bytes.checked_add(mem).ok_or(StoreError::Limit)?;
+        // The unchanged default RocksDB level policy has seven levels. These
+        // are bounded metadata properties, never a directory/history scan.
+        for level in 0..7 {
+            let value = store
+                .db
+                .property_value_cf(&cf, &format!("rocksdb.num-files-at-level{level}"))?
+                .ok_or(StoreError::Busy)?;
+            if value.len() > 20 {
+                return Err(StoreError::Integrity);
+            }
+            let count = value.parse::<u64>().map_err(|_| StoreError::Integrity)?;
+            sample.sst_files = sample
+                .sst_files
+                .checked_add(count)
+                .ok_or(StoreError::Limit)?;
+        }
+    }
+    Ok(sample)
+}
+fn retained_space_quote(
+    public: cec_ledger::staking::RetainedIntervalResources,
+    sample: RetainedStoreSample,
+    retained_journal: u64,
+    private_credit: u64,
+) -> Result<RetainedSpaceQuote, StoreError> {
+    if public.selected_end < public.committed_cut || public.page_peak_bytes < public.page_new_bytes
+    {
+        return Err(StoreError::Integrity);
+    }
+    // Guard retains the exact logical write history. Count multiple DB/WAL
+    // materializations plus actual SST/memtable high water, rather than treating
+    // an empty private pending queue as absence of retained recovery data.
+    let logical = retained_journal.checked_mul(8).ok_or(StoreError::Limit)?;
+    let observed = sample
+        .sst_bytes
+        .checked_add(sample.mem_bytes.checked_mul(2).ok_or(StoreError::Limit)?)
+        .ok_or(StoreError::Limit)?;
+    let db = logical.max(observed);
+    // Additional original-DB compaction overlap and the replay-derived audit
+    // DB/WAL/SST copies. No all-prefix hash/read is needed to obtain this quote.
+    let audit_overlap = db
+        .checked_add(private_credit.checked_mul(8).ok_or(StoreError::Limit)?)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or(StoreError::Limit)?;
+    let bytes = public
+        .page_peak_bytes
+        .checked_add(audit_overlap)
+        .and_then(|n| n.checked_add(private_credit))
+        .and_then(|n| n.checked_add(64 * 1024 * 1024))
+        .ok_or(StoreError::Limit)?;
+    let inodes = public
+        .page_new_objects
+        .checked_mul(2)
+        .and_then(|n| n.checked_add(sample.sst_files.checked_mul(4)?))
+        .and_then(|n| n.checked_add(4096))
+        .ok_or(StoreError::Limit)?;
+    Ok(RetainedSpaceQuote { bytes, inodes })
+}
+fn retained_check_available(
+    quote: RetainedSpaceQuote,
+    bytes: u64,
+    inodes: u64,
+) -> Result<(), StoreError> {
+    if quote.bytes > bytes || quote.inodes > inodes {
+        return Err(StoreError::Busy);
+    }
+    Ok(())
+}
+fn retained_available(path: &std::path::Path) -> Result<(u64, u64), StoreError> {
+    use std::os::unix::ffi::OsStrExt;
+    let name =
+        std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| StoreError::Layout)?;
+    let mut result = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: the NUL-terminated pathname remains live, statvfs writes exactly
+    // one correctly aligned libc structure, and initialization is read only on0.
+    if unsafe { libc::statvfs(name.as_ptr(), result.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let result = unsafe { result.assume_init() };
+    let unit = if result.f_frsize == 0 {
+        result.f_bsize
+    } else {
+        result.f_frsize
+    };
+    if unit == 0 {
+        return Err(StoreError::Busy);
+    }
+    let bytes = u64::try_from(u128::from(result.f_bavail) * u128::from(unit))
+        .map_err(|_| StoreError::Limit)?;
+    Ok((bytes, result.f_favail))
+}
+struct RetainedPublicationPermit {
+    bytes: u64,
+    files: u64,
+}
+impl cec_ledger::page_store::PublicationPermit for RetainedPublicationPermit {
+    fn materialized(&self, bytes: i64, files: i64) -> std::result::Result<(), ()> {
+        if bytes < 0 || files < 0 || bytes as u64 > self.bytes || files as u64 > self.files {
+            return Err(());
+        }
+        Ok(())
+    }
+    fn published(self: Box<Self>) -> std::result::Result<(), ()> {
+        Ok(())
+    }
+}
+fn retained_publication_budget(
+    path: &std::path::Path,
+    quote: RetainedSpaceQuote,
+) -> Result<cec_ledger::page_store::PublicationBudget, StoreError> {
+    use std::os::unix::fs::MetadataExt;
+    let root = path.canonicalize()?;
+    let device = std::fs::metadata(&root)?.dev();
+    Ok(Arc::new(move |path, growth| {
+        let actual = path.canonicalize().map_err(|_| ())?;
+        if !actual.starts_with(&root) || std::fs::metadata(&actual).map_err(|_| ())?.dev() != device
+        {
+            return Err(());
+        }
+        let (bytes, inodes) = retained_available(&actual).map_err(|_| ())?;
+        let wanted = RetainedSpaceQuote {
+            bytes: quote.bytes.checked_add(growth.bytes).ok_or(())?,
+            inodes: quote.inodes.checked_add(growth.files).ok_or(())?,
+        };
+        retained_check_available(wanted, bytes, inodes).map_err(|_| ())?;
+        Ok(Box::new(RetainedPublicationPermit {
+            bytes: growth.bytes,
+            files: growth.files,
+        }))
+    }))
+}
+/// Before the single complete Guard fold is available, use its selected maximum
+/// journal allowance together with actual DB metadata. This deliberately
+/// over-reserves rather than rereading every predecessor merely to inventory it.
+pub(super) fn prepare_retained_audit(
+    store: &Store,
+    genesis: &Ledger,
+    resources: WriterResourceLimits,
+) -> Result<(), StoreError> {
+    use std::os::unix::fs::MetadataExt;
+    let staking = genesis.staking().ok_or(StoreError::Configuration)?;
+    let path = staking
+        .retained_directory()
+        .ok_or(StoreError::Configuration)?;
+    if std::fs::metadata(path)?.dev() != std::fs::metadata(store.db.path())?.dev() {
+        return Err(StoreError::Configuration);
+    }
+    let sample = retained_store_sample(store)?;
+    let credit = financial_headroom(
+        genesis,
+        handover_capacity(genesis).max_transitions() as usize,
+    )?;
+    let quote = retained_space_quote(
+        staking
+            .retained_interval_resources()
+            .map_err(cec_ledger::LedgerError::Staking)?,
+        sample,
+        resources.max_journal_bytes,
+        credit,
+    )?;
+    let (bytes, inodes) = retained_available(store.db.path())?;
+    retained_check_available(quote, bytes, inodes)?;
+    staking
+        .set_retained_publication_budget(Some(retained_publication_budget(path, quote)?))
+        .map_err(cec_ledger::LedgerError::Staking)?;
+    Ok(())
+}
+impl Inner {
+    /// Checked under the writer lock before COW preparation and again before
+    /// Guard/DB/signature effects. Public PageStore allocation guards remain a
+    /// separate owning boundary; this never grants spending or global admission.
+    fn retained_storage_quote(
+        &self,
+        next: &State,
+        records: Option<&codec::CheckedRecords>,
+    ) -> Result<Option<(std::path::PathBuf, RetainedSpaceQuote)>, StoreError> {
+        use std::os::unix::fs::MetadataExt;
+        if !next.ledger.descriptor().dpos_b10_retained_local() {
+            return Ok(None);
+        }
+        let staking = next.ledger.staking().ok_or(StoreError::Configuration)?;
+        let public_dir = staking
+            .retained_directory()
+            .ok_or(StoreError::Configuration)?;
+        let db_path = self.store.db.path();
+        // One free-space sample cannot price allocations on a different device.
+        if std::fs::metadata(public_dir)?.dev() != std::fs::metadata(db_path)?.dev() {
+            return Err(StoreError::Configuration);
+        }
+        let journal = match records {
+            Some(r) => self.guard.projected_len(r)?,
+            None => self.guard.len()?,
+        };
+        let sample = retained_store_sample(&self.store)?;
+        let quote = retained_space_quote(
+            staking
+                .retained_interval_resources()
+                .map_err(cec_ledger::LedgerError::Staking)?,
+            sample,
+            journal,
+            next.financial.credit,
+        )?;
+        Ok(Some((public_dir.to_path_buf(), quote)))
+    }
+    pub(super) fn check_retained_storage(
+        &self,
+        next: &State,
+        records: Option<&codec::CheckedRecords>,
+    ) -> Result<(), StoreError> {
+        #[cfg(feature = "local-fault-tests")]
+        if self.retained_space_unavailable && next.ledger.descriptor().dpos_b10_retained_local() {
+            return Err(StoreError::Busy);
+        }
+        let Some((_, quote)) = self.retained_storage_quote(next, records)? else {
+            return Ok(());
+        };
+        let (bytes, inodes) = retained_available(self.store.db.path())?;
+        retained_check_available(quote, bytes, inodes)
+    }
+    pub(super) fn install_retained_publication_budget(&self) -> Result<(), StoreError> {
+        let Some((path, mut quote)) = self.retained_storage_quote(&self.state, None)? else {
+            return Ok(());
+        };
+        // A not-yet-admitted candidate may allocate unselected COW pages. Its
+        // complete fixed work envelope is additional to original duties.
+        quote.bytes = quote
+            .bytes
+            .checked_add(2 * 512 * 1024 * 1024)
+            .ok_or(StoreError::Limit)?;
+        quote.inodes = quote
+            .inodes
+            .checked_add(2 * 200_000)
+            .ok_or(StoreError::Limit)?;
+        let (bytes, inodes) = retained_available(self.store.db.path())?;
+        retained_check_available(quote, bytes, inodes)?;
+        self.state
+            .ledger
+            .staking()
+            .ok_or(StoreError::Configuration)?
+            .set_retained_publication_budget(Some(retained_publication_budget(&path, quote)?))
+            .map_err(cec_ledger::LedgerError::Staking)?;
+        Ok(())
+    }
+}
 const P8_LOCAL_COMPLETIONS: usize = 3 * cec_core::handover::SIGNERS;
 const P8_GLOBAL_COMPLETIONS: usize = P8_LOCAL_COMPLETIONS * cec_core::handover::SIGNERS;
 
@@ -2026,6 +2301,7 @@ impl Inner {
             next.financial.credit,
             self.resources.max_journal_bytes,
         )?;
+        self.check_retained_storage(next, Some(records))?;
         Ok(())
     }
     pub(super) fn sign_continuation(
@@ -6567,5 +6843,79 @@ mod p8_capacity_tests {
             )
             .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod retained_provision_tests {
+    use super::*;
+    fn public() -> cec_ledger::staking::RetainedIntervalResources {
+        cec_ledger::staking::RetainedIntervalResources {
+            committed_cut: 0,
+            selected_end: cec_core::pndr_dpos_b10_a1_binding::SEGMENT_BLOCKS,
+            page_new_bytes: 10,
+            page_peak_bytes: 20,
+            page_new_objects: 2,
+        }
+    }
+    #[test]
+    fn retained_interval_space_exact_fit_refuses_one_over_and_overflow_without_effects() {
+        let sample = RetainedStoreSample {
+            sst_bytes: 100,
+            mem_bytes: 20,
+            sst_files: 3,
+        };
+        let quote = retained_space_quote(public(), sample, 1000, 2000).unwrap();
+        assert!(retained_check_available(quote, quote.bytes, quote.inodes).is_ok());
+        assert!(matches!(
+            retained_check_available(quote, quote.bytes - 1, quote.inodes),
+            Err(StoreError::Busy)
+        ));
+        assert!(matches!(
+            retained_check_available(quote, quote.bytes, quote.inodes - 1),
+            Err(StoreError::Busy)
+        ));
+        assert!(matches!(
+            retained_space_quote(public(), sample, u64::MAX, 0),
+            Err(StoreError::Limit)
+        ));
+        assert!(matches!(
+            retained_space_quote(public(), sample, 0, u64::MAX),
+            Err(StoreError::Limit)
+        ));
+        let mut crossed = public();
+        crossed.committed_cut = crossed.selected_end + 1;
+        assert!(matches!(
+            retained_space_quote(crossed, sample, 0, 0),
+            Err(StoreError::Integrity)
+        ));
+        let original = quote;
+        let mut more = public();
+        more.page_new_objects += 1;
+        let next = retained_space_quote(more, sample, 1000, 2000).unwrap();
+        assert!(next.inodes > quote.inodes);
+        assert_eq!(quote, original);
+    }
+    #[test]
+    fn retained_live_metadata_sampling_and_native_free_space_are_bounded() {
+        let path = std::env::temp_dir().join(format!(
+            "cec-retained-space-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = Store::create(&path).unwrap();
+        let sample = retained_store_sample(&store).unwrap();
+        assert_eq!(sample.sst_bytes, 0);
+        assert_eq!(sample.sst_files, 0);
+        let (bytes, inodes) = retained_available(&path).unwrap();
+        assert!(bytes > 0);
+        assert!(inodes > 0);
+        let quote = retained_space_quote(public(), sample, 80, 0).unwrap();
+        retained_check_available(quote, bytes, inodes).unwrap();
+        drop(store);
+        std::fs::remove_dir_all(path).unwrap();
     }
 }

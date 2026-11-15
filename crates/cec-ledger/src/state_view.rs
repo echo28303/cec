@@ -782,7 +782,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             let maximum = self
                 .descriptor
                 .retained_execution_limit()
-                .ok_or(LedgerError::RetainedCurrentMonetaryWorkUnbounded)?;
+                .ok_or(LedgerError::RetainedExecutionAuthorizationRequired)?;
             if height > maximum {
                 return Err(LedgerError::Height);
             }

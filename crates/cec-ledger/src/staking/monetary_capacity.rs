@@ -55,10 +55,175 @@ pub(super) fn s07_evidence_capacity_bytes(pool_count: usize) -> Result<usize> {
 }
 
 impl State {
+    /// Quote only the resident complex projection and its already selected
+    /// descendants. Historical simple origins stay in pages and are never
+    /// converted into another lifetime-height or16MiB history allowance.
+    fn retained_monetary_reserved_bytes(&self, book: &MonetaryBook) -> Result<usize> {
+        self.retained_monetary_quote(book).map(|(_, bytes)| bytes)
+    }
+    /// Same checked owning quote, with its work plan retained by the candidate
+    /// coordinator rather than reconstructed for every individual mutation.
+    pub(super) fn retained_monetary_quote(
+        &self,
+        book: &MonetaryBook,
+    ) -> Result<(super::retained_work::WorkPlan, usize)> {
+        if !self.config.retained_history() {
+            return Err(Reject::Context);
+        }
+        use super::retained_work::{Charge, Limits, Phase, WorkPlan};
+        let limits = Limits::selected();
+        // Check counts before traversing any dense collection. These are
+        // working-set refusals, not a cap on records retained in PageStore.
+        limits.check_dense(
+            book.origins.len(),
+            book.branches.len(),
+            book.reserved_branches,
+            book.events.len(),
+            0,
+        )?;
+        let liabilities = book.events.values().try_fold(0usize, |n, e| {
+            n.checked_add(e.groups.len()).ok_or(Reject::Bounds)
+        })?;
+        limits.check_dense(
+            book.origins.len(),
+            book.branches.len(),
+            book.reserved_branches,
+            book.events.len(),
+            liabilities,
+        )?;
+        let actual_roots = book.events.values().try_fold(0usize, |n, e| {
+            e.groups.values().try_fold(n, |n, l| {
+                if l.roots.len() > limits.branches {
+                    return Err(Reject::Bounds);
+                }
+                n.checked_add(l.roots.len()).ok_or(Reject::Bounds)
+            })
+        })?;
+        if actual_roots
+            > limits
+                .branches
+                .checked_mul(limits.events)
+                .ok_or(Reject::Bounds)?
+        {
+            return Err(Reject::Bounds);
+        }
+        if self.pools.len() > MAX_LIVE_POOLS || self.live.len() > MAX_LIVE_POOLS {
+            return Err(Reject::Bounds);
+        }
+        let pending = self.in_progress.is_some();
+        let committed = self
+            .height
+            .checked_sub(u64::from(pending))
+            .ok_or(Reject::Bounds)?;
+        let phase = if pending {
+            Phase::Unfinished {
+                height: self.height,
+            }
+        } else {
+            Phase::Committed
+        };
+        let selected_end = self.retained_selected_end().ok_or(Reject::Context)?;
+        let commission_pools = self
+            .live
+            .values()
+            .filter(|row| row.origin.commission != 0)
+            .count();
+        let possible = if self.config.live_registry() {
+            32
+        } else {
+            commission_pools.min(self.current.len())
+        };
+        // Even an empty current Reserve is a latent capture right. Keep all
+        // registered possible recipients and original carry slots, rather than
+        // inferring that an empty queue/subsidy exhaustion removes them.
+        let carries = self.pools.values().try_fold(0u64, |n, p| {
+            p.completion_carries
+                .iter()
+                .try_fold(n, |n, c| n.checked_add(u64::from(*c)).ok_or(Reject::Bounds))
+        })?;
+        let latent_carry_rows = self
+            .pools
+            .len()
+            .checked_mul(2)
+            .and_then(|n| n.checked_sub(book.released_carries.len()))
+            .ok_or(Reject::Bounds)?;
+        let carries = carries
+            .checked_add(latent_carry_rows as u64)
+            .ok_or(Reject::Bounds)?;
+        // Population COW plus exact Hamilton rank/split upper work is supplied
+        // here conservatively. Actual candidate operations debit their one
+        // shared Work; this interval quote is not charged as one native step.
+        let population = Charge {
+            reads: (limits.hamilton_queries as u64)
+                .checked_mul(1057)
+                .and_then(|n| n.checked_add(102))
+                .ok_or(Reject::Bounds)?,
+            writes: (limits.weight_classes as u64)
+                .checked_mul(136)
+                .and_then(|n| n.checked_add(68))
+                .ok_or(Reject::Bounds)?,
+            new_bytes: (limits.weight_classes as u64)
+                .checked_mul(4 * 1024 * 1024)
+                .and_then(|n| n.checked_add(2 * 1024 * 1024))
+                .ok_or(Reject::Bounds)?,
+            rows: 1,
+        };
+        let mut plan = WorkPlan::new(
+            committed,
+            phase,
+            selected_end,
+            possible as u64,
+            commission_pools as u64,
+            carries,
+            book.reserved_branches as u64,
+            population,
+            limits,
+        )?;
+        plan.bind_dense(
+            book.origins.len(),
+            book.branches.len(),
+            book.reserved_branches,
+            book.events.len(),
+            liabilities,
+        )?;
+        let assessed = book.events.len();
+        let unassessed = self
+            .pools
+            .len()
+            .checked_sub(assessed)
+            .ok_or(Reject::State)?;
+        // Existing projected origins can still be attributed to unassessed
+        // validators. Parent/child branch reservations retain every possible
+        // scope root, including Move residual/destination branches.
+        let groups = book
+            .origins
+            .len()
+            .checked_mul(unassessed)
+            .and_then(|n| n.checked_mul(60))
+            .ok_or(Reject::Bounds)?;
+        let roots = book
+            .branches
+            .len()
+            .checked_add(book.reserved_branches)
+            .and_then(|n| n.checked_mul(unassessed))
+            .and_then(|n| n.checked_mul(32))
+            .ok_or(Reject::Bounds)?;
+        let branches = book
+            .reserved_branches
+            .checked_mul(PARENTED_BRANCH)
+            .ok_or(Reject::Bounds)?;
+        let future = bounded_sum([4, groups, roots, branches], usize::MAX)?;
+        // This returns resident bytes, not the growing PageStore/DB/WAL bill.
+        let bytes = plan.resident_bytes(book.encoded_len()?, 0, future)?;
+        Ok((plan, bytes))
+    }
     /// Current encoded book plus every already-promised future record. The
     /// returned amount includes the outer u32 byte-string prefix. Every count
     /// prefix for carries and partitioned pools is already in encoded_len().
     pub(super) fn monetary_reserved_bytes(&self, book: &MonetaryBook) -> Result<usize> {
+        if self.config.retained_history() {
+            return self.retained_monetary_reserved_bytes(book);
+        }
         if !self.config.pr01_h() {
             return Err(Reject::Authorization);
         }
@@ -246,6 +411,13 @@ impl State {
     }
 
     pub(super) fn check_monetary_capacity(&self, book: &MonetaryBook) -> Result<()> {
+        if self.config.retained_history() {
+            // This is the bounded resident complex projection only. The new
+            // codec owns the actual complete compact-state/descriptor16MiB
+            // check; paged retention and provisioning are separate owners.
+            self.retained_monetary_reserved_bytes(book)?;
+            return Ok(());
+        }
         let base = codec::capacity_bytes_with_max(
             if self.config.live_registry() {
                 self.pools.len().max(32)

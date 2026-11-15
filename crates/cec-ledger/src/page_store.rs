@@ -371,6 +371,21 @@ struct PendingObject {
     hash: Id,
 }
 
+/// Actual index visits/publication attempts consumed by one range operation.
+/// This counts logical work even when cache hits or object reuse avoid I/O.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RangeWorkUsed {
+    pub reads: u64,
+    pub writes: u64,
+}
+
+// Local, unencoded work allowance; cached objects still consume one logical
+// visit. Range operations never allocate an all-history visited-node set.
+struct RangeWork {
+    reads: u64,
+    writes: u64,
+}
+
 pub struct PageStore {
     directory: PathBuf,
     store: Id,
@@ -695,6 +710,259 @@ impl PageStore {
                 ])
             }
             Object::Record { .. } => Err(Error::Corrupt),
+        }
+    }
+    /// Count index rows at or below `key`, without loading record payloads.
+    /// Root/count DATA grants no replay authority. At most one boundary child
+    /// per level is descended; whole-child counts are used only after reading
+    /// and verifying that child's actual authenticated index object.
+    pub fn count_leq(&mut self, root: &Root, key: &[u8]) -> Result<u64> {
+        self.count_leq_bounded(root, key, (MAX_DEPTH + 1) * FANOUT as u64 + 1)
+            .map(|(count, _)| count)
+    }
+    /// One rank traversal with a caller-owned logical allowance. A refusal
+    /// consumes at most that allowance and returns no partial rank result.
+    pub fn count_leq_bounded(
+        &mut self,
+        root: &Root,
+        key: &[u8],
+        read_limit: u64,
+    ) -> Result<(u64, u64)> {
+        self.check_root(root)?;
+        key_valid(key, self.coverage)?;
+        let allowed = read_limit.min((MAX_DEPTH + 1) * FANOUT as u64 + 1);
+        let mut logical = RangeWork {
+            reads: allowed,
+            writes: 0,
+        };
+        let count = match &root.index {
+            None => 0,
+            Some(reference) => self.count_index_leq(reference, key, &mut logical)?,
+        };
+        Ok((count, allowed - logical.reads))
+    }
+    fn range_read(&mut self, reference: &Reference, work: &mut RangeWork) -> Result<Object> {
+        // Physical I/O admission deliberately does not charge a cache hit.
+        // This separate logical budget still charges every examined index.
+        work.reads = work.reads.checked_sub(1).ok_or(Error::Budget)?;
+        self.read(reference)
+    }
+    fn count_index_leq(
+        &mut self,
+        reference: &Reference,
+        key: &[u8],
+        work: &mut RangeWork,
+    ) -> Result<u64> {
+        let object = self.range_read(reference, work)?;
+        if key < reference.min.as_slice() {
+            return Ok(0);
+        }
+        if key >= reference.max.as_slice() {
+            return Ok(reference.count);
+        }
+        match object {
+            Object::Leaf(rows) => Ok(rows.partition_point(|row| row.key.as_slice() <= key) as u64),
+            Object::Branch(children) => {
+                let mut count = 0u64;
+                for child in children {
+                    if child.max.as_slice() <= key {
+                        self.range_read(&child, work)?;
+                        count = count.checked_add(child.count).ok_or(Error::Bounds)?;
+                    } else {
+                        if child.min.as_slice() <= key {
+                            count = count
+                                .checked_add(self.count_index_leq(&child, key, work)?)
+                                .ok_or(Error::Bounds)?;
+                        }
+                        break;
+                    }
+                }
+                Ok(count)
+            }
+            Object::Record { .. } => Err(Error::Corrupt),
+        }
+    }
+    /// Split one sparse immutable index into <= pivot and > pivot roots. Only
+    /// its boundary path is rewritten; the predecessor and every object remain.
+    /// Generation advances on both results, including an empty/unchanged side.
+    /// Logical index reads/writes consume budget even when cache/reuse avoids I/O.
+    pub fn split_at(&mut self, root: &Root, pivot: &[u8], budget: Budget) -> Result<(Root, Root)> {
+        self.split_at_counted(root, pivot, budget)
+            .map(|(left, right, _)| (left, right))
+    }
+    /// Split and return actual logical work from the very same traversal and
+    /// publication transaction. No second audit/traversal computes the bill.
+    pub fn split_at_counted(
+        &mut self,
+        root: &Root,
+        pivot: &[u8],
+        budget: Budget,
+    ) -> Result<(Root, Root, RangeWorkUsed)> {
+        self.check_root(root)?;
+        if self.coverage != Coverage::Sparse {
+            return Err(Error::Unsupported);
+        }
+        key_valid(pivot, self.coverage)?;
+        if self.turn.is_some() || budget.changes == 0 || budget.changes > 1024 {
+            return Err(Error::Budget);
+        }
+        let generation = root.generation.checked_add(1).ok_or(Error::Bounds)?;
+        self.turn = Some((self.work, budget));
+        let mut logical = RangeWork {
+            reads: budget.object_reads,
+            writes: budget.object_writes,
+        };
+        let result = (|| {
+            let (left, right) = match &root.index {
+                Some(reference) => self.split_index(reference, pivot, &mut logical)?,
+                None => (None, None),
+            };
+            let left = Root {
+                generation,
+                index: left,
+                ..root.clone()
+            };
+            let right = Root {
+                generation,
+                index: right,
+                ..root.clone()
+            };
+            left.check()?;
+            right.check()?;
+            self.flush_pending()?;
+            Ok((left, right))
+        })();
+        // Same publication/failed-plan contract as apply: no selected root or
+        // cached pending object survives a refused plan; durable partials remain.
+        self.pending.clear();
+        self.pending_bytes = 0;
+        self.turn = None;
+        result.map(|(left, right)| {
+            (
+                left,
+                right,
+                RangeWorkUsed {
+                    reads: budget.object_reads - logical.reads,
+                    writes: budget.object_writes - logical.writes,
+                },
+            )
+        })
+    }
+    fn split_index(
+        &mut self,
+        reference: &Reference,
+        pivot: &[u8],
+        work: &mut RangeWork,
+    ) -> Result<(Option<Reference>, Option<Reference>)> {
+        let object = self.range_read(reference, work)?;
+        if pivot < reference.min.as_slice() {
+            return Ok((None, Some(reference.clone())));
+        }
+        if pivot >= reference.max.as_slice() {
+            return Ok((Some(reference.clone()), None));
+        }
+        match object {
+            Object::Leaf(mut rows) => {
+                let cut = rows.partition_point(|row| row.key.as_slice() <= pivot);
+                let right = rows.split_off(cut);
+                let left = self.range_leaf(rows, work)?;
+                let right = self.range_leaf(right, work)?;
+                Ok((left, right))
+            }
+            Object::Branch(children) => {
+                let mut left = Vec::with_capacity(FANOUT);
+                let mut right = Vec::with_capacity(FANOUT);
+                for child in children {
+                    if child.max.as_slice() <= pivot {
+                        self.range_read(&child, work)?;
+                        left.push(child);
+                    } else if child.min.as_slice() > pivot {
+                        self.range_read(&child, work)?;
+                        right.push(child);
+                    } else {
+                        let (l, r) = self.split_index(&child, pivot, work)?;
+                        if let Some(l) = l {
+                            left.push(l);
+                        }
+                        if let Some(r) = r {
+                            right.push(r);
+                        }
+                    }
+                }
+                let left = self.range_branch(left, work)?;
+                let right = self.range_branch(right, work)?;
+                Ok((left, right))
+            }
+            Object::Record { .. } => Err(Error::Corrupt),
+        }
+    }
+    fn range_leaf(&mut self, rows: Vec<Row>, work: &mut RangeWork) -> Result<Option<Reference>> {
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        work.writes = work.writes.checked_sub(1).ok_or(Error::Budget)?;
+        self.write_leaf(rows).map(Some)
+    }
+    fn range_branch(
+        &mut self,
+        mut children: Vec<Reference>,
+        work: &mut RangeWork,
+    ) -> Result<Option<Reference>> {
+        match children.len() {
+            0 => Ok(None),
+            1 => Ok(children.pop()),
+            _ => {
+                work.writes = work.writes.checked_sub(1).ok_or(Error::Budget)?;
+                self.write_branch(children).map(Some)
+            }
+        }
+    }
+    /// Greatest selected key at or below `key`, authenticating one index path
+    /// and its record. Logical reads include cache hits; no partial result is
+    /// returned on budget exhaustion. Outside queries still authenticate the
+    /// root object before trusting its bounds.
+    pub fn floor_bounded(
+        &mut self,
+        root: &Root,
+        key: &[u8],
+        read_limit: u64,
+    ) -> Result<(Option<(Vec<u8>, Vec<u8>)>, u64)> {
+        self.check_root(root)?;
+        key_valid(key, self.coverage)?;
+        let allowed = read_limit.min(MAX_DEPTH + 2);
+        let mut work = RangeWork {
+            reads: allowed,
+            writes: 0,
+        };
+        let Some(mut reference) = root.index.clone() else {
+            return Ok((None, 0));
+        };
+        loop {
+            let object = self.range_read(&reference, &mut work)?;
+            if key < reference.min.as_slice() {
+                return Ok((None, allowed - work.reads));
+            }
+            match object {
+                Object::Leaf(rows) => {
+                    let index = rows.partition_point(|row| row.key.as_slice() <= key);
+                    let row = rows
+                        .get(index.checked_sub(1).ok_or(Error::Corrupt)?)
+                        .ok_or(Error::Corrupt)?;
+                    work.reads = work.reads.checked_sub(1).ok_or(Error::Budget)?;
+                    let value = self.record(row.record, &row.key)?;
+                    return Ok((Some((row.key.clone(), value)), allowed - work.reads));
+                }
+                Object::Branch(children) => {
+                    let index = children.partition_point(|child| child.min.as_slice() <= key);
+                    reference = children
+                        .get(index.checked_sub(1).ok_or(Error::Corrupt)?)
+                        .ok_or(Error::Corrupt)?
+                        .clone();
+                    // The next range_read compares this copied child's full
+                    // metadata with its actual authenticated object.
+                }
+                Object::Record { .. } => return Err(Error::Corrupt),
+            }
         }
     }
     pub fn get(&mut self, root: &Root, key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -3036,3 +3304,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "page_store_range_tests.rs"]
+mod range_tests;

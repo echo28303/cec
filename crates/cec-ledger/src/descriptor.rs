@@ -1421,12 +1421,6 @@ impl NetworkDescriptor {
         self.policy
     }
     pub fn network_admission_allowed(&self) -> bool {
-        // A1 retained storage is implemented in stages. Its mandatory current
-        // monetary/authority projection is still unbounded; a small fixture
-        // cannot establish that missing production-work guarantee.
-        if self.dpos_b10_retained_local {
-            return false;
-        }
         #[cfg(feature = "local-fault-tests")]
         if self.swaps_freshness_component() {
             return false;

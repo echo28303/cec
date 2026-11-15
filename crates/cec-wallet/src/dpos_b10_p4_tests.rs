@@ -83,6 +83,11 @@ use cec_node::component_fixture::ComponentCluster;
 mod integrated;
 #[path = "dpos_b10_p7_fixture.rs"]
 mod lifetime;
+#[path = "dpos_b10_a1_fixture.rs"]
+mod a1;
+pub(crate) async fn run_retained_primary() {
+    a1::run_primary().await;
+}
 #[path = "dpos_b10_p4_retained.rs"]
 mod retained;
 static WORK_END: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();

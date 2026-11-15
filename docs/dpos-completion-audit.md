@@ -1608,3 +1608,20 @@ intact. P7 remains PARTIAL; D04/final D05/D07 OPEN; B09 Choice 1; 1 backend +4 t
 No economics change, new approval hold on Path A, pruning, main update or automatic
 successor is inferred. Resume engineering only when the missing exact bounded
 projection is available under an explicit compatible work scope.
+
+### 2026-11-15 UTC — A1 owner continuation resolves engineering dependencies
+
+The owner explicitly instructed continuing A1 through the complete goal, including
+designing and implementing missing bounded-work accounting. Engineering
+dependencies are implementation work, not stopping points. The preceding BLOCKED
+entry remains historical. Exact economics, private exclusions, original execution
+limits and all other hard stops remain in force. No additional owner decision
+is required for these in-scope corrections.
+
+**A1 IN_PROGRESS, not PASS.** The [maintained segment note](dpos-b10-retained-history-segment.md)
+records the paged exact Hamilton/QN01 projection, phase-preserving origin records,
+bounded authority history, checked candidate/interval resources and actual
+allocation guards. Focused canonical and legacy-differential checks pass at their
+recorded scopes. The sole selected primary remains unused pending final joined
+verification; no native payout or private financial continuity is inferred.
+P7 remains PARTIAL; D04/final D05/D07 OPEN; B09 Choice1; 1 backend +4 testnet.

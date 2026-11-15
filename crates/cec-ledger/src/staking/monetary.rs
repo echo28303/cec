@@ -5,12 +5,32 @@
 //! branch, retaining its origin; debt belongs to the origin across all branches.
 //! There is no gross asset balance alongside these net balances. The enclosing
 //! reducer supplies authenticated history and stages this book with the ledger.
+use super::{monetary_population::Work, monetary_retained::RetainedBook, retained_work};
+
+#[cfg(test)]
+#[path = "monetary_retained_integration_tests.rs"]
+mod retained_integration_tests;
 use cec_nam::{
     Id,
     dpos::{Reject, Result, Units},
     genesis_partition::Role,
 };
 use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Debug)]
+struct CandidateWork(Work);
+impl Default for CandidateWork {
+    fn default() -> Self {
+        Self(retained_work::Limits::selected().candidate)
+    }
+}
+// A local consumable work allocation is not canonical state or decoded trust.
+impl PartialEq for CandidateWork {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Eq for CandidateWork {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum OriginKind {
@@ -1390,6 +1410,8 @@ pub(super) struct Limits {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct MonetaryBook {
+    retained: Option<RetainedBook>,
+    candidate_work: CandidateWork,
     pub origins: BTreeMap<Id, Origin>,
     pub branches: BTreeMap<Id, Branch>,
     pub events: BTreeMap<EventOrder, EventAssessment>,
@@ -1521,6 +1543,98 @@ impl Reader<'_> {
 }
 
 impl MonetaryBook {
+    pub(super) fn retained_enabled(&self) -> bool {
+        self.retained.is_some()
+    }
+    pub(super) fn begin_retained_candidate(&mut self) {
+        self.candidate_work = CandidateWork::default();
+    }
+    pub(super) fn sync_retained(&mut self) -> Result<()> {
+        if let Some(retained) = self.retained.as_mut() {
+            retained.sync(&self.origins, &self.branches, &mut self.candidate_work.0)?;
+        }
+        Ok(())
+    }
+    pub(super) fn enable_retained(&mut self, mut retained: RetainedBook) -> Result<()> {
+        if self.retained.is_some() {
+            return Err(Reject::Context);
+        }
+        retained.sync(&self.origins, &self.branches, &mut self.candidate_work.0)?;
+        self.retained = Some(retained);
+        Ok(())
+    }
+    pub(super) fn set_retained_publication_budget(
+        &self,
+        budget: Option<crate::page_store::PublicationBudget>,
+    ) -> Result<()> {
+        self.retained
+            .as_ref()
+            .ok_or(Reject::Context)?
+            .set_publication_budget(budget)
+    }
+    pub(super) fn promote_retained(&mut self, id: Id) -> Result<()> {
+        if self.origins.contains_key(&id) {
+            return Ok(());
+        }
+        if self.origins.len() >= self.limits.origins || self.branches.len() >= self.limits.branches
+        {
+            return Err(Reject::Bounds);
+        }
+        let retained = self.retained.as_mut().ok_or(Reject::Context)?;
+        retained.promote(
+            id,
+            &mut self.origins,
+            &mut self.branches,
+            &mut self.candidate_work.0,
+        )
+    }
+    pub(super) fn retained_branch(&self, id: Id) -> Result<Option<Branch>> {
+        match &self.retained {
+            Some(retained) => retained
+                .simple(id, &mut retained_work::Limits::selected().candidate)
+                .map(|row| row.map(|(_, branch)| branch)),
+            None => Ok(None),
+        }
+    }
+    pub(super) fn decode_retained(
+        raw: &[u8],
+        limits: Limits,
+        directory: &std::path::Path,
+        store_id: Id,
+        context: crate::page_store::Context,
+        scope: Id,
+    ) -> Result<Self> {
+        let mut reader = cec_core::wire::Reader::new(raw, super::MAX_STATE_BYTES)
+            .map_err(|_| Reject::Encoding)?;
+        if reader.take(8).map_err(|_| Reject::Encoding)? != b"CECRMB01" {
+            return Err(Reject::Encoding);
+        }
+        let dense = reader
+            .bytes(super::MAX_STATE_BYTES)
+            .map_err(|_| Reject::Encoding)?;
+        let mut book = Self::decode(dense, limits, super::MAX_STATE_BYTES)?;
+        let descriptor = reader
+            .bytes(super::MAX_STATE_BYTES)
+            .map_err(|_| Reject::Encoding)?;
+        let work_limits = retained_work::Limits::selected();
+        book.retained = Some(RetainedBook::decode_data(
+            directory,
+            store_id,
+            context,
+            scope,
+            super::monetary_population::Limits {
+                max_buckets: work_limits.weight_classes,
+                max_count_queries: work_limits.hamilton_queries,
+            },
+            descriptor,
+            &book.origins,
+            &book.branches,
+            &mut book.candidate_work.0,
+        )?);
+        reader.finish().map_err(|_| Reject::Encoding)?;
+        book.validate()?;
+        Ok(book)
+    }
     /// Exact canonical layout: magic8, treasury8, reserved4; then eight u32-
     /// counted collections: origins, branches, events, penalty outflows,
     /// released carries, partitioned pools, held penalty outflows, lag pool markers.
@@ -1535,6 +1649,16 @@ impl MonetaryBook {
     /// A root accrual costs origin41 + branch162 =203 bytes; its one-root
     /// liability costs92 more, for295 bytes before shared map/event framing.
     pub fn encoded_len(&self) -> Result<usize> {
+        let dense = self.encoded_len_dense()?;
+        match &self.retained {
+            Some(retained) => dense
+                .checked_add(retained.encode()?.len())
+                .and_then(|n| n.checked_add(16))
+                .ok_or(Reject::Bounds),
+            None => Ok(dense),
+        }
+    }
+    fn encoded_len_dense(&self) -> Result<usize> {
         self.validate()?;
         let mut length = 8_usize + 8 + 4 + 8 * 4;
         let mut add = |amount: usize| -> Result<()> {
@@ -1603,8 +1727,8 @@ impl MonetaryBook {
     }
 
     pub fn encode(&self, max_bytes: usize) -> Result<Vec<u8>> {
-        let length = self.encoded_len()?;
-        if length > max_bytes {
+        let length = self.encoded_len_dense()?;
+        if self.encoded_len()? > max_bytes {
             return Err(Reject::Bounds);
         }
         let mut bytes = Vec::with_capacity(length);
@@ -1692,6 +1816,15 @@ impl MonetaryBook {
         }
         if bytes.len() != length {
             return Err(Reject::State);
+        }
+        if let Some(retained) = &self.retained {
+            let mut framed = b"CECRMB01".to_vec();
+            put_count(&mut framed, bytes.len())?;
+            framed.extend(bytes);
+            let descriptor = retained.encode()?;
+            put_count(&mut framed, descriptor.len())?;
+            framed.extend(descriptor);
+            return Ok(framed);
         }
         Ok(bytes)
     }
@@ -1863,6 +1996,8 @@ impl MonetaryBook {
 impl MonetaryBook {
     pub fn new(limits: Limits) -> Self {
         Self {
+            retained: None,
+            candidate_work: CandidateWork::default(),
             origins: BTreeMap::new(),
             branches: BTreeMap::new(),
             events: BTreeMap::new(),
@@ -1881,6 +2016,7 @@ impl MonetaryBook {
     fn transaction<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         let mut next = self.clone();
         let result = f(&mut next)?;
+        next.sync_retained()?;
         next.validate()?;
         *self = next;
         Ok(result)
@@ -2048,6 +2184,15 @@ impl MonetaryBook {
         self.treasury
             .checked_add(sum(self.branches.values().map(|b| b.assets))?)
             .and_then(|assets| assets.checked_add(sum(self.released_carries.values().copied())?))
+            .and_then(|assets| {
+                assets.checked_add(
+                    self.retained
+                        .as_ref()
+                        .map(RetainedBook::implicit_stock)
+                        .transpose()?
+                        .unwrap_or(Units::ZERO),
+                )
+            })
     }
 
     pub fn credit_carry(&mut self, pool: Id, role: Role, value: Units) -> Result<()> {
@@ -2130,6 +2275,18 @@ impl MonetaryBook {
             {
                 return Err(Reject::Conflict);
             }
+            if origin.kind == OriginKind::Commission
+                && matches!(branch.kind, BranchKind::Bonded(Role::SelfBond))
+                && let Some(retained) = book.retained.as_mut()
+            {
+                return retained.simple_add(
+                    id,
+                    origin,
+                    branch_id,
+                    branch,
+                    &mut book.candidate_work.0,
+                );
+            }
             book.origins.insert(id, origin);
             book.branches.insert(branch_id, branch);
             Ok(())
@@ -2137,6 +2294,9 @@ impl MonetaryBook {
     }
 
     pub fn pool_assets(&self, pool: Id, role: Option<Role>) -> Result<Units> {
+        if let Some(retained) = &self.retained {
+            return retained.pool_assets(pool, role, &self.branches);
+        }
         sum(self
             .branches
             .values()
@@ -2151,6 +2311,9 @@ impl MonetaryBook {
     }
 
     pub fn pool_shares(&self, pool: Id, role: Option<Role>) -> Result<cec_nam::dpos::Shares> {
+        if let Some(retained) = &self.retained {
+            return retained.pool_shares(pool, role, &self.branches);
+        }
         self.branches
             .values()
             .filter(|branch| {
@@ -2166,6 +2329,9 @@ impl MonetaryBook {
     }
 
     pub fn pool_economic_shares(&self, pool: Id) -> Result<Units> {
+        if let Some(retained) = &self.retained {
+            return retained.pool_economic_shares(pool, &self.branches);
+        }
         sum(self
             .branches
             .values()
@@ -2175,6 +2341,15 @@ impl MonetaryBook {
 
     /// Run against the canonical beginning-of-height book, not its later state.
     pub fn snapshot(&self, pool: Id) -> Result<Snapshot> {
+        if self
+            .retained
+            .as_ref()
+            .is_some_and(|r| r.implicit_member_count(pool).unwrap_or(u64::MAX) != 0)
+        {
+            // This bounded increment does not silently omit archived origins
+            // from an assessment. A wider paged collection remains explicit.
+            return Err(Reject::Bounds);
+        }
         let mut basis = BTreeMap::new();
         let mut scopes: BTreeMap<Id, BTreeSet<Id>> = BTreeMap::new();
         for branch in self
@@ -2352,10 +2527,23 @@ impl MonetaryBook {
             }
             // One approved quantization boundary after this event's complete
             // debit, including every origin sharing the affected pool price.
-            for branch in self.branches.values_mut().filter(|b| {
-                rebased_pools.contains(&b.pool) && matches!(b.kind, BranchKind::Bonded(_))
-            }) {
-                branch.economic_shares = branch.assets;
+            for pool in rebased_pools {
+                if let Some(retained) = self.retained.as_mut() {
+                    retained.rebase_after_dense_change(
+                        pool,
+                        &self.origins,
+                        &mut self.branches,
+                        &mut self.candidate_work.0,
+                    )?;
+                } else {
+                    for branch in self
+                        .branches
+                        .values_mut()
+                        .filter(|b| b.pool == pool && matches!(b.kind, BranchKind::Bonded(_)))
+                    {
+                        branch.economic_shares = branch.assets;
+                    }
+                }
             }
         }
         Ok(total)
@@ -2395,7 +2583,7 @@ impl MonetaryBook {
                     }
                 }
                 book.collect_inner()?;
-                book.rebase_inner(pool);
+                book.rebase_inner(pool)?;
                 return Ok(Units::ZERO);
             }
             let post_reward = book.pool_assets(pool, None)?.checked_add(amount)?;
@@ -2436,7 +2624,7 @@ impl MonetaryBook {
     /// outflows remain unchanged; rewards and new entries retain their price.
     pub fn rebase(&mut self, pool: Id) -> Result<()> {
         self.transaction(|book| {
-            book.rebase_inner(pool);
+            book.rebase_inner(pool)?;
             Ok(())
         })
     }
@@ -2460,7 +2648,7 @@ impl MonetaryBook {
             if supply > backing
                 || u128::from(incoming.get()) * u128::from(supply.get()) < u128::from(backing.get())
             {
-                book.rebase_inner(pool);
+                book.rebase_inner(pool)?;
                 supply = backing;
             }
             let units = Units::new(
@@ -2476,7 +2664,15 @@ impl MonetaryBook {
         })
     }
 
-    fn rebase_inner(&mut self, pool: Id) {
+    fn rebase_inner(&mut self, pool: Id) -> Result<()> {
+        if let Some(retained) = self.retained.as_mut() {
+            return retained.rebase(
+                pool,
+                &self.origins,
+                &mut self.branches,
+                &mut self.candidate_work.0,
+            );
+        }
         for branch in self
             .branches
             .values_mut()
@@ -2484,9 +2680,19 @@ impl MonetaryBook {
         {
             branch.economic_shares = branch.assets;
         }
+        Ok(())
     }
 
     fn revalue_total(&mut self, pool: Id, total: Units) -> Result<()> {
+        if let Some(retained) = self.retained.as_mut() {
+            return retained.project(
+                pool,
+                total,
+                &self.origins,
+                &mut self.branches,
+                &mut self.candidate_work.0,
+            );
+        }
         let mut origins = BTreeMap::new();
         for branch in self
             .branches
@@ -2560,7 +2766,7 @@ impl MonetaryBook {
                 // assets of innocent pool interests even if one old economic
                 // unit now represents many quanta. Rebase once at this actual
                 // boundary, then partition without refusing mandatory work.
-                book.rebase_inner(original.pool);
+                book.rebase_inner(original.pool)?;
             }
             let original = book.branches.get(&source).ok_or(Reject::State)?.clone();
             let product = u128::from(original.assets.get()) * u128::from(shares.get());

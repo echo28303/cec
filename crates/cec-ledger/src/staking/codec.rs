@@ -23,7 +23,7 @@ const _: () = assert!(MAX_STATE_BYTES == cec_core::pndr_dpos_b10_p6_binding::MAX
 
 /// A private receipt, not another representation of ledger state. A clone can
 /// reuse it only while its exact canonical bytes and omitted context still
-/// match. The public codec always performs its independent full-history audit.
+/// match. External decoding always performs its independent full-history audit.
 #[derive(Clone, Default)]
 pub(super) struct CheckedRewardHistory(Option<RewardHistorySeal>);
 
@@ -315,6 +315,13 @@ impl State {
     /// A durable writer can reserve native progress independently of local
     /// financial handover availability without duplicating this codec's sizes.
     pub fn maximum_encoded_bytes(&self) -> Result<usize> {
+        if self.config.retained_history() {
+            // Existing compact-checkpoint envelope, independent of historical
+            // height. Actual descriptors, resident rows and selected original
+            // descendants receive their own checked working allocation.
+            self.retained_monetary_quote(self.monetary.as_ref().ok_or(Reject::State)?)?;
+            return Ok(MAX_STATE_BYTES);
+        }
         let base = capacity_bytes_with_max(
             if self.config.live_registry() {
                 self.pools.len().max(32)
@@ -423,6 +430,9 @@ impl State {
         Ok(Some(Self::decode(&genesis, &trust, config, encoded)?))
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
+        if self.config.retained_history() {
+            return self.encode_with_hash().map(|(bytes, _)| bytes);
+        }
         self.validate()?;
         self.validate_durable()?;
         self.encode_fields()
@@ -474,6 +484,14 @@ impl State {
                 &mut b,
                 &self
                     .retained_blocks
+                    .as_ref()
+                    .ok_or(Reject::State)?
+                    .encoded_root(),
+            )?;
+            bytes(
+                &mut b,
+                &self
+                    .retained_authority
                     .as_ref()
                     .ok_or(Reject::State)?
                     .encoded_root(),
@@ -536,11 +554,15 @@ impl State {
                 let offset = height
                     .checked_sub(self.config.initial_height)
                     .ok_or(Reject::State)?;
-                b.extend(
-                    u16::try_from(offset)
-                        .map_err(|_| Reject::Bounds)?
-                        .to_le_bytes(),
-                );
+                if self.config.retained_history() {
+                    u64b(&mut b, offset);
+                } else {
+                    b.extend(
+                        u16::try_from(offset)
+                            .map_err(|_| Reject::Bounds)?
+                            .to_le_bytes(),
+                    );
+                }
                 if paid % u128::from(cec_nam::dpos::Q) != 0 {
                     return Err(Reject::State);
                 }
@@ -872,6 +894,13 @@ impl State {
     }
 
     fn reward_history_only(&self) -> bool {
+        if self.config.retained_history() {
+            return self.retained_blocks.is_some()
+                && self
+                    .monetary
+                    .as_ref()
+                    .is_some_and(|book| book.retained_enabled());
+        }
         self.config.local_profile == cec_core::pndr_s28_capacity::SwapsS08Local::identity()
             && self.admission_permissions.is_empty()
             && self.commitments.is_empty()
@@ -957,6 +986,9 @@ impl State {
         let consecutive_phase = match (&previous.in_progress, &self.in_progress) {
             (None, Some(_)) => previous.height.checked_add(1) == Some(self.height),
             (Some(_), None) => previous.height == self.height,
+            (Some(_), Some(_)) | (None, None) if self.config.retained_history() => {
+                previous.height == self.height
+            }
             _ => false,
         };
         if !consecutive_phase {
@@ -1093,6 +1125,14 @@ impl State {
                 config.initial_height,
                 Some(selected),
             )?);
+            let authority_root = r.blob(8192)?;
+            s.retained_authority = Some(retained_authority::RetainedAuthorityHistory::open(
+                &directory.join("authority"),
+                Self::retained_store_identity(genesis, config),
+                context,
+                config.initial_height,
+                Some(authority_root),
+            )?);
             s.retained_selected_end = r.u64()?;
             s.retained_selected_generation = r.u64()?;
             s.retained_funded_subsidy = r.u128()?;
@@ -1183,12 +1223,15 @@ impl State {
             p.paid_native = r.u128()?;
             let rows = r.count(MAX_CLAIMS)?;
             for _ in 0..rows {
+                let offset = if config.retained_history() {
+                    r.u64()?
+                } else {
+                    u64::from(u16::from_le_bytes(r.take(2)?.try_into().unwrap()))
+                };
                 let height = s
                     .config
                     .initial_height
-                    .checked_add(u64::from(u16::from_le_bytes(
-                        r.take(2)?.try_into().unwrap(),
-                    )))
+                    .checked_add(offset)
                     .ok_or(Reject::Bounds)?;
                 let amount = u128::from(r.u64()?) * u128::from(cec_nam::dpos::Q);
                 if p.paid_by_height.insert(height, amount).is_some() {
@@ -1553,11 +1596,21 @@ impl State {
                 }
             }
             let length = r.count(MAX_STATE_BYTES)?;
-            s.monetary = Some(monetary::MonetaryBook::decode(
-                r.take(length)?,
-                s.monetary_limits()?,
-                MAX_STATE_BYTES,
-            )?);
+            let raw_monetary = r.take(length)?;
+            s.monetary = Some(if config.retained_history() {
+                monetary::MonetaryBook::decode_retained(
+                    raw_monetary,
+                    s.monetary_limits()?,
+                    &s.retained_directory()
+                        .ok_or(Reject::Context)?
+                        .join("monetary"),
+                    Self::retained_store_identity(genesis, config),
+                    Self::retained_page_context(genesis, config),
+                    s.binding,
+                )?
+            } else {
+                monetary::MonetaryBook::decode(raw_monetary, s.monetary_limits()?, MAX_STATE_BYTES)?
+            });
             let count = r.count(MAX_CLAIMS.min(s.commitments.len()))?;
             let mut previous = None;
             for _ in 0..count {
@@ -1627,8 +1680,11 @@ impl State {
         {
             return Err(Reject::Authorization);
         }
-        // encode performs both fresh audits once, before retaining a receipt.
-        let bytes = s.encode()?;
+        // Decoded roots are DATA. Neither an absent nor a copied in-memory
+        // receipt can replace the owning external decode/genesis audit.
+        s.validate()?;
+        s.validate_durable()?;
+        let bytes = s.encode_fields()?;
         if bytes != b {
             return Err(Reject::Encoding);
         }
@@ -1726,6 +1782,9 @@ impl State {
         Ok(())
     }
     fn authority_history_slots(&self) -> usize {
+        if self.config.retained_history() {
+            return 2;
+        }
         history_slots_with_max(
             self.config.epoch_blocks(),
             self.lifetime_native_height() as usize,
@@ -1738,6 +1797,12 @@ impl State {
             }
     }
     pub(super) fn validate_durable(&self) -> Result<()> {
+        if self.config.retained_history() {
+            for pool in self.pools.keys() {
+                self.audit_commission_history(*pool)?;
+                self.audit_reserve_history(*pool)?;
+            }
+        }
         self.validate_admission_permissions()?;
         self.validate_native_lifecycle()?;
         self.validate_retirement()?;
@@ -2127,6 +2192,22 @@ impl State {
         let mut entry_assigned = BTreeMap::new();
         let mut current = registry::select_all(&accounts, &BTreeSet::new(), &live)?;
         let mut history = BTreeMap::from([(self.config.initial_height, current.clone())]);
+        let mut replay_authority = if self.config.retained_history() {
+            let mut archive = retained_authority::RetainedAuthorityHistory::open(
+                &self
+                    .retained_directory()
+                    .ok_or(Reject::Context)?
+                    .join("authority"),
+                Self::retained_store_identity(&self.genesis, self.config),
+                Self::retained_page_context(&self.genesis, self.config),
+                self.config.initial_height,
+                None,
+            )?;
+            archive.put(self.config.initial_height, &current)?;
+            Some(archive)
+        } else {
+            None
+        };
         let mut schedules: BTreeMap<u64, Scheduled> = BTreeMap::new();
         let mut assigned = BTreeMap::new();
         let mut time = (0, 0);
@@ -2139,6 +2220,11 @@ impl State {
             .enumerate()
         {
             let (height, record) = row?;
+            if self.config.retained_history()
+                && let Some(book) = monetary.as_mut()
+            {
+                book.begin_retained_candidate();
+            }
             let (h, b) = (&height, &record);
             retained_subsidy = retained_subsidy
                 .checked_add(u128::from(b.reward_atoms))
@@ -2264,6 +2350,12 @@ impl State {
                 }
                 current = scheduled.powers;
                 history.insert(*h, current.clone());
+                if let Some(archive) = replay_authority.as_mut() {
+                    archive.put(*h, &current)?;
+                    while history.len() > 2 {
+                        history.pop_first();
+                    }
+                }
             }
             if let Some(book) = monetary.as_mut() {
                 for (pool, height) in &wanted_cuts {
@@ -2829,6 +2921,7 @@ impl State {
             || history != self.history
             || schedules != self.schedules
             || time != (self.seconds, self.nanos)
+            || replay_authority != self.retained_authority
         {
             return Err(Reject::State);
         }

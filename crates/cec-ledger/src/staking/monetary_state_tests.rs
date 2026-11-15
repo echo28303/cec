@@ -92,7 +92,13 @@ fn statement(
 
 fn reserve_for_statement(state: &mut State, statement: &Statement, operation: u32) {
     let count = state.economic_reservation_count(statement).unwrap();
-    if count == 0 {
+    if count == 0
+        && !(state.config.retained_history()
+            && matches!(
+                statement.action,
+                Action::RequestExit | Action::RequestMove | Action::RequestTarget
+            ))
+    {
         return;
     }
     let input = &statement.inputs[0];
@@ -118,6 +124,105 @@ fn reserve_for_statement(state: &mut State, statement: &Statement, operation: u3
     state
         .update_economic(|current, book| current.economic_apply_debit(book, &debit))
         .unwrap();
+}
+
+#[test]
+fn a1_component_full_commission_request_reserves_origins_and_replays_at_effective_height() {
+    // COMPONENT DATA through the owning reducer: no owner-proof verification,
+    // native signatures, custody or financial primary is created by this test.
+    // This fixture has one very large zero-rate pool and three tiny pools.
+    // DATA rewards must give the small positive-rate pools actual integer quotas.
+    let fixture = build_fixture_schedule(
+        100_000,
+        false,
+        4,
+        false,
+        1,
+        gp::Schedule {
+            origin_height: 0,
+            interval_blocks: 1,
+        },
+    );
+    let config = Config {
+        local_profile: cec_core::pndr_dpos_b10_a1_binding::profile(),
+        trust_seconds: TRUST_SECONDS,
+        evidence_seconds: EVIDENCE_SECONDS,
+        unbonding_seconds: UNBONDING_SECONDS,
+        ..fixture.state.config
+    };
+    let directory =
+        std::env::temp_dir().join(format!("cec-a1-request-data-{}", std::process::id()));
+    assert!(!directory.exists());
+    let context = State::retained_page_context(&fixture.state.genesis, config);
+    let mut state = State::initialize_retained(
+        &fixture.state.genesis,
+        &fixture.trust,
+        config,
+        &directory,
+        context,
+    )
+    .unwrap();
+    for height in 1..=7 {
+        begin(&mut state, height, height * 12);
+        finish(&mut state, 4_000_000_000_000);
+    }
+    let pool = state
+        .pool_ids()
+        .into_iter()
+        .find(|pool| state.account(*pool).unwrap().commission.minted != Units::ZERO)
+        .unwrap();
+    begin(&mut state, 8, 96);
+    let credit = state.commission_credit_through(pool, 7).unwrap();
+    let mut adoption = statement(
+        &state,
+        Action::AdoptCommission,
+        40,
+        vec![],
+        vec![credit.metadata.clone()],
+    );
+    adoption.entitlement = credit.identity;
+    adoption.commission_selection = Some(credit.selection());
+    adoption.genesis_owner = state.financial_owner(pool).unwrap();
+    let before = state.clone();
+    state.materialize_credit(credit.clone()).unwrap();
+    state.consumed.insert(credit.identity);
+    apply_claim_data(&mut state, &before, &adoption);
+    finish(&mut state, 4_000_000_000_000);
+    begin(&mut state, 9, 108);
+    let prior = state.monetary.as_ref().unwrap().origins.len();
+    let count = state.economic_portion_count(&credit.metadata).unwrap();
+    let pending = stage_exit(&mut state, &credit.metadata, credit.metadata.units, 41, 0);
+    assert_eq!(
+        state.monetary.as_ref().unwrap().origins.len(),
+        prior + count
+    );
+    assert_eq!(state.monetary.as_ref().unwrap().reserved_branches, 0);
+    assert!(matches!(
+        state.monetary_debits.last().unwrap().kind,
+        EconomicDebitKind::ReserveBranches { count: 0 }
+    ));
+    finish(&mut state, 4_000_000_000_000);
+    for height in 10..=12 {
+        begin(&mut state, height, height * 12);
+        finish(&mut state, 4_000_000_000_000);
+    }
+    let result = state.result(pending.reservation).unwrap();
+    assert_eq!(result.effective_height, 12);
+    let raw = state.encode().unwrap();
+    let reopened = State::decode_retained(
+        &state.genesis,
+        &fixture.trust,
+        config,
+        &raw,
+        &directory,
+        context,
+    )
+    .unwrap();
+    assert!(reopened == state);
+    assert_eq!(reopened.encode().unwrap(), raw);
+    drop(reopened);
+    drop(state);
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 fn apply_claim_data(state: &mut State, before: &State, statement: &Statement) {

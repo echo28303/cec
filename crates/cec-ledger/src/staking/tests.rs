@@ -3187,7 +3187,10 @@ fn a1_retained_state_roundtrip_and_publication_refusal() {
         assert_eq!(state.blocks.len(), 1);
         assert_eq!(state.retained_blocks.as_ref().unwrap().count(), height);
     }
-    assert_eq!(state.max_native_height(), 16);
+    assert_eq!(
+        state.max_native_height(),
+        cec_core::pndr_dpos_b10_a1_binding::SEGMENT_BLOCKS
+    );
     assert_eq!(state.retained_history_generation(), Some(0));
     assert_eq!(state.admission_permission(&[61; 32]).unwrap(), Some(1));
     assert_eq!(state.funded_subsidy_atoms(), 40_000_000);

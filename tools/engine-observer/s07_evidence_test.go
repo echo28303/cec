@@ -410,7 +410,7 @@ func s07Block(f *s03Fixture, raw []byte) (interface{}, error) {
 		if request.Height > 64 {
 			return nil, errors.New("B10_A1_EXECUTION_HEIGHT_BOUND")
 		}
-		boundary := ((request.Height - 1) / 16) * 16
+		boundary := ((request.Height - 1) / b10A1SegmentBlocks) * b10A1SegmentBlocks
 		if boundary > 0 && f.retainedBoundary < boundary {
 			if err := b10A1CheckRetainedSelection(f, boundary); err != nil {
 				return nil, err

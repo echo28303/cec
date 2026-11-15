@@ -227,8 +227,8 @@ mod tests {
             engine_genesis: [5; 32],
             generation: 1,
             predecessor: [0; 32],
-            predecessor_end: 16,
-            cut_height: 14,
+            predecessor_end: a1::SEGMENT_BLOCKS,
+            cut_height: a1::SEGMENT_BLOCKS - 2,
             cut_state: [6; 32],
             cut_block: [7; 32],
             history_root: [8; 32],
@@ -236,17 +236,17 @@ mod tests {
         };
         let bytes = transition.body().unwrap();
         assert_eq!(Transition::decode_body(&bytes).unwrap(), transition);
-        assert_eq!(transition.successor_end().unwrap(), 32);
+        assert_eq!(transition.successor_end().unwrap(), 2 * a1::SEGMENT_BLOCKS);
         transition.predecessor = transition.identity().unwrap();
         transition.generation = 2;
-        transition.predecessor_end = 32;
-        transition.cut_height = 30;
-        assert_eq!(transition.successor_end().unwrap(), 48);
+        transition.predecessor_end = 2 * a1::SEGMENT_BLOCKS;
+        transition.cut_height = transition.predecessor_end - 2;
+        assert_eq!(transition.successor_end().unwrap(), 3 * a1::SEGMENT_BLOCKS);
         assert!(Transition::decode_body(&transition.body().unwrap()).is_ok());
         transition.predecessor = [0; 32];
         assert!(transition.body().is_err());
         transition.predecessor = [1; 32];
-        transition.cut_height = 31;
+        transition.cut_height = transition.predecessor_end - 1;
         assert!(transition.body().is_err());
         transition.predecessor_end = u64::MAX - 15;
         transition.cut_height = u64::MAX - 17;

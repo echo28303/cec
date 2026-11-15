@@ -551,6 +551,15 @@ impl State {
         Ok(())
     }
     pub(super) fn validate_commission(&self, pool: Id) -> Result<()> {
+        self.validate_commission_inner(pool, !self.config.retained_history())
+    }
+    // External decode/genesis replay owns complete history validation. The
+    // live retained path checks changed credits at normal statement acceptance
+    // and carries an exact immutable-prefix receipt between transitions.
+    pub(super) fn audit_commission_history(&self, pool: Id) -> Result<()> {
+        self.validate_commission_inner(pool, true)
+    }
+    fn validate_commission_inner(&self, pool: Id, audit_history: bool) -> Result<()> {
         let p = self.account(pool)?;
         if p.commission.rate_carry >= COMMISSION_SCALE
             || p.commission.claimed_units > p.commission.minted
@@ -570,15 +579,16 @@ impl State {
                 || (c.after_reward && c.applied_height != c.through_height)
                 || (!c.after_reward && c.applied_height <= c.through_height)
                 || c.applied_height > self.height
-                || self.credit_identity(
-                    pool,
-                    c.kind,
-                    c.from_height,
-                    c.through_height,
-                    c.metadata.units,
-                    c.after_reward,
-                    c.reserve_predecessor,
-                )? != *id
+                || (audit_history
+                    && self.credit_identity(
+                        pool,
+                        c.kind,
+                        c.from_height,
+                        c.through_height,
+                        c.metadata.units,
+                        c.after_reward,
+                        c.reserve_predecessor,
+                    )? != *id)
                 || c.metadata.pool != pool
                 || c.metadata.role != Role::SelfBond
                 || c.metadata.effective_height != c.from_height
@@ -617,7 +627,7 @@ impl State {
                 if c.from_height != prior + 1 || c.through_height < c.from_height {
                     return Err(Reject::State);
                 }
-                if kind == CommissionKind::Shares {
+                if kind == CommissionKind::Shares && audit_history {
                     let total = self.minted_through(pool, c.through_height)?;
                     if total.checked_sub(prior_minted)? != c.metadata.units {
                         return Err(Reject::State);

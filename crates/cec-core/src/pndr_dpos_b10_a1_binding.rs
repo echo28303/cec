@@ -9,8 +9,18 @@ pub const BLOCK_INTERVAL_MS: u64 = 12_000;
 pub const EPOCH_BLOCKS: u64 = 5;
 pub const INITIAL_HEIGHT: u64 = 1;
 /// An authenticated storage/provisioning interval, never a terminal height.
-pub const SEGMENT_BLOCKS: u64 = 16;
+pub const SEGMENT_BLOCKS: u64 = 20;
 pub const HISTORY_STEP_ROWS: usize = 64;
+// Resident operation resources, independent of total retained history. A
+// candidate must fit this working allocation before effects; exhaustion keeps
+// the same rights and originals and does not select a new execution allowance.
+pub const MONETARY_COMPLEX_ORIGINS: usize = 64;
+pub const MONETARY_RESIDENT_BRANCHES: usize = 256;
+pub const MONETARY_WEIGHT_CLASSES: usize = 64;
+pub const MONETARY_COUNT_QUERIES: usize = 256 * 2 * MONETARY_WEIGHT_CLASSES;
+pub const MONETARY_READS: u64 = 1_000_000;
+pub const MONETARY_WRITES: u64 = 200_000;
+pub const MONETARY_NEW_BYTES: u64 = 512 * 1024 * 1024;
 
 // These belong to the single selected local invocation, not chain semantics.
 pub const RUN_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b10-p7-a1/retained-01";
@@ -67,6 +77,7 @@ pub fn canonical_parameters() -> &'static [u8] {
             "state_limits".into(),
             serde_json::json!({
                 "page_bytes":1_048_576,"step_rows":HISTORY_STEP_ROWS,
+                "paid_height_coordinates":"checked-u64",
                 "claim_tree_leaves":crate::pndr_dpos_b10_p6_binding::MAX_CLAIMS,
                 "claim_histories":crate::pndr_dpos_b10_p6_binding::MAX_CLAIM_HISTORIES,
                 "note_inputs":crate::pndr_dpos_b10_p6_binding::NOTE_INPUTS,
@@ -89,6 +100,20 @@ pub fn canonical_parameters() -> &'static [u8] {
                 "economics":"unchanged-exact-prefix-origins-liability-and-clocks"
             }),
         );
+        fields.insert(
+            "monetary_work".into(),
+            serde_json::json!({
+                "representation":"paged-exact-hamilton-simple-and-bounded-complex-v1",
+                "complex_origins":MONETARY_COMPLEX_ORIGINS,
+                "resident_branches":MONETARY_RESIDENT_BRANCHES,
+                "weight_classes":MONETARY_WEIGHT_CLASSES,
+                "count_queries":MONETARY_COUNT_QUERIES,
+                "candidate_reads":MONETARY_READS,
+                "candidate_writes":MONETARY_WRITES,
+                "candidate_new_bytes":MONETARY_NEW_BYTES,
+                "exhaustion":"refuse-before-effects-retain-rights-and-originals"
+            }),
+        );
         crate::cj::encode(&value).expect("fixed retained semantic parameters")
     })
 }
@@ -102,7 +127,7 @@ mod tests {
     use super::*;
     #[test]
     fn retained_intervals_repeat_without_a_terminal_or_operational_identity() {
-        for (head, end) in [(0, 16), (15, 16), (16, 32), (32, 48), (4096, 4112)] {
+        for (head, end) in [(0, 20), (19, 20), (20, 40), (40, 60), (4096, 4100)] {
             assert_eq!(interval_end(head), Ok(end));
         }
         assert!(interval_end(u64::MAX - 15).is_err());

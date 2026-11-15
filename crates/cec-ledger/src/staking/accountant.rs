@@ -613,6 +613,14 @@ impl State {
         if self.config.pr01_h() {
             let count = self.economic_reservation_count(s)?;
             let mut book = self.monetary.clone().ok_or(Reject::State)?;
+            if self.config.retained_history()
+                && matches!(
+                    s.action,
+                    Action::RequestExit | Action::RequestMove | Action::RequestTarget
+                )
+            {
+                self.economic_prepare_origins(&mut book, &s.inputs[0])?;
+            }
             book.reserve_branches(count)?;
             self.check_monetary_capacity(&book)?;
         }
@@ -887,7 +895,12 @@ impl State {
         if next.config.pr01_h() {
             use monetary_state::{EconomicDebit, EconomicDebitKind};
             let count = self.economic_reservation_count(s)?;
-            let kind = if count != 0 {
+            let kind = if count != 0
+                || (next.config.retained_history()
+                    && matches!(
+                        s.action,
+                        Action::RequestExit | Action::RequestMove | Action::RequestTarget
+                    )) {
                 Some(EconomicDebitKind::ReserveBranches {
                     count: u32::try_from(count).map_err(|_| Reject::Bounds)?,
                 })
@@ -923,7 +936,10 @@ impl State {
                     && matches!(s.action, Action::RequestExit | Action::RequestMove)
                     && reservation
                 {
-                    next.update_economic(|_, book| book.reserve_branches(count))?;
+                    next.update_economic(|state, book| {
+                        state.economic_prepare_origins(book, &s.inputs[0])?;
+                        book.reserve_branches(count)
+                    })?;
                 } else {
                     let debit = EconomicDebit {
                         height: next.height,
@@ -980,6 +996,7 @@ impl State {
             }
         }
         next.validate()?;
+        next.inherit_checked_reward_history(self)?;
         let effects = ClaimEffects {
             native_commitment: s.payout_commitment,
             payout_atoms: s.payout_atoms,

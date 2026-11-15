@@ -806,6 +806,7 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "im",
+ "libc",
  "libp2p-identity",
  "rand_core 0.6.4",
  "rocksdb",

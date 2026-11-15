@@ -16,11 +16,13 @@ import (
 	"testing"
 )
 
+const b10A1SegmentBlocks int64 = 20
+
 func b10A1CheckRetainedSelection(f *s03Fixture, boundary int64) error {
 	if f.retainedBoundary == boundary {
 		return nil
 	}
-	if f.height < boundary || boundary < 16 || boundary > 48 || boundary%16 != 0 {
+	if f.height < boundary || boundary < b10A1SegmentBlocks || boundary > 60 || boundary%b10A1SegmentBlocks != 0 {
 		return errors.New("B10_A1_SELECTION_NOT_ANCHORED")
 	}
 	descriptor, err := readNativeDescriptorSelection(f.genesis)
@@ -65,19 +67,19 @@ func b10A1CheckRetainedSelection(f *s03Fixture, boundary int64) error {
 		}
 	}
 	if string(marker[:8]) != "CECRSG01" || hex.EncodeToString(marker[8:40]) != b10RetainedProfile ||
-		binary.LittleEndian.Uint64(marker[200:208]) != uint64(boundary/16) ||
+		binary.LittleEndian.Uint64(marker[200:208]) != uint64(boundary/b10A1SegmentBlocks) ||
 		binary.LittleEndian.Uint64(marker[240:248]) != uint64(boundary) ||
 		binary.LittleEndian.Uint64(marker[248:256]) != uint64(boundary-2) ||
 		hex.EncodeToString(marker[168:200]) != f.genesisSHA ||
 		!bytes.Equal(marker[256:288], selected.Block.AppHash) || !bytes.Equal(marker[288:320], cut.Block.Hash()) {
 		return errors.New("B10_A1_SELECTION_BINDING")
 	}
-	if boundary == 16 {
+	if boundary == b10A1SegmentBlocks {
 		if !bytes.Equal(marker[208:240], make([]byte, 32)) {
 			return errors.New("B10_A1_PREDECESSOR")
 		}
 	} else {
-		previous, _, err := s07ReadBlock(f, boundary-17)
+		previous, _, err := s07ReadBlock(f, boundary-b10A1SegmentBlocks-1)
 		if err != nil || previous.Block == nil || len(previous.Block.Txs) != 1 {
 			return errors.New("B10_A1_PREDECESSOR")
 		}

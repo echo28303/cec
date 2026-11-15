@@ -334,6 +334,12 @@ impl State {
         Ok(())
     }
     pub(super) fn validate_reserve(&self, pool: Id) -> Result<()> {
+        self.validate_reserve_inner(pool, !self.config.retained_history())
+    }
+    pub(super) fn audit_reserve_history(&self, pool: Id) -> Result<()> {
+        self.validate_reserve_inner(pool, true)
+    }
+    fn validate_reserve_inner(&self, pool: Id, audit_history: bool) -> Result<()> {
         let p = self.account(pool)?;
         if !self.config.reserve_capture()
             && (!p.commission.reserve_results.is_empty()
@@ -367,7 +373,8 @@ impl State {
                 || r.applied_nanos >= 1_000_000_000
                 || !self.consumed.contains(source)
                 || !generations.insert(r.predecessor)
-                || self.reserve_origin(pool, r.predecessor, r.applied_height - 1)? != r.origin
+                || (audit_history
+                    && self.reserve_origin(pool, r.predecessor, r.applied_height - 1)? != r.origin)
             {
                 return Err(Reject::State);
             }

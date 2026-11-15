@@ -1,6 +1,6 @@
-# B10-P7-A1 retained-history segment — stopped on a required dependency
+# B10-P7-A1 retained-history segment — resumed implementation
 
-2026-11-15 UTC. **Path A APPROVED; A1 BLOCKED, implementation incomplete.** The selected
+2026-11-15 UTC. **Path A APPROVED; A1 IN_PROGRESS; the single financial primary is still unused.** The selected
 end state remains one retained segment through an unpinned dormant commission
 right, its real native payout, interrupted durable selection/same-custody reopen,
 and unchanged completion of this primary's original partial duty. This page does
@@ -38,7 +38,24 @@ UNKNOWN remain mandatory. Resource loss may halt indefinitely without releasing
 or replacing an original. D04, final public D05 and D07 remain OPEN; B09 remains
 Choice 1 observation-only. P7 remains PARTIAL; 1 backend + 4 testnet outcomes remain.
 
-## Exact stop boundary
+## Owner continuation — 2026-11-15 UTC
+
+After the recorded blocked result, the owner instructed:
+
+> Continue A1 until the full goal is achieved, including designing and implementing
+> the missing bounded-work accounting. Unresolved engineering dependencies are
+> work to resolve, rather than stopping points. Preserve the approved economics,
+> accounting, security and recovery guarantees, original execution limits and
+> other hard stops. Keep financial execution gated until safe. Ask only when a
+> material owner decision or additional execution authority is actually required.
+
+This supersedes stopping on the engineering dependency and stopping after its
+partial publication. The original blocked result below is historical evidence;
+its missing engineering is now active work. No primary or financial allowance
+has been consumed. Path A architecture does not await another approval, and
+the exact local permit, finite execution bounds and resource guards remain required.
+
+## Historical engineering blocker
 
 A1 has **not** demonstrated the selected native/financial trace. The required
 bounded current monetary/authority projection is missing. Paging source records
@@ -73,23 +90,22 @@ Historical query/replay total work may still grow. Selecting different rounding,
 role-level apportionment, rights, fees or timing would require an actual economic
 decision; none has been made here. No automatic successor is selected.
 
-A1 operational permit installation and native verification now refuse with
-`RETAINED_CURRENT_MONETARY_WORK_UNBOUNDED`; network admission also remains false.
-The finite permit height has an independent canonical evaluator preflight check;
-it is not merely a producer-fixture limit. These guards must remain until the
-missing projection and remaining joins are implemented and verified.
+The earlier published partial implementation refused permit installation and native
+verification with `RETAINED_CURRENT_MONETARY_WORK_UNBOUNDED`. That historical
+refusal was not an owner decision. The continuation below replaces its missing
+engineering while preserving exact local authorization and the independent finite
+canonical evaluator limit.
 
-## Implemented partial path
+## Retained foundation
 
 - Canonical A1 block records use authenticated PageStore objects and fallible
   pages of at most 64 records. Completed history retains exact records while
   State keeps a bounded resident tail. The new codec stores the root/tail and
   selected segment coordinates; external decoding checks context and full
-  retained chronological accounting. This does not bound the remaining monetary
-  book, authority history or whole-state audits.
+  retained chronological accounting. The resumed monetary and authority joins are described below.
 - Public selection binds full context/genesis/engine, generation/predecessor,
   cut state/block, retained root and exact native input. The initial storage end
-  is 16; an explicit authenticated selection extends a segment. Checked
+  is 20; an explicit authenticated selection extends a segment. Checked
   coordinate exhaustion refuses. There is no new semantic terminal height.
 - The private writer journals its selection before publishing/syncing a successor
   and sealing the complete predecessor. Reopen follows the full retained chain
@@ -105,13 +121,66 @@ missing projection and remaining joins are implemented and verified.
 - The previous shared exact-prefix cursor preserves v3 length framing, arbitrary
   supported Shares cutoffs, Reserve ordering and after-reward phase. Read-only
   origin folds and immutable borrowed/shared snapshots remove duplicate buffers
-  and copies. Actual monetary mutation still needs its complete validated origin
-  selection; neither its vector nor per-block origin work is claimed bounded.
+  and copies. Actual monetary mutation uses the exact validated origin selection and its
+  explicit current-work allocation.
 
 No existing used context, proof, key, permit, clock, H32 or service allowance was
 changed. No old constant was raised. Full exact source/private exclusions remain;
 no pruning, compact baseline, trusted checkpoint, entitlement shortcut or custody
 migration was introduced. Paths remain operational inputs, not semantic identity.
+
+## Resumed current-work implementation
+
+Ordinary one-branch commission origins live in authenticated paged records and
+ID membership sets grouped by exact economic weight. Current Hamilton work uses
+occupied weight classes and authenticated rank queries; tied remainders retain
+global lexicographic origin order. QN01 splits/rekeys immutable membership sets
+without expanding the origin population. Current role assets are the full-origin
+allocation, followed by the existing branch allocation for selected complex
+origins. Private shares remain distinct from economic weights.
+
+A frozen valuation root and total preserve assets between valuation phases.
+Whole-origin departures do not silently redistribute innocent rounding, and
+post-penalty rebasing uses the original valuation before applying the exact debit.
+Promotion changes representation without changing money, origin identity or
+lineage. Request admission retains its selected working set before E; the durable
+reducer replays that same representational reservation. The working allocation is 64 complex origins, 256 branches including
+reserved descendants, 64 occupied weight classes, 32,768 rank queries, one million
+reads, 200,000 writes and a 512 MiB new-object allowance per candidate. Logical
+work includes cached/reused paths; byte charges use exact logical serialization
+rather than a per-edit padding charge. Physical publication retains its own caps. These are current resource refusals, not a
+historical height, cutoff-age rule or entitlement expiration.
+
+Authority updates are retained in sparse authenticated pages; live State keeps
+two authority rows and a bounded block tail. Paid-height offsets use checked u64
+in the new context. Compact state remains within the unchanged 16 MiB envelope.
+External decoding reconstructs full history from authenticated genesis. Live
+checked transitions reuse only an in-memory receipt bound to exact bytes,
+context, root/generation and phase; no checked flag is serialized.
+
+The repeatable storage interval is 20 blocks. This pre-execution choice lets the
+normal signed-successor owner observation and complete monetary tail cross one
+boundary within the original H64 and eight-handover limits. It changes no economic
+clock or execution allowance. The selected trace plans cut18/select19/anchor20,
+then a previously unselected completed Shares cutoff21. The fresh fixture selects
+25 percent initial/maximum commission before ordinary genesis signatures; basic
+block/epoch gates must observe actual positive minting before owner setup. Scripted signed-offline
+aging is component input, never elapsed live maturity or a host-clock change.
+
+Interval quotes include fee-funded automatic origins after subsidy exhaustion,
+currently unselected possible recipients, latent Reserve captures, carry branches
+and original completion descendants. Before evaluation and private effects,
+the writer checks original journal credit, public COW peaks, DB/WAL/SST and derived
+audit overlap. Every actual public allocation has a path/device-bound free-byte
+and inode callback. Reopen checks before allocating its derived audit store and
+authenticates the complete original private chain once.
+
+Any oversized selected operation refuses atomically with rights and originals
+preserved. An evidence assessment that still requires unmaterialized implicit
+origins currently resource-refuses rather than dropping their liabilities. Wider
+paged evidence collection, larger complex-right processing and all-family capacity
+remain explicit later work. This increment makes no whole-Path-A progress or
+all-cutoff payout guarantee.
 
 ## Focused evidence and corrections
 
@@ -119,7 +188,7 @@ migration was introduced. Paths remain operational inputs, not semantic identity
 | --- | --- |
 | Packet and entry identities | PASS at entry; 17 pinned objects, clean topic/remote R1 baselines, reused without rerunning old campaigns |
 | New core interval/profile check | PASS, including repeated intervals, coordinate exhaustion, root-independent semantics and authenticated cadence |
-| New normal Go observer/fixture build | PASS with one exact-root refusal unit; genuine source-checked lock and normal helper hash `63d039e2be9cfd43e135f787b828222349f4476fb282aa3a9f1ae24dd1983c19`; no native chain/financial execution |
+| Original partial normal Go observer/fixture build | PASS with one exact-root refusal unit; genuine source-checked lock and normal helper hash `63d039e2be9cfd43e135f787b828222349f4476fb282aa3a9f1ae24dd1983c19`; no native chain/financial execution |
 | Ledger `retained_` component group | 11 PASS, 2 explicitly ignored; before the later affected codec/review corrections below, not broad native qualification |
 | Exact prefix component tests | Prior 2 PASS; later common-reader integration compiled in the retained group |
 | Compact A1 State/refusal regression | PASS after corrections: 10 COMPONENT DATA blocks, archived H1 permission, exact codec/reopen, wrong context/old opener, tampered overlapping tail, actual publication-budget refusal and same uncommitted DATA retry |
@@ -127,6 +196,11 @@ migration was introduced. Paths remain operational inputs, not semantic identity
 | Private Guard tests | 3 PASS: retained predecessors, crossed/missing successor refusal, exact successor reuse and full 260-event authentication with two resident batches |
 | Streaming RocksDB comparison | PASS: complete matching images, changed late-column value and extra key in either direction; fault-feature target also compiles |
 | Downstream normal native/wallet targets | Build verification recorded in the support handoff; no executed native/financial acceptance inferred |
+| Resumed exact monetary indexes | PASS: Hamilton differential/planner, paged membership/records, 100-origin coordinator and actual monetary-book reward/QN01/split/payout/assessment/reopen cases; cached logical bytes and budget refusals checked |
+| Resumed canonical commission Request | PASS: positive-funded COMPONENT DATA, retained admission working set, actual scheduler E12 and complete replay/reopen; no owner-proof/native execution inferred |
+| Resumed storage provisioning | 2 PASS: checked exact-fit/one-over/overflow and bounded real RocksDB/filesystem metadata; owning same-original refusal remains part of the selected primary |
+| Resumed authority floor | 2 PASS: multilevel sparse/dense reopen and visited-object/context/cached-work refusal |
+| New normal A1 helper | PASS: exact-root refusal/build; helper `d24f6d2a8c8e87a312d68303f95e66fc92fdb51e37ca36f8ebfaff32067cf650`, profile `ec4452ff22d1da4f63bfbfbc2c1ef167acf88e1e001e78515bb526e1a0503dad` |
 | Selected genuine financial trace and interrupted writer duty | NOT_RUN; primary absent, allowance unconsumed; no ordinary native payout, actual trust-anchor join or private financial continuity established |
 | T01–T04 / public readiness | NOT_RUN and unselected |
 
@@ -135,7 +209,9 @@ validation (and move lookup), comparison of every overlapping resident tail row,
 and canonical enforcement of the finite permit bound. The component regression
 covers earlier-row tampering and H1 permission surviving later archive/reopen.
 The finite runtime bound is statically joined but remains behind the execution
-stop; no H65 native refusal run is claimed. No second review campaign was run.
+stop; no H65 native refusal run is claimed. The resumed money/receipt/resource joins received a continuation of that bounded
+read-only review; no additional material finding was reported. Later exact-byte
+charging and admission promotion corrections have focused regression coverage.
 
 Retained development failures include omitted test features, an incorrect selector
 that ran zero tests, borrowed-state extension callers, fallible-reader borrow
@@ -159,19 +235,18 @@ retention. A full replay-derived scratch DB/WAL/SST adds another growing copy at
 open; failed audit copies are retained, while only successfully verified owned
 scratch is removed. No finite measured peak, exclusive physical completion
 reservation, lifetime storage cap or eventual payout is claimed. The public
-PageStore budget setter and private interval accounting exist; complete pricing
-of all automatic/latent/fee-funded branches is still unproved and execution is
-closed. Resource loss may halt indefinitely with original rights/locks protected.
+PageStore and private interval accounting include automatic/latent/fee-funded
+starts and selected descendants. Their conservative byte allowances are not
+measurements or exclusive physical reservations. Resource loss may halt indefinitely with original rights/locks protected.
 
 The new opener conservatively refuses a missing DB even at pristine initialization;
 it never reconstructs a used DB from an old floor. The old test-only publication
 retry evidence helper scans the resident tail and must not be used as an A1
 lifetime counter. Both limits remain explicit; neither supplies continuity evidence.
 
-The next trigger is the exact bounded current monetary projection, followed by
-remaining canonical/native/owner joins and the originally selected genuine
-commission payout, original partial duty, interruption/refusal evidence. This
+The remaining A1 gate is the originally selected genuine commission payout,
+original partial duty and interrupted/refused continuation evidence through these
+joined implementations. This
 increment does not establish a supported whole Path A lifetime. P7 remains PARTIAL;
 D04/final public D05/D07 OPEN; B09 Choice 1; 1 backend + 4 testnet outcomes remain.
-All implementation/review children have returned ownership, no owned services or
-financial actors run, and the sole primary path remains absent.
+No owned native services or financial actors run; the sole primary path remains absent.

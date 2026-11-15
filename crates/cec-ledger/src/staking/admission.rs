@@ -40,7 +40,12 @@ impl State {
         if self.admission_permissions.len() >= self.config.admission_marker_limit() {
             return Err(Reject::Bounds);
         }
+        let previous = self.config.retained_history().then(|| self.clone());
         self.admission_permissions.insert(candidate, height);
+        if let Some(previous) = previous {
+            self.validate()?;
+            self.inherit_checked_reward_history(&previous)?;
+        }
         Ok(())
     }
 

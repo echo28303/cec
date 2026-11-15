@@ -2,7 +2,7 @@
 
 **Current-scope update, 2026-11-15 UTC:** the owner has adopted the complete
 historical draft section at revision `25a1737e1cb881ab2deb426aa94eab0d44b22631`
-and launched A1. **Path A APPROVED; A1 BLOCKED on the required bounded current monetary projection.** See the
+and launched A1. **Path A APPROVED; A1 IN_PROGRESS under the owner continuation, including bounded current monetary accounting.** See the
 [actual decision and implementation state](dpos-b10-retained-history-segment.md).
 The R1 text below remains historical, including its original UNAPPROVED heading
 and NO-GO. It no longer describes the current A1 architecture-approval status.

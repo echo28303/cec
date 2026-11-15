@@ -6,6 +6,7 @@ mod codec;
 mod emergency_removal;
 mod entry;
 mod evidence;
+mod hamilton_index;
 mod horizon;
 mod lifetime;
 mod live;
@@ -15,6 +16,9 @@ mod live_commission_tests;
 mod live_tests;
 mod monetary;
 mod monetary_capacity;
+mod monetary_population;
+mod monetary_records;
+mod monetary_retained;
 mod monetary_state;
 mod native_lifecycle;
 mod participation;
@@ -22,8 +26,10 @@ mod pr01;
 mod redelegation;
 mod registry;
 mod reserve;
+mod retained_authority;
 mod retained_blocks;
 mod retained_history;
+mod retained_work;
 mod retirement;
 mod rewards;
 mod rotation;
@@ -85,6 +91,17 @@ pub const EPOCH: u64 = 240;
 pub const TRUST_SECONDS: u64 = 432000;
 pub const EVIDENCE_SECONDS: u64 = 518400;
 pub const UNBONDING_SECONDS: u64 = 604800;
+
+/// Checked incremental provisioning for the selected retained interval. These
+/// are conservative allowances, not observed bytes or exclusive reservations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetainedIntervalResources {
+    pub committed_cut: u64,
+    pub selected_end: u64,
+    pub page_new_bytes: u64,
+    pub page_peak_bytes: u64,
+    pub page_new_objects: u64,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
@@ -353,6 +370,7 @@ pub struct State {
     nanos: u32,
     blocks: BTreeMap<u64, scheduler::BlockRecord>,
     retained_blocks: Option<retained_blocks::RetainedBlockHistory>,
+    retained_authority: Option<retained_authority::RetainedAuthorityHistory>,
     retained_selected_end: u64,
     retained_selected_generation: u64,
     retained_funded_subsidy: u128,
@@ -561,12 +579,35 @@ impl State {
         self.retained_blocks
             .as_ref()
             .ok_or(Reject::Context)?
-            .set_publication_budget(budget)
+            .set_publication_budget(budget.clone())?;
+        self.retained_authority
+            .as_ref()
+            .ok_or(Reject::Context)?
+            .set_publication_budget(budget.clone())?;
+        self.monetary
+            .as_ref()
+            .ok_or(Reject::Context)?
+            .set_retained_publication_budget(budget)
     }
     pub fn retained_directory(&self) -> Option<&std::path::Path> {
         self.retained_blocks
             .as_ref()
             .map(|history| history.directory())
+    }
+    pub fn retained_interval_resources(&self) -> Result<RetainedIntervalResources> {
+        let (plan, _) =
+            self.retained_monetary_quote(self.monetary.as_ref().ok_or(Reject::State)?)?;
+        Ok(RetainedIntervalResources {
+            committed_cut: plan.committed_cut,
+            selected_end: plan.selected_end,
+            page_new_bytes: plan.provisioned.new_bytes,
+            page_peak_bytes: plan
+                .provisioned
+                .new_bytes
+                .checked_mul(2)
+                .ok_or(Reject::Bounds)?,
+            page_new_objects: plan.provisioned.writes,
+        })
     }
     pub fn retained_page_generation(&self) -> Option<u64> {
         self.retained_blocks
@@ -619,9 +660,12 @@ impl State {
         {
             return Err(Reject::Authorization);
         }
+        let previous = self.clone();
         self.retained_selected_end = transition.successor_end().map_err(|_| Reject::Bounds)?;
         self.retained_selected_generation = transition.generation;
         self.retained_selected_segment = Some(selected);
+        self.validate()?;
+        self.inherit_checked_reward_history(&previous)?;
         Ok(())
     }
     fn initialize_with_history(
@@ -758,6 +802,19 @@ impl State {
         }
         let mut history = BTreeMap::new();
         history.insert(config.initial_height, current.clone());
+        let retained_authority = if let Some(retained) = &retained_blocks {
+            let mut authority = retained_authority::RetainedAuthorityHistory::open(
+                &retained.directory().join("authority"),
+                Self::retained_store_identity(genesis, config),
+                Self::retained_page_context(genesis, config),
+                config.initial_height,
+                None,
+            )?;
+            authority.put(config.initial_height, &current)?;
+            Some(authority)
+        } else {
+            None
+        };
         let mut state = Self {
             genesis: genesis.clone(),
             config,
@@ -790,6 +847,7 @@ impl State {
             nanos: 0,
             blocks: BTreeMap::new(),
             retained_blocks,
+            retained_authority,
             retained_selected_end: if config.retained_history() {
                 cec_core::pndr_dpos_b10_a1_binding::SEGMENT_BLOCKS
             } else {
@@ -949,7 +1007,11 @@ impl State {
     /// intentionally not an input. This reserves the worst current completion
     /// branch (all retained requests), including a snapshot/handover record.
     pub fn mandatory_fee_resources(&self) -> Result<cec_nam::fees::ResourceUsage> {
-        let history_rows = usize::try_from(self.history_count()?).map_err(|_| Reject::Bounds)?;
+        let history_rows = if self.config.retained_history() {
+            self.blocks.len()
+        } else {
+            usize::try_from(self.history_count()?).map_err(|_| Reject::Bounds)?
+        };
         let records = self
             .pools
             .len()
@@ -980,6 +1042,18 @@ impl State {
         let requests =
             u64::try_from(self.requests.len() + self.entries.len()).map_err(|_| Reject::Bounds)?;
         let records = u64::try_from(records).map_err(|_| Reject::Bounds)?;
+        let monetary_work = if self.config.retained_history() {
+            let allocation = retained_work::Limits::selected().candidate;
+            // Reserve the one consumable candidate allocation. Its mutations
+            // debit this shared logical envelope independently of cache hits;
+            // no total-history row count or fee/subsidy lifetime is inferred.
+            allocation
+                .reads
+                .checked_add(allocation.writes)
+                .ok_or(Reject::Bounds)?
+        } else {
+            0
+        };
         Ok(cec_nam::fees::ResourceUsage {
             auth_signatures: self.controls.values().try_fold(0u64, |n, r| {
                 n.checked_add(r.request()?.authorization_signatures())
@@ -1000,6 +1074,7 @@ impl State {
                 .and_then(|n| n.checked_add(4 * pools))
                 .and_then(|n| n.checked_add(4 * requests))
                 .and_then(|n| n.checked_add(12))
+                .and_then(|n| n.checked_add(monetary_work))
                 .ok_or(Reject::Bounds)?,
             ..Default::default()
         })

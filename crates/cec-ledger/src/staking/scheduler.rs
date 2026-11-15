@@ -252,7 +252,39 @@ impl State {
         {
             return Err(Reject::Context);
         }
-        let selected = if height > retained_height {
+        let selected = if self.config.retained_history() {
+            let archived = self
+                .retained_authority
+                .as_ref()
+                .ok_or(Reject::State)?
+                .floor(height)?;
+            let resident = self
+                .history
+                .range(..=height)
+                .next_back()
+                .map(|(h, p)| (*h, p.clone()));
+            let scheduled = (height > retained_height)
+                .then(|| {
+                    self.schedules
+                        .range(..=height)
+                        .next_back()
+                        .map(|(h, s)| (*h, s.powers.clone()))
+                })
+                .flatten();
+            let mut selected: Option<(u64, Vec<Power>)> = None;
+            for candidate in [archived, resident, scheduled].into_iter().flatten() {
+                if let Some((effective, powers)) = &selected {
+                    if *effective == candidate.0 && *powers != candidate.1 {
+                        return Err(Reject::State);
+                    }
+                    if *effective >= candidate.0 {
+                        continue;
+                    }
+                }
+                selected = Some(candidate);
+            }
+            selected
+        } else if height > retained_height {
             self.schedules
                 .range(..=height)
                 .next_back()
@@ -289,6 +321,23 @@ impl State {
     }
     pub fn authority_at(&self, height: u64) -> Result<Vec<Power>> {
         Ok(self.authority_snapshot(height)?.powers)
+    }
+    /// Retain only a small resident projection. Every evicted authority row is
+    /// already published under the exact selected immutable archive root.
+    fn retain_authority_projection(&mut self) -> Result<()> {
+        if !self.config.retained_history() {
+            return Ok(());
+        }
+        let archive = self.retained_authority.as_ref().ok_or(Reject::State)?;
+        for (height, powers) in &self.history {
+            if archive.floor(*height)? != Some((*height, powers.clone())) {
+                return Err(Reject::State);
+            }
+        }
+        while self.history.len() > 2 {
+            self.history.pop_first();
+        }
+        Ok(())
     }
     pub fn historical(&self, height: u64) -> Result<Vec<Power>> {
         if !self.history_record(height)?.is_some() {
@@ -368,6 +417,12 @@ impl State {
             return Err(Reject::Context);
         }
         let mut next = self.clone();
+        if next.config.retained_history() {
+            next.monetary
+                .as_mut()
+                .ok_or(Reject::State)?
+                .begin_retained_candidate();
+        }
         next.height = height;
         next.in_progress = Some(BlockEffects {
             validator_update: None,
@@ -467,10 +522,17 @@ impl State {
                 p.held = p.held.checked_add(assets)?;
             }
             next.current = scheduled.powers.clone();
+            if next.config.retained_history() {
+                next.retained_authority
+                    .as_mut()
+                    .ok_or(Reject::State)?
+                    .put(height, &scheduled.powers)?;
+            }
             next.history.insert(height, scheduled.powers);
             next.in_progress.as_mut().ok_or(Reject::State)?.effective = next.current.clone();
         }
         next.monetary = monetary;
+        next.retain_authority_projection()?;
         next.validate()?;
         *self = next;
         Ok(())
@@ -525,6 +587,12 @@ impl State {
             return Err(Reject::Context);
         }
         let mut next = self.clone();
+        if next.config.retained_history() {
+            next.monetary
+                .as_mut()
+                .ok_or(Reject::State)?
+                .begin_retained_candidate();
+        }
         for e in evidence {
             if e.identity == [0; 32]
                 || e.finalized_height != height
@@ -580,6 +648,12 @@ impl State {
                 exits.push(id);
             }
             next.current = scheduled.powers.clone();
+            if next.config.retained_history() {
+                next.retained_authority
+                    .as_mut()
+                    .ok_or(Reject::State)?
+                    .put(height, &scheduled.powers)?;
+            }
             next.history.insert(height, scheduled.powers);
         }
         // S07-M01's monetary population is the canonical beginning-of-height
@@ -615,6 +689,7 @@ impl State {
         next.in_progress = Some(effects.clone());
         // Completion debt is enforced after owner operations, not before the
         // exact-fit continuation has a chance to discharge its reserved step.
+        next.retain_authority_projection()?;
         next.validate()?;
         next.inherit_checked_reward_history(self)?;
         *self = next;
@@ -1029,6 +1104,7 @@ impl State {
         next.observe_rotation()?;
         next.observe_emergency_removal()?;
         next.observe_remove_after_rotation()?;
+        next.retain_authority_projection()?;
         next.validate()?;
         let effects = BlockEffects {
             validator_update,
@@ -1037,7 +1113,6 @@ impl State {
             reward_atoms,
             fee_atoms,
         };
-        next.inherit_checked_reward_history(self)?;
         if next.config.retained_history() {
             let record = next.blocks.get(&height).ok_or(Reject::State)?.clone();
             next.retained_blocks
@@ -1046,6 +1121,7 @@ impl State {
                 .put(height, &record)?;
             next.blocks.retain(|h, _| *h == height);
         }
+        next.inherit_checked_reward_history(self)?;
         *self = next;
         Ok(effects)
     }

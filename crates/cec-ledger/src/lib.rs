@@ -127,10 +127,8 @@ pub enum LedgerError {
     Arithmetic,
     #[error("LOCAL_RESOURCE_LIMIT")]
     ResourceLimit,
-    /// Paging does not yet supply a bounded current Hamilton/QN01 monetary
-    /// projection. Native execution on that incomplete path must remain closed.
-    #[error("RETAINED_CURRENT_MONETARY_WORK_UNBOUNDED")]
-    RetainedCurrentMonetaryWorkUnbounded,
+    #[error("RETAINED_EXECUTION_AUTHORIZATION_REQUIRED")]
+    RetainedExecutionAuthorizationRequired,
     #[error(transparent)]
     Core(#[from] cec_core::Error),
     #[error(transparent)]
@@ -1141,9 +1139,6 @@ fn verify_native_evidence(
     native: &NativeBlockInput,
     staking: Option<&staking::State>,
 ) -> Result<Option<evidence_verifier::CheckedEvidenceBatch>> {
-    if descriptor.dpos_b10_retained_local() {
-        return Err(LedgerError::RetainedCurrentMonetaryWorkUnbounded);
-    }
     // B02 is a separately selected offline application domain. DATA coordinates
     // provide no evidence/native authority; no verifier or supplied evidence is
     // admitted, and it cannot be selected for network admission.

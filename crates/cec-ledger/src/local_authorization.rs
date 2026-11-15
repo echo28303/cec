@@ -148,7 +148,7 @@ impl Ledger {
         {
             return Err(LedgerError::Descriptor);
         }
-        let _checked_manifest = LocalPndrAuthorization::verify_integrated(
+        let authorization = LocalPndrAuthorization::verify_integrated(
             raw,
             self.descriptor(),
             self.context().config,
@@ -156,10 +156,12 @@ impl Ledger {
             self.height(),
             expected_root,
         )?;
-        // Do not install effect authority while the current monetary/authority
-        // projection still traverses all origins per block. The schema remains
-        // inspectable; a valid manifest cannot waive that missing dependency.
-        Err(LedgerError::RetainedCurrentMonetaryWorkUnbounded)
+        self.staking()
+            .ok_or(LedgerError::PublicStateCorrupt)?
+            .retained_interval_resources()
+            .map_err(LedgerError::Staking)?;
+        Arc::make_mut(&mut self.descriptor).local_authorization = Some(Arc::new(authorization));
+        Ok(())
     }
 
     /// Fresh in-process B10 component permit. It authorizes the ordinary locked

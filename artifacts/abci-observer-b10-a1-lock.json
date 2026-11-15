@@ -15,14 +15,14 @@
     "bin_go_sha256": "30969f97169d7f43fe6a085873d75613adc21e30818a8c61d95bd27275df4624"
   },
   "sources_sha256": {
-    "tools/engine-observer/main.go": "120673fae6271a8339e7737778904251d1a3de56c79aa1aaa70c4c321bfa3f93",
+    "tools/engine-observer/main.go": "c98b6a05eb23cd67d7e9111fc437adc8f9d8eea8a599977a739e32a0a01429da",
     "tools/engine-observer/main_test.go": "9aa044a32f431b52fd57d702fee631a2f7195092bb81677fe46d84978ae6b249",
     "tools/engine-observer/llwr_suffix_test.go": "85276ac87ccb538c5e602b2e108fd9125a2cb9ff96691c3803b039fcb3d2258b",
     "tools/engine-observer/llwr_history_fixture_test.go": "e88f2a1937afb42a98b95d728d45bb12c8b47651c0ea4f33b41cd96a7d220c56",
     "tools/engine-observer/llwr_competing_prefix_test.go": "f432543ffcb5f2a7f6a5c6ad80bba6a1184c9b993dd4f5069b58ad3859fb6383",
     "tools/engine-observer/consensus_time_test.go": "7eefbf9777d4fc278f09e7e08107e823e9b3906a5ab3048946411b4ff778bc5f",
     "tools/engine-observer/swaps_fixture_test.go": "643d4f8cd13f3e8497e31ca5d72c524fb4bf2e39f46fef33f6747341b58d78bd",
-    "tools/engine-observer/s07_evidence_test.go": "02afd635d6af92ae2274187c58b8df02a6dee1432a87ea7c9b98265f29d791a4",
+    "tools/engine-observer/s07_evidence_test.go": "089967fb61ce4113e2c4d8f89d44c03756fcb9fc97ba1c636c9a7ddf186a0eba",
     "tools/engine-observer/s07_native_test.go": "5c393b5cace4a6648c88bd47580af0090b243c2f5e3e3cda8a55db6566805022",
     "tools/engine-observer/s07_terminal_native_test.go": "0e53d01a51bb7a995f17111b7f38211ed6c8a85ae5d502e726831cf6a9996d97",
     "tools/engine-observer/s08_rotation_test.go": "dd154b7be6bbd662595f1374c1e01f7ebd12c32c615d68619d26a37f39b9902d",
@@ -37,10 +37,10 @@
     "tools/engine-observer/view_control_fixture_test.go": "3fbe3b48450e6d4b8d15ab34fd0e70277f90bbb03369e8f642f2c6a24f8b2dc0",
     "tools/engine-observer/view_receipt_fixture_test.go": "aeb2cbb6983fa098cd8a2c8c15ef4545a5d6b3a206be435b14abe8f7e351cd71",
     "tools/engine-observer/b10_lifetime_test.go": "41764ad62c6023e6d08f9673eb7d90c23338e258f47c53a62744cacb668ec61f",
-    "tools/engine-observer/b10_retained_test.go": "6898261e1e80c8f4ed41d39011e060141af35ccd2507bd98d7ad76e9a88c9110",
+    "tools/engine-observer/b10_retained_test.go": "0f0d1914f7bc02d5afafe3473c4ff7182633586548c86a8993ffeb27519693ef",
     "tools/engine-observer/b10_admission_test.go": "72212c9730020f9a731a1ca3921fdeb7fba0c1e2afce22b3892807a8ad947ba0"
   },
-  "binary_sha256": "63d039e2be9cfd43e135f787b828222349f4476fb282aa3a9f1ae24dd1983c19",
+  "binary_sha256": "d24f6d2a8c8e87a312d68303f95e66fc92fdb51e37ca36f8ebfaff32067cf650",
   "build_flags": [
     "-p",
     "2",

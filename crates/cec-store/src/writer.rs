@@ -697,6 +697,8 @@ struct Inner {
     p7_selection_after_database: bool,
     #[cfg(feature = "local-fault-tests")]
     retained_selection_after_database: bool,
+    #[cfg(feature = "local-fault-tests")]
+    retained_space_unavailable: bool,
 }
 /// A cloneable committed ledger is the only snapshot exposed; neither the raw
 /// database nor mutable local reservation state can escape the serialized writer.
@@ -2733,6 +2735,12 @@ impl Inner {
         if self.failed {
             return Err(StoreError::SigningHalted);
         }
+        #[cfg(feature = "local-fault-tests")]
+        if self.retained_space_unavailable {
+            // Exercise the same owning refusal before even constructing an
+            // unselected candidate. Cached completed replies bypass persist.
+            self.check_retained_storage(&self.state, None)?;
+        }
         self.check_effect_event_clock(&event)?;
         if let Event::OperationalExtension {
             permit,
@@ -3180,6 +3188,8 @@ impl DurableWriter {
                 p7_selection_after_database: false,
                 #[cfg(feature = "local-fault-tests")]
                 retained_selection_after_database: false,
+                #[cfg(feature = "local-fault-tests")]
+                retained_space_unavailable: false,
             }),
             crypto,
             metrics,
@@ -3454,6 +3464,8 @@ impl DurableWriter {
                 p7_selection_after_database: false,
                 #[cfg(feature = "local-fault-tests")]
                 retained_selection_after_database: false,
+                #[cfg(feature = "local-fault-tests")]
+                retained_space_unavailable: false,
             }),
             crypto,
             metrics,
@@ -3481,6 +3493,7 @@ impl DurableWriter {
             return Err(StoreError::HistoryUnavailable);
         }
         let mut store = Store::open_existing(&database)?;
+        financial_handover::prepare_retained_audit(&store, &genesis, resources)?;
         let audit_path = directory.join(format!(
             "retained-audit-{}-{}",
             std::process::id(),
@@ -3598,6 +3611,8 @@ impl DurableWriter {
                 p7_selection_after_database: false,
                 #[cfg(feature = "local-fault-tests")]
                 retained_selection_after_database: false,
+                #[cfg(feature = "local-fault-tests")]
+                retained_space_unavailable: false,
             }),
             crypto,
             metrics,
@@ -3616,6 +3631,18 @@ impl DurableWriter {
     }
     pub fn performance_metrics(&self) -> serde_json::Value {
         self.metrics.as_json()
+    }
+    /// Transient test-only free-space observation. It changes no selected
+    /// resource limit, duty, profile, clock, reservation or signing history.
+    /// Clearing it merely resumes the ordinary fresh owning checks.
+    #[cfg(feature = "local-fault-tests")]
+    pub fn test_set_retained_space_unavailable(&self, unavailable: bool) -> Result<(), StoreError> {
+        let mut g = self.lock()?;
+        if g.failed || !g.state.ledger.descriptor().dpos_b10_retained_local() {
+            return Err(StoreError::Configuration);
+        }
+        g.retained_space_unavailable = unavailable;
+        Ok(())
     }
     /// The A1 native fixture's one owning durable DB/Guard ambiguity hook.
     #[cfg(feature = "local-fault-tests")]
@@ -4605,6 +4632,16 @@ impl DurableWriter {
             }
             self.lock()?.replay_halt(&self.crypto, evidence)?;
             unreachable!();
+        }
+        {
+            let g = self.lock()?;
+            if g.state.ledger.descriptor().dpos_b10_retained_local() {
+                if g.state.ledger.state_hash() != snapshot.state_hash() {
+                    return Err(StoreError::Busy);
+                }
+                g.check_retained_storage(&g.state, None)?;
+                g.install_retained_publication_budget()?;
+            }
         }
         let prepared = match native_input {
             Some(input) => {

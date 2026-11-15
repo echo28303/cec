@@ -73,6 +73,7 @@ impl State {
     pub(super) fn validate_retained_selection(&self) -> Result<()> {
         if !self.config.retained_history() {
             return if self.retained_blocks.is_none()
+                && self.retained_authority.is_none()
                 && self.retained_selected_end == 0
                 && self.retained_selected_generation == 0
                 && self.retained_selected_segment.is_none()
@@ -85,6 +86,15 @@ impl State {
             };
         }
         let history = self.retained_blocks.as_ref().ok_or(Reject::State)?;
+        let authority = self.retained_authority.as_ref().ok_or(Reject::State)?;
+        if self.history.len() > 2 {
+            return Err(Reject::State);
+        }
+        for (height, powers) in &self.history {
+            if authority.floor(*height)?.as_ref() != Some(&(*height, powers.clone())) {
+                return Err(Reject::State);
+            }
+        }
         if self.blocks.len() > 2
             || self.height > self.retained_selected_end
             || (self.height >= self.config.initial_height

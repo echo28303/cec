@@ -48,6 +48,19 @@ pub(super) struct EconomicPortion {
 }
 
 impl State {
+    pub(super) fn economic_prepare_origins(
+        &self,
+        book: &mut monetary::MonetaryBook,
+        metadata: &Metadata,
+    ) -> Result<()> {
+        if book.retained_enabled() {
+            for portion in self.economic_portions(metadata)? {
+                book.promote_retained(portion.origin)?;
+            }
+            book.sync_retained()?;
+        }
+        Ok(())
+    }
     /// Read-only COMPONENT inspection of an actually emitted move, not an
     /// admission/authorization bypass or a forecast of its effective result.
     #[cfg(feature = "local-fault-tests")]
@@ -227,6 +240,7 @@ impl State {
     ) -> Result<T> {
         let mut book = self.monetary.clone().ok_or(Reject::State)?;
         let result = change(self, &mut book)?;
+        book.sync_retained()?;
         book.validate()?;
         self.check_monetary_capacity(&book)?;
         let mut accounts = self.pools.clone();
@@ -351,6 +365,13 @@ impl State {
         kind: monetary::BranchKind,
     ) -> Result<Units> {
         let portions = self.economic_portions(metadata)?;
+        if book.retained_enabled() {
+            // Charge/materialize the exact selected origins before changing
+            // their branches. Old roots and ownership remain selected on error.
+            for portion in &portions {
+                book.promote_retained(portion.origin)?;
+            }
+        }
         let mut assets = Units::ZERO;
         for portion in portions {
             let (source, branch) =
@@ -893,12 +914,28 @@ impl State {
         let value = paid.checked_add(debit.carry)?;
         match debit.kind {
             EconomicDebitKind::ReserveBranches { count } => {
-                if count == 0
+                if (count == 0 && !self.config.retained_history())
                     || value != Units::ZERO
                     || debit.input_units != Units::ZERO
                     || debit.second_nullifier.is_some()
                 {
                     return Err(Reject::State);
+                }
+                if self.config.retained_history() {
+                    if let Some(request) = self.requests.get(&debit.nullifier) {
+                        if request.statement != debit.statement
+                            || request.requested_height != debit.height
+                            || request.pending.pool != debit.pool
+                            || request.pending.role != debit.role
+                        {
+                            return Err(Reject::Context);
+                        }
+                        if !matches!(request.mode, scheduler::RequestMode::Reserve { .. }) {
+                            self.economic_prepare_origins(book, &request.pending)?;
+                        }
+                    } else if count == 0 {
+                        return Err(Reject::Context);
+                    }
                 }
                 book.reserve_branches(count as usize)?;
                 return Ok(());
@@ -1351,24 +1388,36 @@ impl State {
         Ok(sum)
     }
 
-    pub(super) fn economic_branch<'a>(
+    pub(super) fn economic_branch(
         &self,
-        book: &'a monetary::MonetaryBook,
+        book: &monetary::MonetaryBook,
         portion: &EconomicPortion,
         pool: Id,
         role: Role,
-    ) -> Result<(Id, &'a monetary::Branch)> {
+    ) -> Result<(Id, monetary::Branch)> {
         let mut branches = book.branches.iter().filter(|(_, branch)| {
             branch.origin == portion.origin
                 && branch.domain == portion.domain
                 && branch.pool == pool
                 && branch.kind == monetary::BranchKind::Bonded(role)
         });
-        let (id, branch) = branches.next().ok_or(Reject::Context)?;
+        let Some((id, branch)) = branches.next() else {
+            let branch = book
+                .retained_branch(portion.origin)?
+                .ok_or(Reject::Context)?;
+            if branch.origin != portion.origin
+                || branch.domain != portion.domain
+                || branch.pool != pool
+                || branch.kind != monetary::BranchKind::Bonded(role)
+            {
+                return Err(Reject::Context);
+            }
+            return Ok((portion.origin, branch));
+        };
         if branches.next().is_some() {
             return Err(Reject::State);
         }
-        Ok((*id, branch))
+        Ok((*id, branch.clone()))
     }
 
     /// Match immutable accepted history while permitting a freshly reduced
@@ -1432,6 +1481,16 @@ impl State {
     }
 
     pub(super) fn monetary_limits(&self) -> Result<monetary::Limits> {
+        if self.config.retained_history() {
+            let limits = retained_work::Limits::selected();
+            return Ok(monetary::Limits {
+                pools: MAX_LIVE_POOLS,
+                origins: limits.complex_origins,
+                branches: limits.branches,
+                events: limits.events,
+                liabilities: limits.liabilities,
+            });
+        }
         // A removal must not shrink the retained book's immutable decode limits.
         // The original selected population bounds every lifetime reward row.
         let selected = if self.config.live_registry() {
@@ -1490,6 +1549,23 @@ impl State {
                 },
             )?;
         }
+        if self.config.retained_history() {
+            let limits = retained_work::Limits::selected();
+            book.enable_retained(monetary_retained::RetainedBook::open(
+                &self
+                    .retained_directory()
+                    .ok_or(Reject::Context)?
+                    .join("monetary"),
+                Self::retained_store_identity(&self.genesis, self.config),
+                Self::retained_page_context(&self.genesis, self.config),
+                self.binding,
+                monetary_population::Limits {
+                    max_buckets: limits.weight_classes,
+                    max_count_queries: limits.hamilton_queries,
+                },
+            )?)?;
+            book.begin_retained_candidate();
+        }
         Ok(book)
     }
 
@@ -1511,6 +1587,11 @@ impl State {
     pub(super) fn economic_portions(&self, m: &Metadata) -> Result<Vec<EconomicPortion>> {
         let mut portions = Vec::new();
         self.visit_economic_portions(m, &mut |portion| {
+            if self.config.retained_history()
+                && portions.len() >= retained_work::Limits::selected().complex_origins
+            {
+                return Err(Reject::Bounds);
+            }
             portions.push(portion);
             Ok(())
         })?;
