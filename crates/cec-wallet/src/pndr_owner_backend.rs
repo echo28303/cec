@@ -7264,6 +7264,426 @@ fn receiving_actor_refuses_original_continuation_and_financial_commands() {
     }
 }
 
+/// Restore only the exact bounded completed Discovery DATA consumed by execute.
+/// No private view, current head, grant, or command identity is retained here.
+fn retain_discovery_response(
+    last_discovery: &mut Option<(u16, u16)>,
+    quiescent: bool,
+    command: &TypedRuntimeCommand,
+    response: &RuntimeResponse,
+) -> bool {
+    if !quiescent || last_discovery.is_some() {
+        return false;
+    }
+    let TypedRuntimeCommand::ContactPayment {
+        operation: operation @ Command::Discover {
+            limit: api::MAX_ACTIVITY,
+        },
+    } = command
+    else {
+        return false;
+    };
+    let Some(
+        discovery @ Response::Discovery {
+            new_requests,
+            new_payments,
+        },
+    ) = response.contact_payment.as_ref()
+    else {
+        return false;
+    };
+    if !discovery.valid_for(operation) || response.private_control_delivery.is_some() {
+        return false;
+    }
+    // Follow the existing exact-response check: unrelated optional projections
+    // and refusals cannot silently become a successful Discovery completion.
+    let mut expected = RuntimeResponse::new(ResponseStatus::Observed);
+    expected.contact_payment = Some(discovery.clone());
+    let Ok(actual) = serde_json::to_vec(response) else {
+        return false;
+    };
+    if Some(actual) != serde_json::to_vec(&expected).ok() {
+        return false;
+    }
+    *last_discovery = Some((*new_requests, *new_payments));
+    true
+}
+
+#[cfg(test)]
+mod discovery_reply_tests {
+    use super::*;
+    use crate::{
+        interactive_authority::{InteractiveAuthority, WireAuthorization},
+        runtime_actor::RuntimeActor,
+        runtime_ipc::{self, UnixServer},
+    };
+    use std::{
+        fs,
+        os::unix::fs::DirBuilderExt,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc::{self, Receiver, SyncSender},
+        },
+        thread,
+        time::{Duration, SystemTime, UNIX_EPOCH},
+    };
+
+    fn discover(limit: u16) -> TypedRuntimeCommand {
+        TypedRuntimeCommand::ContactPayment {
+            operation: Command::Discover { limit },
+        }
+    }
+    fn completed() -> RuntimeResponse {
+        let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+        response.contact_payment = Some(Response::Discovery {
+            new_requests: 1,
+            new_payments: 2,
+        });
+        response
+    }
+
+    #[test]
+    fn undelivered_discovery_requires_exact_completion_and_quiescent_empty_slot() {
+        let command = discover(api::MAX_ACTIVITY);
+        let response = completed();
+        let mut slot = None;
+        assert!(!retain_discovery_response(
+            &mut slot, false, &command, &response
+        ));
+        assert!(!retain_discovery_response(
+            &mut slot,
+            true,
+            &discover(1),
+            &response
+        ));
+        assert!(!retain_discovery_response(
+            &mut slot,
+            true,
+            &TypedRuntimeCommand::Status,
+            &response
+        ));
+        for status in [
+            ResponseStatus::Accepted,
+            ResponseStatus::Refused,
+            ResponseStatus::Unknown,
+        ] {
+            let mut changed = response.clone();
+            changed.status = status;
+            assert!(!retain_discovery_response(
+                &mut slot, true, &command, &changed
+            ));
+        }
+        let mut changed = response.clone();
+        changed.error_code = Some(ResponseCode::AuthorityGuarded);
+        assert!(!retain_discovery_response(
+            &mut slot, true, &command, &changed
+        ));
+        changed = response.clone();
+        changed.command_id = Some("11".repeat(16));
+        assert!(!retain_discovery_response(
+            &mut slot, true, &command, &changed
+        ));
+        changed = response.clone();
+        changed.swap = Some(serde_json::json!({}));
+        assert!(!retain_discovery_response(
+            &mut slot, true, &command, &changed
+        ));
+        changed = response.clone();
+        changed.contact_payment = Some(Response::Discovery {
+            new_requests: api::MAX_ACTIVITY + 1,
+            new_payments: 0,
+        });
+        assert!(!retain_discovery_response(
+            &mut slot, true, &command, &changed
+        ));
+        assert!(slot.is_none());
+        assert!(retain_discovery_response(
+            &mut slot, true, &command, &response
+        ));
+        assert_eq!(slot, Some((1, 2)));
+        assert!(!retain_discovery_response(
+            &mut slot, true, &command, &response
+        ));
+        assert_eq!(slot, Some((1, 2)));
+    }
+
+    struct ManagedDiscovery {
+        gate: Option<Arc<InteractiveAuthority>>,
+        retain_generic: bool,
+        wire: Option<WireAuthorization>,
+        completed: Option<(u16, u16)>,
+        hold: Option<(SyncSender<()>, Receiver<()>)>,
+        restored: SyncSender<()>,
+        calls: Arc<AtomicUsize>,
+        passes: Arc<AtomicUsize>,
+    }
+    impl Backend for ManagedDiscovery {
+        type ProofJob = ();
+        type NetworkJob = ();
+        type ProofResult = ();
+        type NetworkResult = ();
+        fn authorization_gate(&self) -> Option<Arc<InteractiveAuthority>> {
+            self.gate.clone()
+        }
+        fn retain_late_observations(&self) -> bool {
+            self.retain_generic
+        }
+        fn set_authorization(&mut self, wire: Option<WireAuthorization>) {
+            self.wire = wire;
+        }
+        fn execute(
+            &mut self,
+            request: RuntimeRequest,
+        ) -> std::result::Result<RuntimeResponse, ActorError> {
+            if self.gate.as_ref().is_some_and(|gate| {
+                gate.admit_runtime(self.wire.as_ref(), &request.command)
+                    .is_err()
+            }) {
+                return Ok(RuntimeResponse::refused(ResponseCode::AuthorityGuarded));
+            }
+            assert!(matches!(
+                request.command,
+                TypedRuntimeCommand::ContactPayment {
+                    operation: Command::Discover {
+                        limit: api::MAX_ACTIVITY
+                    }
+                }
+            ));
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some((new_requests, new_payments)) = self.completed.take() {
+                if let Some((entered, release)) = self.hold.take() {
+                    entered.send(()).unwrap();
+                    release.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+                response.contact_payment = Some(Response::Discovery {
+                    new_requests,
+                    new_payments,
+                });
+                Ok(response)
+            } else {
+                self.passes.fetch_add(1, Ordering::SeqCst);
+                Ok(RuntimeResponse::new(ResponseStatus::Accepted))
+            }
+        }
+        fn retain_undelivered_response(
+            &mut self,
+            command: &TypedRuntimeCommand,
+            response: &RuntimeResponse,
+        ) {
+            // Exercise the production exact-DTO restoration. The actor's
+            // generic late-observation cache stays disabled for this backend.
+            if retain_discovery_response(&mut self.completed, true, command, response) {
+                self.restored.send(()).unwrap();
+            }
+        }
+        fn select_work(
+            &mut self,
+            _: Pool,
+        ) -> std::result::Result<Option<WorkJob<(), ()>>, ActorError> {
+            Ok(None)
+        }
+        fn prove(_: ()) -> std::result::Result<(), WorkerError> {
+            Ok(())
+        }
+        fn network(_: ()) -> std::result::Result<(), WorkerError> {
+            Ok(())
+        }
+        fn apply_result(
+            &mut self,
+            _: JobTicket,
+            _: WorkerResult<(), ()>,
+        ) -> std::result::Result<Apply, ActorError> {
+            Ok(Apply::Applied)
+        }
+        fn defer(&mut self, _: JobTicket, _: DeferReason) -> std::result::Result<(), ActorError> {
+            Ok(())
+        }
+        fn cancel_all_durable(&mut self, _: DeferReason) -> std::result::Result<(), ActorError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn managed_discovery_timeout_retains_completion_for_fresh_grant_once_through_real_ipc() {
+        let root = std::env::temp_dir().join(format!(
+            "cec-managed-discovery-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let socket = root.join("a.sock");
+        let delayed_socket = root.join("b.sock");
+        let gate = InteractiveAuthority::new([31; 32], true, [32; 32]).unwrap();
+        let session = gate
+            .open_session_if(&gate.authentication_stamp().unwrap())
+            .unwrap();
+        let command = discover(api::MAX_ACTIVITY);
+        let approve = || {
+            gate.approve_ordinary(&session, &gate.preview_runtime(&session, &command).unwrap())
+                .unwrap()
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let passes = Arc::new(AtomicUsize::new(0));
+        let (entered, entering) = mpsc::sync_channel(1);
+        let (release, held) = mpsc::sync_channel(1);
+        let (restored, retained) = mpsc::sync_channel(1);
+        let actor = RuntimeActor::start(
+            &socket,
+            ManagedDiscovery {
+                gate: Some(gate.clone()),
+                retain_generic: false,
+                wire: None,
+                completed: Some((1, 2)),
+                hold: Some((entered, held)),
+                restored,
+                calls: calls.clone(),
+                passes: passes.clone(),
+            },
+        )
+        .unwrap();
+        let proxy = UnixServer::bind_authorized_reply_test(
+            &delayed_socket,
+            actor.channels(),
+            gate.clone(),
+            Duration::from_millis(40),
+        )
+        .unwrap();
+        let refused = runtime_ipc::call(&socket, command.clone()).unwrap();
+        assert!(refused.error_code == Some(ResponseCode::AuthorityGuarded));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let original_wire = approve();
+        let delayed_wire = original_wire.clone();
+        let delayed_command = command.clone();
+        let caller = thread::spawn(move || {
+            runtime_ipc::call_authorized_guarded(
+                &delayed_socket,
+                delayed_command,
+                &delayed_wire,
+                || Ok(()),
+            )
+            .unwrap()
+        });
+        entering.recv_timeout(Duration::from_secs(5)).unwrap();
+        let unknown = caller.join().unwrap();
+        assert!(unknown.status == ResponseStatus::Unknown);
+        assert!(unknown.error_code == Some(ResponseCode::QueryCommand));
+        // Join the proxy workers before releasing execute, so the timed-out
+        // actor receiver is certainly gone rather than racing socket teardown.
+        drop(proxy);
+        release.send(()).unwrap();
+        retained.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(passes.load(Ordering::SeqCst), 0);
+        // A lost reply does not renew the original consumed ordinary grant.
+        let reused =
+            runtime_ipc::call_authorized_guarded(&socket, command.clone(), &original_wire, || {
+                Ok(())
+            })
+            .unwrap();
+        assert!(reused.error_code == Some(ResponseCode::AuthorityGuarded));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let observed =
+            runtime_ipc::call_authorized_guarded(&socket, command.clone(), &approve(), || Ok(()))
+                .unwrap();
+        assert!(observed.status == ResponseStatus::Observed);
+        assert!(matches!(
+            observed.contact_payment,
+            Some(Response::Discovery {
+                new_requests: 1,
+                new_payments: 2
+            })
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(passes.load(Ordering::SeqCst), 0);
+        let next =
+            runtime_ipc::call_authorized_guarded(&socket, command.clone(), &approve(), || Ok(()))
+                .unwrap();
+        assert!(next.status == ResponseStatus::Accepted);
+        assert_eq!(passes.load(Ordering::SeqCst), 1);
+        assert!(actor.shutdown().unwrap().result.is_ok());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unmanaged_discovery_timeout_has_one_generic_completion_without_backend_duplicate() {
+        let root = std::env::temp_dir().join(format!(
+            "cec-unmanaged-discovery-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let socket = root.join("a.sock");
+        let delayed_socket = root.join("b.sock");
+        let command = discover(api::MAX_ACTIVITY);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let passes = Arc::new(AtomicUsize::new(0));
+        let (entered, entering) = mpsc::sync_channel(1);
+        let (release, held) = mpsc::sync_channel(1);
+        let (restored, retained) = mpsc::sync_channel(1);
+        let actor = RuntimeActor::start(
+            &socket,
+            ManagedDiscovery {
+                gate: None,
+                retain_generic: true,
+                wire: None,
+                completed: Some((1, 2)),
+                hold: Some((entered, held)),
+                restored,
+                calls: calls.clone(),
+                passes: passes.clone(),
+            },
+        )
+        .unwrap();
+        let proxy = UnixServer::bind_reply_test(
+            &delayed_socket,
+            actor.channels(),
+            Duration::from_millis(40),
+        )
+        .unwrap();
+        let delayed_command = command.clone();
+        let caller =
+            thread::spawn(move || runtime_ipc::call(&delayed_socket, delayed_command).unwrap());
+        entering.recv_timeout(Duration::from_secs(5)).unwrap();
+        let unknown = caller.join().unwrap();
+        assert!(unknown.status == ResponseStatus::Unknown);
+        assert!(unknown.error_code == Some(ResponseCode::QueryCommand));
+        drop(proxy);
+        release.send(()).unwrap();
+        let observed = runtime_ipc::call(&socket, command.clone()).unwrap();
+        assert!(observed.status == ResponseStatus::Observed);
+        assert!(matches!(
+            observed.contact_payment,
+            Some(Response::Discovery {
+                new_requests: 1,
+                new_payments: 2,
+            })
+        ));
+        // Generic delivery skips execute and consumes the sole completed result.
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(passes.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            retained.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        let next = runtime_ipc::call(&socket, command).unwrap();
+        assert!(next.status == ResponseStatus::Accepted);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(passes.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            retained.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        assert!(actor.shutdown().unwrap().result.is_ok());
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
 impl Backend for PndrOwnerBackend {
     fn informational_abort_reply_parent(&self) -> Option<crate::runtime_ipc::AbortReplyParent> {
         selected_abort_reply_parent(
@@ -7523,6 +7943,14 @@ impl Backend for PndrOwnerBackend {
             }
             _ => {}
         }
+    }
+    fn retain_undelivered_response(
+        &mut self,
+        command: &TypedRuntimeCommand,
+        response: &RuntimeResponse,
+    ) {
+        let quiescent = self.retain_late_observations();
+        retain_discovery_response(&mut self.last_discovery, quiescent, command, response);
     }
     fn select_work(
         &mut self,

@@ -10,6 +10,7 @@ import hashlib
 
 CEC = '00' * 32
 ACTORS = ('alice', 'bob', 'carol')
+OWNER_HANDLES = ('p', 'q', 'r')  # Maintained native snapshot writer's owner ordinals.
 
 
 def need(value, code):
@@ -66,7 +67,7 @@ def verify_native(replay, initial_snapshots, final_snapshots, journey, selection
          and amount(replay['spent_count']) == 6, 'EXACT_DISTINCT_CONSUMPTIONS')
     need(len(initial_snapshots) == len(final_snapshots) == 3, 'THREE_OWNER_SNAPSHOTS')
     for snapshots in (initial_snapshots, final_snapshots):
-        need([s['owner'] for s in snapshots] == list(ACTORS), 'OWNER_ORDER')
+        need([s['owner'] for s in snapshots] == list(OWNER_HANDLES), 'OWNER_ORDER')
         need(len({(s['height'], s['state_hash'], s['tree_root'], s['tree_size'])
                   for s in snapshots}) == 1, 'SHARED_OWNER_CUT')
     need(all(s['height'] == cut and s['state_hash'] == replay['state_hash_hex']
@@ -406,7 +407,7 @@ def _self_test():
         supplies = dict(tokens=[], records_sha256=h(80), native=dict(genesis_issued='195000000000000',
                         future_issued='0', burned='0', eligible_rewards='0', precision=0))
         def snapshot(actor, notes, value, final):
-            return dict(owner=actor, height=10 if final else 1, state_hash=h(81), tree_root=h(82),
+            return dict(owner=OWNER_HANDLES[ACTORS.index(actor)], height=10 if final else 1, state_hash=h(81), tree_root=h(82),
                         tree_size=10 if final else 3, payment_count=4 if final else 0,
                         balances={CEC: str(value)}, notes=copy.deepcopy(notes), supplies=copy.deepcopy(supplies), fee_holding='0')
         initial = [snapshot('alice', [alice], 1000, False), snapshot('bob', [], 0, False),
@@ -446,6 +447,13 @@ def _self_test():
             result = verify_native(*native_fixture())
             self.assertEqual(result['final_balances'], dict(alice=1039, bob=1, carol=26))
             self.assertEqual(result['explicit_cec_fees'], 4)
+
+        def test_native_writer_owner_handles_are_exact_and_ordered(self):
+            for wrong in (['alice','bob','carol'],['q','p','r']):
+                args=copy.deepcopy(native_fixture())
+                for row,owner in zip(args[2],wrong):row['owner']=owner
+                with self.subTest(owners=wrong),self.assertRaisesRegex(RuntimeError,'OWNER_ORDER'):
+                    verify_native(*args)
 
         def test_crossed_input_intake_fee_and_zero_bob_refuse(self):
             for change in range(6):

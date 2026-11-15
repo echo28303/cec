@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import base64
 import concurrent.futures
+import errno
+import fcntl
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -13,6 +15,8 @@ import os
 from pathlib import Path
 import re
 import signal
+import socket
+import stat
 import subprocess
 import threading
 import time
@@ -63,6 +67,35 @@ native.history_helpers.base = base
 need, read, save, exact, sha, private_dir = base.need, base.read, base.save, base.exact, base.sha, base.private_dir
 RUNTIME, WORKERS = native.RUNTIME, native.WORKERS
 ROLES, DEVICES, CEC, TOKEN = native.ROLES, native.DEVICES, native.CEC, native.TOKEN
+
+
+def remove_stopped_owner_endpoints():
+    """After owned actors stop, remove only their refused, unchanged sockets."""
+    removed=[]
+    for device in DEVICES:
+        directory=ROOT/'w'/device/'account'
+        if not directory.exists(): continue
+        need(directory.resolve()==directory,'S09_OWNER_ENDPOINT_PARENT')
+        fd=os.open(directory,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:
+            for name in ('owner.sock','owner.sock.control'):
+                try: before=os.stat(name,dir_fd=fd,follow_symlinks=False)
+                except FileNotFoundError: continue
+                need(stat.S_ISSOCK(before.st_mode) and before.st_uid==os.geteuid()
+                     and stat.S_IMODE(before.st_mode)==0o600 and before.st_nlink==1,
+                     'S09_OWNER_ENDPOINT_NOT_OWNED_SOCKET')
+                with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as probe:
+                    probe.settimeout(.5)
+                    result=probe.connect_ex(f'/proc/self/fd/{fd}/{name}')
+                need(result==errno.ECONNREFUSED,'S09_LIVE_OWNER_ENDPOINT_PRESERVED')
+                after=os.stat(name,dir_fd=fd,follow_symlinks=False)
+                need((after.st_dev,after.st_ino,after.st_ctime_ns)==
+                     (before.st_dev,before.st_ino,before.st_ctime_ns), 'S09_OWNER_ENDPOINT_CHANGED')
+                os.unlink(name,dir_fd=fd)
+                removed.append(dict(owner=device,name=name,device=before.st_dev,inode=before.st_ino,
+                    mode=0o600,uid=before.st_uid,connection_errno=result))
+        finally: os.close(fd)
+    return removed
 
 
 def default_plan():
@@ -219,12 +252,16 @@ def prepare(args):
 class Journey(native.Journey):
     financial_ready = readiness.Journey.financial_ready
 
-    def __init__(self,resume=False,application_selection=None,application_selection_sha256=None,service_restore_id=None,resume_bootstrap=False,finalize=False):
+    def __init__(self,resume=False,application_selection=None,application_selection_sha256=None,service_restore_id=None,resume_bootstrap=False,finalize=False,additional_runs_authority=None):
         self.resuming = resume
         self.finalizing = finalize
         self.resuming_bootstrap = resume_bootstrap
         self.service_restore_id = service_restore_id
         self.service_restore_completed = False
+        self.additional_runs_authority = additional_runs_authority
+        self.application_selection_sha256 = application_selection_sha256
+        need(additional_runs_authority is None or (resume and finalize and not resume_bootstrap),
+             'S09_ADDITIONAL_RUNS_FINAL_OBSERVATION_ONLY')
         self.plan = policy(ROOT/'reviewed-plan.json')
         artifacts = module('s09_running_artifacts',C/'scripts/cec_artifacts.py')
         store = artifacts.Store(create=False)
@@ -326,8 +363,11 @@ class Journey(native.Journey):
                  and original['boot_id']==Path('/proc/sys/kernel/random/boot_id').read_text().strip()
                  and original['budget_seconds']==self.plan['controller_seconds']
                  and original['cleanup_reserve_seconds']==self.plan['cleanup_reserve_seconds']
-                 and original['deadline_monotonic_ns']==self.application_selection['original_parent_deadline_ns']
-                 and time.monotonic_ns()<original['deadline_monotonic_ns'],
+                 and original['deadline_monotonic_ns']==self.application_selection['original_parent_deadline_ns'],
+                 'S09_ORIGINAL_PARENT_EXPIRED_OR_CHANGED')
+            self.original_parent_deadline_ns = original['deadline_monotonic_ns']
+            extra = getattr(self,'additional_runs_authority',None)
+            need(extra is not None or time.monotonic_ns()<original['deadline_monotonic_ns'],
                  'S09_ORIGINAL_PARENT_EXPIRED_OR_CHANGED')
             if getattr(self,'resuming_bootstrap',False) or getattr(self,'finalizing',False):
                 need(self.service_restore_id is not None, 'S09_BOOTSTRAP_RESTORE_REQUIRED')
@@ -337,6 +377,8 @@ class Journey(native.Journey):
                           or self.service_restore_id is not None or self.can_reexport_initial_bootstrap()),
                      'S09_APPLICATION_CORRECTION_PRE_SERVICE_BOOTSTRAP_ONLY')
             self.total_deadline_ns = original['deadline_monotonic_ns']
+            if extra is not None:
+                self.enroll_additional_observation(parent,original)
         else:
             need(not os.path.lexists(parent), 'S09_ORIGINAL_PARENT_ALREADY_ENROLLED')
             started = time.monotonic_ns()
@@ -366,15 +408,81 @@ class Journey(native.Journey):
 
         if getattr(self,'finalizing',False):
             remaining=(self.total_deadline_ns-time.monotonic_ns())/1e9
-            need(remaining>1800,'S09_FINALIZE_REMAINDER_DOES_NOT_FIT')
+            additional = getattr(self,'additional_runs_authority',None) is not None
+            selected_seconds = 2700 if additional else 1800
+            need(remaining>selected_seconds-1,'S09_FINALIZE_REMAINDER_DOES_NOT_FIT')
             save(ROOT/f'finalize-plan-{self.service_restore_id}.json',dict(
-                schema='cec-swaps-s09-final-only-plan-v1',selected_seconds=1800,
-                final_verification_seconds=900,cleanup_seconds=900,
-                original_deadline_monotonic_ns=self.total_deadline_ns,
+                schema='cec-swaps-s09-final-only-plan-v1',selected_seconds=selected_seconds,
+                final_verification_seconds=selected_seconds-900,cleanup_seconds=900,
+                original_deadline_monotonic_ns=getattr(self,'original_parent_deadline_ns',self.total_deadline_ns),
+                observation_deadline_monotonic_ns=self.total_deadline_ns,
                 priced_monotonic_ns=time.monotonic_ns(),remaining_seconds=remaining,
                 native_transactions=self.finalize_transactions,scope='OBSERVATION_AND_ACCOUNTING_ONLY'))
 
-    def finalize_original_files(self,native_records):
+    def enroll_additional_observation(self,parent,original):
+        # These are the owner's separately bounded allowances, never a rewrite of
+        # the expired original parent, Terms, clock origin or service grants.
+        path=Path(self.additional_runs_authority)
+        need(self.finalizing and self.service_restore_id is not None
+             and path in (ROOT/'additional-finalization-authority.json',ROOT/'additional-finalization-extension-authority.json')
+             and path.is_file() and not path.is_symlink(), 'S09_ADDITIONAL_RUNS_EXACT_AUTHORITY')
+        provenance=self.run._swaps_s09_application_selection['build']['provenance']
+        digest=sha(path); authority=read(path); now=time.monotonic_ns()
+        extension=path.name=='additional-finalization-extension-authority.json'
+        first,maximum,horizon=(3,3,10800) if extension else (1,2,7200)
+        schema=('cec-swaps-s09-three-extension-runs-v1' if extension else 'cec-swaps-s09-two-additional-runs-v1')
+        if extension:
+            initial=ROOT/'additional-finalization-authority.json'
+            need(authority.get('initial_authority_sha256')==sha(initial)
+                 and authority.get('authorization_extension_sha256')==sha(ROOT/'additional-finalization-extension-authorization.json')
+                 and authority.get('initial_attempts_sha256')=={
+                     str(n):sha(ROOT/f'additional-finalization-attempt-{n}.json') for n in (1,2)}
+                 and all(read(ROOT/f'additional-finalization-attempt-{n}.json').get('authority_sha256')==sha(initial)
+                         for n in (1,2)), 'S09_EXTENSION_REQUIRES_INITIAL_TWO_ATTEMPTS')
+        need(provenance.get('additional_finalization_authority_sha256')==digest
+             and authority.get('schema')==schema
+             and authority.get('root')==str(ROOT)
+             and authority.get('boot_id')==original['boot_id']
+             and authority.get('original_parent_sha256')==sha(parent)
+             and authority.get('original_runtime_sha256')==sha(ROOT/'runtime.json')
+             and authority.get('native_manifest_sha256')==sha(ROOT/'native/manifest.json')
+             and authority.get('maximum_runs')==maximum
+             and authority.get('run_seconds')==2700 and authority.get('cleanup_seconds')==900
+             and authority.get('scope')=='FOUR_ORIGINAL_EFFECTS_OBSERVATION_ONLY'
+             and type(authority.get('issued_monotonic_ns')) is int
+             and type(authority.get('expires_monotonic_ns')) is int
+             and authority['issued_monotonic_ns']<=now
+             and authority['expires_monotonic_ns']-authority['issued_monotonic_ns']==horizon*10**9
+             and now+2700*10**9<authority['expires_monotonic_ns'],
+             'S09_ADDITIONAL_RUNS_AUTHORITY_BINDING')
+        lock=os.open(ROOT/'additional-finalization.lock',os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+        try:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(lock)
+            raise RuntimeError('S09_ADDITIONAL_RUN_ALREADY_ACTIVE') from None
+        self.additional_run_lock=lock
+        used=[]
+        for attempt in range(first,first+maximum):
+            record=ROOT/f'additional-finalization-attempt-{attempt}.json'
+            if record.exists():
+                value=read(record)
+                need(value.get('authority_sha256')==digest,'S09_ADDITIONAL_RUNS_PRIOR_AUTHORITY')
+                used.append(attempt)
+        need(used==list(range(first,first+len(used))) and len(used)<maximum,
+             'S09_TWO_ADDITIONAL_RUNS_EXHAUSTED' if not extension else 'S09_THREE_EXTENSION_RUNS_EXHAUSTED')
+        self.additional_attempt=first+len(used)
+        self.total_deadline_ns=now+2700*10**9
+        save(ROOT/f'additional-finalization-attempt-{self.additional_attempt}.json',dict(
+            schema='cec-swaps-s09-additional-observation-parent-v1',authority_sha256=digest,
+            attempt=self.additional_attempt,maximum_runs=first+maximum-1,tranche_maximum_runs=maximum,started_monotonic_ns=now,
+            deadline_monotonic_ns=self.total_deadline_ns,budget_seconds=2700,
+            cleanup_reserve_seconds=900,original_parent_sha256=sha(parent),
+            original_deadline_monotonic_ns=original['deadline_monotonic_ns'],
+            application_selection_sha256=getattr(self,'application_selection_sha256',None),
+            service_restore_id=self.service_restore_id,scope=authority['scope']))
+
+    def finalize_original_files(self,native_records,retained_captures=False):
         need(isinstance(native_records,dict) and set(native_records)=={'fund','claim'},
              'S09_FINALIZE_NATIVE_RECORD_SELECTION')
         files={'trade.json','negotiation.json','contacts-result.json','native-context.json',
@@ -388,6 +496,8 @@ class Journey(native.Journey):
                  'S09_FINALIZE_EXACT_NATIVE_RECORD_PATH')
             files.add(relative)
             files.add(f'results/{label}.json')
+            if retained_captures:
+                files.add(f'results/{label}-financial.json')
         for owner,label in ((2,'bootstrap-quote'),(2,'bootstrap-confirm'),(2,'native-fund'),
                             (1,'native-claim'),(1,'onward-quote'),(1,'onward-confirm')):
             relative=f'resident-{owner}/requests/{label}.retained'
@@ -401,7 +511,10 @@ class Journey(native.Journey):
     def check_original_finalization(self):
         provenance=self.run._swaps_s09_application_selection['build']['provenance']
         native_records=provenance.get('original_finalize_native_records')
-        files=self.finalize_original_files(native_records)
+        self.reuse_financial_captures=provenance.get('reuse_original_financial_captures') is True
+        need(not self.reuse_financial_captures or getattr(self,'additional_runs_authority',None) is not None,
+             'S09_RETAINED_FINANCIAL_CAPTURES_REQUIRE_SELECTED_CONTINUATION')
+        files=self.finalize_original_files(native_records,self.reuse_financial_captures)
         expected=provenance.get('original_finalize_files_sha256')
         need(isinstance(expected,dict) and set(expected)==files,'S09_FINALIZE_EXACT_FILE_GRAPH')
         for relative in sorted(files):
@@ -434,6 +547,10 @@ class Journey(native.Journey):
             original=read(ROOT/f'results/{label}.json')['response'].get('swap') or {}
             need((swap.get('trade_id_hex') or original.get('trade_id_hex'))==trade,
                  'S09_FINALIZE_ORIGINAL_TRADE')
+            if self.reuse_financial_captures:
+                capture=read(ROOT/f'results/{label}-financial.json')
+                need(capture['transaction']==transactions[kind] and capture['command_id']==command
+                     and capture['trade_id']==trade,'S09_RETAINED_EXACT_FINANCIAL_CAPTURE')
         ids=[int(p.name[len('retained-services-'):-5]) for p in ROOT.glob('retained-services-*.json')
              if re.fullmatch(r'retained-services-[1-9][0-9]{0,19}\.json',p.name)]
         need(ids and int(self.service_restore_id)==max(ids),'S09_FINALIZE_LATEST_SERVICE_ARCHIVE')
@@ -613,6 +730,8 @@ class Journey(native.Journey):
         self.until(self.height,lambda h:h>target,'S09_SIGNED_SUCCESSOR',seconds=240)
         self.history(target+1)
         self.start_recovery_history(target+1)
+        if name=='snapshot' and getattr(self,'additional_runs_authority',None) is not None:
+            extra['CEC_NAM_PAYMENTS_CONTACT_TRACE']='1'
         return phase(self.capture,self.roles,name,target,**extra)
 
     def current_cut(self):
@@ -714,6 +833,9 @@ class Journey(native.Journey):
         directory = ROOT/f'resident-{n}'
         sequence = 1
         while (directory/'results'/f'{sequence:06}.json').exists(): sequence += 1
+        if getattr(self,'finalizing',False):
+            need(not (directory/'inbox'/f'{sequence:06}.json').exists(),
+                 'S09_PENDING_RESIDENT_INBOX_RECONCILIATION_REQUIRED')
         # Owners inherit the original total parent from the outset. The
         # controller ends new work at its earlier action boundary; the reserved
         # tail remains available for their normal Lock/drain and report.
@@ -784,8 +906,14 @@ class Journey(native.Journey):
         return row['outcome']['result']
 
     def close_resident(self,n,label):
-        self.resident(n,label,'stop')
         state = self.residents[n]
+        if state['future'].done():
+            # A failed start has no live owner to stop. A completed queued Stop
+            # already owns its response/report. Never enqueue another Stop.
+            state['future'].result()
+            del self.residents[n]
+            return
+        self.resident(n,label,'stop')
         state['future'].result(timeout=max(1,(self.total_deadline_ns-time.monotonic_ns())/1e9))
         del self.residents[n]
 
@@ -944,6 +1072,12 @@ class Journey(native.Journey):
             command=command,native_observation=dict(transaction=transaction,status='CHECKPOINTED',last_error=None))))
         self.step('capture-command',CEC_SWAPS_S09_REQUEST=str(request))
 
+    def closure_path(self,name):
+        path=Path(name)
+        if hasattr(self,'additional_attempt'):
+            path=path.with_name(path.stem+'-additional-'+str(self.additional_attempt)+path.suffix)
+        return ROOT/path
+
     def execute(self):
         offline = read(ROOT/'offline-validation.json')
         need(offline['status']=='PASS' and offline['actual_epoch_blocks']==5
@@ -1064,9 +1198,12 @@ class Journey(native.Journey):
                  and observed.get('native_consumed_by_transaction_id_hex')==claim_tx,
                  'S09_TERMINAL_ORIGINAL_NATIVE_RESOLUTION')
         self.close_resident(1,'final-bob-stop'); self.close_resident(2,'final-carol-stop')
-        self.capture_financial(2,'native-fund',self.command_id('native-fund'),fund_tx)
-        self.capture_financial(1,'native-claim',self.command_id('native-claim'),claim_tx)
-        final = self.timed('final_shared_reopened_wallet_cut',lambda:self.snapshot('final'))
+        if not getattr(self,'reuse_financial_captures',False):
+            self.capture_financial(2,'native-fund',self.command_id('native-fund'),fund_tx)
+            self.capture_financial(1,'native-claim',self.command_id('native-claim'),claim_tx)
+        snapshot_label=('final-additional-'+str(self.additional_attempt)
+            if hasattr(self,'additional_attempt') else 'final')
+        final = self.timed('final_shared_reopened_wallet_cut',lambda:self.snapshot(snapshot_label))
         # The authenticated snapshots advance the saved wallet views. Abort
         # observes a public suffix without changing those private views.
         self.step('onward-inputs',final[0]['height'])
@@ -1083,13 +1220,13 @@ class Journey(native.Journey):
             trade_id_hex=trade,original_payout=payout[0]['nullifier'],
             native_escrow_commitment=backing['native_escrow_commitment_hex'],
             native_escrow_consumption=backing['native_consumption_hex'],
-            final_snapshots=[f's09-final-reopened-owner-{n}-snapshot.json' for n in range(3)])
+            final_snapshots=[f's09-{snapshot_label}-reopened-owner-{n}-snapshot.json' for n in range(3)])
         accountant = module('s09_accounting',C/'scripts/swaps_s09_accounting.py')
         receipts = [read(ROOT/'results'/f'external-terminal-{name}.json') for name in ('external-fund','external-claim')]
         accounting = self.timed('bitcoin_final_accounting',lambda:accountant.verify_bitcoin(
             self.core,setup,receipts,observations,10000))
-        save(ROOT/'external-accounting.json',accounting)
-        save(ROOT/'journey-completion.json',journey)
+        save(self.closure_path('external-accounting.json'),accounting)
+        save(self.closure_path('journey-completion.json'),journey)
 
     def root_id(self,n):
         return (ROOT/'public-contacts'/DEVICES[n]/'receive-bundle').read_bytes()[11:43].hex()
@@ -1231,11 +1368,19 @@ class Journey(native.Journey):
             self.lifecycle('s09-native-stop','stop')
             native_stopped = True
         finally:
-            cleanup = ROOT/'cleanup-final.json' if success else ROOT/f'cleanup-{time.monotonic_ns()}.json'
+            endpoints=[]
+            if native_stopped:
+                try: endpoints=remove_stopped_owner_endpoints()
+                except BaseException as problem:
+                    errors.append(str(problem) if isinstance(problem,RuntimeError) else type(problem).__name__)
+            cleanup = self.closure_path('cleanup-final.json') if success else ROOT/f'cleanup-{time.monotonic_ns()}.json'
             if not (ROOT/'cleanup.json').exists(): cleanup = ROOT/'cleanup.json'
+            self.cleanup_result_path=cleanup
             save(cleanup,dict(success=success and native_stopped and not errors,
                 owned_children=stopped,native_stop_complete=native_stopped,owner_stop_errors=errors,
-                original_parent_deadline_ns=self.total_deadline_ns,
+                stopped_owner_endpoints_removed=endpoints,
+                original_parent_deadline_ns=getattr(self,'original_parent_deadline_ns',self.total_deadline_ns),
+                observation_deadline_monotonic_ns=self.total_deadline_ns,
                 cleanup_finished_monotonic_ns=time.monotonic_ns(),
                 cleanup_overrun_seconds=max(0,(time.monotonic_ns()-self.total_deadline_ns)/1e9)))
             save(ROOT/f'timings-{time.monotonic_ns()}.json',self.timings)
@@ -1256,7 +1401,7 @@ class Journey(native.Journey):
                 while True: time.sleep(5)
 
     def verify_final(self):
-        journey = read(ROOT/'journey-completion.json')
+        journey = read(self.closure_path('journey-completion.json'))
         capture = base.Capture(ROOT/'captures')
         capture.deadline_ns = self.total_deadline_ns
         try:
@@ -1272,17 +1417,26 @@ class Journey(native.Journey):
                 claim=read(ROOT/'results/native-claim-financial.json'))
             accountant = module('s09_final_accountant',C/'scripts/swaps_s09_accounting.py')
             summary = accountant.verify_native(replay,initial,final,journey,selections)
-            external = read(ROOT/'external-accounting.json')
+            external = read(self.closure_path('external-accounting.json'))
             need(summary['trade_id_hex']==external['trade_id_hex']
                  and summary['native_backing']==external['native_backing'],
                  'S09_NATIVE_BITCOIN_SAME_ORIGINAL_JOURNEY')
+            cleanup_path=getattr(self,'cleanup_result_path',self.closure_path('cleanup-final.json'))
+            cleanup=read(cleanup_path)
+            need(cleanup['success'] and cleanup['native_stop_complete']
+                 and not cleanup['owner_stop_errors'] and cleanup['cleanup_overrun_seconds']==0,
+                 'S09_FINAL_OWNED_CLEANUP_REQUIRED')
             summary['full_replay_sha256'] = sha(folder/'stdout')
-            save(ROOT/'final-replay.json',summary)
+            save(self.closure_path('final-replay.json'),summary)
             journey.update(status='S09_P2_LOCAL_BTC_OFFER_BOOTSTRAP_PASS',
-                final_replay_sha256=sha(ROOT/'final-replay.json'),external_accounting_sha256=sha(ROOT/'external-accounting.json'))
+                final_replay_sha256=sha(self.closure_path('final-replay.json')),
+                external_accounting_sha256=sha(self.closure_path('external-accounting.json')),
+                final_replay_file=self.closure_path('final-replay.json').name,
+                external_accounting_file=self.closure_path('external-accounting.json').name,
+                cleanup_file=cleanup_path.name)
             save(ROOT/'journey-result.json',journey)
         finally:
-            save(ROOT/'replay-cleanup.json',capture.stop())
+            save(self.closure_path('replay-cleanup.json'),capture.stop())
 
 
 def main():
@@ -1295,8 +1449,11 @@ def main():
     parser.add_argument('--application-selection',type=Path)
     parser.add_argument('--application-selection-sha256')
     parser.add_argument('--restore-services-id')
+    parser.add_argument('--additional-runs-authority',type=Path)
     args = parser.parse_args()
     need(args.root == ROOT and not ROOT.is_symlink(), 'S09_EXACT_ROOT')
+    need(args.additional_runs_authority is None or args.action=='finalize',
+         'S09_ADDITIONAL_RUNS_FINAL_OBSERVATION_ONLY')
     if args.action == 'plan':
         need(args.restore_services_id is None,'S09_PLAN_HAS_NO_SERVICE_RESTORE')
         need(args.application_selection is None and args.application_selection_sha256 is None,
@@ -1337,12 +1494,19 @@ def main():
                     '--application-selection-sha256',args.application_selection_sha256]
             if args.restore_services_id is not None:
                 argv += ['--restore-services-id',args.restore_services_id]
+            if args.additional_runs_authority is not None:
+                argv += ['--additional-runs-authority',str(args.additional_runs_authority)]
             os.execve(argv[0],argv,{**os.environ,'CEC_SWAPS_S09_NAMESPACE':'1','CEC_LAB_REPOSITORY':str(C)})
         for name in ('p','q','r','service-inputs','public-contacts'):
             (ROOT/name).chmod(0o700)
-        Journey(resume=args.action in ('resume','resume-bootstrap','finalize'),resume_bootstrap=args.action=='resume-bootstrap',finalize=args.action=='finalize',application_selection=args.application_selection,
+        journey=Journey(resume=args.action in ('resume','resume-bootstrap','finalize'),resume_bootstrap=args.action=='resume-bootstrap',finalize=args.action=='finalize',application_selection=args.application_selection,
             application_selection_sha256=args.application_selection_sha256,
-            service_restore_id=args.restore_services_id).execute()
+            service_restore_id=args.restore_services_id,additional_runs_authority=args.additional_runs_authority)
+        try:
+            journey.execute()
+        finally:
+            if hasattr(journey,'additional_run_lock'):
+                os.close(journey.additional_run_lock)
 
 
 if __name__ == '__main__':

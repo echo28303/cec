@@ -1841,6 +1841,15 @@ impl UnixServer {
     ) -> Result<Self> {
         Self::bind_inner(path, channels, None, None, Some(actor_wait))
     }
+    #[cfg(test)]
+    pub(crate) fn bind_authorized_reply_test(
+        path: &Path,
+        channels: RuntimeChannels,
+        authority: Arc<crate::interactive_authority::InteractiveAuthority>,
+        actor_wait: Duration,
+    ) -> Result<Self> {
+        Self::bind_inner(path, channels, Some(authority), None, Some(actor_wait))
+    }
     fn bind_inner(
         path: &Path,
         channels: RuntimeChannels,

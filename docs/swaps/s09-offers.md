@@ -188,8 +188,18 @@ validators are independent from the protected Alice, Bob and Carol spending
 owners. Bob starts with no allocation, bond, share, redemption or reward role.
 The authenticated native profile has 12,000-ms blocks and five-block epochs.
 
-P2 status: **BLOCKED/PARTIAL — final closure incomplete**. The three initial authenticated
-snapshots at H56 contained ordinary balances 1000/0/70 and zero monetary effects.
+P2 status: **S09_P2_LOCAL_BTC_OFFER_BOOTSTRAP_PASS**. Attempt 4 completed the
+selected local route: all three cold wallet snapshots share H641 and balances
+Alice 1039, Bob 1 and Carol 26. The strict original-payout audit verified that the
+40 payout alone funded Alice 39 plus fee 1. Signed full replay at H641/H642 and
+final native/Bitcoin/wallet joins passed for the four original effects, four
+native fees, six consumptions and seven outputs. Cleanup passed with native
+services stopped, no owner-stop errors, no overrun and no owned roles remaining;
+complete private service archives are retained. Four of the five authorized
+additional attempts were used. The fifth is UNUSED; this selected task stops.
+
+The three initial authenticated snapshots at H56 contained ordinary balances
+1000/0/70 and zero monetary effects.
 Actual resident-owner publication preceded Bob's Identity; Preview, Propose,
 Accept, Finalize and both ordinary Approve commands completed. The original
 bootstrap continued without a new proof and checkpointed: Bob received 2, Carol
@@ -199,15 +209,52 @@ Fund/Claim completed, and Bob verified the public secret. Native Claim and the
 onward transfer checkpointed. Both terminal owners observed native
 resolution and Bitcoin Claimed.
 
-The observation-only finalizer reached the enrolled effects cutoff at the
-original parent deadline minus its 900-second cleanup reserve. Alice's final
+Historical BLOCKED/PARTIAL result: the original observation-only finalizer
+reached its enrolled effects cutoff at the original parent deadline minus its
+900-second cleanup reserve. Alice's final
 snapshot at H440 verified 1039. Bob's managed sync/discovery did not complete
 within that bound; Bob and Carol final snapshots, the strict original
 onward-input audit and the complete canonical final joins were not reached.
-Bob 1 and Carol 26 remain expected arithmetic, not verified final wallet
-balances. Native services stopped and the private service archives were
-retained. There is no P2 PASS. Managed continuation must satisfy the original
-deadlines; another resume/finalize invocation cannot renew an expired parent.
+At that stop, Bob 1 and Carol 26 were expected arithmetic without final wallet
+verification; services stopped and archives were retained. Preserve that blocked
+history. Later authorization supplied separate observation parents; the original
+expired parent was never renewed or rewritten.
+
+The owner subsequently authorized an initial tranche of **two additional
+observation-only attempts**, then **three more if needed**: five additional
+attempts authorized in total. The initial immutable two-attempt grant remains
+unchanged and both initial attempts are consumed. The separately authorized
+three-attempt extension was enrolled. Attempt 3 stopped for diagnosis before
+its budget expired; attempt 4 subsequently passed and the fifth remains unused. Initial attempt 1 failed before Bob's
+owner became ready because inactive IPC endpoints remained from an earlier
+interrupted snapshot. Attempt 2 completed the already queued original Stop and
+exited cleanly; the controller misclassified the terminal owner as a readiness
+failure. That same Stop is now reconciled without issuing a replacement.
+
+Attempt 3 verified Alice H547/1039. Bob then repeated Discovery Accepted followed
+by Unknown `QUERY_COMMAND` for about 13 minutes. Owned services stopped without
+an overrun, a complete encrypted service archive was retained, and the fixture
+removed two checked inactive sockets. The source review identified a reply-data
+retention gap: Discovery consumes its two result counts before the reply, and a
+managed reply-channel disconnect can lose those counts and queue discovery again.
+A managed-only disconnect hook restores those exact two counts in the existing
+empty quiescent slot; a fresh authorization remains required. The unmanaged
+cache keeps its existing behavior. Three focused tests through real managed and
+unmanaged Unix IPC, with compressed timeouts and shape/refusal checks, passed in
+0.15 seconds. Attempt 4 then demonstrated the correction in the retained native
+journey: actor traces recorded two lost Discovery replies (`delivered=false`),
+restoration of their result data, and eventual delivery of the retained
+completion. The cold wallet and final accounting closure passed.
+The fixture now removes only checked inactive owned endpoints after actors and
+native services stop, preserving the production bind guard, locks and histories.
+The original BLOCKED/PARTIAL and failed-attempt evidence remain intact alongside
+the later scoped P2 PASS.
+Each initial-tranche attempt has a separate append-only 2700-second parent:
+1800 seconds of work and 900 seconds for cleanup, within that grant's two-hour
+enrollment horizon. The original expired `controller-parent`
+is unchanged. Genesis, clock origin, private Terms, worker pins and service
+grants remain bound; the original seven-day service horizons are still in the
+future, and the clock continues to follow real wall time.
 
 Separate read-only Core accounting passed: the whole principal was 1,000,000 sat,
 `1,210,000 = 1,208,000 final stock + 2,000 trade fees`, and Bob's 100,000-sat
@@ -217,9 +264,17 @@ The stopped H440/H441 signed full replay passed in 30.401 seconds: four original
 monetary effects, six consumptions, seven outputs and four native fees. Its
 transaction identities and original native backing/trade match the Bitcoin
 accounting; Alice's reopened state and eligible received 39 match that cut.
-These scoped joins do not substitute for the missing final owner and payout-input
-checks. Native genesis issuance is 200,000,000,000,000; the replay separately
-accounts 1,760,000,000 subsidy atoms through H440 and zero burns.
+Those H440 joins were historical partial evidence. The completed H641/H642
+replay and final joins now include all three wallets and the strict payout-input
+audit. At H641, native genesis issuance 200,000,000,000,000 plus 2,564,000,000
+subsidy atoms equals 200,002,564,000,000 issued, with zero burns.
+
+The first offline Python join refused the writer's `p/q/r` owner handles because
+it expected logical actor labels. The exact writer-handle check was corrected
+and wrong/permuted owner refusal tests added. The full final join then passed
+over the same retained replay, wallet, Bitcoin and payout-audit bytes under a
+hash-bound private verification selection. This required no extra native run or
+replay.
 
 The controller uses actual managed `RuntimeClient` commands and one-use
 approvals. Carol's Identity, Publish and explicit public export precede Bob's
@@ -268,6 +323,24 @@ Finalization retains the original parent deadline and uses the separately pinned
 `--application-selection`, `--application-selection-sha256` and
 `--restore-services-id` arguments.
 
+The two-run allowance uses that same `finalize` command with
+`--additional-runs-authority` naming the exact selected root's
+`additional-finalization-authority.json`. The application provenance pins its
+SHA-256 and original root/runtime/manifest/boot bindings. An exclusive lock and
+append-only attempt records cap this initial tranche at two; an interrupted
+attempt still counts. This authorizes no new payment proof, swap signature or
+transaction submission. Safe Sync/Discover/Status diagnostics retain the normal
+owner guards, and an explicit refusal stops the attempt. Pinned original Fund/Claim financial captures are
+reused; snapshots, completion, accounting, replay and cleanup outputs have unique
+attempt names so old partial results survive. The enrolled extension uses the
+same flag with the exact root's
+`additional-finalization-extension-authority.json`. Its schema binds the initial
+authority SHA-256, both consumed attempt-record hashes and the separate owner
+three-attempt authorization. Its fixed maximum is three; overall attempt 6
+refuses. The first two records remain unchanged. Before another owner starts,
+the finalizer refuses a pending inbox; a terminal owner future does not receive
+another Stop. Enrollment uses the same compiled roles with no Rust change.
+
 The selected native arithmetic is explicit. These are exact native atomic
 integers; the fixture fee of 1 is not a calibrated production fee:
 
@@ -280,10 +353,9 @@ integers; the fixture fee of 1 is not a calibrated production fee:
 
 Carol approves an advance of 2 plus its transfer fee of 1, separately from her
 Fund fee of 1. She can lose that advance if Bob never completes. Bob's remaining
-1 claim change is not the onward input. The expected ordinary equation is
-`1070 = 1039 + 1 + 26 + 4 fees`; the incomplete final owner joins do not establish
-that full balance equation. Total chain issuance and validator subsidies require
-the independent signed-state accountant. Bitcoin delivers the whole
+1 claim change is not the onward input. The verified ordinary equation is
+`1070 = 1039 + 1 + 26 + 4 fees`. The independent signed-state accountant separately
+accounts total chain issuance and validator subsidies. Bitcoin delivers the whole
 1,000,000-sat principal. Fund and Claim each pay 1000 sat from separate selected
 inputs/change; Bob's 100,000-sat Refund reserve stays separate. Setup/mining costs
 are not swap fees.
@@ -301,16 +373,15 @@ consensus change.
 
 | Whole S09 requirement | Current scope |
 | --- | --- |
-| Independent users discover/accept and complete a whole-order swap | P2 resident negotiation and all four native effects checkpointed; Bitcoin accounting PASS; final owner joins incomplete, P2 BLOCKED/PARTIAL |
-| Starting-zero CEC acquisition and onward payment | Bob 0 and explicit bootstrap demonstrated; onward checkpointed and Alice H440/1039 verified; Bob/Carol final wallets and strict onward-input audit not completed |
+| Independent users discover/accept and complete a whole-order swap | Selected local BTC/CEC route PASS: resident negotiation, settlement, all owner joins and signed H641/H642 replay |
+| Starting-zero CEC acquisition and onward payment | Bob 0, explicit bootstrap and sole-payout onward audit PASS; shared cold H641 balances 1039/1/26 |
 | Direct external-to-NAM fee funding | Usable CEC for claim and onward fees remains an explicit prerequisite; second NAM route NOT_RUN |
 | Practical wallet presentation and recovery needs | Typed API/CLI and selected original-bootstrap continuation implemented; final presentation/P3 closure remains open |
 
 S09-P2 selects one fresh local BTC/CEC user-to-user route with explicit ordinary
 fee bootstrap, preserving S08's closed history and P1's offline evidence. Its
-terminal result still requires the strict exact-payout onward audit, Bob/Carol
-final wallet snapshots and complete signed-state joins. Bitcoin accounting and
-stopped-service retention do not close those missing checks. A second
-NAM route, final presentation/P3, public qualification, activation, main
-integration, real funds and S10 remain outside this selection. Whole S09 remains
-open.
+selected runtime closure is complete. Source/support publication is a separate
+completion gate; full revision identities and remote publication status are
+recorded in the matching support report. A second NAM route, other directions, final presentation/P3,
+public qualification, activation, main integration, real funds and S10 remain
+outside this selection. Whole S09 remains open.

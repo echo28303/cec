@@ -3,6 +3,7 @@ import importlib.machinery
 import importlib.util
 import concurrent.futures
 import os
+import socket
 from pathlib import Path
 import subprocess
 import sys
@@ -18,6 +19,36 @@ SPEC.loader.exec_module(driver)
 
 
 class Supervisor(unittest.TestCase):
+    def test_stopped_socket_cleanup_preserves_live_endpoint_and_other_files(self):
+        with tempfile.TemporaryDirectory() as directory,patch.object(driver,'ROOT',Path(directory)):
+            account=Path(directory)/'w/q/account';account.mkdir(parents=True)
+            history=account/'history';history.write_bytes(b'unchanged retained state')
+            endpoint=account/'owner.sock'
+            with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as server:
+                server.bind(str(endpoint));endpoint.chmod(0o600)
+            removed=driver.remove_stopped_owner_endpoints()
+            self.assertEqual(len(removed),1);self.assertFalse(endpoint.exists())
+            with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as server:
+                server.bind(str(endpoint));endpoint.chmod(0o600);server.listen(1)
+                inode=endpoint.stat().st_ino
+                with self.assertRaisesRegex(RuntimeError,'LIVE_OWNER_ENDPOINT_PRESERVED'):
+                    driver.remove_stopped_owner_endpoints()
+                self.assertEqual(endpoint.stat().st_ino,inode)
+            endpoint.unlink();endpoint.write_bytes(b'not a socket');endpoint.chmod(0o600)
+            with self.assertRaisesRegex(RuntimeError,'NOT_OWNED_SOCKET'):
+                driver.remove_stopped_owner_endpoints()
+            self.assertEqual(endpoint.read_bytes(),b'not a socket')
+            self.assertEqual(history.read_bytes(),b'unchanged retained state')
+
+    def test_terminal_resident_cleanup_never_queues_a_new_stop(self):
+        fake=object.__new__(driver.Journey);future=concurrent.futures.Future()
+        fake.resident=lambda *args,**fields:self.fail('queued Stop for a terminal owner')
+        fake.residents={1:dict(future=future)};future.set_result('healthy stopped phase')
+        fake.close_resident(1,'cleanup');self.assertNotIn(1,fake.residents)
+        failed=concurrent.futures.Future();failed.set_exception(RuntimeError('original startup refusal'))
+        fake.residents={1:dict(future=failed)}
+        with self.assertRaisesRegex(RuntimeError,'original startup refusal'):fake.close_resident(1,'cleanup')
+
     def test_bootstrap_reexport_refuses_partial_later_retention(self):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory)
@@ -84,6 +115,75 @@ class Supervisor(unittest.TestCase):
         fake.require_tail=lambda stage,**_k:calls.append(('forecast',stage))
         fake.root_id=lambda n:'56'*32
         return fake,calls
+
+    def test_two_additional_observation_runs_preserve_expired_parent_and_stop_third(self):
+        with tempfile.TemporaryDirectory() as directory,patch.object(driver,'ROOT',Path(directory)):
+            root=Path(directory);(root/'native').mkdir()
+            parent=dict(schema='cec-swaps-s09-parent-v1',
+                boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+                budget_seconds=21600,cleanup_reserve_seconds=900,
+                deadline_monotonic_ns=time.monotonic_ns()-10**9)
+            for name,value in (('controller-parent.json',parent),('runtime.json',{}),('native/manifest.json',{})):
+                driver.save(root/name,value)
+            before=(root/'controller-parent.json').read_bytes();issued=time.monotonic_ns()
+            authority=dict(schema='cec-swaps-s09-two-additional-runs-v1',root=str(root),
+                boot_id=parent['boot_id'],original_parent_sha256=driver.sha(root/'controller-parent.json'),
+                original_runtime_sha256=driver.sha(root/'runtime.json'),native_manifest_sha256=driver.sha(root/'native/manifest.json'),
+                maximum_runs=2,run_seconds=2700,cleanup_seconds=900,
+                scope='FOUR_ORIGINAL_EFFECTS_OBSERVATION_ONLY',issued_monotonic_ns=issued,
+                expires_monotonic_ns=issued+7200*10**9)
+            path=root/'additional-finalization-authority.json';driver.save(path,authority)
+            def owner(ordinal,extra=path):
+                fake=object.__new__(driver.Journey);fake.resuming=True;fake.finalizing=True
+                fake.additional_runs_authority=extra;fake.service_restore_id=str(ordinal)
+                fake.application_selection=dict(original_parent_deadline_ns=parent['deadline_monotonic_ns'])
+                fake.plan=dict(controller_seconds=21600,cleanup_reserve_seconds=900)
+                fake.finalize_transactions={};fake.capture=type('Capture',(),{})()
+                provenance=dict(additional_finalization_authority_sha256=driver.sha(path))
+                fake.run=type('Run',(),{'_swaps_s09_application_selection':dict(build=dict(provenance=provenance))})()
+                return fake
+            with self.assertRaisesRegex(RuntimeError,'ORIGINAL_PARENT_EXPIRED_OR_CHANGED'):
+                owner(0,None).enroll_parent()
+            first=owner(1);first.enroll_parent()
+            try:
+                with self.assertRaisesRegex(RuntimeError,'ALREADY_ACTIVE'):owner(2).enroll_parent()
+            finally:os.close(first.additional_run_lock)
+            second=owner(2);second.enroll_parent();os.close(second.additional_run_lock)
+            third=owner(3)
+            try:
+                with self.assertRaisesRegex(RuntimeError,'TWO_ADDITIONAL_RUNS_EXHAUSTED'):third.enroll_parent()
+            finally:os.close(third.additional_run_lock)
+            self.assertEqual((root/'controller-parent.json').read_bytes(),before)
+            for ordinal in (1,2):
+                row=driver.read(root/f'additional-finalization-attempt-{ordinal}.json')
+                self.assertEqual(row['attempt'],ordinal)
+                self.assertEqual(row['deadline_monotonic_ns']-row['started_monotonic_ns'],2700*10**9)
+                self.assertEqual(row['original_deadline_monotonic_ns'],parent['deadline_monotonic_ns'])
+            self.assertFalse((root/'additional-finalization-attempt-3.json').exists())
+            for name in ('external-accounting.json','journey-completion.json',
+                         'final-replay.json','cleanup-final.json','replay-cleanup.json'):
+                for fake in (first,second):
+                    driver.save(fake.closure_path(name),dict(attempt=fake.additional_attempt))
+                self.assertEqual(driver.read(first.closure_path(name)),dict(attempt=1))
+                self.assertEqual(driver.read(second.closure_path(name)),dict(attempt=2))
+            initial_records={str(n):driver.sha(root/f'additional-finalization-attempt-{n}.json') for n in (1,2)}
+            driver.save(root/'additional-finalization-extension-authorization.json',dict(additional_runs=3))
+            extension=dict(authority,schema='cec-swaps-s09-three-extension-runs-v1',maximum_runs=3,
+                initial_authority_sha256=driver.sha(path),initial_attempts_sha256=initial_records,
+                authorization_extension_sha256=driver.sha(root/'additional-finalization-extension-authorization.json'),
+                expires_monotonic_ns=issued+10800*10**9)
+            ext=root/'additional-finalization-extension-authority.json';driver.save(ext,extension)
+            for ordinal in (3,4,5,6):
+                fake=owner(ordinal,ext)
+                fake.run._swaps_s09_application_selection['build']['provenance']['additional_finalization_authority_sha256']=driver.sha(ext)
+                try:
+                    if ordinal==6:
+                        with self.assertRaisesRegex(RuntimeError,'THREE_EXTENSION_RUNS_EXHAUSTED'):fake.enroll_parent()
+                    else:
+                        fake.enroll_parent();self.assertEqual(fake.additional_attempt,ordinal)
+                finally:os.close(fake.additional_run_lock)
+            self.assertFalse((root/'additional-finalization-attempt-6.json').exists())
+            self.assertEqual(initial_records,{str(n):driver.sha(root/f'additional-finalization-attempt-{n}.json') for n in (1,2)})
 
     def operation_response(self,financial='outcome_uncertain',status='observed'):
         return dict(status=status,error_code=None,contact_payment=dict(operation=dict(
