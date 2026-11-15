@@ -398,6 +398,7 @@ impl NativeFixture {
         };
         let funding = prover
             .fund(
+                cec_nam::operation::AdmissionPolicy::HistoricalNam2,
                 &fixture.escrow,
                 witness(&principal, native_fixture::field(11).field(), start),
                 vec![witness(
@@ -424,6 +425,7 @@ impl NativeFixture {
         );
         let claim = prover
             .resolve(
+                cec_nam::operation::AdmissionPolicy::HistoricalNam2,
                 &fixture.escrow,
                 Branch::Claim,
                 funded.tree().nam_witness(cpos).unwrap(),

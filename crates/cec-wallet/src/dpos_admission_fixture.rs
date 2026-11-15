@@ -214,10 +214,38 @@ impl History {
         self.writers.insert(index, Arc::new(writer));
     }
     pub(super) fn advance(&mut self, offered: Vec<Vec<u8>>, reopen_stage: bool) {
+        self.advance_selected(offered, reopen_stage, None);
+    }
+    pub(super) fn advance_retained_h15(&mut self, offered: Vec<Vec<u8>>, signed: Value) {
+        assert!(
+            self.writers[0]
+                .snapshot()
+                .unwrap()
+                .descriptor()
+                .dpos_b10_lifetime_local()
+        );
+        assert_eq!(self.writers[0].snapshot().unwrap().height(), 14);
+        assert_eq!(signed["op"], "block");
+        assert_eq!(signed["height"], 15);
+        self.advance_selected(offered, true, Some(signed));
+    }
+    fn advance_selected(
+        &mut self,
+        offered: Vec<Vec<u8>>,
+        reopen_stage: bool,
+        retained_signed: Option<Value>,
+    ) {
         let before = self.writers[0].snapshot().unwrap();
         let height = before.height() + 1;
         assert!(height < selected::MAX_NATIVE_HEIGHT);
         println!("B10_CHECKPOINT_BEGIN H{height}");
+        if before.descriptor().conditional_admission() && !offered.is_empty() {
+            // Explicit bounded local proposal opportunity; restart stays closed.
+            // This affects optional selection only, never native validity or duty.
+            self.writers[0]
+                .set_nam_s10_fee_window(Some(height))
+                .unwrap();
+        }
         let app = CecApplication::new_dpos_authority_continuity(
             self.writers[0].clone(),
             self.genesis.clone(),
@@ -264,8 +292,75 @@ impl History {
         block.current_validators = Some(&current);
         block.next_validators = Some(&next);
         block.time = Some((seconds, 123));
-        let signed = self.driver.block(block);
+        let signed = if let Some(signed) = retained_signed {
+            assert_eq!(signed["height"], height);
+            assert_eq!(signed["time_seconds"], seconds);
+            assert_eq!(signed["time_nanos"], 123);
+            signed
+        } else {
+            self.driver.block(block)
+        };
         let hash = id(&signed["block_hash_hex"]);
+        if before.descriptor().dpos_b10_lifetime_local()
+            && height == cec_core::pndr_dpos_b10_p7_binding::TRANSITION_ENTRY_HEIGHT
+        {
+            // The retained producer response independently selects this signed
+            // header before public replay consumes it. Preparation and the
+            // local selection bytes are not proof of canonical F/F+1 history.
+            let deadline = crate::dpos_b10_p4_tests::lifetime_work_deadline();
+            let blocks = self.root.join("public/blocks");
+            // A live RPC extension owns callback verification, whereas this
+            // independent public replay must use the offline history owner.
+            let offline = ApplicationGenesis::load_b10_lifetime_local(
+                &self.helper,
+                &self.engine,
+                &blocks,
+                self.genesis.engine_sha256(),
+                self.genesis.ledger().context().config,
+                self.genesis.ledger().descriptor().nam_artifacts(),
+                self.genesis.initialization_trust(),
+                &fs::read(self.root.join("authorization.json")).unwrap(),
+                &self.root,
+            )
+            .unwrap();
+            let checked = VerifiedReplay::replay_until(
+                &offline,
+                &self.helper,
+                &self.engine,
+                &blocks,
+                cec_core::pndr_dpos_b10_p7_binding::STATE_CUT_HEIGHT,
+                deadline,
+            )
+            .unwrap();
+            assert_eq!(checked.ledger().state_hash(), before.state_hash());
+            for writer in &self.writers {
+                let actual = writer.snapshot().unwrap();
+                assert_eq!(actual.height(), before.height());
+                assert_eq!(actual.state_hash(), checked.ledger().state_hash());
+            }
+            let anchor = checked
+                .verify_follow_on_until(&offline, &self.helper, &self.engine, &blocks, deadline)
+                .unwrap();
+            assert_eq!(anchor.height, height);
+            assert_eq!(
+                anchor.block_hash, hash,
+                "independently selected retained producer hash"
+            );
+            let roster = |h| before.cec_roster_at(h).unwrap().authority_tag().unwrap();
+            retain_json(
+                &self.root.join("boundary-anchor.json"),
+                &json!({
+                    "state_cut_height":before.height(),"state_cut_hash":hex::encode(checked.ledger().state_hash()),
+                    "signed_successor_height":anchor.height,"signed_successor_block":hex::encode(anchor.block_hash),
+                    "independently_selected_producer_block":hex::encode(hash),
+                    "native_validator_hash":hex::encode(anchor.validator_hash),
+                    "previous_authority":roster(14),"current_authority":roster(15),"next_authority":roster(16),
+                    "applied_writer_floor_at_verification":before.height(),
+                    "configured_later_native_signing_maximum":cec_core::pndr_dpos_b10_p7_binding::MAX_NATIVE_HEIGHT,
+                    "verified_before_selection_stage":true,"all_writer_prestate_agrees":true
+                }),
+            );
+        }
         assert_eq!(
             app.process_proposal(RequestProcessProposal {
                 height: height as i64,
@@ -334,9 +429,51 @@ impl History {
                     .unwrap()
                     .committed
             );
-            self.writers[0]
-                .commit_checkpoint(height, record.input_hash)
-                .unwrap();
+            if before.descriptor().dpos_b10_lifetime_local()
+                && height == cec_core::pndr_dpos_b10_p7_binding::TRANSITION_ENTRY_HEIGHT
+            {
+                // Real ambiguous persistence: the database has applied Activate,
+                // while its owning journal has not committed. The failed writer
+                // must release ownership before the ordinary guarded opener
+                // reconciles the same database and complete signing history.
+                self.writers[0]
+                    .test_interrupt_lifetime_selection_after_database()
+                    .unwrap();
+                assert!(
+                    self.writers[0]
+                        .commit_checkpoint(height, record.input_hash)
+                        .is_err()
+                );
+                self.reopen(0);
+                let reconciled = self.writers[0].checkpoint_record(height).unwrap().unwrap();
+                assert!(reconciled.committed);
+                assert!(
+                    self.writers[0]
+                        .snapshot()
+                        .unwrap()
+                        .staking()
+                        .unwrap()
+                        .lifetime_selection()
+                        .is_some()
+                );
+                let sequence = self.writers[0].status().unwrap().durable_sequence;
+                self.writers[0]
+                    .commit_checkpoint(height, record.input_hash)
+                    .unwrap();
+                assert_eq!(self.writers[0].status().unwrap().durable_sequence, sequence);
+                retain_json(
+                    &self.root.join("selection-interruption.json"),
+                    &json!({
+                        "height":height,"point":"actual-Activate-database-before-journal-commit",
+                        "same_original_writer_reopen":true,"reconciled_committed":true,
+                        "exact_commit_retry_sequence_unchanged":true
+                    }),
+                );
+            } else {
+                self.writers[0]
+                    .commit_checkpoint(height, record.input_hash)
+                    .unwrap();
+            }
         } else {
             app.commit();
         }
@@ -349,10 +486,17 @@ impl History {
         for writer in &self.writers {
             assert_eq!(writer.snapshot().unwrap().state_hash(), after.state_hash());
         }
+        let mut observation = json!({"height":height,"block":hex::encode(hash),"state":hex::encode(after.state_hash()),
+            "financial_ready":self.writers[0].financial_handover_status().unwrap().ready,"signed_offline":true});
+        if after.descriptor().dpos_b10_lifetime_local() {
+            observation["applied_writer_floor"] = json!(after.height());
+            observation["signed_native_height"] = json!(height);
+            observation["configured_native_signing_maximum"] =
+                json!(cec_core::pndr_dpos_b10_p7_binding::MAX_NATIVE_HEIGHT);
+        }
         retain_json(
             &self.root.join(format!("observed-H{height}.json")),
-            &json!({"height":height,"block":hex::encode(hash),"state":hex::encode(after.state_hash()),
-            "financial_ready":self.writers[0].financial_handover_status().unwrap().ready,"signed_offline":true}),
+            &observation,
         );
     }
 }

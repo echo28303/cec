@@ -729,6 +729,45 @@ mod sharing_tests {
         }
     }
     #[test]
+    fn lifetime_feasibility_public_identity_cannot_restore_private_exclusions() {
+        // Protocol DATA, without signatures or a live writer: a public ledger
+        // checkpoint does not record a private Reserve that has not settled.
+        let roster =
+            Roster::from_keys(&[SigningKey::from_bytes(&[19; 32]).verifying_key().to_bytes()])
+                .unwrap();
+        let context = Context {
+            network: [1; 32],
+            config: [2; 32],
+            profile: [3; 32],
+        };
+        let mut retained = LocalState::new(context, 0, &roster).unwrap();
+        let first = payment(1);
+        assert_eq!(retained.reserve(&first), Ok(Outcome::NewIntent));
+        let original = retained.clone();
+        let mut conflicting = first.clone();
+        conflicting.tx = id(1, 2);
+        assert_eq!(
+            retained.reserve(&conflicting),
+            Err(Error::ReservationConflict)
+        );
+        assert_eq!(retained, original);
+        assert_eq!(retained.reserve_count(), 1);
+        assert!(
+            first
+                .nullifiers
+                .iter()
+                .all(|nf| { retained.reserve_history().get(nf) == Some(&first.tx) })
+        );
+
+        // Deliberately insufficient reconstruction, not a supported recovery
+        // API: same public context/roster/genesis tree, missing private history.
+        // A checkpoint design that forgets these exclusions changes the next
+        // allowed action even before any signature or public ledger effect.
+        let mut only_public = LocalState::new(context, 0, &roster).unwrap();
+        assert_eq!(only_public.reserve_count(), 0);
+        assert_eq!(only_public.reserve(&conflicting), Ok(Outcome::NewIntent));
+    }
+    #[test]
     fn staking_authority_sequence_conflicts_and_projection_roundtrip() {
         // Protocol DATA isolates exclusion from proof and ledger authority.
         let roster =

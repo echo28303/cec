@@ -121,6 +121,7 @@ pub(crate) fn funding(
     };
     prover
         .fund(
+            cec_nam::operation::AdmissionPolicy::HistoricalNam2,
             e,
             spend(ledger, &principal, secret, pos),
             vec![spend(ledger, &boot[2], 44, start + 2)],
@@ -141,6 +142,7 @@ pub(crate) fn resolutions(
     let membership = ledger.tree().nam_witness(cpos).unwrap();
     let claim = prover
         .resolve(
+            cec_nam::operation::AdmissionPolicy::HistoricalNam2,
             e,
             Branch::Claim,
             membership.clone(),
@@ -153,6 +155,7 @@ pub(crate) fn resolutions(
         .unwrap();
     let refund = prover
         .resolve(
+            cec_nam::operation::AdmissionPolicy::HistoricalNam2,
             e,
             Branch::Refund,
             membership,

@@ -21,6 +21,14 @@ import (
 )
 
 const b04ResumeRoot = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b04/financial-01/native"
+const b10P7ResumeRoot = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b10-p7/lifetime-01"
+const b10P7ResumePurpose = "same-b10-p7-lifetime-01-complete-prefix"
+const b10P6ResumeRoot = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b10-p6/integrated-01"
+const b10P6ResumePurpose = "same-b10-p6-integrated-01-complete-prefix"
+const b10P5ResumeRoot = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b10-p5/native-swap-01"
+const b10P5ResumePurpose = "same-b10-p5-native-swap-01-complete-prefix"
+const b10P4ResumeRoot = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b10-p4/conditional-01"
+const b10P4ResumePurpose = "same-b10-p4-conditional-01-complete-prefix"
 const b10P3ResumeRoot = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b10-p3/supply-vesting-01"
 const b10P3F1ResumeRoot = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b10-p3/supply-vesting-02"
 const b10P3F1ResumePurpose = "same-b10-p3-supply-vesting-02-f1-complete-prefix"
@@ -33,8 +41,55 @@ const b04SurvivingPurpose = "same-b04-financial-01-surviving-prefix"
 // This is not a profile fallback or a retained-state conversion.
 type b10P3PrefixSelection struct{ root, operation, purpose, schema, profile string }
 
+var b10P7Prefix = b10P3PrefixSelection{b10P7ResumeRoot, "resume_b10_p7_exact_prefix", b10P7ResumePurpose, b10LifetimeSchema, b10LifetimeProfile}
+var b10P6Prefix = b10P3PrefixSelection{b10P6ResumeRoot, "resume_b10_p6_exact_prefix", b10P6ResumePurpose, b10IntegratedSchema, b10IntegratedProfile}
+var b10P5Prefix = b10P3PrefixSelection{b10P5ResumeRoot, "resume_b10_p5_exact_prefix", b10P5ResumePurpose, b10SwapLocalSchema, b10SwapLocalProfile}
+var b10P4Prefix = b10P3PrefixSelection{b10P4ResumeRoot, "resume_b10_p4_exact_prefix", b10P4ResumePurpose, b10ConditionalLocalSchema, b10ConditionalLocalProfile}
 var b10P3V1Prefix = b10P3PrefixSelection{b10P3ResumeRoot, "resume_b10_p3_exact_prefix", b10P3ResumePurpose, b10SupplyVestingLocalSchema, b10SupplyVestingLocalProfile}
 var b10P3F1Prefix = b10P3PrefixSelection{b10P3F1ResumeRoot, "resume_b10_p3_f1_exact_prefix", b10P3F1ResumePurpose, b10SupplyVestingF1LocalSchema, b10SupplyVestingF1LocalProfile}
+
+// The externally dispatched producer binds its P6 primary before init can
+// create public files or load signer seeds. Direct component tests use fresh
+// temporary roots and exercise the same retained-prefix reader separately.
+func b10P6FixtureInitRoot(root string, raw []byte) error {
+	var init struct {
+		AppStateHex string `json:"app_state_hex"`
+	}
+	if json.Unmarshal(raw, &init) != nil {
+		return errors.New("B10_P6_INIT_SHAPE")
+	}
+	app, err := hex.DecodeString(init.AppStateHex)
+	if err != nil {
+		return nil
+	} // The ordinary init decoder owns malformed input.
+	descriptor, err := readNativeDescriptorSelection(&types.GenesisDoc{AppState: app})
+	if err != nil {
+		return nil
+	}
+	if descriptor.Schema == b10IntegratedSchema || descriptor.Staking.Profile == b10IntegratedProfile {
+		if descriptor.Schema != b10IntegratedSchema || descriptor.Staking.Profile != b10IntegratedProfile || root != filepath.Join(b10P6ResumeRoot, "public") {
+			return errors.New("B10_P6_EXACT_INIT_SELECTION")
+		}
+	}
+	if descriptor.Schema == b10LifetimeSchema || descriptor.Staking.Profile == b10LifetimeProfile {
+		if descriptor.Schema != b10LifetimeSchema || descriptor.Staking.Profile != b10LifetimeProfile || root != filepath.Join(b10P7ResumeRoot, "public") {
+			return errors.New("B10_P7_EXACT_INIT_SELECTION")
+		}
+	}
+	return nil
+}
+
+func TestB10P6FixtureInitExactRoot(t *testing.T) {
+	descriptor, _ := json.Marshal(map[string]interface{}{"schema_version": b10IntegratedSchema, "staking": map[string]string{"local_profile_hex": b10IntegratedProfile}})
+	app, _ := json.Marshal(map[string]string{"schema_version": "cec-engine-app-state-nam-v1", "network_descriptor_hex": hex.EncodeToString(descriptor)})
+	raw, _ := json.Marshal(map[string]string{"app_state_hex": hex.EncodeToString(app)})
+	if b10P6FixtureInitRoot(filepath.Join(b10P6ResumeRoot, "public"), raw) != nil {
+		t.Fatal("exact P6 primary refused")
+	}
+	if b10P6FixtureInitRoot(t.TempDir(), raw) == nil {
+		t.Fatal("P6 foreign primary accepted")
+	}
+}
 
 type b04ResumeRequest struct {
 	Op         string `json:"op"`
@@ -46,6 +101,18 @@ type b04ResumeRequest struct {
 
 // Only this exact selected root is externally dispatched. The shared reader
 // below verifies complete original duties and performs no initialization/signing.
+func b10P7ResumeExactPrefix(f *s03Fixture, raw []byte) (interface{}, error) {
+	return b10P3ResumeSelectedExactPrefix(f, raw, b10P7Prefix)
+}
+func b10P6ResumeExactPrefix(f *s03Fixture, raw []byte) (interface{}, error) {
+	return b10P3ResumeSelectedExactPrefix(f, raw, b10P6Prefix)
+}
+func b10P5ResumeExactPrefix(f *s03Fixture, raw []byte) (interface{}, error) {
+	return b10P3ResumeSelectedExactPrefix(f, raw, b10P5Prefix)
+}
+func b10P4ResumeExactPrefix(f *s03Fixture, raw []byte) (interface{}, error) {
+	return b10P3ResumeSelectedExactPrefix(f, raw, b10P4Prefix)
+}
 func b10P3ResumeExactPrefix(f *s03Fixture, raw []byte) (interface{}, error) {
 	return b10P3ResumeSelectedExactPrefix(f, raw, b10P3V1Prefix)
 }
@@ -181,7 +248,10 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 			return nil, err
 		}
 	} else if p3 {
-		if err := b10P3OriginalInit(&resumed, component, initRaw); err != nil {
+		// Only the original init pair can precede the P6 target proof. A
+		// later decision or any block retains the complete custody requirement.
+		preProofH0 := (selection.operation == b10P6Prefix.operation || selection.operation == b10P7Prefix.operation) && request.Height == 0 && sequence == 1 && request.TipHash == ""
+		if err := b10OriginalInitSelectedMode(&resumed, component, initRaw, selection, preProofH0); err != nil {
 			return nil, err
 		}
 	} else if err := b04OriginalInit(&resumed, component, initRaw); err != nil {
@@ -226,7 +296,7 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 			if err := b04OriginalBlockSelected(&resumed, original, response, !surviving); err != nil {
 				return nil, err
 			}
-		case "resume_b04_exact_prefix", "resume_b04_surviving_prefix", "resume_b10_p3_exact_prefix", "resume_b10_p3_f1_exact_prefix":
+		case "resume_b04_exact_prefix", "resume_b04_surviving_prefix", "resume_b10_p3_exact_prefix", "resume_b10_p3_f1_exact_prefix", "resume_b10_p4_exact_prefix", "resume_b10_p5_exact_prefix", "resume_b10_p6_exact_prefix", "resume_b10_p7_exact_prefix":
 			var prior b04ResumeRequest
 			var result struct {
 				Op         string `json:"op"`
@@ -276,6 +346,11 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 					return nil, errors.New("B04_DEPARTED_SIGNER_REQUIRED")
 				}
 			}
+		}
+	}
+	if selection != nil && selection.operation == b10P7Prefix.operation && resumed.height > 16 {
+		if err := b10P7CheckRetainedSelection(&resumed); err != nil {
+			return nil, err
 		}
 	}
 	*f = resumed
@@ -474,6 +549,14 @@ func b04SurvivingInit(f *s03Fixture, component, decisions string, raw []byte, se
 // never invokes init or creates keys/custody/decisions. Reconstructing the same
 // private key objects requires the retained seed bytes and complete duties.
 func b10P3OriginalInit(f *s03Fixture, component string, raw []byte) error {
+	return b10OriginalInitSelected(f, component, raw, &b10P3V1Prefix)
+}
+func b10OriginalInitSelected(f *s03Fixture, component string, raw []byte, selection *b10P3PrefixSelection) error {
+	return b10OriginalInitSelectedMode(f, component, raw, selection, false)
+}
+func b10OriginalInitSelectedMode(f *s03Fixture, component string, raw []byte, selection *b10P3PrefixSelection, preProofH0 bool) error {
+	conditional := selection != nil && (selection.operation == b10P4Prefix.operation || (selection.operation == b10P6Prefix.operation || selection.operation == b10P7Prefix.operation))
+	nativeSwap := selection != nil && selection.operation == b10P5Prefix.operation
 	var fields map[string]json.RawMessage
 	if llwrDecode(raw, &fields) != nil {
 		return errors.New("B10_P3_ORIGINAL_INIT")
@@ -507,6 +590,20 @@ func b10P3OriginalInit(f *s03Fixture, component string, raw []byte) error {
 	}
 	custody := filepath.Join(component, "custody")
 	expected := map[string]bool{"finalizer.seed": true, "issuer.seed": true, "rotated.seed": true, "asset.id": true, "noexp-asset.id": true, "expired-asset.id": true, "unused-successor.seed": true, "owner.seed": true, "network.id": true}
+	if conditional {
+		expected = map[string]bool{"finalizer.seed": true, "issuer.seed": true, "target-owner.seed": true, "bond.secret": true, "target-output.opening": true, "unused-successor.seed": true, "owner.seed": true, "network.id": true}
+	}
+	if nativeSwap {
+		expected = map[string]bool{"finalizer.seed": true, "issuer.seed": true, "target-owner.seed": true, "bond.secret": true, "unused-successor.seed": true, "owner.seed": true, "network.id": true, "swap-claim.preimage": true, "swap-refund.preimage": true}
+	}
+	if preProofH0 {
+		if selection == nil || (selection.operation != b10P6Prefix.operation && selection.operation != b10P7Prefix.operation) {
+			return errors.New("B10_P6_PRE_PROOF_SELECTION")
+		}
+		if _, err := os.Lstat(filepath.Join(custody, "target-output.opening")); os.IsNotExist(err) {
+			delete(expected, "target-output.opening")
+		}
+	}
 	for i := 0; i < 4; i++ {
 		expected[fmt.Sprintf("native-%d.seed", i)] = true
 		expected[fmt.Sprintf("operator-%d.seed", i)] = true
@@ -518,7 +615,13 @@ func b10P3OriginalInit(f *s03Fixture, component string, raw []byte) error {
 	for _, name := range names {
 		path := filepath.Join(custody, name.Name())
 		info, err := os.Lstat(path)
-		if !expected[name.Name()] || err != nil || b05F1Private(path, false) != nil || info.Size() != 32 {
+		wantSize := int64(32)
+		if conditional && name.Name() == "target-output.opening" {
+			// Exact current NAM opening codec; this is retained owner custody,
+			// never an additional native signer or reconstructed output.
+			wantSize = 104
+		}
+		if !expected[name.Name()] || err != nil || b05F1Private(path, false) != nil || info.Size() != wantSize {
 			return errors.New("B10_P3_CUSTODY_RECORD")
 		}
 	}
@@ -1214,13 +1317,28 @@ func TestB04ResumeCompletePrefixAndRefusals(t *testing.T) {
 
 // Fresh temporary P3 component keys and signed-format history only. The restore
 // operation itself never signs or changes any retained bytes, including at H0.
+func TestB10P6ResumeH0AndCompletePrefix(t *testing.T) {
+	testB10P3ResumeH0AndCompletePrefix(t, b10P6Prefix)
+}
+func TestB10P5ResumeH0AndCompletePrefix(t *testing.T) {
+	testB10P3ResumeH0AndCompletePrefix(t, b10P5Prefix)
+}
+func TestB10P4ResumeH0AndCompletePrefix(t *testing.T) {
+	testB10P3ResumeH0AndCompletePrefix(t, b10P4Prefix)
+}
 func TestB10P3ResumeH0AndCompletePrefix(t *testing.T) {
 	testB10P3ResumeH0AndCompletePrefix(t, b10P3V1Prefix)
 }
 func TestB10P3F1ResumeH0AndCompletePrefix(t *testing.T) {
 	testB10P3ResumeH0AndCompletePrefix(t, b10P3F1Prefix)
 }
+func TestB10P6ResumeH0BeforeTargetProof(t *testing.T) {
+	testB10P3ResumeH0AndCompletePrefixMode(t, b10P6Prefix, true)
+}
 func testB10P3ResumeH0AndCompletePrefix(t *testing.T, selection b10P3PrefixSelection) {
+	testB10P3ResumeH0AndCompletePrefixMode(t, selection, false)
+}
+func testB10P3ResumeH0AndCompletePrefixMode(t *testing.T, selection b10P3PrefixSelection, beforeTargetProof bool) {
 	component := t.TempDir()
 	public, decisions, custody, genesisDuties := filepath.Join(component, "public"), filepath.Join(component, "driver-decisions"), filepath.Join(component, "custody"), filepath.Join(component, "genesis-signing")
 	for _, directory := range []string{public, decisions, custody, genesisDuties} {
@@ -1262,6 +1380,17 @@ func testB10P3ResumeH0AndCompletePrefix(t *testing.T, selection b10P3PrefixSelec
 	}
 	request["validators"] = validators
 	otherCustody := []string{"finalizer.seed", "issuer.seed", "rotated.seed", "asset.id", "noexp-asset.id", "expired-asset.id", "owner.seed", "network.id"}
+	if selection.operation == b10P4Prefix.operation || (selection.operation == b10P6Prefix.operation || selection.operation == b10P7Prefix.operation) {
+		otherCustody = []string{"finalizer.seed", "issuer.seed", "target-owner.seed", "bond.secret", "owner.seed", "network.id"}
+		if !beforeTargetProof {
+			if os.WriteFile(filepath.Join(custody, "target-output.opening"), bytes.Repeat([]byte{9}, 104), 0600) != nil {
+				t.Fatal("retained target opening")
+			}
+		}
+	}
+	if selection.operation == b10P5Prefix.operation {
+		otherCustody = []string{"finalizer.seed", "issuer.seed", "target-owner.seed", "bond.secret", "owner.seed", "network.id", "swap-claim.preimage", "swap-refund.preimage"}
+	}
 	for i := 0; i < 4; i++ {
 		otherCustody = append(otherCustody, fmt.Sprintf("operator-%d.seed", i))
 	}
@@ -1340,6 +1469,38 @@ func testB10P3ResumeH0AndCompletePrefix(t *testing.T, selection b10P3PrefixSelec
 	}
 	// Repeat H0 restoration proves that an original zero-height resume remains
 	// ordinary retained history, without manufacturing a block or roster export.
+	if beforeTargetProof {
+		raw := resumeRequest(0, "")
+		for _, path := range []string{filepath.Join(decisions, "0000-response.json"), filepath.Join(custody, "native-1.seed"), filepath.Join(genesisDuties, "consensus-pop-1.response")} {
+			saved, err := os.ReadFile(path)
+			if err != nil || os.Remove(path) != nil {
+				t.Fatal("H0 refusal fixture", err)
+			}
+			before := snapshot()
+			refused := s03Fixture{root: public}
+			if _, err := b04ReconcilePrefixSelection(&refused, raw, false, &selection); err == nil || refused.keys != nil || !reflect.DeepEqual(before, snapshot()) {
+				t.Fatal("pre-proof H0 accepted missing original duty or changed retained bytes")
+			}
+			if os.WriteFile(path, saved, 0600) != nil {
+				t.Fatal("restore H0 refusal fixture")
+			}
+			clear(saved)
+		}
+		h0 := restore(raw)
+		defer h0.clearKeys()
+		if h0.height != 0 || len(h0.keys) != 5 || !h0.previousID.IsZero() {
+			t.Fatal("pre-proof H0 changed signing position")
+		}
+		// A prior resume is another durable decision. Only the sole original
+		// init pair receives this narrow pre-proof inventory exception.
+		raw = resumeRequest(0, "")
+		before := snapshot()
+		refused := s03Fixture{root: public}
+		if _, err := b04ReconcilePrefixSelection(&refused, raw, false, &selection); err == nil || refused.keys != nil || !reflect.DeepEqual(before, snapshot()) {
+			t.Fatal("later H0 decision accepted missing target opening")
+		}
+		return
+	}
 	h0 := restore(resumeRequest(0, ""))
 	defer h0.clearKeys()
 	h0Again := restore(resumeRequest(0, ""))
@@ -1372,7 +1533,11 @@ func testB10P3ResumeH0AndCompletePrefix(t *testing.T, selection b10P3PrefixSelec
 	if restored.height != 2 || !restored.previousID.Equals(h0Again.previousID) || result.(map[string]interface{})["new_signatures"] != 0 || !reflect.DeepEqual(before, snapshot()) {
 		t.Fatal("signed prefix restore changed state")
 	}
-	for _, path := range []string{filepath.Join(decisions, "0000-response.json"), filepath.Join(custody, "native-1.seed"), filepath.Join(genesisDuties, "consensus-pop-1.response")} {
+	refusalPaths := []string{filepath.Join(decisions, "0000-response.json"), filepath.Join(custody, "native-1.seed"), filepath.Join(genesisDuties, "consensus-pop-1.response")}
+	if selection.operation == b10P6Prefix.operation || selection.operation == b10P7Prefix.operation {
+		refusalPaths = append(refusalPaths, filepath.Join(custody, "target-output.opening"))
+	}
+	for _, path := range refusalPaths {
 		saved, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatal(err)

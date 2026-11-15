@@ -392,8 +392,18 @@ func s07Block(f *s03Fixture, raw []byte) (interface{}, error) {
 	if f.genesis == nil || llwrDecode(raw, &request) != nil || request.Height != f.height+1 || request.Height > 64 || len(request.Entries) > 16 || request.Nanos < 0 || request.Nanos >= 1000000000 || request.Seconds == nil && request.Nanos != 0 {
 		return nil, errors.New("S07_BLOCK_SHAPE")
 	}
-	if descriptor, err := readNativeDescriptorSelection(f.genesis); err == nil && ((descriptor.Schema == b10SupplyVestingLocalSchema && descriptor.Staking.Profile == b10SupplyVestingLocalProfile) || (descriptor.Schema == b10SupplyVestingF1LocalSchema && descriptor.Staking.Profile == b10SupplyVestingF1LocalProfile)) && request.Height > b10P3ResumeMaximumHeight {
+	if descriptor, err := readNativeDescriptorSelection(f.genesis); err == nil && ((descriptor.Schema == b10IntegratedSchema && descriptor.Staking.Profile == b10IntegratedProfile) || (descriptor.Schema == b10SupplyVestingLocalSchema && descriptor.Staking.Profile == b10SupplyVestingLocalProfile) || (descriptor.Schema == b10SupplyVestingF1LocalSchema && descriptor.Staking.Profile == b10SupplyVestingF1LocalProfile)) && request.Height > b10P3ResumeMaximumHeight {
 		return nil, errors.New("B10_P3_NATIVE_HEIGHT_BOUND")
+	}
+	if descriptor, err := readNativeDescriptorSelection(f.genesis); err == nil && descriptor.Schema == b10LifetimeSchema && descriptor.Staking.Profile == b10LifetimeProfile {
+		if request.Height > 32 {
+			return nil, errors.New("B10_P7_AGGREGATE_HEIGHT_BOUND")
+		}
+		if request.Height > 16 && !f.lifetimeSelected {
+			if err := b10P7CheckRetainedSelection(f); err != nil {
+				return nil, err
+			}
+		}
 	}
 	appHash, err := llwrHash(request.Header)
 	if err != nil || f.height == 0 && !bytes.Equal(appHash, f.genesis.AppHash) {
@@ -626,6 +636,10 @@ func s07RunFixture(t *testing.T, root string, input io.Reader, output io.Writer)
 				clear(raw)
 				return errors.New("S07_ROOT_NOT_FRESH")
 			}
+			if err := b10P6FixtureInitRoot(root, raw); err != nil {
+				clear(raw)
+				return err
+			}
 			response, err = s08FixtureInit(&f, raw)
 			if err == nil {
 				response.(map[string]interface{})["native_evidence_params"] = s07NativeEvidenceParams(&f)
@@ -634,6 +648,14 @@ func s07RunFixture(t *testing.T, root string, input io.Reader, output io.Writer)
 			response, err = b05F1ResumeH2(&f, raw)
 		case "resume_b08_original_first_block":
 			response, err = b08ResumeOriginalFirstBlock(&f, raw)
+		case "resume_b10_p7_exact_prefix":
+			response, err = b10P7ResumeExactPrefix(&f, raw)
+		case "resume_b10_p6_exact_prefix":
+			response, err = b10P6ResumeExactPrefix(&f, raw)
+		case "resume_b10_p5_exact_prefix":
+			response, err = b10P5ResumeExactPrefix(&f, raw)
+		case "resume_b10_p4_exact_prefix":
+			response, err = b10P4ResumeExactPrefix(&f, raw)
 		case "resume_b10_p3_f1_exact_prefix":
 			response, err = b10P3F1ResumeExactPrefix(&f, raw)
 		case "resume_b10_p3_exact_prefix":

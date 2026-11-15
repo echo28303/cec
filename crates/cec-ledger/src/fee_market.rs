@@ -385,6 +385,56 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         }
         Ok(cert.verify(&self.context_for_fees(), &roster)?)
     }
+    /// Permission-only admission of an independently funded contribution in its
+    /// real target context. Reuses the ordinary proof/certificate primitives;
+    /// importantly this does not require a ConditionalPublish certificate.
+    pub(crate) fn validate_conditional_admission(
+        &mut self,
+        crypto: &NativeCrypto,
+        raw: &[u8],
+        target_raw: &[u8],
+        reserve_raw: &[u8],
+    ) -> Result<(
+        crate::VerifiedPayment,
+        crate::VerifiedPayment,
+        VerifiedCertificate,
+    )> {
+        if !self.descriptor.conditional_admission() {
+            return Err(LedgerError::UnsupportedKind);
+        }
+        let target = Candidate::decode(target_raw).map_err(LedgerError::Nam)?;
+        let candidate = Candidate::decode(raw).map_err(LedgerError::Nam)?;
+        let target_payment = self.validate_candidate_inner(crypto, target_raw)?;
+        let payment = self.verify(crypto, raw)?;
+        let id = *target_payment.tx_id();
+        let reserve = self.fee_certificate(reserve_raw)?;
+        let exclusion =
+            cec_nam::fees::exclusion_evidence_id(target.body.context.identity(), id, reserve_raw)
+                .map_err(LedgerError::Nam)?;
+        if reserve.phase() != Phase::Reserve
+            || reserve.tx_id() != id
+            || !matches!(candidate.body.kind, Kind::FeeContribution { target, exclusion: bound }
+                if target == id && bound == exclusion)
+        {
+            return Err(cec_core::Error::InvalidCertificate.into());
+        }
+        cec_nam::fees::check_group_shape(&target, &[candidate]).map_err(LedgerError::Nam)?;
+        if !self.unspent(&payment)? {
+            return Err(LedgerError::Spent);
+        }
+        for commitment in target_payment.commitments() {
+            if self.view.commitment_exists(commitment)? {
+                return Err(LedgerError::Spent);
+            }
+        }
+        // A target's finite permission remains valid after its own cutoff, but
+        // a Reserve certificate cannot manufacture that permission.
+        if !crate::admission::admitted(self.view, self.descriptor, &target)? {
+            return Err(LedgerError::AdmissionRequired);
+        }
+        self.check_conditional_capacity(&target_payment, &payment)?;
+        Ok((target_payment, payment, reserve))
+    }
     /// Full future eight-slot envelope, reserved before a new conditional
     /// financial promise. The joined current circuit has fixed padded proof
     /// shape; successful verification consumes its entire fixed transcript, so
@@ -647,7 +697,9 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             }
         }
         Ok(CheckedEntry {
+            lifetime: None,
             admission: None,
+            admission_target: None,
             admin: None,
             id,
             payments,
@@ -677,6 +729,14 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             usage.output_appends = 0;
             candidates.push((usage, 0));
         }
+        if let Some((target, _)) = &checked.admission_target {
+            let candidate = target.nam_candidate().ok_or(LedgerError::UnsupportedKind)?;
+            let mut usage =
+                cec_nam::fees::candidate_resources(candidate).map_err(LedgerError::Nam)?;
+            usage.nullifier_writes = 0;
+            usage.output_appends = 0;
+            candidates.push((usage, 0));
+        }
         let mut r = Reader::new(raw, self.descriptor.limits().max_checkpoint_bytes)?;
         let framed = r.bytes(self.descriptor.limits().max_checkpoint_bytes)?;
         r.finish()?;
@@ -700,6 +760,8 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                     .ok_or(LedgerError::Arithmetic)?;
             }
             (signatures, 6 + 3 * group.additions.len() as u64)
+        } else if let Some((_, reserve)) = &checked.admission_target {
+            (reserve.certificate().signature_count() as u64, 1)
         } else if !checked.payments.is_empty() {
             let receipt = self.decode_receipt(framed)?;
             (

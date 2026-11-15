@@ -4,6 +4,11 @@
 negotiation and durable whole-fill selection through the existing owner/CLI.
 Its P1 evidence stops before a funded journey and does not complete whole S09.
 
+[DPoS B10-P5](../dpos-b10-native-swap-admission.md) separately binds explicit NAM3
+admission policy to native Swap proofs and a checked native-only owner route.
+Historical NAM2 remains profile selected; this local result grants no external
+disclosure, provider-backed submission or S09 qualification.
+
 S01 supplies bilateral signed terms and independent trade approval. S03 connects
 protected native escrow proofs to common monetary verification, certificates,
 fees and guarded application. S04 extends the existing wallet owner, encrypted

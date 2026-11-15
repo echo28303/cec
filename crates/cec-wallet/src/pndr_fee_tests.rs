@@ -537,6 +537,7 @@ fn contribution_approval_retains_public_target_own_funding_and_exact_slot() {
         signature: None,
     };
     let request = crate::pndr_api::ContributionRequest {
+        admission: crate::WalletAdmissionPolicy::NoExpiration,
         target_b64: cec_api::encode(&target.encode().unwrap()),
         reserve_b64: cec_api::encode(b"not-authenticated-quorum-evidence"),
         slot: 7,
@@ -576,6 +577,77 @@ fn contribution_approval_retains_public_target_own_funding_and_exact_slot() {
     let mut value = serde_json::to_value(&request).unwrap();
     value["target_owner_key"] = "not-required".into();
     assert!(serde_json::from_value::<crate::pndr_api::ContributionRequest>(value).is_err());
+    // This is the normal external command decoder, including RawValue's
+    // duplicate-field preservation. Shape checks establish no monetary claim.
+    for admission in [
+        crate::WalletAdmissionPolicy::ThroughHeight(9),
+        crate::WalletAdmissionPolicy::NoExpiration,
+    ] {
+        let mut selected = request.clone();
+        selected.admission = admission;
+        for command in [
+            crate::pndr_api::Command::Contribute {
+                command_id: "11".repeat(16),
+                request: selected.clone(),
+            },
+            crate::pndr_api::Command::EstimateContribution {
+                request: selected.clone(),
+                max_age_seconds: 30,
+            },
+        ] {
+            let value = serde_json::to_value(&command).unwrap();
+            let parse = |value: &serde_json::Value| {
+                serde_json::from_slice::<crate::pndr_api::Command>(
+                    &serde_json::to_vec(value).unwrap(),
+                )
+            };
+            let restored = parse(&value).unwrap();
+            assert!(restored == command && restored.valid());
+            let mut absent = value.clone();
+            absent["request"]
+                .as_object_mut()
+                .unwrap()
+                .remove("admission");
+            assert!(parse(&absent).is_err());
+            for invalid in [
+                serde_json::Value::Null,
+                serde_json::json!({"policy":"through_height", "height":0}),
+                serde_json::json!({"policy":"through_height", "height":"9"}),
+                serde_json::json!({"policy":"through_height", "height":-1}),
+                serde_json::json!({"policy":"no_expiration", "height":9}),
+                serde_json::json!({"policy":"unknown"}),
+            ] {
+                let mut changed = value.clone();
+                changed["request"]["admission"] = invalid;
+                assert!(parse(&changed).is_err());
+            }
+            let json = serde_json::to_string(&command).unwrap();
+            let duplicate = json.replacen(
+                "\"admission\":",
+                "\"admission\":{\"policy\":\"no_expiration\"},\"admission\":",
+                1,
+            );
+            assert!(serde_json::from_str::<crate::pndr_api::Command>(&duplicate).is_err());
+        }
+        let mut approval = approval.clone();
+        approval.request.admission = admission;
+        approval.delivery = approval.delivery.with_admission_policy(admission).unwrap();
+        assert!(approval.valid());
+        let exact = serde_json::to_vec(&approval).unwrap();
+        let alternate = match admission {
+            crate::WalletAdmissionPolicy::ThroughHeight(_) => {
+                crate::WalletAdmissionPolicy::NoExpiration
+            }
+            crate::WalletAdmissionPolicy::NoExpiration => {
+                crate::WalletAdmissionPolicy::ThroughHeight(10)
+            }
+        };
+        approval.request.admission = alternate;
+        assert!(!approval.valid());
+        approval.delivery = approval.delivery.with_admission_policy(alternate).unwrap();
+        assert!(approval.valid());
+        assert_ne!(exact, serde_json::to_vec(&approval).unwrap());
+    }
     let command = crate::pndr_api::Command::Contribute {
         command_id: "11".repeat(16),
         request,

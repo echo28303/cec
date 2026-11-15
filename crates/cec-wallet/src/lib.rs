@@ -30,6 +30,30 @@ mod dpos_b10_p3_guard_tests;
     feature = "local-fault-tests"
 ))]
 mod dpos_b10_p3_tests;
+#[cfg(all(
+    test,
+    feature = "pndr-local-network-candidate",
+    feature = "local-fault-tests"
+))]
+mod dpos_b10_p4_tests;
+#[cfg(all(
+    test,
+    feature = "pndr-local-network-candidate",
+    feature = "local-fault-tests"
+))]
+mod dpos_b10_p5_tests;
+#[cfg(all(
+    test,
+    feature = "pndr-local-network-candidate",
+    feature = "local-fault-tests"
+))]
+mod dpos_b10_p6_tests;
+#[cfg(all(
+    test,
+    feature = "pndr-local-network-candidate",
+    feature = "local-fault-tests"
+))]
+mod dpos_b10_p7_tests;
 #[cfg(feature = "pndr-local-network-candidate")]
 pub mod dpos_genesis;
 #[cfg(feature = "pndr-local-network-candidate")]
@@ -460,20 +484,7 @@ pub(crate) fn check_wallet_admission(
 ) -> Result<()> {
     if policy.is_some() != descriptor.admission_deadlines_enabled()
         || policy.is_some_and(|p| !p.valid())
-        || (policy.is_some()
-            && !matches!(
-                kind,
-                cec_nam::operation::Kind::Transfer | cec_nam::operation::Kind::DposAdmin { .. }
-            )
-            && !(descriptor.dpos_b10_supply_vesting_local()
-                && matches!(
-                    kind,
-                    cec_nam::operation::Kind::Register { .. }
-                        | cec_nam::operation::Kind::Mint { .. }
-                        | cec_nam::operation::Kind::Burn { .. }
-                        | cec_nam::operation::Kind::Rotate { .. }
-                        | cec_nam::operation::Kind::Vesting { .. }
-                )))
+        || (policy.is_some() && !descriptor.admission_kind_supported(kind))
     {
         return Err(WalletError::Request);
     }

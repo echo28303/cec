@@ -2103,6 +2103,9 @@ impl PndrOwnerBackend {
         services: Arc<PndrOwnerServices>,
         config: PndrOwnerBackendConfig,
     ) -> Result<Self> {
+        if view.network_descriptor().native_swap_admission() {
+            crate::swap_owner::check_native_owner(&mut wallet, &view)?;
+        }
         if view.network_descriptor().swaps_enabled() {
             wallet
                 .store
@@ -2115,7 +2118,9 @@ impl PndrOwnerBackend {
         }
         if config.seal_timeout.is_zero()
             || config.seal_timeout > Duration::from_secs(120)
-            || config.escrow_worker.is_some() != view.network_descriptor().swaps_local()
+            || config.escrow_worker.is_some()
+                != (view.network_descriptor().swaps_local()
+                    || view.network_descriptor().native_swap_admission())
             || config.proof_timeout.is_zero()
             || config.proof_timeout > Duration::from_secs(1800)
             || view.context().network != contact.context.network
@@ -2129,8 +2134,13 @@ impl PndrOwnerBackend {
                 != services.genesis().ledger().descriptor().bytes()
             || config.staking_config.is_some()
                 != (services.genesis().ledger().descriptor().dpos_s06_local()
-                    || (services.genesis().ledger().descriptor().dpos_b06_local()
-                        || services.genesis().ledger().descriptor().dpos_b04_local()))
+                    || services.genesis().ledger().descriptor().dpos_b06_local()
+                    || services.genesis().ledger().descriptor().dpos_b04_local()
+                    || services
+                        .genesis()
+                        .ledger()
+                        .descriptor()
+                        .dpos_b10_unified_local())
             || config.requests.as_ref().is_some_and(|requests| {
                 requests.config.incoming_floor.network != contact.context.network
             })
@@ -3797,25 +3807,12 @@ impl PndrOwnerBackend {
             }
             #[cfg(feature = "pndr-local-network-candidate")]
             TypedRuntimeCommand::Staking { operation } => {
+                let descriptor = self.services.genesis().ledger().descriptor();
                 if !operation.valid()
-                    || !(self
-                        .services
-                        .genesis()
-                        .ledger()
-                        .descriptor()
-                        .dpos_s06_local()
-                        || (self
-                            .services
-                            .genesis()
-                            .ledger()
-                            .descriptor()
-                            .dpos_b06_local()
-                            || self
-                                .services
-                                .genesis()
-                                .ledger()
-                                .descriptor()
-                                .dpos_b04_local()))
+                    || !(descriptor.dpos_s06_local()
+                        || descriptor.dpos_b06_local()
+                        || descriptor.dpos_b04_local()
+                        || descriptor.dpos_b10_unified_local())
                 {
                     return Err(WalletError::Network);
                 }
@@ -4609,6 +4606,7 @@ impl PndrOwnerBackend {
         fee: u64,
         preimage: Option<Id>,
         recipient_root: Id,
+        admission: Option<crate::WalletAdmissionPolicy>,
     ) -> Result<RuntimeResponse> {
         let command = local(&command_id)?;
         if branch == 2 {
@@ -4630,59 +4628,19 @@ impl PndrOwnerBackend {
             .store
             .pndr_workflow_operation(&command)?
             .is_some();
-        let operation = if let Some(old) = self.wallet.store.pndr_workflow_operation(&command)? {
-            let s = old.swap().ok_or(WalletError::Request)?;
-            if s.trade != trade
-                || s.branch != branch
-                || s.fee != fee
-                || s.preimage != preimage
-                || s.delivery.legs.first().map(|l| l.payment.root_hex.as_str())
-                    != Some(hex::encode(recipient_root).as_str())
-            {
-                return Err(WalletError::Request);
-            }
-            old
-        } else {
-            let retained = self.wallet.store.swap_trade(&trade)?;
-            let actual = crate::swap_owner::native_context(&self.view)?;
-            let (approval, _) = retained.restore(&actual, self.wallet.nam_owner()?.bytes())?;
-            let native = approval.intent();
-            let (delivery, recipients, _) = self.contact.delivery_with_policies(
-                &mut self.wallet,
-                &self.view,
-                &[api::PaymentLeg {
-                    root_hex: hex::encode(recipient_root),
-                    asset_hex: hex::encode(native.asset),
-                    amount: native.principal,
-                }],
-                fee,
-                "",
-                None,
-                self.services.trusted_now()?,
-                false,
-            )?;
-            if recipients[0].destination()
-                != if branch == 3 {
-                    native.refund_owner.bytes()
-                } else {
-                    native.claim_owner.bytes()
-                }
-            {
-                return Err(WalletError::Request);
-            }
-            let swap = crate::swap_owner::SwapApproval {
-                trade,
-                branch,
-                fee,
-                preimage,
-                delivery,
-            };
-            let native_command = self.swap_native_command(&command);
-            self.wallet
-                .store
-                .pndr_workflow_confirm_swap(command, &swap, native_command)?
-                .0
-        };
+        let operation = crate::swap_owner::confirm_swap(
+            &mut self.wallet,
+            &self.view,
+            &self.contact,
+            &command_id,
+            trade,
+            branch,
+            fee,
+            preimage,
+            recipient_root,
+            admission,
+            self.services.trusted_now()?,
+        )?;
         if previously_accepted
             && self
                 .wallet
@@ -6315,6 +6273,7 @@ impl PndrOwnerBackend {
             row.policy.fee,
             Some(preimage),
             self.contact.own_root,
+            None,
         )?;
         row.complete(Observation::OriginalOperation);
         Ok(())
@@ -6419,7 +6378,63 @@ impl PndrOwnerBackend {
     }
     fn swap_command(&mut self, operation: crate::swap_owner::Command) -> Result<RuntimeResponse> {
         use crate::swap_owner::Command as Swap;
-        if !operation.valid() || !self.view.network_descriptor().swaps_local() {
+        if !operation.valid()
+            || !(self.view.network_descriptor().swaps_local()
+                || self.view.network_descriptor().native_swap_admission())
+        {
+            return Err(WalletError::Network);
+        }
+        if self.view.network_descriptor().native_swap_admission()
+            && matches!(
+                &operation,
+                Swap::Fund { .. }
+                    | Swap::Claim { .. }
+                    | Swap::Refund { .. }
+                    | Swap::Continue { .. }
+            )
+        {
+            let command = operation.command_id().ok_or(WalletError::Request)?;
+            self.check_payment_lane(local(command)?)?;
+            if self.policy.paused || self.frozen() {
+                return Err(WalletError::Busy);
+            }
+            let gate = self
+                .authority
+                .as_ref()
+                .ok_or(WalletError::RecoveryGuarded)?;
+            let retained = crate::swap_owner::dispatch_native(
+                &mut self.wallet,
+                &mut self.view,
+                &self.contact,
+                gate,
+                self.authorization.as_ref(),
+                &operation,
+                self.services.trusted_now()?,
+            )?;
+            if !matches!(&operation, Swap::Continue { .. }) {
+                if self
+                    .wallet
+                    .store
+                    .pndr_outbox(&retained.native_command)?
+                    .is_some()
+                {
+                    return self.swap_response(ResponseStatus::Observed, &retained);
+                }
+                let status = self.queue_accepted_operation(&retained)?;
+                return self.swap_response(status, &retained);
+            }
+            // Continue keeps the established current-history query and
+            // RetainedReady path below; the exact consent was consumed once.
+        }
+        if self.view.network_descriptor().native_swap_admission()
+            && !matches!(
+                &operation,
+                Swap::Approve { .. }
+                    | Swap::ImportEscrow { .. }
+                    | Swap::Status { .. }
+                    | Swap::Continue { .. }
+            )
+        {
             return Err(WalletError::Network);
         }
         match operation {
@@ -6564,6 +6579,7 @@ impl PndrOwnerBackend {
                 Ok(response)
             }
             Swap::Fund {
+                admission,
                 command_id,
                 approval_id_hex,
                 claimant_root_hex,
@@ -6620,9 +6636,11 @@ impl PndrOwnerBackend {
                     fee,
                     None,
                     full_id(&claimant_root_hex)?,
+                    admission,
                 )
             }
             Swap::Claim {
+                admission,
                 command_id,
                 trade_id_hex,
                 fee,
@@ -6654,9 +6672,11 @@ impl PndrOwnerBackend {
                     fee,
                     Some(preimage),
                     self.contact.own_root,
+                    admission,
                 )
             }
             Swap::ProtectiveClaim {
+                admission,
                 command_id,
                 trade_id_hex,
                 fee,
@@ -6679,9 +6699,11 @@ impl PndrOwnerBackend {
                     fee,
                     Some(preimage),
                     self.contact.own_root,
+                    admission,
                 )
             }
             Swap::Refund {
+                admission,
                 command_id,
                 trade_id_hex,
                 fee,
@@ -6692,6 +6714,7 @@ impl PndrOwnerBackend {
                 fee,
                 None,
                 self.contact.own_root,
+                admission,
             ),
             Swap::Continue { command_id } => {
                 if self.policy.paused {
@@ -7997,10 +8020,21 @@ impl Backend for PndrOwnerBackend {
         }
         // Refresh above may wait on the selected CURRENT service. Consume exact
         // authority only after it returns, immediately before real admission.
-        if self.authority.as_ref().is_some_and(|gate| {
-            gate.admit_runtime(self.authorization.as_ref(), &request.command)
-                .is_err()
-        }) {
+        if !(self.view.network_descriptor().native_swap_admission()
+            && matches!(
+                &request.command,
+                TypedRuntimeCommand::Swap {
+                    operation: crate::swap_owner::Command::Fund { .. }
+                        | crate::swap_owner::Command::Claim { .. }
+                        | crate::swap_owner::Command::Refund { .. }
+                        | crate::swap_owner::Command::Continue { .. }
+                }
+            ))
+            && self.authority.as_ref().is_some_and(|gate| {
+                gate.admit_runtime(self.authorization.as_ref(), &request.command)
+                    .is_err()
+            })
+        {
             return Ok(RuntimeResponse::refused(ResponseCode::AuthorityGuarded));
         }
         if self.current_chain_selected()
@@ -8267,7 +8301,7 @@ impl Backend for PndrOwnerBackend {
                 if pending.phase == Phase::Begin {
                     let now = self.services.trusted_now()?;
                     let begun = if let Some(approval) = pending.operation.swap() {
-                        let (recipients, sender) = self.contact.revalidate_current_policy(
+                        let (recipients, sender) = self.contact.revalidate_swap_policy(
                             &mut self.wallet,
                             &self.view,
                             &approval.delivery,

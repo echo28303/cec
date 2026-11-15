@@ -189,12 +189,147 @@ fn validate_topology_routes(
     Ok(())
 }
 
+/// The current financial snapshot service has no live engine topology in its
+/// permit. This public configuration check never opens a key or writer; startup
+/// separately joins the actual opened signer and transport key before serving.
+fn validate_current_snapshot_configuration(
+    config: &Config,
+    genesis: &ApplicationGenesis,
+    manifest: &Value,
+) -> Result<()> {
+    let descriptor = genesis.ledger().descriptor();
+    let (run_root, authorization_schema, history_schema, members) =
+        if descriptor.dpos_b10_lifetime_local() {
+            use cec_core::pndr_dpos_b10_p7_binding as selected;
+            (
+                selected::RUN_ROOT,
+                selected::AUTHORIZATION_SCHEMA,
+                "cec-dpos-b10-lifetime-financial-history-v1",
+                selected::MEMBERS,
+            )
+        } else if descriptor.dpos_b10_integrated_local() {
+            use cec_core::pndr_dpos_b10_p6_binding as selected;
+            (
+                selected::RUN_ROOT,
+                selected::AUTHORIZATION_SCHEMA,
+                "cec-dpos-b10-integrated-financial-history-v1",
+                selected::MEMBERS,
+            )
+        } else {
+            return Err(Code::WrongProfile);
+        };
+    let root = Path::new(run_root);
+    let history = config
+        .current_financial_history
+        .as_ref()
+        .ok_or(Code::WrongProfile)?;
+    history.check_selection(run_root, history_schema)?;
+    cec_api::id(&history.independent_pin_sha256_hex)?;
+    if !descriptor.dpos_b10_unified_local()
+        || !descriptor.network_admission_allowed()
+        || descriptor.members().len() != members
+        || manifest["schema_version"] != authorization_schema
+        || manifest["run_root"].as_str() != root.to_str()
+        || config.current_financial_history.is_none()
+        || config.dpos_b04_financial_history.is_some()
+        || config.dpos_b06_financial_history.is_some()
+        || config.dpos_b07_local_service
+        || config.dpos_b08_local_service
+        || config.dpos_operational_entry
+        || genesis.operational_extension().is_some()
+        || config.private_api_unix.is_some()
+        || config.engine_genesis != root.join("engine/config/genesis.json")
+        || config.profile_dir != root.join("proof-profile")
+        || config.pndr_local_authorization.as_deref()
+            != Some(root.join("authorization.json").as_path())
+        || cec_api::id(&config.engine_genesis_sha256_hex)? != genesis.engine_sha256()
+        || cec_api::id(&config.config_hash_hex)? != genesis.ledger().context().config
+    {
+        return Err(Code::WrongProfile);
+    }
+    let own = (0..descriptor.members().len())
+        .find(|index| config.identity == root.join(format!("writer-v{index}")))
+        .ok_or(Code::WrongProfile)?;
+    if config.database != root.join(format!("db-v{own}"))
+        || config.transport_key != root.join(format!("genesis-signing/transport-key-{own}.request"))
+        || config.metrics_token != root.join(format!("metrics-v{own}.token"))
+        || config.anchor_sync.guard_directory != root.join(format!("guard-v{own}"))
+    {
+        return Err(Code::WrongProfile);
+    }
+    let nodes = manifest["nodes"].as_array().ok_or(Code::WrongNetwork)?;
+    let api_address = config.api_address.to_string();
+    if nodes.is_empty()
+        || nodes.len() > members
+        || nodes
+            .iter()
+            .filter(|node| node["api_address"].as_str() == Some(api_address.as_str()))
+            .count()
+            != 1
+        || [config.api_address, config.abci_address, config.engine_rpc]
+            .iter()
+            .any(|address| !address.ip().is_loopback() || address.port() == 0)
+    {
+        return Err(Code::WrongNetwork);
+    }
+    let mut routes = BTreeMap::new();
+    let mut route_addresses = BTreeSet::new();
+    for route in &config.routes {
+        let peer = route
+            .peer_id
+            .parse::<libp2p::PeerId>()
+            .map_err(|_| Code::WrongNetwork)?;
+        let address = route
+            .address
+            .parse::<libp2p::Multiaddr>()
+            .map_err(|_| Code::WrongNetwork)?;
+        let mut protocols = address.iter();
+        let loopback = match protocols.next() {
+            Some(libp2p::multiaddr::Protocol::Ip4(ip)) => ip.is_loopback(),
+            Some(libp2p::multiaddr::Protocol::Ip6(ip)) => ip.is_loopback(),
+            _ => false,
+        };
+        if !loopback
+            || !matches!(protocols.next(), Some(libp2p::multiaddr::Protocol::Tcp(port)) if port != 0)
+            || protocols.next().is_some()
+        {
+            return Err(Code::WrongNetwork);
+        }
+        drop(protocols);
+        if !route_addresses.insert(address.clone()) || routes.insert(peer, address).is_some() {
+            return Err(Code::WrongNetwork);
+        }
+    }
+    if routes.keys().copied().collect::<BTreeSet<_>>()
+        != descriptor
+            .members()
+            .iter()
+            .map(|member| member.transport_peer_id)
+            .collect()
+        || !config.anchor_sync.sources.is_empty()
+    {
+        return Err(Code::WrongNetwork);
+    }
+    // No source node IDs are present in this API-only permit. Keep the own
+    // engine ID's ordinary diagnostic grammar, but obtain current authority
+    // exclusively from the independently pinned signed history.
+    crate::anchor_sync::peer_hint::validate_sources(
+        &config.anchor_sync.sources,
+        &config.engine_node_id,
+        config.engine_rpc,
+    )?;
+    Ok(())
+}
+
 pub(crate) fn validate_configuration(config: &Config, genesis: &ApplicationGenesis) -> Result<()> {
     let descriptor = genesis.ledger().descriptor();
     let manifest = descriptor
         .local_pndr_authorization()
         .ok_or(Code::FastPathDisabled)?
         .manifest();
+    if descriptor.dpos_b10_unified_local() || config.current_financial_history.is_some() {
+        return validate_current_snapshot_configuration(config, genesis, manifest);
+    }
     let nodes = manifest["nodes"].as_array().ok_or(Code::WrongNetwork)?;
     let b06_snapshot = config.selected_financial_history()?.is_some();
     if config.dpos_b06_financial_history.is_some() && !descriptor.dpos_b06_local()

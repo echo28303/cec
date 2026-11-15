@@ -18,6 +18,8 @@ pub enum Command {
         identity_hex: String,
     },
     Fund {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        admission: Option<crate::WalletAdmissionPolicy>,
         command_id: String,
         approval_id_hex: String,
         claimant_root_hex: String,
@@ -30,6 +32,8 @@ pub enum Command {
         frame_b64: String,
     },
     Claim {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        admission: Option<crate::WalletAdmissionPolicy>,
         command_id: String,
         trade_id_hex: String,
         fee: u64,
@@ -38,11 +42,15 @@ pub enum Command {
     },
     /// Resolve from independently observed public external calldata only.
     ProtectiveClaim {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        admission: Option<crate::WalletAdmissionPolicy>,
         command_id: String,
         trade_id_hex: String,
         fee: u64,
     },
     Refund {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        admission: Option<crate::WalletAdmissionPolicy>,
         command_id: String,
         trade_id_hex: String,
         fee: u64,
@@ -88,10 +96,32 @@ pub enum Command {
     },
 }
 impl Command {
+    pub(crate) fn command_id(&self) -> Option<&str> {
+        match self {
+            Self::Fund { command_id, .. }
+            | Self::Claim { command_id, .. }
+            | Self::ProtectiveClaim { command_id, .. }
+            | Self::Refund { command_id, .. }
+            | Self::Continue { command_id } => Some(command_id),
+            _ => None,
+        }
+    }
+    pub(crate) fn admission(&self) -> Option<crate::WalletAdmissionPolicy> {
+        match self {
+            Self::Fund { admission, .. }
+            | Self::Claim { admission, .. }
+            | Self::ProtectiveClaim { admission, .. }
+            | Self::Refund { admission, .. } => *admission,
+            _ => None,
+        }
+    }
     pub fn valid(&self) -> bool {
         use crate::pndr_api::hex_id;
         let encoded =
             |s: &str, max| cec_api::decode(s, max).is_ok_and(|b| cec_api::encode(&b) == s);
+        if self.admission().is_some_and(|p| !p.valid()) {
+            return false;
+        }
         match self {
             Self::Offer { operation } => operation.valid(),
             Self::Approve {
@@ -317,6 +347,8 @@ pub(crate) struct BitcoinSelection {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SwapApproval {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission: Option<crate::WalletAdmissionPolicy>,
     pub trade: Id,
     pub branch: u8,
     pub fee: u64,
@@ -325,7 +357,9 @@ pub(crate) struct SwapApproval {
 }
 impl SwapApproval {
     pub(crate) fn valid(&self) -> bool {
-        self.trade != [0; 32]
+        self.admission.is_none_or(|p| p.valid())
+            && self.delivery.admission == self.admission
+            && self.trade != [0; 32]
             && (1..=3).contains(&self.branch)
             && (self.branch == 2) == self.preimage.is_some()
             && self.delivery.valid()
@@ -378,6 +412,65 @@ mod selection_tests {
     use serde_json::json;
 
     #[test]
+    fn swap_policy_wire_is_explicit_and_historical_absence_is_not_current_default() {
+        let mut fund = json!({"op":"fund","command_id":"11".repeat(16),
+            "approval_id_hex":"22".repeat(32),"claimant_root_hex":"33".repeat(32),"fee":2});
+        let old: Command = serde_json::from_value(fund.clone()).unwrap();
+        assert!(old.valid());
+        assert_eq!(old.admission(), None);
+        assert!(
+            serde_json::to_value(old)
+                .unwrap()
+                .get("admission")
+                .is_none()
+        );
+        for policy in [
+            crate::WalletAdmissionPolicy::NoExpiration,
+            crate::WalletAdmissionPolicy::ThroughHeight(9),
+        ] {
+            fund["admission"] = serde_json::to_value(policy).unwrap();
+            let current: Command = serde_json::from_value(fund.clone()).unwrap();
+            assert!(current.valid());
+            assert_eq!(current.admission(), Some(policy));
+            assert_eq!(serde_json::to_value(current).unwrap(), fund);
+        }
+        fund["admission"] = json!({"policy":"through_height","height":0});
+        assert!(
+            !serde_json::from_value::<Command>(fund.clone())
+                .unwrap()
+                .valid()
+        );
+        for bad in [
+            json!({"policy":"unknown"}),
+            json!({"policy":"no_expiration","height":1}),
+            json!({"policy":"through_height","height":"18446744073709551616"}),
+            json!({"policy":"through_height","height":-1}),
+        ] {
+            fund["admission"] = bad;
+            assert!(serde_json::from_value::<Command>(fund.clone()).is_err());
+        }
+        for op in ["claim", "refund", "protective_claim"] {
+            let mut resolution = json!({"op":op,"command_id":"11".repeat(16),"trade_id_hex":"22".repeat(32),"fee":0,
+                "admission":{"policy":"through_height","height":9}});
+            if op == "claim" {
+                resolution["preimage_hex"] = json!("33".repeat(32));
+                resolution["native_only_test"] = json!(false);
+            }
+            let decoded: Command = serde_json::from_value(resolution.clone()).unwrap();
+            assert!(decoded.valid());
+            assert_eq!(
+                decoded.admission(),
+                Some(crate::WalletAdmissionPolicy::ThroughHeight(9))
+            );
+            resolution["admission"] = json!({"policy":"through_height","height":0});
+            assert!(
+                !serde_json::from_value::<Command>(resolution)
+                    .unwrap()
+                    .valid()
+            );
+        }
+    }
+    #[test]
     fn evm_selection_untagged_reserve_keeps_exact_u128_and_numeric_inputs() {
         let policy = cec_swap_base::nam::SelectedLocalPolicy {
             route: cec_swap_base::nam::LocalRoute::NativeEth,
@@ -414,4 +507,289 @@ mod selection_tests {
             assert!(serde_json::from_value::<ExternalSelection>(selected.clone()).is_err());
         }
     }
+}
+
+/// The native-only lane is selected by a fully checked local capability. A
+/// caller's historical test flag cannot select it or authorize an external leg.
+pub(crate) fn check_native_only(view: &VerifiedIncremental) -> Result<()> {
+    let d = view.network_descriptor();
+    if !d.native_swap_admission()
+        || !d.network_admission_allowed()
+        || d.local_pndr_authorization()
+            .and_then(|a| a.b10_owner())
+            .is_none()
+    {
+        return Err(WalletError::Network);
+    }
+    Ok(())
+}
+
+/// Match actual unlocked custody and canonical native namespace to the checked
+/// native-Swap permit. A descriptor cannot appoint an independently selected owner.
+pub(crate) fn check_native_owner(
+    wallet: &mut crate::wallet_v2::WalletV2,
+    view: &VerifiedIncremental,
+) -> Result<()> {
+    check_native_only(view)?;
+    let key = wallet.nam_owner()?.bytes();
+    let root = view
+        .network_descriptor()
+        .local_pndr_authorization()
+        .and_then(|a| a.b10_swap_owner(key))
+        .ok_or(WalletError::Network)?;
+    let expected = std::fs::canonicalize(std::path::Path::new(root).join("keyring"))
+        .map_err(|_| WalletError::Network)?;
+    let actual = std::fs::canonicalize(wallet.store.joint_head()?.keyring_directory())
+        .map_err(|_| WalletError::Network)?;
+    if actual != expected {
+        return Err(WalletError::Network);
+    }
+    Ok(())
+}
+
+/// Shared native owner dispatch. The actual owner actor and the bounded local
+/// fixture use this same consent, contact and encrypted original path. Nothing
+/// here claims external funding, finality, provider publication or settlement.
+pub(crate) fn dispatch_native(
+    wallet: &mut crate::wallet_v2::WalletV2,
+    view: &mut VerifiedIncremental,
+    contact: &crate::pndr_contact_runtime::ContactRuntime,
+    gate: &crate::interactive_authority::InteractiveAuthority,
+    wire: Option<&crate::interactive_authority::WireAuthorization>,
+    command: &Command,
+    now: u64,
+) -> Result<crate::wallet_store::pndr_workflow_store::WorkflowOperation> {
+    check_native_owner(wallet, view)?;
+    if !command.valid() {
+        return Err(WalletError::Request);
+    }
+    match command {
+        Command::Fund { .. }
+        | Command::Claim {
+            native_only_test: false,
+            ..
+        }
+        | Command::Refund { .. } => {
+            crate::check_wallet_admission(
+                command.admission(),
+                view.network_descriptor(),
+                &cec_nam::operation::Kind::Swap {
+                    statement: Vec::new(),
+                },
+            )?;
+        }
+        Command::Continue { .. } => {}
+        _ => return Err(WalletError::Request),
+    }
+    // An unadmitted fresh command cannot create owner duty when no future
+    // native Commit can meet its selected boundary. Exact originals remain
+    // queryable and Continue recovers their recorded policy without renewal.
+    if let Some(crate::WalletAdmissionPolicy::ThroughHeight(deadline)) = command.admission() {
+        let local = local_id(command.command_id().ok_or(WalletError::Request)?)?;
+        if wallet.store.pndr_workflow_operation(&local)?.is_none() && view.height() >= deadline {
+            return Err(WalletError::RecoveryGuarded);
+        }
+    }
+    // Refuse absent/current-grammar errors before consuming semantic consent.
+    gate.admit_runtime(
+        wire,
+        &crate::runtime_ipc::TypedRuntimeCommand::Swap {
+            operation: command.clone(),
+        },
+    )
+    .map_err(|_| WalletError::RecoveryGuarded)?;
+    let (command_id, trade, branch, fee, preimage, root, admission) = match command {
+        Command::Fund {
+            command_id,
+            approval_id_hex,
+            claimant_root_hex,
+            fee,
+            admission,
+        } => {
+            let command_local = local_id(command_id)?;
+            let native_command = native_command_id(contact, &command_local);
+            let approval = wallet.store.swap_approval(&full_id(approval_id_hex)?)?;
+            let checked = approval.restore(&native_context(view)?, wallet.nam_owner()?.bytes())?;
+            if wallet
+                .store
+                .pndr_workflow_operation(&command_local)?
+                .is_none()
+            {
+                checked
+                    .check_new_funding(checked.intent(), now)
+                    .map_err(|_| WalletError::RecoveryGuarded)?;
+            }
+            let trade = wallet.store.funding_swap_trade(native_command, &approval)?;
+            wallet.refresh_view(view)?;
+            (
+                command_id,
+                trade.id,
+                1,
+                *fee,
+                None,
+                full_id(claimant_root_hex)?,
+                *admission,
+            )
+        }
+        Command::Claim {
+            command_id,
+            trade_id_hex,
+            fee,
+            preimage_hex,
+            admission,
+            ..
+        } => (
+            command_id,
+            full_id(trade_id_hex)?,
+            2,
+            *fee,
+            Some(full_id(preimage_hex)?),
+            contact.own_root,
+            *admission,
+        ),
+        Command::Refund {
+            command_id,
+            trade_id_hex,
+            fee,
+            admission,
+        } => (
+            command_id,
+            full_id(trade_id_hex)?,
+            3,
+            *fee,
+            None,
+            contact.own_root,
+            *admission,
+        ),
+        Command::Continue { command_id } => {
+            // Original-query/Continue recovers exact policy and bytes. It never
+            // reconstructs a fresh command from defaults or changes the plan.
+            let operation = contact.continue_operation(wallet, view, command_id)?;
+            let approval = operation.swap().ok_or(WalletError::Request)?;
+            crate::check_wallet_admission(
+                approval.admission,
+                view.network_descriptor(),
+                &cec_nam::operation::Kind::Swap {
+                    statement: Vec::new(),
+                },
+            )?;
+            return Ok(operation);
+        }
+        _ => return Err(WalletError::Request),
+    };
+    confirm_swap(
+        wallet, view, contact, command_id, trade, branch, fee, preimage, root, admission, now,
+    )
+}
+
+fn local_id(raw: &str) -> Result<[u8; 16]> {
+    if !crate::pndr_api::hex_id(raw, 32) {
+        return Err(WalletError::Request);
+    }
+    hex::decode(raw)
+        .map_err(|_| WalletError::Request)?
+        .try_into()
+        .map_err(|_| WalletError::Request)
+}
+fn full_id(raw: &str) -> Result<Id> {
+    if !crate::pndr_api::hex_id(raw, 64) {
+        return Err(WalletError::Request);
+    }
+    hex::decode(raw)
+        .map_err(|_| WalletError::Request)?
+        .try_into()
+        .map_err(|_| WalletError::Request)
+}
+pub(crate) fn native_command_id(
+    contact: &crate::pndr_contact_runtime::ContactRuntime,
+    command: &[u8; 16],
+) -> Id {
+    cec_nam::digest(
+        b"CEC/SWAP/owner-command/v1",
+        &[
+            &contact.context.network,
+            &contact.context.genesis,
+            &contact.own_root,
+            command,
+        ],
+    )
+}
+
+/// Keep one exact approval constructor for historical and current native owner
+/// routes; current policy is part of both consent and the retained quote ID.
+pub(crate) fn confirm_swap(
+    wallet: &mut crate::wallet_v2::WalletV2,
+    view: &VerifiedIncremental,
+    contact: &crate::pndr_contact_runtime::ContactRuntime,
+    command_id: &str,
+    trade: Id,
+    branch: u8,
+    fee: u64,
+    preimage: Option<Id>,
+    recipient_root: Id,
+    admission: Option<crate::WalletAdmissionPolicy>,
+    now: u64,
+) -> Result<crate::wallet_store::pndr_workflow_store::WorkflowOperation> {
+    crate::check_wallet_admission(
+        admission,
+        view.network_descriptor(),
+        &cec_nam::operation::Kind::Swap {
+            statement: Vec::new(),
+        },
+    )?;
+    let command = local_id(command_id)?;
+    if let Some(old) = wallet.store.pndr_workflow_operation(&command)? {
+        let s = old.swap().ok_or(WalletError::Request)?;
+        if s.trade != trade
+            || s.branch != branch
+            || s.fee != fee
+            || s.preimage != preimage
+            || s.admission != admission
+            || s.delivery.legs.first().map(|l| l.payment.root_hex.as_str())
+                != Some(hex::encode(recipient_root).as_str())
+        {
+            return Err(WalletError::Request);
+        }
+        return Ok(old);
+    }
+    let retained = wallet.store.swap_trade(&trade)?;
+    let (approval, _) = retained.restore(&native_context(view)?, wallet.nam_owner()?.bytes())?;
+    let native = approval.intent();
+    let (mut delivery, recipients, _) = contact.delivery_with_policies(
+        wallet,
+        view,
+        &[crate::pndr_api::PaymentLeg {
+            root_hex: hex::encode(recipient_root),
+            asset_hex: hex::encode(native.asset),
+            amount: native.principal,
+        }],
+        fee,
+        "",
+        None,
+        now,
+        false,
+    )?;
+    if recipients[0].destination()
+        != if branch == 3 {
+            native.refund_owner.bytes()
+        } else {
+            native.claim_owner.bytes()
+        }
+    {
+        return Err(WalletError::Request);
+    }
+    delivery.admission = admission;
+    delivery.quote_id = crate::pndr_contact_runtime::digest_quote(&delivery)?;
+    let approval = SwapApproval {
+        admission,
+        trade,
+        branch,
+        fee,
+        preimage,
+        delivery,
+    };
+    Ok(wallet
+        .store
+        .pndr_workflow_confirm_swap(command, &approval, native_command_id(contact, &command))?
+        .0)
 }

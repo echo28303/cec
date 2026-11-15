@@ -1,5 +1,8 @@
 # B10-P1 signed first-reservation admission
 
+The current [P6 unified inactive configuration](dpos-b10-integrated-profile.md)
+composes the family selections; this page retains P1's original scope.
+
 2026-11-14 UTC — **B10-P1 PASS at the demonstrated signed admission/continuity
 scope.** The connected original trace and final read-only collector establish this
 component contract. Full B10 remains incomplete; public activation stays disabled.
@@ -7,6 +10,9 @@ component contract. Full B10 remains incomplete; public activation stays disable
 The independent [P2 owner-claim/caller extension](dpos-b10-owner-admission.md)
 has its own capability, retained instance and verification scope. The P1 trace
 and limits below remain the original P1 evidence.
+
+The separate [P5 native Swap extension](dpos-b10-native-swap-admission.md) covers
+protected Funding, Claim and Refund at its exact native-only local scope.
 
 ## First admission and authenticated coordinate
 

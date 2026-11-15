@@ -229,14 +229,23 @@ impl LocalState {
             return Err(Error::ReservationConflict);
         }
         if let Some(old) = self.conditional.get(&statement) {
-            return if *old == binding && self.conditional_signing_safe(statement) {
-                self.signing_authorities
-                    .entry((Phase::ConditionalPublish, statement))
-                    .or_insert(self.authority);
-                Ok(Outcome::ExistingIntent)
-            } else {
-                Err(Error::CertifiedConflict)
-            };
+            if *old != binding || !self.conditional_signing_safe(statement) {
+                return Err(Error::CertifiedConflict);
+            }
+            // H01 imports the binding and effective learned exclusions without
+            // inventing this signer's private first-owner history. Before its
+            // first local conditional intent/vote, materialize that exact
+            // contributor's local history and active restrictions as well.
+            // All current target, learned-conflict and local-lock checks above
+            // still apply; the imported obligation is not a second reservation.
+            for nf in &contribution.nullifiers {
+                self.reserve_history.entry(*nf).or_insert(contribution.tx);
+                self.active_reservations.insert(*nf, contribution.tx);
+            }
+            self.signing_authorities
+                .entry((Phase::ConditionalPublish, statement))
+                .or_insert(self.authority);
+            return Ok(Outcome::ExistingIntent);
         }
         let mut union = BTreeSet::new();
         for nf in &target.nullifiers {
@@ -604,5 +613,143 @@ mod tests {
         );
         assert!(state.conditional_bindings().next().is_none());
         assert_eq!(roster.authority_tag(), rc.authority_tag());
+    }
+    #[test]
+    fn imported_conditional_materializes_local_history_before_current_vote() {
+        use crate::handover::{Completion, InstallAck, Manifest, Report, Transition};
+        let (context, keys, old, template) = fixture();
+        let target = facts(20);
+        let contribution = facts(30);
+        let binding = binding(&target, &contribution, 0);
+        let statement = binding.statement_id().unwrap();
+        let reserve = certificate(context, &keys, &old, Phase::Reserve, target.tx);
+        let mut states = vec![template; 4];
+        for state in &mut states {
+            state.reserve(&target).unwrap();
+        }
+        states[0]
+            .conditional_publish(&target, &contribution, binding, &reserve)
+            .unwrap();
+        let next = Roster::from_weighted_keys(
+            &keys
+                .iter()
+                .zip([30, 40, 20, 10])
+                .map(|(key, power)| (key.verifying_key().to_bytes(), power))
+                .collect::<Vec<_>>(),
+            2,
+            [8; 32],
+        )
+        .unwrap();
+        let transition = Transition::new(context, &old, &next, [9; 32]).unwrap();
+        let reports = states
+            .iter_mut()
+            .enumerate()
+            .map(|(signer, state)| {
+                state.transition_authority(&next).unwrap();
+                let projection = state.seal_handover(&transition, signer as u32, 1).unwrap();
+                let mut report = Report {
+                    transition: transition.clone(),
+                    signer: signer as u32,
+                    cut: 1,
+                    projection,
+                    dependencies: vec![],
+                    signature: [0; 64],
+                };
+                report.signature = keys[signer].sign(&report.statement().unwrap()).to_bytes();
+                report
+            })
+            .collect();
+        let manifest = Manifest::new(reports, &old, &next).unwrap();
+        for (signer, state) in states.iter_mut().enumerate() {
+            state.install_handover(&manifest, signer as u32).unwrap();
+        }
+        let imported = states[1].clone();
+        assert!(
+            imported
+                .reserve_history()
+                .get(&contribution.nullifiers[0])
+                .is_none()
+        );
+        assert!(
+            imported
+                .signing_authority(Phase::ConditionalPublish, statement)
+                .is_err()
+        );
+        // Installing without all-target release cannot create local history.
+        assert_eq!(
+            states[1].continue_conditional_publish(&target, &contribution, binding, &reserve),
+            Err(Error::RecoveryGuarded)
+        );
+        assert_eq!(states[1], imported);
+        let acks = keys
+            .iter()
+            .enumerate()
+            .map(|(signer, key)| {
+                let mut ack = InstallAck {
+                    transition: transition.clone(),
+                    signer: signer as u32,
+                    manifest_root: manifest.root().unwrap(),
+                    signature: [0; 64],
+                };
+                ack.signature = key.sign(&ack.statement().unwrap()).to_bytes();
+                ack
+            })
+            .collect();
+        let completion = Completion { manifest, acks };
+        completion.verify(&old, &next).unwrap();
+        for state in &mut states {
+            state.release_handover(&completion).unwrap();
+        }
+        // Both normal late join and explicit continuation share the same core
+        // materialization; genuine roster/certificates, component facts only.
+        for continuing in [false, true] {
+            let mut state = states[1].clone();
+            let leaves = state.obligated_leaves();
+            let count = state.reserve_count;
+            let outcome = if continuing {
+                state.continue_conditional_publish(&target, &contribution, binding, &reserve)
+            } else {
+                state.conditional_publish(&target, &contribution, binding, &reserve)
+            };
+            assert_eq!(outcome, Ok(Outcome::ExistingIntent));
+            assert_eq!(
+                state.reserve_history().get(&contribution.nullifiers[0]),
+                Some(&contribution.tx)
+            );
+            assert_eq!(
+                state.active_reservations().get(&contribution.nullifiers[0]),
+                Some(&contribution.tx)
+            );
+            assert_eq!(state.obligated_leaves(), leaves);
+            assert_eq!(state.reserve_count, count);
+            assert_eq!(
+                state
+                    .signing_authority(Phase::ConditionalPublish, statement)
+                    .unwrap(),
+                next.authority_tag()
+            );
+            if continuing {
+                assert!(state.continuation_permitted(
+                    Phase::ConditionalPublish,
+                    statement,
+                    next.authority_tag().unwrap()
+                ));
+            } else {
+                assert!(state.signing_permitted(Phase::ConditionalPublish, statement));
+            }
+            let current = certificate(context, &keys, &next, Phase::ConditionalPublish, statement);
+            assert_eq!(current.authority_tag(), next.authority_tag());
+            let mut conflict = contribution.clone();
+            conflict.tx = [70; 32];
+            assert_eq!(state.reserve(&conflict), Err(Error::ReservationConflict));
+            let settled = state.clone();
+            state.checkpoint(&[target.clone()]).unwrap();
+            assert_eq!(
+                state.conditional_publish(&target, &contribution, binding, &reserve),
+                Err(Error::AlreadyCheckpointed)
+            );
+            assert!(state.conditional_retired(&contribution.tx));
+            assert_ne!(state, settled);
+        }
     }
 }

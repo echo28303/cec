@@ -318,6 +318,79 @@ fn fixture_from_base_with_parameters(
     mut sign_sink: Option<&mut dyn FnMut(&str, Id, &[u8], Option<&[u8]>)>,
     prospective: Option<ProspectiveGenesisParameters>,
 ) -> (Fixture, gp::Plan) {
+    fixture_from_base_with_liquid_parts(
+        public,
+        commissioned,
+        scale,
+        selector_extra,
+        selected_policy,
+        base,
+        native_keys,
+        liquid_owner,
+        operational,
+        initial_rates,
+        sign_sink,
+        prospective,
+        None,
+    )
+}
+
+/// Prospectively split the existing 1000-atom public allocation for an independent
+/// contributor and target. All sums, genesis membership and signatures remain real.
+pub(crate) fn fixture_with_conditional_funding(
+    public: &[Id; 4],
+    artifacts: Arc<Artifacts>,
+    native: &[SigningKey; 4],
+    keys: &OperationalEntryFixtureKeys<'_>,
+    contributor: FieldBytes,
+    target: FieldBytes,
+    sink: &mut dyn FnMut(&str, Id, &[u8], Option<&[u8]>),
+) -> (Fixture, gp::Plan) {
+    let parts = [
+        (100, target),
+        (300, contributor),
+        (300, contributor),
+        (300, contributor),
+    ];
+    fixture_from_base_with_liquid_parts(
+        public,
+        false,
+        1,
+        false,
+        None,
+        Fixture::new_with_artifacts(public[0], artifacts),
+        Some(native),
+        None,
+        Some(keys),
+        None,
+        Some(sink),
+        Some(ProspectiveGenesisParameters {
+            schedule: gp::Schedule {
+                origin_height: 0,
+                interval_blocks: 1,
+            },
+            self_bond_minimum: 10,
+            locked_owner: contributor,
+        }),
+        Some(&parts),
+    )
+}
+
+fn fixture_from_base_with_liquid_parts(
+    public: &[Id; 4],
+    commissioned: bool,
+    scale: u64,
+    selector_extra: bool,
+    selected_policy: Option<ResourcePolicy>,
+    base: Fixture,
+    native_keys: Option<&[SigningKey; 4]>,
+    liquid_owner: Option<FieldBytes>,
+    operational: Option<&OperationalEntryFixtureKeys<'_>>,
+    initial_rates: Option<(u32, u32)>,
+    mut sign_sink: Option<&mut dyn FnMut(&str, Id, &[u8], Option<&[u8]>)>,
+    prospective: Option<ProspectiveGenesisParameters>,
+    liquid_parts: Option<&[(u64, FieldBytes)]>,
+) -> (Fixture, gp::Plan) {
     // Reuse proof material, but construct the required 150T public / 50T
     // PeerLync allocation classes before applying the staking partition.
     let original = base.genesis.allocations();
@@ -350,6 +423,25 @@ fn fixture_from_base_with_parameters(
             .as_ref()
             .map_or_else(|| owner(44), |p| p.locked_owner),
     });
+    if let Some(parts) = liquid_parts {
+        assert_eq!(parts.iter().map(|(amount, _)| *amount).sum::<u64>(), 1000);
+        let original = allocations
+            .iter_mut()
+            .find(|a| a.asset == NATIVE && a.ordinal == 0)
+            .unwrap();
+        assert_eq!(original.amount, 1000);
+        original.amount = parts[0].0;
+        original.owner = parts[0].1;
+        for (i, (amount, owner)) in parts.iter().enumerate().skip(1) {
+            assert!(*amount > 0);
+            allocations.push(Allocation {
+                asset: NATIVE,
+                ordinal: 3 + i as u32,
+                amount: *amount,
+                owner: *owner,
+            });
+        }
+    }
     if selector_extra {
         let reserve = allocations
             .iter_mut()

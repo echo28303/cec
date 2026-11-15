@@ -95,12 +95,12 @@ impl Prepared {
 pub(crate) struct Caller {
     pub wallet: WalletV2,
     pub view: VerifiedIncremental,
-    root: PathBuf,
-    workers: Workers,
-    contact: ContactRuntime,
-    now: u64,
+    pub(crate) root: PathBuf,
+    pub(crate) workers: Workers,
+    pub(crate) contact: ContactRuntime,
+    pub(crate) now: u64,
 }
-fn private(path: &Path, bytes: &[u8]) {
+pub(crate) fn private(path: &Path, bytes: &[u8]) {
     let mut f = fs::OpenOptions::new()
         .write(true)
         .create_new(true)

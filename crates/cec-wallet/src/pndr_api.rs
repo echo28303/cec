@@ -261,7 +261,7 @@ impl SupplyPolicy {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SupplyRequest {
     Register {
-        #[serde(deserialize_with = "required_supply_admission")]
+        #[serde(deserialize_with = "required_admission_policy")]
         admission: crate::WalletAdmissionPolicy,
         asset_hex: String,
         precision: u8,
@@ -271,7 +271,7 @@ pub enum SupplyRequest {
         fee: u64,
     },
     Mint {
-        #[serde(deserialize_with = "required_supply_admission")]
+        #[serde(deserialize_with = "required_admission_policy")]
         admission: crate::WalletAdmissionPolicy,
         asset_hex: String,
         legs: Vec<PaymentLeg>,
@@ -279,7 +279,7 @@ pub enum SupplyRequest {
         fee: u64,
     },
     Burn {
-        #[serde(deserialize_with = "required_supply_admission")]
+        #[serde(deserialize_with = "required_admission_policy")]
         admission: crate::WalletAdmissionPolicy,
         asset_hex: String,
         #[serde(with = "atomic_supply")]
@@ -288,7 +288,7 @@ pub enum SupplyRequest {
         fee: u64,
     },
     Rotate {
-        #[serde(deserialize_with = "required_supply_admission")]
+        #[serde(deserialize_with = "required_admission_policy")]
         admission: crate::WalletAdmissionPolicy,
         asset_hex: String,
         new_issuer_hex: String,
@@ -296,12 +296,12 @@ pub enum SupplyRequest {
         fee: u64,
     },
 }
-fn required_supply_admission<'de, D: serde::Deserializer<'de>>(
+fn required_admission_policy<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<crate::WalletAdmissionPolicy, D::Error> {
     let policy = crate::WalletAdmissionPolicy::deserialize(deserializer)?;
     if !policy.valid() {
-        return Err(serde::de::Error::custom("invalid supply admission policy"));
+        return Err(serde::de::Error::custom("invalid admission policy"));
     }
     Ok(policy)
 }
@@ -466,6 +466,8 @@ impl SupplyRequest {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContributionRequest {
+    #[serde(deserialize_with = "required_admission_policy")]
+    pub admission: crate::WalletAdmissionPolicy,
     pub target_b64: String,
     pub reserve_b64: String,
     pub slot: u8,
@@ -475,6 +477,23 @@ pub struct ContributionRequest {
     pub fee: u64,
 }
 impl ContributionRequest {
+    /// Explicit current policy uses NAM3 only on its selected capability.
+    /// Supported historical profiles retain NAM2 only for explicit NoExpiration.
+    pub(crate) fn selected_admission(
+        &self,
+        descriptor: &cec_ledger::descriptor::NetworkDescriptor,
+    ) -> crate::Result<Option<crate::WalletAdmissionPolicy>> {
+        let kind = self.kind()?;
+        let policy = if descriptor.admission_deadlines_enabled() {
+            Some(self.admission)
+        } else if self.admission == crate::WalletAdmissionPolicy::NoExpiration {
+            None
+        } else {
+            return Err(crate::WalletError::Request);
+        };
+        crate::check_wallet_admission(policy, descriptor, &kind)?;
+        Ok(policy)
+    }
     pub(crate) fn target(&self) -> crate::Result<cec_nam::operation::Candidate> {
         let raw = cec_api::decode(&self.target_b64, cec_nam::operation::MAX_CANDIDATE)
             .map_err(|_| crate::WalletError::Request)?;
@@ -495,7 +514,8 @@ impl ContributionRequest {
         Ok(raw)
     }
     pub fn valid(&self) -> bool {
-        self.fee > 0
+        self.admission.valid()
+            && self.fee > 0
             && !self.funding.is_empty()
             && self.funding.len() <= cec_nam::note::INPUTS
             && self.funding.iter().all(|nf| hex_id(nf, 64))
@@ -533,6 +553,9 @@ pub(crate) struct ContributionApproval {
 impl ContributionApproval {
     pub(crate) fn valid(&self) -> bool {
         self.request.valid()
+            && (self.delivery.admission == Some(self.request.admission)
+                || (self.delivery.admission.is_none()
+                    && self.request.admission == crate::WalletAdmissionPolicy::NoExpiration))
             && self.delivery.valid_context()
             && self.delivery.legs.is_empty()
             && self.delivery.fee == self.request.fee

@@ -2295,9 +2295,7 @@ impl PndrOwnerServices {
         allow_local: bool,
         parent: Option<Instant>,
     ) -> Result<crate::fee_estimator::FeeEstimate> {
-        if !request.valid() {
-            return Err(WalletError::Request);
-        }
+        request.selected_admission(view.network_descriptor())?;
         let target = request.target()?;
         let reserve = request.reserve()?;
         view.validate_fee_target(

@@ -220,7 +220,12 @@ fn handoff_fixture(trade: &TradeData) -> (Vec<u8>, cec_ledger::paged_state::Publ
         preimage: None,
     };
     let candidate = cec_nam::operation::Candidate {
-        body: statement.body(native.context.clone()).unwrap(),
+        body: statement
+            .body(
+                native.context.clone(),
+                cec_nam::operation::AdmissionPolicy::HistoricalNam2,
+            )
+            .unwrap(),
         proof: vec![1],
         signature: None,
     };
@@ -407,6 +412,7 @@ fn zero_claim(t: &TradeData, command: Id) -> (IntentData, SwapPlanData) {
     )
     .unwrap();
     let mut plan = SwapPlanData {
+        admission: None,
         schema: "cec-swap-owner-plan-v1".into(),
         trade: t.id,
         branch: 2,
@@ -569,6 +575,7 @@ fn confirm_request(store: &mut WalletStore, r: &pndr_send_store::SendRequestData
     quote.quote_id = crate::pndr_contact_runtime::digest_quote(&quote).unwrap();
     let plan = r.swap.as_ref().unwrap();
     let approval = crate::swap_owner::SwapApproval {
+        admission: None,
         trade: plan.trade,
         branch: plan.branch,
         fee: plan.fee,
@@ -681,6 +688,7 @@ fn funding_reservation(
         )
     };
     let mut plan = SwapPlanData {
+        admission: None,
         schema: "cec-swap-owner-plan-v1".into(),
         trade: trade.id,
         branch: 1,
@@ -999,6 +1007,8 @@ fn zero_fee_resolution_has_typed_n_lock_and_refuses_competing_resolution() {
         .retained(
             key(EXPOSURE, &[99; 32]),
             &ExposureData {
+                admission: None,
+                native: None,
                 command: [99; 32],
                 trade: trade.id,
                 preimage_digest: [1; 32],

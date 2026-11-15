@@ -1,0 +1,51 @@
+{
+  "schema": "cec-native-observer-build-v1",
+  "replay_protocol": "cec-native-observer-frames-v2",
+  "status": "VERIFIED_LOCAL_BUILD",
+  "engine_lock_sha256": "e2baac2cf25f770403d8f7808b877fd1809cd3f9efa146680126a0320b88a097",
+  "engine_commit": "94d77f9f51a72e2b7d832798859f6222f08028f8",
+  "engine_go_mod_sha256": "de45a74f02eda50d5285a0a297993212586dc47f343482f5a3be49260062d6f6",
+  "engine_go_sum_sha256": "fcb08779131fa9ea99ad9e418585f67f3592a9b530ae53b0585b48bfb728f81a",
+  "go_toolchain": {
+    "version": "go1.27.1",
+    "os": "linux",
+    "arch": "amd64",
+    "url": "https://go.dev/dl/go1.27.1.linux-amd64.tar.gz",
+    "archive_sha256": "63d339f0da5ab53635a56f2490a7984dfe12dfcff22ad749f63edaf590168445",
+    "bin_go_sha256": "30969f97169d7f43fe6a085873d75613adc21e30818a8c61d95bd27275df4624"
+  },
+  "sources_sha256": {
+    "tools/engine-observer/main.go": "926eaea099e1e493e20b9d3270dc3aa3f42d8ab12fdd721692db312695b89148",
+    "tools/engine-observer/main_test.go": "9aa044a32f431b52fd57d702fee631a2f7195092bb81677fe46d84978ae6b249",
+    "tools/engine-observer/llwr_suffix_test.go": "85276ac87ccb538c5e602b2e108fd9125a2cb9ff96691c3803b039fcb3d2258b",
+    "tools/engine-observer/llwr_history_fixture_test.go": "e88f2a1937afb42a98b95d728d45bb12c8b47651c0ea4f33b41cd96a7d220c56",
+    "tools/engine-observer/llwr_competing_prefix_test.go": "f432543ffcb5f2a7f6a5c6ad80bba6a1184c9b993dd4f5069b58ad3859fb6383",
+    "tools/engine-observer/consensus_time_test.go": "7eefbf9777d4fc278f09e7e08107e823e9b3906a5ab3048946411b4ff778bc5f",
+    "tools/engine-observer/swaps_fixture_test.go": "627279ea1693f52d7ae6b64570a5b48c03d62cfff224d300a69df2db6edb671c",
+    "tools/engine-observer/s07_evidence_test.go": "7b1cd641e2c60a29b7fcce660047a06d22c80d46228da82c61a42a7ed14daf1d",
+    "tools/engine-observer/s07_native_test.go": "5c393b5cace4a6648c88bd47580af0090b243c2f5e3e3cda8a55db6566805022",
+    "tools/engine-observer/s07_terminal_native_test.go": "0e53d01a51bb7a995f17111b7f38211ed6c8a85ae5d502e726831cf6a9996d97",
+    "tools/engine-observer/s08_rotation_test.go": "dd154b7be6bbd662595f1374c1e01f7ebd12c32c615d68619d26a37f39b9902d",
+    "tools/engine-observer/s08_emergency_removal_test.go": "81e0d38b1b680c223c101f527965a9f30fd95d635a10783cf8dab8af245ac972",
+    "tools/engine-observer/s08_operational_entry_test.go": "351f6762140cf45e2f2244cc1f41b53263a55e8c945ec0e4aefa41d2416d2ff1",
+    "tools/engine-observer/b03_authority_continuity_test.go": "38bb8644d99cfdf5eb1d976abdd674c29aceca0b97ae28fae74408f5cff685d4",
+    "tools/engine-observer/b08_native_test.go": "58ac98400964cb48bcf729a2fbc631529844d90115c690a969c25048289f15bd",
+    "tools/engine-observer/b01_native_lifecycle_test.go": "a09efdef392a08183d079b7d5157e5949c52562e82bfb37470c3d0fabf205032",
+    "tools/engine-observer/b05_native_test.go": "0c2bf0525439edb7b8c99ec828e6a8a4620a30cbbc3438284c8a636d2e8dbd40",
+    "tools/engine-observer/b05_f1_resume_test.go": "e0cd8b28a3f524ab98dd78e49301418bb75aa5584df8cb22d16a84b33bb17f50",
+    "tools/engine-observer/b04_resume_test.go": "35d06ee2a85f9f60af09606584ce28bdbbc7a81a1b67d30a0cad88c49604c4aa",
+    "tools/engine-observer/view_control_fixture_test.go": "3fbe3b48450e6d4b8d15ab34fd0e70277f90bbb03369e8f642f2c6a24f8b2dc0",
+    "tools/engine-observer/view_receipt_fixture_test.go": "aeb2cbb6983fa098cd8a2c8c15ef4545a5d6b3a206be435b14abe8f7e351cd71",
+    "tools/engine-observer/b10_admission_test.go": "34bd86abdcd1edf92d49fd4b7c3b835e5ec8876dcd214e3f5fd6762fb63ab828"
+  },
+  "binary_sha256": "41f9051b46ec4ce303d537ee70abc8e8dae7ab6f97b9cc65917f2a015e9a2d9d",
+  "build_flags": [
+    "-p",
+    "2",
+    "-trimpath",
+    "-mod=readonly"
+  ],
+  "GOTOOLCHAIN": "local",
+  "original_observer_binary_sha256": "339586ba735a69e781ff08882cded4779832d66cd61219497a4db27cc127418d",
+  "capability": "cec-dpos-b10-swap-admission-v1"
+}

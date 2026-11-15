@@ -692,6 +692,8 @@ struct Inner {
     b06_authority: Option<Arc<dyn B06FinancialAuthority>>,
     #[cfg(test)]
     fault: Option<crate::tests::Fault>,
+    #[cfg(feature = "local-fault-tests")]
+    p7_selection_after_database: bool,
 }
 /// A cloneable committed ledger is the only snapshot exposed; neither the raw
 /// database nor mutable local reservation state can escape the serialized writer.
@@ -1863,6 +1865,7 @@ impl State {
                 // A later recovery/checkpoint only suppresses current delivery.
                 self.require_fast_path()?;
                 let vote = Vote::decode(raw)?;
+                self.require_conditional_permission(vote.phase, vote.tx)?;
                 if vote.signer != self.signer
                     || !self.intents.contains(&(vote.phase, vote.tx))
                     || self.votes.contains_key(&(vote.phase, vote.tx))
@@ -2032,6 +2035,23 @@ impl State {
                     let mut outer = Reader::new(entry, limits.max_checkpoint_bytes)?;
                     let receipt = outer.bytes(limits.max_frame_bytes)?;
                     outer.finish()?;
+
+                    if receipt.starts_with(cec_ledger::lifetime::TAG) {
+                        let transition = cec_ledger::lifetime::Transition::decode_body(receipt)?;
+                        if self
+                            .ledger
+                            .staking()
+                            .and_then(|s| s.lifetime_selection())
+                            .is_none_or(|selected| {
+                                selected.transition != transition
+                                    || Some(selected.selecting_block)
+                                        != self.ledger.block_context().engine_hash
+                            })
+                        {
+                            return Err(StoreError::Integrity);
+                        }
+                        continue;
+                    }
 
                     if cec_ledger::admission::is_body(receipt) {
                         let raw = cec_ledger::admission::decode_body(receipt)?;
@@ -2496,6 +2516,7 @@ impl Inner {
     fn check_b06_financial_authority(&self) -> Result<(), StoreError> {
         if self.state.ledger.descriptor().dpos_b06_local()
             || self.state.ledger.descriptor().dpos_b04_local()
+            || self.b06_authority.is_some()
         {
             self.b06_authority
                 .as_ref()
@@ -2644,6 +2665,17 @@ impl Inner {
                 self.store
                     .write_records(batch.records.records(), batch.seq, batch.hash)?;
             }
+            #[cfg(feature = "local-fault-tests")]
+            if self.p7_selection_after_database
+                && matches!(&event, Event::Activate { height, .. }
+                    if *height == cec_core::pndr_dpos_b10_p7_binding::TRANSITION_ENTRY_HEIGHT)
+            {
+                self.p7_selection_after_database = false;
+                // The original Guard prepare and DB batch already exist. This
+                // instance is fenced by persist; only ordinary same-custody
+                // guarded reopen may reconcile the ambiguous durable result.
+                return Err(std::io::Error::from_raw_os_error(5).into());
+            }
             #[cfg(test)]
             self.hit(crate::tests::Point::AfterDatabase)?;
             {
@@ -2703,6 +2735,7 @@ impl Inner {
         if self.failed || self.state.integrity_halt || self.state.local.halted() {
             return Ok(VoteOutcome::SafetyHalt);
         }
+        self.state.require_conditional_permission(phase, tx)?;
         if !self.state.local.signing_permitted(phase, tx) {
             return Err(StoreError::Core(cec_core::Error::CertifiedConflict));
         }
@@ -2784,14 +2817,16 @@ impl Inner {
 }
 impl DurableWriter {
     /// Bind only after the native host has independently admitted this exact
-    /// B06 or B04 selection. A reopened writer is unbound until fresh verification.
+    /// historical B06/B04 or current P6 snapshot selection. A reopened snapshot
+    /// service must reacquire independent verification before binding or serving.
     pub fn bind_b06_financial_authority(
         &self,
         authority: Arc<dyn B06FinancialAuthority>,
     ) -> Result<(), StoreError> {
         let mut g = self.lock()?;
         if !(g.state.ledger.descriptor().dpos_b06_local()
-            || g.state.ledger.descriptor().dpos_b04_local())
+            || g.state.ledger.descriptor().dpos_b04_local()
+            || g.state.ledger.descriptor().dpos_b10_unified_local())
             || !g.state.ledger.descriptor().network_admission_allowed()
             || g.b06_authority.is_some()
         {
@@ -2832,6 +2867,28 @@ impl DurableWriter {
     #[cfg(test)]
     pub(crate) fn inject(&self, fault: crate::tests::Fault) {
         self.inner.lock().unwrap().fault = Some(fault);
+    }
+    /// Test-target hook for the sole predeclared P7 ambiguous selection boundary.
+    /// Entirely absent from normal production builds.
+    #[cfg(feature = "local-fault-tests")]
+    pub fn test_interrupt_lifetime_selection_after_database(&self) -> Result<(), StoreError> {
+        let mut g = self.lock()?;
+        let selection = g
+            .state
+            .staged
+            .get(&cec_core::pndr_dpos_b10_p7_binding::TRANSITION_ENTRY_HEIGHT)
+            .ok_or(StoreError::NotFound)?;
+        if !g.state.ledger.descriptor().dpos_b10_lifetime_local()
+            || g.state.ledger.height() != cec_core::pndr_dpos_b10_p7_binding::STATE_CUT_HEIGHT
+            || !selection
+                .entries()
+                .iter()
+                .any(|entry| entry.get(4..12) == Some(cec_ledger::lifetime::TAG.as_slice()))
+        {
+            return Err(StoreError::Configuration);
+        }
+        g.p7_selection_after_database = true;
+        Ok(())
     }
     /// The supplied ledger already owns authenticated direct NAM genesis and
     /// pinned verification artifacts; no predecessor cryptographic profile enters.
@@ -2958,6 +3015,8 @@ impl DurableWriter {
                 b06_authority: None,
                 #[cfg(test)]
                 fault: None,
+                #[cfg(feature = "local-fault-tests")]
+                p7_selection_after_database: false,
             }),
             crypto,
             metrics,
@@ -3207,6 +3266,8 @@ impl DurableWriter {
                 b06_authority: None,
                 #[cfg(test)]
                 fault: None,
+                #[cfg(feature = "local-fault-tests")]
+                p7_selection_after_database: false,
             }),
             crypto,
             metrics,
@@ -3886,6 +3947,15 @@ impl DurableWriter {
             return Err(StoreError::SigningHalted);
         }
         validated.check_current(&g.state.ledger, &event)?;
+        // Also guard retained intents before emitting a first/recovered vote:
+        // local duty knowledge and target Reserve do not grant permission.
+        g.state.ledger.require_reservation_admission(
+            validated
+                .payment
+                .as_ref()
+                .and_then(|p| p.nam_candidate())
+                .ok_or(StoreError::Configuration)?,
+        )?;
         let known = match authority {
             None => g
                 .state

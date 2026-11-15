@@ -692,6 +692,12 @@ impl Node {
         if self.context != original.context() || self.descriptor.bytes() != descriptor.bytes() {
             return Err(Code::WrongNetwork);
         }
+        // B10 current admission has no fixed-member native-history source.
+        // Its normal node remains constructible; history must use the selected
+        // independently authenticated offline observer path.
+        if descriptor.dpos_b10_unified_local() {
+            return Err(Code::WrongProfile);
+        }
         let p3 = descriptor.dpos_reward_only();
         let p5 = descriptor.dpos_native_financial();
         let p6 = descriptor.dpos_owner_transfer();
@@ -699,7 +705,11 @@ impl Node {
         let p7 = descriptor.dpos_commission_share() && !p11;
         let p10 = descriptor.dpos_reserve_recovery();
         let p9 = descriptor.dpos_reserve_capture() && !p10;
-        let expected_profile = if descriptor.dpos_b08_local() {
+        let expected_profile = if descriptor.dpos_b10_swap_local() {
+            cec_core::pndr_dpos_b10_p5_binding::profile()
+        } else if descriptor.dpos_b10_conditional_local() {
+            cec_core::pndr_dpos_b10_p4_binding::profile()
+        } else if descriptor.dpos_b08_local() {
             cec_core::pndr_dpos_b08_binding::profile()
         } else if descriptor.dpos_b07_local()
             || descriptor.dpos_b06_local()
@@ -790,6 +800,8 @@ impl Node {
                 },
                 4,
             )?;
+        } else if descriptor.dpos_b10_conditional_local() || descriptor.dpos_b10_swap_local() {
+            return Err(Code::WrongProfile);
         } else if descriptor.nam_fee_local() {
             native_validators_exact_source(
                 permit.manifest(),

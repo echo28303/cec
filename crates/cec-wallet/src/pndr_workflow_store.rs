@@ -8591,7 +8591,10 @@ pub(crate) mod tests {
             body: plan
                 .public()
                 .unwrap()
-                .body(approved.intent().context.clone())
+                .body(
+                    approved.intent().context.clone(),
+                    cec_nam::operation::AdmissionPolicy::HistoricalNam2,
+                )
                 .unwrap(),
             proof: vec![1],
             signature: None,

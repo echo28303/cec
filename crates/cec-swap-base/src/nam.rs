@@ -3379,6 +3379,7 @@ mod tests {
         let proof = Prover::new(artifacts.clone())
             .unwrap()
             .fund(
+                cec_nam::operation::AdmissionPolicy::HistoricalNam2,
                 &escrow,
                 SpendWitness::new(principal, principal_secret, tree.membership(0).unwrap())
                     .unwrap(),

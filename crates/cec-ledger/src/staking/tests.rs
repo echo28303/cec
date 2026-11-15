@@ -78,8 +78,27 @@ fn build_fixture_schedule(
     protocol_minimum: u64,
     schedule: gp::Schedule,
 ) -> Fixture {
+    build_fixture_schedule_policy(
+        rate,
+        small,
+        count,
+        inactive_core,
+        protocol_minimum,
+        schedule,
+        resource_policy(),
+    )
+}
+fn build_fixture_schedule_policy(
+    rate: u32,
+    small: bool,
+    count: usize,
+    inactive_core: bool,
+    protocol_minimum: u64,
+    schedule: gp::Schedule,
+    selected_policy: cec_nam::fees::ResourcePolicy,
+) -> Fixture {
     let proof = nam_artifacts().identity();
-    let policy = resource_policy().id().unwrap();
+    let policy = selected_policy.id().unwrap();
     let network = [43; 32];
     let t = gp::TRILLION;
     let owners = [77, 88, 44].map(|n| FieldBytes::from_field(note::owner_hash(scalar(n).field())));
@@ -3111,3 +3130,21 @@ mod b03_tests;
 
 #[path = "vesting_tests.rs"]
 mod vesting_tests;
+
+#[path = "b10_p4_profile_tests.rs"]
+mod b10_p4_profile_tests;
+
+#[path = "b10_p5_profile_tests.rs"]
+mod b10_p5_profile_tests;
+
+#[path = "b10_p6_profile_tests.rs"]
+mod b10_p6_profile_tests;
+
+#[path = "b10_p7_profile_tests.rs"]
+mod b10_p7_profile_tests;
+
+#[path = "lifetime_tests.rs"]
+mod lifetime_tests;
+
+#[path = "lifetime_feasibility_tests.rs"]
+mod lifetime_feasibility_tests;

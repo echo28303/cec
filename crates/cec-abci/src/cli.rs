@@ -129,6 +129,44 @@ impl NamProfileFiles {
     ) -> CliResult<ApplicationGenesis> {
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         if let Some(authorization) = authorization {
+            let permit =
+                cec_core::cj::parse(authorization, cec_ledger::descriptor::MAX_DESCRIPTOR_BYTES)?;
+            if permit.get("schema_version").and_then(|v| v.as_str())
+                == Some(cec_core::pndr_dpos_b10_p6_binding::AUTHORIZATION_SCHEMA)
+            {
+                // This executable selects one exact local primary independently
+                // of the incoming permit; the protocol identity has no path.
+                return Ok(ApplicationGenesis::load_b10_integrated_local_with_cancel(
+                    helper,
+                    engine_genesis,
+                    expected_engine_sha256,
+                    expected_config_hash,
+                    self.artifacts.clone(),
+                    &self.trust,
+                    authorization,
+                    Path::new(cec_core::pndr_dpos_b10_p6_binding::RUN_ROOT),
+                    cancel,
+                    deadline,
+                )?);
+            }
+            if permit.get("schema_version").and_then(|v| v.as_str())
+                == Some(cec_core::pndr_dpos_b10_p7_binding::AUTHORIZATION_SCHEMA)
+            {
+                // This executable selects one exact local primary independently
+                // of the incoming permit; the protocol identity has no path.
+                return Ok(ApplicationGenesis::load_b10_lifetime_local_with_cancel(
+                    helper,
+                    engine_genesis,
+                    expected_engine_sha256,
+                    expected_config_hash,
+                    self.artifacts.clone(),
+                    &self.trust,
+                    authorization,
+                    Path::new(cec_core::pndr_dpos_b10_p7_binding::RUN_ROOT),
+                    cancel,
+                    deadline,
+                )?);
+            }
             #[cfg(not(feature = "pndr-local-network-candidate"))]
             {
                 let _ = authorization;
@@ -136,11 +174,13 @@ impl NamProfileFiles {
             }
             #[cfg(feature = "pndr-local-network-candidate")]
             {
-                let permit = cec_core::cj::parse(
-                    authorization,
-                    cec_ledger::descriptor::MAX_DESCRIPTOR_BYTES,
-                )?;
                 let load = match permit.get("schema_version").and_then(|v| v.as_str()) {
+                    Some(cec_core::pndr_dpos_b10_p5_binding::AUTHORIZATION_SCHEMA) => {
+                        ApplicationGenesis::load_b10_swap_local_with_cancel
+                    }
+                    Some(cec_core::pndr_dpos_b10_p4_binding::AUTHORIZATION_SCHEMA) => {
+                        ApplicationGenesis::load_b10_conditional_local_with_cancel
+                    }
                     Some(cec_core::pndr_dpos_b04_binding::AUTHORIZATION_SCHEMA) => {
                         ApplicationGenesis::load_dpos_b04_local_with_cancel
                     }

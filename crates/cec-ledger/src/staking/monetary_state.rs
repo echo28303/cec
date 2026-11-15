@@ -1448,7 +1448,7 @@ impl State {
         } else {
             self.pools.len()
         };
-        let accruals = (self.max_native_height() as usize)
+        let accruals = (self.lifetime_native_height() as usize)
             .checked_mul(selected)
             .ok_or(Reject::Bounds)?;
         let origins = accruals

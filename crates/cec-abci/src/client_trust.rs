@@ -28,6 +28,10 @@ pub enum ClientTrustProfile {
     B04Local,
     /// Exact fresh B08 descriptor and independently checked runtime permit.
     B08Local,
+    /// Inactive integrated semantics plus its independently checked local permit.
+    B10IntegratedLocal,
+    /// Exact finite-lifetime semantics and its separately checked local permit.
+    B10LifetimeLocal,
 }
 impl ClientTrustProfile {
     fn check(self, ledger: &cec_ledger::Ledger) -> Result<()> {
@@ -60,6 +64,18 @@ impl ClientTrustProfile {
                     && config.local_profile == cec_core::pndr_dpos_b08_binding::profile()
                     && config.epoch_blocks() == 5
             }
+            Self::B10IntegratedLocal => {
+                ledger.descriptor().dpos_b10_integrated_local()
+                    && ledger.descriptor().dpos_authority_continuity()
+                    && config.local_profile == cec_core::pndr_dpos_b10_p6_binding::profile()
+                    && config.epoch_blocks() == 5
+            }
+            Self::B10LifetimeLocal => {
+                ledger.descriptor().dpos_b10_lifetime_local()
+                    && ledger.descriptor().dpos_authority_continuity()
+                    && config.local_profile == cec_core::pndr_dpos_b10_p7_binding::profile()
+                    && config.epoch_blocks() == 5
+            }
             Self::B04Local => {
                 ledger.descriptor().dpos_b04_local()
                     && ledger.descriptor().dpos_authority_continuity()
@@ -69,7 +85,14 @@ impl ClientTrustProfile {
         };
         if !selected
             || ledger.descriptor().network_admission_allowed()
-                != matches!(self, Self::B06Local | Self::B04Local | Self::B08Local)
+                != matches!(
+                    self,
+                    Self::B06Local
+                        | Self::B04Local
+                        | Self::B08Local
+                        | Self::B10IntegratedLocal
+                        | Self::B10LifetimeLocal
+                )
             || config.trust_seconds != TRUST_SECONDS as u64
         {
             return Err(ClientTrustError::Context);
@@ -422,6 +445,50 @@ impl ClientTrust {
             deadline,
         )
     }
+    /// Independently pinned P6 observation. The checked local permit and exact
+    /// inactive semantics remain separate from local-clock freshness authority.
+    pub fn bootstrap_b10_integrated_local(
+        genesis: &ApplicationGenesis,
+        helper: &Path,
+        engine: &Path,
+        blocks: &Path,
+        pin: IndependentHeaderPin,
+        clock: &mut impl ClientClock,
+        deadline: Instant,
+    ) -> Result<Self> {
+        Self::bootstrap_profile(
+            ClientTrustProfile::B10IntegratedLocal,
+            genesis,
+            helper,
+            engine,
+            blocks,
+            pin,
+            clock,
+            deadline,
+        )
+    }
+    /// Independently pinned P7 observation. The checked local permit and exact
+    /// inactive semantics remain separate from local-clock freshness authority.
+    pub fn bootstrap_b10_lifetime_local(
+        genesis: &ApplicationGenesis,
+        helper: &Path,
+        engine: &Path,
+        blocks: &Path,
+        pin: IndependentHeaderPin,
+        clock: &mut impl ClientClock,
+        deadline: Instant,
+    ) -> Result<Self> {
+        Self::bootstrap_profile(
+            ClientTrustProfile::B10LifetimeLocal,
+            genesis,
+            helper,
+            engine,
+            blocks,
+            pin,
+            clock,
+            deadline,
+        )
+    }
     /// Inspect freshly verified state with live clock checks on both sides.
     /// The returned DATA cannot authorize a later asynchronous operation.
     pub fn with_current<T>(
@@ -525,6 +592,12 @@ impl ClientTrust {
                 ClientTrustProfile::S07 => "cec-s07-current-client-observation-v2",
                 ClientTrustProfile::B04Local => "cec-b04-current-client-observation-v1",
                 ClientTrustProfile::B08Local => "cec-b08-current-client-observation-v1",
+                ClientTrustProfile::B10IntegratedLocal => {
+                    "cec-b10-integrated-current-client-observation-v1"
+                }
+                ClientTrustProfile::B10LifetimeLocal => {
+                    "cec-b10-lifetime-current-client-observation-v1"
+                }
                 ClientTrustProfile::CurrentDpos | ClientTrustProfile::B06Local => {
                     "cec-b06-current-client-observation-v1"
                 }
@@ -533,6 +606,12 @@ impl ClientTrust {
                 ClientTrustProfile::S07 => "S07_CLIENT_TRUST_VALID_AT_CHECKED_TIME",
                 ClientTrustProfile::B04Local => "B04_CLIENT_TRUST_VALID_AT_CHECKED_TIME",
                 ClientTrustProfile::B08Local => "B08_CLIENT_TRUST_VALID_AT_CHECKED_TIME",
+                ClientTrustProfile::B10IntegratedLocal => {
+                    "B10_INTEGRATED_CLIENT_TRUST_VALID_AT_CHECKED_TIME"
+                }
+                ClientTrustProfile::B10LifetimeLocal => {
+                    "B10_LIFETIME_CLIENT_TRUST_VALID_AT_CHECKED_TIME"
+                }
                 ClientTrustProfile::CurrentDpos | ClientTrustProfile::B06Local => {
                     "B06_CLIENT_TRUST_VALID_AT_CHECKED_TIME"
                 }

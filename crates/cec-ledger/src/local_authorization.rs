@@ -15,8 +15,9 @@ impl LocalPndrAuthorization {
     pub fn manifest(&self) -> &Value {
         &self.manifest
     }
-    /// Exact selected encrypted owner namespace; present only on a checked P2
-    /// or P3 permit. Consumers still authenticate the current writable owner account.
+    /// Exact selected encrypted owner namespace; present only on a checked P2,
+    /// P3, P4 or P5 permit. Consumers still authenticate the current writable
+    /// owner account.
     pub fn b10_owner(&self) -> Option<(Id, &str)> {
         if self.manifest["schema_version"]
             != cec_core::pndr_dpos_b10_p2_binding::AUTHORIZATION_SCHEMA
@@ -24,6 +25,14 @@ impl LocalPndrAuthorization {
                 != cec_core::pndr_dpos_b10_p3_binding::AUTHORIZATION_SCHEMA
             && self.manifest["schema_version"]
                 != cec_core::pndr_dpos_b10_p3_f1_binding::AUTHORIZATION_SCHEMA
+            && self.manifest["schema_version"]
+                != cec_core::pndr_dpos_b10_p4_binding::AUTHORIZATION_SCHEMA
+            && self.manifest["schema_version"]
+                != cec_core::pndr_dpos_b10_p5_binding::AUTHORIZATION_SCHEMA
+            && self.manifest["schema_version"]
+                != cec_core::pndr_dpos_b10_p6_binding::AUTHORIZATION_SCHEMA
+            && self.manifest["schema_version"]
+                != cec_core::pndr_dpos_b10_p7_binding::AUTHORIZATION_SCHEMA
         {
             return None;
         }
@@ -31,6 +40,29 @@ impl LocalPndrAuthorization {
             descriptor::hex_id(&self.manifest["owner_key_hex"]).ok()?,
             self.manifest["owner_root"].as_str()?,
         ))
+    }
+    /// Exact two-owner P5 native-only namespace. The caller supplies its actual
+    /// authenticated NAM owner key, then checks its opened canonical root.
+    /// Permit presence or a caller-selected role cannot appoint this lane.
+    pub fn b10_swap_owner(&self, actual_key: Id) -> Option<&str> {
+        if self.manifest["schema_version"]
+            != cec_core::pndr_dpos_b10_p5_binding::AUTHORIZATION_SCHEMA
+            && self.manifest["schema_version"]
+                != cec_core::pndr_dpos_b10_p6_binding::AUTHORIZATION_SCHEMA
+            && self.manifest["schema_version"]
+                != cec_core::pndr_dpos_b10_p7_binding::AUTHORIZATION_SCHEMA
+        {
+            return None;
+        }
+        for (key, root) in [
+            ("owner_key_hex", "owner_root"),
+            ("claimant_key_hex", "claimant_root"),
+        ] {
+            if descriptor::hex_id(&self.manifest[key]).ok()? == actual_key {
+                return self.manifest[root].as_str();
+            }
+        }
+        None
     }
 }
 
@@ -45,6 +77,49 @@ fn endpoint(value: &Value) -> Result<SocketAddr> {
 }
 
 impl Ledger {
+    /// Install operational authority only against an independently selected canonical root.
+    /// The descriptor selects economics; the permit cannot change those semantics.
+    pub fn authorize_dpos_b10_integrated_local(
+        &mut self,
+        raw: &[u8],
+        expected_root: &Path,
+    ) -> Result<()> {
+        if !self.descriptor().dpos_b10_integrated_local() {
+            return Err(LedgerError::Descriptor);
+        }
+        let authorization = LocalPndrAuthorization::verify_integrated(
+            raw,
+            self.descriptor(),
+            self.context().config,
+            self.genesis_hash(),
+            self.height(),
+            expected_root,
+        )?;
+        Arc::make_mut(&mut self.descriptor).local_authorization = Some(Arc::new(authorization));
+        Ok(())
+    }
+
+    /// Exact prospective lifetime context; no historical profile is extended.
+    pub fn authorize_dpos_b10_lifetime_local(
+        &mut self,
+        raw: &[u8],
+        expected_root: &Path,
+    ) -> Result<()> {
+        if !self.descriptor().dpos_b10_lifetime_local() {
+            return Err(LedgerError::Descriptor);
+        }
+        let authorization = LocalPndrAuthorization::verify_integrated(
+            raw,
+            self.descriptor(),
+            self.context().config,
+            self.genesis_hash(),
+            self.height(),
+            expected_root,
+        )?;
+        Arc::make_mut(&mut self.descriptor).local_authorization = Some(Arc::new(authorization));
+        Ok(())
+    }
+
     /// Fresh in-process B10 component permit. It authorizes the ordinary locked
     /// writer only in the exact public context; it grants no native engine run.
     pub fn authorize_dpos_b10_local(&mut self, raw: &[u8]) -> Result<()> {
@@ -63,6 +138,20 @@ impl Ledger {
 
     pub fn authorize_dpos_b10_supply_vesting_local(&mut self, raw: &[u8]) -> Result<()> {
         if !self.descriptor().dpos_b10_supply_vesting_local() {
+            return Err(LedgerError::Descriptor);
+        }
+        self.authorize_b10_selected(raw)
+    }
+
+    pub fn authorize_dpos_b10_conditional_local(&mut self, raw: &[u8]) -> Result<()> {
+        if !self.descriptor().dpos_b10_conditional_local() {
+            return Err(LedgerError::Descriptor);
+        }
+        self.authorize_b10_selected(raw)
+    }
+
+    pub fn authorize_dpos_b10_swap_local(&mut self, raw: &[u8]) -> Result<()> {
+        if !self.descriptor().dpos_b10_swap_local() {
             return Err(LedgerError::Descriptor);
         }
         self.authorize_b10_selected(raw)
@@ -512,6 +601,99 @@ impl Ledger {
 }
 
 impl LocalPndrAuthorization {
+    fn verify_integrated(
+        raw: &[u8],
+        descriptor: &crate::NetworkDescriptor,
+        config: Id,
+        genesis: Id,
+        height: u64,
+        expected_root: &Path,
+    ) -> Result<Self> {
+        use cec_core::pndr_dpos_b10_p6_binding as selected;
+        let (schema, profile) = if descriptor.dpos_b10_lifetime_local() {
+            (
+                cec_core::pndr_dpos_b10_p7_binding::AUTHORIZATION_SCHEMA,
+                cec_core::pndr_dpos_b10_p7_binding::profile(),
+            )
+        } else if descriptor.dpos_b10_integrated_local() {
+            (selected::AUTHORIZATION_SCHEMA, selected::profile())
+        } else {
+            return Err(LedgerError::Descriptor);
+        };
+        // Canonicalization concerns only the separately selected operational root.
+        // No descriptor/protocol identity contains this path.
+        let canonical =
+            std::fs::canonicalize(expected_root).map_err(|_| LedgerError::Descriptor)?;
+        if !expected_root.is_absolute() || canonical != expected_root {
+            return Err(LedgerError::Descriptor);
+        }
+        let root = canonical.to_str().ok_or(LedgerError::Descriptor)?;
+        let manifest = cj::parse(raw, descriptor::MAX_DESCRIPTOR_BYTES)?;
+        let m = cj::exact_fields(
+            &manifest,
+            &[
+                "schema_version",
+                "run_root",
+                "local_profile_hex",
+                "network_id_hex",
+                "config_hash_hex",
+                "genesis_hash_hex",
+                "proof_profile_id_hex",
+                "genesis_artifact_hex",
+                "resource_policy_id_hex",
+                "descriptor_id_hex",
+                "owner_root",
+                "owner_key_hex",
+                "claimant_root",
+                "claimant_key_hex",
+                "nodes",
+            ],
+        )?;
+        if height != 0
+            || m["schema_version"] != schema
+            || descriptor::text(&m["run_root"])? != root
+            || descriptor::hex_id(&m["local_profile_hex"])? != profile
+            || descriptor.members().len() != selected::MEMBERS
+            || !descriptor.nam_genesis().partition().is_dpos()
+            || !descriptor.staking_config().is_some_and(|c| {
+                c.integrated_admission()
+                    && c.local_profile == profile
+                    && c.initial_height == selected::INITIAL_HEIGHT
+                    && c.epoch_blocks() == selected::EPOCH_BLOCKS
+            })
+            || descriptor::hex_id(&m["network_id_hex"])? != descriptor.network_id()
+            || descriptor::hex_id(&m["config_hash_hex"])? != config
+            || descriptor::hex_id(&m["genesis_hash_hex"])? != genesis
+            || descriptor::hex_id(&m["proof_profile_id_hex"])? != descriptor.profile_id()
+            || descriptor::hex_id(&m["genesis_artifact_hex"])?
+                != descriptor.nam_genesis().artifact_identity()
+            || descriptor::hex_id(&m["resource_policy_id_hex"])? != descriptor.nam_context().policy
+            || descriptor::hex_id(&m["descriptor_id_hex"])?
+                != crate::descriptor_digest(descriptor.bytes())
+            || descriptor::text(&m["owner_root"])? != format!("{root}/owner")
+            || descriptor::text(&m["claimant_root"])? != format!("{root}/claimant")
+        {
+            return Err(LedgerError::Descriptor);
+        }
+        let owner = descriptor::hex_id(&m["owner_key_hex"])?;
+        let claimant = descriptor::hex_id(&m["claimant_key_hex"])?;
+        if owner == [0; 32] || claimant == [0; 32] || owner == claimant {
+            return Err(LedgerError::Descriptor);
+        }
+        let nodes = m["nodes"]
+            .as_array()
+            .filter(|n| !n.is_empty() && n.len() <= selected::MEMBERS)
+            .ok_or(LedgerError::Descriptor)?;
+        let mut addresses = BTreeSet::new();
+        for node in nodes {
+            let row = cj::exact_fields(node, &["api_address"])?;
+            if !addresses.insert(endpoint(&row["api_address"])?) {
+                return Err(LedgerError::Descriptor);
+            }
+        }
+        Ok(Self { manifest })
+    }
+
     fn verify_b10(
         raw: &[u8],
         descriptor: &crate::NetworkDescriptor,
@@ -523,9 +705,15 @@ impl LocalPndrAuthorization {
         use cec_core::pndr_dpos_b10_p2_binding as p2;
         use cec_core::pndr_dpos_b10_p3_binding as p3;
         let supply_vesting = descriptor.dpos_b10_supply_vesting_local();
-        let owner = descriptor.dpos_b10_owner_local() || supply_vesting;
+        let owner = descriptor.dpos_b10_owner_caller();
         use cec_core::pndr_dpos_b10_p3_f1_binding as f1;
-        let (schema, root, profile) = if descriptor.dpos_b10_supply_vesting_f1_local() {
+        use cec_core::pndr_dpos_b10_p4_binding as p4;
+        let (schema, root, profile) = if descriptor.dpos_b10_swap_local() {
+            use cec_core::pndr_dpos_b10_p5_binding as p5;
+            (p5::AUTHORIZATION_SCHEMA, p5::RUN_ROOT, p5::profile())
+        } else if descriptor.dpos_b10_conditional_local() {
+            (p4::AUTHORIZATION_SCHEMA, p4::RUN_ROOT, p4::profile())
+        } else if descriptor.dpos_b10_supply_vesting_f1_local() {
             (f1::AUTHORIZATION_SCHEMA, f1::RUN_ROOT, f1::profile())
         } else if supply_vesting {
             (p3::AUTHORIZATION_SCHEMA, p3::RUN_ROOT, p3::profile())
@@ -549,6 +737,9 @@ impl LocalPndrAuthorization {
         ];
         if owner {
             fields.extend(["owner_root", "owner_key_hex", "nodes"]);
+        }
+        if descriptor.dpos_b10_swap_local() {
+            fields.extend(["claimant_root", "claimant_key_hex"]);
         }
         let m = cj::exact_fields(&manifest, &fields)?;
         if !descriptor.admission_deadlines_enabled()
@@ -578,6 +769,14 @@ impl LocalPndrAuthorization {
         if owner
             && (descriptor::text(&m["owner_root"])? != format!("{root}/owner")
                 || descriptor::hex_id(&m["owner_key_hex"])? == [0; 32])
+        {
+            return Err(LedgerError::Descriptor);
+        }
+        if descriptor.dpos_b10_swap_local()
+            && (descriptor::text(&m["claimant_root"])? != format!("{root}/claimant")
+                || descriptor::hex_id(&m["claimant_key_hex"])? == [0; 32]
+                || descriptor::hex_id(&m["claimant_key_hex"])?
+                    == descriptor::hex_id(&m["owner_key_hex"])?)
         {
             return Err(LedgerError::Descriptor);
         }

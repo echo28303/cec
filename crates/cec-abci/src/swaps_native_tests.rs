@@ -435,6 +435,7 @@ fn signed_native_case(retained_claim_case: bool) {
     // never substitutes for that locked mutable fact.
     let duplicate_fund = prover
         .fund(
+            cec_nam::operation::AdmissionPolicy::HistoricalNam2,
             &e,
             swaps::spend(&early, &outs[4], 11, start + 4),
             vec![swaps::spend(&early, &outs[3], 33, start + 3)],
@@ -477,6 +478,7 @@ fn signed_native_case(retained_claim_case: bool) {
     .unwrap();
     let fake_claim = prover
         .resolve(
+            cec_nam::operation::AdmissionPolicy::HistoricalNam2,
             &unbacked,
             swap::Branch::Claim,
             fake.membership(0).unwrap(),

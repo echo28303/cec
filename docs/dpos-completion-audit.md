@@ -1446,3 +1446,114 @@ family/caller, coherent inactive profile, bounded-lifetime/continuation and D07
 conditional-fee work stay on the maintained remaining-B10 table. D04, final public
 D05 and D07 remain OPEN; B09 stays closed under Choice1. Stop after separate topic
 publication and handback, before P4, swaps, T01-T04, release, main merge or activation.
+
+### 2026-11-15 UTC — B10-P4 conditional admission and exact-target continuity
+
+**B10-P4 PASS at local conditional-fee admission and exact-target continuity scope.**
+The [maintained P4 contract and evidence](dpos-b10-conditional-admission.md) join
+explicit contribution policy, real semantic approval/proof/encrypted originals,
+contextual native permission and the existing conditional engine. One retained
+signed-offline primary demonstrates H14 equality admission/partial vote,
+NoExpiration quorum, actual expired writer/peer/API refusal, H15/H16 handover,
+distinct H17 late join, lost-response original reconciliation, H18 target-plus-fee
+settlement, authenticated noncollection retirement and separately approved H20
+input reuse. Strict F20/signed F21 replay and exact pool/supply accounting pass.
+
+The imported-duty local-history defect and fixture/collector failures were fixed
+through compatible continuation of the same primary; originals and failed history
+remain preserved. Normal production-feature builds, external request retention,
+focused regressions and one bounded independent review pass. Owned actors and
+listeners are stopped; custody and worktrees remain. Actual local sealed frames
+do not claim provider protection/publication, resident GUI or live consensus.
+
+Full B10 remains incomplete: **1 backend + 4 testnet outcomes remain**. Native Swap
+admission/remaining callers and X01 GUI choice, a coherent inactive profile,
+bounded-lifetime/capacity completion, and D07's public durable fee policy remain.
+D04, final public D05 and D07 stay OPEN. Historical P1/P2/P3 partial/F1 and B09
+coverage retain their original scopes. Stop after separate P4 topic publication
+and handback, before P5, qualification, release/profile freeze, main merge or activation.
+
+### 2026-11-15 UTC — B10-P5 native Swap admission and protected resolution
+
+**B10-P5 PASS at local native-Swap admission and protected-resolution continuity
+scope.** The [maintained P5 contract](dpos-b10-native-swap-admission.md) joins
+explicit policy, real native Swap proofs, one-use owner consent, encrypted
+originals and guarded preimage disclosure to the existing permission map and
+financial writers. A distinct checked two-owner local permit authenticates
+12-second blocks/five-block epochs without public activation.
+
+One retained primary funds two independent80-atom escrows at H12, with finite
+and NoExpiration Funding. Claim admits/reserves at equality H13, survives guarded
+reopen and all-old/all-target H15/H16 handover, and gains distinct late writer17.
+A genuinely withheld successful reply preserves UNKNOWN; original query precedes
+exact Continue/retry. Claim settles18; the other mature Refund admits17 and
+settles19. F20/genuine signed21, next roster22, four-writer agreement, payout
+opening imports and once-only fees4/subsidy80000000 accounting pass.
+
+Original setup/control failures, keys, signed history, proofs and locks remain
+preserved. Corrected exact-profile genesis acceptance, prequeue validation and
+completion debt retain current bounds; Funding still prepays its real resolution.
+Normal builds/parser, focused genuine/refusal checks, one bounded independent
+review and stopped cleanup establish the stated scope. Actual local encrypted
+frames and separate node calls do not qualify provider-backed P5 submission,
+external settlement, resident GUI, onward spending or live consensus.
+
+Full B10 remains incomplete: **1 backend + 4 testnet outcomes remain**. X01 GUI
+choice, coherent inactive profile/remaining callers, bounded lifetime/continuation
+and D07 durable public fee budgets remain. D04, final public D05 and D07 stay OPEN;
+B09 retains approved observation-only Choice1. All original A01 and earlier slice
+text/failures retain their dated scope. Stop after separate source/support topic
+publication and ownership return, before P6, T01–T04, main merge, release,
+deployment or activation.
+
+## 2026-11-15 UTC — B10-P6 unified inactive profile and capacity continuity
+
+**B10-P6 PASS at unified inactive-profile and within-envelope capacity-continuity
+scope. Full B10 remains incomplete: 1 backend + 4 testnet outcomes remain.**
+The [maintained P6 note](dpos-b10-integrated-profile.md) owns the supported-caller
+and remaining-boundary tables; historical P1–P5 identities/results stay exact.
+
+One canonical closed configuration separates semantics from the checked local
+execution permit and joins all ten implemented user families. Current dispatch,
+normal parsing/loading/replay, private-original guards and independent ClientTrust
+observation retain their actual scopes. No provider/external/GUI/public capability
+is inferred from the combined selection.
+
+The single signed-offline primary genuinely composes owner Transfer and conditional
+fee. Its predeclared fresh-work cap2 refuses a valid third candidate without writer
+intent/signature or lost completion credit. Exact originals survive same-custody
+reopen and H15/H16 handover, settle once at H18 after their deadlines, and agree
+at F20/signed H21/actual authority22. Existing count/byte/state/journal/typed debt
+ceilings remain; no permission or uncertain slot is reclaimed. The initial H0
+path failure and original decisions remain retained. Focused checks and one bounded
+independent review, including affected corrections, establish this selected scope.
+
+Whole bounded lifetime/obligation-preserving continuation, required caller/X01
+joins and D07 public durable fee policy remain. D04, final public D05 and D07 stay
+OPEN; B09 stays closed at approved observation-only Choice1. Signed component
+history is not elapsed live consensus, physical durability, stable public
+configuration or readiness. Source/support publication is separate; no main
+synchronization, P7, T01–T04, deployment or activation is selected.
+
+### 2026-11-15 UTC — B10-P7 finite authenticated continuation, PARTIAL
+
+The [P7 maintained contract and evidence](dpos-b10-lifetime-continuation.md)
+implements a new inactive two-window selection, aggregate reservation and real
+native H15 transition / H16 anchor. Its single retained primary carries the
+original H11/D11 partially reserved Transfer across the H16 boundary to once-only
+H18 completion, preserves a genuine live claim and nonzero genesis rights, and
+passes actual DB-write interruption/reopen, all-old/all-target handover,
+successor exhausted-quota refusal, F20/signed H21/H22 authority and normal
+production-feature replay/refusal checks. Original setup/collector failures,
+private decisions, custody and the declined owner's locks remain retained.
+
+**P7 remains PARTIAL.** Finite H32 termination cannot guarantee unchanged dormant
+vesting/claim/time-dependent escrow completion; a supported route beyond that
+endpoint is absent. Total WAL/index/page/snapshot/owner/operational retention and
+backpressure are also unestablished. Preserved bytes and a small completed payment
+do not close either requirement. No family is silently disabled or clock shortened.
+
+Full B10 remains incomplete: **1 backend + 4 testnet outcomes remain**. Required
+caller/X01/provider joins, D07, D04 and final public D05 remain visible and OPEN.
+B09 stays at approved observation-only Choice1. Stop before P8, T01–T04, release,
+main synchronization or activation; no wider acceptance or waiver is inferred.

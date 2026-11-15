@@ -118,6 +118,18 @@ fn local_api_endpoint(
         || address.to_string() != selected
         || if manifest["schema_version"] == "cec-dpos-i5-local-network-authorization-v1" {
             nodes.len() != 1
+        } else if manifest["schema_version"]
+            == cec_core::pndr_dpos_b10_p7_binding::AUTHORIZATION_SCHEMA
+        {
+            nodes.is_empty() || nodes.len() > cec_core::pndr_dpos_b10_p7_binding::MEMBERS
+        } else if manifest["schema_version"]
+            == cec_core::pndr_dpos_b10_p6_binding::AUTHORIZATION_SCHEMA
+        {
+            nodes.is_empty() || nodes.len() > cec_core::pndr_dpos_b10_p6_binding::MEMBERS
+        } else if manifest["schema_version"]
+            == cec_core::pndr_dpos_b10_p5_binding::AUTHORIZATION_SCHEMA
+        {
+            nodes.is_empty() || nodes.len() > cec_core::pndr_dpos_b10_p5_binding::MEMBERS
         } else if matches!(
             manifest["schema_version"].as_str(),
             Some(
@@ -208,7 +220,22 @@ impl CheckedLocalSelection {
             .local_pndr_authorization()
             .ok_or(Error::Configuration)?;
         let descriptor = genesis.ledger().descriptor();
-        let expected_schema = if descriptor.swaps_s09_local() {
+        let expected_schema = if descriptor.dpos_b10_lifetime_local() {
+            if !descriptor.network_admission_allowed() || permit.b10_owner().is_none() {
+                return Err(Error::Configuration);
+            }
+            cec_core::pndr_dpos_b10_p7_binding::AUTHORIZATION_SCHEMA
+        } else if descriptor.dpos_b10_integrated_local() {
+            if !descriptor.network_admission_allowed() || permit.b10_owner().is_none() {
+                return Err(Error::Configuration);
+            }
+            cec_core::pndr_dpos_b10_p6_binding::AUTHORIZATION_SCHEMA
+        } else if descriptor.native_swap_admission() {
+            if !descriptor.network_admission_allowed() || permit.b10_owner().is_none() {
+                return Err(Error::Configuration);
+            }
+            cec_core::pndr_dpos_b10_p5_binding::AUTHORIZATION_SCHEMA
+        } else if descriptor.swaps_s09_local() {
             if !descriptor.dpos_enabled()
                 || !descriptor.nam_genesis().partition().is_dpos()
                 || !descriptor.network_admission_allowed()
@@ -781,7 +808,39 @@ fn check_selected_runtime_workers_with_custody(
     custody: Option<&dyn ProtectedRuntimeCustody>,
 ) -> Result<()> {
     let descriptor = genesis.ledger().descriptor();
-    if !descriptor.swaps_local() && config.escrow_worker.is_some() {
+    if descriptor.dpos_b10_unified_local() {
+        let permit = descriptor
+            .local_pndr_authorization()
+            .filter(|_| descriptor.network_admission_allowed())
+            .ok_or(Error::Configuration)?;
+        let expected_schema = if descriptor.dpos_b10_lifetime_local() {
+            cec_core::pndr_dpos_b10_p7_binding::AUTHORIZATION_SCHEMA
+        } else {
+            cec_core::pndr_dpos_b10_p6_binding::AUTHORIZATION_SCHEMA
+        };
+        if permit.manifest()["schema_version"] != expected_schema
+            || permit.b10_owner().is_none()
+            || !["owner_root", "claimant_root"].iter().any(|field| {
+                permit.manifest()[*field].as_str().is_some_and(|root| {
+                    config.owner_root == Path::new(root)
+                        && config.wallet_directory == Path::new(root).join("wallet")
+                        && config.keyring_directory == Path::new(root).join("keyring")
+                })
+            })
+            || !matches!(config.release, ReleaseSettings::Local { .. })
+            || config.swap_external.is_some()
+            || config.swap_claim_continuation.is_some()
+            || config.swap_fund_continuation.is_some()
+        {
+            return Err(Error::Configuration);
+        }
+        // This authenticates the selected namespace before service setup.
+        // The opened wallet's actual NAM owner key is checked independently by
+        // check_native_owner; a configured path cannot appoint an owner.
+    }
+    if !(descriptor.swaps_local() || descriptor.native_swap_admission())
+        && config.escrow_worker.is_some()
+    {
         return Err(Error::Configuration);
     }
     let value: serde_json::Value =
@@ -1659,7 +1718,10 @@ fn compose_after_genesis(
             eprintln!("PNDR_OWNER_STARTUP stage=LOCAL_WORKER_BINDING class={_error}");
         },
     )?;
-    if !genesis.ledger().descriptor().swaps_local() && config.escrow_worker.is_some() {
+    if !(genesis.ledger().descriptor().swaps_local()
+        || genesis.ledger().descriptor().native_swap_admission())
+        && config.escrow_worker.is_some()
+    {
         return Err(Error::Configuration);
     }
     let escrow_worker = config
@@ -1672,7 +1734,10 @@ fn compose_after_genesis(
                 .map_err(|_| Error::ArtifactPin)
         })
         .transpose()?;
-    if genesis.ledger().descriptor().swaps_local() && escrow_worker.is_none() {
+    if (genesis.ledger().descriptor().swaps_local()
+        || genesis.ledger().descriptor().native_swap_admission())
+        && escrow_worker.is_none()
+    {
         return Err(Error::Configuration);
     }
     if let Some(selected) = &config.swap_external {
@@ -1722,6 +1787,7 @@ fn compose_after_genesis(
     let staking_config = if genesis.ledger().descriptor().dpos_s06_local()
         || genesis.ledger().descriptor().dpos_b06_local()
         || genesis.ledger().descriptor().dpos_b04_local()
+        || genesis.ledger().descriptor().dpos_b10_unified_local()
     {
         let ReleaseSettings::Local { api_address, .. } = &config.release else {
             return Err(Error::Configuration);
@@ -2527,107 +2593,139 @@ impl OwnerRuntimeHandle {
                     authorization.private_bytes(cec_ledger::descriptor::MAX_DESCRIPTOR_BYTES)?;
                 let manifest: serde_json::Value =
                     serde_json::from_slice(&raw).map_err(|_| Error::Configuration)?;
-                let load = if manifest["schema_version"]
-                    == "cec-swaps-s09-local-network-authorization-v1"
+                if manifest["schema_version"]
+                    == cec_core::pndr_dpos_b10_p7_binding::AUTHORIZATION_SCHEMA
                 {
-                    ApplicationGenesis::load_swaps_s09_local_with_cancel
-                } else if manifest["schema_version"]
-                    == "cec-swaps-s08-local-network-authorization-v1"
-                {
-                    ApplicationGenesis::load_swaps_s08_local_with_cancel
-                } else if manifest["schema_version"]
-                    == "cec-swaps-s07-local-network-authorization-v1"
-                {
-                    ApplicationGenesis::load_swaps_s07_local_with_cancel
-                } else if manifest["schema_version"]
-                    == "cec-swaps-s06-local-network-authorization-v1"
-                {
-                    ApplicationGenesis::load_swaps_s06_local_with_cancel
-                } else if manifest["schema_version"]
-                    == "cec-swaps-s05-local-network-authorization-v1"
-                {
-                    ApplicationGenesis::load_swaps_s05_local_with_cancel
-                } else if manifest["schema_version"]
-                    == "cec-swaps-s04-local-network-authorization-v1"
-                {
-                    ApplicationGenesis::load_swaps_s04_local_with_cancel
-                } else if manifest["schema_version"] == cec_core::pndr_dpos_b04_binding::AUTHORIZATION_SCHEMA {
-                    ApplicationGenesis::load_dpos_b04_local_with_cancel
-                } else if manifest["schema_version"] == cec_core::pndr_dpos_b06_binding::AUTHORIZATION_SCHEMA {
-                    ApplicationGenesis::load_dpos_b06_local_with_cancel
-                } else if matches!(
-                    manifest["schema_version"].as_str(),
-                    Some(
-                        "cec-dpos-s06-local-network-authorization-v3"
-                            | "cec-wallet-w04-w05-s01b-local-network-authorization-v1"
-                            | "cec-wallet-w04-w05-s02-local-network-authorization-v1"
-                            | cec_core::pndr_wallet_s08_binding::AUTHORIZATION_SCHEMA
-                            | cec_core::pndr_wallet_s09_binding::AUTHORIZATION_SCHEMA
-                            | cec_core::pndr_wallet_s10_binding::AUTHORIZATION_SCHEMA
-                            | cec_core::pndr_wallet_s05b_binding::AUTHORIZATION_SCHEMA
-                            | cec_core::pndr_wallet_w06_s06_binding::AUTHORIZATION_SCHEMA
-                            | cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY_AUTHORIZATION_SCHEMA
-                            | cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT_AUTHORIZATION_SCHEMA
-                            | cec_core::pndr_wallet_w06_s06_r2_binding::R3_AUTHORIZATION_SCHEMA
-                            | cec_core::pndr_wallet_w06_s06_r2_binding::R5_PRIMARY_AUTHORIZATION_SCHEMA
-                            | cec_core::pndr_wallet_w06_s06_r2_binding::R4_PRIMARY_AUTHORIZATION_SCHEMA
-                            | cec_core::pndr_wallet_w06_s06_r2_binding::R5_REPLACEMENT_AUTHORIZATION_SCHEMA
-                            | cec_core::pndr_wallet_w06_s06_r2_binding::R4_REPLACEMENT_AUTHORIZATION_SCHEMA
-                            | cec_core::pndr_wallet_w06_s06_r2_binding::R5_FINAL_AUTHORIZATION_SCHEMA
-                            | cec_core::pndr_wallet_w06_s06_r2_binding::R4_FINAL_AUTHORIZATION_SCHEMA
-                            | cec_core::pndr_wallet_w06_s09_binding::PRIMARY_AUTHORIZATION_SCHEMA
-                            | cec_core::pndr_wallet_w06_s09_binding::REPLACEMENT_AUTHORIZATION_SCHEMA
-                            | cec_core::pndr_wallet_w06_s09_binding::FINAL_AUTHORIZATION_SCHEMA
-                            | cec_core::pndr_wallet_w06_s09_binding::R2_PRIMARY_AUTHORIZATION_SCHEMA
-                            | cec_core::pndr_wallet_w06_s09_binding::R2_REPLACEMENT_AUTHORIZATION_SCHEMA
+                    ApplicationGenesis::load_b10_lifetime_local_with_cancel(
+                        &helper.path,
+                        &config.engine_genesis.path,
+                        engine_sha,
+                        expected_context.config,
+                        profile.artifacts(),
+                        profile.trust(),
+                        &raw,
+                        Path::new(cec_core::pndr_dpos_b10_p7_binding::RUN_ROOT),
+                        Arc::new(AtomicBool::new(false)),
+                        deadline,
                     )
-                ) {
-                    ApplicationGenesis::load_dpos_s06_local_with_cancel
-                } else if manifest["schema_version"] == "cec-nam-s12-local-network-authorization-v1"
-                {
-                    ApplicationGenesis::load_nam_s12_local_with_cancel
-                } else if manifest["schema_version"] == "cec-nam-s10-local-network-authorization-v1"
-                {
-                    ApplicationGenesis::load_nam_s10_local_with_cancel
                 } else if manifest["schema_version"]
-                    == "cec-dpos-s05-p11-local-network-authorization-v1"
+                    == cec_core::pndr_dpos_b10_p6_binding::AUTHORIZATION_SCHEMA
                 {
-                    ApplicationGenesis::load_dpos_p11_local_with_cancel
-                } else if manifest["schema_version"]
-                    == "cec-dpos-s05-p10-local-network-authorization-v1"
-                {
-                    ApplicationGenesis::load_dpos_p10_local_with_cancel
-                } else if manifest["schema_version"]
-                    == "cec-dpos-s05-p9-local-network-authorization-v1"
-                {
-                    ApplicationGenesis::load_dpos_p9_local_with_cancel
-                } else if manifest["schema_version"]
-                    == "cec-dpos-s05-p6-local-network-authorization-v1"
-                {
-                    ApplicationGenesis::load_dpos_p6_local_with_cancel
-                } else if manifest["schema_version"]
-                    == "cec-dpos-s05-p7-local-network-authorization-v1"
-                {
-                    ApplicationGenesis::load_dpos_p7_local_with_cancel
-                } else if matches!(
-                    config.services.archive_codec,
-                    ArchiveCodecSettings::DposI5LocalV1
-                ) {
-                    ApplicationGenesis::load_dpos_i5_local_with_cancel
+                    ApplicationGenesis::load_b10_integrated_local_with_cancel(
+                        &helper.path,
+                        &config.engine_genesis.path,
+                        engine_sha,
+                        expected_context.config,
+                        profile.artifacts(),
+                        profile.trust(),
+                        &raw,
+                        Path::new(cec_core::pndr_dpos_b10_p6_binding::RUN_ROOT),
+                        Arc::new(AtomicBool::new(false)),
+                        deadline,
+                    )
                 } else {
-                    ApplicationGenesis::load_nam_local_with_cancel
-                };
-                load(
-                    &helper.path,
-                    &config.engine_genesis.path,
-                    engine_sha,
-                    expected_context.config,
-                    profile.artifacts(),
-                    profile.trust(),
-                    &raw,
-                    Arc::new(AtomicBool::new(false)),
-                    deadline,
-                )
+                    let load = if manifest["schema_version"]
+                        == "cec-swaps-s09-local-network-authorization-v1"
+                    {
+                        ApplicationGenesis::load_swaps_s09_local_with_cancel
+                    } else if manifest["schema_version"]
+                        == "cec-swaps-s08-local-network-authorization-v1"
+                    {
+                        ApplicationGenesis::load_swaps_s08_local_with_cancel
+                    } else if manifest["schema_version"]
+                        == "cec-swaps-s07-local-network-authorization-v1"
+                    {
+                        ApplicationGenesis::load_swaps_s07_local_with_cancel
+                    } else if manifest["schema_version"]
+                        == "cec-swaps-s06-local-network-authorization-v1"
+                    {
+                        ApplicationGenesis::load_swaps_s06_local_with_cancel
+                    } else if manifest["schema_version"]
+                        == "cec-swaps-s05-local-network-authorization-v1"
+                    {
+                        ApplicationGenesis::load_swaps_s05_local_with_cancel
+                    } else if manifest["schema_version"]
+                        == "cec-swaps-s04-local-network-authorization-v1"
+                    {
+                        ApplicationGenesis::load_swaps_s04_local_with_cancel
+                    } else if manifest["schema_version"] == cec_core::pndr_dpos_b04_binding::AUTHORIZATION_SCHEMA {
+                        ApplicationGenesis::load_dpos_b04_local_with_cancel
+                    } else if manifest["schema_version"] == cec_core::pndr_dpos_b06_binding::AUTHORIZATION_SCHEMA {
+                        ApplicationGenesis::load_dpos_b06_local_with_cancel
+                    } else if matches!(
+                        manifest["schema_version"].as_str(),
+                        Some(
+                            "cec-dpos-s06-local-network-authorization-v3"
+                                | "cec-wallet-w04-w05-s01b-local-network-authorization-v1"
+                                | "cec-wallet-w04-w05-s02-local-network-authorization-v1"
+                                | cec_core::pndr_wallet_s08_binding::AUTHORIZATION_SCHEMA
+                                | cec_core::pndr_wallet_s09_binding::AUTHORIZATION_SCHEMA
+                                | cec_core::pndr_wallet_s10_binding::AUTHORIZATION_SCHEMA
+                                | cec_core::pndr_wallet_s05b_binding::AUTHORIZATION_SCHEMA
+                                | cec_core::pndr_wallet_w06_s06_binding::AUTHORIZATION_SCHEMA
+                                | cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY_AUTHORIZATION_SCHEMA
+                                | cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT_AUTHORIZATION_SCHEMA
+                                | cec_core::pndr_wallet_w06_s06_r2_binding::R3_AUTHORIZATION_SCHEMA
+                                | cec_core::pndr_wallet_w06_s06_r2_binding::R5_PRIMARY_AUTHORIZATION_SCHEMA
+                                | cec_core::pndr_wallet_w06_s06_r2_binding::R4_PRIMARY_AUTHORIZATION_SCHEMA
+                                | cec_core::pndr_wallet_w06_s06_r2_binding::R5_REPLACEMENT_AUTHORIZATION_SCHEMA
+                                | cec_core::pndr_wallet_w06_s06_r2_binding::R4_REPLACEMENT_AUTHORIZATION_SCHEMA
+                                | cec_core::pndr_wallet_w06_s06_r2_binding::R5_FINAL_AUTHORIZATION_SCHEMA
+                                | cec_core::pndr_wallet_w06_s06_r2_binding::R4_FINAL_AUTHORIZATION_SCHEMA
+                                | cec_core::pndr_wallet_w06_s09_binding::PRIMARY_AUTHORIZATION_SCHEMA
+                                | cec_core::pndr_wallet_w06_s09_binding::REPLACEMENT_AUTHORIZATION_SCHEMA
+                                | cec_core::pndr_wallet_w06_s09_binding::FINAL_AUTHORIZATION_SCHEMA
+                                | cec_core::pndr_wallet_w06_s09_binding::R2_PRIMARY_AUTHORIZATION_SCHEMA
+                                | cec_core::pndr_wallet_w06_s09_binding::R2_REPLACEMENT_AUTHORIZATION_SCHEMA
+                        )
+                    ) {
+                        ApplicationGenesis::load_dpos_s06_local_with_cancel
+                    } else if manifest["schema_version"] == "cec-nam-s12-local-network-authorization-v1"
+                    {
+                        ApplicationGenesis::load_nam_s12_local_with_cancel
+                    } else if manifest["schema_version"] == "cec-nam-s10-local-network-authorization-v1"
+                    {
+                        ApplicationGenesis::load_nam_s10_local_with_cancel
+                    } else if manifest["schema_version"]
+                        == "cec-dpos-s05-p11-local-network-authorization-v1"
+                    {
+                        ApplicationGenesis::load_dpos_p11_local_with_cancel
+                    } else if manifest["schema_version"]
+                        == "cec-dpos-s05-p10-local-network-authorization-v1"
+                    {
+                        ApplicationGenesis::load_dpos_p10_local_with_cancel
+                    } else if manifest["schema_version"]
+                        == "cec-dpos-s05-p9-local-network-authorization-v1"
+                    {
+                        ApplicationGenesis::load_dpos_p9_local_with_cancel
+                    } else if manifest["schema_version"]
+                        == "cec-dpos-s05-p6-local-network-authorization-v1"
+                    {
+                        ApplicationGenesis::load_dpos_p6_local_with_cancel
+                    } else if manifest["schema_version"]
+                        == "cec-dpos-s05-p7-local-network-authorization-v1"
+                    {
+                        ApplicationGenesis::load_dpos_p7_local_with_cancel
+                    } else if matches!(
+                        config.services.archive_codec,
+                        ArchiveCodecSettings::DposI5LocalV1
+                    ) {
+                        ApplicationGenesis::load_dpos_i5_local_with_cancel
+                    } else {
+                        ApplicationGenesis::load_nam_local_with_cancel
+                    };
+                    load(
+                        &helper.path,
+                        &config.engine_genesis.path,
+                        engine_sha,
+                        expected_context.config,
+                        profile.artifacts(),
+                        profile.trust(),
+                        &raw,
+                        Arc::new(AtomicBool::new(false)),
+                        deadline,
+                    )
+                }
             } else {
                 ApplicationGenesis::load_nam_with_cancel(
                     &helper.path,
@@ -3711,6 +3809,30 @@ mod archive_codec_settings_tests {
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
 mod dpos_i5_local_selection_tests {
     use super::*;
+    #[test]
+    fn b10_integrated_route_requires_its_bounded_unique_selected_loopback_endpoint() {
+        let mut manifest = serde_json::json!({
+            "schema_version":cec_core::pndr_dpos_b10_p6_binding::AUTHORIZATION_SCHEMA,
+            "nodes":[{"api_address":"127.0.0.1:44000"}]
+        });
+        assert!(local_api_endpoint(&manifest, "127.0.0.1:44000").is_ok());
+        for selected in ["127.0.0.1:44001", "192.0.2.1:44000", "127.0.0.1:0"] {
+            assert!(local_api_endpoint(&manifest, selected).is_err());
+        }
+        manifest["nodes"] = serde_json::json!([]);
+        assert!(local_api_endpoint(&manifest, "127.0.0.1:44000").is_err());
+        manifest["nodes"] = serde_json::json!([
+            {"api_address":"127.0.0.1:44000"}, {"api_address":"127.0.0.1:44000"}
+        ]);
+        assert!(local_api_endpoint(&manifest, "127.0.0.1:44000").is_err());
+        manifest["nodes"] = serde_json::json!([
+            {"api_address":"127.0.0.1:44000"}, {"api_address":"127.0.0.1:44001"},
+            {"api_address":"127.0.0.1:44002"}, {"api_address":"127.0.0.1:44003"},
+            {"api_address":"127.0.0.1:44004"}
+        ]);
+        assert!(local_api_endpoint(&manifest, "127.0.0.1:44000").is_err());
+    }
+
     #[test]
     fn p6_route_requires_exact_four_endpoints_and_distinct_selected_loopback() {
         let mut manifest = serde_json::json!({"schema_version":"cec-dpos-s05-p6-local-network-authorization-v1", "nodes":[

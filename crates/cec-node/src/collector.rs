@@ -391,29 +391,102 @@ pub(crate) async fn phase(
 /// retry must observe the marker in the writer's authenticated committed state.
 pub(crate) async fn ensure_reservation_admission(node: &Arc<Node>, payment: &[u8]) -> Result<()> {
     let candidate = cec_nam::operation::Candidate::decode(payment).map_err(|_| Code::Malformed)?;
-    if !matches!(
-        candidate.body.admission,
-        cec_nam::operation::AdmissionPolicy::ThroughHeight(_)
-    ) {
+    let cec_nam::operation::AdmissionPolicy::ThroughHeight(deadline) = candidate.body.admission
+    else {
         return Ok(());
+    };
+    let entry = cec_ledger::admission::encode(payment).map_err(error::ledger)?;
+    ensure_admission_entry(node, payment, entry, deadline).await
+}
+/// A contribution's own finite permission uses the same canonical native map,
+/// but admission must authenticate its real target and full original Reserve.
+/// Queue acceptance never creates a conditional duty or substitutes for Commit.
+pub(crate) async fn ensure_conditional_admission(
+    node: &Arc<Node>,
+    target: &[u8],
+    payment: &[u8],
+    reserve: &[u8],
+) -> Result<()> {
+    let candidate = cec_nam::operation::Candidate::decode(payment).map_err(|_| Code::Malformed)?;
+    if !matches!(
+        candidate.body.kind,
+        cec_nam::operation::Kind::FeeContribution { .. }
+    ) {
+        return Err(Code::Malformed);
     }
+    let cec_nam::operation::AdmissionPolicy::ThroughHeight(deadline) = candidate.body.admission
+    else {
+        return Ok(());
+    };
+    let entry = cec_ledger::admission::encode_conditional(payment, target, reserve)
+        .map_err(error::ledger)?;
+    ensure_admission_entry(node, payment, entry, deadline).await
+}
+
+/// Both finite envelope forms use the owning common evaluator before broadcast.
+/// Proof work yields no financial duty; current permission, head and inclusive
+/// next-height eligibility are checked again immediately before queueing.
+async fn ensure_admission_entry(
+    node: &Arc<Node>,
+    payment: &[u8],
+    entry: Vec<u8>,
+    deadline: u64,
+) -> Result<()> {
+    let checked_entry = entry.clone();
+    let retained = payment.to_vec();
+    let local = node.clone();
+    let source = node
+        .collector_blocking(move || {
+            local.require_ready()?;
+            let snapshot = local.writer.snapshot().map_err(error::store)?;
+            if snapshot
+                .reservation_admitted(&retained)
+                .map_err(error::ledger)?
+            {
+                return Ok(None);
+            }
+            // The common native checker owns the envelope's real proofs and
+            // current eligibility, including contextual target/Reserve when present.
+            // It returns DATA evidence only; neither Stage nor signing occurs here.
+            snapshot
+                .validate_checkpoint_entry(&local.writer.crypto(), &checked_entry)
+                .map_err(error::ledger)?;
+            Ok(Some(snapshot.state_hash()))
+        })
+        .await?;
+    let Some(source) = source else {
+        return Ok(());
+    };
+    // Proof work may yield to a native Commit. Recheck the current head cheaply:
+    // a newly committed exact marker wins; expiry must not queue a stale offer.
     let retained = payment.to_vec();
     let admitted = node
         .read(move |node| {
             node.require_ready()?;
-            node.writer
+            let snapshot = node.writer.snapshot().map_err(error::store)?;
+            if snapshot
                 .reservation_admitted(&retained)
-                .map_err(error::store)
+                .map_err(error::ledger)?
+            {
+                return Ok(true);
+            }
+            if snapshot.height() >= deadline {
+                return Err(error::ledger(cec_ledger::LedgerError::AdmissionExpired));
+            }
+            if snapshot.state_hash() != source {
+                return Err(Code::NotReady);
+            }
+            Ok(false)
         })
         .await?;
     if admitted {
         return Ok(());
     }
-    let entry = cec_ledger::admission::encode(payment).map_err(error::ledger)?;
     node.require_ready()?;
     node.engine.submit(&entry).await?;
     Err(Code::NotReady)
 }
+
 pub(crate) async fn publish_receipt(node: Arc<Node>, tx: Id, receipt: Vec<u8>) -> Result<()> {
     let mut retention = Diagnostic::new(
         Some(tx),

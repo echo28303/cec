@@ -183,10 +183,13 @@ pub(crate) enum CheckedAdmin {
 #[derive(Clone)]
 pub struct CheckedEntry {
     pub(crate) id: Id,
+    pub(crate) lifetime: Option<crate::lifetime::Transition>,
     pub(crate) fee_group: Option<cec_core::conditional::FeeGroup>,
     pub(crate) admin: Option<CheckedAdmin>,
     pub(crate) payments: Vec<VerifiedPayment>,
     pub(crate) admission: Option<VerifiedPayment>,
+    pub(crate) admission_target:
+        Option<(VerifiedPayment, cec_core::certificate::VerifiedCertificate)>,
 }
 impl CheckedEntry {
     pub fn entry_id(&self) -> Id {
@@ -509,11 +512,41 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         let mut outer = Reader::new(raw, self.descriptor.limits().max_checkpoint_bytes)?;
         let body = outer.bytes(self.descriptor.limits().max_checkpoint_bytes)?;
         outer.finish()?;
+        if body.starts_with(crate::lifetime::TAG) {
+            if !self.descriptor.dpos_b10_lifetime_local() {
+                return Err(LedgerError::UnsupportedKind);
+            }
+            let transition = crate::lifetime::Transition::decode_body(body)?;
+            let state = self.view.staking().ok_or(LedgerError::UnsupportedKind)?;
+            transition.check(
+                self.context,
+                self.view.genesis_hash(),
+                self.descriptor.native_genesis_sha(),
+                self.view.summary().state_hash,
+                &state,
+            )?;
+            return Ok(CheckedEntry {
+                id: transition.identity()?,
+                lifetime: Some(transition),
+                fee_group: None,
+                admin: None,
+                payments: vec![],
+                admission: None,
+                admission_target: None,
+            });
+        }
         if crate::admission::is_body(body) {
             if !self.descriptor.admission_deadlines_enabled() {
                 return Err(LedgerError::UnsupportedKind);
             }
-            let raw = crate::admission::decode_body(body)?;
+            if self
+                .view
+                .staking()
+                .is_some_and(|s| !s.lifetime_fresh_work_allowed())
+            {
+                return Err(LedgerError::Capacity);
+            }
+            let (raw, context) = crate::admission::decode_context(body)?;
             let candidate = cec_nam::operation::Candidate::decode(raw).map_err(LedgerError::Nam)?;
             let cec_nam::operation::AdmissionPolicy::ThroughHeight(deadline) =
                 candidate.body.admission
@@ -542,7 +575,13 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             {
                 return Err(LedgerError::Spent);
             }
-            let payment = self.validate_candidate_inner(crypto, raw)?;
+            let (payment, admission_target) = if let Some((target, reserve)) = context {
+                let (target, payment, reserve) =
+                    self.validate_conditional_admission(crypto, raw, target, reserve)?;
+                (payment, Some((target, reserve)))
+            } else {
+                (self.validate_candidate_inner(crypto, raw)?, None)
+            };
             if let cec_nam::operation::Kind::Vesting { statement } = &candidate.body.kind {
                 // A marker never executes the financial fold. Validate the real
                 // current locked right here, including native proposal/Finalize.
@@ -569,11 +608,13 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                     .map_err(LedgerError::Staking)?;
             }
             return Ok(CheckedEntry {
+                lifetime: None,
                 id,
                 fee_group: None,
                 admin: None,
                 payments: vec![],
                 admission: Some(payment),
+                admission_target,
             });
         }
         if self.descriptor.dpos_operational_entry()
@@ -596,7 +637,9 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 .check_retirement(&request, self.descriptor.retirement_context(&state))
                 .map_err(LedgerError::Staking)?;
             return Ok(CheckedEntry {
+                lifetime: None,
                 admission: None,
+                admission_target: None,
                 id: request.identity().map_err(LedgerError::Nam)?,
                 fee_group: None,
                 admin: Some(CheckedAdmin::Retire(checked)),
@@ -614,7 +657,9 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 )
                 .map_err(LedgerError::Staking)?;
             return Ok(CheckedEntry {
+                lifetime: None,
                 admission: None,
+                admission_target: None,
                 id: request.identity().map_err(LedgerError::Nam)?,
                 fee_group: None,
                 admin: Some(CheckedAdmin::EmergencyRemove(checked)),
@@ -632,7 +677,9 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 )
                 .map_err(LedgerError::Staking)?;
             return Ok(CheckedEntry {
+                lifetime: None,
                 admission: None,
+                admission_target: None,
                 id: request.identity().map_err(LedgerError::Nam)?,
                 fee_group: None,
                 admin: Some(CheckedAdmin::RemoveAfterRotation(checked)),
@@ -652,7 +699,9 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 .check_rotation(&request, self.descriptor.retirement_context(&state), &keys)
                 .map_err(LedgerError::Staking)?;
             return Ok(CheckedEntry {
+                lifetime: None,
                 admission: None,
+                admission_target: None,
                 id: request.identity().map_err(LedgerError::Nam)?,
                 fee_group: None,
                 admin: Some(CheckedAdmin::Rotate(checked)),
@@ -669,7 +718,9 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             return Err(LedgerError::AdmissionRequired);
         }
         Ok(CheckedEntry {
+            lifetime: None,
             admission: None,
+            admission_target: None,
             id: *p.tx_id(),
             fee_group: None,
             admin: None,
@@ -860,11 +911,51 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             input.update((entry.len() as u32).to_le_bytes());
             input.update(entry);
             let checked = check(self, i, entry)?;
+            if let Some(transition) = &checked.lifetime {
+                if entries.len() != 1 {
+                    return Err(LedgerError::Capacity);
+                }
+                if let Some(native) = &self.native {
+                    if !native.evidence.is_empty() {
+                        return Err(LedgerError::Height);
+                    }
+                    effects
+                        .staking
+                        .as_mut()
+                        .ok_or(LedgerError::UnsupportedKind)?
+                        .select_lifetime_continuation(
+                            transition,
+                            native,
+                            self.block_context.engine_hash.ok_or(LedgerError::Height)?,
+                        )
+                        .map_err(LedgerError::Staking)?;
+                }
+            }
             if let Some(payment) = &checked.admission {
                 // Immutable proof evidence does not freeze economic authority.
                 // Read the actual ordered state after earlier financial entries;
                 // earlier markers have changed only the permission map. Never
                 // apply a candidate to a hidden copy to test eligibility.
+                if let Some((target, _)) = &checked.admission_target {
+                    // Earlier actual effects can retire the target. The marker
+                    // never simulates settlement or acquires a conditional slot.
+                    if !self.unspent(target)?
+                        || target.nullifiers().iter().any(|nf| nfs.contains(nf))
+                        || monetary.contains(target.tx_id())
+                    {
+                        return Err(LedgerError::Spent);
+                    }
+                    for commitment in target.commitments() {
+                        if cms.contains(commitment) || self.view.commitment_exists(commitment)? {
+                            return Err(LedgerError::Spent);
+                        }
+                    }
+                    let target_candidate =
+                        target.nam_candidate().ok_or(LedgerError::UnsupportedKind)?;
+                    if let Some(registry) = effects.registry.as_ref() {
+                        registry.check(target_candidate).map_err(LedgerError::Nam)?;
+                    }
+                }
                 let candidate = payment
                     .nam_candidate()
                     .ok_or(LedgerError::UnsupportedKind)?;
@@ -906,6 +997,11 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                         .check_live_control(candidate, self.descriptor.retirement_context(staking))
                         .map_err(LedgerError::Staking)?;
                 }
+                // Cached proof evidence does not freeze refund maturity or the
+                // authenticated prior native timestamp. A marker has no real
+                // effect; earlier real consumption is rejected by nfs/unspent
+                // above, and earlier marker rows cannot provide protected backing.
+                check_swap_eligibility(self.view, self.descriptor, payment)?;
                 if let Some(claim) = payment.nam().and_then(|p| p.dpos_claim()) {
                     staking
                         .check(claim.statement())

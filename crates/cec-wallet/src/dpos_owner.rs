@@ -710,10 +710,12 @@ fn retained_owner_preparation(
     selected.ok_or(WalletError::RecoveryGuarded)
 }
 
-/// The current P2 owner profile inherits the maintained full PR01-H/funded-entry
+/// Current owner admission inherits the maintained full PR01-H/funded-entry
 /// economics. Historical native profiles keep their narrow handler selection.
 fn full_p2_owner_config(config: cec_ledger::staking::Config) -> bool {
-    config.admission_deadlines_p2() && config.pr01_h() && config.funded_entry()
+    (config.admission_deadlines_p2() || config.admission_deadlines_integrated())
+        && config.pr01_h()
+        && config.funded_entry()
 }
 pub(crate) fn check_owner_preparation_profile(
     config: cec_ledger::staking::Config,
@@ -1611,6 +1613,8 @@ fn check_admitted_history(
                 | cec_core::pndr_dpos_b10_p2_binding::DESCRIPTOR_SCHEMA
                 | cec_core::pndr_dpos_b10_p3_binding::DESCRIPTOR_SCHEMA
                 | cec_core::pndr_dpos_b10_p3_f1_binding::DESCRIPTOR_SCHEMA
+                | cec_core::pndr_dpos_b10_p6_binding::DESCRIPTOR_SCHEMA
+                | cec_core::pndr_dpos_b10_p7_binding::DESCRIPTOR_SCHEMA
                 | "cec-network-dpos-s06-local-v3"
                 | cec_core::pndr_dpos_b06_binding::DESCRIPTOR_SCHEMA
                 | cec_core::pndr_dpos_b04_binding::DESCRIPTOR_SCHEMA
@@ -5403,6 +5407,34 @@ mod s06_command_tests {
             PlanData::from_witness(&witness, root.bytes()).unwrap(),
             command,
         )
+    }
+
+    #[test]
+    fn b10_integrated_owner_uses_full_handlers_without_aliasing_historical_profiles() {
+        let config = cec_ledger::staking::Config {
+            initial_height: 1,
+            protocol_minimum: 1,
+            trust_seconds: cec_ledger::staking::TRUST_SECONDS,
+            evidence_seconds: cec_ledger::staking::EVIDENCE_SECONDS,
+            unbonding_seconds: cec_ledger::staking::UNBONDING_SECONDS,
+            local_profile: cec_core::pndr_dpos_b10_p6_binding::profile(),
+        };
+        assert!(full_p2_owner_config(config));
+        for local_profile in [
+            cec_core::pndr_dpos_b10_p3_binding::profile(),
+            cec_core::pndr_dpos_b10_p3_f1_binding::profile(),
+            cec_core::pndr_dpos_b10_p4_binding::profile(),
+            cec_core::pndr_dpos_b10_p5_binding::profile(),
+        ] {
+            assert!(!full_p2_owner_config(cec_ledger::staking::Config {
+                local_profile,
+                ..config
+            }));
+        }
+        assert!(full_p2_owner_config(cec_ledger::staking::Config {
+            local_profile: cec_core::pndr_dpos_b10_p2_binding::profile(),
+            ..config
+        }));
     }
 
     #[test]

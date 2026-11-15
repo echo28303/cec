@@ -48,6 +48,10 @@ pub struct Config {
     /// Exact B04 counterpart; the two selections are mutually exclusive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dpos_b04_financial_history: Option<crate::B04FinancialHistory>,
+    /// Current inactive configuration's optional independent-history snapshot
+    /// service. This uses the existing financial authority, never a new one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_financial_history: Option<crate::B06FinancialHistory>,
     /// The exact closed S08 native-entry fixture. This enables no client API.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dpos_operational_entry: bool,
@@ -89,14 +93,20 @@ pub struct Config {
 }
 impl Config {
     pub(crate) fn selected_financial_history(&self) -> Result<Option<&crate::B06FinancialHistory>> {
-        match (
-            &self.dpos_b06_financial_history,
-            &self.dpos_b04_financial_history,
-        ) {
-            (Some(_), Some(_)) => Err(Code::WrongProfile),
-            (Some(history), None) | (None, Some(history)) => Ok(Some(history)),
-            (None, None) => Ok(None),
+        let mut selected = None;
+        for history in [
+            self.dpos_b06_financial_history.as_ref(),
+            self.dpos_b04_financial_history.as_ref(),
+            self.current_financial_history.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if selected.replace(history).is_some() {
+                return Err(Code::WrongProfile);
+            }
         }
+        Ok(selected)
     }
 }
 fn default_free_disk() -> u64 {
@@ -596,6 +606,8 @@ where
     if config.dpos_b06_financial_history.is_some() != genesis.ledger().descriptor().dpos_b06_local()
         || config.dpos_b04_financial_history.is_some()
             != genesis.ledger().descriptor().dpos_b04_local()
+        || config.current_financial_history.is_some()
+            && !genesis.ledger().descriptor().dpos_b10_unified_local()
         || config.selected_financial_history()?.is_some()
             && (create || !genesis.ledger().descriptor().network_admission_allowed())
     {
@@ -649,7 +661,11 @@ where
         // The distinctly bound P5 domain retains eight complete all-four
         // handovers. Its prospective completion credit exceeds the ordinary
         // writer's 16GiB budget; no other profile's limit changes.
-        max_journal_bytes: if genesis.ledger().descriptor().dpos_native_financial()
+        max_journal_bytes: if genesis.ledger().descriptor().dpos_b10_unified_local() {
+            // P6/P7 use the selected sixteen-GiB budget of their original
+            // writers. No older domain's larger execution allowance is inherited.
+            WriterResourceLimits::default().max_journal_bytes
+        } else if genesis.ledger().descriptor().dpos_native_financial()
             || genesis.ledger().descriptor().dpos_operational_entry()
         {
             64 * 1024 * 1024 * 1024
@@ -664,7 +680,11 @@ where
         &config.engine_node_id,
         config.engine_rpc,
     )?;
-    if config.anchor_sync.sources.len() + 1 != genesis.ledger().descriptor().members().len() {
+    if if config.current_financial_history.is_some() {
+        !config.anchor_sync.sources.is_empty()
+    } else {
+        config.anchor_sync.sources.len() + 1 != genesis.ledger().descriptor().members().len()
+    } {
         return Err(Code::WrongNetwork);
     }
     let shared_sync = anchor_sync::Shared::new()?;
@@ -703,6 +723,21 @@ where
                 identity,
                 genesis.ledger().clone(),
                 resources,
+            )
+        } else if genesis.ledger().descriptor().dpos_b10_unified_local() {
+            let selected = config
+                .current_financial_history
+                .as_ref()
+                .ok_or(Code::WrongProfile)?;
+            let replay = genesis
+                .ledger()
+                .replay_history_verifier(&selected.blocks)
+                .map_err(error::ledger)?;
+            DurableWriter::open_nam_with_limits_and_replay_history(
+                writer_config,
+                genesis.ledger().clone(),
+                resources,
+                &replay,
             )
         } else if genesis.ledger().descriptor().dpos_b07_local()
             || genesis.ledger().descriptor().dpos_b08_local()
@@ -1131,7 +1166,7 @@ where
     });
     println!(
         "{}",
-        serde_json::json!({"status":"READY","api_address":api.as_ref().map(|server| server.address),"private_api_unix_enabled":private_api.is_some(),"config_hash_hex":hex::encode(node.context.config),"mode":if node.descriptor.dpos_b04_local(){"b04-local-financial-snapshot"}else if node.b06_financial.is_some(){"b06-local-financial-snapshot"}else{"cec"},"consensus_ready":node.b06_financial.is_none()&&node.admission.service.fresh_ready()})
+        serde_json::json!({"status":"READY","api_address":api.as_ref().map(|server| server.address),"private_api_unix_enabled":private_api.is_some(),"config_hash_hex":hex::encode(node.context.config),"mode":if node.descriptor.dpos_b10_unified_local()&&node.b06_financial.is_some(){"current-inactive-financial-snapshot"}else if node.descriptor.dpos_b04_local(){"b04-local-financial-snapshot"}else if node.b06_financial.is_some(){"b06-local-financial-snapshot"}else{"cec"},"consensus_ready":node.b06_financial.is_none()&&node.admission.service.fresh_ready()})
     );
     let final_requested = loop {
         tokio::select! {
@@ -1285,6 +1320,28 @@ mod tests {
             "routes":[],"verification_workers":1,"proof_threads":1,"collector_workers":1,
             "max_pending":1024,"max_per_peer":1024,"request_timeout_ms":1000
         });
+        // Current history is an operational selection, exclusive with each
+        // exact historical service. Never silently prefer one incoming field.
+        let mut selection: Config = serde_json::from_value(config.clone()).unwrap();
+        assert!(selection.selected_financial_history().unwrap().is_none());
+        let history = crate::B06FinancialHistory {
+            schema: "cec-dpos-b10-integrated-financial-history-v1".into(),
+            acquisition_source: "native-selected-independent-header-pin".into(),
+            blocks: PathBuf::from(cec_core::pndr_dpos_b10_p6_binding::RUN_ROOT)
+                .join("public/blocks"),
+            independent_pin: PathBuf::from(cec_core::pndr_dpos_b10_p6_binding::RUN_ROOT)
+                .join("independent-pin-21.json"),
+            independent_pin_sha256_hex: "01".repeat(32),
+            expected_anchor_height: 21,
+            verification_budget_ms: 60_000,
+        };
+        selection.current_financial_history = Some(history.clone());
+        assert!(selection.selected_financial_history().unwrap().is_some());
+        selection.dpos_b06_financial_history = Some(history.clone());
+        assert!(selection.selected_financial_history().is_err());
+        selection.dpos_b06_financial_history = None;
+        selection.dpos_b04_financial_history = Some(history);
+        assert!(selection.selected_financial_history().is_err());
         for (pending, per_peer, accepted) in [
             (1, 1, true),
             (256, 256, true),

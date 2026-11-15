@@ -459,11 +459,40 @@ impl ContactRuntime {
         quote: &Quote,
         now: u64,
     ) -> Result<(Vec<CheckedReceivingPolicy>, CheckedReceivingPolicy)> {
-        crate::check_wallet_admission(
-            quote.admission,
-            view.network_descriptor(),
+        self.revalidate_delivery_policy(
+            wallet,
+            view,
+            quote,
+            now,
             &cec_nam::operation::Kind::Transfer,
-        )?;
+        )
+    }
+    pub(crate) fn revalidate_swap_policy(
+        &self,
+        wallet: &mut WalletV2,
+        view: &VerifiedIncremental,
+        quote: &Quote,
+        now: u64,
+    ) -> Result<(Vec<CheckedReceivingPolicy>, CheckedReceivingPolicy)> {
+        self.revalidate_delivery_policy(
+            wallet,
+            view,
+            quote,
+            now,
+            &cec_nam::operation::Kind::Swap {
+                statement: Vec::new(),
+            },
+        )
+    }
+    fn revalidate_delivery_policy(
+        &self,
+        wallet: &mut WalletV2,
+        view: &VerifiedIncremental,
+        quote: &Quote,
+        now: u64,
+        kind: &cec_nam::operation::Kind,
+    ) -> Result<(Vec<CheckedReceivingPolicy>, CheckedReceivingPolicy)> {
+        crate::check_wallet_admission(quote.admission, view.network_descriptor(), kind)?;
         if !quote.valid() || digest_quote(quote)? != quote.quote_id {
             return Err(WalletError::Request);
         }
@@ -682,8 +711,11 @@ impl ContactRuntime {
             return Ok((old, false));
         }
         wallet.pndr_preflight_contribution_funding(view, request)?;
-        let (delivery, _, _) =
+        let admission = request.selected_admission(view.network_descriptor())?;
+        let (mut delivery, _, _) =
             self.delivery_with_policies(wallet, view, &[], request.fee, "", None, now, true)?;
+        delivery.admission = admission;
+        delivery.quote_id = digest_quote(&delivery)?;
         let approval = ContributionApproval {
             request: request.clone(),
             delivery,
@@ -726,6 +758,9 @@ impl ContactRuntime {
             return Err(WalletError::RecoveryGuarded);
         }
         current.valid_until = approval.delivery.valid_until;
+        current.admission = approval
+            .request
+            .selected_admission(view.network_descriptor())?;
         current.quote_id = digest_quote(&current)?;
         if current != approval.delivery {
             return Err(WalletError::RecoveryGuarded);
