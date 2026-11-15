@@ -1015,8 +1015,26 @@ pub(super) async fn run_primary() {
         20,
         "financial chronology requires selected storage interval20"
     );
+    let zero_init = match std::env::var("CEC_B10_A1_ZERO_INIT").as_deref() {
+        Err(std::env::VarError::NotPresent) => false,
+        Ok("1") => true,
+        _ => panic!("unsupported zero-init mode"),
+    };
+    let remaining = if zero_init {
+        let remaining = std::env::var("CEC_B10_A1_REMAINING_WORK_SECONDS")
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        assert!((1..=1500).contains(&remaining));
+        remaining
+    } else {
+        assert!(std::env::var_os("CEC_B10_A1_REMAINING_WORK_SECONDS").is_none());
+        1500
+    };
     let started = Instant::now();
-    WORK_END.set(started + Duration::from_secs(1500)).unwrap();
+    WORK_END
+        .set(started + Duration::from_secs(remaining))
+        .unwrap();
     let prefix = "CEC_B10_A1";
     let root = PathBuf::from(std::env::var_os(format!("{prefix}_AREA")).expect("selected primary"));
     let run_root = a1::RUN_ROOT;
@@ -1037,39 +1055,92 @@ pub(super) async fn run_primary() {
     let proxy_address = proxy_listener.local_addr().unwrap();
     let max_candidate = cec_nam::operation::MAX_CANDIDATE;
     let max_marker = 2 * max_candidate + cec_core::conditional::MAX_CERTIFICATE_BYTES + 24;
-    retain_json(
-        &root.join("EXECUTION-STARTED.json"),
-        &json!({"schema":"cec-b10-a1-fresh-v1","runtime_seconds":1800,"cleanup_seconds":300,"scope":"signed-offline component, not live consensus","helper_sha256":hex::encode(Sha256::digest(fs::read(&helper).unwrap())),"producer_sha256":hex::encode(Sha256::digest(fs::read(&producer).unwrap()))}),
-    );
-    retain_json(
-        &root.join("EXECUTION-BOUNDS.json"),
-        &json!({"profile":hex::encode(a1::profile()),"work_seconds":1500,"cleanup_seconds":300,"scope":"signed scripted component; no live elapsed maturity"}),
-    );
-    for name in [
-        "custody",
-        "genesis-signing",
-        "requests",
-        "controls",
-        "public",
-    ] {
-        private_dir(&root.join(name));
+    if zero_init {
+        for absent in [
+            "engine",
+            "public/engine-genesis.json",
+            "public/blocks",
+            "native-init-result.json",
+            "authorization.json",
+            "owner",
+            "claimant",
+        ] {
+            assert!(
+                !root.join(absent).exists(),
+                "zero-init requires absence of native/financial effects"
+            );
+        }
+        let names = fs::read_dir(root.join("public"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec![std::ffi::OsString::from("staking")]);
+        let decisions = fs::read_dir(root.join("driver-decisions"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            decisions,
+            vec![std::ffi::OsString::from("0000-request.json")]
+        );
+        assert!(root.join("EXECUTION-STARTED.json").is_file());
+        let bounds: Value =
+            serde_json::from_slice(&fs::read(root.join("EXECUTION-BOUNDS.json")).unwrap()).unwrap();
+        assert_eq!(bounds["profile"], hex::encode(a1::profile()));
+        assert_eq!(bounds["work_seconds"], 1500);
+        assert_eq!(bounds["cleanup_seconds"], 300);
+    } else {
+        retain_json(
+            &root.join("EXECUTION-STARTED.json"),
+            &json!({"schema":"cec-b10-a1-fresh-v1","runtime_seconds":1800,"cleanup_seconds":300,"scope":"signed-offline component, not live consensus","helper_sha256":hex::encode(Sha256::digest(fs::read(&helper).unwrap())),"producer_sha256":hex::encode(Sha256::digest(fs::read(&producer).unwrap()))}),
+        );
+        retain_json(
+            &root.join("EXECUTION-BOUNDS.json"),
+            &json!({"profile":hex::encode(a1::profile()),"work_seconds":1500,"cleanup_seconds":300,"scope":"signed scripted component; no live elapsed maturity"}),
+        );
+        for name in [
+            "custody",
+            "genesis-signing",
+            "requests",
+            "controls",
+            "public",
+        ] {
+            private_dir(&root.join(name));
+        }
     }
     let custody = root.join("custody");
     let identities = (0..4)
-        .map(|i| ProvisionedIdentity::provision(&config(&root, i).identity).unwrap())
+        .map(|i| {
+            if zero_init {
+                ProvisionedIdentity::open_unbound(&config(&root, i).identity).unwrap()
+            } else {
+                ProvisionedIdentity::provision(&config(&root, i).identity).unwrap()
+            }
+        })
         .collect::<Vec<_>>();
     let public: [_; 4] = std::array::from_fn(|i| identities[i].public_key());
+    let retained_seed = |name: &str| -> [u8; 32] {
+        if zero_init {
+            let path = custody.join(name);
+            let meta = fs::symlink_metadata(&path).unwrap();
+            assert!(meta.is_file() && !meta.file_type().is_symlink() && meta.mode() & 0o077 == 0);
+            fs::read(path).unwrap().try_into().unwrap()
+        } else {
+            fresh(&custody, name)
+        }
+    };
+
     let native: [_; 4] = std::array::from_fn(|i| {
-        SigningKey::from_bytes(&fresh(&custody, &format!("native-{i}.seed")))
+        SigningKey::from_bytes(&retained_seed(&format!("native-{i}.seed")))
     });
     let operators: [_; 4] = std::array::from_fn(|i| {
-        SigningKey::from_bytes(&fresh(&custody, &format!("operator-{i}.seed")))
+        SigningKey::from_bytes(&retained_seed(&format!("operator-{i}.seed")))
     });
-    let finalizer = SigningKey::from_bytes(&fresh(&custody, "finalizer.seed"));
-    let issuer = SigningKey::from_bytes(&fresh(&custody, "issuer.seed"));
-    let target_seed = fresh(&custody, "target-owner.seed");
-    let successor = SigningKey::from_bytes(&fresh(&custody, "unused-successor.seed"));
-    let seed = zeroize::Zeroizing::new(fresh(&custody, "owner.seed"));
+    let finalizer = SigningKey::from_bytes(&retained_seed("finalizer.seed"));
+    let issuer = SigningKey::from_bytes(&retained_seed("issuer.seed"));
+    let target_seed = retained_seed("target-owner.seed");
+    let successor = SigningKey::from_bytes(&retained_seed("unused-successor.seed"));
+    let seed = zeroize::Zeroizing::new(retained_seed("owner.seed"));
     let spend = crate::nam_spending_secret(&seed).unwrap();
     let bond = crate::nam_spending_secret(&seed).unwrap();
     retain(&custody.join("bond.secret"), &bond.bytes());
@@ -1078,9 +1149,15 @@ pub(super) async fn run_primary() {
         operators: &operators,
         finalizer: &finalizer,
         bond_secret: bond,
-        network: fresh(&custody, "network.id"),
+        network: retained_seed("network.id"),
     };
-    let artifacts = Arc::new(Artifacts::derive().unwrap());
+    let saved_profile = zero_init
+        .then(|| cec_abci::cli::NamProfileFiles::load(&root.join("proof-profile")).unwrap());
+    let artifacts = if let Some(profile) = &saved_profile {
+        profile.artifacts()
+    } else {
+        Arc::new(Artifacts::derive().unwrap())
+    };
     let mut sink = |purpose: &str, public: [u8; 32], message: &[u8], signature: Option<&[u8]>| {
         let suffix = if signature.is_some() {
             "response"
@@ -1102,29 +1179,76 @@ pub(super) async fn run_primary() {
     let target_owner = FieldBytes::from_field(
         note::owner(crate::nam_spending_secret(&target_seed).unwrap().field()).unwrap(),
     );
-    let (mut fixture, plan) = financial::fixture_with_retained_commission_funding(
-        &public,
-        artifacts.clone(),
-        &native,
-        &keys,
-        owner,
-        target_owner,
-        &mut sink,
-    );
+    let (mut fixture, plan) = if zero_init {
+        let profile = saved_profile.as_ref().unwrap();
+        let genesis_bytes = fs::read(root.join("nam-genesis.bin")).unwrap();
+        let trust = profile.trust().clone();
+        let genesis =
+            cec_nam::genesis::Genesis::authenticate(&genesis_bytes, &trust.genesis).unwrap();
+        let descriptor = fs::read(root.join("descriptor.json")).unwrap();
+        assert_eq!(cec_ledger::descriptor_digest(&descriptor), trust.descriptor);
+        let plan_bytes = fs::read(root.join("partition-plan.bin")).unwrap();
+        // Genesis authentication above owns all signatures and proofs. Locate
+        // its exact already-authenticated embedded plan without proving again.
+        let mut r =
+            cec_core::wire::Reader::new(&genesis_bytes, cec_nam::genesis::MAX_ARTIFACT_BYTES)
+                .unwrap();
+        assert_eq!(r.take(5).unwrap(), b"NAMI2");
+        for _ in 0..3 {
+            r.bytes(cec_nam::genesis::MAX_ARTIFACT_BYTES).unwrap();
+        }
+        r.fixed::<32>().unwrap();
+        r.fixed::<32>().unwrap();
+        assert_eq!(
+            r.bytes(cec_nam::genesis::MAX_ARTIFACT_BYTES).unwrap(),
+            plan_bytes.as_slice()
+        );
+        let plan = base::gp::Plan::decode(&plan_bytes).unwrap();
+        (
+            base::Fixture {
+                artifacts: artifacts.clone(),
+                prover: base::Prover::new(artifacts.clone()).unwrap(),
+                genesis,
+                genesis_bytes,
+                trust,
+                descriptor,
+            },
+            plan,
+        )
+    } else {
+        financial::fixture_with_retained_commission_funding(
+            &public,
+            artifacts.clone(),
+            &native,
+            &keys,
+            owner,
+            target_owner,
+            &mut sink,
+        )
+    };
     assert_eq!(fixture.genesis.partition().pools().len(), 4);
     for pool in fixture.genesis.partition().pools() {
         assert_eq!(pool.registration.initial_commission, 250_000);
         assert_eq!(pool.registration.commission, 250_000);
         assert_eq!(pool.registration.maximum_commission, 250_000);
     }
-    let mut descriptor: Value = serde_json::from_slice(&fixture.descriptor).unwrap();
-    descriptor["schema_version"] = json!(schema);
-    descriptor["staking"]["local_profile_hex"] = json!(hex::encode(profile));
-    descriptor["staking"]["trust_seconds"] = json!(5 * 86400);
-    descriptor["staking"]["evidence_seconds"] = json!(6 * 86400);
-    descriptor["staking"]["unbonding_seconds"] = json!(7 * 86400);
-    fixture.descriptor = cec_core::cj::encode(&descriptor).unwrap();
-    fixture.trust.descriptor = cec_ledger::descriptor_digest(&fixture.descriptor);
+    if zero_init {
+        let descriptor: Value = serde_json::from_slice(&fixture.descriptor).unwrap();
+        assert_eq!(descriptor["schema_version"], schema);
+        assert_eq!(
+            descriptor["staking"]["local_profile_hex"],
+            hex::encode(profile)
+        );
+    } else {
+        let mut descriptor: Value = serde_json::from_slice(&fixture.descriptor).unwrap();
+        descriptor["schema_version"] = json!(schema);
+        descriptor["staking"]["local_profile_hex"] = json!(hex::encode(profile));
+        descriptor["staking"]["trust_seconds"] = json!(5 * 86400);
+        descriptor["staking"]["evidence_seconds"] = json!(6 * 86400);
+        descriptor["staking"]["unbonding_seconds"] = json!(7 * 86400);
+        fixture.descriptor = cec_core::cj::encode(&descriptor).unwrap();
+        fixture.trust.descriptor = cec_ledger::descriptor_digest(&fixture.descriptor);
+    }
     retain(&root.join("descriptor.json"), &fixture.descriptor);
     retain(&root.join("nam-genesis.bin"), &fixture.genesis_bytes);
     retain(&root.join("partition-plan.bin"), &plan.encode().unwrap());
@@ -1139,7 +1263,11 @@ pub(super) async fn run_primary() {
     );
 
     let profile_root = root.join("proof-profile");
-    private_dir(&profile_root);
+    if !zero_init {
+        private_dir(&profile_root);
+    } else {
+        assert!(profile_root.is_dir());
+    }
     retain_json(
         &profile_root.join("initialization-trust.json"),
         &json!({"schema":"cec-nam-initialization-trust-v1",
@@ -1199,11 +1327,36 @@ pub(super) async fn run_primary() {
     permit["claimant_root"] = json!(root.join("claimant").to_str().unwrap());
     permit["claimant_key_hex"] = json!(hex::encode(target_owner.bytes()));
 
-    let mut driver = signed::Driver::with_retained_timeout(
-        &producer,
-        &root.join("public"),
-        Duration::from_secs(1500),
-    );
+    // The Go producer requires a genuinely empty public root at first init.
+    // Park only this still-pristine H0 public page directory; retain its exact
+    // inodes and return it immediately after the unchanged original init.
+    assert_eq!(initial.height(), 0);
+    let public_names = fs::read_dir(root.join("public"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect::<Vec<_>>();
+    assert_eq!(public_names, vec![std::ffi::OsString::from("staking")]);
+    let parked = root.join("pristine-staking-init");
+    assert!(!parked.exists());
+    fs::rename(root.join("public/staking"), &parked).unwrap();
+    fs::File::open(root.join("public"))
+        .unwrap()
+        .sync_all()
+        .unwrap();
+    fs::File::open(&root).unwrap().sync_all().unwrap();
+    let mut driver = if zero_init {
+        signed::Driver::with_a1_zero_sign_init(
+            &producer,
+            &root.join("public"),
+            Duration::from_secs(remaining),
+        )
+    } else {
+        signed::Driver::with_retained_timeout(
+            &producer,
+            &root.join("public"),
+            Duration::from_secs(remaining),
+        )
+    };
     let initial_powers = powers(&initial, 1);
     let validators = native.iter().map(|key| json!({"seed_hex":hex::encode(key.to_bytes()),"power":initial_powers.iter().find(|p| p.consensus == key.verifying_key().to_bytes()).unwrap().power})).collect::<Vec<_>>();
     let app_state = EngineAppState {
@@ -1213,6 +1366,12 @@ pub(super) async fn run_primary() {
     };
     let init = driver.call(json!({"op":"init","chain_id":initial.chain_id(),"app_state_hex":hex::encode(app_state.encode().unwrap()),"app_hash_hex":hex::encode(initial.state_hash()),
         "validators":validators,"successor_seed_hex":hex::encode(successor.to_bytes())}));
+    fs::rename(&parked, root.join("public/staking")).unwrap();
+    fs::File::open(root.join("public"))
+        .unwrap()
+        .sync_all()
+        .unwrap();
+    fs::File::open(&root).unwrap().sync_all().unwrap();
     retain_json(&root.join("native-init-result.json"), &init);
     private_dir(&root.join("engine"));
     private_dir(&root.join("engine/config"));

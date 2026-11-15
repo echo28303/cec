@@ -97,6 +97,7 @@ pub struct Driver {
     output: BufReader<ChildStdout>,
     diagnostics: fs::File,
     retained: Option<(std::path::PathBuf, u64)>,
+    reconciled_a1_zero_sign_request: bool,
     reconciled_b06_zero_sign_request: bool,
     reconciled_b06_h11_zero_sign_request: bool,
 }
@@ -130,6 +131,103 @@ impl Driver {
         let mut driver = Self::spawn(binary, root, &format!("{}s", timeout.as_secs()));
         driver.retained = Some((decisions, 0));
         driver
+    }
+    /// Reconcile only A1's original init, refused before public output or key
+    /// loading. The caller owns the unchanged absolute primary deadline; this
+    /// remaining duration grants no new signing duty or execution allowance.
+    pub fn with_a1_zero_sign_init(binary: &Path, root: &Path, remaining: Duration) -> Self {
+        assert!(remaining > Duration::ZERO && remaining <= Duration::from_secs(1500));
+        let original = Self::a1_zero_sign_original(root);
+        let request: Value = serde_json::from_slice(&original).unwrap();
+        assert!(
+            request["op"].as_str() == Some("init"),
+            "A1 original is not init"
+        );
+        let app = hex::decode(request["app_state_hex"].as_str().unwrap()).unwrap();
+        let wrapper: Value = serde_json::from_slice(&app).unwrap();
+        assert!(wrapper["schema_version"].as_str() == Some("cec-engine-app-state-nam-v1"));
+        let descriptor = hex::decode(wrapper["network_descriptor_hex"].as_str().unwrap()).unwrap();
+        let descriptor: Value = serde_json::from_slice(&descriptor).unwrap();
+        assert!(
+            descriptor["schema_version"].as_str()
+                == Some(cec_core::pndr_dpos_b10_a1_binding::DESCRIPTOR_SCHEMA)
+        );
+        assert!(
+            descriptor["staking"]["local_profile_hex"].as_str()
+                == Some(hex::encode(cec_core::pndr_dpos_b10_a1_binding::profile()).as_str())
+        );
+        let alarm = remaining.checked_add(Duration::from_secs(300)).unwrap();
+        let mut driver = Self::spawn(binary, root, &format!("{}ns", alarm.as_nanos()));
+        driver.retained = Some((root.parent().unwrap().join("driver-decisions"), 0));
+        driver.reconciled_a1_zero_sign_request = true;
+        driver
+    }
+    fn a1_zero_sign_original(root: &Path) -> Vec<u8> {
+        use std::{
+            io::Read,
+            os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+        };
+        assert_eq!(
+            root,
+            Path::new(cec_core::pndr_dpos_b10_a1_binding::RUN_ROOT).join("public")
+        );
+        assert_eq!(root.canonicalize().unwrap(), root);
+        let parent = root.parent().unwrap();
+        let decisions = parent.join("driver-decisions");
+        for directory in [parent, root, decisions.as_path()] {
+            let metadata = fs::symlink_metadata(directory).unwrap();
+            assert!(metadata.is_dir() && !metadata.file_type().is_symlink());
+            assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+        }
+        // Normal Go init requires an empty public directory. Even an empty
+        // native blocks/custody directory forbids this narrowly selected path.
+        assert!(
+            fs::read_dir(root).unwrap().next().is_none(),
+            "A1 public output forbids zero-sign init"
+        );
+        for name in ["engine", "native-init-result.json"] {
+            assert!(
+                matches!(fs::symlink_metadata(parent.join(name)), Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound),
+                "A1 native state forbids zero-sign init"
+            );
+        }
+        let mut entries = fs::read_dir(&decisions).unwrap();
+        assert!(entries.next().unwrap().unwrap().file_name() == "0000-request.json");
+        assert!(
+            entries.next().is_none(),
+            "A1 original duty is no longer response-free"
+        );
+        let path = decisions.join("0000-request.json");
+        let named = fs::symlink_metadata(&path).unwrap();
+        assert!(named.is_file() && !named.file_type().is_symlink());
+        assert_eq!(named.uid(), unsafe { libc::geteuid() });
+        assert_eq!(named.permissions().mode() & 0o777, 0o600);
+        assert_eq!(named.nlink(), 1);
+        const MAX_INIT_BYTES: u64 = 2 * 1024 * 1024;
+        assert!(named.len() > 0 && named.len() <= MAX_INIT_BYTES);
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .unwrap();
+        let opened = file.metadata().unwrap();
+        assert!(
+            opened.is_file()
+                && opened.dev() == named.dev()
+                && opened.ino() == named.ino()
+                && opened.uid() == named.uid()
+                && opened.nlink() == 1
+                && opened.permissions().mode() & 0o777 == 0o600
+                && opened.len() == named.len()
+        );
+        let mut original = Vec::with_capacity(named.len() as usize);
+        file.take(MAX_INIT_BYTES + 1)
+            .read_to_end(&mut original)
+            .unwrap();
+        assert!(original.len() as u64 == named.len());
+        original
     }
     /// Sole B08 pre-init routing correction: the original Rust harness rejected
     /// Go CLI flags before reading stdin. Reuse its exact durable init request;
@@ -1121,13 +1219,35 @@ impl Driver {
             },
             child,
             retained: None,
+            reconciled_a1_zero_sign_request: false,
             reconciled_b06_zero_sign_request: false,
             reconciled_b06_h11_zero_sign_request: false,
         }
     }
     pub fn call(&mut self, request: Value) -> Value {
         let sequence = self.retained.as_ref().map_or(0, |(_, sequence)| *sequence);
-        if self.reconciled_b06_h11_zero_sign_request {
+        if self.reconciled_a1_zero_sign_request {
+            assert!(
+                !self.reconciled_b06_zero_sign_request
+                    && !self.reconciled_b06_h11_zero_sign_request
+            );
+            assert_eq!(sequence, 0);
+            assert!(
+                request["op"].as_str() == Some("init"),
+                "A1 reconciliation only admits init"
+            );
+            let (directory, _) = self.retained.as_ref().unwrap();
+            assert_eq!(
+                directory,
+                &Path::new(cec_core::pndr_dpos_b10_a1_binding::RUN_ROOT).join("driver-decisions")
+            );
+            let root = directory.parent().unwrap().join("public");
+            let original = Self::a1_zero_sign_original(&root);
+            let mut canonical = serde_json::to_vec(&request).unwrap();
+            canonical.push(b'\n');
+            assert!(original == canonical, "A1 original init request differs");
+            // Only this already-fsynced original intent skips create_new.
+        } else if self.reconciled_b06_h11_zero_sign_request {
             // This sole retained request is read-only and originally failed
             // before its first response. Never generalize this to a signing op.
             assert!(!self.reconciled_b06_zero_sign_request);
@@ -1179,6 +1299,7 @@ impl Driver {
             if let Some(raw) = line.strip_prefix("S07:") {
                 let response = serde_json::from_str(raw).unwrap();
                 self.retain(sequence, "response", &response);
+                self.reconciled_a1_zero_sign_request = false;
                 self.reconciled_b06_zero_sign_request = false;
                 self.reconciled_b06_h11_zero_sign_request = false;
                 if let Some((_, sequence)) = &mut self.retained {
