@@ -3775,6 +3775,12 @@ impl PndrOwnerBackend {
                 Ok(response)
             }
             TypedRuntimeCommand::OrdinaryBalances => {
+                #[cfg(feature = "pndr-local-network-candidate")]
+                let balances = self.wallet.balances_with_restrictions(
+                    &mut self.view,
+                    self.config.staking_genesis.ledger(),
+                )?;
+                #[cfg(not(feature = "pndr-local-network-candidate"))]
                 let balances = self.wallet.ordinary_balances(&mut self.view)?;
                 let mut response = RuntimeResponse::new(ResponseStatus::Observed);
                 response.ordinary_balances = Some(balances);

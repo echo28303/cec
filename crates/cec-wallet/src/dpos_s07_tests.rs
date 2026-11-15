@@ -3315,3 +3315,10 @@ fn prepare_pr01_h_move_with_h1_cut(
         operator_at_h1,
     }
 }
+
+#[cfg(all(
+    feature = "local-fault-tests",
+    feature = "pndr-local-network-candidate"
+))]
+#[path = "restricted_owning_tests.rs"]
+mod restricted_owning;

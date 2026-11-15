@@ -27,6 +27,8 @@ pub(crate) struct InventorySummary {
     pub(crate) claims: Vec<serde_json::Value>,
     pub(crate) results: Vec<serde_json::Value>,
     pub(crate) pools: Vec<serde_json::Value>,
+    #[serde(skip)]
+    pub(crate) restricted: Option<crate::restricted_holdings::StakingHoldings>,
 }
 #[derive(Clone, Copy)]
 enum Domain {
@@ -823,7 +825,7 @@ fn opening_summary(
     output: usize,
     secret: cec_nam::note::FieldBytes,
     state: &State,
-) -> Result<serde_json::Value> {
+) -> Result<(serde_json::Value, Option<Units>)> {
     let (cm, metadata) = s.outputs.get(output).ok_or(WalletError::Artifact)?;
     let nf = opening
         .nullifier(s.binding, s.profile, secret.field())
@@ -857,6 +859,7 @@ fn opening_summary(
     });
     let monetary = state.config().pr01_h();
     let current = !state.claim_spent(nf.bytes());
+    let mut current_assets = None;
     if monetary {
         // Accepted ancestors keep their original metadata and proof bytes.
         // Their buckets may have moved, paid out or closed; only current
@@ -869,6 +872,7 @@ fn opening_summary(
             Units::ZERO
         };
         row["current_value_asset_quanta"] = assets.get().into();
+        current_assets = Some(assets);
     }
     if metadata.class == Class::PendingEntry {
         let record = state
@@ -909,7 +913,7 @@ fn opening_summary(
                 .map(|r| lifetime_value(r.metadata.units.get()))
                 .into();
             row["target_atoms"] = selected.target_atoms.into();
-            return Ok(row);
+            return Ok((row, current_assets));
         }
         let pool = state
             .pool_for(metadata.pool)
@@ -950,7 +954,7 @@ fn opening_summary(
         row["current_value_asset_quanta"] = total.get().into();
         row["target_atoms"] = selected.target_atoms.into();
     }
-    Ok(row)
+    Ok((row, current_assets))
 }
 
 pub(crate) fn audit_commission_inventory(
@@ -958,6 +962,16 @@ pub(crate) fn audit_commission_inventory(
     view: &mut impl DposRecoveryView,
     genesis: &cec_ledger::Ledger,
     completion: InventoryCompletion,
+) -> Result<InventorySummary> {
+    audit_commission_inventory_inner(store, view, genesis, completion, false)
+}
+
+fn audit_commission_inventory_inner(
+    store: &mut WalletStore,
+    view: &mut impl DposRecoveryView,
+    genesis: &cec_ledger::Ledger,
+    completion: InventoryCompletion,
+    project_restricted: bool,
 ) -> Result<InventorySummary> {
     let d = genesis.descriptor();
     if completion == InventoryCompletion::PreserveOriginals
@@ -1338,11 +1352,14 @@ pub(crate) fn audit_commission_inventory(
     // has an exact retained accepted successor. No spent-row bypass is allowed.
     let mut owner_outputs = BTreeMap::new();
     let mut owner_inputs = Vec::new();
+    // Typed immutable facts remain private until the complete owning audit passes.
+    let mut restricted_claims = Vec::new();
     let mut owned_notes = BTreeMap::new();
     let mut summary = InventorySummary {
         claims: vec![],
         results: vec![],
         pools: vec![],
+        restricted: None,
     };
     #[cfg(test)]
     let mut b04_companion_statements = Vec::new();
@@ -1660,7 +1677,7 @@ pub(crate) fn audit_commission_inventory(
             _ => return Err(WalletError::History),
         }
         for (output, opening) in witness.output_claims().iter().enumerate() {
-            let mut row = opening_summary(opening, s, output, secret, &state)?;
+            let (mut row, assets) = opening_summary(opening, s, output, secret, &state)?;
             if status.confirmed.is_some() {
                 let private = store.dpos_claim(&s.outputs[output].0.bytes())?;
                 if private.plan != plan.id
@@ -1691,6 +1708,9 @@ pub(crate) fn audit_commission_inventory(
                 .is_some()
             {
                 return Err(WalletError::History);
+            }
+            if project_restricted {
+                restricted_claims.push((nf, opening.metadata.class as u8, assets));
             }
             row["inclusion_height"] = at.0.into();
             row["inclusion_index"] = at.1.into();
@@ -1968,7 +1988,52 @@ pub(crate) fn audit_commission_inventory(
     for statement in b04_companion_statements {
         b04_core_dispatch_companion(store, d, &statement)?;
     }
+    if monetary && project_restricted {
+        use crate::restricted_holdings::{EconomicValue, RestrictedPosition, StakingHoldings};
+        let mut holdings = StakingHoldings {
+            positions: Vec::new(),
+            spent_claims: 0,
+        };
+        for (nf, class, assets) in restricted_claims {
+            if state.claim_spent(nf) {
+                holdings.spent_claims = holdings
+                    .spent_claims
+                    .checked_add(1)
+                    .ok_or(WalletError::Limit)?;
+                continue;
+            }
+            if holdings.positions.len() >= crate::restricted_holdings::MAX_RESTRICTED_POSITIONS {
+                return Err(WalletError::Limit);
+            }
+            holdings.positions.push(RestrictedPosition {
+                class,
+                value: EconomicValue::from_units(assets.ok_or(WalletError::History)?),
+                locked: store.dpos_claim_locked(&nf)?,
+            });
+        }
+        summary.restricted = Some(holdings);
+    }
     Ok(summary)
+}
+
+/// Read-only owning projection. Unsupported valuation is distinct from a verified
+/// empty inventory; corruption in a supported source remains a hard refusal.
+pub(crate) fn collect_staking_holdings(
+    store: &mut WalletStore,
+    view: &mut impl DposRecoveryView,
+    genesis: &cec_ledger::Ledger,
+) -> Result<Option<crate::restricted_holdings::StakingHoldings>> {
+    if !supports(genesis.descriptor())
+        || !genesis
+            .staking()
+            .is_some_and(|state| state.config().pr01_h())
+    {
+        return Ok(None);
+    }
+    Ok(
+        audit_commission_inventory_inner(store, view, genesis, InventoryCompletion::Retain, true)?
+            .restricted,
+    )
 }
 
 type OrdinaryHistory = BTreeMap<Id, (cec_nam::operation::Candidate, (u64, u32), Vec<u8>)>;

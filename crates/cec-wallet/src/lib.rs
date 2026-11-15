@@ -74,6 +74,8 @@ pub mod dpos_vesting;
 #[cfg(feature = "pndr-send-candidate")]
 pub mod fee_estimator;
 pub mod financial_custody;
+#[cfg(feature = "pndr-send-candidate")]
+pub mod holding_advice;
 mod indexed_store;
 pub mod interactive_authority;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
@@ -83,8 +85,6 @@ mod nam_payments_checks;
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
 mod nam_payments_native;
 pub mod native_amounts;
-#[cfg(feature = "pndr-send-candidate")]
-pub mod ordinary_balances;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod native_balances;
 #[cfg(feature = "wallet-accounts-candidate")]
@@ -110,6 +110,8 @@ pub mod native_session_operation_review;
 pub(crate) mod native_session_recovered_master;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod native_setup;
+#[cfg(feature = "pndr-send-candidate")]
+pub mod ordinary_balances;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod paired_exchange;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
@@ -184,6 +186,8 @@ pub mod protected_setup;
 mod protected_worker;
 #[cfg(feature = "pndr-send-candidate")]
 mod receiver_endpoint;
+#[cfg(feature = "pndr-send-candidate")]
+pub mod restricted_holdings;
 mod runtime_actor;
 pub mod runtime_client;
 mod runtime_history;
@@ -194,9 +198,9 @@ pub mod selected_spending;
 #[cfg(feature = "pndr-send-candidate")]
 pub mod swap_monitor;
 #[cfg(feature = "pndr-send-candidate")]
-pub mod swap_owner;
-#[cfg(feature = "pndr-send-candidate")]
 pub mod swap_offer;
+#[cfg(feature = "pndr-send-candidate")]
+pub mod swap_owner;
 #[cfg(feature = "pndr-send-candidate")]
 pub mod swap_presentation;
 #[cfg(feature = "pndr-send-candidate")]

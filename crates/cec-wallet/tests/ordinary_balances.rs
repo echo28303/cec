@@ -34,8 +34,9 @@ fn amount(value: u128) -> Amount {
     Amount::parse_canonical(&value.to_string()).unwrap()
 }
 
-fn balances() -> OrdinaryBalances {
+pub(super) fn balances() -> OrdinaryBalances {
     OrdinaryBalances {
+        restrictions: None,
         wallet_id: WALLET,
         cut: OrdinaryBalanceCut {
             cut_id: CUT,
@@ -343,6 +344,10 @@ fn normal_native_balance_factory_refuses_method_only_and_lifecycle_revokes() {
         .open_methods(credential())
         .unwrap();
     network.attach_native(&wallet, &session).unwrap();
+    assert!(
+        network.cached_view().is_ok(),
+        "independent unlocked metadata survives absent financial ownership"
+    );
     // A real local allocation and root method session are not a financial owner.
     // No runtime, fake authenticated DTO, network service, or cache injection.
     assert!(

@@ -35,6 +35,7 @@ pub struct OrdinaryBalanceView {
     pub cut: Option<OrdinaryBalanceCut>,
     pub assets: Option<Vec<OrdinaryAssetBalance>>,
     pub coverage: Option<OrdinaryCoverage>,
+    pub restrictions: Option<crate::restricted_holdings::RestrictedHoldings>,
     pub latest_acquisition: BalanceAcquisition,
 }
 #[derive(Default)]
@@ -256,6 +257,10 @@ impl OrdinaryBalanceCache {
                     cut: state.successful.as_ref().map(|v| v.cut.clone()),
                     assets: state.successful.as_ref().map(|v| v.assets.clone()),
                     coverage: state.successful.as_ref().map(|v| v.coverage.clone()),
+                    restrictions: state
+                        .successful
+                        .as_ref()
+                        .and_then(|v| v.restrictions.clone()),
                     latest_acquisition: state.latest.unwrap_or(BalanceAcquisition::NotAcquired),
                 })
             })
@@ -529,7 +534,7 @@ pub(crate) fn verify_connected_owning_publication(
 // Private method-only DATA mechanism. It exercises transport/cache boundaries,
 // never owner admission, current trust, or public acquire.
 #[cfg(test)]
-fn verify_publication_data(
+pub(crate) fn verify_publication_data(
     value: OrdinaryBalances,
     expected_wallet: Id,
     expected_context: AccountContext,
@@ -655,6 +660,7 @@ fn verify_publication_data(
     let view = cache.publish(&network, |view| view).unwrap();
     assert_eq!(view.cut.as_ref().unwrap().cut_id, original.cut.cut_id);
     assert_eq!(view.assets.as_ref().unwrap(), &original.assets);
+    assert_eq!(view.restrictions, original.restrictions);
     assert_eq!(view.freshness, BalanceFreshness::LastVerifiedAtCut);
     let polls = Arc::new(std::sync::atomic::AtomicU64::new(0));
     wallet
@@ -688,11 +694,13 @@ fn verify_publication_data(
     foreign.wallet_id[0] ^= 1;
     assert!(cache.complete(&network, Ok(foreign)).is_err());
     assert!(cache.cached_view(&network).unwrap().assets.is_none());
+    assert!(cache.cached_view(&network).unwrap().restrictions.is_none());
     cache.complete(&network, Ok(original.clone())).unwrap();
     let mut changed = original.clone();
     changed.cut.cut_id[0] ^= 1;
     assert!(cache.complete(&network, Ok(changed)).is_err());
     assert!(cache.cached_view(&network).unwrap().assets.is_none());
+    assert!(cache.cached_view(&network).unwrap().restrictions.is_none());
     cache.complete(&network, Ok(original.clone())).unwrap();
     network.enable_testnet([65; 32], true).unwrap();
     network.select([66; 32], [2; 32]).unwrap();
@@ -768,6 +776,7 @@ fn data_native_cache_transport_boundaries() {
     };
     let wallet = [15; 32];
     let value = OrdinaryBalances {
+        restrictions: None,
         wallet_id: wallet,
         cut: OrdinaryBalanceCut {
             cut_id: [16; 32],

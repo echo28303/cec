@@ -419,7 +419,52 @@ Its finalized read reused case-04's F11/H12 and original clock after a fixture-o
 append correction; historical failures remain retained. Method-only DATA checks
 keep their separate scope. Live wall-clock, whole-wallet and GUI qualification
 remain outside this result.
-S03 and GUI integration remain unselected.
+S03 is separately selected below; GUI integration remains unselected.
+
+### W11–W15 S03 restricted observations and CEC advice
+
+S03 extends the same `OrdinaryBalances` response and `OrdinaryBalanceView` with an
+optional `restrictions` attachment. Continue using the public S02 factory,
+`acquire`, `cached_view` and `publish`; there is no second cache or authority.
+The ordinary asset rows still exclude restrictions. Attachment absence means not
+acquired. Inspect `staking_claims` and each named family's coverage independently;
+a verified empty covered inventory differs from Unsupported. Discovery stays
+Unknown. `known_cec_subtotal` is only a same-cut ordinary-plus-supported-claims
+subtotal, never complete wallet wealth or available spending value.
+
+The internal resident `WalletV2::balances_with_restrictions` joins ordinary notes
+and the existing validated DPoS owner audit under one captured/rechecked account,
+context, selection and private-generation cut. The supported typed staking result
+excludes spent claims, retains lock status and uses the actual monetary accountant.
+Treat class as a restriction label, never permission inferred from a maturity time.
+Swaps, vesting, unadopted rights and other families remain Unsupported. Signed
+offers and expected payouts are not funded escrow or ordinary notes. Do not add
+reservations again or count proposed change, old spent claims and realized payouts
+twice. All monetary atoms/quanta/carry values are canonical decimal strings; CEC
+payment precision remains zero. Sum exact quanta before normalizing carry.
+
+`holding_advice::transfer_fee_advice` is a DATA projection for future Send review.
+The native caller must independently select wallet/cut/NAM-context/policy and exact
+Transfer intent, acquire the actual owning `FeeEstimate`, and capture/recheck its
+complete `estimate_cut` against the balance cut. Do not manufacture this binding
+from sample height or renderer fields. Pass an optional exact selected fee; absent
+policy, observation or fee stays unknown. Only same-account eligible ordinary CEC
+funds principal-plus-fee arithmetic; no token conversion, other-account funding,
+reserved input, restricted backing or speculative payout is included. Explicit
+zero-offer support gives no inclusion promise; zero shortfall still requires
+spending review and all existing effect guards. No result establishes receiving
+readiness or authorizes an operation.
+
+Network metadata via unlocked `NativeNetwork::cached_view` remains independently
+usable during unrelated observation gaps, under its existing session/Lock gate.
+Conceal cached private values and advice after Lock or a hard selection/context
+contradiction. The attachment follows S02's original-cut last-success policy and
+I/O-free cached rendering. S03's ten normal no-fault DATA checks and fresh H20 genuine owning collector pass.
+The exact result also passes managed IPC and native cache/publication attachment
+checks at method-only scope. Reuse S02's unchanged operational factory/current
+trust/public acquire evidence at its recorded scope; this adds no live service or
+wall-clock freshness qualification.
+See the [Restrictions contract](W11-W15-BACKEND.md#restrictions).
 
 ### W11–W15 S01 pure amount caller
 

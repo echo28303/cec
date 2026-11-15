@@ -6,7 +6,7 @@ S00 establishes this implementation map and a normal Rust host preflight. The
 foundation target is a trusted native host, bounded private projections and the
 existing sole financial engine. **Thirty mapped records are not thirty delivered
 features. S01 supplies exact amounts; S02 adds the bounded ordinary-owner read
-path below. S03–S12 remain unimplemented.**
+path below. S03 adds restricted observations and CEC funding advice; its bounded offline owning/transport/native-attachment checks passed. S04–S12 remain unimplemented.**
 
 | Identity | Selected value |
 | --- | --- |
@@ -45,29 +45,30 @@ The pinned [question map](https://github.com/echo28303/cec-wallet-design/blob/4a
 owns residual original scope. Matching live/original numbers need not match meaning.
 
 S01 implements the amount foundation below. S02 implements the ordinary-owner
-read path with the explicit positive-acquisition evidence gap below. Remaining
-consumers and S03+ stay **PLANNED**. Reentry requires a separately selected named
+read path with bounded offline owning/native evidence below. S03 adds the restricted
+attachment and advisory arithmetic described below, with bounded offline component evidence.
+Remaining consumers and S04+ stay **PLANNED**. Reentry requires a separately selected named
 slice with its dependencies met. Recorded choice labels and scopes are unchanged.
 
 | Live ID | Recorded choice | Exact approved scope | Existing owner/reuse | Remaining work / planned reentry |
 | --- | --- | --- | --- | --- |
-| L-W11.01 | A | available balance first, total holdings accessible. | [Funds](#funds) | S02 bounded ordinary read implemented; positive native acquisition demonstrated at offline component scope; restricted holdings S03 PLANNED. |
-| L-W11.02 | A | expandable accounting explanation for reservations, awaiting-availability, staking, swaps, other restrictions. | [Restrictions](#restrictions) | S02 whole-input ordinary reservations implemented; restricted-family explanation S03 PLANNED. |
+| L-W11.01 | A | available balance first, total holdings accessible. | [Funds](#funds) | S02 bounded ordinary read and offline native acquisition; S03 same-cut known CEC subtotal implemented, bounded offline checks PASS; no whole-wallet total. |
+| L-W11.02 | A | expandable accounting explanation for reservations, awaiting-availability, staking, swaps, other restrictions. | [Restrictions](#restrictions) | S02 whole-input ordinary reservations; S03 accepted staking-claim explanation implemented, bounded offline checks PASS; swaps/vesting/other families unsupported. |
 | L-W11.03 | A | last-verified amounts visible with explicit freshness/coverage qualification. | [Host / funds](#host-and-observation) | S02 coherent cut and last-success RAM cache implemented; positive operational acquisition demonstrated at offline component scope. |
-| L-W11.04 | A | independently safe operations during partial synchronization, guarded otherwise. | [Host / restrictions](#host-and-observation) | S02 preserves current admission and independent local operations; full action advice S03 PLANNED. |
+| L-W11.04 | A | independently safe operations during partial synchronization, guarded otherwise. | [Host / restrictions](#host-and-observation) | S03 preserves independently safe unlocked metadata and current financial guards; CEC funding prerequisites implemented, bounded offline checks PASS. |
 | L-W11.05 | C | asset amounts only initially; no fiat pricing. | [Amounts / assets](#amounts) | S01 exact scalar and S02 ordinary per-asset read implemented; S04 PLANNED; no fiat. |
 | L-W11.06 | A | remember per-installation Hide Amounts preference; exact financial reviews remain visible. | [Privacy](#privacy) | Installation-local remembered preference; exact consent stays visible; S11 (PLANNED). |
 | L-W12.01 | Prior protocol fact; no new vote | native CEC precision zero; one CEC equals one atomic unit. | [Amounts](#amounts) | Precision-zero CEC boundary implemented in S01. |
 | L-W12.02 | B | full grouped numbers by default, no compact abbreviations. | [Amounts](#amounts) | Full-digit grouped formatter implemented in S01. |
 | L-W12.03 | A | preserve exact meaningful decimal digits, omit unnecessary trailing zeros for assets allowing fractions. | [Amounts / assets](#amounts) | Exact conversion/registry selection implemented in S01; authenticated asset acquisition S04 PLANNED. |
 | L-W12.04 | A | full numeric amount entry and strict parsing; no K/M/B/T shorthand initially. | [Amounts](#amounts) | Strict full-numeric parser implemented in S01. |
-| L-W12.05 | A | monetary arithmetic in local native backend, exact monetary strings at frontend boundary. | [Amounts / host](#amounts) | S01 typed exact scalar/projection implemented; family adapters S03/S12 PLANNED. |
+| L-W12.05 | A | monetary arithmetic in local native backend, exact monetary strings at frontend boundary. | [Amounts / host](#amounts) | S01 exact scalar; S03 exact restricted quanta/atoms/carry strings implemented, bounded offline checks PASS; remaining S12 adapters PLANNED. |
 | L-W12.06 | A | copy ungrouped exact amount by default, explicit amount-with-asset alternative. | [Amounts](#amounts) | Both exact copy forms implemented in S01; original accessibility/export scope remains open. |
 | L-W13.01 | A | CEC, actually held assets and user-followed assets, not every admitted asset. | [Assets / personal records](#assets) | Held/followed list and deliberate protected follow preference; S04 (PLANNED). |
 | L-W13.02 | B | familiar names ordinarily, identity detail emphasized on unfamiliar/conflicting assets and always inspectable. | [Assets](#assets) | Full identity and truthful familiarity/conflict treatment; S04 (PLANNED). |
 | L-W13.03 | A | authenticated asset information; no arbitrary enrichment initially. | [Assets](#assets) | Authenticated fact projection with explicit unavailable friendly metadata; S04 (PLANNED). |
 | L-W13.04 | A | asset balance, activity, supported actions first. | [Assets / host](#assets) | Compose balance, scoped activity and capability advice; S04, S12 (PLANNED). |
-| L-W13.05 | A | guided CEC fee shortfall handling within Send, without automatic conversion or cross-account funding. | [Restrictions / assets](#restrictions) | Exact CEC shortfall and supported-action advice for later Send; S03, S04 (PLANNED). |
+| L-W13.05 | A | guided CEC fee shortfall handling within Send, without automatic conversion or cross-account funding. | [Restrictions / assets](#restrictions) | S03 exact CEC funding advice implemented, bounded offline checks PASS; native same-acquisition fee binding required; complete Send and S04 remain PLANNED. |
 | L-W13.06 | A | restricted issuer management with existing protocol powers and authenticated issuer authority. | [Assets](#assets) | Restricted existing issuer capability with independent authority checks; S04 (PLANNED). |
 | L-W14.01 | A | receiving details first; optional exact payment request. | [Receiving / requests](#receiving) | Bounded public receive details and optional exact request; S07, S08 (PLANNED). |
 | L-W14.02 | A | one reusable receiving identity per account/network with authenticated receiving-policy updates. | [Receiving / trust](#receiving) | Compose reusable original identity and authenticated policy maintenance; S07, S06 (PLANNED). |
@@ -177,7 +178,7 @@ behavior, with no ledger authentication or financial execution claim.
 S01 focused external-consumer provenance is recorded in the
 [S01 summary](https://github.com/echo28303/cec-support/blob/codex/w11-w15/reports/CEC-W11-W15/S01/SUMMARY.md).
 The maintained [`exact_amounts` test](../../crates/cec-wallet/tests/exact_amounts.rs)
-uses ordinary production dependencies and deterministic DATA fixtures. Portfolio acquisition evidence is scoped below; family-specific staking/swap projections (S03/S12), authenticated
+uses ordinary production dependencies and deterministic DATA fixtures. Portfolio acquisition evidence is scoped below; additional family adapters (S12), authenticated
 asset acquisition (S04), GUI integration and complete locale/speech/export remain
 later work. No fiat service is selected.
 
@@ -304,26 +305,96 @@ The corrected fixture completes required financial handovers through existing
 guarded durable writers at each epoch boundary before admitting a Transfer proof.
 
 Owning and native evidence must remain distinct from current live freshness and
-whole-wallet qualification. Staking/swaps and other restricted values/action advice
-remain S03; authenticated asset acquisition and remaining GUI consumers remain later.
+whole-wallet qualification. S03 extends the observation below; authenticated asset
+acquisition and remaining GUI consumers remain later.
 
 ### Restrictions
 
-[`dpos_inventory`](../../crates/cec-wallet/src/dpos_inventory.rs),
-[`dpos_owner_store`](../../crates/cec-wallet/src/dpos_owner_store.rs),
-[staking monetary state](../../crates/cec-ledger/src/staking/monetary_state.rs),
-[DPoS units](../../crates/cec-nam/src/dpos/units.rs) and
-[swap presentation](../../crates/cec-wallet/src/swap_presentation.rs) own restricted
-facts and economic units. S03 must compose actual live valuation, spent-claim
-exclusion, locks and exact atoms/carry; Shares and Units are distinct. Preserve
-nonzero quanta carry without changing CEC payment precision. Do not double-count
-old claims and realized payout notes, escrow and expected payout, or reserved inputs
-and proposed change. Unsupported families remain explicit gaps/subtotals rather
-than a falsely complete total. Capability advice cannot authorize an operation.
-Independent safe scopes may remain usable during unrelated synchronization; financial
-owners still enforce current trust, protection, funding and approvals. CEC fee
-shortfall/zero-offer advice promises neither automatic conversion, cross-account
-funding nor inclusion. No new staking/swaps campaign is selected.
+S03 implements an optional `OrdinaryBalances::restrictions` attachment through
+[`restricted_holdings`](../../crates/cec-wallet/src/restricted_holdings.rs).
+**Implemented and demonstrated at bounded offline component scope.** The ordinary
+asset partition and `restricted_included=false` retain their S02 meanings; inspect
+the separate attachment for supported restricted value. Absent attachment means
+not acquired, never zero. The same attachment is exposed by `OrdinaryBalanceView`;
+there is no second cache, session authority, ledger or renderer inventory export.
+
+The resident `WalletV2::balances_with_restrictions` first binds the supplied genesis
+ledger to the selected runtime context, genesis and descriptor. It captures the
+owning cut, calls the ordinary collector, obtains restricted facts, then rechecks
+private generation, selection, scan floors and context before returning one result.
+The existing `PndrOwnerBackend` OrdinaryBalances read dispatch selects this collector
+with `pndr-local-network-candidate`. It retains the S02 managed client, response
+bounds and public factory/acquire/publish path. Mixed cuts and hard ownership or
+history contradictions refuse; transient last-success retention preserves the
+entire original cut. Cached display performs no new owning scan or CURRENT poll.
+
+[`dpos_inventory`](../../crates/cec-wallet/src/dpos_inventory.rs) factors typed facts
+from its existing complete owning audit instead of decoding diagnostic JSON.
+Supported monetary profiles require that audit's genuine accepted openings,
+owner/nullifier/commitment, context/profile, lineage and covered inventory checks.
+Only current private claim outputs are valued with
+[`State::owned_assets`](../../crates/cec-ledger/src/staking/monetary_state.rs);
+authenticated `claim_spent` ancestors contribute no current restricted value.
+Original locks remain retained, including spent sources. Pending/result records
+are not additional rights. Ordinary realized payouts count only through S02;
+reserved ordinary inputs remain a partition, and proposed change is absent.
+
+`StakingHoldings` has at most 256 current positions, each containing only class,
+exact `EconomicValue` and lock status, plus the spent-claim count. It exposes no
+opening, nullifier, source association, witness, owner key, path or diagnostic
+hash. `Quanta`, `atoms` and `carry_quanta` use canonical decimal strings, including
+nested/optional values. Shares are not backing. Native CEC payment precision stays
+zero; Q=4096 economic quanta per atom is taken from the owning implementation.
+Checked u128 portfolio sums normalize quanta once, preserving carries across rows;
+they do not reuse the finite per-position Units cap as a portfolio cap.
+
+`staking_claims=CompleteAtCut` means the covered accepted private claim inventory
+passed, including a verified empty inventory. Unsupported profile valuation yields
+`Unsupported` with `staking=None`. Unadopted reserve/commission rights, swaps,
+vesting and other families remain explicitly `Unsupported`; offers, schedules,
+expected payouts and conditional counterparty funding supply no balance here.
+`known_cec_subtotal` combines only ordinary CEC and supported current claims at one
+cut. Discovery remains Unknown and this subtotal is never complete wallet wealth.
+Stale acquisition is distinguished by the existing cache status; no partial or
+hard-invalid collection is published as an empty complete family.
+
+[`holding_advice::transfer_fee_advice`](../../crates/cec-wallet/src/holding_advice.rs)
+provides pure Transfer funding DATA. The native caller must capture/recheck an
+actual same-owner `FeeEstimate` acquisition at the balance cut and supply its
+`estimate_cut` in `TransferFeeSelection`, plus independently selected wallet,
+cut, NAM context, policy, time, exact intent legs and optional selected fee. A
+serialized estimate or matching numeric height cannot establish this provenance.
+The function checks the existing intent/debit projection and fee policy, current
+estimate window, same complete cut and exact principal. It computes required CEC
+as CEC principal plus selected fee, using only S02 `available_at_cut` CEC. Tokens,
+reserved inputs, restricted backing, speculative payouts and other accounts cannot
+fund that arithmetic. Missing policy, observation or fee returns the corresponding
+unknown prerequisite; scope or integrity contradictions refuse. A supported explicit
+zero offer promises no inclusion. Even a zero shortfall returns
+`RequiresSpendingReview`, never spending or receiving permission.
+
+Unlocked `NativeNetwork::cached_view` remains independently available for network
+metadata without complete balance or chain observation. Its session/Lock gate
+still applies. Financial effects retain current chain trust, owner authority,
+protection, input selection, maturity/profile and exact approval checks; advice
+cannot call or bypass them. No receiving-readiness claim, W23/W24 action engine,
+live staking/swap campaign or public activation is introduced. S03 normal DATA and
+fresh genuine owning checks are selected separately; their final evidence scope
+belongs in the S03 support summary, with any untested required join left explicit.
+
+S03 earns **`S03_RESTRICTED_HOLDINGS_AND_ACTION_AVAILABILITY_PASS`** at the
+bounded scope in the [S03 report](https://github.com/echo28303/cec-support/blob/codex/w11-w15/reports/CEC-W11-W15/S03/SUMMARY.md).
+Ten normal no-fault consumer checks pass. The fresh S07 scripted component's
+actual H20 owning view passes the combined collector with a genuine ordinary
+redemption payout, five spent ancestors excluded and two current claims, including
+Mature carry. It also exercises actual same-cut fee estimation and the exact
+result through managed IPC and native cache/publication lifecycle checks.
+That last native attachment test is method-only; unchanged operational
+factory/current-trust/public acquire evidence is reused from S02 at its recorded
+scope. No live freshness, all-origin wealth or staking/swap service is qualified.
+The initial S03 helper-pin failure remains retained; no old pin or case was reset.
+The 256-position bound applies only to this display acquisition; recovery and
+other existing inventory consumers retain their original limits and behavior.
 
 ### Assets
 
@@ -482,14 +553,15 @@ removed; inheritance and PNDR economics stay deferred.
 
 Dependencies below are from the master SLICES.json, not authorization to run them.
 S01 is implemented at pure library/component scope. S02 has the implemented
-bounded read path and the bounded owning/native acquisition evidence below. S03–S12
+bounded read path and bounded owning/native acquisition evidence above. S03 has
+implemented restricted observations/advice with bounded offline component evidence. S04–S12
 remain **PLANNED / NOT_RUN** and require their own selected packets.
 
 | Slice | Required predecessors | Outcome |
 | --- | --- | --- |
 | S01 | S00 | Implemented: pure exact amounts, parsing, formatting and copy |
 | S02 | S00, S01 | Implemented bounded ordinary read; native acquisition demonstrated at offline component scope |
-| S03 | S01, S02 | Restrictions and action advice |
+| S03 | S01, S02 | Restricted attachment and CEC advice implemented; bounded offline checks PASS |
 | S04 | S01, S02, S03 | Authenticated assets/detail |
 | S05 | S00 | Protected contact organization |
 | S06 | S05 | Exact recipient acceptance/maintenance |
@@ -545,5 +617,6 @@ No S15 campaign, historical wallet state, provider, chain, signer, payment, phys
 factor or GUI ran in S00. No managed artifact, private runtime root or clock was
 selected. Simplification is reuse of the unchanged host and owning primitives,
 with one maintained map and one support summary. S00 stopped before S01; the
-separately selected S01 stopped before S02. S02 stops before S03 at its ordinary-only component scope; the remaining
-whole-wallet, platform and successor-slice gaps above stay explicit.
+separately selected S01 stopped before S02. S02 closed its ordinary-only component
+scope; separately selected S03 stops before S04. The remaining whole-wallet,
+platform and successor-slice gaps above stay explicit.

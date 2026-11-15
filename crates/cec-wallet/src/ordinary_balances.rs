@@ -68,12 +68,18 @@ pub struct OrdinaryBalances {
     /// unspent notes in this scope, never zero whole-wallet holdings.
     pub assets: Vec<OrdinaryAssetBalance>,
     pub coverage: OrdinaryCoverage,
+    /// Optional S03 attachment at exactly this owning cut; None is not zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restrictions: Option<crate::restricted_holdings::RestrictedHoldings>,
 }
 impl OrdinaryBalances {
     /// Structural DATA validation only. A successful result cannot authenticate
     /// a deserialized observation or bind it to a native session.
     pub fn valid(&self) -> bool {
-        self.assets.len() <= MAX_ORDINARY_BALANCE_ASSETS
+        self.restrictions
+            .as_ref()
+            .is_none_or(|r| r.valid_for(self.ordinary_cec()))
+            && self.assets.len() <= MAX_ORDINARY_BALANCE_ASSETS
             && self.cut.private_scan_height == self.cut.verified_height
             && self.coverage.local_enumeration_complete
             && self.coverage.scan_coherent
@@ -97,6 +103,13 @@ impl OrdinaryBalances {
                         .checked_add(row.available_at_cut.atomic().0)
                         == Some(row.ordinary_held.atomic().0)
             })
+    }
+
+    pub fn ordinary_cec(&self) -> u128 {
+        self.assets
+            .iter()
+            .find(|row| row.asset == [0; 32])
+            .map_or(0, |row| row.ordinary_held.atomic().0)
     }
 
     pub fn valid_for(&self, wallet_id: &Id, cut_id: &Id) -> bool {
@@ -197,6 +210,42 @@ mod owner {
                 nam_context,
                 cut,
             })
+        }
+
+        #[cfg(feature = "pndr-local-network-candidate")]
+        pub(crate) fn balances_with_restrictions(
+            &mut self,
+            view: &mut VerifiedIncremental,
+            genesis: &cec_ledger::Ledger,
+        ) -> Result<OrdinaryBalances> {
+            let before = self.ordinary_balance_capture(view)?;
+            if genesis.context() != view.context()
+                || genesis.genesis_hash() != view.genesis_hash()
+                || genesis.descriptor().bytes() != view.network_descriptor().bytes()
+            {
+                return Err(WalletError::Network);
+            }
+            let mut result = self.ordinary_balances(view)?;
+            let staking = crate::wallet_store::pndr_recovery::collect_staking_holdings(
+                &mut self.store,
+                view,
+                genesis,
+            )?;
+            self.pndr_context(view)?;
+            if self.ordinary_balance_capture(view)? != before || result.cut != before.cut {
+                return Err(WalletError::JournalRollback);
+            }
+            result.restrictions = Some(
+                crate::restricted_holdings::RestrictedHoldings::at_cut(
+                    staking,
+                    result.ordinary_cec(),
+                )
+                .ok_or(WalletError::Arithmetic)?,
+            );
+            if !result.valid() {
+                return Err(WalletError::Artifact);
+            }
+            Ok(result)
         }
 
         /// One bounded read of this resident financial owner's already selected
@@ -341,6 +390,7 @@ mod owner {
                 return Err(WalletError::JournalRollback);
             }
             let result = OrdinaryBalances {
+                restrictions: None,
                 wallet_id: capture.wallet,
                 cut: capture.cut,
                 assets,
