@@ -19,6 +19,8 @@ use crate::{
     },
 };
 use age::secrecy::ExposeSecret;
+#[cfg(test)]
+use std::os::unix::fs::MetadataExt;
 use zeroize::Zeroizing;
 
 const SLOT: [u8; 16] = [0x18; 16];
@@ -28,8 +30,17 @@ fn inputs(run: &Run) -> PathBuf {
 fn checkpoints(run: &Run) -> PathBuf {
     run.root.join("checkpoints")
 }
+fn recovered_config(run: &Run) -> PathBuf {
+    run.root
+        .join("recovery-results/native-recovered-config.json")
+}
 fn destination(run: &Run) -> PathBuf {
     run.root.join("restored/master")
+}
+fn promoted_destination(run: &Run) -> PathBuf {
+    // InactiveMasterRecovery::promotion selects this exact protected child;
+    // the staging Vault itself never becomes a writable master Catalog.
+    destination(run).join("recovered-master")
 }
 pub(super) fn credential(password: &[u8]) -> Credential<'_> {
     Credential::Password {
@@ -69,13 +80,40 @@ fn worker(run: &Run, role: &str) -> Check<ArchiveWorkerPin> {
         sha256: hash(&selected.sha256_hex)?,
     })
 }
-fn checker(run: &Run) -> Check<OfflineChecker> {
-    let workspace = inputs(run).join("native-check");
-    new_dir(&workspace)?;
-    Ok(OfflineChecker {
+fn checker(run: &Run) -> Check<(crate::protected_worker::MemoryWorkspace, OfflineChecker)> {
+    // Protected full-wallet validation may materialize an original software kit
+    // only on tmpfs. Keep this owner alive through every checker consumer.
+    let workspace = ck(
+        crate::protected_worker::MemoryWorkspace::new(),
+        "S18_MASTER_CHECKER_PRIVATE_TMPFS",
+    )?;
+    let checker = OfflineChecker {
         worker: worker(run, "archive")?,
-        workspace,
-    })
+        workspace: workspace.path().to_owned(),
+    };
+    Ok((workspace, checker))
+}
+
+#[test]
+#[ignore = "exact S18 public runtime/genesis; scratch contract only, no wallet capture or services"]
+fn fullwallet_checker_keeps_tmpfs_for_operation_lifetime() {
+    let root = std::env::var_os("CEC_SWAPS_S18_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(cec_core::pndr_swaps_s18_binding::RUN_ROOT));
+    assert!(cec_core::pndr_swaps_s18_binding::is_fixture_root(&root));
+    let _selected = TestEnvironment::set("CEC_NAM_PAYMENTS_ROOT", &root);
+    let run = Run::load().expect("S18_PUBLIC_RUNTIME_AND_GENESIS");
+    assert!(run.swaps_s18_journey());
+    let (guard, checker) = checker(&run).expect("S18_MEMORY_CHECKER");
+    let path = checker.workspace.clone();
+    assert_eq!(path, guard.path());
+    crate::protected_worker::require_tmpfs(&path).unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o700);
+    assert!(crate::protected_worker::require_tmpfs(&run.root).is_err());
+    drop(checker);
+    assert!(path.is_dir());
+    drop(guard);
+    assert!(!path.exists());
 }
 fn helpers(run: &Run) -> Check<cec_disclosure::account_view::PinnedHelpers> {
     let crypto = run.role("view_crypto")?;
@@ -164,13 +202,26 @@ pub(super) fn capture(run: &Run, target: u64) -> Check {
     new_dir(&inputs(run))?;
     new_dir(&checkpoints(run))?;
     need(
-        !inputs(run).join("native-capture-started").exists(),
-        "S18_MASTER_CAPTURE_ALREADY_SELECTED",
+        target > 0
+            && !checkpoints(run)
+                .join("native-capture-complete.json")
+                .exists()
+            && !checkpoints(run).join("swap-intended.json").exists()
+            && !run.root.join("native-activation-complete.json").exists(),
+        "S18_MASTER_CAPTURE_EFFECT_BOUNDARY",
     )?;
-    retain(
-        &inputs(run).join("native-capture-started"),
-        b"CEC-S18-FULLWALLET-CAPTURE-v1\n",
-    )?;
+    let started = inputs(run).join("native-capture-started");
+    let continuing = started
+        .try_exists()
+        .map_err(|_| "S18_MASTER_CAPTURE_START_STATE")?;
+    if continuing {
+        need(
+            read(&started, 128)? == b"CEC-S18-FULLWALLET-CAPTURE-v1\n",
+            "S18_MASTER_EXACT_ORIGINAL_CAPTURE",
+        )?;
+    } else {
+        retain(&started, b"CEC-S18-FULLWALLET-CAPTURE-v1\n")?;
+    }
     for name in [
         "package-password",
         "destination-password",
@@ -179,13 +230,29 @@ pub(super) fn capture(run: &Run, target: u64) -> Check {
         "owner-operation",
         "package-id",
     ] {
-        retain(&inputs(run).join(name), &random())?;
+        if continuing {
+            // Missing/uncertain original material is guarded, never regenerated.
+            saved_id(run, name)?;
+        } else {
+            retain(&inputs(run).join(name), &random())?;
+        }
     }
-    let identity = age::x25519::Identity::generate();
-    retain(
-        &inputs(run).join("companion-identity"),
-        identity.to_string().expose_secret().as_bytes(),
-    )?;
+    let identity = if continuing {
+        let raw = Zeroizing::new(read(&inputs(run).join("companion-identity"), 256)?);
+        ck(
+            std::str::from_utf8(&raw)
+                .map_err(|_| ())
+                .and_then(|text| text.parse().map_err(|_| ())),
+            "S18_MASTER_ORIGINAL_COMPANION_IDENTITY",
+        )?
+    } else {
+        let identity = age::x25519::Identity::generate();
+        retain(
+            &inputs(run).join("companion-identity"),
+            identity.to_string().expose_secret().as_bytes(),
+        )?;
+        identity
+    };
     let pass = super::swaps_s09_resident::password(&run.root, 1)?;
     let meta = super::swaps_s09_resident::meta(&run.root, 1)?;
     let id: Id = ck(
@@ -193,19 +260,30 @@ pub(super) fn capture(run: &Run, target: u64) -> Check {
         "S18_MASTER_SOURCE_ID",
     )?;
     let vault = super::swaps_s09_resident::vault(&run.root, 1);
-    let peer = ed25519_dalek::SigningKey::from_bytes(&random());
     let (mut catalog, session) = ck(
         NativeCatalog::begin_opening().open_source(&vault, id, original(&pass), endpoints(run)),
         "S18_SOURCE_CATALOG_OPEN",
     )?;
-    let action = ck(
-        catalog.preview_enrollment(&session, providers(run)?, peer.verifying_key().to_bytes()),
-        "S18_SOURCE_CATALOG_PREVIEW",
-    )?;
-    let (session, _) = ck(
-        catalog.enroll(&session, action, original(&pass), false),
-        "S18_SOURCE_CATALOG_ENROLL",
-    )?;
+    let session = if continuing {
+        // This failure boundary followed completed enrollment. A pending or
+        // unreadable original refuses instead of appointing a new peer/root.
+        ck(
+            catalog.current_snapshot(&session),
+            "S18_SOURCE_CATALOG_ORIGINAL_CURRENT",
+        )?;
+        session
+    } else {
+        let peer = ed25519_dalek::SigningKey::from_bytes(&random());
+        let action = ck(
+            catalog.preview_enrollment(&session, providers(run)?, peer.verifying_key().to_bytes()),
+            "S18_SOURCE_CATALOG_PREVIEW",
+        )?;
+        ck(
+            catalog.enroll(&session, action, original(&pass), false),
+            "S18_SOURCE_CATALOG_ENROLL",
+        )?
+        .0
+    };
     let companion = inputs(run).join("catalog-continuity.cec");
     let action = ck(
         catalog.preview_companion(&session, &companion, identity.to_public()),
@@ -234,44 +312,94 @@ pub(super) fn capture(run: &Run, target: u64) -> Check {
         wallet.open_personal_records(&session, original(&pass)),
         "S18_MASTER_PERSONAL_SNAPSHOT",
     )?);
-    let kit = request.directory.join("saved/s18-original-kit.cec");
-    let card = request.directory.join("saved/s18-original-card.cec");
-    let action = ck(
-        wallet.recovery_export_preview(&session, &kit, &card),
-        "S18_MASTER_ORIGINAL_PREVIEW",
-    )?;
-    let approval = ck(
-        wallet.authorize_sensitive(&session, action.authorization_preview(), original(&pass)),
-        "S18_MASTER_ORIGINAL_APPROVAL",
-    )?;
-    ck(
-        wallet.export_recovery(&session, action, &approval),
-        "S18_MASTER_ORIGINAL_EXPORT",
-    )?;
-    let checker = checker(run)?;
+    // Composed capture authenticates the primary protected saved-kit selection
+    // itself. Extra standalone exports are unused and their destinations are
+    // intentionally one-shot; preserve any earlier copies without re-export.
+    let (_checker_guard, checker) = checker(run)?;
     let helpers = helpers(run)?;
     let package = inputs(run).join("full-wallet.cec");
-    let plan = ck(
-        PortablePlan::new(
-            saved_id(run, "package-id")?,
-            vec![ck(
-                MethodDescriptor::password(SLOT),
-                "S18_PACKAGE_PASSWORD_SLOT",
-            )?],
-        ),
-        "S18_PACKAGE_PLAN",
-    )?;
+    let package_id = saved_id(run, "package-id")?;
+    let pending = inputs(run).join(format!(
+        "portable-recovery-{}.plan",
+        hex::encode(package_id)
+    ));
+    let selected = checkpoints(run).join("native-capture-selection.json");
+    let selection = json!({"schema":"cec-swaps-s18-native-capture-selection-v1", "root":run.root,
+        "package_id_hex":hex::encode(package_id),"target_height":target});
+    if !selected
+        .try_exists()
+        .map_err(|_| "S18_MASTER_TARGET_SELECTION_STATE")?
+    {
+        // Older previews did not bind a live height until after successful
+        // capture. Never guess that height if an original plan/checkpoint exists.
+        need(
+            !pending
+                .try_exists()
+                .map_err(|_| "S18_MASTER_ORIGINAL_PLAN_STATE")?
+                && !package
+                    .try_exists()
+                    .map_err(|_| "S18_MASTER_PACKAGE_STATE")?
+                && [
+                    "native-intended.json",
+                    "native-approval.json",
+                    "native-runtime-template.json",
+                ]
+                .iter()
+                .all(|name| !checkpoints(run).join(name).exists()),
+            "S18_MASTER_UNKNOWN_ORIGINAL_TARGET",
+        )?;
+    }
+    save(&selected, &selection)?;
     let action = ck(
-        wallet.prepare_composed_recovery(
-            &session,
-            original(&pass),
-            Some(&request),
-            plan.clone(),
-            &package,
-            &checker,
-            &helpers,
-        ),
+        (if pending
+            .try_exists()
+            .map_err(|_| "S18_MASTER_ORIGINAL_PLAN_STATE")?
+        {
+            wallet.resume_composed_recovery(
+                &session,
+                original(&pass),
+                Some(&request),
+                package_id,
+                &inputs(run),
+                &checker,
+                &helpers,
+            )
+        } else {
+            let plan = ck(
+                PortablePlan::new(
+                    package_id,
+                    vec![ck(
+                        MethodDescriptor::password(SLOT),
+                        "S18_PACKAGE_PASSWORD_SLOT",
+                    )?],
+                ),
+                "S18_PACKAGE_PLAN",
+            )?;
+            wallet.prepare_composed_recovery(
+                &session,
+                original(&pass),
+                Some(&request),
+                plan,
+                &package,
+                &checker,
+                &helpers,
+            )
+        })
+        .inspect_err(|error| {
+            // WalletError displays only a closed code, never package/factor data.
+            eprintln!("S18_FULLWALLET_V3 stage=PREVIEW class={error}");
+        }),
         "S18_FULLWALLET_V3_PREVIEW",
+    )?;
+    // A resumed operation owns its original randomized plan/slot nonces.
+    // Saved expectations must describe that plan, never a regenerated one.
+    let plan = ck(
+        PortablePlan::decode(&action.portable_plan().encode()),
+        "S18_MASTER_ORIGINAL_PORTABLE_PLAN",
+    )?;
+    need(
+        plan.package_id() == package_id,
+        "S18_MASTER_ORIGINAL_PACKAGE_ID",
     )?;
     let intended = action.intended_capture().clone();
     let approval = action.recovery_preview().clone();
@@ -371,8 +499,9 @@ fn opening(run: &Run) -> Check<RestoreOpening> {
 }
 fn staged(run: &Run) -> Check<StagedRestore> {
     let password = factor(run, "destination-password")?;
+    let (_checker_guard, checker) = checker(run)?;
     ck(
-        opening(run)?.open_password(SLOT, &password, &checker(run)?, &helpers(run)?),
+        opening(run)?.open_password(SLOT, &password, &checker, &helpers(run)?),
         "S18_INACTIVE_REOPEN",
     )
 }
@@ -395,6 +524,7 @@ pub(super) fn import(run: &Run) -> Check {
     )?;
     let package_password = factor(run, "package-password")?;
     let destination_password = factor(run, "destination-password")?;
+    let (_checker_guard, checker) = checker(run)?;
     let preview = ck(
         opening(run)?.prepare_saved(
             &inputs(run).join("full-wallet.cec"),
@@ -403,7 +533,7 @@ pub(super) fn import(run: &Run) -> Check {
                 slot: SLOT,
                 password: Zeroizing::new(package_password.to_vec()),
             },
-            &checker(run)?,
+            &checker,
             &helpers(run)?,
         ),
         "S18_FULLWALLET_V3_INACTIVE_IMPORT",
@@ -444,16 +574,28 @@ pub(super) struct Activated {
 pub(super) fn activate(run: &Run, _target: u64) -> Check<Activated> {
     scope(run)?;
     super::swaps_s18_recovery::source_denial(run)?;
+    let (_checker_guard, checker) = checker(run)?;
     need(
         run.root.join("original-owner-offline.json").exists(),
         "S18_SOURCE_DENIAL_REQUIRED",
     )?;
     let password = factor(run, "destination-password")?;
     let id = saved_id(run, "destination-id")?;
-    let opened = if run.root.join("native-activation-complete.json").exists() {
+    let retained_resume = match std::env::var_os("CEC_SWAPS_S18_RECOVERY_RESUME") {
+        None => false,
+        Some(value) if value == "1" => true,
+        Some(_) => return Err("S18_RETAINED_ACTIVATION_RESUME_SELECTION".into()),
+    };
+    // The inactive owner is a live parent of the promoted Catalog. Dropping it
+    // revokes every bound Catalog session, including a successful RECOVER.
+    let mut staged_guard = None;
+    let opened = if retained_resume || run.root.join("native-activation-complete.json").exists() {
+        // A retained activation never falls back to creating another adoption
+        // or signing RECOVER. The owning reopen authenticates the original
+        // destination custody, request and provider enrollment.
         ck(
             NativeCatalog::begin_opening().open_recovered(
-                &destination(run),
+                &promoted_destination(run),
                 id,
                 credential(&password),
                 endpoints(run),
@@ -461,7 +603,8 @@ pub(super) fn activate(run: &Run, _target: u64) -> Check<Activated> {
             "S18_CURRENT_DESTINATION_CATALOG",
         )?
     } else {
-        let staged = staged(run)?;
+        staged_guard = Some(staged(run)?);
+        let staged = staged_guard.as_ref().ok_or("S18_STAGED_CATALOG_PARENT")?;
         let text = Zeroizing::new(
             String::from_utf8(read(&inputs(run).join("companion-identity"), 256)?)
                 .map_err(|_| "S18_COMPANION_IDENTITY")?,
@@ -469,7 +612,7 @@ pub(super) fn activate(run: &Run, _target: u64) -> Check<Activated> {
         let identity: age::x25519::Identity = text.parse().map_err(|_| "S18_COMPANION_IDENTITY")?;
         let (mut catalog, session) = ck(
             NativeCatalog::begin_opening().begin_staged_recovery(
-                &staged,
+                staged,
                 &inputs(run).join("catalog-continuity.cec"),
                 &identity,
                 endpoints(run),
@@ -493,8 +636,12 @@ pub(super) fn activate(run: &Run, _target: u64) -> Check<Activated> {
         "S18_FRESH_CATALOG_AUTHORITY",
     )?;
     drop(catalog);
+    // The independent master opening below must freshly authenticate and hold
+    // the same inactive-parent Vault lease, rather than recursively acquiring
+    // the lease still owned by the staging interaction.
+    drop(staged_guard);
     let mut master = ck(
-        ProtectedMasterRecovery::open(&destination(run), id, credential(&password)),
+        ProtectedMasterRecovery::open(&promoted_destination(run), id, credential(&password)),
         "S18_CURRENT_DESTINATION_MASTER",
     )?;
     let expected = intended(run)?;
@@ -503,7 +650,7 @@ pub(super) fn activate(run: &Run, _target: u64) -> Check<Activated> {
         master.select_covered_account(
             expected.accounts[0].allocation.path,
             &expected,
-            &checker(run)?,
+            &checker,
             None,
             &catalog_current,
         ),
@@ -515,7 +662,7 @@ pub(super) fn activate(run: &Run, _target: u64) -> Check<Activated> {
             factor: RecoveryFactor::SoftwareRecoveryKitV1,
             kit: inputs(run).join("full-wallet.cec"),
             worker: worker(run, "archive")?,
-            workspace: checker(run)?.workspace,
+            workspace: checker.workspace.clone(),
         },
         destination: PathBuf::from(cec_core::pndr_swaps_s18_binding::RESTORED_OWNER_ROOT),
         coordinator: run.root.join("q/c.sock"),
@@ -660,10 +807,8 @@ pub(super) fn activate(run: &Run, _target: u64) -> Check<Activated> {
         serde_json::from_value(saved_config.clone()),
         "S18_DURABLE_CHECKED_CONFIG_GRAMMAR",
     )?;
-    save(
-        &checkpoints(run).join("native-recovered-config.json"),
-        &saved_config,
-    )?;
+    new_dir(&run.root.join("recovery-results"))?;
+    save(&recovered_config(run), &saved_config)?;
     save(
         &run.root.join("native-activation-complete.json"),
         &json!({"schema":"cec-swaps-s18-native-activation-v1","disk_reopened":true,"writer_generation":owner.report().writer_generation,"actors_started":0}),
@@ -703,10 +848,7 @@ impl Run {
             "S18_RESTORED_CONFIG_REQUIRES_REAL_ACTIVATION",
         )?;
         let mut value: Value = ck(
-            serde_json::from_slice(&read(
-                &checkpoints(self).join("native-recovered-config.json"),
-                262144,
-            )?),
+            serde_json::from_slice(&read(&recovered_config(self), 262144)?),
             "S18_RESTORED_CONFIG",
         )?;
         value["history_target"] = json!(target);

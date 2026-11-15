@@ -9,7 +9,7 @@ from pathlib import Path
 import stat
 import time
 
-ROOT = Path(__file__).resolve().parents[1] / '.local/CEC-SWAPS/S18-P2/r1'
+ROOT = Path(__file__).resolve().parents[1] / '.local/CEC-SWAPS/S18-P2/r2'
 AUTHORITY_MESSAGES = ['I authorize 5 more continuations.', 'Start a new deadline.']
 AUTHORITY_MESSAGES_3 = ['I authorize 10 more continuations for a total of 20, and 2 deadline resets if needed.']
 BUDGET_NS = 28_800 * 10**9
@@ -26,6 +26,16 @@ AUTHORIZATION_FIELDS_3 = {'schema', 'root', 'parent_sha256', 'previous_authoriza
 AUTHORIZATION_FIELDS = {'schema', 'root', 'parent_sha256', 'previous_authorization_sha256',
     'previous_cleanup_sha256', 'used_prefix', 'first_sequence', 'maximum_continuations',
     'additional_continuations', 'budget_seconds', 'cleanup_reserve_seconds', 'authority_messages'}
+PRIMARY_AUTHORIZATION_SHA256 = '0cfce20bf571d722d2c26d4c21e3cbd799b317b6c7fa3dc3444d9e19cbe13c2c'
+PRIMARY_ORIGINAL_AUTHORIZATION_SHA256 = 'bf2a5b5d18f1090e583d340374e23b1581c69748458a5eaf26c939e8fbb23fab'
+PRIMARY_MESSAGE = 'I authorize 5 more attempts and a new deadline if needed.'
+PRIMARY_RETENTION_REPORT_BYTES = 64 * 1024 * 1024
+PREVIOUS_RECOVERY_AUTHORIZATION_SHA256 = '99ae1bb2614a5079368c178441abff0df43670f0bb6e32ad66058e3dcc334791'
+RECOVERY_AUTHORIZATION_SHA256 = 'bde0caf90256d5a8de73d412a436c65b9ba8f30fe24c0034e308bb019db94b10'
+RECOVERY_SCOPE_CORRECTION = ('Original P2-A04 requires actual stale-writer refusal. The existing bounded '
+    'negative authenticates original protected custody only after real FENCE; it cannot open a financial '
+    'wallet/actor, dispatch an operation, or change source control metadata. Restoration and all financial '
+    'use remain destination-only.')
 
 
 def _need(value, code):
@@ -89,6 +99,291 @@ def _write(path, value):
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
+
+
+def _private_metadata(path, maximum=PRIMARY_RETENTION_REPORT_BYTES, directory=False):
+    path = Path(path)
+    _need(path.resolve(strict=True) == path, 'PRIMARY_CANONICAL_PATH')
+    info = path.lstat()
+    _need(info.st_uid == os.geteuid(), 'PRIMARY_PRIVATE_OWNER')
+    if directory:
+        _need(stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o700,
+              'PRIMARY_PRIVATE_DIRECTORY')
+    else:
+        _need(stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) in (0o400, 0o600)
+              and info.st_nlink == 1 and info.st_size <= maximum, 'PRIMARY_PRIVATE_FILE')
+    return info
+
+
+def _primary_sha(path):
+    """Hash a bounded retention report without decoding its private inventory."""
+    before = _private_metadata(path)
+    digest = hashlib.sha256()
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(descriptor, 'rb') as stream:
+        held = os.fstat(stream.fileno())
+        _need((held.st_dev, held.st_ino) == (before.st_dev, before.st_ino),
+              'PRIMARY_FILE_CHANGED')
+        count = 0
+        while chunk := stream.read(65536):
+            count += len(chunk)
+            _need(count <= PRIMARY_RETENTION_REPORT_BYTES, 'PRIMARY_FILE_BOUND')
+            digest.update(chunk)
+        after = os.fstat(stream.fileno())
+    _need(count == before.st_size and
+          (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+          == (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns),
+          'PRIMARY_FILE_CHANGED')
+    return digest.hexdigest()
+
+
+def _primary_selection(root, path, digest):
+    path = Path(path)
+    _need(path.is_absolute() and path.parent == root / 'primary-continuations'
+          and _digest(digest), 'PRIMARY_SELECTION_PATH')
+    _private_metadata(path.parent, directory=True)
+    _need(_sha(path) == digest, 'PRIMARY_SELECTION_SHA256')
+    return path
+
+
+def primary_context(root, admission=True):
+    """Same funded r2 only; five combined invocations share their original cut.
+
+    Admission selects the next unused ordinal. Read-only binding returns the
+    current consumed ordinal, including five, and its preceding stopped cut.
+    The entry controller owns the retained financial-context and stage checks.
+    """
+    root = _root(root)
+    _need(type(admission) is bool, 'PRIMARY_ADMISSION_BOOLEAN')
+    directory = root.parent / 'fresh-attempts'
+    _private_metadata(directory, directory=True)
+    primary = directory / 'primary-0001.json'
+    original = directory / 'authorization-0001.json'
+    _need(_sha(primary) == PRIMARY_AUTHORIZATION_SHA256
+          and _sha(original) == PRIMARY_ORIGINAL_AUTHORIZATION_SHA256,
+          'PRIMARY_AUTHORIZATION_SHA256')
+    grant, old = _read(primary), _read(original)
+    roots = [str(root.parent / f'r{n}') for n in range(2, 7)]
+    _need(grant['schema'] == 'cec-swaps-s18-same-funded-primary-authorization-v1'
+          and grant['root'] == str(root) and grant['authority_message'] == PRIMARY_MESSAGE
+          and grant['allowed_stage'] == 'funded-before-source-denial'
+          and type(grant['first_sequence']) is int and grant['first_sequence'] == 2
+          and type(grant['maximum_attempts']) is int and grant['maximum_attempts'] == 5
+          and grant['used_prefix'] == [1]
+          and grant['original_authorization_sha256'] == PRIMARY_ORIGINAL_AUTHORIZATION_SHA256
+          and _digest(grant['native_fund_transaction'])
+          and _digest(grant['bitcoin_fund_transaction'])
+          and old['schema'] == 'cec-swaps-s18-fresh-attempt-authorization-v1'
+          and old['authority_message'] == PRIMARY_MESSAGE and old['root_parent'] == str(root.parent)
+          and old['attempt_roots'] == roots and old['maximum_attempts'] == 5
+          and old['budget_seconds'] == 28800 and old['cleanup_reserve_seconds'] == 1800
+          and old['preserved_root'] == str(root.parent / 'r1'), 'PRIMARY_AUTHORIZATION_CONTEXT')
+    parent_path = root / 'controller-parent.json'
+    _need(_sha(parent_path) == grant['original_parent_sha256'], 'PRIMARY_ORIGINAL_PARENT_PIN')
+    parent = _read(parent_path)
+    window_path = directory / 'window-0001.json'
+    window_sha256 = _sha(window_path)
+    _need(window_sha256 == grant['window_sha256'], 'PRIMARY_ORIGINAL_WINDOW_PIN')
+    window = _read(window_path)
+    boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    start, work, end = (window[k] for k in
+                       ('started_monotonic_ns', 'work_deadline_monotonic_ns', 'deadline_monotonic_ns'))
+    _need(all(type(n) is int for n in (start, work, end)) and start >= 0
+          and window['schema'] == 'cec-swaps-s18-fresh-window-v1'
+          and window['authorization_sha256'] == PRIMARY_ORIGINAL_AUTHORIZATION_SHA256
+          and window['boot_id'] == boot and window['budget_seconds'] == 28800
+          and window['cleanup_reserve_seconds'] == 1800
+          and end == start + BUDGET_NS and work == end - CLEANUP_NS
+          and parent['schema'] == 'cec-swaps-s18-parent-v1' and parent['boot_id'] == boot
+          and all(parent[k] == window[k] for k in
+                  ('started_monotonic_ns', 'work_deadline_monotonic_ns', 'deadline_monotonic_ns',
+                   'budget_seconds', 'cleanup_reserve_seconds')),
+          'PRIMARY_ORIGINAL_WINDOW_CONTEXT')
+    paths = sorted(directory.glob('use-*.json'))
+    _need(1 <= len(paths) <= 5 and [p.name for p in paths]
+          == [f'use-{n:04}.json' for n in range(1, len(paths) + 1)], 'PRIMARY_CONTIGUOUS_USES')
+    _need(_sha(paths[0]) == grant['first_use_sha256'], 'PRIMARY_FIRST_USE_PIN')
+    rows = []
+    for ordinal, path in enumerate(paths, 1):
+        value = _read(path)
+        _need(value['ordinal'] == ordinal and type(value['ordinal']) is int
+              and value['root'] == str(root) and value['window_sha256'] == window_sha256
+              and type(value['admitted_monotonic_ns']) is int
+              and start <= value['admitted_monotonic_ns'] < work,
+              'PRIMARY_BOUND_USE')
+        if ordinal == 1:
+            _need(value['schema'] == 'cec-swaps-s18-fresh-attempt-use-v1'
+                  and value['authorization_sha256'] == PRIMARY_ORIGINAL_AUTHORIZATION_SHA256,
+                  'PRIMARY_FIRST_USE_CONTEXT')
+        else:
+            _need(value['schema'] == 'cec-swaps-s18-same-funded-primary-use-v1'
+                  and value['primary_authorization_sha256'] == PRIMARY_AUTHORIZATION_SHA256
+                  and value['original_authorization_sha256'] == PRIMARY_ORIGINAL_AUTHORIZATION_SHA256,
+                  'PRIMARY_USE_CONTEXT')
+            _primary_selection(root, value['selection'], value['selection_sha256'])
+        rows.append(value)
+    sequence = len(paths) + int(admission)
+    _need(sequence <= 5 and (not admission or start <= time.monotonic_ns() < work),
+          'PRIMARY_ORIGINAL_WORK_CUTOFF_OR_LIMIT')
+    previous_cleanup = 'cleanup.json' if sequence <= 2 else f'cleanup-primary-{sequence - 1:02}.json'
+    cleanup_path = root / previous_cleanup
+    cleanup_sha256 = _sha(cleanup_path)
+    if sequence <= 2:
+        _need(cleanup_sha256 == grant['initial_cleanup_sha256'], 'PRIMARY_INITIAL_CLEANUP_PIN')
+    cleanup = _read(cleanup_path)
+    _need(cleanup['native_stop_complete'] is True and cleanup['owner_stop_errors'] == []
+          and not (root / 'retention-pending.json').exists()
+          and type(cleanup['owned_children']) is list
+          and all(row['actual_exit'] is not None or row['actual_signal'] is not None
+                  for row in cleanup['owned_children']), 'PRIMARY_PREVIOUS_SIGNERS_STOPPED')
+    source = 0 if sequence <= 2 else sequence - 1
+    report = 'retained-services.json' if source == 0 else f'retained-services-{source}.json'
+    _need(cleanup['retained_services'] == report, 'PRIMARY_IMMEDIATE_RETENTION_CUT')
+    return dict(sequence=sequence, used_count=len(paths),
+        used_prefix={path.name: _sha(path) for path in paths},
+        authorization_sha256=PRIMARY_AUTHORIZATION_SHA256,
+        original_authorization_sha256=PRIMARY_ORIGINAL_AUTHORIZATION_SHA256,
+        authorization=grant, window=window, window_sha256=window_sha256,
+        previous_cleanup=previous_cleanup, previous_cleanup_sha256=cleanup_sha256,
+        service_retention=dict(sequence=source, report=report, sha256=_primary_sha(root / report)))
+
+
+def _primary_relative(root, name):
+    relative = Path(name)
+    _need(type(name) is str and not relative.is_absolute()
+          and str(relative) == name and all(part not in ('', '.', '..') for part in name.split('/')),
+          'RECOVERY_RETAINED_PATH')
+    path = root / relative
+    _need(path.resolve(strict=True) == path, 'RECOVERY_CANONICAL_PATH')
+    return path
+
+
+def _primary_mapped_id(value, path):
+    # Admission runs both on the host and in its one-ID controller namespace.
+    # Kernel maps preserve the original host owner; they grant no file access.
+    rows = [list(map(int, line.split())) for line in Path(path).read_text().splitlines()]
+    _need(len(rows) == 1 and len(rows[0]) == 3, 'RECOVERY_METADATA_OWNER_MAP')
+    inside, outside, count = rows[0]
+    _need(inside <= value < inside + count, 'RECOVERY_METADATA_OWNER_MAP')
+    return outside + value - inside
+
+
+def _primary_master_metadata(path):
+    info = path.lstat()
+    _need(stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode), 'RECOVERY_MASTER_FILE_KIND')
+    return dict(device=info.st_dev, inode=info.st_ino,
+        kind='directory' if stat.S_ISDIR(info.st_mode) else 'file',
+        mode=stat.S_IMODE(info.st_mode), nlink=info.st_nlink,
+        uid=_primary_mapped_id(info.st_uid, '/proc/self/uid_map'),
+        gid=_primary_mapped_id(info.st_gid, '/proc/self/gid_map'),
+        size=info.st_size, mtime_ns=info.st_mtime_ns, ctime_ns=info.st_ctime_ns)
+
+
+def recovery_context(root, admission=True):
+    """Exact final invocation reuses captured/inactive destination DATA only.
+
+    Admission checks the stopped master by lstat, never by opening its records.
+    Current native APIs still own authentication, Catalog authority and FENCE.
+    Post-activation read-only inspection intentionally permits master changes.
+    """
+    root = _root(root)
+    context = primary_context(root, admission=admission)
+    _need(context['sequence'] == 5 and context['used_count'] == (4 if admission else 5),
+          'RECOVERY_ONLY_FINAL_COMBINED_USE')
+    previous_path = root.parent / 'fresh-attempts/primary-0002.json'
+    _need(_sha(previous_path) == PREVIOUS_RECOVERY_AUTHORIZATION_SHA256,
+          'RECOVERY_PREVIOUS_AUTHORIZATION_SHA256')
+    previous = _read(previous_path)
+    path = root.parent / 'fresh-attempts/primary-0003.json'
+    _need(_sha(path) == RECOVERY_AUTHORIZATION_SHA256, 'RECOVERY_AUTHORIZATION_SHA256')
+    grant = _read(path)
+    changed_fields = {'constraints', 'recorded_monotonic_ns',
+                      'previous_recovery_authorization_sha256', 'scope_correction'}
+    _need(grant['previous_recovery_authorization_sha256'] == PREVIOUS_RECOVERY_AUTHORIZATION_SHA256
+          and grant['scope_correction'] == RECOVERY_SCOPE_CORRECTION
+          and type(grant['recorded_monotonic_ns']) is int
+          and type(previous['recorded_monotonic_ns']) is int
+          and grant['recorded_monotonic_ns'] >= previous['recorded_monotonic_ns']
+          and {k: v for k, v in grant.items() if k not in changed_fields}
+              == {k: v for k, v in previous.items() if k not in changed_fields},
+          'RECOVERY_SCOPE_CORRECTION_CONTEXT')
+    original = context['authorization']
+    prefix = {f'use-{n:04}.json': context['used_prefix'][f'use-{n:04}.json'] for n in range(1, 5)}
+    _need(grant['schema'] == 'cec-swaps-s18-captured-recovery-authorization-v1'
+          and grant['root'] == str(root) and grant['authority_message'] == PRIMARY_MESSAGE
+          and grant['allowed_stage'] == 'captured-inactive-recovery'
+          and all(type(grant[name]) is int and grant[name] == 5 for name in
+                  ('first_sequence', 'last_sequence', 'maximum_combined_attempts'))
+          and grant['original_authorization_sha256'] == PRIMARY_ORIGINAL_AUTHORIZATION_SHA256
+          and grant['primary_authorization_sha256'] == PRIMARY_AUTHORIZATION_SHA256
+          and grant['original_parent_sha256'] == original['original_parent_sha256']
+          and grant['window_sha256'] == context['window_sha256']
+          and grant['used_prefix'] == prefix
+          and grant['previous_cleanup'] == context['previous_cleanup'] == 'cleanup-primary-04.json'
+          and grant['previous_cleanup_sha256'] == context['previous_cleanup_sha256']
+          and grant['service_retention'] == context['service_retention']
+          and grant['service_retention']['sequence'] == 4
+          and all(grant[name] == original[name] and _digest(grant[name]) for name in
+                  ('native_fund_transaction', 'bitcoin_fund_transaction')),
+          'RECOVERY_EXACT_ORIGINAL_CONTEXT')
+    expected_constraints = ('no_catalog_recover_redispatch', 'no_credential_replacement',
+        'no_deadline_reset', 'no_fund_redispatch', 'no_history_reset', 'no_recapture', 'no_reimport',
+        'no_source_bob_financial_actor_open', 'bounded_stale_source_refusal_only_after_real_fence',
+        'no_terms_fee_or_clock_changes',
+        'reconcile_original_native_restore_through_owning_api', 'reopen_original_catalog_through_owning_api')
+    _need(grant['constraints'] == {name: True for name in expected_constraints},
+          'RECOVERY_CONSTRAINTS')
+    retained, inventory = grant['retained_files_sha256'], grant['restored_master_inventory']
+    _need(type(retained) is dict and len(retained) == 58
+          and all(type(name) is str and _digest(digest) for name, digest in retained.items())
+          and retained['original-owner-offline.json'] == grant['original_owner_offline_sha256']
+          and retained['recovery-view/prepared.json'] == grant['recovery_view_prepared_sha256']
+          and type(inventory) is dict and len(inventory) == 22
+          and 'restored/master' in inventory, 'RECOVERY_COMPLETE_RETAINED_SELECTION')
+    if admission:
+        for name, digest in retained.items():
+            _need(_primary_sha(_primary_relative(root, name)) == digest, 'RECOVERY_RETAINED_SHA256')
+        for name, metadata in inventory.items():
+            selected = _primary_relative(root, name)
+            _need(selected == root / 'restored/master'
+                  or selected.is_relative_to(root / 'restored/master'), 'RECOVERY_MASTER_PATH')
+            _need(_primary_master_metadata(selected) == metadata, 'RECOVERY_STOPPED_MASTER_METADATA')
+    else:
+        used = _read(root.parent / 'fresh-attempts/use-0005.json')
+        _need(used.get('stage') == 'captured-inactive-recovery'
+              and used.get('recovery_authorization_sha256') == RECOVERY_AUTHORIZATION_SHA256,
+              'RECOVERY_CONSUMED_USE_BINDING')
+    return dict(context, recovery_authorization=grant,
+                recovery_authorization_sha256=RECOVERY_AUTHORIZATION_SHA256)
+
+
+def primary_admit(root, selected_path, selection_sha):
+    """Consume one combined invocation before any restarted service or actor."""
+    root = _root(root)
+    selected_path = _primary_selection(root, selected_path, selection_sha)
+    selected = _read(selected_path)
+    recovery = selected.get('schema') == 'cec-swaps-s18-recovery-continuation-v1'
+    context = recovery_context(root) if recovery else primary_context(root)
+    fields = {}
+    if recovery:
+        _need(selected.get('sequence') == 5 and type(selected.get('sequence')) is int
+              and selected.get('root') == str(root)
+              and selected.get('stage') == 'captured-inactive-recovery'
+              and selected.get('recovery_authorization_sha256') == RECOVERY_AUTHORIZATION_SHA256,
+              'RECOVERY_SELECTION_BINDING')
+        fields = dict(stage='captured-inactive-recovery',
+                      recovery_authorization_sha256=RECOVERY_AUTHORIZATION_SHA256)
+    sequence = context['sequence']
+    admitted = time.monotonic_ns()
+    _need(context['window']['started_monotonic_ns'] <= admitted
+          < context['window']['work_deadline_monotonic_ns'], 'PRIMARY_ORIGINAL_WORK_CUTOFF_OR_LIMIT')
+    _write(root.parent / 'fresh-attempts' / f'use-{sequence:04}.json', dict(
+        schema='cec-swaps-s18-same-funded-primary-use-v1', ordinal=sequence, root=str(root),
+        primary_authorization_sha256=PRIMARY_AUTHORIZATION_SHA256,
+        original_authorization_sha256=PRIMARY_ORIGINAL_AUTHORIZATION_SHA256,
+        window_sha256=context['window_sha256'], selection=str(selected_path),
+        selection_sha256=selection_sha, admitted_monotonic_ns=admitted, **fields))
+    return recovery_context(root, admission=False) if recovery else primary_context(root, admission=False)
 
 
 def _old(root):

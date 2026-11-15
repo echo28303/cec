@@ -2514,7 +2514,7 @@ mod p3 {
             };
             let root = Path::new(cec_core::pndr_swaps_s18_binding::RUN_ROOT);
             assert!(swaps_s18(root));
-            assert!(!swaps_s18(&root.parent().unwrap().join("r2")));
+            assert!(!swaps_s18(&root.parent().unwrap().join("r1")));
             assert!(!swaps_s09(root));
             let actors = [owner(1), owner(2), owner(3), owner(8)];
             let validators = [owner(5), owner(6), owner(7), owner(8)];

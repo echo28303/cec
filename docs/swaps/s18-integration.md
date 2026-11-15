@@ -57,6 +57,13 @@ so terminal Fund/Exit outcomes and private reservations remain unresolved. The
 original hold deadline has expired. No service, writer or wallet was opened, no
 continuation slot was consumed, and full P2 remains BLOCKED.
 
+The subsequent five-invocation r2 scope is now exhausted. R2 genuinely completed
+native Fund/DPoS handover and canonical BTC Fund; captures, source denial and
+inactive imports passed, with Catalog RECOVER preserved. Use 5 stopped on a
+provider bootstrap cycle before destination activation/FENCE. Overall P2 remains
+**BLOCKED/PARTIAL**, whole S18 **OPEN**. The current table below states the exact
+remaining boundary; the detailed append-only support report retains every use.
+
 The selected component passed: CEC Claim100, NAM Refund100, actual onward
 Claim spend98 plus fee2, six monetary effects and24 CEC fees at cut F6/signed R7.
 Both payout origins passed encrypted reopen, actual Unix IPC/private export and
@@ -586,6 +593,49 @@ timely approving owner are available; it establishes no Byzantine or worst-case
 availability guarantee. This update supersedes the preceding fixes-under-
 diagnosis checkpoint while preserving every historical failure and result.
 
+## Current r2 outcome and operational boundary
+
+The owner authorized five invocations and one shared eight-hour window. All five
+were consumed against the same compatible funded r2 primary. Current source
+admits only exact r2; r3–r6 remain unselected. R1's state, uncertainty, histories
+and original immutable executables are retained without import/refund/release.
+For full timings, initial build/fixture failures, intermediate artifacts and
+reviews, see the single append-only
+[S18-P2 report](https://github.com/echo28303/cec-support/blob/codex/swaps-s01/reports/CEC-SWAPS/S18-P2/SUMMARY.md).
+
+| Boundary | Current evidence and contract |
+| --- | --- |
+| Native funding and authority | Genuine same-Fund carry/handover PASS 724.114s; DPoS Submit/healthy Stop PASS 136.989s; Exit included H143/effective+observed H145. Missing-ACK handover PASS 33.001s; same Fund completed. |
+| BTC funding | Original BTC Fund canonically verified PASS 72.678s; same delivery retained, never reissued. |
+| Saved material | Native/swap captures checked, source denial and both inactive imports PASS. Catalog RECOVER succeeded and promoted state is preserved. Fresh current Catalog authority, NativeOwnerRestore/FENCE and restored financial readiness NOT_RUN. |
+| Five terminal uses (total duration) | 1: preview FAIL 2112.021s; 2: intentional exit 143 safety stop 214.716s; 3: preserved-forecast collision FAIL 239.549521s; 4: Catalog lifetime FAIL 339.199988s; 5: provider bootstrap FAIL 100.777180s. No sixth invocation, reset or new Fund is authorized. |
+| Final provider failure | Restore PASS 14.591s/native restart PASS 68.182s; original-provider Plan class 1 then OWNED_PROVIDER_TERMINAL FAIL 0.251s, before destination activation/FENCE/Claims. |
+| Cleanup/retention | R2 uses have healthy terminal cleanup, native complete/errors=[]/zero overrun. Final retained-services-5.json PASS 15.435s. R1's earlier unhealthy cleanup remains historical, never relabeled. |
+| Shared window | Started 2026-11-15T18:08:45Z; work cutoff 2026-11-16T01:38:45Z; final cleanup 2026-11-16T02:08:45Z. Unused time grants no invocation or financial-clock renewal. |
+| Immutable financial context | Same Funds/Terms/fees/keys/genesis/private signing histories/packages/reservations/Catalog/first-bound target retained. Repeated observation outputs use primary-NN; original commands/IDs and original_label=native-fund stay unchanged. |
+| Actual final live artifacts | Provider/discovery SHA 913b752c5d8a63404072ccf7d9cee6523a51bde1cf422f24ef5a59f45090c525; host SHA 7249596757fa561c37fe26f0f60f59e3f6a4a6eda1c673086e1c3053f4552a56, build 67a2fdc9da80cabc123b1d779c03c698fc5d8cf04f8f099922f945d76b489c5d. Runtime/workers retain their original frozen compiler/source provenance; fixture-only diffs never relabel a rebuild. Go helpers built with 1.27.1 are distinguished from installed 1.27.3. |
+| Existing recovery corrections | tmpfs/owning check_saved, staged lifetime and exact restored/master/recovered-master reopening are implemented. Existing RECOVER resumes only through open_recovered with same IDs/credential/endpoints, no RECOVER fallback. RW configuration is recovery-results/native-recovered-config.json; checkpoint inputs stay RO. |
+| Final stage restrictions | No original Bob financial actor or repeated capture/import/RECOVER/Fund. Preserve old views/cuts, link prior inactive imports by hash. Amendment 3 permits only A04's bounded negative custody check after real FENCE, without actor/dispatch/metadata change. |
+| Component evidence | Host05 compile PASS 146.265944s with 16 jobs; actual Catalog lifecycle 1 PASS; Python 50 PASS 1.154s including 25 helper checks, not additive. These establish no live recovery-ready/Claim PASS. |
+| Offline provider correction | Startup-only parse_provider_selected fixes exact-S18 retained bootstrap; financial/i5 parse_selected unchanged. Private UID/tmpfs/dev-inode/no-account/raw-plan/full-input-digest/all-preexisting-state guards and create=false DB/full cryptographic/WAL audits retained. Independent production-diff review PASS; corrected offline provider regressions 3 PASS in 16.574257714s, 16 jobs/release/offline/locked. Initial 1 PASS/2 FAIL were test-only ErrorDenied-vs-Invalid expectations; seven assertions corrected, production unchanged. Live corrected provider NOT_RUN; use5 used old 913b... . |
+| Unfinished tail | Fresh current Catalog/native FENCE/restored readiness, BTC/native Claim, payout receipt, exact onward and final F/F+1 accounting NOT_RUN. P2 BLOCKED/PARTIAL, whole S18 OPEN. Required operators and timely owner remain assumptions. |
+
+The corrected provider source SHA-256 is
+`716b25a5faf8450d25eec0b1fec398e9b6f953751a856f33ad8b1cdbcecce0e7`;
+production review at `9b1420a33226794134f76b8d4a97eb1f87456eded980426a8b5ee4427f0445e3`
+remains applicable after seven test-assertion corrections. The first compilation
+PASS in 102.922s but tests were 1 PASS/2 FAIL on expected error codes; logs remain
+retained. Final `s17-coordinator` regressions with `s13-coordinator`, selector
+`swaps_s18_after_loss_`, PASS3 in16.574257714s with16 jobs/release/offline/locked.
+Missing-file Denied expectations remain unchanged. Prior 50 Python checks reuse
+unchanged code, not fresh execution. The fix retains original setup/input digest
+and guarded private tmpfs without the lost financial wallet. No new normal
+provider artifact or live use followed. Next admission refused
+`PRIMARY_ORIGINAL_WORK_CUTOFF_OR_LIMIT`; use 6 is absent. All owned service mounts
+are empty, original Catalog/master retained and native Claim absent. Only
+source/support publication remains; no new native case or evidence catalog.
+
+
 ## P1 joined baseline and scope
 
 Both retained `codex/swaps-s01` worktrees already contained the named joins when
@@ -666,17 +716,19 @@ campaign controller.
 
 ## S18-P2 exact local profile and custody
 
-The sections below describe implemented contracts. Their funded handover,
-recovery and receipt paths were not reached by the original r1 or its five
-authorized continuations.
+The sections below describe implemented contracts. R1 reached a genuine held
+Fund and real Exit proof but not successful handover, recovery or receipt closure.
+R2 subsequently passed native handover and canonical BTC Fund, then failed the
+native-master recovery preview before source denial; the remainder is incomplete.
 
-The selected source remains this `codex/swaps-s01` worktree; the single new
-private root is
-`/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S18-P2/r1`.
-The packet `CEC-SWAPS-S18-P2-v0.1.0` authorizes the bounded local composition,
-not a historical S06/S08/S09 permit, another attempt root, public admission or
-real funds. S09's completed zero-CEC/bootstrap case is reused at its original
-scope; P2 does not repeat that extra transfer.
+The selected source remains this `codex/swaps-s01` worktree; its one admitted
+private root is now
+`/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S18-P2/r2`.
+The packet `CEC-SWAPS-S18-P2-v0.1.0` defines the bounded local composition; the
+subsequent explicit finite grant authorizes fresh r2–r6 attempts. Only r2 is
+currently selected. No historical S06/S08/S09 permit, arbitrary root, public
+admission or real funds are authorized. S09's completed zero-CEC/bootstrap case
+is reused at its original scope; P2 does not repeat that extra transfer.
 
 [`SwapsS18Local`](../../crates/cec-core/src/pndr_s28_capacity.rs) authenticates
 four original native/financial slots, 12,000-ms blocks, five-block epochs,
@@ -779,9 +831,14 @@ selected saved packages, companion/factors, independent checkpoint/trust and
 reachable original services. Inactive native and external imports start zero
 actors, perform no FENCE, and grant no signing or financial dispatch.
 
-Explicit activation uses the normal current Catalog challenge/recovery,
+First activation uses the normal current Catalog challenge/recovery,
 original-account selection, NativeOwnerRestore, original-rooted successor FENCE
-and durable native reopen. Only that real `RecoveredOwner` capability may attach
+and durable native reopen. After use 4's successful Catalog RECOVER, resume keeps
+the staged authority alive and reopens only the exact promoted
+`restored/master/recovered-master` through owning `open_recovered`; no second
+RECOVER or fallback is allowed. The original source Bob financial actor stays
+excluded. Amendment 3 allows only A04's bounded negative post-FENCE custody check,
+with no source actor, financial dispatch or metadata change. Only that real `RecoveredOwner` capability may attach
 the authenticated external checkpoint and protected relocated selection. The
 managed destination uses `NativeRecoveredWallet` and fresh recovered Start
 approval; it retains current authority, private signing history, writer and
@@ -836,7 +893,7 @@ python3 -B scripts/swaps-s18.py prepare --plan /absolute/reviewed-plan.json --ro
 ```
 
 `default-plan` prints the prospective contract. `prepare` requires the absent
-exact r1 root, complete actual compiler role metadata and matching source/lock/
+exact selected r2 root, complete actual compiler role metadata and matching source/lock/
 artifact pins. It publishes immutable artifact selection and initializes the
 new closed native configuration. It does not start the live-service parent.
 No old executable or old private runtime is silently rebound. Normal wallet
@@ -888,39 +945,32 @@ full P2 is BLOCKED at this boundary. Python inbox serialization/stopping-gate
 checks PASS (24 focused tests); wallet Submit-wait correction is implemented,
 with build16 component compilation PASS and 17 S18 tests PASS/five ignored. No new native selection or continuation occurred; actual live remains host15. Neither fix authorizes a replacement hold or clock.
 
-The selected one-run command contract is:
+The original r2 command (already consumed; not a resume command) was:
 
 ```sh
-python3 -B scripts/swaps-s18.py run --root /media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S18-P2/r1
+python3 -B scripts/swaps-s18.py run --root /media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S18-P2/r2
 ```
 
-The parser exposes `default-plan`, `prepare`, `run`, `select-continuation` and
-`continue`; `run --help` verifies the command syntax above. The original r1 command has now been used
-for the bounded attempt above. It requires the prepared `offline-validation.json`
-and an absent original `controller-parent.json`; reissuing it at the existing
-r1 now refuses the retained parent. The first five-continuation grant remains
-consumed. The later explicit grant selects slots 6–10 under the separately bound
-operational window above: slots 1–15 are consumed. The latest grant's total is 20,
-leaving five slots 16–20 unused. Reset 1 of 2 was activated at slot 11 admission as
-window 3 and is unchanged; reset 2 is unused and slot 16 is NOT_STARTED. Later slots still require
-the exact new authorization/window binding. Each continuation still
-needs its exact immutable selection and
-exclusive next-slot marker. Help output and source corrections create no further
-slot or deadline authority. The failed original hold now blocks full P2 despite
-those unused slots: no durable reattachment exists, and neither a replacement
-exchange nor clock renewal is authorized. Fresh explicit scope is required
-before any new qualification attempt.
+It used the exact batch-grant/usage-ledger binding, prepared immutable roles and
+r2 `offline-validation.json`, then consumed its parent/use marker. Reissuing a
+fresh `run` at this retained primary is not the resume path. The original r1
+command and fifteen consumed continuations remain historical; no r1 private
+state or executable is rebound to r2.
 
-The live dispatch must reuse only that frozen prepared selection and consume the
-sole original parent before the first selected service spawn. The bounded
-continuation commands preserve that parent and require the next unused
-explicitly authorized slot. Five slots 16–20 remain under the latest grant;
-window 3 is active and unchanged; the second additional reset remains unused. No
-unconfirmed original outcome may be replaced merely because capacity remains. This is not permission for r2, a new financial
-original or a fresh funded journey. The progressive gates require one committed
-block, one five-block epoch and two epochs before expensive owner/provider/proof
-setup. The original attempt reached H1 only; continuation 2 passed both epoch
-gates and continuation 4 reused that prefix after a normal retained restart.
+The shared eight-hour deadline is now active, with the cutoff/deadline below;
+all five attempt invocations are consumed and none remains. Both Funds are
+settled, so the same r2 primary/identities and originals must be preserved. Narrow
+remaining-attempt continuation accounting and resume are implemented and
+independently reviewed. The final use-5 stage failed at original-provider
+bootstrap before destination activation. No further invocation or live-recovery
+command is authorized. Preserve the same promoted Catalog/destination and all
+completed captures/imports/RECOVER/Funds; the exact-S18 provider correction is
+offline work only, not authority for another native attempt. Native/BTC Fund, Terms, fees and protocol clocks
+must not be renewed or repeated. The shared deadline is never restarted. R3–r6
+remain unselected; changing roots cannot evade the retained primary's effects or
+obligations. Unknown outcomes remain locked. The original block/epoch gates and
+all profile/protocol limits remain binding; prior r1 evidence never substitutes
+for a fresh chain's own authenticated progress.
 
 | Independent operational limit | Selected ceiling |
 | --- | ---: |
@@ -928,8 +978,9 @@ gates and continuation 4 reused that prefix after a normal retained restart.
 | Reserved signing-safe cleanup | 1,800 seconds |
 | Original work cutoff | Original parent minus cleanup reserve; retained |
 | Prior window 2 | 14:30:44Z–22:30:44Z on 2026-11-15; work cutoff 22:00:44Z, historical binding retained |
-| Active window 3 (reset 1 of 2) | 15:52:01Z–23:52:01Z on 2026-11-15; work cutoff 23:22:01Z |
-| Fresh funded journeys | 1 |
+| Retained r1 window 3 (reset 1 of 2) | 15:52:01Z–23:52:01Z on 2026-11-15; work cutoff 23:22:01Z; historical binding unchanged |
+| New batch shared window | Started 2026-11-15T18:08:45Z; work cutoff 2026-11-16T01:38:45Z; final cleanup 2026-11-16T02:08:45Z; five invocations consumed/none remain; unused time grants no renewal or use 6 |
+| Fresh funded journeys per attempt | 1 |
 | Native horizon / final cut | 4096 / 4094 |
 | Actual H01 completions | 50, also constrained by remaining reserved debt |
 | One monetary proof job | 1,800 seconds, clipped by caller/policy cutoff |
@@ -954,10 +1005,10 @@ controllers and mutable readiness assertions are not imported into S18.
 
 | Original criterion | Current evidence boundary |
 | --- | --- |
-| A01: selected swap crosses actual authority handover with original obligations/accounting intact | PARTIAL: native/epoch/Core/enrollment/provider gates and slot 15 original Adopt/real Exit preparation PASS. Original Fund protected and genuine held-fund.json exists; original DPoS Submit/Stop failed. Fund/Exit effects uncertain; no effective-boundary result or successful financial handover established. Original held-Fund deadline retained; shutdown ended the non-reattachable hold, so full P2 is BLOCKED at this boundary. |
-| A02: measured financial liveness and actually available protective recovery | Slot 15 whole Fund/handover phase FAIL, 607.992 seconds including pre-hold proof/protection. Protective recovery NOT_RUN; no liveness/current cold-recovery PASS established. |
+| A01: selected swap crosses actual authority handover with original obligations/accounting intact | PARTIAL overall: r2 native Fund carry/handover PASS, 724.114s, Exit included H143/effective+observed H145, missing-ACK handover PASS, 33.001s and same Fund completed. Canonically verified BTC Fund PASS, 72.678s. R1 failure/uncertainty retained; complete joined recovery/accounting tail not established. |
+| A02: measured financial liveness and actually available protective recovery | R2 native handover/BTC Fund/captures/source denial/inactive imports have measured PASS; Catalog RECOVER succeeded and is preserved. Use 5 provider bootstrap FAIL before destination activation. Fresh current Catalog authority/native FENCE/restored financial readiness and protective Claim remain NOT_RUN; no complete liveness/recovery PASS. |
 | A03: authorized selected disclosure without spending authority, early secrets or false balance claims | PASS at P1's recorded signed-offline receipt scope. P2 live receipt/approval/ordinary onward composition NOT_RUN. |
-| A04: representative composed route/recovery and changed-interface refusals with honest provenance | PARTIAL: slot 15 collector/original Adopt/real Exit preparation PASS and original Fund protected/held; DPoS Submit/Stop FAIL with S09_MANAGED_STOP_UNHEALTHY/closed handshake pipe. Fund/Exit effects uncertain; no effective-boundary result. All processes terminal, but cleanup not PASS: OWNER_2_FileExistsError and forced Carol SIGTERM. Encrypted retention 15 PASS at archive scope. Python per-owner inbox lock/stopping gate implemented, 24 focused tests PASS; Submit waits for the matching durable reply of the same original, preserving UNKNOWN. Independent bounded read-only review found no material issue; build16 component compilation PASS and 17 S18 tests PASS/five ignored, with no new native selection/continuation (live remains host15). Original hold has no durable reattachment; full P2 BLOCKED. Slot 16 NOT_STARTED; Bob recovery/Claim/onward NOT_RUN. |
+| A04: representative composed route/recovery and changed-interface refusals with honest provenance | PARTIAL: use 5 FAIL100.777180s at original-provider Plan bootstrap cycle (0.251s), before destination activation/FENCE/Claim. Restore/native restart PASS; cleanup-primary-05 PASS/all terminal/errors=[]/zero overrun; retention PASS15.435s. Actual provider913b.../host7249... retained. Exact-S18 retained-provider bootstrap correction implemented/reviewed; three focused offline checks PASS, corrected-provider live NOT_RUN (use5 used frozen old 913b...). All five invocations consumed, no use6/reset/newFund; later financial/recovery/receipt/onward/final F/F+1 NOT_RUN. Earlier failures retained. |
 
 Every required old/target operator and the timely approving owner must remain
 available even for the selected partial local cooperative evidence. This does not establish a
@@ -966,15 +1017,23 @@ criteria together may yield
 `S18_P2_LOCAL_BTC_HANDOVER_AND_APPROVED_RECOVERY_PASS`; whole S18 may then close
 only at `COMPLETE_AT_SELECTED_LOCAL_BTC_CEC_COOPERATIVE_SCOPE` with its stated
 assumptions. Neither success label is claimed: P2 remains BLOCKED/PARTIAL and
-whole S18 remains OPEN. Fifteen continuations are consumed; five authorized
-slots 16–20 remain, with slot 16 NOT_STARTED. Reset 1 of 2 is active as unchanged
-window 3; the second additional reset is unused. Later slots require exact authority/window
+whole S18 remains OPEN. Retained r1 history: fifteen continuations consumed,
+slots 16–20 unused, first additional reset recorded as retained window 3 and the
+second unused. Those counters do not authorize a new r1 exchange. Later invocations require exact authority/window
 binding and original-operation reconciliation; unused time or slots confer no
 Unknown-outcome retry authority. Neither the stopped original parent nor unused financial work
 supplies authority beyond that explicit grant. The terminated original held
 exchange cannot be reattached; unused slots/reset allowance do not bypass this
-hard blocker or authorize renewal/replacement. Fresh explicit scope is needed
-before a new qualification attempt.
+hard blocker or authorize renewal/replacement. The subsequent explicit grant now
+authorized the new finite batch. R2 alone is selected; use0001 is consumed and
+terminal FAIL after native handover/BTC Fund PASS and recovery-preview failure.
+All five combined invocations are consumed after use 5's provider bootstrap
+failure; no use 6, deadline reset or new Fund is authorized. The same r2 primary,
+settled Funds and promoted Catalog remain preserved. Native/swap captures, source
+denial and both inactive imports passed; no NativeOwnerRestore/FENCE or recovery-
+ready/Claim PASS followed. Exact-S18 provider correction/checks and publication
+remain offline work; unused shared-window time does not authorize a new case. That scope neither reopens r1 nor settles its uncertainty, nor establishes full
+P2 recovery/receipt/onward acceptance.
 
 S09 remains `COMPLETE_AT_SELECTED_LOCAL_CLI_IPC_SCOPE`. S10–S17 remain
 `SKIPPED_BY_OWNER`, never passed. S08 slot26 and S09-P2 attempt5 remain unused.

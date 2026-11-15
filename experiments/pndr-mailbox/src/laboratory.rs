@@ -2366,7 +2366,7 @@ mod current_local_policy_tests {
             assert!(current_local_root(&root.join(suffix)).is_none());
             assert!(!is_s28_capacity_path(&root.join(suffix)));
         }
-        let wrong = root.parent().unwrap().join("r2/validator3/send");
+        let wrong = root.parent().unwrap().join("r1/validator3/send");
         assert!(current_local_root(&wrong).is_none());
         assert!(!is_s28_capacity_path(&wrong));
         assert_eq!(

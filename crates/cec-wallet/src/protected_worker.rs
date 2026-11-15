@@ -394,7 +394,7 @@ mod workspace_tests {
                 run.join("w/q/account"),
                 run.join("q/child"),
                 run.join("restored/bob"),
-                run.parent().unwrap().join("r2/q"),
+                run.parent().unwrap().join("r3/q"),
                 PathBuf::from(format!("{}/q/.", run.display())),
             ] {
                 assert!(!selected_endpoint_scope(&denied));

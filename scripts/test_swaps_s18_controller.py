@@ -8,7 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from types import SimpleNamespace
 
 
@@ -52,6 +52,99 @@ class TimingEvents(unittest.TestCase):
             with patch.object(controller, 'ROOT', root), self.assertRaises(OSError):
                 journey.timed('refuse-alias', lambda: None)
             self.assertEqual(target.read_bytes(), b'unchanged')
+
+
+class FreshAttempts(unittest.TestCase):
+    def fixture(self, directory):
+        root = directory / 'r2'; authority = directory / 'fresh-attempts'
+        authority.mkdir(mode=0o700); (directory / 'r1').mkdir(mode=0o700)
+        (directory / 'r1/retained').write_bytes(b'original unchanged state')
+        grant = dict(schema='cec-swaps-s18-fresh-attempt-authorization-v1',
+            authority_message='I authorize 5 more attempts and a new deadline if needed.',
+            root_parent=str(directory), attempt_roots=[str(directory / f'r{n}') for n in range(2, 7)],
+            maximum_attempts=5, budget_seconds=28800, cleanup_reserve_seconds=1800,
+            preserved_root=str(directory / 'r1'),
+            preserved_files_sha256={'retained':hashlib.sha256(b'original unchanged state').hexdigest()})
+        raw = controller.base.encoded(grant)
+        (authority / 'authorization-0001.json').write_bytes(raw)
+        (authority / 'authorization-0001.json').chmod(0o600)
+        return root, authority, hashlib.sha256(raw).hexdigest()
+
+    def prepare(self, root):
+        root.mkdir(mode=0o700)
+        for leaf in ('offline-validation.json', 'artifact-bindings.json'):
+            (root / leaf).write_bytes(b'{}')
+
+    def test_five_fresh_attempts_share_one_nonrenewing_window_and_preserve_r1(self):
+        with tempfile.TemporaryDirectory(prefix='cec-s18-fresh-') as name:
+            directory = Path(name); root, authority, pin = self.fixture(directory)
+            with patch.object(controller, 'ROOT', root), patch.object(controller, 'FRESH_AUTHORITY_SHA256', pin):
+                self.assertIsNone(controller.fresh_attempt_binding())
+                self.assertFalse((authority / 'window-0001.json').exists())
+                self.prepare(root); first = controller.fresh_attempt_binding(activate=True)
+                original_window = (authority / 'window-0001.json').read_bytes()
+                with self.assertRaisesRegex(RuntimeError, 'NEXT_UNUSED_FRESH_ATTEMPT'):
+                    controller.fresh_attempt_binding(activate=True)
+            for ordinal in range(2, 6):
+                previous = directory / f'r{ordinal}'
+                (previous / 'cleanup.json').write_bytes(controller.base.encoded(dict(
+                    native_stop_complete=True, owned_children=[dict(actual_exit=0, actual_signal=None)])))
+                root = directory / f'r{ordinal+1}'; self.prepare(root)
+                with patch.object(controller, 'ROOT', root), patch.object(controller, 'FRESH_AUTHORITY_SHA256', pin):
+                    current = controller.fresh_attempt_binding(activate=True)
+                    self.assertEqual(current['deadline_monotonic_ns'], first['deadline_monotonic_ns'])
+                    self.assertEqual(current['ordinal'], ordinal)
+            self.assertEqual((authority / 'window-0001.json').read_bytes(), original_window)
+            self.assertEqual((directory / 'r1/retained').read_bytes(), b'original unchanged state')
+            with patch.object(controller, 'ROOT', root), patch.object(controller, 'FRESH_AUTHORITY_SHA256', pin), \
+                    self.assertRaisesRegex(RuntimeError, 'NEXT_UNUSED_FRESH_ATTEMPT'):
+                controller.fresh_attempt_binding(activate=True)
+
+    def test_changed_authority_retained_state_and_expired_window_refuse(self):
+        for changed in ('authority', 'retained', 'expired', 'renewed'):
+            with self.subTest(changed=changed), tempfile.TemporaryDirectory(prefix='cec-s18-fresh-') as name:
+                directory = Path(name); root, authority, pin = self.fixture(directory)
+                with patch.object(controller, 'ROOT', root), patch.object(controller, 'FRESH_AUTHORITY_SHA256', pin):
+                    if changed == 'authority':
+                        (authority / 'authorization-0001.json').write_bytes(b'{}')
+                    elif changed == 'retained':
+                        (directory / 'r1/retained').write_bytes(b'changed')
+                    else:
+                        self.prepare(root); first = controller.fresh_attempt_binding(activate=True)
+                        (root / 'cleanup.json').write_bytes(controller.base.encoded(dict(
+                            native_stop_complete=True, owned_children=[])))
+                        if changed == 'renewed':
+                            path = authority / 'window-0001.json'
+                            window = json.loads(path.read_bytes())
+                            for field in ('started_monotonic_ns', 'work_deadline_monotonic_ns', 'deadline_monotonic_ns'):
+                                window[field] += 60 * 10**9
+                            window['started_unix_seconds'] += 60
+                            path.write_bytes(controller.base.encoded(window))
+                        now = first['work_deadline_monotonic_ns'] if changed == 'expired' else time.monotonic_ns()
+                        with patch.object(controller, 'ROOT', directory / 'r3'), \
+                                patch.object(controller.time, 'monotonic_ns', return_value=now), \
+                                self.assertRaisesRegex(RuntimeError,
+                                    'FRESH_SHARED_WINDOW' if changed == 'expired' else 'FRESH_WINDOW_PREVIOUS_PIN'):
+                            controller.fresh_attempt_binding()
+                        continue
+                    with self.assertRaises(RuntimeError):
+                        controller.fresh_attempt_binding()
+                    self.assertFalse((authority / 'window-0001.json').exists())
+
+    def test_held_subflow_clips_readiness_and_phase_deadlines_and_restores_after_error(self):
+        journey = controller.Journey.__new__(controller.Journey)
+        now = time.monotonic_ns(); parent = now + 1000 * 10**9; hold = now + 600 * 10**9
+        journey.capture = SimpleNamespace(deadline_ns=parent); journey.recovery_deadline_ns = parent
+        with self.assertRaisesRegex(ValueError, 'original phase failure'):
+            with journey.held_phase_deadline(hold):
+                self.assertEqual(journey.capture.deadline_ns, hold)
+                self.assertEqual(journey.recovery_deadline_ns, hold)
+                with self.assertRaisesRegex(RuntimeError, 'HELD_PHASE_ORIGINAL_DEADLINE'):
+                    with journey.held_phase_deadline(parent):
+                        pass
+                raise ValueError('original phase failure')
+        self.assertEqual(journey.capture.deadline_ns, parent)
+        self.assertEqual(journey.recovery_deadline_ns, parent)
 
 
 class ResidentCleanup(unittest.TestCase):
@@ -396,6 +489,107 @@ class ContinuationBindings(unittest.TestCase):
                 staking={**candidate, 'candidate_sha256': 'replacement-candidate'}))
             with self.assertRaisesRegex(RuntimeError, 'SAME_PROVED_ADOPT_ORIGINAL'):
                 controller.dpos_preparation_inputs(root)
+
+
+class FundedPrimaryResume(unittest.TestCase):
+    def run_resume(self, directory, setup, recovering=False):
+        root = Path(directory)
+        (root / 'dpos-submitted.json').write_text(json.dumps(dict(result=dict(transaction='original-exit'))))
+        for n in range(3):
+            (root / f's18-initial-reopened-owner-{n}-snapshot.json').write_text(json.dumps(dict(owner=n)))
+        journey = MagicMock(spec=controller.Journey)
+        journey.capture = SimpleNamespace(deadline_ns=123)
+        journey.roles = {}
+        journey.history_captured = False
+        journey.continuation_selection = dict(trade_id_hex='original-trade', sequence=5 if recovering else 4,
+            schema='cec-swaps-s18-recovery-continuation-v1' if recovering
+                else 'cec-swaps-s18-funded-continuation-v1')
+        journey.timed.side_effect = lambda label, action: action()
+        journey.until.side_effect = lambda action, predicate, *a, **k: action()
+        journey.api.return_value = dict(status='CHECKPOINTED')
+        journey.resident.return_value = dict(response=dict(status='observed',
+            contact_payment=dict(operation=dict(transaction_id_hex='original-fund'))))
+        journey.external.return_value = dict(checked_delivery={})
+        core = MagicMock()
+        core.validated_setup = setup
+        core.__enter__.return_value = core
+        btc = SimpleNamespace(LocalCore=MagicMock(return_value=core))
+        grant = dict(native_fund_transaction='original-fund', bitcoin_fund_transaction='original-btc-fund')
+        with patch.object(controller, 'ROOT', root), patch.object(controller, 'module', return_value=btc), \
+                patch.object(controller.namespaces, 'SharedNamespace'), patch.object(controller, 'phase'), \
+                patch.object(controller.renewal, 'primary_context', return_value=dict(authorization=grant)):
+            try:
+                controller.Journey.execute_funded_primary(journey)
+            except RuntimeError as error:
+                return journey, core, error
+        return journey, core, None
+
+    def test_resume_queries_both_originals_and_never_reenters_funding(self):
+        with tempfile.TemporaryDirectory() as directory:
+            setup = dict(original_setup=True)
+            journey, core, error = self.run_resume(directory, setup)
+        self.assertIsNone(error)
+        self.assertEqual([call.kwargs['tx_id_hex'] for call in journey.api.call_args_list],
+            ['original-fund', 'original-exit'])
+        journey.external.assert_called_once_with('primary-04-external-fund-delivery', 1, 'original-trade',
+            dict(operation='verify_delivery', transaction_id_hex='original-btc-fund', action='Fund'))
+        core.mine.assert_called_once_with(2)
+        core.preflight.assert_not_called()
+        journey.finish_funded.assert_called_once_with(setup, [dict(owner=n) for n in range(3)],
+            'original-trade', 'original-fund')
+        journey.transact_bitcoin.assert_not_called()
+        journey.swap.assert_not_called()
+        journey.shutdown.assert_called_once_with(True)
+
+    def test_missing_retained_core_setup_refuses_without_fresh_fallback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journey, core, error = self.run_resume(directory, None)
+        self.assertRegex(str(error), 'ORIGINAL_CORE_REQUIRED_NO_PREFLIGHT')
+        core.preflight.assert_not_called()
+        core.mine.assert_not_called()
+        journey.external.assert_not_called()
+        journey.finish_funded.assert_not_called()
+        journey.shutdown.assert_called_once_with(False)
+
+    def test_captured_resume_never_opens_source_bob_or_repeats_import_capture(self):
+        with tempfile.TemporaryDirectory() as directory:
+            setup = dict(original_setup=True)
+            journey, core, error = self.run_resume(directory, setup, recovering=True)
+        self.assertIsNone(error)
+        journey.open_resident.assert_called_once_with(2, money=True)
+        journey.intake.assert_not_called()
+        journey.finish_funded.assert_not_called()
+        journey.recover_original.assert_not_called()
+        journey.resume_captured_recovery.assert_called_once_with()
+        journey.external.assert_called_once_with('primary-05-external-fund-delivery', 2, 'original-trade',
+            dict(operation='verify_delivery', transaction_id_hex='original-btc-fund', action='Fund'))
+        journey.finish_recovered.assert_called_once_with(setup, [dict(owner=n) for n in range(3)],
+            'original-trade', 'original-fund')
+        journey.transact_bitcoin.assert_not_called()
+        journey.swap.assert_not_called()
+
+    def test_new_forecast_preserves_original_and_previous_invocation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'trade.json').write_text(json.dumps(dict(terms=dict(timing={}))))
+            old = root / 'forecast-saved_material_recovery.json'
+            previous = root / 'forecast-saved_material_recovery-primary-03.json'
+            old.write_bytes(b'original forecast'); previous.write_bytes(b'previous forecast')
+            journey = MagicMock(spec=controller.Journey)
+            journey.continuation_selection = dict(schema='cec-swaps-s18-funded-continuation-v1', sequence=4)
+            journey.plan = controller.default_plan()
+            journey.total_deadline_ns = time.monotonic_ns() + 100_000 * 10**9
+            journey.height.return_value = 10
+            journey.run = SimpleNamespace(manifest=dict(validators=[{}]))
+            journey.fee_control.return_value = dict(remaining_handovers=20,
+                reserved_journal_bytes=0, max_journal_bytes=1)
+            with patch.object(controller, 'ROOT', root):
+                controller.Journey.require_tail(journey, 'saved_material_recovery')
+            self.assertEqual(old.read_bytes(), b'original forecast')
+            self.assertEqual(previous.read_bytes(), b'previous forecast')
+            current = json.loads((root / 'forecast-saved_material_recovery-primary-04.json').read_bytes())
+            self.assertEqual(current['stage'], 'saved_material_recovery')
+            self.assertEqual(current['actual_height'], 10)
 
 
 if __name__ == '__main__':

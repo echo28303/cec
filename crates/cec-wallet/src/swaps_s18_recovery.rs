@@ -9,18 +9,25 @@ use crate::{
 use age::{secrecy::ExposeSecret, x25519};
 use zeroize::Zeroizing;
 
-fn checker(run: &Run) -> Check<recovery::OfflineChecker> {
+fn checker(
+    run: &Run,
+) -> Check<(
+    crate::protected_worker::MemoryWorkspace,
+    recovery::OfflineChecker,
+)> {
     let role = run.role("archive")?;
-    new_dir(&run.root.join("recovery-checks"))?;
-    let workspace = run.root.join("recovery-checks/swap");
-    new_dir(&workspace)?;
-    Ok(recovery::OfflineChecker {
+    let scratch = ck(
+        crate::protected_worker::MemoryWorkspace::new(),
+        "S18_SWAP_CHECK_TMPFS",
+    )?;
+    let checker = recovery::OfflineChecker {
         worker: ArchiveWorkerPin {
             path: role.path,
             sha256: hash(&role.sha256_hex)?,
         },
-        workspace,
-    })
+        workspace: scratch.path().to_path_buf(),
+    };
+    Ok((scratch, checker))
 }
 fn native_intended(run: &Run) -> Check<crate::wallet_recovery_package::IntendedCapture> {
     let record: crate::wallet_recovery_package::records::IntendedRecord = ck(
@@ -149,6 +156,8 @@ pub(super) fn source_denial(run: &Run) -> Check<Value> {
 }
 
 pub(super) fn import_package(run: &Run) -> Check<InactivePackage> {
+    need(run.swaps_s18_journey(), "S18_PROTECTED_SWAP_IMPORT_SCOPE")?;
+    let (_checker_guard, checker) = checker(run)?;
     let raw = Zeroizing::new(read(
         &run.root.join("recovery-inputs/swap-opening-key"),
         4096,
@@ -167,12 +176,12 @@ pub(super) fn import_package(run: &Run) -> Check<InactivePackage> {
         "S18_INDEPENDENT_LATEST_RECEIPT",
     )?;
     ck(
-        recovery::import_file(
+        recovery::import_file_protected(
             &run.root.join("recovery-inputs/swap-checkpoint.cec"),
             &identity,
             &intended(run)?,
             &receipt,
-            &checker(run)?,
+            &checker,
         ),
         "S18_INACTIVE_SWAP_IMPORT",
     )
@@ -192,7 +201,7 @@ impl Run {
         let inputs_dir = self.root.join("recovery-inputs");
         new_dir(&inputs_dir)?;
         new_dir(&self.root.join("checkpoints"))?;
-        let check = checker(self)?;
+        let (_checker_guard, check) = checker(self)?;
         let config = self.config(1, target, true)?;
         let settings = ck(
             serde_json::from_value(config["services"].clone()),

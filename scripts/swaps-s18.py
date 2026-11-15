@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import base64
 import concurrent.futures
+from contextlib import contextmanager
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -19,7 +20,8 @@ import threading
 import time
 
 C = Path(__file__).resolve().parents[1]
-ROOT = C / '.local/CEC-SWAPS/S18-P2/r1'
+ROOT = C / '.local/CEC-SWAPS/S18-P2/r2'
+FRESH_AUTHORITY_SHA256 = 'bf2a5b5d18f1090e583d340374e23b1581c69748458a5eaf26c939e8fbb23fab'
 SELECTOR = 'nam_payments_native::swaps_s18::native_swaps_s18_phase'
 DESIGN = '4a673c87f0e84fb5ffa4fa323fb8faefa9110cbf'
 RUNTIME = {'engine', 'helper', 'node', 'wallet', 'generator', 'engine_guard', 'driver', 'artifact_helper'}
@@ -47,6 +49,80 @@ namespaces = module('s18_execution_namespace', C / 'scripts/swaps_s18_namespace.
 EXECUTION_NAMESPACE = None
 need, read, save, exact, sha, private_dir = (
     base.need, base.read, base.save, base.exact, base.sha, base.private_dir)
+
+
+def fresh_attempt_binding(activate=False):
+    """Five exact fresh roots share one new operational window; r1 is retained."""
+    directory = ROOT.parent / 'fresh-attempts'
+    grant_path = directory / 'authorization-0001.json'
+    info = grant_path.lstat()
+    need(grant_path.resolve(strict=True) == grant_path and stat.S_ISREG(info.st_mode)
+         and info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o600
+         and info.st_nlink == 1 and info.st_size <= 262144, 'S18_FRESH_PRIVATE_AUTHORITY_FILE')
+    need(sha(grant_path) == FRESH_AUTHORITY_SHA256, 'S18_FRESH_OWNER_AUTHORITY_PIN')
+    grant = read(grant_path)
+    roots = [str(ROOT.parent / f'r{n}') for n in range(2, 7)]
+    need(grant['schema'] == 'cec-swaps-s18-fresh-attempt-authorization-v1'
+         and grant['authority_message'] == 'I authorize 5 more attempts and a new deadline if needed.'
+         and grant['root_parent'] == str(ROOT.parent) and grant['attempt_roots'] == roots
+         and grant['maximum_attempts'] == 5 and grant['budget_seconds'] == 28800
+         and grant['cleanup_reserve_seconds'] == 1800 and str(ROOT) in roots,
+         'S18_FIVE_EXACT_FRESH_ATTEMPTS')
+    ordinal = roots.index(str(ROOT)) + 1
+    used = sorted(directory.glob('use-*.json'))
+    need([p.name for p in used] == [f'use-{n:04}.json' for n in range(1, len(used) + 1)]
+         and len(used) < 5 and ordinal == len(used) + 1, 'S18_NEXT_UNUSED_FRESH_ATTEMPT')
+    prior_uses = []
+    for n, path in enumerate(used, 1):
+        value = read(path)
+        need(value['schema'] == 'cec-swaps-s18-fresh-attempt-use-v1'
+             and value['ordinal'] == n and value['root'] == roots[n - 1]
+             and value['authorization_sha256'] == FRESH_AUTHORITY_SHA256,
+             'S18_FRESH_ATTEMPT_HISTORY')
+        prior_uses.append(value)
+        cleanup = read(Path(roots[n - 1]) / 'cleanup.json')
+        need(cleanup['native_stop_complete'] and not (Path(roots[n - 1]) / 'retention-pending.json').exists()
+             and all(r['actual_exit'] is not None or r['actual_signal'] is not None
+                     for r in cleanup['owned_children']), 'S18_FRESH_PREVIOUS_PROCESSES_STOPPED')
+    preserved = ROOT.parent / 'r1'
+    need(grant['preserved_root'] == str(preserved)
+         and all(sha(preserved / name) == digest for name, digest in grant['preserved_files_sha256'].items()),
+         'S18_FRESH_PRESERVES_ORIGINAL_R1')
+    window_path = directory / 'window-0001.json'
+    if not window_path.exists():
+        need(not used, 'S18_FRESH_WINDOW_NEVER_REPLACED')
+        if not activate:
+            return None
+        started = time.monotonic_ns()
+        save(window_path, dict(schema='cec-swaps-s18-fresh-window-v1',
+            authorization_sha256=FRESH_AUTHORITY_SHA256,
+            boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+            started_monotonic_ns=started, started_unix_seconds=int(time.time()),
+            work_deadline_monotonic_ns=started + 27000 * 10**9,
+            deadline_monotonic_ns=started + 28800 * 10**9,
+            budget_seconds=28800, cleanup_reserve_seconds=1800))
+    window = read(window_path)
+    window_sha256 = sha(window_path)
+    need(all(value['window_sha256'] == window_sha256 for value in prior_uses),
+         'S18_FRESH_WINDOW_PREVIOUS_PIN')
+    need(window['schema'] == 'cec-swaps-s18-fresh-window-v1'
+         and window['authorization_sha256'] == FRESH_AUTHORITY_SHA256
+         and window['boot_id'] == Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+         and window['budget_seconds'] == 28800 and window['cleanup_reserve_seconds'] == 1800
+         and type(window['started_monotonic_ns']) is int
+         and 0 < window['started_monotonic_ns'] <= time.monotonic_ns()
+         and type(window['started_unix_seconds']) is int and window['started_unix_seconds'] > 0
+         and window['deadline_monotonic_ns'] == window['started_monotonic_ns'] + 28800 * 10**9
+         and window['work_deadline_monotonic_ns'] == window['deadline_monotonic_ns'] - 1800 * 10**9
+         and time.monotonic_ns() < window['work_deadline_monotonic_ns'], 'S18_FRESH_SHARED_WINDOW')
+    if activate:
+        save(directory / f'use-{ordinal:04}.json', dict(schema='cec-swaps-s18-fresh-attempt-use-v1',
+            ordinal=ordinal, root=str(ROOT), authorization_sha256=FRESH_AUTHORITY_SHA256,
+            window_sha256=window_sha256, admitted_monotonic_ns=time.monotonic_ns(),
+            offline_validation_sha256=sha(ROOT / 'offline-validation.json'),
+            artifact_bindings_sha256=sha(ROOT / 'artifact-bindings.json')))
+    return dict(window, ordinal=ordinal, authorization_sha256=FRESH_AUTHORITY_SHA256,
+                window_sha256=window_sha256)
 
 
 def default_plan():
@@ -185,6 +261,7 @@ def publish_selection(path):
 def prepare(args):
     plan = policy(args.plan)
     need(args.root == ROOT and not os.path.lexists(ROOT), 'S18_ABSENT_EXACT_ROOT')
+    fresh_attempt_binding()
     store, runtime_id, worker_id, runtime, workers, roles = publish_selection(args.roles)
     # .local is a shared build cache. The CEC-SWAPS/S18 boundary and the
     # private run own confidentiality; do not change unrelated cache modes.
@@ -251,8 +328,14 @@ CONTROLLER_ROLES = {'entry': 'scripts/swaps-s18.py', 'base': 'scripts/nam-paymen
     'namespace': 'scripts/swaps_s18_namespace.py', 'isolation': 'scripts/swaps_s18_isolation.py',
     'cap_drop': 'scripts/swaps_s18_cap_drop.py', 'core': 'scripts/cec-swap-btc-s18-local.py',
     'core_base': 'scripts/cec-swap-btc-local.py'}
-CORRECTABLE_SOURCE = set(CONTROLLER_ROLES.values())
+CORRECTABLE_SOURCE = set(CONTROLLER_ROLES.values()) | {
+    'scripts/test_swaps_s18_controller.py', 'scripts/test_swaps_s18_continuation.py',
+    'scripts/test_swaps_s18_isolation.py'}
+PRIMARY_SCHEMAS = {'cec-swaps-s18-funded-continuation-v1',
+    'cec-swaps-s18-recovery-continuation-v1'}
 HOST_SOURCE = {'crates/cec-wallet/src/pndr_recovery.rs',
+    'crates/cec-wallet/src/swaps_s18_master.rs',
+    'crates/cec-wallet/src/swaps_s18_recovery.rs', 'crates/cec-wallet/src/swap_recovery.rs',
     'crates/cec-wallet/src/pndr_owner_backend.rs', 'crates/cec-wallet/src/pndr_owner_runtime.rs',
     'crates/cec-core/src/pndr_s28_grant.rs',
     'crates/cec-wallet/src/pndr_owner_services.rs',
@@ -511,11 +594,38 @@ def continuation_artifact(selected):
     return store, build
 
 
+def selected_source_binding(selected, parent):
+    old = parent['source']
+    current = selected['corrected_source']
+    need(set(old['source_files']) <= set(current['source_files'])
+         and set(current['source_files']) - set(old['source_files']) <= HOST_SOURCE | CORRECTABLE_SOURCE | DISCOVERY_SOURCE,
+         'S18_COMPLETE_CONTINUATION_SOURCE')
+    for name, replacement in current['source_files'].items():
+        row = old['source_files'].get(name)
+        need((name in CORRECTABLE_SOURCE or (name in HOST_SOURCE and selected.get('host_build'))
+              or (name in DISCOVERY_SOURCE and selected.get('discovery_build')) or replacement == row)
+             and sha(C / name) == replacement['sha256'], 'S18_CONTINUATION_ONLY_BOUND_CONTROLLER_CHANGE')
+    for name, expected in old['cargo_locks'].items():
+        need(sha(C / name) == expected, 'S18_CONTINUATION_ENROLLED_PROOF_LOCK_CHANGED')
+    for name, expression in (('source_head', 'HEAD'), ('source_tree', 'HEAD^{tree}')):
+        need(subprocess.check_output(['git', 'rev-parse', expression], cwd=C, text=True).strip()
+             == current[name], 'S18_CONTINUATION_CURRENT_SOURCE_PIN')
+    need(subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=C.parent / 'swaps-s01-support',
+         text=True).strip() == current['support_head'], 'S18_CONTINUATION_SUPPORT_PIN')
+    need(hashlib.sha256(subprocess.check_output(['git', 'diff', '--binary', 'HEAD'], cwd=C)).hexdigest()
+         == current['patch_sha256'], 'S18_CONTINUATION_CURRENT_PATCH_PIN')
+    continuation_artifact(selected)
+    return selected
+
+
 def continuation_binding(path, digest, admission=True):
     need(path.is_absolute() and path.resolve(strict=True) == path
-         and path.parent == ROOT / 'continuations' and sha(path) == digest,
+         and path.parent in (ROOT / 'continuations', ROOT / 'primary-continuations') and sha(path) == digest,
          'S18_EXACT_CONTINUATION_SELECTION')
     selected = read(path)
+    if selected['schema'] in PRIMARY_SCHEMAS:
+        return funded_binding(path, selected, admission)
+    need(path.parent == ROOT / 'continuations', 'S18_LEGACY_CONTINUATION_DIRECTORY')
     parent = read(ROOT / 'controller-parent.json')
     sequence = selected['sequence']
     need(type(sequence) is int and 1 <= sequence <= 20, 'S18_ORIGINAL_CONTINUATION_AUTHORITY')
@@ -553,27 +663,149 @@ def continuation_binding(path, digest, admission=True):
     prior = read(ROOT / selected['previous_cleanup'])
     need(prior['native_stop_complete'] and not prior['owner_stop_errors'],
          'S18_CONTINUATION_PREVIOUS_SIGNERS_STOPPED')
-    old = parent['source']
-    current = selected['corrected_source']
-    need(set(old['source_files']) <= set(current['source_files'])
-         and set(current['source_files']) - set(old['source_files']) <= HOST_SOURCE | CORRECTABLE_SOURCE | DISCOVERY_SOURCE,
-         'S18_COMPLETE_CONTINUATION_SOURCE')
-    for name, replacement in current['source_files'].items():
-        row = old['source_files'].get(name)
-        need((name in CORRECTABLE_SOURCE or (name in HOST_SOURCE and selected.get('host_build'))
-              or (name in DISCOVERY_SOURCE and selected.get('discovery_build')) or replacement == row)
-             and sha(C / name) == replacement['sha256'], 'S18_CONTINUATION_ONLY_BOUND_CONTROLLER_CHANGE')
-    for name, expected in old['cargo_locks'].items():
-        need(sha(C / name) == expected, 'S18_CONTINUATION_ENROLLED_PROOF_LOCK_CHANGED')
-    for name, expression in (('source_head', 'HEAD'), ('source_tree', 'HEAD^{tree}')):
-        need(subprocess.check_output(['git', 'rev-parse', expression], cwd=C, text=True).strip()
-             == current[name], 'S18_CONTINUATION_CURRENT_SOURCE_PIN')
-    need(subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=C.parent / 'swaps-s01-support',
-         text=True).strip() == current['support_head'], 'S18_CONTINUATION_SUPPORT_PIN')
-    need(hashlib.sha256(subprocess.check_output(['git', 'diff', '--binary', 'HEAD'], cwd=C)).hexdigest()
-         == current['patch_sha256'], 'S18_CONTINUATION_CURRENT_PATCH_PIN')
-    continuation_artifact(selected)
-    return selected
+    return selected_source_binding(selected, parent)
+
+
+def funded_binding(path, selected, admission=True):
+    recovering = selected['schema'] == 'cec-swaps-s18-recovery-continuation-v1'
+    context = (renewal.recovery_context if recovering else renewal.primary_context)(ROOT, admission=admission)
+    grant = context['recovery_authorization'] if recovering else context['authorization']
+    stage = 'captured-inactive-recovery' if recovering else 'funded-before-source-denial'
+    sequence = selected['sequence']
+    need(path.parent == ROOT / 'primary-continuations'
+         and selected['schema'] in PRIMARY_SCHEMAS
+         and selected['root'] == str(ROOT) and type(sequence) is int
+         and sequence == context['sequence'] and 2 <= sequence <= 5
+         and selected['stage'] == grant['allowed_stage'] == stage
+         and selected['parent_sha256'] == grant['original_parent_sha256']
+             == sha(ROOT / 'controller-parent.json')
+         and selected['authorization_sha256'] == context['authorization_sha256']
+         and selected['previous_cleanup'] == context['previous_cleanup']
+         and selected['previous_cleanup_sha256'] == context['previous_cleanup_sha256']
+         and selected['service_retention'] == context['service_retention']
+         and selected['shared_window_sha256'] == context['window_sha256'],
+         'S18_SAME_FUNDED_PRIMARY_SELECTION')
+    expected = {**grant['retained_files_sha256'],
+        context['previous_cleanup']: context['previous_cleanup_sha256'],
+        context['service_retention']['report']: context['service_retention']['sha256']}
+    need(set(expected) <= set(selected['retained']) and all(selected['retained'][n] == h for n, h in expected.items()),
+         'S18_FUNDED_COMPLETE_ORIGINAL_CONTEXT')
+    for name, digest in selected['retained'].items():
+        need(not Path(name).is_absolute() and '..' not in Path(name).parts
+             and (ROOT / name).resolve(strict=True) == ROOT / name and sha(ROOT / name) == digest,
+             'S18_FUNDED_RETAINED_CONTEXT_CHANGED')
+    if recovering:
+        need(sequence == 5 and selected['recovery_authorization_sha256']
+             == context['recovery_authorization_sha256'], 'S18_CAPTURED_RECOVERY_AUTHORITY')
+        for key, name in (
+                ('original_owner_offline_sha256', 'original-owner-offline.json'),
+                ('recovery_view_prepared_sha256', 'recovery-view/prepared.json'),
+                ('package_import_sha256', 'recovery-view/public-root/package-import.json'),
+                ('inactive_native_import_sha256', 'recovery-view/public-root/inactive-native-import.json')):
+            need(selected[key] == grant['retained_files_sha256'][name], 'S18_ORIGINAL_CAPTURED_RECOVERY_PIN')
+        imported = read(ROOT / 'recovery-view/public-root/package-import.json')
+        inactive = read(ROOT / 'recovery-view/public-root/inactive-native-import.json')
+        need(imported['inactive'] and not imported['fence_or_signature_or_dispatch']
+             and imported['source_denial']['original_sources_denied']
+             and inactive['actors'] == 0 and inactive['financial_operations'] == 0 and not inactive['fence'],
+             'S18_ORIGINAL_INACTIVE_IMPORTS_ONLY')
+        if admission:
+            need(not (ROOT / 'recovery-view-primary-05').exists()
+                 and not (ROOT / 'recovery-protection-ready.json').exists()
+                 and not (ROOT / 'results/external-terminal-external-claim.json').exists()
+                 and not (ROOT / 'results/native-claim-financial.json').exists(),
+                 'S18_CAPTURED_RECOVERY_BEFORE_FIRST_ACTIVATION')
+    elif admission:
+        for name in ('original-owner-offline.json', 'checkpoints/native-capture-complete.json',
+                     'native-activation-complete.json', 'package-import.json',
+                     'results/external-terminal-external-claim.json', 'results/native-claim-financial.json'):
+            need(not os.path.lexists(ROOT / name), 'S18_FUNDED_ONLY_PRELOSS_CAPTURE_REENTRY')
+        need((ROOT / 'recovery-inputs/native-capture-started').is_file(),
+             'S18_FUNDED_ORIGINAL_CAPTURE_REQUIRED')
+    held = read(ROOT / 'held-fund.json')
+    bitcoin = read(ROOT / 'results/external-terminal-external-fund.json')
+    need(held['transaction_hex'] == grant['native_fund_transaction']
+         and bitcoin['transaction_id_hex'] == grant['bitcoin_fund_transaction']
+         and bitcoin['action'] == 'Fund', 'S18_FUNDED_EXACT_ORIGINALS_ONLY')
+    for key, owner, label in (('native_fund_result', 2, 'native-fund'),
+                              ('native_import_result', 1, 'native-import')):
+        relative = selected[key]
+        need(Path(relative).parent == Path(f'resident-{owner}/results')
+             and relative in selected['retained'], 'S18_FUNDED_ORIGINAL_RECEIPT_PATH')
+        result = read(ROOT / relative)
+        value = result['outcome']['result']['response']['swap']
+        need(result['label'] == label and result['outcome']['ok'] is True
+             and value['trade_id_hex'] == selected['trade_id_hex'], 'S18_FUNDED_ORIGINAL_TRADE')
+        if owner == 1:
+            need(value['transaction_id_hex'] == grant['native_fund_transaction'],
+                 'S18_FUNDED_ORIGINAL_IMPORT')
+    return selected_source_binding(selected, read(ROOT / 'controller-parent.json'))
+
+
+def select_funded_continuation(args):
+    need(args.root == ROOT, 'S18_SAME_FUNDED_ROOT')
+    recovering = args.action == 'select-recovery-continuation'
+    context = (renewal.recovery_context if recovering else renewal.primary_context)(ROOT)
+    grant = context['recovery_authorization'] if recovering else context['authorization']
+    parent = read(ROOT / 'controller-parent.json')
+    folder = ROOT / 'primary-continuations'
+    private_dir(folder)
+    names = set(grant['retained_files_sha256'])
+    names.update((context['previous_cleanup'], context['service_retention']['report']))
+    for n in range(3):
+        names.update((f's18-initial-reopened-owner-{n}-snapshot.json', f'results/state-initial-{n}.json'))
+    original_results = {}
+    trade = None
+    for key, owner, label in (('native_fund_result', 2, 'native-fund'),
+                              ('native_import_result', 1, 'native-import')):
+        matches = []
+        for path in sorted((ROOT / f'resident-{owner}/results').glob('*.json')):
+            value = read(path)
+            if value.get('label') == label:
+                matches.append((path, value))
+        need(len(matches) == 1, 'S18_FUNDED_ONE_ORIGINAL_RECEIPT')
+        path, value = matches[0]
+        found = value['outcome']['result']['response']['swap']['trade_id_hex']
+        need(value['outcome']['ok'] is True and trade in (None, found), 'S18_FUNDED_SAME_ORIGINAL_TRADE')
+        trade = found
+        original_results[key] = str(path.relative_to(ROOT))
+        names.add(original_results[key])
+    source_names = set(parent['source']['source_files']) | CORRECTABLE_SOURCE | HOST_SOURCE
+    corrected = dict(
+        source_head=subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=C, text=True).strip(),
+        source_tree=subprocess.check_output(['git', 'rev-parse', 'HEAD^{tree}'], cwd=C, text=True).strip(),
+        support_head=subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=C.parent / 'swaps-s01-support', text=True).strip(),
+        patch_sha256=hashlib.sha256(subprocess.check_output(['git', 'diff', '--binary', 'HEAD'], cwd=C)).hexdigest(),
+        source_files={n: dict(sha256=sha(C / n), bytes=(C / n).stat().st_size) for n in source_names})
+    artifacts = module('s18_primary_artifacts', C / 'scripts/cec_artifacts.py')
+    store = artifacts.Store()
+    _, host = base.validated_build_selection(store, args.wallet_test_build)
+    roles = {role: C / name for role, name in CONTROLLER_ROLES.items()}
+    roles['wallet_test'] = store.object(host['roles']['wallet_test']['sha256'])
+    build = store.publish_build(roles, dict(scope='same funded S18 r2; checkpoint correction only; no Fund redispatch',
+        parent_sha256=sha(ROOT / 'controller-parent.json'), corrected_source=corrected))
+    selected = dict(schema=('cec-swaps-s18-recovery-continuation-v1' if recovering
+            else 'cec-swaps-s18-funded-continuation-v1'), root=str(ROOT),
+        sequence=context['sequence'], stage=grant['allowed_stage'],
+        parent_sha256=sha(ROOT / 'controller-parent.json'),
+        authorization_sha256=context['authorization_sha256'], shared_window_sha256=context['window_sha256'],
+        previous_cleanup=context['previous_cleanup'], previous_cleanup_sha256=context['previous_cleanup_sha256'],
+        service_retention=context['service_retention'], controller_build=build, host_build=args.wallet_test_build,
+        trade_id_hex=trade, **original_results,
+        corrected_source=corrected, retained={n: sha(ROOT / n) for n in names},
+        selected_monotonic_ns=time.monotonic_ns())
+    if recovering:
+        selected.update(recovery_authorization_sha256=context['recovery_authorization_sha256'],
+            original_owner_offline_sha256=grant['original_owner_offline_sha256'],
+            recovery_view_prepared_sha256=grant['recovery_view_prepared_sha256'],
+            package_import_sha256=grant['retained_files_sha256']['recovery-view/public-root/package-import.json'],
+            inactive_native_import_sha256=grant['retained_files_sha256']['recovery-view/public-root/inactive-native-import.json'])
+    raw = base.encoded(selected)
+    path = folder / f"selection-{context['sequence']:04}-{hashlib.sha256(raw).hexdigest()[:16]}.json"
+    exact(path, raw)
+    continuation_binding(path, sha(path))
+    print(json.dumps(dict(selection=str(path), sha256=sha(path), attempt=context['sequence'],
+        maximum=5, same_funded_primary=True, deadline_renewed=False, services_started=False)), flush=True)
 
 
 def select_continuation(args):
@@ -723,6 +955,22 @@ class Journey(native.Journey):
         if self.continuation_selection is not None:
             selected = continuation_binding(self.continuation_path, self.continuation_sha256)
             parent = read(ROOT / 'controller-parent.json')
+            if selected['schema'] in PRIMARY_SCHEMAS:
+                renewal.primary_admit(ROOT, self.continuation_path, self.continuation_sha256)
+                self.operational_window = parent
+                self.total_deadline_ns = parent['deadline_monotonic_ns']
+                self.work_deadline_ns = parent['work_deadline_monotonic_ns']
+                self.capture.deadline_ns = self.recovery_deadline_ns = self.work_deadline_ns
+                retained = selected['service_retention']
+                os.environ.update(CEC_SWAPS_S18_RETENTION_SEQUENCE=str(selected['sequence']),
+                    CEC_SWAPS_S18_RESTORE_SEQUENCE=str(retained['sequence']),
+                    CEC_SWAPS_S18_RESTORE_SHA256=retained['sha256'])
+                for key in ('CEC_SWAPS_S18_WINDOW_PATH', 'CEC_SWAPS_S18_WINDOW_SHA256',
+                            'CEC_SWAPS_S18_DISCOVERY_SELECTION', 'CEC_SWAPS_S18_DISCOVERY_SELECTION_SHA256',
+                            'CEC_SWAPS_S18_HOLD_SOCKET', 'CEC_SWAPS_S18_HOLD_NONCE',
+                            'CEC_SWAPS_S18_HOLD_DEADLINE_NS'):
+                    os.environ.pop(key, None)
+                return
             exact(ROOT / 'continuations' / f"use-{selected['sequence']:04}.json", base.encoded(dict(
                 schema='cec-swaps-s18-continuation-use-v1', selection_sha256=self.continuation_sha256,
                 selection=str(self.continuation_path), sequence=selected['sequence'],
@@ -746,13 +994,15 @@ class Journey(native.Journey):
                     CEC_SWAPS_S18_DISCOVERY_SELECTION_SHA256=self.continuation_sha256)
             return
         need(not os.path.lexists(ROOT / 'controller-parent.json'), 'S18_SINGLE_ORIGINAL_PARENT')
-        started = time.monotonic_ns()
-        self.total_deadline_ns = started + self.plan['controller_seconds'] * 10**9
-        self.capture.deadline_ns = self.total_deadline_ns - self.plan['cleanup_reserve_seconds'] * 10**9
+        fresh = fresh_attempt_binding(activate=True)
+        started = fresh['started_monotonic_ns']
+        self.total_deadline_ns = fresh['deadline_monotonic_ns']
+        self.capture.deadline_ns = fresh['work_deadline_monotonic_ns']
         self.work_deadline_ns = self.capture.deadline_ns
         self.recovery_deadline_ns = self.capture.deadline_ns
         exact(ROOT / 'controller-parent.json', base.encoded(dict(schema='cec-swaps-s18-parent-v1',
-            started_monotonic_ns=started, started_unix_seconds=int(time.time()),
+            started_monotonic_ns=started, started_unix_seconds=fresh['started_unix_seconds'],
+            attempt_admitted_monotonic_ns=time.monotonic_ns(), fresh_attempt_authority=fresh,
             boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
             deadline_monotonic_ns=self.total_deadline_ns,
             work_deadline_monotonic_ns=self.capture.deadline_ns,
@@ -788,6 +1038,20 @@ class Journey(native.Journey):
                 output.write(base.encoded(row) + b'\n')
                 output.flush()
                 os.fsync(output.fileno())
+
+    @contextmanager
+    def held_phase_deadline(self, deadline):
+        # The original live Reserve exchange owns this shorter deadline. It
+        # bounds readiness, phase execution and assembly without changing the
+        # asynchronously running Fund owner's original parent.
+        controller, recovery = self.capture.deadline_ns, self.recovery_deadline_ns
+        need(time.monotonic_ns() < deadline <= controller, 'S18_HELD_PHASE_ORIGINAL_DEADLINE')
+        self.capture.deadline_ns = deadline
+        self.recovery_deadline_ns = min(recovery, deadline)
+        try:
+            yield
+        finally:
+            self.capture.deadline_ns, self.recovery_deadline_ns = controller, recovery
 
     def restore_history_data(self):
         """Recover retained public DATA; native consumers still own authentication."""
@@ -1289,7 +1553,10 @@ class Journey(native.Journey):
             need(all(row['financial_ready'] and row['consensus_ready'] for row in statuses),
                  'S18_ACTUAL_CURRENT_PROTECTIVE_AUTHORITY')
             need(1 in self.residents, 'S18_RESTORED_OWNER_ACTUALLY_OPEN_BEFORE_REVEAL')
-        save(ROOT / f'forecast-{stage}.json', dict(stage=stage, selected_tail_seconds=seconds,
+        selected = self.continuation_selection
+        suffix = (f"-primary-{selected['sequence']:02}"
+            if selected and selected['schema'] in PRIMARY_SCHEMAS else '')
+        save(ROOT / f'forecast-{stage}{suffix}.json', dict(stage=stage, selected_tail_seconds=seconds,
             remaining_parent_seconds=remaining, priced_monotonic_ns=time.monotonic_ns(),
             actual_height=height, reserved_financial_cuts=cut_debt, current_statuses=statuses,
             original_terms_sha256=sha(ROOT / 'trade.json'), disclosure=disclosure,
@@ -1371,7 +1638,7 @@ class Journey(native.Journey):
         process, capture = self.capture.spawn('s18-incomplete-ack-assembly',
             [self.run.binary('generator'), '__p5_assemble', self.native_directory, ROOT / 'history',
              self.fee_height, source, target], {**os.environ, 'RAYON_NUM_THREADS': '4'})
-        left = (started + 120 * 10**9 - time.monotonic_ns()) / 1e9
+        left = (min(started + 120 * 10**9, self.capture.deadline_ns) - time.monotonic_ns()) / 1e9
         need(left > 0, 'S18_WITHHELD_ACK_ORIGINAL_OBSERVATION_BOUND')
         try:
             code = process.wait(timeout=left)
@@ -1445,29 +1712,34 @@ class Journey(native.Journey):
                 old_reserve_sha256=hashlib.sha256(base64.b64decode(held['reserve_b64'], validate=True)).hexdigest(),
                 request_sha256=hashlib.sha256(raw).hexdigest(),
                 original_deadline_monotonic_ns=deadline))
-            self.timed('independent_original_dpos_submit', lambda: self.step('dpos-submit', release=True))
-            submitted = read(ROOT / 'dpos-submitted.json')['result']
-            exit_tx = submitted['transaction']
-            included = self.until(lambda: self.api(3, 'get_payment_status', tx_id_hex=exit_tx),
-                lambda row: row.get('status') == 'CHECKPOINTED',
-                'S18_ORIGINAL_DPOS_EXIT_COMMITTED', seconds=120)
-            effective = included['checkpoint_height'] + 2
-            self.until(self.height, lambda height: height >= effective,
-                'S18_GENUINE_DPOS_H_PLUS_TWO', seconds=120)
-            save(ROOT / 'dpos-effective-boundary.json', dict(transaction=exit_tx,
-                inclusion_height=included['checkpoint_height'], effective_height=effective,
-                actually_observed_height=self.height(), original_held_transaction=held['transaction_hex']))
-            self.until(lambda: [self.fee_control(node, 'status') for node in self.run.manifest['validators']],
-                lambda rows: all(not row['financial_ready'] for row in rows),
-                'S18_REAL_DPOS_TARGET_FINANCIAL_BOUNDARY', seconds=120)
-            self.timed('actual_power_handover_with_missing_ack', lambda: self.withheld_handover(held))
-            need(time.monotonic_ns() < deadline, 'S18_HELD_ORIGINAL_DEADLINE_BEFORE_RELEASE')
-            response = base.encoded(dict(schema='cec-swaps-s18-release-held-fund-v1',
-                nonce_hex=self.hold_nonce, request_sha256_hex=hashlib.sha256(raw).hexdigest()))
-            channel.sendall(len(response).to_bytes(4, 'little') + response)
+            with self.held_phase_deadline(deadline):
+                self.release_held_fund(channel, raw, held, deadline)
         result = job.result(timeout=max(.001, (self.capture.deadline_ns - time.monotonic_ns()) / 1e9))
         need(result['transaction_id_hex'] == held['transaction_hex'], 'S18_SAME_ORIGINAL_FUND_INCLUDED')
         return result
+
+    def release_held_fund(self, channel, raw, held, deadline):
+        self.timed('independent_original_dpos_submit', lambda: self.step('dpos-submit', release=True))
+        submitted = read(ROOT / 'dpos-submitted.json')['result']
+        exit_tx = submitted['transaction']
+        included = self.until(lambda: self.api(3, 'get_payment_status', tx_id_hex=exit_tx),
+            lambda row: row.get('status') == 'CHECKPOINTED',
+            'S18_ORIGINAL_DPOS_EXIT_COMMITTED', seconds=120)
+        effective = included['checkpoint_height'] + 2
+        self.until(self.height, lambda height: height >= effective,
+            'S18_GENUINE_DPOS_H_PLUS_TWO', seconds=120)
+        save(ROOT / 'dpos-effective-boundary.json', dict(transaction=exit_tx,
+            inclusion_height=included['checkpoint_height'], effective_height=effective,
+            actually_observed_height=self.height(), original_held_transaction=held['transaction_hex']))
+        self.until(lambda: [self.fee_control(node, 'status') for node in self.run.manifest['validators']],
+            lambda rows: all(not row['financial_ready'] for row in rows),
+            'S18_REAL_DPOS_TARGET_FINANCIAL_BOUNDARY', seconds=120)
+        self.timed('actual_power_handover_with_missing_ack', lambda: self.withheld_handover(held))
+        need(time.monotonic_ns() < deadline, 'S18_HELD_ORIGINAL_DEADLINE_BEFORE_RELEASE')
+        response = base.encoded(dict(schema='cec-swaps-s18-release-held-fund-v1',
+            nonce_hex=self.hold_nonce, request_sha256_hex=hashlib.sha256(raw).hexdigest()))
+        channel.settimeout(max(.001, (deadline - time.monotonic_ns()) / 1e9))
+        channel.sendall(len(response).to_bytes(4, 'little') + response)
 
     def snapshot(self, name, owners=(0, 1, 2), height=None):
         need(not self.residents, 'S18_SNAPSHOT_OWNERS_STOPPED')
@@ -1539,7 +1811,8 @@ class Journey(native.Journey):
         # The two captures use the same quiescent source and independently
         # selected cut; neither capture starts a new financial operation.
         self.close_resident(1, 'bob-pre-capture-stop')
-        target = self.current_cut()
+        selection = ROOT / 'checkpoints/native-capture-selection.json'
+        target = read(selection)['target_height'] if selection.exists() else self.current_cut()
         self.step('capture-native-master', target)
         self.step('package-capture', target, CEC_SWAPS_S18_TRADE=trade)
         intended = read(ROOT / 'checkpoints/swap-intended.json')
@@ -1562,6 +1835,28 @@ class Journey(native.Journey):
             loss.update(operational_window=self.operational_window,
                 operational_window_sha256=os.environ['CEC_SWAPS_S18_WINDOW_SHA256'])
         exact(ROOT / 'original-owner-offline.json', base.encoded(loss))
+        self.prepare_recovery_view()
+        self.step('package-import', wrapper=self.recovery_view.wrapper)
+        imported = read(self.recovery_view.result_path('package-import.json'))
+        need(imported['inactive'] and not imported['fence_or_signature_or_dispatch']
+             and imported['source_denial']['original_sources_denied'], 'S18_INACTIVE_IMPORT_HAS_NO_ACTOR')
+        self.step('import-native-master', wrapper=self.recovery_view.wrapper)
+        inactive = read(self.recovery_view.result_path('inactive-native-import.json'))
+        need(inactive['actors'] == 0 and inactive['financial_operations'] == 0 and not inactive['fence'],
+             'S18_INACTIVE_MASTER_HAS_NO_EFFECT')
+        self.activate_recovery()
+
+    def resume_captured_recovery(self):
+        """Reopen the original destination; capture and import are unreachable."""
+        selected = self.continuation_selection
+        need(selected['schema'] == 'cec-swaps-s18-recovery-continuation-v1'
+             and selected['sequence'] == 5, 'S18_EXACT_CAPTURED_RECOVERY_ONLY')
+        self.final_selection_sha256 = sha(ROOT / 'recovery-inputs/final-selection.json')
+        self.prepare_recovery_view(selected)
+        self.activate_recovery(resume=True)
+
+    def prepare_recovery_view(self, selected=None):
+        parent_sha = sha(ROOT / 'controller-parent.json')
         os.environ['CEC_SWAPS_S18_NATIVE_READY_PARENT_SHA256'] = parent_sha
         os.environ['CEC_SWAPS_S18_FINAL_SELECTION_SHA256'] = self.final_selection_sha256
         # These are narrow kernel objects, never a proc directory, source root,
@@ -1582,16 +1877,12 @@ class Journey(native.Journey):
         for name, fd in zip(('CMDLINE', 'STAT', 'EXE'), self.core_fds):
             os.environ[f'CEC_SWAPS_S18_CORE_{name}_FD'] = str(fd)
         isolation = module('s18_saved_material_view', C / 'scripts/swaps_s18_isolation.py')
-        self.recovery_view = isolation.prepare(ROOT, self.execution_namespace)
-        self.step('package-import', wrapper=self.recovery_view.wrapper)
-        imported = read(self.recovery_view.result_path('package-import.json'))
-        need(imported['inactive'] and not imported['fence_or_signature_or_dispatch']
-             and imported['source_denial']['original_sources_denied'], 'S18_INACTIVE_IMPORT_HAS_NO_ACTOR')
-        self.step('import-native-master', wrapper=self.recovery_view.wrapper)
-        inactive = read(self.recovery_view.result_path('inactive-native-import.json'))
-        need(inactive['actors'] == 0 and inactive['financial_operations'] == 0 and not inactive['fence'],
-             'S18_INACTIVE_MASTER_HAS_NO_EFFECT')
-        self.step('activate-native-master', wrapper=self.recovery_view.wrapper)
+        self.recovery_view = isolation.prepare(ROOT, self.execution_namespace,
+            continuation_selection=selected)
+
+    def activate_recovery(self, resume=False):
+        self.step('activate-native-master', wrapper=self.recovery_view.wrapper,
+            **({'CEC_SWAPS_S18_RECOVERY_RESUME': '1'} if resume else {}))
         active = read(self.recovery_view.result_path('native-activation-complete.json'))
         need(active['disk_reopened'] and active['writer_generation'] > 0 and active['actors_started'] == 0,
              'S18_ACTUAL_ORIGINAL_ROOTED_FENCE')
@@ -1652,6 +1943,9 @@ class Journey(native.Journey):
             checked_height=height, verifier_result=verified, historical_selected_output=True))
 
     def execute(self):
+        if self.continuation_selection is not None \
+                and self.continuation_selection['schema'] in PRIMARY_SCHEMAS:
+            return self.execute_funded_primary()
         global EXECUTION_NAMESPACE
         self.enroll_parent()
         success = False
@@ -1750,63 +2044,131 @@ class Journey(native.Journey):
                         change_script=setup['actors']['bob']['script'], fee_sats=1000)))
                 self.external('carol-track-funding', 2, trade,
                     dict(operation='track_funding', transaction_id_hex=funded['transaction_id_hex']))
-                self.require_tail('saved_material_recovery')
-                self.timed('saved_material_source_denied_recovery', lambda: self.recover_original(trade))
-                self.require_tail('bitcoin_claim_observation', disclosure=True)
-                self.timed('explicit_carol_bitcoin_claim', lambda: self.transact_bitcoin('external-claim',
-                    2, trade, dict(kind='Claim', fee_coin=setup['coins']['carol_claim_fee'], fee_sats=1000), secret=True))
-                self.timed('bob_independent_public_secret', lambda: self.external('bob-public-secret', 1,
-                    trade, dict(operation='observe')))
-                before = self.resident(1, 'before-claim-activity', 'activity')
-                for serial in range(3):
-                    self.resident(1, f'observation-only-status-{serial}', 'status')
-                after = self.resident(1, 'after-status-activity', 'activity')
-                need(before == after, 'S18_STATUS_HAS_NO_NEW_FINANCIAL_OPERATION')
-                denied = self.swap(1, 'first-claim-denied', dict(op='protective_claim',
-                    command_id=self.command_id('first-claim-denied'), trade_id_hex=trade, fee=1), approve=False)
-                self.close_resident(1, 'observation-only-bob-stop')
-                reports = sorted(self.recovery_view.public_root.glob('s18-recovered-bob-stop*.json'),
-                    key=lambda p: p.stat().st_mtime_ns)
-                need(reports, 'S18_ACTUAL_OBSERVATION_ACTOR_STOP_REPORT')
-                report = read(reports[-1])
-                need(report['proof_jobs_started'] == 0 and report['unfinished_workers'] == 0
-                     and report['terminal_error'] is None, 'S18_NO_AUTOMATIC_FIRST_CLAIM_PROOF')
-                save(ROOT / 'manual-claim-refusal.json', dict(status='PASS', denied=denied,
-                    actor_stop_report=str(reports[-1].relative_to(ROOT)), actor_stop_report_sha256=sha(reports[-1]),
-                    activity_before=before, activity_after=after, monitor_enrolled=False))
-                self.open_resident(1, money=True, wrapper=self.recovery_view.wrapper)
-                self.require_tail('native_claim_intake')
-                reviewed = self.swap(1, 'fresh-first-claim-review', dict(op='status', trade_id_hex=trade))
-                need(reviewed['trade_id_hex'] == trade
-                     and reviewed['consumed_by_transaction_id_hex'] is None,
-                     'S18_CURRENT_ORIGINAL_CLAIM_REVIEW')
-                terms = read(ROOT / 'trade.json')
-                exact(ROOT / 'requests/native-claim-review.json', base.encoded(dict(
-                    schema='cec-swaps-s18-first-claim-review-v1', owner='bob', restored=True,
-                    native_destination=terms['terms']['beneficiaries']['native_claim'],
-                    whole_native_atoms=40, independent_fee_atoms=1, trade_id_hex=trade,
-                    terms_digest_hex=terms['terms_digest'], timing=terms['terms']['timing'],
-                    current_original=reviewed, approval=True, automatic_monitor=False,
-                    reviewed_monotonic_ns=time.monotonic_ns(),
-                    command_id=self.command_id('native-claim'))))
-                claimed = self.timed('fresh_explicit_first_native_claim', lambda: self.swap(1, 'native-claim',
-                    dict(op='protective_claim', command_id=self.command_id('native-claim'),
-                        trade_id_hex=trade, fee=1), financial=True))
-                claim_tx = claimed['transaction_id_hex']
-                self.included(claim_tx)
-                self.intake(1, 'claim-payout-bob', claim_tx)
-                self.timed('selected_receipt_and_independent_verifier', lambda: self.export_payout_receipt(claim_tx))
-                self.require_tail('receipt_onward_intake')
-                self.open_resident(0, money=True)
-                onward = self.timed('exact_payout_only_onward', self.transfer_payout)
-                self.intake(0, 'onward-alice', onward['transaction'])
-                self.intake(1, 'onward-bob')
-                self.finish(setup, initial, trade, fund_tx, claim_tx, onward)
+                self.finish_funded(setup, initial, trade, fund_tx)
                 success = True
         finally:
             self.shutdown(success)
         if success:
             self.timed('one_independent_final_replay', lambda: self.final_adapter('s18_final_join').verify(self))
+
+    def execute_funded_primary(self):
+        """Resume only the captured originals; neither Fund path is reachable."""
+        global EXECUTION_NAMESPACE
+        recovering = self.continuation_selection['schema'] == 'cec-swaps-s18-recovery-continuation-v1'
+        self.enroll_parent()
+        success = False
+        try:
+            self.execution_namespace = namespaces.SharedNamespace()
+            EXECUTION_NAMESPACE = self.execution_namespace
+            self.clock(resume=True)
+            if self.history_captured:
+                self.start_recovery_history(self.history_captured)
+            self.timed('original_stopped_service_restore', lambda: phase(
+                self.capture, self.roles, 'restore-retained-services', 1))
+            self.service_state_active = True
+            self.timed('native_original_restart', lambda: self.lifecycle('s18-native-start', 'start',
+                deadline_ns=self.capture.deadline_ns))
+            btc = module('s18_same_original_core', C / 'scripts/cec-swap-btc-s18-local.py')
+            with btc.LocalCore(execution_namespace=self.execution_namespace) as self.core:
+                need(self.core.validated_setup is not None, 'S18_FUNDED_ORIGINAL_CORE_REQUIRED_NO_PREFLIGHT')
+                setup = self.core.validated_setup
+                self.timed('provider_original_restart', self.start_providers)
+                context = renewal.primary_context(ROOT, admission=False)['authorization']
+                fund_tx, external_tx = context['native_fund_transaction'], context['bitcoin_fund_transaction']
+                exit_tx = read(ROOT / 'dpos-submitted.json')['result']['transaction']
+                for label, tx in (('original_fund', fund_tx), ('original_exit', exit_tx)):
+                    self.timed('reconcile_' + label, lambda tx=tx: self.until(
+                        lambda: self.api(3, 'get_payment_status', tx_id_hex=tx),
+                        lambda row: row.get('status') == 'CHECKPOINTED',
+                        'S18_FUNDED_QUERY_EXACT_ORIGINAL', seconds=120))
+                trade = self.continuation_selection['trade_id_hex']
+                prefix = f"primary-{self.continuation_selection['sequence']:02}-"
+                self.open_resident(2, money=True)
+                if not recovering:
+                    self.open_resident(1)
+                response = self.resident(2, prefix + 'native-fund-query', 'query',
+                    original_label='native-fund')['response']
+                operation = (response.get('contact_payment') or {}).get('operation') or {}
+                need(response.get('status') == 'observed' and operation.get('transaction_id_hex') == fund_tx,
+                     'S18_FUNDED_OWNING_ORIGINAL_IDENTITY')
+                # A stopped regtest tip can exceed the unchanged 300-second
+                # freshness guard. Advance the SAME Core chain with real
+                # blocks; never adjust mocktime, Terms or confirmation rules.
+                self.timed('refresh_original_core_tip', lambda: self.core.mine(2))
+                checked = self.external(prefix + 'external-fund-delivery', 2 if recovering else 1, trade,
+                    dict(operation='verify_delivery', transaction_id_hex=external_tx, action='Fund'))
+                need(checked.get('checked_delivery') is not None, 'S18_FUNDED_EXTERNAL_ORIGINAL_DELIVERY')
+                if not recovering and not (ROOT / 'checkpoints/native-capture-selection.json').exists():
+                    self.intake(1, prefix + 'funded-bob')
+                initial = [read(ROOT / f's18-initial-reopened-owner-{n}-snapshot.json') for n in range(3)]
+                if recovering:
+                    self.require_tail('saved_material_recovery')
+                    self.timed('saved_material_source_denied_recovery', self.resume_captured_recovery)
+                    self.finish_recovered(setup, initial, trade, fund_tx)
+                else:
+                    self.finish_funded(setup, initial, trade, fund_tx)
+                success = True
+        finally:
+            self.shutdown(success)
+        if success:
+            self.timed('one_independent_final_replay', lambda: self.final_adapter('s18_final_join').verify(self))
+
+    def finish_funded(self, setup, initial, trade, fund_tx):
+        self.require_tail('saved_material_recovery')
+        self.timed('saved_material_source_denied_recovery', lambda: self.recover_original(trade))
+        self.finish_recovered(setup, initial, trade, fund_tx)
+
+    def finish_recovered(self, setup, initial, trade, fund_tx):
+        self.require_tail('bitcoin_claim_observation', disclosure=True)
+        self.timed('explicit_carol_bitcoin_claim', lambda: self.transact_bitcoin('external-claim',
+            2, trade, dict(kind='Claim', fee_coin=setup['coins']['carol_claim_fee'], fee_sats=1000), secret=True))
+        self.timed('bob_independent_public_secret', lambda: self.external('bob-public-secret', 1,
+            trade, dict(operation='observe')))
+        before = self.resident(1, 'before-claim-activity', 'activity')
+        for serial in range(3):
+            self.resident(1, f'observation-only-status-{serial}', 'status')
+        after = self.resident(1, 'after-status-activity', 'activity')
+        need(before == after, 'S18_STATUS_HAS_NO_NEW_FINANCIAL_OPERATION')
+        denied = self.swap(1, 'first-claim-denied', dict(op='protective_claim',
+            command_id=self.command_id('first-claim-denied'), trade_id_hex=trade, fee=1), approve=False)
+        self.close_resident(1, 'observation-only-bob-stop')
+        reports = sorted(self.recovery_view.public_root.glob('s18-recovered-bob-stop*.json'),
+            key=lambda p: p.stat().st_mtime_ns)
+        need(reports, 'S18_ACTUAL_OBSERVATION_ACTOR_STOP_REPORT')
+        report = read(reports[-1])
+        need(report['proof_jobs_started'] == 0 and report['unfinished_workers'] == 0
+             and report['terminal_error'] is None, 'S18_NO_AUTOMATIC_FIRST_CLAIM_PROOF')
+        save(ROOT / 'manual-claim-refusal.json', dict(status='PASS', denied=denied,
+            actor_stop_report=str(reports[-1].relative_to(ROOT)), actor_stop_report_sha256=sha(reports[-1]),
+            activity_before=before, activity_after=after, monitor_enrolled=False))
+        self.open_resident(1, money=True, wrapper=self.recovery_view.wrapper)
+        self.require_tail('native_claim_intake')
+        reviewed = self.swap(1, 'fresh-first-claim-review', dict(op='status', trade_id_hex=trade))
+        need(reviewed['trade_id_hex'] == trade
+             and reviewed['consumed_by_transaction_id_hex'] is None,
+             'S18_CURRENT_ORIGINAL_CLAIM_REVIEW')
+        terms = read(ROOT / 'trade.json')
+        exact(ROOT / 'requests/native-claim-review.json', base.encoded(dict(
+            schema='cec-swaps-s18-first-claim-review-v1', owner='bob', restored=True,
+            native_destination=terms['terms']['beneficiaries']['native_claim'],
+            whole_native_atoms=40, independent_fee_atoms=1, trade_id_hex=trade,
+            terms_digest_hex=terms['terms_digest'], timing=terms['terms']['timing'],
+            current_original=reviewed, approval=True, automatic_monitor=False,
+            reviewed_monotonic_ns=time.monotonic_ns(),
+            command_id=self.command_id('native-claim'))))
+        claimed = self.timed('fresh_explicit_first_native_claim', lambda: self.swap(1, 'native-claim',
+            dict(op='protective_claim', command_id=self.command_id('native-claim'),
+                trade_id_hex=trade, fee=1), financial=True))
+        claim_tx = claimed['transaction_id_hex']
+        self.included(claim_tx)
+        self.intake(1, 'claim-payout-bob', claim_tx)
+        self.timed('selected_receipt_and_independent_verifier', lambda: self.export_payout_receipt(claim_tx))
+        self.require_tail('receipt_onward_intake')
+        self.open_resident(0, money=True)
+        onward = self.timed('exact_payout_only_onward', self.transfer_payout)
+        self.intake(0, 'onward-alice', onward['transaction'])
+        self.intake(1, 'onward-bob')
+        self.finish(setup, initial, trade, fund_tx, claim_tx, onward)
 
     def final_adapter(self, name):
         if self.continuation_selection is None:
@@ -1920,7 +2282,9 @@ class Journey(native.Journey):
         if getattr(self, 'execution_namespace', None) is not None:
             self.execution_namespace.close()
         self.cleanup_result_path = ROOT / ('cleanup.json' if self.continuation_selection is None else
-            f"cleanup-continuation-{self.continuation_selection['sequence']:02}.json")
+            (f"cleanup-primary-{self.continuation_selection['sequence']:02}.json"
+             if self.continuation_selection['schema'] in PRIMARY_SCHEMAS else
+             f"cleanup-continuation-{self.continuation_selection['sequence']:02}.json"))
         cleanup = dict(success=success and native_stopped and not errors,
             owned_children=stopped, native_stop_complete=native_stopped, owner_stop_errors=errors,
             service_state_active=self.service_state_active,
@@ -1953,6 +2317,12 @@ def main():
     command.add_argument('--wallet-test-build')
     command.add_argument('--current-discovery-build')
     command.add_argument('--reset-deadline', action='store_true')
+    command = commands.add_parser('select-funded-continuation')
+    command.add_argument('--root', type=Path, default=ROOT)
+    command.add_argument('--wallet-test-build', required=True)
+    command = commands.add_parser('select-recovery-continuation')
+    command.add_argument('--root', type=Path, default=ROOT)
+    command.add_argument('--wallet-test-build', required=True)
     command = commands.add_parser('continue')
     command.add_argument('--root', type=Path, default=ROOT)
     command.add_argument('--selection', type=Path, required=True)
@@ -1965,6 +2335,8 @@ def main():
         prepare(args)
     elif args.action == 'select-continuation':
         select_continuation(args)
+    elif args.action in ('select-funded-continuation', 'select-recovery-continuation'):
+        select_funded_continuation(args)
     else:
         need(args.root == ROOT and not ROOT.is_symlink(), 'S18_EXACT_RUN_ROOT')
         continuing = args.action == 'continue'
@@ -1987,6 +2359,12 @@ def main():
                 '--die-with-parent', '--cap-drop', 'ALL', '--cap-add', 'CAP_SYS_ADMIN',
                 '--cap-add', 'CAP_SETPCAP', '--cap-add', 'CAP_SETFCAP',
                 '--bind', str(ROOT), str(ROOT), '--tmpfs', '/tmp']
+            authority = ROOT.parent / 'fresh-attempts'
+            argv += ['--bind', str(authority), str(authority)]
+            for leaf in ('authorization-0001.json', 'primary-0001.json', 'primary-0002.json', 'primary-0003.json'):
+                grant = authority / leaf
+                if grant.exists():
+                    argv += ['--ro-bind', str(grant), str(grant)]
             for directory in mounted:
                 argv += ['--tmpfs', str(directory)]
             argv += [os.sys.executable, '-B', str(Path(__file__).resolve()), args.action, '--root', str(ROOT)]

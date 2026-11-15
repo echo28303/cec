@@ -1788,9 +1788,9 @@ class SwapsS18LauncherSelectionTests(SwapsS06LauncherSelectionTests):
 
     def test_only_explicit_s05_root_and_four_validators_are_admitted(self):
         admitted = self.scope['swaps_s18_run_path']
-        self.assertTrue(admitted(self.base/'S18-P2/r1/native'))
-        for path in ('S18-P2/r2/native', 'S18-P1/r1/native', 'S18-P2/r1/native-copy',
-                     'S18-P2/r1/../r1/native', 'S09-P2/r1/native', 'S08/r2/native'):
+        self.assertTrue(admitted(self.base/'S18-P2/r2/native'))
+        for path in ('S18-P2/r1/native', 'S18-P1/r1/native', 'S18-P2/r2/native-copy',
+                     'S18-P2/r2/../r2/native', 'S18-P2/r3/native', 'S09-P2/r1/native', 'S08/r2/native'):
             self.assertFalse(admitted(self.base/path), path)
         topology = self.scope['_current_local_topology']
         self.assertTrue(topology(dict(validator_count=4, swaps_s18={})))

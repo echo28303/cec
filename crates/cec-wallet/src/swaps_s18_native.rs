@@ -565,7 +565,7 @@ fn operational_window_families_keep_exact_paths_and_bounds() {
         root.join("continuations/window-0001.json"),
         root.join("continuations/window-0005.json"),
         root.join("continuations/./window-0003.json"),
-        root.with_file_name("r2")
+        root.with_file_name("r1")
             .join("continuations/window-0003.json"),
     ] {
         assert!(checked_window_path(root, &path).is_err());

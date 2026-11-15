@@ -1815,7 +1815,7 @@ mod tests {
             assert_eq!(codec.status.code(), Some(10));
             assert_eq!(codec.stdout, b"S17_ARCHIVE_OWNER_REFUSED_CLASS=4\n");
             let foreign_runs = if swaps_s18 {
-                vec![("r2", ""), ("r1", "-other")]
+                vec![("r1", ""), ("r1", "-other")]
             } else if swaps_s04 {
                 vec![("r17", ""), ("r10", "-other")]
             } else if root == Path::new(DPOS_P11_ROOT) {
@@ -1986,7 +1986,7 @@ mod tests {
                 root.join("restored/validator3/original"),
                 root.join("restored/bob-neighbor/original"),
                 root.join("w/validator3/../p/original"),
-                root.parent().unwrap().join("r2/q/enrollment"),
+                root.parent().unwrap().join("r1/q/enrollment"),
                 PathBuf::from(format!("{}-other/q/enrollment", root.display())),
                 Path::new(pndr_private::s28_grant::SWAPS_S09_ROOTS[0]).join("q/enrollment"),
             ] {

@@ -20,7 +20,7 @@ import time
 import swaps_s18_accounting as accountant
 
 C = Path(__file__).resolve().parents[1]
-ROOT = C / '.local/CEC-SWAPS/S18-P2/r1'
+ROOT = C / '.local/CEC-SWAPS/S18-P2/r2'
 DESIGN = '4a673c87f0e84fb5ffa4fa323fb8faefa9110cbf'
 
 
@@ -250,6 +250,39 @@ def _snapshot(inputs, rows, label):
     return paths, checked
 
 
+def _recovery_association(journey, inputs):
+    selected = getattr(journey, 'continuation_selection', None) or {}
+    if selected.get('schema') != 'cec-swaps-s18-recovery-continuation-v1':
+        return None
+    need(type(selected.get('sequence')) is int and selected['sequence'] == 5
+         and selected.get('stage') == 'captured-inactive-recovery'
+         and selected.get('root') == str(ROOT), 'EXACT_RECOVERY_CONTINUATION')
+    paths = dict(package_import='recovery-view/public-root/package-import.json',
+        inactive_native_import='recovery-view/public-root/inactive-native-import.json')
+    records, association = {}, {}
+    for name, relative in paths.items():
+        records[name] = inputs.read(relative)
+        pin = inputs.files[relative]['sha256']
+        need(pin == selected[name + '_sha256'], 'ORIGINAL_INACTIVE_IMPORT_PIN')
+        association[name] = dict(path=relative, sha256=pin)
+    package, inactive = records['package_import'], records['inactive_native_import']
+    need(package['inactive'] is True and package['fence_or_signature_or_dispatch'] is False
+         and package['source_denial']['original_sources_denied'] is True,
+         'ORIGINAL_SWAP_IMPORT_INACTIVE')
+    need(inactive['actors'] == 0 and inactive['financial_operations'] == 0
+         and inactive['fence'] is False, 'ORIGINAL_NATIVE_IMPORT_INACTIVE')
+    activation_path = Path(journey.recovery_view.result_path('native-activation-complete.json'))
+    need(activation_path == ROOT / 'recovery-view-primary-05/public-root/native-activation-complete.json',
+         'CURRENT_RECOVERY_ACTIVATION_PATH')
+    activation = inputs.read(activation_path)
+    need(activation['disk_reopened'] is True and type(activation['writer_generation']) is int
+         and activation['writer_generation'] > 0 and activation['actors_started'] == 0,
+         'CURRENT_RECOVERY_ACTIVATION')
+    relative = str(activation_path.relative_to(ROOT))
+    association['activation'] = dict(path=relative, sha256=inputs.files[relative]['sha256'])
+    return association
+
+
 def collect(journey, setup, trade, fund_tx, claim_tx, onward, initial, final, *, observations):
     """Collect actual accounting DATA after all resident owners have stopped."""
     need(Path(journey.native_directory) == ROOT / 'native' and not journey.residents, 'OWNERS_STOPPED_EXACT_ROOT')
@@ -268,6 +301,7 @@ def collect(journey, setup, trade, fund_tx, claim_tx, onward, initial, final, *,
         'receipt-verification.json')
     for name in fixed:
         inputs.read(name)
+    recovery = _recovery_association(journey, inputs)
     continuation = getattr(journey, 'continuation_selection', None) or {}
     if continuation.get('sequence', 0) > 5:
         inputs.read('continuations/authorization-0002.json')
@@ -302,6 +336,8 @@ def collect(journey, setup, trade, fund_tx, claim_tx, onward, initial, final, *,
         native_escrow_commitment=backing['native_escrow_commitment_hex'],
         native_escrow_consumption=backing['native_consumption_hex'], initial_snapshots=initial_paths,
         final_snapshots=final_paths, external_accounting=bitcoin, terminal_observations=observations)
+    if recovery is not None:
+        completion['recovery'] = recovery
     selection = dict(schema='cec-swaps-s18-final-inputs-v1', root=str(ROOT), checked_height=cut,
                      files=inputs.files)
     completion['selection_sha256'] = _save('final-input-selection.json', selection)
@@ -392,6 +428,9 @@ def verify(journey):
          and held['context'] == dict(network_hex=permit['network_id_hex'], config_hex=permit['config_hash_hex'],
                                      profile_hex=permit['proof_profile_id_hex']), 'ORIGINAL_HELD_REQUEST_CONTEXT')
     source = _bindings(journey, values)
+    recovery = _recovery_association(journey, inputs)
+    if recovery is not None:
+        need(completion['recovery'] == recovery, 'SAME_RECOVERY_ASSOCIATION')
     # This finite read-only process does not create another live-service window.
     capture = type(journey.capture)(ROOT / 'captures')
     capture.deadline_ns = time.monotonic_ns() + 1800 * 10**9

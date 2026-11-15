@@ -1253,7 +1253,7 @@ mod original_scope_tests {
                 );
             }
             assert!(
-                own_receive_original_owner(&run.with_file_name("r2").join("validator3")).is_err()
+                own_receive_original_owner(&run.with_file_name("r1").join("validator3")).is_err()
             );
         }
         for selected in pndr_mailbox::pndr_s28_grant::SWAPS_S09_ROOTS {

@@ -7265,7 +7265,7 @@ mod protected_worker_tests {
             run.join("service-inputs"),
             run.join("validator0"),
             run.join("restored/alice"),
-            run.parent().unwrap().join("r2/w/p/account"),
+            run.parent().unwrap().join("r1/w/p/account"),
         ] {
             assert!(!s09_protected_authority_scope(&path));
             assert!(s28_archive_run(&path).is_err());

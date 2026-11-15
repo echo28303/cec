@@ -381,6 +381,16 @@ impl<'a> CaptureGuard<'a> {
             true,
         ))
     }
+    fn protected_original(&self) -> bool {
+        #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+        {
+            self.selected_original.is_some()
+        }
+        #[cfg(not(all(feature = "wallet-accounts-candidate", target_os = "linux")))]
+        {
+            false
+        }
+    }
     fn recheck(&mut self, trade: [u8; 32]) -> Result<()> {
         let read_source = |path: &Path, max| {
             #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
@@ -535,7 +545,12 @@ pub fn capture(
         signer: Zeroizing::new(*guard.signer),
         synthetic,
     };
-    let checked = validate(wire::encode(&payload)?, intended, checker)?;
+    let checked = validate(
+        wire::encode(&payload)?,
+        intended,
+        checker,
+        guard.protected_original(),
+    )?;
     guard.recheck(checked.preview.trade)?;
     Ok(RecoveryCapture {
         raw: checked.raw,
@@ -581,7 +596,12 @@ pub fn check_saved(
     guard: &mut CaptureGuard<'_>,
 ) -> Result<CheckedSaved> {
     let ciphertext = files::read(path, MAX_CIPHERTEXT)?;
-    let mut package = validate(decrypt(&ciphertext, identity)?, intended, checker)?;
+    let mut package = validate(
+        decrypt(&ciphertext, identity)?,
+        intended,
+        checker,
+        guard.protected_original(),
+    )?;
     require(
         &package.preview == approval
             && package.preview.recipient_commitment == recipient_commitment(&identity.to_public()),
@@ -591,14 +611,16 @@ pub fn check_saved(
         package.payload.selection.as_slice() == guard.selection.as_slice()
             && package.payload.signer.as_slice() == guard.signer.as_slice(),
     )?;
+    // One source accessor owns both legacy files and held selected-custody
+    // material. A selected original is real native DATA, never synthetic.
+    let (native, kit, card, synthetic) = guard.native_material()?;
+    require(
+        package.payload.native.as_slice() == native.as_slice()
+            && package.payload.kit.as_slice() == kit.as_slice()
+            && package.payload.card.as_slice() == card.as_slice()
+            && package.payload.synthetic == synthetic,
+    )?;
     if let Some(source) = &guard.original {
-        require(
-            package.payload.native.as_slice() == source.native.as_slice()
-                && package.payload.kit.as_slice()
-                    == files::read(&source.setup.join("original-kit"), MAX_KIT)?.as_slice()
-                && package.payload.card.as_slice()
-                    == files::read(&source.setup.join("recovery-card.json"), MAX_CARD)?.as_slice(),
-        )?;
         if let NativeExpectation::Original { trust, .. } = &intended.native {
             let original = files::read(&source.setup.join("original"), 160)?;
             require(
@@ -607,8 +629,6 @@ pub fn check_saved(
                         == digest(&original),
             )?;
         }
-    } else {
-        require(package.payload.synthetic)?;
     }
     // A guarded older in-memory capture cannot certify a later source change.
     require(
@@ -630,9 +650,35 @@ pub fn import_file(
     latest: &Receipt,
     checker: &OfflineChecker,
 ) -> Result<InactivePackage> {
+    import_file_inner(path, identity, intended, latest, checker, false)
+}
+/// Explicit inactive protected-original checking. The exact S18 caller selects
+/// this stronger tmpfs/isolated-worker boundary; no package bit grants custody.
+pub(crate) fn import_file_protected(
+    path: &Path,
+    identity: &Identity,
+    intended: &IntendedCapture,
+    latest: &Receipt,
+    checker: &OfflineChecker,
+) -> Result<InactivePackage> {
+    import_file_inner(path, identity, intended, latest, checker, true)
+}
+fn import_file_inner(
+    path: &Path,
+    identity: &Identity,
+    intended: &IntendedCapture,
+    latest: &Receipt,
+    checker: &OfflineChecker,
+    protected_original: bool,
+) -> Result<InactivePackage> {
     let ciphertext = files::read(path, MAX_CIPHERTEXT)?;
     require(digest(&ciphertext) == latest.ciphertext_digest)?;
-    let mut package = validate(decrypt(&ciphertext, identity)?, intended, checker)?;
+    let mut package = validate(
+        decrypt(&ciphertext, identity)?,
+        intended,
+        checker,
+        protected_original,
+    )?;
     require(
         package.preview == latest.preview
             && package.preview.recipient_commitment == recipient_commitment(&identity.to_public()),
@@ -667,6 +713,7 @@ fn validate(
     raw: Zeroizing<Vec<u8>>,
     intended: &IntendedCapture,
     checker: &OfflineChecker,
+    protected_original: bool,
 ) -> Result<InactivePackage> {
     let p = wire::decode(&raw)?;
     require(
@@ -745,8 +792,14 @@ fn validate(
             require(pin.path == original.external.signer_key_path)?;
             let scratch = files::Scratch::new(&checker.workspace)?;
             let kit = scratch.path.join("original-kit");
-            files::publish_new(&kit, &p.kit)?;
-            SoftwareRecoveryKitV1::self_check_expected(
+            let check = if protected_original {
+                files::publish_tmpfs_new(&kit, &p.kit)?;
+                SoftwareRecoveryKitV1::self_check_expected_protected
+            } else {
+                files::publish_new(&kit, &p.kit)?;
+                SoftwareRecoveryKitV1::self_check_expected
+            };
+            check(
                 &KitCheckRequest {
                     trust: trust.clone(),
                     factor: RecoveryFactor::SoftwareRecoveryKitV1,

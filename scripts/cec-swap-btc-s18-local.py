@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 
 C = Path(__file__).resolve().parents[1]
-ROOT = C / '.local/CEC-SWAPS/S18-P2/r1'
+ROOT = C / '.local/CEC-SWAPS/S18-P2/r2'
 PORT = 19587
 WALLET = 's18-p2-fixture'
 PREFLIGHT_SCHEMA = 'cec-swaps-s18-core-preflight-v1'

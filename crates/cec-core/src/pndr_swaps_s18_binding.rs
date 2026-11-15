@@ -5,7 +5,7 @@ pub use pndr_p6_binding::{Binding, Owner, Worker};
 use serde_json::Value;
 use std::{collections::BTreeSet, path::Path};
 pub const RUN_ROOT: &str = ROOTS[0];
-pub const RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S18-P2/r1/restored/bob";
+pub const RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S18-P2/r2/restored/bob";
 pub const PROFILE: &str = "cec-swaps-s18-local-v1";
 pub const AUTHORIZATION_SCHEMA: &str = "cec-swaps-s18-local-network-authorization-v1";
 pub const ROLES: [&str; 8] = crate::pndr_swaps_s07_binding::ROLES;
@@ -99,7 +99,8 @@ mod tests {
         for root in [
             format!("{RUN_ROOT}/."),
             format!("{RUN_ROOT}/"),
-            RUN_ROOT.replace("/r1", "/r2"),
+            RUN_ROOT.replace("/r2", "/r1"),
+            RUN_ROOT.replace("/r2", "/r3"),
             crate::pndr_swaps_s07_binding::RUN_ROOT.into(),
             crate::pndr_swaps_s08_binding::RUN_ROOT.into(),
         ] {

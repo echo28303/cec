@@ -19,6 +19,56 @@ spec.loader.exec_module(isolation)
 
 
 class RecoveryViewChecks(unittest.TestCase):
+    def continuation_fixture(self, root):
+        isolation.directory(root / 'recovery-view/public-root')
+        records = {
+            'original-owner-offline.json': dict(schema='cec-swaps-s18-device-loss-v1', root=str(root)),
+            'recovery-view/prepared.json': dict(schema='cec-swaps-s18-recovery-view-v1',
+                root=str(root), public_root=str(root / 'recovery-view/public-root')),
+        }
+        selection = dict(schema='cec-swaps-s18-recovery-continuation-v1', sequence=5,
+            stage='captured-inactive-recovery', root=str(root))
+        for (relative, value), field in zip(records.items(),
+                ('original_owner_offline_sha256', 'recovery_view_prepared_sha256')):
+            raw = json.dumps(value).encode()
+            (root / relative).write_bytes(raw)
+            selection[field] = hashlib.sha256(raw).hexdigest()
+        return selection
+
+    def test_exact_fifth_recovery_view_preserves_old_view_and_no_clobber(self):
+        with tempfile.TemporaryDirectory(prefix='s18-view-selector-') as temporary:
+            root = Path(temporary)
+            selection = self.continuation_fixture(root)
+            original = (root / 'recovery-view/prepared.json').read_bytes()
+            with patch.object(isolation, 'ROOT', root):
+                self.assertEqual(isolation.selected_view_directory(root), root / 'recovery-view')
+                selected = isolation.selected_view_directory(root, selection)
+                self.assertEqual(selected, root / 'recovery-view-primary-05')
+                self.assertFalse(selected.exists())
+                isolation.directory(selected)
+                (selected / 'retained').write_bytes(b'keep')
+                with patch.object(isolation, 'namespace_context', return_value=({}, False)):
+                    for choice in (None, selection):
+                        with self.assertRaisesRegex(RuntimeError, 'S18_VIEW_NEVER_REPLACE_RETAINED_VIEW'):
+                            isolation.RecoveryView(root, continuation_selection=choice)
+            self.assertEqual((root / 'recovery-view/prepared.json').read_bytes(), original)
+            self.assertEqual((selected / 'retained').read_bytes(), b'keep')
+
+    def test_recovery_view_continuation_refuses_other_scope_or_changed_public_pin(self):
+        with tempfile.TemporaryDirectory(prefix='s18-view-refusals-') as temporary:
+            root = Path(temporary)
+            selection = self.continuation_fixture(root)
+            with patch.object(isolation, 'ROOT', root):
+                for field, value in (('sequence', 4), ('sequence', True),
+                        ('stage', 'funded-resume'), ('schema', 'other'), ('root', str(root / 'other')),
+                        ('original_owner_offline_sha256', '0' * 64),
+                        ('recovery_view_prepared_sha256', 'A' * 64)):
+                    with self.subTest(field=field, value=value), self.assertRaises(RuntimeError):
+                        isolation.selected_view_directory(root, {**selection, field: value})
+                (root / 'recovery-view/prepared.json').write_bytes(b'changed')
+                with self.assertRaisesRegex(RuntimeError, 'S18_VIEW_CONTINUATION_RECORD_CHANGED'):
+                    isolation.selected_view_directory(root, selection)
+
     def test_shared_s18_clock_uses_in_place_updates(self):
         selected = importlib.util.spec_from_file_location('s18_shared_clock', Path(__file__).with_name('nam-payments.py'))
         shared = importlib.util.module_from_spec(selected)

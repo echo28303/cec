@@ -303,9 +303,9 @@ pub const SWAPS_S05_ROOTS: [&str; 1] =
 /// One fresh S06 ETH pair; no old retry or supplement is admitted.
 pub const SWAPS_S06_ROOTS: [&str; 1] =
     ["/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S06/r3"];
-/// One fresh S07 Bitcoin pair; no retry or preflight ladder.
+/// One statically selected S18 attempt; other granted roots are not admitted.
 pub const SWAPS_S18_ROOTS: [&str; 1] =
-    ["/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S18-P2/r1"];
+    ["/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S18-P2/r2"];
 pub const SWAPS_S09_ROOTS: [&str; 1] =
     ["/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S09-P2/r1"];
 pub const SWAPS_S07_ROOTS: [&str; 1] =
@@ -2158,9 +2158,12 @@ mod tests {
             ] {
                 assert!(s28_endpoint_root(&run.join(tail)).is_err(), "{tail}");
             }
-            assert!(
-                s28_endpoint_root(&run.with_file_name("r2").join("validator3/c.sock")).is_err()
-            );
+            for unselected in ["r1", "r3"] {
+                assert!(
+                    s28_endpoint_root(&run.with_file_name(unselected).join("validator3/c.sock"))
+                        .is_err()
+                );
+            }
         }
         for predecessor in SWAPS_S09_ROOTS {
             assert!(

@@ -669,6 +669,129 @@ fn setup_inputs(raw: &[u8], owners: &[Owner]) -> Result<Zeroizing<Vec<u8>>> {
     Ok(inputs)
 }
 
+fn s18_bootstrap_bind(mounted: &File, exported: &File) -> Result<()> {
+    use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+    let a = mounted.metadata().map_err(|_| Error::Denied)?;
+    let b = exported.metadata().map_err(|_| Error::Denied)?;
+    l::need(a.is_dir() && b.is_dir() && a.dev() == b.dev() && a.ino() == b.ino())?;
+    for file in [mounted, exported] {
+        let metadata = file.metadata().map_err(|_| Error::Denied)?;
+        l::need(metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o7777 == 0o700)?;
+        let mut filesystem: libc::statfs = unsafe { std::mem::zeroed() };
+        l::need(
+            unsafe { libc::fstatfs(file.as_raw_fd(), &mut filesystem) } == 0
+                && filesystem.f_type == libc::TMPFS_MAGIC,
+        )?;
+    }
+    Ok(())
+}
+
+fn s18_existing_file(path: &Path, maximum: u64, exact: Option<u64>) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    pndr_mailbox::private_root(path.parent().ok_or(Error::Denied)?)?;
+    let metadata = std::fs::symlink_metadata(path).map_err(|_| Error::Denied)?;
+    l::need(
+        metadata.is_file()
+            && metadata.uid() == unsafe { libc::geteuid() }
+            && metadata.mode() & 0o7777 == 0o600
+            && metadata.nlink() == 1
+            && metadata.len() <= maximum
+            && exact.is_none_or(|size| metadata.len() == size),
+    )
+}
+
+fn s18_existing_provider_layout(root: &Path, locators: &[p::Id; 4]) -> Result<()> {
+    for seed in [
+        "service-a",
+        "service-b",
+        "domain-a",
+        "domain-b",
+        "session-a",
+        "session-b",
+        "session-c",
+        "session-validator3",
+    ] {
+        s18_existing_file(&root.join(seed), 32, Some(32))?;
+    }
+    s18_existing_file(&root.join("funding-origin"), 8, Some(8))?;
+    for name in ["p", "q", "r", "validator3"] {
+        let endpoint = root.join(name);
+        pndr_mailbox::private_root(&endpoint)?;
+        for name in ["send", "recv", "own-recv", "routes"] {
+            pndr_mailbox::private_root(&endpoint.join(name))?;
+        }
+        for name in [
+            "archive-worker-pin",
+            "enrollment",
+            "own-receive-enrollment",
+            "writer-context",
+            "sender-original",
+            "recipient-original",
+            "own-receive-original",
+            "original-recovery-kit",
+            "original-kit-binding",
+            "bootstrap-ready",
+        ] {
+            s18_existing_file(&endpoint.join(name), 16384, None)?;
+        }
+        for role in ["sa", "sb", "ra", "rb"] {
+            let domain = endpoint.join(role);
+            pndr_mailbox::private_root(&domain)?;
+            s18_existing_file(&domain.join("config"), 16384, None)?;
+            s18_existing_file(&domain.join("seed"), 32, Some(32))?;
+            pndr_mailbox::private_root(&domain.join("db"))?;
+        }
+        for locator in locators {
+            let route = endpoint.join("routes").join(hex_id(locator));
+            pndr_mailbox::private_root(&route.join("recv"))?;
+            s18_existing_file(&route.join("enrollment"), 16384, None)?;
+        }
+    }
+    Ok(())
+}
+
+fn s18_retained_setup(raw: &[u8], retained: &[u8], inputs: &[u8], digest: &[u8]) -> Result<()> {
+    l::need(raw == retained && digest == p::hash(inputs, &Metrics::default()))
+}
+
+fn s18_provider_bootstrap_after_loss(root: &Path, raw: &[u8], owners: &[Owner]) -> Result<bool> {
+    l::need(l::is_swaps_s18_root(root) && owners.len() == 4)?;
+    match std::fs::symlink_metadata(root.join("original-owner-offline.json")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err(Error::Denied),
+        Ok(_) => s18_existing_file(&root.join("original-owner-offline.json"), 65536, None)?,
+    }
+    // Provider provisioning has its own pre-loss export. The original plan's
+    // /w paths must name that SAME private tmpfs bind, never source financial
+    // custody or not-yet-created destination original-inputs. This is startup
+    // DATA only; takeover/rebind retain their existing recovered-owner route.
+    let exported = pndr_mailbox::private_root(&root.join("service-inputs/w"))?;
+    let mounted = pndr_mailbox::private_root(&root.join("w"))?;
+    s18_bootstrap_bind(&mounted, &exported)?;
+    for name in ["p", "q", "r", "validator3"] {
+        let owner = root.join("w").join(name);
+        pndr_mailbox::private_root(&owner)?;
+        match std::fs::symlink_metadata(owner.join("account")) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            _ => return Err(Error::Denied),
+        }
+    }
+    s18_retained_setup(
+        raw,
+        &l::read(&root.join("provider-setup-plan"), 16384)?,
+        &setup_inputs(raw, owners)?,
+        &l::read(&root.join("provider-setup-inputs"), 32)?,
+    )?;
+    let mut locators = [[0; 32]; 4];
+    for (locator, owner) in locators.iter_mut().zip(owners) {
+        *locator = p::hash(&l::read(&owner.receive, 65536)?, &Metrics::default());
+    }
+    // The generic producer may create a fresh seed/domain/work directory when
+    // absent. A stopped after-loss restart may only reopen its complete cut.
+    s18_existing_provider_layout(root, &locators)?;
+    Ok(true)
+}
+
 struct Plan {
     root: PathBuf,
     clock: PathBuf,
@@ -681,6 +804,12 @@ impl Plan {
         Self::parse_selected(raw, false)
     }
     fn parse_selected(raw: &[u8], swaps_s18: bool) -> Result<Self> {
+        Self::parse_selected_context(raw, swaps_s18, false)
+    }
+    fn parse_provider_selected(raw: &[u8], swaps_s18: bool) -> Result<Self> {
+        Self::parse_selected_context(raw, swaps_s18, true)
+    }
+    fn parse_selected_context(raw: &[u8], swaps_s18: bool, provider_startup: bool) -> Result<Self> {
         let mut r = l::Cursor::new(raw);
         r.tag(if swaps_s18 { SWAPS_S18_TAG } else { TAG })?;
         l::need(r.byte()? == 1)?;
@@ -764,7 +893,11 @@ impl Plan {
             let actual = p::hash(&setup_inputs(raw, &owners)?, &Metrics::default());
             l::need(l::read(&root.join("provider-setup-inputs"), 32)?.as_slice() == actual)?;
         }
-        if let Some((index, _, _, _)) = same_pair_owner(&root)
+        let s18_bootstrap = provider_startup
+            && swaps_s18
+            && s18_provider_bootstrap_after_loss(&root, raw, &owners)?;
+        if !s18_bootstrap
+            && let Some((index, _, _, _)) = same_pair_owner(&root)
             && let Some(imported) = recovery_imported_owner(&root, &owners[index])?
         {
             owners[index] = imported;
@@ -2544,7 +2677,7 @@ fn run_at_selected(raw: &[u8], swaps_s18: bool) -> Result<()> {
     if raw.get(TAG.len()) == Some(&2) {
         return startup("PROVIDER_CHILD", || provider(raw));
     }
-    let plan = startup("PLAN", || Plan::parse_selected(raw, swaps_s18))?;
+    let plan = startup("PLAN", || Plan::parse_provider_selected(raw, swaps_s18))?;
     if l::is_dpos_original_operator_root(&plan.root) {
         return run_original_operator(raw, &plan);
     }
@@ -3098,6 +3231,187 @@ fn run_at_selected(raw: &[u8], swaps_s18: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct S18BootstrapScratch(PathBuf);
+    impl S18BootstrapScratch {
+        fn new(parent: &Path) -> Self {
+            use std::os::unix::fs::DirBuilderExt;
+            let path = parent.join(format!(
+                ".cec-s18-provider-bootstrap-{}",
+                hex_id(&l::random().unwrap())
+            ));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&path)
+                .unwrap();
+            Self(path)
+        }
+        fn directory(&self, relative: &str) {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(self.0.join(relative))
+                .unwrap();
+        }
+        fn file(&self, relative: &str, bytes: &[u8]) {
+            use std::io::Write;
+            let path = self.0.join(relative);
+            self.directory(
+                path.parent()
+                    .unwrap()
+                    .strip_prefix(&self.0)
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+            );
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .unwrap();
+            file.write_all(bytes).unwrap();
+        }
+    }
+    impl Drop for S18BootstrapScratch {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn swaps_s18_after_loss_bootstrap_requires_same_private_tmpfs_bind() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let tmpfs = S18BootstrapScratch::new(Path::new("/dev/shm"));
+        tmpfs.directory("exported");
+        tmpfs.directory("crossed");
+        let exported = pndr_mailbox::private_root(&tmpfs.0.join("exported")).unwrap();
+        let same = pndr_mailbox::private_root(&tmpfs.0.join("exported")).unwrap();
+        let crossed = pndr_mailbox::private_root(&tmpfs.0.join("crossed")).unwrap();
+        assert!(s18_bootstrap_bind(&same, &exported).is_ok());
+        assert_eq!(s18_bootstrap_bind(&crossed, &exported), Err(Error::Invalid));
+        std::fs::set_permissions(
+            tmpfs.0.join("exported"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        assert_eq!(s18_bootstrap_bind(&same, &exported), Err(Error::Invalid));
+        std::fs::set_permissions(
+            tmpfs.0.join("exported"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        symlink(tmpfs.0.join("exported"), tmpfs.0.join("alias")).unwrap();
+        assert!(pndr_mailbox::private_root(&tmpfs.0.join("alias")).is_err());
+        // This checkout's ordinary filesystem cannot substitute for tmpfs.
+        // Neither scratch directory names a retained run or provider namespace.
+        let disk = S18BootstrapScratch::new(Path::new(env!("CARGO_MANIFEST_DIR")));
+        let file = pndr_mailbox::private_root(&disk.0).unwrap();
+        assert_eq!(s18_bootstrap_bind(&file, &file), Err(Error::Invalid));
+    }
+
+    #[test]
+    fn swaps_s18_after_loss_layout_refuses_missing_seed_domain_or_history() {
+        let scratch = S18BootstrapScratch::new(Path::new("/dev/shm"));
+        for seed in [
+            "service-a",
+            "service-b",
+            "domain-a",
+            "domain-b",
+            "session-a",
+            "session-b",
+            "session-c",
+            "session-validator3",
+        ] {
+            scratch.file(seed, &[1; 32]);
+        }
+        scratch.file("funding-origin", &[1; 8]);
+        let locators = [[1; 32], [2; 32], [3; 32], [4; 32]];
+        // These inert bytes demonstrate only stopped-file completeness. The
+        // normal config/credential/WAL readers still authenticate real state.
+        for owner in ["p", "q", "r", "validator3"] {
+            for work in ["send", "recv", "own-recv", "routes"] {
+                scratch.directory(&format!("{owner}/{work}"));
+            }
+            for name in [
+                "archive-worker-pin",
+                "enrollment",
+                "own-receive-enrollment",
+                "writer-context",
+                "sender-original",
+                "recipient-original",
+                "own-receive-original",
+                "original-recovery-kit",
+                "original-kit-binding",
+                "bootstrap-ready",
+            ] {
+                scratch.file(&format!("{owner}/{name}"), b"inert retained DATA");
+            }
+            for domain in ["sa", "sb", "ra", "rb"] {
+                scratch.file(&format!("{owner}/{domain}/config"), b"inert retained DATA");
+                scratch.file(&format!("{owner}/{domain}/seed"), &[1; 32]);
+                scratch.directory(&format!("{owner}/{domain}/db"));
+            }
+            for locator in locators {
+                let route = format!("{owner}/routes/{}", hex_id(&locator));
+                scratch.directory(&format!("{route}/recv"));
+                scratch.file(&format!("{route}/enrollment"), b"inert retained DATA");
+            }
+        }
+        assert!(s18_existing_provider_layout(&scratch.0, &locators).is_ok());
+        for (name, bytes) in [
+            ("session-validator3".to_owned(), vec![1; 32]),
+            ("q/sb/seed".to_owned(), vec![1; 32]),
+            (
+                format!("r/routes/{}/enrollment", hex_id(&locators[0])),
+                b"inert retained DATA".to_vec(),
+            ),
+        ] {
+            std::fs::remove_file(scratch.0.join(&name)).unwrap();
+            assert_eq!(
+                s18_existing_provider_layout(&scratch.0, &locators),
+                Err(Error::Denied)
+            );
+            assert!(!scratch.0.join(&name).exists());
+            scratch.file(&name, &bytes);
+        }
+        std::fs::remove_dir(scratch.0.join("q/recv")).unwrap();
+        assert_eq!(
+            s18_existing_provider_layout(&scratch.0, &locators),
+            Err(Error::Denied)
+        );
+        assert!(!scratch.0.join("q/recv").exists());
+    }
+
+    #[test]
+    fn swaps_s18_after_loss_bootstrap_requires_original_setup_bytes_and_digest() {
+        let raw = b"original four-owner provider plan";
+        let inputs = b"original plan plus exact protected service export bytes";
+        let digest = p::hash(inputs, &Metrics::default());
+        assert!(s18_retained_setup(raw, raw, inputs, &digest).is_ok());
+        assert_eq!(
+            s18_retained_setup(raw, b"replacement", inputs, &digest),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            s18_retained_setup(raw, raw, b"different bootstrap", &digest),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            s18_retained_setup(raw, raw, inputs, &[0; 32]),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            same_pair_owner(Path::new(l::PRIVATE_SWAPS_S18_ROOTS[0])),
+            Some((1, "q", "w/q", "restored/bob/original-inputs"))
+        );
+        assert_eq!(
+            s18_provider_bootstrap_after_loss(Path::new(l::PRIVATE_SWAPS_S09_ROOTS[0]), &[], &[]),
+            Err(Error::Invalid)
+        );
+    }
+
     #[test]
     fn swaps_s18_setup_has_distinct_magic_and_four_exact_owner_paths() {
         let root = Path::new(l::PRIVATE_SWAPS_S18_ROOTS[0]);

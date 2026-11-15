@@ -370,5 +370,345 @@ class Renewal(unittest.TestCase):
             renewal.uses(self.root)
 
 
+class SameFundedPrimary(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix='cec-s18-primary-')
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name) / 'r2'
+        self.root.mkdir(mode=0o700)
+        self.directory = self.root.parent / 'fresh-attempts'
+        self.directory.mkdir(mode=0o700)
+        self.selections = self.root / 'primary-continuations'
+        self.selections.mkdir(mode=0o700)
+        self.start = 1_000_000_000
+        self.now = self.start + 1_000_000
+        self.patch('ROOT', self.root)
+        timer = patch.object(renewal.time, 'monotonic_ns', side_effect=lambda: self.now)
+        timer.start(); self.addCleanup(timer.stop)
+        self.original = dict(schema='cec-swaps-s18-fresh-attempt-authorization-v1',
+            authority_message=renewal.PRIMARY_MESSAGE, root_parent=str(self.root.parent),
+            attempt_roots=[str(self.root.parent / f'r{n}') for n in range(2, 7)],
+            maximum_attempts=5, budget_seconds=28800, cleanup_reserve_seconds=1800,
+            preserved_root=str(self.root.parent / 'r1'))
+        self.put(self.directory / 'authorization-0001.json', self.original)
+        self.old_pin = self.sha(self.directory / 'authorization-0001.json')
+        self.patch('PRIMARY_ORIGINAL_AUTHORIZATION_SHA256', self.old_pin)
+        self.window = dict(schema='cec-swaps-s18-fresh-window-v1',
+            authorization_sha256=self.old_pin,
+            boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+            started_monotonic_ns=self.start, deadline_monotonic_ns=self.start + renewal.BUDGET_NS,
+            work_deadline_monotonic_ns=self.start + renewal.BUDGET_NS - renewal.CLEANUP_NS,
+            budget_seconds=28800, cleanup_reserve_seconds=1800)
+        self.put(self.directory / 'window-0001.json', self.window)
+        self.parent = dict(self.window, schema='cec-swaps-s18-parent-v1')
+        self.put(self.root / 'controller-parent.json', self.parent)
+        self.put(self.directory / 'use-0001.json',
+            dict(schema='cec-swaps-s18-fresh-attempt-use-v1', ordinal=1, root=str(self.root),
+                 authorization_sha256=self.old_pin, window_sha256=self.sha(self.directory / 'window-0001.json'),
+                 admitted_monotonic_ns=self.now))
+        self.cleanup(1)
+        self.grant = dict(schema='cec-swaps-s18-same-funded-primary-authorization-v1',
+            root=str(self.root), authority_message=renewal.PRIMARY_MESSAGE,
+            allowed_stage='funded-before-source-denial', first_sequence=2, maximum_attempts=5,
+            used_prefix=[1], original_authorization_sha256=self.old_pin,
+            original_parent_sha256=self.sha(self.root / 'controller-parent.json'),
+            native_fund_transaction='11' * 32, bitcoin_fund_transaction='22' * 32,
+            window_sha256=self.sha(self.directory / 'window-0001.json'),
+            first_use_sha256=self.sha(self.directory / 'use-0001.json'),
+            initial_cleanup_sha256=self.sha(self.root / 'cleanup.json'))
+        self.pin_grant()
+
+    def patch(self, name, value):
+        selected = patch.object(renewal, name, value)
+        selected.start(); self.addCleanup(selected.stop)
+
+    put = staticmethod(Renewal.put)
+    sha = staticmethod(Renewal.sha)
+
+    def pin_grant(self):
+        self.put(self.directory / 'primary-0001.json', self.grant)
+        renewal.PRIMARY_AUTHORIZATION_SHA256 = self.sha(self.directory / 'primary-0001.json')
+        if not hasattr(self, 'pin_saved'):
+            self.pin_saved = True
+            self.addCleanup(setattr, renewal, 'PRIMARY_AUTHORIZATION_SHA256',
+                            '0cfce20bf571d722d2c26d4c21e3cbd799b317b6c7fa3dc3444d9e19cbe13c2c')
+
+    def cleanup(self, sequence):
+        path = self.root / ('cleanup.json' if sequence == 1 else f'cleanup-primary-{sequence:02}.json')
+        report = 'retained-services.json' if sequence == 1 else f'retained-services-{sequence}.json'
+        (self.root / report).write_bytes(b'bounded inventory bytes; deliberately not JSON')
+        (self.root / report).chmod(0o600)
+        self.put(path, dict(native_stop_complete=True, owner_stop_errors=[],
+            owned_children=[dict(actual_exit=0, actual_signal=None)], retained_services=report))
+
+    def selection(self, sequence):
+        path = self.selections / f'selection-{sequence}.json'
+        self.put(path, dict(sequence=sequence, original_fund='11' * 32))
+        return path
+
+    def admit(self, sequence):
+        path = self.selection(sequence)
+        return renewal.primary_admit(self.root, path, self.sha(path))
+
+    def test_four_same_primary_uses_share_original_window_and_retained_cuts(self):
+        immutable = {p: p.read_bytes() for p in [self.directory / 'authorization-0001.json',
+            self.directory / 'window-0001.json', self.directory / 'use-0001.json',
+            self.root / 'controller-parent.json']}
+        self.assertEqual(renewal.primary_context(self.root)['sequence'], 2)
+        for sequence in range(2, 6):
+            before = renewal.primary_context(self.root)
+            self.assertEqual(before['sequence'], sequence)
+            self.assertEqual(before['service_retention']['sequence'], 0 if sequence == 2 else sequence - 1)
+            current = self.admit(sequence)
+            self.assertEqual(current['sequence'], sequence)
+            self.assertEqual(current['used_count'], sequence)
+            self.assertEqual(current['previous_cleanup'],
+                'cleanup.json' if sequence == 2 else f'cleanup-primary-{sequence - 1:02}.json')
+            self.cleanup(sequence)
+        with self.assertRaisesRegex(RuntimeError, 'WORK_CUTOFF_OR_LIMIT'):
+            renewal.primary_context(self.root)
+        self.now = self.window['deadline_monotonic_ns'] + 1
+        self.assertEqual(renewal.primary_context(self.root, admission=False)['sequence'], 5)
+        self.assertEqual({p: p.read_bytes() for p in immutable}, immutable)
+        self.assertFalse((self.root / 'continuations').exists())
+
+    def test_authority_parent_window_and_first_use_pins_are_immutable(self):
+        for path in (self.directory / 'primary-0001.json', self.directory / 'authorization-0001.json',
+                     self.directory / 'window-0001.json', self.directory / 'use-0001.json',
+                     self.root / 'controller-parent.json', self.root / 'cleanup.json'):
+            with self.subTest(path=path.name):
+                original = path.read_bytes()
+                path.write_bytes(original + b' ')
+                with self.assertRaises(RuntimeError):
+                    renewal.primary_context(self.root)
+                path.write_bytes(original)
+
+    def test_revised_grant_still_refuses_wrong_scope_stage_limits_and_fund(self):
+        for field, value in [('root', str(self.root.parent / 'r3')), ('first_sequence', 3),
+                             ('maximum_attempts', 6), ('allowed_stage', 'after-loss'),
+                             ('native_fund_transaction', 'x' * 64), ('used_prefix', [1, 2])]:
+            with self.subTest(field=field):
+                old = self.grant[field]
+                self.grant[field] = value; self.pin_grant()
+                with self.assertRaisesRegex(RuntimeError, 'PRIMARY_AUTHORIZATION_CONTEXT'):
+                    renewal.primary_context(self.root)
+                self.grant[field] = old; self.pin_grant()
+
+    def test_unhealthy_cleanup_stale_retention_gap_and_expiry_refuse(self):
+        self.admit(2); self.cleanup(2)
+        path = self.root / 'cleanup-primary-02.json'
+        original = json.loads(path.read_bytes())
+        for field, value in [('native_stop_complete', False), ('owner_stop_errors', ['unfinished']),
+                             ('owned_children', [dict(actual_exit=None, actual_signal=None)]),
+                             ('retained_services', 'retained-services.json')]:
+            with self.subTest(field=field):
+                changed = dict(original, **{field: value}); self.put(path, changed)
+                with self.assertRaises(RuntimeError): renewal.primary_context(self.root)
+        self.put(path, original)
+        pending = self.root / 'retention-pending.json'; pending.write_bytes(b'{}')
+        with self.assertRaisesRegex(RuntimeError, 'PREVIOUS_SIGNERS_STOPPED'):
+            renewal.primary_context(self.root)
+        pending.unlink()
+        use = self.directory / 'use-0002.json'; use.rename(self.directory / 'use-0003.json')
+        with self.assertRaisesRegex(RuntimeError, 'CONTIGUOUS_USES'): renewal.primary_context(self.root)
+        (self.directory / 'use-0003.json').rename(use)
+        self.now = self.window['work_deadline_monotonic_ns']
+        with self.assertRaisesRegex(RuntimeError, 'WORK_CUTOFF_OR_LIMIT'): renewal.primary_context(self.root)
+        self.assertEqual(renewal.primary_context(self.root, admission=False)['sequence'], 2)
+
+    def test_selection_pins_scope_and_bounded_hash_only_inventory(self):
+        path = self.selection(2)
+        with self.assertRaisesRegex(RuntimeError, 'SELECTION_SHA256'):
+            renewal.primary_admit(self.root, path, '00' * 32)
+        outside = self.root / 'selection.json'; self.put(outside, {})
+        with self.assertRaisesRegex(RuntimeError, 'SELECTION_PATH'):
+            renewal.primary_admit(self.root, outside, self.sha(outside))
+        report = self.root / 'retained-services.json'
+        report.write_bytes(b'x' * (2 * 1024 * 1024 + 1))
+        context = renewal.primary_context(self.root)
+        self.assertEqual(context['service_retention']['sha256'], self.sha(report))
+        self.admit(2)
+        path.write_bytes(b'changed selection')
+        with self.assertRaisesRegex(RuntimeError, 'SELECTION_SHA256'):
+            renewal.primary_context(self.root, admission=False)
+
+    def test_retention_metadata_refuses_links_public_modes_and_oversized_report(self):
+        report = self.root / 'retained-services.json'
+        report.chmod(0o644)
+        with self.assertRaisesRegex(RuntimeError, 'PRIVATE_FILE'):
+            renewal.primary_context(self.root)
+        report.chmod(0o600)
+        original = self.root / 'original-inventory'
+        report.rename(original); report.symlink_to(original)
+        with self.assertRaisesRegex(RuntimeError, 'CANONICAL_PATH'):
+            renewal.primary_context(self.root)
+        report.unlink(); original.rename(report)
+        with report.open('wb') as stream:
+            stream.truncate(renewal.PRIMARY_RETENTION_REPORT_BYTES + 1)
+        with self.assertRaisesRegex(RuntimeError, 'PRIVATE_FILE'):
+            renewal.primary_context(self.root)
+
+
+class CapturedRecovery(unittest.TestCase):
+    def setUp(self):
+        self.base = SameFundedPrimary()
+        self.base.setUp()
+        self.addCleanup(self.base.doCleanups)
+        self.root, self.directory = self.base.root, self.base.directory
+        for sequence in range(2, 5):
+            self.base.admit(sequence)
+            self.base.cleanup(sequence)
+        context = renewal.primary_context(self.root)
+        retained = {}
+        names = ['original-owner-offline.json', 'recovery-view/prepared.json',
+                 'cleanup-primary-04.json', 'retained-services-4.json']
+        names += [f'checkpoints/captured-{n}' for n in range(54)]
+        for name in names:
+            path = self.root / name
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if not path.exists():
+                path.write_bytes(b'opaque retained capture DATA')
+                path.chmod(0o600)
+            retained[name] = self.base.sha(path)
+        self.master = self.root / 'restored/master'
+        self.master.mkdir(mode=0o700, parents=True)
+        for n in range(21):
+            path = self.master / f'record-{n}'
+            path.write_bytes(b'encrypted owning record')
+            path.chmod(0o600)
+        inventory = {str(path.relative_to(self.root)): renewal._primary_master_metadata(path)
+                     for path in [self.master, *sorted(self.master.iterdir())]}
+        self.grant = dict(schema='cec-swaps-s18-captured-recovery-authorization-v1',
+            root=str(self.root), authority_message=renewal.PRIMARY_MESSAGE,
+            allowed_stage='captured-inactive-recovery', first_sequence=5, last_sequence=5,
+            maximum_combined_attempts=5,
+            original_authorization_sha256=renewal.PRIMARY_ORIGINAL_AUTHORIZATION_SHA256,
+            primary_authorization_sha256=renewal.PRIMARY_AUTHORIZATION_SHA256,
+            original_parent_sha256=context['authorization']['original_parent_sha256'],
+            window_sha256=context['window_sha256'], used_prefix=context['used_prefix'],
+            previous_cleanup=context['previous_cleanup'],
+            previous_cleanup_sha256=context['previous_cleanup_sha256'],
+            service_retention=context['service_retention'],
+            native_fund_transaction=context['authorization']['native_fund_transaction'],
+            bitcoin_fund_transaction=context['authorization']['bitcoin_fund_transaction'],
+            original_owner_offline_sha256=retained['original-owner-offline.json'],
+            recovery_view_prepared_sha256=retained['recovery-view/prepared.json'],
+            retained_files_sha256=retained, restored_master_inventory=inventory,
+            recorded_monotonic_ns=self.base.now,
+            constraints={name: True for name in ('no_catalog_recover_redispatch',
+                'no_credential_replacement', 'no_deadline_reset', 'no_fund_redispatch',
+                'no_history_reset', 'no_recapture', 'no_reimport', 'no_source_bob_open',
+                'no_terms_fee_or_clock_changes', 'reconcile_original_native_restore_through_owning_api',
+                'reopen_original_catalog_through_owning_api')})
+        previous = self.directory / 'primary-0002.json'
+        self.base.put(previous, self.grant)
+        self.base.patch('PREVIOUS_RECOVERY_AUTHORIZATION_SHA256', self.base.sha(previous))
+        self.grant = json.loads(json.dumps(self.grant))
+        del self.grant['constraints']['no_source_bob_open']
+        self.grant['constraints'].update(no_source_bob_financial_actor_open=True,
+            bounded_stale_source_refusal_only_after_real_fence=True)
+        self.grant.update(previous_recovery_authorization_sha256=renewal.PREVIOUS_RECOVERY_AUTHORIZATION_SHA256,
+            scope_correction=renewal.RECOVERY_SCOPE_CORRECTION,
+            recorded_monotonic_ns=self.base.now + 1)
+        self.original_recovery_pin = renewal.RECOVERY_AUTHORIZATION_SHA256
+        self.addCleanup(setattr, renewal, 'RECOVERY_AUTHORIZATION_SHA256', self.original_recovery_pin)
+        self.pin_grant()
+
+    def pin_grant(self):
+        path = self.directory / 'primary-0003.json'
+        self.base.put(path, self.grant)
+        renewal.RECOVERY_AUTHORIZATION_SHA256 = self.base.sha(path)
+
+    def selection(self, **fields):
+        path = self.base.selections / 'recovery-selection-5.json'
+        value = dict(schema='cec-swaps-s18-recovery-continuation-v1', sequence=5,
+            root=str(self.root), stage='captured-inactive-recovery',
+            recovery_authorization_sha256=renewal.RECOVERY_AUTHORIZATION_SHA256)
+        self.base.put(path, dict(value, **fields))
+        return path
+
+    def test_final_use_preserves_old_grants_and_allows_owning_activation_changes(self):
+        originals = {path: path.read_bytes() for path in
+            [self.directory / 'authorization-0001.json', self.directory / 'primary-0001.json',
+             self.directory / 'primary-0002.json',
+             self.directory / 'window-0001.json', *sorted(self.directory.glob('use-*.json'))]}
+        original_open = renewal.os.open
+        def without_master_body(path, *args, **kwargs):
+            self.assertFalse(Path(path).is_relative_to(self.master), 'master body must not be opened')
+            return original_open(path, *args, **kwargs)
+        with patch.object(renewal.os, 'open', side_effect=without_master_body):
+            context = renewal.recovery_context(self.root)
+        self.assertEqual(context['sequence'], 5)
+        self.assertEqual(context['service_retention']['sequence'], 4)
+        selection = self.selection()
+        current = renewal.primary_admit(self.root, selection, self.base.sha(selection))
+        self.assertEqual(current['sequence'], 5)
+        used = json.loads((self.directory / 'use-0005.json').read_bytes())
+        self.assertEqual(used['stage'], 'captured-inactive-recovery')
+        self.assertEqual(used['recovery_authorization_sha256'], renewal.RECOVERY_AUTHORIZATION_SHA256)
+        (self.master / 'record-0').write_bytes(b'owning activation advanced encrypted progress')
+        self.base.now = self.base.window['deadline_monotonic_ns'] + 1
+        with patch.object(renewal, '_primary_master_metadata', side_effect=AssertionError('no final lstat audit')):
+            self.assertEqual(renewal.recovery_context(self.root, admission=False)['sequence'], 5)
+        with self.assertRaisesRegex(RuntimeError, 'WORK_CUTOFF_OR_LIMIT'):
+            renewal.recovery_context(self.root)
+        self.assertEqual({path: path.read_bytes() for path in originals}, originals)
+
+    def test_changed_pins_prior_cleanup_capture_and_master_refuse_admission(self):
+        paths = [self.directory / 'primary-0003.json', self.directory / 'primary-0002.json',
+            self.directory / 'primary-0001.json',
+            self.directory / 'authorization-0001.json', self.directory / 'window-0001.json',
+            self.directory / 'use-0002.json', self.root / 'cleanup-primary-04.json',
+            self.root / 'retained-services-4.json', self.root / 'checkpoints/captured-0']
+        for path in paths:
+            with self.subTest(path=path.name):
+                original = path.read_bytes(); path.write_bytes(original + b' ')
+                with self.assertRaises(RuntimeError): renewal.recovery_context(self.root)
+                path.write_bytes(original)
+        with self.assertRaisesRegex(RuntimeError, 'STOPPED_MASTER_METADATA'):
+            # Restoring file contents cannot restore ctime: the next owning
+            # metadata snapshot must still reject this changed stopped master.
+            (self.master / 'record-0').write_bytes(b'changed')
+            renewal.recovery_context(self.root)
+        self.assertFalse((self.directory / 'use-0005.json').exists())
+
+    def test_recovery_scope_and_original_effect_constraints_remain_exact(self):
+        for field, value in [('first_sequence', 4), ('last_sequence', 6),
+                ('maximum_combined_attempts', 6), ('native_fund_transaction', '33' * 32),
+                ('allowed_stage', 'fresh-recovery'), ('used_prefix', {})]:
+            with self.subTest(field=field):
+                old = self.grant[field]; self.grant[field] = value; self.pin_grant()
+                with self.assertRaises(RuntimeError):
+                    renewal.recovery_context(self.root)
+                self.grant[field] = old; self.pin_grant()
+        for field in ('no_source_bob_financial_actor_open',
+                      'bounded_stale_source_refusal_only_after_real_fence', 'no_catalog_recover_redispatch'):
+            with self.subTest(constraint=field):
+                self.grant['constraints'][field] = False; self.pin_grant()
+                with self.assertRaisesRegex(RuntimeError, 'RECOVERY_CONSTRAINTS'):
+                    renewal.recovery_context(self.root)
+                self.grant['constraints'][field] = True; self.pin_grant()
+
+    def test_recovery_selection_binding_and_exact_master_path(self):
+        for fields in ({'sequence': 4}, {'stage': 'funded-before-source-denial'},
+                       {'recovery_authorization_sha256': '00' * 32}):
+            selection = self.selection(**fields)
+            with self.assertRaisesRegex(RuntimeError, 'RECOVERY_SELECTION_BINDING'):
+                renewal.primary_admit(self.root, selection, self.base.sha(selection))
+        inventory = self.grant['restored_master_inventory']
+        inventory['controller-parent.json'] = inventory.pop('restored/master/record-0')
+        self.pin_grant()
+        with self.assertRaisesRegex(RuntimeError, 'SCOPE_CORRECTION_CONTEXT'):
+            renewal.recovery_context(self.root)
+        self.assertFalse((self.directory / 'use-0005.json').exists())
+
+    def test_owner_metadata_normalizes_exact_kernel_map(self):
+        selected = self.root / 'uid-map'
+        selected.write_text('         0       1000          1\n')
+        self.assertEqual(renewal._primary_mapped_id(0, selected), 1000)
+        with self.assertRaisesRegex(RuntimeError, 'OWNER_MAP'):
+            renewal._primary_mapped_id(1, selected)
+
+
 if __name__ == '__main__':
     unittest.main()

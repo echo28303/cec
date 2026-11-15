@@ -13,7 +13,7 @@ import stat
 import sys
 
 C = Path(__file__).resolve().parents[1]
-ROOT = C / '.local/CEC-SWAPS/S18-P2/r1'
+ROOT = C / '.local/CEC-SWAPS/S18-P2/r2'
 DENIED = ('w/p', 'w/q', 'w/r', 'w/validator3', 'fixture-inputs', 'service-inputs',
           'core/actors', 'identities.json', 'trade.json', 'requests', 'results')
 PUBLIC_FILES = ('runtime.json', 'controller-parent.json', 'original-owner-offline.json', 'clock',
@@ -86,16 +86,51 @@ def namespace_context():
     return context, same_userns
 
 
+def selected_view_directory(root, continuation_selection=None):
+    if continuation_selection is None:
+        return root / 'recovery-view'
+    selection = continuation_selection
+    need(root == ROOT and type(selection) is dict
+         and selection.get('schema') == 'cec-swaps-s18-recovery-continuation-v1'
+         and type(selection.get('sequence')) is int and selection['sequence'] == 5
+         and selection.get('stage') == 'captured-inactive-recovery'
+         and selection.get('root') == str(root), 'S18_VIEW_EXACT_RECOVERY_CONTINUATION')
+    # Only public, independently pinned records select the new view. The old
+    # view and its inactive-import outputs remain in place; none are copied.
+    for relative, field, schema in (
+            ('original-owner-offline.json', 'original_owner_offline_sha256',
+             'cec-swaps-s18-device-loss-v1'),
+            ('recovery-view/prepared.json', 'recovery_view_prepared_sha256',
+             'cec-swaps-s18-recovery-view-v1')):
+        expected = selection.get(field)
+        need(type(expected) is str and re.fullmatch(r'[0-9a-f]{64}', expected) is not None,
+             'S18_VIEW_CONTINUATION_DIGEST')
+        path = root / relative
+        info = checked(path, 'file')
+        need(0 < info.st_size <= 65536, 'S18_VIEW_CONTINUATION_RECORD_BOUND')
+        raw = path.read_bytes()
+        need(len(raw) == info.st_size and hashlib.sha256(raw).hexdigest() == expected,
+             'S18_VIEW_CONTINUATION_RECORD_CHANGED')
+        value = json.loads(raw)
+        need(type(value) is dict and value.get('schema') == schema
+             and value.get('root') == str(root), 'S18_VIEW_CONTINUATION_RECORD_SCOPE')
+        if field == 'recovery_view_prepared_sha256':
+            need(value.get('public_root') == str(root / 'recovery-view/public-root'),
+                 'S18_VIEW_ORIGINAL_PUBLIC_ROOT')
+    return root / 'recovery-view-primary-05'
+
+
 class RecoveryView:
-    def __init__(self, root: Path, execution_namespace=None):
+    def __init__(self, root: Path, execution_namespace=None, continuation_selection=None):
         checked(root, 'directory')
+        selected_directory = selected_view_directory(root, continuation_selection)
         self.namespace, self.same_userns = namespace_context()
         self.execution_namespace = execution_namespace
         if execution_namespace is not None:
             execution_namespace.check()
             need(self.same_userns, 'S18_VIEW_SHARED_NAMESPACE_CONTROLLER')
         self.root = root
-        self.directory = root / 'recovery-view'
+        self.directory = selected_directory
         need(not os.path.lexists(self.directory), 'S18_VIEW_NEVER_REPLACE_RETAINED_VIEW')
         directory(self.directory)
         self.public_root = self.directory / 'public-root'
@@ -248,10 +283,10 @@ class RecoveryView:
         return self.cleanup_report
 
 
-def prepare(root, execution_namespace=None):
+def prepare(root, execution_namespace=None, continuation_selection=None):
     root = Path(root)
     need(root == ROOT, 'S18_VIEW_EXACT_ROOT')
-    return RecoveryView(root, execution_namespace)
+    return RecoveryView(root, execution_namespace, continuation_selection)
 
 
 def exec_guest(root, argv):
