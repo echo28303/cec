@@ -82,6 +82,7 @@ mod local_vault;
 mod nam_payments_checks;
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
 mod nam_payments_native;
+pub mod native_amounts;
 #[cfg(feature = "wallet-accounts-candidate")]
 pub mod native_catalog;
 pub mod native_chain_trust;

@@ -1,0 +1,541 @@
+{
+  "schema": "cec-w11-w15-s01-reference-vectors-v1",
+  "scope": "Independent integer-based expected values, NOT executed CEC tests or balances. Test all values as u128 DATA; apply existing note/fee limits separately.",
+  "positive": [
+    {
+      "atoms": "0",
+      "precision": 0,
+      "display": "0",
+      "copy": "0"
+    },
+    {
+      "atoms": "1",
+      "precision": 0,
+      "display": "1",
+      "copy": "1"
+    },
+    {
+      "atoms": "10",
+      "precision": 0,
+      "display": "10",
+      "copy": "10"
+    },
+    {
+      "atoms": "1000",
+      "precision": 0,
+      "display": "1,000",
+      "copy": "1000"
+    },
+    {
+      "atoms": "123450",
+      "precision": 0,
+      "display": "123,450",
+      "copy": "123450"
+    },
+    {
+      "atoms": "1000000001",
+      "precision": 0,
+      "display": "1,000,000,001",
+      "copy": "1000000001"
+    },
+    {
+      "atoms": "9007199254740993",
+      "precision": 0,
+      "display": "9,007,199,254,740,993",
+      "copy": "9007199254740993"
+    },
+    {
+      "atoms": "18446744073709551615",
+      "precision": 0,
+      "display": "18,446,744,073,709,551,615",
+      "copy": "18446744073709551615"
+    },
+    {
+      "atoms": "18446744073709551616",
+      "precision": 0,
+      "display": "18,446,744,073,709,551,616",
+      "copy": "18446744073709551616"
+    },
+    {
+      "atoms": "340282366920938463463374607431768211455",
+      "precision": 0,
+      "display": "340,282,366,920,938,463,463,374,607,431,768,211,455",
+      "copy": "340282366920938463463374607431768211455"
+    },
+    {
+      "atoms": "0",
+      "precision": 1,
+      "display": "0",
+      "copy": "0"
+    },
+    {
+      "atoms": "1",
+      "precision": 1,
+      "display": "0.1",
+      "copy": "0.1"
+    },
+    {
+      "atoms": "10",
+      "precision": 1,
+      "display": "1",
+      "copy": "1"
+    },
+    {
+      "atoms": "1000",
+      "precision": 1,
+      "display": "100",
+      "copy": "100"
+    },
+    {
+      "atoms": "123450",
+      "precision": 1,
+      "display": "12,345",
+      "copy": "12345"
+    },
+    {
+      "atoms": "1000000001",
+      "precision": 1,
+      "display": "100,000,000.1",
+      "copy": "100000000.1"
+    },
+    {
+      "atoms": "9007199254740993",
+      "precision": 1,
+      "display": "900,719,925,474,099.3",
+      "copy": "900719925474099.3"
+    },
+    {
+      "atoms": "18446744073709551615",
+      "precision": 1,
+      "display": "1,844,674,407,370,955,161.5",
+      "copy": "1844674407370955161.5"
+    },
+    {
+      "atoms": "18446744073709551616",
+      "precision": 1,
+      "display": "1,844,674,407,370,955,161.6",
+      "copy": "1844674407370955161.6"
+    },
+    {
+      "atoms": "340282366920938463463374607431768211455",
+      "precision": 1,
+      "display": "34,028,236,692,093,846,346,337,460,743,176,821,145.5",
+      "copy": "34028236692093846346337460743176821145.5"
+    },
+    {
+      "atoms": "0",
+      "precision": 2,
+      "display": "0",
+      "copy": "0"
+    },
+    {
+      "atoms": "1",
+      "precision": 2,
+      "display": "0.01",
+      "copy": "0.01"
+    },
+    {
+      "atoms": "10",
+      "precision": 2,
+      "display": "0.1",
+      "copy": "0.1"
+    },
+    {
+      "atoms": "100",
+      "precision": 2,
+      "display": "1",
+      "copy": "1"
+    },
+    {
+      "atoms": "1000",
+      "precision": 2,
+      "display": "10",
+      "copy": "10"
+    },
+    {
+      "atoms": "123450",
+      "precision": 2,
+      "display": "1,234.5",
+      "copy": "1234.5"
+    },
+    {
+      "atoms": "1000000001",
+      "precision": 2,
+      "display": "10,000,000.01",
+      "copy": "10000000.01"
+    },
+    {
+      "atoms": "9007199254740993",
+      "precision": 2,
+      "display": "90,071,992,547,409.93",
+      "copy": "90071992547409.93"
+    },
+    {
+      "atoms": "18446744073709551615",
+      "precision": 2,
+      "display": "184,467,440,737,095,516.15",
+      "copy": "184467440737095516.15"
+    },
+    {
+      "atoms": "18446744073709551616",
+      "precision": 2,
+      "display": "184,467,440,737,095,516.16",
+      "copy": "184467440737095516.16"
+    },
+    {
+      "atoms": "340282366920938463463374607431768211455",
+      "precision": 2,
+      "display": "3,402,823,669,209,384,634,633,746,074,317,682,114.55",
+      "copy": "3402823669209384634633746074317682114.55"
+    },
+    {
+      "atoms": "1",
+      "precision": 3,
+      "display": "0.001",
+      "copy": "0.001"
+    },
+    {
+      "atoms": "1000",
+      "precision": 3,
+      "display": "1",
+      "copy": "1"
+    },
+    {
+      "atoms": "0",
+      "precision": 4,
+      "display": "0",
+      "copy": "0"
+    },
+    {
+      "atoms": "1",
+      "precision": 4,
+      "display": "0.0001",
+      "copy": "0.0001"
+    },
+    {
+      "atoms": "10",
+      "precision": 4,
+      "display": "0.001",
+      "copy": "0.001"
+    },
+    {
+      "atoms": "1000",
+      "precision": 4,
+      "display": "0.1",
+      "copy": "0.1"
+    },
+    {
+      "atoms": "10000",
+      "precision": 4,
+      "display": "1",
+      "copy": "1"
+    },
+    {
+      "atoms": "123450",
+      "precision": 4,
+      "display": "12.345",
+      "copy": "12.345"
+    },
+    {
+      "atoms": "1000000001",
+      "precision": 4,
+      "display": "100,000.0001",
+      "copy": "100000.0001"
+    },
+    {
+      "atoms": "9007199254740993",
+      "precision": 4,
+      "display": "900,719,925,474.0993",
+      "copy": "900719925474.0993"
+    },
+    {
+      "atoms": "18446744073709551615",
+      "precision": 4,
+      "display": "1,844,674,407,370,955.1615",
+      "copy": "1844674407370955.1615"
+    },
+    {
+      "atoms": "18446744073709551616",
+      "precision": 4,
+      "display": "1,844,674,407,370,955.1616",
+      "copy": "1844674407370955.1616"
+    },
+    {
+      "atoms": "340282366920938463463374607431768211455",
+      "precision": 4,
+      "display": "34,028,236,692,093,846,346,337,460,743,176,821.1455",
+      "copy": "34028236692093846346337460743176821.1455"
+    },
+    {
+      "atoms": "1",
+      "precision": 5,
+      "display": "0.00001",
+      "copy": "0.00001"
+    },
+    {
+      "atoms": "100000",
+      "precision": 5,
+      "display": "1",
+      "copy": "1"
+    },
+    {
+      "atoms": "1",
+      "precision": 6,
+      "display": "0.000001",
+      "copy": "0.000001"
+    },
+    {
+      "atoms": "1000000",
+      "precision": 6,
+      "display": "1",
+      "copy": "1"
+    },
+    {
+      "atoms": "1",
+      "precision": 7,
+      "display": "0.0000001",
+      "copy": "0.0000001"
+    },
+    {
+      "atoms": "10000000",
+      "precision": 7,
+      "display": "1",
+      "copy": "1"
+    },
+    {
+      "atoms": "1",
+      "precision": 8,
+      "display": "0.00000001",
+      "copy": "0.00000001"
+    },
+    {
+      "atoms": "100000000",
+      "precision": 8,
+      "display": "1",
+      "copy": "1"
+    },
+    {
+      "atoms": "0",
+      "precision": 9,
+      "display": "0",
+      "copy": "0"
+    },
+    {
+      "atoms": "1",
+      "precision": 9,
+      "display": "0.000000001",
+      "copy": "0.000000001"
+    },
+    {
+      "atoms": "10",
+      "precision": 9,
+      "display": "0.00000001",
+      "copy": "0.00000001"
+    },
+    {
+      "atoms": "1000",
+      "precision": 9,
+      "display": "0.000001",
+      "copy": "0.000001"
+    },
+    {
+      "atoms": "123450",
+      "precision": 9,
+      "display": "0.00012345",
+      "copy": "0.00012345"
+    },
+    {
+      "atoms": "1000000000",
+      "precision": 9,
+      "display": "1",
+      "copy": "1"
+    },
+    {
+      "atoms": "1000000001",
+      "precision": 9,
+      "display": "1.000000001",
+      "copy": "1.000000001"
+    },
+    {
+      "atoms": "9007199254740993",
+      "precision": 9,
+      "display": "9,007,199.254740993",
+      "copy": "9007199.254740993"
+    },
+    {
+      "atoms": "18446744073709551615",
+      "precision": 9,
+      "display": "18,446,744,073.709551615",
+      "copy": "18446744073.709551615"
+    },
+    {
+      "atoms": "18446744073709551616",
+      "precision": 9,
+      "display": "18,446,744,073.709551616",
+      "copy": "18446744073.709551616"
+    },
+    {
+      "atoms": "340282366920938463463374607431768211455",
+      "precision": 9,
+      "display": "340,282,366,920,938,463,463,374,607,431.768211455",
+      "copy": "340282366920938463463374607431.768211455"
+    }
+  ],
+  "reject_display_input": [
+    {
+      "input": "",
+      "precision": 9
+    },
+    {
+      "input": "00",
+      "precision": 9
+    },
+    {
+      "input": "01",
+      "precision": 9
+    },
+    {
+      "input": "+1",
+      "precision": 9
+    },
+    {
+      "input": "-1",
+      "precision": 9
+    },
+    {
+      "input": "-0",
+      "precision": 9
+    },
+    {
+      "input": " 1",
+      "precision": 9
+    },
+    {
+      "input": "1 ",
+      "precision": 9
+    },
+    {
+      "input": "1\n",
+      "precision": 9
+    },
+    {
+      "input": "1 000",
+      "precision": 9
+    },
+    {
+      "input": "1e3",
+      "precision": 9
+    },
+    {
+      "input": "1E3",
+      "precision": 9
+    },
+    {
+      "input": "1K",
+      "precision": 9
+    },
+    {
+      "input": "1M",
+      "precision": 9
+    },
+    {
+      "input": "1B",
+      "precision": 9
+    },
+    {
+      "input": "1T",
+      "precision": 9
+    },
+    {
+      "input": "١",
+      "precision": 9
+    },
+    {
+      "input": "１",
+      "precision": 9
+    },
+    {
+      "input": "1​0",
+      "precision": 9
+    },
+    {
+      "input": ".5",
+      "precision": 9
+    },
+    {
+      "input": "1.",
+      "precision": 9
+    },
+    {
+      "input": "1..0",
+      "precision": 9
+    },
+    {
+      "input": "1,00",
+      "precision": 9
+    },
+    {
+      "input": "0,000",
+      "precision": 9
+    },
+    {
+      "input": "01,000",
+      "precision": 9
+    },
+    {
+      "input": "1234,567",
+      "precision": 9
+    },
+    {
+      "input": "1,,000",
+      "precision": 9
+    },
+    {
+      "input": "1.0,0",
+      "precision": 9
+    },
+    {
+      "input": "1.0000000000",
+      "precision": 9
+    },
+    {
+      "input": "340282366920938463463374607431.768211456",
+      "precision": 9
+    },
+    {
+      "input": "1.0",
+      "precision": 0
+    },
+    {
+      "input": "1.000",
+      "precision": 2
+    },
+    {
+      "input": "340282366920938463463374607431768211456",
+      "precision": 0
+    },
+    {
+      "input": "1",
+      "precision": 10
+    },
+    {
+      "input": "11111111111111111111111111111111111111111111111111111111111111111",
+      "precision": 0
+    }
+  ],
+  "zero_note_refuses": true,
+  "zero_cec_fee_allowed_by_scalar_bound": true,
+  "wire_string_rejects": [
+    "",
+    "00",
+    "01",
+    "+1",
+    "-1",
+    "1.0",
+    "1,000",
+    "1e3",
+    " 1",
+    "١",
+    "340282366920938463463374607431768211456"
+  ]
+}
