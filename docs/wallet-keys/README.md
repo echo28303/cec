@@ -9,6 +9,9 @@ capability; they do not limit the current tree to the S00 parent.
 The [W06–W10 backend contract](W06-W10-BACKEND.md) maps the next consumers,
 purpose-specific record scopes, reuse decisions and remaining integration joins.
 
+The [W11–W15 backend contract](W11-W15-BACKEND.md) records the thirty live
+choices, actual API owners, remaining scope and S00 normal-consumer preflight.
+
 W04/W05 [S09 Catalog continuity](CATALOG-CONTINUITY.md) adds a separate
 authenticated allocator lineage and original-master adoption path. An S09-capable
 saved package plus its independently protected continuity material and current

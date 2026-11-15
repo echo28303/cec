@@ -1,0 +1,390 @@
+# W11–W15 native backend foundation contract
+
+## Selection and evidence
+
+S00 establishes this implementation map and a normal Rust host preflight. The
+foundation target is a trusted native host, bounded private projections and the
+existing sole financial engine. **Thirty mapped records are not thirty delivered
+features. No S01–S12 implementation or runtime qualification is claimed here.**
+
+| Identity | Selected value |
+| --- | --- |
+| Source base and S00 entry | `5fa40eb9a0431cfa4d7a875cd1579108a43b294f` |
+| Support base and S00 entry | `04da9045d98c23f7836dce18545ef646731509f5` |
+| Topic in both repositories | `codex/w11-w15` |
+| Source worktree | `/media/echo/WD4TB1/privacy_coin/cec_subagents/w11-w15/cec` |
+| Matching support worktree | `/media/echo/WD4TB1/privacy_coin/cec_subagents/w11-w15/cec-support` |
+| Read-only design authority | `4a673c87f0e84fb5ffa4fa323fb8faefa9110cbf` |
+| Parent plan ZIP SHA-256 | `ba5abd9069b9ed6cf03c1c9e177175c9720356ad8fd5bca88fa5d5ee023df5db` |
+| Historical W06–W10 S15 source / support | `849bb54c00f8b250bfa67f1da4ae9ba1cd670fa9` / `c0a7507d699e974a20d21093943962265eefbdba` |
+
+The integrated bases include the W06 tips without another merge; main and design
+matched the selected pins at S00 inspection. The [caller handoff](GUI-HANDOFF.md)
+and [W06–W10 contract](W06-W10-BACKEND.md) retain their owning details. This
+[session's support result](https://github.com/echo28303/cec-support/blob/codex/w11-w15/reports/CEC-W11-W15/S00/SUMMARY.md)
+owns commands, compiler provenance, publication and cleanup.
+
+Evidence labels: **CONSTRUCTION_ONLY** means compiled callable composition without
+executing its functions; **REUSED_RECORDED_SCOPE** means earlier execution at its
+original report's scope; **PLANNED** means required later implementation;
+**PARTIAL/BLOCKED** names an unresolved dependency; **NOT_RUN** means no execution.
+An integrated ancestry or successful compilation is not combined runtime evidence.
+Todd owns product/policy choices; the executing session owns bounded S00 work.
+Future slice names assign implementation routing, not unassigned crypto-review,
+enrollment, operator or external-review roles.
+
+## Thirty live decisions
+
+The exact choices and scope below are from the pinned [archived register](https://github.com/echo28303/cec-wallet-design/blob/4a673c87f0e84fb5ffa4fa323fb8faefa9110cbf/docs/archive/2026-11-13/REGISTER.md#L54).
+`L-` denotes the recorded live question; `O-` denotes original catalogue scope.
+There are **29 votes and one carried protocol fact**, with no new vote for
+L-W12.01. The condensed archive lacks the full live prompts/options/transcript and
+exact answer timestamps. Do not invent those or use the archive date as a vote date.
+The pinned [question map](https://github.com/echo28303/cec-wallet-design/blob/4a673c87f0e84fb5ffa4fa323fb8faefa9110cbf/docs/interview/QUESTION-MAP.md)
+owns residual original scope. Matching live/original numbers need not match meaning.
+
+All implementation rows remain **PLANNED** at S00. Linked owners below identify
+existing primitives and evidence, not already implemented W11–W15 APIs. Reentry is
+only through a separately selected named slice with the dependencies below met.
+
+| Live ID | Recorded choice | Exact approved scope | Existing owner/reuse | Remaining work / planned reentry |
+| --- | --- | --- | --- | --- |
+| L-W11.01 | A | available balance first, total holdings accessible. | [Funds](#funds) | Coherent eligible ordinary totals and qualified restrictions/holdings; S02, S03 (PLANNED). |
+| L-W11.02 | A | expandable accounting explanation for reservations, awaiting-availability, staking, swaps, other restrictions. | [Restrictions](#restrictions) | Non-overlapping restriction explanation and coverage; S03 (PLANNED). |
+| L-W11.03 | A | last-verified amounts visible with explicit freshness/coverage qualification. | [Host / funds](#host-and-observation) | Coherent observation cut and last-verified display qualification; S02 (PLANNED). |
+| L-W11.04 | A | independently safe operations during partial synchronization, guarded otherwise. | [Host / restrictions](#host-and-observation) | Scope-specific safe action advice under current owning gates; S02, S03 (PLANNED). |
+| L-W11.05 | C | asset amounts only initially; no fiat pricing. | [Amounts / assets](#amounts) | Per-asset native projections; no fiat implementation selected; S01, S02, S04 (PLANNED). |
+| L-W11.06 | A | remember per-installation Hide Amounts preference; exact financial reviews remain visible. | [Privacy](#privacy) | Installation-local remembered preference; exact consent stays visible; S11 (PLANNED). |
+| L-W12.01 | Prior protocol fact; no new vote | native CEC precision zero; one CEC equals one atomic unit. | [Amounts](#amounts) | Preserve the existing denomination in the new display boundary; S01 (PLANNED). |
+| L-W12.02 | B | full grouped numbers by default, no compact abbreviations. | [Amounts](#amounts) | Full-digit grouped formatter; S01 (PLANNED). |
+| L-W12.03 | A | preserve exact meaningful decimal digits, omit unnecessary trailing zeros for assets allowing fractions. | [Amounts / assets](#amounts) | Exact display conversion using authenticated precision; S01, S04 (PLANNED). |
+| L-W12.04 | A | full numeric amount entry and strict parsing; no K/M/B/T shorthand initially. | [Amounts](#amounts) | Strict full-numeric display-input parser without rounding; S01 (PLANNED). |
+| L-W12.05 | A | monetary arithmetic in local native backend, exact monetary strings at frontend boundary. | [Amounts / host](#amounts) | Checked native totals and exact monetary strings in new projections; S01, S12 (PLANNED). |
+| L-W12.06 | A | copy ungrouped exact amount by default, explicit amount-with-asset alternative. | [Amounts](#amounts) | Ungrouped exact copy and explicit asset-bearing variant; S01 (PLANNED). |
+| L-W13.01 | A | CEC, actually held assets and user-followed assets, not every admitted asset. | [Assets / personal records](#assets) | Held/followed list and deliberate protected follow preference; S04 (PLANNED). |
+| L-W13.02 | B | familiar names ordinarily, identity detail emphasized on unfamiliar/conflicting assets and always inspectable. | [Assets](#assets) | Full identity and truthful familiarity/conflict treatment; S04 (PLANNED). |
+| L-W13.03 | A | authenticated asset information; no arbitrary enrichment initially. | [Assets](#assets) | Authenticated fact projection with explicit unavailable friendly metadata; S04 (PLANNED). |
+| L-W13.04 | A | asset balance, activity, supported actions first. | [Assets / host](#assets) | Compose balance, scoped activity and capability advice; S04, S12 (PLANNED). |
+| L-W13.05 | A | guided CEC fee shortfall handling within Send, without automatic conversion or cross-account funding. | [Restrictions / assets](#restrictions) | Exact CEC shortfall and supported-action advice for later Send; S03, S04 (PLANNED). |
+| L-W13.06 | A | restricted issuer management with existing protocol powers and authenticated issuer authority. | [Assets](#assets) | Restricted existing issuer capability with independent authority checks; S04 (PLANNED). |
+| L-W14.01 | A | receiving details first; optional exact payment request. | [Receiving / requests](#receiving) | Bounded public receive details and optional exact request; S07, S08 (PLANNED). |
+| L-W14.02 | A | one reusable receiving identity per account/network with authenticated receiving-policy updates. | [Receiving / trust](#receiving) | Compose reusable original identity and authenticated policy maintenance; S07, S06 (PLANNED). |
+| L-W14.03 | A | fixed-amount requests usable by any payer, optional payer-specific restriction; requires explicit backend extension from payer-bound model. | [Requests](#requests) | Real signed any-payer/restricted forms and runtime/durability extension; S08 (PLANNED). |
+| L-W14.04 | A | tracked fulfillment and same-payer duplicate protection, no network-wide single-payment guarantee. | [Requests](#requests) | Reviewed receiver association plus durable exact-original same-payer handling; S09 (PLANNED). |
+| L-W14.05 | A | compact authenticated QR/share references; complete-package alternatives; verify resolver data independently. | [Sharing](#sharing) | Bounded authenticated compact/full forms and deliberate unapproved intake; S10 (PLANNED). |
+| L-W14.06 | A | optional explicitly scoped locked-screen receiving details, off by default, without exposing wallet secrets. | [Privacy](#privacy) | Off-by-default scoped public locked projection without credentials; S11 (PLANNED). |
+| L-W15.01 | A | explicit save; one-off payments do not auto-add contacts. | [Personal records](#personal-records) | Explicit optional save separate from one-off recipient use; S05 (PLANNED). |
+| L-W15.02 | A | user accepts exact first-use recipient identity, independent comparison optional. | [Recipient trust](#recipient-trust) | Compose explicit acceptance of the exact first-use identity; S06 (PLANNED). |
+| L-W15.03 | A | authenticated routine maintenance automatically; changed identity/destination requires explicit acceptance; independent comparison optional. | [Recipient trust](#recipient-trust) | Separate routine maintenance from changed identity/destination consent; S06 (PLANNED). |
+| L-W15.04 | A | one contact may group multiple independently accepted receiving destinations. | [Personal records / trust](#personal-records) | Multiple independently accepted destinations per contact; S05, S06 (PLANNED). |
+| L-W15.05 | A | search, favorites, private notes; no groups/tags initially. | [Personal records](#personal-records) | Private search, favorites and contact notes; no groups/tags; S05 (PLANNED). |
+| L-W15.06 | A | remove optional contact data, preserve original financial/trust and conflict evidence; no archive. | [Personal records / trust](#personal-records) | Optional-data removal preserving financial/trust/conflict evidence; S05, S06 (PLANNED). |
+
+## Existing owners and implementation seams
+
+The following are current sources to compose. Internal modules/methods are named
+as owning seams, not newly public host APIs. No proposed callable API is asserted
+to exist. New projections must derive from the existing owners; no second ledger,
+trust database, request journal or general serialization/event framework is needed.
+
+### Host and observation
+
+[NativeWallet](../../crates/cec-wallet/src/native_session.rs),
+[NativeCatalog](../../crates/cec-wallet/src/native_catalog.rs),
+[NativeSetup](../../crates/cec-wallet/src/native_setup.rs),
+[interactive authority](../../crates/cec-wallet/src/interactive_authority.rs) and
+[NativeNetwork](../../crates/cec-wallet/src/native_network.rs) own credentials,
+CURRENT, exact consent, lifecycle and final publication. Native session/network
+APIs are Linux/`wallet-accounts-candidate`; the selected normal-host example
+additionally requires `pndr-local-network-candidate`. No renderer DTO grants
+custody or spending authority.
+
+`NativeNetwork::{sample_current,cached_view,token,publish}` separates explicit
+acquisition from cached presentation. Preserve exact account origin, full runtime
+network/configuration/profile/genesis tuple, selected view and private generation;
+A→B→A cannot resurrect an old token. Lock revokes private publication, quiesces
+owned work and preserves originals; retain the cleanup owner until successful
+stop/join. Conceal acquired private views before lifecycle fanout. Fresh authority
+and signing/reservation checks remain at effects, never cached across requests.
+
+The current [observer views](../../crates/cec-wallet/src/native_session_views.rs)
+(`ObserverSummary`, `observer_summary`, `observer_poll`) report bounded observation
+facts, not a complete ordinary balance. [Observation](OBSERVATION.md) has separate
+spent/all-origin/currentness limits. S02's read model belongs alongside the
+resident financial owner and existing typed runtime/native publication path.
+Pure rendering must not reopen providers, replay history or prepare proofs.
+
+### Amounts
+
+[`Atomic::{parse,note,fee}`](../../crates/cec-nam/src/amount.rs) owns canonical
+unsigned decimal atomic strings and checked `u128` parsing. `note` requires
+positive `u64`; `fee` permits zero within `u64`. The
+[`pndr_api` amount/fee codecs](../../crates/cec-wallet/src/pndr_api.rs) are reusable
+exact boundaries, not a complete grouped/fractional display parser.
+
+CEC precision is zero: one CEC is one atomic unit. Other supported native asset
+precision must come from the authenticated registry (currently 0–9). S01 must
+provide exact full grouped display, meaningful fractional digits without unnecessary
+trailing zeros, strict full-numeric input and ungrouped exact copy plus explicit
+asset-bearing copy. Keep checked `u128` totals distinct from bounded note/fee
+values. No float, JavaScript monetary Number, unchecked narrowing, exponent,
+K/M/B/T interpretation, ambiguous locale guess or rounding may cross the new
+boundary. Every monetary field, including nested DPoS/swap quantities, needs a
+lossless native interpretation and canonical string projection. Missing precision
+means unavailable denomination. Complete locale/speech design remains later.
+
+### Funds
+
+[`WalletV2`](../../crates/cec-wallet/src/wallet_v2.rs),
+[`WalletStore`](../../crates/cec-wallet/src/wallet_store.rs) (`NamNoteData`,
+`LockData`, `lock_data`), [imported note storage](../../crates/cec-wallet/src/pndr_import_store.rs)
+and the [owner backend](../../crates/cec-wallet/src/pndr_owner_backend.rs) retain
+actual ownership, note, history and reservation validation. `runtime_status` and
+`received_spendability` are not a complete W11 balance API.
+
+S02 must enumerate complete bounded owned-note pages at one coherent authenticated
+cut, including internal change, authenticate ownership/commitment/witness/context,
+exclude spent and escrow-only outputs, and count each ordinary note once. The
+whole locked input value is reserved, even if larger than the requested payment;
+proposed change is not additional current holdings. Activity, selected disclosure,
+request states and Catalog rows cannot supply the missing ledger. Publish per-asset
+checked values with observation cut, discovery/scan/enumeration coverage and explicit
+current/cached/guarded state. Missing or stale coverage is Unknown, not zero.
+Last-verified display never authorizes a spend. Integrity contradictions refuse.
+
+### Restrictions
+
+[`dpos_inventory`](../../crates/cec-wallet/src/dpos_inventory.rs),
+[`dpos_owner_store`](../../crates/cec-wallet/src/dpos_owner_store.rs),
+[staking monetary state](../../crates/cec-ledger/src/staking/monetary_state.rs),
+[DPoS units](../../crates/cec-nam/src/dpos/units.rs) and
+[swap presentation](../../crates/cec-wallet/src/swap_presentation.rs) own restricted
+facts and economic units. S03 must compose actual live valuation, spent-claim
+exclusion, locks and exact atoms/carry; Shares and Units are distinct. Preserve
+nonzero quanta carry without changing CEC payment precision. Do not double-count
+old claims and realized payout notes, escrow and expected payout, or reserved inputs
+and proposed change. Unsupported families remain explicit gaps/subtotals rather
+than a falsely complete total. Capability advice cannot authorize an operation.
+Independent safe scopes may remain usable during unrelated synchronization; financial
+owners still enforce current trust, protection, funding and approvals. CEC fee
+shortfall/zero-offer advice promises neither automatic conversion, cross-account
+funding nor inclusion. No new staking/swaps campaign is selected.
+
+### Assets
+
+[`Registry`](../../crates/cec-nam/src/registry.rs) and the
+[supply records](../../crates/cec-nam/src/supply.rs) provide full asset identity,
+authenticated context, precision, issuer, policy and counters. S04 joins CEC,
+actually held full asset IDs and deliberate protected follows. Follow/unfollow
+changes neither admission nor holdings. The registry does not authenticate arbitrary
+friendly names/tickers/logos; show unavailable/generic/full-ID labels and provenance
+unless a qualified source exists. Names never merge asset identity or networks.
+Reuse bounded activity references and expose only currently supported actions.
+Issuer information is not possession of issuer authority: restricted existing
+powers still require independent authenticated ownership and profile support.
+No price feed, arbitrary enrichment or new issuer workflow is selected.
+
+### Personal records
+
+[`PersonalValue`, `PersonalMutation`, `PersonalResolution`](../../crates/cec-wallet/src/personal_records.rs),
+[`NativeWallet::{open_personal_records,personal_records,mutate_personal_records}`](../../crates/cec-wallet/src/native_personal_records.rs)
+and [`PersonalSync`](../../crates/cec-wallet/src/personal_sync.rs) own protected
+optional metadata, causal history, conflicts, tombstones and manual encrypted-file
+sync. Contact currently contains one recipient/identity and advisory provenance;
+Preference currently contains Appearance. Multi-destination grouping, favorites,
+contact-specific private notes, search and remembered Hide Amounts remain future
+work. Saving is explicit; one-off payment use must not auto-create a contact.
+
+S05 reuses those stores and bounds. Each destination remains independently accepted
+through the trust owner; grouping by nickname never combines authority. Removing
+optional data preserves financial/trust originals, causal conflicts and tombstones;
+there is no archive or inferred blocking policy. Account sharing between independent
+wallets does not share personal metadata. Sync/import does not establish trust or
+financial consent. Any required active-format change needs a narrow coordinated
+cutover: preserve historical bytes, refuse unsupported input without reset or silent
+conversion, and avoid a speculative migration framework.
+
+### Recipient trust
+
+Internal [`pndr_contact_runtime`](../../crates/cec-wallet/src/pndr_contact_runtime.rs)
+(`verify_contact`, `lookup_contact`, `selected`, `revalidate_current_policy`) and
+[private contact history](../../experiments/pndr-private/src/contacts.rs)
+(`ContactState`, `OwnerTrustEvent`) own signed identity/policy validation,
+monotonic floors and original journal evidence. S06 composes exact first-use and
+changed identity/destination acceptance; independent comparison is optional.
+Authenticated routine maintenance is automatic only within accepted bounds.
+A root signature alone does not silently accept a new destination, nor can a
+nickname, imported record, sync or UI flag appoint recipient trust. Retain original
+uncertain contact/control operations and current policy revalidation.
+
+### Receiving
+
+[`NativeSetup::receiving`](../../crates/cec-wallet/src/native_setup.rs) is currently
+Create-only. It requires actual `ReadyToReceive` protection from the owning
+[`pndr_owner_setup`](../../crates/cec-wallet/src/pndr_owner_setup.rs) enrollment,
+reads the original receive-bundle and reveals it through the native secret-output
+boundary. Root allocation or a bare key is not readiness. S07 must project bounded
+authenticated public receiving details and policy with genuine origin limits;
+it must not serialize custody, entire setup objects, private paths or bearer grants.
+A reusable account/network identity is not a permanent mainnet namespace or a
+freeze of DevV1 derivation. Changed destinations still need S06 acceptance.
+
+### Requests
+
+[`pndr_api::Command::{CreateRequest,InspectRequest,DismissRequest}` and `RequestView`](../../crates/cec-wallet/src/pndr_api.rs)
+are real command/data seams. Internal
+[request runtime](../../crates/cec-wallet/src/pndr_request_runtime.rs),
+[worker](../../crates/cec-wallet/src/pndr_request_worker.rs),
+[mailbox](../../crates/cec-wallet/src/pndr_request_mailbox.rs),
+[workflow store](../../crates/cec-wallet/src/pndr_workflow_store.rs),
+[private requests](../../experiments/pndr-private/src/payment_requests.rs) and
+[signed contact grammar](../../crates/cec-crypto/src/pndr_contacts.rs) own validation,
+request identity, durable originals and payer-specific delivery.
+
+The current request is payer-bound: CreateRequest requires `root_hex`, RequestView
+has `payer_root_hex`, and signed `PaymentRequestBody.intended_payer` plus envelope
+payer context are required. `PNDRS25R\x02` encodes the actual payer key. **S08 requires
+a genuine strict versioned any-payer and explicitly restricted-payer extension**
+through signatures, context validation, native runtime and durable original handling.
+A null/zero payer, UI wildcard or permanent Unsupported result cannot satisfy it.
+
+Current local Approved→Paid follows the associated original command's
+`FinancialState::VerifiedFinal`; it is not receiver fulfillment by arbitrary payers.
+S09 must preserve same-payer duplicate handling through the sole writer/journal,
+exact request, payer authority and original command. Restart, expiry, lost replies
+or missing ACK retain/reconcile that original; no network-wide once-only promise.
+
+**S09 design dependency:** `pndr_contact_runtime::payment_memo` retains quote memo
+bytes; current NAM output payloads carry no request reference. A reviewed genuine
+pre-payment association must bind the request to the actual finalized output and
+receiver import, preventing reassignment of an unrelated receipt. Equal asset/amount,
+a signed sidecar, encryption or a payer assertion alone cannot establish Paid.
+Keep uncorrelated fulfillment Unknown. New consensus/proof/identity construction
+needs separately selected scope/review; S00 adds none. This gate does not prevent
+independent slices or excuse missing payer-local safeguards.
+
+### Sharing
+
+S10 reuses native input/draft/preview, existing authentication and lifecycle owners.
+It must bind compact references to exact context, intended identity and complete
+content digest, bound resolution, independently authenticate fetched data, and keep
+full-package alternatives. A resolver is not a trust root. Deliberate file/link/QR
+intake produces only an unapproved account/network proposal; it cannot switch
+networks silently, overwrite an unfinished draft, modify an approved original,
+auto-pay or become a generic signing bridge. No public resolver service, camera,
+GUI adapter or directory is selected in S00.
+
+### Privacy
+
+S11 composes installation-local Hide Amounts with exact visible native reviews.
+Locked receiving is an explicit off-by-default opt-in for an exact account/network,
+with a reviewed minimal public-field allowlist. It must not retain an unlocked
+session or expose keys, balances, notes, contacts, private paths, grants, approvals
+or request history. Relevant scope/policy changes invalidate or visibly stale that
+projection; old public details promise no live service readiness. Existing Lock,
+sleep/close and cleanup guards remain. Restoring/synchronizing metadata cannot
+transfer another installation's display opt-in consent.
+
+## Account origins, storage and recovery limits
+
+| Origin | Existing supported boundary | Missing or guarded scope |
+| --- | --- | --- |
+| Original Derived | Authenticated original allocation and protected setup; `AccountRoute::authenticate` joins the actual allocation receipt via `network_account_binding` and `AllocatedAccount::authenticate`. | Catalog presence alone is neither routing nor complete balance/readiness. Full current context and owner checks remain required. |
+| Imported spending | Selected spending import and owning retained custody exist at their recorded supported scope. | Current native network route requires an original allocation receipt; imported routes and general imported financial recovery are unsupported here. Do not synthesize them from a Catalog row. |
+| Imported viewing | Inactive observer custody with explicitly exported delivery/READ/DISCOVER scopes. | No spending, complete wealth or current available balance from selected outputs without complete spent/all-origin coverage. Unknown is explicit. |
+| Recovered original Derived | Staged/recovered-master and shared adapters retain their original supported recovery path. | FENCE, current history, independent factors, explicit Start and actual surviving services/material remain separate; no automatic general imported route or whole-wallet recovery. |
+
+The [account bridge](ACCOUNTS.md), [network route implementation](../../crates/cec-wallet/src/native_network_store.rs),
+[recovery contract](RECOVERY-PACKAGE.md), [restoration](RESTORE.md) and
+[W06 recovery limits](W06-W10-BACKEND.md#dependencies-inherited-limits-and-next-boundary)
+own details. FullWallet v3 excludes the separately required `PNDRW09EV1` /
+`CECRXE01` receiver endpoint adjunct. Drafts, selections and original routes stay
+local-only, outside portable backup and personal synchronization. Manual metadata
+sync is not automatic delivery. Backup revision/capacity constraints, actual owning
+saved-file verification and independent opening material remain; no automatic
+retention deletion or unattended unlock is implied. Validator private signing
+history and external-chain keys/history are separate recovery dependencies.
+**Whole-wallet recovery remains PARTIAL.**
+
+## Six residual original scopes
+
+| Original question | Preserved residual and reentry trigger |
+| --- | --- |
+| O-W12.06 | Exact copy does not close speech/accessibility (O-W29.05) or complete W21 history export; revisit in those later scopes. |
+| O-W14.04 | Partial/overpayment, withdrawal and expiry UI scope remains PARTIAL / SOURCE_NEEDED; recover E02 before freezing that contract. No invented cancellation or partial-settlement policy. |
+| O-W14.06 | Full offline/expired-policy receiving remains PARTIAL / SOURCE_NEEDED; recover E02. A locked public projection is narrower. |
+| O-W15.04 | Unsolicited contact content/spam/rendering remains PARTIAL / SOURCE_NEEDED; recover E02 before any such feature. |
+| O-W15.05 | Blocking remains PARTIAL / SOURCE_NEEDED; optional-data removal does not define it. Recover E02, then ask only a genuine remaining policy question. |
+| O-W15.06 | Public usernames/directories remain PARTIAL / SOURCE_NEEDED and unselected; recover E02 before a new policy question. |
+
+E01/E02 recover missing source, not new votes or instructions to repeat known
+answers. L-W15.02 means first-use acceptance (O-W15.01); L-W15.04/.05 mean multiple
+destinations and search/favorites/notes (O-W15.02); L-W15.06 means optional-data
+removal (including O-W15.05), not directory approval. Device retirement stays
+removed; inheritance and PNDR economics stay deferred.
+
+## Planned slices and stop boundaries
+
+Dependencies below are from the master SLICES.json, not authorization to run them.
+All S01–S12 remain **PLANNED / NOT_RUN**. Each requires its own selected packet.
+
+| Slice | Required predecessors | Outcome |
+| --- | --- | --- |
+| S01 | S00 | Exact amounts, parsing, formatting and copy |
+| S02 | S00, S01 | Coherent ordinary balances and freshness |
+| S03 | S01, S02 | Restrictions and action advice |
+| S04 | S01, S02, S03 | Authenticated assets/detail |
+| S05 | S00 | Protected contact organization |
+| S06 | S05 | Exact recipient acceptance/maintenance |
+| S07 | S00, S04, S06 | Reusable receiving details/full packages |
+| S08 | S01, S06, S07 | Any-payer/restricted signed requests |
+| S09 | S02, S08 | Fulfillment association and same-payer safeguards |
+| S10 | S06, S07, S08 | Compact authenticated sharing/intake |
+| S11 | S01, S02, S05, S07 | Installation display privacy |
+| S12 | S01–S11 | Normal native host composition and honest handoff |
+
+S01 and S05 can later proceed independently under selected authority and coordinated
+file/build ownership. Missing normal-build capability blocks dependent paths;
+unresolved current context, ownership, trust, monetary/privacy/signing/recovery
+guarantees stop the affected consequential action. Continue independent authorized
+work. Never waive a guard to produce a green build or feature label.
+
+W10 S13/S14 remain **DEFERRED / CONDITIONAL_NOT_READY / NOT_STARTED**. The
+[G1–G7 register](PREGENESIS-RECEIVING.md#prerequisite-and-decision-register) remains
+separate: G1 derivation, G2 unfunded control, G3 enrollment, G4 launch authentication
+and G5 allocation/delivery/recovery are OPEN; G6 participation is intentionally
+undecided; G7 public execution is disabled/not selected. Review/operator roles stay
+as recorded. Linux/password evidence does not qualify Windows/macOS, physical
+factors, OS lifecycle, camera or GUI. W16–W24 workflows, broad accessibility,
+permanent mainnet identities, public deployments and whole-wallet recovery closure
+remain later. Preserve historical w6s3/w6s5/contact/control UNKNOWNs, locks, originals,
+closed clocks, failed diagnostics and worker pins. Main ancestry does not adopt
+branch-only DPoS/swaps features or renew any run allowance.
+
+## S00 construction result and evidence reuse
+
+The unchanged full [native host example](../../crates/cec-wallet/examples/native_backend_handoff.rs)
+compiled successfully as a standalone ordinary path-dependency consumer on Linux,
+with both `wallet-accounts-candidate,pndr-local-network-candidate` active and no CEC
+`local-fault-tests`. The scratch workspace excludes wallet dev-dependency feature
+unification; the substantive cfg-gated host functions were included. This is
+**CONSTRUCTION_ONLY**; its binary/functions were not run. Compiler artifact records
+match the selected source, actual features and release profile. The support summary
+records locks, cache reuse and exact output identity.
+
+Both reported candidates from `24ab2b7874c14197267e9299bd63a5b2578b3950` were
+inspected and **not needed for this consumer**: the selected ledger feature already
+enables crypto's private candidate, and the local-network feature enables all four
+B10 authorization methods. No manifest/genesis/source-lock correction was applied;
+the separate swaps-freshness exposure hunk and financial changes were not imported.
+Other feature combinations remain unqualified here.
+
+The [S15 report](https://github.com/echo28303/cec-support/blob/c0a7507d699e974a20d21093943962265eefbdba/reports/CEC-W06-W10/S15/SUMMARY.md)
+is **REUSED_RECORDED_SCOPE**: two top-level Linux/password local host tests and
+an explicitly executed fresh child cover its own custody/CURRENT/Lock/reopen path;
+its example service/FENCE/restore/hardware/financial functions were construction-only.
+Earlier financial/recovery/platform evidence remains at each linked recorded scope.
+No S15 campaign, historical wallet state, provider, chain, signer, payment, physical
+factor or GUI ran in S00. No managed artifact, private runtime root or clock was
+selected. Simplification is reuse of the unchanged host and owning primitives,
+with one maintained map and one support summary. **Stop before S01.**
