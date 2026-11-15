@@ -7380,7 +7380,7 @@ mod protected_worker_tests {
             .unwrap()
             .try_into()
             .unwrap();
-        let route = cec_core::pndr_in_process::ORDINARY_BALANCE_ROUTES[4];
+        let route = cec_core::pndr_in_process::ORDINARY_BALANCE_ROUTES[5];
         let authority = Path::new(route.authority);
         let mut wrong = digest;
         wrong[0] ^= 1;

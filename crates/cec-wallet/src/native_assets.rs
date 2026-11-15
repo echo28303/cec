@@ -8,6 +8,7 @@ use crate::{
     native_balances::{BalanceAcquisition, BalanceFreshness},
     native_network::{AccountRoute, NativeNetwork, ViewToken},
     native_session::NativeWallet,
+    pndr_api::SupplyRequest,
     runtime_client::{ClientError, RuntimeClient},
     wallet_accounts::AccountContext,
 };
@@ -52,11 +53,40 @@ impl NativeNetwork {
         account: &AccountRoute,
         detail: Option<Id>,
     ) -> Result<NativeAssetCache> {
+        self.asset_read_cache(wallet, session, account, detail, None)
+    }
+    /// Read-only prerequisites for one exact existing issuer review. This
+    /// request remains DATA; it never dispatches, reserves or grants signing.
+    pub fn asset_issuer_cache(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+        request: SupplyRequest,
+    ) -> Result<NativeAssetCache> {
+        if !request.valid() || matches!(&request, SupplyRequest::Register { .. }) {
+            return Err(WalletError::Request);
+        }
+        let asset: Id = hex::decode(request.asset_hex())
+            .map_err(refused)?
+            .try_into()
+            .map_err(refused)?;
+        self.asset_read_cache(wallet, session, account, Some(asset), Some(request))
+    }
+    fn asset_read_cache(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+        detail: Option<Id>,
+        issuer_request: Option<SupplyRequest>,
+    ) -> Result<NativeAssetCache> {
         let (token, account, source, context) =
             self.ordinary_balance_binding(wallet, session, account)?;
         let selection = AssetReadSelection {
             followed: self.followed_assets()?,
             detail,
+            issuer_request,
         };
         self.ordinary_balance_cached(&token)?;
         NativeAssetCache::bound(
@@ -285,7 +315,12 @@ impl NativeAssetCache {
                     } else {
                         BalanceFreshness::Unavailable
                     },
-                    snapshot: state.successful.clone(),
+                    snapshot: state.successful.clone().map(|mut snapshot| {
+                        if snapshot.issuer_advice == Some(crate::asset_actions::IssuerActionAdvice::CanOpenExistingReview) {
+                            snapshot.issuer_advice = Some(crate::asset_actions::IssuerActionAdvice::RequiresCurrentProtectedOwner);
+                        }
+                        snapshot
+                    }),
                     latest_acquisition: state.latest.unwrap_or(BalanceAcquisition::NotAcquired),
                 })
             })
@@ -298,7 +333,36 @@ impl NativeAssetCache {
         network: &NativeNetwork,
         publish: impl FnOnce(NativeAssetView) -> T,
     ) -> Result<T> {
-        let view = self.cached_view(network)?;
+        let mut view = self.cached_view(network)?;
+        let advice = self
+            .state
+            .lock()
+            .map_err(refused)?
+            .successful
+            .as_ref()
+            .and_then(|v| v.issuer_advice);
+        if advice == Some(crate::asset_actions::IssuerActionAdvice::CanOpenExistingReview) {
+            let check = (|| {
+                self.authority
+                    .check_session(&self.session)
+                    .map_err(refused)?;
+                let chain = self
+                    .authority
+                    .chain_trust()
+                    .map_err(refused)?
+                    .ok_or(WalletError::RecoveryGuarded)?;
+                let snapshot = view.snapshot.as_mut().ok_or(WalletError::RecoveryGuarded)?;
+                chain
+                    .check_ordinary_cut(&snapshot.balances.cut)
+                    .map_err(refused)?;
+                snapshot.issuer_advice = advice;
+                Ok(())
+            })();
+            if let Err(error) = check {
+                self.discard();
+                return Err(error);
+            }
+        }
         match network.ordinary_balance_publish(&self.token, || publish(view)) {
             Ok(value) => Ok(value),
             Err(error) => {
@@ -354,8 +418,18 @@ pub(crate) fn verify_connected_asset_publication(
     let client = native.runtime_client(session, &socket, &state).unwrap();
     // The fresh S04 B03 fixture's admitted token identity is selected explicitly,
     // never discovered from labels or accepted from a renderer response.
-    let mut cache = network
+    let default_cache = network
         .asset_cache(native, session, account, Some([1; 32]))
+        .unwrap();
+    assert!(default_cache.selection.issuer_request.is_none());
+    let issuer_request = SupplyRequest::Burn {
+        admission: crate::WalletAdmissionPolicy::NoExpiration,
+        asset_hex: hex::encode([1; 32]),
+        amount: 1,
+        fee: 0,
+    };
+    let mut cache = network
+        .asset_issuer_cache(native, session, account, issuer_request.clone())
         .unwrap();
     // A genuinely allocated account from another protected custody is not the
     // selected operational owner. No backend/enrollment or monetary action is
@@ -396,6 +470,11 @@ pub(crate) fn verify_connected_asset_publication(
     assert!(
         network
             .asset_cache(native, session, &foreign_account, Some([1; 32]))
+            .is_err()
+    );
+    assert!(
+        network
+            .asset_issuer_cache(native, session, &foreign_account, issuer_request.clone())
             .is_err()
     );
     assert!(
@@ -449,6 +528,7 @@ pub(crate) fn verify_connected_asset_publication(
     )
     .unwrap();
     let collector_genesis = trust.genesis.clone();
+    let owning_genesis = trust.genesis.ledger().clone();
     test_bootstrap_clock(trust.evaluated_at, || {
         native
             .provision_chain_trust(session, trust.genesis, &input, trust.deadline)
@@ -474,12 +554,14 @@ pub(crate) fn verify_connected_asset_publication(
         let calls = &calls;
         let owning = &mut *owning;
         let view = &mut *view;
+        let issuer_request = &issuer_request;
         let peer = scope.spawn(move || {
             let request = normal.recv_timeout(Duration::from_secs(5)).unwrap();
             let TypedRuntimeCommand::Assets { selection } = &request.command else {
                 panic!("expected bounded asset read");
             };
             assert_eq!(selection.detail, Some([1; 32]));
+            assert!(selection.issuer_request.as_ref() == Some(issuer_request));
             calls.fetch_add(1, Ordering::AcqRel);
             let value = owning
                 .assets(view, Some(collector_genesis.ledger()), selection)
@@ -498,6 +580,10 @@ pub(crate) fn verify_connected_asset_publication(
         eprintln!("S04_PUBLIC_ASSET_ACQUIRE_PASS seconds={acquisition_seconds:.9}");
         let published = cache.publish(network, |snapshot| snapshot).unwrap();
         assert_eq!(published.snapshot.as_ref().unwrap(), &original);
+        assert!(matches!(
+            published.snapshot.as_ref().unwrap().issuer_advice,
+            Some(crate::asset_actions::IssuerActionAdvice::CanOpenExistingReview)
+        ));
         assert_eq!(published.freshness, BalanceFreshness::LastVerifiedAtCut);
         assert_eq!(published.latest_acquisition, BalanceAcquisition::Succeeded);
         (original, normal)
@@ -538,10 +624,13 @@ pub(crate) fn verify_connected_asset_publication(
         .count_configuration_checks(checks.clone())
         .unwrap();
     let reads = owning.store.work();
+    let mut cached_expected = original.clone();
+    cached_expected.issuer_advice =
+        Some(crate::asset_actions::IssuerActionAdvice::RequiresCurrentProtectedOwner);
     let cached_started = std::time::Instant::now();
     for _ in 0..32 {
         let snapshot = cache.cached_view(network).unwrap();
-        assert_eq!(snapshot.snapshot.as_ref().unwrap(), &original);
+        assert_eq!(snapshot.snapshot.as_ref().unwrap(), &cached_expected);
     }
     eprintln!(
         "S04_CACHED_ASSET_VIEWS_PASS count=32 seconds={:.9}",
@@ -597,7 +686,7 @@ pub(crate) fn verify_connected_asset_publication(
     assert_eq!(page.scanned_items, 0);
     assert_eq!(
         cache.cached_view(network).unwrap().snapshot.as_ref(),
-        Some(&original)
+        Some(&cached_expected)
     );
     assert_eq!(financial_records(), records_before);
 
@@ -615,6 +704,10 @@ pub(crate) fn verify_connected_asset_publication(
     };
     chain.set_test_time(Some(expired)).unwrap();
     assert!(native.current_chain_observation(session).is_err());
+    assert!(
+        cache.publish(network, |_| ()).is_err(),
+        "stale trust cannot publish a review hook"
+    );
     assert!(
         cache
             .acquire(network, native, session, account, &client)
@@ -823,6 +916,19 @@ pub(crate) fn verify_asset_publication_data(
         foreign_detail.selection.detail = None;
     }
     assert!(cache.complete(&network, Ok(foreign_detail)).is_err());
+    cache.complete(&network, Ok(original.clone())).unwrap();
+    let mut foreign_request = original.clone();
+    foreign_request.selection.issuer_request = if original.selection.issuer_request.is_some() {
+        None
+    } else {
+        Some(SupplyRequest::Burn {
+            admission: crate::WalletAdmissionPolicy::NoExpiration,
+            asset_hex: hex::encode([1; 32]),
+            amount: 1,
+            fee: 0,
+        })
+    };
+    assert!(cache.complete(&network, Ok(foreign_request)).is_err());
     cache.complete(&network, Ok(original.clone())).unwrap();
 
     // A follow A→B→A revision cannot restore an older result even though its

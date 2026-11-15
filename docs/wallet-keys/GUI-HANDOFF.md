@@ -468,8 +468,9 @@ See the [Restrictions contract](W11-W15-BACKEND.md#restrictions).
 
 ### W11–W15 S04 asset/detail caller
 
-S04 implements the native asset read and protected local follow APIs; bounded
-normal-consumer and offline owning/public-acquisition checks passed. Use the normal Linux
+S04 implements the native asset read and protected local follow APIs. Earlier
+bounded results remain retained; corrected issuer-review confirmation is pending
+fresh case-02 execution. Use the normal Linux
 `wallet-accounts-candidate,pndr-local-network-candidate` library, with
 [`assets`](../../crates/cec-wallet/src/assets.rs) for display DATA and
 [`native_assets`](../../crates/cec-wallet/src/native_assets.rs) for owning publication.
@@ -510,10 +511,23 @@ This slice stops before S05; no GUI or issuer financial workflow is qualified.
    acquisition provenance cannot be presented as the balance cut, full history,
    sender identity or an activity-derived balance.
 5. Display typed advisory prerequisites. `AssetRow::issuer_management` reports
-   `Unsupported(NoQualifiedHostReviewRoute)` for tokens and CEC not applicable.
-   The internal exact checker still verifies existing profile/authority rules and
-   genuine protected purpose/public-key presence; a registry key alone is no
-   possession proof. No signing probe or supply operation is dispatched.
+   `RequiresExactRequest` for tokens and CEC not applicable. The existing
+   `NativeWallet::preview_command` accepts ordinary `Supply` commands, so the
+   original `NoQualifiedHostReviewRoute` conclusion was incorrect and is
+   superseded. `NativeNetwork::asset_issuer_cache(wallet, session, account, request)`
+   binds the full asset ID and exact existing `SupplyRequest` to acquisition.
+   `AssetSnapshot::issuer_advice` can be `CanOpenExistingReview` only after the
+   owning exact-request/profile/current-issuer checker and genuine protected
+   purpose/public-key presence succeed at that cut. The shared at-registry check
+   reuses the acquisition's verified registry. This is navigation advice only;
+   exact approval, current admission, funding and burn-note ownership remain with
+   the existing financial owner. Register admission authority is separate and this
+   factory refuses Register. Wrong request/profile, missing or wrong-purpose/current
+   issuer key, viewing-only origin, stale trust, lost session and Lock confer no
+   enabled hook. `cached_view` masks a prior positive as
+   `RequiresCurrentProtectedOwner`; explicit `publish` rechecks live chain/cut,
+   session and CURRENT before presenting a positive. Corrected positive/refusal
+   confirmation passed in fresh case-02; no supply command or signing probe is dispatched.
    `AssetSnapshot::transfer_fee_advice` delegates S03 with exact intent, selected
    fee and the same acquisition/policy context; otherwise `fee_prerequisite`
    returns `RequiresExactIntentAndFeeSelection`. Only eligible ordinary CEC funds
@@ -537,12 +551,14 @@ field. FullWallet capture's own-only and origin-aware paths construct
 [asset contract](W11-W15-BACKEND.md#assets) links these owning source paths and
 records the local-only recovery boundary. Reads create no financial intent,
 reservation, proof, signature, submission or automatic refresh; follow mutations
-write protected visibility metadata only. The eleven normal consumer checks,
-protected cold child, H0 owning registry/authority join and fresh B03 operational public factory/acquire passed. The latter authenticates
+write protected visibility metadata only. At the earlier implementation cut, the
+eleven normal consumer checks, protected cold child, H0 owning registry/authority
+join and fresh B03 operational public factory/acquire passed. The latter authenticates
 12-second/five-block epochs, H10 ownership with an independent H11 pin, one genesis
 owner proof and zero transaction proofs/intents. The Activity wrapper's empty-page
 transport check is separate DATA evidence, not complete authenticated history.
-See the [S04 report](https://github.com/echo28303/cec-support/blob/codex/w11-w15/reports/CEC-W11-W15/S04/SUMMARY.md)
+Those results do not qualify the corrected issuer-review positive; fresh case-02
+confirmation remains pending. See the [S04 report](https://github.com/echo28303/cec-support/blob/codex/w11-w15/reports/CEC-W11-W15/S04/SUMMARY.md)
 for actual selectors, failures/corrections, scope and publication.
 
 ### W11–W15 S01 pure amount caller

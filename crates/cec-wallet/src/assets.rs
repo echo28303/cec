@@ -18,17 +18,33 @@ pub const MAX_FOLLOWED_ASSETS: usize = 128;
 pub const MAX_ASSET_ROWS: usize =
     1 + crate::ordinary_balances::MAX_ORDINARY_BALANCE_ASSETS + MAX_FOLLOWED_ASSETS;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AssetReadSelection {
     /// Strictly ordered full IDs from this installation's selected context.
     pub followed: Vec<Id>,
     /// One explicit lookup, which does not add every admitted asset to the list.
     pub detail: Option<Id>,
+    /// Optional exact existing issuer review request. DATA, never approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer_request: Option<crate::pndr_api::SupplyRequest>,
+}
+impl std::fmt::Debug for AssetReadSelection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AssetReadSelection([REDACTED])")
+    }
 }
 impl AssetReadSelection {
     pub fn valid(&self) -> bool {
-        self.followed.len() <= MAX_FOLLOWED_ASSETS && self.followed.windows(2).all(|w| w[0] < w[1])
+        self.followed.len() <= MAX_FOLLOWED_ASSETS
+            && self.followed.windows(2).all(|w| w[0] < w[1])
+            && self.issuer_request.as_ref().is_none_or(|r| {
+                r.valid()
+                    && !matches!(r, crate::pndr_api::SupplyRequest::Register { .. })
+                    && self.detail.is_some_and(|asset| {
+                        asset != [0; 32] && hex::encode(asset) == r.asset_hex()
+                    })
+            })
     }
 }
 
@@ -180,6 +196,9 @@ pub struct AssetSnapshot {
     pub selection: AssetReadSelection,
     pub rows: Vec<AssetRow>,
     pub detail: Option<AssetRow>,
+    /// Exact-request advice at this owning cut, never financial authorization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer_advice: Option<crate::asset_actions::IssuerActionAdvice>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -237,6 +256,10 @@ impl AssetSnapshot {
         let result = Self {
             balances,
             nam_context: expected.identity(),
+            issuer_advice: selection
+                .issuer_request
+                .as_ref()
+                .map(|_| crate::asset_actions::IssuerActionAdvice::RequiresCurrentProtectedOwner),
             selection,
             rows,
             detail,
@@ -273,6 +296,17 @@ impl AssetSnapshot {
             || !self.selection.valid()
             || self.nam_context == [0; 32]
             || self.rows.len() > MAX_ASSET_ROWS
+            || self.selection.issuer_request.is_some() != self.issuer_advice.is_some()
+            || self.issuer_advice
+                == Some(crate::asset_actions::IssuerActionAdvice::RequiresExactRequest)
+            || self.issuer_advice
+                == Some(crate::asset_actions::IssuerActionAdvice::NotApplicableToCec)
+            || (self.issuer_advice
+                == Some(crate::asset_actions::IssuerActionAdvice::CanOpenExistingReview)
+                && !self
+                    .detail
+                    .as_ref()
+                    .is_some_and(|r| matches!(r.facts, AssetFacts::Token { .. })))
         {
             return false;
         }

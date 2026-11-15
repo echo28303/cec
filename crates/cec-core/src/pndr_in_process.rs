@@ -20,7 +20,7 @@ pub struct OrdinaryBalanceRoute {
     pub component: &'static str,
     pub worker: &'static str,
 }
-pub const ORDINARY_BALANCE_ROUTES: [OrdinaryBalanceRoute; 5] = [
+pub const ORDINARY_BALANCE_ROUTES: [OrdinaryBalanceRoute; 6] = [
     OrdinaryBalanceRoute {
         authority: "/media/echo/WD4TB1/privacy_coin/cec_subagents/w11-w15/cec/.local/w11-w15/s02-r1/case-01/custody/account",
         component: "/media/echo/WD4TB1/privacy_coin/cec_subagents/w11-w15/cec/.local/w11-w15/s02-r1/case-01/component-scope",
@@ -49,6 +49,12 @@ pub const ORDINARY_BALANCE_ROUTES: [OrdinaryBalanceRoute; 5] = [
         authority: "/media/echo/WD4TB1/privacy_coin/cec_subagents/w11-w15/cec/.local/w11-w15/s04/assets-operational-case-01/custody/account",
         component: "/media/echo/WD4TB1/privacy_coin/cec_subagents/w11-w15/cec/.local/w11-w15/s04/assets-operational-case-01/component-scope",
         worker: "/media/echo/WD4TB1/privacy_coin/cec_subagents/w11-w15/cec/.local/w11-w15/s04/assets-operational-case-01/component-scope/protected-worker",
+    },
+    // Corrected S04 exact issuer-read fixture; case01 history stays closed.
+    OrdinaryBalanceRoute {
+        authority: "/media/echo/WD4TB1/privacy_coin/cec_subagents/w11-w15/cec/.local/w11-w15/s04/assets-operational-case-02/custody/account",
+        component: "/media/echo/WD4TB1/privacy_coin/cec_subagents/w11-w15/cec/.local/w11-w15/s04/assets-operational-case-02/component-scope",
+        worker: "/media/echo/WD4TB1/privacy_coin/cec_subagents/w11-w15/cec/.local/w11-w15/s04/assets-operational-case-02/component-scope/protected-worker",
     },
 ];
 impl OrdinaryBalanceRoute {

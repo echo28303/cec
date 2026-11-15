@@ -190,17 +190,69 @@ fn supply_association_uses_full_asset_reference_without_fabricating_payment_legs
 }
 
 #[test]
-fn issuer_host_hook_reports_actual_route_absence_without_claiming_custody() {
+fn issuer_host_hook_requires_exact_request_and_review_advice_is_only_data() {
     assert_eq!(
         issuer_management_advice([0; 32]),
         IssuerActionAdvice::NotApplicableToCec
     );
     assert_eq!(
         issuer_management_advice([0xaa; 32]),
-        IssuerActionAdvice::Unsupported {
-            reason: IssuerUnsupportedReason::NoQualifiedHostReviewRoute,
-        }
+        IssuerActionAdvice::RequiresExactRequest
     );
+    // These are display states, never an approval or retained signing grant.
+    for advice in [
+        IssuerActionAdvice::RequiresExactRequest,
+        IssuerActionAdvice::CanOpenExistingReview,
+        IssuerActionAdvice::RequiresIssuerKey,
+        IssuerActionAdvice::RequiresCurrentProtectedOwner,
+        IssuerActionAdvice::Unsupported {
+            reason: IssuerUnsupportedReason::AdmissionAuthorityIsSeparate,
+        },
+        IssuerActionAdvice::Unsupported {
+            reason: IssuerUnsupportedReason::ProfileOrExactRequestNotAdmitted,
+        },
+    ] {
+        let encoded = serde_json::to_value(advice).unwrap();
+        assert!(encoded.get("authorized").is_none());
+        assert_eq!(
+            serde_json::from_value::<IssuerActionAdvice>(encoded).unwrap(),
+            advice
+        );
+    }
+    assert_eq!(
+        serde_json::to_value(IssuerActionAdvice::CanOpenExistingReview).unwrap(),
+        serde_json::json!({ "state": "can_open_existing_review" })
+    );
+    // Normal consumer grammar checks are separate from the owning component's
+    // genuine issuer-key/profile/nonce inspection.
+    let invalid_amount = SupplyRequest::Burn {
+        admission: WalletAdmissionPolicy::NoExpiration,
+        asset_hex: "aa".repeat(32),
+        amount: 0,
+        fee: 0,
+    };
+    assert!(!invalid_amount.valid());
+    let invalid_asset = SupplyRequest::Burn {
+        admission: WalletAdmissionPolicy::NoExpiration,
+        asset_hex: "00".repeat(32),
+        amount: 1,
+        fee: 0,
+    };
+    assert!(!invalid_asset.valid());
+    let invalid_key = SupplyRequest::Rotate {
+        admission: WalletAdmissionPolicy::NoExpiration,
+        asset_hex: "aa".repeat(32),
+        new_issuer_hex: "wrong key".into(),
+        fee: 0,
+    };
+    assert!(!invalid_key.valid());
+    let invalid_policy = SupplyRequest::Burn {
+        admission: WalletAdmissionPolicy::ThroughHeight(0),
+        asset_hex: "aa".repeat(32),
+        amount: 1,
+        fee: 0,
+    };
+    assert!(!invalid_policy.valid());
 }
 
 #[test]

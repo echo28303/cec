@@ -1,6 +1,7 @@
 //! Fresh S04 H0 read component: authenticated native genesis, encrypted owning
 //! selection and the production collector. No history driver or monetary proof.
 use crate::{
+    asset_actions::{IssuerActionAdvice, inspect_issuer_request},
     assets::{AssetFacts, AssetMetadata, AssetPolicy, AssetReadSelection},
     pndr_import_history::{self, HistoryPaths},
     wallet_accounts::AccountContext,
@@ -273,9 +274,16 @@ fn genuine_h0_assets_registry_ordinary_and_native_publication() {
     let selection_hash = view.selection_hash();
     let work = wallet.store.work();
     let metadata = serde_json::to_vec(wallet.store.metadata().unwrap()).unwrap();
+    let request = |asset| crate::pndr_api::SupplyRequest::Burn {
+        admission: crate::WalletAdmissionPolicy::NoExpiration,
+        asset_hex: hex::encode(asset),
+        amount: 1,
+        fee: 0,
+    };
     let selection = AssetReadSelection {
         followed: Vec::new(),
         detail: Some(HELD),
+        issuer_request: Some(request(HELD)),
     };
     let started = Instant::now();
     let snapshot = wallet
@@ -288,6 +296,10 @@ fn genuine_h0_assets_registry_ordinary_and_native_publication() {
         view.network_descriptor().nam_context().identity()
     );
     assert_eq!(snapshot.selection, selection);
+    assert_eq!(
+        snapshot.issuer_advice,
+        Some(IssuerActionAdvice::RequiresIssuerKey)
+    );
     assert_eq!(snapshot.balances.coverage.enumerated_notes, 2);
     assert_eq!(snapshot.balances.assets.len(), 2);
     for (asset, held, precision) in [(NATIVE, "1000", 0), (HELD, "700", 7)] {
@@ -408,15 +420,6 @@ fn genuine_h0_assets_registry_ordinary_and_native_publication() {
     // Provisioning is an explicit protected setup mutation, separate from the
     // read counters above. It both exercises actual key custody and invalidates
     // the old selection; no financial command, signature or proof is produced.
-    use crate::asset_actions::{
-        IssuerActionAdvice, IssuerUnsupportedReason, inspect_issuer_request,
-    };
-    let request = |asset| crate::pndr_api::SupplyRequest::Burn {
-        admission: crate::WalletAdmissionPolicy::NoExpiration,
-        asset_hex: hex::encode(asset),
-        amount: 1,
-        fee: 0,
-    };
     assert_eq!(
         inspect_issuer_request(&mut wallet, &view, &request(HELD)).unwrap(),
         IssuerActionAdvice::RequiresIssuerKey
@@ -438,10 +441,57 @@ fn genuine_h0_assets_registry_ordinary_and_native_publication() {
     );
     assert_eq!(
         inspect_issuer_request(&mut wallet, &view, &request(HELD)).unwrap(),
-        IssuerActionAdvice::Unsupported {
-            reason: IssuerUnsupportedReason::NoQualifiedHostReviewRoute
-        }
+        IssuerActionAdvice::CanOpenExistingReview
     );
+    let unavailable = crate::asset_actions::IssuerActionAdvice::Unsupported {
+        reason: crate::asset_actions::IssuerUnsupportedReason::ProfileOrExactRequestNotAdmitted,
+    };
+    for bad in [
+        crate::pndr_api::SupplyRequest::Burn {
+            admission: crate::WalletAdmissionPolicy::NoExpiration,
+            asset_hex: hex::encode(HELD),
+            amount: 0,
+            fee: 0,
+        },
+        crate::pndr_api::SupplyRequest::Burn {
+            admission: crate::WalletAdmissionPolicy::ThroughHeight(1),
+            asset_hex: hex::encode(HELD),
+            amount: 1,
+            fee: 0,
+        },
+        request([99; 32]),
+    ] {
+        assert_eq!(
+            inspect_issuer_request(&mut wallet, &view, &bad).unwrap(),
+            unavailable
+        );
+    }
+    let provisioned_generation = wallet.store.generation();
+    let provisioned_work = wallet.store.work();
+    let qualified = wallet
+        .assets(&mut view, Some(genesis.ledger()), &selection)
+        .unwrap();
+    assert_eq!(
+        qualified.issuer_advice,
+        Some(IssuerActionAdvice::CanOpenExistingReview)
+    );
+    assert_eq!(wallet.store.generation(), provisioned_generation);
+    let after_qualified_read = wallet.store.work();
+    assert_eq!(
+        after_qualified_read.objects_written,
+        provisioned_work.objects_written
+    );
+    assert_eq!(
+        after_qualified_read.ciphertext_written,
+        provisioned_work.ciphertext_written
+    );
+    assert_eq!(
+        after_qualified_read.encryption_calls,
+        provisioned_work.encryption_calls
+    );
+    assert_eq!(after_qualified_read.syncs, provisioned_work.syncs);
+    assert_eq!(wallet.store.metadata().unwrap().intent_count, 0);
+    assert_eq!(wallet.store.metadata().unwrap().operation_count, 0);
     assert_eq!(
         wallet
             .provision_nam_authority(crate::NamAuthorityPurpose::Admission, *issuer_seeds[1])

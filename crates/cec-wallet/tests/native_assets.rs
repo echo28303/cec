@@ -108,6 +108,7 @@ fn snapshot() -> AssetSnapshot {
         AssetReadSelection {
             followed: vec![[2; 32], [4; 32]],
             detail: Some([1; 32]),
+            issuer_request: None,
         },
     )
     .unwrap()
@@ -203,7 +204,8 @@ fn invalid_selection_mixed_facts_and_context_refuse() {
             &c,
             AssetReadSelection {
                 followed: vec![],
-                detail: None
+                detail: None,
+                issuer_request: None,
             }
         ),
         Err(AssetError::ForeignContext)
@@ -211,14 +213,16 @@ fn invalid_selection_mixed_facts_and_context_refuse() {
     assert!(
         !AssetReadSelection {
             followed: vec![[1; 32]; 2],
-            detail: None
+            detail: None,
+            issuer_request: None,
         }
         .valid()
     );
     assert!(
         !AssetReadSelection {
             followed: vec![[1; 32]; 129],
-            detail: None
+            detail: None,
+            issuer_request: None,
         }
         .valid()
     );
@@ -285,6 +289,7 @@ fn explicit_lookup_and_unfollow_never_hide_held_or_admit_unknown() {
         AssetReadSelection {
             followed: vec![],
             detail: Some([3; 32]),
+            issuer_request: None,
         },
     )
     .unwrap();
@@ -302,6 +307,7 @@ fn explicit_lookup_and_unfollow_never_hide_held_or_admit_unknown() {
         AssetReadSelection {
             followed: vec![],
             detail: Some([4; 32]),
+            issuer_request: None,
         },
     )
     .unwrap();
@@ -347,4 +353,56 @@ fn fee_hook_requires_concrete_same_cut_intent_and_never_auto_funds() {
         s.transfer_fee_advice(request([12; 32])),
         Err(AdviceError::ForeignScope)
     );
+}
+
+#[test]
+fn exact_issuer_request_is_bound_to_detail_and_advice_is_not_authority() {
+    use cec_wallet::{
+        WalletAdmissionPolicy, asset_actions::IssuerActionAdvice, pndr_api::SupplyRequest,
+    };
+    let (registry, context) = registry();
+    let request = |amount| SupplyRequest::Burn {
+        admission: WalletAdmissionPolicy::NoExpiration,
+        asset_hex: "01".repeat(32),
+        amount,
+        fee: 0,
+    };
+    let selection = AssetReadSelection {
+        followed: vec![],
+        detail: Some([1; 32]),
+        issuer_request: Some(request(1)),
+    };
+    assert!(selection.valid());
+    let mut data =
+        AssetSnapshot::project(balances(), &registry, &context, selection.clone()).unwrap();
+    assert_eq!(
+        data.issuer_advice,
+        Some(IssuerActionAdvice::RequiresCurrentProtectedOwner)
+    );
+    data.issuer_advice = Some(IssuerActionAdvice::CanOpenExistingReview);
+    assert!(
+        data.valid(),
+        "well-formed DATA alone is never native authentication"
+    );
+    let command = TypedRuntimeCommand::Assets {
+        selection: selection.clone(),
+    };
+    let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+    response.assets = Some(data.clone());
+    assert!(response.valid_for(&command));
+    let changed = TypedRuntimeCommand::Assets {
+        selection: AssetReadSelection {
+            issuer_request: Some(request(2)),
+            ..selection.clone()
+        },
+    };
+    assert!(!response.valid_for(&changed));
+    data.selection.issuer_request = None;
+    assert!(!data.valid());
+    let mut bad = selection.clone();
+    bad.detail = Some([2; 32]);
+    assert!(!bad.valid());
+    let mut bad = selection;
+    bad.issuer_request = Some(request(0));
+    assert!(!bad.valid());
 }

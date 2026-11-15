@@ -177,7 +177,12 @@ fn fixture(
     helper: &Path,
     binary: &Path,
     read_only: bool,
+    issuer: Option<Id>,
 ) -> f::Fixture {
+    assert!(
+        read_only || issuer.is_none(),
+        "S02 issuer selection is unchanged"
+    );
     let extra_notes: u32 = if read_only { 0 } else { 128 };
     let initial_owned = if read_only { 2 } else { INITIAL_OWNED };
     let maximum_rows = if read_only { 2 } else { 135 };
@@ -217,6 +222,13 @@ fn fixture(
     let mut tokens = state.tokens().to_vec();
     for token in &mut tokens {
         token.issuer = public[0];
+    }
+    if let Some(issuer) = issuer {
+        tokens
+            .iter_mut()
+            .find(|token| token.asset == TOKEN)
+            .unwrap()
+            .issuer = issuer;
     }
     let registry = supply::encode_registry(state.native(), &tokens).unwrap();
     let allocations = supply::encode_allocations(&allocations).unwrap();
@@ -578,6 +590,7 @@ fn genuine_encrypted_ordinary_balances_and_native_publication() {
         &helper,
         &binary,
         false,
+        None,
     );
     let unbound = fixture.ledger(&NativeCrypto::new());
     assert!(unbound.descriptor().dpos_authority_continuity());

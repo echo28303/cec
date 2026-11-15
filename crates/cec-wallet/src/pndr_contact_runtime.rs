@@ -617,6 +617,11 @@ impl ContactRuntime {
         view: &VerifiedIncremental,
         request: &SupplyRequest,
     ) -> Result<(String, u64)> {
+        Self::supply_request_admitted(view, request)?;
+        let registry = view.nam_registry().map_err(|_| WalletError::History)?;
+        Self::supply_authority_at_registry(view, request, &registry)
+    }
+    fn supply_request_admitted(view: &VerifiedIncremental, request: &SupplyRequest) -> Result<()> {
         if !request.valid() {
             return Err(WalletError::Request);
         }
@@ -629,7 +634,17 @@ impl ContactRuntime {
             1
         })?;
         crate::check_wallet_admission(admission, view.network_descriptor(), &kind)?;
-        let registry = view.nam_registry().map_err(|_| WalletError::History)?;
+        Ok(())
+    }
+    pub(crate) fn supply_authority_at_registry(
+        view: &VerifiedIncremental,
+        request: &SupplyRequest,
+        registry: &cec_nam::registry::Registry,
+    ) -> Result<(String, u64)> {
+        Self::supply_request_admitted(view, request)?;
+        if registry.context() != view.network_descriptor().nam_context() {
+            return Err(WalletError::Network);
+        }
         let asset = id(request.asset_hex())?;
         if matches!(request, SupplyRequest::Register { .. }) {
             if registry.tokens().contains_key(&asset) {

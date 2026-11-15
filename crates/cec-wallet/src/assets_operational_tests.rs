@@ -2,7 +2,7 @@
 //! Reuses S02's B03 constructor and durable checkpoint/handover implementation.
 use super::*;
 
-const CASE: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/w11-w15/cec/.local/w11-w15/s04/assets-operational-case-01";
+const CASE: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/w11-w15/cec/.local/w11-w15/s04/assets-operational-case-02";
 const B03_HELPER_SHA256: &str = "198acad0e0b1b7199603fc62bd160227e6f762944022b7c722127c2397dfdf98";
 
 #[test]
@@ -73,6 +73,14 @@ fn genuine_signed_assets_native_factory_acquisition() {
     .unwrap();
     custody.allocate_initial_catalog(credential()).unwrap();
     let owner = FieldBytes::new(custody.public_owner().unwrap()).unwrap();
+    // Select and retain the actual token issuer before the genesis binding.
+    // Its later protected setup is explicit, never a signing probe.
+    let issuer_seed = Zeroizing::new(random());
+    retain(&root.join("token-issuer-seed.bin"), issuer_seed.as_slice());
+    let issuer = SigningKey::from_bytes(&issuer_seed)
+        .verifying_key()
+        .to_bytes();
+    retain(&root.join("token-issuer-public.bin"), &issuer);
     let native_keys: [SigningKey; 4] = std::array::from_fn(|_| SigningKey::from_bytes(&random()));
     let financial = root.join("financial");
     mkdir(&financial);
@@ -95,6 +103,7 @@ fn genuine_signed_assets_native_factory_acquisition() {
         &helper,
         &binary,
         true,
+        Some(issuer),
     );
     let unbound = fixture.ledger(&NativeCrypto::new());
     assert!(unbound.descriptor().dpos_authority_continuity());
@@ -275,6 +284,30 @@ fn genuine_signed_assets_native_factory_acquisition() {
     .unwrap();
     assert!(wallet.nam_owner().unwrap() == owner);
     assert_eq!(view.height(), 10);
+    assert_eq!(
+        wallet
+            .provision_nam_authority(crate::NamAuthorityPurpose::Issuer, *issuer_seed)
+            .unwrap(),
+        issuer
+    );
+    wallet.refresh_view(&mut view).unwrap();
+    assert_eq!(
+        view.nam_registry()
+            .unwrap()
+            .tokens()
+            .get(&TOKEN)
+            .unwrap()
+            .issuer,
+        issuer
+    );
+    assert!(
+        wallet
+            .store
+            .nam_authority_present(crate::NamAuthorityPurpose::Issuer, issuer)
+            .unwrap()
+    );
+    assert_eq!(wallet.store.metadata().unwrap().intent_count, 0);
+    assert_eq!(wallet.store.metadata().unwrap().operation_count, 0);
     // The one successor authenticates the selected H10 application state; no
     // additional financial/private state transition is needed for that read.
     let successor = block(
@@ -362,6 +395,10 @@ fn genuine_signed_assets_native_factory_acquisition() {
     totals(&acquired.balances, TOKEN, "1400", "0", "1400");
     assert_eq!(acquired.balances.coverage.enumerated_notes, 2);
     assert_eq!(acquired.balances.cut.verified_height, 10);
+    assert_eq!(
+        acquired.issuer_advice,
+        Some(crate::asset_actions::IssuerActionAdvice::CanOpenExistingReview)
+    );
     assert_eq!(
         acquired
             .rows

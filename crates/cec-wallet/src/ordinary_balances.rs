@@ -288,13 +288,22 @@ mod owner {
                     .ok_or(WalletError::Arithmetic)?,
                 );
             }
-            let result = crate::assets::AssetSnapshot::project(
+            let mut result = crate::assets::AssetSnapshot::project(
                 balances,
                 &registry,
                 &expected,
                 selection.clone(),
             )
             .map_err(|_| WalletError::Artifact)?;
+            if let Some(request) = &selection.issuer_request {
+                result.issuer_advice =
+                    Some(crate::asset_actions::inspect_issuer_request_at_registry(
+                        self, view, request, &registry,
+                    )?);
+            }
+            if !result.valid() {
+                return Err(WalletError::Artifact);
+            }
             self.pndr_context(view)?;
             if self.ordinary_balance_capture(view)? != before || result.balances.cut != before.cut {
                 return Err(WalletError::JournalRollback);
