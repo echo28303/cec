@@ -106,7 +106,8 @@ fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, Duration) {
     let extended = extended
         || matches!(
             command,
-            TypedRuntimeCommand::RecoveredOperationReview { .. }
+            TypedRuntimeCommand::OrdinaryBalances
+                | TypedRuntimeCommand::RecoveredOperationReview { .. }
                 | TypedRuntimeCommand::RecoveredOperationContinue { .. }
                 | TypedRuntimeCommand::DisclosurePreview { .. }
                 | TypedRuntimeCommand::DisclosureExport { .. }
@@ -247,6 +248,8 @@ pub(crate) fn reply_diagnostic(
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TypedRuntimeCommand {
     Status,
+    #[cfg(feature = "pndr-send-candidate")]
+    OrdinaryBalances,
     Sync,
     ReceivedSpendability {
         tx_id_hex: String,
@@ -735,6 +738,42 @@ fn snapshot_response_valid(response: &RuntimeResponse, command: &TypedRuntimeCom
     }
 }
 
+#[cfg(feature = "pndr-send-candidate")]
+fn ordinary_balances_response_valid(response: &RuntimeResponse, command: &TypedRuntimeCommand) -> bool {
+    if !matches!(command, TypedRuntimeCommand::OrdinaryBalances) {
+        return response.ordinary_balances.is_none();
+    }
+    if response.command_id.is_some()
+        || response.payload.is_some()
+        || response.received_spendability.is_some()
+        || response.contact_payment.is_some()
+        || response.recovered_operation.is_some()
+        || response.staking.is_some()
+        || response.swap.is_some()
+        || response.disclosure_preview.is_some()
+        || response.disclosure_export.is_some()
+        || response.control_preview.is_some()
+        || response.control_job.is_some()
+        || response.snapshot_preview.is_some()
+        || response.snapshot_job.is_some()
+    {
+        return false;
+    }
+    if response.status == ResponseStatus::Observed {
+        response.error_code.is_none()
+            && response
+                .ordinary_balances
+                .as_ref()
+                .is_some_and(crate::ordinary_balances::OrdinaryBalances::valid)
+    } else {
+        response.ordinary_balances.is_none()
+            && !matches!(
+                response.status,
+                ResponseStatus::Accepted | ResponseStatus::Stopped
+            )
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeResponse {
@@ -748,6 +787,9 @@ pub struct RuntimeResponse {
     #[cfg(feature = "pndr-send-candidate")]
     #[serde(default)]
     pub contact_payment: Option<crate::pndr_api::Response>,
+    #[cfg(feature = "pndr-send-candidate")]
+    #[serde(default)]
+    pub ordinary_balances: Option<crate::ordinary_balances::OrdinaryBalances>,
     #[cfg(feature = "pndr-send-candidate")]
     #[serde(default)]
     pub recovered_operation:
@@ -783,6 +825,60 @@ pub struct RuntimeResponse {
 }
 
 impl RuntimeResponse {
+    /// Validate DATA against its delivered read/operation. This grants no current
+    /// wallet authority; the native owner still binds session, account and cut.
+    pub fn valid_for(&self, command: &TypedRuntimeCommand) -> bool {
+        if command.validate().is_err()
+            || !response_valid_context(
+                self,
+                command.command_id(),
+                matches!(command, TypedRuntimeCommand::ReceivedSpendability { .. }),
+            )
+        {
+            return false;
+        }
+        #[cfg(feature = "pndr-send-candidate")]
+        {
+            #[cfg(feature = "pndr-local-network-candidate")]
+            let staking_query = matches!(command, TypedRuntimeCommand::Staking { .. });
+            #[cfg(not(feature = "pndr-local-network-candidate"))]
+            let staking_query = false;
+            let contact_operation = match command {
+                TypedRuntimeCommand::ContactPayment { operation } => Some(operation.clone()),
+                TypedRuntimeCommand::RecoveredOperationContinue { selection } => {
+                    Some(crate::pndr_api::Command::Continue {
+                        command_id: selection.command_id.clone(),
+                    })
+                }
+                TypedRuntimeCommand::CommandStatus { command_id } => {
+                    Some(crate::pndr_api::Command::Query {
+                        command_id: command_id.clone(),
+                    })
+                }
+                _ => None,
+            };
+            if !ordinary_balances_response_valid(self, command)
+                || !offer_response_valid(self, command)
+                || !recovered_operation_response_valid(self, command)
+                || !disclosure_response_valid(self, command)
+                || self.swap.as_ref().is_some_and(|data| {
+                    !matches!(command, TypedRuntimeCommand::Swap { .. }) || !data.is_object()
+                })
+                || self
+                    .staking
+                    .as_ref()
+                    .is_some_and(|data| !staking_query || !data.is_object())
+                || self.contact_payment.as_ref().is_some_and(|payment| {
+                    !contact_operation
+                        .as_ref()
+                        .is_some_and(|operation| payment.valid_for(operation))
+                })
+            {
+                return false;
+            }
+        }
+        true
+    }
     pub fn new(status: ResponseStatus) -> Self {
         Self {
             schema: SCHEMA.into(),
@@ -793,6 +889,8 @@ impl RuntimeResponse {
             received_spendability: None,
             #[cfg(feature = "pndr-send-candidate")]
             contact_payment: None,
+            #[cfg(feature = "pndr-send-candidate")]
+            ordinary_balances: None,
             #[cfg(feature = "pndr-send-candidate")]
             recovered_operation: None,
             #[cfg(feature = "pndr-send-candidate")]
@@ -1715,7 +1813,8 @@ fn serve_connection(
     #[cfg(feature = "pndr-send-candidate")]
     let private_delivery = result.private_control_delivery.clone();
     #[cfg(feature = "pndr-send-candidate")]
-    let disclosure_valid = disclosure_response_valid(&result, &disclosure_context);
+    let disclosure_valid = disclosure_response_valid(&result, &disclosure_context)
+        && ordinary_balances_response_valid(&result, &disclosure_context);
     #[cfg(not(feature = "pndr-send-candidate"))]
     let disclosure_valid = true;
     if !spendability {
@@ -2072,32 +2171,9 @@ fn call_guarded_peer_until(
         }
         guard()
     };
-    #[cfg(feature = "pndr-send-candidate")]
-    let disclosure_context = command.clone();
+    let response_command = command.clone();
     let id = command.id();
     let (_, response_wait) = command_reply_waits(&command);
-    let spendability = matches!(&command, TypedRuntimeCommand::ReceivedSpendability { .. });
-    #[cfg(feature = "pndr-send-candidate")]
-    let contact_operation = match &command {
-        TypedRuntimeCommand::ContactPayment { operation } => Some(operation.clone()),
-        TypedRuntimeCommand::RecoveredOperationContinue { selection } => {
-            Some(crate::pndr_api::Command::Continue {
-                command_id: selection.command_id.clone(),
-            })
-        }
-        TypedRuntimeCommand::CommandStatus { command_id } => {
-            Some(crate::pndr_api::Command::Query {
-                command_id: command_id.clone(),
-            })
-        }
-        _ => None,
-    };
-    #[cfg(feature = "pndr-send-candidate")]
-    let swap_query = matches!(&command, TypedRuntimeCommand::Swap { .. });
-    #[cfg(feature = "pndr-local-network-candidate")]
-    let staking_query = matches!(&command, TypedRuntimeCommand::Staking { .. });
-    #[cfg(not(feature = "pndr-local-network-candidate"))]
-    let staking_query = false;
     let request = RuntimeRequest {
         schema: SCHEMA.into(),
         command,
@@ -2145,29 +2221,9 @@ fn call_guarded_peer_until(
     if let (true, Ok(response)) = (trace, &response) {
         reply_response_diagnostic("client_response", response, started);
     }
-    #[cfg(feature = "pndr-send-candidate")]
-    let contact_valid = response.as_ref().is_ok_and(|r| {
-        offer_response_valid(r, &disclosure_context)
-            && recovered_operation_response_valid(r, &disclosure_context)
-            && disclosure_response_valid(r, &disclosure_context)
-            && r.swap
-                .as_ref()
-                .is_none_or(|data| swap_query && data.is_object())
-            && r.staking
-                .as_ref()
-                .is_none_or(|data| staking_query && data.is_object())
-            && r.contact_payment.as_ref().is_none_or(|p| {
-                contact_operation
-                    .as_ref()
-                    .is_some_and(|operation| p.valid_for(operation))
-            })
-    });
-    #[cfg(not(feature = "pndr-send-candidate"))]
-    let contact_valid = true;
     match response {
         Ok(response)
-            if contact_valid
-                && response_valid_context(&response, id.as_deref(), spendability)
+            if response.valid_for(&response_command)
                 && parent.is_none_or(|deadline| Instant::now() < deadline) =>
         {
             if trace {
@@ -3678,6 +3734,8 @@ pub(crate) fn lossless_tagged_json<'de, D: serde::Deserializer<'de>>(
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum TypedRuntimeCommandWire {
     Status,
+    #[cfg(feature = "pndr-send-candidate")]
+    OrdinaryBalances,
     Sync,
     ReceivedSpendability {
         tx_id_hex: String,
@@ -3763,6 +3821,8 @@ impl<'de> Deserialize<'de> for TypedRuntimeCommand {
             serde_json::from_str(&external).map_err(serde::de::Error::custom)?;
         Ok(match wire {
             TypedRuntimeCommandWire::Status => Self::Status,
+            #[cfg(feature = "pndr-send-candidate")]
+            TypedRuntimeCommandWire::OrdinaryBalances => Self::OrdinaryBalances,
             TypedRuntimeCommandWire::Sync => Self::Sync,
             TypedRuntimeCommandWire::ReceivedSpendability { tx_id_hex } => {
                 Self::ReceivedSpendability { tx_id_hex }

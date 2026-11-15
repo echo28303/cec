@@ -34,6 +34,48 @@ impl PreparedImport {
         self.state.nullifier
     }
 }
+/// Call-local reuse of immutable checked history facts. Only the owning wallet
+/// constructs this context after validating its complete retained scan floors.
+/// It cannot be serialized or retained across a private generation/selection.
+pub(crate) struct OrdinaryNoteValidation {
+    selection: Id,
+    generation: u64,
+    height: u64,
+    state: Id,
+    root: Id,
+    secret: Zeroizing<FieldBytes>,
+    owner: FieldBytes,
+    state_hashes: std::collections::BTreeMap<u64, Id>,
+    payments: std::collections::BTreeMap<Id, OrdinaryPayment>,
+}
+impl OrdinaryNoteValidation {
+    pub(crate) fn state_hash(&mut self, view: &mut VerifiedIncremental, height: u64) -> Result<Id> {
+        if self.selection != view.selection_hash()
+            || self.height != view.height()
+            || self.state != view.state_hash()
+            || self.root != view.root()
+        {
+            return Err(WalletError::History);
+        }
+        if let Some(hash) = self.state_hashes.get(&height) {
+            return Ok(*hash);
+        }
+        let hash = view.state_hash_at(height).map_err(history)?;
+        self.state_hashes.insert(height, hash);
+        Ok(hash)
+    }
+}
+struct OrdinaryPayment {
+    height: u64,
+    first_position: u64,
+    body: cec_nam::operation::Body,
+}
+/// Private checked note facts for the current acquisition; not a ledger grant.
+pub(crate) struct CheckedOrdinaryNote {
+    pub(crate) opening: cec_nam::note::Opening,
+    pub(crate) witness: SpendWitness,
+}
+
 struct OpenedDelivery {
     payload: Payload,
     internal: bool,
@@ -112,7 +154,7 @@ impl WalletV2 {
         Ok(notes)
     }
 
-    pub(super) fn pndr_context(
+    pub(crate) fn pndr_context(
         &mut self,
         view: &mut VerifiedIncremental,
     ) -> Result<PaymentContext> {
@@ -511,7 +553,54 @@ impl WalletV2 {
         data: &NamNoteData,
         association: &ImportAssociation,
     ) -> Result<SpendWitness> {
+        let mut checked = self.pndr_ordinary_validation(view)?;
+        self.pndr_eligible_note_at_cut(view, data, association, &mut checked)
+            .map(|note| note.witness)
+    }
+
+    pub(crate) fn pndr_ordinary_validation(
+        &mut self,
+        view: &mut VerifiedIncremental,
+    ) -> Result<OrdinaryNoteValidation> {
         self.pndr_context(view)?;
+        if !view.accepted_root(&view.root()).map_err(history)? {
+            return Err(WalletError::Note);
+        }
+        let secret = Zeroizing::new(self.nam_secret()?);
+        let owner = cec_nam::note::owner(secret.field())
+            .map(FieldBytes::from_field)
+            .map_err(|_| WalletError::Crypto)?;
+        Ok(OrdinaryNoteValidation {
+            selection: view.selection_hash(),
+            generation: self.store.generation(),
+            height: view.height(),
+            state: view.state_hash(),
+            root: view.root(),
+            secret,
+            owner,
+            state_hashes: std::collections::BTreeMap::from([(view.height(), view.state_hash())]),
+            payments: std::collections::BTreeMap::new(),
+        })
+    }
+
+    /// Identical owning-note checks, sharing only immutable history/secret facts
+    /// within one selected generation. Fresh selection checks remain per note.
+    pub(crate) fn pndr_eligible_note_at_cut(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        data: &NamNoteData,
+        association: &ImportAssociation,
+        checked: &mut OrdinaryNoteValidation,
+    ) -> Result<CheckedOrdinaryNote> {
+        if checked.selection != view.selection_hash()
+            || checked.generation != self.store.generation()
+            || checked.height != view.height()
+            || checked.state != view.state_hash()
+            || checked.root != view.root()
+        {
+            return Err(WalletError::JournalRollback);
+        }
+        self.store.check_joint_selection(checked.selection)?;
         let context = view.context();
         if data.position != association.position
             || data.output_index != association.output_index
@@ -522,50 +611,68 @@ impl WalletV2 {
             || association.profile != context.profile
             || association.genesis != view.genesis_hash()
             || association.accepted_height > view.height()
-            || view
-                .state_hash_at(association.accepted_height)
-                .map_err(history)?
-                != association.accepted_state
             || (association.accepted_height == 0 && association.tid != view.genesis_hash())
-            || (association.accepted_height != 0
-                && view.applied(&association.tid).map_err(history)?.is_none())
         {
             return Err(WalletError::Note);
         }
-        // A retained row never supplies its own append association. Rejoin the
-        // exact authenticated allocation or payment/output locator before using
-        // its opening, including on later cached-proof and status queries.
+        let accepted_state = checked.state_hash(view, association.accepted_height)?;
+        if accepted_state != association.accepted_state {
+            return Err(WalletError::Note);
+        }
+        // Rejoin the exact authenticated allocation or payment/output locator.
+        // A retained row never supplies its own append association.
+        let opening = data.opening()?;
         if association.accepted_height == 0 {
             let position = usize::try_from(data.position).map_err(|_| WalletError::Note)?;
-            let genesis = view.network_descriptor().nam_genesis();
-            let expected = genesis.opening(position).map_err(|_| WalletError::Note)?;
-            if u64::from(data.output_index) != data.position
-                || expected.encode().map_err(|_| WalletError::Note)?.as_slice()
-                    != data.opening.as_slice()
-            {
+            let expected = view
+                .network_descriptor()
+                .nam_genesis()
+                .opening(position)
+                .map_err(|_| WalletError::Note)?;
+            if u64::from(data.output_index) != data.position || expected != opening {
                 return Err(WalletError::Note);
             }
         } else {
-            let selected = self
-                .store
-                .payment_position(&association.tid)?
+            if !checked.payments.contains_key(&association.tid) {
+                let selected = self
+                    .store
+                    .payment_position(&association.tid)?
+                    .ok_or(WalletError::History)?;
+                let row = view.payment(selected.global_index).map_err(history)?;
+                let candidate = cec_nam::operation::Candidate::decode(&row.payment)
+                    .map_err(|_| WalletError::History)?;
+                if selected.global_index >= view.payment_count()
+                    || row.tx != association.tid
+                    || selected.height != row.height
+                    || selected.index != row.index
+                    || selected.first_position != row.first_position
+                    || view.applied(&association.tid).map_err(history)?
+                        != Some((row.height, row.index))
+                    || candidate.identity().map_err(|_| WalletError::History)? != association.tid
+                    || candidate.body.context != *view.network_descriptor().nam_context()
+                {
+                    return Err(WalletError::Note);
+                }
+                checked.payments.insert(
+                    association.tid,
+                    OrdinaryPayment {
+                        height: row.height,
+                        first_position: row.first_position,
+                        body: candidate.body,
+                    },
+                );
+            }
+            let payment = checked
+                .payments
+                .get(&association.tid)
                 .ok_or(WalletError::History)?;
-            let row = view.payment(selected.global_index).map_err(history)?;
-            // Selected native history already authenticated these exact bytes.
-            // Rejoin the locator here without repeating its immutable proof.
-            let candidate = cec_nam::operation::Candidate::decode(&row.payment)
-                .map_err(|_| WalletError::History)?;
-            require_ordinary_native_output(&candidate.body, usize::from(data.output_index))?;
-            if row.tx != association.tid
-                || row.height != association.accepted_height
-                || selected.height != row.height
-                || selected.index != row.index
-                || selected.first_position != row.first_position
-                || row.first_position.checked_add(u64::from(data.output_index))
+            require_ordinary_native_output(&payment.body, usize::from(data.output_index))?;
+            if payment.height != association.accepted_height
+                || payment
+                    .first_position
+                    .checked_add(u64::from(data.output_index))
                     != Some(data.position)
-                || candidate.identity().map_err(|_| WalletError::History)? != association.tid
-                || candidate.body.context != *view.network_descriptor().nam_context()
-                || candidate
+                || payment
                     .body
                     .outputs
                     .get(usize::from(data.output_index))
@@ -575,11 +682,9 @@ impl WalletV2 {
                 return Err(WalletError::Note);
             }
         }
-        let opening = data.opening()?;
-        let secret = self.nam_secret()?;
-        if opening.owner != self.nam_owner()?
+        if opening.owner != checked.owner
             || opening
-                .nullifier(secret.field())
+                .nullifier(checked.secret.field())
                 .map_err(|_| WalletError::Note)?
                 .bytes()
                 != data.nullifier
@@ -592,13 +697,14 @@ impl WalletV2 {
             || membership
                 .root(FieldBytes::new(data.commitment).map_err(|_| WalletError::Note)?)
                 .bytes()
-                != view.root()
-            || !view.accepted_root(&view.root()).map_err(history)?
+                != checked.root
         {
             return Err(WalletError::Note);
         }
-        self.store.check_joint_selection(view.selection_hash())?;
-        SpendWitness::new(opening, secret.field(), membership).map_err(|_| WalletError::Note)
+        self.store.check_joint_selection(checked.selection)?;
+        let witness = SpendWitness::new(opening.clone(), checked.secret.field(), membership)
+            .map_err(|_| WalletError::Note)?;
+        Ok(CheckedOrdinaryNote { opening, witness })
     }
 
     /// Validate every expected current sender change before one existing wallet

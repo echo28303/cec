@@ -575,6 +575,30 @@ impl NativeWallet {
         }
         Ok(self.selected(session)?.records())
     }
+    /// Native-only owning source; method-only/observer sessions cannot project funds.
+    pub(crate) fn ordinary_balance_source(
+        &self,
+        session: &Session,
+    ) -> Result<(Id, Id, crate::wallet_accounts::AccountContext)> {
+        if self.recovery_only {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let selected = self.selected(session)?;
+        let original = selected.original()?;
+        let context = crate::wallet_accounts::AccountContext {
+            network: original.0[..32].try_into().unwrap(),
+            configuration: original.0[32..64].try_into().unwrap(),
+            profile: original.0[64..96].try_into().unwrap(),
+            genesis: original.0[96..128].try_into().unwrap(),
+        };
+        Ok((
+            original.0[128..]
+                .try_into()
+                .map_err(|_| WalletError::Artifact)?,
+            selected.public_owner()?,
+            context,
+        ))
+    }
     /// Called only for an explicit native Start. Recovered custody additionally
     /// requires its actual policy preview and fresh action authentication.
     pub fn start(

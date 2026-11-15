@@ -263,6 +263,29 @@ impl NativeChainTrust {
             Err(NativeTrustError::Snapshot)
         }
     }
+    /// The ordinary DTO cannot supply trusted ledger objects or roots. Bind its
+    /// reviewed context/height to this native-owned current replay instead.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn check_ordinary_cut(
+        &self,
+        cut: &crate::ordinary_balances::OrdinaryBalanceCut,
+    ) -> Result<()> {
+        let ledger = self.genesis.ledger();
+        let context = ledger.context();
+        if cut.network != context.network
+            || cut.config != context.config
+            || cut.profile != context.profile
+            || cut.genesis != ledger.genesis_hash()
+        {
+            return Err(NativeTrustError::Snapshot);
+        }
+        let mut live = self.live.lock().map_err(|_| NativeTrustError::Required)?;
+        let Live { trust, clock } = &mut *live;
+        if !trust.with_current(clock, |ledger| ledger.height() == cut.verified_height)? {
+            return Err(NativeTrustError::Snapshot);
+        }
+        Ok(())
+    }
     pub(crate) fn renew(
         &self,
         engine: &Path,

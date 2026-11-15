@@ -402,6 +402,21 @@ acknowledgment and the owner handle's stop/join cleanup result are distinct.
 Control/Snapshot job cancellation concerns those explicit proof/export jobs,
 not an uncertain payment.
 
+### W11–W15 S02 ordinary balance caller
+
+Use `NativeNetwork::ordinary_balance_cache` only for an actually selected operational
+account, retain one cache per held scope, call `acquire` explicitly, and use `publish`
+for the final CURRENT/selection/session check. `cached_view` is I/O-free historical
+DATA at its original cut; the host must conceal copies on Lock. No cache value is
+spending authority. Exact per-asset ordinary holdings/reserved inputs/available-at-cut
+omit restricted families and keep discovery Unknown; an empty local ordinary cut
+is not zero whole-wallet holdings. See the [Funds contract](W11-W15-BACKEND.md#funds).
+S02 is PARTIAL: fresh protected-worker roots and B03 keyed owning-history
+publication are not admitted. Normal public tests and separate DATA-only native
+cache/transport checks must not be relabeled as genuine owning-result publication
+or the missing operational factory/acquire test.
+S03 and GUI integration remain unselected.
+
 ### W11–W15 S01 pure amount caller
 
 Use public `cec_wallet::native_amounts` for exact display/input/copy and canonical

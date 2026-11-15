@@ -2845,3 +2845,11 @@ fn valid_scope(scope: &[Id]) -> bool {
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
 #[path = "dpos_mixed_tests.rs"]
 mod dpos_mixed_tests;
+
+#[cfg(all(
+    test,
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate"
+))]
+#[path = "ordinary_balances_tests.rs"]
+mod ordinary_balances_tests;

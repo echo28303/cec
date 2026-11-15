@@ -477,6 +477,24 @@ impl InteractiveAuthority {
         h.push(hook);
         Ok(())
     }
+    /// Private measurement seam: preserve the real CURRENT callback while
+    /// counting invocations. This never supplies an alternate trust decision.
+    #[cfg(test)]
+    pub(crate) fn count_configuration_checks(
+        &self,
+        counter: Arc<std::sync::atomic::AtomicU64>,
+    ) -> Result<()> {
+        let mut selected = self
+            .configuration_check
+            .lock()
+            .map_err(|_| AuthorityError::Unavailable)?;
+        let current = selected.take().ok_or(AuthorityError::Refused)?;
+        *selected = Some(Arc::new(move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            current()
+        }));
+        Ok(())
+    }
     pub(crate) fn publish_session<T>(
         &self,
         session: &Session,
@@ -1089,7 +1107,7 @@ pub(crate) fn classify(command: &TypedRuntimeCommand) -> ActionClass {
         T::Status | T::ReceivedSpendability { .. } | T::CommandStatus { .. } => Read,
         T::Sync | T::Pause | T::Resume => Ordinary,
         #[cfg(feature = "pndr-send-candidate")]
-        T::RecoveredOperationReview { .. } => Read,
+        T::OrdinaryBalances | T::RecoveredOperationReview { .. } => Read,
         #[cfg(feature = "pndr-send-candidate")]
         T::RecoveredOperationContinue { .. } => Ordinary,
         #[cfg(feature = "pndr-send-candidate")]
