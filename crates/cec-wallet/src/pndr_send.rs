@@ -648,11 +648,9 @@ impl PndrProofIntent {
         let admission = crate::wallet_admission(self.admission);
         if self.supply.as_ref().is_some_and(|a| {
             !a.valid() || a.request.fee() != fee || a.delivery.admission != self.admission
-        }) || self
-            .contribution
-            .as_ref()
-            .is_some_and(|a| !a.valid() || a.request.fee != fee)
-            || (self.supply.is_some() && self.contribution.is_some())
+        }) || self.contribution.as_ref().is_some_and(|a| {
+            !a.valid() || a.request.fee != fee || a.delivery.admission != self.admission
+        }) || (self.supply.is_some() && self.contribution.is_some())
         {
             return Err(WalletError::Request);
         }
@@ -1266,9 +1264,7 @@ impl WalletV2 {
         view: &mut VerifiedIncremental,
         request: &crate::pndr_api::ContributionRequest,
     ) -> Result<Id> {
-        if !request.valid() {
-            return Err(WalletError::Request);
-        }
+        request.selected_admission(view.network_descriptor())?;
         let target = cec_api::decode(&request.target_b64, cec_nam::operation::MAX_CANDIDATE)
             .map_err(|_| WalletError::Request)?;
         view.validate_fee_target(&target, &request.reserve()?)
@@ -1304,7 +1300,7 @@ impl WalletV2 {
             .try_fill_bytes(&mut command)
             .map_err(|_| WalletError::Entropy)?;
         let funding = crate::NamPaymentRequest {
-            admission: None,
+            admission: request.selected_admission(view.network_descriptor())?,
             network: view.context().network,
             legs: vec![],
             fee: request.fee,
@@ -1502,7 +1498,7 @@ impl WalletV2 {
         let (mut draft, inputs, changes) = match kind {
             cec_nam::operation::Kind::FeeContribution { .. } => {
                 let funding = crate::NamPaymentRequest {
-                    admission: None,
+                    admission: request.admission,
                     network: request.network,
                     legs: vec![],
                     fee: request.fee,

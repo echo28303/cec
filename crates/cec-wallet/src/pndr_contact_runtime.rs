@@ -682,8 +682,11 @@ impl ContactRuntime {
             return Ok((old, false));
         }
         wallet.pndr_preflight_contribution_funding(view, request)?;
-        let (delivery, _, _) =
+        let admission = request.selected_admission(view.network_descriptor())?;
+        let (mut delivery, _, _) =
             self.delivery_with_policies(wallet, view, &[], request.fee, "", None, now, true)?;
+        delivery.admission = admission;
+        delivery.quote_id = digest_quote(&delivery)?;
         let approval = ContributionApproval {
             request: request.clone(),
             delivery,
@@ -726,6 +729,9 @@ impl ContactRuntime {
             return Err(WalletError::RecoveryGuarded);
         }
         current.valid_until = approval.delivery.valid_until;
+        current.admission = approval
+            .request
+            .selected_admission(view.network_descriptor())?;
         current.quote_id = digest_quote(&current)?;
         if current != approval.delivery {
             return Err(WalletError::RecoveryGuarded);

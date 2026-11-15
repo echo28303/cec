@@ -290,6 +290,7 @@ pub(crate) async fn contribute(
         exclusion,
         slot,
     };
+    binding.check().map_err(error::core)?;
     // A complete retained certificate is authoritative retry data. Recollecting
     // would unnecessarily ask a previously unasked validator to sign again.
     if let Some(raw) = node
@@ -323,6 +324,10 @@ pub(crate) async fn contribute(
             "binding_b64":cec_api::encode(&binding.encode().map_err(error::core)?),"certificate_b64":cec_api::encode(&certificate),"group_b64":cec_api::encode(&raw)}),
         );
     }
+    // A fresh finite offer must queue its own fully contextual native marker.
+    // The exact retry proceeds only after committed permission is observable;
+    // the serialized writer still owns the last guard before any financial duty.
+    collector::ensure_conditional_admission(&node, &target, &payment, &reserve).await?;
     let certificate = conditional(
         node.clone(),
         target.clone(),

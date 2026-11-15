@@ -187,6 +187,8 @@ pub struct CheckedEntry {
     pub(crate) admin: Option<CheckedAdmin>,
     pub(crate) payments: Vec<VerifiedPayment>,
     pub(crate) admission: Option<VerifiedPayment>,
+    pub(crate) admission_target:
+        Option<(VerifiedPayment, cec_core::certificate::VerifiedCertificate)>,
 }
 impl CheckedEntry {
     pub fn entry_id(&self) -> Id {
@@ -513,7 +515,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             if !self.descriptor.admission_deadlines_enabled() {
                 return Err(LedgerError::UnsupportedKind);
             }
-            let raw = crate::admission::decode_body(body)?;
+            let (raw, context) = crate::admission::decode_context(body)?;
             let candidate = cec_nam::operation::Candidate::decode(raw).map_err(LedgerError::Nam)?;
             let cec_nam::operation::AdmissionPolicy::ThroughHeight(deadline) =
                 candidate.body.admission
@@ -542,7 +544,13 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             {
                 return Err(LedgerError::Spent);
             }
-            let payment = self.validate_candidate_inner(crypto, raw)?;
+            let (payment, admission_target) = if let Some((target, reserve)) = context {
+                let (target, payment, reserve) =
+                    self.validate_conditional_admission(crypto, raw, target, reserve)?;
+                (payment, Some((target, reserve)))
+            } else {
+                (self.validate_candidate_inner(crypto, raw)?, None)
+            };
             if let cec_nam::operation::Kind::Vesting { statement } = &candidate.body.kind {
                 // A marker never executes the financial fold. Validate the real
                 // current locked right here, including native proposal/Finalize.
@@ -574,6 +582,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 admin: None,
                 payments: vec![],
                 admission: Some(payment),
+                admission_target,
             });
         }
         if self.descriptor.dpos_operational_entry()
@@ -597,6 +606,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 .map_err(LedgerError::Staking)?;
             return Ok(CheckedEntry {
                 admission: None,
+                admission_target: None,
                 id: request.identity().map_err(LedgerError::Nam)?,
                 fee_group: None,
                 admin: Some(CheckedAdmin::Retire(checked)),
@@ -615,6 +625,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 .map_err(LedgerError::Staking)?;
             return Ok(CheckedEntry {
                 admission: None,
+                admission_target: None,
                 id: request.identity().map_err(LedgerError::Nam)?,
                 fee_group: None,
                 admin: Some(CheckedAdmin::EmergencyRemove(checked)),
@@ -633,6 +644,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 .map_err(LedgerError::Staking)?;
             return Ok(CheckedEntry {
                 admission: None,
+                admission_target: None,
                 id: request.identity().map_err(LedgerError::Nam)?,
                 fee_group: None,
                 admin: Some(CheckedAdmin::RemoveAfterRotation(checked)),
@@ -653,6 +665,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 .map_err(LedgerError::Staking)?;
             return Ok(CheckedEntry {
                 admission: None,
+                admission_target: None,
                 id: request.identity().map_err(LedgerError::Nam)?,
                 fee_group: None,
                 admin: Some(CheckedAdmin::Rotate(checked)),
@@ -670,6 +683,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         }
         Ok(CheckedEntry {
             admission: None,
+            admission_target: None,
             id: *p.tx_id(),
             fee_group: None,
             admin: None,
@@ -865,6 +879,26 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 // Read the actual ordered state after earlier financial entries;
                 // earlier markers have changed only the permission map. Never
                 // apply a candidate to a hidden copy to test eligibility.
+                if let Some((target, _)) = &checked.admission_target {
+                    // Earlier actual effects can retire the target. The marker
+                    // never simulates settlement or acquires a conditional slot.
+                    if !self.unspent(target)?
+                        || target.nullifiers().iter().any(|nf| nfs.contains(nf))
+                        || monetary.contains(target.tx_id())
+                    {
+                        return Err(LedgerError::Spent);
+                    }
+                    for commitment in target.commitments() {
+                        if cms.contains(commitment) || self.view.commitment_exists(commitment)? {
+                            return Err(LedgerError::Spent);
+                        }
+                    }
+                    let target_candidate =
+                        target.nam_candidate().ok_or(LedgerError::UnsupportedKind)?;
+                    if let Some(registry) = effects.registry.as_ref() {
+                        registry.check(target_candidate).map_err(LedgerError::Nam)?;
+                    }
+                }
                 let candidate = payment
                     .nam_candidate()
                     .ok_or(LedgerError::UnsupportedKind)?;

@@ -107,6 +107,7 @@ enum ObserverProfile {
     B10OwnerLocal,
     B10SupplyVestingLocal,
     B10SupplyVestingF1Local,
+    B10ConditionalLocal,
     B04Local,
     SwapsS04,
     SwapsS08,
@@ -697,6 +698,50 @@ impl ApplicationGenesis {
         // current-time or financial signing authority.
         let history =
             Path::new(cec_core::pndr_dpos_b04_binding::RUN_ROOT).join("native/public/blocks");
+        let verifier = cec_ledger::evidence_verifier::EvidenceVerifier::from_pinned(
+            genesis
+                .native_executable()
+                .ok_or(BootstrapError::Contract)?,
+            engine_genesis,
+            &history,
+            expected_engine_sha256,
+        )?;
+        genesis.ledger.bind_evidence_verifier(Arc::new(verifier))?;
+        check_control(&cancel, deadline)?;
+        Ok(genesis)
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_b10_conditional_local_with_cancel(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, BootstrapError> {
+        let mut genesis = Self::load_nam_with_observer(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            cancel.clone(),
+            deadline,
+            ObserverProfile::B10ConditionalLocal,
+        )?;
+        check_control(&cancel, deadline)?;
+        genesis
+            .ledger
+            .authorize_dpos_b10_conditional_local(authorization)?;
+        // Every P4 observer/fixture begins with the exact retained signed
+        // history source. This authenticates each native input; it supplies no
+        // current-time or financial signing authority.
+        let history = Path::new(cec_core::pndr_dpos_b10_p4_binding::RUN_ROOT).join("public/blocks");
         let verifier = cec_ledger::evidence_verifier::EvidenceVerifier::from_pinned(
             genesis
                 .native_executable()
@@ -2092,6 +2137,33 @@ impl ApplicationGenesis {
         Ok(genesis)
     }
 
+    /// Independently selected fresh P4 conditional descriptor, permit and normal helper.
+    pub fn load_b10_conditional_local(
+        helper: &Path,
+        engine_genesis: &Path,
+        blocks_directory: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+    ) -> Result<Self, BootstrapError> {
+        let mut genesis = Self::load_evidence_component(
+            helper,
+            engine_genesis,
+            blocks_directory,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            ObserverProfile::B10ConditionalLocal,
+        )?;
+        genesis
+            .ledger
+            .authorize_dpos_b10_conditional_local(authorization)?;
+        Ok(genesis)
+    }
+
     /// Bind the normal callback's byte source before this exact admitted B10
     /// genesis advances. RPC supplies public evidence, never financial authority.
     pub fn bind_b10_local_rpc(
@@ -2310,6 +2382,13 @@ impl ApplicationGenesis {
             ObserverProfile::B04Local => {
                 NativeExecutable::pin_b04_local_controlled(helper, cancel.clone(), deadline)?
             }
+            ObserverProfile::B10ConditionalLocal => {
+                NativeExecutable::pin_b10_conditional_local_controlled(
+                    helper,
+                    cancel.clone(),
+                    deadline,
+                )?
+            }
             ObserverProfile::B10SupplyVestingF1Local => {
                 NativeExecutable::pin_b10_supply_vesting_f1_local_controlled(
                     helper,
@@ -2420,6 +2499,7 @@ impl ApplicationGenesis {
                     | ObserverProfile::B10OwnerLocal
                     | ObserverProfile::B10SupplyVestingLocal
                     | ObserverProfile::B10SupplyVestingF1Local
+                    | ObserverProfile::B10ConditionalLocal
                     | ObserverProfile::B10Local
                     | ObserverProfile::B08Local
                     | ObserverProfile::B07Local
@@ -2475,6 +2555,7 @@ impl ApplicationGenesis {
                 | ObserverProfile::B10OwnerLocal
                 | ObserverProfile::B10SupplyVestingLocal
                 | ObserverProfile::B10SupplyVestingF1Local
+                | ObserverProfile::B10ConditionalLocal
                 | ObserverProfile::B10Local
                 | ObserverProfile::B08Local
                 | ObserverProfile::B07Local
@@ -2485,6 +2566,8 @@ impl ApplicationGenesis {
                 != ledger.descriptor().dpos_b10_local()
                 || matches!(observer, ObserverProfile::B10OwnerLocal)
                     != ledger.descriptor().dpos_b10_owner_local()
+                || matches!(observer, ObserverProfile::B10ConditionalLocal)
+                    != ledger.descriptor().dpos_b10_conditional_local()
                 || matches!(
                     observer,
                     ObserverProfile::B10SupplyVestingLocal

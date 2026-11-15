@@ -368,6 +368,36 @@ fn pending_horizon_blocks(
     })
 }
 impl State {
+    /// Resolve the exact conditional original through its retained dependency.
+    /// This is a native permission check, never local-duty-as-admission.
+    pub(super) fn require_conditional_permission(
+        &self,
+        phase: Phase,
+        statement: Id,
+    ) -> Result<(), StoreError> {
+        if phase != Phase::ConditionalPublish
+            || !self.ledger.descriptor().admission_deadlines_enabled()
+        {
+            return Ok(());
+        }
+        let binding = self
+            .local
+            .conditional_binding(&statement)
+            .ok_or(StoreError::HistoryUnavailable)?;
+        let dependency = self
+            .financial
+            .dependencies
+            .get(&binding.contribution)
+            .ok_or(StoreError::HistoryUnavailable)?;
+        let candidate = cec_nam::operation::Candidate::decode(&dependency.payment)
+            .map_err(|_| StoreError::Integrity)?;
+        if candidate.identity().map_err(|_| StoreError::Integrity)? != binding.contribution {
+            return Err(StoreError::Integrity);
+        }
+        self.ledger.require_reservation_admission(&candidate)?;
+        Ok(())
+    }
+
     fn check_completion_horizon_at(
         &self,
         staking: &cec_ledger::staking::State,
@@ -1077,6 +1107,9 @@ impl State {
             if facts(&payment) != *fact {
                 return Err(StoreError::Integrity);
             }
+            self.ledger.require_reservation_admission(
+                payment.nam_candidate().ok_or(StoreError::Configuration)?,
+            )?;
             for (phase, raw) in &dependency.certificates {
                 let tag =
                     Certificate::authority_tag_from_bytes(raw)?.ok_or(StoreError::Integrity)?;
@@ -1210,6 +1243,11 @@ impl State {
         let t = v.target.as_ref().ok_or(StoreError::Integrity)?;
         let p = v.payment.as_ref().ok_or(StoreError::Integrity)?;
         let reserve = v.reserve.as_ref().ok_or(StoreError::Integrity)?;
+        // The mutex-owning writer is the last permission boundary before any
+        // conditional restriction/intent is installed, including imported duty.
+        // Committed permission is immutable and survives its original cutoff.
+        self.ledger
+            .require_reservation_admission(p.nam_candidate().ok_or(StoreError::Configuration)?)?;
         let statement = binding.statement_id()?;
         let outcome = if let Some(tag) = authority {
             self.require_handover()?;
@@ -1526,6 +1564,7 @@ impl State {
             }
             Event::ContinuationSigned { authority, vote } => {
                 let vote = Vote::decode(vote)?;
+                self.require_conditional_permission(vote.phase, vote.tx)?;
                 let key = (vote.phase, vote.tx, *authority);
                 if vote.signer != self.signer
                     || !self.financial.continuations.contains(&key)
@@ -1753,6 +1792,7 @@ impl Inner {
         {
             return Ok(VoteOutcome::SafetyHalt);
         }
+        self.state.require_conditional_permission(phase, tx)?;
         self.state.require_handover()?;
         if !self
             .state
@@ -1938,6 +1978,8 @@ impl DurableWriter {
     /// their exact retained bytes and their own authority-specific intent.
     pub fn validate_vote_emission(&self, pending: &PendingVote) -> Result<(), StoreError> {
         let g = self.lock()?;
+        g.state
+            .require_conditional_permission(pending.vote.phase, pending.vote.tx)?;
         g.check_operational_clock()?;
         g.check_b06_financial_authority()?;
         if g.failed
@@ -1957,6 +1999,8 @@ impl DurableWriter {
     /// own current signing authority.
     pub fn validate_signed_vote_emission(&self, vote: &Vote) -> Result<(), StoreError> {
         let g = self.lock()?;
+        g.state
+            .require_conditional_permission(vote.phase, vote.tx)?;
         g.check_operational_clock()?;
         g.check_b06_financial_authority()?;
         if g.failed

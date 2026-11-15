@@ -15,8 +15,8 @@ impl LocalPndrAuthorization {
     pub fn manifest(&self) -> &Value {
         &self.manifest
     }
-    /// Exact selected encrypted owner namespace; present only on a checked P2
-    /// or P3 permit. Consumers still authenticate the current writable owner account.
+    /// Exact selected encrypted owner namespace; present only on a checked P2,
+    /// P3 or P4 permit. Consumers still authenticate the current writable owner account.
     pub fn b10_owner(&self) -> Option<(Id, &str)> {
         if self.manifest["schema_version"]
             != cec_core::pndr_dpos_b10_p2_binding::AUTHORIZATION_SCHEMA
@@ -24,6 +24,8 @@ impl LocalPndrAuthorization {
                 != cec_core::pndr_dpos_b10_p3_binding::AUTHORIZATION_SCHEMA
             && self.manifest["schema_version"]
                 != cec_core::pndr_dpos_b10_p3_f1_binding::AUTHORIZATION_SCHEMA
+            && self.manifest["schema_version"]
+                != cec_core::pndr_dpos_b10_p4_binding::AUTHORIZATION_SCHEMA
         {
             return None;
         }
@@ -63,6 +65,13 @@ impl Ledger {
 
     pub fn authorize_dpos_b10_supply_vesting_local(&mut self, raw: &[u8]) -> Result<()> {
         if !self.descriptor().dpos_b10_supply_vesting_local() {
+            return Err(LedgerError::Descriptor);
+        }
+        self.authorize_b10_selected(raw)
+    }
+
+    pub fn authorize_dpos_b10_conditional_local(&mut self, raw: &[u8]) -> Result<()> {
+        if !self.descriptor().dpos_b10_conditional_local() {
             return Err(LedgerError::Descriptor);
         }
         self.authorize_b10_selected(raw)
@@ -523,9 +532,12 @@ impl LocalPndrAuthorization {
         use cec_core::pndr_dpos_b10_p2_binding as p2;
         use cec_core::pndr_dpos_b10_p3_binding as p3;
         let supply_vesting = descriptor.dpos_b10_supply_vesting_local();
-        let owner = descriptor.dpos_b10_owner_local() || supply_vesting;
+        let owner = descriptor.dpos_b10_owner_caller();
         use cec_core::pndr_dpos_b10_p3_f1_binding as f1;
-        let (schema, root, profile) = if descriptor.dpos_b10_supply_vesting_f1_local() {
+        use cec_core::pndr_dpos_b10_p4_binding as p4;
+        let (schema, root, profile) = if descriptor.dpos_b10_conditional_local() {
+            (p4::AUTHORIZATION_SCHEMA, p4::RUN_ROOT, p4::profile())
+        } else if descriptor.dpos_b10_supply_vesting_f1_local() {
             (f1::AUTHORIZATION_SCHEMA, f1::RUN_ROOT, f1::profile())
         } else if supply_vesting {
             (p3::AUTHORIZATION_SCHEMA, p3::RUN_ROOT, p3::profile())

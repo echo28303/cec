@@ -218,6 +218,13 @@ impl History {
         let height = before.height() + 1;
         assert!(height < selected::MAX_NATIVE_HEIGHT);
         println!("B10_CHECKPOINT_BEGIN H{height}");
+        if before.descriptor().dpos_b10_conditional_local() && !offered.is_empty() {
+            // Explicit bounded local proposal opportunity; restart stays closed.
+            // This affects optional selection only, never native validity or duty.
+            self.writers[0]
+                .set_nam_s10_fee_window(Some(height))
+                .unwrap();
+        }
         let app = CecApplication::new_dpos_authority_continuity(
             self.writers[0].clone(),
             self.genesis.clone(),

@@ -40,6 +40,7 @@ pub struct NetworkDescriptor {
     dpos_b08_local: bool,
     dpos_b10_local: bool,
     dpos_b10_owner_local: bool,
+    dpos_b10_conditional_local: bool,
     dpos_b10_supply_vesting_local: bool,
     dpos_b10_supply_vesting_f1_local: bool,
     dpos_b06_local: bool,
@@ -112,6 +113,8 @@ impl NetworkDescriptor {
             swap_core || swaps_s04 || swaps_s05 || swaps_s06 || swaps_s08 || swaps_s09 || swaps_s07;
         let core_handover = swap_core || v["schema_version"] == "cec-network-dpos-s05-p4-core-v1";
         let core_reserve = v["schema_version"] == "cec-network-dpos-s05-p8-core-v1";
+        let dpos_b10_conditional_local =
+            v["schema_version"] == cec_core::pndr_dpos_b10_p4_binding::DESCRIPTOR_SCHEMA;
         let dpos_b10_supply_vesting_f1_local =
             v["schema_version"] == cec_core::pndr_dpos_b10_p3_f1_binding::DESCRIPTOR_SCHEMA;
         let dpos_b10_supply_vesting_local = dpos_b10_supply_vesting_f1_local
@@ -128,7 +131,8 @@ impl NetworkDescriptor {
             v["schema_version"] == cec_core::pndr_dpos_b06_binding::DESCRIPTOR_SCHEMA;
         let dpos_b04_local =
             v["schema_version"] == cec_core::pndr_dpos_b04_binding::DESCRIPTOR_SCHEMA;
-        let authority_continuity = dpos_b10_supply_vesting_local
+        let authority_continuity = dpos_b10_conditional_local
+            || dpos_b10_supply_vesting_local
             || dpos_b10_owner_local
             || dpos_b10_local
             || dpos_b08_local
@@ -168,7 +172,8 @@ impl NetworkDescriptor {
         let nam_s10 = v["schema_version"] == "cec-network-nam-s10-local-v1";
         let nam_s12 = v["schema_version"] == "cec-network-nam-s12-local-v1";
         let s06 = v["schema_version"] == "cec-network-dpos-s06-local-v3";
-        let nam_fee = nam_s10
+        let nam_fee = dpos_b10_conditional_local
+            || nam_s10
             || nam_s12
             || s06
             || swaps_s04
@@ -273,6 +278,8 @@ impl NetworkDescriptor {
                         cec_core::pndr_s28_capacity::NamS12Local::identity()
                     } else if nam_s10 {
                         cec_core::pndr_s28_capacity::NamS10Local::identity()
+                    } else if dpos_b10_conditional_local {
+                        cec_core::pndr_dpos_b10_p4_binding::profile()
                     } else if dpos_b10_supply_vesting_f1_local {
                         cec_core::pndr_dpos_b10_p3_f1_binding::profile()
                     } else if dpos_b10_supply_vesting_local {
@@ -573,6 +580,7 @@ impl NetworkDescriptor {
             dpos_b08_local,
             dpos_b10_local,
             dpos_b10_owner_local,
+            dpos_b10_conditional_local,
             dpos_b10_supply_vesting_local,
             dpos_b10_supply_vesting_f1_local,
             dpos_b06_local,
@@ -792,9 +800,14 @@ impl NetworkDescriptor {
     pub fn dpos_b10_owner_local(&self) -> bool {
         self.dpos_b10_owner_local
     }
-    /// Exact current encrypted owner caller, shared by P2 and P3 only.
+    /// Exact current encrypted owner caller, shared by P2, P3 and P4.
     pub fn dpos_b10_owner_caller(&self) -> bool {
-        self.dpos_b10_owner_local || self.dpos_b10_supply_vesting_local
+        self.dpos_b10_owner_local
+            || self.dpos_b10_supply_vesting_local
+            || self.dpos_b10_conditional_local
+    }
+    pub fn dpos_b10_conditional_local(&self) -> bool {
+        self.dpos_b10_conditional_local
     }
     pub fn dpos_b10_supply_vesting_f1_local(&self) -> bool {
         self.dpos_b10_supply_vesting_f1_local
@@ -804,7 +817,10 @@ impl NetworkDescriptor {
         self.dpos_b10_supply_vesting_local
     }
     pub fn admission_deadlines_enabled(&self) -> bool {
-        self.dpos_b10_local || self.dpos_b10_owner_local || self.dpos_b10_supply_vesting_local
+        self.dpos_b10_local
+            || self.dpos_b10_owner_local
+            || self.dpos_b10_supply_vesting_local
+            || self.dpos_b10_conditional_local
     }
     pub fn dpos_b08_local(&self) -> bool {
         self.dpos_b08_local
@@ -829,7 +845,8 @@ impl NetworkDescriptor {
     }
     /// Shared optional fee-group mechanics, independently authorized profiles.
     pub fn nam_fee_local(&self) -> bool {
-        self.nam_s10_local()
+        self.dpos_b10_conditional_local()
+            || self.nam_s10_local()
             || self.nam_s12_local()
             || self.dpos_s06_local()
             || self.swaps_s05_local()
@@ -879,6 +896,8 @@ impl NetworkDescriptor {
             AdmissionPolicy::ThroughHeight(_)
                 if self.admission_deadlines_enabled()
                     && (matches!(candidate.body.kind, Kind::Transfer | Kind::DposAdmin { .. })
+                        || (self.dpos_b10_conditional_local()
+                            && matches!(candidate.body.kind, Kind::FeeContribution { .. }))
                         || ((self.dpos_b10_owner_local()
                             || self.dpos_b10_supply_vesting_local())
                             && matches!(candidate.body.kind, Kind::DposClaim { .. }))
@@ -1049,6 +1068,11 @@ impl NetworkDescriptor {
                         | cec_nam::operation::Kind::Mint { .. }
                         | cec_nam::operation::Kind::Burn { .. }
                         | cec_nam::operation::Kind::Swap { .. }
+                )
+            } else if self.dpos_b10_conditional_local() {
+                matches!(
+                    candidate.body.kind,
+                    Kind::Transfer | Kind::FeeContribution { .. }
                 )
             } else if self.dpos_b10_supply_vesting_local() {
                 matches!(

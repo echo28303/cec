@@ -1863,6 +1863,7 @@ impl State {
                 // A later recovery/checkpoint only suppresses current delivery.
                 self.require_fast_path()?;
                 let vote = Vote::decode(raw)?;
+                self.require_conditional_permission(vote.phase, vote.tx)?;
                 if vote.signer != self.signer
                     || !self.intents.contains(&(vote.phase, vote.tx))
                     || self.votes.contains_key(&(vote.phase, vote.tx))
@@ -2703,6 +2704,7 @@ impl Inner {
         if self.failed || self.state.integrity_halt || self.state.local.halted() {
             return Ok(VoteOutcome::SafetyHalt);
         }
+        self.state.require_conditional_permission(phase, tx)?;
         if !self.state.local.signing_permitted(phase, tx) {
             return Err(StoreError::Core(cec_core::Error::CertifiedConflict));
         }
@@ -3886,6 +3888,15 @@ impl DurableWriter {
             return Err(StoreError::SigningHalted);
         }
         validated.check_current(&g.state.ledger, &event)?;
+        // Also guard retained intents before emitting a first/recovered vote:
+        // local duty knowledge and target Reserve do not grant permission.
+        g.state.ledger.require_reservation_admission(
+            validated
+                .payment
+                .as_ref()
+                .and_then(|p| p.nam_candidate())
+                .ok_or(StoreError::Configuration)?,
+        )?;
         let known = match authority {
             None => g
                 .state

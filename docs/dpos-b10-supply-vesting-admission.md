@@ -194,3 +194,9 @@ Simplification in F1: share P3 family logic and bounds, retain distinct exact
 profile/permit/pin selectors, and derive F+1 roster heights arithmetically. The
 original PARTIAL report and failed signed history remain evidence, not relabeled
 as a passing run. The appended support F1 result records fresh actual roles.
+
+## B10-P4 conditional-fee successor
+
+The separately selected [P4 conditional-fee integration](dpos-b10-conditional-admission.md)
+addresses independently funded manual additions. Its own note records implementation
+and actual acceptance; the P3 original and F1 results above remain unchanged.

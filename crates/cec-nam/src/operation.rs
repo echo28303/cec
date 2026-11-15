@@ -149,6 +149,7 @@ impl Body {
                 || !matches!(
                     self.kind,
                     Kind::Transfer
+                        | Kind::FeeContribution { .. }
                         | Kind::DposAdmin { .. }
                         | Kind::DposClaim { .. }
                         | Kind::Register { .. }
@@ -740,6 +741,48 @@ mod tests {
         }
     }
     #[test]
+    fn contribution_admission_binds_exact_monetary_body_intent() {
+        // Codec/intent boundary only. The genuine proof verifier is exercised
+        // by the conditional owner/native integration, not these opaque bytes.
+        let mut historical = transfer();
+        historical.body.kind = Kind::FeeContribution {
+            target: [1; 32],
+            exclusion: [2; 32],
+        };
+        let old = historical.encode().unwrap();
+        for admission in [
+            AdmissionPolicy::NoExpiration,
+            AdmissionPolicy::ThroughHeight(1),
+            AdmissionPolicy::ThroughHeight(u64::MAX),
+        ] {
+            let mut candidate = historical.clone();
+            candidate.body.admission = admission;
+            round(&candidate);
+            assert_ne!(
+                candidate.body.intent().unwrap(),
+                historical.body.intent().unwrap()
+            );
+            for changed in [
+                AdmissionPolicy::HistoricalNam2,
+                AdmissionPolicy::NoExpiration,
+                AdmissionPolicy::ThroughHeight(2),
+            ] {
+                if changed == admission {
+                    continue;
+                }
+                let mut mutated = candidate.clone();
+                mutated.body.admission = changed;
+                assert_ne!(
+                    candidate.body.intent().unwrap(),
+                    mutated.body.intent().unwrap()
+                );
+            }
+        }
+        assert_eq!(historical.encode().unwrap(), old);
+        historical.body.admission = AdmissionPolicy::ThroughHeight(0);
+        assert_eq!(historical.body.validate(), Err(Reject::Shape));
+    }
+    #[test]
     fn admission_policy_malformed_missing_unknown_and_extended_refuse() {
         let mut c = transfer();
         let policy_offset = c.body.encode().unwrap().len();
@@ -780,11 +823,12 @@ mod tests {
         let mut c = transfer();
         c.body.admission = AdmissionPolicy::ThroughHeight(9);
         assert_eq!(c.body.validate(), Ok(()));
+        c.body.kind = Kind::FeeContribution {
+            target: [1; 32],
+            exclusion: [2; 32],
+        };
+        assert_eq!(c.body.validate(), Ok(()));
         for kind in [
-            Kind::FeeContribution {
-                target: [1; 32],
-                exclusion: [2; 32],
-            },
             Kind::NativeReward {
                 eligible_index: 0,
                 amount: 1,

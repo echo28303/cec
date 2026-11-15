@@ -320,6 +320,7 @@ impl Driver {
             cec_core::pndr_dpos_b10_p3_binding::RUN_ROOT,
             "resume_b10_p3_exact_prefix",
             "same-b10-p3-supply-vesting-01-complete-prefix",
+            cec_core::pndr_dpos_b10_p3_binding::MAX_NATIVE_HEIGHT,
         )
     }
     /// The fresh F1 selection uses its own exact root and never adopts v1 custody.
@@ -340,6 +341,21 @@ impl Driver {
             cec_core::pndr_dpos_b10_p3_f1_binding::RUN_ROOT,
             "resume_b10_p3_f1_exact_prefix",
             "same-b10-p3-supply-vesting-02-f1-complete-prefix",
+            cec_core::pndr_dpos_b10_p3_f1_binding::MAX_NATIVE_HEIGHT,
+        )
+    }
+    /// Resume only the same P4 primary's complete original signing prefix.
+    /// The producer authenticates every decision and returns the original tip
+    /// without issuing a signature or changing retained custody.
+    pub fn with_b10_p4_continuation(binary: &Path, root: &Path, timeout: Duration) -> Self {
+        Self::with_b10_supply_vesting_continuation(
+            binary,
+            root,
+            timeout,
+            cec_core::pndr_dpos_b10_p4_binding::RUN_ROOT,
+            "resume_b10_p4_exact_prefix",
+            "same-b10-p4-conditional-01-complete-prefix",
+            cec_core::pndr_dpos_b10_p4_binding::MAX_NATIVE_HEIGHT,
         )
     }
     fn with_b10_supply_vesting_continuation(
@@ -349,6 +365,7 @@ impl Driver {
         run_root: &str,
         operation: &str,
         purpose: &str,
+        max_height: u64,
     ) -> Self {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         assert!(timeout.as_secs() > 0 && timeout.subsec_nanos() == 0 && timeout.as_secs() <= 900);
@@ -364,7 +381,7 @@ impl Driver {
         let count = fs::read_dir(&decisions).unwrap().count();
         assert!(
             count >= 2 && count % 2 == 0 && count <= 1024,
-            "incomplete original signing duty forbids P3 restart"
+            "incomplete original signing duty forbids selected B10 restart"
         );
         let mut height = 0u64;
         let mut genesis = None;
@@ -394,7 +411,7 @@ impl Driver {
                 }
                 "block" => {
                     height += 1;
-                    assert!(height <= cec_core::pndr_dpos_b10_p3_binding::MAX_NATIVE_HEIGHT);
+                    assert!(height <= max_height);
                     assert_eq!(request["height"], height);
                     assert_eq!(response["height"], height);
                     tip = response["block_hash_hex"].clone();
@@ -409,7 +426,7 @@ impl Driver {
                     assert_eq!(response["block_hash_hex"], tip);
                     assert_eq!(response["new_signatures"], 0);
                 }
-                _ => panic!("unselected producer duty forbids P3 continuation"),
+                _ => panic!("unselected producer duty forbids selected B10 continuation"),
             }
         }
         let mut driver = Self::spawn(binary, root, &format!("{}s", timeout.as_secs()));

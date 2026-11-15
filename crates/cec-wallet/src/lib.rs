@@ -30,6 +30,12 @@ mod dpos_b10_p3_guard_tests;
     feature = "local-fault-tests"
 ))]
 mod dpos_b10_p3_tests;
+#[cfg(all(
+    test,
+    feature = "pndr-local-network-candidate",
+    feature = "local-fault-tests"
+))]
+mod dpos_b10_p4_tests;
 #[cfg(feature = "pndr-local-network-candidate")]
 pub mod dpos_genesis;
 #[cfg(feature = "pndr-local-network-candidate")]
@@ -465,6 +471,8 @@ pub(crate) fn check_wallet_admission(
                 kind,
                 cec_nam::operation::Kind::Transfer | cec_nam::operation::Kind::DposAdmin { .. }
             )
+            && !(descriptor.dpos_b10_conditional_local()
+                && matches!(kind, cec_nam::operation::Kind::FeeContribution { .. }))
             && !(descriptor.dpos_b10_supply_vesting_local()
                 && matches!(
                     kind,

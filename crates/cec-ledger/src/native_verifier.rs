@@ -290,6 +290,7 @@ enum ObserverExecution {
     B10OwnerAdmission,
     B10SupplyVestingAdmission,
     B10SupplyVestingF1Admission,
+    B10ConditionalAdmission,
     B09Participation,
 }
 pub struct NativeExecutable {
@@ -500,6 +501,26 @@ impl NativeExecutable {
         }
         Ok(executable)
     }
+    /// Distinct P4 conditional role; historical helper pins remain frozen.
+    pub fn pin_b10_conditional_local_controlled(
+        binary: &Path,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, NativeError> {
+        let executable = Self::pin_evidence_controlled(
+            binary,
+            cancel,
+            deadline,
+            include_bytes!("../../../artifacts/abci-observer-b10-p4-lock.json"),
+        )?;
+        if !matches!(
+            executable.execution,
+            ObserverExecution::B10ConditionalAdmission
+        ) {
+            return Err(NativeError::BinaryPin);
+        }
+        Ok(executable)
+    }
     /// Fresh B08 helper pin; the historical B03 executable/lock remain unchanged.
     pub fn pin_b08_local_controlled(
         binary: &Path,
@@ -592,6 +613,7 @@ impl NativeExecutable {
             "cec-dpos-b10-supply-vesting-admission-f1-v1" => {
                 ObserverExecution::B10SupplyVestingF1Admission
             }
+            "cec-dpos-b10-conditional-admission-v1" => ObserverExecution::B10ConditionalAdmission,
             "cec-dpos-b09-participation-v1" => ObserverExecution::B09Participation,
             _ => return Err(NativeError::BinaryPin),
         };
@@ -805,6 +827,7 @@ impl NativeExecutable {
                 | ObserverExecution::B10OwnerAdmission
                 | ObserverExecution::B10SupplyVestingAdmission
                 | ObserverExecution::B10SupplyVestingF1Admission
+                | ObserverExecution::B10ConditionalAdmission
                 | ObserverExecution::B09Participation
         )
     }

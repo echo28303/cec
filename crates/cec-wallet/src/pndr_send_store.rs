@@ -137,6 +137,9 @@ impl SendRequestData {
             h.update(serde_json::to_vec(supply).map_err(|_| WalletError::Artifact)?);
             Ok(h.finalize().into())
         } else if let Some(contribution) = &self.contribution {
+            if !contribution.valid() || contribution.delivery.admission != self.admission {
+                return Err(WalletError::Artifact);
+            }
             let mut h = Sha256::new();
             h.update(b"CEC-NAM-CONTRIBUTION-INTENT-v1");
             h.update(payment);
@@ -291,6 +294,7 @@ impl WalletStore {
             // these two local command identifiers need not be equal.
             if operation.native_command != request.command
                 || operation.delivery().admission != request.admission
+                || operation.contribution() != request.contribution.as_ref()
             {
                 return Err(WalletError::History);
             }
@@ -534,7 +538,10 @@ impl WalletStore {
             .supply
             .as_ref()
             .is_some_and(|s| !s.valid() || s.delivery.admission != request.admission)
-            || request.contribution.as_ref().is_some_and(|s| !s.valid())
+            || request
+                .contribution
+                .as_ref()
+                .is_some_and(|s| !s.valid() || s.delivery.admission != request.admission)
             || (request.supply.is_some() && request.contribution.is_some())
             || (request.swap.is_some()
                 && (request.supply.is_some()

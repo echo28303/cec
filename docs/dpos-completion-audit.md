@@ -1446,3 +1446,29 @@ family/caller, coherent inactive profile, bounded-lifetime/continuation and D07
 conditional-fee work stay on the maintained remaining-B10 table. D04, final public
 D05 and D07 remain OPEN; B09 stays closed under Choice1. Stop after separate topic
 publication and handback, before P4, swaps, T01-T04, release, main merge or activation.
+
+### 2026-11-15 UTC — B10-P4 conditional admission and exact-target continuity
+
+**B10-P4 PASS at local conditional-fee admission and exact-target continuity scope.**
+The [maintained P4 contract and evidence](dpos-b10-conditional-admission.md) join
+explicit contribution policy, real semantic approval/proof/encrypted originals,
+contextual native permission and the existing conditional engine. One retained
+signed-offline primary demonstrates H14 equality admission/partial vote,
+NoExpiration quorum, actual expired writer/peer/API refusal, H15/H16 handover,
+distinct H17 late join, lost-response original reconciliation, H18 target-plus-fee
+settlement, authenticated noncollection retirement and separately approved H20
+input reuse. Strict F20/signed F21 replay and exact pool/supply accounting pass.
+
+The imported-duty local-history defect and fixture/collector failures were fixed
+through compatible continuation of the same primary; originals and failed history
+remain preserved. Normal production-feature builds, external request retention,
+focused regressions and one bounded independent review pass. Owned actors and
+listeners are stopped; custody and worktrees remain. Actual local sealed frames
+do not claim provider protection/publication, resident GUI or live consensus.
+
+Full B10 remains incomplete: **1 backend + 4 testnet outcomes remain**. Native Swap
+admission/remaining callers and X01 GUI choice, a coherent inactive profile,
+bounded-lifetime/capacity completion, and D07's public durable fee policy remain.
+D04, final public D05 and D07 stay OPEN. Historical P1/P2/P3 partial/F1 and B09
+coverage retain their original scopes. Stop after separate P4 topic publication
+and handback, before P5, qualification, release/profile freeze, main merge or activation.

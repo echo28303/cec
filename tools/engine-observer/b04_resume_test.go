@@ -21,6 +21,8 @@ import (
 )
 
 const b04ResumeRoot = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b04/financial-01/native"
+const b10P4ResumeRoot = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b10-p4/conditional-01"
+const b10P4ResumePurpose = "same-b10-p4-conditional-01-complete-prefix"
 const b10P3ResumeRoot = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b10-p3/supply-vesting-01"
 const b10P3F1ResumeRoot = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b10-p3/supply-vesting-02"
 const b10P3F1ResumePurpose = "same-b10-p3-supply-vesting-02-f1-complete-prefix"
@@ -33,6 +35,7 @@ const b04SurvivingPurpose = "same-b04-financial-01-surviving-prefix"
 // This is not a profile fallback or a retained-state conversion.
 type b10P3PrefixSelection struct{ root, operation, purpose, schema, profile string }
 
+var b10P4Prefix = b10P3PrefixSelection{b10P4ResumeRoot, "resume_b10_p4_exact_prefix", b10P4ResumePurpose, b10ConditionalLocalSchema, b10ConditionalLocalProfile}
 var b10P3V1Prefix = b10P3PrefixSelection{b10P3ResumeRoot, "resume_b10_p3_exact_prefix", b10P3ResumePurpose, b10SupplyVestingLocalSchema, b10SupplyVestingLocalProfile}
 var b10P3F1Prefix = b10P3PrefixSelection{b10P3F1ResumeRoot, "resume_b10_p3_f1_exact_prefix", b10P3F1ResumePurpose, b10SupplyVestingF1LocalSchema, b10SupplyVestingF1LocalProfile}
 
@@ -46,6 +49,9 @@ type b04ResumeRequest struct {
 
 // Only this exact selected root is externally dispatched. The shared reader
 // below verifies complete original duties and performs no initialization/signing.
+func b10P4ResumeExactPrefix(f *s03Fixture, raw []byte) (interface{}, error) {
+	return b10P3ResumeSelectedExactPrefix(f, raw, b10P4Prefix)
+}
 func b10P3ResumeExactPrefix(f *s03Fixture, raw []byte) (interface{}, error) {
 	return b10P3ResumeSelectedExactPrefix(f, raw, b10P3V1Prefix)
 }
@@ -181,7 +187,7 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 			return nil, err
 		}
 	} else if p3 {
-		if err := b10P3OriginalInit(&resumed, component, initRaw); err != nil {
+		if err := b10OriginalInitSelected(&resumed, component, initRaw, selection.operation == b10P4Prefix.operation); err != nil {
 			return nil, err
 		}
 	} else if err := b04OriginalInit(&resumed, component, initRaw); err != nil {
@@ -226,7 +232,7 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 			if err := b04OriginalBlockSelected(&resumed, original, response, !surviving); err != nil {
 				return nil, err
 			}
-		case "resume_b04_exact_prefix", "resume_b04_surviving_prefix", "resume_b10_p3_exact_prefix", "resume_b10_p3_f1_exact_prefix":
+		case "resume_b04_exact_prefix", "resume_b04_surviving_prefix", "resume_b10_p3_exact_prefix", "resume_b10_p3_f1_exact_prefix", "resume_b10_p4_exact_prefix":
 			var prior b04ResumeRequest
 			var result struct {
 				Op         string `json:"op"`
@@ -474,6 +480,9 @@ func b04SurvivingInit(f *s03Fixture, component, decisions string, raw []byte, se
 // never invokes init or creates keys/custody/decisions. Reconstructing the same
 // private key objects requires the retained seed bytes and complete duties.
 func b10P3OriginalInit(f *s03Fixture, component string, raw []byte) error {
+	return b10OriginalInitSelected(f, component, raw, false)
+}
+func b10OriginalInitSelected(f *s03Fixture, component string, raw []byte, conditional bool) error {
 	var fields map[string]json.RawMessage
 	if llwrDecode(raw, &fields) != nil {
 		return errors.New("B10_P3_ORIGINAL_INIT")
@@ -507,6 +516,9 @@ func b10P3OriginalInit(f *s03Fixture, component string, raw []byte) error {
 	}
 	custody := filepath.Join(component, "custody")
 	expected := map[string]bool{"finalizer.seed": true, "issuer.seed": true, "rotated.seed": true, "asset.id": true, "noexp-asset.id": true, "expired-asset.id": true, "unused-successor.seed": true, "owner.seed": true, "network.id": true}
+	if conditional {
+		expected = map[string]bool{"finalizer.seed": true, "issuer.seed": true, "target-owner.seed": true, "bond.secret": true, "target-output.opening": true, "unused-successor.seed": true, "owner.seed": true, "network.id": true}
+	}
 	for i := 0; i < 4; i++ {
 		expected[fmt.Sprintf("native-%d.seed", i)] = true
 		expected[fmt.Sprintf("operator-%d.seed", i)] = true
@@ -518,7 +530,13 @@ func b10P3OriginalInit(f *s03Fixture, component string, raw []byte) error {
 	for _, name := range names {
 		path := filepath.Join(custody, name.Name())
 		info, err := os.Lstat(path)
-		if !expected[name.Name()] || err != nil || b05F1Private(path, false) != nil || info.Size() != 32 {
+		wantSize := int64(32)
+		if conditional && name.Name() == "target-output.opening" {
+			// Exact current NAM opening codec; this is retained owner custody,
+			// never an additional native signer or reconstructed output.
+			wantSize = 104
+		}
+		if !expected[name.Name()] || err != nil || b05F1Private(path, false) != nil || info.Size() != wantSize {
 			return errors.New("B10_P3_CUSTODY_RECORD")
 		}
 	}
@@ -1214,6 +1232,9 @@ func TestB04ResumeCompletePrefixAndRefusals(t *testing.T) {
 
 // Fresh temporary P3 component keys and signed-format history only. The restore
 // operation itself never signs or changes any retained bytes, including at H0.
+func TestB10P4ResumeH0AndCompletePrefix(t *testing.T) {
+	testB10P3ResumeH0AndCompletePrefix(t, b10P4Prefix)
+}
 func TestB10P3ResumeH0AndCompletePrefix(t *testing.T) {
 	testB10P3ResumeH0AndCompletePrefix(t, b10P3V1Prefix)
 }
@@ -1262,6 +1283,12 @@ func testB10P3ResumeH0AndCompletePrefix(t *testing.T, selection b10P3PrefixSelec
 	}
 	request["validators"] = validators
 	otherCustody := []string{"finalizer.seed", "issuer.seed", "rotated.seed", "asset.id", "noexp-asset.id", "expired-asset.id", "owner.seed", "network.id"}
+	if selection.operation == b10P4Prefix.operation {
+		otherCustody = []string{"finalizer.seed", "issuer.seed", "target-owner.seed", "bond.secret", "owner.seed", "network.id"}
+		if os.WriteFile(filepath.Join(custody, "target-output.opening"), bytes.Repeat([]byte{9}, 104), 0600) != nil {
+			t.Fatal("retained target opening")
+		}
+	}
 	for i := 0; i < 4; i++ {
 		otherCustody = append(otherCustody, fmt.Sprintf("operator-%d.seed", i))
 	}

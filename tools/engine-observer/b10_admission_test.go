@@ -115,6 +115,9 @@ func TestB10P2ExactNormalNativeObserverSelection(t *testing.T) {
 	}
 }
 
+func TestB10P4ExactNormalNativeObserverSelection(t *testing.T) {
+	testB10SupplyVestingExactSelection(t, b10ConditionalLocalSchema, b10ConditionalLocalProfile)
+}
 func TestB10P3ExactNormalNativeObserverSelection(t *testing.T) {
 	testB10SupplyVestingExactSelection(t, b10SupplyVestingLocalSchema, b10SupplyVestingLocalProfile)
 }
@@ -167,11 +170,17 @@ func testB10SupplyVestingExactSelection(t *testing.T, schema, profile string) {
 		{b10LocalSchema, profile},
 		{b10OwnerLocalSchema, profile},
 		{schema, b10OwnerLocalProfile},
+		{schema, b10SupplyVestingLocalProfile},
+		{schema, b10SupplyVestingF1LocalProfile},
+		{schema, b10ConditionalLocalProfile},
 		{schema, b10LocalProfile},
 		{schema + "-future", profile},
 		{b10SupplyVestingLocalSchema, b10SupplyVestingF1LocalProfile},
 		{b10SupplyVestingF1LocalSchema, b10SupplyVestingLocalProfile},
 	} {
+		if pair[0] == schema && pair[1] == profile {
+			continue
+		}
 		if selectWith(pair[0], pair[1], b03AuthorityContinuityCapability) == nil {
 			t.Fatal("crossed B10 schema/profile accepted", pair)
 		}

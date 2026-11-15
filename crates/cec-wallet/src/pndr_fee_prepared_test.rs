@@ -146,6 +146,7 @@ fn prepared_conditional_terminal_retains_unknown_proof_history_and_releases_only
     let context = core.ledger.context();
     let approval = ContributionApproval {
         request: ContributionRequest {
+            admission: crate::WalletAdmissionPolicy::NoExpiration,
             target_b64: cec_api::encode(&target.encode().unwrap()),
             reserve_b64: cec_api::encode(&reserve),
             slot: 0,
