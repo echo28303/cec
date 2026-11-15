@@ -252,3 +252,11 @@ This proposal removes the idea of another cosmetic horizon increase or a second
 selector framework. It preserves current economics and identifies the required
 representation/verification amendments openly. D04, final public D05, D07, P8,
 testnet qualification, activation and another primary remain unselected.
+
+## Authorized feasibility follow-up — 2026-11-15 UTC
+
+The owner subsequently authorized continuation of the recommended bounded
+feasibility work. Its [checked results and exact remaining lemmas](dpos-b10-successor-lifetime-feasibility.md)
+include finite subsidy exhaustion, three passing production/component
+counterexamples, the public/private checkpoint relation and the physical reserve
+gap. The successor is not ready for implementation; P7 remains PARTIAL.

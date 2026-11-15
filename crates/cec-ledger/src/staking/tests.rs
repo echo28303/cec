@@ -3145,3 +3145,6 @@ mod b10_p7_profile_tests;
 
 #[path = "lifetime_tests.rs"]
 mod lifetime_tests;
+
+#[path = "lifetime_feasibility_tests.rs"]
+mod lifetime_feasibility_tests;

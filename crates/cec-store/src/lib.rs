@@ -718,6 +718,9 @@ mod forensic_tests;
 mod startup_identity_tests;
 
 #[cfg(test)]
+mod lifetime_storage_feasibility_tests;
+
+#[cfg(test)]
 mod foundation_tests {
     use super::*;
     #[test]
