@@ -48,6 +48,15 @@ the genuine held Fund → Exit → handover boundary: shutdown ended the origina
 held connection and the hook has no durable reattachment API. Remaining slots or
 a deadline reset cannot replace that exchange or renew its financial clock.
 
+A subsequent finite read-only replay authenticated captured cut H152 and its
+signed successor H153 using the original pinned generator and observer. It
+confirms the original Adopt at H88 and the expected staking claim. The original
+Fund and RequestExit are absent from that verified prefix. This narrows the
+evidence through H152 only: the captured prefix predates the failed submission,
+so terminal Fund/Exit outcomes and private reservations remain unresolved. The
+original hold deadline has expired. No service, writer or wallet was opened, no
+continuation slot was consumed, and full P2 remains BLOCKED.
+
 The selected component passed: CEC Claim100, NAM Refund100, actual onward
 Claim spend98 plus fee2, six monetary effects and24 CEC fees at cut F6/signed R7.
 Both payout origins passed encrypted reopen, actual Unix IPC/private export and
