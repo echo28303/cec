@@ -1681,6 +1681,20 @@ impl Drop for NamAuthorityData {
         self.secret.zeroize();
     }
 }
+impl NamAuthorityData {
+    fn validate_for(&self, purpose: crate::NamAuthorityPurpose, public: &Id) -> Result<()> {
+        if self.public != *public
+            || self.purpose != purpose
+            || ed25519_dalek::SigningKey::from_bytes(&self.secret)
+                .verifying_key()
+                .to_bytes()
+                != *public
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(())
+    }
+}
 fn authority_key(purpose: crate::NamAuthorityPurpose, public: &Id) -> Vec<u8> {
     let mut prefix = b"p/nam-authority/".to_vec();
     prefix.push(match purpose {
@@ -1704,13 +1718,8 @@ impl WalletStore {
             )?;
             for (key, raw) in page.rows {
                 let row: NamAuthorityData = decode(&raw)?;
-                if key != authority_key(row.purpose, &row.public)
-                    || ed25519_dalek::SigningKey::from_bytes(&row.secret)
-                        .verifying_key()
-                        .to_bytes()
-                        != row.public
-                    || !keys.insert(row.public)
-                {
+                row.validate_for(row.purpose, &row.public)?;
+                if key != authority_key(row.purpose, &row.public) || !keys.insert(row.public) {
                     return Err(WalletError::RecoveryGuarded);
                 }
             }
@@ -1784,15 +1793,119 @@ impl WalletStore {
         let row: NamAuthorityData = self
             .optional(&authority_key(purpose, &public))?
             .ok_or(WalletError::RecoveryGuarded)?;
-        if row.public != public
-            || row.purpose != purpose
-            || ed25519_dalek::SigningKey::from_bytes(&row.secret)
-                .verifying_key()
-                .to_bytes()
-                != public
-        {
-            return Err(WalletError::RecoveryGuarded);
-        }
+        row.validate_for(purpose, &public)?;
         Ok(Zeroizing::new(row.secret))
+    }
+    /// Inspect the exact protected purpose/key row without returning secret
+    /// material, signing, or creating any financial intent. The same current
+    /// native custody gate as key use refuses view-only and lost authority.
+    pub(crate) fn nam_authority_present(
+        &mut self,
+        purpose: crate::NamAuthorityPurpose,
+        public: Id,
+    ) -> Result<bool> {
+        self.ensure_committed()?;
+        self.check_native_writable()?;
+        let Some(row) = self.optional::<NamAuthorityData>(&authority_key(purpose, &public))? else {
+            return Ok(false);
+        };
+        row.validate_for(purpose, &public)?;
+        Ok(true)
+    }
+}
+
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+mod asset_issuer_presence_tests {
+    use super::*;
+
+    #[test]
+    fn protected_purpose_bound_presence_never_returns_a_seed_or_changes_generation() {
+        use crate::NamAuthorityPurpose::{Admission, Issuer};
+        use std::os::unix::fs::DirBuilderExt;
+        let base =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/w11-w15/s04");
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&base)
+            .unwrap();
+        let mut nonce = [0u8; 16];
+        OsRng.fill_bytes(&mut nonce);
+        let directory = base.join(format!("issuer-presence-{}", hex::encode(nonce)));
+        // Real encrypted component owner and normal purpose-bound provisioning;
+        // this is DATA-owner evidence, not an authenticated native writer.
+        let metadata: Metadata = serde_json::from_value(serde_json::json!({
+            "schema": DOMAIN, "seed": vec![0u8; 32],
+            "network": vec![1u8; 32], "profile": vec![2u8; 32],
+            "binding": BindingData { config: [3; 32], genesis: [4; 32] },
+            "seed_only_guard": false, "contradiction_guard": false,
+            "contradiction": null, "observed_floor": null, "private_floor": null,
+            "operation_count": 0, "receipt_count": 0, "event_count": 0,
+            "intent_count": 0, "public_scan_count": 0, "active_ordinary": 0,
+            "admission": crate::wallet_store::Admission { ordinary_active: 4 },
+            "completion": CompletionBudget::default()
+        }))
+        .unwrap();
+        let context = cec_abci::joint_head::Context {
+            network: [1; 32],
+            config: [3; 32],
+            profile: [2; 32],
+            genesis: [4; 32],
+        };
+        let engine = IndexedStore::component_create(
+            &directory,
+            encode(&metadata).unwrap().to_vec(),
+            [12; 32],
+            context,
+        )
+        .unwrap();
+        let mut store = WalletStore {
+            committed_generation: engine.generation(),
+            engine,
+            metadata,
+            committed_metadata: None,
+            final_operation_failure: None,
+            intent_reservation_failure: None,
+        };
+        let issuer = store.nam_provision_authority(Issuer, [41; 32]).unwrap();
+        let admission = store.nam_provision_authority(Admission, [42; 32]).unwrap();
+        let replacement = ed25519_dalek::SigningKey::from_bytes(&[43; 32])
+            .verifying_key()
+            .to_bytes();
+        let generation = store.generation();
+        assert!(store.nam_authority_present(Issuer, issuer).unwrap());
+        assert!(!store.nam_authority_present(Admission, issuer).unwrap());
+        assert!(!store.nam_authority_present(Issuer, admission).unwrap());
+        assert!(!store.nam_authority_present(Issuer, replacement).unwrap());
+        assert_eq!(store.generation(), generation);
+        // A rotated current issuer is absent until its distinct genuine row is
+        // provisioned; retaining the old key does not satisfy the new key.
+        assert_eq!(
+            store.nam_provision_authority(Issuer, [43; 32]).unwrap(),
+            replacement
+        );
+        assert!(store.nam_authority_present(Issuer, replacement).unwrap());
+        let generation = store.generation();
+        let mut row = NamAuthorityData {
+            purpose: Issuer,
+            public: issuer,
+            secret: [41; 32],
+        };
+        assert!(row.validate_for(Issuer, &issuer).is_ok());
+        assert!(row.validate_for(Admission, &issuer).is_err());
+        assert!(row.validate_for(Issuer, &replacement).is_err());
+        row.secret[0] ^= 1;
+        assert!(row.validate_for(Issuer, &issuer).is_err());
+        assert_eq!(store.generation(), generation);
+        // Invalidate the actual protected CURRENT selector. Presence inspection
+        // must run the native gate rather than trusting an in-memory key row.
+        std::fs::write(
+            directory.join("keyring/component-private-data.json"),
+            b"lost-current",
+        )
+        .unwrap();
+        assert!(store.nam_authority_present(Issuer, issuer).is_err());
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

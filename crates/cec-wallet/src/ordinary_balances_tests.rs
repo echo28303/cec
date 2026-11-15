@@ -176,7 +176,12 @@ fn fixture(
     end: u64,
     helper: &Path,
     binary: &Path,
+    read_only: bool,
 ) -> f::Fixture {
+    let extra_notes: u32 = if read_only { 0 } else { 128 };
+    let initial_owned = if read_only { 2 } else { INITIAL_OWNED };
+    let maximum_rows = if read_only { 2 } else { 135 };
+    let transfer_proofs = if read_only { 0 } else { TRANSFER_PROOFS };
     let base = f::Fixture::new_with_artifacts(public[0], artifacts.clone());
     let state = base.genesis.allocations();
     let mut allocations = state
@@ -193,10 +198,10 @@ fn fixture(
     allocations.push(Allocation {
         asset: TOKEN,
         ordinal: 0,
-        amount: 1272,
+        amount: 1400 - u64::from(extra_notes),
         owner,
     });
-    for ordinal in 1..=128 {
+    for ordinal in 1..=extra_notes {
         allocations.push(Allocation {
             asset: TOKEN,
             ordinal,
@@ -268,7 +273,7 @@ fn fixture(
             &key.to_bytes(),
         );
     }
-    let prospective = json!({"scope":"fresh independent supported B03 offline owning component",
+    let prospective = json!({"scope":if read_only { "fresh S04 read-only B03 offline owning component" } else { "fresh independent supported B03 offline owning component" },
         "base_genesis_sha256":hash(&root.join("base-genesis.bin")),
         "base_descriptor_sha256":hash(&root.join("base-descriptor.json")),
         "network":hex::encode(network), "owning_public":hex::encode(owner.bytes()),
@@ -282,8 +287,8 @@ fn fixture(
         "block_interval_ms":12000, "epoch_blocks":5, "trust_seconds":432000,
         "evidence_seconds":518400,"unbonding_seconds":604800,
         "observer":helper,"observer_sha256":hash(helper),"fixture":binary,"fixture_sha256":hash(binary),
-        "initial_owned_notes":INITIAL_OWNED,"maximum_retained_note_rows":135,
-        "maximum_transfer_proof_jobs":TRANSFER_PROOFS,"maximum_signed_headers":SIGNED_HEADERS,
+        "initial_owned_notes":initial_owned,"maximum_retained_note_rows":maximum_rows,
+        "maximum_transfer_proof_jobs":transfer_proofs,"maximum_signed_headers":SIGNED_HEADERS,
         "original_deadline_unix":end,"production_admission_change":false});
     retain(
         &root.join("prospective-genesis-inputs.json"),
@@ -572,6 +577,7 @@ fn genuine_encrypted_ordinary_balances_and_native_publication() {
         end,
         &helper,
         &binary,
+        false,
     );
     let unbound = fixture.ledger(&NativeCrypto::new());
     assert!(unbound.descriptor().dpos_authority_continuity());
@@ -1479,3 +1485,6 @@ fn retained_case04_owning_read_and_native_acquisition() {
     );
     retain(&root.join("read-continuation-result.json"),&serde_json::to_vec_pretty(&json!({"scope":"same finalized case04 read tail; no new headers/proofs/keys/enrollment","height":11,"enumerated_notes":134,"spent_notes":2,"cec_held":"999","token_held":"1400","scan_seconds":scan_seconds,"invalid_association":"refused","original_lock":"preserved","original_deadline_unix":end})).unwrap());
 }
+
+#[path = "assets_operational_tests.rs"]
+mod assets_operational_tests;

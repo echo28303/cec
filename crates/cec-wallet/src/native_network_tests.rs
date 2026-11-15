@@ -74,6 +74,23 @@ impl Fixture {
             std::process::id(),
             hex::encode(random())
         ));
+        Self::at(root)
+    }
+    fn s04() -> (Self, ProtectedSetup) {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/w11-w15/s04");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&base)
+            .unwrap();
+        let base = base.canonicalize().unwrap();
+        Self::at(base.join(format!(
+            "follow-interruption-{}-{}",
+            std::process::id(),
+            hex::encode(random())
+        )))
+    }
+    fn at(root: PathBuf) -> (Self, ProtectedSetup) {
         mkdir(&root);
         let directory = root.join("custody");
         let vault = random();
@@ -267,5 +284,156 @@ fn selection_candidate_cut_reopens_only_exact_original_and_keeps_both_drafts() {
         .unwrap();
     assert_eq!(a.revision, [32; 32]);
     assert_eq!(a.fields.memo, "S11 A private draft");
+    wallet.lock().unwrap();
+}
+
+#[test]
+fn asset_follows_preserve_canonical_old_shape_and_reject_invalid_records() {
+    #[derive(Serialize)]
+    struct OldState {
+        version: u8,
+        selected: Selection,
+        testnet_enabled: bool,
+        drafts: Vec<Draft>,
+    }
+    let old = OldState {
+        version: 1,
+        selected: configuration().default_selection(),
+        testnet_enabled: false,
+        drafts: vec![Draft {
+            id: [31; 32],
+            revision: [32; 32],
+            parent: None,
+            account: AccountIdentity {
+                custody: [33; 32],
+                wallet: [34; 32],
+                origin: [35; 32],
+                owner: [36; 32],
+                allocation: [37; 32],
+                backend: binding(10).backend,
+                context: binding(10).context.into(),
+            },
+            fields: draft("old shape private draft"),
+        }],
+    };
+    let bytes = encode(&old).unwrap();
+    let mut state: State = serde_json::from_slice(&bytes).unwrap();
+    state.validate().unwrap();
+    assert!(state.follows.is_empty());
+    assert_eq!(encode(&state).unwrap(), bytes);
+    let initial = OldState {
+        version: 1,
+        selected: configuration().default_selection(),
+        testnet_enabled: false,
+        drafts: vec![],
+    };
+    let initial_bytes = encode(&initial).unwrap();
+    let decoded_initial: State = serde_json::from_slice(&initial_bytes).unwrap();
+    assert_eq!(encode(&decoded_initial).unwrap(), initial_bytes);
+    let follow = AssetFollow {
+        context: binding(10).context.into(),
+        asset: [0; 32], // CEC is a valid full asset identity.
+    };
+    state.follows.push(follow.clone());
+    state.validate().unwrap();
+    state.follows.push(follow);
+    assert!(state.validate().is_err());
+    state.follows.pop();
+    state.follows[0].context.genesis = [0; 32];
+    assert!(state.validate().is_err());
+    state.follows.clear();
+    for index in 0..=MAX_ASSET_FOLLOWS {
+        if index == MAX_ASSET_FOLLOWS {
+            state.validate().unwrap();
+        }
+        let mut asset = [0; 32];
+        asset[..8].copy_from_slice(&(index as u64).to_le_bytes());
+        state.follows.push(AssetFollow {
+            context: binding(10).context.into(),
+            asset,
+        });
+    }
+    assert!(matches!(state.validate(), Err(WalletError::Limit)));
+    state.follows.clear();
+    // Stored contexts are bounded together with draft/selection contexts.
+    for index in 0..MAX_NETWORKS {
+        state.follows.push(AssetFollow {
+            context: binding(40 + index as u8 * 5).context.into(),
+            asset: [1; 32],
+        });
+    }
+    assert!(state.validate().is_err());
+    state.follows.clear();
+    assert_eq!(encode(&state).unwrap(), bytes);
+}
+
+#[test]
+fn asset_follow_candidate_cut_reconciles_exact_original_without_reset() {
+    let (fixture, mut custody) = Fixture::s04();
+    let mut network = NativeNetwork::open(&mut custody, current(), configuration()).unwrap();
+    drop(custody);
+    let (mut wallet, session) = NativeWallet::begin_open(&fixture.directory, fixture.vault)
+        .unwrap()
+        .open_methods(current())
+        .unwrap();
+    network.attach_native(&wallet, &session).unwrap();
+    let selected = fixture.directory.join("network-view-v1");
+    let before = fs::read(&selected).unwrap();
+    let operation = random();
+    let token = network.token().unwrap();
+    crate::protected_setup::network_store::fail_after_next_candidate();
+    assert!(matches!(
+        network.set_asset_follow(&token, operation, [77; 32], true),
+        Err(WalletError::PersistenceUncertain)
+    ));
+    assert_eq!(fs::read(&selected).unwrap(), before);
+    assert!(network.followed_assets().is_err());
+    assert!(network.cached_followed_assets(&token).is_err());
+    let pending = fixture.directory.join("network-view-v1-candidate");
+    let pending_bytes = fs::read(&pending).unwrap();
+    wallet.lock().unwrap();
+    drop(wallet);
+    drop(network);
+    assert!(
+        NativeNetwork::open_saved(
+            &fixture.directory,
+            fixture.vault,
+            current(),
+            configuration(),
+            None
+        )
+        .is_err()
+    );
+    assert!(
+        NativeNetwork::open_saved(
+            &fixture.directory,
+            fixture.vault,
+            current(),
+            configuration(),
+            Some(random())
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read(&pending).unwrap(), pending_bytes);
+    let mut reopened = NativeNetwork::open_saved(
+        &fixture.directory,
+        fixture.vault,
+        current(),
+        configuration(),
+        Some(operation),
+    )
+    .unwrap();
+    let (mut wallet, session) = NativeWallet::begin_open(&fixture.directory, fixture.vault)
+        .unwrap()
+        .open_methods(current())
+        .unwrap();
+    reopened.attach_native(&wallet, &session).unwrap();
+    assert!(!pending.exists());
+    assert_eq!(reopened.followed_assets().unwrap(), vec![[77; 32]]);
+    let selected_bytes = fs::read(&selected).unwrap();
+    reopened
+        .set_asset_follow(&reopened.token().unwrap(), operation, [77; 32], true)
+        .unwrap();
+    assert_eq!(fs::read(&selected).unwrap(), selected_bytes);
     wallet.lock().unwrap();
 }

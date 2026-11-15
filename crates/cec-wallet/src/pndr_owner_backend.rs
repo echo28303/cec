@@ -3774,6 +3774,16 @@ impl PndrOwnerBackend {
                 });
                 Ok(response)
             }
+            TypedRuntimeCommand::Assets { selection } => {
+                #[cfg(feature = "pndr-local-network-candidate")]
+                let genesis = Some(self.config.staking_genesis.ledger());
+                #[cfg(not(feature = "pndr-local-network-candidate"))]
+                let genesis = None;
+                let snapshot = self.wallet.assets(&mut self.view, genesis, &selection)?;
+                let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+                response.assets = Some(snapshot);
+                Ok(response)
+            }
             TypedRuntimeCommand::OrdinaryBalances => {
                 #[cfg(feature = "pndr-local-network-candidate")]
                 let balances = self.wallet.balances_with_restrictions(

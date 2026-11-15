@@ -29,6 +29,8 @@ mod tests;
 pub const MAX_NETWORKS: usize = 8;
 pub const MAX_DRAFTS: usize = 16;
 pub const MAX_DRAFT_BYTES: usize = 64 * 1024;
+/// Installation-local preferences across all retained runtime contexts.
+pub const MAX_ASSET_FOLLOWS: usize = 128;
 
 fn require(ok: bool) -> Result<()> {
     if ok {
@@ -236,11 +238,21 @@ struct Draft {
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct AssetFollow {
+    context: Context,
+    asset: Id,
+}
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct State {
     version: u8,
     selected: Selection,
     testnet_enabled: bool,
     drafts: Vec<Draft>,
+    // Omission preserves the original canonical body and initial digest when
+    // no preferences exist. This local DATA is never a portable wallet record.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    follows: Vec<AssetFollow>,
 }
 impl State {
     fn validate(&self) -> Result<()> {
@@ -265,7 +277,22 @@ impl State {
                 contexts.push(d.account.context);
             }
         }
-        require(contexts.len() <= MAX_NETWORKS)
+        if self.follows.len() > MAX_ASSET_FOLLOWS {
+            return Err(WalletError::Limit);
+        }
+        for (i, follow) in self.follows.iter().enumerate() {
+            require(
+                context_valid(follow.context.into())
+                    && self.follows[..i].iter().all(|previous| previous != follow),
+            )?;
+            if !contexts.contains(&follow.context) {
+                contexts.push(follow.context);
+            }
+        }
+        if contexts.len() > MAX_NETWORKS {
+            return Err(WalletError::Limit);
+        }
+        Ok(())
     }
 }
 /// Allowlisted renderer projection, with unavailable retained selection explicit.
@@ -377,6 +404,7 @@ impl NativeNetwork {
             selected,
             testnet_enabled,
             drafts: Vec::new(),
+            follows: Vec::new(),
         };
         let store = custody.open_network_view(current, &encode(&initial)?)?;
         if let Some(original) = original {
@@ -582,6 +610,70 @@ impl NativeNetwork {
         state.testnet_enabled = enabled;
         let intent = hash(&encode(&("testnet-visibility-v1", enabled))?);
         self.update(operation, intent, state)
+    }
+    /// Deliberate installation-local visibility preference, never token
+    /// admission or financial authority. Unknown full IDs remain unresolved.
+    /// Unfollowing cannot hide CEC or genuine holdings from the asset collector.
+    pub fn set_asset_follow(
+        &mut self,
+        token: &ViewToken,
+        operation: Id,
+        asset: Id,
+        followed: bool,
+    ) -> Result<()> {
+        self.sample_current()?;
+        self.token_matches(token)?;
+        let follow = AssetFollow {
+            context: self.state.selected.context,
+            asset,
+        };
+        let intent = hash(&encode(&("asset-follow-v1", &follow, followed))?);
+        if self.replay(operation, intent)? {
+            return Ok(());
+        }
+        let mut state = self.state.clone();
+        if followed {
+            if !state.follows.contains(&follow) {
+                if state.follows.len() == MAX_ASSET_FOLLOWS {
+                    return Err(WalletError::Limit);
+                }
+                state.follows.push(follow);
+            }
+        } else {
+            state.follows.retain(|previous| previous != &follow);
+        }
+        self.update(operation, intent, state)
+    }
+    fn selected_follows(&self) -> Vec<Id> {
+        let mut assets: Vec<_> = self
+            .state
+            .follows
+            .iter()
+            .filter(|follow| follow.context == self.state.selected.context)
+            .map(|follow| follow.asset)
+            .collect();
+        assets.sort_unstable();
+        assets
+    }
+    /// Explicit protected acquisition for the selected full runtime context.
+    /// Requires a live session and rechecks external selected-store revisions.
+    /// Obtain a ViewToken with this acquisition and use it at final publication.
+    pub fn followed_assets(&self) -> Result<Vec<Id>> {
+        self.ordinary_balance_sample()?;
+        require(self.selected().is_some())?;
+        let (authority, session) = self.native()?;
+        authority
+            .publish_session(session, || self.selected_follows())
+            .map_err(refused)
+    }
+    /// RAM-only display under the acquisition token. No file/CURRENT polling.
+    /// Explicit acquisition/publication still owns external revision checks.
+    pub fn cached_followed_assets(&self, token: &ViewToken) -> Result<Vec<Id>> {
+        self.ordinary_balance_cached(token)?;
+        let (authority, session) = self.native()?;
+        authority
+            .publish_session_cached(session, || self.selected_follows())
+            .map_err(refused)
     }
     /// Replacing host configuration preserves selected tuple and every draft.
     /// A same-ID replacement with another genesis becomes unavailable.

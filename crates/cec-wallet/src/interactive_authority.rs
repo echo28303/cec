@@ -1107,7 +1107,7 @@ pub(crate) fn classify(command: &TypedRuntimeCommand) -> ActionClass {
         T::Status | T::ReceivedSpendability { .. } | T::CommandStatus { .. } => Read,
         T::Sync | T::Pause | T::Resume => Ordinary,
         #[cfg(feature = "pndr-send-candidate")]
-        T::OrdinaryBalances | T::RecoveredOperationReview { .. } => Read,
+        T::OrdinaryBalances | T::Assets { .. } | T::RecoveredOperationReview { .. } => Read,
         #[cfg(feature = "pndr-send-candidate")]
         T::RecoveredOperationContinue { .. } => Ordinary,
         #[cfg(feature = "pndr-send-candidate")]

@@ -609,6 +609,14 @@ impl ContactRuntime {
         view: &VerifiedIncremental,
         request: &SupplyRequest,
     ) -> Result<(String, u64)> {
+        Self::supply_authority_for(view, request)
+    }
+    /// Shared read-only checker; profile, current issuer, nonce and supply
+    /// arithmetic remain identical for advisory inspection and exact approval.
+    pub(crate) fn supply_authority_for(
+        view: &VerifiedIncremental,
+        request: &SupplyRequest,
+    ) -> Result<(String, u64)> {
         if !request.valid() {
             return Err(WalletError::Request);
         }

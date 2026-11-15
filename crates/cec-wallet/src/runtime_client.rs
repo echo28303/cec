@@ -2429,6 +2429,7 @@ impl RuntimeClient {
         if matches!(
             &command,
             TypedRuntimeCommand::OrdinaryBalances
+                | TypedRuntimeCommand::Assets { .. }
                 | TypedRuntimeCommand::DisclosurePreview { .. }
                 | TypedRuntimeCommand::DisclosureExport { .. }
                 | TypedRuntimeCommand::ControlPreview { .. }
@@ -2547,6 +2548,7 @@ impl RuntimeClient {
         if matches!(
             &record.request.command,
             TypedRuntimeCommand::OrdinaryBalances
+                | TypedRuntimeCommand::Assets { .. }
                 | TypedRuntimeCommand::DisclosurePreview { .. }
                 | TypedRuntimeCommand::DisclosureExport { .. }
                 | TypedRuntimeCommand::ControlPreview { .. }
@@ -3525,6 +3527,37 @@ impl RuntimeClient {
             ResponseStatus::Unknown => Err(ClientError::UnknownQueryOriginal),
             _ => Err(ClientError::RuntimeRefused),
         }
+    }
+
+    /// A bounded direct read with no retained financial original or action.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub fn assets(
+        &self,
+        selection: crate::assets::AssetReadSelection,
+    ) -> Result<crate::assets::AssetSnapshot> {
+        let response = self.call_runtime(TypedRuntimeCommand::Assets { selection })?;
+        self.check_live()?;
+        match response.status {
+            ResponseStatus::Observed => response.assets.ok_or(ClientError::Invalid),
+            ResponseStatus::Deferred => Err(ClientError::Deferred),
+            ResponseStatus::Unknown => Err(ClientError::UnknownQueryOriginal),
+            _ => Err(ClientError::RuntimeRefused),
+        }
+    }
+
+    /// Filter one existing bounded owner Activity page; never scan to fill it.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub fn asset_activity(
+        &self,
+        asset: cec_core::Id,
+        after: Option<String>,
+        limit: u16,
+    ) -> Result<crate::asset_activity::AssetActivityPage> {
+        let command = crate::pndr_api::Command::Activity { after, limit };
+        let response = self.contact_payment(command.clone())?;
+        self.check_live()?;
+        crate::asset_activity::filter_asset_activity(asset, &command, response)
+            .map_err(|_| ClientError::Invalid)
     }
 
     /// Read/verify/quote owner-private data. Spending confirmations and request
@@ -8205,7 +8238,10 @@ mod tests {
                 ResponseStatus::Refused,
             ] {
                 let query = inbox.normal.recv_timeout(Duration::from_secs(2)).unwrap();
-                assert!(matches!(query.command, TypedRuntimeCommand::OrdinaryBalances));
+                assert!(matches!(
+                    query.command,
+                    TypedRuntimeCommand::OrdinaryBalances
+                ));
                 assert!(query.reply.try_send(RuntimeResponse::new(status)).is_ok());
             }
         });

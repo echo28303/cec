@@ -2853,3 +2853,11 @@ mod dpos_mixed_tests;
 ))]
 #[path = "ordinary_balances_tests.rs"]
 mod ordinary_balances_tests;
+
+#[cfg(all(
+    test,
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate"
+))]
+#[path = "assets_owning_tests.rs"]
+mod assets_owning_tests;

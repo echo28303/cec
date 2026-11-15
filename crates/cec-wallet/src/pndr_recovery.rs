@@ -7373,6 +7373,33 @@ mod protected_worker_tests {
         PinnedArchiveWorker::probe_protected_component(&worker, digest, authority).unwrap();
     }
     #[test]
+    #[ignore = "S04 inert pinned worker namespace preflight; no custody/key/enrollment"]
+    fn s04_asset_protected_worker_isolation_preflight() {
+        let worker = std::path::PathBuf::from(std::env::var_os("CEC_S04_ARCHIVE_WORKER").unwrap());
+        let digest: Id = hex::decode(std::env::var("CEC_S04_ARCHIVE_WORKER_SHA256").unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let route = cec_core::pndr_in_process::ORDINARY_BALANCE_ROUTES[4];
+        let authority = Path::new(route.authority);
+        let mut wrong = digest;
+        wrong[0] ^= 1;
+        assert!(PinnedArchiveWorker::probe_protected_component(&worker, wrong, authority).is_err());
+        assert!(
+            PinnedArchiveWorker::probe_protected_component(
+                &worker,
+                digest,
+                &authority.join("child")
+            )
+            .is_err()
+        );
+        let scratch = crate::protected_worker::MemoryWorkspace::new().unwrap();
+        let alias = scratch.path().join("worker-link");
+        std::os::unix::fs::symlink(&worker, &alias).unwrap();
+        assert!(PinnedArchiveWorker::probe_protected_component(&alias, digest, authority).is_err());
+        PinnedArchiveWorker::probe_protected_component(&worker, digest, authority).unwrap();
+    }
+    #[test]
     fn b06_protected_worker_scope_and_original_archive_route_are_exact() {
         use cec_core::pndr_dpos_b06_binding as b06;
         use std::path::PathBuf;

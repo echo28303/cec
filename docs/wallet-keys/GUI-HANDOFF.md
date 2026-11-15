@@ -466,6 +466,85 @@ trust/public acquire evidence at its recorded scope; this adds no live service o
 wall-clock freshness qualification.
 See the [Restrictions contract](W11-W15-BACKEND.md#restrictions).
 
+### W11–W15 S04 asset/detail caller
+
+S04 implements the native asset read and protected local follow APIs; bounded
+normal-consumer and offline owning/public-acquisition checks passed. Use the normal Linux
+`wallet-accounts-candidate,pndr-local-network-candidate` library, with
+[`assets`](../../crates/cec-wallet/src/assets.rs) for display DATA and
+[`native_assets`](../../crates/cec-wallet/src/native_assets.rs) for owning publication.
+This slice stops before S05; no GUI or issuer financial workflow is qualified.
+
+1. Acquire local follows through `NativeNetwork::followed_assets`; deliberate
+   `set_asset_follow(token, original_operation, full_asset_id, followed)` uses the
+   existing protected local NetworkStore and exact-original CAS. Keep the operation
+   ID across uncertain writes; reconcile the original through fresh authentication,
+   rather than recreating initialized state. `cached_followed_assets(token)` is
+   RAM-only. Session, selected full context and revisions remain mandatory.
+2. Construct `NativeNetwork::asset_cache(wallet, session, account, detail)` for the
+   actual operational `AccountRoute`, and retain the opaque `NativeAssetCache` in
+   native code. Explicit `acquire` uses the exact managed client and the new
+   `TypedRuntimeCommand::Assets { selection }` / `RuntimeClient::assets` read.
+   The owning collector joins one verified live registry to one ordinary/restricted
+   cut; `AssetSnapshot` retains that context, balance coverage, rows and optional
+   detail. `cached_view` performs no collector work or CURRENT polling. Final
+   `publish` repeats the native checks. Changed account/context/detail/follow
+   revision, external or local A→B→A and Lock conceal late responses; host-owned
+   copies must also be concealed on Lock. Decoded JSON cannot construct this cache.
+3. Present CEC, actually held assets including reserved ordinary value, and explicit
+   follows. An unfollow cannot hide CEC or holdings. Unknown follows remain clearly
+   unresolved without precision, issuer or invented zero; admitted unheld local
+   zero depends on this complete owning cut. Discovery stays Unknown. Inspect full
+   IDs; use CEC's protocol label and the generic `asset:<full ID>` fallback when
+   friendly metadata is absent. Following grants no brand/issuer/recipient trust.
+   Native CEC and token supply facts have separate representations, all monetary
+   values use canonical exact strings, lifetime issuance controls cap headroom,
+   and IssuerManaged has no policy cap. No price feed or external enrichment runs.
+4. For detail activity, use `NativeAssetCache::activity(..., after, limit)` with the
+   explicit selected detail. It calls `RuntimeClient::asset_activity`, scans one
+   bounded production Activity page and rechecks native scope/current trust before
+   publication. Retain the page's scanned count, original `next_after` and bounded
+   coverage even when no matches appear. Each association keeps the entire original
+   multiasset `ActivityItem`, original IDs, supply/contribution fields and unknown
+   incoming fee. CEC fee associations never become token amounts. Its separate
+   acquisition provenance cannot be presented as the balance cut, full history,
+   sender identity or an activity-derived balance.
+5. Display typed advisory prerequisites. `AssetRow::issuer_management` reports
+   `Unsupported(NoQualifiedHostReviewRoute)` for tokens and CEC not applicable.
+   The internal exact checker still verifies existing profile/authority rules and
+   genuine protected purpose/public-key presence; a registry key alone is no
+   possession proof. No signing probe or supply operation is dispatched.
+   `AssetSnapshot::transfer_fee_advice` delegates S03 with exact intent, selected
+   fee and the same acquisition/policy context; otherwise `fee_prerequisite`
+   returns `RequiresExactIntentAndFeeSelection`. Only eligible ordinary CEC funds
+   fees. `receive_cec` is `OpenReceivingDetails` navigation for later S07, without
+   a current receiving-readiness or automatic funding promise.
+
+Follows are installation-local, bound to custody plus complete runtime context,
+with at most 128 records across eight contexts. They share the existing 256-operation,
+768-KiB-body/1-MiB-record NetworkStore bounds; the asset read has at most 385 rows,
+one detail and 128-KiB private IPC responses. Exhaustion refuses without eviction
+or truncation. Preserve drafts, selection and original routes. Optional empty
+follows omit their field so old canonical bytes remain valid. Required cold reopen
+means fresh child reauthentication of the same encrypted saved preference.
+That check passed in the normal external consumer; a source handle does not prove it.
+
+A fresh portable recovery has no inferred follows. PersonalSync carries only its
+selected `PersonalSnapshot` families; Appearance remains the personal Preference
+field. FullWallet capture's own-only and origin-aware paths construct
+`wire::CurrentPayload` from derived custody, imported factors and
+`personal_snapshot()`, without the NetworkStore body. The
+[asset contract](W11-W15-BACKEND.md#assets) links these owning source paths and
+records the local-only recovery boundary. Reads create no financial intent,
+reservation, proof, signature, submission or automatic refresh; follow mutations
+write protected visibility metadata only. The eleven normal consumer checks,
+protected cold child, H0 owning registry/authority join and fresh B03 operational public factory/acquire passed. The latter authenticates
+12-second/five-block epochs, H10 ownership with an independent H11 pin, one genesis
+owner proof and zero transaction proofs/intents. The Activity wrapper's empty-page
+transport check is separate DATA evidence, not complete authenticated history.
+See the [S04 report](https://github.com/echo28303/cec-support/blob/codex/w11-w15/reports/CEC-W11-W15/S04/SUMMARY.md)
+for actual selectors, failures/corrections, scope and publication.
+
 ### W11–W15 S01 pure amount caller
 
 Use public `cec_wallet::native_amounts` for exact display/input/copy and canonical

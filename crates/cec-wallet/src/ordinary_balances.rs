@@ -248,15 +248,77 @@ mod owner {
             Ok(result)
         }
 
+        /// Current registry and balances share one immutable owning acquisition.
+        /// Follows are local visibility DATA; they never authorize any asset.
+        pub(crate) fn assets(
+            &mut self,
+            view: &mut VerifiedIncremental,
+            genesis: Option<&cec_ledger::Ledger>,
+            selection: &crate::assets::AssetReadSelection,
+        ) -> Result<crate::assets::AssetSnapshot> {
+            if !selection.valid() {
+                return Err(WalletError::Limit);
+            }
+            if genesis.is_some_and(|g| {
+                g.context() != view.context()
+                    || g.genesis_hash() != view.genesis_hash()
+                    || g.descriptor().bytes() != view.network_descriptor().bytes()
+            }) {
+                return Err(WalletError::Network);
+            }
+            let before = self.ordinary_balance_capture(view)?;
+            let registry = view.nam_registry().map_err(|_| WalletError::History)?;
+            let expected = view.network_descriptor().nam_context().clone();
+            let mut balances = self.ordinary_balances_at_registry(view, &registry)?;
+            #[cfg(feature = "pndr-local-network-candidate")]
+            {
+                let staking = match genesis {
+                    Some(g) => crate::wallet_store::pndr_recovery::collect_staking_holdings(
+                        &mut self.store,
+                        view,
+                        g,
+                    )?,
+                    None => None,
+                };
+                balances.restrictions = Some(
+                    crate::restricted_holdings::RestrictedHoldings::at_cut(
+                        staking,
+                        balances.ordinary_cec(),
+                    )
+                    .ok_or(WalletError::Arithmetic)?,
+                );
+            }
+            let result = crate::assets::AssetSnapshot::project(
+                balances,
+                &registry,
+                &expected,
+                selection.clone(),
+            )
+            .map_err(|_| WalletError::Artifact)?;
+            self.pndr_context(view)?;
+            if self.ordinary_balance_capture(view)? != before || result.balances.cut != before.cut {
+                return Err(WalletError::JournalRollback);
+            }
+            Ok(result)
+        }
+
         /// One bounded read of this resident financial owner's already selected
         /// state. No discovery, import, repair, reservation release or proof job.
         pub(crate) fn ordinary_balances(
             &mut self,
             view: &mut VerifiedIncremental,
         ) -> Result<OrdinaryBalances> {
+            let registry = view.nam_registry().map_err(|_| WalletError::History)?;
+            self.ordinary_balances_at_registry(view, &registry)
+        }
+
+        fn ordinary_balances_at_registry(
+            &mut self,
+            view: &mut VerifiedIncremental,
+            registry: &cec_nam::registry::Registry,
+        ) -> Result<OrdinaryBalances> {
             let mut checked = self.pndr_ordinary_validation(view)?;
             let capture = self.ordinary_balance_capture(view)?;
-            let registry = view.nam_registry().map_err(|_| WalletError::History)?;
             let nam_context = view.network_descriptor().nam_context().clone();
             if registry.context() != &nam_context {
                 return Err(WalletError::Network);
@@ -366,7 +428,7 @@ mod owner {
                     return Err(WalletError::Artifact);
                 }
                 let precision = match crate::native_amounts::Denomination::select(
-                    &registry,
+                    registry,
                     &nam_context,
                     asset,
                 ) {

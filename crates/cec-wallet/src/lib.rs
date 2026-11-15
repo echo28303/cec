@@ -2,6 +2,12 @@
 //! the independently verified full checkpoint history, never a server status.
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod account_view;
+#[cfg(feature = "pndr-send-candidate")]
+pub mod asset_actions;
+#[cfg(feature = "pndr-send-candidate")]
+pub mod asset_activity;
+#[cfg(feature = "pndr-send-candidate")]
+pub mod assets;
 pub mod bench_events;
 #[cfg(feature = "wallet-accounts-candidate")]
 pub(crate) mod catalog_client;
@@ -85,6 +91,8 @@ mod nam_payments_checks;
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
 mod nam_payments_native;
 pub mod native_amounts;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub mod native_assets;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod native_balances;
 #[cfg(feature = "wallet-accounts-candidate")]

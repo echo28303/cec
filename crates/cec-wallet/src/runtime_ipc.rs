@@ -107,6 +107,7 @@ fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, Duration) {
         || matches!(
             command,
             TypedRuntimeCommand::OrdinaryBalances
+                | TypedRuntimeCommand::Assets { .. }
                 | TypedRuntimeCommand::RecoveredOperationReview { .. }
                 | TypedRuntimeCommand::RecoveredOperationContinue { .. }
                 | TypedRuntimeCommand::DisclosurePreview { .. }
@@ -250,6 +251,10 @@ pub enum TypedRuntimeCommand {
     Status,
     #[cfg(feature = "pndr-send-candidate")]
     OrdinaryBalances,
+    #[cfg(feature = "pndr-send-candidate")]
+    Assets {
+        selection: crate::assets::AssetReadSelection,
+    },
     Sync,
     ReceivedSpendability {
         tx_id_hex: String,
@@ -565,6 +570,7 @@ fn disclosure_response_valid(response: &RuntimeResponse, command: &TypedRuntimeC
     }
     if response.command_id.is_some()
         || response.payload.is_some()
+        || response.assets.is_some()
         || response.received_spendability.is_some()
         || response.contact_payment.is_some()
         || response.staking.is_some()
@@ -739,7 +745,10 @@ fn snapshot_response_valid(response: &RuntimeResponse, command: &TypedRuntimeCom
 }
 
 #[cfg(feature = "pndr-send-candidate")]
-fn ordinary_balances_response_valid(response: &RuntimeResponse, command: &TypedRuntimeCommand) -> bool {
+fn ordinary_balances_response_valid(
+    response: &RuntimeResponse,
+    command: &TypedRuntimeCommand,
+) -> bool {
     if !matches!(command, TypedRuntimeCommand::OrdinaryBalances) {
         return response.ordinary_balances.is_none();
     }
@@ -774,6 +783,43 @@ fn ordinary_balances_response_valid(response: &RuntimeResponse, command: &TypedR
     }
 }
 
+#[cfg(feature = "pndr-send-candidate")]
+fn assets_response_valid(response: &RuntimeResponse, command: &TypedRuntimeCommand) -> bool {
+    let TypedRuntimeCommand::Assets { selection } = command else {
+        return response.assets.is_none();
+    };
+    if response.command_id.is_some()
+        || response.payload.is_some()
+        || response.received_spendability.is_some()
+        || response.contact_payment.is_some()
+        || response.ordinary_balances.is_some()
+        || response.recovered_operation.is_some()
+        || response.staking.is_some()
+        || response.swap.is_some()
+        || response.disclosure_preview.is_some()
+        || response.disclosure_export.is_some()
+        || response.control_preview.is_some()
+        || response.control_job.is_some()
+        || response.snapshot_preview.is_some()
+        || response.snapshot_job.is_some()
+    {
+        return false;
+    }
+    if response.status == ResponseStatus::Observed {
+        response.error_code.is_none()
+            && response
+                .assets
+                .as_ref()
+                .is_some_and(|v| v.valid_for(selection))
+    } else {
+        response.assets.is_none()
+            && !matches!(
+                response.status,
+                ResponseStatus::Accepted | ResponseStatus::Stopped
+            )
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeResponse {
@@ -790,6 +836,9 @@ pub struct RuntimeResponse {
     #[cfg(feature = "pndr-send-candidate")]
     #[serde(default)]
     pub ordinary_balances: Option<crate::ordinary_balances::OrdinaryBalances>,
+    #[cfg(feature = "pndr-send-candidate")]
+    #[serde(default)]
+    pub assets: Option<crate::assets::AssetSnapshot>,
     #[cfg(feature = "pndr-send-candidate")]
     #[serde(default)]
     pub recovered_operation:
@@ -857,7 +906,8 @@ impl RuntimeResponse {
                 }
                 _ => None,
             };
-            if !ordinary_balances_response_valid(self, command)
+            if !assets_response_valid(self, command)
+                || !ordinary_balances_response_valid(self, command)
                 || !offer_response_valid(self, command)
                 || !recovered_operation_response_valid(self, command)
                 || !disclosure_response_valid(self, command)
@@ -891,6 +941,8 @@ impl RuntimeResponse {
             contact_payment: None,
             #[cfg(feature = "pndr-send-candidate")]
             ordinary_balances: None,
+            #[cfg(feature = "pndr-send-candidate")]
+            assets: None,
             #[cfg(feature = "pndr-send-candidate")]
             recovered_operation: None,
             #[cfg(feature = "pndr-send-candidate")]
@@ -1051,6 +1103,8 @@ impl TypedRuntimeCommand {
     }
     fn validate(&self) -> Result<()> {
         let valid = match self {
+            #[cfg(feature = "pndr-send-candidate")]
+            Self::Assets { selection } => selection.valid(),
             #[cfg(feature = "pndr-send-candidate")]
             Self::ContactPayment { operation } => operation.valid(),
             #[cfg(feature = "pndr-send-candidate")]
@@ -1814,7 +1868,8 @@ fn serve_connection(
     let private_delivery = result.private_control_delivery.clone();
     #[cfg(feature = "pndr-send-candidate")]
     let disclosure_valid = disclosure_response_valid(&result, &disclosure_context)
-        && ordinary_balances_response_valid(&result, &disclosure_context);
+        && ordinary_balances_response_valid(&result, &disclosure_context)
+        && assets_response_valid(&result, &disclosure_context);
     #[cfg(not(feature = "pndr-send-candidate"))]
     let disclosure_valid = true;
     if !spendability {
@@ -3737,6 +3792,10 @@ enum TypedRuntimeCommandWire {
     Status,
     #[cfg(feature = "pndr-send-candidate")]
     OrdinaryBalances,
+    #[cfg(feature = "pndr-send-candidate")]
+    Assets {
+        selection: crate::assets::AssetReadSelection,
+    },
     Sync,
     ReceivedSpendability {
         tx_id_hex: String,
@@ -3824,6 +3883,8 @@ impl<'de> Deserialize<'de> for TypedRuntimeCommand {
             TypedRuntimeCommandWire::Status => Self::Status,
             #[cfg(feature = "pndr-send-candidate")]
             TypedRuntimeCommandWire::OrdinaryBalances => Self::OrdinaryBalances,
+            #[cfg(feature = "pndr-send-candidate")]
+            TypedRuntimeCommandWire::Assets { selection } => Self::Assets { selection },
             TypedRuntimeCommandWire::Sync => Self::Sync,
             TypedRuntimeCommandWire::ReceivedSpendability { tx_id_hex } => {
                 Self::ReceivedSpendability { tx_id_hex }

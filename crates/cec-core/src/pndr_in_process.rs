@@ -12,7 +12,7 @@ const TAG: &[u8] = b"CEC-PNDR-INPROCESS\x01";
 const MARKER: &str = "component-scope";
 const MARKER_BYTES: usize = TAG.len() + 32 + 160;
 
-/// Exact fresh S02-R1 component leaves. These are filesystem routes only;
+/// Exact selected fresh S02-R1 and S04 component leaves. These are filesystem routes only;
 /// enrollment and every consumer must independently authenticate the original.
 #[derive(Clone, Copy)]
 pub struct OrdinaryBalanceRoute {
@@ -20,7 +20,7 @@ pub struct OrdinaryBalanceRoute {
     pub component: &'static str,
     pub worker: &'static str,
 }
-pub const ORDINARY_BALANCE_ROUTES: [OrdinaryBalanceRoute; 4] = [
+pub const ORDINARY_BALANCE_ROUTES: [OrdinaryBalanceRoute; 5] = [
     OrdinaryBalanceRoute {
         authority: "/media/echo/WD4TB1/privacy_coin/cec_subagents/w11-w15/cec/.local/w11-w15/s02-r1/case-01/custody/account",
         component: "/media/echo/WD4TB1/privacy_coin/cec_subagents/w11-w15/cec/.local/w11-w15/s02-r1/case-01/component-scope",
@@ -42,6 +42,13 @@ pub const ORDINARY_BALANCE_ROUTES: [OrdinaryBalanceRoute; 4] = [
         authority: "/media/echo/WD4TB1/privacy_coin/cec_subagents/w11-w15/cec/.local/w11-w15/s02-r1/case-04/custody/account",
         component: "/media/echo/WD4TB1/privacy_coin/cec_subagents/w11-w15/cec/.local/w11-w15/s02-r1/case-04/component-scope",
         worker: "/media/echo/WD4TB1/privacy_coin/cec_subagents/w11-w15/cec/.local/w11-w15/s02-r1/case-04/component-scope/protected-worker",
+    },
+    // S04 permits only this fresh offline asset-read original. All marker,
+    // custody, original160, role, executable and namespace checks remain owners.
+    OrdinaryBalanceRoute {
+        authority: "/media/echo/WD4TB1/privacy_coin/cec_subagents/w11-w15/cec/.local/w11-w15/s04/assets-operational-case-01/custody/account",
+        component: "/media/echo/WD4TB1/privacy_coin/cec_subagents/w11-w15/cec/.local/w11-w15/s04/assets-operational-case-01/component-scope",
+        worker: "/media/echo/WD4TB1/privacy_coin/cec_subagents/w11-w15/cec/.local/w11-w15/s04/assets-operational-case-01/component-scope/protected-worker",
     },
 ];
 impl OrdinaryBalanceRoute {
