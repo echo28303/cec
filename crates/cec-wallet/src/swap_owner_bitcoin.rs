@@ -3,6 +3,7 @@
 use super::*;
 use crate::wallet_store::swap_owner_store::{ExternalHistoryData, TradeData};
 use cec_swap_core::{nam_intent::ApprovedNativeIntent, nam_terms};
+use std::path::Path;
 
 pub(super) struct ExternalOwnerInputs {
     pub(super) actual: nam_terms::NativeContext,
@@ -11,6 +12,69 @@ pub(super) struct ExternalOwnerInputs {
     pub(super) expected: nam_terms::ExpectedTerms,
     pub(super) selection: crate::swap_owner::ExternalSelection,
     pub(super) selection_pin: crate::pndr_owner_runtime::PinnedFile,
+}
+
+/// No environment value authorizes a process. The exact S18 protected restored
+/// caller may supply only three actual kernel proc FILE descriptors; the typed
+/// constructor independently authenticates their kind, lifetime and selected policy.
+pub(crate) fn s18_current_core_process(
+    policy: &cec_swap_btc::nam::SelectedLocalPolicy,
+    exact_selected_restored_scope: bool,
+) -> Result<Option<cec_swap_btc::core_process::CurrentCoreProcess>> {
+    let Some(descriptors) = inherited_core_process_fds(exact_selected_restored_scope)? else {
+        return Ok(None);
+    };
+    cec_swap_btc::core_process::CurrentCoreProcess::from_inherited_proc_files(
+        descriptors[0],
+        descriptors[1],
+        descriptors[2],
+        policy,
+    )
+    .map(Some)
+    .map_err(external_boundary_error)
+}
+/// Called only at the exact S18 host entry, before Run::load or any helpers.
+/// No trust is returned; original bootstrap FILE descriptors become CLOEXEC.
+pub(crate) fn seal_inherited_core_process_descriptors() -> Result<()> {
+    let Some(descriptors) = inherited_core_process_fds(true)? else {
+        return Ok(());
+    };
+    cec_swap_btc::core_process::seal_inherited_core_process_descriptors(
+        descriptors[0],
+        descriptors[1],
+        descriptors[2],
+    )
+    .map_err(external_boundary_error)
+}
+fn inherited_core_process_fds(exact_selected_restored_scope: bool) -> Result<Option<[i32; 3]>> {
+    const NAMES: [&str; 3] = [
+        "CEC_SWAPS_S18_CORE_CMDLINE_FD",
+        "CEC_SWAPS_S18_CORE_STAT_FD",
+        "CEC_SWAPS_S18_CORE_EXE_FD",
+    ];
+    let values = NAMES.map(std::env::var_os);
+    if values.iter().all(Option::is_none) {
+        return Ok(None);
+    }
+    // Refuse cross-profile, source-owner, unprotected and partial selections.
+    // Invalid supplied capabilities never fall back to visible-proc discovery.
+    if !exact_selected_restored_scope {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let mut descriptors = [0i32; 3];
+    for (slot, value) in descriptors.iter_mut().zip(values) {
+        let value = value
+            .and_then(|v| v.into_string().ok())
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let descriptor = value
+            .parse::<i32>()
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        if descriptor < 3 || descriptor.to_string() != value {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        *slot = descriptor;
+    }
+    Ok(Some(descriptors))
 }
 
 impl PndrOwnerBackend {
@@ -185,6 +249,7 @@ impl PndrOwnerBackend {
         if !self.view.network_descriptor().swaps_s07_local()
             && !self.view.network_descriptor().swaps_s08_local()
             && !self.view.network_descriptor().swaps_s09_local()
+            && !self.view.network_descriptor().swaps_s18_local()
         {
             return Err(WalletError::Network);
         }
@@ -221,6 +286,7 @@ impl PndrOwnerBackend {
         if !self.view.network_descriptor().swaps_s07_local()
             && !self.view.network_descriptor().swaps_s08_local()
             && !self.view.network_descriptor().swaps_s09_local()
+            && !self.view.network_descriptor().swaps_s18_local()
         {
             return Err(WalletError::Network);
         }
@@ -237,7 +303,41 @@ impl PndrOwnerBackend {
             datadir: selection.policy.datadir.clone(),
             port: selection.policy.port,
         };
-        let adapter = if registered || directory.exists() || keyring.exists() {
+        let core_process = s18_current_core_process(
+            &selection.policy,
+            self.view.network_descriptor().swaps_s18_local()
+                && self.config.owner_directory
+                    == Path::new(cec_core::pndr_swaps_s18_binding::RESTORED_OWNER_ROOT)
+                && self.services.record_key().is_some(),
+        )?;
+        let retained = registered || directory.exists() || keyring.exists();
+        let adapter = if let Some(process) = core_process {
+            if retained {
+                cec_swap_btc::nam::LocalNamAdapter::open_retained_with_core_process(
+                    rpc,
+                    &inputs.signed,
+                    &inputs.expected,
+                    &inputs.actual,
+                    selection.policy,
+                    signer,
+                    &directory,
+                    &keyring,
+                    process,
+                )
+            } else {
+                cec_swap_btc::nam::LocalNamAdapter::create_with_core_process(
+                    rpc,
+                    &inputs.signed,
+                    &inputs.expected,
+                    &inputs.actual,
+                    selection.policy,
+                    signer,
+                    &directory,
+                    &keyring,
+                    process,
+                )
+            }
+        } else if retained {
             cec_swap_btc::nam::LocalNamAdapter::open_retained(
                 rpc,
                 &inputs.signed,

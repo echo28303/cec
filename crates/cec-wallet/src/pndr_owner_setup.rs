@@ -547,7 +547,9 @@ fn encode_setup_request(
             .descriptor()
             .local_pndr_authorization()
             .ok_or(WalletError::Network)?;
-        let binding = if env.genesis.ledger().descriptor().swaps_s08_local() {
+        let binding = if env.genesis.ledger().descriptor().swaps_s18_local() {
+            cec_core::pndr_swaps_s18_binding::verify(&permit.manifest()["pndr_binding"])
+        } else if env.genesis.ledger().descriptor().swaps_s08_local() {
             cec_core::pndr_swaps_s08_binding::verify(&permit.manifest()["pndr_binding"])
         } else if env.genesis.ledger().descriptor().swaps_s09_local() {
             cec_core::pndr_swaps_s09_binding::verify(&permit.manifest()["pndr_binding"])

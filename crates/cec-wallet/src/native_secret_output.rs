@@ -473,15 +473,14 @@ impl ControlAction {
         &self.approval
     }
 }
-impl NativeWallet {
-    pub fn disclosure_preview(
-        &self,
+impl DisclosureAction {
+    pub(crate) fn preview_selected(
+        authority: &crate::interactive_authority::InteractiveAuthority,
         session: &Session,
         client: &RuntimeClient,
         selector: crate::pndr_disclosure::DisclosureSelector,
         destination: &Path,
     ) -> Result<DisclosureAction> {
-        self.selected(session)?;
         let destination = super::views::CapturedDestination::capture(destination)?;
         let client_id = client
             .managed_identity()
@@ -504,8 +503,7 @@ impl NativeWallet {
         if !preview.valid() || !preview.matches_selector(&selector) {
             return Err(WalletError::Artifact);
         }
-        let approval = self
-            .authority
+        let approval = authority
             .preview_runtime(
                 session,
                 &TypedRuntimeCommand::DisclosureExport {
@@ -514,7 +512,7 @@ impl NativeWallet {
                 },
             )
             .map_err(|_| WalletError::RecoveryGuarded)?;
-        self.authority
+        authority
             .publish_session(session, || DisclosureAction {
                 session: session.clone(),
                 approval,
@@ -524,42 +522,41 @@ impl NativeWallet {
             })
             .map_err(|_| WalletError::RecoveryGuarded)
     }
-    pub fn disclosure_display(
-        &self,
+    pub(crate) fn display_selected(
+        authority: &crate::interactive_authority::InteractiveAuthority,
         session: &Session,
         action: &DisclosureAction,
     ) -> Result<crate::pndr_disclosure::DisclosurePreview> {
-        self.authority
+        authority
             .check_session(&action.session)
             .map_err(|_| WalletError::RecoveryGuarded)?;
-        self.authority
+        authority
             .publish_session(session, || action.preview.clone())
             .map_err(|_| WalletError::RecoveryGuarded)
     }
-    pub fn disclosure_destination(
-        &self,
+    pub(crate) fn destination_selected(
+        authority: &crate::interactive_authority::InteractiveAuthority,
         session: &Session,
         action: &DisclosureAction,
     ) -> Result<PathBuf> {
-        self.authority
+        authority
             .check_session(&action.session)
             .map_err(|_| WalletError::RecoveryGuarded)?;
-        self.authority
+        authority
             .publish_session(session, || action.destination.path.clone())
             .map_err(|_| WalletError::RecoveryGuarded)
     }
-    pub fn disclosure_export(
-        &self,
+    fn resolve_selected(
+        authority: &crate::interactive_authority::InteractiveAuthority,
         session: &Session,
         client: &RuntimeClient,
         action: DisclosureAction,
         authorization: &WireAuthorization,
-    ) -> Result<()> {
-        self.selected(session)?;
-        self.authority
+    ) -> Result<(DisclosureAction, crate::pndr_disclosure::DisclosureExport)> {
+        authority
             .check_session(&action.session)
             .map_err(|_| WalletError::RecoveryGuarded)?;
-        self.authority
+        authority
             .check_preview_authorization(session, &action.approval, authorization)
             .map_err(|_| WalletError::RecoveryGuarded)?;
         if client
@@ -589,6 +586,104 @@ impl NativeWallet {
         if !export.valid_for(&action.preview.selector, &action.preview.preview_digest) {
             return Err(WalletError::Artifact);
         }
+        Ok((action, export))
+    }
+    pub(crate) fn export_selected_with_cli(
+        authority: &crate::interactive_authority::InteractiveAuthority,
+        session: &Session,
+        client: &RuntimeClient,
+        action: DisclosureAction,
+        authorization: &WireAuthorization,
+        cli: &crate::disclosure_cli::CompiledDisclosureCli,
+        parent_deadline: std::time::Instant,
+    ) -> Result<()> {
+        let original = authority
+            .approved_preview_deadline(session, &action.approval, authorization)
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        let deadline = original
+            .min(parent_deadline)
+            .min(std::time::Instant::now() + std::time::Duration::from_secs(10));
+        if deadline <= std::time::Instant::now() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let (action, export) =
+            Self::resolve_selected(authority, session, client, action, authorization)?;
+        // Native revoke is ordered against this single bounded private publication.
+        // The closure never calls back into the authority or runtime client.
+        authority
+            .publish_session(session, || {
+                action
+                    .destination
+                    .validate()
+                    .map_err(|_| WalletError::PersistenceUncertain)?;
+                cli.publish(
+                    &action.destination.path,
+                    action.destination.parent_identity(),
+                    export,
+                    deadline,
+                )
+                .map_err(|_| WalletError::PersistenceUncertain)
+            })
+            .map_err(|_| WalletError::PersistenceUncertain)?
+    }
+    pub(crate) fn is_native_payout(&self) -> bool {
+        self.preview.valid()
+            && matches!(
+                self.preview.selector,
+                crate::pndr_disclosure::DisclosureSelector::Incoming {
+                    output_index: 0,
+                    include_change: false,
+                    ..
+                }
+            )
+            && matches!(
+                self.preview.origin,
+                cec_disclosure::ReceiptOrigin::SwapClaim
+                    | cec_disclosure::ReceiptOrigin::SwapRefund
+            )
+            && self.preview.asset_id == cec_nam::note::NATIVE
+    }
+}
+impl NativeWallet {
+    pub fn disclosure_preview(
+        &self,
+        session: &Session,
+        client: &RuntimeClient,
+        selector: crate::pndr_disclosure::DisclosureSelector,
+        destination: &Path,
+    ) -> Result<DisclosureAction> {
+        self.selected(session)?;
+        DisclosureAction::preview_selected(&self.authority, session, client, selector, destination)
+    }
+    pub fn disclosure_display(
+        &self,
+        session: &Session,
+        action: &DisclosureAction,
+    ) -> Result<crate::pndr_disclosure::DisclosurePreview> {
+        DisclosureAction::display_selected(&self.authority, session, action)
+    }
+    pub fn disclosure_destination(
+        &self,
+        session: &Session,
+        action: &DisclosureAction,
+    ) -> Result<PathBuf> {
+        DisclosureAction::destination_selected(&self.authority, session, action)
+    }
+    pub fn disclosure_export(
+        &self,
+        session: &Session,
+        client: &RuntimeClient,
+        action: DisclosureAction,
+        authorization: &WireAuthorization,
+    ) -> Result<()> {
+        self.selected(session)?;
+        let (action, export) = DisclosureAction::resolve_selected(
+            &self.authority,
+            session,
+            client,
+            action,
+            authorization,
+        )?;
         self.authority
             .check_session(session)
             .map_err(|_| WalletError::RecoveryGuarded)?;
@@ -596,6 +691,29 @@ impl NativeWallet {
         client
             .write_native_disclosure(&action.destination.path, &export.record)
             .map_err(|_| WalletError::Permissions)
+    }
+    /// Publish through the pinned compiled CLI after the same exact native
+    /// preview, fresh factor approval and one-use managed export as local custody.
+    #[allow(clippy::too_many_arguments)]
+    pub fn disclosure_export_with_cli(
+        &self,
+        session: &Session,
+        client: &RuntimeClient,
+        action: DisclosureAction,
+        authorization: &WireAuthorization,
+        cli: &crate::disclosure_cli::CompiledDisclosureCli,
+        parent_deadline: std::time::Instant,
+    ) -> Result<()> {
+        self.selected(session)?;
+        DisclosureAction::export_selected_with_cli(
+            &self.authority,
+            session,
+            client,
+            action,
+            authorization,
+            cli,
+            parent_deadline,
+        )
     }
     pub fn control_preview(
         &self,

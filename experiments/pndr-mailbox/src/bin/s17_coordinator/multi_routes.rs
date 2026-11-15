@@ -41,7 +41,9 @@ pub(super) fn route_work(sender: &Path, recipient: &Path, root: &Path) -> bool {
     let Some(owner) = sender.parent() else {
         return false;
     };
-    if !["p", "q", "r"].iter().any(|name| owner == root.join(name))
+    if !l::current_owner_names(root)
+        .iter()
+        .any(|name| owner == root.join(name))
         && !(root == Path::new(l::PRIVATE_NAM_S09) && owner == root.join("recovery/q"))
         || sender != owner.join("send")
     {
@@ -65,13 +67,13 @@ pub(super) fn route_work(sender: &Path, recipient: &Path, root: &Path) -> bool {
 
 /// This runs before provider DB ownership begins; only scoped delivery
 /// credentials, never another owner's writer/recovery authority, are copied.
-pub(super) fn initialize(
+pub(super) fn initialize<const N: usize>(
     root: &Path,
-    receives: &[PathBuf; 3],
-    changes: &[PathBuf; 3],
-    mut drivers: [&mut Driver; 3],
+    receives: &[PathBuf; N],
+    changes: &[PathBuf; N],
+    mut drivers: [&mut Driver; N],
 ) -> Result<()> {
-    l::need(l::is_current_local_owner_root(root))?;
+    l::need(l::is_current_local_owner_root(root) && N == l::current_owner_names(root).len())?;
     l::need(
         drivers
             .iter()

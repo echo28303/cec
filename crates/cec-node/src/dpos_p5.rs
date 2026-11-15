@@ -216,6 +216,8 @@ pub(crate) async fn control_nam_s10(
 ) -> Result<Value> {
     let profile = if node.descriptor.swaps_s08_local() {
         cec_core::pndr_s28_capacity::SwapsS08Local::identity()
+    } else if node.descriptor.swaps_s18_local() {
+        cec_core::pndr_s28_capacity::SwapsS18Local::identity()
     } else if node.descriptor.swaps_s09_local() {
         cec_core::pndr_s28_capacity::SwapsS09Local::identity()
     } else if node.descriptor.swaps_s07_local() {
@@ -328,7 +330,14 @@ async fn control_for_profile(
     // S04 keeps the original fixed committee, but each epoch still changes its
     // authenticated financial authority. Complete the existing all-old/all-target
     // handover before new votes; callers cannot choose a transition or membership.
-    if node.descriptor.swaps_local() && !swaps_s04_action_allowed(&action) {
+    if node.descriptor.swaps_local()
+        && !(swaps_s04_action_allowed(&action)
+            || node.descriptor.swaps_s18_local()
+                && matches!(
+                    &action,
+                    Action::Transition {} | Action::SealTransition { .. }
+                ))
+    {
         return Err(Code::WrongProfile);
     }
     // The loaded descriptor has passed admission and the exact profile check.
@@ -340,7 +349,7 @@ async fn control_for_profile(
         || node.descriptor.dpos_b04_local()
     {
         Capacity::DposB03Local
-    } else if node.descriptor.dpos_s06_local() {
+    } else if node.descriptor.dpos_s06_local() || node.descriptor.swaps_s18_local() {
         Capacity::DposS06Local
     } else {
         Capacity::Legacy
@@ -405,14 +414,14 @@ async fn control_for_profile(
             Ok(json!({"received_bytes":received,"complete":received == total_bytes as usize}))
         }
         Action::Transition {} => {
-            if !(node.descriptor.dpos_s06_local() || node.descriptor.dpos_b08_local() || node.descriptor.dpos_b07_local() || node.descriptor.dpos_b06_local() || node.descriptor.dpos_b04_local()) { return Err(Code::WrongProfile); }
+            if !(node.descriptor.dpos_s06_local() || node.descriptor.swaps_s18_local() || node.descriptor.dpos_b08_local() || node.descriptor.dpos_b07_local() || node.descriptor.dpos_b06_local() || node.descriptor.dpos_b04_local()) { return Err(Code::WrongProfile); }
             node.read(move |node| {
                 let (transition, pending) = node.writer.selected_financial_transition().map_err(error::store)?;
                 transition_view_with_capacity(&transition, pending, capacity)
             }).await
         }
         Action::SealTransition { transition_b64 } => {
-            if !(node.descriptor.dpos_s06_local() || node.descriptor.dpos_b08_local() || node.descriptor.dpos_b07_local() || node.descriptor.dpos_b06_local() || node.descriptor.dpos_b04_local()) { return Err(Code::WrongProfile); }
+            if !(node.descriptor.dpos_s06_local() || node.descriptor.swaps_s18_local() || node.descriptor.dpos_b08_local() || node.descriptor.dpos_b07_local() || node.descriptor.dpos_b06_local() || node.descriptor.dpos_b04_local()) { return Err(Code::WrongProfile); }
             let maximum = if node.descriptor.dpos_b08_local() || node.descriptor.dpos_b07_local() || node.descriptor.dpos_b06_local() || node.descriptor.dpos_b04_local() { capacity.max_transition_bytes() } else { 1024 };
             let transition = Transition::decode_with_capacity(&cec_api::decode(&transition_b64, maximum)?, capacity).map_err(error::core)?;
             let writer = node.writer.clone();

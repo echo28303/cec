@@ -33,6 +33,72 @@ passed earlier-kit restore, guarded same-destination continuation, ordinary
 reopen and recovered-note spending with that healthy pair. S09's one-copy-loss
 result remains historical mechanism evidence at its original formats.
 
+## S18-P2 saved-material return
+
+The current closed S18 binding selects `SwapsS18Local`, its own native permit
+and `DposI5LocalV1` archive/service capacity. It preserves four native signing
+slots and independent protected Alice/Bob/Carol custody. The fourth protected
+owner/service binding is validator3's independent operator account for the
+selected DPoS action; it is not a swap participant or a source of the three
+swap actors' principal/fee stock. Exact root/profile/worker bindings and all
+operational ceilings live in the
+[S18 integration contract](../../docs/swaps/s18-integration.md#s18-p2-exact-local-profile-and-custody),
+not in an alternate setup format or an S06 permit.
+
+[`swaps_s18_master`](src/swaps_s18_master.rs) uses the existing native
+FullWallet-v3 composed export, independently retained intended/approval/expected
+ciphertext records and a separately encrypted current Catalog continuity
+companion/factor. The actual original-kit/card and covered account are checked
+before loss. [`swaps_s18_recovery`](src/swaps_s18_recovery.rs) separately captures
+the exact current funded trade, complete native/external checkpoint, external
+journal, original policy/selection, signing factor and reservations/exposure
+under the owning writer exclusions. It permits absent monitor rows; no dummy
+monitor enrollment or automatic Claim authority is added.
+
+Saved-file checking and inactive import expose no actor, FENCE or signing
+capability. Explicit promotion uses `RestoreOpening` and
+`NativeCatalog::begin_opening().begin_staged_recovery`, challenged current
+Catalog authority and separately approved Catalog RECOVER. NativeOwnerRestore
+then owns original-account selection, the genuine successor FENCE, complete
+native/private reconciliation and disk reopen. Only the resulting opaque
+`RecoveredOwner` may attach the checked external checkpoint. Reopen retains
+the same destination/operation and completed FENCE; it cannot reset the external
+journal, recreate a signer or fall back to source-private state. Native FENCE
+does not revoke an independently copied Bitcoin key globally.
+
+The recovery child receives saved packages/companion/factors and independently
+expected checkpoints, reachable original services and selected public metadata.
+The [maintained isolation view](../../scripts/swaps_s18_isolation.py) hides old
+private owners, keyrings, source fixture factors, provider-private inputs and
+old external signing state, with direct/proc/fd denial probes. Private PID/proc
+isolation is retained. Exact q service sockets and Alice's public receiving
+route are exposed individually; no source wallet or provider database is copied.
+A marker or prepared directory alone does not demonstrate source denial.
+
+[`CurrentCoreProcess`](../cec-swap-btc/src/core_process.rs) supplies the original
+still-running local Core identity
+across that private-PID boundary through exactly three inherited kernel proc
+**file** descriptors: `cmdline`, `stat` and the no-follow `exe` link handle. They
+must belong to one PID in the same procfs instance; ordinary files, directories,
+copied proc snapshots, partial/crossed handles and changed/expired processes
+refuse. The typed checker rereads process lifetime/start identity, startup
+arguments, current executable link and independently pinned executable bytes.
+The selected Core policy, RPC network/version/anchor, datadir/wallet descriptor,
+relay/dust policy and local transport checks remain mandatory. These handles
+convey no signer, provider authority, alternate process selection or cached
+verified flag. They are sealed CLOEXEC before unrelated helper execution;
+bootstrap closes every unrelated inherited descriptor and drops capabilities
+before native recovery code.
+
+A successful restore supplies custody, not implicit Start or Claim consent.
+The current recovered session separately authenticates and approves Start;
+public-secret observation/status alone remains read-only, and the first native
+ProtectiveClaim needs fresh explicit owner approval through the normal owner
+API. See [S18 managed-owner handoff](PNDR-OWNER-API.md#s18-p2-current-protected-owner).
+Current focused kernel/Rust and normal compiled-CLI transport checks are PASS
+at their pre-live scope. The actual S18-P2 r1 composition remains **NOT_RUN**;
+these interfaces do not establish public readiness or whole-product recovery.
+
 ## S08 funded-swap checkpoint
 
 [`swap_recovery`](src/swap_recovery.rs) composes the original software kit/card

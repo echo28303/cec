@@ -341,6 +341,47 @@ impl DposS06Local {
     }
 }
 
+/// Distinct S18-P2 closed profile; reuses bounded H01 sizes, never S06 authority.
+pub struct SwapsS18Local;
+impl SwapsS18Local {
+    pub const MEMBERS: usize = 4;
+    pub const MAX_NATIVE_HEIGHT: u64 = handover_limits::S06_MAX_NATIVE_HEIGHT;
+    pub const EPOCH_BLOCKS: u64 = handover_limits::S06_EPOCH_BLOCKS;
+    pub const BLOCK_INTERVAL_MS: u64 = handover_limits::S06_BLOCK_INTERVAL_MS;
+    pub const MAX_HANDOVER_TRANSITIONS: u8 = handover_limits::S06_MAX_TRANSITIONS;
+    pub const MAX_HANDOVER_INTENTS: usize = handover_limits::S06_MAX_INTENTS;
+    pub const MAX_HANDOVER_PROJECTION_BYTES: usize = handover_limits::S06_MAX_PROJECTION_BYTES;
+    pub const MAX_HANDOVER_ENCODED_PROJECTION_BYTES: usize =
+        handover_limits::S06_MAX_PROJECTION_ENCODED_BYTES;
+    pub const MAX_HANDOVER_REPORT_BYTES: usize = handover_limits::S06_MAX_REPORT_BYTES;
+    pub const MAX_HANDOVER_MANIFEST_BYTES: usize = handover_limits::S06_MAX_MANIFEST_BYTES;
+    pub const MAX_HANDOVER_COMPLETION_BYTES: usize = handover_limits::S06_MAX_COMPLETION_BYTES;
+    pub const MAX_HANDOVER_CERTIFICATE_BYTES: usize = handover_limits::S06_MAX_CERTIFICATE_BYTES;
+    pub fn identity() -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"CEC-SWAPS-S18-P2-LOCAL-FIXED4-12S-E5-BTC-HANDOVER-RECOVERY-v1\0");
+        hash.update(NamS12Local::identity());
+        hash.update((Self::MEMBERS as u64).to_be_bytes());
+        for bound in [
+            Self::MAX_HANDOVER_TRANSITIONS as u64,
+            Self::MAX_HANDOVER_INTENTS as u64,
+            Self::MAX_HANDOVER_PROJECTION_BYTES as u64,
+            Self::MAX_HANDOVER_REPORT_BYTES as u64,
+            Self::MAX_HANDOVER_MANIFEST_BYTES as u64,
+            Self::MAX_HANDOVER_COMPLETION_BYTES as u64,
+            handover_limits::S06_LOCAL_DEPENDENCY_BYTES as u64,
+            handover_limits::S06_GLOBAL_DEPENDENCY_BYTES as u64,
+            handover_limits::S06_MAX_CERTIFICATE_BYTES as u64,
+            Self::MAX_NATIVE_HEIGHT,
+            Self::EPOCH_BLOCKS,
+            Self::BLOCK_INTERVAL_MS,
+        ] {
+            hash.update(bound.to_be_bytes());
+        }
+        hash.finalize().into()
+    }
+}
+
 /// Exact fixed-committee S04 wallet/native development identity. Services keep
 /// their original finite I5 capacity; this identity grants no startup authority.
 pub struct SwapsS04Local;
@@ -494,6 +535,31 @@ mod native_identity_tests {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect()
+    }
+    #[test]
+    fn swaps_s18_identity_binds_distinct_bounded_handover_profile() {
+        assert_eq!(
+            encode_hex(SwapsS18Local::identity()),
+            "d1b58f1df4d45fd4967b7395e7c0889c58e214aac68b75152603285a41a9498c"
+        );
+        assert_ne!(SwapsS18Local::identity(), DposS06Local::identity());
+        assert_ne!(SwapsS18Local::identity(), SwapsS09Local::identity());
+        assert_eq!(
+            (
+                SwapsS18Local::MEMBERS,
+                SwapsS18Local::BLOCK_INTERVAL_MS,
+                SwapsS18Local::EPOCH_BLOCKS,
+                SwapsS18Local::MAX_NATIVE_HEIGHT,
+                SwapsS18Local::MAX_HANDOVER_TRANSITIONS
+            ),
+            (4, 12000, 5, 4096, 50)
+        );
+        assert!(
+            include_str!("../../../tools/engine-guard/dpos_p3.go").contains(&format!(
+                "const swapsS18Profile = \"{}\"",
+                encode_hex(SwapsS18Local::identity())
+            ))
+        );
     }
     #[test]
     fn swaps_s09_identity_authenticates_fresh_purpose_cadence_and_epoch() {

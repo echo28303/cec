@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+"""Exact S18 saved-material view; namespace isolation is owned by bubblewrap."""
+from __future__ import annotations
+
+import json
+import hashlib
+import fcntl
+import os
+from pathlib import Path
+import re
+import socket
+import stat
+import sys
+
+C = Path(__file__).resolve().parents[1]
+ROOT = C / '.local/CEC-SWAPS/S18-P2/r1'
+DENIED = ('w/p', 'w/q', 'w/r', 'w/validator3', 'fixture-inputs', 'service-inputs',
+          'core/actors', 'identities.json', 'trade.json', 'requests', 'results')
+PUBLIC_FILES = ('runtime.json', 'controller-parent.json', 'original-owner-offline.json', 'clock',
+    'native/manifest.json', 'native/engine-genesis.json', 'native/pndr-local-authorization.json',
+    'native/profile/initialization-trust.json', 'native/profile/nam-parameters.bin',
+    'native/profile/nam-verifier.bin', 'native/profile/Cargo.lock',
+    'q/enrollment', 'q/original-recovery-kit', 'q/sa/config', 'q/sb/config',
+    'core/data/bitcoin.conf', 'core/data/regtest/.cookie')
+WRITABLE = ('restored', 'recovery-checks', 'resident-1', 'receipt-exports',
+            'recovery-results', 'recovery-inputs/native-check')
+ROOT_RESULTS = ('package-import.json', 'inactive-native-import.json',
+                'native-activation-complete.json')
+CORE_FDS = ('CEC_SWAPS_S18_CORE_CMDLINE_FD', 'CEC_SWAPS_S18_CORE_STAT_FD',
+            'CEC_SWAPS_S18_CORE_EXE_FD')
+OUTER_CAPS = (1 << 21) | (1 << 8)  # Namespace-local SYS_ADMIN and SETPCAP.
+
+
+def need(value, code):
+    if not value:
+        raise RuntimeError(code)
+
+
+def checked(path: Path, kind: str):
+    """Inspect identity and path spelling without reading retained journals."""
+    need(path.is_absolute() and path.resolve(strict=True) == path, 'S18_VIEW_CANONICAL_SOURCE')
+    for parent in (path, *path.parents):
+        need(not parent.is_symlink(), 'S18_VIEW_SOURCE_SYMLINK')
+    info = path.lstat()
+    predicate = {'file': stat.S_ISREG, 'directory': stat.S_ISDIR, 'socket': stat.S_ISSOCK}[kind]
+    need(predicate(info.st_mode) and info.st_uid == os.geteuid(), 'S18_VIEW_SOURCE_KIND_OR_OWNER')
+    return info
+
+
+def directory(path: Path):
+    missing = []
+    current = path
+    while not current.exists():
+        missing.append(current)
+        current = current.parent
+    for current in reversed(missing):
+        current.mkdir(mode=0o700)
+    info = checked(path, 'directory')
+    need(stat.S_IMODE(info.st_mode) == 0o700, 'S18_VIEW_PRIVATE_DIRECTORY')
+
+
+def checked_tree(path: Path):
+    checked(path, 'directory')
+    for current, dirs, files in os.walk(path, followlinks=False):
+        for name in dirs:
+            checked(Path(current) / name, 'directory')
+        for name in files:
+            checked(Path(current) / name, 'file')
+
+
+def namespace_context():
+    status = dict(line.split(':', 1) for line in Path('/proc/self/status').read_text().splitlines() if ':' in line)
+    caps = {name: int(status[name], 16) for name in ('CapEff', 'CapPrm', 'CapInh', 'CapAmb', 'CapBnd')}
+    context = dict(user=os.readlink('/proc/self/ns/user'), uid=os.geteuid(), gid=os.getegid(),
+        uid_map=Path('/proc/self/uid_map').read_text(), gid_map=Path('/proc/self/gid_map').read_text())
+    same_userns = context['uid'] == 0
+    if same_userns:
+        # Bubblewrap retains only these two namespace-local capabilities across
+        # exec in all five sets; the final shim clears every set before work.
+        need(context['gid'] == 0 and all(value == OUTER_CAPS for value in caps.values())
+             and int(status['NoNewPrivs']) == 1, 'S18_VIEW_EXACT_OUTER_NAMESPACE_CAPS')
+        for name in ('uid_map', 'gid_map'):
+            rows = [list(map(int, line.split())) for line in context[name].splitlines()]
+            need(len(rows) == 1 and len(rows[0]) == 3 and rows[0][0] == 0
+                 and rows[0][1] > 0 and rows[0][2] == 1, 'S18_VIEW_SINGLE_OPERATOR_NAMESPACE_MAP')
+    return context, same_userns
+
+
+class RecoveryView:
+    def __init__(self, root: Path):
+        checked(root, 'directory')
+        self.namespace, self.same_userns = namespace_context()
+        self.root = root
+        self.directory = root / 'recovery-view'
+        need(not os.path.lexists(self.directory), 'S18_VIEW_NEVER_REPLACE_RETAINED_VIEW')
+        directory(self.directory)
+        self.public_root = self.directory / 'public-root'
+        directory(self.public_root)
+        self.prepared_report = self.directory / 'prepared.json'
+        self.cleanup_report = self.directory / 'cleanup.json'
+        self.bindings = []
+        self.closed = False
+        for relative in PUBLIC_FILES:
+            self.add(relative, 'file')
+        clock = checked(root / 'clock', 'file')
+        need(clock.st_size == 8, 'S18_VIEW_EIGHT_BYTE_CLOCK')
+        self.clock_identity = (clock.st_dev, clock.st_ino)
+        for relative in ('history', 'recovery-inputs', 'checkpoints'):
+            self.add(relative, 'directory')
+        for owner in ('p', 'q', 'r'):
+            for name in ('receive-bundle', 'change-bundle', 'receive-key.cipher', 'change-key.cipher'):
+                self.add(f'public-contacts/{owner}/{name}', 'file')
+        # multi_routes::initialize hashes the full actual receive ciphertext.
+        # A signed bundle's owner field is a different identity.
+        cipher = root / 'public-contacts/p/receive-key.cipher'
+        need(0 < cipher.stat().st_size <= 65536, 'S18_VIEW_CONTACT_BOUND')
+        self.alice_digest = hashlib.sha256(cipher.read_bytes()).hexdigest()
+        self.add(f'q/routes/{self.alice_digest}/enrollment', 'file')
+        for relative in ('q/c.sock', 'q/sa/m.sock', 'q/sb/m.sock'):
+            self.add(relative, 'socket')
+        for relative in WRITABLE:
+            directory(root / relative)
+            self.add(relative, 'directory', writable=True)
+        # q contains generated scratch only. Individual mounts below expose the
+        # exact original socket/config/enrollment files, never provider DBs/keys.
+        directory(self.public_root / 'q')
+        self.write_report(self.prepared_report, dict(schema='cec-swaps-s18-recovery-view-v1',
+            root=str(root), public_root=str(self.public_root), alice_digest=self.alice_digest,
+            denied=list(DENIED), bindings=[dict(path=r, kind=k, writable=w) for r, k, w in self.bindings],
+            private_pid=True, private_proc=True, source_wallets_copied=False,
+            same_user_namespace=self.same_userns, namespace=self.namespace, q_scratch='tmpfs',
+            root_results={name: str(self.result_path(name)) for name in ROOT_RESULTS}))
+
+    def add(self, relative, kind, writable=False):
+        source = self.root / relative
+        if kind == 'directory':
+            checked_tree(source)
+        else:
+            checked(source, kind)
+        directory((self.public_root / relative).parent)
+        if kind == 'directory':
+            directory(self.public_root / relative)
+        self.bindings.append((relative, kind, writable))
+
+    @staticmethod
+    def write_report(path, value):
+        raw = json.dumps(value, sort_keys=True, separators=(',', ':')).encode()
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, 'wb') as output:
+            output.write(raw)
+            output.flush()
+            os.fsync(output.fileno())
+
+    def result_path(self, relative):
+        need(relative in ROOT_RESULTS, 'S18_VIEW_SELECTED_ROOT_RESULT')
+        return self.public_root / relative
+
+    def wrapper(self, argv):
+        need(not self.closed and argv, 'S18_VIEW_CLOSED_OR_EMPTY_COMMAND')
+        need(namespace_context() == (self.namespace, self.same_userns), 'S18_VIEW_NAMESPACE_CHANGED')
+        clock = checked(self.root / 'clock', 'file')
+        need(clock.st_size == 8 and (clock.st_dev, clock.st_ino) == self.clock_identity,
+             'S18_VIEW_CLOCK_INODE_CHANGED')
+        # The old root is hidden before the selected original bind sources are
+        # installed. Bubblewrap resolves sources through its retained old root.
+        args = ['/usr/bin/bwrap', '--ro-bind', '/', '/', '--dev', '/dev']
+        if not self.same_userns:
+            args += ['--unshare-user']
+        args += ['--unshare-pid', '--proc', '/proc', '--die-with-parent',
+            '--new-session', '--cap-drop', 'ALL', '--tmpfs', '/tmp', '--chdir', str(self.root),
+            '--bind', str(self.public_root), str(self.root), '--perms', '0700',
+            '--tmpfs', str(self.root / 'q')]
+        if self.same_userns:
+            args += ['--cap-add', 'CAP_SETPCAP', '--setenv',
+                     'CEC_SWAPS_S18_SAME_USERNS', self.namespace['user']]
+        for relative, kind, writable in self.bindings:
+            source = self.root / relative
+            checked(source, kind)
+            args += ['--bind' if writable else '--ro-bind', str(source), str(source)]
+        args += ['--bind', str(self.directory), str(self.directory),
+            '--setenv', 'CEC_NAM_NATIVE_READY_LAUNCHER', 'bwrap-private-pid',
+            '--']
+        if self.same_userns:
+            shim = Path(__file__).with_name('swaps_s18_cap_drop.py').resolve(strict=True)
+            checked(shim, 'file')
+            args += [sys.executable, '-B', str(shim), '--']
+        args += [sys.executable, '-B', str(Path(__file__).resolve()), '--exec', str(self.root), *map(str, argv)]
+        return args
+
+    def cleanup(self, stopped):
+        """Record actual supervisor cleanup; retained saved/restored data stays."""
+        need(type(stopped) is list and all(type(row) is dict for row in stopped), 'S18_VIEW_TYPED_STOP_ROWS')
+        need(not self.closed, 'S18_VIEW_ALREADY_CLOSED')
+        self.closed = True
+        self.write_report(self.cleanup_report, dict(schema='cec-swaps-s18-recovery-view-cleanup-v1',
+            stopped=stopped, retained_saved_and_restored=True, host_mounts_created=False))
+        return self.cleanup_report
+
+
+def prepare(root):
+    root = Path(root)
+    need(root == ROOT, 'S18_VIEW_EXACT_ROOT')
+    return RecoveryView(root)
+
+
+def exec_guest(root, argv):
+    """Close inherited source descriptors before any native/recovery code runs."""
+    need(argv and Path(root).is_absolute(), 'S18_VIEW_EXEC_ARGUMENTS')
+    keep = {0, 1, 2}
+    core = [os.environ.get(name) for name in CORE_FDS]
+    if any(value is not None for value in core):
+        need(all(value is not None for value in core)
+             and os.environ.get('CEC_SWAPS_S18_SAME_USERNS') == os.readlink('/proc/self/ns/user'),
+             'S18_VIEW_CORE_SAME_USER_NAMESPACE')
+        status = dict(line.split(':', 1) for line in Path('/proc/self/status').read_text().splitlines() if ':' in line)
+        need(os.geteuid() == 0 and all(int(status[name], 16) == 0 for name in
+             ('CapEff', 'CapPrm', 'CapInh', 'CapAmb', 'CapBnd')) and int(status['NoNewPrivs']) == 1,
+             'S18_VIEW_CORE_CAPS_CLEARED')
+        pids = set()
+        for value, kind in zip(core, ('cmdline', 'stat', 'exe')):
+            descriptor = int(value)
+            need(descriptor > 2 and descriptor not in keep, 'S18_VIEW_CORE_DESCRIPTOR')
+            target = os.readlink(f'/proc/self/fd/{descriptor}')
+            match = re.fullmatch(r'/proc/([1-9][0-9]*)/' + kind, target)
+            need(match is not None, 'S18_VIEW_CORE_KERNEL_FILE')
+            pids.add(match[1])
+            flags = fcntl.fcntl(descriptor, fcntl.F_GETFL)
+            info = os.fstat(descriptor)
+            if kind == 'exe':
+                need(stat.S_ISLNK(info.st_mode) and flags & os.O_PATH and flags & os.O_NOFOLLOW,
+                     'S18_VIEW_CORE_EXE_LINK_HANDLE')
+            else:
+                need(stat.S_ISREG(info.st_mode) and not flags & os.O_PATH
+                     and flags & os.O_ACCMODE == os.O_RDONLY, 'S18_VIEW_CORE_READONLY_FILE')
+            keep.add(descriptor)
+        need(len(pids) == 1, 'S18_VIEW_CORE_ONE_PROCESS')
+    selected = os.environ.get('CEC_NAM_NATIVE_READY_FD')
+    if selected is not None:
+        descriptor = int(selected)
+        need(descriptor > 2, 'S18_VIEW_READY_DESCRIPTOR')
+        channel = socket.socket(fileno=descriptor)
+        need(channel.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) == socket.SOCK_STREAM,
+             'S18_VIEW_READY_SOCKET')
+        channel.detach()
+        keep.add(descriptor)
+    for entry in Path('/proc/self/fd').iterdir():
+        descriptor = int(entry.name)
+        if descriptor not in keep:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+    os.execvpe(argv[0], argv, os.environ)
+
+
+if __name__ == '__main__':
+    need(len(sys.argv) >= 4 and sys.argv[1] == '--exec', 'S18_VIEW_INTERNAL_EXEC_ONLY')
+    exec_guest(sys.argv[2], sys.argv[3:])

@@ -72,6 +72,9 @@ pub struct PinnedWorker {
     executable: File,
 }
 impl PinnedWorker {
+    pub(crate) fn executable(&self) -> &File {
+        &self.executable
+    }
     pub fn pin(path: &Path, expected_sha256: [u8; 32]) -> Result<Self> {
         let mut executable = OpenOptions::new()
             .read(true)

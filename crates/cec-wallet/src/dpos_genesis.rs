@@ -28,6 +28,11 @@ mod p5_fixture;
 
 const ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01";
+/// Fresh S18's separate native fee stock; never drawn from swap actor notes.
+pub const S18_DPOS_FEE_ORDINAL: u32 = 10;
+pub const S18_DPOS_FEE_ATOMS: u64 = 1000;
+/// Validator3 has 100% commission, so one whole-atom exit changes backing power.
+pub const S18_DPOS_EXIT_ATOMS: u64 = 1;
 type Check<T> = Result<T, String>;
 fn ck<T, E>(value: Result<T, E>, code: &str) -> Check<T> {
     value.map_err(|_| code.to_owned())
@@ -616,6 +621,7 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
         .chain(cec_core::pndr_swaps_s08_binding::ROOTS)
         .chain(cec_core::pndr_swaps_s07_binding::ROOTS)
         .chain(cec_core::pndr_swaps_s09_binding::ROOTS)
+        .chain(cec_core::pndr_swaps_s18_binding::ROOTS)
         .any(|root| input.starts_with(root) || output.starts_with(root))
     {
         return p3::run(stage, input, output);
@@ -646,6 +652,12 @@ mod p3 {
     pub(super) const P10_ROOT: &str = cec_core::pndr_p10_binding::RUN_ROOT;
     pub(super) const P11_ROOT: &str = cec_core::pndr_p11_binding::RUN_ROOT;
     pub(super) const S10_ROOT: &str = cec_core::pndr_nam_s10_binding::RUN_ROOT;
+    fn swaps_s18(root: &Path) -> bool {
+        cec_core::pndr_swaps_s18_binding::is_fixture_root(root)
+    }
+    fn independent_validators(root: &Path) -> bool {
+        swaps_s09(root) || swaps_s18(root)
+    }
     fn swaps_s09(root: &Path) -> bool {
         cec_core::pndr_swaps_s09_binding::is_fixture_root(root)
     }
@@ -668,6 +680,7 @@ mod p3 {
             || swaps_s08(root)
             || swaps_s07(root)
             || swaps_s09(root)
+            || swaps_s18(root)
     }
     fn s04(root: &Path) -> bool {
         cec_core::pndr_swaps_s04_binding::is_fixture_root(root)
@@ -706,7 +719,9 @@ mod p3 {
         root == Path::new(P5_ROOT)
     }
     fn schema(root: &Path, suffix: &str) -> String {
-        if swaps_s09(root) {
+        if swaps_s18(root) {
+            return format!("cec-swaps-s18-{suffix}-v1");
+        } else if swaps_s09(root) {
             return format!("cec-swaps-s09-{suffix}-v1");
         } else if swaps_s08(root) {
             return format!("cec-swaps-s08-{suffix}-v1");
@@ -807,6 +822,20 @@ mod p3 {
             let seed = selected_s08_genesis_seed(purpose)?;
             return Ok(SigningKey::from_bytes(&seed));
         }
+        if swaps_s18(root) && purpose == "operator-v003" {
+            let seed = Zeroizing::new(ck(
+                setup::read(&root.join("fixture-inputs/validator3/operator-seed"), 32),
+                "S18_OPERATOR_CUSTODY",
+            )?);
+            need(seed.len() == 32, "S18_OPERATOR_CUSTODY_LENGTH")?;
+            let mut digest = Sha256::new();
+            digest.update(b"CEC-SWAPS-S18-FRESH-GENESIS-KEY-v1\0");
+            digest.update(purpose.as_bytes());
+            digest.update(&*seed);
+            return Ok(SigningKey::from_bytes(&Zeroizing::new(<[u8; 32]>::from(
+                digest.finalize(),
+            ))));
+        }
         let master = ck(
             setup::read(
                 &root.join(
@@ -818,6 +847,12 @@ mod p3 {
                         .any(|allowed| root == Path::new(allowed))
                     {
                         "w/reserve/setup-secrets"
+                    } else if swaps_s18(root) {
+                        match purpose {
+                            "operator-v001" => "w/validator1/setup-secrets",
+                            "operator-v002" => "w/validator2/setup-secrets",
+                            _ => "w/validator0/setup-secrets",
+                        }
                     } else if swaps_s09(root) {
                         "w/validator0/setup-secrets"
                     } else {
@@ -830,7 +865,9 @@ mod p3 {
         )?;
         need(master.len() == 224, "DPOS_P3_SETUP_LENGTH")?;
         let mut h = Sha256::new();
-        h.update(if swaps_s09(root) {
+        h.update(if swaps_s18(root) {
+            b"CEC-SWAPS-S18-FRESH-GENESIS-KEY-v1\0".as_slice()
+        } else if swaps_s09(root) {
             b"CEC-SWAPS-S09-FRESH-GENESIS-KEY-v1\0".as_slice()
         } else if swaps_s08(root) {
             b"CEC-SWAPS-S07-FRESH-GENESIS-KEY-v1\0".as_slice()
@@ -885,13 +922,25 @@ mod p3 {
             super::w03_fixture::initialize_independent(root)?;
         }
         let mut owners = BTreeMap::new();
-        if swaps_s09(root) {
+        if independent_validators(root) {
             let protected: Value = read(&root.join("protected-owner-keys.json"))?;
             need(
-                protected["schema"] == "cec-swaps-s09-protected-owner-keys-v1",
+                protected["schema"]
+                    == if swaps_s18(root) {
+                        "cec-swaps-s18-protected-owner-keys-v1"
+                    } else {
+                        "cec-swaps-s09-protected-owner-keys-v1"
+                    },
                 "S09_PROTECTED_OWNER_KEYS",
             )?;
-            for actor in ["alice", "bob", "carol"] {
+            for actor in ["alice", "bob", "carol"]
+                .into_iter()
+                .chain(if swaps_s18(root) {
+                    Some("validator3")
+                } else {
+                    None
+                })
+            {
                 let value = protected["owners"][actor]
                     .as_str()
                     .ok_or("S09_PROTECTED_OWNER_KEY")?;
@@ -905,6 +954,9 @@ mod p3 {
                 "validator3",
                 "reserve",
             ] {
+                if swaps_s18(root) && name == "validator3" {
+                    continue;
+                }
                 let path = root.join("w").join(name);
                 directory(&path)?;
                 need(
@@ -1029,6 +1081,7 @@ mod p3 {
         let is_s06 = prepared.schema == "cec-dpos-s06-genesis-prepared-v1";
         let is_s04 = prepared.schema == "cec-swaps-s04-genesis-prepared-v1";
         let is_s05 = prepared.schema == "cec-swaps-s05-genesis-prepared-v1";
+        let is_swaps_s18 = prepared.schema == "cec-swaps-s18-genesis-prepared-v1";
         let is_swaps_s09 = prepared.schema == "cec-swaps-s09-genesis-prepared-v1";
         let is_swaps_s08 = prepared.schema == "cec-swaps-s08-genesis-prepared-v1";
         let is_swaps_s07 = prepared.schema == "cec-swaps-s07-genesis-prepared-v1";
@@ -1051,14 +1104,15 @@ mod p3 {
                 || is_swaps_s06
                 || is_swaps_s08
                 || is_swaps_s07
-                || is_swaps_s09)
+                || is_swaps_s09
+                || is_swaps_s18)
                 && prepared.registrations.len() == DposP3Local::MEMBERS
                 && prepared.protocol_minimum > 0
                 && prepared.protocol_minimum
                     <= if is_p5 {
                         40_000_000_000
                     } else {
-                        expected_bonds[3]
+                        expected_bonds[3] - if is_swaps_s18 { S18_DPOS_EXIT_ATOMS } else { 0 }
                     }
                 && bootstrap.native_precision == 0,
             "DPOS_P3_PREPARED",
@@ -1079,7 +1133,9 @@ mod p3 {
                         && registration.maximum_commission == expected_rates[i]
                         && registration.self_bond_minimum == prepared.protocol_minimum
                         && registration.metadata
-                            == if is_swaps_s09 {
+                            == if is_swaps_s18 {
+                                "CEC SWAPS S18 isolated development"
+                            } else if is_swaps_s09 {
                                 "CEC SWAPS S09 isolated development"
                             } else if is_swaps_s08 {
                                 "CEC SWAPS S08 isolated development"
@@ -1132,7 +1188,9 @@ mod p3 {
             config: gp::Config {
                 network,
                 campaign: cec_nam::digest(
-                    if is_swaps_s09 {
+                    if is_swaps_s18 {
+                        b"CEC/SWAPS/S18/campaign".as_slice()
+                    } else if is_swaps_s09 {
                         b"CEC/SWAPS/S09/campaign".as_slice()
                     } else if is_swaps_s08 {
                         b"CEC/SWAPS/S08/campaign".as_slice()
@@ -1168,7 +1226,9 @@ mod p3 {
                     &[&network],
                 ),
                 rules: cec_nam::digest(
-                    if is_swaps_s09 {
+                    if is_swaps_s18 {
+                        b"CEC/SWAPS/S18/rules".as_slice()
+                    } else if is_swaps_s09 {
                         b"CEC/SWAPS/S09/rules".as_slice()
                     } else if is_swaps_s08 {
                         b"CEC/SWAPS/S08/rules".as_slice()
@@ -1204,7 +1264,9 @@ mod p3 {
                     &[&network],
                 ),
                 cutoff_policy: cec_nam::digest(
-                    if is_swaps_s09 {
+                    if is_swaps_s18 {
+                        b"CEC/SWAPS/S18/cutoff".as_slice()
+                    } else if is_swaps_s09 {
                         b"CEC/SWAPS/S09/cutoff".as_slice()
                     } else if is_swaps_s08 {
                         b"CEC/SWAPS/S08/cutoff".as_slice()
@@ -1262,6 +1324,7 @@ mod p3 {
                         || is_swaps_s08
                         || is_swaps_s07
                         || is_swaps_s09
+                        || is_swaps_s18
                     {
                         // The reserve owns the unchanged 50T PeerLync partition;
                         // its 45T lock is separate from each pool owner's bond.
@@ -1272,6 +1335,8 @@ mod p3 {
                             gp::AllocationClass::PublicRecipient,
                             if is_s12 {
                                 2
+                            } else if is_swaps_s18 {
+                                5
                             } else if is_swaps_s09 {
                                 3
                             } else {
@@ -1300,6 +1365,43 @@ mod p3 {
         extra_owner: Option<FieldBytes>,
     ) -> Check<Vec<Allocation>> {
         need(owners.len() == 4, "DPOS_P3_DISTINCT_OWNERS")?;
+        if swaps_s18(root) {
+            let validator1 = extra_owner.ok_or("S18_VALIDATOR_FINANCIAL_OWNER")?;
+            need(
+                !validator1.is_zero() && !owners.contains(&validator1) && validator1 != reserve,
+                "S18_DISTINCT_VALIDATOR_FINANCIAL_OWNER",
+            )?;
+            return Ok(vec![
+                (NATIVE, 0, BONDS[0], owners[0]),
+                (NATIVE, 1, 50_000_000_000_000, reserve),
+                (NATIVE, 2, BONDS[1], validator1),
+                (NATIVE, 3, BONDS[2], owners[2]),
+                (NATIVE, 4, BONDS[3], owners[3]),
+                (
+                    NATIVE,
+                    5,
+                    146_000_000_000_000 - 1100 - S18_DPOS_FEE_ATOMS,
+                    reserve,
+                ),
+                (NATIVE, 6, 1000, owners[0]),
+                (NATIVE, 7, 30, owners[1]),
+                (NATIVE, 8, 40, owners[2]),
+                (NATIVE, 9, 30, owners[2]),
+                (NATIVE, S18_DPOS_FEE_ORDINAL, S18_DPOS_FEE_ATOMS, owners[3]),
+                ([1; 32], 0, 700, reserve),
+                ([1; 32], 1, 700, reserve),
+                ([2; 32], 0, 900, reserve),
+                ([2; 32], 1, 900, reserve),
+            ]
+            .into_iter()
+            .map(|(asset, ordinal, amount, owner)| Allocation {
+                asset,
+                ordinal,
+                amount,
+                owner,
+            })
+            .collect());
+        }
         if nam_fee(root) {
             // Keep every original economic partition. Only existing liquid
             // allocation is divided into the approved three-owner fixture.
@@ -1441,7 +1543,24 @@ mod p3 {
             .collect::<Vec<_>>())
     }
 
+    #[cfg(test)]
     fn s09_bond_owners(
+        allocations: &mut [Allocation],
+        actors: &[FieldBytes],
+        validators: &[FieldBytes],
+        reserve: FieldBytes,
+    ) -> Check<()> {
+        independent_bond_owners(
+            Path::new(cec_core::pndr_swaps_s09_binding::RUN_ROOT),
+            allocations,
+            actors,
+            validators,
+            reserve,
+        )
+    }
+
+    fn independent_bond_owners(
+        root: &Path,
         allocations: &mut [Allocation],
         actors: &[FieldBytes],
         validators: &[FieldBytes],
@@ -1467,10 +1586,27 @@ mod p3 {
                 .ok_or("S09_VALIDATOR_BOND_ALLOCATION")?
                 .owner = validators[index];
         }
-        need(
-            allocations.iter().all(|a| a.owner != actors[1]),
-            "S09_ZERO_BUYER_ECONOMIC_ALLOCATION",
-        )
+        if swaps_s18(root) {
+            let fee = allocations
+                .iter_mut()
+                .find(|a| a.asset == NATIVE && a.ordinal == S18_DPOS_FEE_ORDINAL)
+                .ok_or("S18_DPOS_FEE_ALLOCATION")?;
+            fee.owner = validators[3];
+            need(
+                allocations
+                    .iter()
+                    .filter(|a| a.asset == NATIVE && a.owner == actors[1])
+                    .map(|a| a.amount)
+                    .collect::<Vec<_>>()
+                    == vec![30],
+                "S18_EXACT_BUYER_FEE_STOCK",
+            )
+        } else {
+            need(
+                allocations.iter().all(|a| a.owner != actors[1]),
+                "S09_ZERO_BUYER_ECONOMIC_ALLOCATION",
+            )
+        }
     }
 
     fn prepare(root: &Path, input: &Path, output: &Path) -> Check<Value> {
@@ -1484,7 +1620,9 @@ mod p3 {
             "DPOS_P3_REQUEST_SCOPE",
         )?;
         let plan = &request["plan"];
-        let selected = &plan[if swaps_s09(root) {
+        let selected = &plan[if swaps_s18(root) {
+            "swaps_s18"
+        } else if swaps_s09(root) {
             "swaps_s09"
         } else if swaps_s08(root) {
             "swaps_s08"
@@ -1525,7 +1663,9 @@ mod p3 {
                 && plan["dpos_i5"].is_null()
                 && selected["local_profile_hex"].as_str()
                     == Some(
-                        hex::encode(if swaps_s09(root) {
+                        hex::encode(if swaps_s18(root) {
+                            cec_core::pndr_s28_capacity::SwapsS18Local::identity()
+                        } else if swaps_s09(root) {
                             cec_core::pndr_s28_capacity::SwapsS09Local::identity()
                         } else if swaps_s08(root) {
                             cec_core::pndr_s28_capacity::SwapsS08Local::identity()
@@ -1572,6 +1712,11 @@ mod p3 {
                         40_000_000_000
                     } else {
                         bonds(root)[3]
+                            - if swaps_s18(root) {
+                                S18_DPOS_EXIT_ATOMS
+                            } else {
+                                0
+                            }
                     },
             "DPOS_P3_MINIMUM",
         )?;
@@ -1588,7 +1733,7 @@ mod p3 {
                 "DPOS_P3_OWNER",
             )
         };
-        let owner_labels = if swaps_s09(root) {
+        let owner_labels = if independent_validators(root) {
             ["alice", "bob", "carol", "validator3"]
         } else {
             OWNERS.map(|(_, label)| label)
@@ -1671,7 +1816,7 @@ mod p3 {
             root,
             &owners,
             owner("reserve")?,
-            if swaps_s09(root) {
+            if independent_validators(root) {
                 Some(owner("validator1")?)
             } else if commission_owner(root) {
                 Some(owner("operator")?)
@@ -1681,21 +1826,46 @@ mod p3 {
                 None
             },
         )?;
-        let pool_owners = if swaps_s09(root) {
+        let pool_owners = if independent_validators(root) {
             let pool_owners = ["validator0", "validator1", "validator2", "validator3"]
                 .map(owner)
                 .into_iter()
                 .collect::<Check<Vec<_>>>()?;
-            s09_bond_owners(&mut allocations, &owners, &pool_owners, owner("reserve")?)?;
+            independent_bond_owners(
+                root,
+                &mut allocations,
+                &owners,
+                &pool_owners,
+                owner("reserve")?,
+            )?;
             let keys = pool_owners
                 .iter()
                 .map(|o| hex::encode(o.bytes()))
                 .collect::<Vec<_>>();
             need(
-                plan["swaps_s09_binding"]["validator_keys_hex"] == json!(keys)
+                plan[if swaps_s18(root) {
+                    "swaps_s18_binding"
+                } else {
+                    "swaps_s09_binding"
+                }]["validator_keys_hex"]
+                    == json!(keys)
                     && !pool_owners.contains(&owners[1]),
                 "S09_EXACT_VALIDATOR_BINDING",
             )?;
+            if swaps_s18(root) {
+                let binding = ck(
+                    cec_core::pndr_swaps_s18_binding::verify(&plan["swaps_s18_binding"]),
+                    "S18_GENESIS_BINDING",
+                )?;
+                need(
+                    binding
+                        .owners
+                        .iter()
+                        .zip(&owners)
+                        .all(|(bound, actual)| bound.owner_key == actual.bytes()),
+                    "S18_GENESIS_ACTOR_BINDING",
+                )?;
+            }
             pool_owners
         } else if cec_core::pndr_wallet_s08_binding::is_fixture_root(root) {
             let binding = ck(
@@ -1807,7 +1977,9 @@ mod p3 {
                 commission: rates(root)[i],
                 maximum_commission: rates(root)[i],
                 self_bond_minimum: minimum,
-                metadata: if swaps_s09(root) {
+                metadata: if swaps_s18(root) {
+                    "CEC SWAPS S18 isolated development"
+                } else if swaps_s09(root) {
                     "CEC SWAPS S09 isolated development"
                 } else if swaps_s08(root) {
                     "CEC SWAPS S08 isolated development"
@@ -1892,7 +2064,7 @@ mod p3 {
                 } else {
                     ORDINALS[i]
                 },
-                if swaps_s09(root) {
+                if independent_validators(root) {
                     ["validator0", "validator1", "validator2", "validator3"][i]
                 } else if commission_owner(root) && i == 1 {
                     "operator"
@@ -2022,6 +2194,68 @@ mod p3 {
                 && matches!(owner, "p" | "q");
             #[cfg(not(all(feature = "wallet-accounts-candidate", target_os = "linux")))]
             let derived = false;
+            let instruction = gp::Instruction {
+                allocation: gp::AllocationKey {
+                    asset: NATIVE,
+                    ordinal,
+                },
+                revision: 1,
+                legs: vec![gp::Leg {
+                    pool: id(&prepared.registrations[i].pool_hex)?,
+                    amount,
+                    role,
+                }],
+            };
+            if swaps_s18(root) && owner == "validator3" {
+                #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+                {
+                    let inputs = root.join("fixture-inputs/validator3");
+                    let metadata: Value = read(&inputs.join("fixture.json"))?;
+                    let password = Zeroizing::new(ck(
+                        setup::read(&inputs.join("fixture-password"), 32),
+                        "S18_GENESIS_FACTOR",
+                    )?);
+                    need(password.len() == 32, "S18_GENESIS_FACTOR")?;
+                    let vault_id = ck(
+                        serde_json::from_value(metadata["id"].clone()),
+                        "S18_GENESIS_VAULT_ID",
+                    )?;
+                    let custody = ck(
+                        crate::protected_setup::ProtectedSetup::open(
+                            &directory,
+                            vault_id,
+                            crate::protected_setup::Credential::Password {
+                                slot: [0x99; 16],
+                                password: &password,
+                            },
+                        ),
+                        "S18_GENESIS_PROTECTED_OWNER",
+                    )?;
+                    need(
+                        hex::encode(ck(custody.public_owner(), "S18_GENESIS_PROTECTED_OWNER")?)
+                            == prepared.registrations[i].financial_owner_hex,
+                        "S18_GENESIS_PROTECTED_OWNER_BINDING",
+                    )?;
+                    let evidence = ck(
+                        custody.prove_genesis_ownership(
+                            crate::protected_setup::Credential::Password {
+                                slot: [0x99; 16],
+                                password: &password,
+                            },
+                            &artifacts,
+                            ck(instruction.message(context), "DPOS_P3_INSTRUCTION")?,
+                        ),
+                        "S18_GENESIS_PROTECTED_OWNER_PROOF",
+                    )?;
+                    plan.instructions.push(gp::SignedInstruction {
+                        instruction,
+                        evidence,
+                    });
+                    continue;
+                }
+                #[cfg(not(all(feature = "wallet-accounts-candidate", target_os = "linux")))]
+                return Err("S18_ACCOUNT_FEATURE_REQUIRED".into());
+            }
             let secret = if cec_core::pndr_wallet_s08_binding::is_fixture_root(root) {
                 let seed = selected_s08_genesis_seed(&format!("pool-owner-{i}"))?;
                 ck(crate::nam_spending_secret(&seed), "S08_GENESIS_POOL_SECRET")?
@@ -2067,18 +2301,6 @@ mod p3 {
                 need(master.len() == 224, "DPOS_P3_SETUP_LENGTH")?;
                 let seed: &[u8; 32] = ck(master[..32].try_into(), "DPOS_P3_SEED")?;
                 ck(crate::nam_spending_secret(seed), "DPOS_P3_OWNER_SECRET")?
-            };
-            let instruction = gp::Instruction {
-                allocation: gp::AllocationKey {
-                    asset: NATIVE,
-                    ordinal,
-                },
-                revision: 1,
-                legs: vec![gp::Leg {
-                    pool: id(&prepared.registrations[i].pool_hex)?,
-                    amount,
-                    role,
-                }],
             };
             let evidence = ck(
                 artifacts.prove(
@@ -2178,6 +2400,7 @@ mod p3 {
                 .chain(cec_core::pndr_swaps_s08_binding::ROOTS)
                 .chain(cec_core::pndr_swaps_s07_binding::ROOTS)
                 .chain(cec_core::pndr_swaps_s09_binding::ROOTS)
+                .chain(cec_core::pndr_swaps_s18_binding::ROOTS)
                 .find(|root| input.starts_with(root) || output.starts_with(root))
             {
                 root
@@ -2280,6 +2503,107 @@ mod p3 {
                     })
                     .collect(),
             }
+        }
+
+        #[test]
+        fn swaps_s18_fresh_stock_keeps_partitions_and_independent_reweight_custody() {
+            let owner = |n| {
+                let mut bytes = [0; 32];
+                bytes[0] = n;
+                FieldBytes::new(bytes).unwrap()
+            };
+            let root = Path::new(cec_core::pndr_swaps_s18_binding::RUN_ROOT);
+            assert!(swaps_s18(root));
+            assert!(!swaps_s18(&root.parent().unwrap().join("r2")));
+            assert!(!swaps_s09(root));
+            let actors = [owner(1), owner(2), owner(3), owner(8)];
+            let validators = [owner(5), owner(6), owner(7), owner(8)];
+            let reserve = owner(9);
+            let mut allocations =
+                allocation_plan(root, &actors, reserve, Some(validators[1])).unwrap();
+            independent_bond_owners(root, &mut allocations, &actors, &validators, reserve).unwrap();
+            assert_eq!(allocations.len(), 15);
+            assert_eq!(
+                allocations
+                    .iter()
+                    .filter(|a| a.asset == NATIVE)
+                    .map(|a| a.amount)
+                    .sum::<u64>(),
+                supply::GENESIS_CEC as u64
+            );
+            for (actor, expected) in actors[..3].iter().zip([vec![1000], vec![30], vec![40, 30]]) {
+                assert_eq!(
+                    allocations
+                        .iter()
+                        .filter(|a| a.asset == NATIVE && a.owner == *actor)
+                        .map(|a| a.amount)
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+            }
+            for (i, ordinal) in ORDINALS.into_iter().enumerate() {
+                let allocation = allocations
+                    .iter()
+                    .find(|a| a.asset == NATIVE && a.ordinal == ordinal)
+                    .unwrap();
+                assert!(allocation.owner == validators[i]);
+                assert_eq!(allocation.amount, BONDS[i]);
+            }
+            let fee = allocations
+                .iter()
+                .find(|a| a.asset == NATIVE && a.ordinal == S18_DPOS_FEE_ORDINAL)
+                .unwrap();
+            assert!(fee.owner == validators[3]);
+            assert_eq!(fee.amount, S18_DPOS_FEE_ATOMS);
+            assert_eq!(
+                allocations
+                    .iter()
+                    .find(|a| a.asset == NATIVE && a.ordinal == 5)
+                    .unwrap()
+                    .amount,
+                146_000_000_000_000 - 1100 - S18_DPOS_FEE_ATOMS
+            );
+            assert!(
+                allocations
+                    .iter()
+                    .filter(|a| a.asset != NATIVE)
+                    .all(|a| a.owner == reserve)
+            );
+            assert!(supply::encode_allocations(&allocations).is_ok());
+            let mut crossed = validators;
+            crossed[0] = actors[0];
+            assert!(
+                independent_bond_owners(root, &mut allocations, &actors, &crossed, reserve)
+                    .is_err()
+            );
+            assert!(allocation_plan(root, &actors, reserve, None).is_err());
+            let mut current = prepared();
+            current.schema = schema(root, "genesis-prepared");
+            for registration in &mut current.registrations {
+                registration.metadata = "CEC SWAPS S18 isolated development".into();
+            }
+            let selected = genesis_plan(&current, [1; 32]).unwrap();
+            assert_eq!(selected.config.classes.len(), 15);
+            assert_eq!(
+                owner_instructions(root)
+                    .iter()
+                    .map(|row| row.1)
+                    .collect::<Vec<_>>(),
+                ["validator0", "validator1", "validator2", "validator3"]
+            );
+            let old = genesis_plan(&prepared(), [1; 32]).unwrap();
+            assert_ne!(selected.config.campaign, old.config.campaign);
+            assert_ne!(selected.config.rules, old.config.rules);
+            assert_ne!(selected.config.cutoff_policy, old.config.cutoff_policy);
+            current.protocol_minimum = BONDS[3];
+            for registration in &mut current.registrations {
+                registration.self_bond_minimum = current.protocol_minimum;
+            }
+            assert!(genesis_plan(&current, [1; 32]).is_err());
+            current.schema = "cec-swaps-s09-genesis-prepared-v1".into();
+            assert!(genesis_plan(&current, [1; 32]).is_err());
+            assert_eq!(RATES[3], 1_000_000);
+            assert!(BONDS[3] - S18_DPOS_EXIT_ATOMS >= prepared().protocol_minimum);
         }
 
         #[test]

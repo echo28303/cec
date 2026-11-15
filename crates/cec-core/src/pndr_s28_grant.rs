@@ -304,6 +304,8 @@ pub const SWAPS_S05_ROOTS: [&str; 1] =
 pub const SWAPS_S06_ROOTS: [&str; 1] =
     ["/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S06/r3"];
 /// One fresh S07 Bitcoin pair; no retry or preflight ladder.
+pub const SWAPS_S18_ROOTS: [&str; 1] =
+    ["/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S18-P2/r1"];
 pub const SWAPS_S09_ROOTS: [&str; 1] =
     ["/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S09-P2/r1"];
 pub const SWAPS_S07_ROOTS: [&str; 1] =
@@ -1538,6 +1540,7 @@ pub fn verify_local_endpoint_files(
             .chain(SWAPS_S06_ROOTS.iter())
             .chain(SWAPS_S08_ROOTS.iter())
             .chain(SWAPS_S09_ROOTS.iter())
+            .chain(SWAPS_S18_ROOTS.iter())
             .chain(SWAPS_S07_ROOTS.iter())
             .any(|run| parent == std::path::Path::new(run))
     });
@@ -1685,6 +1688,7 @@ fn s28_endpoint_root(endpoint: &std::path::Path) -> Result<std::path::PathBuf> {
         .chain(SWAPS_S06_ROOTS)
         .chain(SWAPS_S08_ROOTS)
         .chain(SWAPS_S09_ROOTS)
+        .chain(SWAPS_S18_ROOTS)
         .chain(SWAPS_S07_ROOTS)
         .chain(WALLET_W03_S03_ROOTS)
         .chain(WALLET_W03_S05_ROOTS)
@@ -2077,6 +2081,7 @@ mod tests {
             .chain(SWAPS_S06_ROOTS)
             .chain(SWAPS_S08_ROOTS)
             .chain(SWAPS_S09_ROOTS)
+            .chain(SWAPS_S18_ROOTS)
             .chain(SWAPS_S07_ROOTS)
             .chain(WALLET_W03_S03_ROOTS)
             .chain(WALLET_W03_S05_ROOTS)

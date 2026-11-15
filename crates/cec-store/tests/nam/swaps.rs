@@ -7,6 +7,7 @@ use cec_nam::swap::{self, Branch, EscrowOpening, NativeIntent};
 use sha2::{Digest, Sha256};
 
 include!("swaps_fixture.rs");
+include!("swaps_s18_handover.rs");
 
 fn advance(
     writers: &[DurableWriter],

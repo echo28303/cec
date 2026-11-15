@@ -890,7 +890,7 @@ fn current_nam_sender(work: &Path) -> bool {
         (l::is_current_nam_root(&root)
             || l::is_dpos_s06_root(&root)
             || l::is_swaps_local_root(&root))
-            && ["p", "q", "r"]
+            && l::current_owner_names(&root)
                 .iter()
                 .any(|owner| work == root.join(owner).join("send"))
     }) || s08_sender(work)
@@ -1032,7 +1032,7 @@ fn nam_history_pending_parent_matches(
     l::current_local_root(work).is_some_and(|root| {
         l::is_current_local_owner_root(&root)
             && statement.capacity == current_local::capacity(&root)
-            && ["p", "q", "r"]
+            && l::current_owner_names(&root)
                 .iter()
                 .any(|owner| work == root.join(owner).join("send"))
     }) && parent.capacity == statement.capacity

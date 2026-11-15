@@ -1339,19 +1339,25 @@ pub struct PrivateBinaryOutput;
 #[cfg(feature = "pndr-send-candidate")]
 impl PrivateBinaryOutput {
     pub fn write(path: &Path, bytes: &[u8]) -> Result<()> {
-        Self::write_inner(path, bytes, None)
+        Self::write_inner(path, bytes, None, None)
     }
     pub fn write_protected(
         path: &Path,
         bytes: &[u8],
         protection: &crate::protected_records::SelectedRecordKey,
     ) -> Result<()> {
-        Self::write_inner(path, bytes, Some(protection))
+        Self::write_inner(path, bytes, Some(protection), None)
+    }
+    /// Preserve the native preview's exact parent directory identity through
+    /// the existing exclusive-write and post-write inode validation.
+    pub(crate) fn write_captured(path: &Path, bytes: &[u8], parent: (u64, u64)) -> Result<()> {
+        Self::write_inner(path, bytes, None, Some(parent))
     }
     fn write_inner(
         path: &Path,
         bytes: &[u8],
         protection: Option<&crate::protected_records::SelectedRecordKey>,
+        parent: Option<(u64, u64)>,
     ) -> Result<()> {
         use cec_disclosure::SelectedOutputDisclosureV1;
         let record = SelectedOutputDisclosureV1::decode(bytes).map_err(|_| ClientError::Invalid)?;
@@ -1367,7 +1373,7 @@ impl PrivateBinaryOutput {
                 let output = ProtectedBinaryOutput::reserve(path, p.clone())?;
                 output.finish(bytes)
             }
-            None => write_private_binary(path, bytes),
+            None => write_private_binary_at(path, bytes, parent),
         }
     }
 }
@@ -1489,7 +1495,14 @@ impl Drop for OwnedPrivateBinary {
 
 #[cfg(feature = "pndr-send-candidate")]
 fn write_private_binary(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_private_binary_at(path, bytes, None)
+}
+#[cfg(feature = "pndr-send-candidate")]
+fn write_private_binary_at(path: &Path, bytes: &[u8], expected: Option<(u64, u64)>) -> Result<()> {
     let parent = new_private_binary_path(path)?;
+    if expected.is_some_and(|identity| identity != (parent.dev(), parent.ino())) {
+        return Err(ClientError::Context);
+    }
     let mut owned = OwnedPrivateBinary::write(path, bytes, &parent)?;
     owned.keep = true;
     Ok(())

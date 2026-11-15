@@ -1554,6 +1554,45 @@ impl ProtectedSetup {
         });
         crate::nam_owner_from_seed(leaf.borrow_for_nam())
     }
+    /// Exact fresh S18 genesis proof. The authenticated root/leaf stays inside
+    /// custody; the exact local genesis host receives only public ownership evidence.
+    pub(crate) fn prove_genesis_ownership(
+        &self,
+        current: Credential<'_>,
+        artifacts: &cec_nam::genesis_partition::OwnerArtifacts,
+        instruction: Id,
+    ) -> Result<cec_nam::genesis_partition::OwnerEvidence> {
+        if self.directory
+            != std::path::Path::new(cec_core::pndr_swaps_s18_binding::RUN_ROOT).join("w/validator3")
+        {
+            return Err(WalletError::Network);
+        }
+        self.vault
+            .authenticate_current(current.unlock())
+            .map_err(vault_error)?;
+        let data = self.load()?;
+        if data.material.is_some()
+            || data.catalog_phase != CatalogPhase::NeverCreated
+            || data.allocation_receipt.is_some()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let namespace = match data.allocation.action {
+            Action::Allocate { namespace, .. } => namespace,
+            _ => return Err(WalletError::RecoveryGuarded),
+        };
+        let root = RootSecret::from_bytes(data.root);
+        let leaf = root.derive_nam_account_seed(cec_wallet_keys::DerivationPath {
+            version: DerivationVersion::DevV1,
+            network_namespace: namespace,
+            account_index: 0,
+            purpose: cec_wallet_keys::Purpose::FinancialSeed,
+        });
+        let secret = crate::nam_spending_secret(leaf.borrow_for_nam())?;
+        artifacts
+            .prove(secret.field(), instruction)
+            .map_err(|_| WalletError::Crypto)
+    }
     fn authenticate_selected(
         &self,
         data: &Payload,
@@ -2217,7 +2256,7 @@ impl SelectedOwner {
 
     /// Native-only capture of the exact saved inner kit and authenticated card.
     /// No wrapping identity, backend key or plaintext legacy setup is exported.
-    pub(super) fn portable_original(
+    pub(crate) fn portable_original(
         &self,
         path: cec_wallet_keys::DerivationPath,
     ) -> Result<(
@@ -2351,7 +2390,7 @@ impl SelectedOwner {
     }
 
     /// Source generations and exact inode/byte identities, never private values.
-    pub(super) fn portable_source_binding(&self) -> Result<Id> {
+    pub(crate) fn portable_source_binding(&self) -> Result<Id> {
         use std::os::unix::fs::MetadataExt;
         let selection_raw = read_portable_source(
             &self.records,

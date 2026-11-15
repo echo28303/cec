@@ -1,4 +1,4 @@
-//! S09's finite native-owner adapter. The normal protected coordinator owns
+//! Exact S09/S18 finite native-owner adapter. The normal protected coordinator owns
 //! custody, IPC command approval and durable originals; files only schedule it.
 use super::*;
 use crate::{
@@ -11,30 +11,33 @@ use crate::{
 use zeroize::Zeroizing;
 
 const SLOT: [u8; 16] = [0x99; 16];
-fn credential(password: &[u8]) -> Credential<'_> {
+pub(super) fn credential(password: &[u8]) -> Credential<'_> {
     Credential::Password {
         slot: SLOT,
         password,
     }
+}
+pub(super) fn protected_name(n: usize) -> &'static str {
+    if n == 3 { "validator3" } else { NAMES[n] }
 }
 fn random() -> Id {
     let mut value = [0; 32];
     OsRng.fill_bytes(&mut value);
     value
 }
-fn vault(root: &Path, n: usize) -> PathBuf {
-    root.join("w").join(NAMES[n])
+pub(super) fn vault(root: &Path, n: usize) -> PathBuf {
+    root.join("w").join(protected_name(n))
 }
 fn fixture_inputs(root: &Path, n: usize) -> PathBuf {
-    root.join("fixture-inputs").join(NAMES[n])
+    root.join("fixture-inputs").join(protected_name(n))
 }
-fn meta(root: &Path, n: usize) -> Check<Value> {
+pub(super) fn meta(root: &Path, n: usize) -> Check<Value> {
     ck(
         serde_json::from_slice(&read(&fixture_inputs(root, n).join("fixture.json"), 16384)?),
         "S09_PROTECTED_METADATA",
     )
 }
-fn password(root: &Path, n: usize) -> Check<Zeroizing<Vec<u8>>> {
+pub(super) fn password(root: &Path, n: usize) -> Check<Zeroizing<Vec<u8>>> {
     let bytes = Zeroizing::new(read(&fixture_inputs(root, n).join("fixture-password"), 32)?);
     need(bytes.len() == 32, "S09_PROTECTED_PASSWORD")?;
     Ok(bytes)
@@ -44,13 +47,19 @@ fn password(root: &Path, n: usize) -> Check<Zeroizing<Vec<u8>>> {
 /// generic private readers must continue to refuse managed account contents.
 pub(super) fn identity(root: &Path) -> Check {
     need(
-        cec_core::pndr_swaps_s09_binding::is_fixture_root(root),
+        cec_core::pndr_swaps_s09_binding::is_fixture_root(root)
+            || cec_core::pndr_swaps_s18_binding::is_fixture_root(root),
         "S09_EXACT_PROTECTED_ROOT",
     )?;
     new_dir(&root.join("w"))?;
     new_dir(&root.join("fixture-inputs"))?;
     let mut owners = serde_json::Map::new();
-    for (n, name) in ["alice", "bob", "carol"].into_iter().enumerate() {
+    let names: &[&str] = if cec_core::pndr_swaps_s18_binding::is_fixture_root(root) {
+        &["alice", "bob", "carol", "validator3"]
+    } else {
+        &["alice", "bob", "carol"]
+    };
+    for (n, name) in names.iter().copied().enumerate() {
         let directory = vault(root, n);
         let inputs = fixture_inputs(root, n);
         need(
@@ -70,7 +79,14 @@ pub(super) fn identity(root: &Path) -> Check {
                 },
                 random(),
                 random(),
-                &format!("S09 {name} independent protected owner"),
+                &format!(
+                    "{} {name} independent protected owner",
+                    if cec_core::pndr_swaps_s18_binding::is_fixture_root(root) {
+                        "S18"
+                    } else {
+                        "S09"
+                    }
+                ),
             ),
             "S09_PROTECTED_CREATE",
         )?;
@@ -81,18 +97,24 @@ pub(super) fn identity(root: &Path) -> Check {
         )?;
         save(
             &inputs.join("fixture.json"),
-            &json!({"schema":"cec-swaps-s09-protected-owner-v1","id":id,"backend_id":random(),"owner_hex":hex::encode(owner)}),
+            &json!({"schema":if cec_core::pndr_swaps_s18_binding::is_fixture_root(root) {"cec-swaps-s18-protected-owner-v1"} else {"cec-swaps-s09-protected-owner-v1"},"id":id,"backend_id":random(),"owner_hex":hex::encode(owner)}),
         )?;
         owners.insert(name.into(), json!(hex::encode(owner)));
+        if n == 3 {
+            ck(
+                setup::write_new(&inputs.join("operator-seed"), &random()),
+                "S18_INDEPENDENT_OPERATOR_SEED",
+            )?;
+        }
     }
     save(
         &root.join("protected-owner-keys.json"),
-        &json!({"schema":"cec-swaps-s09-protected-owner-keys-v1","owners":owners}),
+        &json!({"schema":if cec_core::pndr_swaps_s18_binding::is_fixture_root(root) {"cec-swaps-s18-protected-owner-keys-v1"} else {"cec-swaps-s09-protected-owner-keys-v1"},"owners":owners}),
     )
 }
 
 impl Run {
-    fn s09_with_environment<T>(
+    pub(super) fn s09_with_environment<T>(
         &self,
         f: impl FnOnce(&SetupEnvironment<'_>) -> Check<T>,
     ) -> Check<T> {
@@ -112,7 +134,11 @@ impl Run {
         };
         f(&env)
     }
-    fn s09_binding(&self, n: usize, env: &SetupEnvironment<'_>) -> Check<AccountBinding> {
+    pub(super) fn s09_binding(
+        &self,
+        n: usize,
+        env: &SetupEnvironment<'_>,
+    ) -> Check<AccountBinding> {
         let m = meta(&self.root, n)?;
         let opaque_id: Id = ck(
             serde_json::from_value(m["backend_id"].clone()),
@@ -130,14 +156,20 @@ impl Run {
             },
         })
     }
-    fn s09_with_selected<T>(
+    pub(super) fn s09_with_selected<T>(
         &self,
         n: usize,
         f: impl FnOnce(&SelectedOwner, &SetupEnvironment<'_>) -> Check<T>,
     ) -> Check<T> {
         need(
-            self.swaps_s09_journey() && n < 3,
+            self.protected_swaps_journey() && n < self.protected_owner_count(),
             "S09_SELECTED_OWNER_SCOPE",
+        )?;
+        need(
+            !(self.swaps_s18_journey()
+                && n == 1
+                && self.root.join("original-owner-offline.json").exists()),
+            "S18_SOURCE_OWNER_UNAVAILABLE_NO_FALLBACK",
         )?;
         self.s09_with_environment(|env| {
             let pass = password(&self.root, n)?;
@@ -208,7 +240,7 @@ impl Run {
     }
     /// Export only the existing service bootstrap on a private tmpfs. The
     /// independent protected financial store remains at its original location.
-    fn s09_service_bootstrap(&self) -> Check {
+    pub(super) fn s09_service_bootstrap(&self) -> Check {
         let staging = self.root.join("service-inputs");
         new_dir(&staging)?;
         ck(
@@ -217,9 +249,9 @@ impl Run {
         )?;
         new_dir(&staging.join("w"))?;
         new_dir(&self.root.join("public-contacts"))?;
-        for n in 0..3 {
+        for n in 0..self.protected_owner_count() {
             self.s09_with_selected(n, |selected, _| {
-                let directory = staging.join("w").join(NAMES[n]);
+                let directory = staging.join("w").join(protected_name(n));
                 new_dir(&directory)?;
                 ck(
                     selected.with_service_bootstrap(|original, backend, receive, change, _| {
@@ -242,7 +274,7 @@ impl Run {
                     }),
                     "S09_SELECTED_SERVICE_BOOTSTRAP",
                 )?;
-                let public = self.root.join("public-contacts").join(NAMES[n]);
+                let public = self.root.join("public-contacts").join(protected_name(n));
                 new_dir(&public)?;
                 for name in [
                     "receive-bundle",
@@ -289,7 +321,7 @@ impl Run {
         // byte-for-byte and never rewrites it.
         save(
             &self.root.join("service-bootstrap-result.json"),
-            &json!({"schema":"cec-swaps-s09-service-bootstrap-v1","owners":3,"staging":staging,"scope":"PRIVATE_TMPFS_ORIGINAL_SERVICE_PROVISIONING"}),
+            &json!({"schema":if self.swaps_s18_journey(){"cec-swaps-s18-service-bootstrap-v1"}else{"cec-swaps-s09-service-bootstrap-v1"},"owners":self.protected_owner_count(),"staging":staging,"scope":"PRIVATE_TMPFS_ORIGINAL_SERVICE_PROVISIONING"}),
         )
     }
     pub(super) fn s09_settings_value(
@@ -301,8 +333,8 @@ impl Run {
         self.s09_with_selected(n,|selected,_| {
             let owner=self.owner(n); let endpoint=self.endpoint(n);
             let mut recipients=serde_json::Map::new();
-            for recipient in 0..3 {
-                let key=self.root.join("public-contacts").join(NAMES[recipient]).join("receive-key.cipher");
+            for recipient in 0..self.protected_owner_count() {
+                let key=self.root.join("public-contacts").join(protected_name(recipient)).join("receive-key.cipher");
                 let locator=hex::encode(Sha256::digest(read(&key,65536)?));
                 recipients.insert(locator.clone(),json!({"enrollment":pin(&endpoint.join("routes").join(&locator).join("enrollment"))?,"key_cipher":pin(&key)?}));
             }
@@ -337,8 +369,8 @@ impl Run {
             let authorization=read(&self.native.join("pndr-local-authorization.json"),262144)?;
             let manifest:Value=ck(serde_json::from_slice(&authorization),"S09_HISTORY_LOCAL_BINDING")?;
             let helper=self.role("helper")?;
-            let value=json!({"schema":crate::pndr_owner_restore::SWAPS_S09_HISTORY_SOURCE_SCHEMA,
-                "history":{"schema":crate::pndr_owner_restore::CURRENT_HISTORY_SOURCE_SCHEMA,"profile":"swaps-s09-local-v1",
+            let value=json!({"schema":if self.swaps_s18_journey(){crate::pndr_owner_restore::SWAPS_S18_HISTORY_SOURCE_SCHEMA}else{crate::pndr_owner_restore::SWAPS_S09_HISTORY_SOURCE_SCHEMA},
+                "history":{"schema":crate::pndr_owner_restore::CURRENT_HISTORY_SOURCE_SCHEMA,"profile":if self.swaps_s18_journey(){"swaps-s18-local-v1"}else{"swaps-s09-local-v1"},
                 "source":{"schema":crate::pndr_owner_restore::HISTORY_SOURCE_SCHEMA,"engine_genesis_sha256_hex":hex::encode(self.genesis.engine_sha256()),"address":self.input["history_address"]},
                 "genesis_artifact_hex":hex::encode(c.genesis.artifact),"proof_hex":hex::encode(c.genesis.proof),"policy_hex":hex::encode(c.genesis.policy),"descriptor_hex":hex::encode(c.descriptor),
                 "local_authorization_b64":cec_api::encode(&authorization)},
@@ -352,7 +384,7 @@ impl Run {
             let saved=self.owner(n).join("saved");new_dir(&saved)?;
             let report=ck(selected.save_recovery(&enrollment,&saved.join("original-kit.cec"),&saved.join("original-card.cec")),"S09_SAVE_PROTECTED_RECOVERY")?;
             need(report.report.read_back_authenticated,"S09_PROTECTED_RECOVERY_READBACK")?;
-            let public=self.root.join("public-contacts").join(NAMES[n]);
+            let public=self.root.join("public-contacts").join(protected_name(n));
             new_dir(&public)?;
             for name in ["receive-bundle","change-bundle"] {
                 let bytes=ck(selected.read(&self.owner(n).join(name),cec_crypto::pndr_contacts::BUNDLE_BODY_LEN+64),"S09_PROTECTED_RECEIVING_BUNDLE")?;
@@ -422,7 +454,10 @@ impl Run {
         })
     }
     pub(super) fn s09_card(&self, n: usize, change: bool) -> Check<(String, Vec<u8>)> {
-        need(self.swaps_s09_journey() && n < 3, "S09_PUBLIC_CARD_SCOPE")?;
+        need(
+            self.protected_swaps_journey() && n < self.protected_owner_count(),
+            "S09_PUBLIC_CARD_SCOPE",
+        )?;
         let name = if change {
             "change-bundle"
         } else {
@@ -432,7 +467,11 @@ impl Run {
         // selected custody. Active frontends need no peer or self vault access;
         // the owner VerifyContact boundary independently checks the bundle.
         let raw = read(
-            &self.root.join("public-contacts").join(NAMES[n]).join(name),
+            &self
+                .root
+                .join("public-contacts")
+                .join(protected_name(n))
+                .join(name),
             16384,
         )?;
         need(
@@ -460,41 +499,51 @@ impl Run {
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Request {
-    schema: String,
-    sequence: u64,
-    label: String,
-    action: String,
+pub(super) struct Request {
+    pub(super) schema: String,
+    pub(super) sequence: u64,
+    pub(super) label: String,
+    pub(super) action: String,
     #[serde(default)]
-    operation: Option<crate::swap_owner::Command>,
+    pub(super) operation: Option<crate::swap_owner::Command>,
     #[serde(default)]
-    original_label: Option<String>,
+    pub(super) original_label: Option<String>,
     #[serde(default)]
-    recipient: Option<usize>,
+    pub(super) recipient: Option<usize>,
     #[serde(default)]
-    amount: Option<u64>,
+    pub(super) amount: Option<u64>,
     #[serde(default)]
-    fee: Option<u64>,
+    pub(super) fee: Option<u64>,
     #[serde(default)]
-    transaction: Option<String>,
+    pub(super) transaction: Option<String>,
     #[serde(default)]
-    contact: Option<usize>,
+    pub(super) contact: Option<usize>,
+    #[serde(default)]
+    pub(super) approve: Option<bool>,
+    #[serde(default)]
+    pub(super) selector: Option<crate::pndr_disclosure::DisclosureSelector>,
+    #[serde(default)]
+    pub(super) preview_digest_hex: Option<String>,
 }
-fn valid_label(value: &str) -> bool {
+pub(super) fn valid_label(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 80
         && value
             .bytes()
             .all(|v| v.is_ascii_alphanumeric() || v == b'-')
 }
-fn original(client: &RuntimeClient, directory: &Path, label: &str) -> Check<RetainedCommand> {
+pub(super) fn original(
+    client: &RuntimeClient,
+    directory: &Path,
+    label: &str,
+) -> Check<RetainedCommand> {
     need(valid_label(label), "S09_ORIGINAL_LABEL")?;
     let id = String::from_utf8(read(&directory.join(format!("{label}.retained")), 64)?)
         .map_err(|_| "S09_RETAINED_ID")?;
     ck(client.load(&id), "S09_LOAD_EXACT_ORIGINAL")
 }
 fn deliver(
-    wallet: &NativeWallet,
+    wallet: &impl ResidentWallet,
     session: &crate::interactive_authority::Session,
     client: &RuntimeClient,
     retained: &RetainedCommand,
@@ -517,7 +566,7 @@ fn deliver(
     )
 }
 fn retain_and_deliver(
-    wallet: &NativeWallet,
+    wallet: &impl ResidentWallet,
     session: &crate::interactive_authority::Session,
     client: &RuntimeClient,
     requests: &Path,
@@ -548,8 +597,14 @@ fn retain_and_deliver(
 impl Run {
     fn s09_resident(&self, n: usize, target: u64) -> Check {
         need(
-            self.swaps_s09_journey() && n < 3,
+            self.protected_swaps_journey() && n < self.protected_owner_count(),
             "S09_RESIDENT_EXACT_SCOPE",
+        )?;
+        need(
+            !(self.swaps_s18_journey()
+                && n == 1
+                && self.root.join("original-owner-offline.json").exists()),
+            "S18_SOURCE_OWNER_UNAVAILABLE_NO_FALLBACK",
         )?;
         let deadline = fees::phase_deadline()?;
         let pass = password(&self.root, n)?;
@@ -619,7 +674,7 @@ impl Run {
             let ready = directory.join(format!("ready-{sequence:06}.json"));
             save(
                 &ready,
-                &json!({"schema":"cec-swaps-s09-resident-ready-v1","owner":n,"next_sequence":sequence,"managed_one_use_authority":true,"socket":self.owner(n).join("owner.sock")}),
+                &json!({"schema":if self.swaps_s18_journey() {"cec-swaps-s18-resident-ready-v1"} else {"cec-swaps-s09-resident-ready-v1"},"owner":n,"next_sequence":sequence,"managed_one_use_authority":true,"socket":self.owner(n).join("owner.sock")}),
             )?;
             loop {
                 need(Instant::now() < deadline, "S09_RESIDENT_ORIGINAL_PARENT")?;
@@ -632,9 +687,18 @@ impl Run {
                 let request: Request =
                     ck(serde_json::from_slice(&raw), "S09_RESIDENT_REQUEST_CODEC")?;
                 need(
-                    request.schema == "cec-swaps-s09-resident-request-v1"
+                    request.schema
+                        == (if self.swaps_s18_journey() {
+                            "cec-swaps-s18-resident-request-v1"
+                        } else {
+                            "cec-swaps-s09-resident-request-v1"
+                        })
                         && request.sequence == sequence
-                        && valid_label(&request.label),
+                        && valid_label(&request.label)
+                        && (self.swaps_s18_journey()
+                            || request.approve.is_none()
+                                && request.selector.is_none()
+                                && request.preview_digest_hex.is_none()),
                     "S09_RESIDENT_REQUEST_SCOPE",
                 )?;
                 let mut stop = false;
@@ -648,7 +712,7 @@ impl Run {
                 };
                 save(
                     &results.join(format!("{sequence:06}.json")),
-                    &json!({"schema":"cec-swaps-s09-resident-result-v1","owner":n,"sequence":sequence,"label":request.label,"request_sha256":hex::encode(Sha256::digest(&raw)),"elapsed_ms":command_started.elapsed().as_millis(),"outcome":response}),
+                    &json!({"schema":if self.swaps_s18_journey() {"cec-swaps-s18-resident-result-v1"} else {"cec-swaps-s09-resident-result-v1"},"owner":n,"sequence":sequence,"label":request.label,"request_sha256":hex::encode(Sha256::digest(&raw)),"elapsed_ms":command_started.elapsed().as_millis(),"outcome":response}),
                 )?;
                 if stop {
                     return Ok(());
@@ -668,10 +732,10 @@ impl Run {
         )?;
         result
     }
-    fn s09_resident_command(
+    pub(super) fn s09_resident_command(
         &self,
         n: usize,
-        wallet: &NativeWallet,
+        wallet: &impl ResidentWallet,
         session: &crate::interactive_authority::Session,
         client: &RuntimeClient,
         requests: &Path,
@@ -679,6 +743,7 @@ impl Run {
         stop: &mut bool,
     ) -> Check<Value> {
         use crate::swap_owner::{Command as Swap, ExternalCommand};
+        new_dir(&self.swap_result_directory(n))?;
         let read_command = |command| {
             ck(
                 client.managed_call(command, None).inspect_err(|error| {
@@ -710,6 +775,13 @@ impl Run {
                 .ok_or_else(|| "S09_EXACT_ORIGINAL_LABEL_REQUIRED".to_owned())
         };
         match request.action.as_str() {
+            "prepare_retention" => {
+                need(
+                    self.swaps_s18_journey() && n == 0 && request.approve == Some(true),
+                    "S18_EXPLICIT_ALICE_RETENTION_APPROVAL",
+                )?;
+                wallet.prepare_retention(self, n, session)
+            }
             "stop" => {
                 *stop = true;
                 Ok(json!({"state":"STOP_REQUESTED"}))
@@ -759,6 +831,12 @@ impl Run {
             }
             "swap" | "bitcoin_claim_sign" => {
                 let mut operation = request.operation.clone().ok_or("S09_SWAP_OPERATION")?;
+                if self.swaps_s18_journey() {
+                    need(
+                        s18_manual_operation(&operation),
+                        "S18_MANUAL_ACTION_ONLY_NO_MONITOR",
+                    )?;
+                }
                 if request.action == "bitcoin_claim_sign" {
                     need(n == 2, "S09_ONLY_CAROL_SECRET_CUSTODY")?;
                     let Swap::External {
@@ -772,9 +850,8 @@ impl Run {
                         preimage_hex.is_none(),
                         "S09_SECRET_NOT_ACCEPTED_FROM_FIXTURE",
                     )?;
-                    let selected = ck(wallet.selected(session), "S09_CURRENT_SELECTED_SECRET")?;
                     let secret = ck(
-                        selected.read(&self.owner(n).join("swap-secret"), 32),
+                        wallet.read_secret(session, &self.owner(n).join("swap-secret"), 32),
                         "S09_CAROL_RETAINED_SECRET",
                     )?;
                     need(secret.len() == 32, "S09_CAROL_SECRET_LENGTH")?;
@@ -785,6 +862,26 @@ impl Run {
                         && !matches!(&operation, Swap::Continue { .. } | Swap::Claim { .. }),
                     "S09_VALID_NORMAL_SWAP_COMMAND",
                 )?;
+                if self.swaps_s18_journey() {
+                    let command = TypedRuntimeCommand::Swap {
+                        operation: operation.clone(),
+                    };
+                    if request.approve == Some(false) {
+                        // A current native preview is created but no approval,
+                        // retained command, dispatch or financial effect follows.
+                        let _ = ck(
+                            wallet.preview_command(session, &command),
+                            "S18_DENIED_CURRENT_PREVIEW",
+                        )?;
+                        return Ok(
+                            json!({"state":"OWNER_DENIED","approved":false,"retained":false,"dispatched":false}),
+                        );
+                    }
+                    need(
+                        request.approve == Some(true),
+                        "S18_EXPLICIT_CURRENT_ACTION_APPROVAL_REQUIRED",
+                    )?;
+                }
                 let (retained, response) = retain_and_deliver(
                     wallet,
                     session,
@@ -800,8 +897,7 @@ impl Run {
                 output.response = response;
                 save(
                     &self
-                        .root
-                        .join("results")
+                        .swap_result_directory(n)
                         .join(format!("{}.json", request.label)),
                     &output,
                 )?;
@@ -819,8 +915,7 @@ impl Run {
                 output.response = response;
                 save(
                     &self
-                        .root
-                        .join("results")
+                        .swap_result_directory(n)
                         .join(format!("{}.json", request.label)),
                     &output,
                 )?;
@@ -881,9 +976,12 @@ impl Run {
                 let amount = request.amount.ok_or("S09_TRANSFER_AMOUNT")?;
                 let fee = request.fee.ok_or("S09_TRANSFER_FEE")?;
                 need(
-                    (n == 2 && recipient == 1 && amount == 2
-                        || n == 1 && recipient == 0 && amount == 39)
-                        && fee == 1,
+                    (if self.swaps_s18_journey() {
+                        n == 1 && recipient == 0 && amount == 39
+                    } else {
+                        n == 2 && recipient == 1 && amount == 2
+                            || n == 1 && recipient == 0 && amount == 39
+                    }) && fee == 1,
                     "S09_ONLY_SELECTED_BOOTSTRAP_OR_ONWARD",
                 )?;
                 let operation = Command::Quote {
@@ -923,6 +1021,12 @@ impl Run {
                 )
             }
             "transfer_confirm" => {
+                if self.swaps_s18_journey() {
+                    need(
+                        request.approve == Some(true),
+                        "S18_EXPLICIT_TRANSFER_APPROVAL_REQUIRED",
+                    )?;
+                }
                 let label = original_label()?;
                 let quote_original = original(client, requests, label)?;
                 let observed = ck(
@@ -1020,16 +1124,18 @@ impl Run {
                 let value = json!({"schema":"cec-swaps-s09-transfer-result-v1","transaction":transaction,"command":retained.command_id(),"asset_hex":quote.payments()[0].asset_hex,"amount":quote.payments()[0].amount,"fee":quote.fee});
                 save(
                     &self
-                        .root
-                        .join("results")
+                        .swap_result_directory(n)
                         .join(format!("{}.json", request.label)),
                     &value,
                 )?;
                 Ok(value)
             }
+            "receipt_preview" | "receipt_export" => {
+                wallet.receipt(self, n, session, client, request)
+            }
             "export_public" => {
                 let label = original_label()?;
-                let input = self.root.join("results").join(format!("{label}.json"));
+                let input = self.swap_result_directory(n).join(format!("{label}.json"));
                 let directory = self.root.join("public-offers");
                 new_dir(&directory)?;
                 let output = directory.join(format!("{}.json", request.label));
@@ -1052,11 +1158,12 @@ pub(super) fn dispatch(run: &Run, phase: &str, target: u64) -> Check {
         "resident-alice" => run.s09_resident(0, target),
         "resident-bob" => run.s09_resident(1, target),
         "resident-carol" => run.s09_resident(2, target),
+        "resident-validator3" if run.swaps_s18_journey() => run.s09_resident(3, target),
         _ => Err("S09_UNKNOWN_NATIVE_PHASE".into()),
     }
 }
 impl Run {
-    fn s09_with_managed<T>(
+    pub(super) fn s09_with_managed<T>(
         &self,
         n: usize,
         target: u64,
@@ -1066,6 +1173,12 @@ impl Run {
             &RuntimeClient,
         ) -> Check<T>,
     ) -> Check<T> {
+        need(
+            !(self.swaps_s18_journey()
+                && n == 1
+                && self.root.join("original-owner-offline.json").exists()),
+            "S18_SOURCE_OWNER_UNAVAILABLE_NO_FALLBACK",
+        )?;
         let pass = password(&self.root, n)?;
         let m = meta(&self.root, n)?;
         let id: Id = ck(serde_json::from_value(m["id"].clone()), "S09_VAULT_ID")?;
@@ -1087,10 +1200,18 @@ impl Run {
             )
         })?;
 
-        ck(
-            wallet.start(&session, config, fees::phase_deadline()?),
-            "S09_MANAGED_START",
-        )?;
+        let deadline = fees::phase_deadline()?;
+        let started = if self.swaps_s18_journey() {
+            if let Some((parent, hook)) = native_ready_handoff()? {
+                need(parent <= deadline, "S18_MANAGED_ORIGINAL_NATIVE_PARENT")?;
+                wallet.start_with_native_ready(&session, config, parent, hook)
+            } else {
+                wallet.start(&session, config, deadline)
+            }
+        } else {
+            wallet.start(&session, config, deadline)
+        };
+        ck(started, "S09_MANAGED_START")?;
         let clients = self.owner(n).join("client");
         new_dir(&clients)?;
         let client = ck(
@@ -1204,9 +1325,12 @@ impl Run {
         })
     }
     pub(super) fn s09_contacts(&self) -> Check {
-        for n in 0..3 {
+        for n in 0..self.protected_owner_count() {
             self.s09_with_managed(n, 1, |wallet, session, client| {
-                for (peer, change) in [(0, false), (1, false), (2, false), (n, true)] {
+                for (peer, change) in (0..self.protected_owner_count())
+                    .map(|n| (n, false))
+                    .chain(std::iter::once((n, true)))
+                {
                     let (root_hex, raw) = self.card(peer, change)?;
                     let command = TypedRuntimeCommand::ContactPayment {
                         operation: Command::VerifyContact {
@@ -1248,22 +1372,31 @@ impl Run {
         }
         save(
             &self.root.join("contacts-result.json"),
-            &json!({"status":"PASS","owners":3,"trusted_current_contacts_per_owner":4,"managed_one_use_authority":true}),
+            &json!({"status":"PASS","owners":self.protected_owner_count(),"trusted_current_contacts_per_owner":self.protected_owner_count()+1,"managed_one_use_authority":true}),
         )
     }
 }
 
 // One stopped-fixture preservation, not a restore or portable-wallet format.
-const SERVICE_RETENTION_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+pub(super) const SERVICE_RETENTION_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const SERVICE_RETENTION_ENTRIES: usize = 100_000;
 
 struct ServiceArchiveWriter {
     file: std::fs::File,
     digest: Sha256,
     bytes: u64,
+    deadline: Option<Instant>,
 }
 impl Write for ServiceArchiveWriter {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(std::io::Error::other(
+                "S18_SERVICE_RETENTION_ORIGINAL_DEADLINE",
+            ));
+        }
         if self.bytes.saturating_add(bytes.len() as u64) > SERVICE_RETENTION_BYTES {
             return Err(std::io::Error::other("S09_SERVICE_RETENTION_LIMIT"));
         }
@@ -1286,7 +1419,7 @@ impl Drop for ServiceTar {
         let _ = self.0.wait();
     }
 }
-fn service_inventory(root: &Path, sources: &[PathBuf; 3]) -> Check<Value> {
+pub(super) fn service_inventory(root: &Path, sources: &[PathBuf; 3]) -> Check<Value> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     let mut pending = sources
         .iter()
@@ -1417,12 +1550,10 @@ fn service_retention_suffix(root: &Path) -> Check<String> {
 impl Run {
     fn s09_retain_services(&self) -> Check {
         use age::secrecy::ExposeSecret;
-        use std::{
-            fs::OpenOptions,
-            os::unix::fs::OpenOptionsExt,
-            process::{Command as ProcessCommand, Stdio},
-        };
-        need(self.swaps_s09_journey(), "S09_SERVICE_RETENTION_EXACT_ROOT")?;
+        need(
+            self.protected_swaps_journey(),
+            "S09_SERVICE_RETENTION_EXACT_ROOT",
+        )?;
         ck(
             setup::private_directory(&self.root),
             "S09_SERVICE_RETENTION_ROOT",
@@ -1440,8 +1571,8 @@ impl Run {
                 )?;
                 let sources = [
                     self.endpoint(n),
-                    self.root.join("service-inputs/w").join(NAMES[n]),
-                    self.root.join("public-contacts").join(NAMES[n]),
+                    self.root.join("service-inputs/w").join(protected_name(n)),
+                    self.root.join("public-contacts").join(protected_name(n)),
                 ];
                 for path in &sources {
                     ck(setup::private_directory(path), "S09_SERVICE_RETENTION_SOURCE")?;
@@ -1461,35 +1592,10 @@ impl Run {
                     selected.retain(&key_path, identity.to_string().expose_secret().as_bytes(), 256),
                     "S09_SERVICE_RETENTION_KEY_DURABLE",
                 )?;
-                let file = ck(
-                    OpenOptions::new().write(true).create_new(true).mode(0o600)
-                        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(&output),
-                    "S09_SERVICE_RETENTION_NEW_OUTPUT",
-                )?;
-                ck(file.sync_all(), "S09_SERVICE_RETENTION_OUTPUT_DURABLE")?;
-                ck(std::fs::File::open(self.owner(n)).and_then(|dir|dir.sync_all()),"S09_SERVICE_RETENTION_DIRECTORY_DURABLE")?;
-                let recipient = identity.to_public();
-                let encryptor = ck(
-                    age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient)),
-                    "S09_SERVICE_RETENTION_ENCRYPTOR",
-                )?;
-                let mut encrypted = ck(encryptor.wrap_output(ServiceArchiveWriter {file,digest:Sha256::new(),bytes:0}),"S09_SERVICE_RETENTION_STREAM")?;
-                let mut command = ProcessCommand::new("/usr/bin/tar");
-                command.args(["--create","--file=-","--format=posix","--numeric-owner","--sort=name","--one-file-system","--"])
-                    .args(sources.iter().map(|path|path.strip_prefix(&self.root)).collect::<Result<Vec<_>,_>>().map_err(|_|"S09_SERVICE_RETENTION_SCOPE")?)
-                    .current_dir(&self.root).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-                let mut tar = ServiceTar(ck(command.spawn(),"S09_SERVICE_RETENTION_TAR_START")?);
-                let stdout = tar.0.stdout.take().ok_or("S09_SERVICE_RETENTION_TAR_PIPE")?;
-                let plaintext_bytes = ck(std::io::copy(&mut stdout.take(SERVICE_RETENTION_BYTES + 1),&mut encrypted),"S09_SERVICE_RETENTION_COPY")?;
-                need(plaintext_bytes <= SERVICE_RETENTION_BYTES,"S09_SERVICE_RETENTION_LIMIT")?;
-                let status = ck(tar.0.wait(),"S09_SERVICE_RETENTION_TAR_WAIT")?;
-                need(status.success(),"S09_SERVICE_RETENTION_TAR_FAILED")?;
-                let archive = ck(encrypted.finish(),"S09_SERVICE_RETENTION_FINISH")?;
-                ck(archive.file.sync_all(),"S09_SERVICE_RETENTION_SYNC")?;
-                need(service_inventory(&self.root,&sources)? == inventory,"S09_SERVICE_DATA_CHANGED_DURING_RETENTION")?;
+                let archive = archive_service_data(&self.root, &sources, &inventory, &identity.to_public(), &output, None)?;
                 let row = json!({"owner":NAMES[n],"sources":sources,"inventory":inventory,
-                    "archive":output,"key_record":key_path,"plaintext_tar_bytes":plaintext_bytes,
-                    "archive_bytes":archive.bytes,"archive_sha256":hex::encode(archive.digest.finalize()),
+                    "archive":output,"key_record":key_path,"plaintext_tar_bytes":archive["plaintext_tar_bytes"],
+                    "archive_bytes":archive["archive_bytes"],"archive_sha256":archive["archive_sha256"],
                     "scope":"STOPPED_FIXTURE_SERVICE_PRESERVATION_ONLY_RESTORE_NOT_DEMONSTRATED"});
                 save(&owner_receipt,&row)?;
                 Ok(row)
@@ -1508,9 +1614,18 @@ impl Run {
 struct ServiceArchiveReader {
     file: std::fs::File,
     digest: Arc<Mutex<(Sha256, u64)>>,
+    deadline: Option<Instant>,
 }
 impl Read for ServiceArchiveReader {
     fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(std::io::Error::other(
+                "S18_SERVICE_RETENTION_ORIGINAL_DEADLINE",
+            ));
+        }
         let count = self.file.read(bytes)?;
         let mut state = self
             .digest
@@ -1548,7 +1663,10 @@ impl Run {
             os::unix::fs::{MetadataExt, OpenOptionsExt},
             process::{Command as ProcessCommand, Stdio},
         };
-        need(self.swaps_s09_journey(), "S09_SERVICE_RESTORE_EXACT_ROOT")?;
+        need(
+            self.protected_swaps_journey(),
+            "S09_SERVICE_RESTORE_EXACT_ROOT",
+        )?;
         ck(
             setup::private_directory(&self.root),
             "S09_SERVICE_RESTORE_ROOT",
@@ -1580,7 +1698,7 @@ impl Run {
             let row = self.s09_with_selected(n, |selected, _| {
                 need(UnixStream::connect(self.owner(n).join("owner.sock")).is_err(), "S09_SERVICE_RESTORE_OWNER_NOT_STOPPED")?;
                 let original = &receipt["owners"][n];
-                let sources = [self.endpoint(n),self.root.join("service-inputs/w").join(NAMES[n]),self.root.join("public-contacts").join(NAMES[n])];
+                let sources = [self.endpoint(n),self.root.join("service-inputs/w").join(protected_name(n)),self.root.join("public-contacts").join(protected_name(n))];
                 let archive = self.owner(n).join(format!("service-retention{suffix}.age"));
                 let key_path = self.owner(n).join(format!("service-retention-key{suffix}"));
                 need(original["owner"]==NAMES[n] && original["sources"]==json!(sources)
@@ -1598,7 +1716,7 @@ impl Run {
                 let secret = ck(selected.read(&key_path,256), "S09_SERVICE_RESTORE_SELECTED_KEY")?;
                 let identity: age::x25519::Identity = ck(std::str::from_utf8(&secret).map_err(|_|()).and_then(|s|s.parse().map_err(|_|())), "S09_SERVICE_RESTORE_KEY_FORMAT")?;
                 let digest = Arc::new(Mutex::new((Sha256::new(),0u64)));
-                let decryptor = ck(age::Decryptor::new(ServiceArchiveReader{file,digest:digest.clone()}), "S09_SERVICE_RESTORE_AGE_HEADER")?;
+                let decryptor = ck(age::Decryptor::new(ServiceArchiveReader{file,digest:digest.clone(),deadline:None}), "S09_SERVICE_RESTORE_AGE_HEADER")?;
                 let mut plaintext = ck(decryptor.decrypt(std::iter::once(&identity as &dyn age::Identity)), "S09_SERVICE_RESTORE_AGE_IDENTITY")?;
                 let mut command = ProcessCommand::new("/usr/bin/bwrap");
                 command.args(["--ro-bind","/","/","--unshare-user","--unshare-pid","--unshare-net","--die-with-parent","--new-session","--cap-drop","ALL"]);
@@ -1643,4 +1761,473 @@ impl Run {
             "scope":"EXACT_ORIGINAL_SERVICE_FILES_ONLY_NO_NEW_DOMAIN_KEY_CLOCK_OR_FINANCIAL_AUTHORITY"}),
         )
     }
+}
+
+pub(super) fn s18_manual_operation(operation: &crate::swap_owner::Command) -> bool {
+    use crate::swap_owner::Command as Swap;
+    !matches!(
+        operation,
+        Swap::MonitorEnroll { .. }
+            | Swap::MonitorSucceed { .. }
+            | Swap::MonitorPublicKnowledge { .. }
+            | Swap::MonitorComplete { .. }
+            | Swap::MonitorRecoveryCheck { .. }
+            | Swap::MonitorSet { .. }
+            | Swap::MonitorTick { .. }
+            | Swap::MonitorStatus { .. }
+    )
+}
+
+#[test]
+fn s18_manual_host_refuses_financial_monitor_but_accepts_new_protective_claim() {
+    use crate::swap_owner::Command as Swap;
+    let trade = "11".repeat(32);
+    assert!(s18_manual_operation(&Swap::ProtectiveClaim {
+        command_id: "22".repeat(16),
+        trade_id_hex: trade.clone(),
+        fee: 1,
+    }));
+    assert!(!s18_manual_operation(&Swap::MonitorTick {
+        trade_id_hex: trade.clone()
+    }));
+    assert!(!s18_manual_operation(&Swap::MonitorStatus {
+        trade_id_hex: trade
+    }));
+}
+
+pub(super) trait ResidentWallet {
+    fn preview_command(
+        &self,
+        session: &crate::interactive_authority::Session,
+        command: &TypedRuntimeCommand,
+    ) -> crate::Result<crate::interactive_authority::ActionPreview>;
+    fn approve(
+        &self,
+        session: &crate::interactive_authority::Session,
+        preview: &crate::interactive_authority::ActionPreview,
+    ) -> crate::Result<crate::interactive_authority::WireAuthorization>;
+    fn read_secret(
+        &self,
+        _session: &crate::interactive_authority::Session,
+        _path: &Path,
+        _max: usize,
+    ) -> crate::Result<Zeroizing<Vec<u8>>> {
+        Err(crate::WalletError::RecoveryGuarded)
+    }
+    fn prepare_retention(
+        &self,
+        _run: &Run,
+        _n: usize,
+        _session: &crate::interactive_authority::Session,
+    ) -> Check<Value> {
+        Err("S18_ALICE_RETENTION_CUSTODY_REQUIRED".into())
+    }
+    fn receipt(
+        &self,
+        run: &Run,
+        n: usize,
+        session: &crate::interactive_authority::Session,
+        client: &RuntimeClient,
+        request: &Request,
+    ) -> Check<Value>;
+}
+impl ResidentWallet for NativeWallet {
+    fn preview_command(
+        &self,
+        session: &crate::interactive_authority::Session,
+        command: &TypedRuntimeCommand,
+    ) -> crate::Result<crate::interactive_authority::ActionPreview> {
+        NativeWallet::preview_command(self, session, command)
+    }
+    fn approve(
+        &self,
+        session: &crate::interactive_authority::Session,
+        preview: &crate::interactive_authority::ActionPreview,
+    ) -> crate::Result<crate::interactive_authority::WireAuthorization> {
+        NativeWallet::approve(self, session, preview)
+    }
+    fn read_secret(
+        &self,
+        session: &crate::interactive_authority::Session,
+        path: &Path,
+        max: usize,
+    ) -> crate::Result<Zeroizing<Vec<u8>>> {
+        self.selected(session)?.read(path, max)
+    }
+    fn prepare_retention(
+        &self,
+        run: &Run,
+        n: usize,
+        session: &crate::interactive_authority::Session,
+    ) -> Check<Value> {
+        super::swaps_s18_retention::prepare(run, n, self, session)
+    }
+    fn receipt(
+        &self,
+        run: &Run,
+        n: usize,
+        session: &crate::interactive_authority::Session,
+        client: &RuntimeClient,
+        request: &Request,
+    ) -> Check<Value> {
+        native_receipt(self, run, n, session, client, request)
+    }
+}
+fn native_receipt(
+    wallet: &NativeWallet,
+    run: &Run,
+    n: usize,
+    session: &crate::interactive_authority::Session,
+    client: &RuntimeClient,
+    request: &Request,
+) -> Check<Value> {
+    need(run.swaps_s18_journey(), "S18_SELECTED_RECEIPT_SCOPE")?;
+    let selector = request.selector.clone().ok_or("S18_RECEIPT_SELECTOR")?;
+    need(
+        selector.valid() && !selector.include_change(),
+        "S18_SELECTED_PAYOUT_ONLY",
+    )?;
+    let exports = run.root.join("receipt-exports");
+    new_dir(&exports)?;
+    let destination = exports.join(format!("{}.bin", request.label));
+    let action = ck(
+        wallet.disclosure_preview(session, client, selector, &destination),
+        "S18_NATIVE_RECEIPT_PREVIEW",
+    )?;
+    let preview = ck(
+        wallet.disclosure_display(session, &action),
+        "S18_NATIVE_RECEIPT_DISPLAY",
+    )?;
+    if request.action == "receipt_preview" {
+        return Ok(json!({"preview":preview,"exported":false}));
+    }
+    let digest = hash(
+        request
+            .preview_digest_hex
+            .as_deref()
+            .ok_or("S18_REVIEWED_RECEIPT_DIGEST")?,
+    )?;
+    need(
+        digest == preview.preview_digest,
+        "S18_FRESH_RECEIPT_PREVIEW_DIGEST",
+    )?;
+    if request.approve == Some(false) {
+        return Ok(json!({"state":"OWNER_DENIED","preview":preview,"exported":false}));
+    }
+    need(
+        request.approve == Some(true),
+        "S18_EXPLICIT_RECEIPT_CONSENT_REQUIRED",
+    )?;
+    let pass = password(&run.root, n)?;
+    let authorization = ck(
+        wallet.authorize_sensitive(session, action.authorization_preview(), credential(&pass)),
+        "S18_CURRENT_FACTOR_RECEIPT_APPROVAL",
+    )?;
+    let role = run.role("wallet_cli")?;
+    let compiled_cli = ck(
+        crate::disclosure_cli::CompiledDisclosureCli::pin(&role.path, hash(&role.sha256_hex)?),
+        "S18_COMPILED_RECEIPT_CLI_PIN",
+    )?;
+    ck(
+        wallet.disclosure_export_with_cli(
+            session,
+            client,
+            action,
+            &authorization,
+            &compiled_cli,
+            fees::phase_deadline()?,
+        ),
+        "S18_APPROVED_COMPILED_RECEIPT_EXPORT",
+    )?;
+    Ok(
+        json!({"preview":preview,"explicit_private_export":destination,"compiled_wallet_cli":role.sha256_hex,"exported":true}),
+    )
+}
+
+/// S18's restored Bob uses its own native session, current recovered master and
+/// sensitive receipt consent. No source wallet or protected-record read fallback.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn recovered_receipt(
+    run: &Run,
+    wallet: &crate::native_session_recovered_master::NativeRecoveredWallet,
+    master: &crate::protected_master_recovery::ProtectedMasterRecovery,
+    password: &[u8],
+    session: &crate::interactive_authority::Session,
+    client: &RuntimeClient,
+    request: &Request,
+) -> Check<Value> {
+    need(
+        run.swaps_s18_journey()
+            && matches!(
+                request.action.as_str(),
+                "receipt_preview" | "receipt_export"
+            ),
+        "S18_RECOVERED_SELECTED_RECEIPT_SCOPE",
+    )?;
+    let selector = request.selector.clone().ok_or("S18_RECEIPT_SELECTOR")?;
+    let exports = run.root.join("receipt-exports");
+    new_dir(&exports)?;
+    let destination = exports.join(format!("{}.bin", request.label));
+    let action = ck(
+        wallet.s18_disclosure_preview(session, client, selector, &destination),
+        "S18_RECOVERED_NATIVE_RECEIPT_PREVIEW",
+    )?;
+    let preview = ck(
+        wallet.s18_disclosure_display(session, &action),
+        "S18_RECOVERED_NATIVE_RECEIPT_DISPLAY",
+    )?;
+    need(
+        ck(
+            wallet.s18_disclosure_destination(session, &action),
+            "S18_RECOVERED_NATIVE_RECEIPT_DESTINATION",
+        )? == destination,
+        "S18_RECOVERED_EXACT_RECEIPT_DESTINATION",
+    )?;
+    if request.action == "receipt_preview" {
+        return Ok(json!({"preview":preview,"exported":false,"restored_owner":true}));
+    }
+    let digest = hash(
+        request
+            .preview_digest_hex
+            .as_deref()
+            .ok_or("S18_REVIEWED_RECEIPT_DIGEST")?,
+    )?;
+    need(
+        digest == preview.preview_digest,
+        "S18_FRESH_RECEIPT_PREVIEW_DIGEST",
+    )?;
+    if request.approve == Some(false) {
+        return Ok(
+            json!({"state":"OWNER_DENIED","preview":preview,"exported":false,"restored_owner":true}),
+        );
+    }
+    need(
+        request.approve == Some(true),
+        "S18_EXPLICIT_RECEIPT_CONSENT_REQUIRED",
+    )?;
+    let role = run.role("wallet_cli")?;
+    let compiled_cli = ck(
+        crate::disclosure_cli::CompiledDisclosureCli::pin(&role.path, hash(&role.sha256_hex)?),
+        "S18_COMPILED_RECEIPT_CLI_PIN",
+    )?;
+    let authorization = ck(
+        wallet.s18_disclosure_authorize(master, credential(password), session, &action),
+        "S18_RECOVERED_CURRENT_FACTOR_RECEIPT_APPROVAL",
+    )?;
+    ck(
+        wallet.s18_disclosure_export_with_cli(
+            session,
+            client,
+            action,
+            &authorization,
+            &compiled_cli,
+            fees::phase_deadline()?,
+        ),
+        "S18_RECOVERED_APPROVED_COMPILED_RECEIPT_EXPORT",
+    )?;
+    Ok(
+        json!({"preview":preview,"explicit_private_export":destination,
+        "compiled_wallet_cli":role.sha256_hex,"exported":true,"restored_owner":true}),
+    )
+}
+
+pub(super) fn archive_service_data(
+    root: &Path,
+    sources: &[PathBuf; 3],
+    inventory: &Value,
+    recipient: &age::x25519::Recipient,
+    output: &Path,
+    deadline: Option<Instant>,
+) -> Check<Value> {
+    use std::{
+        fs::OpenOptions,
+        os::unix::fs::OpenOptionsExt,
+        process::{Command as ProcessCommand, Stdio},
+    };
+    let file = ck(
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&output),
+        "S09_SERVICE_RETENTION_NEW_OUTPUT",
+    )?;
+    ck(file.sync_all(), "S09_SERVICE_RETENTION_OUTPUT_DURABLE")?;
+    ck(
+        std::fs::File::open(
+            output
+                .parent()
+                .ok_or("S09_SERVICE_RETENTION_OUTPUT_PARENT")?,
+        )
+        .and_then(|dir| dir.sync_all()),
+        "S09_SERVICE_RETENTION_DIRECTORY_DURABLE",
+    )?;
+    let encryptor = ck(
+        age::Encryptor::with_recipients(std::iter::once(recipient as &dyn age::Recipient)),
+        "S09_SERVICE_RETENTION_ENCRYPTOR",
+    )?;
+    let mut encrypted = ck(
+        encryptor.wrap_output(ServiceArchiveWriter {
+            file,
+            digest: Sha256::new(),
+            bytes: 0,
+            deadline,
+        }),
+        "S09_SERVICE_RETENTION_STREAM",
+    )?;
+    let mut command = ProcessCommand::new("/usr/bin/tar");
+    command
+        .args([
+            "--create",
+            "--file=-",
+            "--format=posix",
+            "--numeric-owner",
+            "--sort=name",
+            "--one-file-system",
+            "--",
+        ])
+        .args(
+            sources
+                .iter()
+                .map(|path| path.strip_prefix(root))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| "S09_SERVICE_RETENTION_SCOPE")?,
+        )
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut tar = ServiceTar(ck(command.spawn(), "S09_SERVICE_RETENTION_TAR_START")?);
+    let stdout = tar
+        .0
+        .stdout
+        .take()
+        .ok_or("S09_SERVICE_RETENTION_TAR_PIPE")?;
+    let plaintext_bytes = ck(
+        std::io::copy(
+            &mut stdout.take(SERVICE_RETENTION_BYTES + 1),
+            &mut encrypted,
+        ),
+        "S09_SERVICE_RETENTION_COPY",
+    )?;
+    need(
+        plaintext_bytes <= SERVICE_RETENTION_BYTES,
+        "S09_SERVICE_RETENTION_LIMIT",
+    )?;
+    let status = ck(tar.0.wait(), "S09_SERVICE_RETENTION_TAR_WAIT")?;
+    need(status.success(), "S09_SERVICE_RETENTION_TAR_FAILED")?;
+    let archive = ck(encrypted.finish(), "S09_SERVICE_RETENTION_FINISH")?;
+    ck(archive.file.sync_all(), "S09_SERVICE_RETENTION_SYNC")?;
+    need(
+        &service_inventory(root, sources)? == inventory,
+        "S09_SERVICE_DATA_CHANGED_DURING_RETENTION",
+    )?;
+
+    Ok(
+        json!({"plaintext_tar_bytes":plaintext_bytes,"archive_bytes":archive.bytes,"archive_sha256":hex::encode(archive.digest.finalize())}),
+    )
+}
+
+/// Validate the encrypted stream through authenticated EOF and parse its tar
+/// structure without extracting any source plaintext into another directory.
+pub(super) fn verify_service_archive(
+    root: &Path,
+    output: &Path,
+    receipt: &Value,
+    identity: &age::x25519::Identity,
+    deadline: Instant,
+) -> Check<Value> {
+    use std::{
+        fs::OpenOptions,
+        os::unix::fs::{MetadataExt, OpenOptionsExt},
+        process::{Command as ProcessCommand, Stdio},
+    };
+    let file = ck(
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(output),
+        "S18_SERVICE_ARCHIVE_OPEN",
+    )?;
+    let before = ck(file.metadata(), "S18_SERVICE_ARCHIVE_METADATA")?;
+    need(
+        before.is_file()
+            && before.uid() == unsafe { libc::geteuid() }
+            && before.mode() & 0o7777 == 0o600
+            && before.nlink() == 1
+            && before.len() <= SERVICE_RETENTION_BYTES
+            && receipt["archive_bytes"] == before.len(),
+        "S18_SERVICE_ARCHIVE_IDENTITY",
+    )?;
+    let metadata_handle = ck(file.try_clone(), "S18_SERVICE_ARCHIVE_HANDLE")?;
+    let digest = Arc::new(Mutex::new((Sha256::new(), 0u64)));
+    let decryptor = ck(
+        age::Decryptor::new(ServiceArchiveReader {
+            file,
+            digest: digest.clone(),
+            deadline: Some(deadline),
+        }),
+        "S18_SERVICE_ARCHIVE_HEADER",
+    )?;
+    let mut plaintext = ck(
+        decryptor.decrypt(std::iter::once(identity as &dyn age::Identity)),
+        "S18_SERVICE_ARCHIVE_STORED_IDENTITY",
+    )?;
+    let mut command = ProcessCommand::new("/usr/bin/tar");
+    command
+        .args(["--list", "--ignore-zeros", "--file=-"])
+        .current_dir(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut tar = ServiceTar(ck(command.spawn(), "S18_SERVICE_TAR_PARSE_START")?);
+    let mut input = tar.0.stdin.take().ok_or("S18_SERVICE_TAR_PARSE_PIPE")?;
+    let bytes = ck(
+        std::io::copy(
+            &mut plaintext.by_ref().take(SERVICE_RETENTION_BYTES + 1),
+            &mut input,
+        ),
+        "S18_SERVICE_ARCHIVE_AUTHENTICATED_EOF",
+    )?;
+    drop(input);
+    drop(plaintext);
+    need(
+        bytes <= SERVICE_RETENTION_BYTES && receipt["plaintext_tar_bytes"] == bytes,
+        "S18_SERVICE_ARCHIVE_PLAINTEXT_SIZE",
+    )?;
+    need(
+        ck(tar.0.wait(), "S18_SERVICE_TAR_PARSE_WAIT")?.success(),
+        "S18_SERVICE_TAR_STRUCTURE",
+    )?;
+    let state = ck(digest.lock(), "S18_SERVICE_ARCHIVE_DIGEST")?;
+    let sha = hex::encode(state.0.clone().finalize());
+    need(
+        state.1 == before.len() && receipt["archive_sha256"] == sha,
+        "S18_SERVICE_ARCHIVE_CIPHERTEXT_SHA256",
+    )?;
+    let after = ck(metadata_handle.metadata(), "S18_SERVICE_ARCHIVE_METADATA")?;
+    need(
+        (
+            before.dev(),
+            before.ino(),
+            before.len(),
+            before.mtime(),
+            before.mtime_nsec(),
+            before.ctime(),
+            before.ctime_nsec(),
+        ) == (
+            after.dev(),
+            after.ino(),
+            after.len(),
+            after.mtime(),
+            after.mtime_nsec(),
+            after.ctime(),
+            after.ctime_nsec(),
+        ),
+        "S18_SERVICE_ARCHIVE_CHANGED_DURING_VERIFY",
+    )?;
+    Ok(
+        json!({"authenticated_eof":true,"tar_structure_valid":true,"archive_sha256":sha,"archive_bytes":state.1,"plaintext_tar_bytes":bytes,"extracted":false}),
+    )
 }

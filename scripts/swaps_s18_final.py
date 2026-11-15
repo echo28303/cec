@@ -1,0 +1,412 @@
+#!/usr/bin/env python3
+"""S18 finite final joins; the caller owns services, approvals and cleanup.
+
+collect(..., observations=...) consumes actual terminal observations made before
+owner Stop. Initial/final arguments are the three snapshots or their exact paths.
+verify(journey) runs one normal signed replay after cleanup. Neither function
+opens a source wallet, dispatches a financial command or starts a service.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import time
+
+import swaps_s18_accounting as accountant
+
+C = Path(__file__).resolve().parents[1]
+ROOT = C / '.local/CEC-SWAPS/S18-P2/r1'
+DESIGN = '4a673c87f0e84fb5ffa4fa323fb8faefa9110cbf'
+
+
+def need(value, code):
+    if not value:
+        raise RuntimeError('S18_FINAL_' + code)
+
+
+def _pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        need(key not in result, 'DUPLICATE_JSON_FIELD')
+        result[key] = value
+    return result
+
+
+def _digest(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+class Inputs:
+    """One bounded read per selected immutable DATA file within this join."""
+    def __init__(self):
+        self.files, self.values = {}, {}
+
+    def read(self, path):
+        path = Path(path)
+        if not path.is_absolute():
+            path = ROOT / path
+        need(path.is_relative_to(ROOT) and path.resolve(strict=True) == path, 'EXACT_INPUT_PATH')
+        relative = str(path.relative_to(ROOT))
+        if relative not in self.values:
+            info = path.lstat()
+            need(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+                 and stat.S_IMODE(info.st_mode) in (0o400, 0o600) and info.st_nlink == 1
+                 and info.st_size <= 64 * 1024 * 1024, 'PRIVATE_SELECTED_INPUT')
+            raw = path.read_bytes()
+            value = json.loads(raw, object_pairs_hook=_pairs)
+            self.files[relative] = dict(sha256=_digest(raw), bytes=len(raw))
+            self.values[relative] = value
+        return self.values[relative]
+
+
+def _save(name, value):
+    raw = json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
+    fd = os.open(ROOT / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'wb') as output:
+        output.write(raw)
+        output.flush()
+        os.fsync(output.fileno())
+    return _digest(raw)
+
+
+class Bytes:
+    """Read only the maintained S06-capacity handover DATA associations.
+
+    These checks do not replace the compiled producer's signature/authority
+    validation or the normal replay's monetary and native receipt verification.
+    """
+    def __init__(self, raw, tag=b''):
+        need(type(raw) is bytes and raw.startswith(tag), 'HANDOVER_DATA_TAG')
+        self.raw, self.at = raw, len(tag)
+
+    def take(self, size):
+        need(0 <= size <= len(self.raw) - self.at, 'HANDOVER_DATA_LENGTH')
+        result = self.raw[self.at:self.at + size]
+        self.at += size
+        return result
+
+    def number(self, size):
+        return int.from_bytes(self.take(size), 'little')
+
+    def blob(self):
+        return self.take(self.number(4))
+
+    def end(self):
+        need(self.at == len(self.raw), 'HANDOVER_DATA_TRAILING')
+
+
+def _blob(raw):
+    return len(raw).to_bytes(4, 'little') + raw
+
+
+def _claim(reader):
+    kind = reader.number(1)
+    need(kind in (1, 2, 3, 4), 'AUTHORITY_CLAIM_KIND')
+    reader.take(32 + (8 if kind in (2, 4) else 0))
+
+
+def _projection(raw, transaction, nullifiers):
+    r = Bytes(raw, b'CEC-HANDOVER-SAFETY-v3\0')
+    r.take(17)  # reserve count, obligated leaves and halt observation
+    facts, restrictions = [], set()
+    for _ in range(r.number(4)):
+        tx = r.take(32).hex()
+        nfs = [r.take(32).hex() for _ in range(r.number(1))]
+        has_authority = r.number(1)
+        need(has_authority in (0, 1), 'FACT_AUTHORITY_FLAG')
+        if has_authority:
+            _claim(r)
+        outputs = r.number(1)
+        if tx == transaction:
+            need(set(nfs) == set(nullifiers) and len(nfs) == len(nullifiers) and outputs == 2,
+                 'CARRIED_FUND_FACT')
+            facts.append(tx)
+    for _ in range(r.number(4)):
+        kind, scope = r.number(1), r.number(1)
+        need(scope in (0, 1), 'RESTRICTION_SCOPE')
+        nf = r.take(32).hex() if scope == 0 else None
+        if scope == 1:
+            _claim(r)
+        owner = r.take(32).hex()
+        if owner == transaction and nf is not None and kind in (1, 2, 3, 5):
+            restrictions.add(nf)
+    # Remaining intents and conditional rows are owned by the compiled decoder.
+    return bool(facts), restrictions
+
+
+def _source_authority(reserve, source, predecessor, replay):
+    # A carried certificate may predate the immediate handover predecessor.
+    # Match the maintained certificate tag layout and authenticated historical
+    # snapshot; native consumers still verify its signatures with that roster.
+    height = source['effective_height']
+    identity = bytes(source['identity'])
+    need(0 < height <= predecessor['effective_height'] and len(identity) == 32
+         and len(reserve) >= 41 and reserve[0] == 0x81
+         and reserve[1:9] == height.to_bytes(8, 'little') and reserve[9:41] == identity,
+         'EXACT_HISTORICAL_RESERVE_AUTHORITY')
+    funding = next((r for r in replay['staking']['funding_records'] if r['height'] == height), None)
+    need(funding is not None and funding['authority_hex'] == identity.hex(), 'REPLAY_ORIGINAL_RESERVE_AUTHORITY')
+
+
+def _carry(values, replay, completion):
+    held, pin, handover, boundary = (values[n] for n in ('held-fund.json', 'held-fund-identities.json',
+        'held-handover.json', 'dpos-effective-boundary.json'))
+    fund = values['results/native-fund-financial.json']
+    candidate = base64.b64decode(held['candidate_b64'], validate=True)
+    reserve = base64.b64decode(held['reserve_b64'], validate=True)
+    need(held['schema'] == 'cec-swaps-s18-held-fund-v1' and candidate and reserve
+         and held['transaction_hex'] == fund['transaction'] == completion['native_transactions'][0]
+         and _digest(candidate) == pin['candidate_sha256'] == fund['candidate_sha256']
+         and _digest(reserve) == pin['old_reserve_sha256'] and fund['fee'] == 1
+         and len(fund['proof_sha256']) == 64, 'SAME_HELD_CANDIDATE_PROOF_AND_OLD_RESERVE')
+    manifest = handover['manifest']
+    old, target = manifest['old_members'], manifest['target_members']
+    permit = values['native/pndr-local-authorization.json']
+    nodes = permit['nodes']
+    need(len(old) == len(target) == len(nodes) == 4
+         and [r['cec_key_hex'] for r in old] == [r['cec_key_hex'] for r in target]
+         and {r['cec_key_hex'] for r in old} == {r['cec_public_key_hex'] for r in nodes}, 'SAME_KEYS_ACTUAL_POWER_TRANSITION')
+    _source_authority(reserve, held['source_authority'], manifest['old_authority'], replay)
+    # Commission issuance and real subsidies may also move backing between the
+    # two cuts. Authenticate the actual vector; do not subtract an exit from an
+    # old power vector as though no intervening funded rewards existed.
+    need([r['power'] for r in old] != [r['power'] for r in target]
+         and all(r['power'] > 0 for r in target), 'REAL_COMMITTED_POWER_REWEIGHT')
+    reports = [base64.b64decode(raw, validate=True) for raw in handover['reports_b64']]
+    need(len(reports) == 4 and bytes.fromhex(manifest['manifest_hex'])
+         == b'CEC-HANDOVER-MANIFEST-v2\0' + b'\x04' + b''.join(_blob(r) for r in reports), 'EXACT_ALL_OLD_REPORTS')
+    carried, restricted, transitions, signers = False, set(), set(), []
+    for raw in reports:
+        r = Bytes(raw, b'CEC-HANDOVER-REPORT-v2\0')
+        transitions.add(r.blob())
+        signers.append(r.number(4))
+        need(r.number(8) > 0, 'ORIGINAL_REPORT_CUT')
+        has_fact, restrictions = _projection(r.blob(), held['transaction_hex'], fund['inputs'])
+        restricted.update(restrictions)
+        for _ in range(r.number(4)):
+            dependency = Bytes(r.blob(), b'CEC-P4-DEPENDENCY-1\0')
+            payment = dependency.blob()
+            certs = {}
+            for _ in range(dependency.number(1)):
+                phase = dependency.number(1)
+                need(phase not in certs, 'DUPLICATE_DEPENDENCY_CERTIFICATE')
+                certs[phase] = dependency.blob()
+            dependency.end()
+            if payment == candidate:
+                need(has_fact, 'DEPENDENCY_RETAINS_OWN_FACT')
+                carried |= certs.get(1) == reserve
+        r.take(64)
+        r.end()
+    need(signers == [0, 1, 2, 3] and transitions
+         == {base64.b64decode(handover['transition']['transition_b64'], validate=True)} and carried
+         and set(fund['inputs']) <= restricted, 'EXACT_ORIGINAL_DEPENDENCY_AND_RESTRICTIONS')
+    acks = [base64.b64decode(raw, validate=True) for raw in handover['acks_b64']]
+    encoded_manifest = bytes.fromhex(manifest['manifest_hex'])
+    need(len(acks) == 4 and bytes.fromhex(handover['completion']['completion_hex'])
+         == b'CEC-HANDOVER-COMPLETE-v2\0' + _blob(encoded_manifest) + b'\x04' + b''.join(_blob(a) for a in acks),
+         'EXACT_ALL_TARGET_ACKS')
+    exit_effect = next(e for e in values['dpos-effects.json']['dpos_effects'] if e['action'] == 'RequestExit')
+    record = next(r for r in replay['monetary_records'] if r['transaction'] == exit_effect['transaction'])
+    fund_record = next(r for r in replay['monetary_records'] if r['transaction'] == fund['transaction'])
+    need(boundary['transaction'] == record['transaction'] and boundary['inclusion_height'] == record['height']
+         and boundary['effective_height'] == record['height'] + 2
+         and boundary['actually_observed_height'] >= boundary['effective_height']
+         and fund_record['height'] >= boundary['effective_height']
+         and handover['original_transaction'] == fund['transaction']
+         and handover['withheld_ack_index'] == 3 and handover['after_height'] >= handover['before_height'] + 2
+         and 0 < handover['completed_monotonic_ns'] - handover['withhold_started_monotonic_ns'] <= 120 * 10**9
+         and len(handover['states_while_withheld']) == len(handover['states_after_native_progress']) == 4
+         and all(row['financial_ready'] is False for row in handover['states_while_withheld']
+                 + handover['states_after_native_progress']), 'REAL_H_PLUS_TWO_AND_CLOSED_WITHHOLD')
+    mapping = {n['cec_public_key_hex']: n['comet_public_key_hex'] for n in nodes}
+    for tag, members in ((manifest['old_authority'], old), (manifest['target_authority'], target)):
+        funding = next(r for r in replay['staking']['funding_records'] if r['height'] == tag['effective_height'])
+        need(funding['authority_hex'] == bytes(tag['identity']).hex()
+             and {r['consensus_hex']: r['power'] for r in funding['effective']}
+             == {mapping[r['cec_key_hex']]: r['power'] for r in members}, 'REPLAY_AUTHENTICATED_HANDOVER_ROSTER')
+    return dict(candidate_sha256=pin['candidate_sha256'], old_reserve_sha256=pin['old_reserve_sha256'],
+                original_fund=fund['transaction'], exit_transaction=record['transaction'],
+                effective_height=boundary['effective_height'], manifest_root=manifest['root_hex'],
+                source_authority=held['source_authority'], immediate_predecessor_authority=manifest['old_authority'],
+                scope='exact producer-byte joins; native/signature authentication belongs to normal consumers')
+
+
+def _snapshot(inputs, rows, label):
+    need(len(rows) == 3, 'THREE_SELECTED_SNAPSHOTS')
+    paths, checked = [], []
+    for n, row in enumerate(rows):
+        default = (ROOT / 'recovery-results' if n == 1 and label == 'final' else ROOT) / f's18-{label}-reopened-owner-{n}-snapshot.json'
+        path = Path(row) if isinstance(row, (str, Path)) else default
+        value = inputs.read(path)
+        need(isinstance(row, (str, Path)) or value == row, 'ACTUAL_SNAPSHOT_BYTES')
+        need(value['owner'] == ('p', 'q', 'r')[n], 'SNAPSHOT_OWNER_ORDER')
+        paths.append(str(path.relative_to(ROOT) if path.is_absolute() else path))
+        checked.append(value)
+    return paths, checked
+
+
+def collect(journey, setup, trade, fund_tx, claim_tx, onward, initial, final, *, observations):
+    """Collect actual accounting DATA after all resident owners have stopped."""
+    need(Path(journey.native_directory) == ROOT / 'native' and not journey.residents, 'OWNERS_STOPPED_EXACT_ROOT')
+    inputs = Inputs()
+    initial_paths, initial_rows = _snapshot(inputs, initial, 'initial')
+    final_paths, final_rows = _snapshot(inputs, final, 'final')
+    cut = final_rows[0]['height']
+    need(0 < cut <= journey.plan['final_cut_ceiling'] and len({r['height'] for r in final_rows}) == 1,
+         'FINAL_SHARED_CUT')
+    need(inputs.read('core/setup.json') == setup, 'ACTUAL_CORE_SETUP')
+    fixed = ('controller-parent.json', 'artifact-bindings.json', 'native/manifest.json',
+        'native/pndr-local-authorization.json', 'identities.json', 'trade.json', 'genesis-inputs.json',
+        'results/native-fund-financial.json', 'recovery-results/native-claim-financial.json',
+        'recovery-results/onward.json', 'recovery-results/onward-inputs.json', 'dpos-effects.json',
+        'held-fund.json', 'held-fund-identities.json', 'held-handover.json', 'dpos-effective-boundary.json',
+        'receipt-verification.json')
+    for name in fixed:
+        inputs.read(name)
+    for n in range(3):
+        audit = inputs.read(('recovery-results' if n == 1 else 'results') + f'/state-final-{n}.json')
+        need(audit['height'] == cut and audit['disk_reopened'] is True
+             and audit['trade_closure_audited'] is True, 'ACTUAL_FINAL_OWNER_AUDIT')
+    receipts = [inputs.read(f'results/external-terminal-{label}.json') for label in ('external-fund', 'external-claim')]
+    need(set(observations) == {'bob', 'carol'}, 'BOTH_ACTUAL_TERMINAL_OBSERVATIONS')
+    for row in observations.values():
+        observed = row['abort_observation']
+        need(observed['decision'] == 'native_resolved'
+             and observed['native_funding_transaction_id_hex'] == fund_tx
+             and observed['native_consumed_by_transaction_id_hex'] == claim_tx, 'TERMINAL_SAME_ORIGINAL')
+    payout = [n for n in final_rows[1]['notes'] if n['origin'] == claim_tx and n['index'] == 0]
+    need(len(payout) == 1 and int(payout[0]['amount']) == 40 and payout[0]['spent'] is True
+         and payout[0]['eligible'] is False, 'EXACT_SPENT_HISTORICAL_PAYOUT')
+    onward_tx = onward['transaction']
+    exact_onward = inputs.values['recovery-results/onward-inputs.json']
+    need(exact_onward['transaction'] == onward_tx and exact_onward['inputs'] == [payout[0]['nullifier']]
+         and exact_onward['amount'] == 39 and exact_onward['fee'] == 1, 'PAYOUT_ONLY_ONWARD_CAPTURE')
+    mapping = [dict(actor=actor, owner=owner, index=n) for n, (actor, owner) in enumerate(zip(accountant.ACTORS, accountant.OWNER_HANDLES))]
+    bitcoin = accountant.verify_bitcoin(journey.core, setup, receipts, observations, 10000, mapping)
+    backing = bitcoin['native_backing']
+    completion = dict(schema='cec-swaps-s18-journey-completion-v1', status='COMPLETE_PENDING_REPLAY',
+        checked_height=cut, signed_successor=cut + 1, native_transactions=[fund_tx, claim_tx, onward_tx],
+        trade_id_hex=accountant.identity(trade), original_payout=payout[0]['nullifier'],
+        native_escrow_commitment=backing['native_escrow_commitment_hex'],
+        native_escrow_consumption=backing['native_consumption_hex'], initial_snapshots=initial_paths,
+        final_snapshots=final_paths, external_accounting=bitcoin, terminal_observations=observations)
+    selection = dict(schema='cec-swaps-s18-final-inputs-v1', root=str(ROOT), checked_height=cut,
+                     files=inputs.files)
+    completion['selection_sha256'] = _save('final-input-selection.json', selection)
+    _save('journey-completion.json', completion)
+    return completion
+
+
+def _bindings(journey, values):
+    parent, manifest, permit = (values[n] for n in ('controller-parent.json', 'native/manifest.json',
+        'native/pndr-local-authorization.json'))
+    source = parent['source']
+    need(source == journey.provenance and source['design_head'] == DESIGN, 'ORIGINAL_SOURCE_SELECTION')
+    for key in ('source_head', 'source_tree', 'support_head', 'design_head'):
+        value = source[key]
+        need(type(value) is str and len(value) == 40 and all(c in '0123456789abcdef' for c in value), 'FULL40_SOURCE_PIN')
+    for directory, expression, expected in ((C, 'HEAD', source['source_head']),
+            (C, 'HEAD^{tree}', source['source_tree']), (C.parent / 'swaps-s01-support', 'HEAD', source['support_head'])):
+        need(subprocess.check_output(['git', 'rev-parse', expression], cwd=directory, text=True).strip() == expected,
+             'CURRENT_SOURCE_PIN')
+    need(_digest(subprocess.check_output(['git', 'diff', '--binary', 'HEAD'], cwd=C)) == source['patch_sha256'],
+         'SELECTED_SOURCE_PATCH')
+    for relative, row in source['source_files'].items():
+        need(_digest((C / relative).read_bytes()) == row['sha256'], 'SELECTED_SOURCE_FILE')
+    for relative, digest in source['cargo_locks'].items():
+        need(_digest((C / relative).read_bytes()) == digest, 'SELECTED_CARGO_LOCK')
+    need(permit['schema_version'] == 'cec-swaps-s18-local-network-authorization-v1'
+         and manifest['canonical_path'] == str(ROOT / 'native')
+         and permit['engine_genesis_sha256_hex'] == manifest['engine_genesis_sha256'] == parent['native_genesis_sha256']
+         and permit['config_hash_hex'] == manifest['config_hash_hex'], 'EXACT_PROFILE_GENESIS_PERMIT')
+    return {key: source[key] for key in ('source_head', 'source_tree', 'support_head', 'design_head')}
+
+
+def verify(journey):
+    """After cleanup, perform one normal compiled F/F+1 replay and finite joins."""
+    need(Path(journey.native_directory) == ROOT / 'native' and not journey.residents, 'STOPPED_EXACT_JOURNEY')
+    for process in (journey.provider, journey.history_server, getattr(journey.core, 'process', None)):
+        need(process is None or process.poll() is not None, 'OWNED_SERVICES_STOPPED')
+    clock = getattr(journey, 'clock_thread', None)
+    need(clock is None or not clock.is_alive(), 'OWNED_CLOCK_STOPPED')
+    cleanup_path = Path(getattr(journey, 'cleanup_result_path', ROOT / 'cleanup.json'))
+    inputs = Inputs()
+    cleanup = inputs.read(cleanup_path)
+    need(cleanup['success'] is True and cleanup['native_stop_complete'] is True
+         and not cleanup['owner_stop_errors'] and cleanup['cleanup_overrun_seconds'] == 0, 'ACTUAL_OWNED_CLEANUP')
+    completion = inputs.read('journey-completion.json')
+    selection = inputs.read('final-input-selection.json')
+    need(inputs.files['final-input-selection.json']['sha256'] == completion['selection_sha256']
+         and selection['root'] == str(ROOT) and selection['checked_height'] == completion['checked_height'], 'FINAL_SELECTION_BINDING')
+    for relative, expected in selection['files'].items():
+        inputs.read(relative)
+        need(inputs.files[relative] == expected, 'RETAINED_INPUT_CHANGED')
+    values = inputs.values
+    parent = values['controller-parent.json']
+    need(inputs.files['native/manifest.json']['sha256'] == parent['manifest_sha256']
+         and inputs.files['native/pndr-local-authorization.json']['sha256'] == parent['permit_sha256']
+         and inputs.files['artifact-bindings.json']['sha256'] == parent['artifact_bindings_sha256'], 'ORIGINAL_PARENT_BINDINGS')
+    held, permit = values['held-fund.json'], values['native/pndr-local-authorization.json']
+    need(inputs.files['held-fund.json']['sha256'] == values['held-fund-identities.json']['request_sha256']
+         and held['native_genesis_hex'] == parent['native_genesis_sha256']
+         and held['genesis_hex'] == permit['genesis_hash_hex']
+         and held['context'] == dict(network_hex=permit['network_id_hex'], config_hex=permit['config_hash_hex'],
+                                     profile_hex=permit['proof_profile_id_hex']), 'ORIGINAL_HELD_REQUEST_CONTEXT')
+    source = _bindings(journey, values)
+    # This finite read-only process does not create another live-service window.
+    capture = type(journey.capture)(ROOT / 'captures')
+    capture.deadline_ns = time.monotonic_ns() + 1800 * 10**9
+    try:
+        argv = list(map(str, [journey.run.binary('generator'), '__replay', ROOT / 'native',
+                             ROOT / 'history', completion['checked_height']]))
+        folder = ROOT / 'captures/s18-final-signed-replay'
+        prior = list((ROOT / 'captures').glob('s18-final-signed-replay*'))
+        need(not prior or prior == [folder], 'ONE_ORIGINAL_NORMAL_REPLAY')
+        reused = folder.exists()
+        if reused:
+            process, wait = inputs.read(folder / 'process.json'), inputs.read(folder / 'wait.json')
+            need(process['argv'] == argv and wait['actual_exit'] == 0 and wait['timed_out'] is False,
+                 'QUERY_RETAINED_ORIGINAL_REPLAY')
+        else:
+            folder = capture.call('s18-final-signed-replay', argv,
+                {**os.environ, 'RAYON_NUM_THREADS': '2'}, timeout=1800)
+        replay = inputs.read(folder / 'stdout')
+        need(replay['engine_genesis_sha256'] == parent['native_genesis_sha256'], 'NORMAL_REPLAY_GENESIS')
+        dpos = values['dpos-effects.json']
+        need(dpos['height'] <= completion['checked_height'] and dpos['remaining_exit_obligation_atoms'] == 1
+             and dpos['later_exit_completion'] == 'NOT_RUN_NOT_AUTHORIZED', 'RETAINED_EXIT_OBLIGATION')
+        selections = dict(genesis_inputs=values['genesis-inputs.json'],
+            fund=values['results/native-fund-financial.json'], claim=values['recovery-results/native-claim-financial.json'],
+            dpos_effects=dpos['dpos_effects'], dpos_fee_stock=dpos['dpos_fee_stock'],
+            validator_financial_owners={name: values['identities.json']['owners'][name] for name in accountant.VALIDATORS})
+        native = accountant.verify_native(replay, [values[p] for p in completion['initial_snapshots']],
+            [values[p] for p in completion['final_snapshots']], completion, selections)
+        external = completion['external_accounting']
+        need(native['trade_id_hex'] == external['trade_id_hex'] and native['native_backing'] == external['native_backing'],
+             'NATIVE_BITCOIN_SAME_ORIGINAL')
+        carried = _carry(values, replay, completion)
+        receipt = values['receipt-verification.json']['verifier_result']
+        payout = native['output_associations']['payout']
+        need(receipt['status'] == 'AUTHENTICATED_RECEIPT' and receipt['transaction_id'] == completion['native_transactions'][1]
+             and receipt['output_index'] == 0 and receipt['atomic_amount'] == '40'
+             and receipt['commitment'] == payout['commitment'] and receipt['engine_genesis_sha256'] == parent['native_genesis_sha256'],
+             'SAME_SELECTED_HISTORICAL_RECEIPT')
+        result = dict(status='S18_FINAL_ACCOUNTING_PASS', scope='native/BTC accounting, held-original and selected historical receipt joins',
+            source=source, completion_sha256=inputs.files['journey-completion.json']['sha256'],
+            selection_sha256=completion['selection_sha256'], replay_file=str((folder / 'stdout').relative_to(ROOT)),
+            replay_sha256=inputs.files[str((folder / 'stdout').relative_to(ROOT))]['sha256'],
+            cleanup_file=str(cleanup_path.relative_to(ROOT)), cleanup_sha256=inputs.files[str(cleanup_path.relative_to(ROOT))]['sha256'],
+            native=native, bitcoin=external, held_original=carried, remaining_dpos_exit_obligation_atoms=1,
+            deferred='Later DPoS exit completion and broader public qualification remain outside this join')
+        if (ROOT / 'final-accounting.json').exists():
+            need(inputs.read('final-accounting.json') == result, 'ORIGINAL_FINAL_RESULT_CHANGED')
+        else:
+            _save('final-accounting.json', result)
+        return dict(result, replay_reused=reused)
+    finally:
+        capture.stop()

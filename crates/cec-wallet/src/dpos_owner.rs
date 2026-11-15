@@ -1579,6 +1579,18 @@ fn check_descriptor_claim_actions(
         cec_core::pndr_dpos_b06_binding::verify(&permit.manifest()["pndr_binding"])
             .map_err(|_| WalletError::Network)?;
         Ok(())
+    } else if descriptor.swaps_s18_local() {
+        if !descriptor.network_admission_allowed()
+            || !matches!(statement.action, Action::Adopt | Action::RequestExit)
+        {
+            return Err(WalletError::Network);
+        }
+        let permit = descriptor
+            .local_pndr_authorization()
+            .ok_or(WalletError::Network)?;
+        cec_core::pndr_swaps_s18_binding::verify(&permit.manifest()["pndr_binding"])
+            .map_err(|_| WalletError::Network)?;
+        Ok(())
     } else if descriptor.dpos_s06_local() {
         if !descriptor.network_admission_allowed() {
             return Err(WalletError::Network);
@@ -1620,6 +1632,7 @@ fn check_admitted_history(
                 | "cec-network-dpos-s05-p11-local-v1"
                 | "cec-network-nam-s10-local-v1"
                 | "cec-network-nam-s12-local-v1"
+                | "cec-network-swaps-s18-local-v1"
         )
     ) || !admitted.dpos_enabled()
         || !admitted.network_admission_allowed()
@@ -1943,7 +1956,30 @@ impl DposOwnerContext<'_> {
         }
         let raw: Value =
             serde_json::from_slice(descriptor.bytes()).map_err(|_| WalletError::Artifact)?;
-        let root = if matches!(
+        let root = if descriptor.swaps_s18_local() {
+            let permit = descriptor
+                .local_pndr_authorization()
+                .ok_or(WalletError::Network)?;
+            let binding =
+                cec_core::pndr_swaps_s18_binding::verify(&permit.manifest()["pndr_binding"])
+                    .map_err(|_| WalletError::Network)?;
+            let owner_key = self.wallet.nam_owner()?.bytes();
+            let selected = binding
+                .owners
+                .iter()
+                .find(|owner| owner.owner == "validator3" && owner.owner_key == owner_key)
+                .ok_or(WalletError::Network)?;
+            if selected.owner_root
+                != std::path::Path::new(cec_core::pndr_swaps_s18_binding::RUN_ROOT)
+                    .join("w/validator3/account")
+            {
+                return Err(WalletError::Network);
+            }
+            selected
+                .owner_root
+                .canonicalize()
+                .map_err(|_| WalletError::Network)?
+        } else if matches!(
             raw["schema_version"].as_str(),
             Some(
                 "cec-network-dpos-s06-local-v3"
@@ -2246,6 +2282,7 @@ impl DposOwnerContext<'_> {
     }
     fn lookup_preparation(&mut self, original: &Command) -> Result<Value> {
         if !(self.genesis.ledger().descriptor().dpos_s06_local()
+            || self.genesis.ledger().descriptor().swaps_s18_local()
             || self.durable_submission_barriers())
         {
             return Err(WalletError::Network);
@@ -2326,6 +2363,7 @@ impl DposOwnerContext<'_> {
         entitlement: Id,
     ) -> Result<Value> {
         if !(self.genesis.ledger().descriptor().dpos_s06_local()
+            || self.genesis.ledger().descriptor().swaps_s18_local()
             || self.durable_submission_barriers())
         {
             return Err(WalletError::Network);
@@ -2420,6 +2458,7 @@ impl DposOwnerContext<'_> {
         source: Id,
     ) -> Result<Value> {
         if !(self.genesis.ledger().descriptor().dpos_s06_local()
+            || self.genesis.ledger().descriptor().swaps_s18_local()
             || self.durable_submission_barriers())
         {
             return Err(WalletError::Network);

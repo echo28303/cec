@@ -18,11 +18,15 @@ use zeroize::Zeroizing;
 
 const HELP: &str = "cec-disclosure verify --disclosure FILE --profile DIR --native-helper FILE \
 --genesis FILE --genesis-sha256 HEX --config-hash HEX --blocks DIR --height R \
-[--local-authorization FILE | --swaps-freshness-component] \
+[--local-authorization FILE [--swaps-s18-local] | --swaps-freshness-component] \
 [--control-proof FILE --challenge HEX --control-mode control-only|nullifier]\n\n\
 Uses independently selected public initialization and signed history. R >= 2; \
 the selected Transfer or native Swap payout0 must be included by F = R - 1. No wallet or owner service \
 is required. The 274-byte file alone is not a consensus proof.\n\n\
+S18 local verification requires --swaps-s18-local plus its exact independently \
+selected --local-authorization permit and the matching compiled S18 observer. \
+Its signed-history height is bounded by the authenticated S18 local profile. \
+This selects normal live-run history verification; it grants no wallet or service effects.\n\n\
 Receipt-only verifies the monetary-checked output through F. The optional group \
 requires a separate owner-knowledge proof and an independently expected 32-byte \
 challenge. Nullifier mode additionally checks selected-note spent status through \
@@ -95,6 +99,7 @@ const FLAGS: &[&str] = &[
     "--challenge",
     "--control-mode",
     "--swaps-freshness-component",
+    "--swaps-s18-local",
 ];
 
 fn options(
@@ -108,7 +113,10 @@ fn options(
         if !FLAGS.contains(&key.as_str()) {
             return Err("ARGUMENTS");
         }
-        let value = if key == "--swaps-freshness-component" {
+        let value = if matches!(
+            key.as_str(),
+            "--swaps-freshness-component" | "--swaps-s18-local"
+        ) {
             "true".to_owned()
         } else {
             args.next()
@@ -122,8 +130,11 @@ fn options(
     if FLAGS[..8].iter().any(|k| !values.contains_key(*k)) {
         return Err("ARGUMENTS");
     }
-    if values.contains_key("--swaps-freshness-component")
-        && values.contains_key("--local-authorization")
+    if (values.contains_key("--swaps-freshness-component")
+        && (values.contains_key("--local-authorization")
+            || values.contains_key("--swaps-s18-local")))
+        || (values.contains_key("--swaps-s18-local")
+            && !values.contains_key("--local-authorization"))
     {
         return Err("TRUST_SELECTION");
     }
@@ -177,13 +188,22 @@ fn read_bounded(path: &Path, limit: usize) -> Result<Zeroizing<Vec<u8>>, &'stati
     }
     Ok(bytes)
 }
+fn replay_height(values: &BTreeMap<String, String>) -> Result<u64, &'static str> {
+    let height = values["--height"].parse::<u64>().map_err(|_| "HEIGHT")?;
+    if height == 0 || height > i64::MAX as u64 || height.to_string() != values["--height"] {
+        return Err("HEIGHT");
+    }
+    if values.contains_key("--swaps-s18-local")
+        && !(2..=cec_core::pndr_s28_capacity::SwapsS18Local::MAX_NATIVE_HEIGHT).contains(&height)
+    {
+        return Err("HEIGHT");
+    }
+    Ok(height)
+}
 fn load_history(
     values: &BTreeMap<String, String>,
 ) -> Result<(ApplicationGenesis, VerifiedReplay), String> {
-    let height = values["--height"].parse::<u64>().map_err(|_| "HEIGHT")?;
-    if height == 0 || height > i64::MAX as u64 || height.to_string() != values["--height"] {
-        return Err("HEIGHT".into());
-    }
+    let height = replay_height(values)?;
     let engine_sha = id(&values["--genesis-sha256"])?;
     let config = id(&values["--config-hash"])?;
     let authorization = values
@@ -212,6 +232,29 @@ fn load_history(
             deadline,
         )
         .map_err(|_| "TRUST")?
+    } else if values.contains_key("--swaps-s18-local") {
+        #[cfg(feature = "pndr-local-network-candidate")]
+        {
+            // All trust inputs come from the verifier's own explicit selection.
+            // The normal loader checks the exact S18 descriptor, permit, genesis,
+            // proof material and distinct native observer before signed replay.
+            ApplicationGenesis::load_swaps_s18_local_with_cancel(
+                helper,
+                engine,
+                engine_sha,
+                config,
+                profile.artifacts(),
+                profile.trust(),
+                authorization.as_ref().ok_or("TRUST_SELECTION")?.as_slice(),
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                deadline,
+            )
+            .map_err(|_| "TRUST")?
+        }
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        {
+            return Err("S18_LOCAL_FEATURE_REQUIRED".into());
+        }
     } else {
         profile
             .load_application(
@@ -567,6 +610,64 @@ mod tests {
         );
         assert!(id(&"A".repeat(64)).is_err());
         assert_eq!(id(&"01".repeat(32)).unwrap(), [1; 32]);
+    }
+    #[test]
+    fn swaps_s18_normal_selection_requires_exact_permit_and_bounded_signed_history() {
+        let base = [
+            "verify",
+            "--disclosure",
+            "r",
+            "--profile",
+            "p",
+            "--native-helper",
+            "h",
+            "--genesis",
+            "g",
+            "--genesis-sha256",
+            "00",
+            "--config-hash",
+            "00",
+            "--blocks",
+            "b",
+            "--height",
+            "2",
+            "--swaps-s18-local",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        assert_eq!(
+            options(base.clone().into_iter()).err(),
+            Some("TRUST_SELECTION")
+        );
+        let mut selected = base.clone();
+        selected.extend(["--local-authorization".into(), "permit".into()]);
+        let mut values = options(selected.clone().into_iter()).unwrap();
+        assert_eq!(replay_height(&values), Ok(2));
+        for height in ["0", "1", "02", "-1"] {
+            values.insert("--height".into(), height.into());
+            assert_eq!(replay_height(&values), Err("HEIGHT"));
+        }
+        values.insert(
+            "--height".into(),
+            (cec_core::pndr_s28_capacity::SwapsS18Local::MAX_NATIVE_HEIGHT + 1).to_string(),
+        );
+        assert_eq!(replay_height(&values), Err("HEIGHT"));
+        values.insert(
+            "--height".into(),
+            cec_core::pndr_s28_capacity::SwapsS18Local::MAX_NATIVE_HEIGHT.to_string(),
+        );
+        assert!(replay_height(&values).is_ok());
+        selected.push("--swaps-freshness-component".into());
+        assert_eq!(options(selected.into_iter()).err(), Some("TRUST_SELECTION"));
+        let mut duplicate = base;
+        duplicate.extend([
+            "--local-authorization".into(),
+            "permit".into(),
+            "--swaps-s18-local".into(),
+        ]);
+        assert_eq!(options(duplicate.into_iter()).err(), Some("ARGUMENTS"));
+        // Snapshots/grants receive no S18 expansion from the receipt-only selector.
+        assert!(!SNAPSHOT_FLAGS.contains(&"--swaps-s18-local"));
     }
     #[test]
     fn control_input_group_requires_independent_challenge_and_exact_mode() {

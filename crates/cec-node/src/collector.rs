@@ -574,6 +574,13 @@ async fn collect_inner(node: Arc<Node>, payment: Vec<u8>) -> Result<()> {
                     reservation = Some(rc.encode().map_err(error::core)?);
                 }
                 if let Some(rc) = &reservation {
+                    #[cfg(feature = "pndr-local-network-candidate")]
+                    crate::swaps_s18_hold::before_publish(
+                        node.clone(),
+                        payment.clone(),
+                        rc.clone(),
+                    )
+                    .await?;
                     let publication = phase(
                         node.clone(),
                         payment.clone(),

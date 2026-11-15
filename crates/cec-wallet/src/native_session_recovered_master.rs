@@ -150,7 +150,7 @@ impl NativeOwnerRestore {
         if operation == [0; 32]
             || request.kit.trust != summary.trust
             || !matches!(request.kit.factor, RecoveryFactor::SoftwareRecoveryKitV1)
-            || ![
+            || !([
                 (
                     cec_core::pndr_dpos_b04_binding::RESTORED_OWNER_ROOT,
                     cec_core::pndr_dpos_b04_binding::RUN_ROOT,
@@ -217,7 +217,10 @@ impl NativeOwnerRestore {
             .any(|(destination, root)| {
                 request.destination == Path::new(destination)
                     && request.coordinator == Path::new(root).join("p/c.sock")
-            })
+            }) || (request.destination
+                == Path::new(cec_core::pndr_swaps_s18_binding::RESTORED_OWNER_ROOT)
+                && request.coordinator
+                    == Path::new(cec_core::pndr_swaps_s18_binding::RUN_ROOT).join("q/c.sock")))
             || !matches!(
                 request.archive_codec,
                 crate::pndr_owner_runtime::ArchiveCodecSettings::DposI5LocalV1
@@ -1228,11 +1231,63 @@ impl NativeRecoveredWallet {
     pub(crate) fn start_recovered(
         &mut self,
         session: &Session,
+        action: RecoveredStart,
+        authorization: &WireAuthorization,
+        config: OwnerRuntimeConfig,
+        genesis: Arc<cec_abci::genesis::ApplicationGenesis>,
+        deadline: Instant,
+    ) -> Result<()> {
+        self.start_recovered_selected(
+            session,
+            action,
+            authorization,
+            config,
+            genesis,
+            deadline,
+            None,
+        )
+    }
+    /// S18 keeps the authenticated controller's original scheduling channel
+    /// through the same current-custody Start and guarded release constructor.
+    /// Readiness does not replace Start consent or authorize a monetary action.
+    pub(crate) fn start_recovered_with_native_ready(
+        &mut self,
+        session: &Session,
+        action: RecoveredStart,
+        authorization: &WireAuthorization,
+        config: OwnerRuntimeConfig,
+        genesis: Arc<cec_abci::genesis::ApplicationGenesis>,
+        deadline: Instant,
+        ready: crate::pndr_owner_runtime::NativeReadyHook,
+    ) -> Result<()> {
+        let expected = Path::new(cec_core::pndr_swaps_s18_binding::RESTORED_OWNER_ROOT);
+        if !genesis.ledger().descriptor().swaps_s18_local()
+            || config.owner_root != expected
+            || self.selected(session)?.records().root() != expected
+            || action.observation_only
+            || Instant::now() >= deadline
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.start_recovered_selected(
+            session,
+            action,
+            authorization,
+            config,
+            genesis,
+            deadline,
+            Some(ready),
+        )
+    }
+    fn start_recovered_selected(
+        &mut self,
+        session: &Session,
         mut action: RecoveredStart,
         authorization: &WireAuthorization,
         config: OwnerRuntimeConfig,
         genesis: Arc<cec_abci::genesis::ApplicationGenesis>,
         deadline: Instant,
+        ready: Option<crate::pndr_owner_runtime::NativeReadyHook>,
     ) -> Result<()> {
         if self.runtime.is_some() || action.shared_binding.is_some() || self.shared_writer.is_some()
         {
@@ -1397,12 +1452,21 @@ impl NativeRecoveredWallet {
             checkpoint,
             observation_only: action.observation_only,
         });
-        let handle = OwnerRuntimeHandle::start_protected(
-            config,
-            selected,
-            runtime_deadline,
-            self.authority.clone(),
-        );
+        let handle = match ready {
+            Some(ready) => OwnerRuntimeHandle::start_protected_with_native_ready(
+                config,
+                selected,
+                runtime_deadline,
+                self.authority.clone(),
+                ready,
+            ),
+            None => OwnerRuntimeHandle::start_protected(
+                config,
+                selected,
+                runtime_deadline,
+                self.authority.clone(),
+            ),
+        };
         // Permission is consumed for this single opening, never retained on the
         // custody adapter or restored from its encrypted selection descriptor.
         selected.revoke_recovered_start();
@@ -1446,6 +1510,126 @@ impl NativeRecoveredWallet {
                 Err(WalletError::Artifact)
             }
         }
+    }
+
+    /// The selected S18 restored owner may disclose only one ordinary native
+    /// payout receipt. This never enables account-wide or stronger viewing modes.
+    fn s18_disclosure_owner(&self, session: &Session) -> Result<&RecoveredOwner> {
+        let owner = self.selected(session)?;
+        if self.runtime.is_none()
+            || !self.protected
+            || owner.report().destination
+                != Path::new(cec_core::pndr_swaps_s18_binding::RESTORED_OWNER_ROOT)
+            || !owner.report().disk_reopened
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(owner)
+    }
+    pub(crate) fn s18_disclosure_preview(
+        &self,
+        session: &Session,
+        client: &RuntimeClient,
+        selector: crate::pndr_disclosure::DisclosureSelector,
+        destination: &Path,
+    ) -> Result<crate::native_session::DisclosureAction> {
+        self.s18_disclosure_owner(session)?;
+        if !matches!(
+            selector,
+            crate::pndr_disclosure::DisclosureSelector::Incoming {
+                output_index: 0,
+                include_change: false,
+                ..
+            }
+        ) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let action = crate::native_session::DisclosureAction::preview_selected(
+            &self.authority,
+            session,
+            client,
+            selector,
+            destination,
+        )?;
+        if !action.is_native_payout() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(action)
+    }
+    pub(crate) fn s18_disclosure_display(
+        &self,
+        session: &Session,
+        action: &crate::native_session::DisclosureAction,
+    ) -> Result<crate::pndr_disclosure::DisclosurePreview> {
+        self.s18_disclosure_owner(session)?;
+        if !action.is_native_payout() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        crate::native_session::DisclosureAction::display_selected(&self.authority, session, action)
+    }
+    pub(crate) fn s18_disclosure_destination(
+        &self,
+        session: &Session,
+        action: &crate::native_session::DisclosureAction,
+    ) -> Result<std::path::PathBuf> {
+        self.s18_disclosure_owner(session)?;
+        if !action.is_native_payout() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        crate::native_session::DisclosureAction::destination_selected(
+            &self.authority,
+            session,
+            action,
+        )
+    }
+    /// Fresh current master authentication approves this receipt action only.
+    /// Recovered Start, ordinary command grants and prior unlocks cannot replace it.
+    pub(crate) fn s18_disclosure_authorize(
+        &self,
+        master: &ProtectedMasterRecovery,
+        current: Credential<'_>,
+        session: &Session,
+        action: &crate::native_session::DisclosureAction,
+    ) -> Result<WireAuthorization> {
+        let owner = self.s18_disclosure_owner(session)?;
+        if matches!(&current, Credential::Unprotected)
+            || !action.is_native_payout()
+            || !master.is_protected()?
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        master.check_owner_custody(owner.records(), owner.binding())?;
+        self.authority
+            .pending_sensitive_deadline(session, action.authorization_preview())
+            .map_err(refused)?;
+        master.authenticate(current)?;
+        self.authority
+            .approve_sensitive_authenticated(session, action.authorization_preview())
+            .map_err(refused)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn s18_disclosure_export_with_cli(
+        &self,
+        session: &Session,
+        client: &RuntimeClient,
+        action: crate::native_session::DisclosureAction,
+        authorization: &WireAuthorization,
+        cli: &crate::disclosure_cli::CompiledDisclosureCli,
+        parent_deadline: Instant,
+    ) -> Result<()> {
+        self.s18_disclosure_owner(session)?;
+        if !action.is_native_payout() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        crate::native_session::DisclosureAction::export_selected_with_cli(
+            &self.authority,
+            session,
+            client,
+            action,
+            authorization,
+            cli,
+            parent_deadline,
+        )
     }
 
     /// Ordinary exact commands use the same native classification and one-use

@@ -127,6 +127,17 @@ struct OriginalSource<'a> {
     native_checkpoint: [u8; 32],
     stamps: Vec<(&'static str, [u8; 32])>,
 }
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+struct SelectedOriginalSource<'a> {
+    store: &'a mut WalletStore,
+    selected: &'a crate::protected_setup::SelectedOwner,
+    lease: File,
+    source_binding: [u8; 32],
+    native: Zeroizing<Vec<u8>>,
+    native_checkpoint: [u8; 32],
+    kit: Zeroizing<Vec<u8>>,
+    card: Zeroizing<Vec<u8>>,
+}
 const SOURCE_FILES: &[(&str, usize)] = &[
     ("original-kit", MAX_KIT),
     ("recovery-card.json", MAX_CARD),
@@ -138,8 +149,11 @@ const SOURCE_FILES: &[(&str, usize)] = &[
 /// original setup lease through publication, file EOF checking and source recheck.
 pub struct CaptureGuard<'a> {
     original: Option<OriginalSource<'a>>,
+    #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+    selected_original: Option<SelectedOriginalSource<'a>>,
     journal: &'a EncryptedJournal,
     portable: PortableJournal,
+    external_checkpoint: Option<JournalCheckpoint>,
     selection_path: PathBuf,
     selection: Zeroizing<Vec<u8>>,
     signer_path: PathBuf,
@@ -204,6 +218,92 @@ impl<'a> CaptureGuard<'a> {
         guard.recheck(trade)?;
         Ok(guard)
     }
+    /// Capture the same original kit under existing protected account custody.
+    /// This holds the native writer, selected setup lease and external writer
+    /// until saved EOF validation and final source recheck have completed.
+    #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+    pub(crate) fn acquire_selected(
+        store: &'a mut WalletStore,
+        selected: &'a crate::protected_setup::SelectedOwner,
+        path: cec_wallet_keys::DerivationPath,
+        trade: [u8; 32],
+        journal: &'a EncryptedJournal,
+        selection_path: &Path,
+        signer_path: &Path,
+    ) -> Result<Self> {
+        let lease = selected.setup_lease()?;
+        store.verify_swap_recovery_checkpoint()?;
+        let state = store.capture_swap_recovery_state(&trade)?;
+        let expected = selected.expected_kit_account()?;
+        require(state.owner == expected.owner)?;
+        let (journal_directory, journal_keyring) = journal.source_paths();
+        require(
+            state.external.selection_path == selection_path
+                && state.external.signer_key_path == signer_path
+                && state.external.directory == journal_directory
+                && state.external.keyring == journal_keyring
+                && selection_path == selected.directory().join("swap-external-selection.json")
+                && signer_path == selected.directory().join("swap-external-key"),
+        )?;
+        let selection = selected.read(selection_path, MAX_SELECTION)?;
+        require(state.external.selection == digest(&selection))?;
+        let parsed: crate::swap_owner::ExternalSelection =
+            serde_json::from_slice(&selection).map_err(|_| WalletError::Artifact)?;
+        let pin = match &parsed {
+            crate::swap_owner::ExternalSelection::Bitcoin(s) => &s.signer_key,
+            crate::swap_owner::ExternalSelection::Evm(s) => &s.signer_key,
+        };
+        let raw = selected.read(signer_path, 32)?;
+        require(pin.path == signer_path && pin.sha256_hex == hex::encode(digest(&raw)))?;
+        let signer = Zeroizing::new(
+            raw.as_slice()
+                .try_into()
+                .map_err(|_| WalletError::Artifact)?,
+        );
+        // Preserve the dedicated signer coverage rule used by legacy capture.
+        for entry in std::fs::read_dir(selected.directory().join("swap-external"))
+            .map_err(|_| WalletError::Io)?
+        {
+            let name = entry.map_err(|_| WalletError::Io)?.file_name();
+            require(
+                name == std::ffi::OsStr::new(&hex::encode(trade))
+                    || name == std::ffi::OsStr::new(&format!("{}-keyring", hex::encode(trade))),
+            )?;
+        }
+        let (factor, trust, account) = selected.portable_original(path)?;
+        require(account == expected && parse_card(&factor.card)? == trust)?;
+        let native_checkpoint = state.checkpoint_identity()?;
+        let native = state.canonical_bytes()?;
+        require(native.len() <= MAX_NATIVE)?;
+        let portable = external(journal.capture_complete())?;
+        let external_checkpoint = external(portable.checkpoint())?;
+        let mut guard = Self {
+            original: None,
+            selected_original: Some(SelectedOriginalSource {
+                store,
+                selected,
+                lease,
+                source_binding: selected.portable_source_binding()?,
+                native,
+                native_checkpoint,
+                kit: factor.kit,
+                card: factor.card,
+            }),
+            journal,
+            portable,
+            external_checkpoint: Some(external_checkpoint),
+            selection_path: selection_path.into(),
+            selection,
+            signer_path: signer_path.into(),
+            signer,
+            checkpoint: native_checkpoint,
+        };
+        guard.recheck(trade)?;
+        Ok(guard)
+    }
+    pub(crate) fn external_checkpoint(&self) -> Result<JournalCheckpoint> {
+        self.external_checkpoint.ok_or(WalletError::RecoveryGuarded)
+    }
     fn base(
         journal: &'a EncryptedJournal,
         selection_path: &Path,
@@ -228,8 +328,11 @@ impl<'a> CaptureGuard<'a> {
         let portable = external(journal.capture_complete())?;
         Ok(Self {
             original: None,
+            #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+            selected_original: None,
             journal,
             portable,
+            external_checkpoint: None,
             selection_path: selection_path.to_owned(),
             selection,
             signer_path: signer_path.to_owned(),
@@ -246,12 +349,51 @@ impl<'a> CaptureGuard<'a> {
     ) -> Result<Self> {
         Self::base(journal, selection_path, signer_path, checkpoint)
     }
+    fn native_material(
+        &self,
+    ) -> Result<(
+        Zeroizing<Vec<u8>>,
+        Zeroizing<Vec<u8>>,
+        Zeroizing<Vec<u8>>,
+        bool,
+    )> {
+        if let Some(source) = &self.original {
+            return Ok((
+                Zeroizing::new(source.native.to_vec()),
+                files::read(&source.setup.join("original-kit"), MAX_KIT)?,
+                files::read(&source.setup.join("recovery-card.json"), MAX_CARD)?,
+                false,
+            ));
+        }
+        #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+        if let Some(source) = &self.selected_original {
+            return Ok((
+                Zeroizing::new(source.native.to_vec()),
+                Zeroizing::new(source.kit.to_vec()),
+                Zeroizing::new(source.card.to_vec()),
+                false,
+            ));
+        }
+        Ok((
+            Zeroizing::new(Vec::new()),
+            Zeroizing::new(Vec::new()),
+            Zeroizing::new(Vec::new()),
+            true,
+        ))
+    }
     fn recheck(&mut self, trade: [u8; 32]) -> Result<()> {
+        let read_source = |path: &Path, max| {
+            #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+            if let Some(source) = &self.selected_original {
+                return source.selected.read(path, max);
+            }
+            files::read(path, max)
+        };
         require(
-            files::read(&self.selection_path, MAX_SELECTION)?.as_slice()
+            read_source(&self.selection_path, MAX_SELECTION)?.as_slice()
                 == self.selection.as_slice(),
         )?;
-        require(files::read(&self.signer_path, 32)?.as_slice() == self.signer.as_slice())?;
+        require(read_source(&self.signer_path, 32)?.as_slice() == self.signer.as_slice())?;
         require(
             external(self.journal.capture_complete())?
                 .checkpoint()
@@ -268,6 +410,19 @@ impl<'a> CaptureGuard<'a> {
             for ((name, expected), (_, cap)) in source.stamps.iter().zip(SOURCE_FILES) {
                 require(digest(&files::read(&source.setup.join(name), *cap)?) == *expected)?;
             }
+        }
+        #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+        if let Some(source) = &mut self.selected_original {
+            files::lease_current(
+                &source.selected.directory().join("setup.lock"),
+                &source.lease,
+            )?;
+            require(source.selected.portable_source_binding()? == source.source_binding)?;
+            let current = source.store.capture_swap_recovery_state(&trade)?;
+            require(
+                current.checkpoint_identity()? == source.native_checkpoint
+                    && current.canonical_bytes()?.as_slice() == source.native.as_slice(),
+            )?;
         }
         Ok(())
     }
@@ -367,21 +522,7 @@ pub fn capture(
             )?;
         }
     }
-    let (native, kit, card, synthetic) = if let Some(source) = &guard.original {
-        (
-            Zeroizing::new(source.native.to_vec()),
-            files::read(&source.setup.join("original-kit"), MAX_KIT)?,
-            files::read(&source.setup.join("recovery-card.json"), MAX_CARD)?,
-            false,
-        )
-    } else {
-        (
-            Zeroizing::new(Vec::new()),
-            Zeroizing::new(Vec::new()),
-            Zeroizing::new(Vec::new()),
-            true,
-        )
-    };
+    let (native, kit, card, synthetic) = guard.native_material()?;
     let payload = Payload {
         inputs,
         recipient: recipient_commitment(recipient),

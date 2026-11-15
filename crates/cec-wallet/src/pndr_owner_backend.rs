@@ -3555,6 +3555,12 @@ impl PndrOwnerBackend {
                         .ledger()
                         .descriptor()
                         .dpos_s06_local()
+                        || self
+                            .services
+                            .genesis()
+                            .ledger()
+                            .descriptor()
+                            .swaps_s18_local()
                         || (self
                             .services
                             .genesis()
@@ -6173,6 +6179,21 @@ impl PndrOwnerBackend {
         if !operation.valid() || !self.view.network_descriptor().swaps_local() {
             return Err(WalletError::Network);
         }
+        if self.view.network_descriptor().swaps_s18_local()
+            && matches!(
+                &operation,
+                Swap::MonitorEnroll { .. }
+                    | Swap::MonitorSucceed { .. }
+                    | Swap::MonitorPublicKnowledge { .. }
+                    | Swap::MonitorComplete { .. }
+                    | Swap::MonitorRecoveryCheck { .. }
+                    | Swap::MonitorSet { .. }
+                    | Swap::MonitorTick { .. }
+                    | Swap::MonitorStatus { .. }
+            )
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
         match operation {
             Swap::Offer { operation } => {
                 let actual = crate::swap_owner::native_context(&self.view)?;
@@ -6387,6 +6408,7 @@ impl PndrOwnerBackend {
                     || self.view.network_descriptor().swaps_s07_local()
                     || self.view.network_descriptor().swaps_s08_local()
                     || self.view.network_descriptor().swaps_s09_local()
+                    || self.view.network_descriptor().swaps_s18_local()
                 {
                     if native_only_test {
                         return Err(WalletError::Request);
@@ -6416,7 +6438,8 @@ impl PndrOwnerBackend {
                     || self.view.network_descriptor().swaps_s06_local()
                     || self.view.network_descriptor().swaps_s07_local()
                     || self.view.network_descriptor().swaps_s08_local()
-                    || self.view.network_descriptor().swaps_s09_local())
+                    || self.view.network_descriptor().swaps_s09_local()
+                    || self.view.network_descriptor().swaps_s18_local())
                 {
                     return Err(WalletError::Network);
                 }
@@ -9101,15 +9124,11 @@ impl Backend for PndrOwnerBackend {
                                 deadline,
                             )?;
                         }
-                    } else if self.config.history_target.is_none()
-                        && self
-                            .services
-                            .genesis()
-                            .ledger()
-                            .descriptor()
-                            .swaps_s09_local()
-                    {
-                        // Resident S09 owners have no fixed final cut. Resolve
+                    } else if self.config.history_target.is_none() && {
+                        let descriptor = self.services.genesis().ledger().descriptor();
+                        descriptor.swaps_s09_local() || descriptor.swaps_s18_local()
+                    } {
+                        // Resident S09/S18 owners have no fixed final cut. Resolve
                         // this discovery against their authenticated original
                         // source before importing its protected monetary notes.
                         // Finite observations retain the explicit target below.

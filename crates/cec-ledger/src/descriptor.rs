@@ -105,12 +105,19 @@ impl NetworkDescriptor {
         // remains categorically ineligible for network admission below.
         let swaps_s08 = v["schema_version"] == "cec-network-swaps-s08-local-v1"
             || v["schema_version"] == "cec-network-swaps-freshness-component-v1";
+        let swaps_s18 = v["schema_version"] == "cec-network-swaps-s18-local-v1";
         let swaps_s09 = v["schema_version"] == "cec-network-swaps-s09-local-v1";
         let swaps_s07 = v["schema_version"] == "cec-network-swaps-s07-local-v1";
         let swaps_s04 = v["schema_version"] == "cec-network-swaps-s04-local-v1";
         let swap_core = v["schema_version"] == "cec-network-swaps-s03-core-v1";
-        let swap_settlement =
-            swap_core || swaps_s04 || swaps_s05 || swaps_s06 || swaps_s08 || swaps_s09 || swaps_s07;
+        let swap_settlement = swap_core
+            || swaps_s04
+            || swaps_s05
+            || swaps_s06
+            || swaps_s08
+            || swaps_s18
+            || swaps_s09
+            || swaps_s07;
         let core_handover = swap_core || v["schema_version"] == "cec-network-dpos-s05-p4-core-v1";
         let core_reserve = v["schema_version"] == "cec-network-dpos-s05-p8-core-v1";
         let dpos_b10_supply_vesting_f1_local =
@@ -176,6 +183,7 @@ impl NetworkDescriptor {
             || swaps_s05
             || swaps_s06
             || swaps_s08
+            || swaps_s18
             || swaps_s09
             || swaps_s07;
         let native_financial = nam_fee
@@ -258,6 +266,8 @@ impl NetworkDescriptor {
                 || config.local_profile
                     != if swaps_s08 {
                         cec_core::pndr_s28_capacity::SwapsS08Local::identity()
+                    } else if swaps_s18 {
+                        cec_core::pndr_s28_capacity::SwapsS18Local::identity()
                     } else if swaps_s09 {
                         cec_core::pndr_s28_capacity::SwapsS09Local::identity()
                     } else if swaps_s07 {
@@ -749,6 +759,11 @@ impl NetworkDescriptor {
             c.local_profile == cec_core::pndr_s28_capacity::SwapsS08Local::identity()
         })
     }
+    pub fn swaps_s18_local(&self) -> bool {
+        self.staking.is_some_and(|c| {
+            c.local_profile == cec_core::pndr_s28_capacity::SwapsS18Local::identity()
+        })
+    }
     pub fn swaps_s09_local(&self) -> bool {
         self.staking.is_some_and(|c| {
             c.local_profile == cec_core::pndr_s28_capacity::SwapsS09Local::identity()
@@ -774,6 +789,7 @@ impl NetworkDescriptor {
             || self.swaps_s05_local()
             || self.swaps_s06_local()
             || self.swaps_s08_local()
+            || self.swaps_s18_local()
             || self.swaps_s09_local()
             || self.swaps_s07_local()
     }
@@ -836,6 +852,7 @@ impl NetworkDescriptor {
             || self.swaps_s05_local()
             || self.swaps_s06_local()
             || self.swaps_s08_local()
+            || self.swaps_s18_local()
             || self.swaps_s09_local()
             || self.swaps_s07_local()
             || self.swaps_s04_local()
@@ -1040,7 +1057,20 @@ impl NetworkDescriptor {
             return Err(LedgerError::UnsupportedKind);
         }
         if self.dpos_native_financial() {
-            let allowed = if self.swaps_local() {
+            let allowed = if self.swaps_s18_local() {
+                match &candidate.body.kind {
+                    Kind::Transfer | Kind::FeeContribution { .. } | Kind::Swap { .. } => true,
+                    Kind::DposClaim { statement } => {
+                        let claim = cec_nam::dpos::Statement::decode(statement)
+                            .map_err(LedgerError::Staking)?;
+                        matches!(
+                            claim.action,
+                            cec_nam::dpos::Action::Adopt | cec_nam::dpos::Action::RequestExit
+                        )
+                    }
+                    _ => false,
+                }
+            } else if self.swaps_local() {
                 matches!(
                     &candidate.body.kind,
                     cec_nam::operation::Kind::Transfer

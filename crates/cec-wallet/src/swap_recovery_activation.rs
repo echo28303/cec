@@ -118,6 +118,13 @@ fn install_external(
     package: &InactivePackage,
     runtime: &ExternalActivation,
 ) -> Result<ActivatedExternal> {
+    install_external_records(package, runtime, None)
+}
+fn install_external_records(
+    package: &InactivePackage,
+    runtime: &ExternalActivation,
+    records: Option<&crate::protected_records::SelectedRecordKey>,
+) -> Result<ActivatedExternal> {
     let dependency = selected_dependency(package, runtime)?;
     let selected: crate::swap_owner::ExternalSelection =
         serde_json::from_slice(&runtime.selection).map_err(|_| WalletError::Artifact)?;
@@ -194,8 +201,22 @@ fn install_external(
             .journal()
             .restore(&runtime.directory, &runtime.keyring),
     )?;
-    crate::pndr_owner_restore::write(&runtime.signer_path, package.signer())?;
-    crate::pndr_owner_restore::write(&runtime.selection_path, &runtime.selection)?;
+    let write = |path: &Path, raw: &[u8], cap| -> Result<()> {
+        match records {
+            None => crate::pndr_owner_restore::write(path, raw),
+            Some(records) => {
+                crate::private_authority_store::accept_protected(path, raw, cap, records, |old| {
+                    if old.is_some() {
+                        return Err(std::io::Error::other("SWAP_RECOVERY_COLLISION"));
+                    }
+                    Ok(())
+                })
+                .map_err(|_| WalletError::RecoveryGuarded)
+            }
+        }
+    };
+    write(&runtime.signer_path, package.signer(), 32)?;
+    write(&runtime.selection_path, &runtime.selection, 32768)?;
     let selected_digest: Id = Sha256::digest(&runtime.selection).into();
     require(dependency.selection == selected_digest)?;
     match selected {
@@ -208,8 +229,29 @@ fn install_external(
                 datadir: s.policy.datadir.clone(),
                 port: s.policy.port,
             };
-            Ok(ActivatedExternal::Bitcoin(external(
-                cec_swap_btc::nam::LocalNamAdapter::open_relocated(
+            let process = crate::pndr_owner_backend::bitcoin::s18_current_core_process(
+                &s.policy,
+                records.is_some()
+                    && runtime.selection_path.parent()
+                        == Some(Path::new(
+                            cec_core::pndr_swaps_s18_binding::RESTORED_OWNER_ROOT,
+                        )),
+            )?;
+            let adapter = match process {
+                Some(process) => {
+                    cec_swap_btc::nam::LocalNamAdapter::open_relocated_with_core_process(
+                        rpc,
+                        &signed,
+                        &expected,
+                        &inputs.native_context,
+                        s.policy,
+                        Some(signer),
+                        &runtime.directory,
+                        &runtime.keyring,
+                        process,
+                    )
+                }
+                None => cec_swap_btc::nam::LocalNamAdapter::open_relocated(
                     rpc,
                     &signed,
                     &expected,
@@ -219,7 +261,8 @@ fn install_external(
                     &runtime.directory,
                     &runtime.keyring,
                 ),
-            )?))
+            };
+            Ok(ActivatedExternal::Bitcoin(external(adapter)?))
         }
         crate::swap_owner::ExternalSelection::Evm(s) => {
             let signer = cec_swap_base::transaction::address_for_key(package.signer())
@@ -324,4 +367,52 @@ pub fn activate_native(
         })?;
     require(!first && relocated && report.disk_reopened)?;
     Ok(report)
+}
+
+/// Attach the authenticated external checkpoint to an already recovered native
+/// owner. The caller must hold that owner's real wallet writer and record key;
+/// the original engine still owns FENCE and current native history validation.
+pub(crate) fn attach_selected_external(
+    package: &InactivePackage,
+    runtime: &ExternalActivation,
+    store: &mut crate::wallet_store::WalletStore,
+    records: &crate::protected_records::SelectedRecordKey,
+) -> Result<()> {
+    let snapshot = NativeRecoveryState::from_canonical(
+        package
+            .native_snapshot()
+            .ok_or(WalletError::RecoveryGuarded)?,
+    )?;
+    validate_native_inputs(
+        package
+            .native_snapshot()
+            .ok_or(WalletError::RecoveryGuarded)?,
+        package.inputs(),
+    )?;
+    require(
+        records.root()
+            == std::path::Path::new(cec_core::pndr_swaps_s18_binding::RESTORED_OWNER_ROOT)
+            && runtime.selection_path.parent() == Some(records.root())
+            && snapshot.monitor.is_none()
+            && snapshot.monitor_enrollment.is_none()
+            && snapshot.commands.is_empty(),
+    )?;
+    store.check_swap_recovery_snapshot(&snapshot)?;
+    let receipt = package
+        .validated_receipt()
+        .ok_or(WalletError::RecoveryGuarded)?;
+    require(receipt.preview == *package.summary())?;
+    let external = install_external_records(package, runtime, Some(records))?;
+    drop(external);
+    let relocation = ExternalRecoveryData {
+        schema: "cec-swap-external-relocation-v1".into(),
+        trade: snapshot.trade.id,
+        original: snapshot.external.clone(),
+        current: selected_dependency(package, runtime)?,
+        receipt: receipt.clone(),
+        native_checkpoint: package.summary().native_checkpoint,
+        external_checkpoint: package.summary().journal,
+    };
+    store.activate_swap_recovery(&snapshot, &relocation)?;
+    store.audit_swap_owner()
 }

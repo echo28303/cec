@@ -197,6 +197,18 @@ mod swaps_s08;
 mod swaps_s09;
 #[path = "swaps_s09_resident.rs"]
 mod swaps_s09_resident;
+#[path = "swaps_s18_native.rs"]
+mod swaps_s18;
+#[path = "swaps_s18_dpos.rs"]
+mod swaps_s18_dpos;
+#[path = "swaps_s18_master.rs"]
+mod swaps_s18_master;
+#[path = "swaps_s18_recovered_resident.rs"]
+mod swaps_s18_recovered_resident;
+#[path = "swaps_s18_recovery.rs"]
+mod swaps_s18_recovery;
+#[path = "swaps_s18_retention.rs"]
+mod swaps_s18_retention;
 #[path = "view_s03_native.rs"]
 mod view_s03;
 #[path = "view_s07_native.rs"]
@@ -261,6 +273,7 @@ fn selected_root() -> Check<PathBuf> {
         .chain(cec_core::pndr_swaps_s08_binding::ROOTS)
         .chain(cec_core::pndr_swaps_s07_binding::ROOTS)
         .chain(cec_core::pndr_swaps_s09_binding::ROOTS)
+        .chain(cec_core::pndr_swaps_s18_binding::ROOTS)
         .any(|allowed| root.as_os_str() == std::ffi::OsStr::new(allowed)),
         "EXPLICIT_CANONICAL_NAM_ROOT_REQUIRED",
     )?;
@@ -5510,6 +5523,23 @@ impl Run {
     pub(super) fn swaps_s09_journey(&self) -> bool {
         cec_core::pndr_swaps_s09_binding::is_fixture_root(&self.root)
     }
+    pub(super) fn swaps_s18_journey(&self) -> bool {
+        cec_core::pndr_swaps_s18_binding::is_fixture_root(&self.root)
+    }
+    // These two exact fixtures share normal protected custody and managed IPC.
+    pub(super) fn protected_swaps_journey(&self) -> bool {
+        self.swaps_s09_journey() || self.swaps_s18_journey()
+    }
+    pub(super) fn swap_result_directory(&self, n: usize) -> PathBuf {
+        self.root.join(if n == 1 && self.s18_restored_selected() {
+            "recovery-results"
+        } else {
+            "results"
+        })
+    }
+    pub(super) fn protected_owner_count(&self) -> usize {
+        if self.swaps_s18_journey() { 4 } else { 3 }
+    }
     pub(super) fn swaps_s07_journey(&self) -> bool {
         cec_core::pndr_swaps_s07_binding::is_fixture_root(&self.root)
     }
@@ -5523,6 +5553,7 @@ impl Run {
             || self.swaps_s08_journey()
             || self.swaps_s07_journey()
             || self.swaps_s09_journey()
+            || self.swaps_s18_journey()
     }
     pub(super) fn s06_journey(&self) -> bool {
         cec_core::pndr_dpos_s06_binding::is_fixture_root(&self.root)
@@ -5563,7 +5594,12 @@ impl Run {
             serde_json::from_slice(&read(&root.join("runtime.json"), 65536)?),
             "RUNTIME_INPUT",
         )?;
-        if cec_core::pndr_swaps_s09_binding::is_fixture_root(&root) {
+        if cec_core::pndr_swaps_s18_binding::is_fixture_root(&root) {
+            need(
+                input["schema"] == "cec-swaps-s18-runtime-v1",
+                "S18_RUNTIME_SCHEMA",
+            )?;
+        } else if cec_core::pndr_swaps_s09_binding::is_fixture_root(&root) {
             need(
                 input["schema"] == "cec-swaps-s09-runtime-v1",
                 "S09_RUNTIME_SCHEMA",
@@ -5642,7 +5678,9 @@ impl Run {
             "CURRENT_PROFILE",
         )?;
         let engine = native.join("engine-genesis.json");
-        let load = if cec_core::pndr_swaps_s09_binding::is_fixture_root(&root) {
+        let load = if cec_core::pndr_swaps_s18_binding::is_fixture_root(&root) {
+            ApplicationGenesis::load_swaps_s18_local
+        } else if cec_core::pndr_swaps_s09_binding::is_fixture_root(&root) {
             ApplicationGenesis::load_swaps_s09_local
         } else if cec_core::pndr_swaps_s08_binding::is_fixture_root(&root) {
             ApplicationGenesis::load_swaps_s08_local
@@ -6297,8 +6335,15 @@ impl Run {
         )
     }
     fn owner(&self, n: usize) -> PathBuf {
-        if self.swaps_s09_journey() {
-            return self.root.join("w").join(NAMES[n]).join("account");
+        if self.s18_restored_selected() && n == 1 {
+            return self.s18_restored_owner();
+        }
+        if self.protected_swaps_journey() {
+            return self
+                .root
+                .join("w")
+                .join(swaps_s09_resident::protected_name(n))
+                .join("account");
         }
         #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
         if self.w03_s07_restored_selected(n) {
@@ -6318,7 +6363,11 @@ impl Run {
         self.restored_bob_selected() && n == 1
     }
     fn endpoint(&self, n: usize) -> PathBuf {
-        self.root.join(NAMES[n])
+        self.root.join(if self.swaps_s18_journey() {
+            swaps_s09_resident::protected_name(n)
+        } else {
+            NAMES[n]
+        })
     }
     fn until(&self) -> Check<u64> {
         let origin = u64::from_be_bytes(
@@ -6352,7 +6401,7 @@ impl Run {
             .any(|root| self.root == Path::new(root))
     }
     fn create_owner(&self, n: usize) -> Check {
-        if self.swaps_s09_journey() {
+        if self.protected_swaps_journey() {
             return self.s09_create_owner(n);
         }
         let helper = self.input_helper();
@@ -6422,16 +6471,16 @@ impl Run {
         Ok(())
     }
     fn create(&self) -> Check {
-        for n in 0..3 {
+        for n in 0..self.protected_owner_count() {
             self.create_owner(n)?;
         }
         save(
             &self.root.join("create-result.json"),
-            &json!({"status":"PASS","owners":3,"authenticated_genesis":true}),
+            &json!({"status":"PASS","owners":self.protected_owner_count(),"authenticated_genesis":true}),
         )
     }
     fn card(&self, n: usize, change: bool) -> Check<(String, Vec<u8>)> {
-        if self.swaps_s09_journey() {
+        if self.protected_swaps_journey() {
             return self.s09_card(n, change);
         }
         let root = if self.public_contacts_selected() {
@@ -6451,7 +6500,7 @@ impl Run {
         Ok((hex::encode(&raw[11..43]), raw))
     }
     fn settings_value(&self, n: usize, change: bool, setup_mode: bool) -> Check<Value> {
-        if self.swaps_s09_journey() {
+        if self.protected_swaps_journey() {
             return self.s09_settings_value(n, change, setup_mode);
         }
         #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
@@ -6509,6 +6558,7 @@ impl Run {
             || self.swaps_s08_journey()
             || self.swaps_s07_journey()
             || self.swaps_s09_journey()
+            || self.swaps_s18_journey()
         {
             return false;
         }
@@ -6519,7 +6569,7 @@ impl Run {
         self.recovery_journey() && !self.root.join("recovery-save-kit-authorized.json").exists()
     }
     fn protect_owner(&self, n: usize) -> Check {
-        if self.swaps_s09_journey() {
+        if self.protected_swaps_journey() {
             return self.s09_protect_owner(n);
         }
         need(
@@ -6645,22 +6695,25 @@ impl Run {
         Ok(())
     }
     fn protect(&self) -> Check {
-        for n in 0..3 {
+        for n in 0..self.protected_owner_count() {
             self.protect_owner(n)?;
         }
         if self.recovery_kit_deferred() {
             save(
                 &self.root.join("recovery-protection-ready.json"),
-                &json!({"status":"PASS","owners":3,"receiving_protection":true,"kit_exported":false}),
+                &json!({"status":"PASS","owners":self.protected_owner_count(),"receiving_protection":true,"kit_exported":false}),
             )
         } else {
             save(
                 &self.root.join("setup-result.json"),
-                &json!({"status":"PASS","owners":3,"actual_two_copy_protection":true,"saved_kit_checked":true}),
+                &json!({"status":"PASS","owners":self.protected_owner_count(),"actual_two_copy_protection":true,"saved_kit_checked":true}),
             )
         }
     }
     pub(super) fn config(&self, n: usize, target: u64, change: bool) -> Check<Value> {
+        if self.s18_restored_selected() && n == 1 {
+            return self.s18_restored_config(target, change);
+        }
         #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
         if self.w03_s07_restored_selected(n) {
             return self.w03_s07_restored_config(n, target, change);
@@ -6707,7 +6760,9 @@ impl Run {
             need(
                 self.input["proof_timeout_seconds"].as_u64() == Some(1800)
                     && self.input["native_ready_parent_seconds"].as_u64()
-                        == Some(if self.swaps_s09_journey() {
+                        == Some(if self.swaps_s18_journey() {
+                            28800
+                        } else if self.swaps_s09_journey() {
                             21600
                         } else {
                             7200
@@ -6757,7 +6812,7 @@ impl Run {
             "engine_genesis":pin(&self.engine)?,"profile_directory":self.native.join("profile"),"history_helper":self.role("helper")?,"history_blocks":self.root.join("history"),"public_pages":owner.join("public-pages"),"contact_history_worker":self.role("contact")?,"seal_worker":self.role("seal")?,
             "services":self.settings_value(n,change,false)?,"release":{"mode":"local","authorization":pin(&self.native.join("pndr-local-authorization.json"))?,"api_address":self.manifest["validators"][if self.s06_journey() {1} else {n}]["api_address"],"maximum_response_bytes":65536,"timeout_ms":30000},
             "requests":null,"swap_claim_continuation":swap_claim_continuation,"swap_fund_continuation":swap_fund_continuation,"swap_external":if (self.s05_journey() || self.swaps_s06_journey() || self.swaps_s08_journey() || self.swaps_s07_journey()) && self.owner(n).join("swap-external-selection.json").exists(){Some(pin(&self.owner(n).join("swap-external-selection.json"))?)}else{None},"escrow_worker":if self.swaps_journey(){Some(self.role("escrow")?)}else{None},"startup_timeout_seconds":if self.monetary_journey(){1800}else{180},"proof_timeout_seconds":proof_timeout_seconds,"seal_timeout_ms":30000,"history_target":target});
-        if self.swaps_s09_journey() {
+        if self.protected_swaps_journey() {
             self.s09_adjust_config(n, &mut config)?;
         }
         Ok(config)
@@ -6851,7 +6906,10 @@ impl Run {
         )
     }
     fn published_until(&self, n: usize, config: &Value, parent: Option<Instant>) -> Check<Owner> {
-        if self.swaps_s09_journey() {
+        if self.s18_restored_selected() && n == 1 {
+            return self.s18_restored_published(config, parent);
+        }
+        if self.protected_swaps_journey() {
             return self.s09_published(n, config, parent);
         }
         let services = self.services(config)?;
@@ -7088,7 +7146,7 @@ impl Run {
         unused_capture_label(&self.root, base)
     }
     fn contacts(&self) -> Check {
-        if self.swaps_s09_journey() {
+        if self.protected_swaps_journey() {
             return self.s09_contacts();
         }
         for n in 0..3 {
@@ -7924,7 +7982,7 @@ impl Run {
         self.snapshot(n, target, snapshot_label)
     }
     fn observe_actor(&self, n: usize, target: u64, actor_label: &str) -> Check {
-        if self.swaps_s09_journey() {
+        if self.protected_swaps_journey() {
             return self.s09_observe_actor(n, target, actor_label);
         }
         // Current S08/S09 history reconciliation can finish multiple durable
@@ -8021,6 +8079,18 @@ impl Run {
         self.snapshot_with_owner(n, target, label, &mut owner)
     }
     fn snapshot_with_owner(&self, n: usize, target: u64, label: &str, owner: &mut Owner) -> Check {
+        save(
+            &self.root.join(format!("{label}-snapshot.json")),
+            &self.snapshot_value_with_owner(n, target, label, owner)?,
+        )
+    }
+    fn snapshot_value_with_owner(
+        &self,
+        n: usize,
+        target: u64,
+        label: &str,
+        owner: &mut Owner,
+    ) -> Check<Value> {
         need(
             owner.view.height() == target,
             "CURRENT_AUTHENTICATED_HEIGHT",
@@ -8154,9 +8224,8 @@ impl Run {
             }
             rows.push(json!({"origin":hex::encode(note.origin),"index":note.output_index,"position":note.position,"commitment":hex::encode(note.commitment),"nullifier":hex::encode(note.nullifier),"asset":hex::encode(opening.asset),"amount":opening.amount.to_string(),"internal":note.internal,"spent":spent,"locked":locked,"eligible":eligible}));
         }
-        save(
-            &self.root.join(format!("{label}-snapshot.json")),
-            &json!({"height":target,"owner":NAMES[n],"private_generation":owner.wallet.store.generation(),"state_hash":hex::encode(owner.view.state_hash()),"tree_root":hex::encode(owner.view.root()),"tree_size":owner.view.tree_size(),"payment_count":owner.view.payment_count(),"balances":balances.iter().map(|(a,n)|(a,n.to_string())).collect::<std::collections::BTreeMap<_,_>>(),"fee_holding":ck(owner.view.collected_fees(),"CONSERVed_FEES")?.to_string(),"supplies":supplies,"genesis_preservation":genesis_preservation,"completed_import_revisits_unchanged":completed_import_revisits,"notes":rows}),
+        Ok(
+            json!({"height":target,"owner":NAMES[n],"private_generation":owner.wallet.store.generation(),"state_hash":hex::encode(owner.view.state_hash()),"tree_root":hex::encode(owner.view.root()),"tree_size":owner.view.tree_size(),"payment_count":owner.view.payment_count(),"balances":balances.iter().map(|(a,n)|(a,n.to_string())).collect::<std::collections::BTreeMap<_,_>>(),"fee_holding":ck(owner.view.collected_fees(),"CONSERVed_FEES")?.to_string(),"supplies":supplies,"genesis_preservation":genesis_preservation,"completed_import_revisits_unchanged":completed_import_revisits,"notes":rows}),
         )
     }
     fn initial(&self) -> Check {
@@ -10781,6 +10850,7 @@ fn native_ready_bwrap_root(root: &Path) -> bool {
         || cec_core::pndr_swaps_s08_binding::is_fixture_root(root)
         || cec_core::pndr_swaps_s07_binding::is_fixture_root(root)
         || cec_core::pndr_swaps_s09_binding::is_fixture_root(root)
+        || cec_core::pndr_swaps_s18_binding::is_fixture_root(root)
 }
 
 fn native_ready_repeats(root: &Path) -> bool {
@@ -10791,9 +10861,13 @@ fn native_ready_repeats(root: &Path) -> bool {
         || cec_core::pndr_swaps_s08_binding::is_fixture_root(root)
         || cec_core::pndr_swaps_s07_binding::is_fixture_root(root)
         || cec_core::pndr_swaps_s09_binding::is_fixture_root(root)
+        || cec_core::pndr_swaps_s18_binding::is_fixture_root(root)
 }
 
 fn native_ready_maximum_parent_ns(root: Option<&std::ffi::OsStr>) -> u128 {
+    if root.is_some_and(|root| cec_core::pndr_swaps_s18_binding::is_fixture_root(Path::new(root))) {
+        return 28_800_000_000_000;
+    }
     if root.is_some_and(|root| cec_core::pndr_swaps_s09_binding::is_fixture_root(Path::new(root))) {
         return 21_600_000_000_000;
     }
@@ -10849,6 +10923,78 @@ fn native_ready_w03_loss_parent(marker: &Value, now: u128, end: u128, phase: u12
         && limit
             .checked_sub(600_000_000_000)
             .is_some_and(|admission| phase <= admission)
+}
+
+// Only S18's exact source-denied saved-material view may hide this host PID.
+// The inherited same-UID socket and nonce/sequence exchange schedule existing
+// native work; this branch supplies no signing, release or continuation grant.
+fn native_ready_swaps_s18_private_pid_scope(
+    root: &Path,
+    offline: bool,
+    launcher: Option<&std::ffi::OsStr>,
+    peer_pid: libc::pid_t,
+    peer_uid: libc::uid_t,
+    own_uid: libc::uid_t,
+    declared: Option<libc::pid_t>,
+) -> bool {
+    cec_core::pndr_swaps_s18_binding::is_fixture_root(root)
+        && offline
+        && launcher == Some(std::ffi::OsStr::new("bwrap-private-pid"))
+        && peer_pid == 0
+        && peer_uid == own_uid
+        && declared.is_some_and(|pid| pid > 1)
+}
+
+fn native_ready_swaps_s18_loss_parent(
+    marker: &Value,
+    parent: &Value,
+    parent_sha256: &str,
+    boot: &str,
+    now: u128,
+    end: u128,
+    phase: u128,
+) -> bool {
+    let exact = cec_core::cj::exact_fields(
+        marker,
+        &[
+            "schema",
+            "root",
+            "restored_owner",
+            "original_owner_processes_stopped",
+            "original_private_sources_excluded",
+            "original_deadline",
+            "controller_parent_sha256",
+        ],
+    )
+    .is_ok();
+    let number = |name: &str| parent[name].as_u64().map(u128::from);
+    let (Some(start), Some(deadline), Some(work)) = (
+        number("started_monotonic_ns"),
+        number("deadline_monotonic_ns"),
+        number("work_deadline_monotonic_ns"),
+    ) else {
+        return false;
+    };
+    exact
+        && marker["schema"] == "cec-swaps-s18-device-loss-v1"
+        && marker["root"] == cec_core::pndr_swaps_s18_binding::RUN_ROOT
+        && marker["restored_owner"] == cec_core::pndr_swaps_s18_binding::RESTORED_OWNER_ROOT
+        && marker["original_owner_processes_stopped"] == true
+        && marker["original_private_sources_excluded"] == true
+        && marker["original_deadline"] == *parent
+        && marker["controller_parent_sha256"] == parent_sha256
+        && parent["schema"] == "cec-swaps-s18-parent-v1"
+        && parent["boot_id"] == boot
+        && parent["budget_seconds"] == 28800
+        && parent["cleanup_reserve_seconds"] == 1800
+        && parent["funded_journeys_max"] == 1
+        && parent["maximum_handovers"] == 50
+        && start.checked_add(28_800_000_000_000) == Some(deadline)
+        && deadline.checked_sub(1_800_000_000_000) == Some(work)
+        && start <= now
+        && now < end
+        && end <= phase
+        && phase <= work
 }
 
 // Bubblewrap retains one monitor between the socketpair creator and this owner.
@@ -12323,10 +12469,20 @@ fn native_ready_owned_supervisor(
             && peer_pid == 0
             && peer_uid == unsafe { libc::geteuid() }
             && declared.is_some_and(|pid| pid > 1);
+        let swaps_s18 = native_ready_swaps_s18_private_pid_scope(
+            &root,
+            offline.is_file(),
+            launcher.as_deref(),
+            peer_pid,
+            peer_uid,
+            unsafe { libc::geteuid() },
+            declared,
+        );
         if operational && !swaps_s08 {
             return Ok(false);
         }
         if !swaps_s08
+            && !swaps_s18
             && !native_ready_w03_private_pid_scope(
                 &root,
                 offline.is_file(),
@@ -12342,10 +12498,17 @@ fn native_ready_owned_supervisor(
         // Read the actual owner-private marker through the checked no-symlink
         // reader. It supplies only the original experiment bound and loss fact.
         let marker_bytes = read(&offline, 262144)?;
-        let marker: Value = ck(
-            serde_json::from_slice(&marker_bytes),
-            "NATIVE_READY_W03_LOSS_MARKER",
-        )?;
+        let marker: Value = if swaps_s18 {
+            ck(
+                cec_core::cj::parse_unique(&marker_bytes, 262144),
+                "S18_NATIVE_READY_LOSS_MARKER",
+            )?
+        } else {
+            ck(
+                serde_json::from_slice(&marker_bytes),
+                "NATIVE_READY_W03_LOSS_MARKER",
+            )?
+        };
         let number = |name: &str| -> Check<u128> {
             std::env::var(name)
                 .map_err(|_| "NATIVE_READY_W03_PARENT".to_owned())?
@@ -12362,6 +12525,42 @@ fn native_ready_owned_supervisor(
         let now = clock.tv_sec as u128 * 1_000_000_000 + clock.tv_nsec as u128;
         let end = number("CEC_NAM_NATIVE_READY_DEADLINE_NS")?;
         let phase = number("CEC_NAM_PHASE_DEADLINE_NS")?;
+        if swaps_s18 {
+            let selected = std::env::var("CEC_SWAPS_S18_NATIVE_READY_PARENT_SHA256")
+                .map_err(|_| "S18_NATIVE_READY_INDEPENDENT_PARENT_PIN")?;
+            let digest = hash(&selected)?;
+            need(
+                hex::encode(digest) == selected,
+                "S18_NATIVE_READY_CANONICAL_PARENT_PIN",
+            )?;
+            let raw = read(&root.join("controller-parent.json"), 262144)?;
+            need(
+                <Id>::from(Sha256::digest(&raw)) == digest,
+                "S18_NATIVE_READY_ORIGINAL_PARENT_SHA256",
+            )?;
+            let parent = ck(
+                cec_core::cj::parse_unique(&raw, 262144),
+                "S18_NATIVE_READY_ORIGINAL_PARENT",
+            )?;
+            let boot = ck(
+                std::fs::read_to_string("/proc/sys/kernel/random/boot_id"),
+                "S18_NATIVE_READY_BOOT",
+            )?;
+            // Validate here as well as at the following channel construction;
+            // no hidden-PID branch can accept a missing/malformed nonce.
+            native_ready_nonce(
+                &std::env::var("CEC_NAM_NATIVE_READY_NONCE").map_err(|_| "NATIVE_READY_NONCE")?,
+            )?;
+            return Ok(native_ready_swaps_s18_loss_parent(
+                &marker,
+                &parent,
+                &selected,
+                boot.trim(),
+                now,
+                end,
+                phase,
+            ));
+        }
         if swaps_s08 {
             if operational {
                 let selected = ck(
@@ -12729,9 +12928,11 @@ fn native_ready_handoff() -> Check<Option<(Instant, NativeReadyHook)>> {
         .is_some_and(|root| native_ready_repeats(Path::new(&root)));
     // S09 keeps one resident owner across its selected financial commands.
     // Six readiness messages remain bound to this channel and original parent.
-    let maximum_requests = if std::env::var_os("CEC_NAM_PAYMENTS_ROOT")
-        .is_some_and(|root| cec_core::pndr_swaps_s09_binding::is_fixture_root(Path::new(&root)))
-    {
+    let maximum_requests = if std::env::var_os("CEC_NAM_PAYMENTS_ROOT").is_some_and(|root| {
+        let root = Path::new(&root);
+        cec_core::pndr_swaps_s09_binding::is_fixture_root(root)
+            || cec_core::pndr_swaps_s18_binding::is_fixture_root(root)
+    }) {
         6
     } else if repeats {
         3
@@ -12976,6 +13177,7 @@ fn native_ready_root_scope_and_prospective_parent() {
     .chain(cec_core::pndr_swaps_s08_binding::ROOTS)
     .chain(cec_core::pndr_swaps_s07_binding::ROOTS)
     .chain(cec_core::pndr_swaps_s09_binding::ROOTS)
+    .chain(cec_core::pndr_swaps_s18_binding::ROOTS)
     {
         assert!(native_ready_repeats(Path::new(root)));
         assert!(!native_ready_repeats(Path::new(&format!("{root}/other"))));
@@ -12999,11 +13201,14 @@ fn native_ready_root_scope_and_prospective_parent() {
     .chain(cec_core::pndr_swaps_s08_binding::ROOTS)
     .chain(cec_core::pndr_swaps_s07_binding::ROOTS)
     .chain(cec_core::pndr_swaps_s09_binding::ROOTS)
+    .chain(cec_core::pndr_swaps_s18_binding::ROOTS)
     {
         assert!(native_ready_bwrap_root(Path::new(root)));
         assert_eq!(
             native_ready_maximum_parent_ns(Some(std::ffi::OsStr::new(root))),
-            if cec_core::pndr_swaps_s09_binding::is_fixture_root(Path::new(root)) {
+            if cec_core::pndr_swaps_s18_binding::is_fixture_root(Path::new(root)) {
+                28_800_000_000_000
+            } else if cec_core::pndr_swaps_s09_binding::is_fixture_root(Path::new(root)) {
                 21_600_000_000_000
             } else {
                 7_200_000_000_000
@@ -13075,6 +13280,149 @@ fn native_ready_w03_private_pid_contract() {
     ] {
         assert!(native_ready_nonce(&nonce).is_err());
     }
+}
+
+#[test]
+fn native_ready_swaps_s18_private_pid_original_parent_contract() {
+    let root = Path::new(cec_core::pndr_swaps_s18_binding::RUN_ROOT);
+    let launcher = Some(std::ffi::OsStr::new("bwrap-private-pid"));
+    let scope = |root: &Path, offline, launcher, peer, uid, declared| {
+        native_ready_swaps_s18_private_pid_scope(root, offline, launcher, peer, uid, 1234, declared)
+    };
+    assert!(scope(root, true, launcher, 0, 1234, Some(500)));
+    for denied in [
+        root.join("."),
+        root.join("other"),
+        PathBuf::from(cec_core::pndr_swaps_s09_binding::RUN_ROOT),
+    ] {
+        assert!(!scope(&denied, true, launcher, 0, 1234, Some(500)));
+    }
+    assert!(!scope(root, false, launcher, 0, 1234, Some(500)));
+    assert!(!scope(
+        root,
+        true,
+        Some(std::ffi::OsStr::new("bwrap")),
+        0,
+        1234,
+        Some(500)
+    ));
+    assert!(!scope(root, true, launcher, 500, 1234, Some(500)));
+    assert!(!scope(root, true, launcher, 0, 4321, Some(500)));
+    assert!(!scope(root, true, launcher, 0, 1234, Some(1)));
+    let start = 100_000_000_000u64;
+    let parent = json!({"schema":"cec-swaps-s18-parent-v1","started_monotonic_ns":start,
+        "deadline_monotonic_ns":start+28_800_000_000_000,"work_deadline_monotonic_ns":start+27_000_000_000_000,
+        "budget_seconds":28800,"cleanup_reserve_seconds":1800,"funded_journeys_max":1,"maximum_handovers":50,"boot_id":"current-boot"});
+    let digest = "ab".repeat(32);
+    let marker = json!({"schema":"cec-swaps-s18-device-loss-v1","root":root,
+        "restored_owner":cec_core::pndr_swaps_s18_binding::RESTORED_OWNER_ROOT,
+        "original_owner_processes_stopped":true,"original_private_sources_excluded":true,
+        "original_deadline":parent,"controller_parent_sha256":digest});
+    let valid = |marker: &Value, parent: &Value, now, end, phase| {
+        native_ready_swaps_s18_loss_parent(marker, parent, &digest, "current-boot", now, end, phase)
+    };
+    assert!(valid(
+        &marker,
+        &parent,
+        start as u128 + 1,
+        start as u128 + 100,
+        start as u128 + 200
+    ));
+    for field in [
+        "schema",
+        "root",
+        "restored_owner",
+        "original_owner_processes_stopped",
+        "original_private_sources_excluded",
+        "original_deadline",
+        "controller_parent_sha256",
+    ] {
+        let mut bad = marker.clone();
+        bad[field] = Value::Null;
+        assert!(!valid(
+            &bad,
+            &parent,
+            start as u128 + 1,
+            start as u128 + 100,
+            start as u128 + 200
+        ));
+    }
+    for field in [
+        "boot_id",
+        "budget_seconds",
+        "cleanup_reserve_seconds",
+        "work_deadline_monotonic_ns",
+        "deadline_monotonic_ns",
+        "funded_journeys_max",
+        "maximum_handovers",
+    ] {
+        let mut bad_parent = parent.clone();
+        bad_parent[field] = Value::Null;
+        let mut bad_marker = marker.clone();
+        bad_marker["original_deadline"] = bad_parent.clone();
+        assert!(!valid(
+            &bad_marker,
+            &bad_parent,
+            start as u128 + 1,
+            start as u128 + 100,
+            start as u128 + 200
+        ));
+    }
+    for (now, end, phase) in [
+        (start as u128 - 1, start as u128 + 100, start as u128 + 200),
+        (
+            start as u128 + 100,
+            start as u128 + 100,
+            start as u128 + 200,
+        ),
+        (start as u128 + 1, start as u128 + 201, start as u128 + 200),
+        (
+            start as u128 + 1,
+            start as u128 + 100,
+            start as u128 + 27_000_000_000_001,
+        ),
+    ] {
+        assert!(!valid(&marker, &parent, now, end, phase));
+    }
+}
+
+#[test]
+#[ignore = "parent-owned disposable exact-S18 private-PID socketpair probe; no wallet or services"]
+fn inherited_swaps_s18_private_pid_handoff_probe() {
+    let expected = std::env::var("CEC_NAM_NATIVE_READY_EXPECT").expect("probe expectation");
+    let fd: i32 = std::env::var("CEC_NAM_NATIVE_READY_FD")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let channel = native_ready_handoff();
+    if let Some(class) = expected.strip_prefix("refused:") {
+        match channel {
+            Err(actual) => assert_eq!(actual, class),
+            Ok(_) => panic!("probe must refuse"),
+        }
+        return;
+    }
+    let (_, ready) = channel
+        .expect("valid inherited original parent")
+        .expect("required channel");
+    assert_eq!(
+        std::env::var("CEC_NAM_NATIVE_READY_LAUNCHER").unwrap(),
+        "bwrap-private-pid"
+    );
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    assert!(
+        flags >= 0 && flags & libc::FD_CLOEXEC != 0,
+        "no helper inheritance"
+    );
+    if expected == "error" {
+        assert!(ready().is_err());
+        return;
+    }
+    assert_eq!(expected, "go-six");
+    for _ in 0..6 {
+        assert!(ready().is_ok(), "same original parent, nonce and sequence");
+    }
+    assert!(ready().is_err(), "seventh scheduling attempt forbidden");
 }
 #[test]
 fn native_ready_w03_original_parent_contract() {

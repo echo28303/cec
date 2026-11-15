@@ -6,6 +6,7 @@ use super::*;
 mod w03_staged;
 
 const TAG: &[u8] = b"PNDRCURRENTD\x01";
+const SWAPS_S18_TAG: &[u8] = b"PNDRSWAPS18D\x01";
 const EXACT_COMPLETION_TAG: &[u8] = b"PNDRCURRENTLATE\x01";
 
 // This owner-local command opens one already configured provider. The plan
@@ -208,9 +209,9 @@ pub(super) fn chunk_bytes(_cap: w::Capacity) -> usize {
 pub(super) fn j5(work: &Path) -> bool {
     l::current_local_root(work).is_some_and(|root| {
         if l::is_current_local_owner_root(&root) {
-            return ["p/send", "q/send", "r/send"]
+            return l::current_owner_names(&root)
                 .iter()
-                .any(|name| work == root.join(name))
+                .any(|name| work == root.join(name).join("send"))
                 || (root == Path::new(l::PRIVATE_NAM_S09) && work == root.join("recovery/q/send"));
         }
         ["p/send", "q/send"].iter().any(|name| {
@@ -284,7 +285,7 @@ pub(super) fn upload_only(sender: &Path, recipient: &Path) -> bool {
         {
             return true;
         }
-        ["p", "q", "r"].iter().any(|name| {
+        l::current_owner_names(&root).iter().any(|name| {
             (sender == root.join(name).join("send") && recipient == root.join(name).join("recv"))
                 || (s30::is_root(&root)
                     && sender == root.join("recovery").join(name).join("send")
@@ -677,15 +678,21 @@ struct Plan {
 }
 impl Plan {
     fn parse(raw: &[u8]) -> Result<Self> {
+        Self::parse_selected(raw, false)
+    }
+    fn parse_selected(raw: &[u8], swaps_s18: bool) -> Result<Self> {
         let mut r = l::Cursor::new(raw);
-        r.tag(TAG)?;
+        r.tag(if swaps_s18 { SWAPS_S18_TAG } else { TAG })?;
         l::need(r.byte()? == 1)?;
         let root = r.path()?;
+        l::need(l::is_swaps_s18_root(&root) == swaps_s18)?;
         let clock = r.path()?;
         let worker = PathBuf::from(std::str::from_utf8(r.blob(1000)?).map_err(|_| Error::Invalid)?);
         let worker_hash = r.array()?;
         let mut owners = Vec::new();
-        let owner_count = if l::is_dpos_original_operator_root(&root) {
+        let owner_count = if swaps_s18 {
+            4
+        } else if l::is_dpos_original_operator_root(&root) {
             1
         } else {
             3
@@ -699,8 +706,8 @@ impl Plan {
             });
         }
         r.end()?;
-        if l::is_dpos_s06_root(&root) {
-            for (owner, name) in owners.iter().zip(["p", "q", "r"]) {
+        if l::is_dpos_s06_root(&root) || swaps_s18 {
+            for (owner, name) in owners.iter().zip(l::current_owner_names(&root)) {
                 let base = root.join("w").join(name);
                 l::need(
                     owner.original == base.join("original")
@@ -844,7 +851,7 @@ pub(super) fn i5_recovery_inputs(driver: &Driver) -> Result<Option<[PathBuf; 3]>
             && driver.recipient.pair.capacity == w::Capacity::DposI5LocalV1,
     )?;
     let raw = l::read(&root.join("provider-setup-plan"), 16384)?;
-    let plan = Plan::parse(&raw)?;
+    let plan = Plan::parse_selected(&raw, l::is_swaps_s18_root(root))?;
     let owner = &plan.owners[selected.map_or(2, |(index, _, _, _)| index)];
     let inputs =
         root.join(selected.map_or("recovery/r/original-inputs", |(_, _, _, inputs)| inputs));
@@ -982,7 +989,8 @@ impl Providers {
         };
         let executable = std::env::current_exe().map_err(|_| Error::StorageUnavailable)?;
         for domain in 0..2 {
-            let mut request = TAG.to_vec();
+            let swaps_s18 = l::is_swaps_s18_root(root);
+            let mut request = if swaps_s18 { SWAPS_S18_TAG } else { TAG }.to_vec();
             request.push(2);
             path_blob(&mut request, root)?;
             path_blob(&mut request, clock)?;
@@ -1005,7 +1013,11 @@ impl Providers {
                     .map_err(|_| Error::StorageUnavailable)
             };
             let child = Command::new(&executable)
-                .arg("--local-current")
+                .arg(if swaps_s18 {
+                    "--swaps-s18-current"
+                } else {
+                    "--local-current"
+                })
                 .arg(&plan)
                 .env_clear()
                 .stdin(Stdio::null())
@@ -1086,8 +1098,9 @@ impl Drop for Providers {
     }
 }
 fn provider(raw: &[u8]) -> Result<()> {
+    let swaps_s18 = raw.starts_with(SWAPS_S18_TAG);
     let mut r = l::Cursor::new(raw);
-    r.tag(TAG)?;
+    r.tag(if swaps_s18 { SWAPS_S18_TAG } else { TAG })?;
     l::need(r.byte()? == 2)?;
     let root = r.path()?;
     let clock = r.path()?;
@@ -1095,7 +1108,8 @@ fn provider(raw: &[u8]) -> Result<()> {
     l::need(
         l::current_local_root(&root).as_ref() == Some(&root)
             && clock == root.join("clock")
-            && domain < 2,
+            && domain < 2
+            && l::is_swaps_s18_root(&root) == swaps_s18,
     )?;
     let mut names: Vec<&str> = if w03_staged::is_root(&root) {
         let mut names = if domain == 0 {
@@ -1128,6 +1142,13 @@ fn provider(raw: &[u8]) -> Result<()> {
     } else {
         vec!["p/sb", "p/rb", "q/sb", "q/rb", "r/sb"]
     };
+    if swaps_s18 {
+        names.extend(if domain == 0 {
+            ["validator3/sa", "validator3/ra"]
+        } else {
+            ["validator3/sb", "validator3/rb"]
+        });
+    }
     if root == Path::new(l::PRIVATE_NAM_S09)
         && root.join("q/original-replacement-bootstrap").exists()
     {
@@ -1615,8 +1636,11 @@ pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
                 );
                 (receive, change, Some(origin))
             } else {
-                let plan = Plan::parse(&l::read(&run.join("provider-setup-plan"), 16384)?)?;
-                let owner = ["p", "q", "r"]
+                let plan = Plan::parse_selected(
+                    &l::read(&run.join("provider-setup-plan"), 16384)?,
+                    l::is_swaps_s18_root(&run),
+                )?;
+                let owner = l::current_owner_names(&run)
                     .iter()
                     .position(|name| driver.sender.work == run.join(name).join("send"))
                     .ok_or(Error::Denied)?;
@@ -1982,7 +2006,7 @@ pub(super) fn renewal_audit(root: &Path) -> Result<()> {
     let mut grants = 0u64;
     let mut sets = 0u64;
     let mut matching = 0u64;
-    for role in ["p", "q", "r"] {
+    for role in l::current_owner_names(root) {
         let endpoint = root.join(role);
         let raw = l::read(&endpoint.join("original-recovery-kit"), 16384)?;
         let mut cursor = l::Cursor::new(&raw);
@@ -2097,6 +2121,10 @@ fn startup<T>(stage: &'static str, action: impl FnOnce() -> Result<T>) -> Result
 }
 pub(super) fn run(raw: &[u8]) -> Result<()> {
     startup("SETUP_OR_SERVE", || run_at(raw))
+}
+pub(super) fn run_swaps_s18(raw: &[u8]) -> Result<()> {
+    l::need(raw.starts_with(SWAPS_S18_TAG))?;
+    startup("SWAPS_S18_SETUP_OR_SERVE", || run_at_selected(raw, true))
 }
 fn run_offline_sender(plan: &Plan) -> Result<()> {
     l::need(
@@ -2465,17 +2493,58 @@ fn protect_third_own_keys(
     Ok(())
 }
 
+/// The S18 master Catalog uses Bob's actual original archive services. These
+/// are the already signed right-1 capabilities selected by normal namespace
+/// provisioning, not a new grant or a replacement policy. NativeCatalog enroll
+/// reauthenticates them through each provider's normal Catalog authority API.
+fn export_swaps_s18_catalog_providers(root: &Path, bob: &Driver) -> Result<()> {
+    l::need(
+        l::is_swaps_s18_root(root)
+            && bob.sender.work == root.join("q/send")
+            && bob.sender.pair.capacity == w::Capacity::DposI5LocalV1,
+    )?;
+    let mut providers = Zeroizing::new(b"PNDRW09CATS\x01".to_vec());
+    for (service, role) in bob.sender.services.iter().zip(["sa", "sb"]) {
+        let pin = service.catalog.pin();
+        let capability = service
+            .puts
+            .iter()
+            .find(|capability| capability.grant().right == 1)
+            .ok_or(Error::Denied)?;
+        let grant = capability.grant();
+        l::need(
+            service.endpoint == root.join("q").join(role).join("m.sock")
+                && pin.network().as_slice() == &bob.sender.pair.original[..32]
+                && grant.capacity == bob.sender.pair.capacity
+                && grant.namespace == *service.catalog.namespace()
+                && capability.bytes().len() <= 492,
+        )?;
+        providers.extend(pin.service());
+        providers.extend(pin.public_key());
+        providers.extend(pin.network());
+        providers.extend((capability.bytes().len() as u16).to_be_bytes());
+        providers.extend(capability.bytes());
+    }
+    let inputs = root.join("recovery-inputs");
+    s26::directory(&inputs)?;
+    s26::stable(&inputs.join("catalog-provider-enrollment"), &providers)
+}
+
 fn run_at(raw: &[u8]) -> Result<()> {
-    if raw.starts_with(w03_staged::TAG) || raw.starts_with(w03_staged::S08_TAG) {
+    run_at_selected(raw, false)
+}
+fn run_at_selected(raw: &[u8], swaps_s18: bool) -> Result<()> {
+    l::need(raw.starts_with(SWAPS_S18_TAG) == swaps_s18)?;
+    if !swaps_s18 && (raw.starts_with(w03_staged::TAG) || raw.starts_with(w03_staged::S08_TAG)) {
         return w03_staged::run(raw);
     }
-    if raw.get(TAG.len()) == Some(&3) {
+    if !swaps_s18 && raw.get(TAG.len()) == Some(&3) {
         return startup("HEALTHY_OWNER", || run_healthy_nam_owner(raw));
     }
     if raw.get(TAG.len()) == Some(&2) {
         return startup("PROVIDER_CHILD", || provider(raw));
     }
-    let plan = startup("PLAN", || Plan::parse(raw))?;
+    let plan = startup("PLAN", || Plan::parse_selected(raw, swaps_s18))?;
     if l::is_dpos_original_operator_root(&plan.root) {
         return run_original_operator(raw, &plan);
     }
@@ -2524,7 +2593,11 @@ fn run_at(raw: &[u8]) -> Result<()> {
     let p_root = plan.root.join("p");
     let q_root = plan.root.join("q");
     let r_root = plan.root.join("r");
-    for root in [&p_root, &q_root, &r_root] {
+    let validator_root = plan.root.join("validator3");
+    for root in [&p_root, &q_root, &r_root]
+        .into_iter()
+        .chain(swaps_s18.then_some(&validator_root))
+    {
         s26::directory(root)?;
         let mut pin = Vec::new();
         path_blob(&mut pin, &plan.worker)?;
@@ -2547,11 +2620,24 @@ fn run_at(raw: &[u8]) -> Result<()> {
     if nam {
         roots.extend([r_root.join("ra"), r_root.join("rb")]);
     }
-    let sessions = [
+    if swaps_s18 {
+        roots.extend([
+            validator_root.join("sa"),
+            validator_root.join("sb"),
+            validator_root.join("ra"),
+            validator_root.join("rb"),
+        ]);
+    }
+    let mut sessions = vec![
         *s26::retained_random(&plan.root.join("session-a"))?,
         *s26::retained_random(&plan.root.join("session-b"))?,
         *s26::retained_random(&plan.root.join("session-c"))?,
     ];
+    if swaps_s18 {
+        sessions.push(*s26::retained_random(
+            &plan.root.join("session-validator3"),
+        )?);
+    }
     let domain = |index: usize, session: usize, delivery: bool| {
         let stage = [
             "DOMAIN_P_SA",
@@ -2566,6 +2652,10 @@ fn run_at(raw: &[u8]) -> Result<()> {
             "DOMAIN_R_SB",
             "DOMAIN_R_RA",
             "DOMAIN_R_RB",
+            "DOMAIN_VALIDATOR3_SA",
+            "DOMAIN_VALIDATOR3_SB",
+            "DOMAIN_VALIDATOR3_RA",
+            "DOMAIN_VALIDATOR3_RB",
         ][index];
         startup(stage, || {
             s26::domain(
@@ -2585,6 +2675,10 @@ fn run_at(raw: &[u8]) -> Result<()> {
         domain(7, 1, true)?;
         domain(10, 2, true)?;
         domain(11, 2, true)?;
+        if swaps_s18 {
+            domain(14, 3, true)?;
+            domain(15, 3, true)?;
+        }
     }
     // Each sender's archive pair is fixed for its entire wallet lifetime.
     let mut a = startup("ASSEMBLE_P", || {
@@ -2683,8 +2777,32 @@ fn run_at(raw: &[u8]) -> Result<()> {
             domains,
         )
     })?;
+    let mut d = if swaps_s18 {
+        Some(startup("ASSEMBLE_VALIDATOR3", || {
+            assemble_driver(
+                &validator_root,
+                plan.owners[3].original.clone(),
+                plan.clock.clone(),
+                plan.owners[3].backend.clone(),
+                plan.worker.clone(),
+                plan.worker_hash,
+                [originals[3].clone(), originals[3].clone()],
+                domain(12, 3, false)?,
+                domain(14, 3, true)?,
+                domain(13, 3, false)?,
+                domain(15, 3, true)?,
+                domains,
+            )
+        })?)
+    } else {
+        None
+    };
     if nam {
-        for (index, driver) in [&mut a, &mut b, &mut c].into_iter().enumerate() {
+        for (index, driver) in [&mut a, &mut b, &mut c]
+            .into_iter()
+            .chain(d.iter_mut())
+            .enumerate()
+        {
             let own = own_recipient(driver)?;
             let root = driver.sender.work.parent().ok_or(Error::Invalid)?;
             let mut enrolled = b"PNDRS17EN\x01".to_vec();
@@ -2715,21 +2833,35 @@ fn run_at(raw: &[u8]) -> Result<()> {
         }
     }
     if l::is_current_local_owner_root(&plan.root) {
-        l::need([&a, &b, &c].into_iter().all(|driver| {
+        l::need([&a, &b, &c].into_iter().chain(d.iter()).all(|driver| {
             driver.sender.pair.capacity == capacity(&plan.root)
                 && driver.recipient.pair.capacity == capacity(&plan.root)
         }))?;
-        multi_routes::initialize(
-            &plan.root,
-            &std::array::from_fn(|index| plan.owners[index].receive.clone()),
-            &std::array::from_fn(|index| plan.owners[index].change.clone()),
-            [&mut a, &mut b, &mut c],
-        )?;
+        if let Some(d) = d.as_mut() {
+            multi_routes::initialize(
+                &plan.root,
+                &std::array::from_fn::<_, 4, _>(|index| plan.owners[index].receive.clone()),
+                &std::array::from_fn::<_, 4, _>(|index| plan.owners[index].change.clone()),
+                [&mut a, &mut b, &mut c, d],
+            )?;
+        } else {
+            multi_routes::initialize(
+                &plan.root,
+                &std::array::from_fn(|index| plan.owners[index].receive.clone()),
+                &std::array::from_fn(|index| plan.owners[index].change.clone()),
+                [&mut a, &mut b, &mut c],
+            )?;
+        }
     }
-    for (index, driver) in [&a, &b, &c].into_iter().enumerate() {
+    for (index, driver) in [&a, &b, &c].into_iter().chain(d.iter()).enumerate() {
         let root = driver.sender.work.parent().ok_or(Error::Invalid)?;
         let kit = startup(
-            ["KIT_ENCODE_P", "KIT_ENCODE_Q", "KIT_ENCODE_R"][index],
+            [
+                "KIT_ENCODE_P",
+                "KIT_ENCODE_Q",
+                "KIT_ENCODE_R",
+                "KIT_ENCODE_VALIDATOR3",
+            ][index],
             || s19::encode_original(driver),
         )?;
         s26::stable(&root.join("original-recovery-kit"), &kit)?;
@@ -2738,7 +2870,12 @@ fn run_at(raw: &[u8]) -> Result<()> {
             &p::hash(&kit, &driver.sender.m),
         )?;
         let checked = startup(
-            ["KIT_VERIFY_P", "KIT_VERIFY_Q", "KIT_VERIFY_R"][index],
+            [
+                "KIT_VERIFY_P",
+                "KIT_VERIFY_Q",
+                "KIT_VERIFY_R",
+                "KIT_VERIFY_VALIDATOR3",
+            ][index],
             || {
                 s19::load_original_bytes(
                     &kit,
@@ -2757,7 +2894,7 @@ fn run_at(raw: &[u8]) -> Result<()> {
         )?;
     }
     let mut scopes = Vec::new();
-    for driver in [&a, &b, &c] {
+    for driver in [&a, &b, &c].into_iter().chain(d.iter()) {
         if let Some(own) = &driver.own_receive {
             for service in &own.services {
                 scopes.push((service.endpoint.clone(), service.catalog.clone()));
@@ -2784,32 +2921,60 @@ fn run_at(raw: &[u8]) -> Result<()> {
             roots.push(path);
         }
     }
+    if swaps_s18 {
+        startup("SWAPS_S18_CATALOG_PROVIDER_EXPORT", || {
+            export_swaps_s18_catalog_providers(&plan.root, &b)
+        })?;
+    }
     let mut providers = startup("PROVIDER_START", || {
         Providers::start(&plan.root, &plan.clock, &roots, &scopes)
     })?;
-    for (index, driver) in [&mut a, &mut b, &mut c].into_iter().enumerate() {
-        startup(["ADMISSION_P", "ADMISSION_Q", "ADMISSION_R"][index], || {
-            s30::install_original_admission(driver)
-        })?;
-        startup(["INVENTORY_P", "INVENTORY_Q", "INVENTORY_R"][index], || {
-            { s26::restore_current_startup_inventory(driver) }
-        })?;
+    for (index, driver) in [&mut a, &mut b, &mut c]
+        .into_iter()
+        .chain(d.iter_mut())
+        .enumerate()
+    {
+        startup(
+            [
+                "ADMISSION_P",
+                "ADMISSION_Q",
+                "ADMISSION_R",
+                "ADMISSION_VALIDATOR3",
+            ][index],
+            || s30::install_original_admission(driver),
+        )?;
+        startup(
+            [
+                "INVENTORY_P",
+                "INVENTORY_Q",
+                "INVENTORY_R",
+                "INVENTORY_VALIDATOR3",
+            ][index],
+            || s26::restore_current_startup_inventory(driver),
+        )?;
     }
     l::need(
         [&a, &b, &c]
             .into_iter()
+            .chain(d.iter())
             .filter(|driver| driver.startup_pending.is_some())
             .count()
             <= 1,
     )?;
     if nam {
-        for (index, driver) in [&mut a, &mut b, &mut c].into_iter().enumerate() {
+        for (index, driver) in [&mut a, &mut b, &mut c]
+            .into_iter()
+            .chain(d.iter_mut())
+            .enumerate()
+        {
             let target = if plan.root == Path::new(l::PRIVATE_NAM_S09) && index == 1 {
                 0
+            } else if index == 3 {
+                3 // The operator has its own receive namespace and no swap route.
             } else {
                 (index + 1) % 3
             };
-            startup(["KEY_P", "KEY_Q", "KEY_R"][index], || {
+            startup(["KEY_P", "KEY_Q", "KEY_R", "KEY_VALIDATOR3"][index], || {
                 if plan.root == Path::new(l::PRIVATE_NAM_S09) && index == 2 {
                     protect_third_own_keys(
                         driver,
@@ -2882,12 +3047,20 @@ fn run_at(raw: &[u8]) -> Result<()> {
             })?;
         }
     }
-    let listeners = [
+    let mut listeners = vec![
         startup("LISTENER_P", || s26::listener(&p_root))?,
         startup("LISTENER_Q", || s26::listener(&q_root))?,
         startup("LISTENER_R", || s26::listener(&r_root))?,
     ];
-    for root in [&p_root, &q_root, &r_root] {
+    if swaps_s18 {
+        listeners.push(startup("LISTENER_VALIDATOR3", || {
+            s26::listener(&validator_root)
+        })?);
+    }
+    for root in [&p_root, &q_root, &r_root]
+        .into_iter()
+        .chain(swaps_s18.then_some(&validator_root))
+    {
         s26::stable(
             &root.join("bootstrap-ready"),
             b"CURRENT_LOCAL_REAL_KEY_PROTECTION_READY_NOT_NATIVE_AUTHORITY\n",
@@ -2900,7 +3073,10 @@ fn run_at(raw: &[u8]) -> Result<()> {
     let outcome = (|| {
         while !STOP.load(Ordering::SeqCst) {
             providers.check()?;
-            for (listener, driver) in listeners.iter().zip([&mut a, &mut b, &mut c]) {
+            for (listener, driver) in listeners
+                .iter()
+                .zip([&mut a, &mut b, &mut c].into_iter().chain(d.iter_mut()))
+            {
                 s18::serve_request(
                     listener.listener.as_ref().ok_or(Error::IntegrityFailure)?,
                     driver,
@@ -2922,6 +3098,65 @@ fn run_at(raw: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn swaps_s18_setup_has_distinct_magic_and_four_exact_owner_paths() {
+        let root = Path::new(l::PRIVATE_SWAPS_S18_ROOTS[0]);
+        assert_eq!(l::current_owner_names(root), ["p", "q", "r", "validator3"]);
+        assert_eq!(capacity(root), w::Capacity::DposI5LocalV1);
+        let encode = |tag: &[u8], selected: &Path, owners: &[&str]| {
+            let mut raw = tag.to_vec();
+            raw.push(1);
+            for path in [
+                selected.to_owned(),
+                selected.join("clock"),
+                PathBuf::from("/immutable/archive"),
+            ] {
+                path_blob(&mut raw, &path).unwrap();
+            }
+            raw.extend([7; 32]);
+            for owner in owners {
+                for leaf in [
+                    "original",
+                    "recovery-backend",
+                    "receive-key.cipher",
+                    "change-key.cipher",
+                ] {
+                    path_blob(&mut raw, &selected.join("w").join(owner).join(leaf)).unwrap();
+                }
+            }
+            raw
+        };
+        // These reject in framing/path admission, before retained-owner reads.
+        for (tag, selected, owners) in [
+            (TAG, root.to_owned(), vec!["p", "q", "r", "validator3"]),
+            (SWAPS_S18_TAG, root.to_owned(), vec!["p", "q", "r"]),
+            (SWAPS_S18_TAG, root.to_owned(), vec!["p", "q", "r", "q"]),
+            (
+                SWAPS_S18_TAG,
+                root.join("../r2"),
+                vec!["p", "q", "r", "validator3"],
+            ),
+            (
+                SWAPS_S18_TAG,
+                PathBuf::from(l::PRIVATE_SWAPS_S09_ROOTS[0]),
+                vec!["p", "q", "r", "validator3"],
+            ),
+        ] {
+            assert!(Plan::parse_selected(&encode(tag, &selected, &owners), true).is_err());
+        }
+        assert!(Plan::parse(&encode(SWAPS_S18_TAG, root, &["p", "q", "r", "validator3"])).is_err());
+        assert!(j5(&root.join("validator3/send")));
+        assert!(upload_only(
+            &root.join("validator3/send"),
+            &root.join("validator3/recv")
+        ));
+        assert!(!j5(&root.join("validator4/send")));
+        assert_eq!(
+            l::current_owner_names(Path::new(l::PRIVATE_SWAPS_S09_ROOTS[0])),
+            ["p", "q", "r"]
+        );
+    }
+
     #[test]
     fn s06_setup_plan_refuses_retired_and_crossed_namespaces_before_private_reads() {
         let encode = |root: &Path, changed: Option<(usize, &Path)>| {

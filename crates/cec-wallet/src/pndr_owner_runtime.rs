@@ -124,6 +124,7 @@ fn local_api_endpoint(
                 "cec-swaps-s04-local-network-authorization-v1"
                     | "cec-swaps-s05-local-network-authorization-v1"
                     | "cec-swaps-s09-local-network-authorization-v1"
+                    | "cec-swaps-s18-local-network-authorization-v1"
                     | "cec-dpos-s06-local-network-authorization-v3"
                     | cec_core::pndr_dpos_b04_binding::AUTHORIZATION_SCHEMA
                     | cec_core::pndr_dpos_b06_binding::AUTHORIZATION_SCHEMA
@@ -208,7 +209,17 @@ impl CheckedLocalSelection {
             .local_pndr_authorization()
             .ok_or(Error::Configuration)?;
         let descriptor = genesis.ledger().descriptor();
-        let expected_schema = if descriptor.swaps_s09_local() {
+        let expected_schema = if descriptor.swaps_s18_local() {
+            if !descriptor.dpos_enabled()
+                || !descriptor.nam_genesis().partition().is_dpos()
+                || !descriptor.network_admission_allowed()
+            {
+                return Err(Error::Configuration);
+            }
+            cec_core::pndr_swaps_s18_binding::verify(&permit.manifest()["pndr_binding"])
+                .map_err(|_| Error::Configuration)?;
+            "cec-swaps-s18-local-network-authorization-v1"
+        } else if descriptor.swaps_s09_local() {
             if !descriptor.dpos_enabled()
                 || !descriptor.nam_genesis().partition().is_dpos()
                 || !descriptor.network_admission_allowed()
@@ -850,6 +861,7 @@ fn check_selected_runtime_workers_with_custody(
     let swaps_s04 = value["schema_version"] == "cec-network-swaps-s04-local-v1";
     let swaps_s05 = value["schema_version"] == "cec-network-swaps-s05-local-v1";
     let swaps_s08 = value["schema_version"] == "cec-network-swaps-s08-local-v1";
+    let swaps_s18 = value["schema_version"] == "cec-network-swaps-s18-local-v1";
     let swaps_s07 = value["schema_version"] == "cec-network-swaps-s07-local-v1";
     let swaps_s06 = value["schema_version"] == "cec-network-swaps-s06-local-v1";
     let p7 = value["schema_version"] == "cec-network-dpos-s05-p7-local-v1";
@@ -866,6 +878,7 @@ fn check_selected_runtime_workers_with_custody(
         || swaps_s05
         || swaps_s06
         || swaps_s08
+        || swaps_s18
         || swaps_s07;
     if !s10
         && !p7
@@ -878,7 +891,9 @@ fn check_selected_runtime_workers_with_custody(
     let permit = descriptor
         .local_pndr_authorization()
         .ok_or(Error::Configuration)?;
-    let binding = if swaps_s08 {
+    let binding = if swaps_s18 {
+        cec_core::pndr_swaps_s18_binding::verify(&permit.manifest()["pndr_binding"])
+    } else if swaps_s08 {
         cec_core::pndr_swaps_s08_binding::verify(&permit.manifest()["pndr_binding"])
     } else if swaps_s07 {
         cec_core::pndr_swaps_s07_binding::verify(&permit.manifest()["pndr_binding"])
@@ -910,7 +925,7 @@ fn check_selected_runtime_workers_with_custody(
         cec_core::pndr_p6_binding::verify(&permit.manifest()["pndr_binding"])
     }
     .map_err(|_| Error::Configuration)?;
-    if swaps_s04 || swaps_s05 || swaps_s06 || swaps_s08 || swaps_s07 {
+    if swaps_s04 || swaps_s05 || swaps_s06 || swaps_s08 || swaps_s07 || swaps_s18 {
         let selected = config.escrow_worker.as_ref().ok_or(Error::Configuration)?;
         let expected = binding.workers.get("escrow").ok_or(Error::Configuration)?;
         if selected.path != expected.path || selected.sha256_hex != hex::encode(expected.sha256) {
@@ -995,6 +1010,9 @@ fn protected_wallet_binding(
             | cec_core::pndr_wallet_w06_s09_binding::R2_PRIMARY_AUTHORIZATION_SCHEMA
             | cec_core::pndr_wallet_w06_s09_binding::R2_REPLACEMENT_AUTHORIZATION_SCHEMA,
         ) => cec_core::pndr_wallet_w06_s09_binding::verify_manifest(manifest),
+        Some(cec_core::pndr_swaps_s18_binding::AUTHORIZATION_SCHEMA) => {
+            cec_core::pndr_swaps_s18_binding::verify(&manifest["pndr_binding"])
+        }
         Some(cec_core::pndr_dpos_b04_binding::AUTHORIZATION_SCHEMA) => {
             cec_core::pndr_dpos_b04_binding::verify(&manifest["pndr_binding"])
         }
@@ -1054,12 +1072,17 @@ fn check_protected_wallet_restored_runtime(
     let permit = descriptor
         .local_pndr_authorization()
         .ok_or(Error::Configuration)?;
-    if !(descriptor.dpos_s06_local() || descriptor.dpos_b06_local() || descriptor.dpos_b04_local())
+    if !(descriptor.dpos_s06_local()
+        || descriptor.dpos_b06_local()
+        || descriptor.dpos_b04_local()
+        || descriptor.swaps_s18_local())
     {
         return Err(Error::Configuration);
     }
     let binding = protected_wallet_binding(permit.manifest())?;
-    let dest = if descriptor.dpos_b04_local() {
+    let dest = if descriptor.swaps_s18_local() {
+        Path::new(cec_core::pndr_swaps_s18_binding::RESTORED_OWNER_ROOT)
+    } else if descriptor.dpos_b04_local() {
         Path::new(cec_core::pndr_dpos_b04_binding::RESTORED_OWNER_ROOT)
     } else if descriptor.dpos_b06_local() {
         Path::new(cec_core::pndr_dpos_b06_binding::RESTORED_OWNER_ROOT)
@@ -1118,7 +1141,11 @@ fn check_protected_wallet_restored_runtime(
         || config.public_pages.parent() != Some(dest)
         || config.services.original.path != inputs.join("original")
         || config.services.writer_context.path != dest.join("writer-context")
-        || if descriptor.dpos_b04_local() {
+        || if descriptor.swaps_s18_local() {
+            !binding.owners.iter().any(|owner| {
+                owner.owner == "bob" && config.services.endpoint_root == owner.endpoint_root
+            })
+        } else if descriptor.dpos_b04_local() {
             !binding.owners.iter().any(|owner| {
                 owner.owner == "alice" && config.services.endpoint_root == owner.endpoint_root
             })
@@ -1463,12 +1490,13 @@ fn check_runtime_writer_context(
             .local_pndr_authorization()
             .ok_or(Error::Configuration)?;
         if selected.directory() != config.owner_root
-            || !(descriptor.dpos_s06_local() || descriptor.dpos_b06_local() || descriptor.dpos_b04_local() || descriptor.swaps_s09_local())
+            || !(descriptor.dpos_s06_local() || descriptor.dpos_b06_local() || descriptor.dpos_b04_local() || descriptor.swaps_s09_local() || descriptor.swaps_s18_local())
             || !matches!(
                 permit.manifest()["schema_version"].as_str(),
                 Some(
                     "cec-wallet-w04-w05-s01b-local-network-authorization-v1"
                         | cec_core::pndr_swaps_s09_binding::AUTHORIZATION_SCHEMA
+                        | cec_core::pndr_swaps_s18_binding::AUTHORIZATION_SCHEMA
                         | cec_core::pndr_dpos_b04_binding::AUTHORIZATION_SCHEMA
                     | cec_core::pndr_dpos_b06_binding::AUTHORIZATION_SCHEMA
                         | "cec-wallet-w04-w05-s02-local-network-authorization-v1"
@@ -1495,7 +1523,14 @@ fn check_runtime_writer_context(
         {
             return Err(Error::Configuration);
         }
-        let binding = if descriptor.swaps_s09_local() {
+        let binding = if descriptor.swaps_s18_local() {
+            if permit.manifest()["schema_version"]
+                != cec_core::pndr_swaps_s18_binding::AUTHORIZATION_SCHEMA
+            {
+                return Err(Error::Configuration);
+            }
+            cec_core::pndr_swaps_s18_binding::verify(&permit.manifest()["pndr_binding"])
+        } else if descriptor.swaps_s09_local() {
             if permit.manifest()["schema_version"]
                 != cec_core::pndr_swaps_s09_binding::AUTHORIZATION_SCHEMA
             {
@@ -1680,6 +1715,7 @@ fn compose_after_genesis(
             || genesis.ledger().descriptor().swaps_s06_local()
             || genesis.ledger().descriptor().swaps_s08_local()
             || genesis.ledger().descriptor().swaps_s09_local()
+            || genesis.ledger().descriptor().swaps_s18_local()
             || genesis.ledger().descriptor().swaps_s07_local())
             || Some(selected.path.as_path())
                 != config
@@ -1719,7 +1755,8 @@ fn compose_after_genesis(
             .map_err(|_| Error::ArtifactPin)?,
     };
     #[cfg(feature = "pndr-local-network-candidate")]
-    let staking_config = if genesis.ledger().descriptor().dpos_s06_local()
+    let staking_config = if genesis.ledger().descriptor().swaps_s18_local()
+        || genesis.ledger().descriptor().dpos_s06_local()
         || genesis.ledger().descriptor().dpos_b06_local()
         || genesis.ledger().descriptor().dpos_b04_local()
     {
@@ -2527,7 +2564,10 @@ impl OwnerRuntimeHandle {
                     authorization.private_bytes(cec_ledger::descriptor::MAX_DESCRIPTOR_BYTES)?;
                 let manifest: serde_json::Value =
                     serde_json::from_slice(&raw).map_err(|_| Error::Configuration)?;
-                let load = if manifest["schema_version"]
+                let load = if manifest["schema_version"] == "cec-swaps-s18-local-network-authorization-v1"
+                {
+                    ApplicationGenesis::load_swaps_s18_local_with_cancel
+                } else if manifest["schema_version"]
                     == "cec-swaps-s09-local-network-authorization-v1"
                 {
                     ApplicationGenesis::load_swaps_s09_local_with_cancel

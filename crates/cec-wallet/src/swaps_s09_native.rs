@@ -241,6 +241,17 @@ impl Run {
                 && ck(candidate.identity(), "S09_TRANSFER_CANDIDATE_ID")? == tx,
             "S09_ACTUAL_ORDINARY_TRANSFER_SOLE_EXACT_INPUT",
         )?;
+        if self.swaps_s18_journey() {
+            let payments = operation.delivery().payments();
+            need(
+                matches!(&candidate.body.kind, cec_nam::operation::Kind::Transfer)
+                    && candidate.body.outputs.len() == 1
+                    && outbox.outputs.len() == 1
+                    && payments[0].asset_hex == hex::encode(cec_nam::note::NATIVE)
+                    && payments[0].root_hex == self.card(0, false)?.0,
+                "S18_EXACT_PAYOUT_ONWARD_TO_ALICE_NO_CHANGE",
+            )?;
+        }
         Ok(
             json!({"label":label,"inputs":[hex::encode(required)],"command":hex::encode(command),"native_command":hex::encode(operation.native_command),"transaction":hex::encode(tx),"amount":amount,"fee":fee,"candidate_sha256":hex::encode(Sha256::digest(&outbox.bytes))}),
         )
@@ -261,6 +272,30 @@ impl Run {
             serde_json::from_slice(&read(&self.root.join("trade.json"), 32768)?),
             "S09_ORIGINAL_TRADE_SELECTION",
         )?;
+        self.swaps_claim_onward_inputs(
+            target,
+            &result,
+            &claim,
+            hash(
+                selection["terms_digest"]
+                    .as_str()
+                    .ok_or("S09_ORIGINAL_TERMS_DIGEST")?,
+            )?,
+            1,
+            None,
+        )
+    }
+    /// Common authenticated native closure, with independently selected Terms
+    /// and exact fixture fee change supplied by the owning S09/S18 adapter.
+    pub(super) fn swaps_claim_onward_inputs(
+        &self,
+        target: u64,
+        result: &Value,
+        claim: &Value,
+        expected_terms: Id,
+        expected_fee_change: u64,
+        expected_owner: Option<Id>,
+    ) -> Check<Value> {
         let command: [u8; 16] = ck(
             hex::decode(
                 claim["command_id"]
@@ -309,12 +344,13 @@ impl Run {
         need(
             approval.branch == 2
                 && approval.fee == 1
-                && trade.s09_origin.is_some()
+                && (self.swaps_s18_journey() || trade.s09_origin.is_some())
+                && expected_owner.is_none_or(|owner| owner == trade.owner)
                 && terms.native_asset == cec_nam::note::NATIVE
                 && terms.native_atoms == 40
                 && terms.beneficiaries.native_claim == trade.owner
-                && hex::encode(ck(terms.digest(), "S09_ORIGINAL_CLAIM_TERMS_DIGEST")?)
-                    == selection["terms_digest"]
+                && ck(signed.verify(), "S09_ORIGINAL_CLAIM_SIGNATURES")? == expected_terms
+                && ck(terms.digest(), "S09_ORIGINAL_CLAIM_TERMS_DIGEST")? == expected_terms
                 && statement.branch == cec_nam::swap::Branch::Claim
                 && statement.escrow.bytes() == trade.escrow
                 && statement.consumption.bytes() == trade.consumption
@@ -327,6 +363,12 @@ impl Run {
                 && ck(candidate.identity(), "S09_ORIGINAL_CLAIM_CANDIDATE_ID")? == outbox.tx,
             "S09_ORIGINAL_SELECTED_CLAIM_BINDING",
         )?;
+        if self.swaps_s18_journey() {
+            need(
+                candidate.body.outputs.len() == 2 && outbox.outputs.len() == 2,
+                "S18_EXACT_CLAIM_PAYOUT_AND_FEE_CHANGE",
+            )?;
+        }
         let payout_commitment = candidate
             .body
             .outputs
@@ -340,6 +382,7 @@ impl Run {
         )?;
         let mut unspent = Vec::new();
         let mut payout = None;
+        let mut retained_change = None;
         for note in ck(
             owner.wallet.store.nam_notes(None, 128),
             "S09_FINAL_BOB_NOTES",
@@ -374,28 +417,48 @@ impl Run {
             }
             if eligible {
                 need(
-                    note.origin == outbox.tx && note.output_index == 1 && opening.amount == 1,
+                    note.origin == outbox.tx
+                        && note.output_index == 1
+                        && opening.amount == expected_fee_change,
                     "S09_ORIGINAL_CLAIM_CHANGE1_UNSPENT",
                 )?;
+                if self.swaps_s18_journey() {
+                    need(
+                        opening.owner.bytes() == trade.owner
+                            && candidate.body.outputs.get(1).map(|cm| cm.bytes())
+                                == Some(note.commitment),
+                        "S18_ORIGINAL_BOB_FEE_CHANGE_COMMITMENT",
+                    )?;
+                    retained_change = Some(json!({"nullifier":hex::encode(note.nullifier),
+                        "commitment":hex::encode(note.commitment),"transaction":hex::encode(note.origin),
+                        "output_index":note.output_index,"amount":opening.amount,"eligible":true}));
+                }
                 unspent.push(opening.amount);
             }
         }
-        need(unspent == vec![1], "S09_BOB_EXACT1_CHANGE_UNSPENT")?;
+        need(
+            unspent == vec![expected_fee_change],
+            "S09_BOB_EXACT_FEE_CHANGE_UNSPENT",
+        )?;
         let (required, original_payout) = payout.ok_or("S09_ORIGINAL_CLAIM_PAYOUT_NOTE")?;
         let mut capture =
             self.s09_capture_transfer(&mut owner, "onward", &result, required, 39, 1)?;
         capture["original_payout"] = original_payout;
         capture["original_claim_command"] = hex::encode(command).into();
+        if self.swaps_s18_journey() {
+            capture["retained_fee_change"] =
+                retained_change.ok_or("S18_ORIGINAL_FEE_CHANGE_NOTE")?;
+        }
         Ok(capture)
     }
-    fn s09_trade_requests(&self, target: u64) -> Check {
+    pub(super) fn s09_trade_requests(&self, target: u64) -> Check {
         use cec_swap_btc::{
             bitcoin::{self, hashes::Hash as _},
             nam::SelectedLocalPolicy,
         };
         use cec_swap_core::nam_terms::*;
         need(
-            self.swaps_s09_journey() && self.root.join("setup-result.json").is_file(),
+            self.protected_swaps_journey() && self.root.join("setup-result.json").is_file(),
             "S09_ORIGINAL_PROTECTED_SETUP",
         )?;
         let output = self.root.join("trade.json");
@@ -409,7 +472,12 @@ impl Run {
             "S09_INDEPENDENT_CORE_PREFLIGHT",
         )?;
         need(
-            core["schema"] == "cec-swaps-s09-core-preflight-v1"
+            core["schema"]
+                == (if self.swaps_s18_journey() {
+                    "cec-swaps-s18-core-preflight-v1"
+                } else {
+                    "cec-swaps-s09-core-preflight-v1"
+                })
                 && core["mocktime_used"] == false
                 && core["trade_transactions"] == 0,
             "S09_REAL_PREFLIGHT_WITHOUT_TRADE",
@@ -433,7 +501,11 @@ impl Run {
             "S09_SELECTED_40_CEC_AND_SEPARATE_FEE",
         )?;
         drop(state);
-        let genesis_inputs = self.s09_genesis_inputs(target)?;
+        let genesis_inputs = if self.swaps_s18_journey() {
+            self.s18_genesis_inputs(target)?
+        } else {
+            self.s09_genesis_inputs(target)?
+        };
         let timing: Timing = ck(
             serde_json::from_value(input["timing"].clone()),
             "S09_PROSPECTIVE_TIMING",
@@ -594,7 +666,7 @@ impl Run {
         self.s09_retain_private(2, "swap-secret", &*secret, 32)?;
         save(
             &output,
-            &json!({"schema":"cec-swaps-s09-selected-trade-v1","terms":terms,
+            &json!({"schema":if self.swaps_s18_journey(){"cec-swaps-s18-selected-trade-v1"}else{"cec-swaps-s09-selected-trade-v1"},"terms":terms,
             "terms_digest":hex::encode(ck(terms.digest(),"S09_DIGEST")?),"terms_b64":cec_api::encode(&ck(terms.canonical(),"S09_PRIVATE_TERMS_BYTES")?),"genesis_principal_and_fee_verified":true,"genesis_inputs":genesis_inputs}),
         )
     }

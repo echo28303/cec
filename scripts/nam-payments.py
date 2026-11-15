@@ -7,6 +7,7 @@ owns local lifecycles, captured signed history and private fixture scheduling.
 from __future__ import annotations
 import argparse
 import base64
+import fcntl
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -44,6 +45,7 @@ SWAPS_S06_ROOTS = (C/'.local/CEC-SWAPS/S06/r3',)
 SWAPS_S07_ROOTS = (C/'.local/CEC-SWAPS/S07/r1',)
 SWAPS_S08_ROOTS = (C/'.local/CEC-SWAPS/S08/r2',)
 SWAPS_S09_ROOTS = (C/'.local/CEC-SWAPS/S09-P2/r1',)
+SWAPS_S18_ROOTS = (C/'.local/CEC-SWAPS/S18-P2/r1',)
 FEE_ROOTS = (FEE_ROOT, FEE_PREFLIGHT_ROOT, *S12_ROOTS)
 ROOT = MIXED_ROOT
 os.environ.setdefault('CEC_ARTIFACT_STORE', str(MAIN / '.local/artifact-store'))
@@ -351,7 +353,7 @@ class Capture:
         self.children.append((process, folder, record))
         return process, folder
 
-    def call(self, label, argv, env=None, timeout=300, native_ready=None, native_ready_deadline_ns=None, completed_without_ready=False):
+    def call(self, label, argv, env=None, timeout=300, native_ready=None, native_ready_deadline_ns=None, completed_without_ready=False, inherited_fds=()):
         parent = child = None
         launch_env = dict(os.environ if env is None else env)
         s06 = 'CEC_DPOS_S06_ROOT' in launch_env
@@ -381,12 +383,40 @@ class Capture:
         if swaps_s09:
             need(launch_env['CEC_SWAPS_S09_ROOT'] == str(ROOT) and ROOT in SWAPS_S09_ROOTS,
                  'NATIVE_READY_ROOT_MISMATCH')
-        need(sum((s06, s04, s05, swaps_s06, swaps_s07, swaps_s08, swaps_s09)) <= 1, 'NATIVE_READY_ROOT_MISMATCH')
-        repeated_ready = s06 or s04 or s05 or swaps_s06 or swaps_s07 or swaps_s08 or swaps_s09
-        parent_seconds = 21600 if swaps_s09 else (7200 if s06 or ROOT in (FRESH_SUPPLY_ROOT, RECOVERY_ROOT, *FEE_ROOTS, *SWAPS_S04_ROOTS, *SWAPS_S05_ROOTS, *SWAPS_S06_ROOTS, *SWAPS_S07_ROOTS, *SWAPS_S08_ROOTS) else 1800)
+        swaps_s18 = 'CEC_SWAPS_S18_ROOT' in launch_env
+        if swaps_s18:
+            need(launch_env['CEC_SWAPS_S18_ROOT'] == str(ROOT) and ROOT in SWAPS_S18_ROOTS,
+                 'NATIVE_READY_ROOT_MISMATCH')
+        need(sum((s06, s04, s05, swaps_s06, swaps_s07, swaps_s08, swaps_s09, swaps_s18)) <= 1, 'NATIVE_READY_ROOT_MISMATCH')
+        core_names = ('CEC_SWAPS_S18_CORE_CMDLINE_FD', 'CEC_SWAPS_S18_CORE_STAT_FD', 'CEC_SWAPS_S18_CORE_EXE_FD')
+        need(type(inherited_fds) is tuple, 'S18_EXACT_INHERITED_DESCRIPTOR_TUPLE')
+        if inherited_fds or any(name in launch_env for name in core_names):
+            need(swaps_s18 and str(argv[0]) == '/usr/bin/bwrap' and '--unshare-pid' in argv
+                 and '--unshare-user' not in argv and len(inherited_fds) == 3
+                 and all(type(fd) is int and fd > 2 for fd in inherited_fds)
+                 and len(set(inherited_fds)) == 3
+                 and [launch_env.get(name) for name in core_names] == list(map(str, inherited_fds)),
+                 'S18_EXACT_CORE_KERNEL_DESCRIPTORS')
+            pids = set()
+            for descriptor, kind in zip(inherited_fds, ('cmdline', 'stat', 'exe')):
+                target = os.readlink(f'/proc/self/fd/{descriptor}')
+                match = re.fullmatch(r'/proc/([1-9][0-9]*)/' + kind, target)
+                need(match is not None, 'S18_CORE_PROC_FILE_ONLY')
+                pids.add(match[1])
+                info = os.fstat(descriptor)
+                flags = fcntl.fcntl(descriptor, fcntl.F_GETFL)
+                if kind == 'exe':
+                    need(stat.S_ISLNK(info.st_mode) and flags & os.O_PATH and flags & os.O_NOFOLLOW,
+                         'S18_CORE_EXE_LINK_DESCRIPTOR')
+                else:
+                    need(stat.S_ISREG(info.st_mode) and not flags & os.O_PATH
+                         and flags & os.O_ACCMODE == os.O_RDONLY, 'S18_CORE_READONLY_DESCRIPTOR')
+            need(len(pids) == 1, 'S18_CORE_ONE_ACTUAL_PROCESS')
+        repeated_ready = s06 or s04 or s05 or swaps_s06 or swaps_s07 or swaps_s08 or swaps_s09 or swaps_s18
+        parent_seconds = 28800 if swaps_s18 else 21600 if swaps_s09 else (7200 if s06 or ROOT in (FRESH_SUPPLY_ROOT, RECOVERY_ROOT, *FEE_ROOTS, *SWAPS_S04_ROOTS, *SWAPS_S05_ROOTS, *SWAPS_S06_ROOTS, *SWAPS_S07_ROOTS, *SWAPS_S08_ROOTS) else 1800)
         if native_ready and native_ready_deadline_ns is None and ROOT != RECOVERY_ROOT:
             native_ready_deadline_ns = self.retained_native_ready_parent(label)
-        if ROOT in (RECOVERY_ROOT, *FEE_ROOTS, *SWAPS_S04_ROOTS, *SWAPS_S05_ROOTS, *SWAPS_S06_ROOTS, *SWAPS_S07_ROOTS, *SWAPS_S08_ROOTS, *SWAPS_S09_ROOTS) and hasattr(self, 'deadline_ns'):
+        if ROOT in (RECOVERY_ROOT, *FEE_ROOTS, *SWAPS_S04_ROOTS, *SWAPS_S05_ROOTS, *SWAPS_S06_ROOTS, *SWAPS_S07_ROOTS, *SWAPS_S08_ROOTS, *SWAPS_S09_ROOTS, *SWAPS_S18_ROOTS) and hasattr(self, 'deadline_ns'):
             remaining = (self.deadline_ns-time.monotonic_ns())/1_000_000_000
             need(remaining > 0, 'ORIGINAL_RECOVERY_CONTROLLER_PARENT_EXPIRED')
             timeout = min(timeout, remaining)
@@ -414,12 +444,14 @@ class Capture:
             launch_env['CEC_NAM_NATIVE_READY_FD'] = str(child.fileno())
             launch_env['CEC_NAM_NATIVE_READY_DEADLINE_NS'] = str(deadline_ns)
             launch_env['CEC_NAM_NATIVE_READY_CONTROLLER_PID'] = str(os.getpid())
-            s09_bwrap = (s06 or ROOT == RECOVERY_ROOT or ROOT in (*S12_ROOTS, *SWAPS_S04_ROOTS, *SWAPS_S05_ROOTS, *SWAPS_S06_ROOTS, *SWAPS_S07_ROOTS, *SWAPS_S08_ROOTS, *SWAPS_S09_ROOTS)) and str(argv[0]) == '/usr/bin/bwrap'
-            if s09_bwrap:
-                launch_env['CEC_NAM_NATIVE_READY_LAUNCHER'] = 'bwrap'
+            selected_bwrap = (s06 or ROOT == RECOVERY_ROOT or ROOT in (*S12_ROOTS, *SWAPS_S04_ROOTS, *SWAPS_S05_ROOTS, *SWAPS_S06_ROOTS, *SWAPS_S07_ROOTS, *SWAPS_S08_ROOTS, *SWAPS_S09_ROOTS, *SWAPS_S18_ROOTS)) and str(argv[0]) == '/usr/bin/bwrap'
+            s18_private_pid = swaps_s18 and selected_bwrap and '--unshare-pid' in argv
+            s09_bwrap = selected_bwrap and not s18_private_pid
+            if selected_bwrap:
+                launch_env['CEC_NAM_NATIVE_READY_LAUNCHER'] = 'bwrap-private-pid' if s18_private_pid else 'bwrap'
         try:
             process, folder = self.spawn(label, argv, launch_env,
-                                         () if child is None else (child.fileno(),),
+                                         inherited_fds + (() if child is None else (child.fileno(),)),
                                          native_ready_deadline_ns=deadline_ns)
         except BaseException:
             if parent is not None:
@@ -470,7 +502,7 @@ class Capture:
                         pending.extend(part)
                         if len(pending) < 34:
                             continue
-                        need(sequence < (6 if swaps_s09 else 3) and pending == b'R'+nonce+bytes([sequence+1]),
+                        need(sequence < (6 if swaps_s09 or swaps_s18 else 3) and pending == b'R'+nonce+bytes([sequence+1]),
                              'NATIVE_READY_HANDOFF_REFUSED')
                         need(process.poll() is None, 'NATIVE_READY_OWNER_TERMINATED')
                         need(time.monotonic_ns() < deadline_ns, 'ORIGINAL_NATIVE_READY_PARENT_EXPIRED')
@@ -970,7 +1002,7 @@ def select_current_discovery(runtime, roles, build_id=None):
 
 def select_controller(runtime, build_id):
     if build_id is None:
-        if ROOT not in (RECOVERY_ROOT, *FEE_ROOTS):
+        if ROOT not in (RECOVERY_ROOT, *FEE_ROOTS, *SWAPS_S18_ROOTS):
             return None, None, None
         # Authenticate the original frozen driver before executing its module.
         # This actual Store.select result is cached only in this startup, while
@@ -1508,7 +1540,7 @@ class Journey:
             need(now >= previous, 'CLOCK_REWIND')
             funding_origin = int.from_bytes((ROOT/'funding-origin').read_bytes(), 'big') if (ROOT/'funding-origin').exists() else (origin if ROOT in FEE_ROOTS else 100)
             need(now < funding_origin+read(ROOT/'limits.json')['funded_seconds'], 'FINITE_SERVICE_HORIZON')
-            if ROOT == RECOVERY_ROOT:
+            if ROOT == RECOVERY_ROOT or ROOT in SWAPS_S18_ROOTS:
                 with (ROOT/'clock').open('r+b', buffering=0) as stream:
                     need(os.pwrite(stream.fileno(), now.to_bytes(8, 'big'), 0) == 8, 'COMPLETE_PROVIDER_CLOCK')
                     os.fsync(stream.fileno())
@@ -1534,7 +1566,7 @@ class Journey:
         self.clock_thread.start()
 
     def fee_capture_validator_vector(self,height,block_raw):
-        if ROOT not in FEE_ROOTS:return
+        if ROOT not in (*FEE_ROOTS, *SWAPS_S18_ROOTS):return
         block=json.loads(block_raw,object_pairs_hook=self.lab.pairs)
         header=block.get('result',block)['block']['header']
         if header['next_validators_hash']==header['validators_hash']:return

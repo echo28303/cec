@@ -840,6 +840,7 @@ dependencies = [
  "cec-swap-core",
  "ed25519-dalek",
  "hex",
+ "libc",
  "serde",
  "serde_json",
  "sha2 0.10.9",

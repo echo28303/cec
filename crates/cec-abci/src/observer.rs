@@ -880,6 +880,7 @@ pub(crate) fn supported_native_staking(staking: &cec_ledger::staking::State) -> 
         || cec_ledger::staking::pr01_h_profile(profile)
         || profile == cec_ledger::native_context::swap_core_profile()
         || profile == cec_core::pndr_s28_capacity::SwapsS05Local::identity()
+        || profile == cec_core::pndr_s28_capacity::SwapsS18Local::identity()
         || profile == cec_core::pndr_s28_capacity::SwapsS09Local::identity()
         || profile == cec_core::pndr_s28_capacity::SwapsS08Local::identity()
         || profile == cec_core::pndr_s28_capacity::SwapsS07Local::identity()
@@ -976,14 +977,42 @@ fn initial_s09_handshake_blocks(
     engine_genesis: &Path,
     height: u64,
 ) -> Result<Option<std::path::PathBuf>, ReplayError> {
+    initial_handshake_blocks(
+        selected,
+        engine_genesis,
+        height,
+        cec_core::pndr_swaps_s09_binding::RUN_ROOT,
+        "s09-initial-handshake-blocks",
+    )
+}
+fn initial_s18_handshake_blocks(
+    selected: bool,
+    engine_genesis: &Path,
+    height: u64,
+) -> Result<Option<std::path::PathBuf>, ReplayError> {
+    initial_handshake_blocks(
+        selected,
+        engine_genesis,
+        height,
+        cec_core::pndr_swaps_s18_binding::RUN_ROOT,
+        "s18-initial-handshake-blocks",
+    )
+}
+fn initial_handshake_blocks(
+    selected: bool,
+    engine_genesis: &Path,
+    height: u64,
+    run_root: &str,
+    directory: &str,
+) -> Result<Option<std::path::PathBuf>, ReplayError> {
     if !selected || height != 1 {
         return Ok(None);
     }
-    let native = Path::new(cec_core::pndr_swaps_s09_binding::RUN_ROOT).join("native");
+    let native = Path::new(run_root).join("native");
     if engine_genesis.as_os_str() != native.join("engine-genesis.json").as_os_str() {
         return Err(ReplayError::Evidence);
     }
-    let blocks = native.join("s09-initial-handshake-blocks");
+    let blocks = native.join(directory);
     match std::fs::symlink_metadata(&blocks) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Ok(metadata)
@@ -1081,7 +1110,11 @@ pub(crate) fn inspect_finalized_native(
     entries: &[Vec<u8>],
     staking: &cec_ledger::staking::State,
 ) -> Result<NativeBlockInput, ReplayError> {
-    if !supported_native_staking(staking) {
+    if !supported_native_staking(staking)
+        || helper.swaps_s18()
+            != (staking.config().local_profile
+                == cec_core::pndr_s28_capacity::SwapsS18Local::identity())
+    {
         return Err(ReplayError::Evidence);
     }
     let time = context.time.ok_or(ReplayError::Evidence)?;
@@ -1165,8 +1198,14 @@ pub(crate) fn inspect_finalized_native(
         engine_genesis,
         context.height,
     )?;
+    let initial_s18_blocks = initial_s18_handshake_blocks(
+        genesis.ledger().descriptor().swaps_s18_local(),
+        engine_genesis,
+        context.height,
+    )?;
     let use_initial_s09_helper = initial_s09_blocks.is_some();
-    let blocks = match initial_s09_blocks {
+    let use_initial_s18_helper = initial_s18_blocks.is_some();
+    let blocks = match initial_s09_blocks.or(initial_s18_blocks) {
         Some(blocks) => Some(blocks),
         None => finalized_tail_blocks(
             genesis.operational_extension(),
@@ -1181,6 +1220,15 @@ pub(crate) fn inspect_finalized_native(
             crate::native::NativeExecutable::pin_swaps_s09_initial_handshake_controlled(
                 &Path::new(cec_core::pndr_swaps_s09_binding::RUN_ROOT)
                     .join("native/s09-initial-handshake-helper"),
+                cancel.clone(),
+                deadline,
+            )?,
+        )
+    } else if use_initial_s18_helper {
+        Some(
+            crate::native::NativeExecutable::pin_swaps_s18_initial_handshake_controlled(
+                &Path::new(cec_core::pndr_swaps_s18_binding::RUN_ROOT)
+                    .join("native/s18-initial-handshake-helper"),
                 cancel.clone(),
                 deadline,
             )?,

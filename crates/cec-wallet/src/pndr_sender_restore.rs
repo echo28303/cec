@@ -556,6 +556,7 @@ impl PinnedArchiveWorker {
                     // The fresh protected profile is admitted only by the
                     // selected-custody branch above, never the file route.
                     crate::pndr_owner_restore::RecoveryProfile::DposB04
+                    | crate::pndr_owner_restore::RecoveryProfile::SwapsS18
                     | crate::pndr_owner_restore::RecoveryProfile::DposB06
                     | crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S01b
                     | crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S09

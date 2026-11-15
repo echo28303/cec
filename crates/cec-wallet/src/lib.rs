@@ -6,6 +6,8 @@ pub mod bench_events;
 #[cfg(feature = "wallet-accounts-candidate")]
 pub(crate) mod catalog_client;
 pub mod cli;
+#[cfg(feature = "pndr-send-candidate")]
+pub mod disclosure_cli;
 #[cfg(all(
     test,
     feature = "pndr-local-network-candidate",

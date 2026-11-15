@@ -544,6 +544,7 @@ fn is_recovered_master(restored: &Path) -> bool {
     }
     (restored.as_os_str()
         == Path::new(cec_core::pndr_dpos_b04_binding::RESTORED_OWNER_ROOT).as_os_str())
+        || restored == Path::new(cec_core::pndr_swaps_s18_binding::RESTORED_OWNER_ROOT)
         || restored == Path::new(cec_core::pndr_dpos_b06_binding::RESTORED_OWNER_ROOT)
         || restored == Path::new(cec_core::pndr_wallet_s09_binding::RESTORED_OWNER_ROOT)
         || restored == Path::new(cec_core::pndr_wallet_s10_binding::RESTORED_OWNER_ROOT)
@@ -2129,7 +2130,8 @@ impl PndrOwnerServices {
     fn private_workspace(&self, stage: &str) -> Result<crate::protected_worker::WorkerRoot> {
         if let Some(selected) = &self.protected {
             if stage == "catalog-discovery"
-                && (self.genesis.ledger().descriptor().swaps_s09_local()
+                && (self.genesis.ledger().descriptor().swaps_s18_local()
+                    || self.genesis.ledger().descriptor().swaps_s09_local()
                     || self
                     .genesis
                     .ledger()
@@ -2177,7 +2179,9 @@ impl PndrOwnerServices {
                     .descriptor()
                     .local_pndr_authorization()
                     .ok_or(WalletError::Network)?;
-                let binding = if self.genesis.ledger().descriptor().swaps_s09_local() {
+                let binding = if self.genesis.ledger().descriptor().swaps_s18_local() {
+                    cec_core::pndr_swaps_s18_binding::verify(&permit.manifest()["pndr_binding"])
+                } else if self.genesis.ledger().descriptor().swaps_s09_local() {
                     cec_core::pndr_swaps_s09_binding::verify(&permit.manifest()["pndr_binding"])
                 } else if self.genesis.ledger().descriptor().dpos_b04_local() {
                     cec_core::pndr_dpos_b04_binding::verify(&permit.manifest()["pndr_binding"])
@@ -2772,6 +2776,7 @@ impl PndrOwnerServices {
         let swaps_s05 = value["schema_version"] == "cec-network-swaps-s05-local-v1";
         let swaps_s08 = value["schema_version"] == "cec-network-swaps-s08-local-v1";
         let swaps_s09 = value["schema_version"] == "cec-network-swaps-s09-local-v1";
+        let swaps_s18 = value["schema_version"] == "cec-network-swaps-s18-local-v1";
         let swaps_s07 = value["schema_version"] == "cec-network-swaps-s07-local-v1";
         let swaps_s06 = value["schema_version"] == "cec-network-swaps-s06-local-v1";
         let p7 = value["schema_version"] == "cec-network-dpos-s05-p7-local-v1";
@@ -2789,6 +2794,7 @@ impl PndrOwnerServices {
             || swaps_s06
             || swaps_s08
             || swaps_s09
+            || swaps_s18
             || swaps_s07;
         if !s10
             && !p7
@@ -2809,7 +2815,9 @@ impl PndrOwnerServices {
         let permit = descriptor
             .local_pndr_authorization()
             .ok_or(WalletError::Network)?;
-        let binding = if swaps_s08 {
+        let binding = if swaps_s18 {
+            cec_core::pndr_swaps_s18_binding::verify(&permit.manifest()["pndr_binding"])
+        } else if swaps_s08 {
             cec_core::pndr_swaps_s08_binding::verify(&permit.manifest()["pndr_binding"])
         } else if swaps_s09 {
             cec_core::pndr_swaps_s09_binding::verify(&permit.manifest()["pndr_binding"])
@@ -2849,7 +2857,12 @@ impl PndrOwnerServices {
             .and_then(|o| o.endpoint_root.parent())
             .and_then(Path::to_str)
             .ok_or(WalletError::Network)?;
-        let run_root = if swaps_s08 {
+        let run_root = if swaps_s18 {
+            if !cec_core::pndr_swaps_s18_binding::is_fixture_root(Path::new(s10_root)) {
+                return Err(WalletError::Network);
+            }
+            s10_root
+        } else if swaps_s08 {
             if !cec_core::pndr_swaps_s08_binding::is_fixture_root(Path::new(s10_root)) {
                 return Err(WalletError::Network);
             }
@@ -6123,6 +6136,8 @@ impl PndrOwnerServices {
             .swaps_s08_local()
         {
             crate::pndr_owner_restore::SwapsS08HistorySourceV1::decode(&raw, &original.0)?.into()
+        } else if descriptor.swaps_s18_local() {
+            crate::pndr_owner_restore::SwapsS18HistorySourceV1::decode(&raw, &original.0)?.into()
         } else if descriptor.swaps_s09_local() {
             crate::pndr_owner_restore::SwapsS09HistorySourceV1::decode(&raw, &original.0)?.into()
         } else if descriptor.swaps_s07_local() {
@@ -8522,6 +8537,7 @@ pub(crate) fn recovery_same_pair_restore_layout(
         return Some(owner_root.to_path_buf());
     }
     for profile in [
+        crate::pndr_owner_restore::RecoveryProfile::SwapsS18,
         crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S09Primary,
         crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S09Replacement,
         crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S09Final,

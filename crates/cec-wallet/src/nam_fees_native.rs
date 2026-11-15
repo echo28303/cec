@@ -73,7 +73,11 @@ pub(super) fn authority_seed(root: &Path, purpose: &str) -> Check<zeroize::Zeroi
 }
 
 fn maximum_phase_parent_ns(root: Option<&std::ffi::OsStr>) -> u128 {
-    if root.is_some_and(|root| cec_core::pndr_swaps_s09_binding::is_fixture_root(Path::new(root))) {
+    if root.is_some_and(|root| cec_core::pndr_swaps_s18_binding::is_fixture_root(Path::new(root))) {
+        28_800_000_000_000
+    } else if root
+        .is_some_and(|root| cec_core::pndr_swaps_s09_binding::is_fixture_root(Path::new(root)))
+    {
         21_600_000_000_000
     } else {
         7_200_000_000_000
@@ -82,6 +86,12 @@ fn maximum_phase_parent_ns(root: Option<&std::ffi::OsStr>) -> u128 {
 
 #[test]
 fn swaps_s09_phase_parent_is_exact_and_preserves_historical_bounds() {
+    assert_eq!(
+        maximum_phase_parent_ns(Some(std::ffi::OsStr::new(
+            cec_core::pndr_swaps_s18_binding::RUN_ROOT
+        ))),
+        28_800_000_000_000
+    );
     let selected = cec_core::pndr_swaps_s09_binding::RUN_ROOT;
     assert_eq!(
         maximum_phase_parent_ns(Some(std::ffi::OsStr::new(selected))),
