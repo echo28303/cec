@@ -38,7 +38,7 @@
     "tools/engine-observer/view_receipt_fixture_test.go": "aeb2cbb6983fa098cd8a2c8c15ef4545a5d6b3a206be435b14abe8f7e351cd71",
     "tools/engine-observer/b10_lifetime_test.go": "41764ad62c6023e6d08f9673eb7d90c23338e258f47c53a62744cacb668ec61f",
     "tools/engine-observer/b10_retained_test.go": "0f0d1914f7bc02d5afafe3473c4ff7182633586548c86a8993ffeb27519693ef",
-    "tools/engine-observer/b10_a1_resume_test.go": "b7771c0b160a3a08cbf8dbcd894f152d9360902189e1181c5629024492643d4d",
+    "tools/engine-observer/b10_a1_resume_test.go": "eae1e94e623811aea18677a5772f92b92d660096ec88652d4369c16afdf599fe",
     "tools/engine-observer/b10_admission_test.go": "72212c9730020f9a731a1ca3921fdeb7fba0c1e2afce22b3892807a8ad947ba0"
   },
   "binary_sha256": "d24f6d2a8c8e87a312d68303f95e66fc92fdb51e37ca36f8ebfaff32067cf650",

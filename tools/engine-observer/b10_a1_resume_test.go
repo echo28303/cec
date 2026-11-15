@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -139,6 +140,82 @@ type a1H10Correction struct {
 	Expires   int64  `json:"expires_unix"`
 }
 
+type a1ExecutionReset struct {
+	Schema          string `json:"schema"`
+	Root            string `json:"run_root"`
+	Permit          string `json:"permit_sha256"`
+	Owner           string `json:"owner_authority_sha256"`
+	Sequence        int64  `json:"reset_sequence"`
+	PreviousWork    int64  `json:"previous_work_expires_unix"`
+	PreviousExpires int64  `json:"previous_expires_unix"`
+	NotBefore       int64  `json:"not_before_unix"`
+	Work            int64  `json:"work_expires_unix"`
+	Expires         int64  `json:"expires_unix"`
+}
+
+func a1ApplyExecutionReset(raw, grant []byte, expected string, sequence int, permitSHA string, p a1H10Permit, now int64) (a1H10Permit, error) {
+	var r a1ExecutionReset
+	var v map[string]interface{}
+	var g struct {
+		Schema     string `json:"schema"`
+		Resets     int    `json:"deadline_resets_authorized"`
+		Attempts   int    `json:"additional_run_attempts_authorized"`
+		Work       int64  `json:"per_reset_work_seconds"`
+		Cleanup    int64  `json:"per_reset_cleanup_seconds"`
+		OldWork    int64  `json:"current_window_work_expires_unix"`
+		OldExpires int64  `json:"current_window_expires_unix"`
+		NewPrimary *bool  `json:"new_primary_authorized"`
+	}
+	if llwrDecode(raw, &r) != nil || json.Unmarshal(raw, &v) != nil || json.Unmarshal(grant, &g) != nil {
+		return p, errors.New("A1_RESET_ENCODING")
+	}
+	canonical, _ := json.Marshal(v)
+	if len(expected) != 64 || digest(raw) != expected || !bytes.Equal(canonical, raw) || sequence < 1 || sequence > 2 || r.Sequence != int64(sequence) || r.Schema != "cec-dpos-b10-a1-execution-reset-v1" || r.Root != b10A1Root || r.Permit != permitSHA || r.Owner != digest(grant) || r.PreviousWork != p.Work || r.PreviousExpires != p.Expires ||
+		g.Schema != "cec-a1-additional-execution-authority-v1" || g.Resets != 2 || g.Attempts != 10 || g.Work != 1500 || g.Cleanup != 300 || g.OldWork != p.Work || g.OldExpires != p.Expires || g.NewPrimary == nil || *g.NewPrimary ||
+		r.NotBefore < p.NotBefore || r.Work <= r.NotBefore || r.Work-r.NotBefore > 1500 || r.Work <= p.Work || r.Expires-r.Work != 300 || now < r.NotBefore || now >= r.Work {
+		return p, errors.New("A1_RESET_BINDING")
+	}
+	p.NotBefore, p.Work, p.Expires = r.NotBefore, r.Work, r.Expires
+	return p, nil
+}
+func a1EffectiveExecutionPermit(raw []byte, permitSHA string, now int64) (a1H10Permit, error) {
+	expected, reset := os.LookupEnv("CEC_B10_A1_EXECUTION_RESET_SHA256")
+	if !reset {
+		if _, ok := os.LookupEnv("CEC_B10_A1_EXECUTION_RESET_SEQUENCE"); ok {
+			return a1H10Permit{}, errors.New("A1_UNSELECTED_RESET")
+		}
+		return a1ParseH10Permit(raw, now)
+	}
+	var untrusted a1H10Permit
+	if json.Unmarshal(raw, &untrusted) != nil {
+		return untrusted, errors.New("A1_RESET_ORIGINAL_ENCODING")
+	}
+	p, err := a1ParseH10Permit(raw, untrusted.NotBefore)
+	if err != nil {
+		return p, err
+	}
+	value := os.Getenv("CEC_B10_A1_EXECUTION_RESET_SEQUENCE")
+	sequence, err := strconv.Atoi(value)
+	if err != nil || sequence < 1 || sequence > 2 || strconv.Itoa(sequence) != value {
+		return p, errors.New("A1_RESET_SEQUENCE")
+	}
+	resetRaw, err := a1ReadSupplement(filepath.Join(b10A1Root, fmt.Sprintf("execution-reset-%02d.json", sequence)))
+	if err != nil {
+		return p, err
+	}
+	grant, err := a1ReadSupplement(filepath.Join(filepath.Dir(b10A1Root), "additional-execution-authority-01.json"))
+	if err != nil {
+		return p, err
+	}
+	return a1ApplyExecutionReset(resetRaw, grant, expected, sequence, permitSHA, p, now)
+}
+func a1CorrectionSequence(value string) (int, error) {
+	n, err := strconv.Atoi(value)
+	if err != nil || n < 1 || n > 10 || strconv.Itoa(n) != value {
+		return 0, errors.New("A1_CORRECTION_SEQUENCE")
+	}
+	return n, nil
+}
 func a1CheckH10Correction(raw []byte, expected, actual string, p a1H10Permit, permitSHA, pendingSHA string) error {
 	var c a1H10Correction
 	var value map[string]interface{}
@@ -181,9 +258,9 @@ func b10A1HistoryInventory(root string, height int64) error {
 	}
 	// Same exact native inventory as the old reader, with the separately owned
 	// authenticated public staking directory retained rather than hidden/deleted.
-	expectedBlocks := map[string]bool{"validators-11.json": true, "manifest.json": true}
+	expectedBlocks := map[string]bool{"validators-11.json": true}
 	for h := int64(1); h <= 10; h++ {
-		for _, kind := range []string{"block", "commit", "validators", "manifest"} {
+		for _, kind := range []string{"block", "commit", "validators"} {
 			expectedBlocks[fmt.Sprintf("%s-%d.json", kind, h)] = true
 		}
 	}
@@ -219,7 +296,7 @@ func b10A1ResumeH10(f *s03Fixture, raw []byte) (interface{}, error) {
 	if err != nil {
 		return nil, err
 	}
-	p, err := a1ParseH10Permit(permit, time.Now().Unix())
+	p, err := a1EffectiveExecutionPermit(permit, request.PermitSHA, time.Now().Unix())
 	if err != nil {
 		return nil, err
 	}
@@ -229,7 +306,15 @@ func b10A1ResumeH10(f *s03Fixture, raw []byte) (interface{}, error) {
 	actual := os.Getenv("CEC_B10_A1_CONTINUATION_SOURCE_COMMIT")
 	correctionSHA := os.Getenv("CEC_B10_A1_H10_CORRECTION_SHA256")
 	if actual != p.Source {
-		correction, err := a1ReadSupplement(filepath.Join(b10A1Root, "continuation-h10-01-correction-01.json"))
+		sequenceValue, selected := os.LookupEnv("CEC_B10_A1_H10_CORRECTION_SEQUENCE")
+		if !selected {
+			sequenceValue = "1"
+		}
+		sequence, err := a1CorrectionSequence(sequenceValue)
+		if err != nil {
+			return nil, err
+		}
+		correction, err := a1ReadSupplement(filepath.Join(b10A1Root, fmt.Sprintf("continuation-h10-01-correction-%02d.json", sequence)))
 		if err != nil {
 			return nil, err
 		}
@@ -298,6 +383,39 @@ func TestB10A1H10SupplementPure(t *testing.T) {
 		raw, _ = json.Marshal(v)
 		return raw
 	}
+	grant, _ := json.Marshal(map[string]interface{}{"schema": "cec-a1-additional-execution-authority-v1", "deadline_resets_authorized": 2, "additional_run_attempts_authorized": 10, "per_reset_work_seconds": 1500, "per_reset_cleanup_seconds": 300, "current_window_work_expires_unix": p.Work, "current_window_expires_unix": p.Expires, "new_primary_authorized": false})
+	reset := a1ExecutionReset{Schema: "cec-dpos-b10-a1-execution-reset-v1", Root: b10A1Root, Permit: strings.Repeat("6", 64), Owner: digest(grant), Sequence: 1, PreviousWork: p.Work, PreviousExpires: p.Expires, NotBefore: p.Work - 100, Work: p.Work + 1400, Expires: p.Work + 1700}
+	resetBytes := func(r a1ExecutionReset) []byte {
+		b, _ := json.Marshal(r)
+		var v map[string]interface{}
+		_ = json.Unmarshal(b, &v)
+		b, _ = json.Marshal(v)
+		return b
+	}
+	rb := resetBytes(reset)
+	effective, err := a1ApplyExecutionReset(rb, grant, digest(rb), 1, reset.Permit, p, reset.NotBefore+1)
+	if err != nil || effective.Work != reset.Work || effective.Expires != reset.Expires || effective.Source != p.Source || effective.OriginalWork != p.OriginalWork {
+		t.Fatal("valid reset failed or changed original context", err)
+	}
+	for _, mutate := range []func(*a1ExecutionReset){func(r *a1ExecutionReset) { r.Work++ }, func(r *a1ExecutionReset) { r.Permit = strings.Repeat("9", 64) }, func(r *a1ExecutionReset) { r.PreviousExpires++ }, func(r *a1ExecutionReset) { r.Sequence = 2 }, func(r *a1ExecutionReset) { r.Owner = strings.Repeat("9", 64) }} {
+		bad := reset
+		mutate(&bad)
+		b := resetBytes(bad)
+		if _, err := a1ApplyExecutionReset(b, grant, digest(b), 1, reset.Permit, p, reset.NotBefore+1); err == nil {
+			t.Fatal("changed reset accepted")
+		}
+	}
+	for _, at := range []int64{reset.NotBefore - 1, reset.Work, reset.Expires} {
+		if _, err := a1ApplyExecutionReset(rb, grant, digest(rb), 1, reset.Permit, p, at); err == nil {
+			t.Fatal("reset outside window accepted")
+		}
+	}
+	if _, err := a1ApplyExecutionReset(rb, grant, strings.Repeat("0", 64), 1, reset.Permit, p, reset.NotBefore+1); err == nil {
+		t.Fatal("unpinned reset accepted")
+	}
+	if _, err := a1ApplyExecutionReset(rb, grant, digest(rb), 3, reset.Permit, p, reset.NotBefore+1); err == nil {
+		t.Fatal("ungranted reset sequence accepted")
+	}
 	c := a1H10Correction{Schema: "cec-dpos-b10-a1-h10-continuation-correction-v1", Root: b10A1Root,
 		Permit: strings.Repeat("6", 64), Authority: p.Source, Executed: strings.Repeat("7", 40), Pending: strings.Repeat("8", 64), Work: p.Work, Expires: p.Expires}
 	correctionBytes := func(c a1H10Correction) []byte {
@@ -357,6 +475,49 @@ func TestB10A1H10SupplementPure(t *testing.T) {
 	}
 	if err := b10A1PublicPageDirectory(page); err == nil {
 		t.Fatal("nonprivate parent accepted")
+	}
+	for _, value := range []string{"1", "2", "10"} {
+		if _, err := a1CorrectionSequence(value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, value := range []string{"", "0", "11", "01", "+1", " 1", "1 ", "-1"} {
+		if _, err := a1CorrectionSequence(value); err == nil {
+			t.Fatal("noncanonical correction sequence accepted", value)
+		}
+	}
+	inventory := t.TempDir()
+	if err := os.Chmod(inventory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"blocks", "staking"} {
+		if err := os.Mkdir(filepath.Join(inventory, name), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"engine-genesis.json", "native-roster.json"} {
+		if err := os.WriteFile(filepath.Join(inventory, name), []byte("public"), 0400); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for h := 1; h <= 11; h++ {
+		for _, kind := range []string{"block", "commit", "validators"} {
+			if h == 11 && kind != "validators" {
+				continue
+			}
+			if err := os.WriteFile(filepath.Join(inventory, "blocks", fmt.Sprintf("%s-%d.json", kind, h)), []byte("public"), 0400); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := b10A1HistoryInventory(inventory, 10); err != nil {
+		t.Fatal("actual31-file native shape refused", err)
+	}
+	if err := os.WriteFile(filepath.Join(inventory, "blocks", "manifest.json"), []byte("unselected"), 0400); err != nil {
+		t.Fatal(err)
+	}
+	if err := b10A1HistoryInventory(inventory, 10); err == nil {
+		t.Fatal("extra native file accepted")
 	}
 	raw := canonical(p)
 	if _, err := a1ParseH10Permit(raw, now); err != nil {

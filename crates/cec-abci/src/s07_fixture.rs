@@ -91,6 +91,121 @@ impl<'a> BlockRequest<'a> {
     }
 }
 
+/// Select only the independently pinned, owner-authorized operational reset.
+/// Original permit bytes, context, signing history and financial terms remain intact.
+pub fn a1_effective_execution_permit(
+    parent: &Path,
+    original: &Value,
+    original_permit_sha: [u8; 32],
+) -> Value {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let Some(expected) = std::env::var_os("CEC_B10_A1_EXECUTION_RESET_SHA256") else {
+        assert!(std::env::var_os("CEC_B10_A1_EXECUTION_RESET_SEQUENCE").is_none());
+        return original.clone();
+    };
+    assert_eq!(
+        parent,
+        Path::new(cec_core::pndr_dpos_b10_a1_binding::RUN_ROOT)
+    );
+    assert_eq!(parent.canonicalize().unwrap(), parent);
+    let read = |path: &Path| {
+        let f = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .unwrap();
+        let m = f.metadata().unwrap();
+        assert!(
+            m.is_file()
+                && m.mode() & 0o777 == 0o600
+                && m.nlink() == 1
+                && m.len() > 0
+                && m.len() <= 8192
+        );
+        assert_eq!(m.uid(), unsafe { libc::geteuid() });
+        let mut raw = Vec::new();
+        f.take(8193).read_to_end(&mut raw).unwrap();
+        assert!(raw.len() <= 8192);
+        raw
+    };
+    let digest = |b: &[u8]| hex::encode(Sha256::digest(b));
+    assert_eq!(
+        digest(&serde_json::to_vec(original).unwrap()),
+        hex::encode(original_permit_sha)
+    );
+    assert_eq!(original["schema"], "cec-dpos-b10-a1-h10-continuation-v1");
+    assert_eq!(
+        original["run_root"],
+        cec_core::pndr_dpos_b10_a1_binding::RUN_ROOT
+    );
+    assert_eq!(
+        original["local_profile_hex"],
+        hex::encode(cec_core::pndr_dpos_b10_a1_binding::profile())
+    );
+    let sequence = std::env::var("CEC_B10_A1_EXECUTION_RESET_SEQUENCE").unwrap();
+    let n = sequence.parse::<u8>().unwrap();
+    assert!((1..=2).contains(&n) && sequence == n.to_string());
+    let raw = read(&parent.join(format!("execution-reset-{n:02}.json")));
+    assert_eq!(digest(&raw), expected.into_string().unwrap());
+    let r: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(serde_json::to_vec(&r).unwrap(), raw);
+    assert_eq!(r.as_object().unwrap().len(), 10);
+    assert_eq!(r["schema"], "cec-dpos-b10-a1-execution-reset-v1");
+    assert_eq!(r["run_root"], original["run_root"]);
+    assert_eq!(r["permit_sha256"], hex::encode(original_permit_sha));
+    assert_eq!(r["reset_sequence"].as_u64(), Some(u64::from(n)));
+    assert_eq!(
+        r["previous_work_expires_unix"],
+        original["work_expires_unix"]
+    );
+    assert_eq!(r["previous_expires_unix"], original["expires_unix"]);
+    let grant = read(
+        &parent
+            .parent()
+            .unwrap()
+            .join("additional-execution-authority-01.json"),
+    );
+    assert_eq!(r["owner_authority_sha256"], digest(&grant));
+    let g: Value = serde_json::from_slice(&grant).unwrap();
+    assert_eq!(g["schema"], "cec-a1-additional-execution-authority-v1");
+    for (k, v) in [
+        ("deadline_resets_authorized", 2),
+        ("additional_run_attempts_authorized", 10),
+        ("per_reset_work_seconds", 1500),
+        ("per_reset_cleanup_seconds", 300),
+    ] {
+        assert_eq!(g[k].as_u64(), Some(v));
+    }
+    assert_eq!(g["new_primary_authorized"], false);
+    assert_eq!(
+        g["current_window_work_expires_unix"],
+        original["work_expires_unix"]
+    );
+    assert_eq!(g["current_window_expires_unix"], original["expires_unix"]);
+    let begin = r["not_before_unix"].as_u64().unwrap();
+    let work = r["work_expires_unix"].as_u64().unwrap();
+    let expires = r["expires_unix"].as_u64().unwrap();
+    assert!(
+        begin >= original["not_before_unix"].as_u64().unwrap()
+            && work > begin
+            && work - begin <= 1500
+            && work > original["work_expires_unix"].as_u64().unwrap()
+    );
+    assert_eq!(expires.checked_sub(work), Some(300));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert!(begin <= now && now < work);
+    let mut effective = original.clone();
+    for k in ["not_before_unix", "work_expires_unix", "expires_unix"] {
+        effective[k] = r[k].clone();
+    }
+    effective
+}
+
 pub struct Driver {
     child: Child,
     input: ChildStdin,
@@ -241,6 +356,8 @@ impl Driver {
         ] {
             assert_eq!(p[key].as_u64(), Some(value));
         }
+        let p = a1_effective_execution_permit(parent, &p, independently_expected_permit_sha256);
+        let authority_source = p["source_commit"].as_str().unwrap();
         let not_before = p["not_before_unix"].as_u64().unwrap();
         let work = p["work_expires_unix"].as_u64().unwrap();
         let expires = p["expires_unix"].as_u64().unwrap();
@@ -303,7 +420,17 @@ impl Driver {
             let mut canonical = serde_json::to_vec(&restore_request).unwrap();
             canonical.push(b'\n');
             assert!(pending == canonical, "different A1 pending duty");
-            let correction = read(&parent.join("continuation-h10-01-correction-01.json"), 8192);
+            let sequence = std::env::var("CEC_B10_A1_H10_CORRECTION_SEQUENCE")
+                .unwrap_or_else(|_| "1".to_owned());
+            let number = sequence.parse::<u8>().unwrap();
+            assert!(
+                (1..=10).contains(&number) && sequence == number.to_string(),
+                "noncanonical A1 correction sequence"
+            );
+            let correction = read(
+                &parent.join(format!("continuation-h10-01-correction-{number:02}.json")),
+                8192,
+            );
             let expected = std::env::var("CEC_B10_A1_H10_CORRECTION_SHA256").unwrap();
             assert_eq!(expected.len(), 64);
             assert_eq!(digest(&correction), expected);

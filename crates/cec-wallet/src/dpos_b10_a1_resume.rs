@@ -100,6 +100,7 @@ pub(super) async fn run() {
         permit["original_execution_sha256"],
         hex::encode(Sha256::digest(&original_execution))
     );
+    let permit = signed::a1_effective_execution_permit(&root, &permit, expected_permit);
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let remaining = window(&permit, now.as_secs());
     // Subtract the already elapsed fraction rather than rounding the supplemental
@@ -115,11 +116,24 @@ pub(super) async fn run() {
             .unwrap();
     match std::env::var("CEC_B10_A1_H10_CORRECTION_SHA256") {
         Err(std::env::VarError::NotPresent) => {
+            assert!(std::env::var_os("CEC_B10_A1_H10_CORRECTION_SEQUENCE").is_none());
             assert_eq!(permit["source_commit"], hex::encode(executed_source));
         }
         Ok(expected) => {
-            let correction_bytes =
-                private_file(&root.join("continuation-h10-01-correction-01.json"), 8192);
+            let sequence = match std::env::var("CEC_B10_A1_H10_CORRECTION_SEQUENCE") {
+                Err(std::env::VarError::NotPresent) => 1u8,
+                Ok(raw) => {
+                    let sequence = raw.parse::<u8>().unwrap();
+                    assert!((1..=10).contains(&sequence));
+                    assert_eq!(raw, sequence.to_string());
+                    sequence
+                }
+                _ => panic!("invalid H10 correction sequence"),
+            };
+            let correction_bytes = private_file(
+                &root.join(format!("continuation-h10-01-correction-{sequence:02}.json")),
+                8192,
+            );
             assert_eq!(hex::encode(Sha256::digest(&correction_bytes)), expected);
             let correction: Value = serde_json::from_slice(&correction_bytes).unwrap();
             assert!(cec_core::cj::encode(&correction).unwrap() == correction_bytes);

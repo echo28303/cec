@@ -320,6 +320,32 @@ Full native/private audits and zero-sign restoration remain mandatory before new
 effects. The correction provides no new clock or allowance; actual continuation
 after it remains pending at this source checkpoint.
 
+## Additional owner execution authority — 2026-11-15 UTC
+
+The owner then stated, **“I authorize 2 deadline resets and 10 additional run
+attempts if needed.”** This grants bounded operational execution windows on the
+same retained original. Each reset keeps the 1,500-second work/300-second cleanup
+shape. Signed payment deadlines, economic clocks, keys, history, H64 and all
+remaining monetary/security/recovery limits are preserved. No fresh replacement
+primary is authorized. Separate create-new consumption records count every
+additional attempt and reset; no reset or retry is inferred from a failed poll.
+
+The first additional attempt failed before effects on a second inventory error:
+the guard required optional manifest names that this native writer never emitted.
+The exact H10 namespace has 31 files: ten blocks, ten commits and eleven rosters.
+Its focused check now constructs that real shape and refuses extra files. The
+same unanswered `0011` remains retained; no H11, owner wallet or payment exists.
+
+Numbered, independently pinned correction records retain earlier corrections
+without overwrite. An execution reset separately binds the actual owner grant,
+original permit hash/old deadlines, sequence 1–2 and a current window of at most
+1,500+300 seconds. Only in-memory operational deadlines change; original permit
+and request bytes remain immutable. Rust and Go each check the current authority,
+and native signatures retain their owning work-deadline checks. Focused review
+found no material issue in this delta. At this preparation checkpoint one of ten
+additional attempts and zero resets are consumed; the first reset and second
+attempt are prepared for selection only after the corrected build is frozen.
+
 ## Retention, limits and handback
 
 Exact public objects, native history, original private Guard segments, DB/WAL/SST,
