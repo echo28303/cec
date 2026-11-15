@@ -177,7 +177,11 @@ pub(crate) fn dispatch(
                     }
                 } else if let Some(deadline) = value["expires_at"].as_u64() {
                     let expired = now >= deadline;
-                    value["expired"] = expired.into();
+                    value["expired"] = if now == 0 {
+                        serde_json::Value::Null
+                    } else {
+                        expired.into()
+                    };
                     if expired && value["state"] == "OFFERED" {
                         value["state"] = "EXPIRED".into();
                         value["next_action"] = "RETAIN_HISTORY".into();
@@ -192,6 +196,23 @@ pub(crate) fn dispatch(
                 }
             }
             expiry(&mut value, now);
+            if let Some(projection) = value.get_mut("review") {
+                let mut review: crate::swap_presentation::Review = serde_json::from_slice(
+                    &serde_json::to_vec(projection).map_err(|_| WalletError::Artifact)?,
+                )
+                .map_err(|_| WalletError::Artifact)?;
+                if &review.context != actual {
+                    return Err(WalletError::Network);
+                }
+                review.context_matches = true;
+                review.expired = (now != 0).then_some(now >= review.expires_at);
+                review.state = if review.expired == Some(true) && review.state == "OFFERED" {
+                    "EXPIRED".into()
+                } else {
+                    review.state
+                };
+                *projection = serde_json::to_value(review).map_err(|_| WalletError::Artifact)?;
+            }
             Ok(value)
         }
         Command::Preview { advertisement_b64 } => {
@@ -199,14 +220,21 @@ pub(crate) fn dispatch(
                 cec_api::decode(advertisement_b64, 16384).map_err(|_| WalletError::Request)?;
             let ad = cec_swap_core::nam_offer::SignedAdvertisement::from_json(&raw)
                 .map_err(|_| WalletError::Request)?;
+            let mut review = crate::swap_presentation::Review::from_ad(
+                &ad.advertisement,
+                "PUBLIC_ADVERTISEMENT",
+            );
+            review.context_matches = &ad.advertisement.context == actual;
+            review.expired = (now != 0).then_some(now >= ad.advertisement.expires_at);
             Ok(serde_json::json!({
                 "advertisement_b64": cec_api::encode(&ad.to_json().map_err(|_| WalletError::Request)?),
                 "offer_id_hex": hex::encode(ad.advertisement.offer_id),
                 "signature_verified": true,
                 "context_matches": &ad.advertisement.context == actual,
-                "expired": now >= ad.advertisement.expires_at,
+                "expired": (now != 0).then_some(now >= ad.advertisement.expires_at),
                 "availability": "UNCONFIRMED",
                 "route_activated": false,
+                "review": review,
             }))
         }
         _ => {

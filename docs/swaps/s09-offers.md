@@ -1,5 +1,9 @@
 # S09 offers and private negotiation
 
+Current closeout: the selected simple interface is **human-readable CLI/IPC**.
+Desktop/Tauri delivery remains separate. P3 adds an owner-private read projection;
+the original P1/P2 financial and refusal evidence keeps its published scope.
+
 S09-P1 introduced signed public discovery, independently approved private
 negotiation, and one durable whole fill through the existing wallet owner and
 runtime IPC. P1's retained evidence covers offline cryptography, encrypted
@@ -180,7 +184,90 @@ those require the existing verified financial observations. Keep authenticated
 owner history and the complete recovery package, including retained negotiation
 and financial records, rather than exporting private recovery material.
 
-## Fees and remaining S09
+## Practical review and retained status (P3)
+
+Use the same private request/receipt workflow, with `--format text`:
+
+```sh
+cec-wallet runtime-command --socket "$socket" --state "$private_state" --request "$private_review_request" --out "$new_private_result" --format text
+```
+
+This prints readable owner-private text to the terminal and exclusively creates
+the normal mode-0600 JSON receipt. Request/state/output paths retain the existing
+owner-only rules (canonical absolute paths, state/output parent mode 0700,
+request mode 0600, no overwrite). Do not send stdout to shared logs or publish
+the review. Without `--format text`, the existing JSON behavior is unchanged.
+
+The private request for a selected retained offer is:
+
+```json
+{"schema":"cec-wallet-runtime-ipc-v1","command":{"command":"swap","operation":{"op":"offer","operation":{"operation":"status","offer_id_hex":"<exact 64-character lowercase offer ID>"}}}}
+```
+
+For a signed public ad, replace the inner operation with
+`{"operation":"preview","advertisement_b64":"<canonical base64 of signed public ad JSON>"}`.
+Preview verifies its signature, compares the owner-supplied native context and
+reports expiry at the owner's observation time. Availability remains
+**UNCONFIRMED**. The advertisement cannot select an endpoint, key, trust root,
+runtime profile or activation. Text mode rejects every mutation, `resume`,
+financial `Continue`, unselected status/list and `--query-retained` before
+delivery. Exact-original queries keep their existing deliberate JSON command.
+Reading a status never retries that original or releases its locks.
+
+`swap_presentation::Review` is an ordinary-library observation DTO, constructed
+by the existing encrypted-store offer dispatch. Selected status joins exact
+offer/ad/request/Terms/approval/trade/context/owner identities. The local Terms
+and role come from the retained independently supplied request; incoming Terms
+cannot appoint local expectations. The projection contains exact full asset
+and context IDs, integer-string principals, private destinations where needed,
+per-action fee payer/currency/ceiling and distinct signed clocks. Native values
+are atoms/test units; no production decimal scale or guessed token precision is
+asserted. Control characters are escaped; output is bounded to 32768 bytes.
+No complete Terms object, private signatures, hashlock, nonce, keys, preimage,
+note opening, witness, PSBT, recovery package, provider credential or raw path is
+part of the presentation DTO. `swap-public-export` keeps its public allowlist.
+
+The resident owner enriches a selected status from its held authenticated native
+view, checking the joint selection at both edges. One bounded workflow page
+(32 original operations, including unrelated entries) is inspected; a full page
+is marked incomplete and cannot prove command absence. Original and native
+continuation IDs stay distinct. A selected fee is a canonical charge only when
+its exact retained candidate is included at that cut. Historical two-copy
+protection is separate from current provider health and recipient retrieval.
+The existing receiving getter can report witness-verified eligible/unlocked
+**ordinary outputs of that transaction at that cut**, including change. A zero
+count means spent/locked/absent; it does not identify which. Principal current
+spendability remains UNKNOWN. In particular, completed Claim never labels the
+already onward-spent P2 payout 40 as available. Guarded, stale or unavailable
+receiving observations do not inherit a previous positive result.
+
+These are cached owner-local observations, without automatic Sync, Discovery,
+backend launch or external RPC. External status operations can reconcile/write
+journals, so this surface deliberately does not invoke them: external outcomes,
+paid fees, pending reservations and tips remain UNKNOWN / NOT REFRESHED BY READ.
+ETH credit is not withdrawal/delivery. Missing clocks show expiry UNKNOWN;
+retained historical obligations remain distinct from current action authority.
+Separate observations do not form one simultaneous native/external snapshot.
+
+The implemented notices explicitly require usable CEC for **both Claim and
+onward token-payment fees**, or a separately approved CEC bootstrap before
+exposure. Token principal cannot pay CEC fees; a valid zero-fee proof promises no
+timely inclusion. The selected P2 example is labeled historical H641/H642:
+Carol's non-atomic advance 2 plus transfer fee 1 is separate from Fund fee 1 and
+may be lost; Bob's received 2 pays Claim fee 1; payout 40 is spent onward to Alice
+39 plus fee 1. The exact BTC principal, paid Fund/Claim fees, unused refund
+reserve and setup fees are displayed separately, never numerically added to CEC.
+Those example balances are not the currently queried wallet's balance.
+
+Recovery help requires the current native recovery factors and authenticated
+wallet/offer/signing history **and** the external signer with complete external
+journal/checkpoint material. Seed/keys alone do not guarantee funded recovery.
+Cancellation cannot erase funded duties or preimage knowledge. Uncertain original
+requests keep locks; recovery renews neither clocks nor writer authority. The
+selected S08 recovery evidence is reused only at its retained scope; P2/P3 add no
+portable recovery or always-current backup qualification.
+
+## Retained P2 fees and financial evidence
 
 The selected P2 route is one private local Core regtest/native journey at
 `.local/CEC-SWAPS/S09-P2/r1` in the retained swaps source checkout. Its four
@@ -371,17 +458,28 @@ token payment, or must explicitly require acquiring CEC first. This selected
 route adds no swap sponsorship, principal deduction, token fee payment, faucet or
 consensus change.
 
-| Whole S09 requirement | Current scope |
+| Original S09 criterion | Evidence and selected scope |
 | --- | --- |
-| Independent users discover/accept and complete a whole-order swap | Selected local BTC/CEC route PASS: resident negotiation, settlement, all owner joins and signed H641/H642 replay |
-| Starting-zero CEC acquisition and onward payment | Bob 0, explicit bootstrap and sole-payout onward audit PASS; shared cold H641 balances 1039/1/26 |
-| Direct external-to-NAM fee funding | Usable CEC for claim and onward fees remains an explicit prerequisite; second NAM route NOT_RUN |
-| Practical wallet presentation and recovery needs | Typed API/CLI and selected original-bootstrap continuation implemented; final presentation/P3 closure remains open |
+| A01 — independent whole-order swap; stale/replayed/double-filled offers cannot authorize duplicate funding | P1 signed reservation/refusal/IPC coverage at `b813081bfedbb78005efab6b0e10bd745a0aef62`; P2 v2 public-BTC correction, resident negotiation, settlement and signed H641/H642 joins at `6efbb9584de8f93f89e0b03c37b909ac7d2773ae`. P3 rechecks the affected encrypted-store/read path; no settlement rerun. |
+| A02 — starting-zero usable CEC and onward payment | P2 Bob H56/0 with no allocation or staking role; explicit bootstrap; sole-payout onward input; shared cold H641/1039/1/26. Historical PASS, not a new P3 balance or run. |
+| A03 — direct external-to-NAM fee funding OR clear bootstrap prerequisite | Actual P3 text requires usable CEC for Claim AND onward fees before exposure. Prerequisite alternative selected; direct NAM/BTC onboarding NOT_RUN. |
+| A04 — simple interface, exact assets/fees, pending versus spendable, recovery and public privacy | Actual `runtime-command --format text`, ordinary projection, genuine signatures/encrypted store/local Unix IPC and CLI checks; guarded/stale/unknown receiving shapes are component inputs. Desktop delivery remains separate. |
 
 S09-P2 selects one fresh local BTC/CEC user-to-user route with explicit ordinary
 fee bootstrap, preserving S08's closed history and P1's offline evidence. Its
 selected runtime closure is complete. Source/support publication is a separate
 completion gate; full revision identities and remote publication status are
-recorded in the matching support report. A second NAM route, other directions, final presentation/P3,
-public qualification, activation, main integration, real funds and S10 remain
-outside this selection. Whole S09 remains open.
+recorded in the matching support report. P3's selected CLI/IPC presentation and
+A01–A04 reconciliation complete S09 only at that stated local scope; see
+[`S09-P3/SUMMARY.md`](https://github.com/echo28303/cec-support/blob/codex/swaps-s01/reports/CEC-SWAPS/S09-P3/SUMMARY.md)
+in the matching support worktree for actual checks, revisions and publication.
+P2's outer OWNER_ORDER event remains FAIL; corrected maintained accounting passed
+over the same retained bytes without replay. P2 additional attempt 5 and S08 slot
+26 remain UNUSED. P3 opens no historical wallet/service archive and runs no new
+chain, Core, EVM, provider, proof, transaction, recovery or signed replay campaign.
+
+**S09 → S18; S10–S17 SKIPPED_BY_OWNER**, not implemented or qualified by this
+work. S18 is next after S09 acceptance and requires its own deliberate joined
+NAM/DPoS/disclosure baseline and selected handover/liveness/recovery contract.
+P3 stops before S18. Other directions, desktop GUI, all-route/public/production
+qualification, activation, main integration and real funds remain outside scope.

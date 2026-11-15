@@ -210,7 +210,7 @@ impl WalletStore {
             );
         }
         if let Some(id) = id {
-            return self.offer_status_one(unhex(id)?);
+            return self.offer_status_one(unhex(id)?, true);
         }
         let rows = self.offer_rows(AD)?;
         let mut result = Vec::new();
@@ -220,11 +220,11 @@ impl WalletStore {
                 .ok_or(WalletError::History)?
                 .try_into()
                 .map_err(|_| WalletError::History)?;
-            result.push(self.offer_status_one(id)?)
+            result.push(self.offer_status_one(id, false)?)
         }
         Ok(json!({"offers":result}))
     }
-    fn offer_status_one(&mut self, id: Id) -> Result<Value> {
+    fn offer_status_one(&mut self, id: Id, include_review: bool) -> Result<Value> {
         let ad: SignedAdvertisement = self.required(&key(AD, &id))?;
         bad(ad.verify())?;
         let selected = self.optional::<Selection>(&key(SELECTED, &id))?;
@@ -237,6 +237,42 @@ impl WalletStore {
         };
         let mut approval_state = "NOT_APPROVED";
         let mut fee_budgets = Value::Null;
+        let mut review = crate::swap_presentation::Review::from_ad(&ad.advertisement, "OFFERED");
+        if let Some(s) = &selected {
+            // The retained LOCAL request supplies the independently selected
+            // Terms and role; an incoming proposal cannot appoint either.
+            let m = self.retained_offer_mutation(s.mutation)?;
+            let (encoded, role) = match &m.command {
+                Command::Propose {
+                    terms_b64, role, ..
+                }
+                | Command::Accept {
+                    terms_b64, role, ..
+                } => (terms_b64, *role),
+                _ => return Err(WalletError::History),
+            };
+            let t = bad(Terms::from_canonical(&b64(
+                encoded,
+                cec_swap_core::nam_terms::MAX_ENVELOPE,
+            )?))?;
+            if t.digest().map_err(|_| WalletError::History)? != s.origin.terms {
+                return Err(WalletError::History);
+            }
+            review.private = Some(crate::swap_presentation::PrivateReview::from_terms(
+                &t, role,
+            )?);
+            review.original = Some(crate::swap_presentation::OriginalRequest {
+                command_id: command_id(&m.command).ok_or(WalletError::History)?.into(),
+                request_digest_hex: hex::encode(m.digest),
+                state: if m.result.is_some() {
+                    "COMPLETED"
+                } else {
+                    "PENDING"
+                }
+                .into(),
+            });
+            fee_budgets = serde_json::to_value(&t.fees).map_err(|_| WalletError::Artifact)?;
+        }
         if let Some(c) = &completed {
             let a = bad(Acceptance::from_json(&b64(
                 &c.acceptance_b64,
@@ -249,28 +285,38 @@ impl WalletStore {
                 &a.agreement.offer.terms,
             ))?;
             let id = intent.digest().map_err(|_| WalletError::History)?;
-            if self
-                .optional::<ApprovalData>(&key(b"p/swap-approval/", &id))?
-                .is_some()
-            {
+            if let Some(approval) = self.optional::<ApprovalData>(&key(b"p/swap-approval/", &id))? {
+                approval.restore(
+                    &ad.advertisement.context,
+                    crate::nam_owner_from_seed(&self.metadata.seed)?,
+                )?;
+                if approval.id != id || approval.s09_origin.as_ref() != Some(&c.origin) {
+                    return Err(WalletError::History);
+                }
+                review.approval = Some(id);
                 approval_state = "APPROVED";
             }
-        } else if let Some(s) = &selected {
-            let m: Mutation = self.retained_offer_mutation(s.mutation)?;
-            let encoded = match &m.command {
-                Command::Propose { terms_b64, .. } | Command::Accept { terms_b64, .. } => terms_b64,
-                _ => return Err(WalletError::History),
-            };
-            let t = bad(Terms::from_canonical(&b64(
-                encoded,
-                cec_swap_core::nam_terms::MAX_ENVELOPE,
-            )?))?;
-            fee_budgets = serde_json::to_value(&t.fees).map_err(|_| WalletError::Artifact)?;
+        }
+        if include_review && let Some(s) = &selected {
+            // Existing bounded owning getters authenticate exact reciprocal
+            // approval/trade/context/owner associations. Never join by amount.
+            for id in self.swap_trade_ids()? {
+                let trade = self.swap_trade(&id)?;
+                if trade.s09_origin.as_ref() == Some(&s.origin) {
+                    if review.approval != Some(trade.approval) || review.trade.replace(id).is_some()
+                    {
+                        return Err(WalletError::History);
+                    }
+                }
+            }
         }
         let cancelling = self.optional::<Id>(&key(CANCELLING, &id))?.is_some();
-        Ok(
-            json!({"offer_id_hex":hex::encode(id),"state":if completed.is_some(){"AGREED"}else if selected.is_some(){"RESERVED"}else if cancelled{"CANCELLED"}else if cancelling{"CANCELLATION_PENDING"}else{"OFFERED"},"cancelled":cancelled,"cancellation_pending":cancelling && !cancelled,"expires_at":ad.advertisement.expires_at,"native_principal_atoms":ad.advertisement.native_atoms.to_string(),"external_principal_atoms":ad.advertisement.external_atoms.to_string(),"native_fee_currency":"CEC","fee_funding":"independent CEC fee inputs required","fee_budgets":fee_budgets,"approval_state":approval_state,"next_action":if completed.is_some(){if approval_state=="APPROVED"{"EXISTING_SWAP_FLOW"}else{"APPROVE_EXACT_TERMS"}}else if selected.is_some(){if cancelling{"QUERY_ORIGINAL_RETAIN_RESERVATION"}else{"QUERY_OR_RESUME_ORIGINAL"}}else if cancelling{"QUERY_OR_RESUME_CANCELLATION"}else{"NEW_TARGETED_PROPOSAL"},"funding_state":"NOT_OBSERVED_BY_NEGOTIATION_STATUS","route_context":ad.advertisement.context,"native_asset":hex::encode(ad.advertisement.native_asset),"external_asset":ad.advertisement.external}),
-        )
+        let mut value = json!({"offer_id_hex":hex::encode(id),"state":if completed.is_some(){"AGREED"}else if selected.is_some(){"RESERVED"}else if cancelled{"CANCELLED"}else if cancelling{"CANCELLATION_PENDING"}else{"OFFERED"},"cancelled":cancelled,"cancellation_pending":cancelling && !cancelled,"expires_at":ad.advertisement.expires_at,"native_principal_atoms":ad.advertisement.native_atoms.to_string(),"external_principal_atoms":ad.advertisement.external_atoms.to_string(),"native_fee_currency":"CEC","fee_funding":"independent CEC fee inputs required","fee_budgets":fee_budgets,"approval_state":approval_state,"next_action":if completed.is_some(){if approval_state=="APPROVED"{"EXISTING_SWAP_FLOW"}else{"APPROVE_EXACT_TERMS"}}else if selected.is_some(){if cancelling{"QUERY_ORIGINAL_RETAIN_RESERVATION"}else{"QUERY_OR_RESUME_ORIGINAL"}}else if cancelling{"QUERY_OR_RESUME_CANCELLATION"}else{"NEW_TARGETED_PROPOSAL"},"funding_state":"NOT_OBSERVED_BY_NEGOTIATION_STATUS","route_context":ad.advertisement.context,"native_asset":hex::encode(ad.advertisement.native_asset),"external_asset":ad.advertisement.external});
+        review.state = value["state"].as_str().ok_or(WalletError::Artifact)?.into();
+        if include_review {
+            value["review"] = serde_json::to_value(review).map_err(|_| WalletError::Artifact)?;
+        }
+        Ok(value)
     }
 
     fn offer_rows(&mut self, p: &[u8]) -> Result<Vec<(Vec<u8>, Zeroizing<Vec<u8>>)>> {

@@ -6319,6 +6319,104 @@ impl PndrOwnerBackend {
         row.complete(Observation::OriginalOperation);
         Ok(())
     }
+    /// One serialized owner-held DATA read. No adapter, reconciliation,
+    /// discovery, scheduling or financial dispatcher is reachable from here.
+    fn read_swap_financial_projection(
+        &mut self,
+        review: &mut crate::swap_presentation::Review,
+    ) -> Result<()> {
+        use crate::swap_presentation::{NativeCommand, NativeObservation, Receiving};
+        let selection = self.view.selection_hash();
+        self.wallet.store.check_joint_selection(selection)?;
+        let guarded = self.frozen() || self.policy.paused;
+        let mut observed = NativeObservation {
+            height: self.view.height(),
+            state_hash: self.view.state_hash(),
+            guarded,
+            resolution_transaction: None,
+            commands_complete: true,
+            commands: Vec::new(),
+        };
+        if let Some(id) = review.trade {
+            let trade = self.wallet.store.swap_trade(&id)?;
+            trade.restore(
+                &crate::swap_owner::native_context(&self.view)?,
+                self.wallet.nam_owner()?.bytes(),
+            )?;
+            if review.approval != Some(trade.approval)
+                || trade.s09_origin.as_ref().is_none_or(|origin| {
+                    origin.offer != review.offer
+                        || review
+                            .private
+                            .as_ref()
+                            .is_none_or(|p| p.terms != origin.terms)
+                })
+            {
+                return Err(WalletError::History);
+            }
+            observed.resolution_transaction = self
+                .view
+                .spend(&trade.consumption)
+                .map_err(|_| WalletError::History)?;
+            // A single bounded page; truncation is explicit, never absence.
+            let operations = self.wallet.store.pndr_workflow_operations(None, 32)?;
+            observed.commands_complete = operations.len() < 32;
+            for operation in operations {
+                let Some(swap) = operation.swap().filter(|s| s.trade == id) else {
+                    continue;
+                };
+                let outbox = self.wallet.store.pndr_outbox(&operation.native_command)?;
+                let transaction = outbox.as_ref().map(|o| o.tx);
+                let included_height = transaction
+                    .map(|tx| {
+                        self.view
+                            .applied(&tx)
+                            .map(|p| p.map(|(h, _)| h))
+                            .map_err(|_| WalletError::History)
+                    })
+                    .transpose()?
+                    .flatten();
+                let receiving = if !guarded
+                    && included_height.is_some()
+                    && matches!(swap.branch, 2 | 3)
+                {
+                    match self.wallet.received_spendability(
+                        &mut self.view,
+                        &self.config.crypto,
+                        transaction.ok_or(WalletError::History)?,
+                    ) {
+                        Ok(r) if r.included => Some(Receiving {
+                            height: r.verified_height,
+                            owned: u32::from(r.owned_output_count),
+                            eligible_unlocked: u32::from(r.witness_verified_output_count),
+                        }),
+                        Ok(_)
+                        | Err(WalletError::NotSynchronized | WalletError::RecoveryGuarded) => None,
+                        Err(error) => return Err(error),
+                    }
+                } else {
+                    None
+                };
+                observed.commands.push(NativeCommand {
+                    command: operation.command,
+                    native_command: operation.native_command,
+                    branch: swap.branch,
+                    selected_fee_atoms: swap.fee.to_string(),
+                    transaction,
+                    included_height,
+                    historical_protection: outbox.is_some()
+                        && self
+                            .wallet
+                            .store
+                            .pndr_workflow_initial_protection(&operation.native_command)?,
+                    receiving,
+                });
+            }
+        }
+        self.wallet.store.check_joint_selection(selection)?;
+        review.native = Some(observed);
+        Ok(())
+    }
     fn swap_command(&mut self, operation: crate::swap_owner::Command) -> Result<RuntimeResponse> {
         use crate::swap_owner::Command as Swap;
         if !operation.valid() || !self.view.network_descriptor().swaps_local() {
@@ -6331,17 +6429,36 @@ impl PndrOwnerBackend {
                 // live negotiation clock and cannot resume a signing intent.
                 let now = if matches!(&operation, crate::swap_offer::Command::Query { .. }) {
                     0
+                } else if operation.read_only() {
+                    // Clock unavailability cannot erase retained obligations.
+                    // The readable projection labels expiry UNKNOWN at zero.
+                    self.services.trusted_now().unwrap_or(0)
                 } else {
                     self.services.trusted_now()?
                 };
                 let allowed = !self.frozen() && !self.policy.paused;
-                let value = crate::swap_offer::dispatch(
+                let mut value = crate::swap_offer::dispatch(
                     &mut self.wallet.store,
                     &operation,
                     &actual,
                     now,
                     allowed,
                 )?;
+                if matches!(
+                    &operation,
+                    crate::swap_offer::Command::Status {
+                        offer_id_hex: Some(_)
+                    }
+                ) && let Some(projection) = value.get_mut("review")
+                {
+                    let mut review: crate::swap_presentation::Review = serde_json::from_slice(
+                        &serde_json::to_vec(projection).map_err(|_| WalletError::Artifact)?,
+                    )
+                    .map_err(|_| WalletError::Artifact)?;
+                    self.read_swap_financial_projection(&mut review)?;
+                    *projection =
+                        serde_json::to_value(review).map_err(|_| WalletError::Artifact)?;
+                }
                 let mut response = RuntimeResponse::new(ResponseStatus::Observed);
                 response.command_id = operation.command_id().map(str::to_owned);
                 response.swap = Some(value);

@@ -2163,6 +2163,82 @@ fn s09_encrypted_one_fill_pending_resume_and_required_funding_origin() {
             advertisement_b64: cec_api::encode(&serde_json::to_vec(&ad).unwrap()),
         },
     );
+    let read = |store: &mut WalletStore| {
+        let before = {
+            let m = store.metadata().unwrap();
+            (
+                m.operation_count,
+                m.receipt_count,
+                m.intent_count,
+                m.active_ordinary,
+            )
+        };
+        let value = dispatch(
+            store,
+            &Command::Status {
+                offer_id_hex: Some(hex::encode(ad.offer_id)),
+            },
+            &native,
+            NOW,
+            false,
+        )
+        .unwrap();
+        let review: crate::swap_presentation::Review =
+            serde_json::from_slice(&serde_json::to_vec(&value["review"]).unwrap()).unwrap();
+        let m = store.metadata().unwrap();
+        assert_eq!(
+            before,
+            (
+                m.operation_count,
+                m.receipt_count,
+                m.intent_count,
+                m.active_ordinary
+            )
+        );
+        assert!(review.context_matches);
+        assert_eq!(review.offer, ad.offer_id);
+        assert_eq!(review.native_atoms, "123456");
+        assert_eq!(review.external_atoms, "100000");
+        assert!(review.native.is_none()); // encrypted-store component has no native cut
+        let text = crate::swap_presentation::render(&review).unwrap();
+        assert!(text.contains("Native principal: 123456 exact"));
+        if review.private.is_some() {
+            assert!(text.contains("Fund: native contributor pays CEC ceiling"));
+            assert!(text.contains("Terms deadlines (seconds): quote expiry"));
+            assert!(!text.contains("terms_b64") && !text.contains("agreement_b64"));
+        }
+        review
+    };
+    let offered = read(&mut issuer);
+    assert_eq!(offered.state, "OFFERED");
+    assert!(offered.private.is_none() && offered.original.is_none());
+    assert!(offered.approval.is_none() && offered.trade.is_none());
+    let mut wrong_context = native.clone();
+    wrong_context.network[0] ^= 1;
+    assert!(
+        dispatch(
+            &mut issuer,
+            &Command::Status {
+                offer_id_hex: Some(hex::encode(ad.offer_id)),
+            },
+            &wrong_context,
+            NOW,
+            false
+        )
+        .is_err()
+    );
+    assert!(
+        dispatch(
+            &mut issuer,
+            &Command::Status {
+                offer_id_hex: Some(hex::encode([255; 32])),
+            },
+            &native,
+            NOW,
+            false
+        )
+        .is_err()
+    );
     // Publish/export before this owner learns the peer identity or chooses
     // any private Terms, refund destination, hashlock or script hash.
     let public_bytes = cec_api::decode(
@@ -2223,6 +2299,20 @@ fn s09_encrypted_one_fill_pending_resume_and_required_funding_origin() {
     let pending = call(&mut issuer, &propose);
     assert_eq!(pending["state"], "PENDING");
     assert_eq!(pending["result"], serde_json::json!({}));
+    let reserved = read(&mut issuer);
+    assert_eq!(reserved.state, "RESERVED");
+    let original = reserved.original.unwrap();
+    assert_eq!(original.command_id, hex::encode([4; 16]));
+    assert_eq!(
+        original.request_digest_hex,
+        propose.request_digest_hex().unwrap()
+    );
+    assert_eq!(original.state, "PENDING");
+    let private = reserved.private.unwrap();
+    assert!(private.role == Role::NativeContributor);
+    assert_eq!(private.identity, issuer_id);
+    assert_eq!(private.peer, peer_id);
+    assert_eq!(private.terms, t.digest().unwrap());
     let q = Command::Query {
         command_id: hex::encode([4; 16]),
         request_digest_hex: propose.request_digest_hex().unwrap(),
@@ -2268,6 +2358,9 @@ fn s09_encrypted_one_fill_pending_resume_and_required_funding_origin() {
     };
     assert!(dispatch(&mut issuer, &resume, &native, NOW, false).is_err());
     let proposal = call(&mut issuer, &resume);
+    let resumed = read(&mut issuer);
+    assert_eq!(resumed.state, "RESERVED");
+    assert_eq!(resumed.original.unwrap().state, "COMPLETED");
     let accept = Command::Accept {
         command_id: hex::encode([6; 16]),
         proposal_b64: proposal["result"]["proposal_b64"].as_str().unwrap().into(),
@@ -2283,6 +2376,9 @@ fn s09_encrypted_one_fill_pending_resume_and_required_funding_origin() {
             .into(),
     };
     let result = call(&mut issuer, &finalize);
+    let agreed = read(&mut issuer);
+    assert_eq!(agreed.state, "AGREED");
+    assert!(agreed.approval.is_none() && agreed.trade.is_none());
     let signed = SignedTerms::from_canonical(
         &cec_api::decode(
             result["result"]["signed_terms_b64"].as_str().unwrap(),
@@ -2299,8 +2395,15 @@ fn s09_encrypted_one_fill_pending_resume_and_required_funding_origin() {
     issuer.bind_s09_approval(&mut approval).unwrap();
     issuer.retain_swap_approval(&approval).unwrap();
     issuer.require_s09_funding(&approval).unwrap();
+    let approved = read(&mut issuer);
+    assert_eq!(approved.approval, Some(approval.id));
+    assert!(approved.trade.is_none());
     let funded = issuer.funding_swap_trade([94; 32], &approval).unwrap();
     assert!(funded.s09_origin.is_some());
+    let retained = read(&mut issuer);
+    assert_eq!(retained.trade, Some(funded.id));
+    assert_eq!(retained.approval, Some(approval.id));
+    assert_eq!(retained.original.unwrap().command_id, hex::encode([4; 16]));
     assert_eq!(
         issuer.funding_swap_trade([94; 32], &approval).unwrap().id,
         funded.id

@@ -2519,6 +2519,17 @@ impl RuntimeClient {
         self.retain(request.command)
     }
 
+    /// Decode once and reject effects before retaining anything for a display.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub fn retain_swap_review_request(&self, path: &Path) -> Result<RetainedCommand> {
+        let request = runtime_ipc::decode_request(&self.read_record(path, runtime_ipc::MAX_FRAME)?)
+            .map_err(|_| ClientError::Invalid)?;
+        if !crate::swap_presentation::supports(&request.command) {
+            return Err(ClientError::Invalid);
+        }
+        self.retain(request.command)
+    }
+
     pub fn load(&self, local_request_id: &str) -> Result<RetainedCommand> {
         self.check_live()?;
         private_directory(&self.state)?;

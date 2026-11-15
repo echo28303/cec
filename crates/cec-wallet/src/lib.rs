@@ -143,6 +143,8 @@ pub mod swap_owner;
 #[cfg(feature = "pndr-send-candidate")]
 pub mod swap_offer;
 #[cfg(feature = "pndr-send-candidate")]
+pub mod swap_presentation;
+#[cfg(feature = "pndr-send-candidate")]
 pub mod swap_recovery;
 #[cfg(feature = "pndr-send-candidate")]
 pub mod swap_recovery_activation;
