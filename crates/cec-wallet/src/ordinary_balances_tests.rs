@@ -5,6 +5,10 @@
 use crate::{
     ordinary_balances::OrdinaryBalances,
     pndr_import_history::{self, HistoryPaths},
+    pndr_owner_setup::{CreateWallet, SetupEnvironment},
+    pndr_recovery_kit::{ArchiveWorkerPin, TransportMode},
+    protected_setup::{Credential, ProtectedSetup, Protection},
+    wallet_accounts::{AccountBinding, AccountContext},
     wallet_store::{
         CursorData, IntentData, NamNoteData, WitnessData, pndr_import::ImportAssociation,
     },
@@ -34,7 +38,7 @@ use std::{
     io::Write,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::{Arc, atomic::AtomicBool},
+    sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use zeroize::Zeroizing;
@@ -296,6 +300,7 @@ fn fixture(
     let duties = root.join("genesis-duties");
     mkdir(&duties);
     let mut sequence = 0u64;
+    let mut owner_proofs = 0u64;
     let mut pending: Option<(String, Id, Vec<u8>)> = None;
     let mut sink = |purpose: &str, public: Id, message: &[u8], answer: Option<&[u8]>| {
         remaining(end);
@@ -308,6 +313,11 @@ fn fixture(
             fs::File::open(&duties).unwrap().sync_all().unwrap();
             sequence += 1;
         } else {
+            if purpose.starts_with("owner-proof-") {
+                owner_proofs += 1;
+                assert_eq!(owner_proofs, 1, "one required genesis-owner proof per case");
+                eprintln!("S02_R1_GENESIS_OWNER_PROOF_STARTED count={owner_proofs}");
+            }
             // Transport key creation is DATA retention, not an Ed25519 duty.
             if purpose.starts_with("transport-key-") {
                 retain(&duties.join(format!("{purpose}.bin")), message);
@@ -342,6 +352,71 @@ fn writer_config(root: &Path, i: usize) -> WriterConfig {
         database: root.join(format!("db-{i}")),
         identity: root.join(format!("identity-{i}")),
     }
+}
+// Native epoch progression does not itself transfer the writers' financial
+// authority. Complete each required transition through their durable guarded
+// APIs before admitting another candidate; never manufacture votes or reset it.
+fn handover(writers: &[DurableWriter], native: &Path, end: u64) {
+    use cec_core::handover::{Capacity, Completion, Manifest};
+    if writers[0].financial_handover_status().unwrap().ready {
+        assert!(
+            writers
+                .iter()
+                .all(|w| w.financial_handover_status().unwrap().ready)
+        );
+        return;
+    }
+    remaining(end);
+    let ledger = writers[0].snapshot().unwrap();
+    let transition = writers[0].handover_transition().unwrap();
+    let old = ledger
+        .cec_roster_at(transition.old.tag.effective_height)
+        .unwrap();
+    let target = ledger
+        .cec_roster_at(transition.target.tag.effective_height)
+        .unwrap();
+    assert_eq!(old.authority_tag().unwrap(), transition.old.tag);
+    assert_eq!(target.authority_tag().unwrap(), transition.target.tag);
+    let capacity = Capacity::DposB03Local;
+    let cut = native
+        .parent()
+        .unwrap()
+        .join(format!("financial-handover-h{}", ledger.height()));
+    mkdir(&cut);
+    retain(
+        &cut.join("transition.bin"),
+        &transition.encode_with_capacity(capacity).unwrap(),
+    );
+    let reports = writers
+        .iter()
+        .map(|w| w.seal_financial(&transition).unwrap())
+        .collect();
+    let manifest = Manifest::new_with_capacity(reports, &old, &target, capacity).unwrap();
+    retain(
+        &cut.join("manifest.bin"),
+        &manifest.encode_with_capacity(capacity).unwrap(),
+    );
+    let acks = writers
+        .iter()
+        .map(|w| w.install_financial(&manifest).unwrap())
+        .collect();
+    let completion = Completion { manifest, acks };
+    completion
+        .verify_with_capacity(&old, &target, capacity)
+        .unwrap();
+    retain(
+        &cut.join("completion.bin"),
+        &completion.encode_with_capacity(capacity).unwrap(),
+    );
+    for writer in writers {
+        writer.release_financial(&completion).unwrap();
+        assert!(writer.financial_handover_status().unwrap().ready);
+    }
+    eprintln!(
+        "S02_R1_FINANCIAL_HANDOVER_PASS height={} target={}",
+        ledger.height(),
+        transition.target.tag.effective_height
+    );
 }
 fn block(
     driver: &mut signed::Driver,
@@ -425,30 +500,28 @@ fn block(
         assert_eq!(record.state_hash, replay.ledger().state_hash());
         writer.commit_checkpoint(height, record.input_hash).unwrap();
     }
+    handover(writers, native, end);
     replay
 }
 
 #[test]
-#[ignore = "S02 owning qualification currently BLOCKED: B03 keyed protected publication unsupported; see S02 report; requires fresh bound fixture"]
+#[ignore = "explicit bounded S02-R1 fresh case, immutable helper/worker pins and original deadline required"]
 fn genuine_encrypted_ordinary_balances_and_native_publication() {
     let started = Instant::now();
-    let parent = PathBuf::from(std::env::var_os("CEC_W11_W15_S02_ROOT").unwrap());
-    assert!(parent.is_absolute());
+    let root = PathBuf::from(std::env::var_os("CEC_W11_W15_S02_ROOT").unwrap());
+    let selected_parent = Path::new(
+        "/media/echo/WD4TB1/privacy_coin/cec_subagents/w11-w15/cec/.local/w11-w15/s02-r1",
+    );
+    assert!(root.parent() == Some(selected_parent));
+    assert!(matches!(
+        root.file_name().and_then(|n| n.to_str()),
+        Some("case-01" | "case-02" | "case-03" | "case-04")
+    ));
+    assert_eq!(root.canonicalize().unwrap(), root);
     assert_eq!(
-        fs::symlink_metadata(&parent).unwrap().permissions().mode() & 0o777,
+        fs::symlink_metadata(&root).unwrap().permissions().mode() & 0o777,
         0o700
     );
-    let root = parent.join("owning-01");
-    mkdir(&root);
-    // The absent worker is never inspected or launched: the existing protected
-    // operational-root gate must refuse this fresh authorized component root.
-    let absent_worker = root.join("absent-rootgate-worker");
-    assert!(!absent_worker.exists());
-    assert!(matches!(
-        super::pndr_recovery::PinnedArchiveWorker::pin_protected(&absent_worker, [0; 32], &root),
-        Err(crate::WalletError::Permissions)
-    ));
-    eprintln!("S02_NATIVE_ROOT_ADMISSION_REFUSED");
     let helper = PathBuf::from(std::env::var_os("CEC_W11_W15_S02_OBSERVER").unwrap());
     let binary = PathBuf::from(std::env::var_os("CEC_W11_W15_S02_FIXTURE").unwrap());
     assert!(helper.is_absolute() && binary.is_absolute());
@@ -457,9 +530,27 @@ fn genuine_encrypted_ordinary_balances_and_native_publication() {
         .parse()
         .unwrap();
     remaining(end);
-    let seed = Zeroizing::new(random());
-    let secret = crate::nam_spending_secret(&seed).unwrap();
-    let owner = FieldBytes::from_field(cec_nam::note::owner(secret.field()).unwrap());
+    let custody_directory = root.join("custody");
+    let vault = random();
+    let slot = [1; 16];
+    let credential = || Credential::Password {
+        slot,
+        password: b"S02-R1 disposable component",
+    };
+    let mut custody = ProtectedSetup::create(
+        &custody_directory,
+        vault,
+        Protection::Password {
+            slot,
+            password: b"S02-R1 disposable component",
+        },
+        random(),
+        random(),
+        "S02-R1 ordinary owner",
+    )
+    .unwrap();
+    custody.allocate_initial_catalog(credential()).unwrap();
+    let owner = FieldBytes::new(custody.public_owner().unwrap()).unwrap();
     let native_keys: [SigningKey; 4] = std::array::from_fn(|_| SigningKey::from_bytes(&random()));
     let financial = root.join("financial");
     mkdir(&financial);
@@ -468,7 +559,6 @@ fn genuine_encrypted_ordinary_balances_and_native_publication() {
         .collect::<Vec<_>>();
     let public = std::array::from_fn(|i| identities[i].public_key());
     let artifacts = Arc::new(Artifacts::derive().unwrap());
-    retain(&root.join("owning-seed.bin"), seed.as_slice());
     for (i, key) in native_keys.iter().enumerate() {
         retain(&root.join(format!("native-seed-{i}.bin")), &key.to_bytes());
     }
@@ -567,24 +657,121 @@ fn genuine_encrypted_ordinary_balances_and_native_publication() {
         replay = Some(checked);
     }
     let initial_replay = replay.unwrap();
-    let pages = root.join("public-pages");
+    let worker = PathBuf::from(std::env::var_os("CEC_W11_W15_S02_ARCHIVE_WORKER").unwrap());
+    let worker_sha: Id =
+        hex::decode(std::env::var("CEC_W11_W15_S02_ARCHIVE_WORKER_SHA256").unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+    let env = SetupEnvironment {
+        genesis: genesis.clone(),
+        history_helper: &helper,
+        engine_genesis: &engine,
+        history_blocks: &blocks,
+        original_height: INITIAL_HEIGHT,
+        archive_worker: ArchiveWorkerPin {
+            path: worker,
+            sha256: worker_sha,
+        },
+    };
+    let context = AccountContext::from_setup(&env);
+    let binding = AccountBinding {
+        backend: cec_wallet_catalog::BackendReference {
+            opaque_id: random(),
+            version: 1,
+            genesis: context.genesis,
+            configuration: context.configuration,
+            profile: context.profile,
+        },
+        context,
+    };
+    let request = CreateWallet {
+        command_id: random()[..16].try_into().unwrap(),
+        directory: custody_directory.join("account"),
+        transport: TransportMode::Off,
+    };
+    let roundtrip = Instant::now();
+    let status = custody
+        .initialize(credential(), &binding, &request, &env)
+        .unwrap();
+    assert_eq!(status.verified_height, INITIAL_HEIGHT);
+    // initialize closes its owning reader. A second authenticated entry opens
+    // the same ciphertext/selection and executes the real NativePrefix restore.
+    let reopened = custody
+        .initialize(credential(), &binding, &request, &env)
+        .unwrap();
+    assert_eq!(status.wallet_id, reopened.wallet_id);
+    assert_eq!(status.selected_head, reopened.selected_head);
+    assert_eq!(status.private_generation, reopened.private_generation);
+    assert_eq!(status.verified_height, reopened.verified_height);
+    let roundtrip_seconds = roundtrip.elapsed().as_secs_f64();
+    eprintln!("S02_R1_KEYED_AUTHENTICATED_REOPEN_PASS height={INITIAL_HEIGHT}");
+    let mut original = [0; 160];
+    for (at, id) in [
+        context.network,
+        context.configuration,
+        context.profile,
+        context.genesis,
+        status.wallet_id,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        original[at * 32..(at + 1) * 32].copy_from_slice(&id);
+    }
+    let scope = cec_core::pndr_in_process::ComponentScope::create(
+        &root.join("component-scope"),
+        random(),
+        original,
+    )
+    .unwrap();
+    let mut foreign_original = original;
+    foreign_original[0] ^= 1;
+    assert!(
+        super::pndr_recovery::PinnedArchiveWorker::pin_protected_selected(
+            &env.archive_worker.path,
+            env.archive_worker.sha256,
+            &request.directory,
+            &super::pndr_recovery::Original(foreign_original),
+        )
+        .is_err(),
+        "a valid component marker cannot admit another original/context"
+    );
+    let admission = Instant::now();
+    let selected = custody
+        .enroll(credential(), &binding, &request, &env)
+        .unwrap();
+    assert_eq!(selected.original().unwrap().0, original);
+    assert_eq!(selected.public_owner().unwrap(), owner.bytes());
+    let admission_seconds = admission.elapsed().as_secs_f64();
+    scope.check_current().unwrap();
+    eprintln!("S02_R1_PROTECTED_ENROLLED_OWNER_PASS");
+    let seed = Zeroizing::new(<Id>::try_from(&selected.secrets()[..32]).unwrap());
+    let secret = crate::nam_spending_secret(&seed).unwrap();
+    assert!(FieldBytes::from_field(cec_nam::note::owner(secret.field()).unwrap()) == owner);
+    let pages = request.directory.join("public-pages");
     let paths = HistoryPaths {
         helper: &helper,
         engine_genesis: &engine,
         blocks: &blocks,
         pages: &pages,
     };
-    let (mut wallet, mut view) = pndr_import_history::create_fresh_local_network_until(
-        &root.join("wallet"),
-        &root.join("keyring"),
-        seed,
+    let (mut wallet, mut view) = pndr_import_history::reopen_with_identity(
+        &request.directory.join("wallet"),
+        &request.directory.join("keyring"),
         &genesis,
-        &paths,
-        INITIAL_HEIGHT,
-        Arc::new(AtomicBool::new(false)),
-        Instant::now() + remaining(end),
+        &pages,
+        selected.identity(),
     )
     .unwrap();
+    assert!(wallet.nam_owner().unwrap() == owner);
+    let refused_prefixes = cec_abci::joint_head::test_only_keyed_replay_record_refusals(
+        wallet.store.joint_head().unwrap(),
+        &genesis,
+    )
+    .unwrap();
+    assert!(refused_prefixes > 0);
+    eprintln!("S02_R1_KEYED_PREFIX_REFUSALS_PASS count={refused_prefixes}");
     let setup_seconds = started.elapsed().as_secs_f64();
     let scan = Instant::now();
     let initial = capture(&mut wallet, &mut view);
@@ -635,6 +822,66 @@ fn genuine_encrypted_ordinary_balances_and_native_publication() {
         .unwrap()
         .clone();
     let inputs = [cec.clone(), token.clone()];
+    let association = wallet
+        .store
+        .pndr_association(&cec.nullifier)
+        .unwrap()
+        .unwrap();
+    let mut checked = wallet.pndr_ordinary_validation(&mut view).unwrap();
+    let mut foreign_context = association.clone();
+    foreign_context.network[0] ^= 1;
+    assert!(
+        wallet
+            .pndr_eligible_note_at_cut(&mut view, &cec, &foreign_context, &mut checked)
+            .is_err()
+    );
+    // An actually allocated foreign opening still cannot become this owner's
+    // ordinary credit, even with its genuine append position and current path.
+    let foreign_secret = Zeroizing::new(
+        FieldBytes::new(
+            fs::read(root.join("genesis-bond-secret.bin"))
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        )
+        .unwrap(),
+    );
+    let foreign_owner =
+        FieldBytes::from_field(cec_nam::note::owner(foreign_secret.field()).unwrap());
+    assert!(foreign_owner != owner);
+    let (foreign_position, foreign_opening) = (0..fixture.genesis.commitments().len())
+        .map(|i| (i, fixture.genesis.opening(i).unwrap()))
+        .find(|(_, opening)| opening.owner == foreign_owner)
+        .unwrap();
+    let foreign_note = NamNoteData {
+        origin: view.genesis_hash(),
+        output_index: foreign_position.try_into().unwrap(),
+        nullifier: foreign_opening
+            .nullifier(foreign_secret.field())
+            .unwrap()
+            .bytes(),
+        commitment: foreign_opening.commitment().unwrap().bytes(),
+        opening: foreign_opening.encode().unwrap().to_vec(),
+        internal: false,
+        position: foreign_position as u64,
+    };
+    let foreign_association = ImportAssociation {
+        network: view.context().network,
+        genesis: view.genesis_hash(),
+        profile: view.context().profile,
+        tid: view.genesis_hash(),
+        output_index: foreign_note.output_index,
+        commitment: foreign_note.commitment,
+        nullifier: foreign_note.nullifier,
+        position: foreign_note.position,
+        accepted_height: 0,
+        accepted_state: genesis.ledger().state_hash(),
+    };
+    assert!(
+        wallet
+            .pndr_eligible_note_at_cut(&mut view, &foreign_note, &foreign_association, &mut checked)
+            .is_err()
+    );
     let witnesses = inputs
         .iter()
         .map(|note| {
@@ -672,6 +919,12 @@ fn genuine_encrypted_ordinary_balances_and_native_publication() {
         )
         .unwrap();
     wallet.refresh_view(&mut view).unwrap();
+    assert!(
+        wallet
+            .pndr_eligible_note_at_cut(&mut view, &cec, &association, &mut checked)
+            .is_err(),
+        "a reservation changed the generation; an earlier validation scope must refuse"
+    );
     let reserved = capture(&mut wallet, &mut view);
     // Full 1000 input, not the self-recipient payout5 or fee1.
     totals(&reserved, NATIVE, "1000", "1000", "0");
@@ -695,6 +948,7 @@ fn genuine_encrypted_ordinary_balances_and_native_publication() {
     }
     remaining(end);
     let proving = Instant::now();
+    eprintln!("S02_R1_TRANSFER_PROOF_STARTED count=1");
     let raw = fixture
         .prover
         .build(
@@ -743,6 +997,7 @@ fn genuine_encrypted_ordinary_balances_and_native_publication() {
     assert_eq!(height, PAYMENT_HEIGHT);
     let selected = wallet.store.payment_position(&tx).unwrap().unwrap();
     let row = view.payment(selected.global_index).unwrap();
+    let accepted_state = view.state_hash_at(height).unwrap();
     for (index, opening) in outputs.iter().enumerate() {
         let note = NamNoteData {
             origin: tx,
@@ -763,7 +1018,7 @@ fn genuine_encrypted_ordinary_balances_and_native_publication() {
             nullifier: note.nullifier,
             position: note.position,
             accepted_height: height,
-            accepted_state: view.state_hash_at(height).unwrap(),
+            accepted_state,
         };
         let mut batch = wallet.store.batch();
         wallet
@@ -791,15 +1046,9 @@ fn genuine_encrypted_ordinary_balances_and_native_publication() {
     assert_eq!(final_result.coverage.spent_notes, 2);
     assert_eq!(view.state_hash(), payment_state);
     assert_eq!(final_replay.ledger().height(), SIGNED_HEADERS);
-    // Native module builds fresh protected method-custody/session DATA and
-    // feeds this actual production capture through its real completion gate.
-    let expected_wallet = wallet
-        .store
-        .joint_head()
-        .unwrap()
-        .wallet_identity()
-        .unwrap();
-    let context = genesis.ledger().context();
+    // The native selected account and read backend share this actual owning
+    // store. Public acquire invokes the collector; no prebuilt balance DTO is
+    // supplied as its positive response.
     // Independent expectations come from the fixture producer channel and
     // prospectively selected genesis, before the native consumer opens its pin.
     let producer: Value = serde_json::from_slice(
@@ -819,15 +1068,42 @@ fn genuine_encrypted_ordinary_balances_and_native_publication() {
         "config_hash":hex::encode(unbound.context().config),"local_profile":hex::encode(cec_ledger::staking::authority_continuity_profile()),
         "header_height":SIGNED_HEADERS,"header_hash":producer["block_hash_hex"]})).unwrap();
     retain(&root.join("independent-header-pin.json"), &pin_bytes);
-    crate::native_balances::verify_owning_publication(
-        final_result.clone(),
-        expected_wallet,
-        crate::wallet_accounts::AccountContext {
-            network: context.network,
-            configuration: context.config,
-            profile: context.profile,
-            genesis: genesis.ledger().genesis_hash(),
-        },
+    let installed = random();
+    let configuration = crate::native_network::NetworkConfiguration::new(
+        vec![crate::native_network::InstalledNetwork {
+            id: installed,
+            label: "S02-R1 offline component".into(),
+            context,
+            kind: crate::native_network::NetworkKind::Mainnet,
+            enabled: true,
+            release_qualified: true,
+        }],
+        crate::native_network::ReleaseDefault::Production { mainnet: installed },
+    )
+    .unwrap();
+    let mut network =
+        crate::native_network::NativeNetwork::open(&mut custody, credential(), configuration)
+            .unwrap();
+    let account = crate::native_network::AccountRoute::authenticate(&custody, &binding).unwrap();
+    drop(custody);
+    let (mut native_wallet, session) = crate::native_session::NativeWallet::open(
+        &custody_directory,
+        vault,
+        credential(),
+        &binding,
+        &request,
+        &env,
+    )
+    .unwrap();
+    network.attach_native(&native_wallet, &session).unwrap();
+    let native_started = Instant::now();
+    let acquired = crate::native_balances::verify_connected_owning_publication(
+        &mut native_wallet,
+        &session,
+        &account,
+        &network,
+        &mut wallet,
+        &mut view,
         &root,
         crate::native_balances::NativePublicationTrust {
             genesis: genesis.clone(),
@@ -842,27 +1118,31 @@ fn genuine_encrypted_ordinary_balances_and_native_publication() {
             deadline: Instant::now() + remaining(end),
         },
     );
+    assert!(acquired == final_result);
+    let native_seconds = native_started.elapsed().as_secs_f64();
     // A real encrypted row whose opening is owned but whose append association
-    // falsely points at a genesis position must refuse the composed collector.
+    // falsely points at a foreign genesis allocation must refuse the composed
+    // collector. This position is absent from the owner's index, so duplicate
+    // position refusal cannot mask the append-association check.
     let forged = Opening::new(TOKEN, 1, owner).unwrap();
     let forged_note = NamNoteData {
         origin: view.genesis_hash(),
-        output_index: 0,
+        output_index: foreign_position.try_into().unwrap(),
         nullifier: forged.nullifier(secret.field()).unwrap().bytes(),
         commitment: forged.commitment().unwrap().bytes(),
         opening: forged.encode().unwrap().to_vec(),
         internal: false,
-        position: 0,
+        position: foreign_position as u64,
     };
     let forged_association = ImportAssociation {
         network: view.context().network,
         genesis: view.genesis_hash(),
         profile: view.context().profile,
         tid: view.genesis_hash(),
-        output_index: 0,
+        output_index: forged_note.output_index,
         commitment: forged_note.commitment,
         nullifier: forged_note.nullifier,
-        position: 0,
+        position: forged_note.position,
         accepted_height: 0,
         accepted_state: genesis.ledger().state_hash(),
     };
@@ -893,5 +1173,309 @@ fn genuine_encrypted_ordinary_balances_and_native_publication() {
         command
     );
     driver.finish();
-    retain(&root.join("result.json"),&serde_json::to_vec_pretty(&json!({"scope":"owning validation and native publication component only","initial_owned_notes":130,"retained_final_rows":135,"proof_jobs":1,"signed_headers":SIGNED_HEADERS,"profile":"B03 authority continuity;12seconds/five-block epochs","basic_gates":[1,5,10],"setup_seconds":setup_seconds,"scan_seconds":scan_seconds,"proof_seconds":proof_seconds,"total_seconds":started.elapsed().as_secs_f64(),"pagination":"128+2+empty and real byte-limited short nonterminal pages","invalid_association":"refused","retained_spent_lock":"preserved"})).unwrap());
+    retain(&root.join("result.json"),&serde_json::to_vec_pretty(&json!({"scope":"owning validation and connected public native acquisition component only","initial_owned_notes":130,"retained_final_rows":135,"proof_jobs":1,"signed_headers":SIGNED_HEADERS,"profile":"B03 authority continuity;12seconds/five-block epochs","basic_gates":[1,5,10],"setup_seconds":setup_seconds,"keyed_roundtrip_seconds":roundtrip_seconds,"protected_enrollment_seconds":admission_seconds,"scan_seconds":scan_seconds,"proof_seconds":proof_seconds,"native_seconds":native_seconds,"total_seconds":started.elapsed().as_secs_f64(),"pagination":"128+2+empty and real byte-limited short nonterminal pages","invalid_association":"refused","retained_spent_lock":"preserved"})).unwrap());
+}
+
+/// Continue only the already-finalized owning/read tail. No driver, writer,
+/// prover, new keys, enrollment or native header construction exists here.
+#[test]
+#[ignore = "same case-04 original clock and independently pinned retained inputs required"]
+fn retained_case04_owning_read_and_native_acquisition() {
+    let root = PathBuf::from(std::env::var_os("CEC_W11_W15_S02_ROOT").unwrap());
+    assert_eq!(
+        root,
+        Path::new(
+            "/media/echo/WD4TB1/privacy_coin/cec_subagents/w11-w15/cec/.local/w11-w15/s02-r1/case-04"
+        )
+    );
+    let end = std::env::var("CEC_W11_W15_S02_DEADLINE_UNIX")
+        .unwrap()
+        .parse()
+        .unwrap();
+    remaining(end);
+    let binding_bytes = fs::read(root.join("input-bindings.json")).unwrap();
+    assert_eq!(
+        hex::encode(Sha256::digest(&binding_bytes)),
+        std::env::var("CEC_W11_W15_S02_INPUT_BINDING_SHA256").unwrap()
+    );
+    let original: Value = serde_json::from_slice(&binding_bytes).unwrap();
+    assert_eq!(
+        end,
+        original["original_deadline_unix"].as_u64().unwrap(),
+        "retained read cannot renew its original clock"
+    );
+    for (file, field) in [
+        ("descriptor.json", "descriptor_sha256"),
+        ("nam-genesis.bin", "nam_genesis_sha256"),
+        ("engine-app-state.bin", "app_state_sha256"),
+    ] {
+        assert_eq!(hash(&root.join(file)), original[field].as_str().unwrap());
+    }
+    let artifacts = Arc::new(Artifacts::derive().unwrap());
+    let policy = cec_nam::fees::ResourcePolicy {
+        weights: cec_nam::fees::ResourceUsage {
+            public_bytes: 1,
+            decode_items: 1,
+            monetary_proofs: 1,
+            auth_signatures: 1,
+            state_queries: 1,
+            nullifier_writes: 1,
+            output_appends: 1,
+        },
+        max_public_bytes: 1_048_576,
+        max_work: 2_000_000,
+    };
+    // The retained prospective receipt authenticates these exact bytes before
+    // deriving their domain-separated pins; the candidate cannot choose trust.
+    let trust = cec_ledger::InitializationTrust {
+        genesis: genesis::Trust {
+            artifact: genesis::artifact_identity(&fs::read(root.join("nam-genesis.bin")).unwrap()),
+            proof: artifacts.identity(),
+            policy: policy.id().unwrap(),
+        },
+        descriptor: cec_ledger::descriptor_digest(&fs::read(root.join("descriptor.json")).unwrap()),
+    };
+    let helper = PathBuf::from(std::env::var_os("CEC_W11_W15_S02_OBSERVER").unwrap());
+    assert_eq!(hash(&helper), original["observer_sha256"].as_str().unwrap());
+    let engine = root.join("native/engine-genesis.json");
+    let blocks = root.join("native/blocks");
+    let init: Value = serde_json::from_slice(
+        &fs::read(root.join("driver-decisions/0000-response.json")).unwrap(),
+    )
+    .unwrap();
+    let genesis = Arc::new(
+        ApplicationGenesis::load_authority_continuity_component(
+            &helper,
+            &engine,
+            &blocks,
+            id(&init["genesis_sha256"]),
+            id(&original["configuration"]),
+            artifacts,
+            &trust,
+        )
+        .unwrap(),
+    );
+    let worker = PathBuf::from(std::env::var_os("CEC_W11_W15_S02_ARCHIVE_WORKER").unwrap());
+    let env = SetupEnvironment {
+        genesis: genesis.clone(),
+        history_helper: &helper,
+        engine_genesis: &engine,
+        history_blocks: &blocks,
+        original_height: INITIAL_HEIGHT,
+        archive_worker: ArchiveWorkerPin {
+            path: worker,
+            sha256: hex::decode(std::env::var("CEC_W11_W15_S02_ARCHIVE_WORKER_SHA256").unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        },
+    };
+    let directory = root.join("custody");
+    let vault = cec_abci::local_custody::read_marker(&directory)
+        .unwrap()
+        .unwrap();
+    let credential = || Credential::Password {
+        slot: [1; 16],
+        password: b"S02-R1 disposable component",
+    };
+    let mut custody = ProtectedSetup::open(&directory, vault, credential()).unwrap();
+    let (binding, request) = custody.s02_retained_read_inputs(&env).unwrap();
+    let selected = custody
+        .selected_owner(credential(), &binding, &request, &env)
+        .unwrap();
+    let (mut wallet, mut view) = pndr_import_history::reopen_with_identity(
+        &request.directory.join("wallet"),
+        &request.directory.join("keyring"),
+        &genesis,
+        &request.directory.join("public-pages"),
+        selected.identity(),
+    )
+    .unwrap();
+    assert_eq!(view.height(), PAYMENT_HEIGHT);
+    let secret = crate::nam_spending_secret(&wallet.store.seed_copy().unwrap()).unwrap();
+    let owner = wallet.nam_owner().unwrap();
+    let raw = fs::read(root.join("transfer.bin")).unwrap();
+    let candidate = Candidate::decode(&raw).unwrap();
+    let tx = candidate.identity().unwrap();
+    assert_eq!(view.applied(&tx).unwrap().unwrap().0, PAYMENT_HEIGHT);
+    let payment = wallet.store.payment_position(&tx).unwrap().unwrap();
+    let row = view.payment(payment.global_index).unwrap();
+    let accepted_state = view.state_hash_at(PAYMENT_HEIGHT).unwrap();
+    let context = view.context();
+    let genesis_hash = view.genesis_hash();
+    for index in 0..4 {
+        let opening =
+            Opening::decode(&fs::read(root.join(format!("output-{index}.bin"))).unwrap()).unwrap();
+        assert!(opening.owner == owner);
+        let note = NamNoteData {
+            origin: tx,
+            output_index: index,
+            nullifier: opening.nullifier(secret.field()).unwrap().bytes(),
+            commitment: opening.commitment().unwrap().bytes(),
+            opening: opening.encode().unwrap().to_vec(),
+            internal: index % 2 == 1,
+            position: row.first_position + u64::from(index),
+        };
+        let association = ImportAssociation {
+            network: context.network,
+            genesis: genesis_hash,
+            profile: context.profile,
+            tid: tx,
+            output_index: index,
+            commitment: note.commitment,
+            nullifier: note.nullifier,
+            position: note.position,
+            accepted_height: PAYMENT_HEIGHT,
+            accepted_state,
+        };
+        let mut batch = wallet.store.batch();
+        wallet
+            .store
+            .nam_append_owned_note(&mut batch, &note, &association)
+            .unwrap();
+        wallet.store.commit(batch).unwrap();
+    }
+    wallet.refresh_view(&mut view).unwrap();
+    let scan = Instant::now();
+    let final_result = capture(&mut wallet, &mut view);
+    let scan_seconds = scan.elapsed().as_secs_f64();
+    totals(&final_result, NATIVE, "999", "0", "999");
+    totals(&final_result, TOKEN, "1400", "0", "1400");
+    assert_eq!(final_result.coverage.enumerated_notes, 134);
+    assert_eq!(final_result.coverage.spent_notes, 2);
+    let proof: Value =
+        serde_json::from_slice(&fs::read(root.join("proof-inputs.json")).unwrap()).unwrap();
+    let nullifier = id(&proof["input_nullifiers"][0]);
+    let command = id(&proof["command"]);
+    assert_eq!(
+        wallet
+            .store
+            .lock_data(&nullifier)
+            .unwrap()
+            .unwrap()
+            .original,
+        command
+    );
+    assert_eq!(view.spend(&nullifier).unwrap(), Some(tx));
+    let producer: Value = serde_json::from_slice(
+        &fs::read(root.join("driver-decisions/0012-response.json")).unwrap(),
+    )
+    .unwrap();
+    let producer_request: Value =
+        serde_json::from_slice(&fs::read(root.join("driver-decisions/0012-request.json")).unwrap())
+            .unwrap();
+    assert_eq!(producer_request["height"], SIGNED_HEADERS);
+    assert_eq!(id(&producer_request["header_app_hash_hex"]), accepted_state);
+    let pin = serde_json::to_vec(&json!({"schema":"cec-s07-independent-header-pin-v1", "chain_id":genesis.ledger().chain_id(), "engine_genesis_sha256":init["genesis_sha256"], "cec_genesis_hash":hex::encode(genesis_hash), "descriptor":hex::encode(trust.descriptor), "config_hash":hex::encode(context.config), "local_profile":hex::encode(cec_ledger::staking::authority_continuity_profile()), "header_height":SIGNED_HEADERS,"header_hash":producer["block_hash_hex"]})).unwrap();
+    let installed = random();
+    let configuration = crate::native_network::NetworkConfiguration::new(
+        vec![crate::native_network::InstalledNetwork {
+            id: installed,
+            label: "S02-R1 retained owning read".into(),
+            context: binding.context,
+            kind: crate::native_network::NetworkKind::Mainnet,
+            enabled: true,
+            release_qualified: true,
+        }],
+        crate::native_network::ReleaseDefault::Production { mainnet: installed },
+    )
+    .unwrap();
+    let mut network =
+        crate::native_network::NativeNetwork::open(&mut custody, credential(), configuration)
+            .unwrap();
+    let account = crate::native_network::AccountRoute::authenticate(&custody, &binding).unwrap();
+    drop(custody);
+    let (mut native, session) = crate::native_session::NativeWallet::open(
+        &directory,
+        vault,
+        credential(),
+        &binding,
+        &request,
+        &env,
+    )
+    .unwrap();
+    network.attach_native(&native, &session).unwrap();
+    let acquired = crate::native_balances::verify_connected_owning_publication(
+        &mut native,
+        &session,
+        &account,
+        &network,
+        &mut wallet,
+        &mut view,
+        &root,
+        crate::native_balances::NativePublicationTrust {
+            genesis: genesis.clone(),
+            helper: &helper,
+            engine: &engine,
+            blocks: &blocks,
+            pin_bytes: &pin,
+            evaluated_at: cec_core::block_context::ConsensusTime {
+                seconds: 233,
+                nanos: 123,
+            },
+            deadline: Instant::now() + remaining(end),
+        },
+    );
+    assert!(acquired == final_result);
+    let foreign_position = (0..genesis
+        .ledger()
+        .descriptor()
+        .nam_genesis()
+        .commitments()
+        .len())
+        .find(|&i| {
+            genesis
+                .ledger()
+                .descriptor()
+                .nam_genesis()
+                .opening(i)
+                .unwrap()
+                .owner
+                != owner
+        })
+        .unwrap();
+    let opening = Opening::new(TOKEN, 1, owner).unwrap();
+    let note = NamNoteData {
+        origin: genesis_hash,
+        output_index: foreign_position.try_into().unwrap(),
+        nullifier: opening.nullifier(secret.field()).unwrap().bytes(),
+        commitment: opening.commitment().unwrap().bytes(),
+        opening: opening.encode().unwrap().to_vec(),
+        internal: false,
+        position: foreign_position as u64,
+    };
+    let association = ImportAssociation {
+        network: context.network,
+        genesis: genesis_hash,
+        profile: context.profile,
+        tid: genesis_hash,
+        output_index: note.output_index,
+        commitment: note.commitment,
+        nullifier: note.nullifier,
+        position: note.position,
+        accepted_height: 0,
+        accepted_state: genesis.ledger().state_hash(),
+    };
+    let mut key = b"p/nam-note/".to_vec();
+    key.extend(note.nullifier);
+    let mut association_key = b"p/nam-note-association/".to_vec();
+    association_key.extend(note.nullifier);
+    let mut batch = wallet.store.batch();
+    batch.retained(key, &note).unwrap();
+    batch.retained(association_key, &association).unwrap();
+    wallet.store.commit(batch).unwrap();
+    wallet.refresh_view(&mut view).unwrap();
+    let generation = wallet.store.generation();
+    assert!(wallet.ordinary_balances(&mut view).is_err());
+    assert_eq!(wallet.store.generation(), generation);
+    assert_eq!(
+        wallet
+            .store
+            .lock_data(&nullifier)
+            .unwrap()
+            .unwrap()
+            .original,
+        command
+    );
+    retain(&root.join("read-continuation-result.json"),&serde_json::to_vec_pretty(&json!({"scope":"same finalized case04 read tail; no new headers/proofs/keys/enrollment","height":11,"enumerated_notes":134,"spent_notes":2,"cec_held":"999","token_held":"1400","scan_seconds":scan_seconds,"invalid_association":"refused","original_lock":"preserved","original_deadline_unix":end})).unwrap());
 }

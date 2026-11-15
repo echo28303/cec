@@ -189,6 +189,29 @@ impl MemoryWorkspace {
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
+    /// Only a direct child of this still-owned native-generated workspace may
+    /// become a staged secret. Being somewhere on tmpfs is not sufficient.
+    pub(crate) fn check_private_path(&self, path: &Path) -> Result<()> {
+        let metadata =
+            std::fs::symlink_metadata(&self.path).map_err(|_| WalletError::Permissions)?;
+        if !metadata.is_dir()
+            || metadata.file_type().is_symlink()
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.mode() & 0o7777 != 0o700
+            || metadata.dev() != self.device
+            || metadata.ino() != self.inode
+            || self
+                .path
+                .canonicalize()
+                .map_err(|_| WalletError::Permissions)?
+                != self.path
+            || path.parent() != Some(self.path())
+            || path.file_name().is_none()
+        {
+            return Err(WalletError::Permissions);
+        }
+        require_tmpfs(&self.path)
+    }
 }
 impl Drop for MemoryWorkspace {
     fn drop(&mut self) {
@@ -297,6 +320,15 @@ pub(super) enum WorkerRoot {
     Retained(PathBuf),
     Memory(MemoryWorkspace),
 }
+impl WorkerRoot {
+    pub(super) fn check_private_path(&self, path: &Path) -> Result<()> {
+        match self {
+            Self::Memory(workspace) => workspace.check_private_path(path),
+            Self::Retained(root) if path.starts_with(root) && path != root => Ok(()),
+            _ => Err(WalletError::Permissions),
+        }
+    }
+}
 impl std::ops::Deref for WorkerRoot {
     type Target = Path;
     fn deref(&self) -> &Path {
@@ -310,6 +342,35 @@ impl std::ops::Deref for WorkerRoot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn staging_requires_the_owned_workspace_and_unchanged_inode() {
+        let workspace = MemoryWorkspace::new().unwrap();
+        let other = MemoryWorkspace::new().unwrap();
+        assert!(
+            workspace
+                .check_private_path(&workspace.join("input"))
+                .is_ok()
+        );
+        assert!(workspace.check_private_path(&other.join("input")).is_err());
+        assert!(
+            workspace
+                .check_private_path(&workspace.join("sub/input"))
+                .is_err()
+        );
+        let moved = other.join("moved");
+        std::fs::rename(workspace.path(), &moved).unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(workspace.path())
+            .unwrap();
+        assert!(
+            workspace
+                .check_private_path(&workspace.join("input"))
+                .is_err()
+        );
+        std::fs::remove_dir(workspace.path()).unwrap();
+        std::fs::remove_dir(&moved).unwrap();
+    }
     #[test]
     fn workspace_authenticates_tmpfs_and_cleans_scoped_files() {
         let path;

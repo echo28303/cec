@@ -51,9 +51,9 @@ slice with its dependencies met. Recorded choice labels and scopes are unchanged
 
 | Live ID | Recorded choice | Exact approved scope | Existing owner/reuse | Remaining work / planned reentry |
 | --- | --- | --- | --- | --- |
-| L-W11.01 | A | available balance first, total holdings accessible. | [Funds](#funds) | S02 bounded ordinary read implemented; positive native acquisition evidence PARTIAL; restricted holdings S03 PLANNED. |
+| L-W11.01 | A | available balance first, total holdings accessible. | [Funds](#funds) | S02 bounded ordinary read implemented; positive native acquisition demonstrated at offline component scope; restricted holdings S03 PLANNED. |
 | L-W11.02 | A | expandable accounting explanation for reservations, awaiting-availability, staking, swaps, other restrictions. | [Restrictions](#restrictions) | S02 whole-input ordinary reservations implemented; restricted-family explanation S03 PLANNED. |
-| L-W11.03 | A | last-verified amounts visible with explicit freshness/coverage qualification. | [Host / funds](#host-and-observation) | S02 coherent cut and last-success RAM cache implemented; positive operational acquisition evidence PARTIAL. |
+| L-W11.03 | A | last-verified amounts visible with explicit freshness/coverage qualification. | [Host / funds](#host-and-observation) | S02 coherent cut and last-success RAM cache implemented; positive operational acquisition demonstrated at offline component scope. |
 | L-W11.04 | A | independently safe operations during partial synchronization, guarded otherwise. | [Host / restrictions](#host-and-observation) | S02 preserves current admission and independent local operations; full action advice S03 PLANNED. |
 | L-W11.05 | C | asset amounts only initially; no fiat pricing. | [Amounts / assets](#amounts) | S01 exact scalar and S02 ordinary per-asset read implemented; S04 PLANNED; no fiat. |
 | L-W11.06 | A | remember per-installation Hide Amounts preference; exact financial reviews remain visible. | [Privacy](#privacy) | Installation-local remembered preference; exact consent stays visible; S11 (PLANNED). |
@@ -269,31 +269,39 @@ provider, replay, proof, import, wallet reopening or automatic refresh.
 
 S02 checks and exact execution scope are recorded in the
 [S02 summary](https://github.com/echo28303/cec-support/blob/codex/w11-w15/reports/CEC-W11-W15/S02/SUMMARY.md).
-S02 is **PARTIAL**; `S02_ORDINARY_BALANCES_AND_FRESHNESS_PASS` is not earned.
-The blocked owning fixture is retained as an ignored, explicitly selected test,
-not converted into a passing mock:
+S02 earns **`S02_ORDINARY_BALANCES_AND_FRESHNESS_PASS`** at the bounded offline
+owning/native component scope recorded in [FOLLOWUP-01](https://github.com/echo28303/cec-support/blob/codex/w11-w15/reports/CEC-W11-W15/S02/FOLLOWUP-01.md).
+The original failed cases and published S02 SUMMARY remain historical evidence.
+The explicit S02-R1 amendment selects two narrow prerequisites and a fresh bounded
+owning case; it does not resume or rewrite an old signed run:
 
-- Generic NAM owning initialization/130-note pagination/reservation assertions ran,
-  but its guarded writer refused certification (`FastPathDisabled`). Its real
-  transfer proof remained uncommitted; no spent/change acceptance is claimed.
-- A fresh existing B03 component verified the H1/H5/H10 gates at authenticated
-  12-second/five-block cadence, then failed protected wallet publication. B03 keyed
-  prefixes are excluded from `CompletedReplay::b06_keyed_prefix`; the resulting v6
-  record rejects empty fixed power vectors, and retained restore also excludes
-  that keyed scope. Extending closed persistence/profile support is unselected.
-- The public factory/`acquire` positive remains **NOT_RUN / BLOCKED_BY_ADMISSION**:
-  fresh `SelectedOwner` enrollment calls `PinnedArchiveWorker::pin_protected` in
-  [`protected_owner`](../../crates/cec-wallet/src/protected_owner.rs), whose current
-  [`root gate`](../../crates/cec-wallet/src/pndr_recovery.rs) excludes the authorized
-  `.local/w11-w15/s02-checks-*` scratch. The actual guard refusal is observed without
-  executable lookup. No new operational-root allowance was selected.
+- The existing offline B03 descriptor now selects the same v7 keyed representation
+  at the genuine `CompletedReplay` producer and genesis-aware restore boundary.
+  Live network admission remains disabled; historical v6 fixed-power and v7 keyed
+  formats and the original operational-profile gates retain their meanings.
+- A fresh protected original can use only the three exact R1 `case-01` through
+  `case-03` custody/account leaves and the owner's subsequently selected `case-04`
+  continuation. Selected custody supplies the authenticated
+  original; a current component marker binds that same original to its isolated
+  worker namespace. Paths confer no custody or signing authority. The host mounts
+  the marker, pinned executable/libraries and disposable tmpfs invocation graph;
+  the worker admits only original-enrollment/local-record roles in this dialect.
+- The source-owned owning fixture now initializes and enrolls the actual Catalog-
+  derived owner whose genesis allocations are collected. Its effect-inert read
+  actor calls the production collector on that store, and uses the public native
+  factory, managed client, `acquire` and `publish` with independently selected trust.
+  Method-only DATA tests remain separate and cannot qualify this positive.
 
-Normal public DTO/lifecycle and separate DATA-only cache/transport checks do not
-establish the missing genuine owning-result → native current-trust/publication join
-or full operational factory/acquire. Revisit only through explicit scope for a
-fresh admissible owning fixture and compatible protected history; preserve failed
-states, exact signing histories and clocks. Do not spoof old roots, raw-sign around
-a refusal, invent verified tokens or widen admission to produce a PASS.
+The fixture stays ignored by default. Execution requires an explicitly selected
+fresh case, actual immutable observer/worker/test pins and the original bounded
+clock. The inert protected-worker probe precedes signing/enrollment and creates no
+original or backend credential. Case-04 completed genuine certification and F11/H12
+history; its same-clock read continuation completed CEC999/token1400 accounting,
+spent-lock preservation, invalid-association refusal and the connected public
+factory/acquire/publish positive. The initial failing invocation remains FAIL; no
+additional proof, header, key or enrollment was created by its read continuation.
+The corrected fixture completes required financial handovers through existing
+guarded durable writers at each epoch boundary before admitting a Transfer proof.
 
 Owning and native evidence must remain distinct from current live freshness and
 whole-wallet qualification. Staking/swaps and other restricted values/action advice
@@ -474,13 +482,13 @@ removed; inheritance and PNDR economics stay deferred.
 
 Dependencies below are from the master SLICES.json, not authorization to run them.
 S01 is implemented at pure library/component scope. S02 has the implemented
-bounded read path with PARTIAL positive native-acquisition evidence below. S03–S12
+bounded read path and the bounded owning/native acquisition evidence below. S03–S12
 remain **PLANNED / NOT_RUN** and require their own selected packets.
 
 | Slice | Required predecessors | Outcome |
 | --- | --- | --- |
 | S01 | S00 | Implemented: pure exact amounts, parsing, formatting and copy |
-| S02 | S00, S01 | Implemented bounded ordinary read; native acquisition positive evidence PARTIAL |
+| S02 | S00, S01 | Implemented bounded ordinary read; native acquisition demonstrated at offline component scope |
 | S03 | S01, S02 | Restrictions and action advice |
 | S04 | S01, S02, S03 | Authenticated assets/detail |
 | S05 | S00 | Protected contact organization |
@@ -537,5 +545,5 @@ No S15 campaign, historical wallet state, provider, chain, signer, payment, phys
 factor or GUI ran in S00. No managed artifact, private runtime root or clock was
 selected. Simplification is reuse of the unchanged host and owning primitives,
 with one maintained map and one support summary. S00 stopped before S01; the
-separately selected S01 stopped before S02. S02 stops before S03 with the
-explicit evidence gaps above.
+separately selected S01 stopped before S02. S02 stops before S03 at its ordinary-only component scope; the remaining
+whole-wallet, platform and successor-slice gaps above stay explicit.

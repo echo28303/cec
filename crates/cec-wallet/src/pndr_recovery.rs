@@ -3827,6 +3827,46 @@ impl PinnedArchiveWorker {
         worker.authority_root = Some(authority_root.to_path_buf());
         Ok(worker)
     }
+    /// Fresh offline component route. The caller supplies the actual original
+    /// from authenticated selected custody, never a pathname-derived identity.
+    pub(crate) fn pin_protected_selected(
+        path: &Path,
+        expected: Id,
+        authority_root: &Path,
+        original: &Original,
+    ) -> Result<Self> {
+        let Some(route) =
+            cec_core::pndr_in_process::OrdinaryBalanceRoute::for_authority(authority_root)
+        else {
+            return Self::pin_protected(path, expected, authority_root);
+        };
+        crate::pndr_owner_setup::private_directory(authority_root)?;
+        let scope = cec_core::pndr_in_process::ComponentScope::open_bound_original(
+            Path::new(route.component),
+            original.0,
+        )
+        .map_err(|_| WalletError::Permissions)?;
+        let mut worker = Self::pin(path, expected)?;
+        worker.runtime_files = cec_abci::pndr_archive::pinned_runtime_libraries(&worker.executable)
+            .map_err(|_| WalletError::Artifact)?;
+        worker.protected = true;
+        worker.authority_root = Some(authority_root.to_path_buf());
+        worker.component = Some(scope);
+        Ok(worker)
+    }
+    fn protected_namespace(&self) -> Result<&Path> {
+        if let Some(scope) = self.component.as_ref().filter(|_| self.protected) {
+            return cec_core::pndr_in_process::ORDINARY_BALANCE_ROUTES
+                .into_iter()
+                .find(|route| {
+                    scope.root() == Path::new(route.component)
+                        && self.authority_root.as_deref() == Some(Path::new(route.authority))
+                })
+                .map(|route| Path::new(route.worker))
+                .ok_or(WalletError::Permissions);
+        }
+        Ok(Path::new(crate::protected_worker::WORKER_NAMESPACE))
+    }
     pub(crate) fn select_receiver_endpoint_evidence(
         mut self,
         evidence: crate::receiver_endpoint::Evidence,
@@ -4003,7 +4043,7 @@ impl PinnedArchiveWorker {
         let original_path = root.join("original");
         let backend = root.join("software-backend");
         let public = root.join("recovery-public");
-        self.write_private(&original_path, &original.0)?;
+        self.write_private(&root, &original_path, &original.0)?;
         self.invoke(&root, 1, &[&original_path, &backend])?;
         self.invoke(&root, 6, &[&original_path, &backend, &public])?;
         let raw = Zeroizing::new(crate::secret_store::read_private(&backend, 234)?);
@@ -4084,7 +4124,206 @@ impl PinnedArchiveWorker {
         .map_err(|_| WalletError::RecoveryGuarded)?;
         Ok(paths)
     }
-    fn invoke(&self, root: &Path, role: u8, paths: &[&Path]) -> Result<()> {
+    fn protected_command(
+        &self,
+        workspace: &File,
+        namespace: &Path,
+        scope: Option<&cec_core::pndr_in_process::ComponentScope>,
+        marker: Option<&File>,
+    ) -> Result<(std::process::Command, Vec<i32>)> {
+        use std::os::fd::AsRawFd;
+        use std::process::Command;
+        let fd = self.executable.as_raw_fd();
+        let mut inherited = vec![fd];
+        let mut sandbox = Command::new("/usr/bin/bwrap");
+        sandbox.args([
+            "--unshare-all",
+            "--die-with-parent",
+            "--clearenv",
+            "--tmpfs",
+            "/",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--tmpfs",
+            "/tmp",
+        ]);
+        // Exact independently opened loader/library FILES, never host
+        // library trees; all inherited descriptors have one named mount.
+        for (target, library) in &self.runtime_files {
+            sandbox
+                .arg("--ro-bind-fd")
+                .arg(library.as_raw_fd().to_string())
+                .arg(target);
+            inherited.push(library.as_raw_fd());
+        }
+        sandbox
+            .arg("--ro-bind-fd")
+            .arg(fd.to_string())
+            .arg("/archive-worker");
+        if let Some(scope) = scope {
+            let marker = marker.ok_or(WalletError::Permissions)?;
+            sandbox
+                .arg("--perms")
+                .arg("0700")
+                .arg("--dir")
+                .arg(scope.root())
+                .arg("--ro-bind-fd")
+                .arg(marker.as_raw_fd().to_string())
+                .arg(scope.marker_path());
+            inherited.push(marker.as_raw_fd());
+        }
+        let workspace_fd = workspace.as_raw_fd();
+        sandbox
+            .arg("--bind-fd")
+            .arg(workspace_fd.to_string())
+            .arg(namespace);
+        inherited.push(workspace_fd);
+        sandbox.arg("--chdir").arg(namespace);
+        Ok((sandbox, inherited))
+    }
+    /// Inert preflight: identical pinned executable/library/workspace mounts,
+    /// with no original, backend, marker, enrollment or cryptographic operation.
+    #[cfg(test)]
+    pub(crate) fn probe_protected_component(
+        path: &Path,
+        expected: Id,
+        authority_root: &Path,
+    ) -> Result<()> {
+        use std::os::unix::{fs::OpenOptionsExt, process::CommandExt};
+        use std::{
+            process::Stdio,
+            time::{Duration, Instant},
+        };
+        let route = cec_core::pndr_in_process::OrdinaryBalanceRoute::for_authority(authority_root)
+            .ok_or(WalletError::Permissions)?;
+        let mut worker = Self::pin(path, expected)?;
+        worker.runtime_files = cec_abci::pndr_archive::pinned_runtime_libraries(&worker.executable)
+            .map_err(|_| WalletError::Artifact)?;
+        // Exercise protected+component host staging with inert filesystem DATA.
+        // This non-R1 scope cannot pass protected_namespace/new_root and is not
+        // mounted into the worker or used for an enrollment request.
+        let inert_scope_parent = crate::protected_worker::MemoryWorkspace::new()?;
+        worker.component = Some(
+            cec_core::pndr_in_process::ComponentScope::create(
+                &inert_scope_parent.join("inert-scope"),
+                [8; 32],
+                [9; 160],
+            )
+            .map_err(|_| WalletError::Permissions)?,
+        );
+        worker.protected = true;
+        let root = crate::protected_worker::WorkerRoot::Memory(
+            crate::protected_worker::MemoryWorkspace::new()?,
+        );
+        worker.write_private(&root, &root.join("inert-staging"), b"inert staging DATA")?;
+        let foreign = crate::protected_worker::MemoryWorkspace::new()?;
+        if worker
+            .write_private(
+                &root,
+                &foreign.path().join("foreign-staging"),
+                b"inert DATA",
+            )
+            .is_ok()
+        {
+            return Err(WalletError::Permissions);
+        }
+        let workspace = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(&*root)
+            .map_err(|_| WalletError::Permissions)?;
+        let (mut command, inherited) =
+            worker.protected_command(&workspace, Path::new(route.worker), None, None)?;
+        let capture = |name| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(root.join(name))
+                .map_err(|_| WalletError::Io)
+        };
+        command
+            .arg("/archive-worker")
+            .arg("--protected-component-isolation-probe")
+            .arg(route.worker)
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(capture("stdout")?)
+            .stderr(capture("stderr")?);
+        unsafe {
+            command.pre_exec(move || {
+                if libc::setpgid(0, 0) != 0
+                    || libc::close_range(3, u32::MAX, libc::CLOSE_RANGE_CLOEXEC as libc::c_int) != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                for fd in &inherited {
+                    let flags = libc::fcntl(*fd, libc::F_GETFD);
+                    if flags < 0 || libc::fcntl(*fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().map_err(|_| WalletError::Io)?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let observed = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    child.id(),
+                    &mut info,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            if observed == 0 && unsafe { info.si_pid() } != 0 {
+                // Keep the leader unreaped until its group is stopped.
+                unsafe {
+                    libc::kill(-(child.id() as i32), libc::SIGKILL);
+                }
+                break child.wait().map_err(|_| WalletError::Io)?;
+            }
+            if observed != 0 || Instant::now() >= deadline {
+                unsafe {
+                    libc::kill(-(child.id() as i32), libc::SIGKILL);
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(WalletError::RecoveryGuarded);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let output = crate::secret_store::read_private(&root.join("stdout"), 4096)?;
+        let error = crate::secret_store::read_private(&root.join("stderr"), 4096)?;
+        if !status.success()
+            || output != b"S02_R1_PROTECTED_ISOLATION_OK\nS17_ARCHIVE_OWNER_COMPLETE=0\n"
+            || !error.is_empty()
+        {
+            let diagnostic = String::from_utf8_lossy(&error)
+                .chars()
+                .filter(|ch| ch.is_ascii_graphic() || *ch == ' ' || *ch == '\n')
+                .take(1024)
+                .collect::<String>();
+            eprintln!(
+                "S02_R1_ISOLATION_REFUSED exit={:?} cause={} stderr={diagnostic}",
+                status.code(),
+                crate::protected_worker::sandbox_failure_class(&error)
+            );
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(())
+    }
+    fn invoke(
+        &self,
+        root: &crate::protected_worker::WorkerRoot,
+        role: u8,
+        paths: &[&Path],
+    ) -> Result<()> {
         if !matches!(role, 1 | 4 | 5 | 6 | 7 | 8) {
             return Err(WalletError::Artifact);
         }
@@ -4092,7 +4331,7 @@ impl PinnedArchiveWorker {
     }
     fn invoke_for_capacity(
         &self,
-        root: &Path,
+        root: &crate::protected_worker::WorkerRoot,
         role: u8,
         paths: &[&Path],
         capacity: cec_core::pndr_publication::Capacity,
@@ -4108,7 +4347,15 @@ impl PinnedArchiveWorker {
         };
         self.invoke_with_tag(root, role, paths, &request)
     }
-    fn invoke_with_tag(&self, root: &Path, role: u8, paths: &[&Path], tag: &[u8]) -> Result<()> {
+    fn invoke_with_tag(
+        &self,
+        workspace_root: &crate::protected_worker::WorkerRoot,
+        role: u8,
+        paths: &[&Path],
+        tag: &[u8],
+    ) -> Result<()> {
+        let root: &Path = workspace_root;
+        workspace_root.check_private_path(&root.join("staging-check"))?;
         use std::{
             io::Write,
             os::{
@@ -4172,8 +4419,12 @@ impl PinnedArchiveWorker {
             selected_paths.extend_from_slice(&supplied_paths[..2]);
             let evidence_path = root.join(format!("receiver-evidence-{role}"));
             let expectation_path = root.join(format!("receiver-expectations-{role}"));
-            self.write_private(&evidence_path, &evidence.bytes)?;
-            self.write_private(&expectation_path, &evidence.expectations_bytes())?;
+            self.write_private(workspace_root, &evidence_path, &evidence.bytes)?;
+            self.write_private(
+                workspace_root,
+                &expectation_path,
+                &evidence.expectations_bytes(),
+            )?;
             selected_paths.extend([evidence_path, expectation_path]);
             selected_paths.extend_from_slice(&supplied_paths[2..]);
         } else if matches!(tag, b"PNDRS17A\x06" | b"PNDRS17A\x07") {
@@ -4193,7 +4444,7 @@ impl PinnedArchiveWorker {
                 if self.protected {
                     let copy = root.join(format!("authority-{role}-{index}"));
                     let raw = s28_read_authority(path)?;
-                    self.write_private(&copy, &raw)?;
+                    self.write_private(workspace_root, &copy, &raw)?;
                     selected_paths.push(copy);
                 } else {
                     selected_paths.push(path.clone());
@@ -4207,13 +4458,32 @@ impl PinnedArchiveWorker {
             scope
                 .check_current()
                 .map_err(|_| WalletError::Permissions)?;
-            if !scope.contains(root)
-                || selected_paths.iter().any(|p| !scope.contains(p))
-                || matches!(role, 2..=5) && !matches!(tag, b"PNDRS17A\x06" | b"PNDRS17A\x07")
+            let selected = if self.protected {
+                // Only the disposable tmpfs graph is translated. The original
+                // is rechecked by the worker against the sole mounted marker.
+                selected_paths.iter().all(|p| p.starts_with(root))
+                    && crate::secret_store::read_private(&selected_paths[0], 160)?
+                        == scope.original()
+            } else {
+                scope.contains(root) && selected_paths.iter().all(|p| scope.contains(p))
+            };
+            if !selected
+                || if self.protected {
+                    tag != b"PNDRS17A\x01" || !matches!(role, 1 | 4 | 5 | 6 | 7 | 8)
+                } else {
+                    matches!(role, 2..=5) && !matches!(tag, b"PNDRS17A\x06" | b"PNDRS17A\x07")
+                }
             {
                 return Err(WalletError::Permissions);
             }
-            let mut raw = b"PNDRS17A\x08".to_vec();
+            // The protected enrollment dialect retains TAG's owner-record
+            // roles 4/5; the existing in-process dialect uses those for archives.
+            let mut raw = if self.protected {
+                b"PNDRS17A\x0A"
+            } else {
+                b"PNDRS17A\x08"
+            }
+            .to_vec();
             let path = scope
                 .root()
                 .to_str()
@@ -4230,7 +4500,7 @@ impl PinnedArchiveWorker {
         for path in selected_paths {
             let translated;
             let path = if self.protected {
-                translated = Path::new(crate::protected_worker::WORKER_NAMESPACE).join(
+                translated = self.protected_namespace()?.join(
                     path.strip_prefix(root)
                         .map_err(|_| WalletError::Permissions)?,
                 );
@@ -4250,6 +4520,7 @@ impl PinnedArchiveWorker {
         let stdout_path = root.join(format!("{prefix}.stdout"));
         let stderr_path = root.join(format!("{prefix}.stderr"));
         let new = |path: &Path| {
+            workspace_root.check_private_path(path)?;
             std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -4280,48 +4551,33 @@ impl PinnedArchiveWorker {
             None
         };
         let mut inherited = vec![fd];
+        let component_marker = self
+            .component
+            .as_ref()
+            .filter(|_| self.protected)
+            .map(|scope| {
+                scope
+                    .checked_marker_file()
+                    .map_err(|_| WalletError::Permissions)
+            })
+            .transpose()?;
         let mut command = if self.protected {
-            let mut sandbox = Command::new("/usr/bin/bwrap");
-            sandbox.args([
-                "--unshare-all",
-                "--die-with-parent",
-                "--clearenv",
-                "--tmpfs",
-                "/",
-                "--proc",
-                "/proc",
-                "--dev",
-                "/dev",
-                "--tmpfs",
-                "/tmp",
-            ]);
-            // Exact independently opened loader/library FILES, never host
-            // library trees; all inherited descriptors have one named mount.
-            for (target, library) in &self.runtime_files {
+            let (mut sandbox, descriptors) = self.protected_command(
+                workspace.as_ref().ok_or(WalletError::Permissions)?,
+                self.protected_namespace()?,
+                self.component.as_ref(),
+                component_marker.as_ref(),
+            )?;
+            inherited = descriptors;
+            sandbox.arg("/archive-worker");
+            if let Some(scope) = self.component.as_ref() {
                 sandbox
-                    .arg("--ro-bind-fd")
-                    .arg(library.as_raw_fd().to_string())
-                    .arg(target);
-                inherited.push(library.as_raw_fd());
+                    .arg("--in-process")
+                    .arg(scope.root())
+                    .arg(hex::encode(scope.session()));
             }
-            sandbox
-                .arg("--ro-bind-fd")
-                .arg(fd.to_string())
-                .arg("/archive-worker");
-            let workspace_fd = workspace
-                .as_ref()
-                .ok_or(WalletError::Permissions)?
-                .as_raw_fd();
-            sandbox
-                .arg("--bind-fd")
-                .arg(workspace_fd.to_string())
-                .arg(crate::protected_worker::WORKER_NAMESPACE);
-            inherited.push(workspace_fd);
-            sandbox
-                .arg("--chdir")
-                .arg(crate::protected_worker::WORKER_NAMESPACE);
-            sandbox.arg("/archive-worker").arg(
-                Path::new(crate::protected_worker::WORKER_NAMESPACE)
+            sandbox.arg(
+                self.protected_namespace()?
                     .join(format!("{prefix}.request")),
             );
             sandbox
@@ -4474,7 +4730,7 @@ impl PinnedArchiveWorker {
     ) -> Result<()> {
         let root = self.new_root(private_root)?;
         let original_path = root.join("original");
-        self.write_private(&original_path, &original.0)?;
+        self.write_private(&root, &original_path, &original.0)?;
         self.invoke(&root, 1, &[&original_path, backend])
     }
     pub(crate) fn recovery_public_key(
@@ -4485,7 +4741,7 @@ impl PinnedArchiveWorker {
     ) -> Result<Vec<u8>> {
         let root = self.new_root(private_root)?;
         let original_path = root.join("original");
-        self.write_private(&original_path, &original.0)?;
+        self.write_private(&root, &original_path, &original.0)?;
         let output = root.join("recovery-public");
         self.invoke(&root, 6, &[&original_path, backend, &output])?;
         let public = crate::secret_store::read_private(&output, 1216)?;
@@ -4509,9 +4765,9 @@ impl PinnedArchiveWorker {
         }
         let root = self.new_root(private_root)?;
         let original_path = root.join("original");
-        self.write_private(&original_path, &original.0)?;
+        self.write_private(&root, &original_path, &original.0)?;
         let input = root.join("owner-plain");
-        self.write_private(&input, plain)?;
+        self.write_private(&root, &input, plain)?;
         let cipher = root.join("owner-cipher");
         self.invoke(&root, 4, &[&original_path, backend, &input, &cipher])?;
         let recovered = root.join("owner-recovered");
@@ -4542,9 +4798,9 @@ impl PinnedArchiveWorker {
         }
         let root = self.new_root(private_root)?;
         let original_path = root.join("original");
-        self.write_private(&original_path, &original.0)?;
+        self.write_private(&root, &original_path, &original.0)?;
         let input = root.join("owner-plain");
-        self.write_private(&input, plain)?;
+        self.write_private(&root, &input, plain)?;
         let cipher = root.join("owner-cipher");
         self.invoke_for_capacity(
             &root,
@@ -4577,9 +4833,9 @@ impl PinnedArchiveWorker {
         }
         let root = self.new_root(private_root)?;
         let original_path = root.join("original");
-        self.write_private(&original_path, &original.0)?;
+        self.write_private(&root, &original_path, &original.0)?;
         let input = root.join("owner-cipher");
-        self.write_private(&input, cipher)?;
+        self.write_private(&root, &input, cipher)?;
         let output = root.join("owner-recovered");
         self.invoke(&root, 5, &[&original_path, backend, &input, &output])?;
         Ok(Zeroizing::new(crate::secret_store::read_private(
@@ -4602,9 +4858,9 @@ impl PinnedArchiveWorker {
         }
         let root = self.new_root(private_root)?;
         let original_path = root.join("original");
-        self.write_private(&original_path, &original.0)?;
+        self.write_private(&root, &original_path, &original.0)?;
         let input = root.join("owner-cipher");
-        self.write_private(&input, cipher)?;
+        self.write_private(&root, &input, cipher)?;
         let output = root.join("owner-recovered");
         self.invoke_for_capacity(
             &root,
@@ -4637,14 +4893,14 @@ impl PinnedArchiveWorker {
     ) -> Result<CheckedRecoveryKey> {
         let root = self.new_root(private_root)?;
         let original_path = root.join("original");
-        self.write_private(&original_path, &original.0)?;
+        self.write_private(&root, &original_path, &original.0)?;
         let mut plain = Zeroizing::new(b"PNDRNAMK\x01".to_vec());
         plain.extend_from_slice(&note.encode());
         cec_nam::note::FieldBytes::new(owner).map_err(|_| WalletError::Artifact)?;
         plain.extend(owner);
         plain.extend(seed);
         let input = root.join("delivery-key.source");
-        self.write_private(&input, &plain)?;
+        self.write_private(&root, &input, &plain)?;
         let cipher = root.join("delivery-key.cipher");
         let public = root.join("delivery-key.public");
         self.invoke(
@@ -4694,9 +4950,9 @@ impl PinnedArchiveWorker {
         }
         let root = self.new_root(private_root)?;
         let original_path = root.join("original");
-        self.write_private(&original_path, &original.0)?;
+        self.write_private(&root, &original_path, &original.0)?;
         let input = root.join("delivery-key.cipher");
-        self.write_private(&input, cipher)?;
+        self.write_private(&root, &input, cipher)?;
         let record = root.join("delivery-key.recovered");
         let public = root.join("delivery-key.public");
         self.invoke(
@@ -4733,13 +4989,21 @@ impl PinnedArchiveWorker {
             recovery_public: self.recovery_public_key(original, backend, private_root)?,
         })
     }
-    fn write_private(&self, path: &Path, raw: &[u8]) -> Result<()> {
+    fn write_private(
+        &self,
+        root: &crate::protected_worker::WorkerRoot,
+        path: &Path,
+        raw: &[u8],
+    ) -> Result<()> {
         use std::{io::Write, os::unix::fs::OpenOptionsExt};
+        root.check_private_path(path)?;
         if let Some(scope) = &self.component {
             scope
                 .check_current()
                 .map_err(|_| WalletError::Permissions)?;
-            if !scope.contains(path) {
+            if matches!(root, crate::protected_worker::WorkerRoot::Retained(_))
+                && !scope.contains(path)
+            {
                 return Err(WalletError::Permissions);
             }
         }
@@ -4759,6 +5023,15 @@ impl PinnedArchiveWorker {
     }
     fn new_root(&self, parent: &Path) -> Result<crate::protected_worker::WorkerRoot> {
         if self.protected {
+            if let Some(scope) = &self.component {
+                scope
+                    .check_current()
+                    .map_err(|_| WalletError::Permissions)?;
+                if self.authority_root.as_deref() != Some(parent) {
+                    return Err(WalletError::Permissions);
+                }
+                self.protected_namespace()?;
+            }
             return Ok(crate::protected_worker::WorkerRoot::Memory(
                 crate::protected_worker::MemoryWorkspace::new()?,
             ));
@@ -4856,11 +5129,11 @@ impl PinnedArchiveWorker {
         }
         let root = self.new_root(private_root)?;
         let original_path = root.join("original");
-        self.write_private(&original_path, &original.0)?;
+        self.write_private(&root, &original_path, &original.0)?;
         let capsule_path = root.join("capsule");
-        self.write_private(&capsule_path, capsule)?;
+        self.write_private(&root, &capsule_path, capsule)?;
         let stream_path = root.join("stream");
-        self.write_private(&stream_path, &stream)?;
+        self.write_private(&root, &stream_path, &stream)?;
         let archive = root.join("native.recovered");
         let descriptor = root.join("descriptor.recovered");
         self.invoke_with_tag(
@@ -5047,11 +5320,11 @@ impl PinnedArchiveWorker {
         }
         let root = self.new_root(private_root)?;
         let original_path = root.join("original");
-        self.write_private(&original_path, &original.0)?;
+        self.write_private(&root, &original_path, &original.0)?;
         let capsule_path = root.join("capsule");
-        self.write_private(&capsule_path, capsule)?;
+        self.write_private(&root, &capsule_path, capsule)?;
         let stream_path = root.join("stream");
-        self.write_private(&stream_path, &stream)?;
+        self.write_private(&root, &stream_path, &stream)?;
         let archive_path = root.join("native.recovered");
         let descriptor_path = root.join("descriptor.recovered");
         audit_stage!(
@@ -5085,21 +5358,23 @@ impl PinnedArchiveWorker {
             return Err(WalletError::JournalRollback);
         }
         let audit_target = if self.protected {
-            Some(crate::protected_worker::MemoryWorkspace::new()?)
+            Some(crate::protected_worker::WorkerRoot::Memory(
+                crate::protected_worker::MemoryWorkspace::new()?,
+            ))
         } else {
             None
         };
         if let Some(scope) = audit_target.as_ref() {
             let marker = self.custody_marker.ok_or(WalletError::RecoveryGuarded)?;
             self.write_private(
-                &scope.path().join(cec_abci::local_custody::MARKER),
+                scope,
+                &scope.join(cec_abci::local_custody::MARKER),
                 &cec_abci::local_custody::marker_bytes(marker),
             )?;
         }
-        let quarantine = audit_target.as_ref().map_or_else(
-            || root.join("quarantine"),
-            |scope| scope.path().join("restored"),
-        );
+        let quarantine = audit_target
+            .as_ref()
+            .map_or_else(|| root.join("quarantine"), |scope| scope.join("restored"));
         let mut recovered = audit_stage!(
             "IMPORT",
             self.import_recovered_archive(original, &descriptor, &archive_path, &quarantine, false)
@@ -7066,6 +7341,35 @@ fn same_pair_i5_archive_keeps_original_provider_authority() {
 #[cfg(all(test, feature = "pndr-send-candidate"))]
 mod protected_worker_tests {
     use super::*;
+    #[test]
+    #[ignore = "inert pinned R1 worker namespace preflight; no enrollment or signing"]
+    fn s02_r1_protected_worker_isolation_preflight() {
+        let worker =
+            std::path::PathBuf::from(std::env::var_os("CEC_W11_W15_S02_ARCHIVE_WORKER").unwrap());
+        let digest: Id =
+            hex::decode(std::env::var("CEC_W11_W15_S02_ARCHIVE_WORKER_SHA256").unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let route = cec_core::pndr_in_process::ORDINARY_BALANCE_ROUTES[0];
+        let authority = Path::new(route.authority);
+        let mut wrong = digest;
+        wrong[0] ^= 1;
+        assert!(PinnedArchiveWorker::probe_protected_component(&worker, wrong, authority).is_err());
+        assert!(
+            PinnedArchiveWorker::probe_protected_component(
+                &worker,
+                digest,
+                &authority.join("child")
+            )
+            .is_err()
+        );
+        let scratch = crate::protected_worker::MemoryWorkspace::new().unwrap();
+        let alias = scratch.path().join("worker-link");
+        std::os::unix::fs::symlink(&worker, &alias).unwrap();
+        assert!(PinnedArchiveWorker::probe_protected_component(&alias, digest, authority).is_err());
+        PinnedArchiveWorker::probe_protected_component(&worker, digest, authority).unwrap();
+    }
     #[test]
     fn b06_protected_worker_scope_and_original_archive_route_are_exact() {
         use cec_core::pndr_dpos_b06_binding as b06;

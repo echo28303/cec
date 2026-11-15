@@ -411,10 +411,14 @@ DATA at its original cut; the host must conceal copies on Lock. No cache value i
 spending authority. Exact per-asset ordinary holdings/reserved inputs/available-at-cut
 omit restricted families and keep discovery Unknown; an empty local ordinary cut
 is not zero whole-wallet holdings. See the [Funds contract](W11-W15-BACKEND.md#funds).
-S02 is PARTIAL: fresh protected-worker roots and B03 keyed owning-history
-publication are not admitted. Normal public tests and separate DATA-only native
-cache/transport checks must not be relabeled as genuine owning-result publication
-or the missing operational factory/acquire test.
+S02's bounded offline owning/native component checks passed in the
+[S02 follow-up](https://github.com/echo28303/cec-support/blob/codex/w11-w15/reports/CEC-W11-W15/S02/FOLLOWUP-01.md).
+The exact fresh component worker route, B03 keyed history and actual enrolled
+Catalog-derived owner/store reached the public factory/acquire/publish path.
+Its finalized read reused case-04's F11/H12 and original clock after a fixture-only
+append correction; historical failures remain retained. Method-only DATA checks
+keep their separate scope. Live wall-clock, whole-wallet and GUI qualification
+remain outside this result.
 S03 and GUI integration remain unselected.
 
 ### W11–W15 S01 pure amount caller

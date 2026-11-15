@@ -3360,3 +3360,74 @@ pass. Historical failures/timings remain as-of records, not new retry authority.
 [Final B04 scope](dpos-b04-owner-recovery.md#final-selected-result) is signed offline,
 fresh-SystemClock financial/recovery integration, not public consensus/retention
 or whole release/activation qualification.
+
+
+### W11–W15 S02-R1 offline owning component
+
+The selected R1 amendment permits one advancing offline B03 balance fixture and
+at most three corrected fresh cases under the topic worktree's exact
+`.local/w11-w15/s02-r1/case-{01,02,03}` roots. This is not a live chain, provider,
+coordinator, financial actor or historical continuation permit. Preserve the
+original S02 failed cases and their closed clocks.
+
+Use the authenticated B03 12000-ms/five-block profile and the unchanged separately
+pinned B03 observer. Build only the affected ordinary consumer, internal owning
+fixture and source-including `pndr-private` archive worker with 16 Cargo jobs.
+Serialize shared-target builds across sessions and freeze compiler-selected outputs
+before another branch uses the target. The archive worker consumes core
+`pndr_in_process.rs` by source inclusion; a stale worker does not gain a route from
+new host source. Normal dependency artifacts must exclude fault features.
+
+Before the first fresh case, run the inert protected-worker isolation preflight
+and focused scope/dialect refusals. It checks real tmpfs, PID and network isolation
+with the same executable/library/workspace FD mount builder, without creating an
+original or backend. FD confinement also requires the explicit inherited-descriptor
+and close-on-exec checks; the probe does not enumerate worker descriptors.
+
+The owning case derives its financial owner through real protected Catalog custody,
+retains prospective genesis/signing inputs, and verifies H1/H5/H10 before operational
+setup. Save/close/authenticated reopen of keyed history precedes any Transfer proof.
+Create `case-N/component-scope` only from the actual initialized original, then
+perform normal protected enrollment at `case-N/custody/account`. The protected worker
+uses `case-N/component-scope/protected-worker`, with only its marker and disposable
+invocation workspace mounted. Keep context, selected backend and immutable pins
+bound at their original trust boundaries. The scope proves filesystem identity only.
+
+Retain one original 900-second envelope per case, including 120 seconds for cleanup;
+one proof worker/test thread, at most 12 signed headers per case/36 total, two
+Transfer proofs total and three required genesis-owner proofs total. Builds and
+proof-free pure checks are outside that clock. Ceilings are not quotas and failures
+need a diagnosed correction before another case. The connected public native read
+must invoke the collector on the same selected owner/store; DATA relays or private
+cache completion helpers cannot qualify acquisition. Scripted header time is offline
+component evidence, never live wall-clock freshness or network qualification.
+
+After the three R1 cases stopped, the owner authorized continuation until the
+goal is achieved. The selected correction uses one independent `case-04`, with a
+separate original 900-second envelope, 120-second cleanup reserve, at most twelve
+native headers, one genesis-owner proof, one Transfer proof, 256 notes and one
+proof/test worker. The original three cases, their consumed bounds and failed
+history remain intact. The immutable packet is unchanged; the support follow-up
+records this subsequent authority separately. Only case-04's exact custody,
+component-scope and translated worker leaves are added.
+
+Native epoch progression does not release financial signing authority. At every
+committed fixture checkpoint, query the actual writers' financial readiness.
+Complete any required B03 transition using their durable seal, install and release
+APIs, authenticated old/target rosters and verified Completion before progressing
+to a monetary proof. Retain those records and private signing journals. A
+`RecoveryGuarded` refusal is not permission to raw-sign or reset history. Readiness checks belong to every committed-block gate before proving; this
+fixture actually completed pending transitions at H6→H7 and H11→H12.
+
+
+Case-04's Transfer was genuinely certified at F11 and authenticated by H12. Its
+first output append exposed a test-only stale-view read: capture immutable accepted
+state/context/row facts before any private commit, then refresh the selected view
+after the complete batch sequence. The owning read continuation reopens that exact
+protected case, verifies its retained input pins and original deadline, and reuses
+the finalized proof/history and exact output bytes. It creates no new keys,
+enrollment, proof, writer or signed header. It passed within the original work
+cutoff; never renew a consumed clock or regenerate settled money for a collector
+failure. The source's explicit retained-read selector and test-only custody input
+reconstruction are limited to this exact case. Original signing histories and
+all four failed invocation results remain retained.

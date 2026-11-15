@@ -200,7 +200,7 @@ impl OrdinaryBalanceCache {
             })
     }
     // The same completion gate is used by actual managed acquisition and the
-    // private owning fixture; no caller can submit renderer-asserted money.
+    // private DATA fixture; no caller can submit renderer-asserted money.
     fn complete(
         &self,
         network: &NativeNetwork,
@@ -291,43 +291,26 @@ pub(crate) struct NativePublicationTrust<'a> {
     pub deadline: std::time::Instant,
 }
 
-/// Offline test-only join. The fixture supplies independently known wallet and
-/// context expectations, and a genuine collector result. Local method custody
-/// and the managed typed socket path are real. Chain trust uses the production
-/// verifier with the existing test-only native clock and independently selected
-/// producer pin. Operational account selection/factory/full acquire remain
-/// unexercised; no live wall-clock freshness is claimed.
+/// Test-only connected owning join. The caller has already enrolled and opened
+/// the real selected owner and attached this network/account to its native session.
+/// The sole read actor uses that owner's actual store and authenticated view; it
+/// has no financial dispatch, proof, discovery, provider or scheduler path.
+/// Independent trust inputs use the existing component clock, not wall freshness.
+/// The final stale-trust refusal deliberately leaves this native trust expired.
 #[cfg(test)]
-pub(crate) fn verify_owning_publication(
-    value: OrdinaryBalances,
-    expected_wallet: Id,
-    expected_context: AccountContext,
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_connected_owning_publication(
+    native: &mut NativeWallet,
+    session: &Session,
+    account: &AccountRoute,
+    network: &NativeNetwork,
+    owning: &mut crate::wallet_v2::WalletV2,
+    view: &mut cec_abci::incremental::VerifiedIncremental,
     scratch: &std::path::Path,
     trust: NativePublicationTrust<'_>,
-) {
-    verify_publication_data(
-        value,
-        expected_wallet,
-        expected_context,
-        scratch,
-        Some(trust),
-    );
-}
-
-// Shared private test mechanism. None exercises only transport/cache DATA;
-// it never qualifies owner admission, current trust, or public acquire.
-#[cfg(test)]
-fn verify_publication_data(
-    value: OrdinaryBalances,
-    expected_wallet: Id,
-    expected_context: AccountContext,
-    scratch: &std::path::Path,
-    trust: Option<NativePublicationTrust<'_>>,
-) {
+) -> OrdinaryBalances {
     use crate::{
         native_chain_trust::{NativeTrustInput, test_bootstrap_clock},
-        native_network::{InstalledNetwork, NetworkConfiguration, NetworkKind, ReleaseDefault},
-        protected_setup::{Credential, ProtectedSetup, Protection},
         runtime_ipc::{self, ResponseStatus, RuntimeResponse, TypedRuntimeCommand, UnixServer},
     };
     use sha2::{Digest, Sha256};
@@ -335,8 +318,229 @@ fn verify_publication_data(
         fs,
         io::Write,
         os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+        sync::atomic::{AtomicU64, Ordering},
         time::Duration,
     };
+    let root = scratch.join("native-connected");
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let state = native
+        .selected(session)
+        .unwrap()
+        .directory()
+        .join("runtime-client");
+    if !state.exists() {
+        fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
+    }
+    crate::secret_store::private_dir(&state).unwrap();
+    let socket = root.join("read.sock");
+    let (channels, inbox) = runtime_ipc::bounded_actor_channels();
+    let server =
+        UnixServer::bind_authorized(&socket, channels, Some(native.authority.clone())).unwrap();
+    let client = native.runtime_client(session, &socket, &state).unwrap();
+    let mut cache = network
+        .ordinary_balance_cache(native, session, account)
+        .unwrap();
+    assert!(native.authority.chain_trust().unwrap().is_none());
+    assert!(
+        cache
+            .acquire(network, native, session, account, &client)
+            .is_err()
+    );
+    assert!(
+        inbox.normal.try_recv().is_err(),
+        "missing trust must precede IPC"
+    );
+    assert!(cache.cached_view(network).unwrap().assets.is_none());
+
+    // Select the producer's independent digest before consuming its pin file.
+    let expected_pin = Sha256::digest(trust.pin_bytes).into();
+    let pin_path = root.join("independent-pin.json");
+    let mut pin = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&pin_path)
+        .unwrap();
+    pin.write_all(trust.pin_bytes).unwrap();
+    pin.sync_all().unwrap();
+    drop(pin);
+    let input = NativeTrustInput::new(
+        expected_pin,
+        "S02-R1 offline producer transcript selected before native pin decoding".into(),
+        pin_path,
+        trust.helper.to_owned(),
+        trust.engine.to_owned(),
+        trust.blocks.to_owned(),
+        root.join("chain-continuity"),
+        cec_abci::client_trust::GuardMode::Create,
+    )
+    .unwrap();
+    test_bootstrap_clock(trust.evaluated_at, || {
+        native
+            .provision_chain_trust(session, trust.genesis, &input, trust.deadline)
+            .unwrap();
+    });
+    native.current_chain_observation(session).unwrap();
+    let status_before = owning.runtime_status().unwrap().0;
+    let generation = owning.store.generation();
+    let selected = view.selection_hash();
+    let work = owning.store.work();
+    let financial_records = || {
+        let mut names: Vec<_> = fs::read_dir(&state)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let records_before = financial_records();
+    let calls = AtomicU64::new(0);
+    let normal = inbox.normal;
+    let (original, normal) = std::thread::scope(|scope| {
+        // A bounded scoped reader is the only actor. On assertion failure its
+        // timeout still joins before the server and caller-owned wallet unwind.
+        let calls = &calls;
+        let owning = &mut *owning;
+        let view = &mut *view;
+        let peer = scope.spawn(move || {
+            let request = normal.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(matches!(
+                request.command,
+                TypedRuntimeCommand::OrdinaryBalances
+            ));
+            calls.fetch_add(1, Ordering::AcqRel);
+            let value = owning.ordinary_balances(view).unwrap();
+            let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+            response.ordinary_balances = Some(value.clone());
+            assert!(response.valid_for(&request.command));
+            request.reply.send(response).unwrap();
+            (value, normal)
+        });
+        let acquisition_started = std::time::Instant::now();
+        let acquired = cache.acquire(network, native, session, account, &client);
+        let acquisition_seconds = acquisition_started.elapsed().as_secs_f64();
+        let (original, normal) = peer.join().unwrap();
+        acquired.unwrap();
+        eprintln!("S02_R1_PUBLIC_ACQUIRE_PASS seconds={acquisition_seconds:.9}");
+        let published = cache.publish(network, |snapshot| snapshot).unwrap();
+        assert_eq!(published.cut.as_ref().unwrap(), &original.cut);
+        assert_eq!(published.assets.as_ref().unwrap(), &original.assets);
+        assert_eq!(published.coverage.as_ref().unwrap(), &original.coverage);
+        assert_eq!(published.freshness, BalanceFreshness::LastVerifiedAtCut);
+        assert_eq!(published.latest_acquisition, BalanceAcquisition::Succeeded);
+        (original, normal)
+    });
+    assert_eq!(calls.load(Ordering::Acquire), 1);
+    assert!(normal.try_recv().is_err());
+    assert!(inbox.control.try_recv().is_err());
+    assert!(inbox.emergency.try_recv().is_err());
+    assert_eq!(
+        owning.store.generation(),
+        generation,
+        "read changed private state"
+    );
+    assert_eq!(
+        view.selection_hash(),
+        selected,
+        "read changed selected history"
+    );
+    let status_after = owning.runtime_status().unwrap().0;
+    assert_eq!(status_after.active_ordinary, status_before.active_ordinary);
+    assert_eq!(status_after.operation_count, status_before.operation_count);
+    assert_eq!(status_after.receipt_count, status_before.receipt_count);
+    assert_eq!(status_after.intent_count, status_before.intent_count);
+    let after = owning.store.work();
+    assert_eq!(after.objects_written, work.objects_written);
+    assert_eq!(after.ciphertext_written, work.ciphertext_written);
+    assert_eq!(after.encryption_calls, work.encryption_calls);
+    assert_eq!(after.syncs, work.syncs);
+    assert_eq!(
+        financial_records(),
+        records_before,
+        "read retained a financial command"
+    );
+
+    let checks = Arc::new(AtomicU64::new(0));
+    native
+        .authority
+        .count_configuration_checks(checks.clone())
+        .unwrap();
+    let reads = owning.store.work();
+    let cached_started = std::time::Instant::now();
+    for _ in 0..32 {
+        let snapshot = cache.cached_view(network).unwrap();
+        assert_eq!(snapshot.cut.as_ref().unwrap(), &original.cut);
+        assert_eq!(snapshot.assets.as_ref().unwrap(), &original.assets);
+    }
+    eprintln!(
+        "S02_R1_CACHED_VIEWS_PASS count=32 seconds={:.9}",
+        cached_started.elapsed().as_secs_f64()
+    );
+    assert_eq!(
+        checks.load(Ordering::Acquire),
+        0,
+        "cached view sampled CURRENT"
+    );
+    assert_eq!(
+        calls.load(Ordering::Acquire),
+        1,
+        "cached view called collector"
+    );
+    let cached = owning.store.work();
+    assert_eq!(cached.objects_read, reads.objects_read);
+    assert_eq!(cached.ciphertext_read, reads.ciphertext_read);
+    cache.publish(network, |_| ()).unwrap();
+    assert!(checks.load(Ordering::Acquire) > 0);
+
+    let chain = native.authority.chain_trust().unwrap().unwrap();
+    let mut wrong_cut = original.cut.clone();
+    wrong_cut.verified_height = wrong_cut.verified_height.checked_sub(1).unwrap();
+    assert!(chain.check_ordinary_cut(&wrong_cut).is_err());
+    let mut foreign_cut = original.cut.clone();
+    foreign_cut.network[0] ^= 1;
+    assert!(chain.check_ordinary_cut(&foreign_cut).is_err());
+    let expired = cec_core::block_context::ConsensusTime {
+        seconds: trust
+            .evaluated_at
+            .seconds
+            .checked_add(cec_abci::client_trust::TRUST_SECONDS + 1)
+            .unwrap(),
+        nanos: trust.evaluated_at.nanos,
+    };
+    chain.set_test_time(Some(expired)).unwrap();
+    assert!(native.current_chain_observation(session).is_err());
+    assert!(
+        cache
+            .acquire(network, native, session, account, &client)
+            .is_err()
+    );
+    assert!(cache.cached_view(network).unwrap().assets.is_none());
+    assert_eq!(
+        calls.load(Ordering::Acquire),
+        1,
+        "stale trust reached collector"
+    );
+    assert!(normal.try_recv().is_err(), "stale trust must precede IPC");
+    drop(client);
+    drop(server);
+    original
+}
+
+// Private method-only DATA mechanism. It exercises transport/cache boundaries,
+// never owner admission, current trust, or public acquire.
+#[cfg(test)]
+fn verify_publication_data(
+    value: OrdinaryBalances,
+    expected_wallet: Id,
+    expected_context: AccountContext,
+    scratch: &std::path::Path,
+) {
+    use crate::{
+        native_network::{InstalledNetwork, NetworkConfiguration, NetworkKind, ReleaseDefault},
+        protected_setup::{Credential, ProtectedSetup, Protection},
+        runtime_ipc::{self, ResponseStatus, RuntimeResponse, TypedRuntimeCommand, UnixServer},
+    };
+    use std::{fs, os::unix::fs::DirBuilderExt, time::Duration};
     let root = scratch.join("native-publication");
     fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
     let directory = root.join("custody");
@@ -359,9 +563,8 @@ fn verify_publication_data(
     )
     .unwrap();
     custody.allocate_initial_catalog(credential()).unwrap();
-    // Exact full-acquire qualification blocker: fresh authorized scratch is not
-    // an admitted operational-worker root. This refusal precedes executable
-    // lookup, so no historical authority or worker process is touched.
+    // Method-only DATA scratch remains outside the enrolled component route.
+    // This refusal precedes executable lookup and creates no worker process.
     let operational_root = directory.join("account");
     fs::DirBuilder::new()
         .mode(0o700)
@@ -407,39 +610,6 @@ fn verify_publication_data(
     let (mut wallet, session) =
         NativeWallet::open_methods(&directory, vault, credential()).unwrap();
     network.attach_native(&wallet, &session).unwrap();
-    // The expectation is selected from the fixture's independently retained
-    // producer channel before the candidate pin file is decoded by the host.
-    let has_trust = trust.is_some();
-    if let Some(trust) = trust {
-        let expected_pin = Sha256::digest(trust.pin_bytes).into();
-        let pin_path = root.join("independent-pin.json");
-        let mut pin = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&pin_path)
-            .unwrap();
-        pin.write_all(trust.pin_bytes).unwrap();
-        pin.sync_all().unwrap();
-        drop(pin);
-        let input = NativeTrustInput::new(
-            expected_pin,
-            "S02 offline producer transcript selected before native pin decoding".into(),
-            pin_path,
-            trust.helper.to_owned(),
-            trust.engine.to_owned(),
-            trust.blocks.to_owned(),
-            root.join("chain-continuity"),
-            cec_abci::client_trust::GuardMode::Create,
-        )
-        .unwrap();
-        test_bootstrap_clock(trust.evaluated_at, || {
-            wallet
-                .provision_chain_trust(&session, trust.genesis, &input, trust.deadline)
-                .unwrap();
-        });
-        wallet.current_chain_observation(&session).unwrap();
-    }
     let token = network.token().unwrap();
     let cache = OrdinaryBalanceCache::bound(
         wallet.authority.clone(),
@@ -481,20 +651,6 @@ fn verify_publication_data(
     });
     let response = client.ordinary_balances();
     peer.join().unwrap();
-    if has_trust {
-        wallet.current_chain_observation(&session).unwrap();
-        let chain = wallet.authority.chain_trust().unwrap().unwrap();
-        chain
-            .check_ordinary_cut(&response.as_ref().unwrap().cut)
-            .unwrap();
-        let mut wrong_cut = response.as_ref().unwrap().cut.clone();
-        wrong_cut.verified_height -= 1;
-        wrong_cut.private_scan_height -= 1;
-        assert!(
-            chain.check_ordinary_cut(&wrong_cut).is_err(),
-            "current native replay must refuse a different verified cut height"
-        );
-    }
     cache.complete(&network, response).unwrap();
     let view = cache.publish(&network, |view| view).unwrap();
     assert_eq!(view.cut.as_ref().unwrap().cut_id, original.cut.cut_id);
@@ -644,5 +800,5 @@ fn data_native_cache_transport_boundaries() {
         },
     };
     assert!(value.valid());
-    verify_publication_data(value, wallet, context, &root, None);
+    verify_publication_data(value, wallet, context, &root);
 }

@@ -342,6 +342,12 @@ pub fn validate_archived_replay_record(
     Ok(record.closure)
 }
 
+#[cfg(feature = "local-fault-tests")]
+#[path = "keyed_replay_test_support.rs"]
+mod keyed_replay_test_support;
+#[cfg(feature = "local-fault-tests")]
+pub use keyed_replay_test_support::test_only_keyed_replay_record_refusals;
+
 /// Bind a complete typed source inventory to the exact archived public record.
 /// Successful DATA validation grants neither replay nor financial authority.
 pub fn validate_archived_public_history(
