@@ -110,6 +110,55 @@ func b10A1PreFinancialNamespaces(root string) error {
 	}
 	return nil
 }
+
+// Page storage is public data beneath the checked private public root. Its
+// owning implementation creates 0775 directories; private-key mode is inapplicable.
+func b10A1PublicPageDirectory(path string) error {
+	if b05F1Private(filepath.Dir(path), true) != nil {
+		return errors.New("A1_H10_STAKING_PARENT")
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0002 != 0 || st.Uid != uint32(os.Geteuid()) || llwrCanonical(path, false) != nil {
+		return errors.New("A1_H10_STAKING_PATH")
+	}
+	return nil
+}
+
+type a1H10Correction struct {
+	Schema    string `json:"schema"`
+	Root      string `json:"run_root"`
+	Permit    string `json:"permit_sha256"`
+	Authority string `json:"authority_source_commit"`
+	Executed  string `json:"executed_source_commit"`
+	Pending   string `json:"pending_request_sha256"`
+	Work      int64  `json:"work_expires_unix"`
+	Expires   int64  `json:"expires_unix"`
+}
+
+func a1CheckH10Correction(raw []byte, expected, actual string, p a1H10Permit, permitSHA, pendingSHA string) error {
+	var c a1H10Correction
+	var value map[string]interface{}
+	if llwrDecode(raw, &c) != nil || json.Unmarshal(raw, &value) != nil {
+		return errors.New("A1_CORRECTION_ENCODING")
+	}
+	canonical, _ := json.Marshal(value)
+	if len(expected) != 64 || digest(raw) != expected || !bytes.Equal(canonical, raw) || len(actual) != 40 || actual == p.Source ||
+		c.Schema != "cec-dpos-b10-a1-h10-continuation-correction-v1" || c.Root != b10A1Root || c.Permit != permitSHA || c.Authority != p.Source || c.Executed != actual || c.Pending != pendingSHA || c.Work != p.Work || c.Expires != p.Expires {
+		return errors.New("A1_CORRECTION_BINDING")
+	}
+	for _, v := range []string{actual, expected, pendingSHA} {
+		for _, ch := range v {
+			if !(ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'f') {
+				return errors.New("A1_CORRECTION_ID")
+			}
+		}
+	}
+	return nil
+}
 func b10A1HistoryInventory(root string, height int64) error {
 	if height != 10 {
 		return errors.New("A1_H10_HEIGHT")
@@ -127,7 +176,7 @@ func b10A1HistoryInventory(root string, height int64) error {
 			return errors.New("A1_H10_PUBLIC_NAMES")
 		}
 	}
-	if b05F1Private(filepath.Join(root, "staking"), true) != nil {
+	if b10A1PublicPageDirectory(filepath.Join(root, "staking")) != nil {
 		return errors.New("A1_H10_STAKING_PATH")
 	}
 	// Same exact native inventory as the old reader, with the separately owned
@@ -177,6 +226,35 @@ func b10A1ResumeH10(f *s03Fixture, raw []byte) (interface{}, error) {
 	if digest(permit) != request.PermitSHA || p.Source != request.SourceCommit || p.Genesis != request.GenesisSHA || p.Tip != request.TipHash {
 		return nil, errors.New("A1_H10_PERMIT_SELECTION")
 	}
+	actual := os.Getenv("CEC_B10_A1_CONTINUATION_SOURCE_COMMIT")
+	correctionSHA := os.Getenv("CEC_B10_A1_H10_CORRECTION_SHA256")
+	if actual != p.Source {
+		correction, err := a1ReadSupplement(filepath.Join(b10A1Root, "continuation-h10-01-correction-01.json"))
+		if err != nil {
+			return nil, err
+		}
+		pending, err := a1ReadSupplement(filepath.Join(b10A1Root, "driver-decisions/0011-request.json"))
+		if err != nil {
+			return nil, err
+		}
+		var pendingValue map[string]interface{}
+		if json.Unmarshal(raw, &pendingValue) != nil {
+			return nil, errors.New("A1_CORRECTION_PENDING_ENCODING")
+		}
+		expectedPending, err := json.Marshal(pendingValue)
+		if err != nil {
+			return nil, err
+		}
+		expectedPending = append(expectedPending, '\n')
+		if !bytes.Equal(pending, expectedPending) {
+			return nil, errors.New("A1_CORRECTION_PENDING_BYTES")
+		}
+		if err := a1CheckH10Correction(correction, correctionSHA, actual, p, request.PermitSHA, digest(pending)); err != nil {
+			return nil, err
+		}
+	} else if correctionSHA != "" {
+		return nil, errors.New("A1_UNSELECTED_CORRECTION")
+	}
 	original, err := b05F1Read(filepath.Join(b10A1Root, "EXECUTION-STARTED.json"))
 	if err != nil || digest(original) != p.Original {
 		return nil, errors.New("A1_H10_ORIGINAL_RECEIPT")
@@ -219,6 +297,66 @@ func TestB10A1H10SupplementPure(t *testing.T) {
 		_ = json.Unmarshal(raw, &v)
 		raw, _ = json.Marshal(v)
 		return raw
+	}
+	c := a1H10Correction{Schema: "cec-dpos-b10-a1-h10-continuation-correction-v1", Root: b10A1Root,
+		Permit: strings.Repeat("6", 64), Authority: p.Source, Executed: strings.Repeat("7", 40), Pending: strings.Repeat("8", 64), Work: p.Work, Expires: p.Expires}
+	correctionBytes := func(c a1H10Correction) []byte {
+		b, _ := json.Marshal(c)
+		var v map[string]interface{}
+		_ = json.Unmarshal(b, &v)
+		b, _ = json.Marshal(v)
+		return b
+	}
+	cb := correctionBytes(c)
+	if err := a1CheckH10Correction(cb, digest(cb), c.Executed, p, c.Permit, c.Pending); err != nil {
+		t.Fatal(err)
+	}
+	for _, mutate := range []func(*a1H10Correction){func(c *a1H10Correction) { c.Work++ }, func(c *a1H10Correction) { c.Expires++ }, func(c *a1H10Correction) { c.Executed = p.Source }, func(c *a1H10Correction) { c.Authority = strings.Repeat("9", 40) }, func(c *a1H10Correction) { c.Pending = strings.Repeat("9", 64) }, func(c *a1H10Correction) { c.Permit = strings.Repeat("9", 64) }} {
+		bad := c
+		mutate(&bad)
+		b := correctionBytes(bad)
+		if err := a1CheckH10Correction(b, digest(b), c.Executed, p, c.Permit, c.Pending); err == nil {
+			t.Fatal("changed correction accepted")
+		}
+	}
+	if err := a1CheckH10Correction(cb, strings.Repeat("0", 64), c.Executed, p, c.Permit, c.Pending); err == nil {
+		t.Fatal("unpinned correction accepted")
+	}
+	pageParent := t.TempDir()
+	if err := os.Chmod(pageParent, 0700); err != nil {
+		t.Fatal(err)
+	}
+	page := filepath.Join(pageParent, "staking")
+	if err := os.Mkdir(page, 0775); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(page, 0775); err != nil {
+		t.Fatal(err)
+	}
+	if err := b10A1PublicPageDirectory(page); err != nil {
+		t.Fatal("normal public page mode refused", err)
+	}
+	if err := os.Chmod(page, 0777); err != nil {
+		t.Fatal(err)
+	}
+	if err := b10A1PublicPageDirectory(page); err == nil {
+		t.Fatal("world-writable public page accepted")
+	}
+	if err := os.Chmod(page, 0775); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(pageParent, "alias")
+	if err := os.Symlink(page, alias); err != nil {
+		t.Fatal(err)
+	}
+	if err := b10A1PublicPageDirectory(alias); err == nil {
+		t.Fatal("symlink public page accepted")
+	}
+	if err := os.Chmod(pageParent, 0775); err != nil {
+		t.Fatal(err)
+	}
+	if err := b10A1PublicPageDirectory(page); err == nil {
+		t.Fatal("nonprivate parent accepted")
 	}
 	raw := canonical(p)
 	if _, err := a1ParseH10Permit(raw, now); err != nil {

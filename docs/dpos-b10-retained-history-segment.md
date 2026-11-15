@@ -274,6 +274,9 @@ checks establish no actual H10 restore, financial continuity or payout.
 
 ## Proposed same-original H10 continuation — execution not authorized
 
+Historical proposal: the owner subsequently authorized this supplement as recorded
+in the dated execution update below. Its original bounds remain unchanged.
+
 The concrete request is **one supplemental 1,500-second work window plus a
 300-second stop/reap reserve**, beginning only after explicit owner authorization
 and selection of the reviewed frozen executables. Continue only the existing
@@ -291,6 +294,31 @@ its own new receipt alongside the originals. It stops/reaps only its descendants
 No supplemental permit or invocation exists yet. The prepared controller is private
 under task `.local/dpos-b10-p7-a1/run-h10-continuation.py` and has only received a
 syntax check. This proposal itself supplies no service/signing authority.
+
+## Authorized H10 supplement and same-window correction — 2026-11-15 UTC
+
+The owner stated, **“I authorize you to continue until the goal is achieved.”**
+This answered the concrete supplemental execution request above. The same original
+H10 root was selected with source `03608a036b093a11a7c97a0a6c8f61a30628204e`.
+The supplemental window began **23:18:41 UTC**, with work stop **23:43:41 UTC**
+and absolute cleanup stop **23:48:41 UTC**. Neither original clock was renewed.
+
+The normal complete locked openers authenticated/reconciled all four original
+financial Guards/DBs at H10 with zero financial originals. Native zero-sign
+restoration then failed `A1_H10_STAKING_PATH`: the public PageStore directory is
+owned/canonical `0775`, while the new inventory guard assumed private `0700`.
+No H11, owner wallet, payment or new native signature was produced. The exact
+pending `0011-request.json`, its failed receipt and every original remain retained.
+
+The correction accepts the owned non-world-writable public directory only beneath
+the checked private parent; it does not chmod or replace retained data. A separate
+independently pinned correction binds the immutable supplemental permit, original
+authority source, actual corrected executable source, exact pending request hash
+and unchanged work/absolute deadlines. Only that byte-exact zero-sign request may
+skip its already-completed create-new write once; the response is still exclusive.
+Full native/private audits and zero-sign restoration remain mandatory before new
+effects. The correction provides no new clock or allowance; actual continuation
+after it remains pending at this source checkpoint.
 
 ## Retention, limits and handback
 

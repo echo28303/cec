@@ -1645,3 +1645,14 @@ restore remains NOT_RUN. Another service/signing execution window
 requires explicit supplemental authority. No second fresh primary, implicit
 renewal, reset or easier replacement is selected. P7 remains PARTIAL; all
 previously recorded release/activation and D04/final D05/D07 boundaries remain.
+
+### 2026-11-15 UTC — A1 supplemental authority and retained H10 restore correction
+
+The owner authorized continuing to the full goal, answering the explicit same-
+original supplemental request. The selected work/cleanup stops are 23:43:41 /
+23:48:41 UTC. All four normal financial Guard/DB reopen audits passed at H10;
+native zero-sign restoration failed on an incorrect private-mode assumption for
+the public `0775` PageStore. No H11/payment exists. The byte-exact pending restore
+request is retained and is being reconciled through a pinned source correction
+within those same deadlines. See the [maintained segment note](dpos-b10-retained-history-segment.md#authorized-h10-supplement-and-same-window-correction--2026-11-15-utc).
+A1 remains IN_PROGRESS, not PASS; no second primary or renewed window is selected.

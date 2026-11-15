@@ -113,7 +113,44 @@ pub(super) async fn run() {
             .unwrap()
             .try_into()
             .unwrap();
-    assert_eq!(permit["source_commit"], hex::encode(executed_source));
+    match std::env::var("CEC_B10_A1_H10_CORRECTION_SHA256") {
+        Err(std::env::VarError::NotPresent) => {
+            assert_eq!(permit["source_commit"], hex::encode(executed_source));
+        }
+        Ok(expected) => {
+            let correction_bytes =
+                private_file(&root.join("continuation-h10-01-correction-01.json"), 8192);
+            assert_eq!(hex::encode(Sha256::digest(&correction_bytes)), expected);
+            let correction: Value = serde_json::from_slice(&correction_bytes).unwrap();
+            assert!(cec_core::cj::encode(&correction).unwrap() == correction_bytes);
+            assert_eq!(correction.as_object().unwrap().len(), 8);
+            assert_eq!(
+                correction["schema"],
+                "cec-dpos-b10-a1-h10-continuation-correction-v1"
+            );
+            assert_eq!(correction["run_root"], a1::RUN_ROOT);
+            assert_eq!(correction["permit_sha256"], hex::encode(expected_permit));
+            assert_eq!(
+                correction["authority_source_commit"],
+                permit["source_commit"]
+            );
+            assert_eq!(
+                correction["executed_source_commit"],
+                hex::encode(executed_source)
+            );
+            assert_eq!(correction["work_expires_unix"], permit["work_expires_unix"]);
+            assert_eq!(correction["expires_unix"], permit["expires_unix"]);
+            let pending = private_file(
+                &root.join("driver-decisions/0011-request.json"),
+                64 * 1024 * 1024,
+            );
+            assert_eq!(
+                correction["pending_request_sha256"],
+                hex::encode(Sha256::digest(&pending))
+            );
+        }
+        _ => panic!("unsupported H10 correction selection"),
+    }
     for absent in [
         "owner",
         "claimant",

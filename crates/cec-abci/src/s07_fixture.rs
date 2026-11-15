@@ -98,6 +98,7 @@ pub struct Driver {
     diagnostics: fs::File,
     retained: Option<(std::path::PathBuf, u64)>,
     reconciled_a1_zero_sign_request: bool,
+    reconciled_a1_h10_request: Option<Vec<u8>>,
     a1_continuation_deadlines: Option<(u64, u64)>,
     reconciled_b06_zero_sign_request: bool,
     reconciled_b06_h11_zero_sign_request: bool,
@@ -214,7 +215,18 @@ impl Driver {
         assert!(expected_fields.iter().all(|k| p.get(*k).is_some()));
         assert_eq!(p["schema"], "cec-dpos-b10-a1-h10-continuation-v1");
         assert_eq!(p["run_root"], a1::RUN_ROOT);
-        assert_eq!(p["source_commit"], hex::encode(executed_source));
+        let authority_source = p["source_commit"].as_str().unwrap();
+        assert_eq!(authority_source.len(), 40);
+        assert!(
+            authority_source
+                .bytes()
+                .all(|v| v.is_ascii_digit() || (b'a'..=b'f').contains(&v))
+        );
+        assert_eq!(
+            std::env::var("CEC_B10_A1_CONTINUATION_SOURCE_COMMIT").unwrap(),
+            hex::encode(executed_source)
+        );
+        let corrected = authority_source != hex::encode(executed_source);
         assert_eq!(p["local_profile_hex"], hex::encode(a1::profile()));
         for (key, value) in [
             ("height", 10),
@@ -275,9 +287,48 @@ impl Driver {
         }
         assert_eq!(
             fs::read_dir(&decisions).unwrap().count(),
-            22,
+            if corrected { 23 } else { 22 },
             "incomplete or additional original duty"
         );
+        let restore_request = json!({"op":"resume_b10_a1_h10_pre_financial",
+            "purpose":"same-b10-a1-retained-01-h10-pre-financial", "height":10,
+            "genesis_sha256":genesis,"tip_block_hash_hex":tip,
+            "permit_sha256":hex::encode(independently_expected_permit_sha256),
+            "source_commit":authority_source});
+        let pending = if corrected {
+            let pending = read(&decisions.join("0011-request.json"), 8192);
+            assert!(
+                matches!(fs::symlink_metadata(decisions.join("0011-response.json")), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            );
+            let mut canonical = serde_json::to_vec(&restore_request).unwrap();
+            canonical.push(b'\n');
+            assert!(pending == canonical, "different A1 pending duty");
+            let correction = read(&parent.join("continuation-h10-01-correction-01.json"), 8192);
+            let expected = std::env::var("CEC_B10_A1_H10_CORRECTION_SHA256").unwrap();
+            assert_eq!(expected.len(), 64);
+            assert_eq!(digest(&correction), expected);
+            let c: Value = serde_json::from_slice(&correction).unwrap();
+            assert_eq!(serde_json::to_vec(&c).unwrap(), correction);
+            assert_eq!(c.as_object().unwrap().len(), 8);
+            assert_eq!(
+                c["schema"],
+                "cec-dpos-b10-a1-h10-continuation-correction-v1"
+            );
+            assert_eq!(c["run_root"], a1::RUN_ROOT);
+            assert_eq!(
+                c["permit_sha256"],
+                hex::encode(independently_expected_permit_sha256)
+            );
+            assert_eq!(c["authority_source_commit"], authority_source);
+            assert_eq!(c["executed_source_commit"], hex::encode(executed_source));
+            assert_eq!(c["pending_request_sha256"], digest(&pending));
+            assert_eq!(c["work_expires_unix"], p["work_expires_unix"]);
+            assert_eq!(c["expires_unix"], p["expires_unix"]);
+            Some(pending)
+        } else {
+            assert!(std::env::var_os("CEC_B10_A1_H10_CORRECTION_SHA256").is_none());
+            None
+        };
         for sequence in 0..=10 {
             let request: Value = serde_json::from_slice(&read(
                 &decisions.join(format!("{sequence:04}-request.json")),
@@ -355,11 +406,8 @@ impl Driver {
         );
         driver.retained = Some((decisions, 11));
         driver.a1_continuation_deadlines = Some((work, expires));
-        let response = driver.call(json!({"op":"resume_b10_a1_h10_pre_financial",
-            "purpose":"same-b10-a1-retained-01-h10-pre-financial", "height":10,
-            "genesis_sha256":genesis,"tip_block_hash_hex":tip,
-            "permit_sha256":hex::encode(independently_expected_permit_sha256),
-            "source_commit":hex::encode(executed_source)}));
+        driver.reconciled_a1_h10_request = pending;
+        let response = driver.call(restore_request);
         assert_eq!(response["op"], "resume_b10_a1_h10_pre_financial");
         assert_eq!(response["new_signatures"], 0);
         assert_eq!(response["height"], 10);
@@ -1459,6 +1507,7 @@ impl Driver {
             child,
             retained: None,
             reconciled_a1_zero_sign_request: false,
+            reconciled_a1_h10_request: None,
             a1_continuation_deadlines: None,
             reconciled_b06_zero_sign_request: false,
             reconciled_b06_h11_zero_sign_request: false,
@@ -1478,7 +1527,23 @@ impl Driver {
             assert!(now < deadline, "A1 continuation absolute deadline expired");
         }
         let sequence = self.retained.as_ref().map_or(0, |(_, sequence)| *sequence);
-        if self.reconciled_a1_zero_sign_request {
+        if let Some(pending) = &self.reconciled_a1_h10_request {
+            assert_eq!(sequence, 11);
+            assert!(self.a1_continuation_deadlines.is_some());
+            assert!(
+                !self.reconciled_a1_zero_sign_request
+                    && !self.reconciled_b06_zero_sign_request
+                    && !self.reconciled_b06_h11_zero_sign_request
+            );
+            assert_eq!(request["op"], "resume_b10_a1_h10_pre_financial");
+            let mut canonical = serde_json::to_vec(&request).unwrap();
+            canonical.push(b'\n');
+            assert!(
+                pending == &canonical,
+                "different A1 pending restore request"
+            );
+            // This sole, already durable zero-sign duty skips create_new once.
+        } else if self.reconciled_a1_zero_sign_request {
             assert!(
                 !self.reconciled_b06_zero_sign_request
                     && !self.reconciled_b06_h11_zero_sign_request
@@ -1552,6 +1617,7 @@ impl Driver {
                 let response = serde_json::from_str(raw).unwrap();
                 self.retain(sequence, "response", &response);
                 self.reconciled_a1_zero_sign_request = false;
+                self.reconciled_a1_h10_request = None;
                 self.reconciled_b06_zero_sign_request = false;
                 self.reconciled_b06_h11_zero_sign_request = false;
                 if let Some((_, sequence)) = &mut self.retained {
