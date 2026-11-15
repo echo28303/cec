@@ -8,7 +8,7 @@ license.workspace = true
 local-fault-tests = []
 
 [dependencies]
-base64 = "=0.22.1"
+base64 = "=0.23.1"
 bytes = "=1.12.1"
 hex.workspace = true
 serde.workspace = true
