@@ -1,6 +1,6 @@
-# B10-P7-A1 retained-history segment — implementation in progress
+# B10-P7-A1 retained-history segment — stopped on a required dependency
 
-2026-11-15 UTC. **Path A APPROVED; A1 IN_PROGRESS, not PASS.** The selected
+2026-11-15 UTC. **Path A APPROVED; A1 BLOCKED, implementation incomplete.** The selected
 end state remains one retained segment through an unpinned dormant commission
 right, its real native payout, interrupted durable selection/same-custody reopen,
 and unchanged completion of this primary's original partial duty. This page does
@@ -38,82 +38,140 @@ UNKNOWN remain mandatory. Resource loss may halt indefinitely without releasing
 or replacing an original. D04, final public D05 and D07 remain OPEN; B09 remains
 Choice 1 observation-only. P7 remains PARTIAL; 1 backend + 4 testnet outcomes remain.
 
-## Implemented dependencies, not the selected segment yet
+## Exact stop boundary
 
-The shared `staking/retained_history.rs` cursor hashes the exact existing v3
-prefix bytes in steps of at most 64 rows. A first pass determines SHA256's
-length-framed input size; a second hashes the same immutable borrowed range.
-Scratch bytes are confined to one row. The source still resides in `State.blocks`;
-this does **not** establish bounded total resident state or total query work.
-Rewards and Reserve use this same production serializer, retaining arbitrary
-supported cutoffs, predecessor/phase ordering, absent allocations and Reserve
-generation tails. Existing synchronous callers still finish all cursor steps.
+A1 has **not** demonstrated the selected native/financial trace. The required
+bounded current monetary/authority projection is missing. Paging source records
+cannot supply it, and a small passing fixture would conceal that dependency.
+The GOAL requires stopping on a real unresolved sufficient dependency or an
+unbounded per-block path; no financial primary was created or invoked.
 
-Read-only monetary count/value/single-origin consumers fold the original origin
-sequence without retaining an expanded vector. Exact per-origin splitting and
-lineage remain. The mutation consumer still obtains its full validated vector
-before touching the monetary book, so a late invalid origin cannot introduce
-new partial mutation. Resumable monetary mutation remains required.
+The actual path is `finish_finalized` → `economic_accrue` →
+`MonetaryBook::reward`/collection → `revalue_total`/`apportion`. It groups and
+sorts all origin remainders, and QN01 can rebase all economic-share branches.
+`pr01.rs` immediately consumes the resulting SelfBond assets for current
+candidate/authority selection. Growing retained origin populations therefore
+require growing block work and working data in that implementation. Keeping
+old finite book/state ceilings would stop progression at those ceilings;
+increasing them would not establish bounded production work.
 
-`StateView` borrows the selected staking snapshot for authorization and fee
-queries. Memory/paged ledger snapshots share immutable staking state; mutable
-overlays detach, and materialization moves the resulting state instead of
-cloning it again. External decode, full audits, current trust and signing guards
-remain. These changes remove duplicate prefix buffers, origin vectors and
-snapshot copies; they do not replace canonical history with a trusted pointer.
-The newly included helper is bound into the source-derived core profile closure.
-Historical executables/proofs/context bindings are not relabelled or reused.
+The focused actual-reducer DATA witness
+`a1_role_totals_require_exact_origin_remainders` has four origins, backing/supply
+8/8 and SelfBond/Delegation assets 4/4 in both books. Origin weights
+`[self1,self3,delegation2,delegation2]` versus
+`[self2,self2,delegation1,delegation3]`, followed by the same reward of one quantum,
+yield SelfBond assets **5 versus 4**; both books validate and total assets become
+9. Pool/role totals and counts are insufficient. This is a counterexample to that
+summary, not an impossibility proof for a richer exact bounded index.
 
-## Evidence so far
+An append-only reward log alone cannot defer a current authority result.
+Yielding inside an unbounded per-block loop would not satisfy the preserved
+block-work bound. The next sufficient engineering result must support exact
+origin/branch Hamilton apportionment and QN01 rebase/collection with bounded
+current-state work and working data, without changing quantization or clocks.
+Historical query/replay total work may still grow. Selecting different rounding,
+role-level apportionment, rights, fees or timing would require an actual economic
+decision; none has been made here. No automatic successor is selected.
 
-- PASS: packet consistency and all 17 pinned local references; source/support
-  topics and remote tips matched the R1 baselines at entry.
-- PASS: two exact-prefix differential/resumption/refusal tests, including absent
-  allocations, after-reward terminal omission and Reserve tails.
-- PASS: 13 existing monetary-state component tests, including fractional-origin
-  split refusal and historical commission/evidence/exit accounting. These are
-  component DATA/accountant checks, not A1 native payout evidence.
-- PASS: the current-selection/permit test with a new shared-snapshot detachment
-  assertion; a hypothetical overlay leaves both selected snapshots unchanged.
-- PASS: downstream `cec-abci` test-target compilation, including the wallet and
-  changed `ClockView` adapter. No test in that target was executed.
+A1 operational permit installation and native verification now refuse with
+`RETAINED_CURRENT_MONETARY_WORK_UNBOUNDED`; network admission also remains false.
+The finite permit height has an independent canonical evaluator preflight check;
+it is not merely a producer-fixture limit. These guards must remain until the
+missing projection and remaining joins are implemented and verified.
 
-One build owner used the compatible `dpos-s02-target`, `CARGO_BUILD_JOBS=16`,
-`--release --locked --offline -j 16`, and `LIBCLANG_PATH=/usr/lib/llvm-18/lib`.
-Ledger tests select `--features pndr-local-network-candidate`. An initial attempt
-without that existing test feature failed to compile; a monetary selector with
-the wrong module path selected zero tests and supplies no passing evidence.
-The initial immutable-snapshot build found two mutable extension-arm callers;
-both now detach explicitly, and the corrected build passed. Private logs retain
-these attempts under `.local/dpos-b10-p7-a1/`; none is financial-primary execution.
+## Implemented partial path
 
-## Remaining implementation and execution boundary
+- Canonical A1 block records use authenticated PageStore objects and fallible
+  pages of at most 64 records. Completed history retains exact records while
+  State keeps a bounded resident tail. The new codec stores the root/tail and
+  selected segment coordinates; external decoding checks context and full
+  retained chronological accounting. This does not bound the remaining monetary
+  book, authority history or whole-state audits.
+- Public selection binds full context/genesis/engine, generation/predecessor,
+  cut state/block, retained root and exact native input. The initial storage end
+  is 16; an explicit authenticated selection extends a segment. Checked
+  coordinate exhaustion refuses. There is no new semantic terminal height.
+- The private writer journals its selection before publishing/syncing a successor
+  and sealing the complete predecessor. Reopen follows the full retained chain
+  under original custody, authenticating each batch once with at most two batch
+  payloads resident. A1 publication/checkpoint lookup uses reconciled DB records.
+  The database comparison streams against a replay-derived scratch RocksDB,
+  rather than trusting a saved baseline or building a lifetime memory image.
+- The inactive A1 profile, explicit storage initialization, distinct normal native
+  observer role, genesis/client-trust dispatch and signed-offline producer guards
+  are wired. The profile authenticates 12,000 ms blocks/five-block epochs.
+  The selected invocation's H64/1,500-second work/300-second cleanup bounds remain
+  separate from semantic identity and repeatable storage intervals.
+- The previous shared exact-prefix cursor preserves v3 length framing, arbitrary
+  supported Shares cutoffs, Reserve ordering and after-reward phase. Read-only
+  origin folds and immutable borrowed/shared snapshots remove duplicate buffers
+  and copies. Actual monetary mutation still needs its complete validated origin
+  selection; neither its vector nor per-block origin work is claimed bounded.
 
-Still required: authenticated paged canonical history/codec and bounded live
-validation; repeatable segments without a semantic final height; exact dormant
-prefix/origin processing across that storage boundary; bounded monetary mutation;
-writer/Guard/DB generation selection and reconciliation; interval pricing of
-latent/automatic rights and fee feedback; a new inactive semantic binding and
-exact execution permit; native/trust/private-owner joins; the one genuine
-financial trace, interruption/reopen/refusals and independent review; final
-source/support publication and ownership readback.
+No existing used context, proof, key, permit, clock, H32 or service allowance was
+changed. No old constant was raised. Full exact source/private exclusions remain;
+no pruning, compact baseline, trusted checkpoint, entitlement shortcut or custody
+migration was introduced. Paths remain operational inputs, not semantic identity.
 
-The next owning join is the canonical retained-record representation and its
-incremental live validation, before enabling the new descriptor or any effects.
-The old whole-state 16 MiB encoding, complete-history audits and finite H32 remain
-in their old contexts. No old constant has been widened and no new final protocol
-height is selected. Checked coordinate exhaustion must remain a visible refusal.
+## Focused evidence and corrections
 
-The single future primary is selected at the source checkout's
-`.local/dpos-b10-p7-a1/retained-01`. **It has not been created or invoked.** The
-1,800-second invocation allowance is unconsumed; build time is separate. Before
-expensive owner/proof setup, the new path must establish a committed block, one
-five-block epoch and two epochs, each with a 180-second observation budget,
-using authenticated 12,000 ms/five-block semantics. The primary must retain one
-original partial duty across interruption and complete it unchanged once.
+| Evidence | Actual scope/result |
+| --- | --- |
+| Packet and entry identities | PASS at entry; 17 pinned objects, clean topic/remote R1 baselines, reused without rerunning old campaigns |
+| New core interval/profile check | PASS, including repeated intervals, coordinate exhaustion, root-independent semantics and authenticated cadence |
+| New normal Go observer/fixture build | PASS with one exact-root refusal unit; genuine source-checked lock and normal helper hash `63d039e2be9cfd43e135f787b828222349f4476fb282aa3a9f1ae24dd1983c19`; no native chain/financial execution |
+| Ledger `retained_` component group | 11 PASS, 2 explicitly ignored; before the later affected codec/review corrections below, not broad native qualification |
+| Exact prefix component tests | Prior 2 PASS; later common-reader integration compiled in the retained group |
+| Compact A1 State/refusal regression | PASS after corrections: 10 COMPONENT DATA blocks, archived H1 permission, exact codec/reopen, wrong context/old opener, tampered overlapping tail, actual publication-budget refusal and same uncommitted DATA retry |
+| Hamilton monetary witness | PASS in the actual monetary reducer; counterexample scope described above |
+| Private Guard tests | 3 PASS: retained predecessors, crossed/missing successor refusal, exact successor reuse and full 260-event authentication with two resident batches |
+| Streaming RocksDB comparison | PASS: complete matching images, changed late-column value and extra key in either direction; fault-feature target also compiles |
+| Downstream normal native/wallet targets | Build verification recorded in the support handoff; no executed native/financial acceptance inferred |
+| Selected genuine financial trace and interrupted writer duty | NOT_RUN; primary absent, allowance unconsumed; no ordinary native payout, actual trust-anchor join or private financial continuity established |
+| T01–T04 / public readiness | NOT_RUN and unselected |
 
-Total public/private/DB/WAL/owner/archive retention and total replay/query work
-may grow. The required bounded working steps and actual low-resource safe
-refusal/recovery are not established by the checks above. No physical completion
-reservation, elapsed live maturity, final public setting or testnet readiness is
-claimed. No service or financial actor has started; old private roots remain closed.
+One independent read-only review completed. Corrections: archive-aware admission
+validation (and move lookup), comparison of every overlapping resident tail row,
+and canonical enforcement of the finite permit bound. The component regression
+covers earlier-row tampering and H1 permission surviving later archive/reopen.
+The finite runtime bound is statically joined but remains behind the execution
+stop; no H65 native refusal run is claimed. No second review campaign was run.
+
+Retained development failures include omitted test features, an incorrect selector
+that ran zero tests, borrowed-state extension callers, fallible-reader borrow
+errors, missing genuine helper lock before its build, Store method/type placement,
+and a real row decoder that read 16-byte Shares width for 8-byte Units. The last
+was exposed by real allocation rows; the row fixture now includes all allocation
+fields and decodes with the owning `ENCODED_LEN`. Logs and failed DATA remain
+private; original failures were not relabelled PASS.
+
+One Cargo owner used 16 jobs and the existing isolated `dpos-s02-target`; no
+canonical `cec/target` writes. The Go helper used its existing two-job policy and
+verified cached toolchain/module. Helper build evidence lives under task
+`native-builds`, outside the absent primary; build time consumes no financial
+invocation allowance. No executable in use or historical artifact was overwritten.
+
+## Retention, limits and handback
+
+Exact public objects, native history, original private Guard segments, DB/WAL/SST,
+indexes, owner plans, failed DATA and selected replicas remain part of growing
+retention. A full replay-derived scratch DB/WAL/SST adds another growing copy at
+open; failed audit copies are retained, while only successfully verified owned
+scratch is removed. No finite measured peak, exclusive physical completion
+reservation, lifetime storage cap or eventual payout is claimed. The public
+PageStore budget setter and private interval accounting exist; complete pricing
+of all automatic/latent/fee-funded branches is still unproved and execution is
+closed. Resource loss may halt indefinitely with original rights/locks protected.
+
+The new opener conservatively refuses a missing DB even at pristine initialization;
+it never reconstructs a used DB from an old floor. The old test-only publication
+retry evidence helper scans the resident tail and must not be used as an A1
+lifetime counter. Both limits remain explicit; neither supplies continuity evidence.
+
+The next trigger is the exact bounded current monetary projection, followed by
+remaining canonical/native/owner joins and the originally selected genuine
+commission payout, original partial duty, interruption/refusal evidence. This
+increment does not establish a supported whole Path A lifetime. P7 remains PARTIAL;
+D04/final public D05/D07 OPEN; B09 Choice 1; 1 backend + 4 testnet outcomes remain.
+All implementation/review children have returned ownership, no owned services or
+financial actors run, and the sole primary path remains absent.

@@ -13,6 +13,7 @@ use cec_core::{
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum Event {
     Initialize(Vec<u8>),
+    RetainedSegment(crate::guard::SegmentSelection),
     B04LocalCapacity {
         supplement: Vec<u8>,
         candidate: Vec<u8>,
@@ -92,6 +93,10 @@ impl Event {
     pub fn encode(&self) -> Result<Vec<u8>, StoreError> {
         let mut b = vec![1];
         match self {
+            Self::RetainedSegment(s) => {
+                b.push(31);
+                b.extend(s.encode());
+            }
             Self::B04LocalCapacity {
                 supplement,
                 candidate,
@@ -294,6 +299,9 @@ impl Event {
         }
         let tag = r.u8()?;
         let e = match tag {
+            31 => Self::RetainedSegment(crate::guard::SegmentSelection::decode(
+                r.take(crate::guard::SegmentSelection::SIZE)?,
+            )?),
             27 => Self::OperationalEffectLease {
                 permit_identity: r.fixed()?,
                 selection: r.fixed()?,

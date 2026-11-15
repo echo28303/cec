@@ -3151,3 +3151,109 @@ mod lifetime_feasibility_tests;
 
 #[path = "reward_sufficiency_tests.rs"]
 mod reward_sufficiency_tests;
+
+#[test]
+fn a1_retained_state_roundtrip_and_publication_refusal() {
+    // COMPONENT DATA through the actual canonical reducer/codec/storage owners.
+    // No native signatures, owner proof, live elapsed clocks or financial primary.
+    let fixture = build_fixture_count(100_000, false, 4);
+    let config = Config {
+        local_profile: cec_core::pndr_dpos_b10_a1_binding::profile(),
+        trust_seconds: TRUST_SECONDS,
+        evidence_seconds: EVIDENCE_SECONDS,
+        unbonding_seconds: UNBONDING_SECONDS,
+        ..fixture.state.config
+    };
+    let directory = std::env::temp_dir().join(format!("cec-a1-state-pages-{}", std::process::id()));
+    assert!(!directory.exists());
+    let context = State::retained_page_context(&fixture.state.genesis, config);
+    assert!(State::initialize(&fixture.state.genesis, &fixture.trust, config).is_err());
+    let mut state = State::initialize_retained(
+        &fixture.state.genesis,
+        &fixture.trust,
+        config,
+        &directory,
+        context,
+    )
+    .unwrap();
+    for height in 1..=10 {
+        state
+            .begin_finalized(height, height * 12, 0, [height as u8; 32], [99; 32], &[])
+            .unwrap();
+        if height == 1 {
+            state.record_admission_permission([61; 32], 1).unwrap();
+        }
+        state.finish_finalized(4_000_000, 0).unwrap();
+        assert_eq!(state.blocks.len(), 1);
+        assert_eq!(state.retained_blocks.as_ref().unwrap().count(), height);
+    }
+    assert_eq!(state.max_native_height(), 16);
+    assert_eq!(state.retained_history_generation(), Some(0));
+    assert_eq!(state.admission_permission(&[61; 32]).unwrap(), Some(1));
+    assert_eq!(state.funded_subsidy_atoms(), 40_000_000);
+    assert!(state.history_record(1).unwrap().is_some());
+    state.validate().unwrap();
+    {
+        let mut crossed = state.clone();
+        let mut older = crossed.history_record(9).unwrap().unwrap();
+        older.block[0] ^= 1;
+        crossed.blocks.insert(9, older);
+        assert_eq!(crossed.encode(), Err(Reject::State));
+        assert_eq!(
+            crossed.retained_history_root(),
+            state.retained_history_root()
+        );
+    }
+    let rows = state
+        .history_records(config.initial_height, state.height)
+        .collect::<Result<Vec<_>>>()
+        .expect("all retained public record codecs");
+    assert_eq!(rows.len(), 10);
+    state
+        .validate_durable()
+        .expect("full retained economic replay");
+    let raw = state.encode().unwrap();
+    let mut reopened = State::decode_retained(
+        &state.genesis,
+        &fixture.trust,
+        config,
+        &raw,
+        &directory,
+        context,
+    )
+    .unwrap();
+    assert!(reopened == state);
+    assert_eq!(reopened.encode().unwrap(), raw);
+    assert!(State::decode(&state.genesis, &fixture.trust, config, &raw).is_err());
+    let mut wrong = context;
+    wrong.config[0] ^= 1;
+    assert!(
+        State::decode_retained(
+            &state.genesis,
+            &fixture.trust,
+            config,
+            &raw,
+            &directory,
+            wrong
+        )
+        .is_err()
+    );
+    reopened
+        .begin_finalized(11, 132, 0, [11; 32], [99; 32], &[])
+        .unwrap();
+    let before = reopened.clone();
+    let root = before.retained_history_root();
+    reopened
+        .set_retained_publication_budget(Some(std::sync::Arc::new(|_, _| Err(()))))
+        .unwrap();
+    assert!(reopened.finish_finalized(4_000_000, 0).is_err());
+    assert!(reopened == before);
+    assert_eq!(reopened.retained_history_root(), root);
+    reopened.set_retained_publication_budget(None).unwrap();
+    reopened.finish_finalized(4_000_000, 0).unwrap();
+    assert_eq!(reopened.funded_subsidy_atoms(), 44_000_000);
+    drop(before);
+    drop(reopened);
+    drop(state);
+    std::fs::remove_dir_all(directory).unwrap();
+}

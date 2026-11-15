@@ -15,6 +15,18 @@ impl LocalPndrAuthorization {
     pub fn manifest(&self) -> &Value {
         &self.manifest
     }
+    /// Present only after exact A1 schema and execution-pin validation. This
+    /// is a run stop bound, never the protocol's terminal height.
+    pub fn retained_execution_limit(&self) -> Option<u64> {
+        (self.manifest["schema_version"]
+            == cec_core::pndr_dpos_b10_a1_binding::AUTHORIZATION_SCHEMA)
+            .then(|| self.manifest["execution"]["max_native_height"].as_u64())
+            .flatten()
+    }
+    pub fn retained_fresh_work_limit(&self) -> Option<usize> {
+        self.retained_execution_limit()?;
+        usize::try_from(self.manifest["execution"]["max_fresh_work"].as_u64()?).ok()
+    }
     /// Exact selected encrypted owner namespace; present only on a checked P2,
     /// P3, P4 or P5 permit. Consumers still authenticate the current writable
     /// owner account.
@@ -33,6 +45,8 @@ impl LocalPndrAuthorization {
                 != cec_core::pndr_dpos_b10_p6_binding::AUTHORIZATION_SCHEMA
             && self.manifest["schema_version"]
                 != cec_core::pndr_dpos_b10_p7_binding::AUTHORIZATION_SCHEMA
+            && self.manifest["schema_version"]
+                != cec_core::pndr_dpos_b10_a1_binding::AUTHORIZATION_SCHEMA
         {
             return None;
         }
@@ -51,6 +65,8 @@ impl LocalPndrAuthorization {
                 != cec_core::pndr_dpos_b10_p6_binding::AUTHORIZATION_SCHEMA
             && self.manifest["schema_version"]
                 != cec_core::pndr_dpos_b10_p7_binding::AUTHORIZATION_SCHEMA
+            && self.manifest["schema_version"]
+                != cec_core::pndr_dpos_b10_a1_binding::AUTHORIZATION_SCHEMA
         {
             return None;
         }
@@ -118,6 +134,32 @@ impl Ledger {
         )?;
         Arc::make_mut(&mut self.descriptor).local_authorization = Some(Arc::new(authorization));
         Ok(())
+    }
+
+    /// Exactly the selected A1 primary. The finite permit is separate from the
+    /// repeatable retained-history semantics and cannot extend another context.
+    pub fn authorize_dpos_b10_retained_local(
+        &mut self,
+        raw: &[u8],
+        expected_root: &Path,
+    ) -> Result<()> {
+        if !self.descriptor().dpos_b10_retained_local()
+            || expected_root != Path::new(cec_core::pndr_dpos_b10_a1_binding::RUN_ROOT)
+        {
+            return Err(LedgerError::Descriptor);
+        }
+        let _checked_manifest = LocalPndrAuthorization::verify_integrated(
+            raw,
+            self.descriptor(),
+            self.context().config,
+            self.genesis_hash(),
+            self.height(),
+            expected_root,
+        )?;
+        // Do not install effect authority while the current monetary/authority
+        // projection still traverses all origins per block. The schema remains
+        // inspectable; a valid manifest cannot waive that missing dependency.
+        Err(LedgerError::RetainedCurrentMonetaryWorkUnbounded)
     }
 
     /// Fresh in-process B10 component permit. It authorizes the ordinary locked
@@ -610,7 +652,12 @@ impl LocalPndrAuthorization {
         expected_root: &Path,
     ) -> Result<Self> {
         use cec_core::pndr_dpos_b10_p6_binding as selected;
-        let (schema, profile) = if descriptor.dpos_b10_lifetime_local() {
+        let (schema, profile) = if descriptor.dpos_b10_retained_local() {
+            (
+                cec_core::pndr_dpos_b10_a1_binding::AUTHORIZATION_SCHEMA,
+                cec_core::pndr_dpos_b10_a1_binding::profile(),
+            )
+        } else if descriptor.dpos_b10_lifetime_local() {
             (
                 cec_core::pndr_dpos_b10_p7_binding::AUTHORIZATION_SCHEMA,
                 cec_core::pndr_dpos_b10_p7_binding::profile(),
@@ -629,26 +676,47 @@ impl LocalPndrAuthorization {
         }
         let root = canonical.to_str().ok_or(LedgerError::Descriptor)?;
         let manifest = cj::parse(raw, descriptor::MAX_DESCRIPTOR_BYTES)?;
-        let m = cj::exact_fields(
-            &manifest,
-            &[
-                "schema_version",
-                "run_root",
-                "local_profile_hex",
-                "network_id_hex",
-                "config_hash_hex",
-                "genesis_hash_hex",
-                "proof_profile_id_hex",
-                "genesis_artifact_hex",
-                "resource_policy_id_hex",
-                "descriptor_id_hex",
-                "owner_root",
-                "owner_key_hex",
-                "claimant_root",
-                "claimant_key_hex",
-                "nodes",
-            ],
-        )?;
+        let mut required_fields = vec![
+            "schema_version",
+            "run_root",
+            "local_profile_hex",
+            "network_id_hex",
+            "config_hash_hex",
+            "genesis_hash_hex",
+            "proof_profile_id_hex",
+            "genesis_artifact_hex",
+            "resource_policy_id_hex",
+            "descriptor_id_hex",
+            "owner_root",
+            "owner_key_hex",
+            "claimant_root",
+            "claimant_key_hex",
+            "nodes",
+        ];
+        if descriptor.dpos_b10_retained_local() {
+            required_fields.extend(["engine_genesis_sha256", "execution"]);
+        }
+        let m = cj::exact_fields(&manifest, &required_fields)?;
+        if descriptor.dpos_b10_retained_local() {
+            use cec_core::pndr_dpos_b10_a1_binding as a1;
+            let expected = serde_json::json!({
+                "max_native_height":a1::PRIMARY_MAX_HEIGHT,
+                "max_fresh_work":a1::PRIMARY_MAX_FRESH_WORK,
+                "max_originals":a1::PRIMARY_MAX_ORIGINALS,
+                "max_admission_markers":a1::PRIMARY_MAX_ADMISSION_MARKERS,
+                "work_seconds":a1::PRIMARY_WORK_SECONDS,
+                "cleanup_seconds":a1::PRIMARY_CLEANUP_SECONDS
+            });
+            if m["execution"] != expected
+                || descriptor
+                    .native_genesis_sha()
+                    .is_none_or(|id| id == [0; 32])
+                || Some(descriptor::hex_id(&m["engine_genesis_sha256"])?)
+                    != descriptor.native_genesis_sha()
+            {
+                return Err(LedgerError::Descriptor);
+            }
+        }
         if height != 0
             || m["schema_version"] != schema
             || descriptor::text(&m["run_root"])? != root

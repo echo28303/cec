@@ -187,6 +187,7 @@ pub(crate) enum CheckedAdmin {
 pub struct CheckedEntry {
     pub(crate) id: Id,
     pub(crate) lifetime: Option<crate::lifetime::Transition>,
+    pub(crate) retained: Option<crate::retained_lifetime::Transition>,
     pub(crate) fee_group: Option<cec_core::conditional::FeeGroup>,
     pub(crate) admin: Option<CheckedAdmin>,
     pub(crate) payments: Vec<VerifiedPayment>,
@@ -515,6 +516,30 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         let mut outer = Reader::new(raw, self.descriptor.limits().max_checkpoint_bytes)?;
         let body = outer.bytes(self.descriptor.limits().max_checkpoint_bytes)?;
         outer.finish()?;
+        if body.starts_with(crate::retained_lifetime::TAG) {
+            if !self.descriptor.dpos_b10_retained_local() {
+                return Err(LedgerError::UnsupportedKind);
+            }
+            let transition = crate::retained_lifetime::Transition::decode_body(body)?;
+            let state = self.view.staking().ok_or(LedgerError::UnsupportedKind)?;
+            transition.check(
+                self.context,
+                self.view.genesis_hash(),
+                self.descriptor.native_genesis_sha(),
+                self.view.summary().state_hash,
+                state,
+            )?;
+            return Ok(CheckedEntry {
+                id: transition.identity()?,
+                retained: Some(transition),
+                lifetime: None,
+                fee_group: None,
+                admin: None,
+                payments: vec![],
+                admission: None,
+                admission_target: None,
+            });
+        }
         if body.starts_with(crate::lifetime::TAG) {
             if !self.descriptor.dpos_b10_lifetime_local() {
                 return Err(LedgerError::UnsupportedKind);
@@ -531,6 +556,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             return Ok(CheckedEntry {
                 id: transition.identity()?,
                 lifetime: Some(transition),
+                retained: None,
                 fee_group: None,
                 admin: None,
                 payments: vec![],
@@ -612,6 +638,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             }
             return Ok(CheckedEntry {
                 lifetime: None,
+                retained: None,
                 id,
                 fee_group: None,
                 admin: None,
@@ -641,6 +668,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 .map_err(LedgerError::Staking)?;
             return Ok(CheckedEntry {
                 lifetime: None,
+                retained: None,
                 admission: None,
                 admission_target: None,
                 id: request.identity().map_err(LedgerError::Nam)?,
@@ -661,6 +689,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 .map_err(LedgerError::Staking)?;
             return Ok(CheckedEntry {
                 lifetime: None,
+                retained: None,
                 admission: None,
                 admission_target: None,
                 id: request.identity().map_err(LedgerError::Nam)?,
@@ -681,6 +710,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 .map_err(LedgerError::Staking)?;
             return Ok(CheckedEntry {
                 lifetime: None,
+                retained: None,
                 admission: None,
                 admission_target: None,
                 id: request.identity().map_err(LedgerError::Nam)?,
@@ -703,6 +733,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 .map_err(LedgerError::Staking)?;
             return Ok(CheckedEntry {
                 lifetime: None,
+                retained: None,
                 admission: None,
                 admission_target: None,
                 id: request.identity().map_err(LedgerError::Nam)?,
@@ -722,6 +753,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         }
         Ok(CheckedEntry {
             lifetime: None,
+            retained: None,
             admission: None,
             admission_target: None,
             id: *p.tx_id(),
@@ -744,6 +776,17 @@ impl<'a, V: StateView> Evaluator<'a, V> {
     /// Validate resource envelopes before starting independently bounded proof
     /// workers. Both replay backends execute this same preflight and fold.
     pub(crate) fn preflight(&self, height: u64, entries: &[Vec<u8>]) -> Result<StateSummary> {
+        if self.descriptor.dpos_b10_retained_local() {
+            // The storage end may advance repeatedly; a checked local permit
+            // still supplies a separate finite execution stop for both views.
+            let maximum = self
+                .descriptor
+                .retained_execution_limit()
+                .ok_or(LedgerError::RetainedCurrentMonetaryWorkUnbounded)?;
+            if height > maximum {
+                return Err(LedgerError::Height);
+            }
+        }
         if (self.descriptor.dpos_reward_only() && !entries.is_empty())
             || (self.descriptor.dpos_operational_entry() && entries.len() > 1)
             || (self.descriptor.dpos_native_lifecycle() && entries.len() > 2)
@@ -914,6 +957,30 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             input.update((entry.len() as u32).to_le_bytes());
             input.update(entry);
             let checked = check(self, i, entry)?;
+            if let Some(transition) = &checked.retained {
+                if entries.len() != 1 {
+                    return Err(LedgerError::Capacity);
+                }
+                if let Some(native) = &self.native {
+                    if !native.evidence.is_empty()
+                        || transition.native_input != native.identity()?
+                    {
+                        return Err(LedgerError::Height);
+                    }
+                    effects
+                        .staking
+                        .as_mut()
+                        .ok_or(LedgerError::UnsupportedKind)?
+                        .select_retained_segment(crate::retained_lifetime::SelectedSegment {
+                            transition: transition.clone(),
+                            selecting_block: self
+                                .block_context
+                                .engine_hash
+                                .ok_or(LedgerError::Height)?,
+                        })
+                        .map_err(LedgerError::Staking)?;
+                }
+            }
             if let Some(transition) = &checked.lifetime {
                 if entries.len() != 1 {
                     return Err(LedgerError::Capacity);

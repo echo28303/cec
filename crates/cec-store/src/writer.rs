@@ -397,6 +397,7 @@ struct State {
     integrity_halt: bool,
     financial: FinancialState,
     operational_clock: Option<cec_core::pndr_swaps_s08_extension::VerifiedOperationalClock>,
+    retained_selection: Option<crate::guard::SegmentSelection>,
     // Component-only injection: no synthetic r2 activation or signing authority.
     #[cfg(test)]
     emission_clock_probe: Option<(
@@ -694,6 +695,8 @@ struct Inner {
     fault: Option<crate::tests::Fault>,
     #[cfg(feature = "local-fault-tests")]
     p7_selection_after_database: bool,
+    #[cfg(feature = "local-fault-tests")]
+    retained_selection_after_database: bool,
 }
 /// A cloneable committed ledger is the only snapshot exposed; neither the raw
 /// database nor mutable local reservation state can escape the serialized writer.
@@ -1300,6 +1303,7 @@ impl State {
             integrity_halt: false,
             financial,
             operational_clock: None,
+            retained_selection: None,
             #[cfg(test)]
             emission_clock_probe: None,
         })
@@ -1529,6 +1533,38 @@ impl State {
         let mut records = Vec::new();
         let mut outcome = None;
         match event {
+            Event::RetainedSegment(selection) => {
+                let staking = self.ledger.staking().ok_or(StoreError::Configuration)?;
+                if !self.ledger.descriptor().dpos_b10_retained_local()
+                    || selection.context != self.ledger.context()
+                    || selection.genesis != self.ledger.genesis_hash()
+                    || selection.height != self.ledger.height()
+                    || selection.height % cec_core::pndr_dpos_b10_a1_binding::SEGMENT_BLOCKS != 0
+                    || selection.state != self.ledger.state_hash()
+                    || selection.root != self.ledger.root()
+                    || Some(selection.public_history) != staking.retained_history_root()
+                    || Some(selection.public_generation) != staking.retained_history_generation()
+                    || selection.predecessor_seq.checked_add(1) != Some(seq)
+                    || selection.generation
+                        != self
+                            .retained_selection
+                            .as_ref()
+                            .map_or(Some(1), |s| s.generation.checked_add(1))
+                            .ok_or(StoreError::Limit)?
+                    || self
+                        .retained_selection
+                        .as_ref()
+                        .is_some_and(|s| s.height >= selection.height)
+                {
+                    return Err(StoreError::Integrity);
+                }
+                records.push(Record::new(
+                    "meta",
+                    b"retained-segment-selection",
+                    selection.encode(),
+                ));
+                self.retained_selection = Some(selection.clone());
+            }
             Event::B04LocalCapacity {
                 supplement,
                 candidate,
@@ -2036,6 +2072,24 @@ impl State {
                     let receipt = outer.bytes(limits.max_frame_bytes)?;
                     outer.finish()?;
 
+                    if receipt.starts_with(cec_ledger::retained_lifetime::TAG) {
+                        let transition =
+                            cec_ledger::retained_lifetime::Transition::decode_body(receipt)?;
+                        if !self.ledger.descriptor().dpos_b10_retained_local()
+                            || self
+                                .ledger
+                                .staking()
+                                .and_then(|s| s.retained_selection())
+                                .is_none_or(|selected| {
+                                    selected.transition != transition
+                                        || Some(selected.selecting_block)
+                                            != self.ledger.block_context().engine_hash
+                                })
+                        {
+                            return Err(StoreError::Integrity);
+                        }
+                        continue;
+                    }
                     if receipt.starts_with(cec_ledger::lifetime::TAG) {
                         let transition = cec_ledger::lifetime::Transition::decode_body(receipt)?;
                         if self
@@ -2206,6 +2260,18 @@ impl State {
                     records.push(evidence_record(event)?);
                 }
                 self.staged.remove(height);
+                if self.ledger.descriptor().dpos_b10_retained_local() {
+                    // Evict only resident projections. Every original Stage,
+                    // Activate and checkpoint row remains in Guard/DB.
+                    while self.checkpoints.len() > 2 {
+                        let oldest = *self
+                            .checkpoints
+                            .keys()
+                            .next()
+                            .ok_or(StoreError::Integrity)?;
+                        self.checkpoints.remove(&oldest);
+                    }
+                }
                 // Keep exact prepared bytes in the immutable durable records;
                 // release the superseded in-memory full-state token.
             }
@@ -2231,6 +2297,15 @@ impl State {
             Event::Publish { .. } | Event::Receipt(_) | Event::Activate { .. } | Event::Halt { .. }
         ) {
             self.retire_obsolete_pending();
+        }
+        if self.ledger.descriptor().dpos_b10_retained_local()
+            && matches!(event, Event::Publish { .. })
+        {
+            records.push(Record::new(
+                "meta",
+                retained_publication_key(&event.encode()?),
+                seq.to_le_bytes(),
+            ));
         }
         records.push(Record::new("meta", codec::event_key(seq), event.encode()?));
         // Bound the complete atomic batch before touching the guard or database.
@@ -2303,6 +2378,11 @@ fn marker(seq: u64, hash: Id) -> Vec<u8> {
     b.extend(seq.to_le_bytes());
     b.extend(hash);
     b
+}
+fn retained_publication_key(encoded: &[u8]) -> Vec<u8> {
+    let mut key = b"retained-publish/".to_vec();
+    key.extend(codec::digest(b"CEC-COMPLETED-PUBLISH-INDEX-1", &[encoded]));
+    key
 }
 fn batch_event(batch: &PreparedBatch) -> Result<Event, StoreError> {
     let key = codec::event_key(batch.seq);
@@ -2392,6 +2472,65 @@ fn recover(store: &mut Store, guard: &mut Guard) -> Result<(), StoreError> {
     compare_database(store, &guard.batches)
 }
 impl Inner {
+    /// Historical checkpoint DATA comes from the exact DB image matched during
+    /// this custody's complete locked audit and its subsequent checked writes.
+    fn checkpoint_lookup(&self, height: u64) -> Result<Option<CheckpointRecord>, StoreError> {
+        if let Some(record) = self.state.checkpoints.get(&height) {
+            return Ok(Some(record.as_ref().clone()));
+        }
+        if !self.state.ledger.descriptor().dpos_b10_retained_local() {
+            return Ok(None);
+        }
+        let Some(mut raw) = self.store.get("checkpoint_blocks", &height.to_be_bytes())? else {
+            return Ok(None);
+        };
+        if raw.pop() != Some(1) {
+            return Err(StoreError::Integrity);
+        }
+        let Event::Stage {
+            height: h,
+            time,
+            input_hash,
+            previous_hash,
+            state_hash,
+            root,
+            history,
+            tree_size,
+            engine_block_hash,
+            native_input,
+            validator_update,
+            entries,
+        } = Event::decode(&raw)?
+        else {
+            return Err(StoreError::Integrity);
+        };
+        if h != height || h > self.state.ledger.height() {
+            return Err(StoreError::Integrity);
+        }
+        Ok(Some(CheckpointRecord {
+            height: h,
+            time,
+            input_hash,
+            previous_hash,
+            state_hash,
+            root,
+            history,
+            tree_size,
+            engine_block_hash,
+            native_input,
+            validator_update,
+            entries,
+            committed: true,
+            terminal_halt: self
+                .state
+                .ledger
+                .staking()
+                .and_then(|s| s.terminal_halt())
+                .filter(|h| h.height == height),
+        }))
+    }
+}
+impl Inner {
     pub(super) fn retain_reservation(
         &mut self,
         crypto: &NativeCrypto,
@@ -2462,7 +2601,17 @@ impl Inner {
             // A different certificate may already have been learned through a
             // receipt. That does not establish this exact Publish request.
             let encoded = event.encode()?;
-            let prior = self.publications.lookup(&self.guard.batches, &encoded)?;
+            let prior = if self.state.ledger.descriptor().dpos_b10_retained_local() {
+                self.store
+                    .get("meta", &retained_publication_key(&encoded))?
+                    .map(|raw| {
+                        let bytes: [u8; 8] = raw.try_into().map_err(|_| StoreError::Integrity)?;
+                        Ok::<u64, StoreError>(u64::from_le_bytes(bytes))
+                    })
+                    .transpose()?
+            } else {
+                self.publications.lookup(&self.guard.batches, &encoded)?
+            };
             let Some(seq) = prior else { return Ok(false) };
             if self.store.get("meta", &codec::event_key(seq))? != Some(encoded)
                 || self.store.get("rc", &keyed_variant(tx, rc))? != Some(rc.clone())
@@ -2666,6 +2815,12 @@ impl Inner {
                     .write_records(batch.records.records(), batch.seq, batch.hash)?;
             }
             #[cfg(feature = "local-fault-tests")]
+            if self.retained_selection_after_database && matches!(&event, Event::RetainedSegment(_))
+            {
+                self.retained_selection_after_database = false;
+                return Err(std::io::Error::from_raw_os_error(5).into());
+            }
+            #[cfg(feature = "local-fault-tests")]
             if self.p7_selection_after_database
                 && matches!(&event, Event::Activate { height, .. }
                     if *height == cec_core::pndr_dpos_b10_p7_binding::TRANSITION_ENTRY_HEIGHT)
@@ -2695,16 +2850,19 @@ impl Inner {
         }
         // The durable closure (including AfterCommit) completed successfully.
         // Failed live writers never gain eligible metadata; reopen rebuilds it.
-        let indexed = self
-            .guard
-            .batches
-            .len()
-            .checked_sub(1)
-            .ok_or(StoreError::Integrity)
-            .and_then(|index| {
-                self.publications
-                    .insert(index, &self.guard.batches[index], &event)
-            });
+        let indexed = if self.state.ledger.descriptor().dpos_b10_retained_local() {
+            Ok(())
+        } else {
+            self.guard
+                .batches
+                .len()
+                .checked_sub(1)
+                .ok_or(StoreError::Integrity)
+                .and_then(|index| {
+                    self.publications
+                        .insert(index, &self.guard.batches[index], &event)
+                })
+        };
         if let Err(error) = indexed {
             self.failed = true;
             return Err(error);
@@ -2958,6 +3116,9 @@ impl DurableWriter {
                     State::new(genesis, guard.public_key, guard.nonce)
                 }
             })?;
+        if state.ledger.descriptor().dpos_b10_retained_local() {
+            guard.bound_retained_batches();
+        }
         let mut initialized = state.clone();
         let (records, _) = initialized.apply(
             &crypto,
@@ -3017,6 +3178,8 @@ impl DurableWriter {
                 fault: None,
                 #[cfg(feature = "local-fault-tests")]
                 p7_selection_after_database: false,
+                #[cfg(feature = "local-fault-tests")]
+                retained_selection_after_database: false,
             }),
             crypto,
             metrics,
@@ -3194,6 +3357,9 @@ impl DurableWriter {
         replay: Option<&ReplayHistoryVerifier>,
         admission: Option<&EnrolledWriterAdmission>,
     ) -> Result<Self, StoreError> {
+        if genesis.descriptor().dpos_b10_retained_local() {
+            return Self::open_nam_retained(config, genesis, resources, replay, admission);
+        }
         resources.check()?;
         let metrics = Arc::new(PerformanceMetrics::from_env());
         let (database, directory) = normalized_paths(&config)?;
@@ -3246,6 +3412,24 @@ impl DurableWriter {
             publications.insert(index, batch, &event)?;
         }
 
+        if let Some(selection) = &state.retained_selection {
+            if !state.ledger.descriptor().dpos_b10_retained_local() {
+                return Err(StoreError::Integrity);
+            }
+            if guard.segment_generation != selection.generation {
+                check_journal_headroom(
+                    guard
+                        .len()?
+                        .checked_add(Guard::SEGMENT_SELECTION_BYTES)
+                        .ok_or(StoreError::Limit)?,
+                    state.financial.credit,
+                    resources.max_journal_bytes,
+                )?;
+            }
+            guard.select_segment(selection)?;
+        } else if guard.segment_generation != 0 {
+            return Err(StoreError::Integrity);
+        }
         if state.ledger.descriptor().financial_handover_enabled() {
             check_journal_headroom(
                 guard.len()?,
@@ -3268,6 +3452,152 @@ impl DurableWriter {
                 fault: None,
                 #[cfg(feature = "local-fault-tests")]
                 p7_selection_after_database: false,
+                #[cfg(feature = "local-fault-tests")]
+                retained_selection_after_database: false,
+            }),
+            crypto,
+            metrics,
+            resources,
+            nam_s10_optional_height: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+    fn open_nam_retained(
+        config: WriterConfig,
+        genesis: Ledger,
+        resources: WriterResourceLimits,
+        replay: Option<&ReplayHistoryVerifier>,
+        admission: Option<&EnrolledWriterAdmission>,
+    ) -> Result<Self, StoreError> {
+        use std::os::unix::fs::DirBuilderExt;
+        resources.check()?;
+        let metrics = Arc::new(PerformanceMetrics::from_env());
+        let (database, directory) = normalized_paths(&config)?;
+        let mut crypto = NativeCrypto::new();
+        crypto.configure_verification(resources.proof_workers, resources.queued_verifications)?;
+        let crypto = Arc::new(crypto);
+        let key = load_key(&directory)?;
+        // A used A1 custody cannot create a replacement empty database.
+        if !database.exists() {
+            return Err(StoreError::HistoryUnavailable);
+        }
+        let mut store = Store::open_existing(&database)?;
+        let audit_path = directory.join(format!(
+            "retained-audit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| StoreError::Configuration)?
+                .as_nanos()
+        ));
+        std::fs::DirBuilder::new().mode(0o700).create(&audit_path)?;
+        let audit = Store::create(&audit_path.join("database"))?;
+        let (mut guard, (state, audit)) = Guard::open_fold_checked(
+            &directory.join("cec-continuity.bin"),
+            |guard| {
+                if key.verifying_key().to_bytes() != guard.public_key {
+                    return Err(StoreError::Integrity);
+                }
+                let state = if let Some(a) = admission {
+                    if a.key != guard.public_key {
+                        return Err(StoreError::Configuration);
+                    }
+                    a.state(&crypto, guard.nonce)?
+                } else {
+                    State::new(genesis, guard.public_key, guard.nonce)?
+                };
+                Ok((state, audit))
+            },
+            |(state, audit), batch| {
+                let event = batch_event(batch)?;
+                if batch.seq == 1
+                    && !matches!(&event,Event::Initialize(bytes) if bytes==state.initialization.as_ref())
+                {
+                    return Err(StoreError::HistoryUnavailable);
+                }
+                let (records, _) =
+                    state.apply_replay(&crypto, &event, batch.seq, None, None, replay)?;
+                if records.records() != batch.records.records() {
+                    return Err(StoreError::Integrity);
+                }
+                audit.write_records(records.records(), batch.seq, batch.hash)?;
+                Ok(())
+            },
+            |guard, (state, audit)| {
+                if guard.committed_seq == 0 {
+                    return Err(StoreError::HistoryUnavailable);
+                }
+                let marker_now = store.get("meta", b"continuity")?;
+                let old = Some(marker(guard.committed_seq, guard.committed_hash));
+                if marker_now == old {
+                    store.compare_streamed(audit)?;
+                }
+                if let Some(pending) = &guard.pending {
+                    // Validate the exact pending transition before any torn-tail
+                    // repair or DB effect, even if its DB write is ambiguous.
+                    let event = batch_event(pending)?;
+                    let (records, _) =
+                        state.apply_replay(&crypto, &event, pending.seq, None, None, replay)?;
+                    if records.records() != pending.records.records() {
+                        return Err(StoreError::Integrity);
+                    }
+                    audit.write_records(records.records(), pending.seq, pending.hash)?;
+                    if marker_now != old {
+                        if marker_now != Some(marker(pending.seq, pending.hash)) {
+                            return Err(StoreError::HistoryUnavailable);
+                        }
+                        store.compare_streamed(audit)?;
+                    }
+                } else if marker_now != old {
+                    return Err(StoreError::HistoryUnavailable);
+                }
+                Ok(())
+            },
+        )?;
+        if let Some(pending) = guard.pending.clone() {
+            store.write_records(pending.records.records(), pending.seq, pending.hash)?;
+            guard.commit()?;
+        }
+        if let Some(selection) = &state.retained_selection {
+            if guard.segment_generation != selection.generation {
+                check_journal_headroom(
+                    guard
+                        .len()?
+                        .checked_add(Guard::SEGMENT_SELECTION_BYTES)
+                        .ok_or(StoreError::Limit)?,
+                    state.financial.credit,
+                    resources.max_journal_bytes,
+                )?;
+            }
+            guard.select_segment(selection)?;
+        } else if guard.segment_generation != 0 {
+            return Err(StoreError::Integrity);
+        }
+        check_journal_headroom(
+            guard.len()?,
+            state.financial.credit,
+            resources.max_journal_bytes,
+        )?;
+        drop(audit);
+        // Only the successfully checked derived image is disposable. On any
+        // earlier refusal its private scratch remains available for diagnosis.
+        std::fs::remove_dir_all(&audit_path)?;
+        Ok(Self {
+            inner: Mutex::new(Inner {
+                store,
+                guard,
+                publications: PublicationIndex::default(),
+                key,
+                state,
+                metrics: Arc::clone(&metrics),
+                failed: false,
+                resources,
+                b06_authority: None,
+                #[cfg(test)]
+                fault: None,
+                #[cfg(feature = "local-fault-tests")]
+                p7_selection_after_database: false,
+                #[cfg(feature = "local-fault-tests")]
+                retained_selection_after_database: false,
             }),
             crypto,
             metrics,
@@ -3286,6 +3616,80 @@ impl DurableWriter {
     }
     pub fn performance_metrics(&self) -> serde_json::Value {
         self.metrics.as_json()
+    }
+    /// The A1 native fixture's one owning durable DB/Guard ambiguity hook.
+    #[cfg(feature = "local-fault-tests")]
+    pub fn test_interrupt_retained_selection_after_database(&self) -> Result<(), StoreError> {
+        let mut g = self.lock()?;
+        if g.failed
+            || !g.state.ledger.descriptor().dpos_b10_retained_local()
+            || g.guard.pending.is_some()
+        {
+            return Err(StoreError::Configuration);
+        }
+        g.retained_selection_after_database = true;
+        Ok(())
+    }
+    /// Retain/select a storage successor in the same context and custody. This
+    /// changes no admission allowance, signing exclusion, original or native clock.
+    pub fn select_retained_segment(&self) -> Result<(), StoreError> {
+        let mut g = self.lock()?;
+        if g.failed || !g.state.ledger.descriptor().dpos_b10_retained_local() {
+            return Err(StoreError::Configuration);
+        }
+        let selection = if let Some(old) = g.state.retained_selection.as_ref().filter(|s| {
+            s.height == g.state.ledger.height() && s.state == g.state.ledger.state_hash()
+        }) {
+            old.clone()
+        } else {
+            let l = &g.state.ledger;
+            let staking = l.staking().ok_or(StoreError::Configuration)?;
+            let selection = crate::guard::SegmentSelection {
+                context: l.context(),
+                genesis: l.genesis_hash(),
+                height: l.height(),
+                state: l.state_hash(),
+                root: l.root(),
+                public_history: staking
+                    .retained_history_root()
+                    .ok_or(StoreError::Configuration)?,
+                public_generation: staking
+                    .retained_history_generation()
+                    .ok_or(StoreError::Configuration)?,
+                generation: g
+                    .guard
+                    .segment_generation
+                    .checked_add(1)
+                    .ok_or(StoreError::Limit)?,
+                predecessor_seq: g.guard.committed_seq,
+                predecessor_hash: g.guard.committed_hash,
+            };
+            g.persist(
+                &self.crypto,
+                Event::RetainedSegment(selection.clone()),
+                None,
+            )?;
+            selection
+        };
+        let result = (|| {
+            if g.guard.segment_generation != selection.generation {
+                check_journal_headroom(
+                    g.guard
+                        .len()?
+                        .checked_add(Guard::SEGMENT_SELECTION_BYTES)
+                        .ok_or(StoreError::Limit)?,
+                    g.state.financial.credit,
+                    g.resources.max_journal_bytes,
+                )?;
+            }
+            g.guard.select_segment(&selection)
+        })();
+        if let Err(e) = result {
+            g.failed = true;
+            return Err(e);
+        }
+
+        Ok(())
     }
     pub fn snapshot(&self) -> Result<Ledger, StoreError> {
         self.metrics.increment(Counter::SnapshotCalls);
@@ -4098,11 +4502,11 @@ impl DurableWriter {
         }
         let proposed = record_for(&prepared, engine_block_hash)?;
         let mut g = self.lock()?;
-        if let Some(old) = g.state.checkpoints.get(&proposed.height).cloned() {
-            let mut compare = old.as_ref().clone();
+        if let Some(old) = g.checkpoint_lookup(proposed.height)? {
+            let mut compare = old.clone();
             compare.committed = false;
             if compare == proposed {
-                return Ok(old.as_ref().clone());
+                return Ok(old.clone());
             }
             g.replay_halt(&self.crypto, stage_event(&proposed).encode()?)?;
             unreachable!();
@@ -4217,12 +4621,7 @@ impl DurableWriter {
     ) -> Result<CommittedHead, StoreError> {
         self.metrics.increment(Counter::CommitCalls);
         let mut g = self.lock()?;
-        let old = g
-            .state
-            .checkpoints
-            .get(&height)
-            .ok_or(StoreError::NotFound)?
-            .clone();
+        let old = g.checkpoint_lookup(height)?.ok_or(StoreError::NotFound)?;
         if old.input_hash != input_hash {
             let mut b = height.to_le_bytes().to_vec();
             b.extend(input_hash);
@@ -4243,12 +4642,7 @@ impl DurableWriter {
         })
     }
     pub fn checkpoint_record(&self, height: u64) -> Result<Option<CheckpointRecord>, StoreError> {
-        Ok(self
-            .lock()?
-            .state
-            .checkpoints
-            .get(&height)
-            .map(|record| record.as_ref().clone()))
+        self.lock()?.checkpoint_lookup(height)
     }
     /// Bounded read of immutable persisted artifacts; no mutable handle escapes.
     pub fn artifact(&self, family: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {

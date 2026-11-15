@@ -405,6 +405,18 @@ func s07Block(f *s03Fixture, raw []byte) (interface{}, error) {
 			}
 		}
 	}
+	if descriptor, err := readNativeDescriptorSelection(f.genesis); err == nil && descriptor.Schema == b10RetainedSchema && descriptor.Staking.Profile == b10RetainedProfile {
+		// This is the finite A1 producer invocation, not a protocol horizon.
+		if request.Height > 64 {
+			return nil, errors.New("B10_A1_EXECUTION_HEIGHT_BOUND")
+		}
+		boundary := ((request.Height - 1) / 16) * 16
+		if boundary > 0 && f.retainedBoundary < boundary {
+			if err := b10A1CheckRetainedSelection(f, boundary); err != nil {
+				return nil, err
+			}
+		}
+	}
 	appHash, err := llwrHash(request.Header)
 	if err != nil || f.height == 0 && !bytes.Equal(appHash, f.genesis.AppHash) {
 		return nil, errors.New("S07_HEADER_APP_HASH")

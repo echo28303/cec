@@ -178,7 +178,7 @@ impl State {
         if self.in_progress.is_some() && height == self.height {
             return Err(Reject::Context);
         }
-        let b = self.blocks.get(&height).ok_or(Reject::Context)?;
+        let b = self.history_record(height)?.ok_or(Reject::Context)?;
         Ok(crate::BlockContext {
             height,
             engine_hash: Some(b.block),
@@ -192,7 +192,7 @@ impl State {
         if self.in_progress.is_some() && height == self.height {
             return Err(Reject::Context);
         }
-        let block = self.blocks.get(&height).ok_or(Reject::Context)?;
+        let block = self.history_record(height)?.ok_or(Reject::Context)?;
         Ok(BlockFunding {
             reward_atoms: block.reward_atoms,
             fee_atoms: block.fee_atoms,
@@ -201,16 +201,22 @@ impl State {
         })
     }
     pub fn funded_subsidy_atoms(&self) -> u128 {
+        if self.config.retained_history() {
+            return self.retained_funded_subsidy;
+        }
         self.blocks
             .values()
             .map(|b| u128::from(b.reward_atoms))
             .sum()
     }
     pub fn funded_fee_atoms(&self) -> u128 {
+        if self.config.retained_history() {
+            return self.retained_funded_fees;
+        }
         self.blocks.values().map(|b| u128::from(b.fee_atoms)).sum()
     }
     pub fn finalized_native_input(&self, height: u64) -> Result<crate::NativeBlockInput> {
-        let block = self.blocks.get(&height).ok_or(Reject::Context)?;
+        let block = self.history_record(height)?.ok_or(Reject::Context)?;
         Ok(crate::NativeBlockInput {
             current: native_powers(self.authority_at(height)?),
             next: native_powers(self.authority_at(height.checked_add(1).ok_or(Reject::Bounds)?)?),
@@ -285,7 +291,7 @@ impl State {
         Ok(self.authority_snapshot(height)?.powers)
     }
     pub fn historical(&self, height: u64) -> Result<Vec<Power>> {
-        if !self.blocks.contains_key(&height) {
+        if !self.history_record(height)?.is_some() {
             return Err(Reject::Context);
         }
         self.authority_at(height)
@@ -344,8 +350,8 @@ impl State {
                 || self.config.local_profile == commission_core_profile()
                 || self.config.local_profile == financial_handover_core_profile()
                 || self.config.reserve_capture())
-            || self.blocks.contains_key(&height)
-            || self.blocks.len() >= self.max_native_height() as usize
+            || self.history_record(height)?.is_some()
+            || self.history_count()? >= self.max_native_height()
         {
             return Err(Reject::Authorization);
         }
@@ -514,7 +520,7 @@ impl State {
             || (seconds, nanos) < (self.seconds, self.nanos)
             || block == [0; 32]
             || evidence_hash == [0; 32]
-            || self.blocks.len() >= self.max_native_height() as usize
+            || self.history_count()? >= self.max_native_height()
         {
             return Err(Reject::Context);
         }
@@ -633,7 +639,9 @@ impl State {
                 self.height,
                 self.seconds,
                 self.nanos,
-                self.blocks.get(&self.height).ok_or(Reject::State)?.block,
+                self.history_record(self.height)?
+                    .ok_or(Reject::State)?
+                    .block,
             )?;
             self.monetary = Some(book);
             result
@@ -645,7 +653,9 @@ impl State {
                 self.height,
                 self.seconds,
                 self.nanos,
-                self.blocks.get(&self.height).ok_or(Reject::State)?.block,
+                self.history_record(self.height)?
+                    .ok_or(Reject::State)?
+                    .block,
                 self.config,
                 None,
             )?
@@ -709,7 +719,7 @@ impl State {
                     book,
                     id,
                     height,
-                    next.blocks[&height].block,
+                    next.history_record(height)?.ok_or(Reject::State)?.block,
                     p.commission.reserve,
                     Units::from_atoms(atoms)?,
                     rate,
@@ -768,6 +778,16 @@ impl State {
             next.pools = accounts;
             next.monetary = Some(book);
         }
+        if next.config.retained_history() {
+            next.retained_funded_subsidy = next
+                .retained_funded_subsidy
+                .checked_add(u128::from(reward_atoms))
+                .ok_or(Reject::Bounds)?;
+            next.retained_funded_fees = next
+                .retained_funded_fees
+                .checked_add(u128::from(fee_atoms))
+                .ok_or(Reject::Bounds)?;
+        }
         let record = next.blocks.get_mut(&height).ok_or(Reject::State)?;
         record.reward_atoms = reward_atoms;
         record.fee_atoms = fee_atoms;
@@ -807,6 +827,7 @@ impl State {
                         movement.result = Some(result);
                     }
                     for id in &candidate.entries.refused {
+                        let entry_block = next.history_record(height)?.ok_or(Reject::State)?.block;
                         let request = next.entries.get_mut(id).ok_or(Reject::State)?;
                         request.effective_height = Some(height);
                         request.result = Some(entry::make_result(
@@ -815,7 +836,7 @@ impl State {
                             height,
                             next.seconds,
                             next.nanos,
-                            next.blocks[&height].block,
+                            entry_block,
                             None,
                         ));
                         let result = next.entries[id]
@@ -879,6 +900,7 @@ impl State {
                     next.halted_no_eligible = true;
                 } else {
                     for id in &entries.refused {
+                        let entry_block = next.history_record(height)?.ok_or(Reject::State)?.block;
                         let r = next.entries.get_mut(id).ok_or(Reject::State)?;
                         r.effective_height = Some(height);
                         r.result = Some(entry::make_result(
@@ -887,7 +909,7 @@ impl State {
                             height,
                             next.seconds,
                             next.nanos,
-                            next.blocks[&height].block,
+                            entry_block,
                             None,
                         ));
                         if next.config.pr01_h() {
@@ -916,7 +938,7 @@ impl State {
                             height,
                             next.seconds,
                             next.nanos,
-                            next.blocks[&height].block,
+                            next.history_record(height)?.ok_or(Reject::State)?.block,
                             None,
                             next.config,
                             next.binding,
@@ -1016,6 +1038,14 @@ impl State {
             fee_atoms,
         };
         next.inherit_checked_reward_history(self)?;
+        if next.config.retained_history() {
+            let record = next.blocks.get(&height).ok_or(Reject::State)?.clone();
+            next.retained_blocks
+                .as_mut()
+                .ok_or(Reject::State)?
+                .put(height, &record)?;
+            next.blocks.retain(|h, _| *h == height);
+        }
         *self = next;
         Ok(effects)
     }
@@ -1037,7 +1067,7 @@ impl State {
         if self.in_progress.is_some() && height == self.height {
             return Err(Reject::Context);
         }
-        let block = self.blocks.get(&height).ok_or(Reject::Context)?;
+        let block = self.history_record(height)?.ok_or(Reject::Context)?;
         if self.config.pr01_h() {
             return self.economic_closure_at(input, height, block.seconds, true);
         }

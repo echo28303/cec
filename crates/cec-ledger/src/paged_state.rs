@@ -896,6 +896,30 @@ impl PagedLedger {
             descriptor,
             head,
             page_store::ReadAccess::SharedReadOnly,
+            None,
+        )
+    }
+    /// Explicit retained archive location; roots remain DATA until normal full
+    /// replay and independent native/canonical anchors select them.
+    pub fn open_nam_retained(
+        directory: &Path,
+        descriptor_bytes: &[u8],
+        genesis_bytes: &[u8],
+        trust: &crate::InitializationTrust,
+        artifacts: Arc<cec_nam::proof::Artifacts>,
+        head: &PagedStateDescriptor,
+        retained_directory: &Path,
+    ) -> Result<Self> {
+        let genesis = cec_nam::genesis::Genesis::authenticate(genesis_bytes, &trust.genesis)
+            .map_err(|_| LedgerError::Genesis)?;
+        let descriptor =
+            NetworkDescriptor::parse_nam(descriptor_bytes, &genesis, artifacts, trust.descriptor)?;
+        Self::open_selected(
+            directory,
+            descriptor,
+            head,
+            page_store::ReadAccess::SharedReadOnly,
+            Some(retained_directory),
         )
     }
     /// Native-bound reopening reuses the independently checked startup ledger.
@@ -912,6 +936,7 @@ impl PagedLedger {
             genesis.descriptor().clone(),
             head,
             page_store::ReadAccess::SharedReadOnly,
+            genesis.staking().and_then(|s| s.retained_directory()),
         )?;
         opened.evidence_verifier = genesis.evidence_verifier.clone();
         Ok(opened)
@@ -921,8 +946,12 @@ impl PagedLedger {
         descriptor: NetworkDescriptor,
         head: &PagedStateDescriptor,
         access: page_store::ReadAccess,
+        retained_directory: Option<&Path>,
     ) -> Result<Self> {
         head.check_shape()?;
+        if descriptor.dpos_b10_retained_local() != retained_directory.is_some() {
+            return Err(LedgerError::Descriptor);
+        }
         let native_bound = descriptor.swaps_enabled() || descriptor.dpos_s07_core();
         if (native_bound && descriptor.native_genesis_sha().is_none())
             || head.native_genesis_sha
@@ -975,12 +1004,19 @@ impl PagedLedger {
                 proof: genesis.context().proof,
                 policy: genesis.context().policy,
             };
-            let state = crate::staking::State::decode(
-                genesis,
-                &trust,
-                descriptor.staking_config().ok_or(LedgerError::Descriptor)?,
-                bytes,
-            )
+            let config = descriptor.staking_config().ok_or(LedgerError::Descriptor)?;
+            let state = if let Some(path) = retained_directory {
+                crate::staking::State::decode_retained(
+                    genesis,
+                    &trust,
+                    config,
+                    bytes,
+                    path,
+                    crate::staking::State::retained_page_context(genesis, config),
+                )
+            } else {
+                crate::staking::State::decode(genesis, &trust, config, bytes)
+            }
             .map_err(LedgerError::Staking)?;
             descriptor.check_rotation_state(&state)?;
             descriptor.check_emergency_removal_state(&state)?;

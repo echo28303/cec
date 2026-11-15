@@ -73,6 +73,7 @@ type s03Fixture struct {
 	dynamicPowers    bool
 	previousRoster   *types.ValidatorSet
 	lifetimeSelected bool
+	retainedBoundary int64
 }
 
 func (f *s03Fixture) clearKeys() {

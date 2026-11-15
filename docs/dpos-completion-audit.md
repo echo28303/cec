@@ -1592,3 +1592,19 @@ same-original duties, exact economics and private exclusions remain required.
 Path B, prefix deletion, old-context changes, main synchronization, T01–T04,
 release and activation remain unselected. Implementation dependency tests are
 not the selected segment, native payout or interrupted-custody completion proof.
+
+### 2026-11-15 UTC — A1 retained storage implemented partially; monetary dependency stops execution
+
+**A1 BLOCKED, not PASS.** [The maintained segment note](dpos-b10-retained-history-segment.md)
+records actual public/private paging and selection code, focused component/refusal
+checks and the independent review/corrections. The required current Hamilton/QN01
+projection still traverses the origin population before authority selection.
+An actual-reducer four-origin DATA witness rejects a pool/role-total summary;
+it is not an impossibility proof for richer exact indexing. A1 native/financial
+execution remains explicitly closed; the sole primary was not created or invoked.
+No selected ordinary native payout, original partial-duty recovery or whole Path A
+lifetime result is established. Those results remain NOT_RUN, with original scope
+intact. P7 remains PARTIAL; D04/final D05/D07 OPEN; B09 Choice 1; 1 backend +4 testnet.
+No economics change, new approval hold on Path A, pruning, main update or automatic
+successor is inferred. Resume engineering only when the missing exact bounded
+projection is available under an explicit compatible work scope.

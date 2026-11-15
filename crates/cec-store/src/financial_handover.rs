@@ -2181,7 +2181,16 @@ pub(super) fn financial_headroom(ledger: &Ledger, transitions: usize) -> Result<
         .height()
         .saturating_add(1)
         .saturating_sub(staking.config().initial_height);
-    let blocks = staking.lifetime_native_height().saturating_sub(processed);
+    let blocks = if ledger.descriptor().dpos_b10_retained_local() {
+        // Provision only the next checked interval. This is not a lifetime
+        // reserve, and neither selection nor retry renews an original's quota.
+        cec_core::pndr_dpos_b10_a1_binding::interval_end(staking.height())
+            .map_err(|_| StoreError::Limit)?
+            .checked_sub(staking.height())
+            .ok_or(StoreError::Limit)?
+    } else {
+        staking.lifetime_native_height().saturating_sub(processed)
+    };
     // Keep all four encoded copies. The native encoder's field counts bound
     // emitted bytes more tightly than its unchanged outer parsing envelope.
     let per_native_block = h(staking
@@ -2195,6 +2204,13 @@ pub(super) fn financial_headroom(ledger: &Ledger, transitions: usize) -> Result<
     .ok_or(StoreError::Limit)?;
     let native = blocks
         .checked_mul(per_native_block)
+        .and_then(|n| {
+            n.checked_add(if ledger.descriptor().dpos_b10_retained_local() {
+                Guard::SEGMENT_SELECTION_BYTES
+            } else {
+                0
+            })
+        })
         .ok_or(StoreError::Limit)?;
     per_transition
         .checked_mul(u64::try_from(transitions).map_err(|_| StoreError::Limit)?)

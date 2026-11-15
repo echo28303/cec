@@ -15,6 +15,7 @@ pub fn commission_core_profile() -> Id {
                 &cec_nam::dpos::Artifacts::profile(),
                 include_bytes!("rewards.rs"),
                 include_bytes!("retained_history.rs"),
+                include_bytes!("retained_blocks.rs"),
                 include_bytes!("mod.rs"),
                 include_bytes!("registry.rs"),
                 include_bytes!("scheduler.rs"),
@@ -315,18 +316,25 @@ impl State {
         if through == self.config.initial_height - 1 {
             return Ok(Shares::ZERO);
         }
-        let mut records = self.blocks.range(self.config.initial_height..=through);
-        if records.clone().count() as u64 != through + 1 - self.config.initial_height {
+        let mut expected = self.config.initial_height;
+        let mut sum = Shares::ZERO;
+        for row in self.history_records(self.config.initial_height, through) {
+            let (height, record) = row?;
+            if height != expected {
+                return Err(Reject::Context);
+            }
+            expected = expected.checked_add(1).ok_or(Reject::Bounds)?;
+            sum = sum.checked_add(
+                record
+                    .allocations
+                    .get(&pool)
+                    .map_or(Units::ZERO, |a| a.minted),
+            )?;
+        }
+        if expected != through.checked_add(1).ok_or(Reject::Bounds)? {
             return Err(Reject::Context);
         }
-        records.try_fold(Shares::ZERO, |sum, (_, b)| {
-            sum.checked_add(
-                b.allocations
-                    .get(&pool)
-                    .map(|a| a.minted)
-                    .unwrap_or(Units::ZERO),
-            )
-        })
+        Ok(sum)
     }
     fn credit_at(
         &self,
@@ -430,7 +438,7 @@ impl State {
             return Err(Reject::Context);
         }
         let mut cursor = retained_history::PrefixCursor::new(
-            self.blocks.range(self.config.initial_height..=through),
+            self.history_records(self.config.initial_height, through),
             pool,
             through,
             retained_history::PrefixKind::Credit { after_reward },
@@ -610,17 +618,7 @@ impl State {
                     return Err(Reject::State);
                 }
                 if kind == CommissionKind::Shares {
-                    let total = self.blocks.range(..=c.through_height).try_fold(
-                        Shares::ZERO,
-                        |sum, (_, b)| {
-                            sum.checked_add(
-                                b.allocations
-                                    .get(&pool)
-                                    .map(|a| a.minted)
-                                    .unwrap_or(Units::ZERO),
-                            )
-                        },
-                    )?;
+                    let total = self.minted_through(pool, c.through_height)?;
                     if total.checked_sub(prior_minted)? != c.metadata.units {
                         return Err(Reject::State);
                     }

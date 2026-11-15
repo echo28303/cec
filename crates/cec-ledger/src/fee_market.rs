@@ -697,6 +697,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         }
         Ok(CheckedEntry {
             lifetime: None,
+            retained: None,
             admission: None,
             admission_target: None,
             admin: None,

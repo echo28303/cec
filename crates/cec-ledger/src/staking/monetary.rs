@@ -80,6 +80,44 @@ mod tests {
     }
 
     #[test]
+    fn a1_role_totals_require_exact_origin_remainders() {
+        // DATA witness for the actual owning monetary reducer, not native
+        // inclusion or a proof that no richer bounded representation exists.
+        let mut left = book();
+        let mut right = book();
+        for (origin, role, l, r) in [
+            (1, Role::SelfBond, 1, 2),
+            (2, Role::SelfBond, 3, 2),
+            (3, Role::Delegation, 2, 1),
+            (4, Role::Delegation, 2, 3),
+        ] {
+            add(&mut left, origin, origin + 10, l, BranchKind::Bonded(role));
+            add(&mut right, origin, origin + 10, r, BranchKind::Bonded(role));
+        }
+        for role in [Role::SelfBond, Role::Delegation] {
+            assert_eq!(left.pool_assets(id(90), Some(role)).unwrap(), u(4));
+            assert_eq!(right.pool_assets(id(90), Some(role)).unwrap(), u(4));
+        }
+        assert_eq!(left.pool_economic_shares(id(90)).unwrap(), u(8));
+        assert_eq!(right.pool_economic_shares(id(90)).unwrap(), u(8));
+        assert_eq!(left.origins.len(), right.origins.len());
+        assert_eq!(left.reward(id(90), u(1)).unwrap(), Units::ZERO);
+        assert_eq!(right.reward(id(90), u(1)).unwrap(), Units::ZERO);
+        assert_eq!(
+            left.pool_assets(id(90), Some(Role::SelfBond)).unwrap(),
+            u(5)
+        );
+        assert_eq!(
+            right.pool_assets(id(90), Some(Role::SelfBond)).unwrap(),
+            u(4)
+        );
+        assert_eq!(left.pool_assets(id(90), None).unwrap(), u(9));
+        assert_eq!(right.pool_assets(id(90), None).unwrap(), u(9));
+        left.validate().unwrap();
+        right.validate().unwrap();
+    }
+
+    #[test]
     fn qn01_repeated_issuance_departure_and_private_split() {
         use cec_nam::dpos::{Class, Exposure, Metadata, Shares, split_metadata};
         let mut b = book();

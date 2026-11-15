@@ -858,7 +858,7 @@ impl State {
         if !self.config.authority_continuity()
             || self.in_progress.is_none()
             || self.height != debit.height
-            || self.blocks.contains_key(&self.height)
+            || self.history_record(self.height)?.is_some()
             || !matches!(
                 debit.kind,
                 EconomicDebitKind::Redeem { .. }
@@ -870,8 +870,7 @@ impl State {
             return Err(Reject::Context);
         }
         let prior = self
-            .blocks
-            .get(&self.height.checked_sub(1).ok_or(Reject::Bounds)?)
+            .history_record(self.height.checked_sub(1).ok_or(Reject::Bounds)?)?
             .ok_or(Reject::Context)?;
         if prior.block == [0; 32] || (self.seconds, self.nanos) != (prior.seconds, prior.nanos) {
             return Err(Reject::Context);
@@ -909,8 +908,7 @@ impl State {
                 let seconds = match predecessor_seconds {
                     Some(seconds) => seconds,
                     None => {
-                        self.blocks
-                            .get(&debit.height)
+                        self.history_record(debit.height)?
                             .ok_or(Reject::Context)?
                             .seconds
                     }
@@ -1496,7 +1494,7 @@ impl State {
     }
 
     pub(super) fn commission_origin(&self, pool: Id, height: u64) -> Result<Id> {
-        let block = self.blocks.get(&height).ok_or(Reject::Context)?;
+        let block = self.history_record(height)?.ok_or(Reject::Context)?;
         if block
             .allocations
             .get(&pool)
@@ -1629,10 +1627,8 @@ impl State {
         }
         let mut any = false;
         let mut total = Shares::ZERO;
-        for (height, block) in self
-            .blocks
-            .range(credit.from_height..=credit.through_height)
-        {
+        for row in self.history_records(credit.from_height, credit.through_height) {
+            let (height, block) = row?;
             let minted = block
                 .allocations
                 .get(&m.pool)
@@ -1645,7 +1641,7 @@ impl State {
             let shares = Shares::from(minted)
                 .exact_split(exposure.basis, credit.metadata.units)?
                 .units()?;
-            let origin = self.commission_origin(m.pool, *height)?;
+            let origin = self.commission_origin(m.pool, height)?;
             visitor(EconomicPortion {
                 origin,
                 domain: origin,

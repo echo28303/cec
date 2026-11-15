@@ -228,8 +228,7 @@ impl State {
             return Ok(());
         }
         let reference = self
-            .blocks
-            .get(&verdict.reference_height)
+            .history_record(verdict.reference_height)?
             .ok_or(Reject::Context)?;
         if (reference.seconds, reference.nanos)
             != (verdict.reference_seconds, verdict.reference_nanos)
@@ -296,8 +295,7 @@ impl State {
             }
             let category = v.category.ok_or(Reject::State)?;
             let block = self
-                .blocks
-                .get(&row.finalized_height)
+                .history_record(row.finalized_height)?
                 .ok_or(Reject::State)?;
             for offender in &v.offenders {
                 let validator = self.offender_pool(offender)?;

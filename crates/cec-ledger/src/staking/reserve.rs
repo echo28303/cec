@@ -245,7 +245,7 @@ impl State {
             .checked_mul(40)
             .ok_or(Reject::Bounds)?;
         let mut cursor = retained_history::PrefixCursor::new(
-            self.blocks.range(..=through),
+            self.history_records(self.config.initial_height, through),
             pool,
             through,
             retained_history::PrefixKind::Reserve,
@@ -271,7 +271,7 @@ impl State {
             Action::CaptureReserve => {
                 let selection = s.reserve_selection.ok_or(Reject::Encoding)?;
                 let amount = self.account(selection.pool)?.commission.reserve;
-                let finalized = self.blocks.get(&self.height);
+                let finalized = self.history_record(self.height)?;
                 let result = if let Some(b) = finalized {
                     let mut r = ReserveResult {
                         identity: [0; 32],
@@ -371,7 +371,9 @@ impl State {
             {
                 return Err(Reject::State);
             }
-            let b = self.blocks.get(&r.applied_height).ok_or(Reject::State)?;
+            let b = self
+                .history_record(r.applied_height)?
+                .ok_or(Reject::State)?;
             if r.block != b.block || r.applied_seconds != b.seconds || r.applied_nanos != b.nanos {
                 return Err(Reject::State);
             }

@@ -3,9 +3,10 @@
 //! This borrowed reader cannot outlive or mutate its canonical source. It does
 //! not authenticate an archive, replace the state codec, or bound total query
 //! work. The owning external decoder still validates the complete source.
+use super::retained_blocks::HistoryRecords;
 use super::{scheduler::BlockRecord, *};
 use sha2::{Digest, Sha256};
-use std::{collections::btree_map::Range, iter::Peekable};
+use std::iter::Peekable;
 
 pub(super) const PREFIX_STEP_ROWS: usize = 64;
 #[derive(Clone, Copy)]
@@ -49,8 +50,8 @@ fn row_bytes(height: u64, b: &BlockRecord, pool: Id, through: u64, kind: PrefixK
 /// bytes. Count in bounded steps, then replay the same immutable borrowed range.
 /// No serialized trusted flag or cross-generation cached identity is accepted.
 pub(super) struct PrefixCursor<'a> {
-    source: Range<'a, u64, BlockRecord>,
-    rows: Peekable<Range<'a, u64, BlockRecord>>,
+    source: HistoryRecords<'a>,
+    rows: Peekable<HistoryRecords<'a>>,
     pool: Id,
     through: u64,
     kind: PrefixKind,
@@ -62,7 +63,7 @@ pub(super) struct PrefixCursor<'a> {
 }
 impl<'a> PrefixCursor<'a> {
     pub(super) fn new(
-        source: Range<'a, u64, BlockRecord>,
+        source: HistoryRecords<'a>,
         pool: Id,
         through: u64,
         kind: PrefixKind,
@@ -99,11 +100,14 @@ impl<'a> PrefixCursor<'a> {
         if self.complete {
             return Ok(true);
         }
+        let mut exhausted = false;
         for _ in 0..budget {
-            let Some((height, record)) = self.rows.next() else {
+            let Some(record) = self.rows.next() else {
+                exhausted = true;
                 break;
             };
-            let row = row_bytes(*height, record, self.pool, self.through, self.kind);
+            let (height, record) = record?;
+            let row = row_bytes(height, &record, self.pool, self.through, self.kind);
             if self.counting {
                 self.bytes = self
                     .bytes
@@ -113,7 +117,7 @@ impl<'a> PrefixCursor<'a> {
                 self.hash.update(&row);
             }
         }
-        if self.rows.peek().is_none() {
+        if exhausted {
             if self.counting {
                 self.hash.update(self.bytes.to_le_bytes());
                 self.rows = self.source.clone().peekable();
@@ -241,7 +245,7 @@ mod tests {
                     let expected = digest(b"test-framing", &[&[5; 32], &bytes]);
                     for budget in [1, 3, PREFIX_STEP_ROWS] {
                         let mut c = PrefixCursor::new(
-                            records.range(..=through),
+                            HistoryRecords::new(None, &records, 1, through),
                             pool,
                             through,
                             kind,
@@ -264,7 +268,7 @@ mod tests {
         let records = records();
         let make = || {
             PrefixCursor::new(
-                records.range(..),
+                HistoryRecords::new(None, &records, 1, 129),
                 [7; 32],
                 129,
                 PrefixKind::Reserve,

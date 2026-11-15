@@ -71,6 +71,11 @@ func b10P6FixtureInitRoot(root string, raw []byte) error {
 			return errors.New("B10_P6_EXACT_INIT_SELECTION")
 		}
 	}
+	if descriptor.Schema == b10RetainedSchema || descriptor.Staking.Profile == b10RetainedProfile {
+		if descriptor.Schema != b10RetainedSchema || descriptor.Staking.Profile != b10RetainedProfile || root != filepath.Join(b10A1Root, "public") {
+			return errors.New("B10_A1_EXACT_INIT_SELECTION")
+		}
+	}
 	if descriptor.Schema == b10LifetimeSchema || descriptor.Staking.Profile == b10LifetimeProfile {
 		if descriptor.Schema != b10LifetimeSchema || descriptor.Staking.Profile != b10LifetimeProfile || root != filepath.Join(b10P7ResumeRoot, "public") {
 			return errors.New("B10_P7_EXACT_INIT_SELECTION")

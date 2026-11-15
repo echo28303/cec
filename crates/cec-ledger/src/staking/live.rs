@@ -350,7 +350,7 @@ impl State {
                 continue;
             }
             if receipt.accepted_height < self.config.initial_height
-                || (!self.blocks.contains_key(&receipt.accepted_height)
+                || (!self.history_record(receipt.accepted_height)?.is_some()
                     && !(self.in_progress.is_some() && receipt.accepted_height == self.height))
                 || !positions.insert((receipt.accepted_height, receipt.accepted_operation))
             {
@@ -386,13 +386,14 @@ impl State {
         if self.config.live_registry() && self.live.len() > MAX_LIVE_POOLS {
             return Err(Reject::Bounds);
         }
-        if self.controls.values().any(|r| {
-            r.accepted_height > self.height
+        for r in self.controls.values() {
+            if r.accepted_height > self.height
                 || r.accepted_height < self.config.initial_height
-                || (!self.blocks.contains_key(&r.accepted_height)
+                || (self.history_record(r.accepted_height)?.is_none()
                     && !(self.in_progress.is_some() && r.accepted_height == self.height))
-        }) {
-            return Err(Reject::State);
+            {
+                return Err(Reject::State);
+            }
         }
         if self.live != self.registry_at(self.height)? || self.live.keys().ne(self.pools.keys()) {
             return Err(Reject::State);

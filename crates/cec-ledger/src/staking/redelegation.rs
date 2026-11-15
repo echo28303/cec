@@ -224,7 +224,7 @@ impl State {
         if lot.quote.is_none() {
             return Ok(None);
         }
-        let Some(block) = self.blocks.get(&lot.effective_height) else {
+        let Some(block) = self.history_record(lot.effective_height)? else {
             return Ok(None);
         };
         let powers = self
@@ -349,7 +349,7 @@ impl State {
             return Err(Reject::State);
         };
         let result = m.result.as_ref().ok_or(Reject::Context)?;
-        if !self.blocks.contains_key(&height) || height < result.effective_height {
+        if !self.history_record(height)?.is_some() || height < result.effective_height {
             return Err(Reject::Context);
         }
         if result.quote.is_none() && height <= result.settled_height {
@@ -724,7 +724,9 @@ impl State {
                 self.height,
                 self.seconds,
                 self.nanos,
-                self.blocks.get(&self.height).ok_or(Reject::State)?.block,
+                self.history_record(self.height)?
+                    .ok_or(Reject::State)?
+                    .block,
                 Some(q),
                 self.config,
                 self.binding,

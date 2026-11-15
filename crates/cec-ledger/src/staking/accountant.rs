@@ -807,7 +807,7 @@ impl State {
             );
             // Actual finalized operation position, before rewards. Proposals
             // retain only the opaque lock and cannot fabricate result time.
-            if next.blocks.contains_key(&next.height) {
+            if next.history_record(next.height)?.is_some() {
                 next.settle_request(id)?;
                 next.in_progress
                     .as_mut()
@@ -919,7 +919,7 @@ impl State {
                 // timestamp, finalized EconomicDebit/history, payout or native
                 // authorization; the incomplete-state encoding fence remains.
                 if next.config.authority_continuity()
-                    && !next.blocks.contains_key(&next.height)
+                    && !next.history_record(next.height)?.is_some()
                     && matches!(s.action, Action::RequestExit | Action::RequestMove)
                     && reservation
                 {
@@ -952,7 +952,8 @@ impl State {
                             s.outputs[0].1.units.units()?
                         },
                     };
-                    if next.config.authority_continuity() && !next.blocks.contains_key(&next.height)
+                    if next.config.authority_continuity()
+                        && !next.history_record(next.height)?.is_some()
                     {
                         // Full ordered monetary preview, with already observed
                         // maturity and identical payout/carry accounting. No
@@ -961,7 +962,7 @@ impl State {
                             state.economic_preview_debit(book, &debit)
                         })?;
                     } else {
-                        if !next.blocks.contains_key(&next.height) {
+                        if !next.history_record(next.height)?.is_some() {
                             return Err(Reject::Context);
                         }
                         if next.monetary_debits.last().is_some_and(|old| {

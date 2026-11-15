@@ -68,3 +68,59 @@ impl State {
         Ok(())
     }
 }
+
+impl State {
+    pub(super) fn validate_retained_selection(&self) -> Result<()> {
+        if !self.config.retained_history() {
+            return if self.retained_blocks.is_none()
+                && self.retained_selected_end == 0
+                && self.retained_selected_generation == 0
+                && self.retained_selected_segment.is_none()
+                && self.retained_funded_subsidy == 0
+                && self.retained_funded_fees == 0
+            {
+                Ok(())
+            } else {
+                Err(Reject::State)
+            };
+        }
+        let history = self.retained_blocks.as_ref().ok_or(Reject::State)?;
+        if self.blocks.len() > 2
+            || self.height > self.retained_selected_end
+            || (self.height >= self.config.initial_height
+                && self.in_progress.is_none()
+                && !self.blocks.contains_key(&self.height))
+        {
+            return Err(Reject::State);
+        }
+        if let Some(selected) = &self.retained_selected_segment {
+            let transition = &selected.transition;
+            if transition.body().is_err()
+                || self.retained_selected_generation != transition.generation
+                || self.retained_selected_end
+                    != transition.successor_end().map_err(|_| Reject::Bounds)?
+                || self.height < transition.selection_height().map_err(|_| Reject::Bounds)?
+                || self
+                    .history_record(transition.selection_height().map_err(|_| Reject::Bounds)?)?
+                    .is_none_or(|row| row.block != selected.selecting_block)
+            {
+                return Err(Reject::State);
+            }
+        } else if self.retained_selected_generation != 0
+            || self.retained_selected_end != cec_core::pndr_dpos_b10_a1_binding::SEGMENT_BLOCKS
+        {
+            return Err(Reject::State);
+        }
+        let end = self
+            .config
+            .initial_height
+            .checked_add(history.count())
+            .ok_or(Reject::Bounds)?;
+        for (height, row) in &self.blocks {
+            if *height < end && history.get(*height)?.as_ref() != Some(row) {
+                return Err(Reject::State);
+            }
+        }
+        Ok(())
+    }
+}

@@ -132,12 +132,11 @@ impl State {
         // remaining commission obligation while the block is unfinished; an
         // in-progress proposal without a native row is already in future_rows.
         let pending_current = usize::from(
-            self.blocks
-                .get(&self.height)
+            self.history_record(self.height)?
                 .is_some_and(|block| self.in_progress.is_some() || block.allocations.is_empty()),
         );
         let future_rows = (self.lifetime_native_height() as usize)
-            .checked_sub(self.blocks.len())
+            .checked_sub(usize::try_from(self.history_count()?).map_err(|_| Reject::Bounds)?)
             .and_then(|n| n.checked_add(pending_current))
             .ok_or(Reject::Bounds)?;
         // No current action changes registration commission rates. A zero-rate
