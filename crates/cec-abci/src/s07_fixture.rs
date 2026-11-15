@@ -98,6 +98,7 @@ pub struct Driver {
     diagnostics: fs::File,
     retained: Option<(std::path::PathBuf, u64)>,
     reconciled_a1_zero_sign_request: bool,
+    a1_continuation_deadlines: Option<(u64, u64)>,
     reconciled_b06_zero_sign_request: bool,
     reconciled_b06_h11_zero_sign_request: bool,
 }
@@ -130,6 +131,244 @@ impl Driver {
             .unwrap();
         let mut driver = Self::spawn(binary, root, &format!("{}s", timeout.as_secs()));
         driver.retained = Some((decisions, 0));
+        driver
+    }
+    /// Restore exactly the original A1 H10 producer after all four owning Guards
+    /// have authenticated their unchanged private exclusions and reconciled DBs.
+    /// The supplement is independently selected; it never renews the old clock.
+    pub fn with_a1_h10_continuation(
+        binary: &Path,
+        root: &Path,
+        permit_path: &Path,
+        independently_expected_permit_sha256: [u8; 32],
+        executed_source: [u8; 20],
+        remaining_work: Duration,
+        writers: &[std::sync::Arc<cec_store::DurableWriter>],
+    ) -> Self {
+        use cec_core::pndr_dpos_b10_a1_binding as a1;
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::MetadataExt;
+        fn read(path: &Path, maximum: u64) -> Vec<u8> {
+            use std::io::Read;
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            let f = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(path)
+                .unwrap();
+            let m = f.metadata().unwrap();
+            assert!(m.is_file() && m.mode() & 0o777 == 0o600 && m.nlink() == 1);
+            assert_eq!(m.uid(), unsafe { libc::geteuid() });
+            assert!(m.len() > 0 && m.len() <= maximum);
+            let mut raw = Vec::new();
+            f.take(maximum + 1).read_to_end(&mut raw).unwrap();
+            assert!(raw.len() as u64 <= maximum);
+            raw
+        }
+        let now = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        };
+        let digest = |raw: &[u8]| hex::encode(Sha256::digest(raw));
+        assert_eq!(root, Path::new(a1::RUN_ROOT).join("public"));
+        assert_eq!(root.canonicalize().unwrap(), root);
+        let parent = root.parent().unwrap();
+        assert_eq!(permit_path, parent.join("continuation-h10-01.json"));
+        assert!(independently_expected_permit_sha256 != [0; 32] && executed_source != [0; 20]);
+        let raw = read(permit_path, 8192);
+        assert_eq!(
+            digest(&raw),
+            hex::encode(independently_expected_permit_sha256)
+        );
+        let p: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&p).unwrap(),
+            raw,
+            "noncanonical A1 supplement"
+        );
+        let expected_fields = [
+            "schema",
+            "run_root",
+            "source_commit",
+            "original_execution_sha256",
+            "authorization_sha256",
+            "engine_genesis_sha256",
+            "tip_block_hash_hex",
+            "local_profile_hex",
+            "height",
+            "original_started_unix",
+            "original_work_expires_unix",
+            "original_expires_unix",
+            "not_before_unix",
+            "work_expires_unix",
+            "expires_unix",
+            "max_native_height",
+            "max_fresh_work",
+            "max_originals",
+            "max_admission_markers",
+            "max_handovers",
+        ];
+        assert_eq!(p.as_object().unwrap().len(), expected_fields.len());
+        assert!(expected_fields.iter().all(|k| p.get(*k).is_some()));
+        assert_eq!(p["schema"], "cec-dpos-b10-a1-h10-continuation-v1");
+        assert_eq!(p["run_root"], a1::RUN_ROOT);
+        assert_eq!(p["source_commit"], hex::encode(executed_source));
+        assert_eq!(p["local_profile_hex"], hex::encode(a1::profile()));
+        for (key, value) in [
+            ("height", 10),
+            ("original_started_unix", 1794778327),
+            ("original_work_expires_unix", 1794779827),
+            ("original_expires_unix", 1794780127),
+            ("max_native_height", 64),
+            ("max_fresh_work", 2),
+            ("max_originals", 12),
+            ("max_admission_markers", 8),
+            ("max_handovers", 8),
+        ] {
+            assert_eq!(p[key].as_u64(), Some(value));
+        }
+        let not_before = p["not_before_unix"].as_u64().unwrap();
+        let work = p["work_expires_unix"].as_u64().unwrap();
+        let expires = p["expires_unix"].as_u64().unwrap();
+        assert!(not_before >= 1794779827 && work > not_before && work - not_before <= 1500);
+        assert_eq!(expires.checked_sub(work), Some(300));
+        assert!(
+            now() >= not_before && now() < work,
+            "A1 supplement is not currently usable"
+        );
+        for (key, name) in [
+            ("original_execution_sha256", "EXECUTION-STARTED.json"),
+            ("authorization_sha256", "authorization.json"),
+        ] {
+            assert_eq!(p[key], digest(&read(&parent.join(name), 1024 * 1024)));
+        }
+        let genesis = p["engine_genesis_sha256"].as_str().unwrap();
+        let tip = p["tip_block_hash_hex"].as_str().unwrap();
+        assert_eq!(
+            genesis,
+            digest(&fs::read(root.join("engine-genesis.json")).unwrap())
+        );
+        for hash in [genesis, tip] {
+            assert_eq!(hash.len(), 64);
+            assert!(
+                hash.bytes()
+                    .all(|v| v.is_ascii_digit() || (b'a'..=b'f').contains(&v))
+            );
+        }
+        for name in ["owner", "claimant", "custody/target-output.opening"] {
+            assert!(
+                matches!(fs::symlink_metadata(parent.join(name)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            );
+        }
+        for name in ["requests", "controls"] {
+            let path = parent.join(name);
+            assert_eq!(path.canonicalize().unwrap(), path);
+            assert_eq!(fs::read_dir(path).unwrap().count(), 0);
+        }
+        let decisions = parent.join("driver-decisions");
+        for directory in [parent, root, decisions.as_path()] {
+            let m = fs::symlink_metadata(directory).unwrap();
+            assert!(m.is_dir() && !m.file_type().is_symlink() && m.mode() & 0o777 == 0o700);
+            assert_eq!(m.uid(), unsafe { libc::geteuid() });
+        }
+        assert_eq!(
+            fs::read_dir(&decisions).unwrap().count(),
+            22,
+            "incomplete or additional original duty"
+        );
+        for sequence in 0..=10 {
+            let request: Value = serde_json::from_slice(&read(
+                &decisions.join(format!("{sequence:04}-request.json")),
+                64 * 1024 * 1024,
+            ))
+            .unwrap();
+            let response: Value = serde_json::from_slice(&read(
+                &decisions.join(format!("{sequence:04}-response.json")),
+                64 * 1024 * 1024,
+            ))
+            .unwrap();
+            assert_eq!(request["op"], if sequence == 0 { "init" } else { "block" });
+            assert_eq!(response["op"], request["op"]);
+            if sequence == 0 {
+                assert_eq!(response["genesis_sha256"], genesis);
+            } else {
+                assert_eq!(request["height"], sequence);
+                assert_eq!(response["height"], sequence);
+                assert!(request["entries_hex"].as_array().unwrap().is_empty());
+                if sequence == 10 {
+                    assert_eq!(response["block_hash_hex"], tip);
+                }
+            }
+        }
+        assert_eq!(writers.len(), 4);
+        let first = writers[0].snapshot().unwrap();
+        assert!(first.descriptor().dpos_b10_retained_local());
+        assert_eq!(first.height(), 10);
+        let expected_keys = first
+            .descriptor()
+            .members()
+            .iter()
+            .map(|m| m.cec_public_key)
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut actual_keys = std::collections::BTreeSet::new();
+        for writer in writers {
+            assert_eq!(
+                std::sync::Arc::strong_count(writer),
+                1,
+                "financial actor already owns this writer"
+            );
+            assert!(actual_keys.insert(writer.public_key().unwrap()));
+            let state = writer.snapshot().unwrap();
+            assert_eq!(state.height(), 10);
+            assert!(state.context() == first.context());
+            assert_eq!(state.state_hash(), first.state_hash());
+            let status = writer.financial_handover_status().unwrap();
+            assert!(status.ready && status.lifetime_known_originals == 0);
+            for height in 1..=10 {
+                let cp = writer.checkpoint_record(height).unwrap().unwrap();
+                assert!(cp.committed && cp.height == height && cp.entries.is_empty());
+                if height == 10 {
+                    assert_eq!(hex::encode(cp.engine_block_hash), tip);
+                    assert_eq!(cp.state_hash, first.state_hash());
+                }
+            }
+        }
+        assert!(actual_keys == expected_keys);
+        assert!(
+            remaining_work > Duration::ZERO
+                && remaining_work.subsec_nanos() == 0
+                && remaining_work.as_secs() <= 1500
+        );
+        // The outer controller supplies remaining work, not a renewed allowance.
+        // Keep the original supplement's separate cleanup tail available.
+        let process_budget = remaining_work
+            .checked_add(Duration::from_secs(300))
+            .unwrap();
+        let remaining = expires.checked_sub(now()).unwrap();
+        assert!(remaining > 0 && now() < work);
+        let mut driver = Self::spawn(
+            binary,
+            root,
+            &format!("{}s", process_budget.as_secs().min(remaining)),
+        );
+        driver.retained = Some((decisions, 11));
+        driver.a1_continuation_deadlines = Some((work, expires));
+        let response = driver.call(json!({"op":"resume_b10_a1_h10_pre_financial",
+            "purpose":"same-b10-a1-retained-01-h10-pre-financial", "height":10,
+            "genesis_sha256":genesis,"tip_block_hash_hex":tip,
+            "permit_sha256":hex::encode(independently_expected_permit_sha256),
+            "source_commit":hex::encode(executed_source)}));
+        assert_eq!(response["op"], "resume_b10_a1_h10_pre_financial");
+        assert_eq!(response["new_signatures"], 0);
+        assert_eq!(response["height"], 10);
+        assert_eq!(response["genesis_sha256"], genesis);
+        assert_eq!(response["block_hash_hex"], tip);
+        assert_eq!(
+            response["permit_sha256"],
+            hex::encode(independently_expected_permit_sha256)
+        );
         driver
     }
     /// Reconcile only A1's original init, refused before public output or key
@@ -1220,11 +1459,24 @@ impl Driver {
             child,
             retained: None,
             reconciled_a1_zero_sign_request: false,
+            a1_continuation_deadlines: None,
             reconciled_b06_zero_sign_request: false,
             reconciled_b06_h11_zero_sign_request: false,
         }
     }
     pub fn call(&mut self, request: Value) -> Value {
+        if let Some((work, expires)) = self.a1_continuation_deadlines {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let deadline = match request["op"].as_str() {
+                Some("finish" | "resume_b10_a1_h10_pre_financial") => expires,
+                Some("block") => work,
+                _ => panic!("unselected A1 continuation operation"),
+            };
+            assert!(now < deadline, "A1 continuation absolute deadline expired");
+        }
         let sequence = self.retained.as_ref().map_or(0, |(_, sequence)| *sequence);
         if self.reconciled_a1_zero_sign_request {
             assert!(

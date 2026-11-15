@@ -1,0 +1,299 @@
+package main
+
+// A1 H10 restoration is a separately pinned, finite supplement. The original
+// expired execution record and every original duty remain unchanged.
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	cmtproto "github.com/cometbft/cometbft/proto/tendermint/types"
+	"github.com/cometbft/cometbft/types"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+var b10A1H10Prefix = b10P3PrefixSelection{b10A1Root, "resume_b10_a1_h10_pre_financial", "same-b10-a1-retained-01-h10-pre-financial", b10RetainedSchema, b10RetainedProfile}
+
+type a1H10Permit struct {
+	Schema          string `json:"schema"`
+	Root            string `json:"run_root"`
+	Source          string `json:"source_commit"`
+	Original        string `json:"original_execution_sha256"`
+	Authorization   string `json:"authorization_sha256"`
+	Genesis         string `json:"engine_genesis_sha256"`
+	Tip             string `json:"tip_block_hash_hex"`
+	Profile         string `json:"local_profile_hex"`
+	Height          uint64 `json:"height"`
+	OriginalStarted int64  `json:"original_started_unix"`
+	OriginalWork    int64  `json:"original_work_expires_unix"`
+	OriginalExpires int64  `json:"original_expires_unix"`
+	NotBefore       int64  `json:"not_before_unix"`
+	Work            int64  `json:"work_expires_unix"`
+	Expires         int64  `json:"expires_unix"`
+	Maximum         uint64 `json:"max_native_height"`
+	Fresh           uint64 `json:"max_fresh_work"`
+	Originals       uint64 `json:"max_originals"`
+	Markers         uint64 `json:"max_admission_markers"`
+	Handovers       uint64 `json:"max_handovers"`
+}
+
+func a1ReadSupplement(path string) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || st.Uid != uint32(os.Geteuid()) || st.Nlink != 1 || info.Size() > 8192 {
+		return nil, errors.New("A1_SUPPLEMENT_FILE")
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, 8193))
+	if err != nil || len(raw) > 8192 {
+		return nil, errors.New("A1_SUPPLEMENT_BYTES")
+	}
+	return raw, nil
+}
+func a1ParseH10Permit(raw []byte, now int64) (a1H10Permit, error) {
+	var p a1H10Permit
+	var value map[string]interface{}
+	if llwrDecode(raw, &p) != nil || json.Unmarshal(raw, &value) != nil {
+		return p, errors.New("A1_SUPPLEMENT_ENCODING")
+	}
+	canonical, _ := json.Marshal(value)
+	if !bytes.Equal(canonical, raw) || p.Schema != "cec-dpos-b10-a1-h10-continuation-v1" || p.Root != b10A1Root || p.Profile != b10RetainedProfile || p.Height != 10 ||
+		p.OriginalStarted != 1794778327 || p.OriginalWork != 1794779827 || p.OriginalExpires != 1794780127 || p.NotBefore < p.OriginalWork ||
+		p.Work <= p.NotBefore || p.Work-p.NotBefore > 1500 || p.Expires-p.Work != 300 || now < p.NotBefore || now >= p.Expires ||
+		p.Maximum != 64 || p.Fresh != 2 || p.Originals != 12 || p.Markers != 8 || p.Handovers != 8 {
+		return p, errors.New("A1_SUPPLEMENT_BINDING")
+	}
+	if len(p.Source) != 40 {
+		return p, errors.New("A1_SUPPLEMENT_SOURCE")
+	}
+	for _, v := range []string{p.Source, p.Original, p.Authorization, p.Genesis, p.Tip, p.Profile} {
+		if v == "" || strings.Trim(v, "0") == "" {
+			return p, errors.New("A1_SUPPLEMENT_ID")
+		}
+		for _, c := range v {
+			if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+				return p, errors.New("A1_SUPPLEMENT_ID")
+			}
+		}
+	}
+	for _, v := range []string{p.Original, p.Authorization, p.Genesis, p.Tip, p.Profile} {
+		if len(v) != 64 {
+			return p, errors.New("A1_SUPPLEMENT_ID")
+		}
+	}
+	return p, nil
+}
+func b10A1PreFinancialNamespaces(root string) error {
+	for _, name := range []string{"owner", "claimant", "custody/target-output.opening"} {
+		if _, err := os.Lstat(filepath.Join(root, name)); !os.IsNotExist(err) {
+			return errors.New("A1_H10_NOT_PREFINANCIAL")
+		}
+	}
+	for _, name := range []string{"requests", "controls"} {
+		rows, err := os.ReadDir(filepath.Join(root, name))
+		if err != nil || len(rows) != 0 {
+			return errors.New("A1_H10_FINANCIAL_REQUEST_EXISTS")
+		}
+	}
+	return nil
+}
+func b10A1HistoryInventory(root string, height int64) error {
+	if height != 10 {
+		return errors.New("A1_H10_HEIGHT")
+	}
+	rows, err := os.ReadDir(root)
+	if err != nil {
+		return err
+	}
+	expected := map[string]bool{"engine-genesis.json": true, "native-roster.json": true, "blocks": true, "staking": true}
+	if len(rows) != len(expected) {
+		return errors.New("A1_H10_PUBLIC_NAMES")
+	}
+	for _, row := range rows {
+		if !expected[row.Name()] {
+			return errors.New("A1_H10_PUBLIC_NAMES")
+		}
+	}
+	if b05F1Private(filepath.Join(root, "staking"), true) != nil {
+		return errors.New("A1_H10_STAKING_PATH")
+	}
+	// Same exact native inventory as the old reader, with the separately owned
+	// authenticated public staking directory retained rather than hidden/deleted.
+	expectedBlocks := map[string]bool{"validators-11.json": true, "manifest.json": true}
+	for h := int64(1); h <= 10; h++ {
+		for _, kind := range []string{"block", "commit", "validators", "manifest"} {
+			expectedBlocks[fmt.Sprintf("%s-%d.json", kind, h)] = true
+		}
+	}
+	blocks, err := os.ReadDir(filepath.Join(root, "blocks"))
+	if err != nil || len(blocks) != len(expectedBlocks) {
+		return errors.New("A1_H10_BLOCK_NAMES")
+	}
+	for _, row := range blocks {
+		if !expectedBlocks[row.Name()] {
+			return errors.New("A1_H10_BLOCK_NAMES")
+		}
+		path := filepath.Join(root, "blocks", row.Name())
+		info, err := os.Lstat(path)
+		if err != nil {
+			return err
+		}
+		st, ok := info.Sys().(*syscall.Stat_t)
+		if !ok || !info.Mode().IsRegular() || (info.Mode().Perm() != 0400 && info.Mode().Perm() != 0600) || st.Uid != uint32(os.Geteuid()) || st.Nlink != 1 || llwrCanonical(path, false) != nil {
+			return errors.New("A1_H10_PUBLIC_METADATA")
+		}
+	}
+	return nil
+}
+func b10A1ResumeH10(f *s03Fixture, raw []byte) (interface{}, error) {
+	if f.root != filepath.Join(b10A1Root, "public") {
+		return nil, errors.New("A1_H10_EXACT_ROOT")
+	}
+	var request b04ResumeRequest
+	if llwrDecode(raw, &request) != nil {
+		return nil, errors.New("A1_H10_REQUEST")
+	}
+	permit, err := a1ReadSupplement(filepath.Join(b10A1Root, "continuation-h10-01.json"))
+	if err != nil {
+		return nil, err
+	}
+	p, err := a1ParseH10Permit(permit, time.Now().Unix())
+	if err != nil {
+		return nil, err
+	}
+	if digest(permit) != request.PermitSHA || p.Source != request.SourceCommit || p.Genesis != request.GenesisSHA || p.Tip != request.TipHash {
+		return nil, errors.New("A1_H10_PERMIT_SELECTION")
+	}
+	original, err := b05F1Read(filepath.Join(b10A1Root, "EXECUTION-STARTED.json"))
+	if err != nil || digest(original) != p.Original {
+		return nil, errors.New("A1_H10_ORIGINAL_RECEIPT")
+	}
+	authorization, err := b05F1Read(filepath.Join(b10A1Root, "authorization.json"))
+	if err != nil || digest(authorization) != p.Authorization {
+		return nil, errors.New("A1_H10_AUTHORIZATION")
+	}
+	if err := b10A1PreFinancialNamespaces(b10A1Root); err != nil {
+		return nil, err
+	}
+	candidate := s03Fixture{root: f.root}
+	result, err := b10P3ResumeSelectedExactPrefix(&candidate, raw, b10A1H10Prefix)
+	if err != nil {
+		candidate.clearKeys()
+		return nil, err
+	}
+	if time.Now().Unix() >= p.Expires {
+		candidate.clearKeys()
+		return nil, errors.New("A1_SUPPLEMENT_EXPIRED_DURING_RESTORE")
+	}
+	candidate.a1WorkExpires = p.Work
+	candidate.a1Expires = p.Expires
+	*f = candidate
+	result.(map[string]interface{})["permit_sha256"] = request.PermitSHA
+	return result, nil
+}
+
+// Pure authority/namespace checks never open the retained original or sign.
+func TestB10A1H10SupplementPure(t *testing.T) {
+	now := int64(1794781000)
+	p := a1H10Permit{Schema: "cec-dpos-b10-a1-h10-continuation-v1", Root: b10A1Root,
+		Source: strings.Repeat("1", 40), Original: strings.Repeat("2", 64), Authorization: strings.Repeat("3", 64),
+		Genesis: strings.Repeat("4", 64), Tip: strings.Repeat("5", 64), Profile: b10RetainedProfile, Height: 10,
+		OriginalStarted: 1794778327, OriginalWork: 1794779827, OriginalExpires: 1794780127,
+		NotBefore: now, Work: now + 1500, Expires: now + 1800, Maximum: 64, Fresh: 2, Originals: 12, Markers: 8, Handovers: 8}
+	canonical := func(p a1H10Permit) []byte {
+		raw, _ := json.Marshal(p)
+		var v map[string]interface{}
+		_ = json.Unmarshal(raw, &v)
+		raw, _ = json.Marshal(v)
+		return raw
+	}
+	raw := canonical(p)
+	if _, err := a1ParseH10Permit(raw, now); err != nil {
+		t.Fatal(err)
+	}
+	for _, mutate := range []func(*a1H10Permit){
+		func(p *a1H10Permit) { p.Root += "-other" }, func(p *a1H10Permit) { p.Source = strings.Repeat("0", 40) },
+		func(p *a1H10Permit) { p.Height = 11 }, func(p *a1H10Permit) { p.Work++ }, func(p *a1H10Permit) { p.Expires++ },
+		func(p *a1H10Permit) { p.OriginalWork++ }, func(p *a1H10Permit) { p.Fresh++ }, func(p *a1H10Permit) { p.Handovers++ },
+	} {
+		bad := p
+		mutate(&bad)
+		if _, err := a1ParseH10Permit(canonical(bad), now); err == nil {
+			t.Fatal("unselected permit accepted")
+		}
+	}
+	for _, at := range []int64{now - 1, p.Expires} {
+		if _, err := a1ParseH10Permit(raw, at); err == nil {
+			t.Fatal("expired/not-yet-valid permit accepted")
+		}
+	}
+	if _, err := a1ParseH10Permit(append(raw, '\n'), now); err == nil {
+		t.Fatal("noncanonical permit accepted")
+	}
+	expired := s03Fixture{a1WorkExpires: time.Now().Unix() - 1}
+	if _, err := s07Block(&expired, []byte(`{}`)); err == nil || err.Error() != "A1_SUPPLEMENT_WORK_EXPIRED" {
+		t.Fatal("expired block did not refuse at its owning deadline", err)
+	}
+	f := s03Fixture{root: filepath.Join(t.TempDir(), "public")}
+	if _, err := b10A1ResumeH10(&f, []byte(`{}`)); err == nil || f.keys != nil {
+		t.Fatal("foreign root accepted")
+	}
+	root := t.TempDir()
+	for _, n := range []string{"requests", "controls", "custody"} {
+		if err := os.Mkdir(filepath.Join(root, n), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := b10A1PreFinancialNamespaces(root); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "custody/target-output.opening"), []byte("existing"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := b10A1PreFinancialNamespaces(root); err == nil {
+		t.Fatal("financial opening accepted")
+	}
+}
+
+// Keep the existing construction for every old fixture. The A1 supplement adds
+// a real host-clock gate at each native signature, including successor LastCommit.
+func b10A1DeadlineCommit(f *s03Fixture, height int64, id types.BlockID, roster *types.ValidatorSet, timestamp time.Time) (*types.Commit, error) {
+	if f.a1WorkExpires == 0 {
+		return llwrCommit(f.genesis.ChainID, height, id, roster, f.keys, timestamp)
+	}
+	commit := &types.Commit{Height: height, Round: 0, BlockID: id, Signatures: make([]types.CommitSig, len(roster.Validators))}
+	for i, v := range roster.Validators {
+		key, ok := f.keys[string(v.Address)]
+		if !ok {
+			return nil, errors.New("A1_NATIVE_KEY_MISSING")
+		}
+		vote := &types.Vote{Type: cmtproto.PrecommitType, Height: height, Round: 0, BlockID: id, Timestamp: timestamp, ValidatorAddress: v.Address, ValidatorIndex: int32(i)}
+		message := types.VoteSignBytes(f.genesis.ChainID, vote.ToProto())
+		if time.Now().Unix() >= f.a1WorkExpires {
+			return nil, errors.New("A1_SUPPLEMENT_WORK_EXPIRED")
+		}
+		signature, err := key.Sign(message)
+		if err != nil {
+			return nil, err
+		}
+		vote.Signature = signature
+		commit.Signatures[i] = vote.CommitSig()
+	}
+	if roster.VerifyCommit(f.genesis.ChainID, id, height, commit) != nil {
+		return nil, errors.New("A1_CONSTRUCTED_COMMIT_REJECTED")
+	}
+	return commit, nil
+}

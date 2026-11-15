@@ -389,6 +389,9 @@ func s07WriteValidators(f *s03Fixture, height int64, vals *types.ValidatorSet) e
 
 func s07Block(f *s03Fixture, raw []byte) (interface{}, error) {
 	var request s07BlockRequest
+	if f.a1WorkExpires != 0 && time.Now().Unix() >= f.a1WorkExpires {
+		return nil, errors.New("A1_SUPPLEMENT_WORK_EXPIRED")
+	}
 	if f.genesis == nil || llwrDecode(raw, &request) != nil || request.Height != f.height+1 || request.Height > 64 || len(request.Entries) > 16 || request.Nanos < 0 || request.Nanos >= 1000000000 || request.Seconds == nil && request.Nanos != 0 {
 		return nil, errors.New("S07_BLOCK_SHAPE")
 	}
@@ -416,6 +419,9 @@ func s07Block(f *s03Fixture, raw []byte) (interface{}, error) {
 				return nil, err
 			}
 		}
+	}
+	if f.a1WorkExpires != 0 && (request.Evidence != "" && request.Evidence != "none" || request.RetainedEvidence != "" || request.Reference != 0 || request.Conflicting != 0 || request.DuplicateConsensus != "") {
+		return nil, errors.New("A1_SUPPLEMENT_UNSELECTED_EVIDENCE")
 	}
 	appHash, err := llwrHash(request.Header)
 	if err != nil || f.height == 0 && !bytes.Equal(appHash, f.genesis.AppHash) {
@@ -512,7 +518,10 @@ func s07Block(f *s03Fixture, raw []byte) (interface{}, error) {
 			}
 			// Scripted signatures bind the selected semantic timestamp in the
 			// canonical successor LastCommit. No engine signer state is used.
-			last, err = llwrCommit(f.genesis.ChainID, request.Height-1, f.previousID, previousVals, f.keys, timestamp)
+			if f.a1WorkExpires != 0 && time.Now().Unix() >= f.a1WorkExpires {
+				return nil, errors.New("A1_SUPPLEMENT_WORK_EXPIRED")
+			}
+			last, err = b10A1DeadlineCommit(f, request.Height-1, f.previousID, previousVals, timestamp)
 			if err != nil {
 				return nil, err
 			}
@@ -551,7 +560,10 @@ func s07Block(f *s03Fixture, raw []byte) (interface{}, error) {
 		return nil, err
 	}
 	id := types.BlockID{Hash: block.Hash(), PartSetHeader: parts.Header()}
-	commit, err := llwrCommit(f.genesis.ChainID, request.Height, id, current, f.keys, timestamp.Add(time.Second))
+	if f.a1WorkExpires != 0 && time.Now().Unix() >= f.a1WorkExpires {
+		return nil, errors.New("A1_SUPPLEMENT_WORK_EXPIRED")
+	}
+	commit, err := b10A1DeadlineCommit(f, request.Height, id, current, timestamp.Add(time.Second))
 	if err != nil {
 		return nil, err
 	}
@@ -584,6 +596,9 @@ func s07Block(f *s03Fixture, raw []byte) (interface{}, error) {
 // Finish uses the same selected original-key subset contract as S07 block
 // generation. The swaps fixture remains fixed-four and is not this replay lane.
 func s07Finish(t *testing.T, f *s03Fixture, raw []byte) (interface{}, error) {
+	if f.a1Expires != 0 && time.Now().Unix() >= f.a1Expires {
+		return nil, errors.New("A1_SUPPLEMENT_CLEANUP_EXPIRED")
+	}
 	var request struct {
 		Op string `json:"op"`
 	}
@@ -642,6 +657,10 @@ func s07RunFixture(t *testing.T, root string, input io.Reader, output io.Writer)
 			return errors.New("S07_REQUEST")
 		}
 		var response interface{}
+		if f.a1Expires != 0 && op.Op != "block" && op.Op != "finish" {
+			clear(raw)
+			return errors.New("A1_SUPPLEMENT_OPERATION")
+		}
 		switch op.Op {
 		case "init":
 			if len(entries) != 0 {
@@ -660,6 +679,8 @@ func s07RunFixture(t *testing.T, root string, input io.Reader, output io.Writer)
 			response, err = b05F1ResumeH2(&f, raw)
 		case "resume_b08_original_first_block":
 			response, err = b08ResumeOriginalFirstBlock(&f, raw)
+		case "resume_b10_a1_h10_pre_financial":
+			response, err = b10A1ResumeH10(&f, raw)
 		case "resume_b10_p7_exact_prefix":
 			response, err = b10P7ResumeExactPrefix(&f, raw)
 		case "resume_b10_p6_exact_prefix":

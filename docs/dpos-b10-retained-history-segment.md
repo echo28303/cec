@@ -1,6 +1,8 @@
 # B10-P7-A1 retained-history segment — resumed implementation
 
-2026-11-15 UTC. **Path A APPROVED; A1 IN_PROGRESS; the single financial primary is still unused.** The selected
+2026-11-15 UTC. **Path A APPROVED; A1 IN_PROGRESS, not PASS.** The single selected
+primary committed signed-offline H1 through H10, then failed before owner setup.
+Its original work window has expired and all owned processes are stopped. The selected
 end state remains one retained segment through an unpinned dormant commission
 right, its real native payout, interrupted durable selection/same-custody reopen,
 and unchanged completion of this primary's original partial duty. This page does
@@ -51,8 +53,8 @@ After the recorded blocked result, the owner instructed:
 
 This supersedes stopping on the engineering dependency and stopping after its
 partial publication. The original blocked result below is historical evidence;
-its missing engineering is now active work. No primary or financial allowance
-has been consumed. Path A architecture does not await another approval, and
+its missing engineering was implemented before the selected primary below.
+Path A architecture does not await another approval, and
 the exact local permit, finite execution bounds and resource guards remain required.
 
 ## Historical engineering blocker
@@ -201,7 +203,9 @@ all-cutoff payout guarantee.
 | Resumed storage provisioning | 2 PASS: checked exact-fit/one-over/overflow and bounded real RocksDB/filesystem metadata; owning same-original refusal remains part of the selected primary |
 | Resumed authority floor | 2 PASS: multilevel sparse/dense reopen and visited-object/context/cached-work refusal |
 | New normal A1 helper | PASS: exact-root refusal/build; helper `d24f6d2a8c8e87a312d68303f95e66fc92fdb51e37ca36f8ebfaff32067cf650`, profile `ec4452ff22d1da4f63bfbfbc2c1ef167acf88e1e001e78515bb526e1a0503dad` |
-| Selected genuine financial trace and interrupted writer duty | NOT_RUN; primary absent, allowance unconsumed; no ordinary native payout, actual trust-anchor join or private financial continuity established |
+| Selected primary basic gates | PASS: native signed-offline H1/H5/H10 committed by all four writers, with actual positive commission Shares at every block; component coordinates, not live consensus or elapsed maturity |
+| Selected genuine financial trace and interrupted writer duty | NOT_RUN beyond H10: worker-role metadata failure occurred before owner/claimant setup or any original payment. No ordinary native payout, final trust-anchor join or financial continuity established |
+| H10 recovery engineering | PASS: joined wallet target compiled and two pure Rust checks passed; normal helper/producer build and two exact-root/supplemental Go checks passed. Actual H10 restoration and subsequent financial execution NOT_RUN |
 | T01–T04 / public readiness | NOT_RUN and unselected |
 
 One independent read-only review completed. Corrections: archive-aware admission
@@ -224,8 +228,69 @@ private; original failures were not relabelled PASS.
 One Cargo owner used 16 jobs and the existing isolated `dpos-s02-target`; no
 canonical `cec/target` writes. The Go helper used its existing two-job policy and
 verified cached toolchain/module. Helper build evidence lives under task
-`native-builds`, outside the absent primary; build time consumes no financial
+`native-builds`, outside the selected primary; build time consumes no financial
 invocation allowance. No executable in use or historical artifact was overwritten.
+
+## Selected primary and original execution stop
+
+The sole fresh root is source `.local/dpos-b10-p7-a1/retained-01`. Its original
+invocation began **2026-11-15 21:32:07.043395 UTC**. The unchanged work stop was
+21:57:07.043395 UTC and absolute stop/reap boundary 22:02:07.043395 UTC.
+
+| Executed source | Actual result |
+| --- | --- |
+| `5deb2cad5c25183231e7a53a300de4af360a2123` | FAIL before native init: the producer required an empty public directory while pristine H0 staking pages already existed |
+| `e25a9224f7fa4fd820732f312ddf86ae3788fca8` | FAIL before native init: initial authority was read after parking its pristine public page directory |
+| `8ed3ff74cafbdf9f3ad52d5cbaa780e55834dc29` | Native init and H1–H10 PASS; FAIL before owner setup because the P4 worker parser expected `sha256` instead of artifact-selector `sha256_hex` |
+
+The two zero-init continuations retained the sole unanswered original INIT and
+the original genesis, keys, proof artifacts, custody and clock. Neither initialized
+a replacement context. Only pristine H0 public pages were temporarily parked;
+the same directory was restored and parents synced. Once native init succeeded,
+that zero-init route became ineligible. All four H10 writer DBs, private Guards,
+native exclusion history, public requests/responses, failures and source/artifact
+selections are retained. No owner/claimant directory or original payment exists.
+
+Owned process groups/descendants were absent at **21:58:34 UTC**, within the
+original cleanup reserve. A metadata-only stopped inventory records file identity;
+it does not replace the normal complete locked private audit before effects.
+The worker parser correction also moves metadata decoding before custody/native
+setup. The distinct same-original H10 loader is implemented. It loads existing
+genesis/proof material, uses normal full locked Guard/DB openers for all four
+original writers, checks the exact H10 context/keys/committed checkpoints and zero
+financial originals, then restores the complete native exclusion history with
+`new_signatures: 0`. No fresh INIT, custody provisioning, genesis proof or old
+context alias is used. The existing completed basic gates are reused; F9 remains
+the owner initialization point until an independently signed successor exists.
+
+The focused recovery review corrected the separate cleanup alarm and wiping of
+unpublished restored key bytes on late expiry. New native signatures have an
+owning host-deadline check, including successor LastCommit; blocks stop at work
+expiry and finish/cleanup remains bounded by absolute expiry. The deadline
+refusal test checks its exact owning error, rather than accepting an unrelated
+shape failure. Duplicate public inventory content reads were removed; the normal
+native auditor still authenticates every retained signed byte. These preparation
+checks establish no actual H10 restore, financial continuity or payout.
+
+## Proposed same-original H10 continuation — execution not authorized
+
+The concrete request is **one supplemental 1,500-second work window plus a
+300-second stop/reap reserve**, beginning only after explicit owner authorization
+and selection of the reviewed frozen executables. Continue only the existing
+`retained-01` original from H10. The original start, expired deadlines, failures,
+genesis, proof material, keys, Guard/DB/native histories and all earlier evidence
+remain unchanged. There is no second fresh primary or implicit renewal.
+
+The supplemental `continuation-h10-01.json` is created once with canonical bytes,
+owner-only mode, single-link/no-follow checks and an independently supplied digest.
+It binds the original execution and authorization hashes, genesis/profile/H10 tip,
+reviewed source commit, explicit UTC work/absolute deadlines and unchanged limits:
+H64, two fresh work items, twelve originals, eight markers and eight private
+handovers. The controller checks the immutable artifact selection and preserves
+its own new receipt alongside the originals. It stops/reaps only its descendants.
+No supplemental permit or invocation exists yet. The prepared controller is private
+under task `.local/dpos-b10-p7-a1/run-h10-continuation.py` and has only received a
+syntax check. This proposal itself supplies no service/signing authority.
 
 ## Retention, limits and handback
 
@@ -249,4 +314,5 @@ original partial duty and interrupted/refused continuation evidence through thes
 joined implementations. This
 increment does not establish a supported whole Path A lifetime. P7 remains PARTIAL;
 D04/final public D05/D07 OPEN; B09 Choice 1; 1 backend + 4 testnet outcomes remain.
-No owned native services or financial actors run; the sole primary path remains absent.
+No owned native services or financial actors run. The sole primary remains stopped
+at H10; no second fresh primary, reset or replacement is authorized.

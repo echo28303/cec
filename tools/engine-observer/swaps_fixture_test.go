@@ -74,6 +74,8 @@ type s03Fixture struct {
 	previousRoster   *types.ValidatorSet
 	lifetimeSelected bool
 	retainedBoundary int64
+	a1WorkExpires    int64
+	a1Expires        int64
 }
 
 func (f *s03Fixture) clearKeys() {

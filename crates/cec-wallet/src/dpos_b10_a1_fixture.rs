@@ -1,6 +1,8 @@
 //! One fresh A1 financial primary. Ignored unless explicitly selected by the owning controller.
 use super::*;
 use cec_core::pndr_dpos_b10_a1_binding as a1;
+#[path = "dpos_b10_a1_resume.rs"]
+mod resume;
 
 fn seconds(height: u64, age_offset: u64) -> u64 {
     100 + 12 * (height - 1) + age_offset
@@ -772,6 +774,23 @@ async fn run_trace(
     );
 }
 
+fn worker_role(value: &Value) -> caller::Role {
+    // This is the immutable artifact selector's current record format. The
+    // older P4 fixture's hand-written `sha256` rows are a different input.
+    caller::Role {
+        path: value["path"].as_str().expect("selected worker path").into(),
+        sha256: id(&value["sha256_hex"]),
+    }
+}
+
+#[test]
+fn retained_worker_roles_use_artifact_selection_digest() {
+    let row = json!({"path":"/immutable/worker","sha256_hex":hex::encode([73u8; 32]),"bytes":123});
+    let selected = worker_role(&row);
+    assert_eq!(selected.path, PathBuf::from("/immutable/worker"));
+    assert_eq!(selected.sha256, [73u8; 32]);
+}
+
 fn workers(root: &Path) -> caller::Workers {
     static VERIFIED: std::sync::OnceLock<(PathBuf, caller::Workers)> = std::sync::OnceLock::new();
     let (selected, workers) = VERIFIED.get_or_init(|| {
@@ -780,10 +799,10 @@ fn workers(root: &Path) -> caller::Workers {
         (
             root.to_path_buf(),
             caller::Workers {
-                fixture: role(&roles["pndr-nd1-fixture"]),
-                contact: role(&roles["pndr-contact-history-worker"]),
-                seal: role(&roles["pndr-nd1-seal-worker"]),
-                open: role(&roles["pndr-nd1-worker"]),
+                fixture: worker_role(&roles["pndr-nd1-fixture"]),
+                contact: worker_role(&roles["pndr-contact-history-worker"]),
+                seal: worker_role(&roles["pndr-nd1-seal-worker"]),
+                open: worker_role(&roles["pndr-nd1-worker"]),
             },
         )
     });
@@ -835,8 +854,6 @@ impl A1History {
         selected_seconds: Option<u64>,
     ) {
         work_budget();
-        let retained_signed: Option<Value> = None;
-
         let before = self.inner.writers[0].snapshot().unwrap();
         let height = before.height() + 1;
         assert!(height <= a1::PRIMARY_MAX_HEIGHT);
@@ -894,14 +911,7 @@ impl A1History {
         block.current_validators = Some(&current);
         block.next_validators = Some(&next);
         block.time = Some((seconds, 123));
-        let signed = if let Some(signed) = retained_signed {
-            assert_eq!(signed["height"], height);
-            assert_eq!(signed["time_seconds"], seconds);
-            assert_eq!(signed["time_nanos"], 123);
-            signed
-        } else {
-            self.inner.driver.block(block)
-        };
+        let signed = self.inner.driver.block(block);
         let hash = id(&signed["block_hash_hex"]);
 
         assert_eq!(
@@ -1010,6 +1020,16 @@ impl A1History {
     }
 }
 pub(super) async fn run_primary() {
+    match std::env::var("CEC_B10_A1_CONTINUE_H10").as_deref() {
+        Err(std::env::VarError::NotPresent) => {}
+        Ok("1") => {
+            assert!(std::env::var_os("CEC_B10_A1_ZERO_INIT").is_none());
+            assert!(std::env::var_os("CEC_B10_A1_REMAINING_WORK_SECONDS").is_none());
+            resume::run().await;
+            return;
+        }
+        _ => panic!("unsupported A1 continuation selection"),
+    }
     assert_eq!(
         a1::SEGMENT_BLOCKS,
         20,
@@ -1046,6 +1066,9 @@ pub(super) async fn run_primary() {
     let metadata = fs::symlink_metadata(&root).unwrap();
     assert!(metadata.is_dir() && !metadata.file_type().is_symlink());
     assert_eq!(metadata.mode() & 0o777, 0o700);
+    // Reject a malformed role selection before custody provisioning, native
+    // initialization, or any block/signature work consumes this invocation.
+    let _ = workers(&root);
     let helper = PathBuf::from(std::env::var_os(format!("{prefix}_HELPER")).unwrap());
     let producer = PathBuf::from(std::env::var_os(format!("{prefix}_FIXTURE_BIN")).unwrap());
 

@@ -1625,3 +1625,23 @@ allocation guards. Focused canonical and legacy-differential checks pass at thei
 recorded scopes. The sole selected primary remains unused pending final joined
 verification; no native payout or private financial continuity is inferred.
 P7 remains PARTIAL; D04/final D05/D07 OPEN; B09 Choice1; 1 backend +4 testnet.
+
+### 2026-11-15 UTC — A1 basic native gates passed; original execution window stopped
+
+The sole selected A1 primary committed signed-offline native H1/H5/H10 with all
+four original writers and positive commission Shares. It then failed before
+owner setup because the fixture used an older worker digest-field name. Earlier
+zero-init failures and their same-original corrections remain recorded in the
+[maintained segment note](dpos-b10-retained-history-segment.md#selected-primary-and-original-execution-stop).
+No owner payment or original financial duty was created; payout, interrupted
+selection and financial continuity remain NOT_RUN. **A1 IN_PROGRESS, not PASS.**
+
+The unchanged original work deadline expired at 21:57:07.043395 UTC. All owned
+processes were stopped within the cleanup reserve; original native requests,
+private Guards, DBs, keys, proof material, failures and clocks are retained.
+The metadata parser and distinct H10 same-custody loader are implemented, with
+joined compilation/pure refusal checks and focused review corrections. Actual
+restore remains NOT_RUN. Another service/signing execution window
+requires explicit supplemental authority. No second fresh primary, implicit
+renewal, reset or easier replacement is selected. P7 remains PARTIAL; all
+previously recorded release/activation and D04/final D05/D07 boundaries remain.
