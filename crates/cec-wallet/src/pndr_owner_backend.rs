@@ -7214,6 +7214,7 @@ fn receiving_actor_refuses_original_continuation_and_financial_commands() {
             operation: Command::Supply {
                 command_id: "11".repeat(16),
                 request: api::SupplyRequest::Burn {
+                    admission: crate::WalletAdmissionPolicy::NoExpiration,
                     asset_hex: "11".repeat(32),
                     amount: 1,
                     fee: 1,

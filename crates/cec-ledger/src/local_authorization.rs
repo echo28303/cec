@@ -16,10 +16,12 @@ impl LocalPndrAuthorization {
         &self.manifest
     }
     /// Exact selected encrypted owner namespace; present only on a checked P2
-    /// permit. Consumers still authenticate the current writable owner account.
+    /// or P3 permit. Consumers still authenticate the current writable owner account.
     pub fn b10_owner(&self) -> Option<(Id, &str)> {
         if self.manifest["schema_version"]
             != cec_core::pndr_dpos_b10_p2_binding::AUTHORIZATION_SCHEMA
+            && self.manifest["schema_version"]
+                != cec_core::pndr_dpos_b10_p3_binding::AUTHORIZATION_SCHEMA
         {
             return None;
         }
@@ -52,6 +54,13 @@ impl Ledger {
 
     pub fn authorize_dpos_b10_owner_local(&mut self, raw: &[u8]) -> Result<()> {
         if !self.descriptor().dpos_b10_owner_local() {
+            return Err(LedgerError::Descriptor);
+        }
+        self.authorize_b10_selected(raw)
+    }
+
+    pub fn authorize_dpos_b10_supply_vesting_local(&mut self, raw: &[u8]) -> Result<()> {
+        if !self.descriptor().dpos_b10_supply_vesting_local() {
             return Err(LedgerError::Descriptor);
         }
         self.authorize_b10_selected(raw)
@@ -491,8 +500,12 @@ impl LocalPndrAuthorization {
     ) -> Result<Self> {
         use cec_core::pndr_dpos_b10_binding as b10;
         use cec_core::pndr_dpos_b10_p2_binding as p2;
-        let owner = descriptor.dpos_b10_owner_local();
-        let (schema, root, profile) = if owner {
+        use cec_core::pndr_dpos_b10_p3_binding as p3;
+        let supply_vesting = descriptor.dpos_b10_supply_vesting_local();
+        let owner = descriptor.dpos_b10_owner_local() || supply_vesting;
+        let (schema, root, profile) = if supply_vesting {
+            (p3::AUTHORIZATION_SCHEMA, p3::RUN_ROOT, p3::profile())
+        } else if owner {
             (p2::AUTHORIZATION_SCHEMA, p2::RUN_ROOT, p2::profile())
         } else {
             (b10::AUTHORIZATION_SCHEMA, b10::RUN_ROOT, b10::profile())

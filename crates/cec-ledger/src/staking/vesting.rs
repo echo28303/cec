@@ -8,7 +8,9 @@ impl State {
         self.genesis.partition().locked()
     }
     pub fn check_vesting(&self, statement: &Statement, height: u64) -> Result<()> {
-        if self.config.local_profile != cec_core::pndr_dpos_b08_binding::profile() {
+        if self.config.local_profile != cec_core::pndr_dpos_b08_binding::profile()
+            && !self.config.admission_deadlines_p3()
+        {
             return Err(Reject::Authorization);
         }
         statement
@@ -67,7 +69,8 @@ impl State {
             - self.vesting_delivered_atoms()
     }
     pub(super) fn is_vesting_source(&self, id: &Id) -> bool {
-        self.config.local_profile == cec_core::pndr_dpos_b08_binding::profile()
+        (self.config.local_profile == cec_core::pndr_dpos_b08_binding::profile()
+            || self.config.admission_deadlines_p3())
             && self.locked_allocation().is_some_and(|locked| {
                 (1..=45).any(|tranche| {
                     source(locked.identity, tranche) == *id

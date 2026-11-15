@@ -101,12 +101,18 @@ impl Config {
     pub fn admission_deadlines(self) -> bool {
         self.local_profile == cec_core::pndr_dpos_b10_binding::profile()
             || self.admission_deadlines_p2()
+            || self.admission_deadlines_p3()
     }
     pub fn admission_deadlines_p2(self) -> bool {
         self.local_profile == cec_core::pndr_dpos_b10_p2_binding::profile()
     }
+    pub fn admission_deadlines_p3(self) -> bool {
+        self.local_profile == cec_core::pndr_dpos_b10_p3_binding::profile()
+    }
     pub fn admission_marker_limit(self) -> usize {
-        if self.admission_deadlines_p2() {
+        if self.admission_deadlines_p3() {
+            cec_core::pndr_dpos_b10_p3_binding::MAX_ADMISSION_MARKERS
+        } else if self.admission_deadlines_p2() {
             cec_core::pndr_dpos_b10_p2_binding::MAX_ADMISSION_MARKERS
         } else if self.admission_deadlines() {
             cec_core::pndr_dpos_b10_binding::MAX_ADMISSION_MARKERS
@@ -579,6 +585,9 @@ impl State {
         self.operational_extension.as_ref()
     }
     pub fn max_native_height(&self) -> u64 {
+        if self.config.admission_deadlines_p3() {
+            return cec_core::pndr_dpos_b10_p3_binding::MAX_NATIVE_HEIGHT;
+        }
         if self.config.admission_deadlines_p2() {
             return cec_core::pndr_dpos_b10_p2_binding::MAX_NATIVE_HEIGHT;
         }

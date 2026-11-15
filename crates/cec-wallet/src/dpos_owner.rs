@@ -1549,7 +1549,7 @@ fn check_descriptor_claim_actions(
     descriptor: &cec_ledger::NetworkDescriptor,
     statement: &dpos::Statement,
 ) -> Result<()> {
-    if descriptor.dpos_b10_owner_local() {
+    if descriptor.dpos_b10_owner_caller() {
         if !descriptor.network_admission_allowed()
             || descriptor
                 .local_pndr_authorization()
@@ -1609,6 +1609,7 @@ fn check_admitted_history(
         Some(
             "cec-network-dpos-i5-local-v1"
                 | cec_core::pndr_dpos_b10_p2_binding::DESCRIPTOR_SCHEMA
+                | cec_core::pndr_dpos_b10_p3_binding::DESCRIPTOR_SCHEMA
                 | "cec-network-dpos-s06-local-v3"
                 | cec_core::pndr_dpos_b06_binding::DESCRIPTOR_SCHEMA
                 | cec_core::pndr_dpos_b04_binding::DESCRIPTOR_SCHEMA
@@ -1891,7 +1892,7 @@ impl DposOwnerContext<'_> {
     }
     fn durable_submission_barriers(&self) -> bool {
         self.publication_submission_barriers()
-            || self.genesis.ledger().descriptor().dpos_b10_owner_local()
+            || self.genesis.ledger().descriptor().dpos_b10_owner_caller()
     }
     fn check_chain(&self) -> Result<()> {
         if self.retained_lookup {
@@ -1904,7 +1905,7 @@ impl DposOwnerContext<'_> {
     }
     fn dpos_gate(&mut self) -> Result<()> {
         let descriptor = self.genesis.ledger().descriptor();
-        if descriptor.dpos_b10_owner_local() {
+        if descriptor.dpos_b10_owner_caller() {
             let (owner, root) = descriptor
                 .local_pndr_authorization()
                 .and_then(|permit| permit.b10_owner())
@@ -2213,7 +2214,7 @@ impl DposOwnerContext<'_> {
                     Ok(response)
                 }),
             continuation @ Command::ContinueSubmission { .. }
-                if self.genesis.ledger().descriptor().dpos_b10_owner_local() =>
+                if self.genesis.ledger().descriptor().dpos_b10_owner_caller() =>
             {
                 match self.prepare_submission_continuation_inner(
                     &continuation,
@@ -2919,7 +2920,7 @@ impl DposOwnerContext<'_> {
             PrepareStage::Advice,
             (|| {
                 let bound = plan.resource_bound(self.view.network_descriptor())?;
-                if self.genesis.ledger().descriptor().dpos_b10_owner_local() {
+                if self.genesis.ledger().descriptor().dpos_b10_owner_caller() {
                     let now = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map_err(|_| WalletError::History)?
@@ -3221,7 +3222,7 @@ impl DposOwnerContext<'_> {
         native_ready: Option<crate::pndr_owner_runtime::NativeReadyHook>,
     ) -> Result<DposSubmitJob> {
         let (tx, bytes) = self.dpos_checked_candidate(id)?;
-        let local_owner = self.genesis.ledger().descriptor().dpos_b10_owner_local();
+        let local_owner = self.genesis.ledger().descriptor().dpos_b10_owner_caller();
         let s06 = self.genesis.ledger().descriptor().dpos_s06_local();
         if !local_owner
             && (s06
@@ -3518,7 +3519,7 @@ impl DposOwnerContext<'_> {
             None => completed.as_ref().map(|bytes| bytes.to_vec()),
         };
         let (submission, original_storage) = self.submission_observation_with_storage(id)?;
-        let original_storage = if self.genesis.ledger().descriptor().dpos_b10_owner_local()
+        let original_storage = if self.genesis.ledger().descriptor().dpos_b10_owner_caller()
             && original_storage == "archived"
         {
             "encrypted_local"
@@ -3534,7 +3535,7 @@ impl DposOwnerContext<'_> {
             return Err(WalletError::RecoveryGuarded);
         }
         let (continuation, continuation_storage) = self.submission_continuation_observation(id)?;
-        let continuation_storage = if self.genesis.ledger().descriptor().dpos_b10_owner_local()
+        let continuation_storage = if self.genesis.ledger().descriptor().dpos_b10_owner_caller()
             && continuation_storage == "archived"
         {
             "encrypted_local"
@@ -5080,7 +5081,7 @@ impl DposOwnerContext<'_> {
 }
 
 impl CurrentWallet {
-    /// The isolated P2 caller consumes genuine native approval of the exact
+    /// The isolated P2/P3 caller consumes genuine native approval of the exact
     /// semantic owner command. A transport/session capability alone is not consent.
     pub(crate) fn dpos_b10_authorized_command(
         &mut self,
@@ -5088,7 +5089,7 @@ impl CurrentWallet {
         authority: &crate::interactive_authority::InteractiveAuthority,
         authorization: &crate::interactive_authority::WireAuthorization,
     ) -> Result<Value> {
-        if !self.genesis.ledger().descriptor().dpos_b10_owner_local() || !command.valid() {
+        if !self.genesis.ledger().descriptor().dpos_b10_owner_caller() || !command.valid() {
             return Err(WalletError::Network);
         }
         let typed = crate::runtime_ipc::TypedRuntimeCommand::Staking {
@@ -5100,7 +5101,7 @@ impl CurrentWallet {
         self.dpos_command_owned(command)
     }
     pub fn dpos_command(&mut self, command: Command) -> Result<Value> {
-        if self.genesis.ledger().descriptor().dpos_b10_owner_local() {
+        if self.genesis.ledger().descriptor().dpos_b10_owner_caller() {
             return Err(WalletError::RecoveryGuarded);
         }
         self.dpos_command_owned(command)

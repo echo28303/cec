@@ -1598,7 +1598,43 @@ fn optional_completion_padding(
         _ => true,
     })
 }
+/// These operations terminate in ordinary notes or registry state. Their
+/// Reserve/Publish dependency is already retained; none creates a future owner
+/// claim, scheduled exit, automatic stake or vesting-delivery successor.
+/// This is decoded DATA classification only, never proof/authority validation.
+fn p3_terminal_event(event: &Event) -> Result<bool, StoreError> {
+    let payment = match event {
+        Event::Reserve(payment) | Event::Publish { payment, .. } => payment,
+        _ => return Ok(false),
+    };
+    let candidate =
+        cec_nam::operation::Candidate::decode(payment).map_err(|_| StoreError::Integrity)?;
+    Ok(matches!(
+        candidate.body.kind,
+        cec_nam::operation::Kind::Register { .. }
+            | cec_nam::operation::Kind::Mint { .. }
+            | cec_nam::operation::Kind::Burn { .. }
+            | cec_nam::operation::Kind::Rotate { .. }
+            | cec_nam::operation::Kind::Vesting { .. }
+    ))
+}
 fn selected_completion_padding(
+    new_optional: bool,
+    event: &Event,
+    ledger: &Ledger,
+    b04: Option<&cec_core::pndr_dpos_b04_capacity::VerifiedB04LocalCapacity>,
+) -> Result<bool, StoreError> {
+    // Select only from the checked ledger. Older profiles retain their exact
+    // padding, even though P3 shares their unchanged B03 capacity envelope.
+    if new_optional
+        && ledger.descriptor().dpos_b10_supply_vesting_local()
+        && p3_terminal_event(event)?
+    {
+        return Ok(false);
+    }
+    b04_completion_padding(new_optional, event, handover_capacity(ledger), b04)
+}
+fn b04_completion_padding(
     new_optional: bool,
     event: &Event,
     capacity: Capacity,
@@ -1667,7 +1703,7 @@ impl Inner {
                 return Err(StoreError::Integrity);
             }
             let padding =
-                selected_completion_padding(next.financial.new_optional, event, capacity, b04)?;
+                selected_completion_padding(next.financial.new_optional, event, &next.ledger, b04)?;
             next.check_exit_note_headroom()?;
             if next.financial.new_optional || exit_remaining > 0 {
                 next.local.check_financial_completion_headroom(
@@ -3240,6 +3276,152 @@ fn check_p8_dependency_capacity_with_local_limit(
 mod p8_capacity_tests {
     use super::*;
     #[test]
+    fn p3_terminal_families_remove_only_blanket_completion_padding() {
+        use cec_nam::{
+            genesis_partition::{AllocationKey, TRILLION},
+            note::FieldBytes,
+            operation::{AdmissionPolicy, Body, Candidate, Context, Kind},
+            supply::SupplyPolicy,
+        };
+        let field = |n: u8| {
+            let mut bytes = [0; 32];
+            bytes[0] = n;
+            FieldBytes::new(bytes).unwrap()
+        };
+        let context = Context {
+            bootstrap: [1; 32],
+            genesis: [2; 32],
+            proof: [3; 32],
+            policy: [4; 32],
+        };
+        let issuer = ed25519_dalek::SigningKey::from_bytes(&[41; 32])
+            .verifying_key()
+            .to_bytes();
+        let vesting = cec_nam::vesting::Statement {
+            nam_context: context.identity(),
+            binding: [5; 32],
+            profile: cec_core::pndr_dpos_b10_p3_binding::profile(),
+            locked: [6; 32],
+            allocation: AllocationKey {
+                asset: [0; 32],
+                ordinal: 3,
+            },
+            owner: field(7),
+            tranche: 1,
+            eligible_height: 1,
+            amount: TRILLION,
+            output: field(8),
+        }
+        .encode()
+        .unwrap();
+        let kinds = [
+            Kind::Register {
+                asset: [9; 32],
+                precision: 0,
+                policy: SupplyPolicy::LifetimeCap(1000),
+                issuer,
+                nonce: 0,
+            },
+            Kind::Mint {
+                asset: [9; 32],
+                amount: 1,
+                nonce: 1,
+            },
+            Kind::Burn {
+                asset: [9; 32],
+                amount: 1,
+                nonce: 1,
+            },
+            Kind::Rotate {
+                asset: [9; 32],
+                new_issuer: issuer,
+                nonce: 1,
+            },
+            Kind::Vesting { statement: vesting },
+        ];
+        // Grammar-only DATA: no proof is generated or asserted valid, no key
+        // signs, no claim is fabricated and no financial effect is exercised.
+        for kind in kinds {
+            let control = matches!(kind, Kind::Register { .. } | Kind::Rotate { .. });
+            let burning = matches!(kind, Kind::Burn { .. });
+            let signature = kind.needs_signature().then_some([0; 64]);
+            let candidate = Candidate {
+                body: Body {
+                    context: context.clone(),
+                    admission: AdmissionPolicy::ThroughHeight(5),
+                    root: if control { field(0) } else { field(10) },
+                    nullifiers: if burning { vec![field(11)] } else { vec![] },
+                    outputs: if control || burning {
+                        vec![]
+                    } else {
+                        vec![field(8)]
+                    },
+                    fee: 0,
+                    kind,
+                },
+                proof: if control { vec![] } else { vec![1] },
+                signature,
+            }
+            .encode()
+            .unwrap();
+            for event in [
+                Event::Reserve(candidate.clone()),
+                Event::Publish {
+                    payment: candidate,
+                    rc: vec![],
+                },
+            ] {
+                assert!(p3_terminal_event(&event).unwrap());
+                // The historical conservative path itself is unchanged. Only
+                // the checked P3 descriptor dispatch selects its deletion.
+                for capacity in [
+                    Capacity::Legacy,
+                    Capacity::DposB03Local,
+                    Capacity::DposB08Local,
+                    Capacity::DposS06Local,
+                ] {
+                    assert!(optional_completion_padding(true, &event, capacity).unwrap());
+                    assert!(b04_completion_padding(true, &event, capacity, None).unwrap());
+                }
+                assert!(
+                    !optional_completion_padding(false, &event, Capacity::DposB03Local).unwrap()
+                );
+            }
+        }
+        assert!(!p3_terminal_event(&Event::Receipt(vec![])).unwrap());
+        assert!(p3_terminal_event(&Event::Reserve(vec![1])).is_err());
+        let capacity = Capacity::DposB03Local;
+        assert_eq!(
+            (P8_LOCAL_COMPLETIONS, capacity.max_local_payments()),
+            (12, 16)
+        );
+        let check = |authored, padding, actual_future_debt| {
+            check_p8_dependency_capacity_with_capacity(
+                authored,
+                authored,
+                0,
+                0,
+                1,
+                padding,
+                actual_future_debt,
+                capacity,
+            )
+        };
+        // Four prior authored originals plus the fifth original formerly
+        // prepaid twelve nonexistent successors: 4 + 1 + 12 = 17 > 16.
+        for authored in 1..=4 {
+            assert!(check(authored, true, 0).is_ok());
+        }
+        assert!(check(5, true, 0).is_err());
+        assert!(check(5, false, 0).is_ok());
+        assert!(check(16, false, 0).is_ok());
+        assert!(check(17, false, 0).is_err());
+        // Genuine typed debt remains additive and cannot be discarded by the
+        // terminal-family classification; the exact sixteen-slot edge stays.
+        assert!(check(5, false, 11).is_ok());
+        assert!(check(5, false, 12).is_err());
+    }
+    #[test]
     #[ignore = "read-only original B04 candidates plus independently selected supplement and successor authorization"]
     fn b04_retained_half_move_fits_checked_twenty_and_refuses_twenty_one() {
         // Preserve the original sixteen-slot refusal as an unchanged control.
@@ -3330,16 +3512,13 @@ mod p8_capacity_tests {
                 rc: vec![],
             },
         ] {
+            assert!(!b04_completion_padding(true, &event, capacity, Some(&extension)).unwrap());
+            assert!(b04_completion_padding(true, &event, capacity, None).unwrap());
             assert!(
-                !selected_completion_padding(true, &event, capacity, Some(&extension)).unwrap()
-            );
-            assert!(selected_completion_padding(true, &event, capacity, None).unwrap());
-            assert!(
-                selected_completion_padding(true, &event, Capacity::Legacy, Some(&extension))
-                    .unwrap()
+                b04_completion_padding(true, &event, Capacity::Legacy, Some(&extension)).unwrap()
             );
             assert!(
-                selected_completion_padding(true, &event, Capacity::DposS06Local, Some(&extension))
+                b04_completion_padding(true, &event, Capacity::DposS06Local, Some(&extension))
                     .unwrap()
             );
         }

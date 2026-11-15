@@ -178,3 +178,13 @@ Full B10 is incomplete: **1 backend + 4 testnet outcomes remain**. D04, final
 public D05 and D07 remain OPEN. B09 remains closed at its approved Choice1
 observation-only initial synthetic-testnet scope. Stop after P2 publication and
 handback, before P3, public-profile qualification, new fee policy or activation.
+
+## B10-P3 supply and vesting extension
+
+The separately selected [P3 supply/vesting path](dpos-b10-supply-vesting-admission.md)
+extends the same contract to Register, Mint, Burn, issuer Rotate and Vesting.
+P2's original evidence, limits and report above remain historical. The P3 note
+owns the current remaining-B10 table; full B10 still has 1 backend + 4 testnet outcomes.
+
+P3 remains PARTIAL at its retained F25/F26 authority boundary; see its linked note
+for the exact demonstrated scope and corrected-fixture NOT_RUN limitation.

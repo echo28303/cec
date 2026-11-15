@@ -583,6 +583,15 @@ impl ContactRuntime {
         if !request.valid() {
             return Err(WalletError::Request);
         }
+        let admission = request.selected_admission(view.network_descriptor())?;
+        // Family/profile admission is checked before selecting authority or
+        // retaining a nonce. A local quote timeout grants no native permission.
+        let kind = request.kind(if matches!(request, SupplyRequest::Register { .. }) {
+            0
+        } else {
+            1
+        })?;
+        crate::check_wallet_admission(admission, view.network_descriptor(), &kind)?;
         let registry = view.nam_registry().map_err(|_| WalletError::History)?;
         let asset = id(request.asset_hex())?;
         if matches!(request, SupplyRequest::Register { .. }) {
@@ -625,7 +634,7 @@ impl ContactRuntime {
             return Ok((old, false));
         }
         let (signer_hex, nonce) = self.supply_authority(view, request)?;
-        let (delivery, _, _) = self.delivery_with_policies(
+        let (mut delivery, _, _) = self.delivery_with_policies(
             wallet,
             view,
             &request.payments(),
@@ -635,7 +644,10 @@ impl ContactRuntime {
             now,
             true,
         )?;
+        delivery.admission = request.selected_admission(view.network_descriptor())?;
+        delivery.quote_id = digest_quote(&delivery)?;
         let approval = SupplyApproval {
+            format_version: 1,
             request: request.clone(),
             signer_hex,
             nonce,
@@ -748,6 +760,9 @@ impl ContactRuntime {
             return Err(WalletError::RecoveryGuarded);
         }
         current.valid_until = approval.delivery.valid_until;
+        current.admission = approval
+            .request
+            .selected_admission(view.network_descriptor())?;
         current.quote_id = digest_quote(&current)?;
         if current != approval.delivery {
             return Err(WalletError::RecoveryGuarded);

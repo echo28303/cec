@@ -40,6 +40,7 @@ pub struct NetworkDescriptor {
     dpos_b08_local: bool,
     dpos_b10_local: bool,
     dpos_b10_owner_local: bool,
+    dpos_b10_supply_vesting_local: bool,
     dpos_b06_local: bool,
     dpos_b04_local: bool,
     genesis: Arc<Genesis>,
@@ -109,6 +110,8 @@ impl NetworkDescriptor {
             swap_core || swaps_s04 || swaps_s05 || swaps_s06 || swaps_s08 || swaps_s07;
         let core_handover = swap_core || v["schema_version"] == "cec-network-dpos-s05-p4-core-v1";
         let core_reserve = v["schema_version"] == "cec-network-dpos-s05-p8-core-v1";
+        let dpos_b10_supply_vesting_local =
+            v["schema_version"] == cec_core::pndr_dpos_b10_p3_binding::DESCRIPTOR_SCHEMA;
         let dpos_b10_owner_local =
             v["schema_version"] == cec_core::pndr_dpos_b10_p2_binding::DESCRIPTOR_SCHEMA;
         let dpos_b10_local =
@@ -121,7 +124,8 @@ impl NetworkDescriptor {
             v["schema_version"] == cec_core::pndr_dpos_b06_binding::DESCRIPTOR_SCHEMA;
         let dpos_b04_local =
             v["schema_version"] == cec_core::pndr_dpos_b04_binding::DESCRIPTOR_SCHEMA;
-        let authority_continuity = dpos_b10_owner_local
+        let authority_continuity = dpos_b10_supply_vesting_local
+            || dpos_b10_owner_local
             || dpos_b10_local
             || dpos_b08_local
             || dpos_b07_local
@@ -262,6 +266,8 @@ impl NetworkDescriptor {
                         cec_core::pndr_s28_capacity::NamS12Local::identity()
                     } else if nam_s10 {
                         cec_core::pndr_s28_capacity::NamS10Local::identity()
+                    } else if dpos_b10_supply_vesting_local {
+                        cec_core::pndr_dpos_b10_p3_binding::profile()
                     } else if dpos_b10_owner_local {
                         cec_core::pndr_dpos_b10_p2_binding::profile()
                     } else if dpos_b10_local {
@@ -558,6 +564,7 @@ impl NetworkDescriptor {
             dpos_b08_local,
             dpos_b10_local,
             dpos_b10_owner_local,
+            dpos_b10_supply_vesting_local,
             dpos_b06_local,
             dpos_b04_local,
             genesis: Arc::new(genesis.clone()),
@@ -769,8 +776,15 @@ impl NetworkDescriptor {
     pub fn dpos_b10_owner_local(&self) -> bool {
         self.dpos_b10_owner_local
     }
+    /// Exact current encrypted owner caller, shared by P2 and P3 only.
+    pub fn dpos_b10_owner_caller(&self) -> bool {
+        self.dpos_b10_owner_local || self.dpos_b10_supply_vesting_local
+    }
+    pub fn dpos_b10_supply_vesting_local(&self) -> bool {
+        self.dpos_b10_supply_vesting_local
+    }
     pub fn admission_deadlines_enabled(&self) -> bool {
-        self.dpos_b10_local || self.dpos_b10_owner_local
+        self.dpos_b10_local || self.dpos_b10_owner_local || self.dpos_b10_supply_vesting_local
     }
     pub fn dpos_b08_local(&self) -> bool {
         self.dpos_b08_local
@@ -844,8 +858,18 @@ impl NetworkDescriptor {
             AdmissionPolicy::ThroughHeight(_)
                 if self.admission_deadlines_enabled()
                     && (matches!(candidate.body.kind, Kind::Transfer | Kind::DposAdmin { .. })
-                        || (self.dpos_b10_owner_local()
-                            && matches!(candidate.body.kind, Kind::DposClaim { .. }))) => {}
+                        || ((self.dpos_b10_owner_local()
+                            || self.dpos_b10_supply_vesting_local())
+                            && matches!(candidate.body.kind, Kind::DposClaim { .. }))
+                        || (self.dpos_b10_supply_vesting_local()
+                            && matches!(
+                                candidate.body.kind,
+                                Kind::Register { .. }
+                                    | Kind::Mint { .. }
+                                    | Kind::Burn { .. }
+                                    | Kind::Rotate { .. }
+                                    | Kind::Vesting { .. }
+                            ))) => {}
             _ => return Err(LedgerError::UnsupportedKind),
         }
         // Automatic issuance never acquires a finite owner-admission policy.
@@ -989,7 +1013,7 @@ impl NetworkDescriptor {
         if matches!(
             candidate.body.kind,
             cec_nam::operation::Kind::Vesting { .. }
-        ) && !self.dpos_b08_local()
+        ) && !(self.dpos_b08_local() || self.dpos_b10_supply_vesting_local())
         {
             return Err(LedgerError::UnsupportedKind);
         }
@@ -1004,6 +1028,18 @@ impl NetworkDescriptor {
                         | cec_nam::operation::Kind::Mint { .. }
                         | cec_nam::operation::Kind::Burn { .. }
                         | cec_nam::operation::Kind::Swap { .. }
+                )
+            } else if self.dpos_b10_supply_vesting_local() {
+                matches!(
+                    candidate.body.kind,
+                    Kind::Transfer
+                        | Kind::DposAdmin { .. }
+                        | Kind::DposClaim { .. }
+                        | Kind::Register { .. }
+                        | Kind::Mint { .. }
+                        | Kind::Burn { .. }
+                        | Kind::Rotate { .. }
+                        | Kind::Vesting { .. }
                 )
             } else if self.dpos_b10_owner_local() {
                 matches!(

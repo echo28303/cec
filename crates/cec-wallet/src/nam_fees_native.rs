@@ -427,6 +427,7 @@ impl Run {
         let keys = self.supply_keys()?;
         let request = match stage {
             "g" => api::SupplyRequest::Register {
+                admission: crate::WalletAdmissionPolicy::NoExpiration,
                 asset_hex: "03".repeat(32),
                 precision: 0,
                 policy: api::SupplyPolicy::LifetimeCap { cap: 100 },
@@ -434,6 +435,7 @@ impl Run {
                 fee: 1,
             },
             "i" => api::SupplyRequest::Mint {
+                admission: crate::WalletAdmissionPolicy::NoExpiration,
                 asset_hex: if self.s12_journey() { "02" } else { "03" }.repeat(32),
                 legs: vec![api::PaymentLeg {
                     root_hex: self.card(1, false)?.0,

@@ -10292,7 +10292,9 @@ pub(crate) mod tests {
             amount: 7,
         };
         let mut approval = SupplyApproval {
+            format_version: 1,
             request: SupplyRequest::Mint {
+                admission: crate::WalletAdmissionPolicy::NoExpiration,
                 asset_hex: payment.asset_hex.clone(),
                 legs: vec![payment.clone()],
                 fee: 0,
@@ -10324,6 +10326,7 @@ pub(crate) mod tests {
         };
         if rotation {
             approval.request = SupplyRequest::Rotate {
+                admission: crate::WalletAdmissionPolicy::NoExpiration,
                 asset_hex: "03".repeat(32),
                 new_issuer_hex: hex::encode(
                     ed25519_dalek::SigningKey::from_bytes(&[2; 32])

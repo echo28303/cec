@@ -722,3 +722,15 @@ CEC funding. Required owner policy and exact command survive encrypted plan v3,
 proof, UNKNOWN/reopen, lookup and same-original continuation. Marker validation
 checks current claim eligibility without applying the owner transition. P1's
 selector remains Transfer/admin only; public/default activation remains gated.
+
+## B10-P3 signed supply admission
+
+The [P3 supply/vesting admission contract](dpos-b10-supply-vesting-admission.md)
+adds explicit current owner policy to maintained Register/Mint/Burn/issuer Rotate
+requests, exact consent, encrypted originals and genuine proofs/signatures under
+its distinct inactive local profile. A native marker grants an attempt; it changes
+no supply, registry issuer/nonce, fee or note and freezes no later authority.
+Existing token policies, issuer-held burn and independent CEC fee rules above remain.
+
+P3 remains PARTIAL at its retained F25/F26 authority boundary; see its linked note
+for the exact demonstrated scope and corrected-fixture NOT_RUN limitation.

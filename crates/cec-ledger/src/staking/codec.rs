@@ -3188,6 +3188,34 @@ mod admission_codec_tests {
     }
 
     #[test]
+    fn b10_p3_permission_capacity_does_not_widen_p1_p2() {
+        let rows = (1u8..=8).map(|i| ([i; 32], u64::from(i))).collect();
+        let mut bytes = Vec::new();
+        encode_admission_permissions(
+            &mut bytes,
+            &rows,
+            cec_core::pndr_dpos_b10_p3_binding::MAX_ADMISSION_MARKERS,
+        )
+        .unwrap();
+        let mut reader = Reader { b: &bytes, pos: 0 };
+        assert_eq!(
+            read_admission_permissions(
+                &mut reader,
+                cec_core::pndr_dpos_b10_p3_binding::MAX_ADMISSION_MARKERS
+            )
+            .unwrap(),
+            rows
+        );
+        for limit in [
+            cec_core::pndr_dpos_b10_binding::MAX_ADMISSION_MARKERS,
+            cec_core::pndr_dpos_b10_p2_binding::MAX_ADMISSION_MARKERS,
+        ] {
+            assert!(encode_admission_permissions(&mut Vec::new(), &rows, limit).is_err());
+            assert!(read_admission_permissions(&mut Reader { b: &bytes, pos: 0 }, limit).is_err());
+        }
+    }
+
+    #[test]
     fn b10_permission_rows_are_bounded_canonical_and_complete() {
         let rows = BTreeMap::from([([1; 32], 2), ([2; 32], 5)]);
         let mut bytes = Vec::new();

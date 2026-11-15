@@ -543,6 +543,18 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 return Err(LedgerError::Spent);
             }
             let payment = self.validate_candidate_inner(crypto, raw)?;
+            if let cec_nam::operation::Kind::Vesting { statement } = &candidate.body.kind {
+                // A marker never executes the financial fold. Validate the real
+                // current locked right here, including native proposal/Finalize.
+                // This read cannot consume the source or append the output.
+                let statement =
+                    cec_nam::vesting::Statement::decode(statement).map_err(LedgerError::Nam)?;
+                self.view
+                    .staking()
+                    .ok_or(LedgerError::UnsupportedKind)?
+                    .check_vesting(&statement, height)
+                    .map_err(LedgerError::Staking)?;
+            }
             if self.native.is_some()
                 && let Some(claim) = payment.nam().and_then(|p| p.dpos_claim())
             {
@@ -849,6 +861,56 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             input.update(entry);
             let checked = check(self, i, entry)?;
             if let Some(payment) = &checked.admission {
+                // Immutable proof evidence does not freeze economic authority.
+                // Read the actual ordered state after earlier financial entries;
+                // earlier markers have changed only the permission map. Never
+                // apply a candidate to a hidden copy to test eligibility.
+                let candidate = payment
+                    .nam_candidate()
+                    .ok_or(LedgerError::UnsupportedKind)?;
+                if let Some(registry) = effects.registry.as_ref() {
+                    registry.check(candidate).map_err(LedgerError::Nam)?;
+                } else {
+                    self.view
+                        .registry()?
+                        .check(candidate)
+                        .map_err(LedgerError::Nam)?;
+                }
+                if !self.unspent(payment)? || payment.nullifiers().iter().any(|nf| nfs.contains(nf))
+                {
+                    return Err(LedgerError::Spent);
+                }
+                // Outputs in a marker remain unappended, but must still be
+                // eligible against committed state and earlier real payments.
+                for commitment in payment.commitments() {
+                    if cms.contains(commitment) || self.view.commitment_exists(commitment)? {
+                        return Err(LedgerError::Spent);
+                    }
+                }
+                let staking = effects
+                    .staking
+                    .as_ref()
+                    .ok_or(LedgerError::UnsupportedKind)?;
+                if let cec_nam::operation::Kind::Vesting { statement } = &candidate.body.kind {
+                    let statement =
+                        cec_nam::vesting::Statement::decode(statement).map_err(LedgerError::Nam)?;
+                    staking
+                        .check_vesting(&statement, height)
+                        .map_err(LedgerError::Staking)?;
+                }
+                if matches!(
+                    candidate.body.kind,
+                    cec_nam::operation::Kind::DposAdmin { .. }
+                ) {
+                    staking
+                        .check_live_control(candidate, self.descriptor.retirement_context(staking))
+                        .map_err(LedgerError::Staking)?;
+                }
+                if let Some(claim) = payment.nam().and_then(|p| p.dpos_claim()) {
+                    staking
+                        .check(claim.statement())
+                        .map_err(LedgerError::Staking)?;
+                }
                 admission_count = admission_count
                     .checked_add(1)
                     .ok_or(LedgerError::Arithmetic)?;

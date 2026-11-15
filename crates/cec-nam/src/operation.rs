@@ -148,7 +148,14 @@ impl Body {
             if height == 0
                 || !matches!(
                     self.kind,
-                    Kind::Transfer | Kind::DposAdmin { .. } | Kind::DposClaim { .. }
+                    Kind::Transfer
+                        | Kind::DposAdmin { .. }
+                        | Kind::DposClaim { .. }
+                        | Kind::Register { .. }
+                        | Kind::Mint { .. }
+                        | Kind::Burn { .. }
+                        | Kind::Rotate { .. }
+                        | Kind::Vesting { .. }
                 )
             {
                 return Err(Reject::Shape);
@@ -769,7 +776,7 @@ mod tests {
         assert!(Candidate::decode(&absent).is_err());
     }
     #[test]
-    fn admission_policy_finite_only_transfer_and_dpos_owner() {
+    fn admission_policy_finite_excludes_unselected_families() {
         let mut c = transfer();
         c.body.admission = AdmissionPolicy::ThroughHeight(9);
         assert_eq!(c.body.validate(), Ok(()));
@@ -778,34 +785,11 @@ mod tests {
                 target: [1; 32],
                 exclusion: [2; 32],
             },
-            Kind::Register {
-                asset: [1; 32],
-                precision: 0,
-                policy: supply::SupplyPolicy::LifetimeCap(1),
-                issuer: [2; 32],
-                nonce: 0,
-            },
-            Kind::Mint {
-                asset: [1; 32],
-                amount: 1,
-                nonce: 1,
-            },
-            Kind::Burn {
-                asset: [1; 32],
-                amount: 1,
-                nonce: 1,
-            },
-            Kind::Rotate {
-                asset: [1; 32],
-                new_issuer: [2; 32],
-                nonce: 1,
-            },
             Kind::NativeReward {
                 eligible_index: 0,
                 amount: 1,
             },
             Kind::Swap { statement: vec![] },
-            Kind::Vesting { statement: vec![] },
         ] {
             c.body.kind = kind;
             // The policy guard must refuse before unrelated statement decoding.
@@ -967,6 +951,154 @@ mod tests {
         bad = c.clone();
         bad.proof = vec![1; MAX_PROOF + 1];
         assert!(bad.encode().is_err());
+    }
+    #[test]
+    fn supply_current_policies_bind_real_authorities() {
+        let issuer = SigningKey::from_bytes(&[7; 32]);
+        let admission_key = SigningKey::from_bytes(&[8; 32]);
+        let new_issuer = SigningKey::from_bytes(&[9; 32]);
+        for policy in [
+            supply::SupplyPolicy::LifetimeCap(1000),
+            supply::SupplyPolicy::IssuerManaged,
+        ] {
+            let record = supply::TokenRecord {
+                asset: [1; 32],
+                precision: 8,
+                issuer: issuer.verifying_key().to_bytes(),
+                policy,
+                lifetime_issued: 100,
+                burned: 50,
+                authority_nonce: 3,
+            };
+            for kind in [
+                Kind::Register {
+                    asset: record.asset,
+                    precision: record.precision,
+                    policy,
+                    issuer: record.issuer,
+                    nonce: 0,
+                },
+                Kind::Mint {
+                    asset: record.asset,
+                    amount: 10,
+                    nonce: 4,
+                },
+                Kind::Burn {
+                    asset: record.asset,
+                    amount: 10,
+                    nonce: 4,
+                },
+                Kind::Rotate {
+                    asset: record.asset,
+                    new_issuer: new_issuer.verifying_key().to_bytes(),
+                    nonce: 4,
+                },
+            ] {
+                let registration = matches!(kind, Kind::Register { .. });
+                let control = matches!(kind, Kind::Register { .. } | Kind::Rotate { .. });
+                let check = |c: &Candidate| {
+                    if registration {
+                        c.check_registration(&ctx(), admission_key.verifying_key().to_bytes())
+                    } else {
+                        c.check_token_authority(&ctx(), &record)
+                    }
+                };
+                for admission in [
+                    AdmissionPolicy::NoExpiration,
+                    AdmissionPolicy::ThroughHeight(9),
+                ] {
+                    // Monetary proof verification is covered by the monetary owner;
+                    // this test isolates real signature authorization, including
+                    // fee-free controls that have no note proof at all.
+                    let mut c = Candidate {
+                        body: Body {
+                            admission,
+                            context: ctx(),
+                            root: if control { f(0) } else { f(2) },
+                            nullifiers: if matches!(kind, Kind::Burn { .. }) {
+                                vec![f(3)]
+                            } else {
+                                vec![]
+                            },
+                            outputs: if control { vec![] } else { vec![f(4)] },
+                            fee: 0,
+                            kind: kind.clone(),
+                        },
+                        proof: if control { vec![] } else { vec![1] },
+                        signature: None,
+                    };
+                    let signer = if registration {
+                        &admission_key
+                    } else {
+                        &issuer
+                    };
+                    c.signature = Some(signer.sign(&c.authorization_message().unwrap()).to_bytes());
+                    assert_eq!(check(&c), Ok(()));
+                    round(&c);
+                    let policy_offset = 4
+                        + 1
+                        + 128
+                        + 32
+                        + 1
+                        + 32 * c.body.nullifiers.len()
+                        + 1
+                        + 32 * c.body.outputs.len()
+                        + 8;
+                    let policy_width = if admission == AdmissionPolicy::NoExpiration {
+                        1
+                    } else {
+                        9
+                    };
+                    let bytes = c.encode().unwrap();
+                    let mut missing = bytes.clone();
+                    missing.drain(policy_offset..policy_offset + policy_width);
+                    assert!(Candidate::decode(&missing).is_err());
+                    let mut unknown = bytes.clone();
+                    unknown[policy_offset] = 255;
+                    assert!(Candidate::decode(&unknown).is_err());
+                    let mut extended = bytes.clone();
+                    extended.insert(policy_offset + policy_width, 1);
+                    assert!(Candidate::decode(&extended).is_err());
+                    let id = c.identity().unwrap();
+                    for changed_policy in [
+                        AdmissionPolicy::HistoricalNam2,
+                        AdmissionPolicy::NoExpiration,
+                        AdmissionPolicy::ThroughHeight(8),
+                        AdmissionPolicy::ThroughHeight(10),
+                        AdmissionPolicy::ThroughHeight(u64::MAX),
+                    ] {
+                        if changed_policy == admission {
+                            continue;
+                        }
+                        let mut changed = c.clone();
+                        changed.body.admission = changed_policy;
+                        assert_ne!(changed.identity().unwrap(), id);
+                        assert_eq!(check(&changed), Err(Reject::Authorization));
+                    }
+                    let mut wrong = c.clone();
+                    wrong.signature = Some(
+                        new_issuer
+                            .sign(&wrong.authorization_message().unwrap())
+                            .to_bytes(),
+                    );
+                    assert_eq!(check(&wrong), Err(Reject::Authorization));
+                    if registration {
+                        wrong.signature = Some(
+                            issuer
+                                .sign(&wrong.authorization_message().unwrap())
+                                .to_bytes(),
+                        );
+                        assert_eq!(check(&wrong), Err(Reject::Authorization));
+                    }
+                    let mut crossed = c.clone();
+                    crossed.body.context.genesis[0] ^= 1;
+                    assert_eq!(check(&crossed), Err(Reject::Context));
+                    let mut zero = c.clone();
+                    zero.body.admission = AdmissionPolicy::ThroughHeight(0);
+                    assert_eq!(zero.encode(), Err(Reject::Shape));
+                }
+            }
+        }
     }
     #[test]
     fn real_issuer_signature_and_modified_message_refusals() {

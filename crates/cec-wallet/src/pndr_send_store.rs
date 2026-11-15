@@ -129,7 +129,10 @@ impl SendRequestData {
             Ok(h.finalize().into())
         } else if let Some(supply) = &self.supply {
             let mut h = Sha256::new();
-            h.update(b"CEC-NAM-SUPPLY-INTENT-v1");
+            if !supply.valid() || supply.delivery.admission != self.admission {
+                return Err(WalletError::Artifact);
+            }
+            h.update(b"CEC-NAM-SUPPLY-INTENT-v2");
             h.update(payment);
             h.update(serde_json::to_vec(supply).map_err(|_| WalletError::Artifact)?);
             Ok(h.finalize().into())
@@ -527,7 +530,10 @@ impl WalletStore {
         receipt_limit: u64,
     ) -> Result<IntentData> {
         self.pndr_check_swap_workflow(request)?;
-        if request.supply.as_ref().is_some_and(|s| !s.valid())
+        if request
+            .supply
+            .as_ref()
+            .is_some_and(|s| !s.valid() || s.delivery.admission != request.admission)
             || request.contribution.as_ref().is_some_and(|s| !s.valid())
             || (request.supply.is_some() && request.contribution.is_some())
             || (request.swap.is_some()

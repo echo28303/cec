@@ -1188,7 +1188,8 @@ impl CompletedReplay {
         let descriptor = self.ledger.network_descriptor();
         ((descriptor.dpos_b06_local()
             || descriptor.dpos_b04_local()
-            || descriptor.dpos_b10_owner_local())
+            || descriptor.dpos_b10_owner_local()
+            || descriptor.dpos_b10_supply_vesting_local())
             && descriptor.network_admission_allowed())
         .then(|| self.prefix.clone())
     }

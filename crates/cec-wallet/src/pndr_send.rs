@@ -646,14 +646,12 @@ impl PndrProofIntent {
         }
         let fee = self.fee;
         let admission = crate::wallet_admission(self.admission);
-        if self
-            .supply
+        if self.supply.as_ref().is_some_and(|a| {
+            !a.valid() || a.request.fee() != fee || a.delivery.admission != self.admission
+        }) || self
+            .contribution
             .as_ref()
-            .is_some_and(|a| !a.valid() || a.request.fee() != fee)
-            || self
-                .contribution
-                .as_ref()
-                .is_some_and(|a| !a.valid() || a.request.fee != fee)
+            .is_some_and(|a| !a.valid() || a.request.fee != fee)
             || (self.supply.is_some() && self.contribution.is_some())
         {
             return Err(WalletError::Request);
@@ -1429,6 +1427,9 @@ impl WalletV2 {
     ) -> Result<PndrBegin> {
         self.pndr_context(view)?;
         let supply = operation.supply().cloned();
+        if supply.as_ref().is_some_and(|s| !s.valid()) {
+            return Err(WalletError::Artifact);
+        }
         let contribution = operation.contribution().cloned();
         let command = operation.native_command;
         let kind = match (&supply, &contribution) {

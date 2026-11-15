@@ -1396,3 +1396,28 @@ reports and audit coverage remain retained. **1 backend + 4 testnet outcomes
 remain**; full B10 is incomplete. D04, final public D05 and D07 remain OPEN.
 Stop after separate P2 topic publication and handback, before P3, public-profile
 qualification, T01-T04, new fee policy or activation.
+
+
+### 2026-11-15 UTC — B10-P3 supply/vesting implementation, retained F+1 refusal
+
+**B10-P3 PARTIAL at the supply/vesting admission-continuity scope.** The
+[maintained contract and retained boundary](dpos-b10-supply-vesting-admission.md)
+join Register/Mint/Burn/issuer Rotate/Vesting to explicit policy, actual consent,
+encrypted originals, genuine authorization/proofs, dry native markers and the
+existing collector/writer. All five kinds and a direct NoExpiration Register
+settled once; ordinary four-writer reconciliation and production replay agree
+at F25. Expired eligible controls, exact Mint partial/late/reopen continuity,
+issuer/cap/fee conservation and zero-issuance vesting passed their actual checks.
+
+The retained signed H26 used H24's next roster instead of the epoch update
+required at H27. Normal Rust follow-on authority verification correctly refuses.
+The fresh fixture is corrected, but its full integration remains NOT_RUN; no
+signed header, original proof, custody or financial effect was replaced. Original
+failures remain preserved. P3 is not PASS and no larger qualification is claimed.
+A separately authorized fresh selection is required to resolve that immutable
+signing boundary. Stop after this scoped source/support publication and handback.
+
+**1 backend + 4 testnet outcomes remain**; full B10 is incomplete. D04, final public
+D05 and D07 remain OPEN. B09 stays closed under Choice1. Original audit records,
+P1/P2/B08 reports and their narrower evidence are retained; no P4, swaps execution,
+T01-T04, main merge, release or activation is selected.

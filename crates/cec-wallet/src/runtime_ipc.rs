@@ -2499,6 +2499,7 @@ mod tests {
                 Command::Supply {
                     command_id: "02".repeat(16),
                     request: SupplyRequest::Burn {
+                        admission: crate::WalletAdmissionPolicy::NoExpiration,
                         asset_hex: "aa".repeat(32),
                         amount: 1,
                         fee: 1,

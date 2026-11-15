@@ -5,7 +5,7 @@ use crate::{
     dpos::gadget::Config,
     genesis_partition::{AllocationKey, Locked, TRILLION},
     note::{self, FieldBytes, Opening},
-    operation::{Body, Candidate, Context, Kind},
+    operation::{AdmissionPolicy, Body, Candidate, Context, Kind},
 };
 use ff::Field;
 use halo2_proofs::{
@@ -272,10 +272,13 @@ impl Artifacts {
         static CACHE: OnceLock<Result<Arc<Artifacts>>> = OnceLock::new();
         CACHE.get_or_init(|| Self::derive().map(Arc::new)).clone()
     }
+    /// Select the owner admission terms before proving; historical callers must
+    /// explicitly select HistoricalNam2 rather than inheriting an absent policy.
     pub fn deliver(
         &self,
         context: &Context,
         root: FieldBytes,
+        admission: AdmissionPolicy,
         statement: Statement,
         secret: FieldBytes,
         opening: &Opening,
@@ -289,7 +292,7 @@ impl Artifacts {
             return Err(Reject::Authorization);
         }
         let body = Body {
-            admission: crate::operation::AdmissionPolicy::HistoricalNam2,
+            admission,
             context: context.clone(),
             root,
             nullifiers: vec![],
@@ -404,6 +407,7 @@ mod tests {
             .deliver(
                 &context,
                 FieldBytes::from_field(Fp::ONE),
+                AdmissionPolicy::ThroughHeight(101),
                 statement.clone(),
                 secret,
                 &output,
@@ -412,6 +416,54 @@ mod tests {
         a.verify(&c.body, &c.proof).unwrap();
         let bytes = c.encode().unwrap();
         assert!(Candidate::decode(&bytes).unwrap() == c);
+        let policy_offset = 4 + 1 + 128 + 32 + 1 + 1 + 32 + 8;
+        let mut missing = bytes.clone();
+        missing.drain(policy_offset..policy_offset + 9);
+        assert!(Candidate::decode(&missing).is_err());
+        let mut unknown = bytes.clone();
+        unknown[policy_offset] = 255;
+        assert!(Candidate::decode(&unknown).is_err());
+        let mut extended = bytes.clone();
+        extended.insert(policy_offset + 9, 1);
+        assert!(Candidate::decode(&extended).is_err());
+        let original_id = c.identity().unwrap();
+        for admission in [
+            AdmissionPolicy::HistoricalNam2,
+            AdmissionPolicy::NoExpiration,
+            AdmissionPolicy::ThroughHeight(100),
+            AdmissionPolicy::ThroughHeight(102),
+            AdmissionPolicy::ThroughHeight(u64::MAX),
+        ] {
+            let mut changed = c.clone();
+            changed.body.admission = admission;
+            // Recomputed public identity cannot repair the original owner proof.
+            assert_ne!(changed.identity().unwrap(), original_id);
+            assert_eq!(a.verify(&changed.body, &changed.proof), Err(Reject::Proof));
+        }
+        let explicit = a
+            .deliver(
+                &context,
+                c.body.root,
+                AdmissionPolicy::NoExpiration,
+                statement.clone(),
+                secret,
+                &output,
+            )
+            .unwrap();
+        a.verify(&explicit.body, &explicit.proof).unwrap();
+        assert_eq!(explicit.body.admission, AdmissionPolicy::NoExpiration);
+        assert!(Candidate::decode(&explicit.encode().unwrap()).unwrap() == explicit);
+        assert!(matches!(
+            a.deliver(
+                &context,
+                c.body.root,
+                AdmissionPolicy::ThroughHeight(0),
+                statement.clone(),
+                secret,
+                &output,
+            ),
+            Err(Reject::Shape)
+        ));
         for change in 0..9 {
             let mut b = c.body.clone();
             let mut s = statement.clone();
@@ -443,6 +495,7 @@ mod tests {
             a.deliver(
                 &context,
                 c.body.root,
+                AdmissionPolicy::HistoricalNam2,
                 statement,
                 FieldBytes::from_field(Fp::from(9)),
                 &output

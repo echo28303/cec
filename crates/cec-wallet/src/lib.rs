@@ -12,6 +12,24 @@ pub mod cli;
     feature = "local-fault-tests"
 ))]
 mod dpos_b10_p2_tests;
+#[cfg(all(
+    test,
+    feature = "pndr-local-network-candidate",
+    feature = "local-fault-tests"
+))]
+mod dpos_b10_p3_caller;
+#[cfg(all(
+    test,
+    feature = "pndr-local-network-candidate",
+    feature = "local-fault-tests"
+))]
+mod dpos_b10_p3_guard_tests;
+#[cfg(all(
+    test,
+    feature = "pndr-local-network-candidate",
+    feature = "local-fault-tests"
+))]
+mod dpos_b10_p3_tests;
 #[cfg(feature = "pndr-local-network-candidate")]
 pub mod dpos_genesis;
 #[cfg(feature = "pndr-local-network-candidate")]
@@ -442,7 +460,16 @@ pub(crate) fn check_wallet_admission(
             && !matches!(
                 kind,
                 cec_nam::operation::Kind::Transfer | cec_nam::operation::Kind::DposAdmin { .. }
-            ))
+            )
+            && !(descriptor.dpos_b10_supply_vesting_local()
+                && matches!(
+                    kind,
+                    cec_nam::operation::Kind::Register { .. }
+                        | cec_nam::operation::Kind::Mint { .. }
+                        | cec_nam::operation::Kind::Burn { .. }
+                        | cec_nam::operation::Kind::Rotate { .. }
+                        | cec_nam::operation::Kind::Vesting { .. }
+                )))
     {
         return Err(WalletError::Request);
     }
