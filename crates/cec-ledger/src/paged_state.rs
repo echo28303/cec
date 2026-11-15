@@ -491,7 +491,7 @@ pub struct PreparedPagedCheckpoint {
     entries: Arc<Vec<Vec<u8>>>,
     payments: Arc<Vec<VerifiedPayment>>,
     next: PagedStateDescriptor,
-    staking: Option<crate::staking::State>,
+    staking: Option<Arc<crate::staking::State>>,
     native_authenticated: bool,
     validator_update: Option<Vec<crate::staking::Power>>,
     commitments: Arc<Vec<Id>>,
@@ -504,7 +504,7 @@ impl PreparedPagedCheckpoint {
         &self.fee_rates
     }
     pub fn staking(&self) -> Option<&crate::staking::State> {
-        self.staking.as_ref()
+        self.staking.as_deref()
     }
     pub fn native_authenticated(&self) -> bool {
         self.native_authenticated
@@ -569,7 +569,7 @@ pub struct PagedLedger {
     directory: PathBuf,
     descriptor: Arc<NetworkDescriptor>,
     head: PagedStateDescriptor,
-    staking: Option<crate::staking::State>,
+    staking: Option<Arc<crate::staking::State>>,
     evidence_verifier: Option<Arc<crate::evidence_verifier::EvidenceVerifier>>,
     stores: Vec<PageStore>,
     work: PagedLedgerWork,
@@ -865,7 +865,7 @@ impl PagedLedger {
                 directory: directory.to_path_buf(),
                 descriptor: Arc::new(ledger.descriptor().clone()),
                 head,
-                staking: ledger.staking().cloned(),
+                staking: ledger.state.staking.clone(),
                 evidence_verifier: ledger.evidence_verifier.clone(),
                 stores,
                 work: PagedLedgerWork::default(),
@@ -1006,7 +1006,7 @@ impl PagedLedger {
             {
                 return corrupt();
             }
-            Some(state)
+            Some(Arc::new(state))
         } else {
             None
         };
@@ -1023,7 +1023,7 @@ impl PagedLedger {
         )?;
         canonical = crate::staking_hash(
             canonical,
-            staking.as_ref(),
+            staking.as_deref(),
             head.block_context,
             head.native_context,
         )?;
@@ -1172,17 +1172,19 @@ impl PagedLedger {
         {
             return corrupt();
         }
-        self.staking
-            .as_mut()
-            .ok_or(LedgerError::PublicStateCorrupt)?
-            .arm_operational_extension(extension)
-            .map_err(LedgerError::Staking)
+        Arc::make_mut(
+            self.staking
+                .as_mut()
+                .ok_or(LedgerError::PublicStateCorrupt)?,
+        )
+        .arm_operational_extension(extension)
+        .map_err(LedgerError::Staking)
     }
     pub fn staking(&self) -> Option<&crate::staking::State> {
-        self.staking.as_ref()
+        self.staking.as_deref()
     }
     pub fn cec_roster_at(&self, height: u64) -> Result<cec_core::certificate::Roster> {
-        crate::cec_roster(&self.descriptor, self.staking.as_ref(), height)
+        crate::cec_roster(&self.descriptor, self.staking.as_deref(), height)
     }
 
     pub fn registry(&self) -> Result<cec_nam::registry::Registry> {
@@ -1261,13 +1263,17 @@ impl PagedLedger {
         entries: &[Vec<u8>],
     ) -> Result<PreparedPagedCheckpoint> {
         let base = self.head.summary;
-        let effects = evaluation.effects;
+        let mut effects = evaluation.effects;
         let mut next = self.head.clone();
-        let staking = effects.staking.clone().or_else(|| self.staking.clone());
+        let staking = effects
+            .staking
+            .take()
+            .map(Arc::new)
+            .or_else(|| self.staking.clone());
         // The prepared state is unchanged between its canonical bytes and hash.
         // Reuse one checked encoding, as memory materialization does.
         let checked_staking = staking
-            .as_ref()
+            .as_deref()
             .map(crate::staking::State::encode_with_hash)
             .transpose()
             .map_err(LedgerError::Staking)?;
@@ -1637,8 +1643,8 @@ impl PagedLedger {
     }
 }
 impl StateView for PagedLedger {
-    fn staking(&self) -> Option<crate::staking::State> {
-        self.staking.clone()
+    fn staking(&self) -> Option<&crate::staking::State> {
+        self.staking.as_deref()
     }
 
     fn registry(&mut self) -> Result<cec_nam::registry::Registry> {

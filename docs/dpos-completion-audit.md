@@ -1574,3 +1574,21 @@ changed. Original P7, feasibility and G1 findings/coverage remain untouched.
 signing continuity remain required. D04, final public D05 and D07 remain OPEN;
 B09 remains accepted Choice 1 observation-only. No implementation, run, prefix
 pruning, main merge, qualification, release or activation follows automatically.
+
+### 2026-11-15 UTC — actual Path A adoption and launched A1 implementation
+
+The owner adopted the complete R1 draft section at source
+`25a1737e1cb881ab2deb426aa94eab0d44b22631` and launched the concrete A1 work
+order. **Path A APPROVED; A1 IN_PROGRESS, not PASS.** The
+[retained-history implementation note](dpos-b10-retained-history-segment.md)
+records the actual decision, narrower resource-conditioned lifetime acceptance,
+code completed so far, checks and outstanding canonical/native/durable joins.
+R1's architecture hold is superseded for A1; original failures and the draft
+section remain historical. No financial primary has been created or invoked.
+
+P7 remains PARTIAL; 1 backend + 4 testnet outcomes remain. D04, final public D05
+and D07 remain OPEN; B09 remains Choice 1. Independent validity/current trust,
+same-original duties, exact economics and private exclusions remain required.
+Path B, prefix deletion, old-context changes, main synchronization, T01–T04,
+release and activation remain unselected. Implementation dependency tests are
+not the selected segment, native payout or interrupted-custody completion proof.

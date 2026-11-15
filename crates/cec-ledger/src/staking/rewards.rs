@@ -14,6 +14,7 @@ pub fn commission_core_profile() -> Id {
             &[
                 &cec_nam::dpos::Artifacts::profile(),
                 include_bytes!("rewards.rs"),
+                include_bytes!("retained_history.rs"),
                 include_bytes!("mod.rs"),
                 include_bytes!("registry.rs"),
                 include_bytes!("scheduler.rs"),
@@ -428,34 +429,11 @@ impl State {
         if from > through {
             return Err(Reject::Context);
         }
-        let mut origin = Vec::new();
-        for (h, b) in self.blocks.range(self.config.initial_height..=through) {
-            origin.extend(h.to_le_bytes());
-            if *h < through || !after_reward {
-                origin.extend(b.block);
-            }
-            origin.extend(b.reward_atoms.to_le_bytes());
-            origin.extend(b.fee_atoms.to_le_bytes());
-            origin.extend(b.authority);
-            origin.push(u8::from(b.allocations.contains_key(&pool)));
-            if let Some(a) = b.allocations.get(&pool) {
-                origin.extend(a.allocation_atoms.to_le_bytes());
-                for u in [
-                    a.quote_backing,
-                    a.quote_supply,
-                    a.reserve_before,
-                    a.commission,
-                    a.minted,
-                    a.cost,
-                ] {
-                    origin.extend(u.encode());
-                }
-                origin.extend(a.rate_carry.to_le_bytes());
-            } else {
-                origin.extend(0u64.to_le_bytes());
-            }
-        }
-        Ok(digest(
+        let mut cursor = retained_history::PrefixCursor::new(
+            self.blocks.range(self.config.initial_height..=through),
+            pool,
+            through,
+            retained_history::PrefixKind::Credit { after_reward },
             b"CEC/DPoS/commission-credit/v3",
             &[
                 &self.binding,
@@ -469,9 +447,11 @@ impl State {
                 &units.encode(),
                 &[u8::from(after_reward)],
                 &reserve_predecessor.to_le_bytes(),
-                &origin,
             ],
-        ))
+            0,
+        );
+        while !cursor.step(retained_history::PREFIX_STEP_ROWS)? {}
+        cursor.finish()
     }
     pub(super) fn statement_credit(
         &self,

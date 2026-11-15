@@ -47,8 +47,7 @@ impl State {
             }
             if outputs.len() == 2 {
                 book.reserve_branches(
-                    self.economic_portions(&pending)?
-                        .len()
+                    self.economic_portion_count(&pending)?
                         .checked_mul(2)
                         .ok_or(Reject::Bounds)?,
                 )?;
@@ -558,7 +557,7 @@ impl State {
                         // independently accountable origins. Admit an optional
                         // split only if every origin share remains representable.
                         // Later debt never changes this original share partition.
-                        self.economic_portions(output)?;
+                        self.economic_portion_count(output)?;
                     }
                 }
             }

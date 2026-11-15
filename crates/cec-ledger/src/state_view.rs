@@ -30,7 +30,10 @@ pub struct StateSummary {
 /// Absence is authenticated by the selected complete index. Missing/corrupt
 /// pages return errors; implementations must never turn them into absent rows.
 pub trait StateView {
-    fn staking(&self) -> Option<crate::staking::State> {
+    /// Borrow the exact selected pre-state for read-only authorization and fee
+    /// checks. Only the mutable evaluation overlay clones it, once; a query
+    /// must not duplicate the retained history.
+    fn staking(&self) -> Option<&crate::staking::State> {
         None
     }
 
@@ -107,8 +110,8 @@ pub(crate) struct MemoryView<'a> {
     pub ledger: &'a Ledger,
 }
 impl StateView for MemoryView<'_> {
-    fn staking(&self) -> Option<crate::staking::State> {
-        self.ledger.staking().cloned()
+    fn staking(&self) -> Option<&crate::staking::State> {
+        self.ledger.staking()
     }
 
     fn registry(&mut self) -> Result<cec_nam::registry::Registry> {
@@ -310,7 +313,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             if !self.descriptor.dpos_enabled() || tag.effective_height > height {
                 return Err(cec_core::Error::InvalidCertificate);
             }
-            let state = state.as_ref().ok_or(cec_core::Error::InvalidCertificate)?;
+            let state = state.ok_or(cec_core::Error::InvalidCertificate)?;
             let roster = crate::cec_roster(self.descriptor, Some(state), tag.effective_height)
                 .map_err(|_| cec_core::Error::InvalidCertificate)?;
             if roster.authority_tag() != Some(tag) {
@@ -318,7 +321,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             }
             Ok(roster)
         };
-        let baseline = match crate::cec_roster(self.descriptor, state.as_ref(), height) {
+        let baseline = match crate::cec_roster(self.descriptor, state, height) {
             Ok(roster) => roster,
             Err(LedgerError::FinancialAuthorityUnavailable)
                 if self.descriptor.dpos_authority_continuity() =>
@@ -482,7 +485,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         ) {
             let staking = self.view.staking().ok_or(LedgerError::UnsupportedKind)?;
             staking
-                .check_live_control(&candidate, self.descriptor.retirement_context(&staking))
+                .check_live_control(&candidate, self.descriptor.retirement_context(staking))
                 .map_err(LedgerError::Staking)?;
         }
         if let Some(claim) = payment
@@ -822,7 +825,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             fee_digest: base.fee_digest,
             ..Overlay::default()
         };
-        effects.staking = self.view.staking();
+        effects.staking = self.view.staking().cloned();
         let native_authenticated = self.native.is_some();
         if self.continuity_proposal {
             effects
@@ -886,7 +889,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         let mut cms = BTreeSet::new();
         // One checkpoint framing item; fee holding lookup/write and current root
         // history/membership writes. These logical inputs are cache independent.
-        let mut resources = crate::fee_market::checkpoint_resources(self.view.staking().as_ref())?;
+        let mut resources = crate::fee_market::checkpoint_resources(self.view.staking())?;
         let mut fee_rates = Vec::new();
         let mut offered = 0u128;
         let mut input = Sha256::new();
@@ -1334,7 +1337,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             } else {
                 None
             };
-            if let Some(staking) = effects.staking.as_ref().or(inherited.as_ref()) {
+            if let Some(staking) = effects.staking.as_ref().or(inherited) {
                 if let Some(time) = self.block_context.time {
                     let seconds =
                         u64::try_from(time.seconds).map_err(|_| LedgerError::Arithmetic)?;

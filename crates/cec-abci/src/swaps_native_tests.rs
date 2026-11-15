@@ -125,8 +125,8 @@ struct ClockView<'a> {
     native: Option<Id>,
 }
 impl cec_ledger::state_view::StateView for ClockView<'_> {
-    fn staking(&self) -> Option<cec_ledger::staking::State> {
-        self.ledger.staking().cloned()
+    fn staking(&self) -> Option<&cec_ledger::staking::State> {
+        self.ledger.staking()
     }
     fn registry(&mut self) -> cec_ledger::Result<cec_nam::registry::Registry> {
         Ok(self.ledger.registry().clone())

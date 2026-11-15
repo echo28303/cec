@@ -733,7 +733,8 @@ impl CheckpointDelta {
 #[derive(Clone)]
 struct State {
     registry: cec_nam::registry::Registry,
-    staking: Option<staking::State>,
+    // Immutable selected snapshots share retained history; overlays own mutation.
+    staking: Option<Arc<staking::State>>,
     native_context: Option<Id>,
     height: u64,
     tree: CommitmentTree,
@@ -1037,7 +1038,7 @@ impl PreparedCheckpoint {
         &self.fee_rates
     }
     pub fn staking(&self) -> Option<&staking::State> {
-        self.next.staking.as_ref()
+        self.next.staking.as_deref()
     }
     pub fn staking_bytes(&self) -> Option<&[u8]> {
         self.staking_bytes.as_ref().map(|bytes| bytes.as_slice())
@@ -1255,7 +1256,9 @@ impl Ledger {
             registry: genesis.registry().clone(),
             staking: descriptor
                 .staking_config()
-                .map(|config| staking::State::initialize(&genesis, &trust.genesis, config))
+                .map(|config| {
+                    staking::State::initialize(&genesis, &trust.genesis, config).map(Arc::new)
+                })
                 .transpose()
                 .map_err(LedgerError::Staking)?,
             native_context: None,
@@ -1306,7 +1309,7 @@ impl Ledger {
         )?;
         state.hash = staking_hash(
             state.hash,
-            state.staking.as_ref(),
+            state.staking.as_deref(),
             state.block_context,
             None,
         )?;
@@ -1369,11 +1372,12 @@ impl Ledger {
         {
             return Err(LedgerError::PublicStateCorrupt);
         }
-        let staking = self
-            .state
-            .staking
-            .as_mut()
-            .ok_or(LedgerError::PublicStateCorrupt)?;
+        let staking = Arc::make_mut(
+            self.state
+                .staking
+                .as_mut()
+                .ok_or(LedgerError::PublicStateCorrupt)?,
+        );
         let before = staking.encode().map_err(LedgerError::Staking)?;
         staking
             .arm_operational_extension(extension)
@@ -1461,7 +1465,7 @@ impl Ledger {
         &self.state.fee_holdings
     }
     pub fn staking(&self) -> Option<&staking::State> {
-        self.state.staking.as_ref()
+        self.state.staking.as_deref()
     }
     pub fn financial_mapping_at(&self, height: u64) -> Result<Vec<(Id, Id)>> {
         let slots = self.descriptor().financial_pool_slots()?;
@@ -1962,10 +1966,10 @@ impl Ledger {
     ) -> Result<PreparedCheckpoint> {
         let height = evaluation.height;
         let view = state_view::MemoryView { ledger: self };
-        let effects = evaluation.effects;
+        let mut effects = evaluation.effects;
         let mut next = self.state.clone();
         next.height = height;
-        next.staking = effects.staking.clone().or_else(|| next.staking.clone());
+        next.staking = effects.staking.take().map(Arc::new).or(next.staking);
         next.native_context = evaluation.native_context.or(next.native_context);
         next.issued = effects
             .registry
@@ -2021,7 +2025,7 @@ impl Ledger {
         if evaluation.native_authenticated || next.staking.is_none() {
             let checked = next
                 .staking
-                .as_ref()
+                .as_deref()
                 .map(staking::State::encode_with_hash)
                 .transpose()
                 .map_err(LedgerError::Staking)?;

@@ -22,6 +22,7 @@ mod pr01;
 mod redelegation;
 mod registry;
 mod reserve;
+mod retained_history;
 mod retirement;
 mod rewards;
 mod rotation;

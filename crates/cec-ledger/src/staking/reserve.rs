@@ -222,31 +222,6 @@ impl State {
         Ok(())
     }
     pub(super) fn reserve_origin(&self, pool: Id, predecessor: u64, through: u64) -> Result<Id> {
-        let mut history = Vec::new();
-        for (h, b) in self.blocks.range(..=through) {
-            history.extend(h.to_le_bytes());
-            history.extend(b.block);
-            history.extend(b.reward_atoms.to_le_bytes());
-            history.extend(b.fee_atoms.to_le_bytes());
-            history.extend(b.authority);
-            if let Some(a) = b.allocations.get(&pool) {
-                history.push(1);
-                history.extend(a.allocation_atoms.to_le_bytes());
-                for u in [
-                    a.quote_backing,
-                    a.quote_supply,
-                    a.reserve_before,
-                    a.commission,
-                    a.minted,
-                    a.cost,
-                ] {
-                    history.extend(u.encode());
-                }
-                history.extend(a.rate_carry.to_le_bytes());
-            } else {
-                history.push(0);
-            }
-        }
         let p = self.account(pool)?;
         let mut prior = Vec::new();
         for r in p
@@ -265,20 +240,30 @@ impl State {
             prior.push((c.reserve_predecessor, c.identity));
         }
         prior.sort_by_key(|(generation, _)| *generation);
-        for (generation, id) in prior {
-            history.extend(generation.to_le_bytes());
-            history.extend(id);
-        }
-        Ok(digest(
+        let tail_bytes = u64::try_from(prior.len())
+            .map_err(|_| Reject::Bounds)?
+            .checked_mul(40)
+            .ok_or(Reject::Bounds)?;
+        let mut cursor = retained_history::PrefixCursor::new(
+            self.blocks.range(..=through),
+            pool,
+            through,
+            retained_history::PrefixKind::Reserve,
             b"CEC/DPoS/reserve-accrual-origin/v1",
             &[
                 &self.binding,
                 &pool,
                 &predecessor.to_le_bytes(),
                 &through.to_le_bytes(),
-                &history,
             ],
-        ))
+            tail_bytes,
+        );
+        while !cursor.step(retained_history::PREFIX_STEP_ROWS)? {}
+        for (generation, id) in prior {
+            cursor.tail(&generation.to_le_bytes())?;
+            cursor.tail(&id)?;
+        }
+        cursor.finish()
     }
     pub(super) fn apply_reserve_statement(&mut self, s: &Statement) -> Result<()> {
         let before = self.clone();

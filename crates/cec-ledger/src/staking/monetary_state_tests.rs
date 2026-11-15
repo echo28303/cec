@@ -619,6 +619,7 @@ fn s07_state_private_commission_split_refuses_fractional_origin_units() {
     state.materialize_credit(credit.clone()).unwrap();
     state.consumed.insert(credit.identity);
     assert_eq!(state.economic_portions(&credit.metadata).unwrap().len(), 2);
+    assert_eq!(state.economic_portion_count(&credit.metadata), Ok(2));
     let outputs = cec_nam::dpos::split_metadata(&credit.metadata, u(1)).unwrap();
     let split = statement(
         &state,
@@ -630,6 +631,10 @@ fn s07_state_private_commission_split_refuses_fractional_origin_units() {
     let before = state.clone();
     assert_eq!(
         state.economic_portions(&split.outputs[0].1),
+        Err(Reject::Bounds)
+    );
+    assert_eq!(
+        state.economic_portion_count(&split.outputs[0].1),
         Err(Reject::Bounds)
     );
     assert_eq!(state.check(&split), Err(Reject::Bounds));
