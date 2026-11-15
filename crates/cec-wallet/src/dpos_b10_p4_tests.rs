@@ -79,6 +79,8 @@ use reply_cut::ReplyCut;
 mod caller;
 use cec_core::conditional::{ConditionalBinding, ConditionalEntry, FeeGroup};
 use cec_node::component_fixture::ComponentCluster;
+#[path = "dpos_b10_p6_fixture.rs"]
+mod integrated;
 #[path = "dpos_b10_p4_retained.rs"]
 mod retained;
 static WORK_END: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
@@ -219,18 +221,57 @@ fn role(value: &Value) -> caller::Role {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "one exact fresh owner-approved P4 primary and pinned normal roles"]
 async fn genuine_conditional_admission_and_signed_replay() {
+    run_primary(false).await;
+}
+pub(crate) async fn run_integrated_primary() {
+    run_primary(true).await;
+}
+pub(crate) fn collect_integrated_current_trust() {
+    integrated::collect_current_trust();
+}
+async fn run_primary(integrated: bool) {
+    use cec_core::pndr_dpos_b10_p6_binding as p6;
     let started = Instant::now();
     WORK_END.set(started + Duration::from_secs(780)).unwrap();
-    let root = PathBuf::from(std::env::var_os("CEC_B10_P4_AREA").expect("P4 primary"));
-    assert_eq!(root, Path::new(selected::RUN_ROOT));
+    let prefix = if integrated {
+        "CEC_B10_P6"
+    } else {
+        "CEC_B10_P4"
+    };
+    let root = PathBuf::from(std::env::var_os(format!("{prefix}_AREA")).expect("selected primary"));
+    let run_root = if integrated {
+        p6::RUN_ROOT
+    } else {
+        selected::RUN_ROOT
+    };
+    let schema = if integrated {
+        p6::DESCRIPTOR_SCHEMA
+    } else {
+        selected::DESCRIPTOR_SCHEMA
+    };
+    let permit_schema = if integrated {
+        p6::AUTHORIZATION_SCHEMA
+    } else {
+        selected::AUTHORIZATION_SCHEMA
+    };
+    let profile = if integrated {
+        p6::profile()
+    } else {
+        selected::profile()
+    };
+    assert_eq!(root, Path::new(run_root));
     assert_eq!(root.canonicalize().unwrap(), root);
     let metadata = fs::symlink_metadata(&root).unwrap();
     assert!(metadata.is_dir() && !metadata.file_type().is_symlink());
     assert_eq!(metadata.mode() & 0o777, 0o700);
-    let helper = PathBuf::from(std::env::var_os("CEC_B10_P4_HELPER").unwrap());
-    let producer = PathBuf::from(std::env::var_os("CEC_B10_P4_FIXTURE_BIN").unwrap());
-    if std::env::var_os("CEC_B10_P4_CONTINUE").is_some() {
+    let helper = PathBuf::from(std::env::var_os(format!("{prefix}_HELPER")).unwrap());
+    let producer = PathBuf::from(std::env::var_os(format!("{prefix}_FIXTURE_BIN")).unwrap());
+    if !integrated && std::env::var_os("CEC_B10_P4_CONTINUE").is_some() {
         continue_original(root, helper, producer, started).await;
+        return;
+    }
+    if integrated && std::env::var_os("CEC_B10_P6_CONTINUE_H0").is_some() {
+        integrated::continue_h0(root, helper, producer, started).await;
         return;
     }
     let api_listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -239,21 +280,29 @@ async fn genuine_conditional_admission_and_signed_replay() {
     let proxy_address = proxy_listener.local_addr().unwrap();
     let max_candidate = cec_nam::operation::MAX_CANDIDATE;
     let max_marker = 2 * max_candidate + cec_core::conditional::MAX_CERTIFICATE_BYTES + 24;
-    workload_preflight();
+    if integrated {
+        integrated::workload_preflight();
+    } else {
+        workload_preflight();
+    }
     retain_json(
         &root.join("EXECUTION-STARTED.json"),
-        &json!({"schema":"cec-b10-p4-fresh-v1","runtime_seconds":900,"cleanup_seconds":120,"scope":"signed-offline component, not live consensus","helper_sha256":hex::encode(Sha256::digest(fs::read(&helper).unwrap())),"producer_sha256":hex::encode(Sha256::digest(fs::read(&producer).unwrap()))}),
+        &json!({"schema":if integrated {"cec-b10-p6-fresh-v1"} else {"cec-b10-p4-fresh-v1"},"runtime_seconds":900,"cleanup_seconds":120,"scope":"signed-offline component, not live consensus","helper_sha256":hex::encode(Sha256::digest(fs::read(&helper).unwrap())),"producer_sha256":hex::encode(Sha256::digest(fs::read(&producer).unwrap()))}),
     );
     retain_json(
         &root.join("EXECUTION-BOUNDS.json"),
-        &json!({
+        &if integrated {
+            integrated::bounds()
+        } else {
+            json!({
         "F":20,"signed_F_plus_1":21,"native_horizon":32,"selected_originals":7,"max_originals":12,
         "selected_markers":2,"max_markers":8,"conditional_slots":2,"selected_contributions":3,
         "validators":4,"weighted_quorum":3,"epoch_blocks":5,"block_interval_ms":12000,
         "conditional_max_origin_facts":4,"unchanged_optional_completion_padding":12,
         "local_fact_limit":16,"all_old_all_target":4,"required_cuts_max":5,"max_cuts":8,
         "prospective_pending_native_completion_blocks":3,"prepaid_claim_slots":96,
-        "chronology":["basic1/5/10 before financial preparation","target marker11 Reserve11","target cutoff expired12; finite/noexp/expired owner requests12","finite marker equality14 and partial vote14 before cutoff passes","NoExpiration complete conditional quorum14, omitted later","handover15/16; distinct late writer joins17","exact target+finite settle18, auth19 retires noexp","fresh approved original noexp input reuse20","signed21 authenticatesF20 including roster22"]}),
+        "chronology":["basic1/5/10 before financial preparation","target marker11 Reserve11","target cutoff expired12; finite/noexp/expired owner requests12","finite marker equality14 and partial vote14 before cutoff passes","NoExpiration complete conditional quorum14, omitted later","handover15/16; distinct late writer joins17","exact target+finite settle18, auth19 retires noexp","fresh approved original noexp input reuse20","signed21 authenticatesF20 including roster22"]})
+        },
     );
     for name in [
         "custody",
@@ -321,8 +370,8 @@ async fn genuine_conditional_admission_and_signed_replay() {
         &mut sink,
     );
     let mut descriptor: Value = serde_json::from_slice(&fixture.descriptor).unwrap();
-    descriptor["schema_version"] = json!(selected::DESCRIPTOR_SCHEMA);
-    descriptor["staking"]["local_profile_hex"] = json!(hex::encode(selected::profile()));
+    descriptor["schema_version"] = json!(schema);
+    descriptor["staking"]["local_profile_hex"] = json!(hex::encode(profile));
     descriptor["staking"]["trust_seconds"] = json!(5 * 86400);
     descriptor["staking"]["evidence_seconds"] = json!(6 * 86400);
     descriptor["staking"]["unbonding_seconds"] = json!(7 * 86400);
@@ -340,6 +389,30 @@ async fn genuine_conditional_admission_and_signed_replay() {
             "descriptor":hex::encode(fixture.trust.descriptor)
         }),
     );
+    if integrated {
+        let profile_root = root.join("proof-profile");
+        private_dir(&profile_root);
+        retain_json(
+            &profile_root.join("initialization-trust.json"),
+            &json!({"schema":"cec-nam-initialization-trust-v1",
+                "genesis_artifact":hex::encode(fixture.trust.genesis.artifact),
+                "proof":hex::encode(fixture.trust.genesis.proof),
+                "policy":hex::encode(fixture.trust.genesis.policy),
+                "descriptor":hex::encode(fixture.trust.descriptor)}),
+        );
+        retain(
+            &profile_root.join("nam-parameters.bin"),
+            artifacts.parameter_bytes(),
+        );
+        retain(
+            &profile_root.join("nam-verifier.bin"),
+            artifacts.verifier_bytes(),
+        );
+        retain(
+            &profile_root.join("Cargo.lock"),
+            include_bytes!("../../../Cargo.lock"),
+        );
+    }
     let initial = fixture.ledger(&NativeCrypto::new());
     assert_eq!(
         initial.staking().unwrap().config().epoch_blocks(),
@@ -362,15 +435,24 @@ async fn genuine_conditional_admission_and_signed_replay() {
     // The complete actual contextual entry is checked against the unchanged
     // frame ceiling before native signing; grammar ceilings are not a promise
     // to fit two worst-case standalone candidates in a single native frame.
-    let authorization = cec_core::cj::encode(&json!({"schema_version":selected::AUTHORIZATION_SCHEMA,"run_root":selected::RUN_ROOT,"local_profile_hex":hex::encode(selected::profile()),
+    let mut permit = json!({"schema_version":permit_schema,"run_root":run_root,"local_profile_hex":hex::encode(profile),
         "network_id_hex":hex::encode(initial.descriptor().network_id()),"config_hash_hex":hex::encode(initial.context().config),"genesis_hash_hex":hex::encode(initial.genesis_hash()),
         "proof_profile_id_hex":hex::encode(initial.descriptor().profile_id()),"genesis_artifact_hex":hex::encode(fixture.genesis.artifact_identity()),
-        "resource_policy_id_hex":hex::encode(initial.descriptor().nam_context().policy),"descriptor_id_hex":hex::encode(fixture.trust.descriptor),"owner_root":root.join("owner").to_str().unwrap(),"owner_key_hex":hex::encode(owner.bytes()),"nodes":[{"api_address":api_address.to_string()},{"api_address":proxy_address.to_string()}]})).unwrap();
+        "resource_policy_id_hex":hex::encode(initial.descriptor().nam_context().policy),"descriptor_id_hex":hex::encode(fixture.trust.descriptor),"owner_root":root.join("owner").to_str().unwrap(),"owner_key_hex":hex::encode(owner.bytes()),"nodes":[{"api_address":api_address.to_string()},{"api_address":proxy_address.to_string()}]});
+    if integrated {
+        permit["claimant_root"] = json!(root.join("claimant").to_str().unwrap());
+        permit["claimant_key_hex"] = json!(hex::encode(target_owner.bytes()));
+    }
+    let authorization = cec_core::cj::encode(&permit).unwrap();
     retain(&root.join("authorization.json"), &authorization);
     let mut authorized = initial.clone();
-    authorized
-        .authorize_dpos_b10_conditional_local(&authorization)
-        .unwrap();
+    if integrated {
+        integrated::check_selection(&mut authorized, &authorization, &root);
+    } else {
+        authorized
+            .authorize_dpos_b10_conditional_local(&authorization)
+            .unwrap();
+    }
     let mut crossed: Value = serde_json::from_slice(&authorization).unwrap();
     crossed["schema_version"] = json!(cec_core::pndr_dpos_b10_p2_binding::AUTHORIZATION_SCHEMA);
     assert!(
@@ -442,16 +524,30 @@ async fn genuine_conditional_admission_and_signed_replay() {
     let rpc = signed::PublicRpc::new(root.join("public/blocks"));
     // The offline verifier remains separately selected for signed replay;
     // actual ABCI callbacks use only the pinned local signed-history RPC.
-    let mut operational_genesis = ApplicationGenesis::load_b10_conditional_local(
-        &helper,
-        &engine,
-        &root.join("public/blocks"),
-        id(&init["genesis_sha256"]),
-        initial.context().config,
-        artifacts.clone(),
-        &fixture.trust,
-        &authorization,
-    )
+    let mut operational_genesis = if integrated {
+        ApplicationGenesis::load_b10_integrated_local(
+            &helper,
+            &engine,
+            &root.join("public/blocks"),
+            id(&init["genesis_sha256"]),
+            initial.context().config,
+            artifacts.clone(),
+            &fixture.trust,
+            &authorization,
+            &root,
+        )
+    } else {
+        ApplicationGenesis::load_b10_conditional_local(
+            &helper,
+            &engine,
+            &root.join("public/blocks"),
+            id(&init["genesis_sha256"]),
+            initial.context().config,
+            artifacts.clone(),
+            &fixture.trust,
+            &authorization,
+        )
+    }
     .unwrap();
     operational_genesis
         .bind_b10_local_rpc(&engine, id(&init["genesis_sha256"]), &rpc.url())
@@ -509,22 +605,41 @@ async fn genuine_conditional_admission_and_signed_replay() {
         history.advance(vec![], false);
         finish_handover(&history);
     }
-    println!("B10_P4_BASIC_GATES_PASS H1 H5 H10");
-    run_trace(
-        history,
-        fixture,
-        initial,
-        init,
-        authorization,
-        *seed,
-        finalizer,
-        issuer,
-        target_seed,
-        started,
-        api_listener,
-        proxy_listener,
-    )
-    .await;
+    println!("B10_BASIC_GATES_PASS H1 H5 H10 integrated={integrated}");
+    if integrated {
+        integrated::run_trace(
+            history,
+            fixture.artifacts.clone(),
+            fixture.trust,
+            initial,
+            init,
+            authorization,
+            *seed,
+            finalizer,
+            issuer,
+            target_seed,
+            started,
+            api_listener,
+            proxy_listener,
+        )
+        .await;
+    } else {
+        run_trace(
+            history,
+            fixture,
+            initial,
+            init,
+            authorization,
+            *seed,
+            finalizer,
+            issuer,
+            target_seed,
+            started,
+            api_listener,
+            proxy_listener,
+        )
+        .await;
+    }
 }
 
 fn binding(bytes: &[u8], slot: u8) -> ConditionalBinding {

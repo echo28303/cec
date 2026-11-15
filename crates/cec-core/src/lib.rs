@@ -106,3 +106,4 @@ pub mod pndr_dpos_b10_p3_binding;
 pub mod pndr_dpos_b10_p3_f1_binding;
 pub mod pndr_dpos_b10_p4_binding;
 pub mod pndr_dpos_b10_p5_binding;
+pub mod pndr_dpos_b10_p6_binding;

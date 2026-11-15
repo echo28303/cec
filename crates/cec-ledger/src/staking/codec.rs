@@ -17,6 +17,7 @@ const S07_MAGIC: &[u8; 8] = b"CECSTK\x11\x00";
 // distinct tag and a newer body layout than the frozen S08 topic format (0x10).
 const EXTENSION_MAGIC: &[u8; 8] = b"CECSTK\x17\x00";
 pub const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
+const _: () = assert!(MAX_STATE_BYTES == cec_core::pndr_dpos_b10_p6_binding::MAX_STATE_BYTES);
 
 /// A private receipt, not another representation of ledger state. A clone can
 /// reuse it only while its exact canonical bytes and omitted context still

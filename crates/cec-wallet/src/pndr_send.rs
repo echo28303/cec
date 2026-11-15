@@ -2600,10 +2600,10 @@ impl WalletV2 {
         timeout: Duration,
         trusted_now: &dyn Fn() -> Result<u64>,
     ) -> Result<cec_api::Response> {
-        // P5 appoints only the separately checked native-only owner lane. Its
+        // Current Swap admission appoints only the checked native-only owner lane. Its
         // permit contains no provider capability; this public/protected route
         // cannot infer one or mark disclosure during provider preparation.
-        if view.network_descriptor().dpos_b10_swap_local() {
+        if view.network_descriptor().native_swap_admission() {
             return Err(WalletError::Network);
         }
         // The actor's original parent crosses the thread boundary explicitly.

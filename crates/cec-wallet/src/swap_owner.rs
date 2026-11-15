@@ -513,7 +513,7 @@ mod selection_tests {
 /// caller's historical test flag cannot select it or authorize an external leg.
 pub(crate) fn check_native_only(view: &VerifiedIncremental) -> Result<()> {
     let d = view.network_descriptor();
-    if !d.dpos_b10_swap_local()
+    if !d.native_swap_admission()
         || !d.network_admission_allowed()
         || d.local_pndr_authorization()
             .and_then(|a| a.b10_owner())
@@ -525,7 +525,7 @@ pub(crate) fn check_native_only(view: &VerifiedIncremental) -> Result<()> {
 }
 
 /// Match actual unlocked custody and canonical native namespace to the checked
-/// P5 permit. Merely possessing some P5 descriptor cannot appoint another owner.
+/// native-Swap permit. A descriptor cannot appoint an independently selected owner.
 pub(crate) fn check_native_owner(
     wallet: &mut crate::wallet_v2::WalletV2,
     view: &VerifiedIncremental,

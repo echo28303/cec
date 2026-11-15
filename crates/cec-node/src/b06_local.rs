@@ -30,11 +30,21 @@ pub struct FinancialHistory {
 }
 
 impl FinancialHistory {
-    fn check_selection(&self, root: &str, schema: &str) -> Result<()> {
-        let native = Path::new(root).join("native");
+    pub(crate) fn check_selection(&self, root: &str, schema: &str) -> Result<()> {
+        let integrated = schema == "cec-dpos-b10-integrated-financial-history-v1";
+        let native = if integrated {
+            PathBuf::from(root)
+        } else {
+            Path::new(root).join("native")
+        };
+        let max_anchor = if integrated {
+            cec_core::pndr_dpos_b10_p6_binding::MAX_NATIVE_HEIGHT
+        } else {
+            64
+        };
         if self.schema != schema
             || self.acquisition_source != "native-selected-independent-header-pin"
-            || !(2..=64).contains(&self.expected_anchor_height)
+            || !(2..=max_anchor).contains(&self.expected_anchor_height)
             || !(100..=60_000).contains(&self.verification_budget_ms)
             || self.blocks.as_os_str() != native.join("public/blocks").as_os_str()
             || self.independent_pin.as_os_str()
@@ -86,20 +96,26 @@ impl Selection {
             .selected_financial_history()?
             .ok_or(Code::WrongProfile)?;
         let descriptor = genesis.ledger().descriptor();
-        let (root, schema) =
-            if config.dpos_b04_financial_history.is_some() && descriptor.dpos_b04_local() {
-                (
-                    cec_core::pndr_dpos_b04_binding::RUN_ROOT,
-                    "cec-dpos-b04-financial-history-v1",
-                )
-            } else if config.dpos_b06_financial_history.is_some() && descriptor.dpos_b06_local() {
-                (
-                    cec_core::pndr_dpos_b06_binding::RUN_ROOT,
-                    "cec-dpos-b06-f1-financial-history-v1",
-                )
-            } else {
-                return Err(Code::WrongProfile);
-            };
+        let (root, schema) = if config.current_financial_history.is_some()
+            && descriptor.dpos_b10_integrated_local()
+        {
+            (
+                cec_core::pndr_dpos_b10_p6_binding::RUN_ROOT,
+                "cec-dpos-b10-integrated-financial-history-v1",
+            )
+        } else if config.dpos_b04_financial_history.is_some() && descriptor.dpos_b04_local() {
+            (
+                cec_core::pndr_dpos_b04_binding::RUN_ROOT,
+                "cec-dpos-b04-financial-history-v1",
+            )
+        } else if config.dpos_b06_financial_history.is_some() && descriptor.dpos_b06_local() {
+            (
+                cec_core::pndr_dpos_b06_binding::RUN_ROOT,
+                "cec-dpos-b06-f1-financial-history-v1",
+            )
+        } else {
+            return Err(Code::WrongProfile);
+        };
         if !descriptor.network_admission_allowed() {
             return Err(Code::WrongProfile);
         }
@@ -117,7 +133,17 @@ impl Selection {
         // Each selected descriptor reaches its own closed trust constructor.
         // Generic clock constructors have distinct function-item types, so call
         // them explicitly after the unchanged config/descriptor/path checks.
-        let trust = if descriptor.dpos_b04_local() {
+        let trust = if descriptor.dpos_b10_integrated_local() {
+            ClientTrust::bootstrap_b10_integrated_local(
+                genesis,
+                &config.native_observer,
+                &config.engine_genesis,
+                &selected.blocks,
+                pin,
+                &mut SystemClock,
+                deadline,
+            )
+        } else if descriptor.dpos_b04_local() {
             ClientTrust::bootstrap_b04_local(
                 genesis,
                 &config.native_observer,
@@ -247,5 +273,33 @@ mod tests {
                 "case {pointer}"
             );
         }
+    }
+    #[test]
+    fn integrated_history_has_distinct_schema_paths_and_anchor_bound() {
+        let root = cec_core::pndr_dpos_b10_p6_binding::RUN_ROOT;
+        let schema = "cec-dpos-b10-integrated-financial-history-v1";
+        let mut valid = history(root, schema);
+        valid.blocks = Path::new(root).join("public/blocks");
+        valid.independent_pin = Path::new(root).join("independent-pin-12.json");
+        assert!(valid.check_selection(root, schema).is_ok());
+        for case in 0..4 {
+            let mut wrong = valid.clone();
+            match case {
+                0 => wrong.schema = "cec-dpos-b06-f1-financial-history-v1".into(),
+                1 => wrong.blocks = Path::new(root).join("native/public/blocks"),
+                2 => wrong.independent_pin = Path::new(root).join("native/independent-pin-12.json"),
+                3 => wrong.expected_anchor_height = 33,
+                _ => unreachable!(),
+            }
+            assert!(wrong.check_selection(root, schema).is_err(), "case {case}");
+        }
+        assert!(
+            valid
+                .check_selection(
+                    cec_core::pndr_dpos_b06_binding::RUN_ROOT,
+                    "cec-dpos-b06-f1-financial-history-v1"
+                )
+                .is_err()
+        );
     }
 }

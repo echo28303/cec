@@ -399,7 +399,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         crate::VerifiedPayment,
         VerifiedCertificate,
     )> {
-        if !self.descriptor.dpos_b10_conditional_local() {
+        if !self.descriptor.conditional_admission() {
             return Err(LedgerError::UnsupportedKind);
         }
         let target = Candidate::decode(target_raw).map_err(LedgerError::Nam)?;

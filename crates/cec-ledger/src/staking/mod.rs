@@ -99,11 +99,26 @@ impl Config {
         self.local_profile == live_registry_profile() || self.authority_continuity()
     }
     pub fn admission_deadlines(self) -> bool {
-        self.local_profile == cec_core::pndr_dpos_b10_binding::profile()
+        self.admission_deadlines_integrated()
+            || self.local_profile == cec_core::pndr_dpos_b10_binding::profile()
             || self.admission_deadlines_p2()
             || self.admission_deadlines_p3()
             || self.admission_deadlines_p4()
             || self.admission_deadlines_p5()
+    }
+    pub fn admission_deadlines_integrated(self) -> bool {
+        self.local_profile == cec_core::pndr_dpos_b10_p6_binding::profile()
+    }
+    pub fn owner_claim_admission(self) -> bool {
+        self.admission_deadlines_integrated()
+            || self.admission_deadlines_p2()
+            || self.admission_deadlines_p3()
+    }
+    pub fn supply_vesting_admission(self) -> bool {
+        self.admission_deadlines_integrated() || self.admission_deadlines_p3()
+    }
+    pub fn native_swap_admission(self) -> bool {
+        self.admission_deadlines_integrated() || self.admission_deadlines_p5()
     }
     pub fn admission_deadlines_p2(self) -> bool {
         self.local_profile == cec_core::pndr_dpos_b10_p2_binding::profile()
@@ -119,7 +134,9 @@ impl Config {
         self.local_profile == cec_core::pndr_dpos_b10_p5_binding::profile()
     }
     pub fn admission_marker_limit(self) -> usize {
-        if self.admission_deadlines_p5() {
+        if self.admission_deadlines_integrated() {
+            cec_core::pndr_dpos_b10_p6_binding::MAX_ADMISSION_MARKERS
+        } else if self.admission_deadlines_p5() {
             cec_core::pndr_dpos_b10_p5_binding::MAX_ADMISSION_MARKERS
         } else if self.admission_deadlines_p4() {
             cec_core::pndr_dpos_b10_p4_binding::MAX_ADMISSION_MARKERS
@@ -601,6 +618,9 @@ impl State {
         self.operational_extension.as_ref()
     }
     pub fn max_native_height(&self) -> u64 {
+        if self.config.admission_deadlines_integrated() {
+            return cec_core::pndr_dpos_b10_p6_binding::MAX_NATIVE_HEIGHT;
+        }
         if self.config.admission_deadlines_p5() {
             return cec_core::pndr_dpos_b10_p5_binding::MAX_NATIVE_HEIGHT;
         }

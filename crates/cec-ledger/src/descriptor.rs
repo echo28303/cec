@@ -15,6 +15,18 @@ use libp2p_identity::PeerId;
 use serde_json::Value;
 use std::{collections::BTreeSet, str::FromStr, sync::Arc};
 
+const _: () = {
+    use cec_core::pndr_dpos_b10_p6_binding as selected;
+    assert!(selected::MAX_TRANSACTION_BYTES == cec_nam::operation::MAX_CANDIDATE);
+    assert!(selected::MAX_CONDITIONAL_SLOTS == cec_nam::fees::MAX_CONTRIBUTIONS);
+    assert!(selected::MAX_CHECKPOINT_TRANSACTIONS >= cec_nam::fees::MAX_CONTRIBUTIONS + 1);
+    assert!(selected::MAX_CLAIMS == crate::staking::MAX_CLAIMS);
+    assert!(selected::MAX_CLAIMS == cec_nam::dpos::MAX_CLAIMS);
+    assert!(selected::MAX_CLAIM_HISTORIES == cec_nam::dpos::MAX_HISTORIES);
+    assert!(selected::NOTE_INPUTS == cec_nam::note::INPUTS);
+    assert!(selected::NOTE_OUTPUTS == cec_nam::note::OUTPUTS);
+    assert!(selected::NOTE_DEPTH == cec_nam::note::DEPTH);
+};
 pub const MAX_DESCRIPTOR_BYTES: usize = 1024 * 1024;
 /// Prospective P8 K12 owner-shape bound for prepaid dependency capacity.
 pub const P8_OWNER_CANDIDATE_BYTES: usize = 16 * 1024;
@@ -24,6 +36,25 @@ pub struct Limits {
     pub max_frame_bytes: usize,
     pub max_checkpoint_bytes: usize,
     pub max_checkpoint_transactions: usize,
+}
+/// One closed current resource combination, checked before any mutable ledger exists.
+pub(crate) fn check_integrated_resources(limits: Limits, policy: ResourcePolicy) -> Result<()> {
+    use cec_core::pndr_dpos_b10_p6_binding as selected;
+    if limits
+        != (Limits {
+            max_transaction_bytes: selected::MAX_TRANSACTION_BYTES,
+            max_frame_bytes: selected::MAX_FRAME_BYTES,
+            max_checkpoint_bytes: selected::MAX_CHECKPOINT_BYTES,
+            max_checkpoint_transactions: selected::MAX_CHECKPOINT_TRANSACTIONS,
+        })
+        || policy.weights.terms() != selected::RESOURCE_WEIGHTS
+        || policy.max_public_bytes != selected::MAX_PUBLIC_BYTES
+        || policy.max_work != selected::MAX_WORK
+        || policy.id().map_err(LedgerError::Nam)? != selected::RESOURCE_POLICY_ID
+    {
+        return Err(LedgerError::Descriptor);
+    }
+    Ok(())
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RosterMember {
@@ -38,6 +69,7 @@ pub struct NetworkDescriptor {
     swap_settlement: bool,
     dpos_b07_local: bool,
     dpos_b08_local: bool,
+    dpos_b10_integrated_local: bool,
     dpos_b10_local: bool,
     dpos_b10_owner_local: bool,
     dpos_b10_conditional_local: bool,
@@ -110,9 +142,12 @@ impl NetworkDescriptor {
         let swaps_s07 = v["schema_version"] == "cec-network-swaps-s07-local-v1";
         let swaps_s04 = v["schema_version"] == "cec-network-swaps-s04-local-v1";
         let swap_core = v["schema_version"] == "cec-network-swaps-s03-core-v1";
+        let dpos_b10_integrated_local =
+            v["schema_version"] == cec_core::pndr_dpos_b10_p6_binding::DESCRIPTOR_SCHEMA;
         let dpos_b10_swap_local =
             v["schema_version"] == cec_core::pndr_dpos_b10_p5_binding::DESCRIPTOR_SCHEMA;
-        let swap_settlement = dpos_b10_swap_local
+        let swap_settlement = dpos_b10_integrated_local
+            || dpos_b10_swap_local
             || swap_core
             || swaps_s04
             || swaps_s05
@@ -140,7 +175,8 @@ impl NetworkDescriptor {
             v["schema_version"] == cec_core::pndr_dpos_b06_binding::DESCRIPTOR_SCHEMA;
         let dpos_b04_local =
             v["schema_version"] == cec_core::pndr_dpos_b04_binding::DESCRIPTOR_SCHEMA;
-        let authority_continuity = dpos_b10_swap_local
+        let authority_continuity = dpos_b10_integrated_local
+            || dpos_b10_swap_local
             || dpos_b10_conditional_local
             || dpos_b10_supply_vesting_local
             || dpos_b10_owner_local
@@ -182,7 +218,8 @@ impl NetworkDescriptor {
         let nam_s10 = v["schema_version"] == "cec-network-nam-s10-local-v1";
         let nam_s12 = v["schema_version"] == "cec-network-nam-s12-local-v1";
         let s06 = v["schema_version"] == "cec-network-dpos-s06-local-v3";
-        let nam_fee = dpos_b10_conditional_local
+        let nam_fee = dpos_b10_integrated_local
+            || dpos_b10_conditional_local
             || nam_s10
             || nam_s12
             || s06
@@ -290,6 +327,8 @@ impl NetworkDescriptor {
                         cec_core::pndr_s28_capacity::NamS12Local::identity()
                     } else if nam_s10 {
                         cec_core::pndr_s28_capacity::NamS10Local::identity()
+                    } else if dpos_b10_integrated_local {
+                        cec_core::pndr_dpos_b10_p6_binding::profile()
                     } else if dpos_b10_swap_local {
                         cec_core::pndr_dpos_b10_p5_binding::profile()
                     } else if dpos_b10_conditional_local {
@@ -409,6 +448,9 @@ impl NetworkDescriptor {
                 .ok_or(LedgerError::Descriptor)?,
             max_work: crate::amount128(&p["max_work"])?,
         };
+        if dpos_b10_integrated_local {
+            check_integrated_resources(limits, policy)?;
+        }
         if policy.id().map_err(LedgerError::Nam)? != genesis.context().policy {
             return Err(LedgerError::Descriptor);
         }
@@ -592,6 +634,7 @@ impl NetworkDescriptor {
             swap_settlement,
             dpos_b07_local,
             dpos_b08_local,
+            dpos_b10_integrated_local,
             dpos_b10_local,
             dpos_b10_owner_local,
             dpos_b10_conditional_local,
@@ -808,6 +851,45 @@ impl NetworkDescriptor {
     pub fn dpos_b04_local(&self) -> bool {
         self.dpos_b04_local
     }
+    /// Current semantic selection; this is never an execution permit.
+    pub fn dpos_b10_integrated_local(&self) -> bool {
+        self.dpos_b10_integrated_local
+    }
+    pub fn dpos_b10_integrated_fresh_work_limit(&self) -> Option<usize> {
+        self.dpos_b10_integrated_local
+            .then_some(cec_core::pndr_dpos_b10_p6_binding::MAX_FRESH_WORK)
+    }
+    pub fn native_swap_admission(&self) -> bool {
+        self.dpos_b10_integrated_local || self.dpos_b10_swap_local
+    }
+    pub fn conditional_admission(&self) -> bool {
+        self.dpos_b10_integrated_local || self.dpos_b10_conditional_local
+    }
+    pub fn supply_vesting_admission(&self) -> bool {
+        self.dpos_b10_integrated_local || self.dpos_b10_supply_vesting_local
+    }
+    /// Closed policy-family dispatch shared by normal producers and validators.
+    /// Economic authorization, branch grammar and the actual proof remain separate.
+    pub fn admission_kind_supported(&self, kind: &cec_nam::operation::Kind) -> bool {
+        use cec_nam::operation::Kind;
+        self.admission_deadlines_enabled()
+            && match kind {
+                Kind::Transfer | Kind::DposAdmin { .. } => true,
+                Kind::DposClaim { .. } => {
+                    self.dpos_b10_integrated_local
+                        || self.dpos_b10_owner_local
+                        || self.dpos_b10_supply_vesting_local
+                }
+                Kind::FeeContribution { .. } => self.conditional_admission(),
+                Kind::Register { .. }
+                | Kind::Mint { .. }
+                | Kind::Burn { .. }
+                | Kind::Rotate { .. }
+                | Kind::Vesting { .. } => self.supply_vesting_admission(),
+                Kind::Swap { .. } => self.native_swap_admission(),
+                Kind::NativeReward { .. } => false,
+            }
+    }
     /// Exact fresh NAM3 capability; parsing alone grants no operational permit.
     pub fn dpos_b10_local(&self) -> bool {
         self.dpos_b10_local
@@ -817,7 +899,8 @@ impl NetworkDescriptor {
     }
     /// Exact current encrypted owner caller, shared by P2, P3 and P4.
     pub fn dpos_b10_owner_caller(&self) -> bool {
-        self.dpos_b10_owner_local
+        self.dpos_b10_integrated_local
+            || self.dpos_b10_owner_local
             || self.dpos_b10_supply_vesting_local
             || self.dpos_b10_conditional_local
             || self.dpos_b10_swap_local
@@ -836,7 +919,8 @@ impl NetworkDescriptor {
         self.dpos_b10_supply_vesting_local
     }
     pub fn admission_deadlines_enabled(&self) -> bool {
-        self.dpos_b10_local
+        self.dpos_b10_integrated_local
+            || self.dpos_b10_local
             || self.dpos_b10_owner_local
             || self.dpos_b10_supply_vesting_local
             || self.dpos_b10_conditional_local
@@ -865,7 +949,7 @@ impl NetworkDescriptor {
     }
     /// Shared optional fee-group mechanics, independently authorized profiles.
     pub fn nam_fee_local(&self) -> bool {
-        self.dpos_b10_conditional_local()
+        self.conditional_admission()
             || self.nam_s10_local()
             || self.nam_s12_local()
             || self.dpos_s06_local()
@@ -914,24 +998,7 @@ impl NetworkDescriptor {
             AdmissionPolicy::HistoricalNam2 if !self.admission_deadlines_enabled() => {}
             AdmissionPolicy::NoExpiration if self.admission_deadlines_enabled() => {}
             AdmissionPolicy::ThroughHeight(_)
-                if self.admission_deadlines_enabled()
-                    && (matches!(candidate.body.kind, Kind::Transfer | Kind::DposAdmin { .. })
-                        || (self.dpos_b10_swap_local()
-                            && matches!(candidate.body.kind, Kind::Swap { .. }))
-                        || (self.dpos_b10_conditional_local()
-                            && matches!(candidate.body.kind, Kind::FeeContribution { .. }))
-                        || ((self.dpos_b10_owner_local()
-                            || self.dpos_b10_supply_vesting_local())
-                            && matches!(candidate.body.kind, Kind::DposClaim { .. }))
-                        || (self.dpos_b10_supply_vesting_local()
-                            && matches!(
-                                candidate.body.kind,
-                                Kind::Register { .. }
-                                    | Kind::Mint { .. }
-                                    | Kind::Burn { .. }
-                                    | Kind::Rotate { .. }
-                                    | Kind::Vesting { .. }
-                            ))) => {}
+                if self.admission_kind_supported(&candidate.body.kind) => {}
             _ => return Err(LedgerError::UnsupportedKind),
         }
         // Automatic issuance never acquires a finite owner-admission policy.
@@ -1075,12 +1142,15 @@ impl NetworkDescriptor {
         if matches!(
             candidate.body.kind,
             cec_nam::operation::Kind::Vesting { .. }
-        ) && !(self.dpos_b08_local() || self.dpos_b10_supply_vesting_local())
+        ) && !(self.dpos_b08_local() || self.supply_vesting_admission())
         {
             return Err(LedgerError::UnsupportedKind);
         }
         if self.dpos_native_financial() {
-            let allowed = if self.swaps_local() {
+            let allowed = if self.dpos_b10_integrated_local() {
+                self.admission_kind_supported(&candidate.body.kind)
+                    || matches!(candidate.body.kind, Kind::NativeReward { .. })
+            } else if self.swaps_local() {
                 matches!(
                     &candidate.body.kind,
                     cec_nam::operation::Kind::Transfer
@@ -1308,7 +1378,7 @@ impl NetworkDescriptor {
         {
             return false;
         }
-        if self.swap_settlement && !self.swaps_local() && !self.dpos_b10_swap_local() {
+        if self.swap_settlement && !self.swaps_local() && !self.native_swap_admission() {
             return false;
         }
         if self.financial_handover_enabled() && !self.dpos_native_financial() {

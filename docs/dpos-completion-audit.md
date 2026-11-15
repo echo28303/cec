@@ -1505,3 +1505,32 @@ B09 retains approved observation-only Choice1. All original A01 and earlier slic
 text/failures retain their dated scope. Stop after separate source/support topic
 publication and ownership return, before P6, T01–T04, main merge, release,
 deployment or activation.
+
+## 2026-11-15 UTC — B10-P6 unified inactive profile and capacity continuity
+
+**B10-P6 PASS at unified inactive-profile and within-envelope capacity-continuity
+scope. Full B10 remains incomplete: 1 backend + 4 testnet outcomes remain.**
+The [maintained P6 note](dpos-b10-integrated-profile.md) owns the supported-caller
+and remaining-boundary tables; historical P1–P5 identities/results stay exact.
+
+One canonical closed configuration separates semantics from the checked local
+execution permit and joins all ten implemented user families. Current dispatch,
+normal parsing/loading/replay, private-original guards and independent ClientTrust
+observation retain their actual scopes. No provider/external/GUI/public capability
+is inferred from the combined selection.
+
+The single signed-offline primary genuinely composes owner Transfer and conditional
+fee. Its predeclared fresh-work cap2 refuses a valid third candidate without writer
+intent/signature or lost completion credit. Exact originals survive same-custody
+reopen and H15/H16 handover, settle once at H18 after their deadlines, and agree
+at F20/signed H21/actual authority22. Existing count/byte/state/journal/typed debt
+ceilings remain; no permission or uncertain slot is reclaimed. The initial H0
+path failure and original decisions remain retained. Focused checks and one bounded
+independent review, including affected corrections, establish this selected scope.
+
+Whole bounded lifetime/obligation-preserving continuation, required caller/X01
+joins and D07 public durable fee policy remain. D04, final public D05 and D07 stay
+OPEN; B09 stays closed at approved observation-only Choice1. Signed component
+history is not elapsed live consensus, physical durability, stable public
+configuration or readiness. Source/support publication is separate; no main
+synchronization, P7, T01–T04, deployment or activation is selected.

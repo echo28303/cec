@@ -11,6 +11,15 @@ use std::{
     path::PathBuf,
 };
 
+/// Run the production public launch preflight against an already admitted
+/// genesis. This opens no writer, private key, service or listener.
+pub fn validate_runtime_configuration(
+    config: &crate::runtime::Config,
+    genesis: &ApplicationGenesis,
+) -> Result<()> {
+    crate::local_authorization::validate_configuration(config, genesis)
+}
+
 /// Test-only construction namespace; it grants no operational launch authority.
 pub struct ComponentNode;
 

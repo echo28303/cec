@@ -370,6 +370,18 @@ impl Driver {
             cec_core::pndr_dpos_b10_p5_binding::MAX_NATIVE_HEIGHT,
         )
     }
+    /// Continue only the P6 primary's complete retained signing decisions.
+    pub fn with_b10_p6_continuation(binary: &Path, root: &Path, timeout: Duration) -> Self {
+        Self::with_b10_supply_vesting_continuation(
+            binary,
+            root,
+            timeout,
+            cec_core::pndr_dpos_b10_p6_binding::RUN_ROOT,
+            "resume_b10_p6_exact_prefix",
+            "same-b10-p6-integrated-01-complete-prefix",
+            cec_core::pndr_dpos_b10_p6_binding::MAX_NATIVE_HEIGHT,
+        )
+    }
     fn with_b10_supply_vesting_continuation(
         binary: &Path,
         root: &Path,

@@ -11,6 +11,10 @@ thread_local! {
 
 pub(crate) const MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_BATCH_ITEMS: usize = 1_000_000;
+const _: () =
+    assert!(MAX_RECORD_BYTES == cec_core::pndr_dpos_b10_p6_binding::MAX_JOURNAL_RECORD_BYTES);
+const _: () =
+    assert!(MAX_BATCH_ITEMS == cec_core::pndr_dpos_b10_p6_binding::MAX_JOURNAL_BATCH_ITEMS);
 pub(crate) const LOG_PREFIX: &[u8] = b"event/";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Record {

@@ -2103,7 +2103,7 @@ impl PndrOwnerBackend {
         services: Arc<PndrOwnerServices>,
         config: PndrOwnerBackendConfig,
     ) -> Result<Self> {
-        if view.network_descriptor().dpos_b10_swap_local() {
+        if view.network_descriptor().native_swap_admission() {
             crate::swap_owner::check_native_owner(&mut wallet, &view)?;
         }
         if view.network_descriptor().swaps_enabled() {
@@ -2120,7 +2120,7 @@ impl PndrOwnerBackend {
             || config.seal_timeout > Duration::from_secs(120)
             || config.escrow_worker.is_some()
                 != (view.network_descriptor().swaps_local()
-                    || view.network_descriptor().dpos_b10_swap_local())
+                    || view.network_descriptor().native_swap_admission())
             || config.proof_timeout.is_zero()
             || config.proof_timeout > Duration::from_secs(1800)
             || view.context().network != contact.context.network
@@ -2134,8 +2134,9 @@ impl PndrOwnerBackend {
                 != services.genesis().ledger().descriptor().bytes()
             || config.staking_config.is_some()
                 != (services.genesis().ledger().descriptor().dpos_s06_local()
-                    || (services.genesis().ledger().descriptor().dpos_b06_local()
-                        || services.genesis().ledger().descriptor().dpos_b04_local()))
+                    || services.genesis().ledger().descriptor().dpos_b06_local()
+                    || services.genesis().ledger().descriptor().dpos_b04_local()
+                    || services.genesis().ledger().descriptor().dpos_b10_integrated_local())
             || config.requests.as_ref().is_some_and(|requests| {
                 requests.config.incoming_floor.network != contact.context.network
             })
@@ -3802,25 +3803,12 @@ impl PndrOwnerBackend {
             }
             #[cfg(feature = "pndr-local-network-candidate")]
             TypedRuntimeCommand::Staking { operation } => {
+                let descriptor = self.services.genesis().ledger().descriptor();
                 if !operation.valid()
-                    || !(self
-                        .services
-                        .genesis()
-                        .ledger()
-                        .descriptor()
-                        .dpos_s06_local()
-                        || (self
-                            .services
-                            .genesis()
-                            .ledger()
-                            .descriptor()
-                            .dpos_b06_local()
-                            || self
-                                .services
-                                .genesis()
-                                .ledger()
-                                .descriptor()
-                                .dpos_b04_local()))
+                    || !(descriptor.dpos_s06_local()
+                        || descriptor.dpos_b06_local()
+                        || descriptor.dpos_b04_local()
+                        || descriptor.dpos_b10_integrated_local())
                 {
                     return Err(WalletError::Network);
                 }
@@ -6388,11 +6376,11 @@ impl PndrOwnerBackend {
         use crate::swap_owner::Command as Swap;
         if !operation.valid()
             || !(self.view.network_descriptor().swaps_local()
-                || self.view.network_descriptor().dpos_b10_swap_local())
+                || self.view.network_descriptor().native_swap_admission())
         {
             return Err(WalletError::Network);
         }
-        if self.view.network_descriptor().dpos_b10_swap_local()
+        if self.view.network_descriptor().native_swap_admission()
             && matches!(
                 &operation,
                 Swap::Fund { .. }
@@ -6434,7 +6422,7 @@ impl PndrOwnerBackend {
             // Continue keeps the established current-history query and
             // RetainedReady path below; the exact consent was consumed once.
         }
-        if self.view.network_descriptor().dpos_b10_swap_local()
+        if self.view.network_descriptor().native_swap_admission()
             && !matches!(
                 &operation,
                 Swap::Approve { .. }
@@ -8028,7 +8016,7 @@ impl Backend for PndrOwnerBackend {
         }
         // Refresh above may wait on the selected CURRENT service. Consume exact
         // authority only after it returns, immediately before real admission.
-        if !(self.view.network_descriptor().dpos_b10_swap_local()
+        if !(self.view.network_descriptor().native_swap_admission()
             && matches!(
                 &request.command,
                 TypedRuntimeCommand::Swap {

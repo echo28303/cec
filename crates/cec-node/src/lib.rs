@@ -692,6 +692,12 @@ impl Node {
         if self.context != original.context() || self.descriptor.bytes() != descriptor.bytes() {
             return Err(Code::WrongNetwork);
         }
+        // B10 current admission has no fixed-member native-history source.
+        // Its normal node remains constructible; history must use the selected
+        // independently authenticated offline observer path.
+        if descriptor.dpos_b10_integrated_local() {
+            return Err(Code::WrongProfile);
+        }
         let p3 = descriptor.dpos_reward_only();
         let p5 = descriptor.dpos_native_financial();
         let p6 = descriptor.dpos_owner_transfer();
