@@ -539,20 +539,27 @@ fn original_reference_matches(fields: &[[u8; 32]; 9], maximum: u64, e: &c::Enrol
         && maximum == e.max_events()
 }
 
+fn own_receive_original_owner(root: &Path) -> Result<PathBuf> {
+    let run = l::current_local_root(root).ok_or(Error::Denied)?;
+    l::need(
+        l::is_current_local_owner_root(&run)
+            && (["p", "q", "r"]
+                .iter()
+                .any(|role| root.as_os_str() == run.join(role).as_os_str())
+                || (l::is_swaps_s18_root(&run)
+                    && root.as_os_str() == run.join("validator3").as_os_str())),
+    )?;
+    Ok(run)
+}
+
 fn authenticate_own_receive_original(
     root: &Path,
     scopes: &[OriginalReadScope],
     own_enrollment: &[u8],
 ) -> Result<()> {
-    let run = l::current_local_root(root).ok_or(Error::Denied)?;
+    let run = own_receive_original_owner(root)?;
     let capacity = current_local::capacity(&run);
-    l::need(
-        l::is_current_local_owner_root(&run)
-            && ["p", "q", "r"]
-                .iter()
-                .any(|role| root.as_os_str() == run.join(role).as_os_str())
-            && scopes.len() == 2,
-    )?;
+    l::need(scopes.len() == 2)?;
     // Independent original archive authority anchors this owner's sender Pair,
     // both provider identities, original context and failure-domain references.
     pndr_mailbox::pndr_s28_grant::verify_local_endpoint_files(
@@ -1223,6 +1230,36 @@ pub(super) fn retrieve_current_original(raw: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod original_scope_tests {
     use super::*;
+
+    #[test]
+    fn swaps_s18_own_receive_owner_scope_keeps_four_exact_original_roles() {
+        for selected in pndr_mailbox::pndr_s28_grant::SWAPS_S18_ROOTS {
+            let run = Path::new(selected);
+            for role in ["p", "q", "r", "validator3"] {
+                assert_eq!(own_receive_original_owner(&run.join(role)).unwrap(), run);
+            }
+            for role in [
+                "validator3/.",
+                "validator3/../validator3",
+                "validator3/child",
+                "validator2",
+                "w/validator3/account",
+                "restored/validator3",
+                "recovery/validator3",
+            ] {
+                assert!(
+                    own_receive_original_owner(&run.join(role)).is_err(),
+                    "{role}"
+                );
+            }
+            assert!(
+                own_receive_original_owner(&run.with_file_name("r2").join("validator3")).is_err()
+            );
+        }
+        for selected in pndr_mailbox::pndr_s28_grant::SWAPS_S09_ROOTS {
+            assert!(own_receive_original_owner(&Path::new(selected).join("validator3")).is_err());
+        }
+    }
 
     #[test]
     fn r2_receiver_discovery_extension_is_exact_bounded_and_has_no_legacy_fallback() -> Result<()> {

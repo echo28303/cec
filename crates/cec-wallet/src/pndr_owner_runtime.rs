@@ -1755,25 +1755,22 @@ fn compose_after_genesis(
             .map_err(|_| Error::ArtifactPin)?,
     };
     #[cfg(feature = "pndr-local-network-candidate")]
-    let staking_config = if genesis.ledger().descriptor().swaps_s18_local()
-        || genesis.ledger().descriptor().dpos_s06_local()
-        || genesis.ledger().descriptor().dpos_b06_local()
-        || genesis.ledger().descriptor().dpos_b04_local()
-    {
-        let ReleaseSettings::Local { api_address, .. } = &config.release else {
-            return Err(Error::Configuration);
+    let staking_config =
+        if crate::pndr_owner_backend::requires_staking_config(genesis.ledger().descriptor()) {
+            let ReleaseSettings::Local { api_address, .. } = &config.release else {
+                return Err(Error::Configuration);
+            };
+            Some(crate::cli::Config {
+                wallet_dir: config.wallet_directory.clone(),
+                api_address: api_address.parse().map_err(|_| Error::Configuration)?,
+                native_observer: helper.path.clone(),
+                engine_genesis_file: config.engine_genesis.path.clone(),
+                history_cache: config.history_blocks.clone(),
+                public_pages_v2: Some(config.public_pages.clone()),
+            })
+        } else {
+            None
         };
-        Some(crate::cli::Config {
-            wallet_dir: config.wallet_directory.clone(),
-            api_address: api_address.parse().map_err(|_| Error::Configuration)?,
-            native_observer: helper.path.clone(),
-            engine_genesis_file: config.engine_genesis.path.clone(),
-            history_cache: config.history_blocks.clone(),
-            public_pages_v2: Some(config.public_pages.clone()),
-        })
-    } else {
-        None
-    };
     #[cfg(not(feature = "pndr-local-network-candidate"))]
     let staking_config = None;
     check_runtime_writer_context(&genesis, &config, protected).inspect_err(|_error| {

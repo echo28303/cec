@@ -2907,6 +2907,7 @@ impl RuntimeClient {
         retained: &RetainedCommand,
     ) -> Result<crate::dpos_owner::Command> {
         self.validate_original_staking_prepare_history_refusal(retained, false)
+            .map(|(command, _)| command)
     }
 
     /// Exact original Adopt DATA only. This cannot authorize its delivery.
@@ -2915,6 +2916,18 @@ impl RuntimeClient {
         &self,
         retained: &RetainedCommand,
     ) -> Result<crate::dpos_owner::Command> {
+        self.validate_original_staking_adopt_history_refusal_with_digest(retained)
+            .map(|(command, _)| command)
+    }
+
+    /// Original DATA and SHA256 of the exact authenticated logical receipt
+    /// bytes, derived in one owning read. This is not the sealed envelope or a
+    /// filesystem-file identity, and it grants no delivery authority.
+    #[cfg(all(test, feature = "pndr-local-network-candidate"))]
+    pub(crate) fn validate_original_staking_adopt_history_refusal_with_digest(
+        &self,
+        retained: &RetainedCommand,
+    ) -> Result<(crate::dpos_owner::Command, String)> {
         self.validate_original_staking_prepare_history_refusal(retained, true)
     }
 
@@ -2923,7 +2936,7 @@ impl RuntimeClient {
         &self,
         retained: &RetainedCommand,
         adopt: bool,
-    ) -> Result<crate::dpos_owner::Command> {
+    ) -> Result<(crate::dpos_owner::Command, String)> {
         let current = self.load(retained.local_request_id())?;
         if current.request_sha256_hex() != retained.request_sha256_hex() {
             return Err(ClientError::Context);
@@ -2937,11 +2950,12 @@ impl RuntimeClient {
             } if adopt => original,
             _ => return Err(ClientError::Invalid),
         };
-        let receipt: ReceiptRecord = serde_json::from_slice(&self.read_record(
+        let receipt_raw = self.read_record(
             &self.receipt_path(current.local_request_id())?,
             RECORD_BYTES,
-        )?)
-        .map_err(|_| ClientError::Invalid)?;
+        )?;
+        let receipt: ReceiptRecord =
+            serde_json::from_slice(&receipt_raw).map_err(|_| ClientError::Invalid)?;
         let response = &receipt.response;
         if receipt.schema != RECEIPT_SCHEMA
             || receipt.local_request_id != current.local_request_id()
@@ -2958,7 +2972,7 @@ impl RuntimeClient {
         {
             return Err(ClientError::Context);
         }
-        Ok(original.clone())
+        Ok((original.clone(), hash(&receipt_raw)))
     }
 
     /// Observe completion before explicitly continuing the original Confirm.
@@ -6185,6 +6199,65 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names_before, names_after);
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    fn protected_staking_adopt_refusal_digest_binds_exact_authenticated_logical_receipt() {
+        let fixture = Fixture::new();
+        let client = RuntimeClient::open_protected(
+            &fixture.socket(),
+            &fixture.directory.join("state"),
+            protected_key(&fixture),
+        )
+        .unwrap();
+        let retained = client.retain(adopt_command()).unwrap();
+        let receipt_path = client.receipt_path(retained.local_request_id()).unwrap();
+        let mut logical = encode(&deposit_refusal_receipt(&retained)).unwrap();
+        // Hash the exact authenticated record, including valid JSON whitespace,
+        // rather than a re-encoding or the randomized encrypted envelope.
+        logical.extend_from_slice(b"\n ");
+        client.new_record(&receipt_path, &logical).unwrap();
+        let request_path = client.request_path(retained.local_request_id()).unwrap();
+        let request_before = fs::read(&request_path).unwrap();
+        let envelope = fs::read(&receipt_path).unwrap();
+        assert_ne!(envelope, logical);
+        let names_before: Vec<_> = fs::read_dir(&client.state)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        let (original, digest) = client
+            .validate_original_staking_adopt_history_refusal_with_digest(&retained)
+            .unwrap();
+        assert_eq!(digest, hash(&logical));
+        assert_ne!(digest, hash(&envelope));
+        let TypedRuntimeCommand::Staking {
+            operation: expected,
+        } = adopt_command()
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            serde_json::to_value(original).unwrap(),
+            serde_json::to_value(expected).unwrap()
+        );
+        assert_eq!(fs::read(&request_path).unwrap(), request_before);
+        assert_eq!(fs::read(&receipt_path).unwrap(), envelope);
+        assert!(!fixture.socket().exists());
+        let names_after: Vec<_> = fs::read_dir(&client.state)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names_before, names_after);
+        let mut corrupt = envelope;
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 1;
+        fs::write(&receipt_path, corrupt).unwrap();
+        assert!(
+            client
+                .validate_original_staking_adopt_history_refusal_with_digest(&retained)
+                .is_err()
+        );
     }
 
     #[cfg(feature = "pndr-local-network-candidate")]

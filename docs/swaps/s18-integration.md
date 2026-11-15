@@ -7,10 +7,46 @@ component, encrypted storage and local Unix IPC/compiled CLI. The separately
 selected S18-P2 implementation below composes the local BTC/CEC handover/recovery
 route. Its original r1 reached native H1 and then stopped on a controller timing
 write failure: P2 is **BLOCKED/PARTIAL**, and whole S18 remains **OPEN**. P1
-evidence does not establish P2 acceptance. The five subsequently authorized
-continuations are now consumed. They established both epoch gates and local Core
-setup, then stopped during protected owner enrollment at the archive worker's
-`uid-map` namespace gate. Providers and swap funding remain **NOT_RUN**.
+evidence does not establish P2 acceptance. The first five continuations remain
+consumed historical attempts. A subsequent explicit grant supplies five more
+slots, 6–10, and a separately bound eight-hour operational window. Slot 6 consumed
+one of those slots, completed all four protected enrollments and provider startup,
+then stopped on the owner's S18 plan-header check. Slot 7 subsequently failed
+service restoration at `CREATE_DIR`, before Alice/archive authentication or
+native/Core/provider launch. Slot 8 subsequently restored all four original
+service sets, restarted native at H14 and reused original Core, then failed
+protection of owner 3 after the first three owners passed. Slot 9 later restored
+cycle 8, completed all-four protection/saved kits and stopped at the contacts
+backend's staking-configuration presence check. Slot 10 then completed contacts
+for all four owners, but its first initial snapshot failed because the cold
+opened wallet retained durable H1 and had not synchronized to the requested cut.
+Slot 11 subsequently passed initial cold snapshots at H35 and bilateral Terms/
+approvals, then stopped on the first retained Adopt prepare refusal. Its exact
+backend cause was unconfirmed at that stop. Slot 12 subsequently authenticated
+the original `HistoryNotReady` refusal and no-plan observation, then failed
+`PRIVATE_READ` while trying to digest the protected receipt through a logical
+path. No Sync/child/Prove/Submit/Exit/Fund followed in slot 12. Slot 13 then
+authenticated that original refusal again, synchronized to H72, audited no plan
+again and created/proved one linked semantic Adopt child. Its original Submit
+was dispatched and the native API reported `CHECKPOINTED`; authenticated final
+replay and accounting remain pending. The subsequent original Adopt Sync to H89
+refused `HISTORY_NOT_READY`, with `PROTECTED_STATE` at replay before installation.
+No private Confirm, Exit or Fund followed. Subsequent source/public-filename
+diagnosis identified a signed-history cache ending at H81 while Sync requested
+H89. Slot 14 then stopped before opening the wallet: exact history-byte retention
+refused `RETAINED_BYTES_CHANGED`, with no new effects. Slot 15 then passed the
+collector, original Adopt and real Exit preparation/proof. The original Fund was
+protected and genuine `held-fund.json` exists, but independent original DPoS
+Submit failed with `S09_MANAGED_STOP_UNHEALTHY` and a closed NativeReady handshake
+pipe. Fund/Exit effects remain uncertain; no effective-boundary result exists.
+Cleanup left all processes terminal but included an owner-stop error and forced
+Carol termination, so cleanup is not PASS. Fifteen continuations are consumed;
+five slots 16–20 remain and **slot 16 is NOT_STARTED**. Window 3 and the original
+600-second held-Fund deadline are retained; the second additional reset is unused.
+Protective wallet recovery remains NOT_RUN. Partial closeout is now blocked at
+the genuine held Fund → Exit → handover boundary: shutdown ended the original
+held connection and the hook has no durable reattachment API. Remaining slots or
+a deadline reset cannot replace that exchange or renew its financial clock.
 
 The selected component passed: CEC Claim100, NAM Refund100, actual onward
 Claim spend98 plus fee2, six monetary effects and24 CEC fees at cut F6/signed R7.
@@ -43,7 +79,7 @@ the unfinished live stages. The single sanitized
 [S18-P2 report](https://github.com/echo28303/cec-support/blob/codex/swaps-s01/reports/CEC-SWAPS/S18-P2/SUMMARY.md)
 owns the actual failure, checked scope, artifact origins and cleanup record.
 
-### Five authorized continuations
+### First five authorized continuations (retained history)
 
 The owner's later grant, “I authorize 5 more continuations,” selected at most
 five continuations of this same retained r1. Each consumed an exclusive numbered
@@ -71,20 +107,475 @@ The selected successor fixture host passed six focused S18 tests; the current
 controller passed five tests, including exact integer continuation slots,
 contiguous use markers, consumed/exhausted admission refusal and read-only joins.
 
-The remaining namespace gate is **BLOCKED**. The current mapped UID-zero
-controller and the protected worker's fresh user namespace do not compose.
-Inert probes found that using a nonzero mapped UID after complete capability
-drop allows the worker, but the existing same-user-namespace private-PID wrapper
-then refuses startup. A source-only capability addition does not establish the
-recovered wallet's zero-capability path. No capability or worker-isolation check
-was relaxed, and no complete namespace correction is claimed. Resolve this
-composition before any further live continuation under new owner authority.
+At the fifth stop, the namespace gate was **BLOCKED**: the mapped UID-zero
+controller and the protected worker's fresh user namespace did not compose.
+Initial inert probes allowed the worker with a nonzero mapped UID after complete
+capability drop, but the then-current same-user-namespace private-PID wrapper
+refused startup. That failure and its diagnosis remain retained. The later
+shared-namespace correction and its actual bounded checks are recorded below;
+the old unresolved diagnosis is not current guidance.
 
 Every continuation completed owned cleanup without errors or deadline overrun;
 no owned services remain. The original signing state, Core data, partial owner
-custody and all failure evidence remain retained. All five slots are spent.
-Financial handover, protective recovery, receipt, onward spending and final
-accounting remain **NOT_RUN** in the live journey.
+custody and all failure evidence remain retained. The first five slots remain
+spent; the later explicit grant does not reuse them. Financial handover,
+protective recovery, receipt, onward spending and final accounting remain
+**NOT_RUN** in the live journey.
+
+### Additional grant and slot 6 result
+
+The owner explicitly granted five additional continuations, numbered 6–10, and
+one new eight-hour operational window. The separately bound window starts
+**2026-11-15T14:30:44Z**, has work cutoff **2026-11-15T22:00:44Z** and ends
+**2026-11-15T22:30:44Z**, reserving 30 minutes for cleanup. It supplies scheduling
+time only for those five slots. Original parent bytes, chain-clock origin,
+genesis, keys, signing histories and protocol/financial/service allowances are
+preserved; this is not a new parent, r2, renewed Terms or new funded journey.
+The exact window and consumed artifact/selection identities are in the single
+linked S18-P2 report above.
+
+Slot 6 completed all-four protected enrollment **PASS** in 20.848 seconds and
+prepared a new retention key through the existing protected mechanism. Original native restart **PASS** in
+66.242 seconds at H12; the original Core fixture was reused. Service bootstrap
+**PASS** in 14.260 seconds and provider startup **PASS** in 0.816 seconds. The next
+protection call failed after 13.781 seconds with `CONNECT INVALID_WALLET_ARTIFACT`
+for owner 0, before any trade, Terms or Fund.
+
+The owning service opener accepted the S18 context but demanded predecessor
+`PNDRCURRENTD\x01\x01` bytes; the valid selected four-owner plan starts
+`PNDRSWAPS18D\x01\x01`. The maintained host path now checks the exact selected
+family. It does not accept the predecessor as an alternative S18 encoding or
+change the normal runtime roles, proof identity or signed service policies.
+Host07 passed six focused S18 checks before slot 6. Host08, containing the
+plan-family correction and stopped-service restoration, passed eight focused
+S18 checks plus one genuine age/tar/bubblewrap restoration, tamper and no-clobber
+case. Fifteen focused Python checks PASS at their component scope.
+
+The namespace composition now uses one shared child user namespace B, mapped
+to UID 1000, for source wallet, recovered wallet and original Core. Bootstrap
+SETFCAP is dropped after B is created; wallet effective/permitted/inheritable/
+ambient/bounding capabilities are all zero. The actual inert maintained
+namespace/Capture/RecoveryView integration **PASS** in 0.338 seconds. Fresh
+protected worker isolation and genuine current Core process checks remain in
+force. This is no longer the old unresolved `uid-map` blocker, and the inert
+case is not a financial/recovery qualification.
+
+Slot 6 stopped all owned services with cleanup **PASS**, `owner_stop_errors=[]`
+and zero overrun. All four encrypted service archives passed authenticated EOF
+validation in 13.329 seconds. The exact restoration path now authenticates all
+four archives before publishing into empty private tmpfs, reuses Alice's original
+protected key, and appends numbered cleanup archives. Host08's eight S18 checks
+and genuine age-EOF/tamper/no-clobber component passed, but its slot 7 live restore
+failed as recorded below. At that checkpoint no successful live restoration or
+later financial PASS was claimed; slot 8's actual service-file restore is recorded
+separately below. Source/artifact freeze and normal current gates remain
+necessary before the next selected slot; unused slots relax no applicable limit.
+
+### Slot 7 pre-service restore failure and next boundary
+
+Slot 7 consumed the selected host08 continuation and failed service restoration
+in 13.144 seconds with `CREATE_DIR`. Fresh private tmpfs mounts had no intermediate
+`service-inputs/w` directory, while the maintained `new_dir` helper intentionally
+creates only its selected single directory. The failure preceded Alice's
+protected-key authentication, archive authentication and native/Core/provider
+launch. Every cleanup child is terminal, with `owner_stop_errors=[]` and zero
+overrun. The original cycle 0 encrypted archives remain unchanged.
+
+The narrow owning layout helper now authenticates the actual private tmpfs mount
+boundaries, creates that single required parent and then the exact empty service
+destinations. It neither overwrites files nor weakens archive/key authentication.
+A regression covering the exact fresh `/dev/shm` layout and no-clobber refusal is
+added. Host09 compilation PASS in 80.351 seconds; its nine focused S18 checks
+PASS, including actual fresh-layout/no-clobber refusal. The unchanged real
+archive-EOF/tamper/no-clobber component reuses host08's actual PASS; it was not
+rerun in host09 and is not successful slot 7 restoration. The 15 focused Python
+checks PASS, including failed-restore-cut reuse and its relevant refusals.
+
+The selector may reuse the failed pre-service restore's original encrypted cut
+only through the hash-bound immediately previous consumed selection and exact
+retention-report digest. It requires terminal cleanup with only history/restore
+children, no active service state and no financial-stage marker. It performs no
+archive scan to pick a generation and creates no new clock. This admits no
+replacement credentials, new service enrollment or new financial original.
+
+At the slot 7 checkpoint, slots 6 and 7 were consumed and slot 8 was NOT_STARTED.
+Those failure/build records remain historical; slot 8's later result and current
+slots are recorded below. P2 remains BLOCKED/PARTIAL and whole S18 remains OPEN.
+
+### Slot 8 service restoration, fourth-owner protection and ABI correction
+
+Slot 8's host09 restored all four original encrypted service sets **PASS** in
+13.478 seconds. Native startup/gates at H14 and original Core reuse PASS;
+provider startup PASS in 0.586 seconds. Protection passed for the first three
+owners, then owner 3 failed `OUTGOING_PROTECTION Authority` after 19.840 seconds.
+No Terms or Fund were created. All cleanup children are terminal, with
+`owner_stop_errors=[]` and zero overrun; the new append-only cycle 8 encrypted
+retention PASS took 13.581 seconds. Earlier encrypted cycles remain retained.
+This is successful service-file restoration, not protective Bob wallet recovery.
+
+The core transport resolver recognized S18's run but listed only p/q/r. It now
+admits the exact fourth `validator3` scope, retaining alias/foreign-scope refusal.
+The focused valid-four/alias/foreign core case PASS after a 12.940-second build.
+Bounded actual-artifact inspection also found the original current-discovery
+selection was a two-argument `cec-account-observer`, while the SDK sends one
+`PNDRS17D` request file. Its configured/enrolled hash remains historical DATA;
+it is not silently rewritten. The original provider is the correctly selected
+`s17-coordinator` and remains unchanged.
+
+A separately compiled discovery-only `s17-coordinator` with the exact fourth
+delivery scope now matches that one-file ABI. Normal worker compilation PASS
+in 14.962 seconds, test build PASS in 5.703 seconds, and two focused S18 worker
+checks PASS. The source owner's execution-only override binds slots 9/10's
+consumed selection, original parent/runtime/pins, actual replacement worker
+build and current window. Bob's recovered `None` current-discovery branch keeps
+the original q provider path. Provider, archive, envelope, verifier, native node,
+normal receipt CLI and proofs retain their original selections; no service
+key, authority or clock is reset. New preparation rejects the wrong identity
+before live setup by requiring provider/current-discovery's expected coordinator
+image. Exact original/replacement identities remain in the linked report.
+
+The 15 focused Python checks PASS, including loaded-stage admission for slots 9
+and 10. Host10, containing the frozen core/SDK correction, compiled PASS in
+93.552 seconds and its ten focused S18 checks PASS, including original-pin/
+exact-build-role discovery-execution refusals. The real archive EOF/tamper/
+no-clobber case retains its actual host08 PASS without a fresh host10 execution.
+That checkpoint preceded slot 9; its actual result and the newer authority are
+recorded below. Successful Bob wallet recovery, current FENCE, explicit Claim,
+receipt and onward spending remain NOT_RUN.
+
+### Slot 9 protection completion, contacts stop and current grant
+
+Slot 9's host10 with the separately bound discovery02 restored cycle 8 **PASS**
+in 13.278 seconds. Native restart **PASS** in 65.620 seconds at H15, with adequate
+epoch gates and original Core reused; provider startup PASS in 0.835 seconds.
+All four owners' protection and saved-kit stage **PASS** in 21.342 seconds, with
+actual four-owner `setup-result`. Contacts then **FAIL** after 27.595 seconds:
+`PNDR_OWNER_STARTUP BACKEND_NEW WRONG_NETWORK_OR_PROFILE`, before any managed
+owner or request started. No contacts result, Terms, trade or Fund exists;
+request/result queues remain empty. Cleanup is terminal, `owner_stop_errors=[]`,
+zero overrun; append-only cycle 9 encrypted retention **PASS** in 13.280 seconds.
+
+Runtime supplied S18's real staking configuration, but the backend's profile
+list for required `Some` presence omitted S18. The maintained runtime/backend
+now share the exact S18/S06/B06/B04 presence predicate. This fixes configuration
+agreement without adding an action, admission policy or authority. Host11 compilation PASS in 78.222 seconds, and its ten focused S18 checks PASS.
+The separate regression over the actual authenticated public genesis PASS in
+12.99 seconds, accepting the required staking configuration and refusing its
+omission. It opens no private wallet or actor.
+The selected slot 10 `owner-contacts` stage reused adequate completed protection
+and saved kits after restoring cycle 9. Its later contacts/snapshot outcome is
+recorded below.
+
+The owner's latest explicit grant is: “I authorize 10 more continuations for a
+total of 20, and 2 deadline resets if needed.” It was recorded with the existing
+nine-use prefix held immutable. Slot 10 has since consumed the next use: ten
+slots are consumed and ten slots 11–20 remain unused. The two additional resets are authorized but neither has
+been used. Current window 2, its work cutoff/deadline/cleanup reserve and original
+parent/chain-clock/protocol/Terms/limit bindings remain unchanged. Slot 10 used
+the existing authorization 2/window 2. The new grant for slots 11–20 must be
+bound by admission before those slots can be used; no new slot or reset is
+claimed executed by recording the grant. Slot 11 is NOT_STARTED; auth 3/window
+binding and the next checked host/source selection are being prepared. P2 remains BLOCKED/PARTIAL; whole S18
+remains OPEN, with protective Bob wallet recovery and the financial tail NOT_RUN.
+
+### Slot 10 contacts completed; initial cold snapshot stopped
+
+Slot 10 selected host11 and unchanged discovery02. All four owners' contacts
+stage **PASS** in 177.968 seconds: five trusted current contacts per owner through
+the actual managed one-use authority. The initial snapshot then **FAIL** in
+16.036 seconds with `CURRENT_AUTHENTICATED_HEIGHT` at the first owner. Its durable
+wallet selection was still H1; cold authenticated opening does not itself issue
+Sync or Discover to reach a requested target. No snapshot file, financial request
+or result queue entry, Terms, trade or Fund was created. All cleanup children are
+terminal, `owner_stop_errors=[]`, zero overrun; append-only cycle 10 encrypted
+retention **PASS** in 13.782 seconds. The exact cleanup/report identities remain
+in the linked support report.
+
+The owning correction uses finite managed Sync/Discover to one authenticated
+cut, a healthy lock/stop join, then cold reopen and audit of that durable
+selection. It does not replace the cold audit with an open actor or turn
+`history_target` into authority. This implementation's slot 11 snapshot result is
+recorded below; the slot 10 failure is retained.
+Adequate completed all-four contacts/protection stages are retained for reuse,
+not repeated as another campaign.
+
+At the stopped slot 10 checkpoint, counters were ten consumed and ten unused
+slots 11–20. Authorization 3's
+recorded nine-use prefix remains immutable. Neither of the two additional
+resets has been consumed and window 2 is unchanged. The declared full remaining
+tail no longer fits that current window; one authorized reset is planned only
+at slot 11 admission, through explicit auth 3/window binding. This is
+an unexecuted intention, not an active replacement clock, new parent, protocol
+clock/Terms reset or enlarged capacity. Slot 11 was NOT_STARTED at that
+checkpoint; its later admission activated the window below without rewriting
+that earlier state. P2 remains BLOCKED/PARTIAL and whole S18 remains OPEN.
+
+### Slot 11 snapshots/Terms completed; original Adopt reconciliation pending
+
+The cause-unconfirmed and NOT_STARTED statements in this subsection are the
+retained slot 11 checkpoint; slot 12's later owning reconciliation is below.
+
+Slot 11 selected host12 with unchanged discovery02. Host12 compilation PASS in
+75.721 seconds; 13 focused S18 tests PASS and five were ignored, while 20 focused
+Python checks PASS. Restoring cycle 10 service sets PASS in 13.540 seconds;
+native restart PASS in 64.995 seconds, with adequate gates and original Core
+reused; provider startup PASS in 7.604 seconds. Initial cold snapshots PASS in
+130.193 seconds: all selected wallets were durably audited at H35 with balances
+Alice 1000 / Bob 30 / Carol 70. Bilateral Terms and explicit approvals PASS in
+221.443 seconds. The finite Sync/Discover/lock/cold-audit join is now demonstrated
+at that initial-cut scope, not as wallet recovery or later trade completion.
+
+DPoS preparation then FAIL in 37.035 seconds with `S18_DPOS_ORIGINAL_REFUSED`
+at the first Adopt prepare. Only its original retained request reference is
+present; no Prove, Submit or Exit reference/result and no Fund exists. The
+receipt is encrypted and has not been manually decoded; the exact backend
+cause is **UNCONFIRMED**. The next owning client must first query/reconcile that
+same original. Only an authenticated `HistoryNotReady` refusal plus an audited
+`NoPlan` finding could permit one explicitly linked, identical-semantic Adopt
+child after Sync. Unknown/uncertain outcomes, absent files or this documentation
+do not supply retry authority. The original signed Terms, approvals and their
+cutoffs remain retained and must be rechecked without replacement.
+
+Slot 11 cleanup PASS: every child terminal, `owner_stop_errors=[]`, zero overrun.
+New encrypted cycle 11 retention PASS in 14.380 seconds. No financial handover,
+Fund or protective Bob wallet recovery/current FENCE/Claim/receipt/onward ran.
+The actual selected identities and cleanup completion remain in the linked
+report; no slot 12 build/live result is claimed.
+
+At slot 11 admission, **reset 1 of 2 was activated** as window 3 on 2026-11-15:
+start **15:52:01Z**, work cutoff **23:22:01Z**, final cleanup deadline
+**23:52:01Z**, eight hours total with 30 minutes reserved cleanup. Window SHA-256
+is `2fc786459f4d614c5ee5975ccc0a67c8271c04d00db09ec4279f96608bdd609e`.
+Grant 3 and its recorded prefix remain unchanged. Original parent bytes,
+chain-clock origin, genesis/keys/signing history and protocol/Terms/service/
+capacity bindings are preserved; this changes the explicitly authorized
+operational scheduling window only. Eleven slots are consumed, nine slots 12–20
+remain, and one additional reset is unused. **Slot 12 is NOT_STARTED**. P2
+remains BLOCKED/PARTIAL; whole S18 remains OPEN.
+
+### Slot 12 authenticated original refusal; protected receipt digest stopped
+
+Slot 12 selected host13 and unchanged discovery02 under the same window 3,
+without activating reset 2. Host13 compilation PASS in 144.580 seconds; 15 focused
+S18 checks PASS, five ignored, and 21 Python checks PASS. Cycle 11 service restore
+PASS in 13.989 seconds, native restart PASS in 65.413 seconds with adequate gates and
+original Core reused, and provider startup PASS in 6.853 seconds. Adequate all-H35
+initial snapshots, protection, contacts and original Terms/approvals were reused;
+no repeat snapshot/approval campaign or replacement Terms were created.
+
+DPoS preparation FAIL in 32.036 seconds with `PRIVATE_READ`. Before that stop,
+the actual owning query returned `Observed`, retained=false/no plan, and the
+protected receipt validator authenticated the original `Refused`/
+`HistoryNotReady` result as true. This is now an owning authenticated finding,
+not the previous unconfirmed outer-error diagnosis or manual decryption. The
+subsequent direct read of the logical protected receipt path failed before Sync,
+child creation, Prove, Submit, Exit or Fund. No Unknown outcome is retried.
+
+The correction is in progress in the owning RuntimeClient receipt validator:
+compute the digest from the same authenticated record read rather than trying
+a raw second read of a protected logical path. It retains original-reference,
+result/context and protected-record checks and adds no manual decryption or
+alternate permission. No next-host build/check or slot 13 live result is claimed;
+all remain **NOT_RUN** at this checkpoint.
+
+Slot 12 cleanup is terminal, `owner_stop_errors=[]`, zero overrun. Cycle 12 encrypted
+retention PASS in 14.380 seconds; total attempt 135.037 seconds. Twelve slots are
+consumed and eight slots 13–20 remain. Window3 remains active with work cutoff
+23:22:01Z and deadline 23:52:01Z on 2026-11-15; the second additional reset is
+still unused. **Slot 13 is NOT_STARTED**. The original refused Adopt, exact query
+and receipt finding, all retained service cycles, signed Terms and previous
+failures remain preserved. P2 remains BLOCKED/PARTIAL; whole S18 remains OPEN.
+
+### Slot 13 linked Adopt checkpoint; subsequent replay stopped
+
+Slot 13 consumed selection
+`d876650f28af989b6b820109919ddf1219d1a1951fd32404c73977e2dbe747f0`.
+Host14's immutable build is
+`9666e9d7c90105aabd95efaac642153e62c96e3422b4691a3eecc017938f9109`,
+executable SHA-256
+`93f7a8e29e451f0d917ddc81ec9d6b22bcc358d9cca1b1a8eb9a7d6b52e7a15b`.
+Compilation PASS in 77.647 seconds; 15 focused S18 checks PASS with five ignored,
+two original-refusal checks PASS, and one new genuine protected-receipt byte-hash/
+corruption check PASS. These component checks do not establish live accounting.
+
+Restore of cycle 12 PASS in 13.789 seconds; original native restart PASS in
+65.562 seconds, with adequate gates and original Core reused. Provider startup
+PASS in 3.595 seconds. The original receipt again authenticated
+`Refused`/`HistoryNotReady` TRUE, and the owning query reported no plan. Sync to
+H72 completed, followed by another audited no-plan observation. The owning path
+then created and proved one linked semantic Adopt child with an actual durable
+candidate. Its original Submit was dispatched; the native API reported
+`CHECKPOINTED` before the next Sync. This is submission/checkpoint evidence;
+authenticated final replay and accounting remain pending.
+
+The subsequent original Adopt Sync to H89 refused `HISTORY_NOT_READY`. Owning
+replay recorded `PROTECTED_STATE` from H72 to H89 (delta 17) at `REPLAY`, before
+installation. DPoS preparation FAIL in 182.218 seconds; total attempt 281.895
+seconds. The lower history cause was still under diagnosis at that checkpoint. No private Confirm,
+Exit or Fund followed. Preserve the Adopt, proof, Submit, fee, original Sync and
+linked-child relationship. Any resumed path must query those same originals and
+the same checkpointed transaction, reuse adequate immutable old results and
+never repeat monetary effects. Neither the earlier no-plan observation nor the
+later replay failure authorizes replacement of the now-checkpointed transaction.
+
+Cleanup PASS: every child terminal, `owner_stop_errors=[]`, zero overrun.
+Encrypted cycle 13 retention PASS in 14.282 seconds, retained as
+`retained-services-13.json`; cleanup finished at monotonic ns
+`222819226768888`. Thirteen slots are consumed and seven slots 14–20 remain.
+Window 3 is unchanged, with work cutoff `2026-11-15T23:22:01Z` and final deadline
+`2026-11-15T23:52:01Z`; reset 2 remains unused. **Slot 14 is NOT_STARTED** and
+next-build/live results are **NOT_RUN**. Bob wallet recovery and the financial
+tail remain NOT_RUN. This dated update supersedes slot 12's next-slot checkpoint
+without changing its historical results.
+
+### Pre-slot 14 signed-history diagnosis and split resume (2026-11-15)
+
+Source and public-filename evidence identified the slot 13 gap: the captured
+history cache ended at H81 while the original Sync requested H89.
+`Captured::freeze_with_extension` encountered source `Io`, mapped to
+`ProtectedState`; this was not a stale-lease or private-index defect. The owning
+history validation remains required.
+
+The maintained `dpos-prepare` phase reuses or finishes the same Adopt/Prove/Submit
+and native API `CHECKPOINTED` prefix, then stops healthy while preserving pending
+locks and writes `dpos-adoption.json`. The controller captures and publishes the
+required signed suffix through `sync_height + 1`. The separate
+`dpos-prepare-exit` phase freshly opens the owner, performs normal replay for the
+fixed original Sync height H89, privately confirms Adopt and only then prepares/
+proves Exit. No new handshake or guard bypass is introduced. Existing result
+bytes retain the same immutable plan, transaction, candidate, outputs and IDs;
+completed monetary effects are never repeated.
+
+Twenty-one focused Python checks PASS, including completed-Adopt-prefix reuse
+and replacement-candidate refusal. Host15 is building; its checks and slot 14
+live results remain **NOT_RUN**. All services are stopped at this update. Counts,
+window 3, reset allowances and the pending authenticated final replay/accounting
+boundary remain unchanged. P2 remains **BLOCKED/PARTIAL**, whole S18 **OPEN**.
+
+### Slot 14 retained history-byte refusal and cleanup (2026-11-15)
+
+Slot 14 consumed selection
+`171aa4ce48bffb0d498bd59f709f2b0659d56056b450ff61ef34f015d7e69aa2`,
+selecting host15 build
+`b2c963794c44a7d654d44af35aa380cf6c1553ae187048dc82b1d33b4048e5cc`
+with executable SHA-256
+`a10fa458295209fe5d90cb67f8e7651c5856178b51565251ee61f33f458f9fe1`.
+Restore of cycle 13 PASS in 14.138 seconds; native restart PASS in 66.582 seconds;
+provider startup PASS in 4.576 seconds. `independent_dpos_adopt` FAIL in 0.009
+seconds, before opening the wallet, on exact history retention
+`RETAINED_BYTES_CHANGED`. There were no new effects; the existing Adopt/proof/
+Submit/fee/original Sync and child relationship remain preserved.
+
+Observer diagnosis identified complete but unindexed history H74–H81 beyond
+manifest H73. The tip commit at H81 had `canonical:false`, becoming canonical
+when the chain advanced, so newly fetched raw RPC bytes can differ. The root
+controller's correction is in progress: reuse complete existing unindexed DATA,
+retain unchanged native verification and publish the manifest after every
+completed capture. This is diagnosis and intended correction, not a correction
+or live PASS. The split resume's private Confirm/Exit and final authenticated
+replay/accounting remain pending.
+
+Cleanup 14 PASS in 14.131 seconds: every child terminal,
+`native_stop_complete=true`, `owner_stop_errors=[]`, zero overrun. Total attempt
+101.82056649 seconds. Fourteen slots are consumed; six slots 15–20 remain unused.
+**Slot 15 is NOT_STARTED**. Window 3 remains unchanged; one additional reset is
+still unused. All services are stopped. P2 remains **BLOCKED/PARTIAL**, whole S18
+**OPEN**. This update supersedes the pre-slot-14 NOT_STARTED checkpoint without
+changing its historical evidence.
+
+### Pre-slot 15 collector correction (2026-11-15)
+
+The collector correction is implemented in Python only; unchanged host15 and
+discovery02 are reused, with no Rust build. `restore_history_data` consumes
+complete dense unindexed public block/commit/replay triples and required
+validator vectors, preserves raw bytes and refuses gaps, partial captures or
+mismatched bindings. Owning normal native verification/replay remains required.
+`history()` now appends the manifest after every completed capture, independently
+of history-server startup.
+
+Twenty-three focused controller/continuation tests PASS. The first invocation
+stopped on a missing test-fixture module attribute before behavior execution;
+that fixture was corrected before the passing run. A stopped, read-only check of
+actual public DATA restored 81 rows through H81 and validator vectors 77/82,
+without writes or services. Independent bounded read-only observer review PASS:
+no material issue; unchanged native verifier and ledger replay remain authority.
+The DATA check does not establish native validation. Next native
+verification and slot 15 live results remain **NOT_RUN**; **slot 15 is
+NOT_STARTED**. No slots, clocks, effects or reset allowances changed.
+
+### Slot 15 original held Fund; DPoS Submit/stop failure (2026-11-15)
+
+Slot 15 consumed selection
+`4f6c2db8b484ec33bbf42c468319cfff9516d3fc2a244643677e2eb2ecab0140`,
+reusing unchanged host15/discovery02 and window 3. Restore PASS in 14.138 seconds;
+native restart PASS in 65.751 seconds; provider startup PASS in 3.847 seconds.
+The collector passed, original Adopt PASS in 39.222 seconds, and Exit preparation
+PASS in 141.266 seconds with a real proof.
+
+The original Fund was protected and genuine `held-fund.json` exists.
+`independent_original_dpos_submit` FAIL in 120.899 seconds:
+`dpos-submitted.json` exists, but the wallet reported
+`S09_MANAGED_STOP_UNHEALTHY`. Its NativeReady handshake pipe closed before the
+grant, followed by controller `BrokenPipe`. No `dpos-effective-boundary` result
+exists. The whole Fund/handover phase FAIL in 607.992 seconds, including pre-hold
+proof/protection; this outer duration is not pure proof time. Actual original
+Fund/Exit effects remain uncertain and must be reconciled through the same
+originals. The original 600-second held-Fund deadline is retained, never reset.
+No BTC Fund, protective recovery, Claim or onward phase followed.
+
+Cleanup left all processes terminal with `native_stop_complete=true`, but
+`owner_stop_errors=[OWNER_2_FileExistsError]`; Carol required forced SIGTERM and
+Bob exited 0. **Cleanup is not PASS.** Encrypted retention 15 PASS in 14.837
+seconds at its archive scope. Total attempt 949.560 seconds. Root is diagnosing
+Python cleanup concurrency and the Submit-wait/Stop ordering; no fix, healthy
+stop or future qualification PASS is claimed.
+
+Fifteen continuations are consumed; five slots 16–20 remain unused. **Slot 16 is
+NOT_STARTED**. Window 3 is unchanged and one additional reset remains unused.
+Original transaction/fee/proof/outputs, pending locks and uncertainty are retained;
+unused slots do not authorize replacement effects or renewed financial clocks.
+P2 remains **BLOCKED/PARTIAL**, whole S18 **OPEN**. This update supersedes the
+pre-slot-15 NOT_STARTED checkpoint without changing its historical results.
+
+### Partial closeout: original hold cannot be reattached (2026-11-15)
+
+Full P2 qualification is **BLOCKED** at the genuine held Fund → Exit → handover
+boundary. Shutdown ended the original held connection. The node hook in
+`crates/cec-node/src/swaps_s18_hold.rs` retains process-local once-state, a live
+`UnixStream` and an `Instant` deadline bounded by 600 seconds and the original
+parent. It has no durable reattachment API. A failed exchange cannot retry in
+the same process; restarting with a new nonce/PID/deadline creates a new exchange,
+not a continuation of the original hold. No clock renewal or hold replacement
+is authorized. Five unused continuations and one unused additional reset do not
+remove this blocker. Any new qualification attempt requires fresh explicit scope.
+
+The Python owner inbox correction now serializes inflight Fund query and cleanup
+Stop under a per-owner lock; its stopping gate prevents successor requests.
+Twenty-four focused Python checks PASS. The wallet Submit wait is corrected to
+query the same original until a matching durable `submission_reply`, excluding
+proof/intent-only observations; `UNKNOWN` remains `UNKNOWN`. Independent bounded
+read-only review found no material issue in either correction. Wallet build16's
+release/offline/locked test compilation PASS in 144.646 seconds with 16 Cargo
+jobs. The frozen test executable `development/bin/wallet16-cec_wallet`, SHA-256
+`95e5494347964f0cea675bc52035594a701d7d1de5890914a61b376c7b79aee1`,
+ran selector `s18 --nocapture --test-threads=1`: 17 PASS, zero FAIL, five ignored
+in 0.0063 seconds, including the new Submit-worker wait regression. This is
+component-only test-harness evidence, not a managed artifact publication or
+native selection/continuation; actual live execution remains host15. Unchanged
+host14's three authenticated-logical-receipt checks, host11's public-staking
+check and host08's real-archive checks are reused at their recorded scopes.
+Source diff checks and 24 focused Python checks PASS. These fixes do not restore
+the original held connection or establish full P2 PASS.
+
+Preserve the failed hold, original Fund/Exit uncertainty, keys, reservations,
+candidate, proofs and private cycle 15. All owned processes are stopped;
+cleanup health remains **not PASS** because of the recorded owner-stop error and
+forced Carol termination. No BTC Fund, protective wallet recovery, Claim or
+onward result is claimed. P2 remains **BLOCKED/PARTIAL** and whole S18 **OPEN**.
+Even this partial evidence assumes every required old/target operator and the
+timely approving owner are available; it establishes no Byzantine or worst-case
+availability guarantee. This update supersedes the preceding fixes-under-
+diagnosis checkpoint while preserving every historical failure and result.
 
 ## P1 joined baseline and scope
 
@@ -357,10 +848,36 @@ The normal wallet, node and independent verifier executables are built without
 that test target; no fault selector is selected for live S18. This does not turn
 the harness artifact into a normal production binary. Current focused
 kernel/Rust and normal compiled-CLI transport checks are PASS at their stated
-component scope. The original r1 and the later five continuations stopped as
-recorded above. Native epoch gates and Core setup passed during those
-continuations; no funded or recovery stage ran. The remaining live financial
-criteria stay **NOT_RUN**.
+component scope. The original r1 and continuations 1–15 stopped as recorded above.
+Epoch gates, retained native/Core startup, all-four protected enrollment,
+provider startup and encrypted service retention have scoped PASS evidence.
+Slot 8 service-file restoration PASS; owner 3 protection FAILED. Host09's nine
+checks and the unchanged host08 archive component retain their recorded scope.
+The 15 Python/core/two worker checks PASS at their scope; host10 compilation
+and ten focused S18 checks PASS.
+Slot 11's initial cold snapshots and bilateral Terms/approvals PASS; the first
+original Adopt prepare then refused. Slot 12 authenticated HistoryNotReady/no
+plan, then failed the raw logical receipt digest read before Sync/child creation.
+Host13's 15 checks and 21 Python checks retain their component PASS scopes.
+Slot 13 subsequently created/proved one linked Adopt child and its original
+Submit reached native API `CHECKPOINTED`, pending authenticated final replay/
+accounting. Its next Sync failed at replay before installation; no private
+Confirm/Exit/Fund followed. Host14's 15 S18, two original-refusal and one genuine
+protected-receipt byte-hash/corruption checks PASS at component scope.
+Slot 14 then failed exact history retention before wallet opening, with no new
+effects. Cleanup 14 PASS. Python complete-unindexed-history reuse and
+per-capture manifest publication are implemented; 23 focused controller/
+continuation tests PASS and stopped public DATA readback PASS at their scopes.
+Slot 15 subsequently passed the collector, original Adopt and real Exit proof;
+the original Fund was protected/held. Independent DPoS Submit/Stop then failed,
+with original Fund/Exit effects uncertain and no effective-boundary result.
+Cleanup left all processes terminal but had an owner-stop error/forced Carol
+SIGTERM, so it is not PASS; encrypted retention 15 PASS at archive scope. Slot 16
+is NOT_STARTED and the remaining financial/recovery tail is not established.
+The original held connection ended on shutdown and cannot be durably reattached;
+full P2 is BLOCKED at this boundary. Python inbox serialization/stopping-gate
+checks PASS (24 focused tests); wallet Submit-wait correction is implemented,
+with build16 component compilation PASS and 17 S18 tests PASS/five ignored. No new native selection or continuation occurred; actual live remains host15. Neither fix authorizes a replacement hold or clock.
 
 The selected one-run command contract is:
 
@@ -372,23 +889,37 @@ The parser exposes `default-plan`, `prepare`, `run`, `select-continuation` and
 `continue`; `run --help` verifies the command syntax above. The original r1 command has now been used
 for the bounded attempt above. It requires the prepared `offline-validation.json`
 and an absent original `controller-parent.json`; reissuing it at the existing
-r1 now refuses the retained parent. The later five-continuation grant is fully
-consumed; its selector refuses another admission. Help output and source
-corrections grant no additional execution authority.
+r1 now refuses the retained parent. The first five-continuation grant remains
+consumed. The later explicit grant selects slots 6–10 under the separately bound
+operational window above: slots 1–15 are consumed. The latest grant's total is 20,
+leaving five slots 16–20 unused. Reset 1 of 2 was activated at slot 11 admission as
+window 3 and is unchanged; reset 2 is unused and slot 16 is NOT_STARTED. Later slots still require
+the exact new authorization/window binding. Each continuation still
+needs its exact immutable selection and
+exclusive next-slot marker. Help output and source corrections create no further
+slot or deadline authority. The failed original hold now blocks full P2 despite
+those unused slots: no durable reattachment exists, and neither a replacement
+exchange nor clock renewal is authorized. Fresh explicit scope is required
+before any new qualification attempt.
 
 The live dispatch must reuse only that frozen prepared selection and consume the
 sole original parent before the first selected service spawn. The bounded
-continuation commands preserve that parent and require an unused authorized
-slot; none remains. No r2 or fresh funded retry is granted. The progressive gates require one committed
+continuation commands preserve that parent and require the next unused
+explicitly authorized slot. Five slots 16–20 remain under the latest grant;
+window 3 is active and unchanged; the second additional reset remains unused. No
+unconfirmed original outcome may be replaced merely because capacity remains. This is not permission for r2, a new financial
+original or a fresh funded journey. The progressive gates require one committed
 block, one five-block epoch and two epochs before expensive owner/provider/proof
 setup. The original attempt reached H1 only; continuation 2 passed both epoch
 gates and continuation 4 reused that prefix after a normal retained restart.
 
 | Independent operational limit | Selected ceiling |
 | --- | ---: |
-| Entire live-service parent | 28,800 seconds |
+| Original live-service parent record | 28,800 seconds; unchanged historical binding |
 | Reserved signing-safe cleanup | 1,800 seconds |
-| Work cutoff | Original parent minus cleanup reserve |
+| Original work cutoff | Original parent minus cleanup reserve; retained |
+| Prior window 2 | 14:30:44Z–22:30:44Z on 2026-11-15; work cutoff 22:00:44Z, historical binding retained |
+| Active window 3 (reset 1 of 2) | 15:52:01Z–23:52:01Z on 2026-11-15; work cutoff 23:22:01Z |
 | Fresh funded journeys | 1 |
 | Native horizon / final cut | 4096 / 4094 |
 | Actual H01 completions | 50, also constrained by remaining reserved debt |
@@ -414,20 +945,27 @@ controllers and mutable readiness assertions are not imported into S18.
 
 | Original criterion | Current evidence boundary |
 | --- | --- |
-| A01: selected swap crosses actual authority handover with original obligations/accounting intact | PARTIAL: preparation, retained native restart, H1/H5/H10 gates and local Core setup PASS. Original Fund, genuine DPoS power transition and financial handover NOT_RUN. |
-| A02: measured financial liveness and actually available protective recovery | P2 financial liveness/recovery NOT_RUN. Native progress, component timestamps and compiled interfaces do not establish current financial readiness or available cold recovery. |
+| A01: selected swap crosses actual authority handover with original obligations/accounting intact | PARTIAL: native/epoch/Core/enrollment/provider gates and slot 15 original Adopt/real Exit preparation PASS. Original Fund protected and genuine held-fund.json exists; original DPoS Submit/Stop failed. Fund/Exit effects uncertain; no effective-boundary result or successful financial handover established. Original held-Fund deadline retained; shutdown ended the non-reattachable hold, so full P2 is BLOCKED at this boundary. |
+| A02: measured financial liveness and actually available protective recovery | Slot 15 whole Fund/handover phase FAIL, 607.992 seconds including pre-hold proof/protection. Protective recovery NOT_RUN; no liveness/current cold-recovery PASS established. |
 | A03: authorized selected disclosure without spending authority, early secrets or false balance claims | PASS at P1's recorded signed-offline receipt scope. P2 live receipt/approval/ordinary onward composition NOT_RUN. |
-| A04: representative composed route/recovery and changed-interface refusals with honest provenance | Composed live route/recovery NOT_RUN. Six successor-host and five current controller checks PASS at their component scope. All original and continuation failures remain retained; owned cleanup PASS. Protected enrollment remains BLOCKED at the namespace gate. |
+| A04: representative composed route/recovery and changed-interface refusals with honest provenance | PARTIAL: slot 15 collector/original Adopt/real Exit preparation PASS and original Fund protected/held; DPoS Submit/Stop FAIL with S09_MANAGED_STOP_UNHEALTHY/closed handshake pipe. Fund/Exit effects uncertain; no effective-boundary result. All processes terminal, but cleanup not PASS: OWNER_2_FileExistsError and forced Carol SIGTERM. Encrypted retention 15 PASS at archive scope. Python per-owner inbox lock/stopping gate implemented, 24 focused tests PASS; Submit waits for the matching durable reply of the same original, preserving UNKNOWN. Independent bounded read-only review found no material issue; build16 component compilation PASS and 17 S18 tests PASS/five ignored, with no new native selection/continuation (live remains host15). Original hold has no durable reattachment; full P2 BLOCKED. Slot 16 NOT_STARTED; Bob recovery/Claim/onward NOT_RUN. |
 
 Every required old/target operator and the timely approving owner must remain
-available for the selected local cooperative result. This does not establish a
+available even for the selected partial local cooperative evidence. This does not establish a
 Byzantine availability theorem or a worst-case time guarantee. Only all P2
 criteria together may yield
 `S18_P2_LOCAL_BTC_HANDOVER_AND_APPROVED_RECOVERY_PASS`; whole S18 may then close
 only at `COMPLETE_AT_SELECTED_LOCAL_BTC_CEC_COOPERATIVE_SCOPE` with its stated
 assumptions. Neither success label is claimed: P2 remains BLOCKED/PARTIAL and
-whole S18 remains OPEN. All five continuations are consumed. The stopped
-original parent and unused financial work do not supply further authority.
+whole S18 remains OPEN. Fifteen continuations are consumed; five authorized
+slots 16–20 remain, with slot 16 NOT_STARTED. Reset 1 of 2 is active as unchanged
+window 3; the second additional reset is unused. Later slots require exact authority/window
+binding and original-operation reconciliation; unused time or slots confer no
+Unknown-outcome retry authority. Neither the stopped original parent nor unused financial work
+supplies authority beyond that explicit grant. The terminated original held
+exchange cannot be reattached; unused slots/reset allowance do not bypass this
+hard blocker or authorize renewal/replacement. Fresh explicit scope is needed
+before a new qualification attempt.
 
 S09 remains `COMPLETE_AT_SELECTED_LOCAL_CLI_IPC_SCOPE`. S10–S17 remain
 `SKIPPED_BY_OWNER`, never passed. S08 slot26 and S09-P2 attempt5 remain unused.

@@ -2,6 +2,222 @@
 //! this adapter supplies only private fixture selection and finite scheduling.
 use super::*;
 
+pub(super) struct OperationalWindow {
+    pub(super) parent: Value,
+    pub(super) parent_sha256: String,
+    pub(super) window: Option<Value>,
+    pub(super) window_sha256: Option<String>,
+    pub(super) start: u64,
+    pub(super) work: u64,
+    pub(super) end: u64,
+}
+
+fn canonical_digest(value: &Value) -> bool {
+    value.as_str().is_some_and(|text| {
+        text.len() == 64
+            && text
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
+}
+
+fn checked_window_path(root: &Path, path: &Path) -> Check<u64> {
+    (2..=4)
+        .find(|ordinal| {
+            path.as_os_str()
+                == root
+                    .join(format!("continuations/window-{ordinal:04}.json"))
+                    .as_os_str()
+        })
+        .ok_or_else(|| "S18_WINDOW_EXACT_PATH".into())
+}
+
+pub(super) fn checked_window_bounds(
+    window: &Value,
+    parent_sha256: &str,
+    boot: &str,
+) -> Check<(u64, u64, u64)> {
+    ck(
+        cec_core::cj::exact_fields(
+            window,
+            &[
+                "schema",
+                "root",
+                "parent_sha256",
+                "authorization_sha256",
+                "boot_id",
+                "first_sequence",
+                "maximum_continuations",
+                "started_monotonic_ns",
+                "started_unix_seconds",
+                "deadline_monotonic_ns",
+                "work_deadline_monotonic_ns",
+                "budget_seconds",
+                "cleanup_reserve_seconds",
+                "first_selection_sha256",
+            ],
+        ),
+        "S18_WINDOW_FIELDS",
+    )?;
+    let start = window["started_monotonic_ns"]
+        .as_u64()
+        .ok_or("S18_WINDOW_START")?;
+    let work = window["work_deadline_monotonic_ns"]
+        .as_u64()
+        .ok_or("S18_WINDOW_WORK")?;
+    let end = window["deadline_monotonic_ns"]
+        .as_u64()
+        .ok_or("S18_WINDOW_END")?;
+    need(
+        window["schema"] == "cec-swaps-s18-operational-window-v1"
+            && window["root"] == cec_core::pndr_swaps_s18_binding::RUN_ROOT
+            && window["parent_sha256"] == parent_sha256
+            && window["boot_id"] == boot
+            && ((window["first_sequence"] == 6 && window["maximum_continuations"] == 10)
+                || (window["first_sequence"]
+                    .as_u64()
+                    .is_some_and(|first| (11..=20).contains(&first))
+                    && window["maximum_continuations"] == 20))
+            && window["budget_seconds"] == 28800
+            && window["cleanup_reserve_seconds"] == 1800
+            && window["started_unix_seconds"]
+                .as_u64()
+                .is_some_and(|value| value > 0)
+            && canonical_digest(&window["authorization_sha256"])
+            && canonical_digest(&window["first_selection_sha256"])
+            && start.checked_add(28_800_000_000_000) == Some(end)
+            && end.checked_sub(1_800_000_000_000) == Some(work),
+        "S18_WINDOW_BOUND_CONTEXT",
+    )?;
+    Ok((start, work, end))
+}
+
+/// Operational scheduling is append-only. Original fixture, proof and device
+/// loss bindings continue to name the immutable controller parent.
+pub(super) fn operational_window(root: &Path) -> Check<OperationalWindow> {
+    need(
+        cec_core::pndr_swaps_s18_binding::is_fixture_root(root),
+        "S18_WINDOW_EXACT_ROOT",
+    )?;
+    let raw = read(&root.join("controller-parent.json"), 262144)?;
+    let parent_sha256 = hex::encode(Sha256::digest(&raw));
+    let parent = ck(
+        cec_core::cj::parse_unique(&raw, 262144),
+        "S18_WINDOW_ORIGINAL_PARENT",
+    )?;
+    let boot = ck(
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id"),
+        "S18_WINDOW_BOOT",
+    )?;
+    let start = parent["started_monotonic_ns"]
+        .as_u64()
+        .ok_or("S18_WINDOW_ORIGINAL_START")?;
+    let work = parent["work_deadline_monotonic_ns"]
+        .as_u64()
+        .ok_or("S18_WINDOW_ORIGINAL_WORK")?;
+    let end = parent["deadline_monotonic_ns"]
+        .as_u64()
+        .ok_or("S18_WINDOW_ORIGINAL_END")?;
+    need(
+        parent["schema"] == "cec-swaps-s18-parent-v1"
+            && parent["boot_id"] == boot.trim()
+            && parent["budget_seconds"] == 28800
+            && parent["cleanup_reserve_seconds"] == 1800
+            && parent["funded_journeys_max"] == 1
+            && parent["maximum_handovers"] == 50
+            && start.checked_add(28_800_000_000_000) == Some(end)
+            && end.checked_sub(1_800_000_000_000) == Some(work),
+        "S18_WINDOW_ORIGINAL_CONTEXT",
+    )?;
+    let explicit_path = std::env::var_os("CEC_SWAPS_S18_WINDOW_PATH");
+    let path = explicit_path
+        .as_ref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("continuations/window-0002.json"));
+    let ordinal = checked_window_path(root, &path)?;
+    let pin = std::env::var_os("CEC_SWAPS_S18_WINDOW_SHA256");
+    if explicit_path.is_none()
+        && pin.is_none()
+        && !path.try_exists().map_err(|_| "S18_WINDOW_STATE")?
+    {
+        return Ok(OperationalWindow {
+            parent,
+            parent_sha256,
+            window: None,
+            window_sha256: None,
+            start,
+            work,
+            end,
+        });
+    }
+    let pin = pin
+        .and_then(|value| value.into_string().ok())
+        .ok_or("S18_WINDOW_INDEPENDENT_PIN_REQUIRED")?;
+    need(canonical_digest(&json!(pin)), "S18_WINDOW_CANONICAL_PIN")?;
+    let raw = read(&path, 65536)?;
+    need(
+        hex::encode(Sha256::digest(&raw)) == pin,
+        "S18_WINDOW_SHA256",
+    )?;
+    let window = ck(cec_core::cj::parse_unique(&raw, 65536), "S18_WINDOW_PARSE")?;
+    let (selected_start, selected_work, selected_end) =
+        checked_window_bounds(&window, &parent_sha256, boot.trim())?;
+    need(selected_start >= start, "S18_WINDOW_AFTER_ORIGINAL_START")?;
+    let reset = ordinal > 2;
+    need(
+        if reset {
+            window["maximum_continuations"] == 20
+        } else {
+            window["first_sequence"] == 6 && window["maximum_continuations"] == 10
+        },
+        "S18_WINDOW_PATH_FAMILY",
+    )?;
+    let raw = read(
+        &root.join(if reset {
+            "continuations/authorization-0003.json"
+        } else {
+            "continuations/authorization-0002.json"
+        }),
+        65536,
+    )?;
+    need(
+        hex::encode(Sha256::digest(&raw)) == window["authorization_sha256"],
+        "S18_WINDOW_AUTHORIZATION_SHA256",
+    )?;
+    let authorization = ck(
+        cec_core::cj::parse_unique(&raw, 65536),
+        "S18_WINDOW_AUTHORIZATION",
+    )?;
+    need(
+        authorization["schema"]
+            == (if reset {
+                "cec-swaps-s18-owner-renewal-v2"
+            } else {
+                "cec-swaps-s18-owner-renewal-v1"
+            })
+            && authorization["root"] == cec_core::pndr_swaps_s18_binding::RUN_ROOT
+            && authorization["parent_sha256"] == parent_sha256
+            && authorization["first_sequence"] == (if reset { 11 } else { 6 })
+            && authorization["maximum_continuations"] == (if reset { 20 } else { 10 })
+            && authorization["additional_continuations"] == (if reset { 10 } else { 5 })
+            && (!reset
+                || (authorization["additional_deadline_resets"] == 2
+                    && authorization["maximum_operational_window_sequence"] == 4))
+            && authorization["budget_seconds"] == 28800
+            && authorization["cleanup_reserve_seconds"] == 1800,
+        "S18_WINDOW_AUTHORIZATION_CONTEXT",
+    )?;
+    Ok(OperationalWindow {
+        parent,
+        parent_sha256,
+        window: Some(window),
+        window_sha256: Some(pin),
+        start: selected_start,
+        work: selected_work,
+        end: selected_end,
+    })
+}
+
 fn identity(root: &Path) -> Check {
     super::swaps_s09_resident::identity(root)?;
     let input = root.join("identity-input.json");
@@ -21,9 +237,9 @@ fn identity(root: &Path) -> Check {
 }
 
 impl Run {
-    /// The three owners must already have completed intake at the caller's one
-    /// signed cut and stopped. Opening supplies the actual custody and FENCE;
-    /// one checked view serves balance projection and trade closure together.
+    /// Source owners complete managed intake at the caller's one signed cut,
+    /// then stop before the cold reopen. Restored Bob uses the recovered owner
+    /// lifecycle; source custody remains forbidden after loss.
     pub(super) fn s18_snapshot(&self, target: u64) -> Check {
         need(self.swaps_s18_journey(), "S18_SNAPSHOT_EXACT_SCOPE")?;
         let n = std::env::var("CEC_SWAPS_S18_OWNER")
@@ -45,6 +261,11 @@ impl Run {
             UnixStream::connect(self.owner(n).join("owner.sock")).is_err(),
             "S18_SNAPSHOT_OWNER_MUST_BE_STOPPED",
         )?;
+        if restored {
+            super::swaps_s18_recovered_resident::observe(self, target, &label)?;
+        } else {
+            self.s09_observe_actor(n, target, &format!("s18-{label}-owner-{n}"))?;
+        }
         let config = self.config(n, target, false)?;
         let mut owner = self.published(n, &config)?;
         need(
@@ -291,6 +512,87 @@ impl Run {
 }
 
 #[test]
+fn operational_window_families_keep_exact_paths_and_bounds() {
+    let root = Path::new(cec_core::pndr_swaps_s18_binding::RUN_ROOT);
+    let digest = "ab".repeat(32);
+    let start = 100u64;
+    let base = json!({"schema":"cec-swaps-s18-operational-window-v1","root":root,
+        "parent_sha256":digest,"authorization_sha256":"cd".repeat(32),"boot_id":"boot",
+        "first_sequence":6,"maximum_continuations":10,"started_monotonic_ns":start,
+        "started_unix_seconds":1,"deadline_monotonic_ns":start+28_800_000_000_000,
+        "work_deadline_monotonic_ns":start+27_000_000_000_000,
+        "budget_seconds":28800,"cleanup_reserve_seconds":1800,"first_selection_sha256":"ef".repeat(32)});
+    for (ordinal, first, maximum) in [(2, 6, 10), (3, 11, 20), (4, 20, 20)] {
+        let mut window = base.clone();
+        window["first_sequence"] = json!(first);
+        window["maximum_continuations"] = json!(maximum);
+        assert_eq!(
+            checked_window_path(
+                root,
+                &root.join(format!("continuations/window-{ordinal:04}.json"))
+            )
+            .unwrap(),
+            ordinal
+        );
+        assert_eq!(
+            checked_window_bounds(&window, &digest, "boot").unwrap(),
+            (
+                start,
+                start + 27_000_000_000_000,
+                start + 28_800_000_000_000
+            )
+        );
+    }
+    for (first, maximum) in [(6, 20), (10, 20), (11, 10), (21, 20)] {
+        let mut window = base.clone();
+        window["first_sequence"] = json!(first);
+        window["maximum_continuations"] = json!(maximum);
+        assert!(checked_window_bounds(&window, &digest, "boot").is_err());
+    }
+    for (field, value) in [
+        ("budget_seconds", json!(28801)),
+        ("cleanup_reserve_seconds", json!(0)),
+        ("started_monotonic_ns", json!(u64::MAX)),
+        ("unexpected", json!(true)),
+    ] {
+        let mut window = base.clone();
+        window[field] = value;
+        assert!(checked_window_bounds(&window, &digest, "boot").is_err());
+    }
+    assert!(checked_window_bounds(&base, &"00".repeat(32), "boot").is_err());
+    assert!(checked_window_bounds(&base, &digest, "other-boot").is_err());
+    for path in [
+        root.join("continuations/window-0001.json"),
+        root.join("continuations/window-0005.json"),
+        root.join("continuations/./window-0003.json"),
+        root.with_file_name("r2")
+            .join("continuations/window-0003.json"),
+    ] {
+        assert!(checked_window_path(root, &path).is_err());
+    }
+}
+
+#[test]
+#[ignore = "read-only exact S18 public genesis/profile fixture; no wallet state or services"]
+fn authenticated_s18_backend_staking_configuration_contract() {
+    let root = Path::new(cec_core::pndr_swaps_s18_binding::RUN_ROOT);
+    let _selected = TestEnvironment::set("CEC_NAM_PAYMENTS_ROOT", root);
+    // Run::load authenticates the original public engine/profile/permit and
+    // worker selections. It never opens a selected owner or financial store.
+    let run = Run::load().expect("S18_AUTHENTICATED_PUBLIC_GENESIS");
+    let descriptor = run.genesis.ledger().descriptor();
+    assert!(descriptor.swaps_s18_local());
+    assert!(crate::pndr_owner_backend::requires_staking_config(
+        descriptor
+    ));
+    crate::pndr_owner_backend::check_staking_configuration(descriptor, true).unwrap();
+    assert!(matches!(
+        crate::pndr_owner_backend::check_staking_configuration(descriptor, false),
+        Err(crate::WalletError::Network)
+    ));
+}
+
+#[test]
 #[ignore = "exact S18 controller, matching artifacts and actual native/Core services required"]
 fn native_swaps_s18_phase() {
     let result = (|| -> Check {
@@ -330,6 +632,27 @@ fn native_swaps_s18_phase() {
         if phase == "validate-profile" {
             return Ok(());
         }
+        let window = operational_window(&root)?;
+        if phase != "retain-services" {
+            let mut clock: libc::timespec = unsafe { std::mem::zeroed() };
+            need(
+                unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut clock) } == 0
+                    && clock.tv_sec >= 0
+                    && clock.tv_nsec >= 0,
+                "S18_WINDOW_CURRENT_CLOCK",
+            )?;
+            let now = clock.tv_sec as u128 * 1_000_000_000 + clock.tv_nsec as u128;
+            let phase_end = std::env::var("CEC_NAM_PHASE_DEADLINE_NS")
+                .map_err(|_| "S18_WINDOW_PHASE_DEADLINE")?
+                .parse::<u128>()
+                .map_err(|_| "S18_WINDOW_PHASE_DEADLINE")?;
+            need(
+                u128::from(window.start) <= now
+                    && now < phase_end
+                    && phase_end <= u128::from(window.work),
+                "S18_WINDOW_WORK_BOUND",
+            )?;
+        }
         let target = std::env::var("CEC_SWAPS_S18_HEIGHT")
             .unwrap_or_else(|_| "1".into())
             .parse::<u64>()
@@ -347,6 +670,7 @@ fn native_swaps_s18_phase() {
             "create" => run.create(),
             "continue-create" => run.s18_continue_create(),
             "prepare-retention" => super::swaps_s18_retention::prepare_offline(&run),
+            "restore-retained-services" => super::swaps_s18_retention::restore(&run),
             "protect" => run.protect(),
             "contacts" => run.contacts(),
             "config" => {
@@ -423,7 +747,7 @@ fn native_swaps_s18_phase() {
             "capture-native-master" | "import-native-master" | "activate-native-master" => {
                 super::swaps_s18_master::dispatch(&run, &phase, target)
             }
-            "dpos-prepare" | "dpos-submit" | "dpos-capture" => {
+            "dpos-prepare" | "dpos-prepare-exit" | "dpos-submit" | "dpos-capture" => {
                 super::swaps_s18_dpos::dispatch(&run, &phase, target)
             }
             _ => super::swaps_s18_recovery::dispatch(&run, &phase, target),

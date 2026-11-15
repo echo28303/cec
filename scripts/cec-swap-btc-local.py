@@ -70,6 +70,8 @@ class LocalCore:
         if not output: return None
         try: return json.loads(output,parse_float=Decimal)
         except json.JSONDecodeError: return output.decode()
+    def launch_daemon(self, argv, **options):
+        return subprocess.Popen(argv, **options)
     def __enter__(self):
         need(sha(self.cli) == CLI_SHA and sha(self.daemon) == DAEMON_SHA,'BTC_EXACT_CORE_EXECUTABLES')
         self.datadir.mkdir(mode=0o700,parents=True,exist_ok=True)
@@ -77,7 +79,7 @@ class LocalCore:
         if not configuration.exists(): save_new(configuration,b'dustrelayfee=0.00003000\n')
         need(configuration.read_bytes() == b'dustrelayfee=0.00003000\n','BTC_EXACT_CORE_CONFIGURATION')
         log = (self.directory/'daemon.log').open('ab')
-        self.process = subprocess.Popen([str(self.daemon),'-regtest','-server=1','-listen=0','-discover=0',
+        self.process = self.launch_daemon([str(self.daemon),'-regtest','-server=1','-listen=0','-discover=0',
             '-dnsseed=0','-connect=0','-txindex=1','-fallbackfee=0.00002000','-rpcbind=127.0.0.1',
             '-rpcallowip=127.0.0.1',f'-rpcport={PORT}',f'-datadir={self.datadir}'],
             stdin=subprocess.DEVNULL,stdout=log,stderr=log,start_new_session=True)

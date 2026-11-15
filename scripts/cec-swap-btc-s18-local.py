@@ -25,12 +25,19 @@ sats, sha, read = _fixture.sats, _fixture.sha, _fixture.read
 
 
 class LocalCore(_fixture.LocalCore):
-    def __init__(self, root=ROOT):
+    def __init__(self, root=ROOT, execution_namespace=None):
         super().__init__(root)
+        self.execution_namespace = execution_namespace
         self.validated_setup = None
         _fixture.need(self.prepared_runtime(), 'BTC_S18_RUNTIME')
         if not (self.directory / 'setup.json').exists():
             _fixture.need(self.preflight_scope(), 'BTC_S18_PREFLIGHT_SCOPE')
+
+    def launch_daemon(self, argv, **options):
+        if self.execution_namespace is not None:
+            argv = self.execution_namespace.command(argv)
+            options['pass_fds'] = (self.execution_namespace.descriptor,)
+        return super().launch_daemon(argv, **options)
 
     def validate(self, deadline_ns=None):
         self.validated_setup = super().validate(deadline_ns)

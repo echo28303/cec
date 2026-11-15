@@ -268,6 +268,13 @@ def collect(journey, setup, trade, fund_tx, claim_tx, onward, initial, final, *,
         'receipt-verification.json')
     for name in fixed:
         inputs.read(name)
+    continuation = getattr(journey, 'continuation_selection', None) or {}
+    if continuation.get('sequence', 0) > 5:
+        inputs.read('continuations/authorization-0002.json')
+        window_path = Path(continuation.get('operational_window', ROOT / 'continuations/window-0002.json'))
+        inputs.read(window_path)
+        if continuation['sequence'] > 10:
+            inputs.read('continuations/authorization-0003.json')
     for n in range(3):
         audit = inputs.read(('recovery-results' if n == 1 else 'results') + f'/state-final-{n}.json')
         need(audit['height'] == cut and audit['disk_reopened'] is True
@@ -320,6 +327,11 @@ def _bindings(journey, values):
         checked = controller.continuation_binding(journey.continuation_path,
             journey.continuation_sha256, admission=False)
         need(checked == continuation, 'SAME_CONTROLLER_CONTINUATION_SELECTION')
+        if continuation['sequence'] > 5:
+            window = controller.renewal.window(ROOT, journey.continuation_path)
+            relative = str(controller.operational_window_path(continuation).relative_to(ROOT))
+            need(window == values[relative]
+                 == journey.operational_window, 'SAME_AUTHORIZED_OPERATIONAL_WINDOW')
         current = continuation['corrected_source']
     else:
         current = source
@@ -360,6 +372,15 @@ def verify(journey):
         inputs.read(relative)
         need(inputs.files[relative] == expected, 'RETAINED_INPUT_CHANGED')
     values = inputs.values
+    continuation = getattr(journey, 'continuation_selection', None) or {}
+    if continuation.get('sequence', 0) > 5:
+        relative = str(Path(continuation.get('operational_window',
+            ROOT / 'continuations/window-0002.json')).relative_to(ROOT))
+        window = values[relative]
+        need(cleanup['operational_window_sha256'] == inputs.files[relative]['sha256']
+             and cleanup['operational_deadline_monotonic_ns'] == window['deadline_monotonic_ns']
+             and cleanup['cleanup_finished_monotonic_ns'] <= window['deadline_monotonic_ns'],
+             'ACTUAL_AUTHORIZED_WINDOW_CLEANUP')
     parent = values['controller-parent.json']
     need(inputs.files['native/manifest.json']['sha256'] == parent['manifest_sha256']
          and inputs.files['native/pndr-local-authorization.json']['sha256'] == parent['permit_sha256']

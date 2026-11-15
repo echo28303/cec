@@ -277,6 +277,25 @@ pub(crate) enum ReleaseTarget {
         timeout: Duration,
     },
 }
+pub(crate) fn requires_staking_config(
+    descriptor: &cec_ledger::descriptor::NetworkDescriptor,
+) -> bool {
+    descriptor.swaps_s18_local()
+        || descriptor.dpos_s06_local()
+        || descriptor.dpos_b06_local()
+        || descriptor.dpos_b04_local()
+}
+
+pub(crate) fn check_staking_configuration(
+    descriptor: &cec_ledger::descriptor::NetworkDescriptor,
+    present: bool,
+) -> Result<()> {
+    if present != requires_staking_config(descriptor) {
+        return Err(WalletError::Network);
+    }
+    Ok(())
+}
+
 pub(crate) struct PndrOwnerBackendConfig {
     pub(crate) receive_only: bool,
     pub(crate) receive_only_external_abort_trade: Option<Id>,
@@ -2116,6 +2135,10 @@ impl PndrOwnerBackend {
                 services.genesis().ledger().descriptor(),
             )?;
         }
+        check_staking_configuration(
+            services.genesis().ledger().descriptor(),
+            config.staking_config.is_some(),
+        )?;
         if config.seal_timeout.is_zero()
             || config.seal_timeout > Duration::from_secs(120)
             || config.escrow_worker.is_some() != view.network_descriptor().swaps_local()
@@ -2130,10 +2153,6 @@ impl PndrOwnerBackend {
             || config.staking_genesis.ledger().genesis_hash() != view.genesis_hash()
             || config.staking_genesis.ledger().descriptor().bytes()
                 != services.genesis().ledger().descriptor().bytes()
-            || config.staking_config.is_some()
-                != (services.genesis().ledger().descriptor().dpos_s06_local()
-                    || (services.genesis().ledger().descriptor().dpos_b06_local()
-                        || services.genesis().ledger().descriptor().dpos_b04_local()))
             || config.requests.as_ref().is_some_and(|requests| {
                 requests.config.incoming_floor.network != contact.context.network
             })

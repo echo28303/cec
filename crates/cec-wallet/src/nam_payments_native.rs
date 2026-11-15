@@ -10953,20 +10953,21 @@ fn native_ready_swaps_s18_loss_parent(
     now: u128,
     end: u128,
     phase: u128,
+    window: Option<(&Value, &str)>,
 ) -> bool {
-    let exact = cec_core::cj::exact_fields(
-        marker,
-        &[
-            "schema",
-            "root",
-            "restored_owner",
-            "original_owner_processes_stopped",
-            "original_private_sources_excluded",
-            "original_deadline",
-            "controller_parent_sha256",
-        ],
-    )
-    .is_ok();
+    let mut fields = vec![
+        "schema",
+        "root",
+        "restored_owner",
+        "original_owner_processes_stopped",
+        "original_private_sources_excluded",
+        "original_deadline",
+        "controller_parent_sha256",
+    ];
+    if window.is_some() {
+        fields.extend(["operational_window", "operational_window_sha256"]);
+    }
+    let exact = cec_core::cj::exact_fields(marker, &fields).is_ok();
     let number = |name: &str| parent[name].as_u64().map(u128::from);
     let (Some(start), Some(deadline), Some(work)) = (
         number("started_monotonic_ns"),
@@ -10974,6 +10975,23 @@ fn native_ready_swaps_s18_loss_parent(
         number("work_deadline_monotonic_ns"),
     ) else {
         return false;
+    };
+    let (active_start, active_work) = if let Some((window, digest)) = window {
+        if marker["operational_window"] != *window || marker["operational_window_sha256"] != digest
+        {
+            return false;
+        }
+        let Ok((selected_start, selected_work, _)) =
+            swaps_s18::checked_window_bounds(window, parent_sha256, boot)
+        else {
+            return false;
+        };
+        if u128::from(selected_start) < start {
+            return false;
+        }
+        (u128::from(selected_start), u128::from(selected_work))
+    } else {
+        (start, work)
     };
     exact
         && marker["schema"] == "cec-swaps-s18-device-loss-v1"
@@ -10991,10 +11009,10 @@ fn native_ready_swaps_s18_loss_parent(
         && parent["maximum_handovers"] == 50
         && start.checked_add(28_800_000_000_000) == Some(deadline)
         && deadline.checked_sub(1_800_000_000_000) == Some(work)
-        && start <= now
+        && active_start <= now
         && now < end
         && end <= phase
-        && phase <= work
+        && phase <= active_work
 }
 
 // Bubblewrap retains one monitor between the socketpair creator and this owner.
@@ -12533,14 +12551,10 @@ fn native_ready_owned_supervisor(
                 hex::encode(digest) == selected,
                 "S18_NATIVE_READY_CANONICAL_PARENT_PIN",
             )?;
-            let raw = read(&root.join("controller-parent.json"), 262144)?;
+            let operational = swaps_s18::operational_window(&root)?;
             need(
-                <Id>::from(Sha256::digest(&raw)) == digest,
+                operational.parent_sha256 == selected && hex::encode(digest) == selected,
                 "S18_NATIVE_READY_ORIGINAL_PARENT_SHA256",
-            )?;
-            let parent = ck(
-                cec_core::cj::parse_unique(&raw, 262144),
-                "S18_NATIVE_READY_ORIGINAL_PARENT",
             )?;
             let boot = ck(
                 std::fs::read_to_string("/proc/sys/kernel/random/boot_id"),
@@ -12553,12 +12567,16 @@ fn native_ready_owned_supervisor(
             )?;
             return Ok(native_ready_swaps_s18_loss_parent(
                 &marker,
-                &parent,
+                &operational.parent,
                 &selected,
                 boot.trim(),
                 now,
                 end,
                 phase,
+                operational
+                    .window
+                    .as_ref()
+                    .zip(operational.window_sha256.as_deref()),
             ));
         }
         if swaps_s08 {
@@ -13319,7 +13337,16 @@ fn native_ready_swaps_s18_private_pid_original_parent_contract() {
         "original_owner_processes_stopped":true,"original_private_sources_excluded":true,
         "original_deadline":parent,"controller_parent_sha256":digest});
     let valid = |marker: &Value, parent: &Value, now, end, phase| {
-        native_ready_swaps_s18_loss_parent(marker, parent, &digest, "current-boot", now, end, phase)
+        native_ready_swaps_s18_loss_parent(
+            marker,
+            parent,
+            &digest,
+            "current-boot",
+            now,
+            end,
+            phase,
+            None,
+        )
     };
     assert!(valid(
         &marker,
@@ -13383,6 +13410,67 @@ fn native_ready_swaps_s18_private_pid_original_parent_contract() {
         ),
     ] {
         assert!(!valid(&marker, &parent, now, end, phase));
+    }
+    let renewed_start = start + 30_000_000_000_000;
+    let window = json!({"schema":"cec-swaps-s18-operational-window-v1","root":root,
+        "parent_sha256":digest,"authorization_sha256":"cd".repeat(32),"boot_id":"current-boot",
+        "first_sequence":6,"maximum_continuations":10,"started_monotonic_ns":renewed_start,
+        "started_unix_seconds":1,"deadline_monotonic_ns":renewed_start+28_800_000_000_000,
+        "work_deadline_monotonic_ns":renewed_start+27_000_000_000_000,
+        "budget_seconds":28800,"cleanup_reserve_seconds":1800,"first_selection_sha256":"ef".repeat(32)});
+    let window_digest = "12".repeat(32);
+    let mut renewed_marker = marker.clone();
+    renewed_marker["operational_window"] = window.clone();
+    renewed_marker["operational_window_sha256"] = json!(window_digest);
+    let renewed = |marker: &Value, window: &Value, now, end, phase| {
+        native_ready_swaps_s18_loss_parent(
+            marker,
+            &parent,
+            &digest,
+            "current-boot",
+            now,
+            end,
+            phase,
+            Some((window, &window_digest)),
+        )
+    };
+    let now = u128::from(renewed_start) + 1;
+    let end = now + 1;
+    let work = u128::from(renewed_start) + 27_000_000_000_000;
+    assert!(renewed(&renewed_marker, &window, now, end, work));
+    assert!(!valid(&renewed_marker, &parent, now, end, work));
+    assert!(!renewed(&marker, &window, now, end, work));
+    assert!(!renewed(
+        &renewed_marker,
+        &window,
+        u128::from(renewed_start) - 1,
+        end,
+        work
+    ));
+    assert!(!renewed(&renewed_marker, &window, now, end, work + 1));
+    assert!(!renewed(&renewed_marker, &window, work, work + 1, work + 1));
+    for (field, value) in [
+        ("parent_sha256", json!("00".repeat(32))),
+        ("boot_id", json!("other-boot")),
+        ("first_sequence", json!(5)),
+        ("maximum_continuations", json!(11)),
+        ("authorization_sha256", json!("CD".repeat(32))),
+        ("work_deadline_monotonic_ns", json!(work as u64 + 1)),
+        (
+            "deadline_monotonic_ns",
+            json!(renewed_start + 28_800_000_000_001),
+        ),
+        ("started_monotonic_ns", json!(u64::MAX)),
+        ("unexpected", json!(true)),
+    ] {
+        let mut crossed_window = window.clone();
+        crossed_window[field] = value;
+        let mut crossed_marker = renewed_marker.clone();
+        crossed_marker["operational_window"] = crossed_window.clone();
+        assert!(
+            !renewed(&crossed_marker, &crossed_window, now, end, work),
+            "{field}"
+        );
     }
 }
 

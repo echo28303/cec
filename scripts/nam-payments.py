@@ -364,7 +364,7 @@ class Capture:
         self.children.append((process, folder, record))
         return process, folder
 
-    def call(self, label, argv, env=None, timeout=300, native_ready=None, native_ready_deadline_ns=None, completed_without_ready=False, inherited_fds=()):
+    def call(self, label, argv, env=None, timeout=300, native_ready=None, native_ready_deadline_ns=None, completed_without_ready=False, inherited_fds=(), s18_userns_fd=None):
         parent = child = None
         launch_env = dict(os.environ if env is None else env)
         s06 = 'CEC_DPOS_S06_ROOT' in launch_env
@@ -400,6 +400,19 @@ class Capture:
                  'NATIVE_READY_ROOT_MISMATCH')
         need(sum((s06, s04, s05, swaps_s06, swaps_s07, swaps_s08, swaps_s09, swaps_s18)) <= 1, 'NATIVE_READY_ROOT_MISMATCH')
         core_names = ('CEC_SWAPS_S18_CORE_CMDLINE_FD', 'CEC_SWAPS_S18_CORE_STAT_FD', 'CEC_SWAPS_S18_CORE_EXE_FD')
+        namespace_fds = ()
+        if s18_userns_fd is not None:
+            need(swaps_s18 and type(s18_userns_fd) is int and s18_userns_fd > 2
+                 and s18_userns_fd not in inherited_fds
+                 and fcntl.ioctl(s18_userns_fd, 0xb703) == 0x10000000,
+                 'S18_EXACT_EXECUTION_USER_NAMESPACE')
+            raw_argv = list(map(str, argv))
+            direct = raw_argv[:6] == [sys.executable, '-B', str(C / 'scripts/swaps_s18_namespace.py'),
+                '--exec-in-userns', str(s18_userns_fd), '--']
+            nested = (raw_argv[0] == '/usr/bin/bwrap' and '--userns' in raw_argv
+                and raw_argv[raw_argv.index('--userns') + 1] == str(s18_userns_fd))
+            need(direct or nested, 'S18_NAMESPACE_SELECTED_LAUNCHER')
+            namespace_fds = (s18_userns_fd,)
         need(type(inherited_fds) is tuple, 'S18_EXACT_INHERITED_DESCRIPTOR_TUPLE')
         if inherited_fds or any(name in launch_env for name in core_names):
             need(swaps_s18 and str(argv[0]) == '/usr/bin/bwrap' and '--unshare-pid' in argv
@@ -462,7 +475,7 @@ class Capture:
                 launch_env['CEC_NAM_NATIVE_READY_LAUNCHER'] = 'bwrap-private-pid' if s18_private_pid else 'bwrap'
         try:
             process, folder = self.spawn(label, argv, launch_env,
-                                         inherited_fds + (() if child is None else (child.fileno(),)),
+                                         inherited_fds + namespace_fds + (() if child is None else (child.fileno(),)),
                                          native_ready_deadline_ns=deadline_ns)
         except BaseException:
             if parent is not None:

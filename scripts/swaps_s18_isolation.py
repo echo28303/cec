@@ -87,9 +87,13 @@ def namespace_context():
 
 
 class RecoveryView:
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, execution_namespace=None):
         checked(root, 'directory')
         self.namespace, self.same_userns = namespace_context()
+        self.execution_namespace = execution_namespace
+        if execution_namespace is not None:
+            execution_namespace.check()
+            need(self.same_userns, 'S18_VIEW_SHARED_NAMESPACE_CONTROLLER')
         self.root = root
         self.directory = root / 'recovery-view'
         need(not os.path.lexists(self.directory), 'S18_VIEW_NEVER_REPLACE_RETAINED_VIEW')
@@ -102,6 +106,41 @@ class RecoveryView:
         self.closed = False
         for relative in PUBLIC_FILES:
             self.add(relative, 'file')
+        if os.environ.get('CEC_SWAPS_S18_WINDOW_SHA256'):
+            window = Path(os.environ.get('CEC_SWAPS_S18_WINDOW_PATH',
+                str(root / 'continuations/window-0002.json')))
+            number = next((n for n in (2, 3, 4)
+                if window == root / f'continuations/window-{n:04}.json'), None)
+            need(number is not None, 'S18_VIEW_EXACT_OPERATIONAL_WINDOW')
+            metadata = {'continuations/authorization.json', 'continuations/authorization-0002.json'}
+            if number > 2:
+                metadata.add('continuations/authorization-0003.json')
+            for n in range(2, number + 1):
+                relative = f'continuations/window-{n:04}.json'
+                metadata.add(relative)
+                value = json.loads((root / relative).read_bytes())
+                first = value['first_sequence']
+                need(type(first) is int and 6 <= first <= 20, 'S18_VIEW_WINDOW_FIRST_SEQUENCE')
+                relative = f'continuations/use-{first:04}.json'
+                metadata.add(relative)
+                used = json.loads((root / relative).read_bytes())
+                selection = Path(used['selection'])
+                need(selection.parent == root / 'continuations'
+                     and selection.resolve(strict=True) == selection, 'S18_VIEW_WINDOW_FIRST_SELECTION')
+                metadata.add(str(selection.relative_to(root)))
+            selected = os.environ.get('CEC_SWAPS_S18_DISCOVERY_SELECTION')
+            if selected:
+                selection = Path(selected)
+                need(selection.parent == root / 'continuations'
+                     and selection.resolve(strict=True) == selection, 'S18_VIEW_CURRENT_SELECTION')
+                value = json.loads(selection.read_bytes())
+                sequence = value['sequence']
+                need(type(sequence) is int and 6 <= sequence <= 20, 'S18_VIEW_CURRENT_SEQUENCE')
+                metadata.update((str(selection.relative_to(root)), f'continuations/use-{sequence:04}.json'))
+                if sequence > 10:
+                    metadata.add('continuations/authorization-0003.json')
+            for relative in sorted(metadata):
+                self.add(relative, 'file')
         clock = checked(root / 'clock', 'file')
         need(clock.st_size == 8, 'S18_VIEW_EIGHT_BYTE_CLOCK')
         self.clock_identity = (clock.st_dev, clock.st_ino)
@@ -129,6 +168,8 @@ class RecoveryView:
             denied=list(DENIED), bindings=[dict(path=r, kind=k, writable=w) for r, k, w in self.bindings],
             private_pid=True, private_proc=True, source_wallets_copied=False,
             same_user_namespace=self.same_userns, namespace=self.namespace, q_scratch='tmpfs',
+            execution_namespace=(None if self.execution_namespace is None else
+                self.execution_namespace.context),
             root_results={name: str(self.result_path(name)) for name in ROOT_RESULTS}))
 
     def add(self, relative, kind, writable=False):
@@ -164,13 +205,20 @@ class RecoveryView:
         # The old root is hidden before the selected original bind sources are
         # installed. Bubblewrap resolves sources through its retained old root.
         args = ['/usr/bin/bwrap', '--ro-bind', '/', '/', '--dev', '/dev']
-        if not self.same_userns:
+        if self.execution_namespace is not None:
+            args += self.execution_namespace.bwrap_args()
+        elif not self.same_userns:
             args += ['--unshare-user']
         args += ['--unshare-pid', '--proc', '/proc', '--die-with-parent',
-            '--new-session', '--cap-drop', 'ALL', '--tmpfs', '/tmp', '--chdir', str(self.root),
+            '--new-session', '--tmpfs', '/tmp', '--chdir', str(self.root),
             '--bind', str(self.public_root), str(self.root), '--perms', '0700',
             '--tmpfs', str(self.root / 'q')]
-        if self.same_userns:
+        if self.execution_namespace is not None:
+            args += ['--setenv', 'CEC_SWAPS_S18_SAME_USERNS', self.execution_namespace.user_namespace,
+                '--setenv', 'CEC_SWAPS_S18_EXECUTION_UID', '1000']
+        else:
+            args += ['--cap-drop', 'ALL']
+        if self.same_userns and self.execution_namespace is None:
             args += ['--cap-add', 'CAP_SETPCAP', '--setenv',
                      'CEC_SWAPS_S18_SAME_USERNS', self.namespace['user']]
         for relative, kind, writable in self.bindings:
@@ -180,11 +228,14 @@ class RecoveryView:
         args += ['--bind', str(self.directory), str(self.directory),
             '--setenv', 'CEC_NAM_NATIVE_READY_LAUNCHER', 'bwrap-private-pid',
             '--']
-        if self.same_userns:
+        command = [sys.executable, '-B', str(Path(__file__).resolve()), '--exec', str(self.root), *map(str, argv)]
+        if self.execution_namespace is not None:
+            command = self.execution_namespace.drop_command(command)
+        elif self.same_userns:
             shim = Path(__file__).with_name('swaps_s18_cap_drop.py').resolve(strict=True)
             checked(shim, 'file')
-            args += [sys.executable, '-B', str(shim), '--']
-        args += [sys.executable, '-B', str(Path(__file__).resolve()), '--exec', str(self.root), *map(str, argv)]
+            command = [sys.executable, '-B', str(shim), '--', *command]
+        args += command
         return args
 
     def cleanup(self, stopped):
@@ -197,10 +248,10 @@ class RecoveryView:
         return self.cleanup_report
 
 
-def prepare(root):
+def prepare(root, execution_namespace=None):
     root = Path(root)
     need(root == ROOT, 'S18_VIEW_EXACT_ROOT')
-    return RecoveryView(root)
+    return RecoveryView(root, execution_namespace)
 
 
 def exec_guest(root, argv):
@@ -213,7 +264,8 @@ def exec_guest(root, argv):
              and os.environ.get('CEC_SWAPS_S18_SAME_USERNS') == os.readlink('/proc/self/ns/user'),
              'S18_VIEW_CORE_SAME_USER_NAMESPACE')
         status = dict(line.split(':', 1) for line in Path('/proc/self/status').read_text().splitlines() if ':' in line)
-        need(os.geteuid() == 0 and all(int(status[name], 16) == 0 for name in
+        expected_uid = 1000 if os.environ.get('CEC_SWAPS_S18_EXECUTION_UID') == '1000' else 0
+        need(os.geteuid() == expected_uid and all(int(status[name], 16) == 0 for name in
              ('CapEff', 'CapPrm', 'CapInh', 'CapAmb', 'CapBnd')) and int(status['NoNewPrivs']) == 1,
              'S18_VIEW_CORE_CAPS_CLEARED')
         pids = set()

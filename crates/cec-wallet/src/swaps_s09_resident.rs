@@ -1273,6 +1273,19 @@ impl Run {
         result
     }
     pub(super) fn s09_observe_actor(&self, n: usize, target: u64, _label: &str) -> Check {
+        let end = fees::phase_deadline()?;
+        self.s09_with_managed(n, target, |wallet, session, client| {
+            Self::s09_authenticated_intake(wallet, session, client, n, target, end)
+        })
+    }
+    pub(super) fn s09_authenticated_intake(
+        wallet: &impl ResidentWallet,
+        session: &crate::interactive_authority::Session,
+        client: &RuntimeClient,
+        n: usize,
+        target: u64,
+        end: Instant,
+    ) -> Check {
         // Every formatted value below is a closed status/error class, height,
         // boolean or owner ordinal. Never format a response body or identifier.
         fn trace(last: &mut Option<(String, Instant)>, owner: usize, stage: &str, state: String) {
@@ -1298,72 +1311,119 @@ impl Run {
                 _ => Ok(()),
             }
         }
-        let end = fees::phase_deadline()?;
-        self.s09_with_managed(n, target, |wallet, session, client| {
-            eprintln!("S09_OBSERVE owner={n} stage=BEGIN target={target}");
-            let command = TypedRuntimeCommand::Sync;
-            let retained = ck(client.retain(command).inspect_err(|error| {
+        eprintln!("S09_OBSERVE owner={n} stage=BEGIN target={target}");
+        let command = TypedRuntimeCommand::Sync;
+        let retained = ck(
+            client.retain(command).inspect_err(|error| {
                 eprintln!("S09_OBSERVE owner={n} stage=SYNC_RETAIN client_error={error}");
-            }), "S09_INTAKE_SYNC_RETAIN")?;
-            let preview = ck(wallet.preview_command(session, retained.command()), "S09_EXACT_COMMAND_PREVIEW")?;
-            let approval = ck(wallet.approve(session, &preview), "S09_ONE_USE_OWNER_APPROVAL")?;
-            let mut sync_trace = None;
-            match client.deliver_once_authorized(&retained, &approval) {
-                Ok(response) => {
-                    trace(&mut sync_trace,n,"SYNC",response_state(&response));
-                    terminal(&response,"SYNC")?;
-                }
-                Err(error) => {
-                    trace(&mut sync_trace,n,"SYNC",format!("client_error={error}"));
-                    return Err("S09_INTAKE_SYNC_CLIENT_ERROR".into());
+            }),
+            "S09_INTAKE_SYNC_RETAIN",
+        )?;
+        let preview = ck(
+            wallet.preview_command(session, retained.command()),
+            "S09_EXACT_COMMAND_PREVIEW",
+        )?;
+        let approval = ck(
+            wallet.approve(session, &preview),
+            "S09_ONE_USE_OWNER_APPROVAL",
+        )?;
+        let mut sync_trace = None;
+        match client.deliver_once_authorized(&retained, &approval) {
+            Ok(response) => {
+                trace(&mut sync_trace, n, "SYNC", response_state(&response));
+                terminal(&response, "SYNC")?;
+            }
+            Err(error) => {
+                trace(&mut sync_trace, n, "SYNC", format!("client_error={error}"));
+                return Err("S09_INTAKE_SYNC_CLIENT_ERROR".into());
+            }
+        }
+        let mut discovered = false;
+        let mut discovery_trace = None;
+        let mut status_trace = None;
+        loop {
+            need(
+                Instant::now() < end && wallet.interaction_active(),
+                "S09_AUTHENTICATED_INTAKE_PARENT",
+            )?;
+            if !discovered {
+                let command = TypedRuntimeCommand::ContactPayment {
+                    operation: Command::Discover {
+                        limit: api::MAX_ACTIVITY,
+                    },
+                };
+                let preview = ck(
+                    wallet.preview_command(session, &command),
+                    "S09_INTAKE_DISCOVERY_PREVIEW",
+                )?;
+                let approval = ck(
+                    wallet.approve(session, &preview),
+                    "S09_INTAKE_DISCOVERY_APPROVAL",
+                )?;
+                match client.managed_call(command, Some(&approval)) {
+                    Ok(response) => {
+                        let completed = response.status == ResponseStatus::Observed
+                            && matches!(response.contact_payment, Some(Response::Discovery { .. }));
+                        trace(
+                            &mut discovery_trace,
+                            n,
+                            "DISCOVERY",
+                            format!("{} typed_completion={completed}", response_state(&response)),
+                        );
+                        terminal(&response, "DISCOVERY")?;
+                        discovered = completed;
+                    }
+                    Err(error) => trace(
+                        &mut discovery_trace,
+                        n,
+                        "DISCOVERY",
+                        format!("client_error={error}"),
+                    ),
                 }
             }
-            let mut discovered = false;
-            let mut discovery_trace = None;
-            let mut status_trace = None;
-            loop {
-                need(Instant::now() < end && wallet.interaction_status().active, "S09_AUTHENTICATED_INTAKE_PARENT")?;
-                if !discovered {
-                    let command = TypedRuntimeCommand::ContactPayment {
-                        operation: Command::Discover { limit: api::MAX_ACTIVITY },
-                    };
-                    let preview = ck(wallet.preview_command(session, &command), "S09_INTAKE_DISCOVERY_PREVIEW")?;
-                    let approval = ck(wallet.approve(session, &preview), "S09_INTAKE_DISCOVERY_APPROVAL")?;
-                    match client.managed_call(command, Some(&approval)) {
-                        Ok(response) => {
-                            let completed = response.status == ResponseStatus::Observed
-                                && matches!(response.contact_payment, Some(Response::Discovery { .. }));
-                            trace(&mut discovery_trace,n,"DISCOVERY",format!("{} typed_completion={completed}", response_state(&response)));
-                            terminal(&response,"DISCOVERY")?;
-                            discovered = completed;
-                        }
-                        Err(error) => trace(&mut discovery_trace,n,"DISCOVERY",format!("client_error={error}")),
-                    }
-                }
-                if discovered {
-                    // Keep the same StatusDetails validation, while retaining
-                    // the outer closed response status for terminal refusals.
-                    match client.status() {
-                        Ok(response) => {
-                            let payload = response.payload.as_ref();
-                            trace(&mut status_trace,n,"STATUS",format!("{} payload_valid={} verified_height={} requested_height={} seed_guard={} contradiction_guard={}",
-                                response_state(&response),payload.is_some_and(|value|value.valid()),
-                                json!(payload.map(|value|value.verified_height)),json!(payload.and_then(|value|value.requested_target_height)),
-                                json!(payload.map(|value|value.seed_only_guard)),json!(payload.map(|value|value.contradiction_guard))));
-                            terminal(&response,"STATUS")?;
-                            if response.status == ResponseStatus::Observed {
-                                if let Some(status) = response.payload.filter(|value|value.valid()) {
-                                    need(!status.seed_only_guard && !status.contradiction_guard, "S09_INTAKE_OWNER_GUARDS")?;
-                                    if status.verified_height == target { return Ok(()); }
+            if discovered {
+                // Keep the same StatusDetails validation, while retaining
+                // the outer closed response status for terminal refusals.
+                match client.status() {
+                    Ok(response) => {
+                        let payload = response.payload.as_ref();
+                        trace(
+                            &mut status_trace,
+                            n,
+                            "STATUS",
+                            format!(
+                                "{} payload_valid={} verified_height={} requested_height={} seed_guard={} contradiction_guard={}",
+                                response_state(&response),
+                                payload.is_some_and(|value| value.valid()),
+                                json!(payload.map(|value| value.verified_height)),
+                                json!(payload.and_then(|value| value.requested_target_height)),
+                                json!(payload.map(|value| value.seed_only_guard)),
+                                json!(payload.map(|value| value.contradiction_guard))
+                            ),
+                        );
+                        terminal(&response, "STATUS")?;
+                        if response.status == ResponseStatus::Observed {
+                            if let Some(status) = response.payload.filter(|value| value.valid()) {
+                                need(
+                                    !status.seed_only_guard && !status.contradiction_guard,
+                                    "S09_INTAKE_OWNER_GUARDS",
+                                )?;
+                                if status.verified_height == target {
+                                    return Ok(());
                                 }
                             }
                         }
-                        Err(error) => trace(&mut status_trace,n,"STATUS",format!("client_error={error}")),
                     }
+                    Err(error) => trace(
+                        &mut status_trace,
+                        n,
+                        "STATUS",
+                        format!("client_error={error}"),
+                    ),
                 }
-                std::thread::sleep(Duration::from_millis(200));
             }
-        })
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }
     pub(super) fn s09_contacts(&self) -> Check {
         for n in 0..self.protected_owner_count() {
@@ -1837,6 +1897,7 @@ fn s18_manual_host_refuses_financial_monitor_but_accepts_new_protective_claim() 
 }
 
 pub(super) trait ResidentWallet {
+    fn interaction_active(&self) -> bool;
     fn preview_command(
         &self,
         session: &crate::interactive_authority::Session,
@@ -1873,6 +1934,9 @@ pub(super) trait ResidentWallet {
     ) -> Check<Value>;
 }
 impl ResidentWallet for NativeWallet {
+    fn interaction_active(&self) -> bool {
+        self.interaction_status().active
+    }
     fn preview_command(
         &self,
         session: &crate::interactive_authority::Session,

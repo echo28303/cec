@@ -42,6 +42,9 @@ base.ROOT = ROOT
 native.history_helpers.base = base
 readiness = module('s18_current_readiness', C / 'scripts/swaps-s06.py')
 readiness.base = base
+renewal = module('s18_continuation_window', C / 'scripts/swaps_s18_continuation.py')
+namespaces = module('s18_execution_namespace', C / 'scripts/swaps_s18_namespace.py')
+EXECUTION_NAMESPACE = None
 need, read, save, exact, sha, private_dir = (
     base.need, base.read, base.save, base.exact, base.sha, base.private_dir)
 
@@ -106,11 +109,14 @@ def phase(capture, roles, name, height=1, native_ready=None, wrapper=None,
             '--nocapture', '--test-threads=1']
     if wrapper is not None:
         argv = wrapper(argv)
+    elif EXECUTION_NAMESPACE is not None:
+        argv = EXECUTION_NAMESPACE.command(argv)
     folder = capture.call('s18-' + name, argv, env,
         timeout=max(.001, (deadline - time.monotonic_ns()) / 1e9),
         native_ready=native_ready,
         native_ready_deadline_ns=deadline if native_ready is not None else None,
         inherited_fds=inherited_fds,
+        s18_userns_fd=EXECUTION_NAMESPACE.descriptor if EXECUTION_NAMESPACE is not None else None,
         completed_without_ready=True)
     stdout = (folder / 'stdout').read_bytes()
     need(b'1 passed; 0 failed; 0 ignored' in stdout and b'SWAPS_S18_PHASE_PASS' in stdout,
@@ -165,6 +171,8 @@ def publish_selection(path):
     worker_id = store.publish_build({n: paths[n] for n in WORKERS}, provenance)
     _, runtime = base.validated_build_selection(store, runtime_id)
     _, workers = base.validated_build_selection(store, worker_id)
+    need(workers['roles']['current_discovery'] == workers['roles']['provider'],
+         'S18_CURRENT_DISCOVERY_REQUIRES_COORDINATOR_ABI')
     roles = {n: dict(path=str(store.object(row['sha256'])), sha256_hex=row['sha256'])
              for n, row in workers['roles'].items()}
     roles['helper'] = dict(path=str(store.object(runtime['roles']['helper']['sha256'])),
@@ -238,18 +246,232 @@ def prepare(args):
         save(ROOT / 'prepare-cleanup.json', capture.stop())
 
 
-CORRECTABLE_SOURCE = {'scripts/swaps-s18.py', 'scripts/swaps_s18_final.py', 'scripts/nam-payments.py'}
+CONTROLLER_ROLES = {'entry': 'scripts/swaps-s18.py', 'base': 'scripts/nam-payments.py',
+    'final': 'scripts/swaps_s18_final.py', 'renewal': 'scripts/swaps_s18_continuation.py',
+    'namespace': 'scripts/swaps_s18_namespace.py', 'isolation': 'scripts/swaps_s18_isolation.py',
+    'cap_drop': 'scripts/swaps_s18_cap_drop.py', 'core': 'scripts/cec-swap-btc-s18-local.py',
+    'core_base': 'scripts/cec-swap-btc-local.py'}
+CORRECTABLE_SOURCE = set(CONTROLLER_ROLES.values())
 HOST_SOURCE = {'crates/cec-wallet/src/pndr_recovery.rs',
+    'crates/cec-wallet/src/pndr_owner_backend.rs', 'crates/cec-wallet/src/pndr_owner_runtime.rs',
+    'crates/cec-core/src/pndr_s28_grant.rs',
+    'crates/cec-wallet/src/pndr_owner_services.rs',
     'crates/cec-wallet/src/swaps_s09_resident.rs', 'crates/cec-wallet/src/swaps_s18_native.rs',
-    'crates/cec-wallet/src/swaps_s18_retention.rs'}
+    'crates/cec-wallet/src/swaps_s18_recovered_resident.rs',
+    'crates/cec-wallet/src/swaps_s18_dpos.rs',
+    'crates/cec-wallet/src/runtime_client.rs',
+    'crates/cec-wallet/src/swaps_s18_retention.rs', 'crates/cec-wallet/src/nam_payments_native.rs'}
+DISCOVERY_SOURCE = {'crates/cec-core/src/pndr_s28_grant.rs',
+    'experiments/pndr-mailbox/src/bin/s17_coordinator/delivery.rs'}
 
 
-def continuation_uses(folder):
+def discovery_artifact(store, build_id):
+    _, build = base.validated_build_selection(store, build_id)
+    parent = read(ROOT / 'controller-parent.json')
+    runtime = read(ROOT / 'runtime.json')
+    provenance = build['provenance']
+    need(set(build['roles']) == {'current_discovery'}
+         and provenance['parent_sha256'] == sha(ROOT / 'controller-parent.json')
+         and provenance['original_runtime_sha256'] == sha(ROOT / 'runtime.json')
+         and provenance['original_worker_build'] == runtime['worker_build']
+         and provenance['original_current_discovery'] == runtime['current_discovery']
+         and provenance['cargo_locks'] == parent['source']['cargo_locks'],
+         'S18_EXACT_DISCOVERY_IMPLEMENTATION_CONTEXT')
+    for name in DISCOVERY_SOURCE:
+        need(provenance['source_files'][name]['sha256'] == sha(C / name),
+             'S18_DISCOVERY_ACTUAL_COMPILATION_SOURCE')
+    row = build['roles']['current_discovery']
+    return build, dict(path=str(store.object(row['sha256'])), sha256_hex=row['sha256'])
+
+
+def continuation_uses(folder, maximum=5):
     used = sorted(folder.glob('use-*.json'))
-    need(len(used) <= 5 and [p.name for p in used] ==
+    need(len(used) <= maximum and [p.name for p in used] ==
          [f'use-{n:04}.json' for n in range(1, len(used) + 1)],
          'S18_FIVE_CONTINUATIONS_ONLY')
     return used
+
+
+def dpos_preparation_inputs(root):
+    """Completed Terms and original refused preparation, never a replacement swap."""
+    names = ['genesis-inputs.json', 'native-context.json', 'trade.json', 'negotiation.json',
+        'requests/terms.json', 'requests/expected-bob.json', 'requests/expected-carol.json',
+        'requests/dpos-approval.json', 'dpos-initial-fee-note.json',
+        'dpos-originals/dpos-adopt-prepare.retained']
+    negotiation, trade = read(root / 'negotiation.json'), read(root / 'trade.json')
+    need(negotiation['schema'] == 'cec-swaps-s18-negotiation-v1'
+         and negotiation['managed_one_use_authority'] is True
+         and negotiation['terms_digest'] == trade['terms_digest']
+         and trade['schema'] == 'cec-swaps-s18-selected-trade-v1'
+         and trade['genesis_principal_and_fee_verified'] is True
+         and set(negotiation['approvals']) == {'bob', 'carol'}, 'S18_COMPLETED_ORIGINAL_TERMS')
+    for actor in ('bob', 'carol'):
+        name = f'results/approve-{actor}.json'
+        response = read(root / name)['response']
+        need(response['status'] == 'observed' and response['error_code'] is None
+             and response['swap'] == dict(approved=True,
+                approval_id_hex=negotiation['approvals'][actor]), 'S18_SAME_ORIGINAL_APPROVALS')
+    expected_requests = {'terms.json', 'expected-bob.json', 'expected-carol.json', 'dpos-approval.json'}
+    expected_results = {'accept.json', 'independent-ad-preview.json', 'bob-identity.json',
+        'propose.json', 'approve-carol.json', 'finalize.json', 'carol-identity.json',
+        'approve-bob.json', 'publish.json', *(f'state-initial-{n}.json' for n in range(3))}
+    adopted = (root / 'results/dpos-adopt-prove.json').exists()
+    adopt_results = {'dpos-adopt-prepare.json', 'dpos-adopt-prove.json', 'dpos-adopt-submit.json'}
+    if adopted:
+        prepared, proved, submitted = (read(root / 'results' / name) for name in
+            ('dpos-adopt-prepare.json', 'dpos-adopt-prove.json', 'dpos-adopt-submit.json'))
+        link = read(root / 'dpos-originals/dpos-adopt-prepare-history-continuation.json')
+        need(prepared['local_request_id'] == link['child_local_request_id']
+             and prepared['request_sha256'] == link['child_request_sha256']
+             and prepared['staking']['plan'] == proved['staking']['plan'] == submitted['staking']['plan']
+             and all(row['staking']['schema'] == 'cec-dpos-retained-plan-v2'
+                     and row['staking']['audited'] is True and row['staking']['proof_started'] is True
+                     for row in (proved, submitted))
+             and proved['staking']['transaction'] == submitted['staking']['transaction']
+             and proved['staking']['candidate_sha256'] == submitted['staking']['candidate_sha256'],
+             'S18_SAME_PROVED_ADOPT_ORIGINAL')
+        for label, row in (('dpos-adopt-prove', proved), ('dpos-adopt-submit', submitted)):
+            need((root / f'dpos-originals/{label}.retained').read_text() == row['local_request_id'],
+                 'S18_SAME_RETAINED_ADOPT_REQUEST')
+        sync = read(root / 'dpos-observations/dpos-adopt-sync-delivery-000000.json')
+        need(sync['status'] == 'refused' and sync['error_code'] == 'HISTORY_NOT_READY'
+             and (root / 'dpos-originals/dpos-adopt-sync.retained').read_text() == sync['local_request_id'],
+             'S18_ORIGINAL_ADOPT_SYNC_REFUSAL')
+        if (root / 'dpos-adoption.json').exists():
+            adoption = read(root / 'dpos-adoption.json')
+            need(adoption['schema'] == 'cec-swaps-s18-adoption-v1'
+                 and adoption['adopt_plan'] == proved['staking']['plan']
+                 and adoption['adopt_transaction'] == proved['staking']['transaction']
+                 and adoption['sync_height'] == adoption['checkpoint_height'] + 1,
+                 'S18_ORIGINAL_ADOPTION_CHECKPOINT')
+            names.append('dpos-adoption.json')
+        expected_results |= adopt_results
+    def history_record(name, suffix):
+        if not name.startswith('dpos-history-') or not name.endswith(suffix):
+            return False
+        height = name[len('dpos-history-'):-len(suffix)]
+        return height.isascii() and height.isdecimal() and str(int(height)) == height and 1 <= int(height) <= 4094
+    result_names = {p.name for p in (root / 'results').iterdir()}
+    need({p.name for p in (root / 'requests').iterdir()} == expected_requests
+         and expected_results <= result_names
+         and all(history_record(name, '.json') for name in result_names - expected_results),
+         'S18_NO_LATER_FINANCIAL_REQUEST_OR_RESULT')
+    originals = root / 'dpos-originals'
+    allowed = {'dpos-adopt-prepare.retained', 'dpos-adopt-prepare-history-continuation.json'}
+    if adopted:
+        allowed |= {'dpos-adopt-prove.retained', 'dpos-adopt-submit.retained', 'dpos-adopt-sync.retained'}
+    need(all(p.name in allowed or history_record(p.name, '.retained') for p in originals.iterdir())
+         and not any((root / name).exists() for name in ('dpos-prepared.json', 'dpos-submitted.json')),
+         'S18_ONLY_ORIGINAL_ADOPT_PREPARATION')
+    names.extend(str(p.relative_to(root)) for p in originals.iterdir()
+        if p.name != 'dpos-adopt-prepare.retained')
+    names.extend('results/' + n for n in sorted(result_names))
+    observations = root / 'dpos-observations'
+    if observations.exists():
+        need(observations.is_dir() and not observations.is_symlink(), 'S18_DPOS_OBSERVATIONS_DIRECTORY')
+        names.extend(str(p.relative_to(root)) for p in sorted(observations.iterdir())
+            if p.is_file() and p.suffix == '.json')
+    cuts = []
+    for n, balance in enumerate((1000, 30, 70)):
+        name = f's18-initial-reopened-owner-{n}-snapshot.json'
+        row, audit = read(root / name), read(root / f'results/state-initial-{n}.json')
+        need(row['owner'] == DEVICES[n] and int(row['balances'].get('00' * 32, 0)) == balance
+             and row['height'] == audit['height'] and audit['disk_reopened'] is True
+             and audit['trade_closure_audited'] is True, 'S18_REUSE_ACTUAL_INITIAL_SNAPSHOT')
+        cuts.append((row['height'], row['state_hash'], row['tree_root'], row['tree_size']))
+        names.append(name)
+    need(len(set(cuts)) == 1, 'S18_REUSE_SAME_INITIAL_CUT')
+    return tuple(names)
+
+
+def continuation_stage(root, sequence):
+    """Resume only stopped setup; financial work requires its original protocol."""
+    dpos = 12 <= sequence <= 20 and (root / 'negotiation.json').is_file()
+    forbidden = ('recovery-protection-ready.json', 'held-fund.json') + (() if dpos else
+        ('genesis-inputs.json', 'native-context.json', 'trade.json', 'negotiation.json'))
+    need(not any((root / name).exists() for name in forbidden),
+         'S18_CONTINUATION_HAS_NO_FINANCIAL_REPLACEMENT')
+    need(not (root / 'setup-result.json').exists() or 10 <= sequence <= 20,
+         'S18_CONTINUATION_HAS_NO_FINANCIAL_REPLACEMENT')
+    need(not (root / 'contacts-result.json').exists() or 11 <= sequence <= 20,
+         'S18_CONTINUATION_HAS_NO_FINANCIAL_REPLACEMENT')
+    if not (root / 'create-result.json').exists():
+        need(not any((root / name).exists() for name in
+             ('setup-result.json', 'contacts-result.json', 'provider-plan', 'service-bootstrap-result.json')),
+             'S18_CONTINUATION_HAS_NO_FINANCIAL_REPLACEMENT')
+        return ('owner-initialization' if (root / 'core/setup.json').exists() else 'native-start-only'), None
+    need(type(sequence) is int and 7 <= sequence <= 20
+         and read(root / 'create-result.json') == dict(status='PASS', owners=4, authenticated_genesis=True)
+         and all((root / name).is_file() for name in
+             ('core/setup.json', 'service-bootstrap-result.json', 'provider-plan', 'provider-setup-plan',
+              'provider-setup-inputs', 'funding-origin', 'service-retention/s18-plan.json'))
+         and (dpos or all(not any((root / name).iterdir()) for name in ('requests', 'results'))),
+         'S18_EXACT_STOPPED_OWNER_PROTECTION_STAGE')
+    prior = read(root / f'cleanup-continuation-{sequence - 1:02}.json')
+    cycle = 0 if sequence == 7 else sequence - 1
+    report = 'retained-services.json' if cycle == 0 else f'retained-services-{cycle}.json'
+    expected_digest = None
+    if cycle and 'retained_services' not in prior:
+        # A failed pre-service restore creates only disposable copies. Follow
+        # that admitted selection back to its exact original encrypted cut;
+        # never select a stale archive by scanning for a convenient generation.
+        need(prior.get('service_state_active') is not True
+             and all(row['label'] in ('s18-public-history', 's18-restore-retained-services')
+                     for row in prior['owned_children']),
+             'S18_NO_SERVICES_AFTER_FAILED_RESTORE')
+        used = read(root / 'continuations' / f'use-{sequence - 1:04}.json')
+        previous_path = Path(used['selection'])
+        need(previous_path.parent == root / 'continuations'
+             and previous_path.resolve(strict=True) == previous_path
+             and sha(previous_path) == used['selection_sha256'], 'S18_EXACT_PREVIOUS_RESTORE_SELECTION')
+        previous = read(previous_path)
+        need(previous['stage'] in ('owner-protection', 'owner-contacts', 'initial-snapshot', 'dpos-preparation')
+             and previous['sequence'] == sequence - 1,
+             'S18_EXACT_PREVIOUS_RESTORE_STAGE')
+        original = previous['service_retention']
+        cycle, report, expected_digest = original['sequence'], original['report'], original['sha256']
+        need(type(cycle) is int and 0 <= cycle < sequence - 1
+             and report == ('retained-services.json' if cycle == 0 else f'retained-services-{cycle}.json'),
+             'S18_EXACT_PREVIOUS_RESTORE_CUT')
+    elif cycle:
+        need(prior['retained_services'] == report, 'S18_IMMEDIATE_PREVIOUS_SERVICE_RETENTION')
+    retained = read(root / report)
+    need(retained['schema'] == 'cec-swaps-s18-retained-services-v1'
+         and retained['controller_parent_sha256'] == sha(root / 'controller-parent.json')
+         and retained['authenticated_eof_and_tar_structure_verified'] is True
+         and (cycle == 0 or retained.get('root') == str(root) and retained.get('retention_sequence') == cycle)
+         and [row['owner'] for row in retained['owners']] == ['alice', 'bob', 'carol', 'validator3']
+         and retained['cleanup']['cleanup_finished_monotonic_ns'] <= prior['cleanup_finished_monotonic_ns']
+         and (expected_digest is None or expected_digest == sha(root / report)),
+         'S18_EXACT_STOPPED_SERVICE_RETENTION')
+    stage = 'owner-protection'
+    if (root / 'setup-result.json').exists():
+        need(10 <= sequence <= 20 and read(root / 'setup-result.json') == dict(status='PASS', owners=4,
+            actual_two_copy_protection=True, saved_kit_checked=True), 'S18_EXACT_COMPLETED_PROTECTION')
+        stage = 'owner-contacts'
+    if (root / 'contacts-result.json').exists():
+        need(11 <= sequence <= 20 and stage == 'owner-contacts'
+             and read(root / 'contacts-result.json') == dict(status='PASS', owners=4,
+                managed_one_use_authority=True, trusted_current_contacts_per_owner=5),
+             'S18_EXACT_COMPLETED_CONTACTS')
+        stage = 'initial-snapshot'
+    if dpos:
+        need(stage == 'initial-snapshot', 'S18_DPOS_REUSES_COMPLETED_SETUP')
+        dpos_preparation_inputs(root)
+        stage = 'dpos-preparation'
+    return stage, dict(sequence=cycle, report=report, sha256=sha(root / report))
+
+
+def discovery_stage(stage, sequence):
+    return type(sequence) is int and (stage == 'owner-protection' and 9 <= sequence <= 20
+        or stage == 'owner-contacts' and 10 <= sequence <= 20
+        or stage == 'initial-snapshot' and 11 <= sequence <= 20
+        or stage == 'dpos-preparation' and 12 <= sequence <= 20)
+
+
+def operational_window_path(selected):
+    return (Path(selected['operational_window']) if selected['sequence'] > 10
+            else ROOT / 'continuations/window-0002.json')
 
 
 def continuation_artifact(selected):
@@ -258,10 +480,10 @@ def continuation_artifact(selected):
     _, build = base.validated_build_selection(store, selected['controller_build'])
     need(build['provenance']['parent_sha256'] == selected['parent_sha256']
          and build['provenance']['corrected_source'] == selected['corrected_source']
-         and set(build['roles']) == ({'entry', 'base', 'final'} |
-             ({'wallet_test'} if selected.get('host_build') else set())), 'S18_IMMUTABLE_CONTROLLER_BUILD')
-    for role, name in (('entry', 'scripts/swaps-s18.py'), ('base', 'scripts/nam-payments.py'),
-                       ('final', 'scripts/swaps_s18_final.py')):
+         and set(build['roles']) == (set(CONTROLLER_ROLES) |
+             ({'wallet_test'} if selected.get('host_build') else set()) |
+             ({'current_discovery'} if selected.get('discovery_build') else set())), 'S18_IMMUTABLE_CONTROLLER_BUILD')
+    for role, name in CONTROLLER_ROLES.items():
         need(build['roles'][role]['sha256'] == selected['corrected_source']['source_files'][name]['sha256'],
              'S18_IMMUTABLE_CONTROLLER_ROLE')
     if selected.get('host_build'):
@@ -274,6 +496,18 @@ def continuation_artifact(selected):
             need(host['provenance']['source_files'][name]['sha256']
                  == selected['corrected_source']['source_files'][name]['sha256'],
                  'S18_FIXTURE_HOST_COMPILATION_SOURCE')
+    if selected.get('discovery_build'):
+        need(discovery_stage(selected['stage'], selected['sequence'])
+             and selected['retained'].get('runtime.json') == sha(ROOT / 'runtime.json')
+             and selected['retained'].get('provider-plan') == sha(ROOT / 'provider-plan'),
+             'S18_DISCOVERY_CORRECTION_STAGE')
+        worker, pin = discovery_artifact(store, selected['discovery_build'])
+        need(selected['current_discovery'] == pin
+             and selected['original_current_discovery'] == read(ROOT / 'runtime.json')['current_discovery']
+             and (selected.get('reset_deadline') is True
+                  or selected['operational_window_sha256'] == sha(operational_window_path(selected)))
+             and build['roles']['current_discovery'] == worker['roles']['current_discovery'],
+             'S18_BOUND_DISCOVERY_IMPLEMENTATION')
     return store, build
 
 
@@ -283,34 +517,37 @@ def continuation_binding(path, digest, admission=True):
          'S18_EXACT_CONTINUATION_SELECTION')
     selected = read(path)
     parent = read(ROOT / 'controller-parent.json')
-    grant = read(ROOT / 'continuations/authorization.json')
+    sequence = selected['sequence']
+    need(type(sequence) is int and 1 <= sequence <= 20, 'S18_ORIGINAL_CONTINUATION_AUTHORITY')
+    renewed = sequence > 5
+    grant_path = ROOT / 'continuations' / ('authorization-0003.json' if sequence > 10 else
+        'authorization-0002.json' if renewed else 'authorization.json')
+    grant = renewal.authorization(ROOT, sequence) if renewed else read(grant_path)
+    maximum = 20 if sequence > 10 else 10 if renewed else 5
     need(selected['schema'] == 'cec-swaps-s18-controller-continuation-v1'
          and selected['root'] == str(ROOT) and selected['parent_sha256'] == sha(ROOT / 'controller-parent.json')
-         and selected['authorization_sha256'] == sha(ROOT / 'continuations/authorization.json')
+         and selected['authorization_sha256'] == sha(grant_path)
          and type(grant['maximum_continuations']) is int
-         and grant['maximum_continuations'] == 5 and grant['root'] == str(ROOT)
+         and grant['maximum_continuations'] == maximum and grant['root'] == str(ROOT)
          and grant['parent_sha256'] == selected['parent_sha256']
          and type(selected['sequence']) is int
-         and 1 <= selected['sequence'] <= 5, 'S18_ORIGINAL_CONTINUATION_AUTHORITY')
+         and 1 <= selected['sequence'] <= maximum, 'S18_ORIGINAL_CONTINUATION_AUTHORITY')
     need(parent['boot_id'] == Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
          'S18_ORIGINAL_CONTINUATION_BOOT')
+    active_window = renewal.window(ROOT, path) if renewed else parent
     if admission:
-        used = continuation_uses(ROOT / 'continuations')
-        need(selected['sequence'] == len(used) + 1 <= 5,
+        used = continuation_uses(ROOT / 'continuations', maximum)
+        need(selected['sequence'] == len(used) + 1 <= maximum,
              'S18_NEXT_UNUSED_CONTINUATION_ONLY')
         previous = ('cleanup.json' if not used else
                     f'cleanup-continuation-{len(used):02}.json')
         need(selected['previous_cleanup'] == previous,
              'S18_CONTINUATION_IMMEDIATE_PREVIOUS_CLEANUP')
-        need(time.monotonic_ns() < parent['work_deadline_monotonic_ns'],
+        need(active_window is None or time.monotonic_ns() < active_window['work_deadline_monotonic_ns'],
              'S18_ORIGINAL_CONTINUATION_WORK_CUTOFF')
-        need(selected['stage'] in ('native-start-only', 'owner-initialization')
-             and all(not (ROOT / name).exists() for name in
-                 ('create-result.json', 'provider-plan', 'service-bootstrap-result.json',
-                  'trade.json', 'held-fund.json', 'negotiation.json')),
-             'S18_CONTINUATION_HAS_NO_FINANCIAL_REPLACEMENT')
-        need((selected['stage'] == 'owner-initialization') == (ROOT / 'core/setup.json').exists(),
-             'S18_CONTINUATION_ORIGINAL_CORE_STAGE')
+        stage, retained_services = continuation_stage(ROOT, sequence)
+        need(selected['stage'] == stage and selected.get('service_retention') == retained_services,
+             'S18_CONTINUATION_ORIGINAL_STAGE')
     for name, expected in selected['retained'].items():
         need(sha(ROOT / name) == expected, 'S18_CONTINUATION_RETAINED_CONTEXT_CHANGED')
     prior = read(ROOT / selected['previous_cleanup'])
@@ -319,11 +556,12 @@ def continuation_binding(path, digest, admission=True):
     old = parent['source']
     current = selected['corrected_source']
     need(set(old['source_files']) <= set(current['source_files'])
-         and set(current['source_files']) - set(old['source_files']) <= HOST_SOURCE,
+         and set(current['source_files']) - set(old['source_files']) <= HOST_SOURCE | CORRECTABLE_SOURCE | DISCOVERY_SOURCE,
          'S18_COMPLETE_CONTINUATION_SOURCE')
     for name, replacement in current['source_files'].items():
         row = old['source_files'].get(name)
-        need((name in CORRECTABLE_SOURCE or (name in HOST_SOURCE and selected.get('host_build')) or replacement == row)
+        need((name in CORRECTABLE_SOURCE or (name in HOST_SOURCE and selected.get('host_build'))
+              or (name in DISCOVERY_SOURCE and selected.get('discovery_build')) or replacement == row)
              and sha(C / name) == replacement['sha256'], 'S18_CONTINUATION_ONLY_BOUND_CONTROLLER_CHANGE')
     for name, expected in old['cargo_locks'].items():
         need(sha(C / name) == expected, 'S18_CONTINUATION_ENROLLED_PROOF_LOCK_CHANGED')
@@ -343,21 +581,22 @@ def select_continuation(args):
     folder = ROOT / 'continuations'
     private_dir(folder)
     parent_sha = sha(ROOT / 'controller-parent.json')
-    grant = folder / 'authorization.json'
-    if not grant.exists():
-        exact(grant, base.encoded(dict(schema='cec-swaps-s18-owner-continuation-authorization-v1',
-            root=str(ROOT), parent_sha256=parent_sha, maximum_continuations=5,
-            authority='I authorize 5 more continuations',
-            scope='same original r1, state, clock, deadline and limits; no financial replacement')))
-    used = continuation_uses(folder)
-    need(len(used) < 5, 'S18_FIVE_CONTINUATIONS_ONLY')
+    used = renewal.uses(ROOT)
     sequence = len(used) + 1
+    authorization = renewal.authorization(ROOT, sequence)
+    maximum = authorization['maximum_continuations']
+    grant = folder / ('authorization-0003.json' if sequence > 10 else
+        'authorization-0002.json' if sequence > 5 else 'authorization.json')
+    need(not args.reset_deadline or sequence > 10, 'S18_RESET_REQUIRES_NEW_OWNER_GRANT')
+    window_fields = renewal.reset_selection(ROOT, sequence, args.reset_deadline) if sequence > 10 else {}
     parent = read(ROOT / 'controller-parent.json')
     previous = 'cleanup.json' if sequence == 1 else f'cleanup-continuation-{sequence - 1:02}.json'
     names = ('controller-parent.json', 'artifact-bindings.json', 'runtime.json', 'reviewed-plan.json',
         'native/manifest.json', 'native/engine-genesis.json', 'native/pndr-local-authorization.json',
         previous)
-    names_source = set(parent['source']['source_files']) | (HOST_SOURCE if args.wallet_test_build else set())
+    names_source = (set(parent['source']['source_files']) | CORRECTABLE_SOURCE
+                    | (HOST_SOURCE if args.wallet_test_build else set())
+                    | (DISCOVERY_SOURCE if args.current_discovery_build else set()))
     files = {name: dict(sha256=sha(C / name), bytes=(C / name).stat().st_size) for name in names_source}
     corrected = dict(source_head=subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=C, text=True).strip(),
         source_tree=subprocess.check_output(['git', 'rev-parse', 'HEAD^{tree}'], cwd=C, text=True).strip(),
@@ -366,31 +605,51 @@ def select_continuation(args):
         source_files=files)
     artifacts = module('s18_publish_controller', C / 'scripts/cec_artifacts.py')
     store = artifacts.Store()
-    controller_roles = {role: C / name for role, name in
-        (('entry', 'scripts/swaps-s18.py'), ('base', 'scripts/nam-payments.py'),
-         ('final', 'scripts/swaps_s18_final.py'))}
+    controller_roles = {role: C / name for role, name in CONTROLLER_ROLES.items()}
     if args.wallet_test_build:
         _, host = base.validated_build_selection(store, args.wallet_test_build)
         controller_roles['wallet_test'] = store.object(host['roles']['wallet_test']['sha256'])
+    discovery_pin = None
+    if args.current_discovery_build:
+        _, discovery_pin = discovery_artifact(store, args.current_discovery_build)
+        controller_roles['current_discovery'] = Path(discovery_pin['path'])
     build = store.publish_build(controller_roles, dict(
             scope='authorized original S18 controller continuation; all financial roles unchanged',
             parent_sha256=parent_sha, corrected_source=corrected))
-    stage = 'owner-initialization' if (ROOT / 'core/setup.json').exists() else 'native-start-only'
-    if stage == 'owner-initialization':
+    stage, retained_services = continuation_stage(ROOT, sequence)
+    if stage != 'native-start-only':
         names += ('core/setup.json',)
+    if retained_services is not None:
+        names += ('create-result.json', 'service-bootstrap-result.json', 'provider-plan',
+            'provider-setup-plan', 'provider-setup-inputs', 'funding-origin',
+            'service-retention/s18-plan.json', retained_services['report'])
+    if stage in ('owner-contacts', 'initial-snapshot', 'dpos-preparation'):
+        names += ('setup-result.json',)
+    if stage in ('initial-snapshot', 'dpos-preparation'):
+        names += ('contacts-result.json',)
+    if stage == 'dpos-preparation':
+        names += dpos_preparation_inputs(ROOT)
     value = dict(schema='cec-swaps-s18-controller-continuation-v1', root=str(ROOT), sequence=sequence,
         stage=stage, parent_sha256=parent_sha, authorization_sha256=sha(grant),
         controller_build=build, host_build=args.wallet_test_build,
         previous_cleanup=previous, retained={name: sha(ROOT / name) for name in names},
         corrected_source=corrected, selected_monotonic_ns=time.monotonic_ns(),
         original_deadline_monotonic_ns=parent['deadline_monotonic_ns'],
-        original_work_deadline_monotonic_ns=parent['work_deadline_monotonic_ns'])
+        original_work_deadline_monotonic_ns=parent['work_deadline_monotonic_ns'], **window_fields)
+    if retained_services is not None:
+        value['service_retention'] = retained_services
+    if discovery_pin is not None:
+        need(discovery_stage(stage, sequence), 'S18_DISCOVERY_CORRECTION_STAGE')
+        value.update(discovery_build=args.current_discovery_build, current_discovery=discovery_pin,
+            original_current_discovery=read(ROOT / 'runtime.json')['current_discovery'])
+        if sequence <= 10:
+            value['operational_window_sha256'] = sha(ROOT / 'continuations/window-0002.json')
     raw = base.encoded(value)
     path = folder / f'selection-{sequence:04}-{hashlib.sha256(raw).hexdigest()[:16]}.json'
     exact(path, raw)
     continuation_binding(path, sha(path))
     print(json.dumps(dict(selection=str(path), sha256=sha(path), continuation=sequence,
-        maximum=5, services_started=False)), flush=True)
+        maximum=maximum, services_started=False)), flush=True)
 
 
 class Journey(native.Journey):
@@ -442,32 +701,20 @@ class Journey(native.Journey):
         self.owner_captures = []
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
         self.ready_lock = threading.Lock()
+        self.resident_locks = {n: threading.Lock() for n in range(4)}
+        self.stopping = threading.Event()
         self.timings = []
         self.history_entries = []
         self.history_vectors = []
         self.history_format = None
         self.history_captured = 0
         if self.continuation_selection is not None:
-            retained = list((ROOT / 'history').glob('manifest-*.json'))
-            if retained:
-                path = max(retained, key=lambda p: int(p.stem.split('-')[-1]))
-                value = read(path)
-                need(value['schema'] == 'cec-retained-checkpoint-history-v3'
-                     and len(value['checkpoints']) == value['archived_height']
-                     and [r['height'] for r in value['checkpoints']]
-                         == list(range(1, value['archived_height'] + 1)),
-                     'S18_RETAINED_PUBLIC_PREFIX_SHAPE')
-                # These retained DATA rows are checked by the normal history
-                # server and each genuine history consumer. They confer no
-                # trusted flag, current authority or private signing history.
-                self.history_entries = value['checkpoints']
-                self.history_vectors = value.get('native_validators', [])
-                self.history_format = value['checkpoint_format']
-                self.history_captured = value['archived_height']
+            self.restore_history_data()
         self.ordinal = time.time_ns()
         self.recovery_view = None
         self.core_fds = ()
         self.final_selection_sha256 = None
+        self.service_state_active = False
 
     def native_height_bounds(self):
         return self.plan['maximum_height'], self.plan['final_cut_ceiling']
@@ -476,13 +723,27 @@ class Journey(native.Journey):
         if self.continuation_selection is not None:
             selected = continuation_binding(self.continuation_path, self.continuation_sha256)
             parent = read(ROOT / 'controller-parent.json')
-            self.total_deadline_ns = parent['deadline_monotonic_ns']
-            self.work_deadline_ns = parent['work_deadline_monotonic_ns']
-            self.capture.deadline_ns = self.recovery_deadline_ns = self.work_deadline_ns
             exact(ROOT / 'continuations' / f"use-{selected['sequence']:04}.json", base.encoded(dict(
                 schema='cec-swaps-s18-continuation-use-v1', selection_sha256=self.continuation_sha256,
                 selection=str(self.continuation_path), sequence=selected['sequence'],
                 parent_sha256=sha(ROOT / 'controller-parent.json'), admitted_monotonic_ns=time.monotonic_ns())))
+            self.operational_window = (renewal.window(ROOT, self.continuation_path, activate=True)
+                if selected['sequence'] > 5 else parent)
+            self.total_deadline_ns = self.operational_window['deadline_monotonic_ns']
+            self.work_deadline_ns = self.operational_window['work_deadline_monotonic_ns']
+            self.capture.deadline_ns = self.recovery_deadline_ns = self.work_deadline_ns
+            if selected['sequence'] > 5:
+                window_path = operational_window_path(selected)
+                os.environ.update(CEC_SWAPS_S18_WINDOW_PATH=str(window_path),
+                    CEC_SWAPS_S18_WINDOW_SHA256=sha(window_path))
+            if selected.get('service_retention') is not None:
+                retained = selected['service_retention']
+                os.environ.update(CEC_SWAPS_S18_RETENTION_SEQUENCE=str(selected['sequence']),
+                    CEC_SWAPS_S18_RESTORE_SEQUENCE=str(retained['sequence']),
+                    CEC_SWAPS_S18_RESTORE_SHA256=retained['sha256'])
+            if selected.get('discovery_build'):
+                os.environ.update(CEC_SWAPS_S18_DISCOVERY_SELECTION=str(self.continuation_path),
+                    CEC_SWAPS_S18_DISCOVERY_SELECTION_SHA256=self.continuation_sha256)
             return
         need(not os.path.lexists(ROOT / 'controller-parent.json'), 'S18_SINGLE_ORIGINAL_PARENT')
         started = time.monotonic_ns()
@@ -528,6 +789,91 @@ class Journey(native.Journey):
                 output.flush()
                 os.fsync(output.fileno())
 
+    def restore_history_data(self):
+        """Recover retained public DATA; native consumers still own authentication."""
+        directory = ROOT / 'history'
+        retained = list(directory.glob('manifest-*.json'))
+        if retained:
+            path = max(retained, key=lambda p: int(p.stem.split('-')[-1]))
+            value = read(path)
+            need(value['schema'] == 'cec-retained-checkpoint-history-v3'
+                 and type(value['archived_height']) is int
+                 and 0 < value['archived_height'] <= self.plan['maximum_height']
+                 and len(value['checkpoints']) == value['archived_height']
+                 and [r['height'] for r in value['checkpoints']]
+                     == list(range(1, value['archived_height'] + 1)),
+                 'S18_RETAINED_PUBLIC_PREFIX_SHAPE')
+            self.history_entries = value['checkpoints']
+            self.history_vectors = value.get('native_validators', [])
+            self.history_format = value['checkpoint_format']
+            self.history_captured = value['archived_height']
+        # A readiness capture can finish before a server is restarted, and an
+        # interrupted capture can leave files beyond its last manifest. Never
+        # refetch an existing tip: Comet may now return a different seen/canonical
+        # commit. Recover complete dense triples without changing their bytes.
+        heights = set()
+        for kind in ('block', 'commit', 'replay'):
+            for path in directory.glob(f'{kind}-*.json'):
+                suffix = path.stem[len(kind) + 1:]
+                need(suffix.isdecimal() and str(int(suffix)) == suffix
+                     and 0 < int(suffix) <= self.plan['maximum_height'],
+                     'S18_RETAINED_PUBLIC_HEIGHT')
+                if int(suffix) > self.history_captured:
+                    heights.add(int(suffix))
+        if not heights:
+            return
+        need(sorted(heights) == list(range(self.history_captured + 1, max(heights) + 1)),
+             'S18_RETAINED_PUBLIC_SUFFIX_GAP')
+
+        def retained_bytes(kind, height, bound):
+            path = directory / f'{kind}-{height}.json'
+            need(os.path.lexists(path), 'S18_PARTIAL_RETAINED_PUBLIC_HISTORY')
+            info = path.lstat()
+            need(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+                 and info.st_nlink == 1 and 0 < info.st_size <= bound
+                 and stat.S_IMODE(info.st_mode) in (0o400, 0o600),
+                 'S18_OWNED_PUBLIC_HISTORY_FILE')
+            return path.read_bytes()
+
+        for height in sorted(heights):
+            block = retained_bytes('block', height, self.lab.checkpoints.MAX_BLOCK)
+            commit = retained_bytes('commit', height, self.lab.checkpoints.MAX_COMMIT)
+            replay = json.loads(retained_bytes('replay', height, 4096), object_pairs_hook=self.lab.pairs)
+            b = json.loads(block, object_pairs_hook=self.lab.pairs)
+            c = json.loads(commit, object_pairs_hook=self.lab.pairs)
+            form = 'cometbft_rpc_v1' if 'result' in b else 'cometbft_result_v1'
+            need(self.history_format in (None, form) and ('result' in b) == ('result' in c),
+                 'S18_SINGLE_NATIVE_HISTORY_FORMAT')
+            b, c = b.get('result', b), c.get('result', c)['signed_header']
+            header = b['block']['header']
+            need(header == c['header'] and int(header['height']) == height
+                 and int(c['commit']['height']) == height
+                 and b['block_id'] == c['commit']['block_id']
+                 and b['block_id']['hash'].lower() == replay['engine_block_hash_hex'],
+                 'S18_RETAINED_PUBLIC_SUFFIX_BINDING')
+            if header['validators_hash'] != header['next_validators_hash']:
+                raw = retained_bytes('validators', height + 1, 1048576)
+                vector = json.loads(raw, object_pairs_hook=self.lab.pairs)['result']
+                need(int(vector['block_height']) == height + 1
+                     and int(vector['count']) == int(vector['total']) == len(vector['validators']) == 4,
+                     'S18_RETAINED_PUBLIC_VALIDATOR_VECTOR')
+                self.history_vectors.append(dict(height=height + 1,
+                    sha256=hashlib.sha256(raw).hexdigest(), bytes=len(raw)))
+            self.history_entries.append(dict(height=height, replay=replay,
+                block_sha256=hashlib.sha256(block).hexdigest(), block_bytes=len(block),
+                commit_sha256=hashlib.sha256(commit).hexdigest(), commit_bytes=len(commit)))
+            self.history_format = form
+            self.history_captured = height
+
+    def history_manifest(self, through):
+        need(0 < through <= self.history_captured, 'S18_HISTORY_ALREADY_CAPTURED')
+        manifest = ROOT / 'history' / f'manifest-{through}.json'
+        exact(manifest, base.encoded(dict(schema='cec-retained-checkpoint-history-v3',
+            checkpoint_format=self.history_format, archived_height=through,
+            checkpoints=self.history_entries[:through],
+            native_validators=[r for r in self.history_vectors if r['height'] <= through + 1])))
+        return manifest
+
     def history(self, through):
         """Append new signed DATA once, preserving each original immutable prefix."""
         need(0 < through <= self.plan['maximum_height'], 'S18_BOUNDED_HISTORY')
@@ -557,17 +903,13 @@ class Journey(native.Journey):
                 self.history_vectors.append(dict(height=height + 1, sha256=sha(path), bytes=path.stat().st_size))
             self.history_entries.append(row)
             self.history_captured = height
+        self.history_manifest(through)
 
     def start_recovery_history(self, through):
         if self.history_server is not None and self.history_server.poll() is None \
                 and getattr(self, 'history_through', 0) >= through:
             return
-        need(through <= self.history_captured, 'S18_HISTORY_ALREADY_CAPTURED')
-        manifest = ROOT / 'history' / f'manifest-{through}.json'
-        exact(manifest, base.encoded(dict(schema='cec-retained-checkpoint-history-v3',
-            checkpoint_format=self.history_format, archived_height=through,
-            checkpoints=self.history_entries[:through],
-            native_validators=[r for r in self.history_vectors if r['height'] <= through + 1])))
+        manifest = self.history_manifest(through)
         files = [(manifest, manifest.stat().st_size)]
         for row in self.history_entries[:through]:
             files.extend((ROOT / 'history' / f'{kind}-{row["height"]}.json', row[kind + '_bytes'])
@@ -629,12 +971,15 @@ class Journey(native.Journey):
             for leaf in ('original', 'recovery-backend', 'receive-key.cipher', 'change-key.cipher'):
                 raw += blob(ROOT / 'w' / name / leaf)
         exact(ROOT / 'provider-plan', raw)
-        argv = ['/usr/bin/bwrap', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc',
+        argv = ['/usr/bin/bwrap', *self.execution_namespace.bwrap_args(),
+            '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc',
             '--bind', ROOT, ROOT, '--bind', ROOT / 'service-inputs/w', ROOT / 'w',
-            '--tmpfs', ROOT / 'fixture-inputs', self.coordinator['path'],
-            '--swaps-s18-current', ROOT / 'provider-plan']
+            '--tmpfs', ROOT / 'fixture-inputs',
+            *self.execution_namespace.drop_command([self.coordinator['path'],
+                '--swaps-s18-current', ROOT / 'provider-plan'])]
         self.provider, folder = self.capture.spawn('s18-providers', argv,
-            {**os.environ, 'RAYON_NUM_THREADS': '4'})
+            {**os.environ, 'RAYON_NUM_THREADS': '4'},
+            pass_fds=(self.execution_namespace.descriptor,))
         expected = Path(self.coordinator['path']).stat()
         def identity():
             need(self.provider.poll() is None, 'S18_PROVIDER_SUPERVISOR_TERMINAL')
@@ -704,11 +1049,14 @@ class Journey(native.Journey):
                     '--nocapture', '--test-threads=1']
             if wrapper is not None:
                 argv = wrapper(argv)
+            else:
+                argv = self.execution_namespace.command(argv)
             folder = owner_capture.call('s18-resident-' + name, argv, env,
                 timeout=max(.001, (parent - time.monotonic_ns()) / 1e9),
                 native_ready=ready if money else None,
                 native_ready_deadline_ns=parent if money else None,
                 inherited_fds=self.core_fds if restored else (),
+                s18_userns_fd=self.execution_namespace.descriptor,
                 completed_without_ready=True)
             need(b'SWAPS_S18_PHASE_PASS' in (folder / 'stdout').read_bytes(),
                  'S18_RESIDENT_HEALTHY_COMPLETION')
@@ -725,6 +1073,15 @@ class Journey(native.Journey):
         need(ready_value['managed_one_use_authority'] is True, 'S18_ACTUAL_MANAGED_AUTHORITY')
 
     def resident(self, n, label, action, **fields):
+        # The Fund query worker and cleanup share this owner's single ordered
+        # inbox. Finish its current request before queuing Stop, and forbid a
+        # background worker from queuing another request once cleanup begins.
+        with self.resident_locks[n]:
+            need(not self.stopping.is_set() or action in ('stop', 'prepare_retention'),
+                 'S18_OWNER_STOPPING_NO_NEW_REQUEST')
+            return self.resident_request(n, label, action, **fields)
+
+    def resident_request(self, n, label, action, **fields):
         need(action in ('stop', 'prepare_retention')
              or time.monotonic_ns() < self.capture.deadline_ns,
              'S18_NEW_WORK_CUTOFF')
@@ -1113,7 +1470,13 @@ class Journey(native.Journey):
         return result
 
     def snapshot(self, name, owners=(0, 1, 2), height=None):
-        target = self.current_cut() if height is None else height
+        need(not self.residents, 'S18_SNAPSHOT_OWNERS_STOPPED')
+        # A dynamic owner may already hold the latest published checkpoint.
+        # Select at least every current native head, then publish its signed
+        # successor; a head-minus-one cut could ask that owner to rewind.
+        target = (max(self.api(i, 'get_health')['height'] for i in self.active_indices)
+                  if height is None else height)
+        need(0 < target <= self.plan['final_cut_ceiling'], 'S18_FINAL_CUT_CAPACITY')
         rows, audits = [], []
         for n in owners:
             restored = n == 1 and self.recovery_view is not None
@@ -1121,7 +1484,7 @@ class Journey(native.Journey):
             path = directory / f's18-{name}-reopened-owner-{n}-snapshot.json'
             audit = (ROOT / 'recovery-results' if restored else ROOT / 'results') / f'state-{name}-{n}.json'
             need(not path.exists() and not audit.exists(), 'S18_ONE_ORIGINAL_SNAPSHOT_SELECTION')
-            self.step('snapshot', target,
+            self.step('snapshot', target, release=True,
                 wrapper=self.recovery_view.wrapper if restored else None,
                 CEC_SWAPS_S18_LABEL=name, CEC_SWAPS_S18_OWNER=str(n))
             row, checked = read(path), read(audit)
@@ -1190,11 +1553,15 @@ class Journey(native.Journey):
         parent_sha = sha(parent_path)
         # Original owner Stop and all exact captures have completed before this
         # marker selects a source-denied child. Original files remain retained.
-        exact(ROOT / 'original-owner-offline.json', base.encoded(dict(
+        loss = dict(
             schema='cec-swaps-s18-device-loss-v1', root=str(ROOT),
             restored_owner=str(ROOT / 'restored/bob'), original_owner_processes_stopped=True,
             original_private_sources_excluded=True, original_deadline=read(parent_path),
-            controller_parent_sha256=parent_sha)))
+            controller_parent_sha256=parent_sha)
+        if os.environ.get('CEC_SWAPS_S18_WINDOW_SHA256'):
+            loss.update(operational_window=self.operational_window,
+                operational_window_sha256=os.environ['CEC_SWAPS_S18_WINDOW_SHA256'])
+        exact(ROOT / 'original-owner-offline.json', base.encoded(loss))
         os.environ['CEC_SWAPS_S18_NATIVE_READY_PARENT_SHA256'] = parent_sha
         os.environ['CEC_SWAPS_S18_FINAL_SELECTION_SHA256'] = self.final_selection_sha256
         # These are narrow kernel objects, never a proc directory, source root,
@@ -1215,7 +1582,7 @@ class Journey(native.Journey):
         for name, fd in zip(('CMDLINE', 'STAT', 'EXE'), self.core_fds):
             os.environ[f'CEC_SWAPS_S18_CORE_{name}_FD'] = str(fd)
         isolation = module('s18_saved_material_view', C / 'scripts/swaps_s18_isolation.py')
-        self.recovery_view = isolation.prepare(ROOT)
+        self.recovery_view = isolation.prepare(ROOT, self.execution_namespace)
         self.step('package-import', wrapper=self.recovery_view.wrapper)
         imported = read(self.recovery_view.result_path('package-import.json'))
         need(imported['inactive'] and not imported['fence_or_signature_or_dispatch']
@@ -1262,6 +1629,9 @@ class Journey(native.Journey):
         context = read(ROOT / 'native-context.json')
         config = context['configuration']
         config = bytes(config).hex() if type(config) is list else config
+        verifier_env = {**os.environ, 'RAYON_NUM_THREADS': '2'}
+        for leaf in ('CMDLINE', 'STAT', 'EXE'):
+            verifier_env.pop(f'CEC_SWAPS_S18_CORE_{leaf}_FD', None)
         folder = self.capture.call('s18-independent-payout-verifier',
             [self.roles['disclosure']['path'], 'verify', '--disclosure', path,
              '--profile', ROOT / 'native/profile', '--native-helper', self.roles['helper']['path'],
@@ -1269,7 +1639,7 @@ class Journey(native.Journey):
              '--genesis-sha256', sha(ROOT / 'native/engine-genesis.json'), '--config-hash', config,
              '--blocks', ROOT / 'history', '--height', str(height),
              '--local-authorization', ROOT / 'native/pndr-local-authorization.json', '--swaps-s18-local'],
-            {**os.environ, 'RAYON_NUM_THREADS': '2'},
+            verifier_env,
             timeout=max(.001, (self.capture.deadline_ns - time.monotonic_ns()) / 1e9))
         verified = read(folder / 'stdout')
         need(verified['status'] == 'AUTHENTICATED_RECEIPT'
@@ -1282,15 +1652,20 @@ class Journey(native.Journey):
             checked_height=height, verifier_result=verified, historical_selected_output=True))
 
     def execute(self):
+        global EXECUTION_NAMESPACE
         self.enroll_parent()
         success = False
         try:
+            self.execution_namespace = namespaces.SharedNamespace()
+            EXECUTION_NAMESPACE = self.execution_namespace
             self.clock(resume=self.continuation_selection is not None)
             self.prepare_hold_channel()
             if self.history_captured:
                 self.start_recovery_history(self.history_captured)
-            continued = self.continuation_selection is not None and self.continuation_selection['stage'] == 'owner-initialization'
-            if continued:
+            continued_stage = self.continuation_selection['stage'] if self.continuation_selection else None
+            retained_stages = ('owner-protection', 'owner-contacts', 'initial-snapshot', 'dpos-preparation')
+            continued = continued_stage in ('owner-initialization', *retained_stages)
+            if continued_stage == 'owner-initialization':
                 need(self.history_captured >= 11, 'S18_REUSE_COMPLETED_EPOCH_GATES')
                 # Original owner-zero enrollment needs only its authenticated
                 # retained H1 view and original custody. Resolve this exact
@@ -1298,6 +1673,10 @@ class Journey(native.Journey):
                 self.timed('original_owner_enrollment_continuation', lambda: phase(
                     self.capture, self.roles, 'continue-create', 1))
                 phase(self.capture, self.roles, 'prepare-retention', 1)
+            if continued_stage in retained_stages:
+                self.timed('original_stopped_service_restore', lambda: phase(
+                    self.capture, self.roles, 'restore-retained-services', 1))
+                self.service_state_active = True
             self.timed('native_startup', lambda: self.lifecycle('s18-native-start', 'start',
                 deadline_ns=self.capture.deadline_ns))
             for label, height in (('one_block', 1), ('one_epoch', 5), ('two_epochs', 10)):
@@ -1308,30 +1687,49 @@ class Journey(native.Journey):
             self.history(11)
             self.start_recovery_history(11)
             btc = module('s18_local_core', C / 'scripts/cec-swap-btc-s18-local.py')
-            with btc.LocalCore() as self.core:
+            with btc.LocalCore(execution_namespace=self.execution_namespace) as self.core:
                 setup = self.timed('bitcoin_original_setup' if self.core.validated_setup else 'bitcoin_fresh_setup',
                     lambda: self.core.validated_setup if self.core.validated_setup is not None else self.core.preflight())
                 if not continued:
                     self.timed('owner_initialization', lambda: self.step('create', 1))
                     self.step('prepare-retention', 1)
-                self.step('service-bootstrap', 1)
+                if continued_stage not in retained_stages:
+                    self.service_state_active = True
+                    self.step('service-bootstrap', 1)
                 self.timed('provider_startup', self.start_providers)
-                self.timed('protected_owner_readback', lambda: self.step('protect', 1))
-                self.timed('explicit_current_contacts', lambda: self.step('contacts', 1))
-                initial = self.timed('initial_same_cut_wallets', lambda: self.snapshot('initial'))
+                if continued_stage not in ('owner-contacts', 'initial-snapshot', 'dpos-preparation'):
+                    self.timed('protected_owner_readback', lambda: self.step('protect', 1))
+                if continued_stage not in ('initial-snapshot', 'dpos-preparation'):
+                    self.timed('explicit_current_contacts', lambda: self.step('contacts', 1))
+                if continued_stage == 'dpos-preparation':
+                    initial = [read(ROOT / f's18-initial-reopened-owner-{n}-snapshot.json') for n in range(3)]
+                else:
+                    initial = self.timed('initial_same_cut_wallets', lambda: self.snapshot('initial'))
                 need([int(row['balances'].get('00' * 32, 0)) for row in initial] == [1000, 30, 70],
                      'S18_PROSPECTIVE_ACTOR_STOCK')
-                self.step('genesis-inputs', initial[0]['height'])
-                self.step('native-context')
-                self.timed('bilateral_terms_approval', lambda: self.negotiate(setup))
-                # DPoS preparation owns separate protected validator3 fee stock.
-                self.close_resident(1, 'bob-dpos-preparation-stop')
-                self.close_resident(2, 'carol-dpos-preparation-stop')
-                owners = read(ROOT / 'owners.json')
-                exact(ROOT / 'requests/dpos-approval.json', base.encoded(dict(
-                    schema='cec-swaps-s18-dpos-approval-v1', owner='validator3',
-                    owner_hex=owners['validator3'], approve=True, fee_per_action=1, exit_atoms=1)))
-                self.timed('independent_dpos_prepare', lambda: self.step('dpos-prepare', release=True))
+                if continued_stage != 'dpos-preparation':
+                    self.step('genesis-inputs', initial[0]['height'])
+                    self.step('native-context')
+                    self.timed('bilateral_terms_approval', lambda: self.negotiate(setup))
+                    # DPoS preparation owns separate protected validator3 fee stock.
+                    self.close_resident(1, 'bob-dpos-preparation-stop')
+                    self.close_resident(2, 'carol-dpos-preparation-stop')
+                    owners = read(ROOT / 'owners.json')
+                    exact(ROOT / 'requests/dpos-approval.json', base.encoded(dict(
+                        schema='cec-swaps-s18-dpos-approval-v1', owner='validator3',
+                        owner_hex=owners['validator3'], approve=True, fee_per_action=1, exit_atoms=1)))
+                self.timed('independent_dpos_adopt', lambda: self.step('dpos-prepare', release=True))
+                adoption = read(ROOT / 'dpos-adoption.json')
+                sync_height = adoption['sync_height']
+                need(adoption['schema'] == 'cec-swaps-s18-adoption-v1'
+                     and type(sync_height) is int
+                     and sync_height == adoption['checkpoint_height'] + 1,
+                     'S18_ORIGINAL_ADOPTION_SIGNED_SUCCESSOR')
+                # The Adopt committed while its managed owner was running.
+                # Publish the newly required signed suffix before the next
+                # owner opens and replays it; a tip alone supplies no history.
+                self.timed('independent_dpos_exit_prepare', lambda: self.step(
+                    'dpos-prepare-exit', sync_height, release=True))
                 self.open_resident(2, money=True)
                 self.open_resident(1, money=True)
                 self.require_tail('native_fund_handover')
@@ -1450,6 +1848,7 @@ class Journey(native.Journey):
 
     def shutdown(self, success):
         # Cleanup uses its original reserve. It grants no new financial work.
+        self.stopping.set()
         cleanup_deadline = max(self.total_deadline_ns, time.monotonic_ns() + 300 * 10**9)
         self.capture.deadline_ns = cleanup_deadline
         self.recovery_deadline_ns = cleanup_deadline
@@ -1488,7 +1887,7 @@ class Journey(native.Journey):
             errors.append('NATIVE_' + type(problem).__name__)
         # The actual source bytes live on tmpfs. Preserve encrypted service
         # state before this namespace is permitted to exit.
-        if (ROOT / 'service-bootstrap-result.json').is_file():
+        if self.service_state_active:
             try:
                 self.timed('stopped_service_encrypted_retention', lambda: phase(
                     self.capture, self.roles, 'retain-services', 1))
@@ -1507,6 +1906,8 @@ class Journey(native.Journey):
         for descriptor in self.core_fds:
             os.close(descriptor)
         self.core_fds = ()
+        for leaf in ('CMDLINE', 'STAT', 'EXE'):
+            os.environ.pop(f'CEC_SWAPS_S18_CORE_{leaf}_FD', None)
         if hasattr(self, 'hold_socket'):
             self.hold_socket.close()
             image = (ROOT / 'hook.sock').lstat()
@@ -1516,13 +1917,23 @@ class Journey(native.Journey):
             (ROOT / 'hook.sock').unlink()
             os.close(self.hold_root_fd)
         self.pool.shutdown(wait=True, cancel_futures=True)
+        if getattr(self, 'execution_namespace', None) is not None:
+            self.execution_namespace.close()
         self.cleanup_result_path = ROOT / ('cleanup.json' if self.continuation_selection is None else
             f"cleanup-continuation-{self.continuation_selection['sequence']:02}.json")
-        save(self.cleanup_result_path, dict(success=success and native_stopped and not errors,
+        cleanup = dict(success=success and native_stopped and not errors,
             owned_children=stopped, native_stop_complete=native_stopped, owner_stop_errors=errors,
-            original_parent_deadline_ns=self.total_deadline_ns,
+            service_state_active=self.service_state_active,
+            original_parent_deadline_ns=read(ROOT / 'controller-parent.json')['deadline_monotonic_ns'],
             cleanup_finished_monotonic_ns=time.monotonic_ns(),
-            cleanup_overrun_seconds=max(0, (time.monotonic_ns() - self.total_deadline_ns) / 1e9)))
+            cleanup_overrun_seconds=max(0, (time.monotonic_ns() - self.total_deadline_ns) / 1e9))
+        if os.environ.get('CEC_SWAPS_S18_WINDOW_SHA256'):
+            cleanup.update(operational_window_sha256=os.environ['CEC_SWAPS_S18_WINDOW_SHA256'],
+                operational_deadline_monotonic_ns=self.total_deadline_ns)
+        if self.service_state_active:
+            cycle = os.environ.get('CEC_SWAPS_S18_RETENTION_SEQUENCE')
+            cleanup['retained_services'] = f'retained-services-{cycle}.json' if cycle else 'retained-services.json'
+        save(self.cleanup_result_path, cleanup)
         need(not errors, 'S18_OWNED_CLEANUP_INCOMPLETE')
 
 
@@ -1540,6 +1951,8 @@ def main():
     command = commands.add_parser('select-continuation')
     command.add_argument('--root', type=Path, default=ROOT)
     command.add_argument('--wallet-test-build')
+    command.add_argument('--current-discovery-build')
+    command.add_argument('--reset-deadline', action='store_true')
     command = commands.add_parser('continue')
     command.add_argument('--root', type=Path, default=ROOT)
     command.add_argument('--selection', type=Path, required=True)
@@ -1566,14 +1979,14 @@ def main():
                 need(not directory.exists() or not any(directory.iterdir()),
                      'S18_NEVER_HIDE_RETAINED_SERVICE_STATE')
                 private_dir(directory)
-            # Root is only namespace UID0 mapped to the invoking ordinary UID.
-            # The trusted controller retains two namespace capabilities solely
-            # to create a same-userNS private-PID recovery child; its final
-            # bootstrap drops every capability before native wallet code runs.
+            # Namespace UID0 maps only the invoking ordinary UID. SETFCAP is
+            # dropped permanently after creating the shared nonzero execution
+            # namespace; consumers enter that namespace with zero capabilities.
             argv = ['/usr/bin/bwrap', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc',
                 '--unshare-user', '--uid', '0', '--gid', '0', '--unshare-pid', '--unshare-net',
                 '--die-with-parent', '--cap-drop', 'ALL', '--cap-add', 'CAP_SYS_ADMIN',
-                '--cap-add', 'CAP_SETPCAP', '--bind', str(ROOT), str(ROOT), '--tmpfs', '/tmp']
+                '--cap-add', 'CAP_SETPCAP', '--cap-add', 'CAP_SETFCAP',
+                '--bind', str(ROOT), str(ROOT), '--tmpfs', '/tmp']
             for directory in mounted:
                 argv += ['--tmpfs', str(directory)]
             argv += [os.sys.executable, '-B', str(Path(__file__).resolve()), args.action, '--root', str(ROOT)]

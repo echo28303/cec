@@ -1677,6 +1677,12 @@ fn s28_endpoint_root(endpoint: &std::path::Path) -> Result<std::path::PathBuf> {
     }
     // These exact names select DATA routing only. The caller still verifies
     // original enrollment, recovery material and both signed configurations.
+    for run in SWAPS_S18_ROOTS {
+        let root = std::path::Path::new(run).join("validator3");
+        if endpoint.as_os_str() == root.join("c.sock").as_os_str() {
+            return Ok(root);
+        }
+    }
     for run in NAM_S10_ROOTS
         .into_iter()
         .chain(NAM_S12_ROOTS)
@@ -2133,6 +2139,37 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn swaps_s18_transport_keeps_four_original_endpoints_and_exact_spelling() {
+        for selected in SWAPS_S18_ROOTS {
+            let run = std::path::Path::new(selected);
+            for role in ["p", "q", "r", "validator3"] {
+                let root = run.join(role);
+                assert_eq!(s28_endpoint_root(&root.join("c.sock")).unwrap(), root);
+            }
+            for tail in [
+                "validator3/./c.sock",
+                "validator3/../validator3/c.sock",
+                "validator3/c.sock/extra",
+                "validator2/c.sock",
+                "w/validator3/account/c.sock",
+                "restored/validator3/c.sock",
+                "recovery/validator3/c.sock",
+            ] {
+                assert!(s28_endpoint_root(&run.join(tail)).is_err(), "{tail}");
+            }
+            assert!(
+                s28_endpoint_root(&run.with_file_name("r2").join("validator3/c.sock")).is_err()
+            );
+        }
+        for predecessor in SWAPS_S09_ROOTS {
+            assert!(
+                s28_endpoint_root(&std::path::Path::new(predecessor).join("validator3/c.sock"))
+                    .is_err()
+            );
+        }
+    }
+
     #[test]
     fn nam_s12_transport_endpoint_scope_is_exact_original_pair_and_i5_only() {
         for selected in NAM_S12_ROOTS {

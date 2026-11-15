@@ -63,6 +63,21 @@ fn local_codec_capacity(codec: ArchiveCodec) -> Capacity {
     }
 }
 
+// The selected descriptor and original service bindings have already been
+// authenticated by the caller. Keep the distinct S18 four-owner plan family
+// exact instead of admitting its predecessor as an alternate S18 encoding.
+fn check_selected_original_plan_family(raw: &[u8], swaps_s18: bool) -> Result<()> {
+    let prefix: &[u8] = if swaps_s18 {
+        b"PNDRSWAPS18D\x01\x01"
+    } else {
+        b"PNDRCURRENTD\x01\x01"
+    };
+    if !raw.starts_with(prefix) {
+        return Err(WalletError::Artifact);
+    }
+    Ok(())
+}
+
 /// Join only the original default NAM recipient association to its already
 /// authenticated selected sender. The caller must authenticate the selection
 /// against the original bootstrap and independently check the key ciphertext.
@@ -170,6 +185,191 @@ fn selected_service_worker_pin(
     } else {
         Err(WalletError::Artifact)
     }
+}
+
+fn execution_digest(value: &serde_json::Value) -> Result<Id> {
+    let text = value.as_str().ok_or(WalletError::Artifact)?;
+    let digest: Id = hex::decode(text)
+        .map_err(|_| WalletError::Artifact)?
+        .try_into()
+        .map_err(|_| WalletError::Artifact)?;
+    if hex::encode(digest) != text {
+        return Err(WalletError::Artifact);
+    }
+    Ok(digest)
+}
+
+fn execution_file(value: &serde_json::Value) -> Result<crate::pndr_owner_runtime::PinnedFile> {
+    let pin: crate::pndr_owner_runtime::PinnedFile =
+        serde_json::from_value(value.clone()).map_err(|_| WalletError::Artifact)?;
+    execution_digest(&serde_json::json!(pin.sha256_hex))?;
+    Ok(pin)
+}
+
+fn s18_discovery_stage(sequence: u64, stage: &serde_json::Value) -> bool {
+    ((9..=10).contains(&sequence) && stage == "owner-protection")
+        || (sequence == 10 && stage == "owner-contacts")
+        || ((11..=20).contains(&sequence)
+            && matches!(
+                stage.as_str(),
+                Some("owner-protection" | "owner-contacts" | "initial-snapshot")
+            ))
+        || ((12..=20).contains(&sequence) && stage == "dpos-preparation")
+}
+
+const S18_DISCOVERY_AUTHORIZATION_3_SHA256: &str =
+    "29d004927c3521d1d11495a63f83637ab12182870f656235f644bfc6110c09da";
+
+fn s18_discovery_window_selection(
+    root: &Path,
+    sequence: u64,
+    selection: &serde_json::Value,
+    window_path: Option<&str>,
+) -> Result<(u64, bool)> {
+    if (9..=10).contains(&sequence) {
+        let expected = root.join("continuations/window-0002.json");
+        if window_path.is_some_and(|path| Some(path) != expected.to_str())
+            || selection.get("operational_window").is_some()
+            || selection.get("reset_deadline").is_some()
+        {
+            return Err(WalletError::Artifact);
+        }
+        return Ok((2, false));
+    }
+    if !(11..=20).contains(&sequence) {
+        return Err(WalletError::Artifact);
+    }
+    let selected = selection["operational_window"]
+        .as_str()
+        .ok_or(WalletError::Artifact)?;
+    if window_path != Some(selected) {
+        return Err(WalletError::Artifact);
+    }
+    let number = (2..=4)
+        .find(|number| {
+            root.join(format!("continuations/window-{number:04}.json"))
+                .to_str()
+                == Some(selected)
+        })
+        .ok_or(WalletError::Artifact)?;
+    let reset = selection["reset_deadline"]
+        .as_bool()
+        .ok_or(WalletError::Artifact)?;
+    if reset && (number == 2 || selection.get("operational_window_sha256").is_some()) {
+        return Err(WalletError::Artifact);
+    }
+    if reset {
+        execution_digest(&selection["previous_operational_window_sha256"])?;
+    } else {
+        execution_digest(&selection["operational_window_sha256"])?;
+    }
+    Ok((number, reset))
+}
+
+/// A predecessor's expiry is historical; only the selected current window owns
+/// current admission. Explicit resets keep the same original parent and budget.
+fn checked_s18_discovery_window_limits(
+    number: u64,
+    window: &serde_json::Value,
+    root: &Path,
+    parent_sha256: &str,
+    boot: &str,
+    authorization_sha256: &str,
+    previous: Option<(u64, u64)>,
+) -> Result<(u64, u64, u64)> {
+    let start = window["started_monotonic_ns"]
+        .as_u64()
+        .ok_or(WalletError::Artifact)?;
+    let work = window["work_deadline_monotonic_ns"]
+        .as_u64()
+        .ok_or(WalletError::Artifact)?;
+    let end = window["deadline_monotonic_ns"]
+        .as_u64()
+        .ok_or(WalletError::Artifact)?;
+    let first = window["first_sequence"]
+        .as_u64()
+        .ok_or(WalletError::Artifact)?;
+    if window["schema"] != "cec-swaps-s18-operational-window-v1"
+        || window["root"].as_str() != root.to_str()
+        || window["parent_sha256"] != parent_sha256
+        || window["boot_id"] != boot
+        || window["authorization_sha256"] != authorization_sha256
+        || window["budget_seconds"].as_u64() != Some(28800)
+        || window["cleanup_reserve_seconds"].as_u64() != Some(1800)
+        || start.checked_add(28_800_000_000_000) != Some(end)
+        || end.checked_sub(1_800_000_000_000) != Some(work)
+        || match number {
+            2 => {
+                first != 6
+                    || window["maximum_continuations"].as_u64() != Some(10)
+                    || previous.is_some()
+            }
+            3 | 4 => {
+                !(11..=20).contains(&first)
+                    || window["maximum_continuations"].as_u64() != Some(20)
+                    || previous.is_none_or(|(old_start, old_first)| {
+                        start < old_start || first <= old_first
+                    })
+            }
+            _ => true,
+        }
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    execution_digest(&window["first_selection_sha256"])?;
+    Ok((start, work, first))
+}
+
+fn checked_s18_discovery_implementation(
+    selection: &serde_json::Value,
+    build: &serde_json::Value,
+    configured: &WorkerPin,
+    parent_sha256: &str,
+    runtime_sha256: &str,
+) -> Result<WorkerPin> {
+    let original = execution_file(&selection["original_current_discovery"])?;
+    let selected = execution_file(&selection["current_discovery"])?;
+    let provenance = &build["provenance"];
+    let recorded_original = execution_file(&provenance["original_current_discovery"])?;
+    let role = &build["roles"]["current_discovery"];
+    let sha256 = execution_digest(&role["sha256"])?;
+    let store =
+        Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/artifact-store/objects/sha256");
+    if build["schema"] != "cec-artifact-build-v1"
+        || build["roles"]
+            .as_object()
+            .is_none_or(|roles| roles.len() != 1)
+        || role["bytes"]
+            .as_u64()
+            .is_none_or(|size| size == 0 || size > 2 * 1024 * 1024 * 1024)
+        || selected.path != store.join(hex::encode(sha256))
+        || selected.sha256_hex != hex::encode(sha256)
+        || original.path != configured.path
+        || original.sha256_hex != hex::encode(configured.sha256)
+        || recorded_original.path != original.path
+        || recorded_original.sha256_hex != original.sha256_hex
+        || provenance["parent_sha256"] != parent_sha256
+        || provenance["original_runtime_sha256"] != runtime_sha256
+    {
+        return Err(WalletError::Artifact);
+    }
+    for source in [
+        "crates/cec-core/src/pndr_s28_grant.rs",
+        "experiments/pndr-mailbox/src/bin/s17_coordinator/delivery.rs",
+    ] {
+        let expected = &selection["corrected_source"]["source_files"][source];
+        let actual = &provenance["source_files"][source];
+        if execution_digest(&expected["sha256"])? != execution_digest(&actual["sha256"])?
+            || expected["bytes"].as_u64().is_none()
+            || actual["bytes"] != expected["bytes"]
+        {
+            return Err(WalletError::Artifact);
+        }
+    }
+    Ok(WorkerPin {
+        path: selected.path,
+        sha256,
+    })
 }
 
 /// Local configuration is established before the owner starts. The original
@@ -3745,9 +3945,10 @@ impl PndrOwnerServices {
             let raw = plan
                 .private_bytes(16384)
                 .map_err(|_| WalletError::Artifact)?;
-            if !raw.starts_with(b"PNDRCURRENTD\x01\x01") {
-                return Err(WalletError::Artifact);
-            }
+            check_selected_original_plan_family(
+                &raw,
+                self.genesis.ledger().descriptor().swaps_s18_local(),
+            )?;
             self.verify_endpoint_authority()?;
             return Ok(true);
         }
@@ -6476,6 +6677,319 @@ impl PndrOwnerServices {
 
     /// Notification-independent original-kit catalog/read flow. The pinned
     /// worker verifies catalog signatures, read responses and receipt equality.
+    fn s18_discovery_execution(&self, configured: &WorkerPin) -> Result<WorkerPin> {
+        let path = std::env::var_os("CEC_SWAPS_S18_DISCOVERY_SELECTION");
+        let digest = std::env::var("CEC_SWAPS_S18_DISCOVERY_SELECTION_SHA256").ok();
+        if path.is_none() && digest.is_none() {
+            return Ok(configured.clone());
+        }
+        if !self.genesis.ledger().descriptor().swaps_s18_local()
+            || self.protected.is_none()
+            || self.config.replacement_bootstrap.is_some()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let root = Path::new(cec_core::pndr_swaps_s18_binding::RUN_ROOT);
+        let path = PathBuf::from(path.ok_or(WalletError::Artifact)?);
+        let digest = digest.ok_or(WalletError::Artifact)?;
+        execution_digest(&serde_json::json!(digest))?;
+        if path.parent() != Some(root.join("continuations").as_path()) {
+            return Err(WalletError::Artifact);
+        }
+        let parse = |bytes: &[u8]| {
+            cec_core::cj::parse_unique(bytes, 262144).map_err(|_| WalletError::Artifact)
+        };
+        let raw = read(&path, 262144)?;
+        if hex::encode(Sha256::digest(raw.as_slice())) != digest {
+            return Err(WalletError::Artifact);
+        }
+        let selection = parse(&raw)?;
+        let sequence = selection["sequence"]
+            .as_u64()
+            .ok_or(WalletError::Artifact)?;
+        if !s18_discovery_stage(sequence, &selection["stage"])
+            || selection["schema"] != "cec-swaps-s18-controller-continuation-v1"
+            || selection["root"] != root.to_str().ok_or(WalletError::Artifact)?
+            || path
+                != root.join(format!(
+                    "continuations/selection-{sequence:04}-{}.json",
+                    &digest[..16]
+                ))
+        {
+            return Err(WalletError::Artifact);
+        }
+        let parent_raw = read(&root.join("controller-parent.json"), 262144)?;
+        let parent_sha256 = hex::encode(Sha256::digest(parent_raw.as_slice()));
+        let parent = parse(&parent_raw)?;
+        let runtime_raw = read(&root.join("runtime.json"), 262144)?;
+        let runtime_sha256 = hex::encode(Sha256::digest(runtime_raw.as_slice()));
+        let runtime = parse(&runtime_raw)?;
+        let plan = read(&root.join("provider-plan"), 16384)?;
+        if selection["parent_sha256"] != parent_sha256
+            || selection["retained"]["controller-parent.json"] != parent_sha256
+            || selection["retained"]["runtime.json"] != runtime_sha256
+            || selection["retained"]["provider-plan"]
+                != hex::encode(Sha256::digest(plan.as_slice()))
+            || selection["retained"]["native/engine-genesis.json"]
+                != hex::encode(self.genesis.engine_sha256())
+            || runtime["schema"] != "cec-swaps-s18-runtime-v1"
+            || runtime["current_discovery"] != selection["original_current_discovery"]
+            || runtime["roles"]["current_discovery"] != selection["original_current_discovery"]
+        {
+            return Err(WalletError::Artifact);
+        }
+        let permit = self
+            .genesis
+            .ledger()
+            .descriptor()
+            .local_pndr_authorization()
+            .ok_or(WalletError::Network)?;
+        let binding = cec_core::pndr_swaps_s18_binding::verify(&permit.manifest()["pndr_binding"])
+            .map_err(|_| WalletError::Network)?;
+        if !binding.owners.iter().any(|owner| {
+            owner.owner_root == self.config.owner_root
+                && owner.endpoint_root == self.config.endpoint_root
+                && self.config.original == owner.owner_root.join("original")
+        }) {
+            return Err(WalletError::Network);
+        }
+        for role in [
+            "archive",
+            "verifier",
+            "envelope",
+            "provider",
+            "current_discovery",
+        ] {
+            let expected = binding.workers.get(role).ok_or(WalletError::Artifact)?;
+            let pin = execution_file(&runtime["roles"][role])?;
+            if pin.path != expected.path || pin.sha256_hex != hex::encode(expected.sha256) {
+                return Err(WalletError::Artifact);
+            }
+        }
+        let expected = binding
+            .workers
+            .get("current_discovery")
+            .ok_or(WalletError::Artifact)?;
+        selected_service_worker_pin("current_discovery", configured, expected, None)?;
+        let window_pin =
+            std::env::var("CEC_SWAPS_S18_WINDOW_SHA256").map_err(|_| WalletError::Artifact)?;
+        execution_digest(&serde_json::json!(window_pin))?;
+        let window_path = std::env::var("CEC_SWAPS_S18_WINDOW_PATH").ok();
+        let (window_number, resetting) =
+            s18_discovery_window_selection(root, sequence, &selection, window_path.as_deref())?;
+        let authorization_1_raw = read(&root.join("continuations/authorization.json"), 65536)?;
+        let authorization_1_sha256 = hex::encode(Sha256::digest(authorization_1_raw.as_slice()));
+        let authorization_2_raw = read(&root.join("continuations/authorization-0002.json"), 65536)?;
+        let authorization_2_sha256 = hex::encode(Sha256::digest(authorization_2_raw.as_slice()));
+        let authorization_2 = parse(&authorization_2_raw)?;
+        if authorization_2["schema"] != "cec-swaps-s18-owner-renewal-v1"
+            || authorization_2["root"] != selection["root"]
+            || authorization_2["parent_sha256"] != parent_sha256
+            || authorization_2["previous_authorization_sha256"] != authorization_1_sha256
+            || authorization_2["first_sequence"].as_u64() != Some(6)
+            || authorization_2["maximum_continuations"].as_u64() != Some(10)
+        {
+            return Err(WalletError::Artifact);
+        }
+        let authorization_3 = if sequence >= 11 {
+            let raw = read(&root.join("continuations/authorization-0003.json"), 65536)?;
+            if hex::encode(Sha256::digest(raw.as_slice())) != S18_DISCOVERY_AUTHORIZATION_3_SHA256 {
+                return Err(WalletError::Artifact);
+            }
+            let grant = parse(&raw)?;
+            if grant["schema"] != "cec-swaps-s18-owner-renewal-v2"
+                || grant["root"] != selection["root"]
+                || grant["parent_sha256"] != parent_sha256
+                || grant["previous_authorization_sha256"] != authorization_2_sha256
+                || grant["first_sequence"].as_u64() != Some(11)
+                || grant["maximum_continuations"].as_u64() != Some(20)
+                || grant["additional_continuations"].as_u64() != Some(10)
+                || grant["additional_deadline_resets"].as_u64() != Some(2)
+                || grant["maximum_operational_window_sequence"].as_u64() != Some(4)
+                || grant["budget_seconds"].as_u64() != Some(28800)
+                || grant["cleanup_reserve_seconds"].as_u64() != Some(1800)
+                || grant["deadline_reset_used"].as_bool() != Some(false)
+                || selection["authorization_sha256"] != S18_DISCOVERY_AUTHORIZATION_3_SHA256
+            {
+                return Err(WalletError::Artifact);
+            }
+            Some(grant)
+        } else {
+            if selection["authorization_sha256"] != authorization_2_sha256 {
+                return Err(WalletError::Artifact);
+            }
+            None
+        };
+        let boot =
+            fs::read_to_string("/proc/sys/kernel/random/boot_id").map_err(|_| WalletError::Io)?;
+        let mut now: libc::timespec = unsafe { std::mem::zeroed() };
+        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) } != 0
+            || now.tv_sec < 0
+            || now.tv_nsec < 0
+        {
+            return Err(WalletError::Io);
+        }
+        let now = now.tv_sec as u128 * 1_000_000_000 + now.tv_nsec as u128;
+        if parent["boot_id"] != boot.trim()
+            || parent["funded_journeys_max"] != 1
+            || parent["maximum_handovers"] != 50
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let used = parse(&read(
+            &root.join(format!("continuations/use-{sequence:04}.json")),
+            65536,
+        )?)?;
+        let admitted = used["admitted_monotonic_ns"]
+            .as_u64()
+            .ok_or(WalletError::Artifact)?;
+        if used["schema"] != "cec-swaps-s18-continuation-use-v1"
+            || used["sequence"] != sequence
+            || used["parent_sha256"] != parent_sha256
+            || used["selection_sha256"] != digest
+            || used["selection"].as_str() != path.to_str()
+            || u128::from(admitted) > now
+            || authorization_3.as_ref().is_some_and(|grant| {
+                grant["recorded_monotonic_ns"]
+                    .as_u64()
+                    .is_none_or(|recorded| admitted < recorded)
+            })
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let mut previous: Option<(u64, u64, String)> = None;
+        for number in 2..=window_number {
+            let current_path = root.join(format!("continuations/window-{number:04}.json"));
+            let raw = read(&current_path, 65536)?;
+            let current_pin = hex::encode(Sha256::digest(raw.as_slice()));
+            let window = parse(&raw)?;
+            let expected_authorization = if number == 2 {
+                authorization_2_sha256.as_str()
+            } else {
+                S18_DISCOVERY_AUTHORIZATION_3_SHA256
+            };
+            let (start, work, first) = checked_s18_discovery_window_limits(
+                number,
+                &window,
+                root,
+                &parent_sha256,
+                boot.trim(),
+                expected_authorization,
+                previous.as_ref().map(|(start, first, _)| (*start, *first)),
+            )?;
+            if first > sequence {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            if number == 2
+                && authorization_3
+                    .as_ref()
+                    .is_some_and(|grant| grant["current_operational_window_sha256"] != current_pin)
+            {
+                return Err(WalletError::Artifact);
+            }
+            let first_use = if first == sequence {
+                used.clone()
+            } else {
+                parse(&read(
+                    &root.join(format!("continuations/use-{first:04}.json")),
+                    65536,
+                )?)?
+            };
+            let first_digest = first_use["selection_sha256"]
+                .as_str()
+                .ok_or(WalletError::Artifact)?;
+            execution_digest(&first_use["selection_sha256"])?;
+            let first_path = root.join(format!(
+                "continuations/selection-{first:04}-{}.json",
+                &first_digest[..16]
+            ));
+            if first_use["schema"] != "cec-swaps-s18-continuation-use-v1"
+                || first_use["sequence"] != first
+                || first_use["parent_sha256"] != parent_sha256
+                || first_use["selection"].as_str() != first_path.to_str()
+                || window["first_selection_sha256"] != first_digest
+                || first_use["admitted_monotonic_ns"]
+                    .as_u64()
+                    .is_none_or(|at| at > start)
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            let first_selection = if first == sequence {
+                selection.clone()
+            } else {
+                let raw = read(&first_path, 262144)?;
+                if hex::encode(Sha256::digest(raw.as_slice())) != first_digest {
+                    return Err(WalletError::Artifact);
+                }
+                parse(&raw)?
+            };
+            if first_selection["schema"] != "cec-swaps-s18-controller-continuation-v1"
+                || first_selection["root"] != selection["root"]
+                || first_selection["parent_sha256"] != parent_sha256
+                || first_selection["sequence"] != first
+                || first_selection["authorization_sha256"] != expected_authorization
+            {
+                return Err(WalletError::Artifact);
+            }
+            if number > 2
+                && (first_selection["reset_deadline"].as_bool() != Some(true)
+                    || first_selection["operational_window"].as_str() != current_path.to_str()
+                    || first_selection.get("operational_window_sha256").is_some()
+                    || previous.as_ref().is_none_or(|(_, _, old_pin)| {
+                        first_selection["previous_operational_window_sha256"].as_str()
+                            != Some(old_pin.as_str())
+                    }))
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            if number == window_number {
+                if current_pin != window_pin
+                    || (!resetting && selection["operational_window_sha256"] != window_pin)
+                    || (resetting && (first != sequence || first_digest != digest))
+                    || now < u128::from(start)
+                    || now >= u128::from(work)
+                    || (sequence != first && admitted < start)
+                {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+            }
+            previous = Some((start, first, current_pin));
+        }
+        let build_id = selection["discovery_build"]
+            .as_str()
+            .ok_or(WalletError::Artifact)?;
+        execution_digest(&selection["discovery_build"])?;
+        let build_raw = read(
+            &Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local/artifact-store/builds")
+                .join(format!("{build_id}.json")),
+            262144,
+        )?;
+        if hex::encode(Sha256::digest(build_raw.as_slice())) != build_id {
+            return Err(WalletError::Artifact);
+        }
+        let build = parse(&build_raw)?;
+        if build["provenance"]["original_worker_build"] != runtime["worker_build"] {
+            return Err(WalletError::Artifact);
+        }
+        let selected = checked_s18_discovery_implementation(
+            &selection,
+            &build,
+            configured,
+            &parent_sha256,
+            &runtime_sha256,
+        )?;
+        if fs::metadata(&selected.path)
+            .map_err(|_| WalletError::Io)?
+            .len()
+            != build["roles"]["current_discovery"]["bytes"]
+                .as_u64()
+                .ok_or(WalletError::Artifact)?
+        {
+            return Err(WalletError::Artifact);
+        }
+        Ok(selected)
+    }
+
     fn discover_catalog(
         &self,
         deadline: Option<Instant>,
@@ -6587,9 +7101,9 @@ impl PndrOwnerServices {
         }
         let request_path = root.join("request");
         write_new(&request_path, &request)?;
-        let worker = if self.config.current_discovery_worker.is_some()
-            && self.config.replacement_bootstrap.is_none()
-        {
+        let original_current_discovery = self.config.current_discovery_worker.is_some()
+            && self.config.replacement_bootstrap.is_none();
+        let worker = if original_current_discovery {
             if !self.current_nam_own_receive()? {
                 return Err(WalletError::RecoveryGuarded);
             }
@@ -6605,6 +7119,15 @@ impl PndrOwnerServices {
         } else {
             &self.config.provider_worker
         };
+        let execution = if original_current_discovery {
+            Some(stage!(
+                "EXECUTION_SELECTION",
+                self.s18_discovery_execution(worker)
+            )?)
+        } else {
+            None
+        };
+        let worker = execution.as_ref().unwrap_or(worker);
         stage!(
             "PROVIDER",
             invoke_provider(worker, &request_path, &root, deadline)
@@ -7961,6 +8484,301 @@ fn invoke_provider(
 #[cfg(test)]
 mod current_local_capacity_tests {
     use super::*;
+
+    #[test]
+    fn s18_discovery_window_selection_requires_exact_paths_and_explicit_resets() {
+        let root = Path::new(cec_core::pndr_swaps_s18_binding::RUN_ROOT);
+        let window = |number| {
+            root.join(format!("continuations/window-{number:04}.json"))
+                .to_str()
+                .unwrap()
+                .to_owned()
+        };
+        let old = serde_json::json!({"operational_window_sha256":hex::encode([1;32])});
+        assert_eq!(
+            s18_discovery_window_selection(root, 10, &old, None).unwrap(),
+            (2, false)
+        );
+        let selected = serde_json::json!({"operational_window":window(2),"reset_deadline":false,
+            "operational_window_sha256":hex::encode([1;32])});
+        assert_eq!(
+            s18_discovery_window_selection(root, 11, &selected, Some(&window(2))).unwrap(),
+            (2, false)
+        );
+        assert!(s18_discovery_window_selection(root, 11, &selected, None).is_err());
+        assert!(s18_discovery_window_selection(root, 11, &selected, Some(&window(3))).is_err());
+        assert!(s18_discovery_window_selection(root, 10, &selected, Some(&window(2))).is_err());
+        for number in [3, 4] {
+            let reset = serde_json::json!({"operational_window":window(number),"reset_deadline":true,
+                "previous_operational_window_sha256":hex::encode([1;32])});
+            assert_eq!(
+                s18_discovery_window_selection(root, 11, &reset, Some(&window(number))).unwrap(),
+                (number, true)
+            );
+            let mut crossed = reset.clone();
+            crossed["operational_window_sha256"] = serde_json::Value::Null;
+            assert!(
+                s18_discovery_window_selection(root, 11, &crossed, Some(&window(number))).is_err()
+            );
+            crossed = reset.clone();
+            crossed["reset_deadline"] = serde_json::json!("true");
+            assert!(
+                s18_discovery_window_selection(root, 11, &crossed, Some(&window(number))).is_err()
+            );
+        }
+        for number in [2, 5] {
+            let reset = serde_json::json!({"operational_window":window(number),"reset_deadline":true,
+                "previous_operational_window_sha256":hex::encode([1;32])});
+            assert!(
+                s18_discovery_window_selection(root, 11, &reset, Some(&window(number))).is_err()
+            );
+        }
+        let alias = format!("{}/continuations/./window-0002.json", root.display());
+        let mut crossed = selected;
+        crossed["operational_window"] = serde_json::json!(alias);
+        assert!(s18_discovery_window_selection(root, 11, &crossed, Some(&alias)).is_err());
+    }
+    #[test]
+    fn s18_discovery_window_limits_keep_two_resets_and_original_timing() {
+        let root = Path::new(cec_core::pndr_swaps_s18_binding::RUN_ROOT);
+        let grant2 = hex::encode([2; 32]);
+        let window = serde_json::json!({"schema":"cec-swaps-s18-operational-window-v1","root":root,
+            "parent_sha256":"parent","boot_id":"boot","authorization_sha256":grant2,
+            "first_sequence":6,"maximum_continuations":10,"budget_seconds":28800,
+            "cleanup_reserve_seconds":1800,"started_monotonic_ns":100,
+            "deadline_monotonic_ns":28_800_000_000_100u64,
+            "work_deadline_monotonic_ns":27_000_000_000_100u64,
+            "first_selection_sha256":hex::encode([3;32])});
+        assert_eq!(
+            checked_s18_discovery_window_limits(2, &window, root, "parent", "boot", &grant2, None)
+                .unwrap(),
+            (100, 27_000_000_000_100, 6)
+        );
+        let mut reset = window.clone();
+        reset["authorization_sha256"] = serde_json::json!(S18_DISCOVERY_AUTHORIZATION_3_SHA256);
+        reset["first_sequence"] = serde_json::json!(11);
+        reset["maximum_continuations"] = serde_json::json!(20);
+        assert!(
+            checked_s18_discovery_window_limits(
+                3,
+                &reset,
+                root,
+                "parent",
+                "boot",
+                S18_DISCOVERY_AUTHORIZATION_3_SHA256,
+                Some((100, 6))
+            )
+            .is_ok()
+        );
+        assert!(
+            checked_s18_discovery_window_limits(
+                3,
+                &reset,
+                root,
+                "parent",
+                "boot",
+                &grant2,
+                Some((100, 6))
+            )
+            .is_err()
+        );
+        assert!(
+            checked_s18_discovery_window_limits(
+                3,
+                &reset,
+                root,
+                "parent",
+                "boot",
+                S18_DISCOVERY_AUTHORIZATION_3_SHA256,
+                Some((101, 6))
+            )
+            .is_err()
+        );
+        assert!(
+            checked_s18_discovery_window_limits(
+                4,
+                &reset,
+                root,
+                "parent",
+                "boot",
+                S18_DISCOVERY_AUTHORIZATION_3_SHA256,
+                Some((100, 11))
+            )
+            .is_err()
+        );
+        assert!(
+            checked_s18_discovery_window_limits(
+                5,
+                &reset,
+                root,
+                "parent",
+                "boot",
+                S18_DISCOVERY_AUTHORIZATION_3_SHA256,
+                Some((100, 6))
+            )
+            .is_err()
+        );
+        for (field, value) in [
+            ("first_sequence", serde_json::json!(21)),
+            ("maximum_continuations", serde_json::json!(21)),
+            ("budget_seconds", serde_json::json!(28801)),
+            ("cleanup_reserve_seconds", serde_json::json!(0)),
+            (
+                "work_deadline_monotonic_ns",
+                serde_json::json!(28_800_000_000_100u64),
+            ),
+            (
+                "deadline_monotonic_ns",
+                serde_json::json!(28_800_000_000_101u64),
+            ),
+            ("boot_id", serde_json::json!("other-boot")),
+            ("parent_sha256", serde_json::json!("other-parent")),
+        ] {
+            let mut crossed = reset.clone();
+            crossed[field] = value;
+            assert!(
+                checked_s18_discovery_window_limits(
+                    3,
+                    &crossed,
+                    root,
+                    "parent",
+                    "boot",
+                    S18_DISCOVERY_AUTHORIZATION_3_SHA256,
+                    Some((100, 6))
+                )
+                .is_err(),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn s18_discovery_execution_keeps_original_pins_and_exact_build_role() {
+        assert!(s18_discovery_stage(
+            9,
+            &serde_json::json!("owner-protection")
+        ));
+        assert!(s18_discovery_stage(
+            10,
+            &serde_json::json!("owner-protection")
+        ));
+        assert!(s18_discovery_stage(
+            10,
+            &serde_json::json!("owner-contacts")
+        ));
+        for sequence in [11, 20] {
+            for stage in ["owner-protection", "owner-contacts", "initial-snapshot"] {
+                assert!(s18_discovery_stage(sequence, &serde_json::json!(stage)));
+            }
+        }
+        for sequence in [12, 20] {
+            assert!(s18_discovery_stage(
+                sequence,
+                &serde_json::json!("dpos-preparation")
+            ));
+        }
+        for (sequence, stage) in [
+            (11, "dpos-preparation"),
+            (21, "dpos-preparation"),
+            (12, "dpos-preparation-other"),
+            (8, "owner-protection"),
+            (9, "owner-contacts"),
+            (10, "initial-snapshot"),
+            (21, "owner-contacts"),
+            (11, "financial-work"),
+            (10, "financial-work"),
+        ] {
+            assert!(!s18_discovery_stage(sequence, &serde_json::json!(stage)));
+        }
+        let original = WorkerPin {
+            path: "/objects/original-observer".into(),
+            sha256: [1; 32],
+        };
+        let original_value =
+            serde_json::json!({"path":original.path,"sha256_hex":hex::encode(original.sha256)});
+        let successor = hex::encode([2; 32]);
+        let parent = hex::encode([3; 32]);
+        let runtime = hex::encode([4; 32]);
+        let sources = serde_json::json!({
+            "crates/cec-core/src/pndr_s28_grant.rs":{"sha256":hex::encode([5;32]),"bytes":10},
+            "experiments/pndr-mailbox/src/bin/s17_coordinator/delivery.rs":{"sha256":hex::encode([6;32]),"bytes":20}});
+        let selection = serde_json::json!({"original_current_discovery":original_value,
+            "current_discovery":{"path":format!("/media/echo/WD4TB1/privacy_coin/cec/.local/artifact-store/objects/sha256/{successor}"),"sha256_hex":successor},
+            "corrected_source":{"source_files":sources}});
+        let build = serde_json::json!({"schema":"cec-artifact-build-v1",
+            "roles":{"current_discovery":{"sha256":successor,"bytes":100}},
+            "provenance":{"parent_sha256":parent,"original_runtime_sha256":runtime,
+                "original_current_discovery":original_value,"source_files":sources}});
+        let checked =
+            checked_s18_discovery_implementation(&selection, &build, &original, &parent, &runtime)
+                .unwrap();
+        assert_eq!(checked.sha256, [2; 32]);
+        assert_eq!(original.sha256, [1; 32]);
+        for pointer in [
+            "/provenance/parent_sha256",
+            "/provenance/original_runtime_sha256",
+            "/provenance/original_current_discovery/sha256_hex",
+            "/provenance/source_files/crates~1cec-core~1src~1pndr_s28_grant.rs/sha256",
+        ] {
+            let mut crossed = build.clone();
+            *crossed.pointer_mut(pointer).unwrap() = serde_json::json!(hex::encode([9; 32]));
+            assert!(
+                checked_s18_discovery_implementation(
+                    &selection, &crossed, &original, &parent, &runtime
+                )
+                .is_err(),
+                "{pointer}"
+            );
+        }
+        let mut crossed = build.clone();
+        crossed["roles"]["provider"] = crossed["roles"]["current_discovery"].clone();
+        assert!(
+            checked_s18_discovery_implementation(
+                &selection, &crossed, &original, &parent, &runtime
+            )
+            .is_err()
+        );
+        let mut crossed = selection.clone();
+        crossed["current_discovery"]["path"] = serde_json::json!("/objects/unselected-successor");
+        assert!(
+            checked_s18_discovery_implementation(&crossed, &build, &original, &parent, &runtime)
+                .is_err()
+        );
+        crossed = selection.clone();
+        crossed["original_current_discovery"]["sha256_hex"] =
+            serde_json::json!(hex::encode([8; 32]));
+        assert!(
+            checked_s18_discovery_implementation(&crossed, &build, &original, &parent, &runtime)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn original_plan_family_keeps_s18_and_predecessor_separate() {
+        for (s18, tag) in [
+            (true, b"PNDRSWAPS18D\x01".as_slice()),
+            (false, b"PNDRCURRENTD\x01".as_slice()),
+        ] {
+            let mut plan = tag.to_vec();
+            plan.push(1);
+            // The coordinator owns full plan decoding; this boundary owns the
+            // pinned setup mode and descriptor-selected encoding family.
+            plan.extend_from_slice(b"selected-plan-body");
+            check_selected_original_plan_family(&plan, s18).unwrap();
+            assert!(matches!(
+                check_selected_original_plan_family(&plan, !s18),
+                Err(WalletError::Artifact)
+            ));
+            for mode in [0, 2, 3] {
+                plan[tag.len()] = mode;
+                assert!(matches!(
+                    check_selected_original_plan_family(&plan, s18),
+                    Err(WalletError::Artifact)
+                ));
+            }
+            assert!(check_selected_original_plan_family(tag, s18).is_err());
+        }
+    }
     #[test]
     fn provider_failure_diagnostic_only_accepts_closed_numeric_protocol() {
         for class in 1..=9 {

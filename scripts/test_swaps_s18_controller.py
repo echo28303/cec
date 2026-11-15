@@ -5,9 +5,11 @@ import json
 from pathlib import Path
 import stat
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
+from types import SimpleNamespace
 
 
 spec = importlib.util.spec_from_file_location('s18_controller',
@@ -52,6 +54,107 @@ class TimingEvents(unittest.TestCase):
             self.assertEqual(target.read_bytes(), b'unchanged')
 
 
+class ResidentCleanup(unittest.TestCase):
+    def test_stop_serializes_after_inflight_query_and_blocks_later_requests(self):
+        journey = controller.Journey.__new__(controller.Journey)
+        journey.resident_locks = {2: threading.Lock()}
+        journey.stopping = threading.Event()
+        entered, release, stop_started = threading.Event(), threading.Event(), threading.Event()
+        calls = []
+        def request(n, label, action, **fields):
+            calls.append(action)
+            if action == 'query':
+                entered.set()
+                self.assertTrue(release.wait(2))
+            return action
+        def stop():
+            stop_started.set()
+            return journey.resident(2, 'cleanup', 'stop')
+        with patch.object(journey, 'resident_request', side_effect=request), \
+                controller.concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            query = pool.submit(journey.resident, 2, 'original-query', 'query')
+            self.assertTrue(entered.wait(2))
+            journey.stopping.set()
+            stopped = pool.submit(stop)
+            self.assertTrue(stop_started.wait(2))
+            self.assertEqual(calls, ['query'])
+            release.set()
+            self.assertEqual(query.result(timeout=2), 'query')
+            self.assertEqual(stopped.result(timeout=2), 'stop')
+            with self.assertRaisesRegex(RuntimeError, 'STOPPING_NO_NEW_REQUEST'):
+                journey.resident(2, 'next-query', 'query')
+            self.assertEqual(calls, ['query', 'stop'])
+
+
+class RetainedHistory(unittest.TestCase):
+    def journey(self):
+        journey = controller.Journey.__new__(controller.Journey)
+        journey.plan = dict(maximum_height=4096)
+        journey.lab = SimpleNamespace(checkpoints=SimpleNamespace(MAX_BLOCK=1048576, MAX_COMMIT=1048576),
+            pairs=dict)
+        journey.history_entries, journey.history_vectors = [], []
+        journey.history_format, journey.history_captured = None, 0
+        return journey
+
+    def row(self, root, height, changes=False):
+        header = dict(height=str(height), validators_hash='old',
+            next_validators_hash='new' if changes else 'old')
+        block_id = dict(hash=f'{height:064X}')
+        values = dict(block=dict(jsonrpc='2.0', id=1, result=dict(block_id=block_id,
+                block=dict(header=header))),
+            commit=dict(jsonrpc='2.0', id=1, result=dict(canonical=False,
+                signed_header=dict(header=header, commit=dict(height=str(height), block_id=block_id)))),
+            replay=dict(engine_block_hash_hex=f'{height:064x}', state_hash_hex='a'*64,
+                root_hex='b'*64, tree_size=height))
+        if changes:
+            values['validators'] = dict(result=dict(block_height=str(height+1), count='4',
+                total='4', validators=[{}]*4))
+        for kind, value in values.items():
+            path = root / 'history' / f'{kind}-{height+1 if kind == "validators" else height}.json'
+            path.write_bytes(controller.base.encoded(value))
+            path.chmod(0o600)
+
+    def test_unindexed_tip_bytes_reused_without_rpc_and_every_capture_is_indexed(self):
+        with tempfile.TemporaryDirectory(prefix='cec-s18-history-') as name:
+            root = Path(name); (root / 'history').mkdir()
+            with patch.object(controller, 'ROOT', root):
+                self.row(root, 1)
+                first = self.journey(); first.restore_history_data(); first.history_manifest(1)
+                original_manifest = (root / 'history/manifest-1.json').read_bytes()
+                self.row(root, 2, changes=True)
+                original_commit = (root / 'history/commit-2.json').read_bytes()
+                resumed = self.journey(); resumed.restore_history_data()
+                with patch.object(resumed, 'api', side_effect=AssertionError('must not recapture old RPC')):
+                    resumed.history(2)
+                manifest = json.loads((root / 'history/manifest-2.json').read_bytes())
+                self.assertEqual(manifest['archived_height'], 2)
+                self.assertEqual(manifest['checkpoints'][1]['commit_sha256'],
+                    hashlib.sha256(original_commit).hexdigest())
+                self.assertEqual(manifest['native_validators'][0]['height'], 3)
+                self.assertEqual((root / 'history/commit-2.json').read_bytes(), original_commit)
+                self.assertEqual((root / 'history/manifest-1.json').read_bytes(), original_manifest)
+                again = self.journey(); again.restore_history_data()
+                self.assertEqual(again.history_entries, resumed.history_entries)
+                self.assertEqual(again.history_vectors, resumed.history_vectors)
+
+    def test_incomplete_gapped_mismatched_or_missing_vector_suffix_is_refused(self):
+        for failure in ('partial', 'gap', 'binding', 'vector'):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory(prefix='cec-s18-history-') as name:
+                root = Path(name); (root / 'history').mkdir()
+                self.row(root, 2 if failure == 'gap' else 1, changes=failure == 'vector')
+                if failure == 'partial':
+                    (root / 'history/replay-1.json').unlink()
+                if failure == 'vector':
+                    (root / 'history/validators-2.json').unlink()
+                if failure == 'binding':
+                    path = root / 'history/replay-1.json'
+                    value = json.loads(path.read_bytes()); value['engine_block_hash_hex'] = '0'*64
+                    path.write_bytes(controller.base.encoded(value))
+                with patch.object(controller, 'ROOT', root), self.assertRaises(RuntimeError):
+                    self.journey().restore_history_data()
+                self.assertEqual(list((root / 'history').glob('manifest-*.json')), [])
+
+
 class ContinuationBindings(unittest.TestCase):
     def test_correction_binds_original_and_refuses_role_source_or_exposure_changes(self):
         with tempfile.TemporaryDirectory(prefix='cec-s18-continuation-') as name:
@@ -90,7 +193,7 @@ class ContinuationBindings(unittest.TestCase):
                     patch.object(controller.subprocess, 'check_output', side_effect=git), \
                     patch.object(controller, 'continuation_artifact'):
                 self.assertEqual(controller.continuation_binding(path, digest(path)), selected)
-                for sequence in (True, 1.1, 0, 6):
+                for sequence in (True, 1.1, 0, 21):
                     with self.subTest(sequence=sequence):
                         changed = {**selected, 'sequence': sequence}
                         path.write_text(json.dumps(changed))
@@ -130,6 +233,96 @@ class ContinuationBindings(unittest.TestCase):
                     controller.continuation_uses(folder)
                 path.unlink()
 
+    def test_post_bootstrap_resume_requires_original_retention_and_no_financial_stage(self):
+        with tempfile.TemporaryDirectory(prefix='cec-s18-retained-stage-') as name:
+            root = Path(name)
+            for directory in ('core', 'service-retention', 'requests', 'results'):
+                (root / directory).mkdir()
+            for name in ('controller-parent.json', 'core/setup.json', 'service-bootstrap-result.json',
+                    'provider-plan', 'provider-setup-plan', 'provider-setup-inputs', 'funding-origin',
+                    'service-retention/s18-plan.json'):
+                (root / name).write_bytes(b'original')
+            (root / 'create-result.json').write_text(json.dumps(
+                dict(status='PASS', owners=4, authenticated_genesis=True)))
+            (root / 'cleanup-continuation-06.json').write_text(json.dumps(
+                dict(cleanup_finished_monotonic_ns=20)))
+            retained = dict(schema='cec-swaps-s18-retained-services-v1',
+                controller_parent_sha256=controller.sha(root / 'controller-parent.json'),
+                authenticated_eof_and_tar_structure_verified=True,
+                owners=[dict(owner=n) for n in ('alice', 'bob', 'carol', 'validator3')],
+                cleanup=dict(cleanup_finished_monotonic_ns=19))
+            report = root / 'retained-services.json'
+            report.write_text(json.dumps(retained))
+            self.assertEqual(controller.continuation_stage(root, 7), ('owner-protection',
+                dict(sequence=0, report=report.name, sha256=controller.sha(report))))
+            for marker in ('setup-result.json', 'trade.json', 'held-fund.json'):
+                with self.subTest(marker=marker):
+                    (root / marker).write_bytes(b'original effect')
+                    with self.assertRaisesRegex(RuntimeError, 'NO_FINANCIAL_REPLACEMENT'):
+                        controller.continuation_stage(root, 7)
+                    (root / marker).unlink()
+            (root / 'requests/retained-command').write_bytes(b'original request')
+            with self.assertRaisesRegex(RuntimeError, 'EXACT_STOPPED_OWNER_PROTECTION_STAGE'):
+                controller.continuation_stage(root, 7)
+            (root / 'requests/retained-command').unlink()
+            report.write_text(json.dumps({**retained, 'controller_parent_sha256': '0' * 64}))
+            with self.assertRaisesRegex(RuntimeError, 'EXACT_STOPPED_SERVICE_RETENTION'):
+                controller.continuation_stage(root, 7)
+            (root / 'cleanup-continuation-07.json').write_text(json.dumps(
+                dict(cleanup_finished_monotonic_ns=21, retained_services='retained-services.json')))
+            with self.assertRaisesRegex(RuntimeError, 'IMMEDIATE_PREVIOUS_SERVICE_RETENTION'):
+                controller.continuation_stage(root, 8)
+            # A restore failure before any actor starts retains the same
+            # encrypted cut selected by the consumed predecessor, not a new cut.
+            report.write_text(json.dumps(retained))
+            folder = root / 'continuations'; folder.mkdir()
+            selected = dict(stage='owner-protection', sequence=7, service_retention=dict(
+                sequence=0, report=report.name, sha256=controller.sha(report)))
+            selection = folder / 'selection-0007.json'
+            selection.write_text(json.dumps(selected))
+            (folder / 'use-0007.json').write_text(json.dumps(dict(
+                selection=str(selection), selection_sha256=controller.sha(selection))))
+            stopped = dict(cleanup_finished_monotonic_ns=21,
+                owned_children=[dict(label='s18-restore-retained-services')])
+            (root / 'cleanup-continuation-07.json').write_text(json.dumps(stopped))
+            self.assertEqual(controller.continuation_stage(root, 8),
+                ('owner-protection', selected['service_retention']))
+            (root / 'cleanup-continuation-07.json').write_text(json.dumps({**stopped,
+                'owned_children': [dict(label='s18-providers')]}))
+            with self.assertRaisesRegex(RuntimeError, 'NO_SERVICES_AFTER_FAILED_RESTORE'):
+                controller.continuation_stage(root, 8)
+            (root / 'cleanup-continuation-07.json').write_text(json.dumps(stopped))
+            selection.write_text(json.dumps({**selected, 'sequence': 6}))
+            with self.assertRaisesRegex(RuntimeError, 'EXACT_PREVIOUS_RESTORE_SELECTION'):
+                controller.continuation_stage(root, 8)
+            completed = dict(status='PASS', owners=4, actual_two_copy_protection=True, saved_kit_checked=True)
+            (root / 'setup-result.json').write_text(json.dumps(completed))
+            (root / 'cleanup-continuation-09.json').write_text(json.dumps(dict(
+                cleanup_finished_monotonic_ns=22, retained_services='retained-services-9.json')))
+            (root / 'retained-services-9.json').write_text(json.dumps({**retained,
+                'root': str(root), 'retention_sequence': 9}))
+            self.assertEqual(controller.continuation_stage(root, 10)[0], 'owner-contacts')
+            (root / 'setup-result.json').write_text(json.dumps({**completed, 'owners': 3}))
+            with self.assertRaisesRegex(RuntimeError, 'EXACT_COMPLETED_PROTECTION'):
+                controller.continuation_stage(root, 10)
+            (root / 'setup-result.json').write_text(json.dumps(completed))
+            (root / 'cleanup-continuation-10.json').write_text(json.dumps(dict(
+                cleanup_finished_monotonic_ns=23, retained_services='retained-services-10.json')))
+            (root / 'retained-services-10.json').write_text(json.dumps({**retained,
+                'root': str(root), 'retention_sequence': 10}))
+            contacts = dict(status='PASS', owners=4, managed_one_use_authority=True,
+                trusted_current_contacts_per_owner=5)
+            (root / 'contacts-result.json').write_text(json.dumps(contacts))
+            self.assertEqual(controller.continuation_stage(root, 11)[0], 'initial-snapshot')
+            for changed in ({**contacts, 'owners': 3}, {**contacts, 'managed_one_use_authority': False}):
+                (root / 'contacts-result.json').write_text(json.dumps(changed))
+                with self.assertRaisesRegex(RuntimeError, 'EXACT_COMPLETED_CONTACTS'):
+                    controller.continuation_stage(root, 11)
+            (root / 'contacts-result.json').write_text(json.dumps(contacts))
+            (root / 'held-fund.json').write_bytes(b'original financial exposure')
+            with self.assertRaisesRegex(RuntimeError, 'NO_FINANCIAL_REPLACEMENT'):
+                controller.continuation_stage(root, 11)
+
     def test_empty_s18_mountpoints_do_not_create_funding_custody(self):
         with tempfile.TemporaryDirectory(prefix='cec-s18-clock-') as name:
             root = Path(name)
@@ -140,6 +333,69 @@ class ContinuationBindings(unittest.TestCase):
                 (root / 'q/retained').write_bytes(b'provider state')
                 with self.assertRaisesRegex(RuntimeError, 'MOUNTPOINT_NOT_EMPTY'):
                     controller.base.require_pre_provider_enrollment(root)
+
+    def test_dpos_resume_keeps_approvals_initial_cut_and_first_original_only(self):
+        with tempfile.TemporaryDirectory(prefix='cec-s18-dpos-resume-') as name:
+            root = Path(name)
+            for directory in ('requests', 'results', 'dpos-originals'):
+                (root / directory).mkdir()
+            def save(relative, value):
+                (root / relative).write_text(json.dumps(value))
+            save('negotiation.json', dict(schema='cec-swaps-s18-negotiation-v1',
+                managed_one_use_authority=True, terms_digest='original-terms',
+                approvals=dict(bob='original-bob', carol='original-carol')))
+            save('trade.json', dict(schema='cec-swaps-s18-selected-trade-v1',
+                terms_digest='original-terms', genesis_principal_and_fee_verified=True))
+            for name in ('terms.json', 'expected-bob.json', 'expected-carol.json', 'dpos-approval.json'):
+                save('requests/' + name, {})
+            for name in ('accept.json', 'independent-ad-preview.json', 'bob-identity.json',
+                    'propose.json', 'finalize.json', 'carol-identity.json', 'publish.json'):
+                save('results/' + name, {})
+            for actor in ('bob', 'carol'):
+                save(f'results/approve-{actor}.json', dict(response=dict(status='observed',
+                    error_code=None, swap=dict(approved=True, approval_id_hex='original-' + actor))))
+            for n, balance in enumerate((1000, 30, 70)):
+                save(f's18-initial-reopened-owner-{n}-snapshot.json', dict(owner=controller.DEVICES[n],
+                    balances={'00' * 32: str(balance)}, height=35, state_hash='state',
+                    tree_root='tree', tree_size=7))
+                save(f'results/state-initial-{n}.json', dict(height=35, disk_reopened=True,
+                    trade_closure_audited=True))
+            original = root / 'dpos-originals/dpos-adopt-prepare.retained'
+            original.write_bytes(b'original retained request')
+            self.assertEqual(len(controller.dpos_preparation_inputs(root)), 25)
+            for relative, error in (
+                    ('requests/native-fund.json', 'NO_LATER_FINANCIAL_REQUEST_OR_RESULT'),
+                    ('dpos-originals/dpos-adopt-prove.retained', 'ONLY_ORIGINAL_ADOPT_PREPARATION'),
+                    ('dpos-prepared.json', 'ONLY_ORIGINAL_ADOPT_PREPARATION')):
+                save(relative, {})
+                with self.assertRaisesRegex(RuntimeError, error):
+                    controller.dpos_preparation_inputs(root)
+                (root / relative).unlink()
+            save('results/approve-bob.json', dict(response=dict(status='observed', error_code=None,
+                swap=dict(approved=True, approval_id_hex='replacement-bob'))))
+            with self.assertRaisesRegex(RuntimeError, 'SAME_ORIGINAL_APPROVALS'):
+                controller.dpos_preparation_inputs(root)
+            self.assertEqual(original.read_bytes(), b'original retained request')
+            save('results/approve-bob.json', dict(response=dict(status='observed', error_code=None,
+                swap=dict(approved=True, approval_id_hex='original-bob'))))
+            save('dpos-originals/dpos-adopt-prepare-history-continuation.json',
+                dict(child_local_request_id='child', child_request_sha256='child-hash'))
+            save('results/dpos-adopt-prepare.json', dict(local_request_id='child',
+                request_sha256='child-hash', staking=dict(plan='original-plan')))
+            candidate = dict(schema='cec-dpos-retained-plan-v2', audited=True, proof_started=True,
+                plan='original-plan', transaction='original-transaction', candidate_sha256='original-candidate')
+            for label in ('dpos-adopt-prove', 'dpos-adopt-submit'):
+                save(f'results/{label}.json', dict(local_request_id=label, staking=candidate))
+                (root / f'dpos-originals/{label}.retained').write_text(label)
+            (root / 'dpos-observations').mkdir()
+            (root / 'dpos-originals/dpos-adopt-sync.retained').write_text('original-sync')
+            save('dpos-observations/dpos-adopt-sync-delivery-000000.json',
+                dict(local_request_id='original-sync', status='refused', error_code='HISTORY_NOT_READY'))
+            self.assertIn('results/dpos-adopt-prove.json', controller.dpos_preparation_inputs(root))
+            save('results/dpos-adopt-submit.json', dict(local_request_id='dpos-adopt-submit',
+                staking={**candidate, 'candidate_sha256': 'replacement-candidate'}))
+            with self.assertRaisesRegex(RuntimeError, 'SAME_PROVED_ADOPT_ORIGINAL'):
+                controller.dpos_preparation_inputs(root)
 
 
 if __name__ == '__main__':
