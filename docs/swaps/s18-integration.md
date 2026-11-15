@@ -57,12 +57,25 @@ so terminal Fund/Exit outcomes and private reservations remain unresolved. The
 original hold deadline has expired. No service, writer or wallet was opened, no
 continuation slot was consumed, and full P2 remains BLOCKED.
 
-The subsequent five-invocation r2 scope is now exhausted. R2 genuinely completed
-native Fund/DPoS handover and canonical BTC Fund; captures, source denial and
-inactive imports passed, with Catalog RECOVER preserved. Use 5 stopped on a
-provider bootstrap cycle before destination activation/FENCE. Overall P2 remains
-**BLOCKED/PARTIAL**, whole S18 **OPEN**. The current table below states the exact
-remaining boundary; the detailed append-only support report retains every use.
+R2's first five invocations are consumed. The owner subsequently authorized five
+more, combined ordinals 6–10, on the SAME funded r2 and SAME original window,
+without reset, new Fund or RECOVER. R2 genuinely completed native Fund/DPoS
+handover and canonical BTC Fund; captures/source denial/inactive imports passed
+and Catalog RECOVER is preserved. Use 5 stopped before destination activation/
+FENCE. Use 6 then failed before rebind/history/archive/FENCE after durable original
+prepareOwner/partial Bob pending state was created. Use 7 failed CURRENT_PROFILE
+before dispatch in 14.5247 seconds. Use 8 then failed COORDINATOR_REBIND
+RecoveryGuarded before history cache/FENCE, after native/provider restarts and
+same-original Fund/Exit reconciliation passed. Use9's corrected server rebind
+passed, then ARCHIVE_SELECTED_RECOVERY failed before the worker. History cache
+is empty and reconstruction has only the custody marker; no FENCE/Claims.
+All ten are consumed. Use10 recovered the archive/full native audit and verified/
+retained a genuine FENCE, then history194→234 failed at provider op3 PARENT_PREFLIGHT
+Invalid. Preserve current194/candidate/factors/FENCE/provider intent; completion/
+readiness, stale-source refusal, Claims and final accounting remain NOT_RUN. The approved operational window activated at 2026-11-15T22:14:17Z,
+work cutoff 2026-11-16T05:44:17Z/final cleanup 2026-11-16T06:14:17Z; original
+financial/protocol clocks, Funds and RECOVER remain unchanged. P2 remains **BLOCKED/PARTIAL**, whole S18
+**OPEN**; detailed failed-use history stays in the append-only support report.
 
 The selected component passed: CEC Claim100, NAM Refund100, actual onward
 Claim spend98 plus fee2, six monetary effects and24 CEC fees at cut F6/signed R7.
@@ -595,9 +608,9 @@ diagnosis checkpoint while preserving every historical failure and result.
 
 ## Current r2 outcome and operational boundary
 
-The owner authorized five invocations and one shared eight-hour window. All five
-were consumed against the same compatible funded r2 primary. Current source
-admits only exact r2; r3–r6 remain unselected. R1's state, uncertainty, histories
+The original five invocations are consumed. The owner's new “I authorize 5 more
+attempts” grant adds only ordinals 6–10 to the same funded r2 primary and original
+shared window. Current source admits only exact r2; other roots remain unselected. R1's state, uncertainty, histories
 and original immutable executables are retained without import/refund/release.
 For full timings, initial build/fixture failures, intermediate artifacts and
 reviews, see the single append-only
@@ -607,18 +620,32 @@ reviews, see the single append-only
 | --- | --- |
 | Native funding and authority | Genuine same-Fund carry/handover PASS 724.114s; DPoS Submit/healthy Stop PASS 136.989s; Exit included H143/effective+observed H145. Missing-ACK handover PASS 33.001s; same Fund completed. |
 | BTC funding | Original BTC Fund canonically verified PASS 72.678s; same delivery retained, never reissued. |
-| Saved material | Native/swap captures checked, source denial and both inactive imports PASS. Catalog RECOVER succeeded and promoted state is preserved. Fresh current Catalog authority, NativeOwnerRestore/FENCE and restored financial readiness NOT_RUN. |
-| Five terminal uses (total duration) | 1: preview FAIL 2112.021s; 2: intentional exit 143 safety stop 214.716s; 3: preserved-forecast collision FAIL 239.549521s; 4: Catalog lifetime FAIL 339.199988s; 5: provider bootstrap FAIL 100.777180s. No sixth invocation, reset or new Fund is authorized. |
+| Saved material | Native/swap captures checked, source denial and both inactive imports PASS. Catalog RECOVER succeeded and promoted state is preserved. Catalog CURRENT/covered master account PASS in use6; use10 archive/full native audit completed and genuine FENCE verified/retained. NativeOwnerRestore completion/restored financial readiness NOT_RUN. |
+| Five terminal uses (total duration) | 1: preview FAIL 2112.021s; 2: intentional exit 143 safety stop 214.716s; 3: preserved-forecast collision FAIL 239.549521s; 4: Catalog lifetime FAIL 339.199988s; 5: provider bootstrap FAIL 100.777180s. The new explicit grant adds 6–10; no reset, new Fund or RECOVER. |
+| Use 6 | FAIL 212.208954s after corrected server PASS 8.339s, same Fund/Exit queries and BTC verification. Catalog CURRENT/covered master account PASS; durable original prepareOwner/partial Bob pending created. NativeRestore COORDINATOR_OWN_RECEIVE_ENROLLMENT IO before rebind/history/archive/FENCE. Cleanup6 PASS/all terminal/errors=[]/native complete/zero overrun; retained-services6 preserved. No Claims. |
+| Use 7 | FAIL 14.5247s CURRENT_PROFILE before dispatch. Cleanup7 inactive, no new archive; source6 retained. Retained NAM artifact 48579eeb... used an older workspace lock (133934 bytes, SHA c53d01d8...), with only unrelated libc entry different; NAM source unchanged. Strict profile check remains intact; SDK11 exact original NAM source-lock public profile passed before use 8 (below). |
+| Use 8 | FAIL 207.971464s at COORDINATOR_REBIND RecoveryGuarded before history-cache/FENCE. Native restart PASS 73.43s/providers PASS 7.355s/original Fund+Exit reconciliation PASS. Cleanup8 healthy/all children stopped/no errors; retention8 PASS 15.337s. Exact incompatibility was inline SDK factors vs path-only rebind; corrected server passed use9 rebind, followed by separate archive-selection refusal. |
+| Use9 | FAIL 205.918241s at ARCHIVE_SELECTED_RECOVERY before worker; corrected server rebind PASS, created history cache EMPTY, reconstruction custody marker only. Restore PASS 14.939s/native restart PASS 67.425s/provider PASS 6.841s; healthy cleanup9/retention9. Exact S18 destination missing from SDK original-protected allowlist; narrow pndr_sender_restore fix compiled in SDK12 and passed qualified archive/profile component checks; use10 reached recovery/FENCE. No FENCE/Claims. |
+| Use10 | FAIL 268.2873s/recovery92.363s after archive recovery/full native audit and GENUINE FENCE verified+retained. History194→234 delta40 provider op3 refused PARENT_PREFLIGHT Invalid. Before restored completion/readiness/Claims. Cleanup10 healthy/all children closed/no errors/cleanup_overrun_seconds=0; retention10 PASS 15.533s. |
 | Final provider failure | Restore PASS 14.591s/native restart PASS 68.182s; original-provider Plan class 1 then OWNED_PROVIDER_TERMINAL FAIL 0.251s, before destination activation/FENCE/Claims. |
-| Cleanup/retention | R2 uses have healthy terminal cleanup, native complete/errors=[]/zero overrun. Final retained-services-5.json PASS 15.435s. R1's earlier unhealthy cleanup remains historical, never relabeled. |
-| Shared window | Started 2026-11-15T18:08:45Z; work cutoff 2026-11-16T01:38:45Z; final cleanup 2026-11-16T02:08:45Z. Unused time grants no invocation or financial-clock renewal. |
+| Cleanup/retention | R2 active uses have healthy terminal cleanup, native complete/errors=[]/zero overrun. Cleanup7 inactive/no archives/source6 retained; use 8 cleanup healthy and retention8 PASS 15.337s. All earlier cuts remain retained. R1's earlier unhealthy cleanup remains historical, never relabeled. |
+| Shared window | Approved new8h operational window activated 2026-11-15T22:14:17Z; work cutoff 2026-11-16T05:44:17Z; final cleanup 2026-11-16T06:14:17Z. Prior window retained as history; original financial/protocol clocks fixed. |
 | Immutable financial context | Same Funds/Terms/fees/keys/genesis/private signing histories/packages/reservations/Catalog/first-bound target retained. Repeated observation outputs use primary-NN; original commands/IDs and original_label=native-fund stay unchanged. |
-| Actual final live artifacts | Provider/discovery SHA 913b752c5d8a63404072ccf7d9cee6523a51bde1cf422f24ef5a59f45090c525; host SHA 7249596757fa561c37fe26f0f60f59e3f6a4a6eda1c673086e1c3053f4552a56, build 67a2fdc9da80cabc123b1d779c03c698fc5d8cf04f8f099922f945d76b489c5d. Runtime/workers retain their original frozen compiler/source provenance; fixture-only diffs never relabel a rebuild. Go helpers built with 1.27.1 are distinguished from installed 1.27.3. |
+| Actual use-5 live artifacts | Provider/discovery SHA 913b752c5d8a63404072ccf7d9cee6523a51bde1cf422f24ef5a59f45090c525; host SHA 7249596757fa561c37fe26f0f60f59e3f6a4a6eda1c673086e1c3053f4552a56, build 67a2fdc9da80cabc123b1d779c03c698fc5d8cf04f8f099922f945d76b489c5d. Runtime/workers retain their original frozen compiler/source provenance; fixture-only diffs never relabel a rebuild. Go helpers built with 1.27.1 are distinguished from installed 1.27.3. |
+| New server-only role | Normal coordinator build PASS 5.726543s/16jobs, build 395bce803cf980826489ce4d5d6b1246a2c6a65b8f772b1ea1cd6a15ddd7375e, SHA cce096afd8491c6e1620b031c7f6f037a5b8df6ada42758c76080f22e7775bdc. Only server self.coordinator is overridden after original role checks, pinned to parent/runtime/original coordinator/locks/four actual sources. Clients 913b... and host 724.../build 67... stay unchanged; server passed live use6; use7 profile-refused before dispatch. |
 | Existing recovery corrections | tmpfs/owning check_saved, staged lifetime and exact restored/master/recovered-master reopening are implemented. Existing RECOVER resumes only through open_recovered with same IDs/credential/endpoints, no RECOVER fallback. RW configuration is recovery-results/native-recovered-config.json; checkpoint inputs stay RO. |
 | Final stage restrictions | No original Bob financial actor or repeated capture/import/RECOVER/Fund. Preserve old views/cuts, link prior inactive imports by hash. Amendment 3 permits only A04's bounded negative custody check after real FENCE, without actor/dispatch/metadata change. |
 | Component evidence | Host05 compile PASS 146.265944s with 16 jobs; actual Catalog lifecycle 1 PASS; Python 50 PASS 1.154s including 25 helper checks, not additive. These establish no live recovery-ready/Claim PASS. |
-| Offline provider correction | Startup-only parse_provider_selected fixes exact-S18 retained bootstrap; financial/i5 parse_selected unchanged. Private UID/tmpfs/dev-inode/no-account/raw-plan/full-input-digest/all-preexisting-state guards and create=false DB/full cryptographic/WAL audits retained. Independent production-diff review PASS; corrected offline provider regressions 3 PASS in 16.574257714s, 16 jobs/release/offline/locked. Initial 1 PASS/2 FAIL were test-only ErrorDenied-vs-Invalid expectations; seven assertions corrected, production unchanged. Live corrected provider NOT_RUN; use5 used old 913b... . |
-| Unfinished tail | Fresh current Catalog/native FENCE/restored readiness, BTC/native Claim, payout receipt, exact onward and final F/F+1 accounting NOT_RUN. P2 BLOCKED/PARTIAL, whole S18 OPEN. Required operators and timely owner remain assumptions. |
+| Offline provider correction | Startup-only parse_provider_selected fixes exact-S18 retained bootstrap; financial/i5 parse_selected unchanged. Private UID/tmpfs/dev-inode/no-account/raw-plan/full-input-digest/all-preexisting-state guards and create=false DB/full cryptographic/WAL audits retained. Independent production-diff review PASS; corrected offline provider regressions 3 PASS in 16.574257714s, 16 jobs/release/offline/locked. Initial 1 PASS/2 FAIL were test-only ErrorDenied-vs-Invalid expectations; seven assertions corrected, production unchanged. Corrected coordinator server-only passed use6; uses1–5 retained old913b...; clients unchanged. |
+| Grant4 and pre-use6 eligibility | Grant 4 alone raises combined cap to 10; ordinary funded uses>5 still reject. Recovery views 5–10 are separate/no-clobber, >5 legacy-window handling schema-gated. Independent engine/guard review PASS. Python 53 PASS (29 helpers included) plus four targeted view checks PASS0.005s =57actual; independent engine/guard diff review PASS for helpers/server role/original deadline. Read-only outer UID0 eligibility PASS seq6/used5/source5/max10; no admission. |
+| Pre-use7 correction | Recovery view adds only five RO provider records and ra/rb sockets, no directories/keys/DB/source custody. Owning SDK recognizes only exact authenticated original pending engine-before-cache as typed BeforeHistory, with normal no-clobber cache creation/authentication/live-FENCE checks. Independent recovery review PASS; original use6 pending/custody preserved, native outcome OWNING_API_MUST_RECONCILE. |
+| New host component evidence | Host07 compile FAIL 96.586s from foreign shared CecNamAdmissionPolicy metadata; exact selected NAM mtimes invalidated, bytes unchanged. Host08 compile PASS 99.140723s/16jobs; encrypted-pending/classifier/refusal regression1PASS 0.003666s. Build ed82f143291b948d19fced269fcd9f2e407e72e4195117f9a5b077fc1c752c87, SHA 0ea05c52580e32e5c87a3e50d2617e42e9b95361ba7d976127e563540ca6d105. Server395/cce unchanged. Python61PASS 1.688s (33helper tests included), actual UID0 cut7 eligibility PASS/no admission; no further Cargo planned. |
+| SDK11/profile checks | Build PASS 96.4106s, host build b6969d..., SHA c4fe42a93ff3240bfa88f1544b37eaeae6e89c58ec3b41b22085f2a3ad54a1d6. Public profile PASS 4.4702s/prehistory PASS/operational-window PASS;66 focused Python PASS. Earlier full-isolation fixture selection refused ROOT-absent precondition on retained state before fixture entry; logs retained, excluded inert case then66PASS. |
+| Actual uses9–10 server/checks | Normal provider02 build PASS 123.498s/test compile5.042s;3 focused rebind tests PASS0.0027s, Python71PASS. Actual server SHA 53d77bddafc44ae9d3c972960fad91c99c91a1157fbd6bc77e1b51524b265971/build 934b25ef6c83083440c7e41082a1b54e6191aa66f2050a3a9080a4f25c2dd38e; actual rebind PASSED. SDK12 then built/checked below; component results alone do not establish recovered readiness. |
+| Actual SDK12/checks | Build PASS 77.2657s, host839656..., SHA 4949c2260de9d1b12c9e93bc58aebb5b2ec568f547201dc03b4f186e2778fe3d. Public profile PASS4.5405s/qualified archive1PASS0.0030s; first wrong selector ran0tests and was rejected/retained. Python76PASS. |
+| Final diagnosis/retention | publication::successor_fence_work omitted exact S18/q-send after FENCE. Postrun publication.rs b140e9... fix independently reviewed PASS; provider03 build/test and genuine signed-five-record FENCE regression PASS (below), explicitly LIVE NOT_RUN. SDK poisoned-candidate abort maps Persistence→JournalRollback, displayed MISSING_OR_STALE_OPERATION_JOURNAL; no missing journal was observed. Retain current194+candidate/factors/FENCE/provider intent, no reset/replay/replacement. |
+| Postrun fix only | Normal provider03 build PASS16.8809s, SHA02b29fa2fc2f1325504ed76d455ea6927e61696ae7bf2fb688f1a667cffba180; test compile5.0287s, genuine signed-five-record FENCE regression1PASS0.007s and provider-artifact-binding1PASS. New artifact1d80d7130af1472cbcfe5b034e83307cca70fefdfd5642b07727ab9586817b92 LIVE NOT_RUN. Actual use10 retained server934b.../SHA53d... and SDK12SHA4949..., never relabeled. |
+| Unfinished tail | Catalog CURRENT/verified native FENCE passed; restored completion/readiness, stale-source refusal, BTC/native Claim, payout receipt/onward/final F/F+1 accounting and final replay NOT_RUN. P2 BLOCKED/PARTIAL, whole S18 OPEN. Required operators and timely owner remain assumptions. |
 
 The corrected provider source SHA-256 is
 `716b25a5faf8450d25eec0b1fec398e9b6f953751a856f33ad8b1cdbcecce0e7`;
@@ -629,11 +656,23 @@ retained. Final `s17-coordinator` regressions with `s13-coordinator`, selector
 `swaps_s18_after_loss_`, PASS3 in16.574257714s with16 jobs/release/offline/locked.
 Missing-file Denied expectations remain unchanged. Prior 50 Python checks reuse
 unchanged code, not fresh execution. The fix retains original setup/input digest
-and guarded private tmpfs without the lost financial wallet. No new normal
-provider artifact or live use followed. Next admission refused
-`PRIMARY_ORIGINAL_WORK_CUTOFF_OR_LIMIT`; use 6 is absent. All owned service mounts
-are empty, original Catalog/master retained and native Claim absent. Only
-source/support publication remains; no new native case or evidence catalog.
+and guarded private tmpfs without the lost financial wallet. At the original
+five-use closeout next admission refused `PRIMARY_ORIGINAL_WORK_CUTOFF_OR_LIMIT`.
+The subsequent new grant, SHA-256
+`4bd9f087c4f2ba9966fef858633c3fb49a2b84b495b62cc6b991a8df87443c314`,
+pins uses 1–5, cleanup/retention5, original58 immutable pins/22master metadata and
+the same Funds. It conditionally permits 6–10 only, never a reset/new Fund/RECOVER.
+Original Catalog/master and all previous cuts stay retained. Use6 is terminal and original pending state must be reconciled by its owning API.
+Cut6 SHA3779a68f306fc4ef4ddee078968ed9322f3216e2c3ef316672c74c9a7398fe45
+pins uses1–6/latest cleanup/source6 and27 master/Bob metadata entries without body
+rereads. All ten invocations are consumed. Use10 genuinely verified/retained FENCE,
+then failed history194→234 at provider parent preflight; current194, candidate,
+factors, FENCE and provider intent are retained. No reset/replay/replacement or
+new invocation is authorized. Exact successor_fence_work S18/q-send correction is independently reviewed,
+compiled and checked by a genuine signed-FENCE regression; postrun fix LIVE
+NOT_RUN because ten are exhausted. Owning history publication remains pending/
+uncertain; no new attempt or monitor, recovery/readiness/Claims/accounting incomplete.
+
 
 
 ## P1 joined baseline and scope
@@ -958,12 +997,14 @@ command and fifteen consumed continuations remain historical; no r1 private
 state or executable is rebound to r2.
 
 The shared eight-hour deadline is now active, with the cutoff/deadline below;
-all five attempt invocations are consumed and none remains. Both Funds are
+all ten attempt invocations are consumed on the same primary; no further
+invocation is authorized. The approved eight-hour operational window is now active; Both Funds are
 settled, so the same r2 primary/identities and originals must be preserved. Narrow
 remaining-attempt continuation accounting and resume are implemented and
 independently reviewed. The final use-5 stage failed at original-provider
-bootstrap before destination activation. No further invocation or live-recovery
-command is authorized. Preserve the same promoted Catalog/destination and all
+bootstrap before destination activation. The owner's subsequent five-attempt
+grant now authorizes only 6–10 on the same original funded r2/window, with no
+reset/new Fund/RECOVER. Use10 verified genuine FENCE then failed history advance; no use11 is authorized. Preserve the same promoted Catalog/destination and all
 completed captures/imports/RECOVER/Funds; the exact-S18 provider correction is
 offline work only, not authority for another native attempt. Native/BTC Fund, Terms, fees and protocol clocks
 must not be renewed or repeated. The shared deadline is never restarted. R3–r6
@@ -979,7 +1020,7 @@ for a fresh chain's own authenticated progress.
 | Original work cutoff | Original parent minus cleanup reserve; retained |
 | Prior window 2 | 14:30:44Z–22:30:44Z on 2026-11-15; work cutoff 22:00:44Z, historical binding retained |
 | Retained r1 window 3 (reset 1 of 2) | 15:52:01Z–23:52:01Z on 2026-11-15; work cutoff 23:22:01Z; historical binding unchanged |
-| New batch shared window | Started 2026-11-15T18:08:45Z; work cutoff 2026-11-16T01:38:45Z; final cleanup 2026-11-16T02:08:45Z; five invocations consumed/none remain; unused time grants no renewal or use 6 |
+| New batch shared window | Active approved window 2026-11-15T22:14:17Z–2026-11-16T06:14:17Z/work cutoff05:44:17Z; all ten used/none remain; no financial-clock renewal or new invocation |
 | Fresh funded journeys per attempt | 1 |
 | Native horizon / final cut | 4096 / 4094 |
 | Actual H01 completions | 50, also constrained by remaining reserved debt |
@@ -1006,9 +1047,9 @@ controllers and mutable readiness assertions are not imported into S18.
 | Original criterion | Current evidence boundary |
 | --- | --- |
 | A01: selected swap crosses actual authority handover with original obligations/accounting intact | PARTIAL overall: r2 native Fund carry/handover PASS, 724.114s, Exit included H143/effective+observed H145, missing-ACK handover PASS, 33.001s and same Fund completed. Canonically verified BTC Fund PASS, 72.678s. R1 failure/uncertainty retained; complete joined recovery/accounting tail not established. |
-| A02: measured financial liveness and actually available protective recovery | R2 native handover/BTC Fund/captures/source denial/inactive imports have measured PASS; Catalog RECOVER succeeded and is preserved. Use 5 provider bootstrap FAIL before destination activation. Fresh current Catalog authority/native FENCE/restored financial readiness and protective Claim remain NOT_RUN; no complete liveness/recovery PASS. |
+| A02: measured financial liveness and actually available protective recovery | R2 funding/handover/captures/source denial/inactive imports/Catalog/current account PASS. Use10 archive/full native audit and genuine FENCE verified+retained, but history advance failed before restored completion/readiness. Protective readiness, stale-source refusal and Claims NOT_RUN; no full liveness/recovery PASS. |
 | A03: authorized selected disclosure without spending authority, early secrets or false balance claims | PASS at P1's recorded signed-offline receipt scope. P2 live receipt/approval/ordinary onward composition NOT_RUN. |
-| A04: representative composed route/recovery and changed-interface refusals with honest provenance | PARTIAL: use 5 FAIL100.777180s at original-provider Plan bootstrap cycle (0.251s), before destination activation/FENCE/Claim. Restore/native restart PASS; cleanup-primary-05 PASS/all terminal/errors=[]/zero overrun; retention PASS15.435s. Actual provider913b.../host7249... retained. Exact-S18 retained-provider bootstrap correction implemented/reviewed; three focused offline checks PASS, corrected-provider live NOT_RUN (use5 used frozen old 913b...). All five invocations consumed, no use6/reset/newFund; later financial/recovery/receipt/onward/final F/F+1 NOT_RUN. Earlier failures retained. |
+| A04: representative composed route/recovery and changed-interface refusals with honest provenance | PARTIAL: use10 FAIL 268.2873s/recovery92.363s after genuine FENCE; history194→234 provider op3 PARENT_PREFLIGHT Invalid. SDK poisoned candidate fails closed, no missing journal observed. Cleanup10 healthy/retention10 PASS 15.533s. Exact S18/q-send successor-fence work fix reviewed/compiled with genuine signed-FENCE regression PASS, postrun LIVE NOT_RUN. Owning history publication pending/uncertain. Ten of ten consumed; readiness/stale-refusal/Claims/receipt/onward/accounting/final replay NOT_RUN. Earlier failures retained. |
 
 Every required old/target operator and the timely approving owner must remain
 available even for the selected partial local cooperative evidence. This does not establish a
@@ -1027,12 +1068,18 @@ exchange cannot be reattached; unused slots/reset allowance do not bypass this
 hard blocker or authorize renewal/replacement. The subsequent explicit grant now
 authorized the new finite batch. R2 alone is selected; use0001 is consumed and
 terminal FAIL after native handover/BTC Fund PASS and recovery-preview failure.
-All five combined invocations are consumed after use 5's provider bootstrap
-failure; no use 6, deadline reset or new Fund is authorized. The same r2 primary,
-settled Funds and promoted Catalog remain preserved. Native/swap captures, source
-denial and both inactive imports passed; no NativeOwnerRestore/FENCE or recovery-
-ready/Claim PASS followed. Exact-S18 provider correction/checks and publication
-remain offline work; unused shared-window time does not authorize a new case. That scope neither reopens r1 nor settles its uncertainty, nor establishes full
+The first five invocations are consumed after use 5's provider bootstrap failure.
+The owner subsequently granted five more, ordinals 6–10, exclusively on the same
+funded r2; all ten are now consumed after use10's post-FENCE history-advance
+failure. No additional invocation, reset/replay/replacement is authorized.
+The new operational window activated 2026-11-15T22:14:17Z, work cutoff
+2026-11-16T05:44:17Z/final cleanup06:14:17Z; no financial/protocol clock reset,
+Fund or RECOVER is implied. The same r2 primary, settled Funds and promoted Catalog remain preserved. Native/swap captures, source
+denial and both inactive imports passed; archive/native audit and genuine FENCE
+were verified/retained in use10, but restored completion/readiness, stale refusal
+and Claim PASS did not follow. Exact-S18 provider correction/checks and publication
+are complete at component scope; the new explicit grant, not unused time,
+authorizes only the bounded remaining invocations after exact selection. That scope neither reopens r1 nor settles its uncertainty, nor establishes full
 P2 recovery/receipt/onward acceptance.
 
 S09 remains `COMPLETE_AT_SELECTED_LOCAL_CLI_IPC_SCOPE`. S10–S17 remain

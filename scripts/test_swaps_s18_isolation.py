@@ -69,6 +69,78 @@ class RecoveryViewChecks(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'S18_VIEW_CONTINUATION_RECORD_CHANGED'):
                     isolation.selected_view_directory(root, selection)
 
+    def test_recovery_view_slots_are_bounded_at_ten(self):
+        with tempfile.TemporaryDirectory(prefix='s18-view-slots-') as temporary:
+            root = Path(temporary)
+            selection = self.continuation_fixture(root)
+            with patch.object(isolation, 'ROOT', root):
+                for sequence in range(5, 11):
+                    self.assertEqual(isolation.selected_view_directory(root,
+                        {**selection, 'sequence': sequence}), root / f'recovery-view-primary-{sequence:02}')
+                for sequence in (4, 11, True, 10.0, '10'):
+                    with self.subTest(sequence=sequence), self.assertRaisesRegex(RuntimeError,
+                            'S18_VIEW_EXACT_RECOVERY_CONTINUATION'):
+                        isolation.selected_view_directory(root, {**selection, 'sequence': sequence})
+
+    def test_tenth_recovery_view_cannot_overwrite_any_retained_view(self):
+        with tempfile.TemporaryDirectory(prefix='s18-view-tenth-') as temporary:
+            root = Path(temporary)
+            selection = {**self.continuation_fixture(root), 'sequence': 10}
+            for sequence in range(5, 11):
+                path = root / f'recovery-view-primary-{sequence:02}'
+                isolation.directory(path)
+                (path / 'retained').write_bytes(bytes([sequence]))
+            with patch.object(isolation, 'ROOT', root), \
+                    patch.object(isolation, 'namespace_context', return_value=({}, False)), \
+                    self.assertRaisesRegex(RuntimeError, 'S18_VIEW_NEVER_REPLACE_RETAINED_VIEW'):
+                isolation.RecoveryView(root, continuation_selection=selection)
+            for sequence in range(5, 11):
+                self.assertEqual((root / f'recovery-view-primary-{sequence:02}/retained').read_bytes(),
+                                 bytes([sequence]))
+
+    def test_primary_window_metadata_is_exact_and_only_for_approved_slots(self):
+        root = isolation.ROOT
+        window = root / 'primary-continuations/window-0002.json'
+        authorization = root / 'primary-continuations/authorization-window-0002.json'
+        selected = dict(schema='cec-swaps-s18-recovery-continuation-v1', sequence=8,
+            operational_window=str(window), operational_authorization=str(authorization),
+            operational_authorization_sha256=isolation.PRIMARY_WINDOW_AUTHORIZATION_SHA256,
+            reset_operational_window=True)
+        active = dict(path=str(window), sha256='a' * 64,
+            window=dict(authorization_sha256=isolation.PRIMARY_WINDOW_AUTHORIZATION_SHA256))
+        with patch.object(isolation, '_primary_window_reader', return_value=active) as reader:
+            self.assertEqual(isolation.primary_window_metadata(root, None), ())
+            self.assertEqual(isolation.primary_window_metadata(root, dict(sequence=7)), ())
+            self.assertEqual(isolation.primary_window_metadata(root, selected),
+                ('primary-continuations/authorization-window-0002.json',
+                 'primary-continuations/window-0002.json'))
+            for sequence in (9, 10):
+                current = {**selected, 'sequence': sequence, 'reset_operational_window': False,
+                           'operational_window_sha256': active['sha256']}
+                self.assertEqual(len(isolation.primary_window_metadata(root, current)), 2)
+            self.assertEqual(reader.call_count, 3)
+
+    def test_primary_window_metadata_refuses_reset_cycles_changed_pins_and_other_paths(self):
+        root = isolation.ROOT
+        window = root / 'primary-continuations/window-0002.json'
+        selected = dict(schema='cec-swaps-s18-recovery-continuation-v1', sequence=8,
+            operational_window=str(window),
+            operational_authorization=str(root / 'primary-continuations/authorization-window-0002.json'),
+            operational_authorization_sha256=isolation.PRIMARY_WINDOW_AUTHORIZATION_SHA256,
+            reset_operational_window=True)
+        active = dict(path=str(window), sha256='a' * 64,
+            window=dict(authorization_sha256=isolation.PRIMARY_WINDOW_AUTHORIZATION_SHA256))
+        with patch.object(isolation, '_primary_window_reader', return_value=active):
+            for changed in (dict(sequence=7), dict(sequence=11), dict(reset_operational_window=1),
+                    dict(operational_window=str(root / 'continuations/window-0002.json')),
+                    dict(operational_authorization_sha256='0' * 64),
+                    dict(operational_window_sha256=active['sha256']),
+                    dict(sequence=9, reset_operational_window=False, operational_window_sha256='0' * 64)):
+                with self.subTest(changed=changed), self.assertRaises(RuntimeError):
+                    isolation.primary_window_metadata(root, {**selected, **changed})
+        with patch.object(isolation, '_primary_window_reader', return_value=None), self.assertRaises(RuntimeError):
+            isolation.primary_window_metadata(root, selected)
+
     def test_shared_s18_clock_uses_in_place_updates(self):
         selected = importlib.util.spec_from_file_location('s18_shared_clock', Path(__file__).with_name('nam-payments.py'))
         shared = importlib.util.module_from_spec(selected)
@@ -125,7 +197,9 @@ class RecoveryViewChecks(unittest.TestCase):
             enrollment = root / 'q/routes' / route_digest / 'enrollment'
             isolation.directory(enrollment.parent)
             enrollment.write_bytes(b'inert-route')
-            originals = list(isolation.DENIED) + ['q/sa/key', 'q/sa/database', 'core/data/regtest/wallets/private']
+            originals = list(isolation.DENIED) + ['q/sa/key', 'q/sa/database',
+                'q/ra/key', 'q/ra/database', 'q/rb/key', 'q/rb/database',
+                'core/data/regtest/wallets/private']
             for relative in originals:
                 target = root / relative
                 isolation.directory(target.parent)
@@ -139,7 +213,7 @@ class RecoveryViewChecks(unittest.TestCase):
             sources = []
             source_fd = os.open(root / 'w/q', os.O_RDONLY)
             try:
-                for relative in ('q/c.sock', 'q/sa/m.sock', 'q/sb/m.sock'):
+                for relative in isolation.PUBLIC_SOCKETS:
                     target = root / relative
                     isolation.directory(target.parent)
                     descriptor = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
@@ -176,10 +250,13 @@ assert int(status['NoNewPrivs'])==1
 assert (root/'recovery-inputs/saved').read_bytes()==b'inert-saved-material'
 assert (root/'checkpoints/saved').read_bytes()==b'inert-saved-material'
 assert (root/'public-contacts/p/receive-bundle').read_bytes().startswith(b'PNDRS08B\\x02')
-for name in ('q/c.sock','q/sa/m.sock','q/sb/m.sock'):assert (root/name).is_socket()
+for name in ('q/c.sock','q/sa/m.sock','q/sb/m.sock','q/ra/m.sock','q/rb/m.sock'):assert (root/name).is_socket()
+for name in ('q/own-receive-enrollment','q/own-receive-original','q/sender-original','q/ra/config','q/rb/config'):
+ assert (root/name).read_bytes()==b'inert-public'
 assert subprocess.check_output(['stat','-f','-c','%t',str(root/'q')]).strip()==b'1021994'
 assert (root/'q/routes'/os.environ['S18_INERT_ROUTE']/'enrollment').read_bytes()==b'inert-route'
-for name in ('runtime.json','controller-parent.json','recovery-inputs/saved','core/data/bitcoin.conf'):
+for name in ('runtime.json','controller-parent.json','recovery-inputs/saved','core/data/bitcoin.conf',
+             'q/own-receive-enrollment','q/own-receive-original','q/sender-original','q/ra/config','q/rb/config'):
  try:(root/name).write_bytes(b'refused')
  except OSError:pass
  else:raise AssertionError('readonly '+name)

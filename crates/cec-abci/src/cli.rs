@@ -94,6 +94,14 @@ impl NamProfileFiles {
         };
         let artifacts = Arc::new(cec_nam::proof::Artifacts::derive()?);
         if artifacts.identity() != trust.genesis.proof {
+            // These are public proving-material identities. Keep provenance
+            // failures useful without exporting parameters or private state.
+            eprintln!(
+                "NAM_PUBLIC_PROFILE_IDENTITY compiled={} source={} retained={}",
+                hex::encode(artifacts.identity()),
+                hex::encode(artifacts.source_identity()),
+                hex::encode(trust.genesis.proof),
+            );
             return Err("NAM compiled proof material differs from launch pin".into());
         }
         for file in ["nam-parameters.bin", "nam-verifier.bin", "Cargo.lock"] {

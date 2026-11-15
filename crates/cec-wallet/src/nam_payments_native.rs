@@ -5311,7 +5311,22 @@ fn swaps_s08_sdk_restored_config_and_guarded_onward_preflight() {
             Some(&paths),
         )?;
         let profile = ck(
-            cec_abci::cli::NamProfileFiles::load(&native.join("profile")),
+            cec_abci::cli::NamProfileFiles::load(&native.join("profile")).inspect_err(|error| {
+                // Public profile metadata only; never print material or a
+                // private runtime error when diagnosing executable provenance.
+                let message = error.to_string();
+                let class = match message.as_str() {
+                    "NAM compiled proof material differs from launch pin" => "PROOF_IDENTITY",
+                    "NAM retained public material differs from compiled derivation" => "PUBLIC_MATERIAL",
+                    "NAM dependency lock differs from compiled derivation" => "LOCK_IDENTITY",
+                    "invalid NAM public material" => "PUBLIC_BOUND",
+                    "invalid NAM initialization pins" => "PIN_BOUND",
+                    "unsupported NAM initialization pins" => "PIN_SCHEMA",
+                    "invalid NAM initialization identity" | "NAM identity length" => "PIN_IDENTITY",
+                    _ => "PUBLIC_PROFILE_OTHER",
+                };
+                eprintln!("NAM_PUBLIC_PROFILE_REFUSAL class={class}");
+            }),
             "S08_METADATA_PREFLIGHT_PROFILE",
         )?;
         let engine = native.join("engine-genesis.json");

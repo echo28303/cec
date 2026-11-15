@@ -941,9 +941,130 @@ pub(super) fn nam_replacement_key_digests(root: &Path) -> Result<[p::Id; 2]> {
         ),
     ])
 }
+fn s18_rebind_paths(root: &Path, sender: &Path, recipient: &Path) -> Result<[PathBuf; 3]> {
+    l::need(
+        l::is_swaps_s18_root(root)
+            && sender == root.join("q/send")
+            && recipient == root.join("q/recv"),
+    )?;
+    let inputs = root.join("q/restore-inputs");
+    Ok([
+        inputs.join("original"),
+        inputs.join("software-backend"),
+        inputs.join("service-recovery"),
+    ])
+}
+
+fn i5_recovery_enrollment(driver: &Driver, recipient: &RecipientDelivery) -> Result<Vec<u8>> {
+    let mut out = b"PNDRS17EN\x01".to_vec();
+    l::blob(&mut out, &checked(driver.sender.pair.encode())?)?;
+    l::blob(&mut out, &checked(recipient.pair.encode())?)?;
+    for domain in 0..2 {
+        enrollment(
+            &mut out,
+            &recipient.services[domain].catalog,
+            driver.domains[domain],
+        )?;
+        enrollment(
+            &mut out,
+            &driver.sender.services[domain].catalog,
+            driver.domains[domain],
+        )?;
+    }
+    Ok(out)
+}
+
+fn s18_rebind_context(driver: &Driver) -> Result<[PathBuf; 3]> {
+    let root = l::current_local_root(&driver.sender.work).ok_or(Error::Denied)?;
+    let paths = s18_rebind_paths(&root, &driver.sender.work, &driver.recipient.work)?;
+    let own = driver.own_receive.as_ref().ok_or(Error::Denied)?;
+    l::need(
+        driver.replacement.is_none()
+            && driver.sender.pair.capacity == w::Capacity::DposI5LocalV1
+            && driver.recipient.pair.capacity == w::Capacity::DposI5LocalV1
+            && own.pair.capacity == w::Capacity::DposI5LocalV1
+            && own.pair.original == driver.sender.pair.original,
+    )?;
+    s18_existing_file(&root.join("original-owner-offline.json"), 65536, None)?;
+    let provider = pndr_mailbox::private_root(&root.join("q"))?;
+    s18_bootstrap_bind(&provider, &provider)?;
+    let mounted = pndr_mailbox::private_root(&root.join("w"))?;
+    let exported = pndr_mailbox::private_root(&root.join("service-inputs/w"))?;
+    s18_bootstrap_bind(&mounted, &exported)?;
+    match std::fs::symlink_metadata(root.join("w/q/account")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        _ => return Err(Error::Denied),
+    }
+    l::need(
+        i5_recovery_enrollment(driver, own)?.as_slice()
+            == l::read(&root.join("q/own-receive-enrollment"), 16384)?.as_slice()
+            && i5_recovery_enrollment(driver, &driver.recipient)?.as_slice()
+                == l::read(&root.join("q/enrollment"), 16384)?.as_slice(),
+    )?;
+    Ok(paths)
+}
+
+fn s18_inline_rebind_factors(body: &[u8], original: &[u8; 160]) -> Result<[Zeroizing<Vec<u8>>; 3]> {
+    let mut request = l::Cursor::new(body);
+    request.tag(b"PNDRW09REBIND\x01")?;
+    let factors = [
+        Zeroizing::new(request.blob(160)?.to_vec()),
+        Zeroizing::new(request.blob(234)?.to_vec()),
+        Zeroizing::new(request.blob(16384)?.to_vec()),
+    ];
+    request.end()?;
+    l::need(
+        factors[0].as_slice() == original && factors[1].len() == 234 && !factors[2].is_empty(),
+    )?;
+    Ok(factors)
+}
+
+fn s18_rebind_stage_with(
+    paths: &[PathBuf; 3],
+    factors: &[Zeroizing<Vec<u8>>; 3],
+    mut stable: impl FnMut(&Path, &[u8]) -> Result<()>,
+) -> Result<Vec<u8>> {
+    let mut normalized = Vec::new();
+    for (path, bytes) in paths.iter().zip(factors) {
+        stable(path, bytes)?;
+        path_blob(&mut normalized, path)?;
+    }
+    Ok(normalized)
+}
+
+/// Carry only recovered original factors into the already retained provider's
+/// private tmpfs. This does not expose the destination wallet or select a new
+/// kit, pair, enrollment, writer generation, term or service grant.
+pub(super) fn s18_rebind_inputs(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
+    let paths = s18_rebind_context(driver)?;
+    let factors = s18_inline_rebind_factors(body, &driver.sender.pair.original)?;
+    let root = driver.sender.work.parent().ok_or(Error::Denied)?;
+    l::need(
+        factors[2].as_slice() == l::read(&root.join("original-recovery-kit"), 16384)?.as_slice()
+            && l::read(&root.join("original-kit-binding"), 32)?.as_slice()
+                == p::hash(&factors[2], &Metrics::default()),
+    )?;
+    let inputs = paths[0].parent().ok_or(Error::Denied)?;
+    s26::directory(inputs)?;
+    let directory = pndr_mailbox::private_root(inputs)?;
+    s18_bootstrap_bind(&directory, &directory)?;
+    s18_rebind_stage_with(&paths, &factors, s26::stable)
+}
+
 pub(super) fn i5_recovery_inputs(driver: &Driver) -> Result<Option<[PathBuf; 3]>> {
     if driver.sender.pair.capacity != w::Capacity::DposI5LocalV1 {
         return Ok(None);
+    }
+    if l::current_local_root(&driver.sender.work).is_some_and(|root| l::is_swaps_s18_root(&root)) {
+        let paths = s18_rebind_context(driver)?;
+        let root = driver.sender.work.parent().ok_or(Error::Denied)?;
+        l::need(
+            l::read(&paths[0], 160)?.as_slice() == driver.sender.pair.original
+                && l::read(&paths[1], 234)?.len() == 234
+                && l::read(&paths[2], 16384)?.as_slice()
+                    == l::read(&root.join("original-recovery-kit"), 16384)?.as_slice(),
+        )?;
+        return Ok(Some(paths));
     }
     if let Some(root) = l::current_local_root(&driver.sender.work).filter(|root| {
         l::is_wallet_s01b_root(root)
@@ -998,27 +1119,10 @@ pub(super) fn i5_recovery_inputs(driver: &Driver) -> Result<Option<[PathBuf; 3]>
         own.pair.original == driver.sender.pair.original
             && own.pair.capacity == w::Capacity::DposI5LocalV1,
     )?;
-    let encode = |recipient: &RecipientDelivery| -> Result<Vec<u8>> {
-        let mut out = b"PNDRS17EN\x01".to_vec();
-        l::blob(&mut out, &checked(driver.sender.pair.encode())?)?;
-        l::blob(&mut out, &checked(recipient.pair.encode())?)?;
-        for domain in 0..2 {
-            enrollment(
-                &mut out,
-                &recipient.services[domain].catalog,
-                driver.domains[domain],
-            )?;
-            enrollment(
-                &mut out,
-                &driver.sender.services[domain].catalog,
-                driver.domains[domain],
-            )?;
-        }
-        Ok(out)
-    };
     l::need(
-        encode(own)?.as_slice() == l::read(&inputs.join("enrollment"), 16384)?.as_slice()
-            && encode(&driver.recipient)?.as_slice()
+        i5_recovery_enrollment(driver, own)?.as_slice()
+            == l::read(&inputs.join("enrollment"), 16384)?.as_slice()
+            && i5_recovery_enrollment(driver, &driver.recipient)?.as_slice()
                 == l::read(&root.join(label).join("enrollment"), 16384)?.as_slice(),
     )?;
     Ok(Some([
@@ -3231,6 +3335,101 @@ fn run_at_selected(raw: &[u8], swaps_s18: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn s18_inline_rebind_request(original: &[u8], backend: &[u8], recovery: &[u8]) -> Vec<u8> {
+        let mut body = b"PNDRW09REBIND\x01".to_vec();
+        for bytes in [original, backend, recovery] {
+            l::blob(&mut body, bytes).unwrap();
+        }
+        body
+    }
+
+    #[test]
+    fn swaps_s18_rebind_selects_only_original_bob_provider_inputs() {
+        let root = Path::new(l::PRIVATE_SWAPS_S18_ROOTS[0]);
+        let paths = s18_rebind_paths(root, &root.join("q/send"), &root.join("q/recv")).unwrap();
+        assert_eq!(
+            paths,
+            [
+                root.join("q/restore-inputs/original"),
+                root.join("q/restore-inputs/software-backend"),
+                root.join("q/restore-inputs/service-recovery"),
+            ]
+        );
+        for (sender, recipient) in [
+            (root.join("p/send"), root.join("p/recv")),
+            (root.join("r/send"), root.join("r/recv")),
+            (root.join("q/send"), root.join("p/recv")),
+            (root.join("q/send"), root.join("restored/bob/recv")),
+        ] {
+            assert!(s18_rebind_paths(root, &sender, &recipient).is_err());
+        }
+        let foreign = Path::new(l::PRIVATE_SWAPS_S09_ROOTS[0]);
+        assert!(
+            s18_rebind_paths(foreign, &foreign.join("q/send"), &foreign.join("q/recv")).is_err()
+        );
+        assert!(s18_rebind_paths(root, &foreign.join("q/send"), &root.join("q/recv")).is_err());
+    }
+
+    #[test]
+    fn swaps_s18_rebind_decodes_only_three_bounded_inline_original_factors() {
+        let original = [7; 160];
+        let backend = [8; 234];
+        let recovery = b"inert original kit DATA; normal rebind authenticates it";
+        let body = s18_inline_rebind_request(&original, &backend, recovery);
+        let factors = s18_inline_rebind_factors(&body, &original).unwrap();
+        assert_eq!(factors[0].as_slice(), original);
+        assert_eq!(factors[1].as_slice(), backend);
+        assert_eq!(factors[2].as_slice(), recovery);
+        for malformed in [
+            s18_inline_rebind_request(&[6; 160], &backend, recovery),
+            s18_inline_rebind_request(&original[..159], &backend, recovery),
+            s18_inline_rebind_request(&original, &backend[..233], recovery),
+            s18_inline_rebind_request(&original, &backend, &[]),
+            s18_inline_rebind_request(&original, &backend, &vec![9; 16385]),
+            [body.clone(), vec![0]].concat(),
+            body[..body.len() - 1].to_vec(),
+            body[b"PNDRW09REBIND\x01".len()..].to_vec(),
+        ] {
+            assert!(s18_inline_rebind_factors(&malformed, &original).is_err());
+        }
+    }
+
+    #[test]
+    fn swaps_s18_rebind_staging_keeps_exact_paths_bytes_and_stable_collision() {
+        use std::collections::BTreeMap;
+        let root = Path::new(l::PRIVATE_SWAPS_S18_ROOTS[0]);
+        let paths = s18_rebind_paths(root, &root.join("q/send"), &root.join("q/recv")).unwrap();
+        let original = [7; 160];
+        let body = s18_inline_rebind_request(&original, &[8; 234], b"original kit");
+        let factors = s18_inline_rebind_factors(&body, &original).unwrap();
+        // Exercise the adapter's existing stable-file boundary without naming
+        // a retained run on disk. The production callback is s26::stable.
+        let mut retained = BTreeMap::<PathBuf, Vec<u8>>::new();
+        let mut stage = |factors: &[Zeroizing<Vec<u8>>; 3]| {
+            s18_rebind_stage_with(&paths, factors, |path, bytes| {
+                let prior = retained
+                    .entry(path.to_owned())
+                    .or_insert_with(|| bytes.to_vec());
+                l::need(prior.as_slice() == bytes)
+            })
+        };
+        let normalized = stage(&factors).unwrap();
+        assert_eq!(stage(&factors).unwrap(), normalized);
+        let mut request = l::Cursor::new(&normalized);
+        for path in &paths {
+            assert_eq!(request.path().unwrap(), *path);
+        }
+        request.end().unwrap();
+        let changed_body = s18_inline_rebind_request(&original, &[9; 234], b"original kit");
+        let changed = s18_inline_rebind_factors(&changed_body, &original).unwrap();
+        assert!(stage(&changed).is_err());
+        drop(stage);
+        assert_eq!(retained.len(), 3);
+        for (path, bytes) in paths.iter().zip(&factors) {
+            assert_eq!(retained[path].as_slice(), bytes.as_slice());
+        }
+    }
 
     struct S18BootstrapScratch(PathBuf);
     impl S18BootstrapScratch {

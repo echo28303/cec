@@ -127,7 +127,7 @@ def actual_view(execution, files, core_pid):
         channels = []
         view = capture = None
         try:
-            for relative in ('q/c.sock', 'q/sa/m.sock', 'q/sb/m.sock'):
+            for relative in isolation.PUBLIC_SOCKETS:
                 target = root / relative
                 isolation.directory(target.parent)
                 channel = socket.socket(socket.AF_UNIX)

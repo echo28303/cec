@@ -592,5 +592,38 @@ class FundedPrimaryResume(unittest.TestCase):
             self.assertEqual(current['actual_height'], 10)
 
 
+class RetainedProviderArtifact(unittest.TestCase):
+    def test_server_artifact_requires_original_context_and_actual_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory)
+            root = source / 'run'; root.mkdir()
+            runtime = dict(coordinator=dict(path='/original/server', sha256_hex='11' * 32))
+            parent = dict(source=dict(cargo_locks={'Cargo.lock': 'original-lock'}))
+            (root / 'runtime.json').write_text(json.dumps(runtime))
+            (root / 'controller-parent.json').write_text(json.dumps(parent))
+            files = {}
+            for name in controller.PROVIDER_SOURCE:
+                path = source / name; path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('unchanged compiled source')
+                files[name] = dict(sha256=controller.sha(path))
+            build = dict(roles=dict(provider_daemon=dict(sha256='22' * 32)), provenance=dict(
+                parent_sha256=controller.sha(root / 'controller-parent.json'),
+                original_runtime_sha256=controller.sha(root / 'runtime.json'),
+                original_coordinator=runtime['coordinator'], cargo_locks=parent['source']['cargo_locks'],
+                source_files=files))
+            store = SimpleNamespace(object=lambda digest: Path('/frozen/server'))
+            with patch.object(controller, 'C', source), patch.object(controller, 'ROOT', root), \
+                    patch.object(controller.base, 'validated_build_selection', return_value=('build', build)):
+                _, pin = controller.provider_artifact(store, 'build')
+                self.assertEqual(pin, dict(path='/frozen/server', sha256_hex='22' * 32))
+                build['provenance']['original_coordinator'] = dict(path='/replacement')
+                with self.assertRaisesRegex(RuntimeError, 'EXACT_RETAINED_PROVIDER_CONTEXT'):
+                    controller.provider_artifact(store, 'build')
+                build['provenance']['original_coordinator'] = runtime['coordinator']
+                next(iter(files.values()))['sha256'] = '00' * 32
+                with self.assertRaisesRegex(RuntimeError, 'PROVIDER_ACTUAL_COMPILATION_SOURCE'):
+                    controller.provider_artifact(store, 'build')
+
+
 if __name__ == '__main__':
     unittest.main()

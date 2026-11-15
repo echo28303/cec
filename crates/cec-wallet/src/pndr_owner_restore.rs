@@ -3953,6 +3953,28 @@ fn shared_restore_phase(destination: &Path) -> Result<(bool, bool)> {
 /// This classifies local DATA only. The checked original engine and exact
 /// signed device decision are independently required by the restore route.
 fn shared_prearchive_resume(destination: &Path, engine_genesis: &Path) -> Result<bool> {
+    Ok(shared_prearchive_phase(
+        destination,
+        engine_genesis,
+        is_recovered_master_destination(destination),
+    )?
+    .is_some())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SharedPrearchivePhase {
+    BeforeHistory,
+    EmptyHistory,
+}
+
+// Scope is selected only by the exact recovered-master destination predicate.
+// The owning caller has already authenticated the original protected pending
+// operation; these filesystem facts only choose its interrupted phase.
+fn shared_prearchive_phase(
+    destination: &Path,
+    engine_genesis: &Path,
+    recovered_master: bool,
+) -> Result<Option<SharedPrearchivePhase>> {
     crate::pndr_owner_setup::private_directory(destination)?;
     let names = fs::read_dir(destination)
         .map_err(|_| WalletError::Io)?
@@ -3967,21 +3989,24 @@ fn shared_prearchive_resume(destination: &Path, engine_genesis: &Path) -> Result
     .into_iter()
     .map(std::ffi::OsString::from)
     .collect::<BTreeSet<_>>();
-    if is_recovered_master_destination(destination) {
+    let before_history =
+        recovered_master && !names.contains(&std::ffi::OsString::from("history-cache"));
+    if before_history {
+        expected.remove(&std::ffi::OsString::from("history-cache"));
+    }
+    if recovered_master {
         expected.insert("recovered-owner-pending".into());
         expected.insert("recovered-owner-pending.authority-lock".into());
-        if names.contains(&std::ffi::OsString::from("reconstruction")) {
+        if !before_history && names.contains(&std::ffi::OsString::from("reconstruction")) {
             expected.insert("reconstruction".into());
         }
     }
     // A later attached owner is not a prearchive candidate. Classify the exact
     // top-level shape before checking the marker-only reconstruction contents.
     if names != expected {
-        return Ok(false);
+        return Ok(None);
     }
-    if is_recovered_master_destination(destination)
-        && names.contains(&std::ffi::OsString::from("reconstruction"))
-    {
+    if recovered_master && names.contains(&std::ffi::OsString::from("reconstruction")) {
         let reconstruction = destination.join("reconstruction");
         crate::pndr_owner_setup::private_directory(&reconstruction)?;
         let entries = fs::read_dir(&reconstruction)
@@ -3999,23 +4024,29 @@ fn shared_prearchive_resume(destination: &Path, engine_genesis: &Path) -> Result
     if guarded(cec_abci::local_custody::read_marker(destination))?.is_none() {
         return Err(WalletError::RecoveryGuarded);
     }
-    let history = destination.join("history-cache");
-    crate::pndr_owner_setup::private_directory(&history)?;
-    if fs::read_dir(&history)
-        .map_err(|_| WalletError::Io)?
-        .next()
-        .transpose()
-        .map_err(|_| WalletError::Io)?
-        .is_some()
-    {
-        return Err(WalletError::RecoveryGuarded);
+    if !before_history {
+        let history = destination.join("history-cache");
+        crate::pndr_owner_setup::private_directory(&history)?;
+        if fs::read_dir(&history)
+            .map_err(|_| WalletError::Io)?
+            .next()
+            .transpose()
+            .map_err(|_| WalletError::Io)?
+            .is_some()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
     }
     let retained = read_physical(&destination.join("engine-genesis.json"), 32 * 1024 * 1024)?;
     let selected = read(engine_genesis, 32 * 1024 * 1024)?;
     if retained.as_slice() != selected.as_slice() {
         return Err(WalletError::Network);
     }
-    Ok(true)
+    Ok(Some(if before_history {
+        SharedPrearchivePhase::BeforeHistory
+    } else {
+        SharedPrearchivePhase::EmptyHistory
+    }))
 }
 
 fn retained_restore_guard(destination: &Path) -> Result<bool> {
@@ -4458,9 +4489,17 @@ fn restore_mode_with_shared_completion(
     let protected_b06_prearchive = protected_b06
         && resume_existing
         && protected_b06_prearchive_resume(&request.destination, &request.engine_genesis)?;
-    let shared_prearchive = (shared || recovered_master || protected_b06)
-        && resume_existing
-        && shared_prearchive_resume(&request.destination, &request.engine_genesis)?;
+    let shared_prearchive_phase =
+        if (shared || recovered_master || protected_b06) && resume_existing {
+            shared_prearchive_phase(
+                &request.destination,
+                &request.engine_genesis,
+                recovered_master,
+            )?
+        } else {
+            None
+        };
+    let shared_prearchive = shared_prearchive_phase.is_some();
     let resume_pre_history =
         resume_existing && protected.is_none() && pre_history_resume(&request.destination)?;
     let resume_empty_archive = resume_existing
@@ -4944,7 +4983,12 @@ fn restore_mode_with_shared_completion(
         && !stop_after_fence
         && protected_completed_restore(&request.destination)?;
     let blocks = request.destination.join("history-cache");
-    if resume_writer
+    if shared_prearchive_phase == Some(SharedPrearchivePhase::BeforeHistory) {
+        // The exact pending operation stopped before the original cache create.
+        // Preserve its retained engine and create only the still-absent cache;
+        // directory creation refuses an intervening or substituted entry.
+        restore_stage("HISTORY_CACHE_CREATE", directory(&blocks))?;
+    } else if resume_writer
         || resume_imported_guarded
         || resume_empty_archive
         || resume_pre_archive_observer
@@ -6320,6 +6364,67 @@ mod tests {
         let extra = prepare(scratch.path(), "extra");
         write_physical(&extra.join("writer-context"), &[1; 40]).unwrap();
         assert!(!shared_prearchive_resume(&extra, &engine).unwrap());
+
+        // Exercise the recovered-master phase classifier on a disposable
+        // physical destination. This is phase DATA, not restore authority:
+        // production derives the scope from its exact destination, and the
+        // owning pending record is authenticated before this classifier.
+        let early = prepare(scratch.path(), "recovered-before-history");
+        fs::remove_dir(early.join("history-cache")).unwrap();
+        let records = crate::protected_records::SelectedRecordKey::from_persisted(
+            [1; 32], [9; 32], [3; 32], [4; 32], &early,
+        )
+        .unwrap();
+        crate::private_authority_store::accept_protected(
+            &early.join("recovered-owner-pending"),
+            b"original pending operation",
+            4096,
+            &records,
+            |_| Ok(()),
+        )
+        .unwrap();
+        let original_engine = fs::read(early.join("engine-genesis.json")).unwrap();
+        let original_pending = fs::read(early.join("recovered-owner-pending")).unwrap();
+        assert_eq!(
+            shared_prearchive_phase(&early, &engine, true).unwrap(),
+            Some(SharedPrearchivePhase::BeforeHistory)
+        );
+        assert!(!early.join("history-cache").exists());
+        // A foreign/ordinary destination cannot acquire the recovered scope.
+        assert!(!is_recovered_master_destination(&early));
+        assert!(!shared_prearchive_resume(&early, &engine).unwrap());
+        fs::write(early.join("engine-genesis.json"), b"changed engine").unwrap();
+        assert!(shared_prearchive_phase(&early, &engine, true).is_err());
+        fs::write(early.join("engine-genesis.json"), &original_engine).unwrap();
+        write_physical(&early.join("writer-context"), &[1; 40]).unwrap();
+        assert!(
+            shared_prearchive_phase(&early, &engine, true)
+                .unwrap()
+                .is_none()
+        );
+        fs::remove_file(early.join("writer-context")).unwrap();
+        directory_physical(&early.join("reconstruction")).unwrap();
+        assert!(
+            shared_prearchive_phase(&early, &engine, true)
+                .unwrap()
+                .is_none()
+        );
+        fs::remove_dir(early.join("reconstruction")).unwrap();
+        directory_physical(&early.join("history-cache")).unwrap();
+        assert_eq!(
+            shared_prearchive_phase(&early, &engine, true).unwrap(),
+            Some(SharedPrearchivePhase::EmptyHistory)
+        );
+        write_physical(&early.join("history-cache/block-1.json"), b"history").unwrap();
+        assert!(shared_prearchive_phase(&early, &engine, true).is_err());
+        assert_eq!(
+            fs::read(early.join("engine-genesis.json")).unwrap(),
+            original_engine
+        );
+        assert_eq!(
+            fs::read(early.join("recovered-owner-pending")).unwrap(),
+            original_pending
+        );
     }
 
     #[test]

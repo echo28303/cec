@@ -32,6 +32,12 @@ PRIMARY_MESSAGE = 'I authorize 5 more attempts and a new deadline if needed.'
 PRIMARY_RETENTION_REPORT_BYTES = 64 * 1024 * 1024
 PREVIOUS_RECOVERY_AUTHORIZATION_SHA256 = '99ae1bb2614a5079368c178441abff0df43670f0bb6e32ad66058e3dcc334791'
 RECOVERY_AUTHORIZATION_SHA256 = 'bde0caf90256d5a8de73d412a436c65b9ba8f30fe24c0034e308bb019db94b10'
+ADDITIONAL_RECOVERY_AUTHORIZATION_SHA256 = 'bd9f087c4f2ba9966fef858633c3fb49a2b84b495b62cc6b991a8df87443c314'
+STOPPED_RECOVERY_CUT_SHA256 = '3779a68f306fc4ef4ddee078968ed9322f3216e2c3ef316672c74c9a7398fe45'
+INACTIVE_RESTORE_CUT_SHA256 = '8034a387f47e690d1f92eb6f11266603ae015e465d13bc82cf80932144ccd154'
+REBIND_RESTORE_CUT_SHA256 = 'c857cf8a7e0bc99a68c6e0f3408702d08287cec9eeac7192f56b9da8bddf98e4'
+PREARCHIVE_RESTORE_CUT_SHA256 = '6db0d23a045e35d036c3d46bd0fe227f65960d6c9aa95087d378b73507802571'
+PRIMARY_OPERATIONAL_AUTHORIZATION_SHA256 = '9447e519bb3be6426d7a6125a21ad6b46b6e91e24409fbd7bce51dcdadb01a0c'
 RECOVERY_SCOPE_CORRECTION = ('Original P2-A04 requires actual stale-writer refusal. The existing bounded '
     'negative authenticates original protected custody only after real FENCE; it cannot open a financial '
     'wallet/actor, dispatch an operation, or change source control metadata. Restoration and all financial '
@@ -146,11 +152,100 @@ def _primary_selection(root, path, digest):
     return path
 
 
+def _additional_recovery_authorization(root, primary, prefix, window_sha256):
+    directory = root.parent / 'fresh-attempts'
+    path = directory / 'primary-0004.json'
+    _need(_sha(path) == ADDITIONAL_RECOVERY_AUTHORIZATION_SHA256,
+          'ADDITIONAL_RECOVERY_AUTHORIZATION_SHA256')
+    grant = _read(path)
+    previous = _original_recovery_authorization(root)
+    _need(grant['schema'] == 'cec-swaps-s18-additional-recovery-authorization-v1'
+          and grant['authority_message'] == 'I authorize 5 more attempts.'
+          and grant['root'] == str(root) and grant['allowed_stage'] == 'captured-inactive-recovery'
+          and all(type(grant[name]) is int and grant[name] == expected for name, expected in
+                  (('first_sequence', 6), ('additional_attempts', 5), ('maximum_combined_attempts', 10)))
+          and grant['deadline_renewed'] is False
+          and grant['original_authorization_sha256'] == PRIMARY_ORIGINAL_AUTHORIZATION_SHA256
+          and grant['primary_authorization_sha256'] == PRIMARY_AUTHORIZATION_SHA256
+          and grant['previous_recovery_authorization_sha256'] == RECOVERY_AUTHORIZATION_SHA256
+          and grant['original_parent_sha256'] == previous['original_parent_sha256']
+              == primary['original_parent_sha256']
+          and grant['window_sha256'] == previous['window_sha256'] == window_sha256
+          and set(prefix) == {f'use-{n:04}.json' for n in range(1, 6)}
+          and grant['used_prefix'] == prefix
+          and all(grant[name] == previous[name] == primary[name] for name in
+                  ('native_fund_transaction', 'bitcoin_fund_transaction'))
+          and all(grant[name] == previous[name] for name in
+                  ('retained_files_sha256', 'restored_master_inventory', 'original_owner_offline_sha256',
+                   'recovery_view_prepared_sha256', 'constraints'))
+          and grant['initial_cleanup'] == 'cleanup-primary-05.json'
+          and grant['initial_cleanup_sha256'] == _sha(root / 'cleanup-primary-05.json')
+          and grant['initial_service_retention'] == dict(sequence=5, report='retained-services-5.json',
+              sha256=_primary_sha(root / 'retained-services-5.json')),
+          'ADDITIONAL_RECOVERY_ORIGINAL_CONTEXT')
+    fifth = _read(directory / 'use-0005.json')
+    _need(fifth.get('stage') == 'captured-inactive-recovery'
+          and fifth.get('recovery_authorization_sha256') == RECOVERY_AUTHORIZATION_SHA256,
+          'ADDITIONAL_RECOVERY_ORIGINAL_FIFTH_USE')
+    return grant
+
+
+def _primary_operational_authorization(root):
+    path = root / 'primary-continuations/authorization-window-0002.json'
+    _need(_sha(path) == PRIMARY_OPERATIONAL_AUTHORIZATION_SHA256, 'PRIMARY_OPERATIONAL_AUTHORIZATION_SHA256')
+    value = _read(path)
+    prefix = {f'use-{n:04}.json': _sha(root.parent / 'fresh-attempts' / f'use-{n:04}.json')
+              for n in range(1, 8)}
+    _need(value['schema'] == 'cec-swaps-s18-primary-operational-reset-authorization-v1'
+          and value['root'] == str(root)
+          and value['authority_answer'] == 'Start a new operational window'
+          and value['authority_question'] == ('The original window now has less time left than the required '
+              '4h50 full-tail reserve. May I start a new eight-hour operational window for the remaining '
+              'three attempts, retaining the 30-minute cleanup reserve and all original payments, terms, '
+              'fees and service limits?')
+          and value['attempt_authorization_sha256'] == ADDITIONAL_RECOVERY_AUTHORIZATION_SHA256
+          and value['parent_sha256'] == _sha(root / 'controller-parent.json')
+          and value['previous_window_sha256'] == _sha(root.parent / 'fresh-attempts/window-0001.json')
+          and value['used_prefix'] == prefix
+          and all(type(value[k]) is int and value[k] == n for k, n in
+                  (('first_sequence', 8), ('maximum_combined_attempts', 10), ('remaining_attempts', 3),
+                   ('budget_seconds', 28800), ('cleanup_reserve_seconds', 1800)))
+          and all(value[k] is True for k in ('native_clock_origin_unchanged', 'no_new_funds_or_credentials',
+                  'original_grants_and_parent_unchanged', 'terms_fees_service_limits_unchanged'))
+          and value['supersedes_only'] == 'no_deadline_reset_for_operational_stop',
+          'PRIMARY_OPERATIONAL_AUTHORIZATION_CONTEXT')
+    return value
+
+
+def primary_operational_window(root):
+    """Read the one approved primary window; absence never starts its clock."""
+    root = _root(root)
+    path = root / 'primary-continuations/window-0002.json'
+    if not os.path.lexists(path):
+        return None
+    approval = _primary_operational_authorization(root)
+    value = _read(path)
+    _window_limits(value)
+    _need(value['schema'] == 'cec-swaps-s18-operational-window-v1'
+          and value['root'] == str(root) and value['parent_sha256'] == approval['parent_sha256']
+          and value['authorization_sha256'] == PRIMARY_OPERATIONAL_AUTHORIZATION_SHA256
+          and value['boot_id'] == Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+          and type(value['first_sequence']) is int and value['first_sequence'] == 8
+          and type(value['maximum_continuations']) is int and value['maximum_continuations'] == 10
+          and _digest(value['first_selection_sha256']), 'PRIMARY_OPERATIONAL_WINDOW_CONTEXT')
+    return dict(path=str(path), sha256=_sha(path), window=value)
+
+
 def primary_context(root, admission=True):
-    """Same funded r2 only; five combined invocations share their original cut.
+    """Bind the next or consumed primary use without starting a window."""
+    return _primary_context(root, admission)
+
+
+def _primary_context(root, admission=True, check_cutoff=True):
+    """Same funded r2 only; consumed invocations share their original cut.
 
     Admission selects the next unused ordinal. Read-only binding returns the
-    current consumed ordinal, including five, and its preceding stopped cut.
+    current consumed ordinal, including ten, and its preceding stopped cut.
     The entry controller owns the retained financial-context and stage checks.
     """
     root = _root(root)
@@ -200,17 +295,25 @@ def primary_context(root, admission=True):
                    'budget_seconds', 'cleanup_reserve_seconds')),
           'PRIMARY_ORIGINAL_WINDOW_CONTEXT')
     paths = sorted(directory.glob('use-*.json'))
-    _need(1 <= len(paths) <= 5 and [p.name for p in paths]
+    _need(1 <= len(paths) <= 10 and [p.name for p in paths]
           == [f'use-{n:04}.json' for n in range(1, len(paths) + 1)], 'PRIMARY_CONTIGUOUS_USES')
+    sequence = len(paths) + int(admission)
+    operational = primary_operational_window(root) if sequence >= 8 else None
     _need(_sha(paths[0]) == grant['first_use_sha256'], 'PRIMARY_FIRST_USE_PIN')
     rows = []
     for ordinal, path in enumerate(paths, 1):
         value = _read(path)
         _need(value['ordinal'] == ordinal and type(value['ordinal']) is int
               and value['root'] == str(root) and value['window_sha256'] == window_sha256
-              and type(value['admitted_monotonic_ns']) is int
-              and start <= value['admitted_monotonic_ns'] < work,
+              and type(value['admitted_monotonic_ns']) is int,
               'PRIMARY_BOUND_USE')
+        if ordinal >= 8:
+            _need(operational is not None, 'PRIMARY_MISSING_OPERATIONAL_WINDOW')
+            _need(value.get('operational_window_sha256') == operational['sha256'],
+                  'PRIMARY_CONSUMED_OPERATIONAL_WINDOW')
+        limits = operational['window'] if ordinal >= 8 else window
+        _need(limits['started_monotonic_ns'] <= value['admitted_monotonic_ns']
+              < limits['work_deadline_monotonic_ns'], 'PRIMARY_BOUND_USE')
         if ordinal == 1:
             _need(value['schema'] == 'cec-swaps-s18-fresh-attempt-use-v1'
                   and value['authorization_sha256'] == PRIMARY_ORIGINAL_AUTHORIZATION_SHA256,
@@ -221,9 +324,31 @@ def primary_context(root, admission=True):
                   and value['original_authorization_sha256'] == PRIMARY_ORIGINAL_AUTHORIZATION_SHA256,
                   'PRIMARY_USE_CONTEXT')
             _primary_selection(root, value['selection'], value['selection_sha256'])
+            if ordinal >= 6:
+                _need(value.get('stage') == 'captured-inactive-recovery'
+                      and value.get('recovery_authorization_sha256') == ADDITIONAL_RECOVERY_AUTHORIZATION_SHA256,
+                      'ADDITIONAL_RECOVERY_USE_CONTEXT')
+            if ordinal == 7:
+                _need(value.get('stopped_recovery_cut_sha256') == STOPPED_RECOVERY_CUT_SHA256,
+                      'STOPPED_RECOVERY_CONSUMED_CUT')
+            if ordinal == 8:
+                _need(value.get('stopped_recovery_cut_sha256') == INACTIVE_RESTORE_CUT_SHA256,
+                      'INACTIVE_RESTORE_CONSUMED_CUT')
+            if ordinal == 9:
+                _need(value.get('stopped_recovery_cut_sha256') == REBIND_RESTORE_CUT_SHA256,
+                      'REBIND_RESTORE_CONSUMED_CUT')
+            if ordinal == 10:
+                _need(value.get('stopped_recovery_cut_sha256') == PREARCHIVE_RESTORE_CUT_SHA256,
+                      'PREARCHIVE_RESTORE_CONSUMED_CUT')
         rows.append(value)
-    sequence = len(paths) + int(admission)
-    _need(sequence <= 5 and (not admission or start <= time.monotonic_ns() < work),
+    prefix = {path.name: _sha(path) for path in paths}
+    additional = (_additional_recovery_authorization(root, grant,
+        {path.name: prefix[path.name] for path in paths[:5]}, window_sha256)
+        if sequence > 5 and (directory / 'primary-0004.json').exists() else None)
+    maximum = 10 if additional is not None else 5
+    limits = operational['window'] if operational is not None else window
+    _need(sequence <= maximum and (not admission or not check_cutoff
+          or limits['started_monotonic_ns'] <= time.monotonic_ns() < limits['work_deadline_monotonic_ns']),
           'PRIMARY_ORIGINAL_WORK_CUTOFF_OR_LIMIT')
     previous_cleanup = 'cleanup.json' if sequence <= 2 else f'cleanup-primary-{sequence - 1:02}.json'
     cleanup_path = root / previous_cleanup
@@ -238,14 +363,22 @@ def primary_context(root, admission=True):
                   for row in cleanup['owned_children']), 'PRIMARY_PREVIOUS_SIGNERS_STOPPED')
     source = 0 if sequence <= 2 else sequence - 1
     report = 'retained-services.json' if source == 0 else f'retained-services-{source}.json'
-    _need(cleanup['retained_services'] == report, 'PRIMARY_IMMEDIATE_RETENTION_CUT')
-    return dict(sequence=sequence, used_count=len(paths),
-        used_prefix={path.name: _sha(path) for path in paths},
+    result = dict(sequence=sequence, used_count=len(paths),
+        used_prefix=prefix, maximum_combined_attempts=maximum,
         authorization_sha256=PRIMARY_AUTHORIZATION_SHA256,
         original_authorization_sha256=PRIMARY_ORIGINAL_AUTHORIZATION_SHA256,
         authorization=grant, window=window, window_sha256=window_sha256,
+        additional_recovery_authorization=additional,
         previous_cleanup=previous_cleanup, previous_cleanup_sha256=cleanup_sha256,
-        service_retention=dict(sequence=source, report=report, sha256=_primary_sha(root / report)))
+        operational_window=operational)
+    if sequence == 8:
+        cut, _ = _inactive_restore_cut(root, result, cleanup)
+        result['stopped_recovery_cut'] = cut
+        result['service_retention'] = _read(Path(cut['path']))['service_retention']
+    else:
+        _need(cleanup['retained_services'] == report, 'PRIMARY_IMMEDIATE_RETENTION_CUT')
+        result['service_retention'] = dict(sequence=source, report=report, sha256=_primary_sha(root / report))
+    return result
 
 
 def _primary_relative(root, name):
@@ -279,17 +412,7 @@ def _primary_master_metadata(path):
         size=info.st_size, mtime_ns=info.st_mtime_ns, ctime_ns=info.st_ctime_ns)
 
 
-def recovery_context(root, admission=True):
-    """Exact final invocation reuses captured/inactive destination DATA only.
-
-    Admission checks the stopped master by lstat, never by opening its records.
-    Current native APIs still own authentication, Catalog authority and FENCE.
-    Post-activation read-only inspection intentionally permits master changes.
-    """
-    root = _root(root)
-    context = primary_context(root, admission=admission)
-    _need(context['sequence'] == 5 and context['used_count'] == (4 if admission else 5),
-          'RECOVERY_ONLY_FINAL_COMBINED_USE')
+def _original_recovery_authorization(root):
     previous_path = root.parent / 'fresh-attempts/primary-0002.json'
     _need(_sha(previous_path) == PREVIOUS_RECOVERY_AUTHORIZATION_SHA256,
           'RECOVERY_PREVIOUS_AUTHORIZATION_SHA256')
@@ -307,25 +430,260 @@ def recovery_context(root, admission=True):
           and {k: v for k, v in grant.items() if k not in changed_fields}
               == {k: v for k, v in previous.items() if k not in changed_fields},
           'RECOVERY_SCOPE_CORRECTION_CONTEXT')
+    return grant
+
+
+def _stopped_recovery_cut(root, context, grant):
+    path = root.parent / 'fresh-attempts/recovery-cut-0006.json'
+    _need(_sha(path) == STOPPED_RECOVERY_CUT_SHA256, 'STOPPED_RECOVERY_CUT_SHA256')
+    cut = _read(path)
+    prefix = {f'use-{n:04}.json': context['used_prefix'][f'use-{n:04}.json'] for n in range(1, 7)}
+    _need(cut['schema'] == 'cec-swaps-s18-stopped-recovery-cut-v1'
+          and cut['root'] == str(root) and context['sequence'] == 7
+          and all(type(cut[name]) is int and cut[name] == expected for name, expected in
+                  (('completed_sequence', 6), ('next_sequence', 7), ('maximum_combined_attempts', 10)))
+          and cut['authorization_sha256'] == ADDITIONAL_RECOVERY_AUTHORIZATION_SHA256
+          and cut['parent_sha256'] == grant['original_parent_sha256']
+          and cut['window_sha256'] == context['window_sha256']
+          and cut['used_prefix'] == prefix
+          and cut['previous_cleanup'] == context['previous_cleanup'] == 'cleanup-primary-06.json'
+          and cut['previous_cleanup_sha256'] == context['previous_cleanup_sha256']
+          and cut['service_retention'] == context['service_retention']
+          and cut['service_retention']['sequence'] == 6
+          and cut['deadline_renewed'] is False and cut['financial_claims_started'] is False
+          and cut['native_fence_outcome'] == 'OWNING_API_MUST_RECONCILE'
+          and cut['native_restore_operation'] == 'PRESERVE_ORIGINAL_PENDING_AND_CUSTODY'
+          and cut['observed_failure'] == 'COORDINATOR_OWN_RECEIVE_ENROLLMENT/WALLET_IO_ERROR'
+          and all(cut[name] == grant[name] for name in
+                  ('native_fund_transaction', 'bitcoin_fund_transaction', 'constraints',
+                   'retained_files_sha256')), 'STOPPED_RECOVERY_ORIGINAL_CONTEXT')
+    inventory = cut['destination_inventory']
+    expected = set(grant['restored_master_inventory']) | {'restored/bob', 'restored/bob/custody-v1',
+        'restored/bob/engine-genesis.json', 'restored/bob/recovered-owner-pending',
+        'restored/bob/recovered-owner-pending.authority-lock'}
+    _need(type(inventory) is dict and len(inventory) == 27 and set(inventory) == expected,
+          'STOPPED_RECOVERY_EXACT_DESTINATIONS')
+    return dict(path=str(path), sha256=STOPPED_RECOVERY_CUT_SHA256), inventory
+
+
+def _inactive_restore_cut(root, context, cleanup):
+    path = root.parent / 'fresh-attempts/recovery-cut-0007.json'
+    _need(_sha(path) == INACTIVE_RESTORE_CUT_SHA256, 'INACTIVE_RESTORE_CUT_SHA256')
+    cut = _read(path)
+    grant = context['additional_recovery_authorization']
+    retention = dict(sequence=6, report='retained-services-6.json',
+                     sha256=_primary_sha(root / 'retained-services-6.json'))
+    previous, inventory = _stopped_recovery_cut(root, dict(context, sequence=7,
+        previous_cleanup='cleanup-primary-06.json',
+        previous_cleanup_sha256=_sha(root / 'cleanup-primary-06.json'), service_retention=retention), grant)
+    used = _read(root.parent / 'fresh-attempts/use-0007.json')
+    selection = _primary_selection(root, used['selection'], used['selection_sha256'])
+    selected = _read(selection)
+    _need(cut['schema'] == 'cec-swaps-s18-inactive-restore-cut-v1'
+          and cut['root'] == str(root) and context['sequence'] == 8
+          and all(type(cut[k]) is int and cut[k] == n for k, n in
+                  (('completed_sequence', 7), ('next_sequence', 8), ('maximum_combined_attempts', 10)))
+          and cut['authorization_sha256'] == ADDITIONAL_RECOVERY_AUTHORIZATION_SHA256
+          and cut['parent_sha256'] == grant['original_parent_sha256']
+          and cut['window_sha256'] == context['window_sha256']
+          and cut['used_prefix'] == {f'use-{n:04}.json': context['used_prefix'][f'use-{n:04}.json']
+                                    for n in range(1, 8)}
+          and cut['previous_cleanup'] == context['previous_cleanup'] == 'cleanup-primary-07.json'
+          and cut['previous_cleanup_sha256'] == context['previous_cleanup_sha256']
+          and cleanup.get('service_state_active') is False and 'retained_services' not in cleanup
+          and all(row['label'] in ('s18-restore-retained-services', 's18-public-history')
+                  for row in cleanup['owned_children'])
+          and cut['service_state_active'] is False
+          and cut['previous_stopped_cut'] == previous
+          and cut['failed_selection'] == dict(path=str(selection), sha256=used['selection_sha256'])
+          and selected['schema'] == 'cec-swaps-s18-recovery-continuation-v1'
+          and selected['root'] == str(root) and type(selected['sequence']) is int and selected['sequence'] == 7
+          and selected['stage'] == 'captured-inactive-recovery'
+          and selected['stopped_recovery_cut'] == previous
+          and selected['service_retention'] == cut['service_retention'] == retention
+          and cut['destination_inventory'] == inventory
+          and cut['deadline_renewed'] is False and cut['financial_claims_started'] is False
+          and cut['native_fence_outcome'] == 'OWNING_API_MUST_RECONCILE'
+          and cut['native_restore_operation'] == 'PRESERVE_ORIGINAL_PENDING_AND_CUSTODY'
+          and cut['observed_failure'] == 'CURRENT_PROFILE/Run::load before phase dispatch'
+          and all(cut[k] == grant[k] for k in ('native_fund_transaction', 'bitcoin_fund_transaction',
+                  'constraints', 'retained_files_sha256')), 'INACTIVE_RESTORE_EXACT_CONTEXT')
+    return dict(path=str(path), sha256=INACTIVE_RESTORE_CUT_SHA256), inventory
+
+
+def _rebind_restore_cut(root, context, grant):
+    path = root.parent / 'fresh-attempts/recovery-cut-0008.json'
+    previous_path = root.parent / 'fresh-attempts/recovery-cut-0007.json'
+    _need(_sha(path) == REBIND_RESTORE_CUT_SHA256
+          and _sha(previous_path) == INACTIVE_RESTORE_CUT_SHA256, 'REBIND_RESTORE_CUT_SHA256')
+    cut, previous = _read(path), _read(previous_path)
+    inventory, original_inventory = cut['destination_inventory'], previous['destination_inventory']
+    expected = set(grant['restored_master_inventory']) | {'restored/bob', 'restored/bob/custody-v1',
+        'restored/bob/engine-genesis.json', 'restored/bob/recovered-owner-pending',
+        'restored/bob/recovered-owner-pending.authority-lock'}
+    _need(type(inventory) is dict and type(original_inventory) is dict
+          and len(inventory) == 27 and set(inventory) == set(original_inventory) == expected
+          and cut['directory_metadata_delta'] == ['restored/bob']
+          and {name for name in inventory if inventory[name] != original_inventory[name]} == {'restored/bob'}
+          and {k: v for k, v in inventory['restored/bob'].items() if k not in ('mtime_ns', 'ctime_ns')}
+              == {k: v for k, v in original_inventory['restored/bob'].items() if k not in ('mtime_ns', 'ctime_ns')}
+          and all(type(inventory['restored/bob'][k]) is int
+                  and inventory['restored/bob'][k] >= original_inventory['restored/bob'][k]
+                  for k in ('mtime_ns', 'ctime_ns')), 'REBIND_RESTORE_EXACT_DESTINATIONS')
+    used = _read(root.parent / 'fresh-attempts/use-0008.json')
+    selection = _primary_selection(root, used['selection'], used['selection_sha256'])
+    selected = _read(selection)
+    operational = context['operational_window']
+    cleanup = _read(root / context['previous_cleanup'])
+    _need(cut['schema'] == 'cec-swaps-s18-rebind-restore-cut-v1'
+          and cut['root'] == str(root) and context['sequence'] == 9
+          and all(type(cut[k]) is int and cut[k] == n for k, n in
+                  (('completed_sequence', 8), ('next_sequence', 9), ('maximum_combined_attempts', 10)))
+          and cut['authorization_sha256'] == ADDITIONAL_RECOVERY_AUTHORIZATION_SHA256
+          and cut['parent_sha256'] == grant['original_parent_sha256']
+          and cut['window_sha256'] == context['window_sha256']
+          and operational is not None
+          and cut['operational_window_sha256'] == used['operational_window_sha256'] == operational['sha256']
+          and cut['used_prefix'] == {f'use-{n:04}.json': context['used_prefix'][f'use-{n:04}.json']
+                                    for n in range(1, 9)}
+          and cut['previous_cleanup'] == context['previous_cleanup'] == 'cleanup-primary-08.json'
+          and cut['previous_cleanup_sha256'] == context['previous_cleanup_sha256']
+          and cleanup.get('service_state_active') is True
+          and cut['service_retention'] == context['service_retention']
+          and cut['service_retention']['sequence'] == 8
+          and cut['previous_recovery_cut'] == dict(path=str(previous_path), sha256=INACTIVE_RESTORE_CUT_SHA256)
+          and cut['failed_selection'] == dict(path=str(selection), sha256=used['selection_sha256'])
+          and selected['schema'] == 'cec-swaps-s18-recovery-continuation-v1'
+          and selected['root'] == str(root) and type(selected['sequence']) is int and selected['sequence'] == 8
+          and selected['stage'] == 'captured-inactive-recovery'
+          and selected['stopped_recovery_cut'] == cut['previous_recovery_cut']
+          and selected['service_retention'] == previous['service_retention']
+          and cut['deadline_renewed'] is False and cut['financial_claims_started'] is False
+          and cut['native_fence_outcome'] == 'OWNING_API_MUST_RECONCILE'
+          and cut['native_restore_operation'] == 'PRESERVE_ORIGINAL_PENDING_AND_CUSTODY'
+          and cut['observed_failure'] == 'COORDINATOR_REBIND/RECOVERY_NOT_AUTHORIZED_OR_GUARDED'
+          and all(cut[k] == grant[k] for k in ('native_fund_transaction', 'bitcoin_fund_transaction',
+                  'constraints', 'retained_files_sha256')), 'REBIND_RESTORE_EXACT_CONTEXT')
+    _primary_operational_selection(root, selected, used['selection_sha256'], operational)
+    return dict(path=str(path), sha256=REBIND_RESTORE_CUT_SHA256), inventory
+
+
+def _prearchive_restore_cut(root, context, grant):
+    path = root.parent / 'fresh-attempts/recovery-cut-0009.json'
+    previous_path = root.parent / 'fresh-attempts/recovery-cut-0008.json'
+    _need(_sha(path) == PREARCHIVE_RESTORE_CUT_SHA256
+          and _sha(previous_path) == REBIND_RESTORE_CUT_SHA256, 'PREARCHIVE_RESTORE_CUT_SHA256')
+    cut, previous = _read(path), _read(previous_path)
+    inventory, old = cut['destination_inventory'], previous['destination_inventory']
+    added = ['restored/bob/history-cache', 'restored/bob/reconstruction',
+             'restored/bob/reconstruction/custody-v1']
+    expected_old = set(grant['restored_master_inventory']) | {'restored/bob', 'restored/bob/custody-v1',
+        'restored/bob/engine-genesis.json', 'restored/bob/recovered-owner-pending',
+        'restored/bob/recovered-owner-pending.authority-lock'}
+    _need(type(inventory) is dict and type(old) is dict and len(old) == 27 and set(old) == expected_old
+          and len(inventory) == 30 and set(inventory) == set(old) | set(added)
+          and cut['new_prearchive_paths'] == added and cut['directory_metadata_delta'] == ['restored/bob']
+          and {name for name in old if inventory[name] != old[name]} == {'restored/bob'}
+          and {k: v for k, v in inventory['restored/bob'].items() if k not in ('mtime_ns', 'ctime_ns', 'nlink')}
+              == {k: v for k, v in old['restored/bob'].items() if k not in ('mtime_ns', 'ctime_ns', 'nlink')}
+          and type(inventory['restored/bob']['nlink']) is int
+          and inventory['restored/bob']['nlink'] == old['restored/bob']['nlink'] + 2
+          and all(type(inventory['restored/bob'][k]) is int and inventory['restored/bob'][k] >= old['restored/bob'][k]
+                  for k in ('mtime_ns', 'ctime_ns'))
+          and all(inventory[name]['kind'] == kind and inventory[name]['mode'] == mode
+                  and inventory[name]['nlink'] == links for name, kind, mode, links in
+                  ((added[0], 'directory', 0o700, 2), (added[1], 'directory', 0o700, 2),
+                   (added[2], 'file', 0o600, 1))), 'PREARCHIVE_RESTORE_EXACT_DESTINATIONS')
+    used = _read(root.parent / 'fresh-attempts/use-0009.json')
+    selection = _primary_selection(root, used['selection'], used['selection_sha256'])
+    selected = _read(selection)
+    operational = context['operational_window']
+    cleanup = _read(root / context['previous_cleanup'])
+    _need(cut['schema'] == 'cec-swaps-s18-prearchive-restore-cut-v1'
+          and cut['root'] == str(root) and context['sequence'] == 10
+          and all(type(cut[k]) is int and cut[k] == n for k, n in
+                  (('completed_sequence', 9), ('next_sequence', 10), ('maximum_combined_attempts', 10)))
+          and cut['authorization_sha256'] == ADDITIONAL_RECOVERY_AUTHORIZATION_SHA256
+          and cut['parent_sha256'] == grant['original_parent_sha256']
+          and cut['window_sha256'] == context['window_sha256'] and operational is not None
+          and cut['operational_window_sha256'] == used['operational_window_sha256'] == operational['sha256']
+          and cut['used_prefix'] == {f'use-{n:04}.json': context['used_prefix'][f'use-{n:04}.json']
+                                    for n in range(1, 10)}
+          and cut['previous_cleanup'] == context['previous_cleanup'] == 'cleanup-primary-09.json'
+          and cut['previous_cleanup_sha256'] == context['previous_cleanup_sha256']
+          and cleanup.get('service_state_active') is True
+          and cut['service_retention'] == context['service_retention']
+          and cut['service_retention']['sequence'] == 9
+          and cut['previous_recovery_cut'] == dict(path=str(previous_path), sha256=REBIND_RESTORE_CUT_SHA256)
+          and cut['failed_selection'] == dict(path=str(selection), sha256=used['selection_sha256'])
+          and selected['schema'] == 'cec-swaps-s18-recovery-continuation-v1'
+          and selected['root'] == str(root) and type(selected['sequence']) is int and selected['sequence'] == 9
+          and selected['stage'] == 'captured-inactive-recovery'
+          and selected['stopped_recovery_cut'] == cut['previous_recovery_cut']
+          and selected['service_retention'] == previous['service_retention']
+          and cut['deadline_renewed'] is False and cut['financial_claims_started'] is False
+          and cut['native_fence_outcome'] == 'OWNING_API_MUST_RECONCILE'
+          and cut['native_restore_operation'] == 'PRESERVE_ORIGINAL_PENDING_AND_CUSTODY'
+          and cut['observed_failure'] == 'ARCHIVE_SELECTED_RECOVERY/RECOVERY_NOT_AUTHORIZED_OR_GUARDED before archive worker'
+          and all(cut[k] == grant[k] for k in ('native_fund_transaction', 'bitcoin_fund_transaction',
+                  'constraints', 'retained_files_sha256')), 'PREARCHIVE_RESTORE_EXACT_CONTEXT')
+    _primary_operational_selection(root, selected, used['selection_sha256'], operational)
+    return dict(path=str(path), sha256=PREARCHIVE_RESTORE_CUT_SHA256), inventory
+
+
+def recovery_context(root, admission=True):
+    return _recovery_context(root, admission)
+
+
+def recovery_selection_context(root):
+    """Permit prospective selection eight under its approved unstarted window."""
+    root = _root(root)
+    if (len(list((root.parent / 'fresh-attempts').glob('use-*.json'))) == 7
+            and not os.path.lexists(root / 'primary-continuations/window-0002.json')):
+        context = _recovery_context(root, admission=True, check_cutoff=False)
+        _need(context['sequence'] == 8 and context['used_count'] == 7
+              and context['operational_window'] is None, 'PRIMARY_OPERATIONAL_PROSPECTIVE_EIGHT')
+        _primary_operational_authorization(root)
+        return context
+    return recovery_context(root)
+
+
+def _recovery_context(root, admission=True, check_cutoff=True):
+    """Captured/inactive destination DATA, under the exact consumed grant.
+
+    Admission checks the original stopped master by lstat on every attempt;
+    changed destination progress refuses without an owning current-state guard.
+    Post-activation read-only inspection intentionally permits master changes.
+    """
+    root = _root(root)
+    context = _primary_context(root, admission=admission, check_cutoff=check_cutoff)
+    sequence = context['sequence']
+    _need(5 <= sequence <= context['maximum_combined_attempts']
+          and context['used_count'] == sequence - int(admission), 'RECOVERY_ONLY_FINAL_COMBINED_USE')
+    additional = context['additional_recovery_authorization']
+    grant = additional if sequence >= 6 else _original_recovery_authorization(root)
+    authorization_digest = (ADDITIONAL_RECOVERY_AUTHORIZATION_SHA256
+                            if sequence >= 6 else RECOVERY_AUTHORIZATION_SHA256)
     original = context['authorization']
-    prefix = {f'use-{n:04}.json': context['used_prefix'][f'use-{n:04}.json'] for n in range(1, 5)}
-    _need(grant['schema'] == 'cec-swaps-s18-captured-recovery-authorization-v1'
-          and grant['root'] == str(root) and grant['authority_message'] == PRIMARY_MESSAGE
-          and grant['allowed_stage'] == 'captured-inactive-recovery'
-          and all(type(grant[name]) is int and grant[name] == 5 for name in
-                  ('first_sequence', 'last_sequence', 'maximum_combined_attempts'))
-          and grant['original_authorization_sha256'] == PRIMARY_ORIGINAL_AUTHORIZATION_SHA256
-          and grant['primary_authorization_sha256'] == PRIMARY_AUTHORIZATION_SHA256
-          and grant['original_parent_sha256'] == original['original_parent_sha256']
-          and grant['window_sha256'] == context['window_sha256']
-          and grant['used_prefix'] == prefix
-          and grant['previous_cleanup'] == context['previous_cleanup'] == 'cleanup-primary-04.json'
-          and grant['previous_cleanup_sha256'] == context['previous_cleanup_sha256']
-          and grant['service_retention'] == context['service_retention']
-          and grant['service_retention']['sequence'] == 4
-          and all(grant[name] == original[name] and _digest(grant[name]) for name in
-                  ('native_fund_transaction', 'bitcoin_fund_transaction')),
-          'RECOVERY_EXACT_ORIGINAL_CONTEXT')
+    if sequence == 5:
+        prefix = {f'use-{n:04}.json': context['used_prefix'][f'use-{n:04}.json'] for n in range(1, 5)}
+        _need(grant['schema'] == 'cec-swaps-s18-captured-recovery-authorization-v1'
+              and grant['root'] == str(root) and grant['authority_message'] == PRIMARY_MESSAGE
+              and grant['allowed_stage'] == 'captured-inactive-recovery'
+              and all(type(grant[name]) is int and grant[name] == 5 for name in
+                      ('first_sequence', 'last_sequence', 'maximum_combined_attempts'))
+              and grant['original_authorization_sha256'] == PRIMARY_ORIGINAL_AUTHORIZATION_SHA256
+              and grant['primary_authorization_sha256'] == PRIMARY_AUTHORIZATION_SHA256
+              and grant['original_parent_sha256'] == original['original_parent_sha256']
+              and grant['window_sha256'] == context['window_sha256']
+              and grant['used_prefix'] == prefix
+              and grant['previous_cleanup'] == context['previous_cleanup'] == 'cleanup-primary-04.json'
+              and grant['previous_cleanup_sha256'] == context['previous_cleanup_sha256']
+              and grant['service_retention'] == context['service_retention']
+              and grant['service_retention']['sequence'] == 4
+              and all(grant[name] == original[name] and _digest(grant[name]) for name in
+                      ('native_fund_transaction', 'bitcoin_fund_transaction')),
+              'RECOVERY_EXACT_ORIGINAL_CONTEXT')
     expected_constraints = ('no_catalog_recover_redispatch', 'no_credential_replacement',
         'no_deadline_reset', 'no_fund_redispatch', 'no_history_reset', 'no_recapture', 'no_reimport',
         'no_source_bob_financial_actor_open', 'bounded_stale_source_refusal_only_after_real_fence',
@@ -340,21 +698,83 @@ def recovery_context(root, admission=True):
           and retained['recovery-view/prepared.json'] == grant['recovery_view_prepared_sha256']
           and type(inventory) is dict and len(inventory) == 22
           and 'restored/master' in inventory, 'RECOVERY_COMPLETE_RETAINED_SELECTION')
+    stopped = None
+    if sequence == 7:
+        stopped, inventory = _stopped_recovery_cut(root, context, grant)
+    elif sequence == 8:
+        stopped = context['stopped_recovery_cut']
+        inventory = _read(Path(stopped['path']))['destination_inventory']
+    elif sequence == 9:
+        stopped, inventory = _rebind_restore_cut(root, context, grant)
+    elif sequence == 10:
+        stopped, inventory = _prearchive_restore_cut(root, context, grant)
     if admission:
         for name, digest in retained.items():
             _need(_primary_sha(_primary_relative(root, name)) == digest, 'RECOVERY_RETAINED_SHA256')
         for name, metadata in inventory.items():
             selected = _primary_relative(root, name)
-            _need(selected == root / 'restored/master'
-                  or selected.is_relative_to(root / 'restored/master'), 'RECOVERY_MASTER_PATH')
+            _need(any(selected == root / name or selected.is_relative_to(root / name)
+                      for name in (('restored/master', 'restored/bob') if stopped else ('restored/master',))),
+                  'RECOVERY_MASTER_PATH')
             _need(_primary_master_metadata(selected) == metadata, 'RECOVERY_STOPPED_MASTER_METADATA')
     else:
-        used = _read(root.parent / 'fresh-attempts/use-0005.json')
+        used = _read(root.parent / 'fresh-attempts' / f'use-{sequence:04}.json')
         _need(used.get('stage') == 'captured-inactive-recovery'
-              and used.get('recovery_authorization_sha256') == RECOVERY_AUTHORIZATION_SHA256,
+              and used.get('recovery_authorization_sha256') == authorization_digest,
               'RECOVERY_CONSUMED_USE_BINDING')
-    return dict(context, recovery_authorization=grant,
-                recovery_authorization_sha256=RECOVERY_AUTHORIZATION_SHA256)
+    result = dict(context, recovery_authorization=grant,
+                  recovery_authorization_sha256=authorization_digest)
+    if stopped:
+        result['stopped_recovery_cut'] = stopped
+    return result
+
+
+def _primary_operational_selection(root, selected, selection_sha, operational):
+    _need(selected.get('operational_window') == str(root / 'primary-continuations/window-0002.json')
+          and selected.get('operational_authorization') == str(root / 'primary-continuations/authorization-window-0002.json')
+          and selected.get('operational_authorization_sha256') == PRIMARY_OPERATIONAL_AUTHORIZATION_SHA256
+          and type(selected.get('reset_operational_window')) is bool,
+          'PRIMARY_OPERATIONAL_SELECTION')
+    if selected['reset_operational_window']:
+        _need(type(selected.get('sequence')) is int and selected['sequence'] == 8
+              and 'operational_window_sha256' not in selected
+              and (operational is None or operational['window']['first_selection_sha256'] == selection_sha),
+              'PRIMARY_OPERATIONAL_FIRST_SELECTION')
+    else:
+        _need(operational is not None
+              and selected.get('operational_window_sha256') == operational['sha256'],
+              'PRIMARY_OPERATIONAL_SELECTED_SHA256')
+
+
+def activate_operational_window(root, selection_path, selection_sha):
+    """Start the approved primary window once, after immutable selection eight."""
+    root = _root(root)
+    selection_path = _primary_selection(root, selection_path, selection_sha)
+    selected = _read(selection_path)
+    context = _recovery_context(root, admission=True, check_cutoff=False)
+    _need(context['sequence'] == 8 and context['used_count'] == 7
+          and selected.get('schema') == 'cec-swaps-s18-recovery-continuation-v1'
+          and selected.get('root') == str(root) and type(selected.get('sequence')) is int
+          and selected['sequence'] == 8 and selected.get('stage') == 'captured-inactive-recovery'
+          and selected.get('recovery_authorization_sha256') == ADDITIONAL_RECOVERY_AUTHORIZATION_SHA256
+          and selected.get('stopped_recovery_cut') == context['stopped_recovery_cut'],
+          'PRIMARY_OPERATIONAL_ACTIVATION_SELECTION')
+    _primary_operational_authorization(root)
+    operational = context['operational_window']
+    _primary_operational_selection(root, selected, selection_sha, operational)
+    if operational is None:
+        _need(selected['reset_operational_window'] is True, 'PRIMARY_OPERATIONAL_ACTIVATION_RESET')
+        started = time.monotonic_ns()
+        value = dict(schema='cec-swaps-s18-operational-window-v1', root=str(root),
+            parent_sha256=context['authorization']['original_parent_sha256'],
+            authorization_sha256=PRIMARY_OPERATIONAL_AUTHORIZATION_SHA256,
+            boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(), first_sequence=8,
+            maximum_continuations=10, started_monotonic_ns=started,
+            started_unix_seconds=int(time.time()), deadline_monotonic_ns=started + BUDGET_NS,
+            work_deadline_monotonic_ns=started + BUDGET_NS - CLEANUP_NS,
+            budget_seconds=28800, cleanup_reserve_seconds=1800, first_selection_sha256=selection_sha)
+        _write(root / 'primary-continuations/window-0002.json', value)
+    return primary_operational_window(root)
 
 
 def primary_admit(root, selected_path, selection_sha):
@@ -366,17 +786,28 @@ def primary_admit(root, selected_path, selection_sha):
     context = recovery_context(root) if recovery else primary_context(root)
     fields = {}
     if recovery:
-        _need(selected.get('sequence') == 5 and type(selected.get('sequence')) is int
+        _need(selected.get('sequence') == context['sequence'] and type(selected.get('sequence')) is int
               and selected.get('root') == str(root)
               and selected.get('stage') == 'captured-inactive-recovery'
-              and selected.get('recovery_authorization_sha256') == RECOVERY_AUTHORIZATION_SHA256,
+              and selected.get('recovery_authorization_sha256') == context['recovery_authorization_sha256'],
               'RECOVERY_SELECTION_BINDING')
         fields = dict(stage='captured-inactive-recovery',
-                      recovery_authorization_sha256=RECOVERY_AUTHORIZATION_SHA256)
+                      recovery_authorization_sha256=context['recovery_authorization_sha256'])
+        if context['sequence'] in (7, 8, 9, 10):
+            _need(selected.get('stopped_recovery_cut') == context['stopped_recovery_cut'],
+                  'STOPPED_RECOVERY_SELECTION_CUT')
+            fields['stopped_recovery_cut_sha256'] = context['stopped_recovery_cut']['sha256']
+    _need(recovery or context['sequence'] <= 5, 'ADDITIONAL_RECOVERY_SELECTION_ONLY')
     sequence = context['sequence']
     admitted = time.monotonic_ns()
-    _need(context['window']['started_monotonic_ns'] <= admitted
-          < context['window']['work_deadline_monotonic_ns'], 'PRIMARY_ORIGINAL_WORK_CUTOFF_OR_LIMIT')
+    operational = context['operational_window']
+    if sequence >= 8:
+        _need(operational is not None, 'PRIMARY_MISSING_OPERATIONAL_WINDOW')
+        _primary_operational_selection(root, selected, selection_sha, operational)
+        fields['operational_window_sha256'] = operational['sha256']
+    limits = operational['window'] if operational is not None else context['window']
+    _need(limits['started_monotonic_ns'] <= admitted
+          < limits['work_deadline_monotonic_ns'], 'PRIMARY_ORIGINAL_WORK_CUTOFF_OR_LIMIT')
     _write(root.parent / 'fresh-attempts' / f'use-{sequence:04}.json', dict(
         schema='cec-swaps-s18-same-funded-primary-use-v1', ordinal=sequence, root=str(root),
         primary_authorization_sha256=PRIMARY_AUTHORIZATION_SHA256,

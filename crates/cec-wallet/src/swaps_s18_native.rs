@@ -21,7 +21,23 @@ fn canonical_digest(value: &Value) -> bool {
     })
 }
 
-fn checked_window_path(root: &Path, path: &Path) -> Check<u64> {
+const PRIMARY_WINDOW_AUTHORIZATION_SHA256: &str =
+    "9447e519bb3be6426d7a6125a21ad6b46b6e91e24409fbd7bce51dcdadb01a0c";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowPath {
+    Renewal(u64),
+    PrimaryReset,
+}
+
+fn checked_window_path(root: &Path, path: &Path) -> Check<WindowPath> {
+    if path.as_os_str()
+        == root
+            .join("primary-continuations/window-0002.json")
+            .as_os_str()
+    {
+        return Ok(WindowPath::PrimaryReset);
+    }
     (2..=4)
         .find(|ordinal| {
             path.as_os_str()
@@ -29,7 +45,54 @@ fn checked_window_path(root: &Path, path: &Path) -> Check<u64> {
                     .join(format!("continuations/window-{ordinal:04}.json"))
                     .as_os_str()
         })
+        .map(WindowPath::Renewal)
         .ok_or_else(|| "S18_WINDOW_EXACT_PATH".into())
+}
+
+fn checked_window_family(path: WindowPath, window: &Value) -> Check {
+    need(
+        match path {
+            WindowPath::PrimaryReset => {
+                window["first_sequence"] == 8 && window["maximum_continuations"] == 10
+            }
+            WindowPath::Renewal(2) => {
+                window["first_sequence"] == 6 && window["maximum_continuations"] == 10
+            }
+            WindowPath::Renewal(3 | 4) => window["maximum_continuations"] == 20,
+            _ => false,
+        },
+        "S18_WINDOW_PATH_FAMILY",
+    )
+}
+
+fn checked_primary_window_authorization(
+    authorization: &Value,
+    parent_sha256: &str,
+    start: u64,
+) -> Check {
+    need(
+        authorization["schema"] == "cec-swaps-s18-primary-operational-reset-authorization-v1"
+            && authorization["root"] == cec_core::pndr_swaps_s18_binding::RUN_ROOT
+            && authorization["parent_sha256"] == parent_sha256
+            && authorization["attempt_authorization_sha256"]
+                == "bd9f087c4f2ba9966fef858633c3fb49a2b84b495b62cc6b991a8df87443c314"
+            && authorization["first_sequence"] == 8
+            && authorization["maximum_combined_attempts"] == 10
+            && authorization["remaining_attempts"] == 3
+            && authorization["budget_seconds"] == 28800
+            && authorization["cleanup_reserve_seconds"] == 1800
+            && authorization["authority_answer"] == "Start a new operational window"
+            && authorization["supersedes_only"] == "no_deadline_reset_for_operational_stop"
+            && authorization["native_clock_origin_unchanged"] == true
+            && authorization["no_new_funds_or_credentials"] == true
+            && authorization["original_grants_and_parent_unchanged"] == true
+            && authorization["terms_fees_service_limits_unchanged"] == true
+            && canonical_digest(&authorization["previous_window_sha256"])
+            && authorization["recorded_monotonic_ns"]
+                .as_u64()
+                .is_some_and(|recorded| recorded > 0 && recorded <= start),
+        "S18_PRIMARY_WINDOW_AUTHORIZATION_CONTEXT",
+    )
 }
 
 pub(super) fn checked_window_bounds(
@@ -73,7 +136,8 @@ pub(super) fn checked_window_bounds(
             && window["root"] == cec_core::pndr_swaps_s18_binding::RUN_ROOT
             && window["parent_sha256"] == parent_sha256
             && window["boot_id"] == boot
-            && ((window["first_sequence"] == 6 && window["maximum_continuations"] == 10)
+            && (((window["first_sequence"] == 6 || window["first_sequence"] == 8)
+                && window["maximum_continuations"] == 10)
                 || (window["first_sequence"]
                     .as_u64()
                     .is_some_and(|first| (11..=20).contains(&first))
@@ -130,11 +194,19 @@ pub(super) fn operational_window(root: &Path) -> Check<OperationalWindow> {
         "S18_WINDOW_ORIGINAL_CONTEXT",
     )?;
     let explicit_path = std::env::var_os("CEC_SWAPS_S18_WINDOW_PATH");
+    need(
+        explicit_path.is_some()
+            || !root
+                .join("primary-continuations/window-0002.json")
+                .try_exists()
+                .map_err(|_| "S18_WINDOW_STATE")?,
+        "S18_PRIMARY_WINDOW_EXPLICIT_PATH_REQUIRED",
+    )?;
     let path = explicit_path
         .as_ref()
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join("continuations/window-0002.json"));
-    let ordinal = checked_window_path(root, &path)?;
+    let selected_path = checked_window_path(root, &path)?;
     let pin = std::env::var_os("CEC_SWAPS_S18_WINDOW_SHA256");
     if explicit_path.is_none()
         && pin.is_none()
@@ -163,17 +235,13 @@ pub(super) fn operational_window(root: &Path) -> Check<OperationalWindow> {
     let (selected_start, selected_work, selected_end) =
         checked_window_bounds(&window, &parent_sha256, boot.trim())?;
     need(selected_start >= start, "S18_WINDOW_AFTER_ORIGINAL_START")?;
-    let reset = ordinal > 2;
-    need(
-        if reset {
-            window["maximum_continuations"] == 20
-        } else {
-            window["first_sequence"] == 6 && window["maximum_continuations"] == 10
-        },
-        "S18_WINDOW_PATH_FAMILY",
-    )?;
+    let primary = selected_path == WindowPath::PrimaryReset;
+    let reset = matches!(selected_path, WindowPath::Renewal(3 | 4));
+    checked_window_family(selected_path, &window)?;
     let raw = read(
-        &root.join(if reset {
+        &root.join(if primary {
+            "primary-continuations/authorization-window-0002.json"
+        } else if reset {
             "continuations/authorization-0003.json"
         } else {
             "continuations/authorization-0002.json"
@@ -184,29 +252,39 @@ pub(super) fn operational_window(root: &Path) -> Check<OperationalWindow> {
         hex::encode(Sha256::digest(&raw)) == window["authorization_sha256"],
         "S18_WINDOW_AUTHORIZATION_SHA256",
     )?;
+    if primary {
+        need(
+            hex::encode(Sha256::digest(&raw)) == PRIMARY_WINDOW_AUTHORIZATION_SHA256,
+            "S18_PRIMARY_WINDOW_AUTHORIZATION_PIN",
+        )?;
+    }
     let authorization = ck(
         cec_core::cj::parse_unique(&raw, 65536),
         "S18_WINDOW_AUTHORIZATION",
     )?;
-    need(
-        authorization["schema"]
-            == (if reset {
-                "cec-swaps-s18-owner-renewal-v2"
-            } else {
-                "cec-swaps-s18-owner-renewal-v1"
-            })
-            && authorization["root"] == cec_core::pndr_swaps_s18_binding::RUN_ROOT
-            && authorization["parent_sha256"] == parent_sha256
-            && authorization["first_sequence"] == (if reset { 11 } else { 6 })
-            && authorization["maximum_continuations"] == (if reset { 20 } else { 10 })
-            && authorization["additional_continuations"] == (if reset { 10 } else { 5 })
-            && (!reset
-                || (authorization["additional_deadline_resets"] == 2
-                    && authorization["maximum_operational_window_sequence"] == 4))
-            && authorization["budget_seconds"] == 28800
-            && authorization["cleanup_reserve_seconds"] == 1800,
-        "S18_WINDOW_AUTHORIZATION_CONTEXT",
-    )?;
+    if primary {
+        checked_primary_window_authorization(&authorization, &parent_sha256, selected_start)?;
+    } else {
+        need(
+            authorization["schema"]
+                == (if reset {
+                    "cec-swaps-s18-owner-renewal-v2"
+                } else {
+                    "cec-swaps-s18-owner-renewal-v1"
+                })
+                && authorization["root"] == cec_core::pndr_swaps_s18_binding::RUN_ROOT
+                && authorization["parent_sha256"] == parent_sha256
+                && authorization["first_sequence"] == (if reset { 11 } else { 6 })
+                && authorization["maximum_continuations"] == (if reset { 20 } else { 10 })
+                && authorization["additional_continuations"] == (if reset { 10 } else { 5 })
+                && (!reset
+                    || (authorization["additional_deadline_resets"] == 2
+                        && authorization["maximum_operational_window_sequence"] == 4))
+                && authorization["budget_seconds"] == 28800
+                && authorization["cleanup_reserve_seconds"] == 1800,
+            "S18_WINDOW_AUTHORIZATION_CONTEXT",
+        )?;
+    }
     Ok(OperationalWindow {
         parent,
         parent_sha256,
@@ -532,8 +610,9 @@ fn operational_window_families_keep_exact_paths_and_bounds() {
                 &root.join(format!("continuations/window-{ordinal:04}.json"))
             )
             .unwrap(),
-            ordinal
+            WindowPath::Renewal(ordinal)
         );
+        checked_window_family(WindowPath::Renewal(ordinal), &window).unwrap();
         assert_eq!(
             checked_window_bounds(&window, &digest, "boot").unwrap(),
             (
@@ -543,7 +622,47 @@ fn operational_window_families_keep_exact_paths_and_bounds() {
             )
         );
     }
-    for (first, maximum) in [(6, 20), (10, 20), (11, 10), (21, 20)] {
+    let mut primary = base.clone();
+    primary["first_sequence"] = json!(8);
+    let primary_path = root.join("primary-continuations/window-0002.json");
+    assert_eq!(
+        checked_window_path(root, &primary_path).unwrap(),
+        WindowPath::PrimaryReset
+    );
+    checked_window_bounds(&primary, &digest, "boot").unwrap();
+    checked_window_family(WindowPath::PrimaryReset, &primary).unwrap();
+    assert!(checked_window_family(WindowPath::Renewal(2), &primary).is_err());
+    assert!(checked_window_family(WindowPath::Renewal(3), &primary).is_err());
+    assert!(checked_window_family(WindowPath::PrimaryReset, &base).is_err());
+    let authorization = json!({
+        "schema":"cec-swaps-s18-primary-operational-reset-authorization-v1",
+        "root":root,"parent_sha256":digest,
+        "attempt_authorization_sha256":"bd9f087c4f2ba9966fef858633c3fb49a2b84b495b62cc6b991a8df87443c314",
+        "first_sequence":8,"maximum_combined_attempts":10,"remaining_attempts":3,
+        "budget_seconds":28800,"cleanup_reserve_seconds":1800,
+        "authority_answer":"Start a new operational window",
+        "supersedes_only":"no_deadline_reset_for_operational_stop",
+        "native_clock_origin_unchanged":true,"no_new_funds_or_credentials":true,
+        "original_grants_and_parent_unchanged":true,"terms_fees_service_limits_unchanged":true,
+        "previous_window_sha256":"cd".repeat(32),"recorded_monotonic_ns":1});
+    checked_primary_window_authorization(&authorization, &digest, start).unwrap();
+    assert!(checked_primary_window_authorization(&authorization, &"00".repeat(32), start).is_err());
+    for (field, value) in [
+        ("attempt_authorization_sha256", json!("00".repeat(32))),
+        ("first_sequence", json!(9)),
+        ("maximum_combined_attempts", json!(11)),
+        ("remaining_attempts", json!(4)),
+        ("recorded_monotonic_ns", json!(start + 1)),
+        ("native_clock_origin_unchanged", json!(false)),
+        ("no_new_funds_or_credentials", json!(false)),
+        ("original_grants_and_parent_unchanged", json!(false)),
+        ("terms_fees_service_limits_unchanged", json!(false)),
+    ] {
+        let mut changed = authorization.clone();
+        changed[field] = value;
+        assert!(checked_primary_window_authorization(&changed, &digest, start).is_err());
+    }
+    for (first, maximum) in [(6, 20), (8, 20), (10, 20), (11, 10), (21, 20)] {
         let mut window = base.clone();
         window["first_sequence"] = json!(first);
         window["maximum_continuations"] = json!(maximum);
@@ -565,6 +684,11 @@ fn operational_window_families_keep_exact_paths_and_bounds() {
         root.join("continuations/window-0001.json"),
         root.join("continuations/window-0005.json"),
         root.join("continuations/./window-0003.json"),
+        root.join("primary-continuations/window-0001.json"),
+        root.join("primary-continuations/window-0003.json"),
+        root.join("primary-continuations/./window-0002.json"),
+        root.with_file_name("r1")
+            .join("primary-continuations/window-0002.json"),
         root.with_file_name("r1")
             .join("continuations/window-0003.json"),
     ] {

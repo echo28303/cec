@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import importlib.util
 import fcntl
 import os
 from pathlib import Path
@@ -20,8 +21,13 @@ PUBLIC_FILES = ('runtime.json', 'controller-parent.json', 'original-owner-offlin
     'native/manifest.json', 'native/engine-genesis.json', 'native/pndr-local-authorization.json',
     'native/profile/initialization-trust.json', 'native/profile/nam-parameters.bin',
     'native/profile/nam-verifier.bin', 'native/profile/Cargo.lock',
-    'q/enrollment', 'q/original-recovery-kit', 'q/sa/config', 'q/sb/config',
+    # Enrolled provider bootstrap and bounded discovery READ descriptors;
+    # original financial custody, provider keys and databases stay excluded.
+    'q/enrollment', 'q/original-recovery-kit', 'q/own-receive-enrollment',
+    'q/own-receive-original', 'q/sender-original',
+    'q/sa/config', 'q/sb/config', 'q/ra/config', 'q/rb/config',
     'core/data/bitcoin.conf', 'core/data/regtest/.cookie')
+PUBLIC_SOCKETS = ('q/c.sock', 'q/sa/m.sock', 'q/sb/m.sock', 'q/ra/m.sock', 'q/rb/m.sock')
 WRITABLE = ('restored', 'recovery-checks', 'resident-1', 'receipt-exports',
             'recovery-results', 'recovery-inputs/native-check')
 ROOT_RESULTS = ('package-import.json', 'inactive-native-import.json',
@@ -29,6 +35,7 @@ ROOT_RESULTS = ('package-import.json', 'inactive-native-import.json',
 CORE_FDS = ('CEC_SWAPS_S18_CORE_CMDLINE_FD', 'CEC_SWAPS_S18_CORE_STAT_FD',
             'CEC_SWAPS_S18_CORE_EXE_FD')
 OUTER_CAPS = (1 << 21) | (1 << 8)  # Namespace-local SYS_ADMIN and SETPCAP.
+PRIMARY_WINDOW_AUTHORIZATION_SHA256 = '9447e519bb3be6426d7a6125a21ad6b46b6e91e24409fbd7bce51dcdadb01a0c'
 
 
 def need(value, code):
@@ -92,7 +99,7 @@ def selected_view_directory(root, continuation_selection=None):
     selection = continuation_selection
     need(root == ROOT and type(selection) is dict
          and selection.get('schema') == 'cec-swaps-s18-recovery-continuation-v1'
-         and type(selection.get('sequence')) is int and selection['sequence'] == 5
+         and type(selection.get('sequence')) is int and 5 <= selection['sequence'] <= 10
          and selection.get('stage') == 'captured-inactive-recovery'
          and selection.get('root') == str(root), 'S18_VIEW_EXACT_RECOVERY_CONTINUATION')
     # Only public, independently pinned records select the new view. The old
@@ -117,7 +124,40 @@ def selected_view_directory(root, continuation_selection=None):
         if field == 'recovery_view_prepared_sha256':
             need(value.get('public_root') == str(root / 'recovery-view/public-root'),
                  'S18_VIEW_ORIGINAL_PUBLIC_ROOT')
-    return root / 'recovery-view-primary-05'
+    return root / f"recovery-view-primary-{selection['sequence']:02}"
+
+
+def _primary_window_reader(root):
+    spec = importlib.util.spec_from_file_location('s18_view_continuation_window',
+        Path(__file__).with_name('swaps_s18_continuation.py'))
+    renewal = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(renewal)
+    return renewal.primary_operational_window(root)
+
+
+def primary_window_metadata(root, selected):
+    if selected is None or 'operational_window' not in selected:
+        return ()
+    window = root / 'primary-continuations/window-0002.json'
+    authorization = root / 'primary-continuations/authorization-window-0002.json'
+    need(root == ROOT and selected.get('schema') == 'cec-swaps-s18-recovery-continuation-v1'
+         and type(selected.get('sequence')) is int and 8 <= selected['sequence'] <= 10
+         and selected.get('operational_window') == str(window)
+         and selected.get('operational_authorization') == str(authorization)
+         and selected.get('operational_authorization_sha256') == PRIMARY_WINDOW_AUTHORIZATION_SHA256
+         and type(selected.get('reset_operational_window')) is bool,
+         'S18_VIEW_EXACT_PRIMARY_WINDOW_SELECTION')
+    active = _primary_window_reader(root)
+    need(active is not None and Path(active['path']) == window
+         and active['window']['authorization_sha256'] == PRIMARY_WINDOW_AUTHORIZATION_SHA256,
+         'S18_VIEW_ACTIVE_PRIMARY_WINDOW')
+    if selected['reset_operational_window']:
+        need(selected['sequence'] == 8 and 'operational_window_sha256' not in selected,
+             'S18_VIEW_PRIMARY_RESET_WITHOUT_FUTURE_HASH')
+    else:
+        need(selected.get('operational_window_sha256') == active['sha256'],
+             'S18_VIEW_PRIMARY_WINDOW_PIN')
+    return (str(authorization.relative_to(root)), str(window.relative_to(root)))
 
 
 class RecoveryView:
@@ -141,7 +181,10 @@ class RecoveryView:
         self.closed = False
         for relative in PUBLIC_FILES:
             self.add(relative, 'file')
-        if os.environ.get('CEC_SWAPS_S18_WINDOW_SHA256'):
+        primary_metadata = primary_window_metadata(root, continuation_selection)
+        for relative in primary_metadata:
+            self.add(relative, 'file')
+        if not primary_metadata and os.environ.get('CEC_SWAPS_S18_WINDOW_SHA256'):
             window = Path(os.environ.get('CEC_SWAPS_S18_WINDOW_PATH',
                 str(root / 'continuations/window-0002.json')))
             number = next((n for n in (2, 3, 4)
@@ -190,7 +233,7 @@ class RecoveryView:
         need(0 < cipher.stat().st_size <= 65536, 'S18_VIEW_CONTACT_BOUND')
         self.alice_digest = hashlib.sha256(cipher.read_bytes()).hexdigest()
         self.add(f'q/routes/{self.alice_digest}/enrollment', 'file')
-        for relative in ('q/c.sock', 'q/sa/m.sock', 'q/sb/m.sock'):
+        for relative in PUBLIC_SOCKETS:
             self.add(relative, 'socket')
         for relative in WRITABLE:
             directory(root / relative)

@@ -204,7 +204,12 @@ pub(super) fn takeover(driver: &mut Driver) -> Result<Vec<u8>> {
 }
 pub(super) fn rebind(driver: &mut Driver, body: &[u8]) -> Result<Vec<u8>> {
     let normalized;
-    let body = if l::current_local_root(&driver.sender.work).is_some_and(|root| {
+    let body = if l::current_local_root(&driver.sender.work)
+        .is_some_and(|root| l::is_swaps_s18_root(&root))
+    {
+        normalized = current_local::s18_rebind_inputs(driver, body)?;
+        normalized.as_slice()
+    } else if l::current_local_root(&driver.sender.work).is_some_and(|root| {
         l::is_wallet_s01b_root(&root)
             || ((l::is_dpos_b04_root(&root) || l::is_dpos_b06_root(&root))
                 || l::is_wallet_s09_root(&root)

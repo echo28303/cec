@@ -334,6 +334,9 @@ CORRECTABLE_SOURCE = set(CONTROLLER_ROLES.values()) | {
 PRIMARY_SCHEMAS = {'cec-swaps-s18-funded-continuation-v1',
     'cec-swaps-s18-recovery-continuation-v1'}
 HOST_SOURCE = {'crates/cec-wallet/src/pndr_recovery.rs',
+    'crates/cec-abci/src/cli.rs',
+    'crates/cec-wallet/src/pndr_owner_restore.rs',
+    'crates/cec-wallet/src/pndr_sender_restore.rs',
     'crates/cec-wallet/src/swaps_s18_master.rs',
     'crates/cec-wallet/src/swaps_s18_recovery.rs', 'crates/cec-wallet/src/swap_recovery.rs',
     'crates/cec-wallet/src/pndr_owner_backend.rs', 'crates/cec-wallet/src/pndr_owner_runtime.rs',
@@ -346,6 +349,29 @@ HOST_SOURCE = {'crates/cec-wallet/src/pndr_recovery.rs',
     'crates/cec-wallet/src/swaps_s18_retention.rs', 'crates/cec-wallet/src/nam_payments_native.rs'}
 DISCOVERY_SOURCE = {'crates/cec-core/src/pndr_s28_grant.rs',
     'experiments/pndr-mailbox/src/bin/s17_coordinator/delivery.rs'}
+PROVIDER_SOURCE = DISCOVERY_SOURCE | {
+    'experiments/pndr-mailbox/src/bin/s17_coordinator/current_local.rs',
+    'experiments/pndr-mailbox/src/bin/s17_coordinator/publication.rs',
+    'experiments/pndr-mailbox/src/bin/s17_coordinator/s26.rs',
+    'experiments/pndr-mailbox/src/laboratory.rs'}
+
+
+def provider_artifact(store, build_id):
+    _, build = base.validated_build_selection(store, build_id)
+    parent = read(ROOT / 'controller-parent.json')
+    runtime = read(ROOT / 'runtime.json')
+    provenance = build['provenance']
+    need(set(build['roles']) == {'provider_daemon'}
+         and provenance['parent_sha256'] == sha(ROOT / 'controller-parent.json')
+         and provenance['original_runtime_sha256'] == sha(ROOT / 'runtime.json')
+         and provenance['original_coordinator'] == runtime['coordinator']
+         and provenance['cargo_locks'] == parent['source']['cargo_locks'],
+         'S18_EXACT_RETAINED_PROVIDER_CONTEXT')
+    for name in PROVIDER_SOURCE:
+        need(provenance['source_files'][name]['sha256'] == sha(C / name),
+             'S18_PROVIDER_ACTUAL_COMPILATION_SOURCE')
+    row = build['roles']['provider_daemon']
+    return build, dict(path=str(store.object(row['sha256'])), sha256_hex=row['sha256'])
 
 
 def discovery_artifact(store, build_id):
@@ -565,6 +591,7 @@ def continuation_artifact(selected):
          and build['provenance']['corrected_source'] == selected['corrected_source']
          and set(build['roles']) == (set(CONTROLLER_ROLES) |
              ({'wallet_test'} if selected.get('host_build') else set()) |
+             ({'provider_daemon'} if selected.get('provider_build') else set()) |
              ({'current_discovery'} if selected.get('discovery_build') else set())), 'S18_IMMUTABLE_CONTROLLER_BUILD')
     for role, name in CONTROLLER_ROLES.items():
         need(build['roles'][role]['sha256'] == selected['corrected_source']['source_files'][name]['sha256'],
@@ -579,6 +606,17 @@ def continuation_artifact(selected):
             need(host['provenance']['source_files'][name]['sha256']
                  == selected['corrected_source']['source_files'][name]['sha256'],
                  'S18_FIXTURE_HOST_COMPILATION_SOURCE')
+    if selected.get('provider_build'):
+        worker, pin = provider_artifact(store, selected['provider_build'])
+        need(selected['schema'] == 'cec-swaps-s18-recovery-continuation-v1'
+             and type(selected['sequence']) is int and 6 <= selected['sequence'] <= 10
+             and selected['stage'] == 'captured-inactive-recovery'
+             and selected['provider_daemon'] == pin
+             and selected['original_provider_daemon'] == read(ROOT / 'runtime.json')['coordinator']
+             and selected['retained']['runtime.json'] == sha(ROOT / 'runtime.json')
+             and selected['retained']['provider-plan'] == sha(ROOT / 'provider-plan')
+             and build['roles']['provider_daemon'] == worker['roles']['provider_daemon'],
+             'S18_BOUND_RETAINED_PROVIDER_SERVER')
     if selected.get('discovery_build'):
         need(discovery_stage(selected['stage'], selected['sequence'])
              and selected['retained'].get('runtime.json') == sha(ROOT / 'runtime.json')
@@ -598,12 +636,13 @@ def selected_source_binding(selected, parent):
     old = parent['source']
     current = selected['corrected_source']
     need(set(old['source_files']) <= set(current['source_files'])
-         and set(current['source_files']) - set(old['source_files']) <= HOST_SOURCE | CORRECTABLE_SOURCE | DISCOVERY_SOURCE,
+         and set(current['source_files']) - set(old['source_files']) <= HOST_SOURCE | CORRECTABLE_SOURCE | DISCOVERY_SOURCE | PROVIDER_SOURCE,
          'S18_COMPLETE_CONTINUATION_SOURCE')
     for name, replacement in current['source_files'].items():
         row = old['source_files'].get(name)
         need((name in CORRECTABLE_SOURCE or (name in HOST_SOURCE and selected.get('host_build'))
-              or (name in DISCOVERY_SOURCE and selected.get('discovery_build')) or replacement == row)
+              or (name in DISCOVERY_SOURCE and selected.get('discovery_build'))
+              or (name in PROVIDER_SOURCE and selected.get('provider_build')) or replacement == row)
              and sha(C / name) == replacement['sha256'], 'S18_CONTINUATION_ONLY_BOUND_CONTROLLER_CHANGE')
     for name, expected in old['cargo_locks'].items():
         need(sha(C / name) == expected, 'S18_CONTINUATION_ENROLLED_PROOF_LOCK_CHANGED')
@@ -675,7 +714,8 @@ def funded_binding(path, selected, admission=True):
     need(path.parent == ROOT / 'primary-continuations'
          and selected['schema'] in PRIMARY_SCHEMAS
          and selected['root'] == str(ROOT) and type(sequence) is int
-         and sequence == context['sequence'] and 2 <= sequence <= 5
+         and sequence == context['sequence']
+         and (5 <= sequence <= 10 if recovering else 2 <= sequence <= 5)
          and selected['stage'] == grant['allowed_stage'] == stage
          and selected['parent_sha256'] == grant['original_parent_sha256']
              == sha(ROOT / 'controller-parent.json')
@@ -695,8 +735,14 @@ def funded_binding(path, selected, admission=True):
              and (ROOT / name).resolve(strict=True) == ROOT / name and sha(ROOT / name) == digest,
              'S18_FUNDED_RETAINED_CONTEXT_CHANGED')
     if recovering:
-        need(sequence == 5 and selected['recovery_authorization_sha256']
+        need(5 <= sequence <= 10 and selected['recovery_authorization_sha256']
              == context['recovery_authorization_sha256'], 'S18_CAPTURED_RECOVERY_AUTHORITY')
+        need(selected.get('stopped_recovery_cut') == context.get('stopped_recovery_cut'),
+             'S18_EXACT_STOPPED_RECOVERY_CUT')
+        if sequence >= 8:
+            operational = context.get('operational_window')
+            need(operational is not None, 'S18_APPROVED_PRIMARY_WINDOW_REQUIRED')
+            renewal._primary_operational_selection(ROOT, selected, sha(path), operational)
         for key, name in (
                 ('original_owner_offline_sha256', 'original-owner-offline.json'),
                 ('recovery_view_prepared_sha256', 'recovery-view/prepared.json'),
@@ -710,10 +756,10 @@ def funded_binding(path, selected, admission=True):
              and inactive['actors'] == 0 and inactive['financial_operations'] == 0 and not inactive['fence'],
              'S18_ORIGINAL_INACTIVE_IMPORTS_ONLY')
         if admission:
-            need(not (ROOT / 'recovery-view-primary-05').exists()
+            need(not (ROOT / f'recovery-view-primary-{sequence:02}').exists()
                  and not (ROOT / 'recovery-protection-ready.json').exists()
                  and not (ROOT / 'results/external-terminal-external-claim.json').exists()
-                 and not (ROOT / 'results/native-claim-financial.json').exists(),
+                 and not (ROOT / 'recovery-results/native-claim-financial.json').exists(),
                  'S18_CAPTURED_RECOVERY_BEFORE_FIRST_ACTIVATION')
     elif admission:
         for name in ('original-owner-offline.json', 'checkpoints/native-capture-complete.json',
@@ -745,13 +791,17 @@ def funded_binding(path, selected, admission=True):
 def select_funded_continuation(args):
     need(args.root == ROOT, 'S18_SAME_FUNDED_ROOT')
     recovering = args.action == 'select-recovery-continuation'
-    context = (renewal.recovery_context if recovering else renewal.primary_context)(ROOT)
+    context = (renewal.recovery_selection_context if recovering else renewal.primary_context)(ROOT)
     grant = context['recovery_authorization'] if recovering else context['authorization']
     parent = read(ROOT / 'controller-parent.json')
     folder = ROOT / 'primary-continuations'
     private_dir(folder)
     names = set(grant['retained_files_sha256'])
     names.update((context['previous_cleanup'], context['service_retention']['report']))
+    provider_build = getattr(args, 'provider_daemon_build', None)
+    if provider_build:
+        need(recovering and 6 <= context['sequence'] <= 10, 'S18_PROVIDER_REPAIR_ONLY_ADDITIONAL_RECOVERY')
+        names.update(('runtime.json', 'provider-plan'))
     for n in range(3):
         names.update((f's18-initial-reopened-owner-{n}-snapshot.json', f'results/state-initial-{n}.json'))
     original_results = {}
@@ -771,6 +821,8 @@ def select_funded_continuation(args):
         original_results[key] = str(path.relative_to(ROOT))
         names.add(original_results[key])
     source_names = set(parent['source']['source_files']) | CORRECTABLE_SOURCE | HOST_SOURCE
+    if provider_build:
+        source_names |= PROVIDER_SOURCE
     corrected = dict(
         source_head=subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=C, text=True).strip(),
         source_tree=subprocess.check_output(['git', 'rev-parse', 'HEAD^{tree}'], cwd=C, text=True).strip(),
@@ -782,6 +834,10 @@ def select_funded_continuation(args):
     _, host = base.validated_build_selection(store, args.wallet_test_build)
     roles = {role: C / name for role, name in CONTROLLER_ROLES.items()}
     roles['wallet_test'] = store.object(host['roles']['wallet_test']['sha256'])
+    provider_pin = None
+    if provider_build:
+        _, provider_pin = provider_artifact(store, provider_build)
+        roles['provider_daemon'] = Path(provider_pin['path'])
     build = store.publish_build(roles, dict(scope='same funded S18 r2; checkpoint correction only; no Fund redispatch',
         parent_sha256=sha(ROOT / 'controller-parent.json'), corrected_source=corrected))
     selected = dict(schema=('cec-swaps-s18-recovery-continuation-v1' if recovering
@@ -794,18 +850,35 @@ def select_funded_continuation(args):
         trade_id_hex=trade, **original_results,
         corrected_source=corrected, retained={n: sha(ROOT / n) for n in names},
         selected_monotonic_ns=time.monotonic_ns())
+    if provider_build:
+        selected.update(provider_build=provider_build, provider_daemon=provider_pin,
+            original_provider_daemon=read(ROOT / 'runtime.json')['coordinator'])
     if recovering:
         selected.update(recovery_authorization_sha256=context['recovery_authorization_sha256'],
             original_owner_offline_sha256=grant['original_owner_offline_sha256'],
             recovery_view_prepared_sha256=grant['recovery_view_prepared_sha256'],
             package_import_sha256=grant['retained_files_sha256']['recovery-view/public-root/package-import.json'],
             inactive_native_import_sha256=grant['retained_files_sha256']['recovery-view/public-root/inactive-native-import.json'])
+        if context.get('stopped_recovery_cut'):
+            selected['stopped_recovery_cut'] = context['stopped_recovery_cut']
+        if context['sequence'] >= 8:
+            operational = context.get('operational_window')
+            selected.update(operational_window=str(ROOT / 'primary-continuations/window-0002.json'),
+                operational_authorization=str(ROOT / 'primary-continuations/authorization-window-0002.json'),
+                operational_authorization_sha256=renewal.PRIMARY_OPERATIONAL_AUTHORIZATION_SHA256,
+                reset_operational_window=operational is None)
+            if operational is not None:
+                selected['operational_window_sha256'] = operational['sha256']
     raw = base.encoded(selected)
     path = folder / f"selection-{context['sequence']:04}-{hashlib.sha256(raw).hexdigest()[:16]}.json"
     exact(path, raw)
+    selected_source_binding(selected, parent)
+    if selected.get('reset_operational_window'):
+        renewal.activate_operational_window(ROOT, path, sha(path))
     continuation_binding(path, sha(path))
     print(json.dumps(dict(selection=str(path), sha256=sha(path), attempt=context['sequence'],
-        maximum=5, same_funded_primary=True, deadline_renewed=False, services_started=False)), flush=True)
+        maximum=context.get('maximum_combined_attempts', 5), same_funded_primary=True,
+        deadline_renewed=selected.get('reset_operational_window', False), services_started=False)), flush=True)
 
 
 def select_continuation(args):
@@ -925,6 +998,8 @@ class Journey(native.Journey):
             row = host['roles']['wallet_test']
             self.roles = {**self.roles, 'wallet_test':dict(path=str(self.store.object(row['sha256'])),
                 sha256_hex=row['sha256'])}
+        if self.continuation_selection is not None and self.continuation_selection.get('provider_build'):
+            _, self.coordinator = provider_artifact(self.store, self.continuation_selection['provider_build'])
         self.provenance = provenance
         self.active_indices = [0, 1, 2, 3]
         need(len(self.run.manifest['validators']) == 4 and self.run._swaps_s18,
@@ -956,10 +1031,11 @@ class Journey(native.Journey):
             selected = continuation_binding(self.continuation_path, self.continuation_sha256)
             parent = read(ROOT / 'controller-parent.json')
             if selected['schema'] in PRIMARY_SCHEMAS:
-                renewal.primary_admit(ROOT, self.continuation_path, self.continuation_sha256)
-                self.operational_window = parent
-                self.total_deadline_ns = parent['deadline_monotonic_ns']
-                self.work_deadline_ns = parent['work_deadline_monotonic_ns']
+                admitted = renewal.primary_admit(ROOT, self.continuation_path, self.continuation_sha256)
+                operational = admitted.get('operational_window')
+                self.operational_window = operational['window'] if operational else parent
+                self.total_deadline_ns = self.operational_window['deadline_monotonic_ns']
+                self.work_deadline_ns = self.operational_window['work_deadline_monotonic_ns']
                 self.capture.deadline_ns = self.recovery_deadline_ns = self.work_deadline_ns
                 retained = selected['service_retention']
                 os.environ.update(CEC_SWAPS_S18_RETENTION_SEQUENCE=str(selected['sequence']),
@@ -970,6 +1046,9 @@ class Journey(native.Journey):
                             'CEC_SWAPS_S18_HOLD_SOCKET', 'CEC_SWAPS_S18_HOLD_NONCE',
                             'CEC_SWAPS_S18_HOLD_DEADLINE_NS'):
                     os.environ.pop(key, None)
+                if operational:
+                    os.environ.update(CEC_SWAPS_S18_WINDOW_PATH=operational['path'],
+                        CEC_SWAPS_S18_WINDOW_SHA256=operational['sha256'])
                 return
             exact(ROOT / 'continuations' / f"use-{selected['sequence']:04}.json", base.encoded(dict(
                 schema='cec-swaps-s18-continuation-use-v1', selection_sha256=self.continuation_sha256,
@@ -1850,7 +1929,8 @@ class Journey(native.Journey):
         """Reopen the original destination; capture and import are unreachable."""
         selected = self.continuation_selection
         need(selected['schema'] == 'cec-swaps-s18-recovery-continuation-v1'
-             and selected['sequence'] == 5, 'S18_EXACT_CAPTURED_RECOVERY_ONLY')
+             and type(selected['sequence']) is int and 5 <= selected['sequence'] <= 10,
+             'S18_EXACT_CAPTURED_RECOVERY_ONLY')
         self.final_selection_sha256 = sha(ROOT / 'recovery-inputs/final-selection.json')
         self.prepare_recovery_view(selected)
         self.activate_recovery(resume=True)
@@ -2323,6 +2403,7 @@ def main():
     command = commands.add_parser('select-recovery-continuation')
     command.add_argument('--root', type=Path, default=ROOT)
     command.add_argument('--wallet-test-build', required=True)
+    command.add_argument('--provider-daemon-build')
     command = commands.add_parser('continue')
     command.add_argument('--root', type=Path, default=ROOT)
     command.add_argument('--selection', type=Path, required=True)
@@ -2361,7 +2442,10 @@ def main():
                 '--bind', str(ROOT), str(ROOT), '--tmpfs', '/tmp']
             authority = ROOT.parent / 'fresh-attempts'
             argv += ['--bind', str(authority), str(authority)]
-            for leaf in ('authorization-0001.json', 'primary-0001.json', 'primary-0002.json', 'primary-0003.json'):
+            for leaf in ('authorization-0001.json', 'primary-0001.json', 'primary-0002.json',
+                         'primary-0003.json', 'primary-0004.json', 'recovery-cut-0006.json',
+                         'recovery-cut-0007.json', 'recovery-cut-0008.json',
+                         'recovery-cut-0009.json'):
                 grant = authority / leaf
                 if grant.exists():
                     argv += ['--ro-bind', str(grant), str(grant)]
