@@ -13,6 +13,9 @@ pub const MAX_SNAPSHOT_BYTES: usize = 1024 * 1024;
 pub const MAX_RECORDS: usize = 128;
 pub const MAX_REVISIONS: usize = 512;
 pub const MAX_TEXT_BYTES: usize = 4096;
+/// Includes the immutable original destination.
+pub const MAX_CONTACT_DESTINATIONS: usize = 8;
+pub const MAX_CONTACT_NOTE_BYTES: usize = MAX_TEXT_BYTES;
 const MAX_RECORD_BYTES: usize = 16 * 1024;
 pub const MAX_APPLIED_BUNDLES: usize = 128;
 pub const PERSONAL_SNAPSHOT_VERSION: u16 = 2;
@@ -52,6 +55,18 @@ pub enum ContactProvenance {
     UserEntered,
     ImportedAdvisory,
 }
+/// Advisory display grouping only. Each destination retains its own complete
+/// operating identity; grouping never establishes acceptance or spend authority.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContactDestination {
+    pub recipient: Id,
+    pub identity: ImportedIdentity,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Appearance {
     System,
@@ -72,6 +87,13 @@ pub enum PersonalValue {
         recipient: Id,
         identity: ImportedIdentity,
         provenance: ContactProvenance,
+        // Omit defaults so existing v2 bytes and revision identities stay exact.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        additional_destinations: Vec<ContactDestination>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        favorite: bool,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        private_note: String,
     },
     Annotation {
         account: PersonalAccount,
@@ -212,11 +234,18 @@ redacted!(
     PersonalResolution,
     PersonalConflict,
     ContactProvenance,
+    ContactDestination,
     Appearance
 );
 
 fn text(value: &str, max: usize) -> bool {
     value.len() <= max && !value.chars().any(|c| c == '\0')
+}
+fn contact_text(value: &str, max: usize) -> bool {
+    value.len() <= max && !value.chars().any(char::is_control)
+}
+fn destination(recipient: Id, context: &ImportedIdentity) -> bool {
+    recipient != [0; 32] && identity(context) && cec_nam::note::FieldBytes::new(recipient).is_ok()
 }
 fn identity(identity: &ImportedIdentity) -> bool {
     [
@@ -283,6 +312,14 @@ impl PersonalAccount {
     }
 }
 impl PersonalValue {
+    /// New local edits are control-safe. Historical decoding and exact-original
+    /// retry retain the byte semantics of already authenticated old contacts.
+    fn validate_edit(&self) -> Result<()> {
+        if matches!(self, Self::Contact { name, .. } if !contact_text(name, 256)) {
+            return Err(WalletError::Limit);
+        }
+        Ok(())
+    }
     pub(crate) fn validate(&self, scope: Scope) -> Result<()> {
         let valid = match self {
             Self::WalletLabel { label } => text(label, 256),
@@ -291,12 +328,29 @@ impl PersonalValue {
                 name,
                 recipient,
                 identity: context,
+                additional_destinations,
+                favorite,
+                private_note,
                 ..
             } => {
+                // Old v2 contacts allowed controls other than NUL in names.
+                // Preserve authentication of every such retained old row;
+                // enriched contacts use the stricter current text boundary.
+                let enriched =
+                    !additional_destinations.is_empty() || *favorite || !private_note.is_empty();
                 text(name, 256)
-                    && *recipient != [0; 32]
-                    && identity(context)
-                    && cec_nam::note::FieldBytes::new(*recipient).is_ok()
+                    && (!enriched || contact_text(name, 256))
+                    && contact_text(private_note, MAX_CONTACT_NOTE_BYTES)
+                    && destination(*recipient, context)
+                    && additional_destinations.len() < MAX_CONTACT_DESTINATIONS
+                    && additional_destinations
+                        .iter()
+                        .enumerate()
+                        .all(|(index, item)| {
+                            destination(item.recipient, &item.identity)
+                                && !(item.recipient == *recipient && item.identity == *context)
+                                && !additional_destinations[..index].contains(item)
+                        })
             }
             Self::Annotation {
                 account,
@@ -670,6 +724,9 @@ impl PersonalSnapshot {
                 Err(WalletError::PersonalConflict)
             };
         }
+        if let Some(value) = &mutation.value {
+            value.validate_edit()?;
+        }
         let heads = self.heads();
         let current = heads.get(&mutation.record_id);
         if current.is_some_and(|h| h.len() != 1)
@@ -706,6 +763,9 @@ impl PersonalSnapshot {
             } else {
                 Err(WalletError::PersonalConflict)
             };
+        }
+        if let Some(value) = &resolution.value {
+            value.validate_edit()?;
         }
         let heads = self.heads();
         let expected: Vec<Id> = heads
@@ -826,11 +886,344 @@ impl PersonalSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Frozen pre-S05 v2 JSON and hash, calculated from the original four-field
+    // Contact codec. Do not regenerate these from the current Contact struct.
+    const OLD_CONTACT_SNAPSHOT: &[u8] = br#"{"purpose":"CEC-W06-PERSONAL-SNAPSHOT-v2","version":2,"scope":{"wallet_id":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"root_ref":[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2]},"generation":1,"revisions":[{"revision":[119,204,237,48,204,213,213,35,128,91,220,152,163,222,141,193,77,0,47,234,33,132,23,160,162,5,70,145,135,175,253,228],"mutation":{"request_id":[120,120,120,120,120,120,120,120,120,120,120,120,120,120,120,120,120,120,120,120,120,120,120,120,120,120,120,120,120,120,120,120],"record_id":[121,121,121,121,121,121,121,121,121,121,121,121,121,121,121,121,121,121,121,121,121,121,121,121,121,121,121,121,121,121,121,121],"expected_parent":null,"value":{"kind":"Contact","name":"old contact","recipient":[7,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"identity":{"owner":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"network":[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2],"configuration":[3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3],"profile":[4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4],"genesis":[5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5]},"provenance":"UserEntered"}},"resolved_heads":[]}],"applied_bundles":[]}"#;
+    const OLD_CONTACT_REVISION: Id = [
+        119, 204, 237, 48, 204, 213, 213, 35, 128, 91, 220, 152, 163, 222, 141, 193, 77, 0, 47,
+        234, 33, 132, 23, 160, 162, 5, 70, 145, 135, 175, 253, 228,
+    ];
+    const OLD_CONTACT_COMMITMENT: Id = [
+        248, 126, 151, 209, 200, 151, 175, 207, 144, 83, 158, 127, 133, 214, 186, 58, 13, 135, 122,
+        23, 118, 113, 5, 54, 76, 218, 11, 241, 87, 223, 63, 229,
+    ];
     fn scope() -> Scope {
         Scope {
             wallet_id: [1; 32],
             root_ref: [2; 32],
         }
+    }
+    fn contact_destination(root: u8, owner: u8) -> ContactDestination {
+        let mut recipient = [0; 32];
+        recipient[0] = root;
+        ContactDestination {
+            recipient,
+            identity: ImportedIdentity {
+                owner: [owner; 32],
+                network: [2; 32],
+                configuration: [3; 32],
+                profile: [4; 32],
+                genesis: [5; 32],
+            },
+        }
+    }
+    fn enriched_contact() -> PersonalValue {
+        let primary = contact_destination(7, 1);
+        PersonalValue::Contact {
+            name: "saved contact".into(),
+            recipient: primary.recipient,
+            identity: primary.identity,
+            provenance: ContactProvenance::UserEntered,
+            additional_destinations: vec![contact_destination(8, 6)],
+            favorite: true,
+            private_note: "private note marker".into(),
+        }
+    }
+    #[test]
+    fn s05_frozen_old_contact_bytes_and_revision_remain_exact() {
+        let old = PersonalSnapshot::decode(OLD_CONTACT_SNAPSHOT, scope()).unwrap();
+        assert_eq!(old.canonical_bytes().unwrap(), OLD_CONTACT_SNAPSHOT);
+        assert_eq!(old.records()[0].revision, OLD_CONTACT_REVISION);
+        assert_eq!(old.commitment(), OLD_CONTACT_COMMITMENT);
+        assert!(matches!(
+            old.records()[0].value.as_ref(),
+            Some(PersonalValue::Contact {
+                additional_destinations,
+                favorite: false,
+                private_note,
+                ..
+            }) if additional_destinations.is_empty() && private_note.is_empty()
+        ));
+        // Explicit defaults have the same semantic hash, but are not canonical
+        // persisted v2 bytes and must not create a second carrier encoding.
+        for (field, value) in [
+            ("additional_destinations", serde_json::json!([])),
+            ("favorite", serde_json::json!(false)),
+            ("private_note", serde_json::json!("")),
+        ] {
+            let mut noncanonical: serde_json::Value =
+                serde_json::from_slice(OLD_CONTACT_SNAPSHOT).unwrap();
+            noncanonical["revisions"][0]["mutation"]["value"][field] = value;
+            assert!(
+                PersonalSnapshot::decode(&serde_json::to_vec(&noncanonical).unwrap(), scope())
+                    .is_err()
+            );
+        }
+        // Existing old names were NUL-safe, not control-safe. Their revision
+        // histories must still authenticate rather than requiring a rewrite.
+        let mut historical = old.revisions[0].mutation.clone();
+        if let Some(PersonalValue::Contact { name, .. }) = &mut historical.value {
+            *name = "old\tcontact".into();
+        }
+        assert!(
+            PersonalSnapshot::empty(scope())
+                .unwrap()
+                .successor(&historical)
+                .is_err()
+        );
+        let request = historical;
+        let mut historical = old.clone();
+        historical.revisions[0].mutation = request.clone();
+        historical.revisions[0].revision = Revision::identity(scope(), &request, &[]).unwrap();
+        assert_eq!(
+            PersonalSnapshot::decode(&historical.canonical_bytes().unwrap(), scope()).unwrap(),
+            historical
+        );
+        assert_eq!(historical.successor(&request).unwrap(), historical);
+    }
+    #[test]
+    fn s05_contact_destinations_text_bounds_and_closed_codec() {
+        let valid = enriched_contact();
+        valid.validate(scope()).unwrap();
+        let bytes = serde_json::to_vec(&valid).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<PersonalValue>(&bytes).unwrap(),
+            valid
+        );
+        assert!(!format!("{valid:?}").contains("private note marker"));
+        assert!(!format!("{:?}", contact_destination(8, 6)).contains("recipient"));
+        let mut cases = Vec::new();
+        for field in ["owner", "network", "configuration", "profile", "genesis"] {
+            let mut invalid = serde_json::to_value(&valid).unwrap();
+            invalid["additional_destinations"][0]["identity"][field] =
+                serde_json::json!(vec![0; 32]);
+            cases.push(serde_json::from_value::<PersonalValue>(invalid).unwrap());
+        }
+        for malformed in [[0; 32], [255; 32]] {
+            let mut invalid = valid.clone();
+            if let PersonalValue::Contact {
+                additional_destinations,
+                ..
+            } = &mut invalid
+            {
+                additional_destinations[0].recipient = malformed;
+            }
+            cases.push(invalid);
+        }
+        for duplicate in [contact_destination(7, 1), contact_destination(8, 6)] {
+            let mut invalid = valid.clone();
+            if let PersonalValue::Contact {
+                additional_destinations,
+                ..
+            } = &mut invalid
+            {
+                additional_destinations.push(duplicate);
+            }
+            cases.push(invalid);
+        }
+        for note in [
+            "x".repeat(MAX_CONTACT_NOTE_BYTES + 1),
+            "a\nb".into(),
+            "a\0b".into(),
+            "a\u{7f}b".into(),
+        ] {
+            let mut invalid = valid.clone();
+            if let PersonalValue::Contact { private_note, .. } = &mut invalid {
+                *private_note = note;
+            }
+            cases.push(invalid);
+        }
+        for name in ["x".repeat(257), "a\tb".into()] {
+            let mut invalid = valid.clone();
+            if let PersonalValue::Contact { name: selected, .. } = &mut invalid {
+                *selected = name;
+            }
+            cases.push(invalid);
+        }
+        for invalid in cases {
+            assert!(invalid.validate(scope()).is_err());
+        }
+        let mut bounded = valid.clone();
+        if let PersonalValue::Contact {
+            additional_destinations,
+            private_note,
+            name,
+            ..
+        } = &mut bounded
+        {
+            *additional_destinations = (8..15)
+                .map(|root| contact_destination(root, root))
+                .collect();
+            *private_note = "x".repeat(MAX_CONTACT_NOTE_BYTES);
+            *name = "x".repeat(256);
+        }
+        bounded.validate(scope()).unwrap();
+        if let PersonalValue::Contact {
+            additional_destinations,
+            ..
+        } = &mut bounded
+        {
+            additional_destinations.push(contact_destination(15, 15));
+        }
+        assert!(bounded.validate(scope()).is_err());
+        // A matching root under a distinct complete context is independently
+        // identified, and grouping may cross networks without merging identity.
+        let mut distinct = valid.clone();
+        if let PersonalValue::Contact {
+            additional_destinations,
+            ..
+        } = &mut distinct
+        {
+            let mut foreign = contact_destination(7, 1);
+            foreign.identity.network = [99; 32];
+            additional_destinations.push(foreign);
+        }
+        distinct.validate(scope()).unwrap();
+        for field in ["accepted", "trusted", "tags"] {
+            let mut invalid = serde_json::to_value(&valid).unwrap();
+            invalid[field] = serde_json::json!(true);
+            assert!(serde_json::from_value::<PersonalValue>(invalid).is_err());
+        }
+        let mut missing = serde_json::to_value(&valid).unwrap();
+        missing["additional_destinations"][0]["identity"]
+            .as_object_mut()
+            .unwrap()
+            .remove("owner");
+        assert!(serde_json::from_value::<PersonalValue>(missing).is_err());
+    }
+    #[test]
+    fn s05_contact_metadata_preserves_anchor_conflicts_and_terminal_delete() {
+        let old = PersonalSnapshot::decode(OLD_CONTACT_SNAPSHOT, scope()).unwrap();
+        let edit = PersonalMutation {
+            request_id: [130; 32],
+            record_id: [121; 32],
+            expected_parent: Some(OLD_CONTACT_REVISION),
+            value: Some(enriched_contact()),
+        };
+        let enriched = old.successor(&edit).unwrap();
+        assert!(enriched.revisions[0] == old.revisions[0]);
+        assert_eq!(enriched.revisions.len(), 2);
+        assert_eq!(enriched.successor(&edit).unwrap(), enriched);
+        let mut changed_retry = edit.clone();
+        if let Some(PersonalValue::Contact { favorite, .. }) = &mut changed_retry.value {
+            *favorite = false;
+        }
+        assert!(enriched.successor(&changed_retry).is_err());
+        for target in 0..3 {
+            let mut mutation = edit.clone();
+            mutation.request_id = [131 + target; 32];
+            match mutation.value.as_mut().unwrap() {
+                PersonalValue::Contact {
+                    recipient,
+                    identity,
+                    ..
+                } if target < 2 => {
+                    if target == 0 {
+                        recipient[0] = 9;
+                    } else {
+                        identity.owner = [9; 32];
+                    }
+                }
+                value => {
+                    *value = PersonalValue::Category {
+                        name: "variant bypass".into(),
+                    }
+                }
+            }
+            assert!(old.successor(&mutation).is_err());
+        }
+        let mut branch = edit.clone();
+        branch.request_id = [134; 32];
+        if let Some(PersonalValue::Contact {
+            additional_destinations,
+            private_note,
+            ..
+        }) = &mut branch.value
+        {
+            additional_destinations.clear();
+            *private_note = "concurrent alternative".into();
+        }
+        let branch = old.successor(&branch).unwrap();
+        let conflict = deliver(&enriched, &branch, 135);
+        assert_eq!(conflict.revisions.len(), 3);
+        assert_eq!(conflict.records()[0].value, None);
+        assert!(conflict.records()[0].conflicted);
+        assert_eq!(conflict.conflicts()[0].heads.len(), 2);
+        let mut unsafe_name = enriched_contact();
+        if let PersonalValue::Contact {
+            name,
+            additional_destinations,
+            favorite,
+            private_note,
+            ..
+        } = &mut unsafe_name
+        {
+            *name = "unsafe\tname".into();
+            additional_destinations.clear();
+            *favorite = false;
+            private_note.clear();
+        }
+        assert!(
+            conflict
+                .resolve(&PersonalResolution {
+                    request_id: [145; 32],
+                    record_id: [121; 32],
+                    expected_heads: conflict.conflicts()[0]
+                        .heads
+                        .iter()
+                        .map(|head| head.revision)
+                        .collect(),
+                    value: Some(unsafe_name),
+                })
+                .is_err()
+        );
+        let deleted = enriched
+            .successor(&PersonalMutation {
+                request_id: [136; 32],
+                record_id: [121; 32],
+                expected_parent: Some(enriched.records()[0].revision),
+                value: None,
+            })
+            .unwrap();
+        assert_eq!(deliver(&deleted, &old, 137).records(), deleted.records());
+        assert!(deleted.accepts(&enriched).is_err());
+        let deletion_conflict = deliver(&deleted, &branch, 138);
+        assert_eq!(deletion_conflict.summary().tombstones, 1);
+        assert_eq!(deletion_conflict.revisions.len(), 4);
+        let mut resolution = PersonalResolution {
+            request_id: [139; 32],
+            record_id: [121; 32],
+            expected_heads: deletion_conflict.conflicts()[0]
+                .heads
+                .iter()
+                .map(|head| head.revision)
+                .collect(),
+            value: Some(enriched_contact()),
+        };
+        assert!(deletion_conflict.resolve(&resolution).is_err());
+        resolution.value = None;
+        let terminal = deletion_conflict.resolve(&resolution).unwrap();
+        assert_eq!(terminal.summary().conflicts, 0);
+        assert_eq!(terminal.revisions.len(), 5);
+        assert_eq!(terminal.records()[0].value, None);
+        assert_eq!(
+            PersonalSnapshot::decode(&terminal.canonical_bytes().unwrap(), scope()).unwrap(),
+            terminal
+        );
+        assert_eq!(
+            deliver(&terminal, &branch, 140).records(),
+            terminal.records()
+        );
+        assert!(
+            PersonalSnapshot::decode(
+                &enriched.canonical_bytes().unwrap(),
+                Scope {
+                    wallet_id: [9; 32],
+                    ..scope()
+                }
+            )
+            .is_err()
+        );
     }
     #[test]
     fn exact_revisions_tombstones_and_atomic_snapshot_conflicts() {
@@ -1181,6 +1574,9 @@ mod tests {
                     genesis: [5; 32],
                 },
                 provenance: ContactProvenance::UserEntered,
+                additional_destinations: vec![],
+                favorite: false,
+                private_note: String::new(),
             }),
         };
         let initial = empty.successor(&contact).unwrap();

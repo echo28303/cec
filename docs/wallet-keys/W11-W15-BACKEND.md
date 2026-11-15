@@ -6,7 +6,7 @@ S00 establishes this implementation map and a normal Rust host preflight. The
 foundation target is a trusted native host, bounded private projections and the
 existing sole financial engine. **Thirty mapped records are not thirty delivered
 features. S01 supplies exact amounts; S02 adds the bounded ordinary-owner read
-path below. S03 adds restricted observations and CEC funding advice; its bounded offline owning/transport/native-attachment checks passed. S04 implements assets/detail, local follows and bounded activity; bounded offline checks passed, including corrected issuer-review publication in case-02. S05–S12 remain unimplemented.**
+path below. S03 adds restricted observations and CEC funding advice; its bounded offline owning/transport/native-attachment checks passed. S04 implements assets/detail, local follows and bounded activity; bounded offline checks passed, including corrected issuer-review publication in case-02. S05 adds protected contact organization, native private search and same-wallet manual sync; S06–S12 remain unimplemented.**
 
 | Identity | Selected value |
 | --- | --- |
@@ -79,12 +79,12 @@ Recorded choice labels and scopes are unchanged.
 | L-W14.04 | A | tracked fulfillment and same-payer duplicate protection, no network-wide single-payment guarantee. | [Requests](#requests) | Reviewed receiver association plus durable exact-original same-payer handling; S09 (PLANNED). |
 | L-W14.05 | A | compact authenticated QR/share references; complete-package alternatives; verify resolver data independently. | [Sharing](#sharing) | Bounded authenticated compact/full forms and deliberate unapproved intake; S10 (PLANNED). |
 | L-W14.06 | A | optional explicitly scoped locked-screen receiving details, off by default, without exposing wallet secrets. | [Privacy](#privacy) | Off-by-default scoped public locked projection without credentials; S11 (PLANNED). |
-| L-W15.01 | A | explicit save; one-off payments do not auto-add contacts. | [Personal records](#personal-records) | Explicit optional save separate from one-off recipient use; S05 (PLANNED). |
+| L-W15.01 | A | explicit save; one-off payments do not auto-add contacts. | [Personal records](#personal-records) | S05 explicit protected save and non-authoritative native actions implemented; bounded checks recorded in S05 report. |
 | L-W15.02 | A | user accepts exact first-use recipient identity, independent comparison optional. | [Recipient trust](#recipient-trust) | Compose explicit acceptance of the exact first-use identity; S06 (PLANNED). |
 | L-W15.03 | A | authenticated routine maintenance automatically; changed identity/destination requires explicit acceptance; independent comparison optional. | [Recipient trust](#recipient-trust) | Separate routine maintenance from changed identity/destination consent; S06 (PLANNED). |
-| L-W15.04 | A | one contact may group multiple independently accepted receiving destinations. | [Personal records / trust](#personal-records) | Multiple independently accepted destinations per contact; S05, S06 (PLANNED). |
-| L-W15.05 | A | search, favorites, private notes; no groups/tags initially. | [Personal records](#personal-records) | Private search, favorites and contact notes; no groups/tags; S05 (PLANNED). |
-| L-W15.06 | A | remove optional contact data, preserve original financial/trust and conflict evidence; no archive. | [Personal records / trust](#personal-records) | Optional-data removal preserving financial/trust/conflict evidence; S05, S06 (PLANNED). |
+| L-W15.04 | A | one contact may group multiple independently accepted receiving destinations. | [Personal records / trust](#personal-records) | S05 full-identity advisory grouping implemented; S06 independent acceptance remains PLANNED. |
+| L-W15.05 | A | search, favorites, private notes; no groups/tags initially. | [Personal records](#personal-records) | S05 bounded private search, favorites and notes implemented; no groups/tags. |
+| L-W15.06 | A | remove optional contact data, preserve original financial/trust and conflict evidence; no archive. | [Personal records / trust](#personal-records) | S05 terminal optional-data removal preserves originals/conflicts; S06 trust composition remains PLANNED. |
 
 ## Existing owners and implementation seams
 
@@ -568,22 +568,49 @@ qualification follows.
 ### Personal records
 
 [`PersonalValue`, `PersonalMutation`, `PersonalResolution`](../../crates/cec-wallet/src/personal_records.rs),
-[`NativeWallet::{open_personal_records,personal_records,mutate_personal_records}`](../../crates/cec-wallet/src/native_personal_records.rs)
+[`NativeWallet::{open_personal_records,personal_records,mutate_personal_records,search_contacts}`](../../crates/cec-wallet/src/native_personal_records.rs)
 and [`PersonalSync`](../../crates/cec-wallet/src/personal_sync.rs) own protected
-optional metadata, causal history, conflicts, tombstones and manual encrypted-file
-sync. Contact currently contains one recipient/identity and advisory provenance;
-Preference currently contains Appearance. Multi-destination grouping, favorites,
-contact-specific private notes, search and remembered Hide Amounts remain future
-work. Saving is explicit; one-off payment use must not auto-create a contact.
+optional metadata, causal history, conflicts, terminal tombstones and manual
+encrypted-file sync. S05 extends the existing Contact with omitted-default
+`additional_destinations`, `favorite` and `private_note`. Existing primary recipient
+and full operating identity stay immutable; grouping never substitutes another
+identity for that original. Each additional destination retains its own recipient,
+owner, network, configuration, profile and genesis. Eight total unique full
+destinations are allowed, including the primary. The same root under a different
+full context is a distinct advisory destination. There is no trust/acceptance flag.
 
-S05 reuses those stores and bounds. Each destination remains independently accepted
-through the trust owner; grouping by nickname never combines authority. Removing
-optional data preserves financial/trust originals, causal conflicts and tombstones;
-there is no archive or inferred blocking policy. Account sharing between independent
-wallets does not share personal metadata. Sync/import does not establish trust or
-financial consent. Any required active-format change needs a narrow coordinated
-cutover: preserve historical bytes, refuse unsupported input without reset or silent
-conversion, and avoid a speculative migration framework.
+Saving and editing use an explicit `PersonalMutation`; one-off recipient use,
+quotes, previews and reading imported metadata do not create contacts. Names are
+bounded to 256 bytes and private notes to 4096 bytes. New local edits refuse control
+characters. Original old-shape names retain their historical decoding semantics
+and exact-original retries; they are never rewritten. Default fields are omitted,
+keeping old canonical v2 Contact bytes, revision identities and commitments exact.
+New fields remain in the existing Contact sync family, not a seventh category.
+The existing 16-KiB record, 128-record, 512-revision and 1-MiB snapshot caps apply
+without truncation or eviction. Appearance remains local and Hide Amounts remains
+future work. S04 follows stay installation-local NetworkStore data outside personal
+sync and FullWallet personal snapshots.
+
+`search_contacts` acquires the current authenticated selected snapshot and returns
+at most the requested 1..32 rows, ordered by record ID. Query input is at most 256
+bytes and control-safe. Matching is a deterministic Unicode-lowercased substring
+of name or private note, with no normalization or external index. Empty query lists
+contacts; optional favorites filtering tests the same matching alternative. A
+matching unresolved conflict returns only its conflict marker and record ID, with
+no chosen value/revision; callers obtain alternatives through sync's existing
+private conflict detail. Any terminal deletion excludes the contact from search,
+including competing stale edits. There is no unmatched-result count or diagnostic
+note content. Views and destinations have redacted Debug implementations. Every
+read/edit/search retains the native session, Lock and current-custody checks;
+renderers must discard copied private views when the lifecycle changes.
+
+Deleting optional data preserves financial/trust originals, causal alternatives,
+resolutions and bundle receipts; there is no archive or inferred blocking policy.
+Protected reopen, manual same-wallet sync and current FullWallet v3 personal codec
+reuse their existing owners. Account sharing between independent wallets does not
+share contacts. Metadata is advisory after import, sync or restore as well as local
+creation. S06 still owns each destination's exact recipient acceptance and policy
+maintenance. No contact action signs, pays, reserves or approves a payment.
 
 ### Recipient trust
 
@@ -712,8 +739,9 @@ bounded read path and bounded owning/native acquisition evidence above. S03 has
 implemented restricted observations/advice with bounded offline component evidence.
 S04 implements assets/detail, local follows and activity/advisory joins; earlier
 bounded offline results are retained, and corrected issuer-review confirmation
-passed in fresh case-02. S05–S12 remain **PLANNED / NOT_RUN**
-and require their own selected packets. S04 stops before S05.
+passed in fresh case-02. S05 implements protected contacts and bounded native search
+with encrypted metadata checks. S06–S12 remain **PLANNED / NOT_RUN**
+and require their own selected packets. S05 stops before S06.
 
 | Slice | Required predecessors | Outcome |
 | --- | --- | --- |
@@ -721,7 +749,7 @@ and require their own selected packets. S04 stops before S05.
 | S02 | S00, S01 | Implemented bounded ordinary read; native acquisition demonstrated at offline component scope |
 | S03 | S01, S02 | Restricted attachment and CEC advice implemented; bounded offline checks PASS |
 | S04 | S01, S02, S03 | Assets/detail, protected local follows and bounded activity implemented; corrected issuer-review confirmation PASS at bounded offline scope |
-| S05 | S00 | Protected contact organization |
+| S05 | S00 | Implemented protected contact organization, bounded native search and manual same-wallet sync |
 | S06 | S05 | Exact recipient acceptance/maintenance |
 | S07 | S00, S04, S06 | Reusable receiving details/full packages |
 | S08 | S01, S06, S07 | Any-payer/restricted signed requests |
@@ -730,7 +758,7 @@ and require their own selected packets. S04 stops before S05.
 | S11 | S01, S02, S05, S07 | Installation display privacy |
 | S12 | S01–S11 | Normal native host composition and honest handoff |
 
-S05 may later proceed under separate selected authority and coordinated
+S06 may later proceed under separate selected authority and coordinated
 file/build ownership. Missing normal-build capability blocks dependent paths;
 unresolved current context, ownership, trust, monetary/privacy/signing/recovery
 guarantees stop the affected consequential action. Continue independent authorized

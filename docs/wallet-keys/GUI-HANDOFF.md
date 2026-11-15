@@ -758,6 +758,42 @@ payment through owning destination/context validation and fresh exact consent.
 See the [S02 backend contract](W06-W10-BACKEND.md#s02-protected-personal-records-and-backup-composition).
 
 
+### W11–W15 S05 contact organization caller
+
+Use the same authenticated `PersonalRecords` capability and deliberate
+`mutate_personal_records` calls for save/edit/delete. A Contact retains its original
+`recipient`/`identity` and adds `additional_destinations: Vec<ContactDestination>`,
+`favorite` and `private_note`. Supply empty/false/empty defaults for a single old-shape
+contact. Each additional destination holds its own `recipient` and full
+`ImportedIdentity`; the primary cannot be retargeted or switched to another value
+family. Refuse more than eight total destinations or duplicate full identities.
+Names (256 bytes), notes (4096 bytes) and new local edits are control-safe. These
+are private display fields, never recipient acceptance, policy approval or consent
+to pay. S06 trust validation is still required independently for every destination.
+
+`NativeWallet::search_contacts(session, records, query, favorites_only, limit)`
+reads the current protected selection and returns a private `Vec<PersonalRecordView>`.
+Use 1..32 results and a control-safe query of at most 256 bytes. Matching is Unicode
+lowercase substring over name/private note, with an empty query matching all;
+rows are ordered by record ID. Contact views expose the same original recipient
+and context plus `ContactDestinationView { recipient, context }`, favorite and note.
+No raw receipt, key or acceptance token is exposed. A matching conflict returns
+`conflicted=true`, zero revision and no selected value; inspect all alternatives
+through the existing sync detail boundary. Deleted records, including deletion
+conflicts, are excluded. Search returns no count of unmatched records.
+
+Keep explicit user saving separate from one-off payment/quote/recipient lookup,
+bundle preview and reading imported metadata. Remove with the existing parent-bound
+tombstone; deletion does not block a recipient or erase financial/trust history.
+Normal encrypted reopen and same-wallet manual sync preserve all Contact fields,
+revisions/conflicts and exact-original retries. Personal v2 old default bytes are
+unchanged; enriched records flow through the same six sync families and FullWallet
+v3 selected personal codec. S04 asset follows remain outside both. Do not maintain
+a second address book/search index or infer cross-wallet sharing from a common
+financial account. Conceal copied private results on Lock/session/current changes
+and reacquire using a new live capability; Debug is intentionally redacted.
+
+
 <a id="s08-personal-sync-caller"></a>
 
 ## W06–W10 S08 personal-sync caller

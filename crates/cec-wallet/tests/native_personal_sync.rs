@@ -115,6 +115,9 @@ fn contact(name: &str) -> PersonalValue {
             genesis: [4; 32],
         },
         provenance: ContactProvenance::UserEntered,
+        additional_destinations: vec![],
+        favorite: false,
+        private_note: String::new(),
     }
 }
 fn revision(view: &SyncView, id: Id) -> Id {

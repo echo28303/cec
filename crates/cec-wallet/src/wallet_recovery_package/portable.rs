@@ -868,6 +868,126 @@ mod tests {
         );
         std::fs::remove_dir_all(directory).unwrap();
     }
+    /// Exercises only the changed selected-personal codec/protection boundary.
+    /// Financial factor blobs reuse the framing fixture, never recovery authority.
+    #[test]
+    fn s05_selected_contact_current_fullwallet_saved_codec() {
+        use crate::personal_records::{
+            ContactDestination, ContactProvenance, PersonalMutation, PersonalValue,
+        };
+        use crate::protected_setup::{Credential, ProtectedSetup, Protection};
+        use cec_wallet_catalog::ImportedIdentity;
+        use std::os::unix::fs::DirBuilderExt;
+        let parent =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.local/w11-w15/s05");
+        let parent = std::fs::canonicalize(parent).unwrap();
+        assert!(parent.is_dir());
+        let directory = parent.join(format!(
+            "fullwallet-codec-{}",
+            hex::encode(random::<16>().unwrap())
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        let credential = || Credential::Password {
+            slot: [1; 16],
+            password: b"S05 local metadata custody",
+        };
+        let mut custody = ProtectedSetup::create(
+            &directory.join("custody"),
+            [8; 32],
+            Protection::Password {
+                slot: [1; 16],
+                password: b"S05 local metadata custody",
+            },
+            [9; 32],
+            [10; 32],
+            "local catalog",
+        )
+        .unwrap();
+        custody.allocate_initial_catalog(credential()).unwrap();
+        let store = custody.open_personal_records(credential()).unwrap();
+        let identity = ImportedIdentity {
+            owner: [1; 32],
+            network: [2; 32],
+            configuration: [3; 32],
+            profile: [4; 32],
+            genesis: [5; 32],
+        };
+        let mut recipient = [0; 32];
+        recipient[0] = 7;
+        let mut additional = recipient;
+        additional[0] = 8;
+        let value = PersonalValue::Contact {
+            name: "codec contact".into(),
+            recipient,
+            identity: identity.clone(),
+            provenance: ContactProvenance::UserEntered,
+            additional_destinations: vec![ContactDestination {
+                recipient: additional,
+                identity: ImportedIdentity {
+                    network: [6; 32],
+                    ..identity
+                },
+            }],
+            favorite: true,
+            private_note: "S05_PRIVATE_CODEC_NOTE".into(),
+        };
+        store
+            .mutate(
+                &PersonalMutation {
+                    request_id: [20; 32],
+                    record_id: [21; 32],
+                    expected_parent: None,
+                    value: Some(value.clone()),
+                },
+                || Ok(()),
+            )
+            .unwrap();
+        // This is the same authenticated selected-snapshot owner used by both
+        // current protected capture paths; no raw JSON is injected into it.
+        let selected = custody.personal_snapshot().unwrap();
+        let summary = PersonalCaptureSummary::capture(selected.scope(), &selected);
+        let plan = plan();
+        let mut derived = wire::decode_portable(&body(&plan)).unwrap();
+        derived.catalog.scope = selected.scope();
+        let payload = wire::CurrentPayload {
+            derived,
+            imports: vec![],
+            personal: selected.clone(),
+        };
+        let raw = wire::encode_current(&payload).unwrap();
+        assert!(wire::is_current(&raw));
+        let candidate =
+            PortableCandidate::seal_body(&plan, &raw, vec![password(b"S05 package")]).unwrap();
+        let path = directory.join("selected-contact.cecrp");
+        candidate.publish_saved(&path).unwrap();
+        let saved = files::read(&path, MAX_CIPHERTEXT).unwrap();
+        assert!(
+            !saved
+                .windows(b"S05_PRIVATE_CODEC_NOTE".len())
+                .any(|s| s == b"S05_PRIVATE_CODEC_NOTE")
+        );
+        assert!(open_body(&saved, &plan, password(b"wrong")).is_err());
+        let opened = open_body(&saved, &plan, password(b"S05 package")).unwrap();
+        let restored = wire::decode_current(&opened).unwrap();
+        assert_eq!(restored.personal, selected);
+        assert_eq!(restored.personal.records()[0].value.as_ref(), Some(&value));
+        assert!(
+            PersonalCaptureSummary::capture(restored.derived.catalog.scope, &restored.personal)
+                == summary
+        );
+        assert_eq!(*wire::encode_current(&restored).unwrap(), *raw);
+        let mut trailing = opened.to_vec();
+        trailing.push(0);
+        assert!(wire::decode_current(&trailing).is_err());
+        let mut foreign = payload;
+        foreign.derived.catalog.scope.wallet_id = [99; 32];
+        assert!(wire::encode_current(&foreign).is_err());
+        // Retain genuine encrypted files under the private S05 root.
+    }
+
     #[test]
     fn prepared_methods_are_consumed_before_file_work_and_bind_exact_plan() {
         let original = plan();

@@ -44,6 +44,16 @@ pub struct PersonalContextView {
     pub genesis: Id,
 }
 
+/// Advisory destination metadata; this view carries no recipient acceptance.
+#[derive(Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ContactDestinationView {
+    pub recipient: Id,
+    pub context: PersonalContextView,
+}
+
+pub const MAX_CONTACT_SEARCH_QUERY_BYTES: usize = 256;
+pub const MAX_CONTACT_SEARCH_RESULTS: usize = 32;
+
 #[derive(Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "kind")]
 pub enum PersonalValueView {
@@ -55,6 +65,9 @@ pub enum PersonalValueView {
         recipient: Id,
         context: PersonalContextView,
         provenance: ContactProvenance,
+        additional_destinations: Vec<ContactDestinationView>,
+        favorite: bool,
+        private_note: String,
     },
     Annotation {
         account: PersonalAccountView,
@@ -108,6 +121,7 @@ conceal_debug!(
     PersonalRecords,
     PersonalAccountView,
     PersonalContextView,
+    ContactDestinationView,
     PersonalValueView,
     PersonalRecordView,
     PersonalRecordsView,
@@ -128,6 +142,15 @@ fn account_view(
         profile: identity.profile,
         genesis: identity.genesis,
         account_index: index,
+    }
+}
+fn context_view(identity: ImportedIdentity) -> PersonalContextView {
+    PersonalContextView {
+        owner: identity.owner,
+        network: identity.network,
+        configuration: identity.configuration,
+        profile: identity.profile,
+        genesis: identity.genesis,
     }
 }
 fn account(account: &PersonalAccount) -> PersonalAccountView {
@@ -158,17 +181,23 @@ pub(crate) fn record_view(r: crate::personal_records::PersonalRecord) -> Persona
             recipient,
             identity,
             provenance,
+            additional_destinations,
+            favorite,
+            private_note,
         } => PersonalValueView::Contact {
             name,
             recipient,
-            context: PersonalContextView {
-                owner: identity.owner,
-                network: identity.network,
-                configuration: identity.configuration,
-                profile: identity.profile,
-                genesis: identity.genesis,
-            },
+            context: context_view(identity),
             provenance,
+            additional_destinations: additional_destinations
+                .into_iter()
+                .map(|destination| ContactDestinationView {
+                    recipient: destination.recipient,
+                    context: context_view(destination.identity),
+                })
+                .collect(),
+            favorite,
+            private_note,
         },
         PersonalValue::Annotation {
             account: a,
@@ -218,6 +247,47 @@ pub(crate) fn view(snapshot: &PersonalSnapshot) -> PersonalRecordsView {
         summary: snapshot.summary(),
         records: snapshot.records().into_iter().map(record_view).collect(),
     }
+}
+
+fn contact_matches(value: &PersonalValue, query: &str, favorites_only: bool) -> bool {
+    matches!(value, PersonalValue::Contact { name, private_note, favorite, .. }
+        if (!favorites_only || *favorite)
+            && (name.to_lowercase().contains(query) || private_note.to_lowercase().contains(query)))
+}
+
+fn search_contacts(
+    snapshot: &PersonalSnapshot,
+    query: &str,
+    favorites_only: bool,
+    limit: usize,
+) -> Vec<PersonalRecordView> {
+    let query = query.to_lowercase();
+    let conflicts = snapshot.conflicts();
+    snapshot
+        .records()
+        .into_iter()
+        .filter(|record| {
+            if record.conflicted {
+                conflicts.iter().any(|conflict| {
+                    conflict.record_id == record.id
+                        // A terminal deletion excludes every retained alternative.
+                        && conflict.heads.iter().all(|head| head.value.is_some())
+                        && conflict.heads.iter().any(|head| {
+                            head.value.as_ref().is_some_and(|value| {
+                                contact_matches(value, &query, favorites_only)
+                            })
+                        })
+                })
+            } else {
+                record
+                    .value
+                    .as_ref()
+                    .is_some_and(|value| contact_matches(value, &query, favorites_only))
+            }
+        })
+        .take(limit)
+        .map(record_view)
+        .collect()
 }
 
 /// Exact opt-in to the six-family same-original metadata group for this session.
@@ -475,6 +545,33 @@ impl NativeWallet {
             .store
             .mutate(mutation, || self.check_personal(session, records))?;
         let result = view(&snapshot);
+        self.authority
+            .publish_session(session, || result)
+            .map_err(refused)
+    }
+    /// Private, bounded search of a freshly authenticated selected snapshot.
+    /// Results are ordered by record ID. Case-folded substring matching reads
+    /// names and notes only; a matching conflict exposes no selected value.
+    pub fn search_contacts(
+        &self,
+        session: &Session,
+        records: &PersonalRecords,
+        query: &str,
+        favorites_only: bool,
+        limit: usize,
+    ) -> Result<Vec<PersonalRecordView>> {
+        self.check_personal(session, records)?;
+        if query.len() > MAX_CONTACT_SEARCH_QUERY_BYTES
+            || query.chars().any(char::is_control)
+            || limit == 0
+            || limit > MAX_CONTACT_SEARCH_RESULTS
+        {
+            return Err(WalletError::Limit);
+        }
+        let snapshot = records
+            .store
+            .snapshot(|| self.check_personal(session, records))?;
+        let result = search_contacts(&snapshot, query, favorites_only, limit);
         self.authority
             .publish_session(session, || result)
             .map_err(refused)

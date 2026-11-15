@@ -2,7 +2,9 @@
 #![cfg(all(target_os = "linux", feature = "wallet-accounts-candidate"))]
 use cec_wallet::{
     native_session::{LifecycleEvent, NativeWallet, PersonalValueView},
-    personal_records::{Appearance, ContactProvenance, PersonalMutation, PersonalValue},
+    personal_records::{
+        Appearance, ContactDestination, ContactProvenance, PersonalMutation, PersonalValue,
+    },
     pndr_api::{PaymentLeg, Quote, QuoteLeg, ServiceAllowance},
     protected_setup::{Credential, ProtectedSetup, Protection},
     runtime_client::RuntimeClient,
@@ -11,19 +13,12 @@ use cec_wallet_catalog::ImportedIdentity;
 use std::{
     collections::BTreeMap,
     fs,
-    os::unix::fs::DirBuilderExt,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
 const MARKER: &str = "S02_PRIVATE_ORDINARY_LIBRARY_MARKER";
 struct Scratch(PathBuf);
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        if !std::thread::panicking() {
-            fs::remove_dir_all(&self.0).unwrap();
-        }
-    }
-}
 fn current() -> Credential<'static> {
     Credential::Password {
         slot: [2; 16],
@@ -74,6 +69,20 @@ fn mutation(id: u8, value: PersonalValue) -> PersonalMutation {
         value: Some(value),
     }
 }
+fn destination(seed: u8) -> ContactDestination {
+    let mut recipient = [0; 32];
+    recipient[0] = seed;
+    ContactDestination {
+        recipient,
+        identity: ImportedIdentity {
+            owner: [seed; 32],
+            network: [seed + 10; 32],
+            configuration: [seed + 20; 32],
+            profile: [seed + 30; 32],
+            genesis: [seed + 40; 32],
+        },
+    }
+}
 fn quote() -> Quote {
     Quote {
         admission: None,
@@ -108,8 +117,18 @@ fn quote() -> Quote {
 }
 #[test]
 fn normal_library_personal_records_are_durable_private_and_non_authoritative() {
-    let root = Scratch(std::env::temp_dir().join(format!(
-        "cec-s02-personal-{}-{}",
+    // Retained S05 state stays inside the selected checkout, including failures.
+    let base =
+        PathBuf::from(std::env::var_os("CEC_S05_ROOT").expect("explicit private S05 scratch root"));
+    assert!(base.is_absolute());
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&base)
+        .unwrap();
+    assert_eq!(fs::metadata(&base).unwrap().permissions().mode() & 0o077, 0);
+    let root = Scratch(base.join(format!(
+        "personal-{}-{}",
         std::process::id(),
         hex::encode(cec_wallet::personal_records::random_id().unwrap())
     )));
@@ -164,6 +183,9 @@ fn normal_library_personal_records_are_durable_private_and_non_authoritative() {
                 },
                 identity: identity.clone(),
                 provenance: ContactProvenance::ImportedAdvisory,
+                additional_destinations: vec![destination(8)],
+                favorite: true,
+                private_note: "S05 private contact note".into(),
             },
         ),
         mutation(
@@ -192,6 +214,49 @@ fn normal_library_personal_records_are_durable_private_and_non_authoritative() {
             .mutate_personal_records(&session, &records, request)
             .unwrap();
     }
+    // Explicit native contact save is searchable by name or private note only
+    // within this live authenticated capability. No recipient acceptance exists.
+    let found = wallet
+        .search_contacts(&session, &records, "PRIVATE CONTACT NOTE", true, 32)
+        .unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].id, [32; 32]);
+    assert!(matches!(&found[0].value, Some(PersonalValueView::Contact {
+        additional_destinations, favorite: true, private_note, ..
+    }) if additional_destinations.len() == 1 && private_note == "S05 private contact note"));
+    assert_eq!(
+        wallet
+            .search_contacts(&session, &records, "", false, 1)
+            .unwrap(),
+        found
+    );
+    assert!(
+        wallet
+            .search_contacts(&session, &records, "no matching private value", false, 32)
+            .unwrap()
+            .is_empty()
+    );
+    for (query, limit) in [("", 0), ("", 33), ("\n", 1), (&"x".repeat(257), 1)] {
+        assert!(
+            wallet
+                .search_contacts(&session, &records, query, false, limit)
+                .is_err()
+        );
+    }
+    assert!(
+        wallet
+            .search_contacts(&b_session, &records, "", false, 1)
+            .is_err()
+    );
+    assert!(
+        b.search_contacts(&b_session, &records, "", false, 1)
+            .is_err()
+    );
+    assert!(
+        b.search_contacts(&b_session, &b_records, "", false, 1)
+            .unwrap()
+            .is_empty()
+    );
     // Retain a real canonical typed quote before metadata changes. This is DATA
     // only: no runtime, recipient verification, financial approval or IPC runs.
     let intent_state = root.0.join("intent");
@@ -251,6 +316,9 @@ fn normal_library_personal_records_are_durable_private_and_non_authoritative() {
             recipient: replacement_recipient,
             identity: replacement_context,
             provenance: ContactProvenance::UserEntered,
+            additional_destinations: vec![],
+            favorite: false,
+            private_note: String::new(),
         }),
     };
     let before_retarget = files(&directory);
@@ -278,10 +346,77 @@ fn normal_library_personal_records_are_durable_private_and_non_authoritative() {
                     recipient: original_recipient,
                     identity,
                     provenance: ContactProvenance::ImportedAdvisory,
+                    additional_destinations: vec![destination(8), destination(9)],
+                    favorite: false,
+                    private_note: "S05 edited private contact note".into(),
                 }),
             },
         )
         .unwrap();
+    assert!(
+        wallet
+            .search_contacts(&session, &records, "", true, 32)
+            .unwrap()
+            .is_empty()
+    );
+    let edited = wallet
+        .search_contacts(&session, &records, "EDITED PRIVATE", false, 32)
+        .unwrap();
+    assert_eq!(edited.len(), 1);
+    assert!(matches!(&edited[0].value, Some(PersonalValueView::Contact {
+        additional_destinations, favorite: false, private_note, ..
+    }) if additional_destinations.len() == 2 && private_note == "S05 edited private contact note"));
+    // Invalid metadata never changes the encrypted saved state or its head.
+    let head = edited[0].revision;
+    for invalid in [
+        PersonalValue::Contact {
+            name: "duplicate".into(),
+            recipient: original_recipient,
+            identity,
+            provenance: ContactProvenance::UserEntered,
+            additional_destinations: vec![destination(8), destination(8)],
+            favorite: false,
+            private_note: String::new(),
+        },
+        PersonalValue::Contact {
+            name: "oversize".into(),
+            recipient: original_recipient,
+            identity,
+            provenance: ContactProvenance::UserEntered,
+            additional_destinations: (8..16).map(destination).collect(),
+            favorite: false,
+            private_note: String::new(),
+        },
+        PersonalValue::Contact {
+            name: "control note".into(),
+            recipient: original_recipient,
+            identity,
+            provenance: ContactProvenance::UserEntered,
+            additional_destinations: vec![],
+            favorite: false,
+            private_note: "private\0note".into(),
+        },
+    ] {
+        let before = files(&directory);
+        assert!(
+            wallet
+                .mutate_personal_records(
+                    &session,
+                    &records,
+                    &PersonalMutation {
+                        request_id: [45; 32],
+                        record_id: [32; 32],
+                        expected_parent: Some(head),
+                        value: Some(invalid),
+                    }
+                )
+                .is_err()
+        );
+        assert!(
+            files(&directory) == before,
+            "invalid contact changed saved state"
+        );
+    }
     let prior = initial
         .records
         .iter()
@@ -402,6 +537,18 @@ fn normal_library_personal_records_are_durable_private_and_non_authoritative() {
             .any(|r| r.id == [34; 32] && r.value.is_none())
     );
     assert!(actual.records.iter().any(|r|matches!(&r.value,Some(PersonalValueView::Note {text,..}) if text=="later private value")));
+    assert_eq!(
+        reopened
+            .search_contacts(
+                &reopened_session,
+                &reopened_records,
+                "edited private",
+                false,
+                32
+            )
+            .unwrap(),
+        edited
+    );
     assert!(
         reopened
             .lifecycle_handle()
@@ -425,6 +572,11 @@ fn normal_library_personal_records_are_durable_private_and_non_authoritative() {
                     }
                 )
             )
+            .is_err()
+    );
+    assert!(
+        reopened
+            .search_contacts(&reopened_session, &reopened_records, "", false, 32)
             .is_err()
     );
     reopened.close().unwrap();
