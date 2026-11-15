@@ -1327,6 +1327,15 @@ pub(super) async fn run_primary() {
     permit["claimant_root"] = json!(root.join("claimant").to_str().unwrap());
     permit["claimant_key_hex"] = json!(hex::encode(target_owner.bytes()));
 
+    let initial_powers = powers(&initial, 1);
+    let validators = native.iter().map(|key| json!({"seed_hex":hex::encode(key.to_bytes()),"power":initial_powers.iter().find(|p| p.consensus == key.verifying_key().to_bytes()).unwrap().power})).collect::<Vec<_>>();
+    let app_state = EngineAppState {
+        network_descriptor: fixture.descriptor.clone(),
+        nam_genesis: fixture.genesis_bytes.clone(),
+        config_hash: initial.context().config,
+    };
+    let init_request = json!({"op":"init","chain_id":initial.chain_id(),"app_state_hex":hex::encode(app_state.encode().unwrap()),"app_hash_hex":hex::encode(initial.state_hash()),
+        "validators":validators,"successor_seed_hex":hex::encode(successor.to_bytes())});
     // The Go producer requires a genuinely empty public root at first init.
     // Park only this still-pristine H0 public page directory; retain its exact
     // inodes and return it immediately after the unchanged original init.
@@ -1357,15 +1366,7 @@ pub(super) async fn run_primary() {
             Duration::from_secs(remaining),
         )
     };
-    let initial_powers = powers(&initial, 1);
-    let validators = native.iter().map(|key| json!({"seed_hex":hex::encode(key.to_bytes()),"power":initial_powers.iter().find(|p| p.consensus == key.verifying_key().to_bytes()).unwrap().power})).collect::<Vec<_>>();
-    let app_state = EngineAppState {
-        network_descriptor: fixture.descriptor.clone(),
-        nam_genesis: fixture.genesis_bytes.clone(),
-        config_hash: initial.context().config,
-    };
-    let init = driver.call(json!({"op":"init","chain_id":initial.chain_id(),"app_state_hex":hex::encode(app_state.encode().unwrap()),"app_hash_hex":hex::encode(initial.state_hash()),
-        "validators":validators,"successor_seed_hex":hex::encode(successor.to_bytes())}));
+    let init = driver.call(init_request);
     fs::rename(&parked, root.join("public/staking")).unwrap();
     fs::File::open(root.join("public"))
         .unwrap()
