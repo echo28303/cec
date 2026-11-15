@@ -571,7 +571,8 @@ impl CecApplication {
                 && profile != cec_core::pndr_s28_capacity::DposP11Local::identity()
                 && profile != cec_core::pndr_dpos_b10_binding::profile()
                 && profile != cec_core::pndr_dpos_b10_p2_binding::profile()
-                && profile != cec_core::pndr_dpos_b10_p3_binding::profile())
+                && profile != cec_core::pndr_dpos_b10_p3_binding::profile()
+                && profile != cec_core::pndr_dpos_b10_p3_f1_binding::profile())
                 && !s07_evidence_only
                 && operational_projection.is_none()
                 || native_source.is_none()

@@ -22,10 +22,19 @@ import (
 
 const b04ResumeRoot = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b04/financial-01/native"
 const b10P3ResumeRoot = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b10-p3/supply-vesting-01"
+const b10P3F1ResumeRoot = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b10-p3/supply-vesting-02"
+const b10P3F1ResumePurpose = "same-b10-p3-supply-vesting-02-f1-complete-prefix"
 const b10P3ResumePurpose = "same-b10-p3-supply-vesting-01-complete-prefix"
 const b10P3ResumeMaximumHeight int64 = 32
 const b04ResumePurpose = "same-b04-financial-01-complete-prefix"
 const b04SurvivingPurpose = "same-b04-financial-01-surviving-prefix"
+
+// A typed exact selection keeps the retained v1 and fresh F1 prefixes separate.
+// This is not a profile fallback or a retained-state conversion.
+type b10P3PrefixSelection struct{ root, operation, purpose, schema, profile string }
+
+var b10P3V1Prefix = b10P3PrefixSelection{b10P3ResumeRoot, "resume_b10_p3_exact_prefix", b10P3ResumePurpose, b10SupplyVestingLocalSchema, b10SupplyVestingLocalProfile}
+var b10P3F1Prefix = b10P3PrefixSelection{b10P3F1ResumeRoot, "resume_b10_p3_f1_exact_prefix", b10P3F1ResumePurpose, b10SupplyVestingF1LocalSchema, b10SupplyVestingF1LocalProfile}
 
 type b04ResumeRequest struct {
 	Op         string `json:"op"`
@@ -38,10 +47,16 @@ type b04ResumeRequest struct {
 // Only this exact selected root is externally dispatched. The shared reader
 // below verifies complete original duties and performs no initialization/signing.
 func b10P3ResumeExactPrefix(f *s03Fixture, raw []byte) (interface{}, error) {
-	if f.root != filepath.Join(b10P3ResumeRoot, "public") {
+	return b10P3ResumeSelectedExactPrefix(f, raw, b10P3V1Prefix)
+}
+func b10P3F1ResumeExactPrefix(f *s03Fixture, raw []byte) (interface{}, error) {
+	return b10P3ResumeSelectedExactPrefix(f, raw, b10P3F1Prefix)
+}
+func b10P3ResumeSelectedExactPrefix(f *s03Fixture, raw []byte, selection b10P3PrefixSelection) (interface{}, error) {
+	if f.root != filepath.Join(selection.root, "public") {
 		return nil, errors.New("B10_P3_EXACT_ROOT")
 	}
-	return b04ReconcileSelectedPrefix(f, raw, false, true)
+	return b04ReconcilePrefixSelection(f, raw, false, &selection)
 }
 
 func b04ResumeExactPrefix(f *s03Fixture, raw []byte) (interface{}, error) {
@@ -68,13 +83,21 @@ func b04ReconcilePrefixMode(f *s03Fixture, raw []byte, surviving bool) (interfac
 	return b04ReconcileSelectedPrefix(f, raw, surviving, false)
 }
 func b04ReconcileSelectedPrefix(f *s03Fixture, raw []byte, surviving, p3 bool) (interface{}, error) {
+	var selection *b10P3PrefixSelection
+	if p3 {
+		selection = &b10P3V1Prefix
+	}
+	return b04ReconcilePrefixSelection(f, raw, surviving, selection)
+}
+func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, selection *b10P3PrefixSelection) (interface{}, error) {
+	p3 := selection != nil
 	operation, purpose, minimumHeight := "resume_b04_exact_prefix", b04ResumePurpose, int64(1)
 	maximumHeight := int64(64)
 	if p3 {
 		if surviving {
 			return nil, errors.New("B10_P3_CROSSED_MODE")
 		}
-		operation, purpose, minimumHeight, maximumHeight = "resume_b10_p3_exact_prefix", b10P3ResumePurpose, 0, b10P3ResumeMaximumHeight
+		operation, purpose, minimumHeight, maximumHeight = selection.operation, selection.purpose, 0, b10P3ResumeMaximumHeight
 	}
 	if surviving {
 		operation, purpose, minimumHeight = "resume_b04_surviving_prefix", b04SurvivingPurpose, 38
@@ -109,7 +132,7 @@ func b04ReconcileSelectedPrefix(f *s03Fixture, raw []byte, surviving, p3 bool) (
 	descriptor, err := readNativeDescriptorSelection(genesis)
 	matched := descriptor.Schema == b04LocalSchema && descriptor.Staking.Profile == b03AuthorityContinuityProfile
 	if p3 {
-		matched = descriptor.Schema == b10SupplyVestingLocalSchema && descriptor.Staking.Profile == b10SupplyVestingLocalProfile
+		matched = descriptor.Schema == selection.schema && descriptor.Staking.Profile == selection.profile
 	}
 	if err != nil || !matched || s07FixtureKeyedCapability(genesis) != b03AuthorityContinuityCapability {
 		return nil, errors.New("B04_MATCHED_PROFILE")
@@ -203,7 +226,7 @@ func b04ReconcileSelectedPrefix(f *s03Fixture, raw []byte, surviving, p3 bool) (
 			if err := b04OriginalBlockSelected(&resumed, original, response, !surviving); err != nil {
 				return nil, err
 			}
-		case "resume_b04_exact_prefix", "resume_b04_surviving_prefix", "resume_b10_p3_exact_prefix":
+		case "resume_b04_exact_prefix", "resume_b04_surviving_prefix", "resume_b10_p3_exact_prefix", "resume_b10_p3_f1_exact_prefix":
 			var prior b04ResumeRequest
 			var result struct {
 				Op         string `json:"op"`
@@ -212,7 +235,7 @@ func b04ReconcileSelectedPrefix(f *s03Fixture, raw []byte, surviving, p3 bool) (
 				Tip        string `json:"block_hash_hex"`
 				Signatures *int   `json:"new_signatures"`
 			}
-			if llwrDecode(original, &prior) != nil || !b04PriorResumeSelected(prior, surviving, p3) || prior.Height != resumed.height || prior.GenesisSHA != request.GenesisSHA || prior.TipHash != hex.EncodeToString(resumed.previousID.Hash) || llwrDecode(response, &result) != nil || result.Op != prior.Op || result.Height != prior.Height || result.Genesis != prior.GenesisSHA || result.Tip != prior.TipHash || result.Signatures == nil || *result.Signatures != 0 {
+			if llwrDecode(original, &prior) != nil || !b04PriorResumeSelected(prior, surviving, selection) || prior.Height != resumed.height || prior.GenesisSHA != request.GenesisSHA || prior.TipHash != hex.EncodeToString(resumed.previousID.Hash) || llwrDecode(response, &result) != nil || result.Op != prior.Op || result.Height != prior.Height || result.Genesis != prior.GenesisSHA || result.Tip != prior.TipHash || result.Signatures == nil || *result.Signatures != 0 {
 				return nil, errors.New("B04_PRIOR_RESUME")
 			}
 		default:
@@ -260,9 +283,9 @@ func b04ReconcileSelectedPrefix(f *s03Fixture, raw []byte, surviving, p3 bool) (
 	return map[string]interface{}{"op": request.Op, "height": request.Height, "genesis_sha256": request.GenesisSHA, "block_hash_hex": request.TipHash, "new_signatures": 0}, nil
 }
 
-func b04PriorResumeSelected(prior b04ResumeRequest, surviving, p3 bool) bool {
-	if p3 {
-		return prior.Op == "resume_b10_p3_exact_prefix" && prior.Purpose == b10P3ResumePurpose && prior.Height >= 0 && prior.Height <= b10P3ResumeMaximumHeight
+func b04PriorResumeSelected(prior b04ResumeRequest, surviving bool, selection *b10P3PrefixSelection) bool {
+	if selection != nil {
+		return prior.Op == selection.operation && prior.Purpose == selection.purpose && prior.Height >= 0 && prior.Height <= b10P3ResumeMaximumHeight
 	}
 	return prior.Op == "resume_b04_exact_prefix" && prior.Purpose == b04ResumePurpose || surviving && prior.Op == "resume_b04_surviving_prefix" && prior.Purpose == b04SurvivingPurpose && prior.Height >= 38
 }
@@ -1192,6 +1215,12 @@ func TestB04ResumeCompletePrefixAndRefusals(t *testing.T) {
 // Fresh temporary P3 component keys and signed-format history only. The restore
 // operation itself never signs or changes any retained bytes, including at H0.
 func TestB10P3ResumeH0AndCompletePrefix(t *testing.T) {
+	testB10P3ResumeH0AndCompletePrefix(t, b10P3V1Prefix)
+}
+func TestB10P3F1ResumeH0AndCompletePrefix(t *testing.T) {
+	testB10P3ResumeH0AndCompletePrefix(t, b10P3F1Prefix)
+}
+func testB10P3ResumeH0AndCompletePrefix(t *testing.T, selection b10P3PrefixSelection) {
 	component := t.TempDir()
 	public, decisions, custody, genesisDuties := filepath.Join(component, "public"), filepath.Join(component, "driver-decisions"), filepath.Join(component, "custody"), filepath.Join(component, "genesis-signing")
 	for _, directory := range []string{public, decisions, custody, genesisDuties} {
@@ -1258,7 +1287,7 @@ func TestB10P3ResumeH0AndCompletePrefix(t *testing.T) {
 			t.Fatal("other genesis duty")
 		}
 	}
-	descriptor, _ := json.Marshal(map[string]interface{}{"schema_version": b10SupplyVestingLocalSchema, "roster": roster, "staking": map[string]string{"local_profile_hex": b10SupplyVestingLocalProfile}})
+	descriptor, _ := json.Marshal(map[string]interface{}{"schema_version": selection.schema, "roster": roster, "staking": map[string]string{"local_profile_hex": selection.profile}})
 	app, _ := json.Marshal(map[string]string{"schema_version": "cec-engine-app-state-nam-v1", "network_descriptor_hex": hex.EncodeToString(descriptor)})
 	request["app_state_hex"] = hex.EncodeToString(app)
 	producer := s03Fixture{root: public}
@@ -1292,13 +1321,13 @@ func TestB10P3ResumeH0AndCompletePrefix(t *testing.T) {
 	}
 	sequence := 1
 	resumeRequest := func(height int64, tip string) []byte {
-		return write(filepath.Join(decisions, fmt.Sprintf("%04d-request.json", sequence)), b04ResumeRequest{Op: "resume_b10_p3_exact_prefix", Purpose: b10P3ResumePurpose, Height: height, GenesisSHA: producer.genesisSHA, TipHash: tip})
+		return write(filepath.Join(decisions, fmt.Sprintf("%04d-request.json", sequence)), b04ResumeRequest{Op: selection.operation, Purpose: selection.purpose, Height: height, GenesisSHA: producer.genesisSHA, TipHash: tip})
 	}
 	restore := func(raw []byte) s03Fixture {
 		t.Helper()
 		before := snapshot()
 		restored := s03Fixture{root: public}
-		result, err := b04ReconcileSelectedPrefix(&restored, raw, false, true)
+		result, err := b04ReconcilePrefixSelection(&restored, raw, false, &selection)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1318,7 +1347,7 @@ func TestB10P3ResumeH0AndCompletePrefix(t *testing.T) {
 	if h0.height != 0 || len(h0.keys) != 5 || !h0.previousID.IsZero() || len(h0Again.keys) != 5 {
 		t.Fatal("H0 restored a new identity or signing position")
 	}
-	if _, err := b10P3ResumeExactPrefix(&s03Fixture{root: public}, []byte(`{"op":"resume_b10_p3_exact_prefix"}`)); err == nil {
+	if _, err := b10P3ResumeSelectedExactPrefix(&s03Fixture{root: public}, []byte(`{"op":"resume_b10_p3_exact_prefix"}`), selection); err == nil {
 		t.Fatal("foreign P3 root admitted")
 	}
 	for height := int64(1); height <= 2; height++ {
@@ -1335,7 +1364,7 @@ func TestB10P3ResumeH0AndCompletePrefix(t *testing.T) {
 	raw := resumeRequest(2, hex.EncodeToString(h0Again.previousID.Hash))
 	before := snapshot()
 	restored := s03Fixture{root: public}
-	result, err := b04ReconcileSelectedPrefix(&restored, raw, false, true)
+	result, err := b04ReconcilePrefixSelection(&restored, raw, false, &selection)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1353,7 +1382,7 @@ func TestB10P3ResumeH0AndCompletePrefix(t *testing.T) {
 		}
 		refused := s03Fixture{root: public}
 		before := snapshot()
-		_, err = b04ReconcileSelectedPrefix(&refused, raw, false, true)
+		_, err = b04ReconcilePrefixSelection(&refused, raw, false, &selection)
 		if err == nil || refused.genesis != nil || refused.keys != nil || !reflect.DeepEqual(before, snapshot()) {
 			t.Fatal("incomplete original duty accepted")
 		}

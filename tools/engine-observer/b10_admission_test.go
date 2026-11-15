@@ -116,6 +116,12 @@ func TestB10P2ExactNormalNativeObserverSelection(t *testing.T) {
 }
 
 func TestB10P3ExactNormalNativeObserverSelection(t *testing.T) {
+	testB10SupplyVestingExactSelection(t, b10SupplyVestingLocalSchema, b10SupplyVestingLocalProfile)
+}
+func TestB10P3F1ExactNormalNativeObserverSelection(t *testing.T) {
+	testB10SupplyVestingExactSelection(t, b10SupplyVestingF1LocalSchema, b10SupplyVestingF1LocalProfile)
+}
+func testB10SupplyVestingExactSelection(t *testing.T, schema, profile string) {
 	genesis := &types.GenesisDoc{}
 	roster := make([]map[string]string, 4)
 	for i := range roster {
@@ -141,7 +147,7 @@ func TestB10P3ExactNormalNativeObserverSelection(t *testing.T) {
 		_, err = selectNativeCapability(genesis, key)
 		return err
 	}
-	if err := selectWith(b10SupplyVestingLocalSchema, b10SupplyVestingLocalProfile, b03AuthorityContinuityCapability); err != nil {
+	if err := selectWith(schema, profile, b03AuthorityContinuityCapability); err != nil {
 		t.Fatal(err)
 	}
 	history := newRotationKeyHistory(genesis)
@@ -151,18 +157,20 @@ func TestB10P3ExactNormalNativeObserverSelection(t *testing.T) {
 	}
 	for _, key := range []knownSubsetCapability{0, s07EvidenceCapability, s08RotationCapability,
 		b01NativeLifecycleCapability, s08OperationalEntryCapability} {
-		if selectWith(b10SupplyVestingLocalSchema, b10SupplyVestingLocalProfile, key) == nil {
+		if selectWith(schema, profile, key) == nil {
 			t.Fatal("crossed B10 capability accepted", key)
 		}
 	}
 	for _, pair := range [][2]string{
-		{b10SupplyVestingLocalSchema, b03AuthorityContinuityProfile},
-		{b03AuthorityContinuitySchema, b10SupplyVestingLocalProfile},
-		{b10LocalSchema, b10SupplyVestingLocalProfile},
-		{b10OwnerLocalSchema, b10SupplyVestingLocalProfile},
-		{b10SupplyVestingLocalSchema, b10OwnerLocalProfile},
-		{b10SupplyVestingLocalSchema, b10LocalProfile},
-		{b10SupplyVestingLocalSchema + "-future", b10SupplyVestingLocalProfile},
+		{schema, b03AuthorityContinuityProfile},
+		{b03AuthorityContinuitySchema, profile},
+		{b10LocalSchema, profile},
+		{b10OwnerLocalSchema, profile},
+		{schema, b10OwnerLocalProfile},
+		{schema, b10LocalProfile},
+		{schema + "-future", profile},
+		{b10SupplyVestingLocalSchema, b10SupplyVestingF1LocalProfile},
+		{b10SupplyVestingF1LocalSchema, b10SupplyVestingLocalProfile},
 	} {
 		if selectWith(pair[0], pair[1], b03AuthorityContinuityCapability) == nil {
 			t.Fatal("crossed B10 schema/profile accepted", pair)

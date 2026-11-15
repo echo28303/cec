@@ -1610,6 +1610,7 @@ fn check_admitted_history(
             "cec-network-dpos-i5-local-v1"
                 | cec_core::pndr_dpos_b10_p2_binding::DESCRIPTOR_SCHEMA
                 | cec_core::pndr_dpos_b10_p3_binding::DESCRIPTOR_SCHEMA
+                | cec_core::pndr_dpos_b10_p3_f1_binding::DESCRIPTOR_SCHEMA
                 | "cec-network-dpos-s06-local-v3"
                 | cec_core::pndr_dpos_b06_binding::DESCRIPTOR_SCHEMA
                 | cec_core::pndr_dpos_b04_binding::DESCRIPTOR_SCHEMA

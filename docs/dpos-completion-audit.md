@@ -1421,3 +1421,28 @@ signing boundary. Stop after this scoped source/support publication and handback
 D05 and D07 remain OPEN. B09 stays closed under Choice1. Original audit records,
 P1/P2/B08 reports and their narrower evidence are retained; no P4, swaps execution,
 T01-T04, main merge, release or activation is selected.
+
+
+### 2026-11-15 UTC — B10-P3 F1 fresh selection closes component acceptance
+
+**B10-P3 PASS at demonstrated supply/vesting admission-continuity scope.** After
+publication of the preserved original partial result, the owner explicitly
+authorized one fresh `supply-vesting-02` with fresh synthetic custody and distinct
+checked F1 profile/permit, retaining unchanged4-validator/12-second/5-block-epoch and
+32-height/12-original/8-marker bounds. Existing P3 family rules and capacities
+are shared; original v1 bindings, observer lock and private run remain unchanged.
+
+The [full F1 trace](dpos-b10-supply-vesting-admission.md#2026-11-15--authorized-fresh-f1-selection)
+passed in57.801 seconds. All five kinds plus NoExpiration Register settled once;
+actual policy refusals, current issuer/cap/fee accounting, dry markers, exact
+Mint partial/late/UNKNOWN/reopen and zero-issuance vesting passed. Production
+F25 replay, correctly scheduled signed F26, altered-data refusal, final owner
+confirmation and guarded writer/owner reopen passed. The original2,867 retained
+metadata identities are unchanged, owned helpers/listeners/workers stopped.
+The earlier PARTIAL history is preserved; it is not converted into PASS.
+
+Full B10 remains incomplete: **1 backend + 4 testnet outcomes remain**. Remaining
+family/caller, coherent inactive profile, bounded-lifetime/continuation and D07
+conditional-fee work stay on the maintained remaining-B10 table. D04, final public
+D05 and D07 remain OPEN; B09 stays closed under Choice1. Stop after separate topic
+publication and handback, before P4, swaps, T01-T04, release, main merge or activation.

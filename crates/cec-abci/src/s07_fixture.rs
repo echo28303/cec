@@ -313,12 +313,46 @@ impl Driver {
     /// worker authenticates custody and every retained signing decision before
     /// returning the same H0/tip, without issuing any new signature.
     pub fn with_b10_p3_continuation(binary: &Path, root: &Path, timeout: Duration) -> Self {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        assert!(timeout.as_secs() > 0 && timeout.subsec_nanos() == 0 && timeout.as_secs() <= 900);
+        Self::with_b10_supply_vesting_continuation(
+            binary,
+            root,
+            timeout,
+            cec_core::pndr_dpos_b10_p3_binding::RUN_ROOT,
+            "resume_b10_p3_exact_prefix",
+            "same-b10-p3-supply-vesting-01-complete-prefix",
+        )
+    }
+    /// The fresh F1 selection uses its own exact root and never adopts v1 custody.
+    pub fn with_b10_p3_f1_retained_timeout(binary: &Path, root: &Path, timeout: Duration) -> Self {
         assert_eq!(
             root,
-            Path::new(cec_core::pndr_dpos_b10_p3_binding::RUN_ROOT).join("public")
+            Path::new(cec_core::pndr_dpos_b10_p3_f1_binding::RUN_ROOT).join("public")
         );
+        assert_eq!(root.canonicalize().unwrap(), root);
+        assert!(timeout.as_secs() > 0 && timeout.subsec_nanos() == 0 && timeout.as_secs() <= 900);
+        Self::with_retained_timeout(binary, root, timeout)
+    }
+    pub fn with_b10_p3_f1_continuation(binary: &Path, root: &Path, timeout: Duration) -> Self {
+        Self::with_b10_supply_vesting_continuation(
+            binary,
+            root,
+            timeout,
+            cec_core::pndr_dpos_b10_p3_f1_binding::RUN_ROOT,
+            "resume_b10_p3_f1_exact_prefix",
+            "same-b10-p3-supply-vesting-02-f1-complete-prefix",
+        )
+    }
+    fn with_b10_supply_vesting_continuation(
+        binary: &Path,
+        root: &Path,
+        timeout: Duration,
+        run_root: &str,
+        operation: &str,
+        purpose: &str,
+    ) -> Self {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        assert!(timeout.as_secs() > 0 && timeout.subsec_nanos() == 0 && timeout.as_secs() <= 900);
+        assert_eq!(root, Path::new(run_root).join("public"));
         assert_eq!(root.canonicalize().unwrap(), root);
         let decisions = root.parent().unwrap().join("driver-decisions");
         for directory in [root, decisions.as_path()] {
@@ -365,11 +399,8 @@ impl Driver {
                     assert_eq!(response["height"], height);
                     tip = response["block_hash_hex"].clone();
                 }
-                "resume_b10_p3_exact_prefix" => {
-                    assert_eq!(
-                        request["purpose"],
-                        "same-b10-p3-supply-vesting-01-complete-prefix"
-                    );
+                selected if selected == operation => {
+                    assert_eq!(request["purpose"], purpose);
                     assert_eq!(request["height"], height);
                     assert_eq!(response["height"], height);
                     assert_eq!(request["genesis_sha256"], genesis.clone().unwrap());
@@ -383,7 +414,7 @@ impl Driver {
         }
         let mut driver = Self::spawn(binary, root, &format!("{}s", timeout.as_secs()));
         driver.retained = Some((decisions, u64::try_from(count / 2).unwrap()));
-        let response = driver.call(json!({"op":"resume_b10_p3_exact_prefix","purpose":"same-b10-p3-supply-vesting-01-complete-prefix",
+        let response = driver.call(json!({"op":operation,"purpose":purpose,
             "height":height,"genesis_sha256":genesis.unwrap(),"tip_block_hash_hex":tip}));
         assert_eq!(response["new_signatures"], 0);
         assert_eq!(response["height"], height);

@@ -22,6 +22,8 @@ impl LocalPndrAuthorization {
             != cec_core::pndr_dpos_b10_p2_binding::AUTHORIZATION_SCHEMA
             && self.manifest["schema_version"]
                 != cec_core::pndr_dpos_b10_p3_binding::AUTHORIZATION_SCHEMA
+            && self.manifest["schema_version"]
+                != cec_core::pndr_dpos_b10_p3_f1_binding::AUTHORIZATION_SCHEMA
         {
             return None;
         }
@@ -503,7 +505,10 @@ impl LocalPndrAuthorization {
         use cec_core::pndr_dpos_b10_p3_binding as p3;
         let supply_vesting = descriptor.dpos_b10_supply_vesting_local();
         let owner = descriptor.dpos_b10_owner_local() || supply_vesting;
-        let (schema, root, profile) = if supply_vesting {
+        use cec_core::pndr_dpos_b10_p3_f1_binding as f1;
+        let (schema, root, profile) = if descriptor.dpos_b10_supply_vesting_f1_local() {
+            (f1::AUTHORIZATION_SCHEMA, f1::RUN_ROOT, f1::profile())
+        } else if supply_vesting {
             (p3::AUTHORIZATION_SCHEMA, p3::RUN_ROOT, p3::profile())
         } else if owner {
             (p2::AUTHORIZATION_SCHEMA, p2::RUN_ROOT, p2::profile())

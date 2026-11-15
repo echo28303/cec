@@ -108,6 +108,7 @@ impl Config {
     }
     pub fn admission_deadlines_p3(self) -> bool {
         self.local_profile == cec_core::pndr_dpos_b10_p3_binding::profile()
+            || self.local_profile == cec_core::pndr_dpos_b10_p3_f1_binding::profile()
     }
     pub fn admission_marker_limit(self) -> usize {
         if self.admission_deadlines_p3() {

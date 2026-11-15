@@ -188,3 +188,7 @@ owns the current remaining-B10 table; full B10 still has 1 backend + 4 testnet o
 
 P3 remains PARTIAL at its retained F25/F26 authority boundary; see its linked note
 for the exact demonstrated scope and corrected-fixture NOT_RUN limitation.
+
+The separately owner-authorized fresh P3 F1 selection now passes the complete
+supply/vesting admission-continuity component contract, including F25/F26 and
+final reopen. The original partial run above remains retained; see the P3 note.

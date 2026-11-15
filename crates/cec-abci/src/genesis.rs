@@ -106,6 +106,7 @@ enum ObserverProfile {
     B10Local,
     B10OwnerLocal,
     B10SupplyVestingLocal,
+    B10SupplyVestingF1Local,
     B04Local,
     SwapsS04,
     SwapsS08,
@@ -2003,6 +2004,33 @@ impl ApplicationGenesis {
         Ok(genesis)
     }
 
+    /// Independently selected fresh P3 F1 descriptor, permit and normal helper.
+    pub fn load_b10_supply_vesting_f1_local(
+        helper: &Path,
+        engine_genesis: &Path,
+        blocks_directory: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+    ) -> Result<Self, BootstrapError> {
+        let mut genesis = Self::load_evidence_component(
+            helper,
+            engine_genesis,
+            blocks_directory,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            ObserverProfile::B10SupplyVestingF1Local,
+        )?;
+        genesis
+            .ledger
+            .authorize_dpos_b10_supply_vesting_local(authorization)?;
+        Ok(genesis)
+    }
+
     /// Bind the normal callback's byte source before this exact admitted B10
     /// genesis advances. RPC supplies public evidence, never financial authority.
     pub fn bind_b10_local_rpc(
@@ -2218,6 +2246,13 @@ impl ApplicationGenesis {
             ObserverProfile::B04Local => {
                 NativeExecutable::pin_b04_local_controlled(helper, cancel.clone(), deadline)?
             }
+            ObserverProfile::B10SupplyVestingF1Local => {
+                NativeExecutable::pin_b10_supply_vesting_f1_local_controlled(
+                    helper,
+                    cancel.clone(),
+                    deadline,
+                )?
+            }
             ObserverProfile::B10SupplyVestingLocal => {
                 NativeExecutable::pin_b10_supply_vesting_local_controlled(
                     helper,
@@ -2315,6 +2350,7 @@ impl ApplicationGenesis {
                     | ObserverProfile::B09Participation
                     | ObserverProfile::B10OwnerLocal
                     | ObserverProfile::B10SupplyVestingLocal
+                    | ObserverProfile::B10SupplyVestingF1Local
                     | ObserverProfile::B10Local
                     | ObserverProfile::B08Local
                     | ObserverProfile::B07Local
@@ -2369,6 +2405,7 @@ impl ApplicationGenesis {
                 | ObserverProfile::B09Participation
                 | ObserverProfile::B10OwnerLocal
                 | ObserverProfile::B10SupplyVestingLocal
+                | ObserverProfile::B10SupplyVestingF1Local
                 | ObserverProfile::B10Local
                 | ObserverProfile::B08Local
                 | ObserverProfile::B07Local
@@ -2379,8 +2416,13 @@ impl ApplicationGenesis {
                 != ledger.descriptor().dpos_b10_local()
                 || matches!(observer, ObserverProfile::B10OwnerLocal)
                     != ledger.descriptor().dpos_b10_owner_local()
-                || matches!(observer, ObserverProfile::B10SupplyVestingLocal)
-                    != ledger.descriptor().dpos_b10_supply_vesting_local())
+                || matches!(
+                    observer,
+                    ObserverProfile::B10SupplyVestingLocal
+                        | ObserverProfile::B10SupplyVestingF1Local
+                ) != ledger.descriptor().dpos_b10_supply_vesting_local()
+                || matches!(observer, ObserverProfile::B10SupplyVestingF1Local)
+                    != ledger.descriptor().dpos_b10_supply_vesting_f1_local())
             || matches!(observer, ObserverProfile::B08Local) != ledger.descriptor().dpos_b08_local()
             || matches!(observer, ObserverProfile::B07Local) != ledger.descriptor().dpos_b07_local()
             || matches!(observer, ObserverProfile::B06Local) != ledger.descriptor().dpos_b06_local()

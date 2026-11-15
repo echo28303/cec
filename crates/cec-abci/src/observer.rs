@@ -875,6 +875,7 @@ pub(crate) fn supported_native_staking(staking: &cec_ledger::staking::State) -> 
         || profile == cec_core::pndr_dpos_b10_binding::profile()
         || profile == cec_core::pndr_dpos_b10_p2_binding::profile()
         || profile == cec_core::pndr_dpos_b10_p3_binding::profile()
+        || profile == cec_core::pndr_dpos_b10_p3_f1_binding::profile()
         || profile == cec_ledger::staking::authority_continuity_profile()
         || cec_ledger::staking::pr01_h_profile(profile)
         || profile == cec_ledger::native_context::swap_core_profile()

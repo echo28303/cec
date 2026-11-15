@@ -3,10 +3,10 @@
 P3 extends the [P1 admission contract](dpos-b10-admission-deadline.md) and
 [P2 owner contract](dpos-b10-owner-admission.md) to token Register, Mint, Burn,
 issuer Rotate and native Vesting. This is a bounded local backend selection.
-**P3 is PARTIAL:** all five kinds and six financial originals settled, but the
-retained signed F+1 fails the required authority check. The corrected fresh
-fixture has not been executed. Full B10 remains incomplete:
-**1 backend + 4 testnet outcomes remain**.
+**B10-P3 PASS at demonstrated supply/vesting admission-continuity scope,** using
+the explicitly authorized fresh F1 selection below. Original `supply-vesting-01`
+remains PARTIAL with its failed F+1 and complete history preserved. Full B10
+remains incomplete: **1 backend + 4 testnet outcomes remain**.
 
 ## Current requests and authority
 
@@ -85,7 +85,7 @@ Reserve/Publish facts, typed completion debt, dependency bytes, certificates,
 journal credit and the existing sixteen-originals-per-writer ceiling remain counted. The exact
 checked descriptor selects this correction; older profiles retain their padding.
 
-The sole primary is the retained topic source's
+The original primary is the retained topic source's
 `.local/dpos-b10-p3/supply-vesting-01`. Original P1/P2/B01-B09 custody and reports
 remain historical and unopened. Each finite invocation has its own absolute
 900-second bound including120 seconds for cleanup. Diagnosed continuations must
@@ -126,7 +126,7 @@ the precise partial boundary. It does not enlarge the existing horizon, reset
 private decisions or weaken normal replay. P1/P2/B08 evidence remains historical.
 
 Execution results, actual role origins and retained failures are recorded in the
-[P3 support summary](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B10/P3/SUMMARY.md).
+[P3 support summary](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B10/P3/SUMMARY.md#f1-pass-on-2026-11-15).
 
 Simplification: reuse the existing quote's wire-policy selection, one protected
 supply approval, common proof/body binding, permission map, collector and serialized
@@ -136,7 +136,7 @@ writer. The signed-offline P2/P3 fixture plumbing is shared instead of copied.
 
 | Boundary | P3 contribution | Remaining requirement |
 | --- | --- | --- |
-| Signed admission/callers | Supply and vesting join retained P1 Transfer/admin and P2 owner claims. | Complete corrected P3 F+1 acceptance under fresh authority; Native Swap and conditional FeeContribution integrations; X01 GUI defaults/choice. |
+| Signed admission/callers | Supply and vesting join retained P1 Transfer/admin and P2 owner claims. | Native Swap and conditional FeeContribution integrations; X01 GUI defaults/choice. |
 | Coherent inactive profile | One bounded local P3 selection. | Consolidate supported normal roles/interfaces without broadening historical profiles or activating public admission. |
 | Lifetime/continuation | Existing completion credit and exact bounded original continuity. | Near-capacity refusal plus obligation-preserving continuation with bounded permanent supply/rights/claims/history/private decisions. Larger constants alone are insufficient. |
 | Conditional fees | Existing exact fee engine and protection guards preserved. | D07 and durable cumulative/rate/concurrent authorization ceilings across still-collectible combinations. |
@@ -145,3 +145,52 @@ writer. The signed-offline P2/P3 fixture plumbing is shared instead of copied.
 D04, final public D05 and D07 stay OPEN. B09 remains closed under Choice1's
 observation-only synthetic-testnet amendment. No P4, swaps packet, qualification,
 exceptional repair, release, main merge, deployment or activation is selected here.
+
+
+## 2026-11-15 — authorized fresh F1 selection
+
+After publication of the retained partial boundary, the owner explicitly
+selected one fresh signed-offline integration at
+`.local/dpos-b10-p3/supply-vesting-02`, with fresh synthetic custody and a distinct
+checked profile/permit. Original `supply-vesting-01`, its keys, decisions, signed
+H26, original binding and observer lock remain unchanged. This supersedes the
+old no-new-root boundary only for this one fresh selection.
+
+F1 profile `e1982513c1c04796e5f75860ab25e1a55c4457ffa359f82593081bf3cafdd146`
+uses descriptor `cec-network-dpos-b10-supply-vesting-admission-local-f1-v1` and
+its distinct exact-root authorization. It reuses P3's five operation rules and
+existing limits: four validators and actual weighted quorum, 12,000-ms blocks,
+five-block epochs, horizon32, at most12 originals/eight markers and900 seconds
+including120 seconds for cleanup. No old profile is repinned and no bounds grow.
+The fixture derives the F+1 previous/current/next rosters from F+1's actual height,
+so an epoch-emitted H27 roster is used rather than an earlier historical roster.
+
+F1 passed the full unchanged P3 integration in one invocation,57.801 seconds,
+within its original900-second bound. H1/H5/H10 basic gates passed before family
+proofs. The same full trace settled Register12, Mint16, Burn19, Rotate22,
+Vesting24 and direct NoExpiration Register25. Equality admission, omitted Mint
+response/UNKNOWN/input locks, exact encrypted lookup/reopen, partial Reserve14,
+distinct late writers15, current issuer/cap checks and expired eligible refusals
+all passed. Six markers have no financial effects; all six operations settle once.
+
+Production replay at F25 matches all four guarded writers:
+`859399b40866bb3b68fdc07f5e61de5799b86ba8bd7c5543d0fb884c2f5b0a07`.
+Signed F26 now authenticates that state with the correct H27 next authority.
+Altered signed-marker data refuses; final owner confirmation through25 and
+ordinary encrypted owner/writer reopen pass. Token issued80/burned20/outstanding60,
+nonce3, CEC fee2 and four new outputs reconcile. Exactly one original vesting right
+is consumed, with zero delivery issuance and no automatic staking. Replay/follow-on
+took0.760 seconds and measured cleanup1.243 seconds; these are not prover timings.
+
+The normal F1 observer and exact producer passed create/restore and crossed-
+selection checks. The bounded review found no material delta defect. Unchanged
+NAM/proof, supply grammar, external parser and ordered-state checks from the
+original execution are reused at their actual scopes. The first run's2,867
+retained metadata identities remain unchanged; no journal re-audit or private
+state copying was used. All owned F1 processes/helpers/workers are stopped and
+the actual API/proxy addresses are free. No main merge or activation occurred.
+
+Simplification in F1: share P3 family logic and bounds, retain distinct exact
+profile/permit/pin selectors, and derive F+1 roster heights arithmetically. The
+original PARTIAL report and failed signed history remain evidence, not relabeled
+as a passing run. The appended support F1 result records fresh actual roles.

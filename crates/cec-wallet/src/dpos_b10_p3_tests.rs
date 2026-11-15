@@ -1,4 +1,4 @@
-//! One fresh P3 signed-offline supply/vesting caller integration. All money, ownership,
+//! Owner-authorized P3 F1 fresh signed-offline supply/vesting caller integration. All money, ownership,
 //! admission and durable writer effects pass through maintained implementations.
 #![allow(dead_code, unused_imports)]
 use crate::{
@@ -13,7 +13,7 @@ use cec_abci::{
 };
 use cec_core::{
     certificate::{Certificate, Receipt, ReceiptProfile, Vote},
-    pndr_dpos_b10_p3_binding as selected,
+    pndr_dpos_b10_p3_f1_binding as selected,
     wire::{Phase, put_bytes},
 };
 use cec_crypto::NativeCrypto;
@@ -517,7 +517,39 @@ async fn genuine_supply_vesting_admission_and_signed_replay() {
             .authorize_dpos_b10_supply_vesting_local(b"{}")
             .is_err()
     );
-    let mut driver = signed::Driver::with_retained_timeout(
+    for (field, value) in [
+        (
+            "schema_version",
+            cec_core::pndr_dpos_b10_p3_binding::AUTHORIZATION_SCHEMA.to_owned(),
+        ),
+        (
+            "run_root",
+            cec_core::pndr_dpos_b10_p3_binding::RUN_ROOT.to_owned(),
+        ),
+        (
+            "local_profile_hex",
+            hex::encode(cec_core::pndr_dpos_b10_p3_binding::profile()),
+        ),
+        (
+            "owner_root",
+            Path::new(cec_core::pndr_dpos_b10_p3_binding::RUN_ROOT)
+                .join("owner")
+                .to_str()
+                .unwrap()
+                .to_owned(),
+        ),
+    ] {
+        let mut wrong: Value = serde_json::from_slice(&authorization).unwrap();
+        wrong[field] = json!(value);
+        assert!(
+            initial
+                .clone()
+                .authorize_dpos_b10_supply_vesting_local(&cec_core::cj::encode(&wrong).unwrap())
+                .is_err()
+        );
+    }
+
+    let mut driver = signed::Driver::with_b10_p3_f1_retained_timeout(
         &producer,
         &root.join("public"),
         Duration::from_secs(780),
@@ -542,7 +574,7 @@ async fn genuine_supply_vesting_admission_and_signed_replay() {
     let rpc = signed::PublicRpc::new(root.join("public/blocks"));
     // The offline verifier remains separately selected for signed replay;
     // actual ABCI callbacks use only the pinned local signed-history RPC.
-    let mut operational_genesis = ApplicationGenesis::load_b10_supply_vesting_local(
+    let mut operational_genesis = ApplicationGenesis::load_b10_supply_vesting_f1_local(
         &helper,
         &engine,
         &root.join("public/blocks"),
@@ -1217,17 +1249,19 @@ async fn run_trace(
         history.writers[0].status().unwrap().durable_sequence,
         sequence
     );
-    let previous = powers(&final_state, 25);
-    let current = powers(&final_state, 26);
-    let next = powers(&final_state, 27);
-    assert!(!blocks.join("block-26.json").exists());
-    let mut follow = signed::BlockRequest::new(26, final_state.state_hash(), &[]);
+    let follow_height = final_state.height().checked_add(1).unwrap();
+    assert_eq!(follow_height, 26);
+    let previous = powers(&final_state, follow_height - 1);
+    let current = powers(&final_state, follow_height);
+    let next = powers(&final_state, follow_height.checked_add(1).unwrap());
+    assert!(!blocks.join(format!("block-{follow_height}.json")).exists());
+    let mut follow = signed::BlockRequest::new(follow_height, final_state.state_hash(), &[]);
     follow.previous_validators = Some(&previous);
     follow.current_validators = Some(&current);
     follow.next_validators = Some(&next);
     follow.time = Some((400, 123));
     history.driver.block(follow);
-    let replay_genesis = ApplicationGenesis::load_b10_supply_vesting_local(
+    let replay_genesis = ApplicationGenesis::load_b10_supply_vesting_f1_local(
         &history.helper,
         &history.engine,
         &blocks,
@@ -1277,7 +1311,7 @@ async fn run_trace(
         }
         retain(&altered.join(e.file_name()), &raw);
     }
-    let altered_genesis = ApplicationGenesis::load_b10_supply_vesting_local(
+    let altered_genesis = ApplicationGenesis::load_b10_supply_vesting_f1_local(
         &history.helper,
         &history.engine,
         &altered,
