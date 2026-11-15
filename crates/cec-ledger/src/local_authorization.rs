@@ -150,6 +150,25 @@ impl Ledger {
         Arc::make_mut(&mut self.descriptor).local_authorization = Some(Arc::new(authorization));
         Ok(())
     }
+    pub fn authorize_swaps_s09_local(
+        &mut self,
+        raw: &[u8],
+        native_genesis_sha256: Id,
+    ) -> Result<()> {
+        if !self.descriptor().swaps_s09_local() {
+            return Err(LedgerError::Descriptor);
+        }
+        let authorization = LocalPndrAuthorization::verify(
+            raw,
+            self.descriptor(),
+            self.context().config,
+            self.genesis_hash(),
+            native_genesis_sha256,
+            self.height(),
+        )?;
+        Arc::make_mut(&mut self.descriptor).local_authorization = Some(Arc::new(authorization));
+        Ok(())
+    }
     pub fn authorize_swaps_s07_local(
         &mut self,
         raw: &[u8],
@@ -520,6 +539,8 @@ impl LocalPndrAuthorization {
                 cec_core::pndr_dpos_b04_binding::verify(&m["pndr_binding"])
             } else if descriptor.dpos_b06_local() {
                 cec_core::pndr_dpos_b06_binding::verify(&m["pndr_binding"])
+            } else if descriptor.swaps_s09_local() {
+                cec_core::pndr_swaps_s09_binding::verify(&m["pndr_binding"])
             } else if descriptor.swaps_s08_local() {
                 cec_core::pndr_swaps_s08_binding::verify(&m["pndr_binding"])
             } else if descriptor.swaps_s07_local() {
@@ -561,7 +582,9 @@ impl LocalPndrAuthorization {
             }
         }
         if descriptor.nam_fee_local() {
-            if descriptor.swaps_s08_local() {
+            if descriptor.swaps_s09_local() {
+                cec_core::pndr_swaps_s09_binding::verify(&m["pndr_binding"])
+            } else if descriptor.swaps_s08_local() {
                 cec_core::pndr_swaps_s08_binding::verify(&m["pndr_binding"])
             } else if descriptor.swaps_s07_local() {
                 cec_core::pndr_swaps_s07_binding::verify(&m["pndr_binding"])
@@ -635,6 +658,10 @@ impl LocalPndrAuthorization {
             m["schema_version"] == "cec-swaps-s08-local-network-authorization-v1"
                 && descriptor::hex_id(&m["local_profile_hex"])?
                     == cec_core::pndr_s28_capacity::SwapsS08Local::identity()
+        } else if descriptor.swaps_s09_local() {
+            m["schema_version"] == "cec-swaps-s09-local-network-authorization-v1"
+                && descriptor::hex_id(&m["local_profile_hex"])?
+                    == cec_core::pndr_s28_capacity::SwapsS09Local::identity()
         } else if descriptor.swaps_s07_local() {
             m["schema_version"] == "cec-swaps-s07-local-network-authorization-v1"
                 && descriptor::hex_id(&m["local_profile_hex"])?

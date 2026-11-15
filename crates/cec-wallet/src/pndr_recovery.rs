@@ -5486,6 +5486,11 @@ fn s09_protected_authority_scope(path: &Path) -> bool {
         || cec_core::pndr_wallet_w06_s06_r2_binding::is_authority_root(path)
         || cec_core::pndr_wallet_w06_s09_binding::is_authority_root(path)
         || cec_core::pndr_wallet_w06_s10_binding::is_authority_root(path)
+        || ["p", "q", "r"].into_iter().any(|role| {
+            let root = Path::new(cec_core::pndr_swaps_s09_binding::RUN_ROOT);
+            path.as_os_str() == root.join(role).as_os_str()
+                || path.as_os_str() == root.join("w").join(role).join("account").as_os_str()
+        })
 }
 
 /// Select only the maintained local contexts. A root selects candidate DATA;
@@ -5500,6 +5505,18 @@ fn s28_archive_run(path: &Path) -> Result<std::path::PathBuf> {
         })
     {
         return Err(WalletError::Permissions);
+    }
+    let swaps_s09 = Path::new(cec_core::pndr_swaps_s09_binding::RUN_ROOT);
+    if path.starts_with(swaps_s09) {
+        return if path == swaps_s09
+            || ["p", "q", "r"].into_iter().any(|role| {
+                path.starts_with(swaps_s09.join(role))
+                    || path.starts_with(swaps_s09.join("w").join(role).join("account"))
+            }) {
+            Ok(swaps_s09.to_owned())
+        } else {
+            Err(WalletError::Permissions)
+        };
     }
     if cec_core::pndr_dpos_b04_binding::is_fixture_root(path)
         || path == Path::new(cec_core::pndr_dpos_b04_binding::OWNER_ROOT)
@@ -5608,6 +5625,7 @@ fn local_archive_capacity(path: &Path) -> Result<cec_core::pndr_publication::Cap
             || cec_core::pndr_swaps_s06_binding::is_fixture_root(&run)
             || cec_core::pndr_swaps_s08_binding::is_fixture_root(&run)
             || cec_core::pndr_swaps_s07_binding::is_fixture_root(&run)
+            || cec_core::pndr_swaps_s09_binding::is_fixture_root(&run)
             || run
                 == Path::new(
                     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01",
@@ -7190,6 +7208,37 @@ mod protected_worker_tests {
         );
         assert_eq!(s28_archive_roles(run, false), &["p"]);
         assert_eq!(s28_archive_roles(run, true), &["p"]);
+    }
+
+    #[test]
+    fn swaps_s09_protected_original_authority_and_archive_routes_are_exact() {
+        let run = Path::new(cec_core::pndr_swaps_s09_binding::RUN_ROOT);
+        for role in ["p", "q", "r"] {
+            for path in [run.join(role), run.join("w").join(role).join("account")] {
+                assert!(s09_protected_authority_scope(&path));
+                assert_eq!(s28_archive_run(&path).unwrap(), run);
+                assert_eq!(
+                    local_archive_capacity(&path).unwrap(),
+                    cec_core::pndr_publication::Capacity::DposI5LocalV1
+                );
+                assert!(!s09_protected_authority_scope(&path.join("child")));
+                assert!(!s09_protected_authority_scope(&std::path::PathBuf::from(
+                    format!("{}/.", path.display())
+                )));
+            }
+        }
+        for path in [
+            run.to_owned(),
+            run.join("w/p"),
+            run.join("restored/bob"),
+            run.join("master"),
+            run.join("service-inputs"),
+        ] {
+            assert!(!s09_protected_authority_scope(&path));
+        }
+        assert!(s28_archive_run(&run.join("restored/bob")).is_err());
+        assert!(s28_archive_run(&run.join("w/p")).is_err());
+        assert_eq!(s28_archive_roles(run, false), &["p", "q", "r"]);
     }
 
     #[test]

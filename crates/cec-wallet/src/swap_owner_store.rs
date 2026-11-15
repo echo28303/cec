@@ -60,6 +60,8 @@ pub(crate) struct ApprovalData {
     pub agreement: String,
     pub native: NativeContext,
     pub intent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s09_origin: Option<super::swap_offer_store::S09Origin>,
 }
 impl ApprovalData {
     pub(crate) fn approved(
@@ -75,6 +77,7 @@ impl ApprovalData {
             .map_err(|_| WalletError::Request)?;
         let row = Self {
             schema: "cec-swap-owner-approval-v1".into(),
+            s09_origin: None,
             id: supplied.digest().map_err(|_| WalletError::Artifact)?,
             owner,
             role: expected.role(),
@@ -92,8 +95,10 @@ impl ApprovalData {
         actual: &NativeContext,
         owner: Id,
     ) -> Result<ApprovedNativeIntent> {
-        if self.schema != "cec-swap-owner-approval-v1"
-            || self.owner != owner
+        if !matches!(
+            (self.schema.as_str(), self.s09_origin.is_some()),
+            ("cec-swap-owner-approval-v1", false) | ("cec-swap-owner-approval-v2", true)
+        ) || self.owner != owner
             || &self.native != actual
         {
             return Err(WalletError::History);
@@ -124,6 +129,28 @@ impl ApprovalData {
             2 * cec_swap_core::nam_terms::MAX_ENVELOPE,
         )?)
         .map_err(|_| WalletError::History)?;
+        if let Some(origin) = &self.s09_origin {
+            let terms = &signed.offer.terms;
+            let (issuer, peer) = match origin.issuer_role {
+                Role::NativeContributor => (terms.native_identity, terms.external_identity),
+                Role::ExternalContributor => (terms.external_identity, terms.native_identity),
+            };
+            let local = if self.role == origin.issuer_role {
+                issuer
+            } else {
+                peer
+            };
+            if origin.terms != terms.digest().map_err(|_| WalletError::History)?
+                || origin.issuer != issuer
+                || origin.peer != peer
+                || local != self.identity
+                || [origin.offer, origin.ad_digest, origin.request]
+                    .iter()
+                    .any(|id| *id == [0; 32])
+            {
+                return Err(WalletError::History);
+            }
+        }
         let approval = ApprovedNativeIntent::restore(&signed, &expected, actual, &intent)
             .map_err(|_| WalletError::History)?;
         let beneficiary = match self.role {
@@ -155,6 +182,8 @@ pub(crate) struct TradeData {
     pub opening: String,
     pub escrow: Id,
     pub consumption: Id,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s09_origin: Option<super::swap_offer_store::S09Origin>,
 }
 impl TradeData {
     pub(crate) fn approved(
@@ -191,7 +220,13 @@ impl TradeData {
             .encode()
             .map_err(|_| WalletError::Artifact)?;
         let row = Self {
-            schema: "cec-swap-owner-trade-v1".into(),
+            schema: if approval.s09_origin.is_some() {
+                "cec-swap-owner-trade-v2"
+            } else {
+                "cec-swap-owner-trade-v1"
+            }
+            .into(),
+            s09_origin: approval.s09_origin.clone(),
             approval: approval.id,
             id: cec_nam::digest(
                 b"CEC/SWAP/owner-trade/v1",
@@ -213,7 +248,13 @@ impl TradeData {
     }
     pub(crate) fn approval_data(&self) -> ApprovalData {
         ApprovalData {
-            schema: "cec-swap-owner-approval-v1".into(),
+            schema: if self.s09_origin.is_some() {
+                "cec-swap-owner-approval-v2"
+            } else {
+                "cec-swap-owner-approval-v1"
+            }
+            .into(),
+            s09_origin: self.s09_origin.clone(),
             id: self.approval,
             owner: self.owner,
             role: self.role,
@@ -231,7 +272,11 @@ impl TradeData {
         actual: &NativeContext,
         owner: Id,
     ) -> Result<(ApprovedNativeIntent, EscrowOpening)> {
-        if self.schema != "cec-swap-owner-trade-v1" || self.owner != owner || &self.native != actual
+        if !matches!(
+            (self.schema.as_str(), self.s09_origin.is_some()),
+            ("cec-swap-owner-trade-v1", false) | ("cec-swap-owner-trade-v2", true)
+        ) || self.owner != owner
+            || &self.native != actual
         {
             return Err(WalletError::History);
         }
@@ -2783,6 +2828,7 @@ impl WalletStore {
         {
             return Err(WalletError::Request);
         }
+        self.require_s09_funding(approval)?;
         if let Some(old) = self.optional::<FundingData>(&key(FUNDING, &command))? {
             let trade = self.swap_trade(&old.trade)?;
             if old.command != command
@@ -2886,6 +2932,7 @@ impl WalletStore {
     ) -> Result<bool> {
         self.check_native_writable()?;
         self.check_swap_approval(row)?;
+        self.require_s09_funding(row)?;
         let old = self.optional::<ApprovalData>(&key(APPROVAL, &row.id))?;
         if old.as_ref().is_some_and(|old| old != row) {
             return Err(WalletError::History);

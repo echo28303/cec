@@ -70,7 +70,7 @@ impl Role {
 // including zero. Checked parsing never uses floating point or truncation.
 macro_rules! decimal_codec {
     ($module:ident, $ty:ty, $digits:literal) => {
-        mod $module {
+        pub(crate) mod $module {
             use serde::{Deserialize, Deserializer, Serializer, de::Error};
             pub fn serialize<S: Serializer>(v: &$ty, s: S) -> Result<S::Ok, S::Error> {
                 s.serialize_str(&v.to_string())

@@ -34,6 +34,9 @@ fn internal(args: &[String]) -> Result<serde_json::Value> {
         Some("__initialize_swaps_s08_writers") if args.len() == 2 => {
             cec_lab::initialize_swaps_s08_writers(Path::new(&args[1]))
         }
+        Some("__initialize_swaps_s09_writers") if args.len() == 2 => {
+            cec_lab::initialize_swaps_s09_writers(Path::new(&args[1]))
+        }
         Some("__initialize_swaps_s07_writers") if args.len() == 2 => {
             cec_lab::initialize_swaps_s07_writers(Path::new(&args[1]))
         }

@@ -453,6 +453,97 @@ Keep the 3300-second inner and 3600-second outer budgets; diagnose the first
 failed stage before any new attempt. A missed completion report after real
 reservation calls for reconciliation of that original, not another Confirm.
 
+### CEC-SWAPS S09-P2 selected fixture
+
+`scripts/swaps-s09.py` selects only the fresh `S09-P2/r1` root in the retained
+swaps source worktree. `SwapsS09Local` authenticates 12,000-ms blocks, five-block
+epochs, four independent validators and three protected spending owners. Bob is
+not a validator or genesis beneficiary. Preserve the original parent deadline,
+genesis, worker permit, signing histories and Core setup through corrections.
+An application correction selects new immutable affected roles and current
+source hashes; it does not repin the original workers or renew their authority.
+
+Keep protected fixture factors outside managed vault paths. The provider sees
+only its service-input overlay. Selected setup/protection reads use the held
+authenticated owner and encrypted custody, preserving the existing context
+encoding. The provider's absolute Unix admission cutoff is distinct from its
+relative drain duration; use the maintained absolute-policy check.
+Catalog discovery uses the authenticated owner's endpoint tmpfs for its private
+worker output; a generic `/dev/shm` workspace is outside that enrolled namespace.
+
+Stopped service archives are encrypted under their respective protected owners.
+Restore only the explicitly selected latest complete retention ID, refuse later
+partial generations, authenticate the single ciphertext stream and compare the
+extracted inventory. Fresh locked readers still authenticate each service's
+journals before effects. Keep all original archives and failure receipts.
+This service restore is not a portable wallet-recovery qualification.
+
+Reuse captured public history and the running services between stages. Finite
+wallet snapshots select a shared current cut with a signed successor; they must
+not reopen below a resident owner's verified height. Discovered outputs require
+verified history refresh and spendability before new exposure. Terminal Abort
+needs public signed history beyond both live and cached owner heads, but does
+not advance the saved private view. Take the final shared snapshots before the
+strict original onward-input audit, and audit at their same cut. The four native
+effects and exact payout selection are specified in [the S09 guide](swaps/s09-offers.md).
+
+Selected P2 local route **PASS** on additional attempt 4: shared cold H641
+wallets 1039/1/26, sole original 40 payout onward-input audit, exact four-effect
+accounting and signed H641/H642 replay all passed. Cleanup stopped native and
+owner services with no errors/overrun or owned roles remaining; complete private
+archives are retained. Four of five additional attempts were used, fifth UNUSED.
+Stop: no further test or native run follows this closure. Whole S09, P3/S10,
+other directions, a second NAM route and public qualification remain open.
+
+Historical context: the original P2 finalizer closed BLOCKED/PARTIAL at its effects cutoff. The owner
+authorized an initial two-attempt observation-only tranche, then three more if
+needed (five additional attempts in total). Both initial attempts are consumed;
+the separate extension is enrolled. Attempt 3 stopped for diagnosis before its
+budget expired; attempt 4 later passed. Preserve the original blocked and failed
+attempt records alongside that final scoped result. Initial attempt 1 failed
+on inactive owned endpoints; attempt 2 completed its already queued original Stop
+and exited cleanly before a controller readiness misclassification. Reconcile
+that same Stop; do not send another Stop to a terminal future. Refuse a pending
+inbox before another owner starts. Fixture shutdown removes only checked inactive
+owned endpoints after actors/native services stop, retaining production bind
+refusals, locks and histories.
+
+Attempt 3 verified Alice H547/1039, then Bob repeated Discovery Accepted followed
+by Unknown `QUERY_COMMAND` for about 13 minutes. Services stopped with no overrun;
+the complete encrypted archive and original failures remain retained. Source
+review found that a managed reply disconnect can lose Discovery's two consumed
+result counts. The correction restores only those exact counts to the existing
+empty quiescent slot; a subsequent Discover still needs fresh authorization.
+Keep the unmanaged generic-cache behavior unchanged to avoid double consumption.
+Three focused real managed/unmanaged Unix IPC tests with compressed timeouts and
+shape/refusal checks passed (0.15 s). Attempt 4 then demonstrated the correction:
+two lost Discovery replies were recorded as `delivered=false`, their exact
+result data was restored, and the retained completion was delivered. Native
+wallet closure passed without protocol, signing, service-horizon or limit changes.
+
+The first offline final join refused `p/q/r` writer handles against logical actor
+labels. Correcting the exact handle check and adding wrong/permuted owner
+refusals allowed the full join over the same retained replay, cold wallets,
+Bitcoin accounting and payout audit, with hash-bound private verification
+selection. Four focused synthetic accountant tests passed; no extra native run
+or replay was needed. Reuse that verified result and preserve the initial failed
+join. Final H641 supply separates 200,000,000,000,000 genesis issuance,
+2,564,000,000 subsidy atoms and zero burns.
+
+Use `finalize` with the exact provenance-pinned `--additional-runs-authority`
+file and selected latest complete service archive. The initial immutable grant
+remains capped at two. The enrolled extension selects
+`additional-finalization-extension-authority.json`, binding the initial grant
+SHA-256, both original attempt-record hashes and the separate owner authorization.
+Its maximum is three, so overall attempt 6 refuses; preserve the first two files.
+Initial-tranche parents had 2700 seconds (1800 work + 900 cleanup) within their
+two-hour enrollment horizon; the extension has its own bound authority. Preserve
+the expired original parent, real-time clock origin, Terms, worker pins and
+unchanged service grants. This permits no new payment, proof, swap signature or
+transaction submission. Reuse the compiled roles and pinned original Fund/Claim
+captures. Keep unique attempt snapshot/completion/accounting/replay/cleanup names,
+safe owner diagnostics and refusal stops; unused time grants no extra attempt.
+
 ### CEC-SWAPS S08 selected fixture
 
 S08 selects `SwapsS08Local`, with four validators, authenticated 12,000 ms blocks

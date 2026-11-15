@@ -519,7 +519,8 @@ impl NativeWallet {
     ) -> Result<SelectedExchangeExpectation> {
         let selected = self.selected(session)?;
         let generation = self.configuration_generation;
-        let source = views::source_binding(request, env, history, generation)?;
+        let source =
+            views::source_binding(request, env, history, generation, selected.public_owner()?)?;
         let preview =
             selected.account_view_preview(request, env, settings, history, recipient, helpers)?;
         self.authority.check_session(session).map_err(refused)?;
@@ -607,7 +608,8 @@ impl NativeWallet {
         let selected = self.selected(session)?;
         let generation = self.configuration_generation;
         if generation != binding.source_generation
-            || views::source_binding(request, env, history, generation)? != binding.source
+            || views::source_binding(request, env, history, generation, selected.public_owner()?)?
+                != binding.source
             || spending::recipient_digest(recipient) != binding.recipient
         {
             return Err(WalletError::RecoveryGuarded);

@@ -490,6 +490,16 @@ pub fn run(args: &[String]) -> Result<Outcome> {
                 json!({"status":"SELECTED_DISCLOSURE_EXPORTED","path":destination}),
             ))
         }
+        #[cfg(feature = "pndr-send-candidate")]
+        "swap-public-export" => {
+            let input = Path::new(take(&mut options, "--input")?);
+            let output = Path::new(take(&mut options, "--out")?);
+            done(&options)?;
+            crate::runtime_client::export_swap_advertisement(input, output)?;
+            Ok(success(
+                json!({"state":"SIGNED_PUBLIC_ADVERTISEMENT_WRITTEN"}),
+            ))
+        }
         "runtime-command" => {
             use crate::runtime_client::{OperatorResult, PrivateOutput, RuntimeClient};
             let socket = Path::new(take(&mut options, "--socket")?);
@@ -497,10 +507,27 @@ pub fn run(args: &[String]) -> Result<Outcome> {
             let output = Path::new(take(&mut options, "--out")?);
             let request = options.remove("--request");
             let original = options.remove("--query-retained");
+            let format = options.remove("--format").unwrap_or("json");
+            if !matches!(format, "json" | "text") || (format == "text" && original.is_some()) {
+                return Err(CliError::Command);
+            }
             done(&options)?;
             let client = RuntimeClient::open(socket, state)?;
             let retained = match (request, original) {
-                (Some(path), None) => client.retain_private_request(Path::new(path))?,
+                (Some(path), None) => {
+                    if format == "text" {
+                        #[cfg(feature = "pndr-send-candidate")]
+                        {
+                            client.retain_swap_review_request(Path::new(path))?
+                        }
+                        #[cfg(not(feature = "pndr-send-candidate"))]
+                        {
+                            return Err(CliError::Command);
+                        }
+                    } else {
+                        client.retain_private_request(Path::new(path))?
+                    }
+                }
                 (None, Some(path)) => client.load_retained_file(Path::new(path))?,
                 _ => return Err(CliError::Command),
             };
@@ -517,10 +544,16 @@ pub fn run(args: &[String]) -> Result<Outcome> {
                 crate::runtime_ipc::ResponseStatus::Unknown => 2,
                 _ => 0,
             };
-            Ok(Outcome {
-                value: json!({"state":"PRIVATE_RUNTIME_RESPONSE_WRITTEN"}),
-                exit_code,
-            })
+            let mut value = json!({"state":"PRIVATE_RUNTIME_RESPONSE_WRITTEN"});
+            #[cfg(feature = "pndr-send-candidate")]
+            if format == "text" {
+                value = crate::swap_presentation::render_response(
+                    retained.command(),
+                    &result.response,
+                )?
+                .into();
+            }
+            Ok(Outcome { value, exit_code })
         }
         _ => Err(CliError::Command),
     }
@@ -529,7 +562,11 @@ pub fn main_entry() -> ExitCode {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if args.is_empty() || args.as_slice() == ["--help"] {
         println!(
-            "cec-wallet runtime-command --socket ABS --state PRIVATE_DIR --request PRIVATE_JSON|--query-retained PRIVATE_JSON --out NEW_PRIVATE_JSON"
+            "cec-wallet runtime-command --socket ABS --state PRIVATE_DIR --request PRIVATE_JSON|--query-retained PRIVATE_JSON --out NEW_PRIVATE_JSON [--format json|text]\nText is an owner-private swap Preview or selected offer Status read only; no mutation or automatic refresh."
+        );
+        #[cfg(feature = "pndr-send-candidate")]
+        println!(
+            "cec-wallet swap-public-export --input PRIVATE_OPERATOR_RESULT_JSON --out NEW_PUBLIC_JSON"
         );
         #[cfg(feature = "pndr-send-candidate")]
         println!(
@@ -543,7 +580,10 @@ pub fn main_entry() -> ExitCode {
     }
     match run(&args) {
         Ok(outcome) => {
-            println!("{}", outcome.value);
+            match &outcome.value {
+                Value::String(text) => print!("{text}"),
+                value => println!("{value}"),
+            }
             ExitCode::from(outcome.exit_code)
         }
         Err(error) => {

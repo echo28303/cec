@@ -871,6 +871,7 @@ pub(crate) fn supported_native_staking(staking: &cec_ledger::staking::State) -> 
         || cec_ledger::staking::pr01_h_profile(profile)
         || profile == cec_ledger::native_context::swap_core_profile()
         || profile == cec_core::pndr_s28_capacity::SwapsS05Local::identity()
+        || profile == cec_core::pndr_s28_capacity::SwapsS09Local::identity()
         || profile == cec_core::pndr_s28_capacity::SwapsS08Local::identity()
         || profile == cec_core::pndr_s28_capacity::SwapsS07Local::identity()
         || profile == cec_core::pndr_s28_capacity::SwapsS06Local::identity()
@@ -957,6 +958,38 @@ fn id(encoded: &str) -> Result<Id, ReplayError> {
 
 /// Native RPC transports bytes; only an actual ABCI finalization hash/time/height
 /// grants this bounded inspection authority. No snapshot or RPC height does so.
+// S09's original H1 may already be signed in Comet's stopped block store
+// while the application remains at genesis. During restart handshake RPC is
+// not listening yet. The fixed public files are transport only: inspection
+// still checks the actual callback hash/time/app-hash and scheduled powers.
+fn initial_s09_handshake_blocks(
+    selected: bool,
+    engine_genesis: &Path,
+    height: u64,
+) -> Result<Option<std::path::PathBuf>, ReplayError> {
+    if !selected || height != 1 {
+        return Ok(None);
+    }
+    let native = Path::new(cec_core::pndr_swaps_s09_binding::RUN_ROOT).join("native");
+    if engine_genesis.as_os_str() != native.join("engine-genesis.json").as_os_str() {
+        return Err(ReplayError::Evidence);
+    }
+    let blocks = native.join("s09-initial-handshake-blocks");
+    match std::fs::symlink_metadata(&blocks) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Ok(metadata)
+            if metadata.is_dir()
+                && !metadata.file_type().is_symlink()
+                && blocks
+                    .canonicalize()
+                    .is_ok_and(|canonical| canonical.as_os_str() == blocks.as_os_str()) =>
+        {
+            Ok(Some(blocks))
+        }
+        _ => Err(ReplayError::Evidence),
+    }
+}
+
 // Only the first typed tail block can be pending in Comet's application
 // handshake before its RPC listener exists. These files are untrusted public
 // transport; the same native verifier checks hash/time/app-hash and powers.
@@ -1118,11 +1151,35 @@ pub(crate) fn inspect_finalized_native(
     let height = context.height.to_string();
     let seconds = time.seconds.to_string();
     let nanos = time.nanos.to_string();
-    let blocks = finalized_tail_blocks(
-        genesis.operational_extension(),
+    let initial_s09_blocks = initial_s09_handshake_blocks(
+        genesis.ledger().descriptor().swaps_s09_local(),
         engine_genesis,
         context.height,
     )?;
+    let use_initial_s09_helper = initial_s09_blocks.is_some();
+    let blocks = match initial_s09_blocks {
+        Some(blocks) => Some(blocks),
+        None => finalized_tail_blocks(
+            genesis.operational_extension(),
+            engine_genesis,
+            context.height,
+        )?,
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    let initial_s09_helper = if use_initial_s09_helper {
+        Some(
+            crate::native::NativeExecutable::pin_swaps_s09_initial_handshake_controlled(
+                &Path::new(cec_core::pndr_swaps_s09_binding::RUN_ROOT)
+                    .join("native/s09-initial-handshake-helper"),
+                cancel.clone(),
+                deadline,
+            )?,
+        )
+    } else {
+        None
+    };
+    let helper = initial_s09_helper.as_ref().unwrap_or(helper);
     let (transport, endpoint) = match &blocks {
         Some(directory) => (OsStr::new("--blocks"), directory.as_os_str()),
         None => (OsStr::new("--rpc-url"), OsStr::new(rpc)),
@@ -1147,8 +1204,8 @@ pub(crate) fn inspect_finalized_native(
             OsStr::new(&nanos),
         ],
         Some(&input),
-        Arc::new(AtomicBool::new(false)),
-        Instant::now() + std::time::Duration::from_secs(5),
+        cancel,
+        deadline,
     )?;
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]

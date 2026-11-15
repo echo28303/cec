@@ -140,6 +140,8 @@ impl Config {
             5
         } else if self.local_profile == cec_core::pndr_s28_capacity::SwapsS08Local::identity() {
             cec_core::pndr_s28_capacity::SwapsS08Local::EPOCH_BLOCKS
+        } else if self.local_profile == cec_core::pndr_s28_capacity::SwapsS09Local::identity() {
+            cec_core::pndr_s28_capacity::SwapsS09Local::EPOCH_BLOCKS
         } else if self.local_profile == cec_core::pndr_s28_capacity::SwapsS07Local::identity() {
             cec_core::pndr_s28_capacity::SwapsS07Local::EPOCH_BLOCKS
         } else if self.local_profile == cec_core::pndr_s28_capacity::SwapsS06Local::identity() {
@@ -170,6 +172,7 @@ impl Config {
     pub fn native_financial(self) -> bool {
         self.authority_continuity()
             || self.local_profile == cec_core::pndr_s28_capacity::SwapsS08Local::identity()
+            || self.local_profile == cec_core::pndr_s28_capacity::SwapsS09Local::identity()
             || self.local_profile == cec_core::pndr_s28_capacity::SwapsS07Local::identity()
             || self.local_profile == cec_core::pndr_s28_capacity::SwapsS06Local::identity()
             || self.local_profile == cec_core::pndr_s28_capacity::SwapsS05Local::identity()

@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
+    Offer {
+        operation: crate::swap_offer::Command,
+    },
     Approve {
         agreement_b64: String,
         expected_b64: String,
@@ -90,6 +93,7 @@ impl Command {
         let encoded =
             |s: &str, max| cec_api::decode(s, max).is_ok_and(|b| cec_api::encode(&b) == s);
         match self {
+            Self::Offer { operation } => operation.valid(),
             Self::Approve {
                 agreement_b64,
                 expected_b64,

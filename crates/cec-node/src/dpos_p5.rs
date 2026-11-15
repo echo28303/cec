@@ -216,6 +216,8 @@ pub(crate) async fn control_nam_s10(
 ) -> Result<Value> {
     let profile = if node.descriptor.swaps_s08_local() {
         cec_core::pndr_s28_capacity::SwapsS08Local::identity()
+    } else if node.descriptor.swaps_s09_local() {
+        cec_core::pndr_s28_capacity::SwapsS09Local::identity()
     } else if node.descriptor.swaps_s07_local() {
         cec_core::pndr_s28_capacity::SwapsS07Local::identity()
     } else if node.descriptor.swaps_s06_local() {

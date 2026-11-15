@@ -44,6 +44,9 @@ fn contact_trace_kind(command: &TypedRuntimeCommand) -> Option<&'static str> {
         TypedRuntimeCommand::ContactPayment {
             operation: crate::pndr_api::Command::VerifyContact { .. },
         } => return Some("verify_contact"),
+        TypedRuntimeCommand::ContactPayment {
+            operation: crate::pndr_api::Command::Discover { .. },
+        } => return Some("discovery"),
         _ => (),
     }
     let _ = command;
@@ -222,6 +225,14 @@ pub(crate) trait Backend: Send + 'static {
         None
     }
     fn undelivered_private(&mut self, _command: &TypedRuntimeCommand) {}
+    /// Managed actors return consumed informational DATA to its owning backend
+    /// after a lost reply. A later request still passes current authorization.
+    fn retain_undelivered_response(
+        &mut self,
+        _command: &TypedRuntimeCommand,
+        _response: &RuntimeResponse,
+    ) {
+    }
     fn select_work(
         &mut self,
         pool: Pool,
@@ -1321,6 +1332,11 @@ fn run<B: Backend>(
                                     eprintln!("NAM_PAYMENTS_CONTACT_TRACE stage=reply kind={kind} delivered={} normal_commands={}", delivery.is_ok(), stats.normal_commands);
                                 }
                                 if let Err(TrySendError::Disconnected(response)) = delivery {
+                                    // Unmanaged actors already own this result
+                                    // in the generic late-observation slot below.
+                                    if authority.is_some() {
+                                        backend.retain_undelivered_response(&command, &response);
+                                    }
                                     backend.undelivered_private(&command);
                                     if let Some(gate) = &authority {
                                         gate.complete_runtime(message.authorization.as_ref(), &command, &RuntimeResponse::refused(ResponseCode::AuthorityGuarded));

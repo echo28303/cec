@@ -151,6 +151,7 @@ fn s28_scope(paths: &[&Path]) -> Result<()> {
         .chain(pndr_private::s28_grant::SWAPS_S05_ROOTS)
         .chain(pndr_private::s28_grant::SWAPS_S06_ROOTS)
         .chain(pndr_private::s28_grant::SWAPS_S08_ROOTS)
+        .chain(pndr_private::s28_grant::SWAPS_S09_ROOTS)
         .chain(pndr_private::s28_grant::SWAPS_S07_ROOTS)
         .find(|root| paths.first().is_some_and(|path| path.starts_with(root)))
         .ok_or(Error::Permission)?;
@@ -216,11 +217,18 @@ fn inside(path: &Path) -> Result<()> {
         return need(scope.contains(path), Error::Permission);
     }
     let text = path.to_str().ok_or(Error::Storage)?;
+    if pndr_private::s28_grant::SWAPS_S09_ROOTS
+        .into_iter()
+        .any(|root| path.starts_with(Path::new(root).join("restored")))
+    {
+        return Err(Error::Storage);
+    }
     for root in pndr_private::s28_grant::SWAPS_S04_ROOTS
         .into_iter()
         .chain(pndr_private::s28_grant::SWAPS_S05_ROOTS)
         .chain(pndr_private::s28_grant::SWAPS_S06_ROOTS)
         .chain(pndr_private::s28_grant::SWAPS_S08_ROOTS)
+        .chain(pndr_private::s28_grant::SWAPS_S09_ROOTS)
         .chain(pndr_private::s28_grant::SWAPS_S07_ROOTS)
     {
         let root = Path::new(root);
@@ -235,6 +243,7 @@ fn inside(path: &Path) -> Result<()> {
                 .chain(pndr_private::s28_grant::SWAPS_S05_ROOTS)
                 .chain(pndr_private::s28_grant::SWAPS_S06_ROOTS)
                 .chain(pndr_private::s28_grant::SWAPS_S08_ROOTS)
+                .chain(pndr_private::s28_grant::SWAPS_S09_ROOTS)
                 .chain(pndr_private::s28_grant::SWAPS_S07_ROOTS)
                 .any(|root| path.starts_with(root))
             && text.len() <= 1000
@@ -263,6 +272,7 @@ fn parent(path: &Path) -> Result<()> {
                 .chain(pndr_private::s28_grant::SWAPS_S05_ROOTS)
                 .chain(pndr_private::s28_grant::SWAPS_S06_ROOTS)
                 .chain(pndr_private::s28_grant::SWAPS_S08_ROOTS)
+                .chain(pndr_private::s28_grant::SWAPS_S09_ROOTS)
                 .chain(pndr_private::s28_grant::SWAPS_S07_ROOTS)
                 .any(|root| part.starts_with(root))
         {
@@ -488,6 +498,7 @@ fn run(raw: &[u8]) -> Result<u8> {
                     .chain(pndr_private::s28_grant::SWAPS_S05_ROOTS.iter())
                     .chain(pndr_private::s28_grant::SWAPS_S06_ROOTS.iter())
                     .chain(pndr_private::s28_grant::SWAPS_S08_ROOTS.iter())
+                    .chain(pndr_private::s28_grant::SWAPS_S09_ROOTS.iter())
                     .chain(pndr_private::s28_grant::SWAPS_S07_ROOTS.iter())
                     .chain(pndr_private::s28_grant::WALLET_W03_S03_ROOTS.iter())
                     .chain(pndr_private::s28_grant::WALLET_W03_S05_ROOTS.iter())
@@ -1849,6 +1860,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn swaps_s09_archive_scope_is_original_only_and_never_crosses_roots() {
+        let root = Path::new(pndr_private::s28_grant::SWAPS_S09_ROOTS[0]);
+        for role in ["p", "q", "r"] {
+            let original = root.join(format!("w/{role}/account/original"));
+            let enrollment = root.join(format!("{role}/sender-enrollment"));
+            assert!(s28_scope(&[&original, &enrollment]).is_ok());
+            for bad in [
+                root.join("restored/bob/original"),
+                root.join("restored/alice/original"),
+                root.join("w/q/../original"),
+                root.parent().unwrap().join("r2/w/q/account/original"),
+                Path::new(pndr_private::s28_grant::SWAPS_S07_ROOTS[0]).join("w/q/original"),
+            ] {
+                assert!(s28_scope(&[&original, &bad]).is_err());
+            }
+        }
+    }
     #[test]
     fn current_nam_recovery_archive_scope_keeps_original_and_successor_in_one_run() {
         let selected = Path::new(NAM_S09_ROOT);

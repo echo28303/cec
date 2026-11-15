@@ -613,6 +613,7 @@ where
     if genesis.ledger().descriptor().dpos_enabled()
         && !genesis.ledger().descriptor().dpos_reward_only()
         && !genesis.ledger().descriptor().swaps_s08_local()
+        && !genesis.ledger().descriptor().swaps_s09_local()
     {
         cec_nam::dpos::Artifacts::shared().map_err(|_| Code::SafetyHalt)?;
     }
@@ -622,6 +623,7 @@ where
     // proof and authenticated-context checks still run.
     if genesis.ledger().descriptor().swaps_s06_local()
         || genesis.ledger().descriptor().swaps_s08_local()
+        || genesis.ledger().descriptor().swaps_s09_local()
         || genesis.ledger().descriptor().swaps_s07_local()
     {
         cec_nam::swap::Artifacts::shared(genesis.ledger().descriptor().nam_artifacts())

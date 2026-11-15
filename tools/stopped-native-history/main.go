@@ -622,6 +622,9 @@ func s12Export(o s12Options, out io.Writer, start time.Time) (err error) {
 }
 
 func s12Run(args []string, out, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == "--s09-initial-handshake" {
+		return s09HandshakeRun(args, out, stderr)
+	}
 	start := time.Now()
 	if len(args) == 1 && args[0] == "--help" {
 		n, e := io.WriteString(out, s12Usage)

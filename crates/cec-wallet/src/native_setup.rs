@@ -640,11 +640,18 @@ impl NativeSetup {
         &self,
         request: &setup::CreateWallet,
         env: &setup::SetupEnvironment<'_>,
+        authenticated_owner: Id,
     ) -> Result<()> {
         let r = self.state()?;
         require(
             r.context == Some(AccountContext::from_setup(env).into())
-                && r.request == Some(hash(&setup::protected_request_bytes(request, env)?))
+                && r.owner == Some(authenticated_owner)
+                && r.request
+                    == Some(hash(&setup::protected_request_bytes_for_owner(
+                        request,
+                        env,
+                        authenticated_owner,
+                    )?))
                 && request.directory == self.intent.destination.join("account"),
         )
     }
@@ -840,7 +847,7 @@ impl NativeSetup {
             self.intent.namespace.unwrap(),
             self.intent.label.unwrap(),
         )?;
-        self.bind_context(binding, request, env)?;
+        self.bind_context(binding, request, env, custody.public_owner()?)?;
         self.allocate_initial(custody, borrow(&current))?;
         let status = custody.initialize(current, binding, request, env)?;
         self.current = Some(custody.configuration_check()?);
@@ -861,6 +868,7 @@ impl NativeSetup {
         binding: &AccountBinding,
         request: &setup::CreateWallet,
         env: &setup::SetupEnvironment<'_>,
+        authenticated_owner: Id,
     ) -> Result<()> {
         require(
             binding.context == AccountContext::from_setup(env)
@@ -868,7 +876,11 @@ impl NativeSetup {
         )?;
         let context: Context = binding.context.into();
         context.validate()?;
-        let request_hash = hash(&setup::protected_request_bytes(request, env)?);
+        let request_hash = hash(&setup::protected_request_bytes_for_owner(
+            request,
+            env,
+            authenticated_owner,
+        )?);
         let mut r = self.state()?;
         require(
             r.context.as_ref().is_none_or(|old| *old == context)
@@ -890,7 +902,7 @@ impl NativeSetup {
         self.advancing()?;
         require(self.intent.purpose == Purpose::Create)?;
         self.exact_custody(custody)?;
-        self.bind_context(binding, request, env)?;
+        self.bind_context(binding, request, env, custody.public_owner()?)?;
         drop(custody.enroll(current, binding, request, env)?);
         self.current = Some(custody.configuration_check()?);
         let mut r = self.state()?;
@@ -923,7 +935,7 @@ impl NativeSetup {
             Stage::Initialized => self.enroll(custody, current, binding, request, env)?,
             _ => {
                 self.exact_custody(custody)?;
-                self.check_context(request, env)?;
+                self.check_context(request, env, custody.public_owner()?)?;
                 self.active()?;
             }
         }
@@ -940,8 +952,8 @@ impl NativeSetup {
     ) -> Result<setup::ProtectedEnrollment> {
         self.exact_native(wallet, session)?;
         require(self.intent.purpose == Purpose::Create)?;
-        self.check_context(request, env)?;
         let selected = wallet.selected(session)?;
+        self.check_context(request, env, selected.public_owner()?)?;
         let enrollment = selected.protect(request, env, settings, history)?;
         wallet.authority.check_session(session).map_err(refused)?;
         let mut r = self.state()?;

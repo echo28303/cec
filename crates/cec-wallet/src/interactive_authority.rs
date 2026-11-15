@@ -1196,6 +1196,7 @@ pub(crate) fn classify(command: &TypedRuntimeCommand) -> ActionClass {
             use crate::swap_owner::{Command as C, ExternalCommand as E};
             match operation {
                 C::Status { .. } | C::MonitorStatus { .. } => Read,
+                C::Offer { operation } => if operation.read_only() { Read } else { Ordinary },
                 C::Approve { .. }
                 | C::Fund { .. }
                 | C::ImportEscrow { .. }
@@ -1333,6 +1334,85 @@ mod tests {
             Err(AuthorityError::Exhausted)
         ));
     }
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn offer_queries_are_read_only_and_signing_resume_needs_exact_one_use_grant() {
+        use crate::swap_offer::Command as O;
+        use crate::swap_owner::Command as C;
+        let wrap = |operation| TypedRuntimeCommand::Swap {
+            operation: C::Offer { operation },
+        };
+        let (gate, session) = opened(true);
+        let read = gate.session_wire(&session).unwrap();
+        for operation in [
+            O::Status { offer_id_hex: None },
+            O::Preview {
+                advertisement_b64: cec_api::encode(b"strict-owner-decodes-ad"),
+            },
+            O::Query {
+                command_id: "aa".repeat(16),
+                request_digest_hex: "bb".repeat(32),
+            },
+        ] {
+            let command = wrap(operation);
+            assert!(gate.admit_runtime(None, &command).is_err());
+            assert!(gate.admit_runtime(Some(&read), &command).is_ok());
+            assert!(gate.admit_runtime(Some(&read), &command).is_ok());
+        }
+        for operation in [
+            O::Identity {
+                command_id: "aa".repeat(16),
+            },
+            O::Propose {
+                command_id: "aa".repeat(16),
+                advertisement_b64: cec_api::encode(b"ad"),
+                request_id_hex: "bb".repeat(32),
+                terms_b64: cec_api::encode(b"terms"),
+                role: cec_swap_core::nam_terms::Role::NativeContributor,
+            },
+            O::Accept {
+                command_id: "aa".repeat(16),
+                proposal_b64: cec_api::encode(b"proposal"),
+                terms_b64: cec_api::encode(b"terms"),
+                role: cec_swap_core::nam_terms::Role::ExternalContributor,
+            },
+            O::Finalize {
+                command_id: "aa".repeat(16),
+                acceptance_b64: cec_api::encode(b"acceptance"),
+            },
+            O::Cancel {
+                command_id: "aa".repeat(16),
+                offer_id_hex: "cc".repeat(32),
+            },
+            O::Resume {
+                command_id: "aa".repeat(16),
+                request_digest_hex: "bb".repeat(32),
+            },
+        ] {
+            let command = wrap(operation);
+            assert!(gate.admit_runtime(Some(&read), &command).is_err());
+            let preview = gate.preview_runtime(&session, &command).unwrap();
+            let grant = gate.approve_ordinary(&session, &preview).unwrap();
+            assert!(
+                gate.check_runtime_grant(&grant, &TypedRuntimeCommand::Resume)
+                    .is_err()
+            );
+            assert!(gate.admit_runtime(Some(&grant), &command).is_ok());
+            assert!(gate.admit_runtime(Some(&grant), &command).is_err());
+        }
+        gate.revoke();
+        assert!(
+            gate.admit_runtime(
+                Some(&read),
+                &wrap(O::Query {
+                    command_id: "aa".repeat(16),
+                    request_digest_hex: "bb".repeat(32),
+                })
+            )
+            .is_err()
+        );
+    }
+
     #[cfg(feature = "pndr-send-candidate")]
     #[test]
     fn swap_monitor_and_bitcoin_effects_require_exact_one_use_authority() {

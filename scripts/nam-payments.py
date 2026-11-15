@@ -43,6 +43,7 @@ SWAPS_S05_ROOTS = (C/'.local/CEC-SWAPS/S05/r1',)
 SWAPS_S06_ROOTS = (C/'.local/CEC-SWAPS/S06/r3',)
 SWAPS_S07_ROOTS = (C/'.local/CEC-SWAPS/S07/r1',)
 SWAPS_S08_ROOTS = (C/'.local/CEC-SWAPS/S08/r2',)
+SWAPS_S09_ROOTS = (C/'.local/CEC-SWAPS/S09-P2/r1',)
 FEE_ROOTS = (FEE_ROOT, FEE_PREFLIGHT_ROOT, *S12_ROOTS)
 ROOT = MIXED_ROOT
 os.environ.setdefault('CEC_ARTIFACT_STORE', str(MAIN / '.local/artifact-store'))
@@ -376,12 +377,16 @@ class Capture:
         if swaps_s08:
             need(launch_env['CEC_SWAPS_S08_ROOT'] == str(ROOT) and ROOT in SWAPS_S08_ROOTS,
                  'NATIVE_READY_ROOT_MISMATCH')
-        need(sum((s06, s04, s05, swaps_s06, swaps_s07, swaps_s08)) <= 1, 'NATIVE_READY_ROOT_MISMATCH')
-        repeated_ready = s06 or s04 or s05 or swaps_s06 or swaps_s07 or swaps_s08
-        parent_seconds = 7200 if s06 or ROOT in (FRESH_SUPPLY_ROOT, RECOVERY_ROOT, *FEE_ROOTS, *SWAPS_S04_ROOTS, *SWAPS_S05_ROOTS, *SWAPS_S06_ROOTS, *SWAPS_S07_ROOTS, *SWAPS_S08_ROOTS) else 1800
+        swaps_s09 = 'CEC_SWAPS_S09_ROOT' in launch_env
+        if swaps_s09:
+            need(launch_env['CEC_SWAPS_S09_ROOT'] == str(ROOT) and ROOT in SWAPS_S09_ROOTS,
+                 'NATIVE_READY_ROOT_MISMATCH')
+        need(sum((s06, s04, s05, swaps_s06, swaps_s07, swaps_s08, swaps_s09)) <= 1, 'NATIVE_READY_ROOT_MISMATCH')
+        repeated_ready = s06 or s04 or s05 or swaps_s06 or swaps_s07 or swaps_s08 or swaps_s09
+        parent_seconds = 21600 if swaps_s09 else (7200 if s06 or ROOT in (FRESH_SUPPLY_ROOT, RECOVERY_ROOT, *FEE_ROOTS, *SWAPS_S04_ROOTS, *SWAPS_S05_ROOTS, *SWAPS_S06_ROOTS, *SWAPS_S07_ROOTS, *SWAPS_S08_ROOTS) else 1800)
         if native_ready and native_ready_deadline_ns is None and ROOT != RECOVERY_ROOT:
             native_ready_deadline_ns = self.retained_native_ready_parent(label)
-        if ROOT in (RECOVERY_ROOT, *FEE_ROOTS, *SWAPS_S04_ROOTS, *SWAPS_S05_ROOTS, *SWAPS_S06_ROOTS, *SWAPS_S07_ROOTS, *SWAPS_S08_ROOTS) and hasattr(self, 'deadline_ns'):
+        if ROOT in (RECOVERY_ROOT, *FEE_ROOTS, *SWAPS_S04_ROOTS, *SWAPS_S05_ROOTS, *SWAPS_S06_ROOTS, *SWAPS_S07_ROOTS, *SWAPS_S08_ROOTS, *SWAPS_S09_ROOTS) and hasattr(self, 'deadline_ns'):
             remaining = (self.deadline_ns-time.monotonic_ns())/1_000_000_000
             need(remaining > 0, 'ORIGINAL_RECOVERY_CONTROLLER_PARENT_EXPIRED')
             timeout = min(timeout, remaining)
@@ -409,7 +414,7 @@ class Capture:
             launch_env['CEC_NAM_NATIVE_READY_FD'] = str(child.fileno())
             launch_env['CEC_NAM_NATIVE_READY_DEADLINE_NS'] = str(deadline_ns)
             launch_env['CEC_NAM_NATIVE_READY_CONTROLLER_PID'] = str(os.getpid())
-            s09_bwrap = (s06 or ROOT == RECOVERY_ROOT or ROOT in (*S12_ROOTS, *SWAPS_S04_ROOTS, *SWAPS_S05_ROOTS, *SWAPS_S06_ROOTS, *SWAPS_S07_ROOTS, *SWAPS_S08_ROOTS)) and str(argv[0]) == '/usr/bin/bwrap'
+            s09_bwrap = (s06 or ROOT == RECOVERY_ROOT or ROOT in (*S12_ROOTS, *SWAPS_S04_ROOTS, *SWAPS_S05_ROOTS, *SWAPS_S06_ROOTS, *SWAPS_S07_ROOTS, *SWAPS_S08_ROOTS, *SWAPS_S09_ROOTS)) and str(argv[0]) == '/usr/bin/bwrap'
             if s09_bwrap:
                 launch_env['CEC_NAM_NATIVE_READY_LAUNCHER'] = 'bwrap'
         try:
@@ -465,7 +470,7 @@ class Capture:
                         pending.extend(part)
                         if len(pending) < 34:
                             continue
-                        need(sequence < 3 and pending == b'R'+nonce+bytes([sequence+1]),
+                        need(sequence < (6 if swaps_s09 else 3) and pending == b'R'+nonce+bytes([sequence+1]),
                              'NATIVE_READY_HANDOFF_REFUSED')
                         need(process.poll() is None, 'NATIVE_READY_OWNER_TERMINATED')
                         need(time.monotonic_ns() < deadline_ns, 'ORIGINAL_NATIVE_READY_PARENT_EXPIRED')
@@ -1402,7 +1407,7 @@ def prepare(args):
 
 
 class Journey:
-    def __init__(self, owner_build=None, provider_daemon_build=None, pre_enrollment_build=None, current_discovery_build=None, controller_build=None, recovery_attempt=None, archive_verifier_build=None, owner_recovery_artifact_correction=None, s04_application_selection=None, s04_application_selection_sha256=None):
+    def __init__(self, owner_build=None, provider_daemon_build=None, pre_enrollment_build=None, current_discovery_build=None, controller_build=None, recovery_attempt=None, archive_verifier_build=None, owner_recovery_artifact_correction=None, s04_application_selection=None, s04_application_selection_sha256=None, swaps_s09_application_selection=None, swaps_s09_application_selection_sha256=None):
         self.recovery_attempt = recovery_attempt
         self.owner_recovery_artifact_correction = owner_recovery_artifact_correction
         self.recovery_deadline_ns = None if recovery_attempt is None else recovery_attempt['deadline_monotonic_ns']
@@ -1438,11 +1443,18 @@ class Journey:
              and self.native_directory.resolve() == self.native_directory
              and self.native_directory.parent == ROOT, 'NATIVE_DIRECTORY_CANONICAL_SCOPE')
         selected_application = {}
+        need(s04_application_selection is None or swaps_s09_application_selection is None,
+             'CROSSED_APPLICATION_SELECTION')
         if s04_application_selection is not None or s04_application_selection_sha256 is not None:
             need(s04_application_selection is not None and s04_application_selection_sha256 is not None,
                  'S04_APPLICATION_SELECTION_PAIR_REQUIRED')
             selected_application = dict(s04_application_selection=s04_application_selection,
                                         s04_application_selection_sha256=s04_application_selection_sha256)
+        if swaps_s09_application_selection is not None or swaps_s09_application_selection_sha256 is not None:
+            need(swaps_s09_application_selection is not None and swaps_s09_application_selection_sha256 is not None,
+                 'SWAPS_S09_APPLICATION_SELECTION_PAIR_REQUIRED')
+            selected_application = dict(swaps_s09_application_selection=swaps_s09_application_selection,
+                swaps_s09_application_selection_sha256=swaps_s09_application_selection_sha256)
         self.run = self.lab.Run(self.native_directory, controller_build_id=controller_id,
                                controller_build=controller_metadata, **selected_application)
         # Confine this owned controller before provider/clock/actor descendants;

@@ -152,7 +152,12 @@ impl AllocatedAccount {
         request: &'a setup::CreateWallet,
         env: &setup::SetupEnvironment<'_>,
     ) -> Result<setup::DerivedSetupIdentity<'a>> {
-        let request_digest = Sha256::digest(setup::protected_request_bytes(request, env)?).into();
+        let request_digest = Sha256::digest(setup::protected_request_bytes_for_owner(
+            request,
+            env,
+            self.owner()?,
+        )?)
+        .into();
         self.identity_with_digest(binding, request, request_digest)
     }
 

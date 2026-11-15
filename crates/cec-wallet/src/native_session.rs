@@ -592,6 +592,33 @@ impl NativeWallet {
         }
         self.start_selected(session, config, deadline)
     }
+    /// Same selected managed owner and session, with a bounded local native
+    /// readiness handoff. The hook schedules the existing release guard only.
+    pub(crate) fn start_with_native_ready(
+        &mut self,
+        session: &Session,
+        config: OwnerRuntimeConfig,
+        deadline: Instant,
+        ready: crate::pndr_owner_runtime::NativeReadyHook,
+    ) -> Result<()> {
+        if self.recovered || self.recovery_only || self.runtime.is_some() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        #[cfg(feature = "pndr-local-network-candidate")]
+        if self.shared_writer.is_some() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let selected = self.selected(session)?;
+        let handle = selected
+            .start_managed_with_native_ready(config, deadline, self.authority.clone(), ready)
+            .map_err(refused)?;
+        if self.authority.check_session(session).is_err() {
+            let _ = handle.stop();
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.runtime = Some(handle);
+        Ok(())
+    }
     fn start_selected(
         &mut self,
         session: &Session,

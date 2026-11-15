@@ -7983,6 +7983,53 @@ pub struct SwapsS08HistorySourceV1 {
     pub binding: serde_json::Value,
 }
 pub const SWAPS_S08_HISTORY_SOURCE_SCHEMA: &str = "cec-pndr-original-swaps-s08-history-source-v1";
+
+/// Original signed history for the fresh S09 owners. This admits no restored
+/// destination or historical S07/S08 source under the new purpose.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwapsS09HistorySourceV1 {
+    pub schema: String,
+    pub history: CurrentHistorySourceV2,
+    pub history_helper_path: PathBuf,
+    pub history_helper_sha256_hex: String,
+    pub binding: serde_json::Value,
+}
+pub const SWAPS_S09_HISTORY_SOURCE_SCHEMA: &str = "cec-pndr-original-swaps-s09-history-source-v1";
+impl From<SwapsS09HistorySourceV1> for NamS12HistorySourceV1 {
+    fn from(value: SwapsS09HistorySourceV1) -> Self {
+        Self {
+            schema: value.schema,
+            history: value.history,
+            history_helper_path: value.history_helper_path,
+            history_helper_sha256_hex: value.history_helper_sha256_hex,
+            binding: value.binding,
+        }
+    }
+}
+impl SwapsS09HistorySourceV1 {
+    pub fn decode(raw: &[u8], original: &[u8; 160]) -> Result<Self> {
+        if raw.len() > MAX_HISTORY_SOURCE_BYTES {
+            return Err(WalletError::Limit);
+        }
+        let shared: NamS12HistorySourceV1 =
+            serde_json::from_slice(raw).map_err(|_| WalletError::Artifact)?;
+        validate_original_pair_history(
+            &shared,
+            original,
+            SWAPS_S09_HISTORY_SOURCE_SCHEMA,
+            "swaps-s09-local-v1",
+            cec_core::pndr_swaps_s09_binding::verify,
+        )?;
+        Ok(Self {
+            schema: shared.schema,
+            history: shared.history,
+            history_helper_path: shared.history_helper_path,
+            history_helper_sha256_hex: shared.history_helper_sha256_hex,
+            binding: shared.binding,
+        })
+    }
+}
 impl From<SwapsS08HistorySourceV1> for NamS12HistorySourceV1 {
     fn from(value: SwapsS08HistorySourceV1) -> Self {
         Self {
@@ -8285,7 +8332,9 @@ impl CurrentHistorySourceV2 {
         }
         let schema: serde_json::Value =
             serde_json::from_slice(raw).map_err(|_| WalletError::Artifact)?;
-        if schema["schema"] == SWAPS_S08_HISTORY_SOURCE_SCHEMA {
+        if schema["schema"] == SWAPS_S09_HISTORY_SOURCE_SCHEMA {
+            return Ok(SwapsS09HistorySourceV1::decode(raw, original)?.history);
+        } else if schema["schema"] == SWAPS_S08_HISTORY_SOURCE_SCHEMA {
             return Ok(SwapsS08HistorySourceV1::decode(raw, original)?.history);
         } else if schema["schema"] == SWAPS_S07_HISTORY_SOURCE_SCHEMA {
             return Ok(SwapsS07HistorySourceV1::decode(raw, original)?.history);
@@ -8370,7 +8419,7 @@ impl CurrentHistorySourceV2 {
                 | "swaps-s05-local-v1"
                 | "swaps-s06-local-v1"
                 | "swaps-s08-local-v1"
-                | "swaps-s08-local-v1"
+                | "swaps-s09-local-v1"
         ) {
             return Err(WalletError::Network);
         } else if matches!(
@@ -8453,6 +8502,7 @@ impl CurrentHistorySourceV2 {
                     | "swaps-s06-local-v1"
                     | "swaps-s08-local-v1"
                     | "swaps-s07-local-v1"
+                    | "swaps-s09-local-v1"
             )
             || self.source.schema != HISTORY_SOURCE_SCHEMA
             || !self.source.address.ip().is_loopback()
@@ -8489,6 +8539,7 @@ impl CurrentHistorySourceV2 {
         let swaps_s05 = self.profile == "swaps-s05-local-v1";
         let swaps_s08 = self.profile == "swaps-s08-local-v1";
         let swaps_s07 = self.profile == "swaps-s07-local-v1";
+        let swaps_s09 = self.profile == "swaps-s09-local-v1";
         let swaps_s06 = self.profile == "swaps-s06-local-v1";
         let p6 = self.profile == "dpos-p6-local-v1";
         let p7 = self.profile == "dpos-p7-local-v1";
@@ -8521,6 +8572,8 @@ impl CurrentHistorySourceV2 {
             cec_core::pndr_wallet_s02_binding::AUTHORIZATION_SCHEMA
         } else if s01b {
             "cec-wallet-w04-w05-s01b-local-network-authorization-v1"
+        } else if swaps_s09 {
+            "cec-swaps-s09-local-network-authorization-v1"
         } else if swaps_s08 {
             "cec-swaps-s08-local-network-authorization-v1"
         } else if swaps_s07 {
@@ -8577,6 +8630,7 @@ impl CurrentHistorySourceV2 {
                         || swaps_s06
                         || swaps_s08
                         || swaps_s07
+                        || swaps_s09
                         || p6
                         || p7
                         || p9
@@ -8632,6 +8686,9 @@ impl CurrentHistorySourceV2 {
                 .map_err(|_| WalletError::Network)?;
         } else if s01b {
             cec_core::pndr_wallet_s01b_binding::verify(&permit["pndr_binding"])
+                .map_err(|_| WalletError::Network)?;
+        } else if swaps_s09 {
+            cec_core::pndr_swaps_s09_binding::verify(&permit["pndr_binding"])
                 .map_err(|_| WalletError::Network)?;
         } else if swaps_s08 {
             cec_core::pndr_swaps_s08_binding::verify(&permit["pndr_binding"])

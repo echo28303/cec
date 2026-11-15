@@ -58,6 +58,7 @@ pub fn profile_identity() -> Result<Value> {
         "dpos_p10_local_profile_hex": hex::encode(cec_core::pndr_s28_capacity::DposP10Local::identity()),
         "dpos_p11_local_profile_hex": hex::encode(cec_core::pndr_s28_capacity::DposP11Local::identity()),
         "swaps_s08_local_profile_hex": hex::encode(cec_core::pndr_s28_capacity::SwapsS08Local::identity()),
+        "swaps_s09_local_profile_hex": hex::encode(cec_core::pndr_s28_capacity::SwapsS09Local::identity()),
         "swaps_s07_local_profile_hex": hex::encode(cec_core::pndr_s28_capacity::SwapsS07Local::identity()),
         "swaps_s06_local_profile_hex": hex::encode(cec_core::pndr_s28_capacity::SwapsS06Local::identity()),
         "swaps_s05_local_profile_hex": hex::encode(cec_core::pndr_s28_capacity::SwapsS05Local::identity()),
@@ -176,7 +177,9 @@ pub struct Plan {
     pub dpos_s06: Option<DposI5Plan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dpos_s06_binding: Option<Value>,
-    /// Exact fixed-four S07 Bitcoin/current-NAM selection.
+    /// Exact fresh fixed-four S09 offer/bootstrap selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swaps_s09: Option<DposI5Plan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swaps_s07: Option<DposI5Plan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -184,6 +187,8 @@ pub struct Plan {
     /// Exact fixed-four S06 native-ETH/current-NAM selection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swaps_s06: Option<DposI5Plan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swaps_s09_binding: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swaps_s07_binding: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -331,6 +336,7 @@ impl Plan {
             self.swaps_s04.is_some(),
             self.swaps_s05.is_some(),
             self.swaps_s08.is_some(),
+            self.swaps_s09.is_some(),
             self.swaps_s07.is_some(),
             self.swaps_s06.is_some(),
         ]
@@ -347,6 +353,7 @@ impl Plan {
             || self.swaps_s04.is_some()
             || self.swaps_s05.is_some()
             || self.swaps_s08.is_some()
+            || self.swaps_s09.is_some()
             || self.swaps_s07.is_some()
             || self.swaps_s06.is_some();
         if self.nam_s10.is_some() != self.nam_s10_binding.is_some()
@@ -355,6 +362,7 @@ impl Plan {
             || self.swaps_s04.is_some() != self.swaps_s04_binding.is_some()
             || self.swaps_s05.is_some() != self.swaps_s05_binding.is_some()
             || self.swaps_s08.is_some() != self.swaps_s08_binding.is_some()
+            || self.swaps_s09.is_some() != self.swaps_s09_binding.is_some()
             || self.swaps_s07.is_some() != self.swaps_s07_binding.is_some()
             || self.swaps_s06.is_some() != self.swaps_s06_binding.is_some()
             || nam_fee != self.resource_policy.is_some()
@@ -363,8 +371,9 @@ impl Plan {
             return Err("LAB_NAM_S10_BINDING_POLICY_SELECTION".into());
         }
         if let Some(config) = self
-            .swaps_s08
+            .swaps_s09
             .as_ref()
+            .or(self.swaps_s08.as_ref())
             .or(self.swaps_s07.as_ref())
             .or(self.swaps_s06.as_ref())
             .or(self.swaps_s05.as_ref())
@@ -384,6 +393,18 @@ impl Plan {
                     self.swaps_s08_binding
                         .as_ref()
                         .ok_or("LAB_SWAPS_S08_BINDING")?,
+                )?
+            } else if self.swaps_s09.is_some() {
+                if self.local.checkpoint_interval_ms
+                    != cec_core::pndr_s28_capacity::SwapsS09Local::BLOCK_INTERVAL_MS
+                {
+                    return Err("LAB_SWAPS_S09_BLOCK_INTERVAL".into());
+                }
+                config.validate_profile(cec_core::pndr_s28_capacity::SwapsS09Local::identity())?;
+                cec_core::pndr_swaps_s09_binding::verify(
+                    self.swaps_s09_binding
+                        .as_ref()
+                        .ok_or("LAB_SWAPS_S09_BINDING")?,
                 )?
             } else if self.swaps_s07.is_some() {
                 if self.local.checkpoint_interval_ms
@@ -460,6 +481,21 @@ impl Plan {
                     self.nam_s10_binding.as_ref().ok_or("LAB_NAM_S10_BINDING")?,
                 )?
             };
+            if let Some(raw) = &self.swaps_s09_binding {
+                let validators = cec_core::pndr_swaps_s09_binding::validator_keys(raw)?;
+                let expected = ["validator0", "validator1", "validator2", "validator3"]
+                    .map(|name| -> Result<_> {
+                        id(self
+                            .nam_owners
+                            .get(name)
+                            .ok_or("LAB_SWAPS_S09_VALIDATOR_BENEFICIARY")?)
+                    })
+                    .into_iter()
+                    .collect::<Result<Vec<_>>>()?;
+                if validators.as_slice() != expected.as_slice() {
+                    return Err("LAB_SWAPS_S09_VALIDATOR_BENEFICIARY".into());
+                }
+            }
             let policy = self
                 .resource_policy
                 .as_ref()
@@ -474,9 +510,22 @@ impl Plan {
                 || self.pndr_local_authorization != Some(true)
                 || self.nam_admission_key_hex.is_none()
                 || policy.max_public_bytes > limits.max_checkpoint_bytes as u64
-                || !["alice", "bob", "carol", "dave", "reserve"]
-                    .iter()
-                    .all(|name| self.nam_owners.contains_key(*name))
+                || !(if self.swaps_s09.is_some() {
+                    &[
+                        "alice",
+                        "bob",
+                        "carol",
+                        "reserve",
+                        "validator0",
+                        "validator1",
+                        "validator2",
+                        "validator3",
+                    ][..]
+                } else {
+                    &["alice", "bob", "carol", "dave", "reserve"][..]
+                })
+                .iter()
+                .all(|name| self.nam_owners.contains_key(*name))
                 || binding.owners.iter().any(|owner| {
                     self.nam_owners
                         .get(&owner.owner)
@@ -707,9 +756,13 @@ impl Plan {
                             || self.swaps_s04.is_some()
                             || self.swaps_s05.is_some()
                             || self.swaps_s08.is_some()
+                            || self.swaps_s09.is_some()
                             || self.swaps_s07.is_some()
                             || self.swaps_s06.is_some())
                             && name == "dave")
+                        && !(self.swaps_s09.is_some()
+                            && ["validator0", "validator1", "validator2", "validator3"]
+                                .contains(&name.as_str()))
                         && !(self.dpos_p6.is_some()
                             && ["sender", "recipient", "onward"].contains(&name.as_str()))
                         && !((self.dpos_p7.is_some()
@@ -893,6 +946,21 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
         {
             return Err("LAB_SWAPS_S08_ROOT".into());
         }
+    } else if plan.swaps_s09.is_some() {
+        let binding = cec_core::pndr_swaps_s09_binding::verify(
+            plan.swaps_s09_binding
+                .as_ref()
+                .ok_or("LAB_SWAPS_S09_BINDING")?,
+        )?;
+        let root = run.parent().ok_or("LAB_SWAPS_S09_ROOT")?;
+        if !cec_core::pndr_swaps_s09_binding::is_fixture_root(root)
+            || binding
+                .owners
+                .iter()
+                .any(|owner| !owner.owner_root.starts_with(root))
+        {
+            return Err("LAB_SWAPS_S09_ROOT".into());
+        }
     } else if plan.swaps_s07.is_some() {
         let binding = cec_core::pndr_swaps_s07_binding::verify(
             plan.swaps_s07_binding
@@ -992,6 +1060,7 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
         || plan.swaps_s04.is_some()
         || plan.swaps_s05.is_some()
         || plan.swaps_s08.is_some()
+        || plan.swaps_s09.is_some()
         || plan.swaps_s07.is_some()
         || plan.swaps_s06.is_some()
     {
@@ -999,6 +1068,8 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
         if bundle.schema
             != if plan.swaps_s08.is_some() {
                 "cec-swaps-s08-genesis-bundle-v1"
+            } else if plan.swaps_s09.is_some() {
+                "cec-swaps-s09-genesis-bundle-v1"
             } else if plan.swaps_s07.is_some() {
                 "cec-swaps-s07-genesis-bundle-v1"
             } else if plan.swaps_s06.is_some() {
@@ -1270,6 +1341,9 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
     if let Some(config) = &plan.swaps_s08 {
         descriptor_value["schema_version"] = json!("cec-network-swaps-s08-local-v1");
         descriptor_value["staking"] = serde_json::to_value(config)?;
+    } else if let Some(config) = &plan.swaps_s09 {
+        descriptor_value["schema_version"] = json!("cec-network-swaps-s09-local-v1");
+        descriptor_value["staking"] = serde_json::to_value(config)?;
     } else if let Some(config) = &plan.swaps_s07 {
         descriptor_value["schema_version"] = json!("cec-network-swaps-s07-local-v1");
         descriptor_value["staking"] = serde_json::to_value(config)?;
@@ -1352,6 +1426,7 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
         .or(plan.swaps_s04.as_ref())
         .or(plan.swaps_s05.as_ref())
         .or(plan.swaps_s08.as_ref())
+        .or(plan.swaps_s09.as_ref())
         .or(plan.swaps_s07.as_ref())
         .or(plan.swaps_s06.as_ref())
     {
@@ -1379,6 +1454,7 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
                 || plan.swaps_s04.is_some()
                 || plan.swaps_s05.is_some()
                 || plan.swaps_s08.is_some()
+                || plan.swaps_s09.is_some()
                 || plan.swaps_s07.is_some()
                 || plan.swaps_s06.is_some()
             {
@@ -1413,6 +1489,7 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
                 || plan.swaps_s04.is_some()
                 || plan.swaps_s05.is_some()
                 || plan.swaps_s08.is_some()
+                || plan.swaps_s09.is_some()
                 || plan.swaps_s07.is_some()
                 || plan.swaps_s06.is_some())
                 && amounts
@@ -1437,11 +1514,27 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
                 || plan.swaps_s04.is_some()
                 || plan.swaps_s05.is_some()
                 || plan.swaps_s08.is_some()
+                || plan.swaps_s09.is_some()
                 || plan.swaps_s07.is_some()
                 || plan.swaps_s06.is_some())
                 && rates != [0, 250_000, 500_000, 1_000_000])
         {
             return Err("LAB_DPOS_P3_GENESIS_PARTITION".into());
+        }
+    }
+    if let Some(raw) = &plan.swaps_s09_binding {
+        let expected = cec_core::pndr_swaps_s09_binding::validator_keys(raw)?
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        let partition = ledger.descriptor().nam_genesis().partition();
+        if partition
+            .pools()
+            .iter()
+            .map(|pool| pool.registration.financial_owner.bytes())
+            .collect::<BTreeSet<_>>()
+            != expected
+        {
+            return Err("LAB_SWAPS_S09_VALIDATOR_BENEFICIARY".into());
         }
     }
     ledger
@@ -1487,6 +1580,7 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
     if plan.swaps_s04.is_none()
         && plan.swaps_s05.is_none()
         && plan.swaps_s08.is_none()
+        && plan.swaps_s09.is_none()
         && plan.swaps_s07.is_none()
         && plan.swaps_s06.is_none()
     {
@@ -1512,6 +1606,7 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
                         || plan.swaps_s04.is_some()
                         || plan.swaps_s05.is_some()
                         || plan.swaps_s08.is_some()
+                        || plan.swaps_s09.is_some()
                         || plan.swaps_s07.is_some()
                         || plan.swaps_s06.is_some()
                     {
@@ -1560,6 +1655,7 @@ pub fn generate(request: GenerationRequest) -> Result<Value> {
             "payment_bytes":cec_nam::operation::MAX_CANDIDATE,"quorum":ledger.descriptor().roster().quorum(),
             "app_state_bytes":app_state.len(),"genesis_allocation_count":allocation_count,"wallet_count":plan.wallets.len(),"max_wallets":MAX_WALLETS,"max_allocations":MAX_ALLOCATIONS}});
     public["swaps_s08"] = json!(plan.swaps_s08.is_some());
+    public["swaps_s09"] = json!(plan.swaps_s09.is_some());
     public["swaps_s07"] = json!(plan.swaps_s07.is_some());
     public["swaps_s06"] = json!(plan.swaps_s06.is_some());
     public["swaps_s05"] = json!(plan.swaps_s05.is_some());
@@ -1598,6 +1694,20 @@ pub fn load_genesis(run: &Path) -> Result<ApplicationGenesis> {
         #[cfg(feature = "pndr-local-network-candidate")]
         if generated.get("swaps_s08") == Some(&json!(true)) {
             return Ok(ApplicationGenesis::load_swaps_s08_local(
+                &run.join("bin/cec-engine-observer"),
+                &run.join("engine-genesis.json"),
+                id(manifest["engine_genesis_sha256"]
+                    .as_str()
+                    .ok_or("LAB_MANIFEST")?)?,
+                id(generated["config_hash_hex"]
+                    .as_str()
+                    .ok_or("LAB_MANIFEST")?)?,
+                profile.artifacts(),
+                profile.trust(),
+                &fs::read(&authorization_path)?,
+            )?);
+        } else if generated.get("swaps_s09") == Some(&json!(true)) {
+            return Ok(ApplicationGenesis::load_swaps_s09_local(
                 &run.join("bin/cec-engine-observer"),
                 &run.join("engine-genesis.json"),
                 id(manifest["engine_genesis_sha256"]
@@ -1888,6 +1998,9 @@ pub fn initialize_swaps_s05_writers(run: &Path) -> Result<Value> {
 pub fn initialize_swaps_s08_writers(run: &Path) -> Result<Value> {
     initialize_swaps_writers(run, 8)
 }
+pub fn initialize_swaps_s09_writers(run: &Path) -> Result<Value> {
+    initialize_swaps_writers(run, 9)
+}
 pub fn initialize_swaps_s07_writers(run: &Path) -> Result<Value> {
     initialize_swaps_writers(run, 7)
 }
@@ -1899,7 +2012,9 @@ fn initialize_swaps_writers(run: &Path, slice: u8) -> Result<Value> {
     check_run(run)?;
     let root = run.parent().ok_or("LAB_SWAPS_S04_ROOT")?;
     let plan = Plan::read(&run.join("normalized-plan.json"))?;
-    if !(if slice == 8 {
+    if !(if slice == 9 {
+        cec_core::pndr_swaps_s09_binding::is_fixture_root(root) && plan.swaps_s09.is_some()
+    } else if slice == 8 {
         cec_core::pndr_swaps_s08_binding::is_fixture_root(root) && plan.swaps_s08.is_some()
     } else if slice == 7 {
         cec_core::pndr_swaps_s07_binding::is_fixture_root(root) && plan.swaps_s07.is_some()
@@ -1922,6 +2037,14 @@ fn initialize_swaps_writers(run: &Path, slice: u8) -> Result<Value> {
     {
         return Err("LAB_SWAPS_S08_EPOCH_BLOCKS".into());
     }
+    if slice == 9
+        && ledger.staking().is_none_or(|staking| {
+            staking.config().epoch_blocks()
+                != cec_core::pndr_s28_capacity::SwapsS09Local::EPOCH_BLOCKS
+        })
+    {
+        return Err("LAB_SWAPS_S09_EPOCH_BLOCKS".into());
+    }
     if slice == 7
         && ledger.staking().is_none_or(|staking| {
             staking.config().epoch_blocks()
@@ -1938,7 +2061,9 @@ fn initialize_swaps_writers(run: &Path, slice: u8) -> Result<Value> {
     {
         return Err("LAB_SWAPS_S06_EPOCH_BLOCKS".into());
     }
-    if !(if slice == 8 {
+    if !(if slice == 9 {
+        ledger.descriptor().swaps_s09_local()
+    } else if slice == 8 {
         ledger.descriptor().swaps_s08_local()
     } else if slice == 7 {
         ledger.descriptor().swaps_s07_local()
@@ -2011,7 +2136,7 @@ fn initialize_swaps_writers(run: &Path, slice: u8) -> Result<Value> {
         }
     }
     Ok(
-        json!({"status":if slice == 8 { "SWAPS_S08_WRITERS_INITIALIZED" } else if slice == 7 { "SWAPS_S07_WRITERS_INITIALIZED" } else if slice == 6 { "SWAPS_S06_WRITERS_INITIALIZED" } else if slice == 5 { "SWAPS_S05_WRITERS_INITIALIZED" } else { "SWAPS_S04_WRITERS_INITIALIZED" }, "validators":4,
+        json!({"status":if slice == 9 { "SWAPS_S09_WRITERS_INITIALIZED" } else if slice == 8 { "SWAPS_S08_WRITERS_INITIALIZED" } else if slice == 7 { "SWAPS_S07_WRITERS_INITIALIZED" } else if slice == 6 { "SWAPS_S06_WRITERS_INITIALIZED" } else if slice == 5 { "SWAPS_S05_WRITERS_INITIALIZED" } else { "SWAPS_S04_WRITERS_INITIALIZED" }, "validators":4,
         "engine_genesis_sha256":hex::encode(genesis.engine_sha256())}),
     )
 }
@@ -2808,6 +2933,78 @@ mod tests {
             let mut bad = plan.clone();
             bad.swaps_s08_binding.as_mut().unwrap()["restored_owner_root"] =
                 json!(cec_core::pndr_nam_s12_binding::RESTORED_OWNER_ROOT);
+            assert!(bad.validate().is_err());
+            for count in [1, 3, 5, 9] {
+                let mut bad = plan.clone();
+                bad.validator_count = count;
+                assert!(bad.validate().is_err());
+            }
+            let mut bad = plan;
+            bad.local.optional_selection = None;
+            assert!(bad.validate().is_err());
+        }
+    }
+    #[test]
+    fn swaps_s09_plan_requires_distinct_profile_root_clock_and_committee() {
+        let mut value = serde_json::to_value(nam_fee_plan(true)).unwrap();
+        value["swaps_s09"] = value.as_object_mut().unwrap().remove("nam_s12").unwrap();
+        value["swaps_s09"]["local_profile_hex"] = json!(hex::encode(
+            cec_core::pndr_s28_capacity::SwapsS09Local::identity()
+        ));
+        let binding = value
+            .as_object_mut()
+            .unwrap()
+            .remove("nam_s12_binding")
+            .unwrap();
+        let base_binding = binding;
+        for selected in cec_core::pndr_swaps_s09_binding::ROOTS {
+            let mut value = value.clone();
+            let mut binding = base_binding.clone();
+            let root = Path::new(selected);
+            for (i, role) in ["p", "q", "r"].into_iter().enumerate() {
+                binding["owners"][i]["owner_root"] =
+                    json!(root.join("w").join(role).join("account"));
+                binding["owners"][i]["endpoint_root"] = json!(root.join(role));
+            }
+            binding["workers"]["escrow"] = json!({"path":"/immutable/escrow", "sha256_hex":hex::encode([99;32]), "abi":cec_core::pndr_swaps_s09_binding::abi("escrow")});
+            value["nam_owners"].as_object_mut().unwrap().remove("dave");
+            for i in 0..4 {
+                value["nam_owners"][format!("validator{i}")] =
+                    json!(hex::encode([9 + i as u8; 32]));
+            }
+            binding
+                .as_object_mut()
+                .unwrap()
+                .remove("restored_owner_root");
+            binding["validator_keys_hex"] = json!(
+                ["validator0", "validator1", "validator2", "validator3"]
+                    .map(|name| value["nam_owners"][name].clone())
+            );
+            value["swaps_s09_binding"] = binding;
+            value["local"]["checkpoint_interval_ms"] =
+                json!(cec_core::pndr_s28_capacity::SwapsS09Local::BLOCK_INTERVAL_MS);
+            let plan: Plan = serde_json::from_value(value).unwrap();
+            #[cfg(feature = "pndr-local-network-candidate")]
+            assert!(plan.validate().is_ok());
+            for interval in [100, 1_000, 11_999, 12_001, 15_000] {
+                let mut bad = plan.clone();
+                bad.local.checkpoint_interval_ms = interval;
+                assert!(bad.validate().is_err());
+            }
+            let mut bad = plan.clone();
+            bad.swaps_s09.as_mut().unwrap().evidence_seconds += 1;
+            assert!(bad.validate().is_err());
+            let mut bad = plan.clone();
+            bad.swaps_s09.as_mut().unwrap().local_profile_hex =
+                hex::encode(cec_core::pndr_s28_capacity::SwapsS04Local::identity());
+            assert!(bad.validate().is_err());
+            let mut bad = plan.clone();
+            bad.swaps_s09.as_mut().unwrap().local_profile_hex =
+                "9a5fd3d60c65f13e1ed8e4eff30ac0f462492d0ae2d978fb857f1b7f5c5fcda1".into();
+            assert!(bad.validate().is_err());
+            let mut bad = plan.clone();
+            bad.swaps_s09_binding.as_mut().unwrap()["validator_keys_hex"][1] =
+                json!(bad.nam_owners["bob"]);
             assert!(bad.validate().is_err());
             for count in [1, 3, 5, 9] {
                 let mut bad = plan.clone();

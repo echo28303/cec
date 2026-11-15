@@ -570,8 +570,10 @@ impl SelectedOwner {
     ) -> Result<(crate::CurrentWallet, Option<RestoredStartScope>)> {
         // The original exact setup request still binds the selected leaf and
         // public helper/genesis pins. Restoring creates no new setup intent.
-        if <Id>::from(Sha256::digest(setup::protected_request_bytes(
-            request, env,
+        if <Id>::from(Sha256::digest(setup::protected_request_bytes_for_owner(
+            request,
+            env,
+            self.public_owner()?,
         )?)) != self.request_digest
         {
             return Err(WalletError::RecoveryGuarded);

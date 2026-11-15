@@ -27,6 +27,7 @@ pub use crate::pndr_s28_grant::SWAPS_S05_ROOTS as PRIVATE_SWAPS_S05_ROOTS;
 pub use crate::pndr_s28_grant::SWAPS_S06_ROOTS as PRIVATE_SWAPS_S06_ROOTS;
 pub use crate::pndr_s28_grant::SWAPS_S07_ROOTS as PRIVATE_SWAPS_S07_ROOTS;
 pub use crate::pndr_s28_grant::SWAPS_S08_ROOTS as PRIVATE_SWAPS_S08_ROOTS;
+pub use crate::pndr_s28_grant::SWAPS_S09_ROOTS as PRIVATE_SWAPS_S09_ROOTS;
 pub const PRIVATE_SWAPS_S04: &str = crate::pndr_s28_grant::SWAPS_S04_ROOTS[0];
 pub const PRIVATE_SWAPS_S04_PREFLIGHT: &str = crate::pndr_s28_grant::SWAPS_S04_ROOTS[1];
 pub const PRIVATE_SWAPS_S04_R2: &str = crate::pndr_s28_grant::SWAPS_S04_ROOTS[2];
@@ -304,6 +305,19 @@ pub fn is_swaps_s08_root(path: &Path) -> bool {
         .into_iter()
         .any(|root| path.as_os_str() == Path::new(root).as_os_str())
 }
+pub fn is_swaps_s09_root(path: &Path) -> bool {
+    PRIVATE_SWAPS_S09_ROOTS
+        .into_iter()
+        .any(|root| path.as_os_str() == Path::new(root).as_os_str())
+}
+fn is_swaps_s09_path(path: &Path, root: &Path) -> bool {
+    !path.starts_with(root.join("restored"))
+        && path.to_str().is_some_and(|text| {
+            text.split('/')
+                .skip(1)
+                .all(|part| !matches!(part, "" | "." | ".."))
+        })
+}
 pub fn is_swaps_s07_root(path: &Path) -> bool {
     PRIVATE_SWAPS_S07_ROOTS
         .into_iter()
@@ -386,6 +400,7 @@ pub fn uses_dpos_local_capacity(path: &Path) -> bool {
         || is_wallet_w06_s09_root(path)
         || is_wallet_s08_root(path)
         || is_swaps_local_root(path)
+        || is_swaps_s09_root(path)
         || is_dpos_i5_root(path)
         || is_dpos_p6_root(path)
         || is_dpos_original_operator_root(path)
@@ -545,9 +560,11 @@ pub fn current_local_root(path: &Path) -> Option<PathBuf> {
     .chain(PRIVATE_SWAPS_S05_ROOTS.into_iter().map(PathBuf::from))
     .chain(PRIVATE_SWAPS_S06_ROOTS.into_iter().map(PathBuf::from))
     .chain(PRIVATE_SWAPS_S08_ROOTS.into_iter().map(PathBuf::from))
+    .chain(PRIVATE_SWAPS_S09_ROOTS.into_iter().map(PathBuf::from))
     .chain(PRIVATE_SWAPS_S07_ROOTS.into_iter().map(PathBuf::from))
     .find(|root| {
         path.starts_with(root)
+            && (!is_swaps_s09_root(root) || is_swaps_s09_path(path, root))
             && (!is_nam_s10_root(root) || is_dpos_recovery_path(path, root))
             && (!is_bob_same_pair_recovery_root(root) || is_dpos_recovery_path(path, root))
             && (!is_dpos_i5_root(root) || is_dpos_i5_path(path))
@@ -610,9 +627,11 @@ pub fn is_s28_capacity_path(path: &Path) -> bool {
         .chain(PRIVATE_SWAPS_S05_ROOTS.into_iter().map(PathBuf::from))
         .chain(PRIVATE_SWAPS_S06_ROOTS.into_iter().map(PathBuf::from))
         .chain(PRIVATE_SWAPS_S08_ROOTS.into_iter().map(PathBuf::from))
+        .chain(PRIVATE_SWAPS_S09_ROOTS.into_iter().map(PathBuf::from))
         .chain(PRIVATE_SWAPS_S07_ROOTS.into_iter().map(PathBuf::from))
         .any(|root| {
             path.starts_with(&root)
+                && (!is_swaps_s09_root(&root) || is_swaps_s09_path(path, &root))
                 && (!is_nam_s10_root(&root) || is_dpos_recovery_path(path, &root))
                 && (!is_bob_same_pair_recovery_root(&root) || is_dpos_recovery_path(path, &root))
                 && (!is_dpos_i5_root(&root) || is_dpos_i5_path(path))
@@ -1280,7 +1299,7 @@ fn provision_domain_core(
         a::Policy::s28_local(random()?, random()?, origin)?
     };
     let now = a::Clock::seconds(clock.as_ref())?;
-    need(origin > 0 && origin <= now && now <= policy.drain)?;
+    need(origin > 0 && origin <= now && now < policy.new_admission_until)?;
     let mut fields = Vec::new();
     for right in [1, 2] {
         for stage in stages[..stage_count].iter().copied() {
@@ -2206,6 +2225,50 @@ fn reopen_original_domain(root: &Path, clock_path: &Path) -> Result<Original> {
 mod current_local_policy_tests {
     use super::*;
     #[test]
+    fn contemporary_unix_domain_provisioning_uses_absolute_admission_cutoff() {
+        use std::os::unix::fs::DirBuilderExt;
+        let parent = std::env::temp_dir().join(format!(
+            "cec-domain-unix-{}-{:032x}",
+            std::process::id(),
+            u128::from_le_bytes(random().unwrap()[..16].try_into().unwrap())
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&parent)
+            .unwrap();
+        let origin = 1_794_682_434;
+        let capacity = v::wire::Capacity::DposI5LocalV1;
+        let policy = a::Policy::dpos_i5_local([1; 32], [2; 32], origin).unwrap();
+        assert!(origin > policy.drain);
+        let make = |name: &str, now| {
+            provision_delivery_domain(
+                &parent.join(name),
+                [3; 32],
+                [4; 32],
+                origin,
+                capacity,
+                Arc::new(Metrics::default()),
+                Arc::new(crate::in_process::FixedClock(now)),
+                Some(&[5; 32]),
+            )
+        };
+        let original = make("current", origin).unwrap();
+        assert_eq!(original_capacity(&original), capacity);
+        assert_eq!(original.enrollment.lane.writer_session, [4; 32]);
+        assert_eq!(original.puts.len(), 1);
+        assert_eq!(original.puts[0].grant().right, 1);
+        assert!(parent.join("current/config").is_file());
+        drop(original);
+        for (name, now) in [
+            ("before-origin", origin - 1),
+            ("admission-cutoff", policy.new_admission_until),
+        ] {
+            assert!(matches!(make(name, now), Err(Error::Invalid)));
+            assert!(!parent.join(name).exists());
+        }
+        std::fs::remove_dir_all(parent).unwrap();
+    }
+    #[test]
     fn swaps_s08_routes_only_the_selected_fresh_root() {
         let root = Path::new(PRIVATE_SWAPS_S08_ROOTS[0]);
         assert!(is_swaps_s08_root(root));
@@ -2228,6 +2291,37 @@ mod current_local_policy_tests {
             assert!(!is_s28_capacity_path(&path));
         }
         assert!(!is_swaps_s08_root(Path::new(PRIVATE_SWAPS_S04)));
+    }
+    #[test]
+    fn swaps_s09_routes_only_the_selected_fresh_root() {
+        let root = Path::new(PRIVATE_SWAPS_S09_ROOTS[0]);
+        assert!(is_swaps_s09_root(root));
+        assert!(!is_swaps_s04_root(root));
+        assert!(!is_swaps_s06_root(root));
+        assert!(uses_dpos_local_capacity(root));
+        assert!(!is_bob_same_pair_recovery_root(root));
+        assert!(!is_current_same_pair_recovery_root(root));
+        for suffix in ["p/send", "q/send", "r/send", "w/q/account/original"] {
+            let path = root.join(suffix);
+            assert_eq!(current_local_root(&path).as_deref(), Some(root));
+            assert!(is_s28_capacity_path(&path));
+        }
+        for sibling in ["r2", "r3", "r4", "p1", "r1-copy"] {
+            let path = root.parent().unwrap().join(sibling).join("q/send");
+            assert!(current_local_root(&path).is_none());
+            assert!(!is_s28_capacity_path(&path));
+        }
+        for suffix in [
+            "q/../p/send",
+            "q/./send",
+            "restored/alice/original",
+            "restored/bob/original",
+        ] {
+            let path = root.join(suffix);
+            assert!(current_local_root(&path).is_none());
+            assert!(!is_s28_capacity_path(&path));
+        }
+        assert!(!is_swaps_s09_root(Path::new(PRIVATE_SWAPS_S04)));
     }
     #[test]
     fn swaps_s07_routes_only_the_selected_fresh_root() {

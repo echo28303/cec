@@ -2129,7 +2129,8 @@ impl PndrOwnerServices {
     fn private_workspace(&self, stage: &str) -> Result<crate::protected_worker::WorkerRoot> {
         if let Some(selected) = &self.protected {
             if stage == "catalog-discovery"
-                && self
+                && (self.genesis.ledger().descriptor().swaps_s09_local()
+                    || self
                     .genesis
                     .ledger()
                     .descriptor()
@@ -2165,10 +2166,10 @@ impl PndrOwnerServices {
                                     | cec_core::pndr_wallet_w06_s09_binding::R2_REPLACEMENT_SCHEMA
                             )
                         )
-                    })
+                    }))
             {
                 // The independently authenticated original permit selects the
-                // only S01B endpoint. Supplying another tmpfs path is not an
+                // exact owning endpoint. Supplying another tmpfs path is not an
                 // alternate namespace or a plaintext disk fallback.
                 let permit = self
                     .genesis
@@ -2176,7 +2177,9 @@ impl PndrOwnerServices {
                     .descriptor()
                     .local_pndr_authorization()
                     .ok_or(WalletError::Network)?;
-                let binding = if self.genesis.ledger().descriptor().dpos_b04_local() {
+                let binding = if self.genesis.ledger().descriptor().swaps_s09_local() {
+                    cec_core::pndr_swaps_s09_binding::verify(&permit.manifest()["pndr_binding"])
+                } else if self.genesis.ledger().descriptor().dpos_b04_local() {
                     cec_core::pndr_dpos_b04_binding::verify(&permit.manifest()["pndr_binding"])
                 } else if self.genesis.ledger().descriptor().dpos_b06_local() {
                     cec_core::pndr_dpos_b06_binding::verify(&permit.manifest()["pndr_binding"])
@@ -2187,7 +2190,8 @@ impl PndrOwnerServices {
                 let owner = binding.owners.iter().find(|owner| owner.endpoint_root == self.config.endpoint_root).ok_or(WalletError::Network)?;
                 let source = self.config.owner_root == owner.owner_root
                     && self.config.original.parent() == Some(owner.owner_root.as_path());
-                let restored = recovery_same_pair_restore_layout(
+                let restored = !self.genesis.ledger().descriptor().swaps_s09_local()
+                    && recovery_same_pair_restore_layout(
                     &self.config.original,
                     &self.config.endpoint_root,
                     &self.config.writer_context,
@@ -2767,6 +2771,7 @@ impl PndrOwnerServices {
         let swaps_s04 = value["schema_version"] == "cec-network-swaps-s04-local-v1";
         let swaps_s05 = value["schema_version"] == "cec-network-swaps-s05-local-v1";
         let swaps_s08 = value["schema_version"] == "cec-network-swaps-s08-local-v1";
+        let swaps_s09 = value["schema_version"] == "cec-network-swaps-s09-local-v1";
         let swaps_s07 = value["schema_version"] == "cec-network-swaps-s07-local-v1";
         let swaps_s06 = value["schema_version"] == "cec-network-swaps-s06-local-v1";
         let p7 = value["schema_version"] == "cec-network-dpos-s05-p7-local-v1";
@@ -2783,6 +2788,7 @@ impl PndrOwnerServices {
             || swaps_s05
             || swaps_s06
             || swaps_s08
+            || swaps_s09
             || swaps_s07;
         if !s10
             && !p7
@@ -2805,6 +2811,8 @@ impl PndrOwnerServices {
             .ok_or(WalletError::Network)?;
         let binding = if swaps_s08 {
             cec_core::pndr_swaps_s08_binding::verify(&permit.manifest()["pndr_binding"])
+        } else if swaps_s09 {
+            cec_core::pndr_swaps_s09_binding::verify(&permit.manifest()["pndr_binding"])
         } else if swaps_s07 {
             cec_core::pndr_swaps_s07_binding::verify(&permit.manifest()["pndr_binding"])
         } else if swaps_s06 {
@@ -2843,6 +2851,11 @@ impl PndrOwnerServices {
             .ok_or(WalletError::Network)?;
         let run_root = if swaps_s08 {
             if !cec_core::pndr_swaps_s08_binding::is_fixture_root(Path::new(s10_root)) {
+                return Err(WalletError::Network);
+            }
+            s10_root
+        } else if swaps_s09 {
+            if !cec_core::pndr_swaps_s09_binding::is_fixture_root(Path::new(s10_root)) {
                 return Err(WalletError::Network);
             }
             s10_root
@@ -6110,6 +6123,8 @@ impl PndrOwnerServices {
             .swaps_s08_local()
         {
             crate::pndr_owner_restore::SwapsS08HistorySourceV1::decode(&raw, &original.0)?.into()
+        } else if descriptor.swaps_s09_local() {
+            crate::pndr_owner_restore::SwapsS09HistorySourceV1::decode(&raw, &original.0)?.into()
         } else if descriptor.swaps_s07_local() {
             crate::pndr_owner_restore::SwapsS07HistorySourceV1::decode(&raw, &original.0)?.into()
         } else if descriptor.swaps_s06_local() {

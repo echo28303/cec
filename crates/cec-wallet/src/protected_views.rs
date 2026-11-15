@@ -19,8 +19,10 @@ impl SelectedOwner {
     ) -> Result<(Id, NativeContext)> {
         if !self.enrolled
             || request.directory != self.directory
-            || <Id>::from(Sha256::digest(setup::protected_request_bytes(
-                request, env,
+            || <Id>::from(Sha256::digest(setup::protected_request_bytes_for_owner(
+                request,
+                env,
+                self.public_owner()?,
             )?)) != self.request_digest
         {
             return Err(WalletError::RecoveryGuarded);
