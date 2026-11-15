@@ -107,6 +107,7 @@ fn local_roots() -> impl Iterator<Item = &'static str> {
         .chain(pndr_private::s28_grant::WALLET_W06_W10_S06_R5_ROUTES.map(|r| r.protected_root))
         .chain(pndr_private::s28_grant::WALLET_W06_W10_S09_ROUTES.map(|r| r.protected_root))
         .chain(pndr_private::s28_grant::WALLET_W06_W10_S10_ROUTES.map(|r| r.protected_root))
+        .chain(pndr_private::in_process_scope::ORDINARY_BALANCE_ROUTES.map(|r| r.worker))
 }
 fn protected_roots() -> impl Iterator<Item = &'static str> {
     [
@@ -129,15 +130,33 @@ fn protected_roots() -> impl Iterator<Item = &'static str> {
     .chain(pndr_private::s28_grant::WALLET_W06_W10_S06_R5_ROUTES.map(|r| r.protected_root))
     .chain(pndr_private::s28_grant::WALLET_W06_W10_S09_ROUTES.map(|r| r.protected_root))
     .chain(pndr_private::s28_grant::WALLET_W06_W10_S10_ROUTES.map(|r| r.protected_root))
+    .chain(pndr_private::in_process_scope::ORDINARY_BALANCE_ROUTES.map(|r| r.worker))
 }
 const S28_LOCAL_TAG: &[u8] = b"PNDRS17A\x06";
 const DPOS_I5_TAG: &[u8] = b"PNDRS17A\x07";
 const RECEIVER_TAG: &[u8] = b"PNDRS17A\x09";
 const IN_PROCESS_TAG: &[u8] = b"PNDRS17A\x08";
+const PROTECTED_COMPONENT_TAG: &[u8] = b"PNDRS17A\x0A";
 static COMPONENT: std::sync::OnceLock<pndr_private::in_process_scope::ComponentScope> =
     std::sync::OnceLock::new();
 // Current enrollment and delivery-key services share no archive/control parser.
 const TAG: &[u8] = b"PNDRS17A\x01";
+fn protected_component_role(tag: &[u8], role: u8, component: Option<&Path>) -> Result<()> {
+    let selected = component.is_some_and(|root| {
+        pndr_private::in_process_scope::ORDINARY_BALANCE_ROUTES
+            .into_iter()
+            .any(|route| root.as_os_str() == Path::new(route.component).as_os_str())
+    });
+    need(
+        (tag == PROTECTED_COMPONENT_TAG) == selected,
+        Error::Permission,
+    )?;
+    if selected {
+        // Original enrollment and its local protected records only.
+        need(matches!(role, 1 | 4 | 5 | 6 | 7 | 8), Error::Permission)?;
+    }
+    Ok(())
+}
 fn s28_scope(paths: &[&Path]) -> Result<()> {
     if let Some(scope) = COMPONENT.get() {
         scope.check_current().map_err(|_| Error::Permission)?;
@@ -213,9 +232,29 @@ impl<'a> Request<'a> {
 }
 fn inside(path: &Path) -> Result<()> {
     if let Some(scope) = COMPONENT.get() {
+        if let Some(route) = pndr_private::in_process_scope::ORDINARY_BALANCE_ROUTES
+            .into_iter()
+            .find(|route| scope.root() == Path::new(route.component))
+        {
+            need(
+                path == scope.root()
+                    || path == scope.marker_path()
+                    || path.starts_with(route.worker),
+                Error::Permission,
+            )?;
+            protected_isolation(Path::new(route.worker))?;
+        }
         scope.check_current().map_err(|_| Error::Permission)?;
         return need(scope.contains(path), Error::Permission);
     }
+    // R1 paths alone cannot choose this route: an exact checked marker/session
+    // and its independently selected original must accompany every invocation.
+    need(
+        !pndr_private::in_process_scope::ORDINARY_BALANCE_ROUTES
+            .into_iter()
+            .any(|route| path.starts_with(route.worker) || path.starts_with(route.component)),
+        Error::Permission,
+    )?;
     let text = path.to_str().ok_or(Error::Storage)?;
     if pndr_private::s28_grant::SWAPS_S09_ROOTS
         .into_iter()
@@ -448,10 +487,11 @@ fn run(raw: &[u8]) -> Result<u8> {
             || tag == S28_LOCAL_TAG
             || tag == DPOS_I5_TAG
             || tag == IN_PROCESS_TAG
+            || tag == PROTECTED_COMPONENT_TAG
             || tag == RECEIVER_TAG,
         Error::Encoding,
     )?;
-    if tag == IN_PROCESS_TAG {
+    if tag == IN_PROCESS_TAG || tag == PROTECTED_COMPONENT_TAG {
         let root = r.path()?;
         let session: [u8; 32] = r.take(32)?.try_into().map_err(|_| Error::Encoding)?;
         let scope = COMPONENT.get().ok_or(Error::Permission)?;
@@ -470,7 +510,10 @@ fn run(raw: &[u8]) -> Result<u8> {
         pndr_private::s28_capacity::S28Local::identity()
     };
     let role = r.take(1)?[0];
-    let local = tag != TAG && (tag != IN_PROCESS_TAG || matches!(role, 2..=5));
+    protected_component_role(tag, role, COMPONENT.get().map(|scope| scope.root()))?;
+    let local = tag != TAG
+        && tag != PROTECTED_COMPONENT_TAG
+        && (tag != IN_PROCESS_TAG || matches!(role, 2..=5));
     need(
         if local {
             matches!(role, 2 | 3 | 4 | 5)
@@ -753,6 +796,19 @@ fn main() {
         }
         let mut args = std::env::args_os().skip(1);
         let first = args.next().ok_or(Error::Encoding)?;
+        if first == "--protected-component-isolation-probe" {
+            let root = PathBuf::from(args.next().ok_or(Error::Encoding)?);
+            need(
+                args.next().is_none()
+                    && pndr_private::in_process_scope::ORDINARY_BALANCE_ROUTES
+                        .into_iter()
+                        .any(|route| root.as_os_str() == Path::new(route.worker).as_os_str()),
+                Error::Permission,
+            )?;
+            protected_isolation(&root)?;
+            println!("S02_R1_PROTECTED_ISOLATION_OK");
+            return Ok(0);
+        }
         let request = if first == "--in-process" {
             let root = PathBuf::from(args.next().ok_or(Error::Encoding)?);
             let encoded = args.next().ok_or(Error::Encoding)?;
@@ -810,6 +866,39 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ordinary_component_requires_exact_scope_dialect_and_enrollment_roles() {
+        for route in pndr_private::in_process_scope::ORDINARY_BALANCE_ROUTES {
+            for role in 0..=9 {
+                assert_eq!(
+                    protected_component_role(
+                        PROTECTED_COMPONENT_TAG,
+                        role,
+                        Some(Path::new(route.component))
+                    )
+                    .is_ok(),
+                    matches!(role, 1 | 4 | 5 | 6 | 7 | 8)
+                );
+                for tag in [TAG, IN_PROCESS_TAG, S28_LOCAL_TAG, DPOS_I5_TAG] {
+                    assert!(
+                        protected_component_role(tag, role, Some(Path::new(route.component)))
+                            .is_err()
+                    );
+                }
+            }
+            for foreign in [
+                PathBuf::from(route.authority),
+                PathBuf::from(route.worker),
+                PathBuf::from(format!("{}-other", route.component)),
+            ] {
+                assert!(
+                    protected_component_role(PROTECTED_COMPONENT_TAG, 1, Some(&foreign)).is_err()
+                );
+            }
+            assert!(inside(&Path::new(route.worker).join("original")).is_err());
+        }
+        assert!(protected_component_role(PROTECTED_COMPONENT_TAG, 1, None).is_err());
+    }
     #[test]
     fn w06_s09_translated_routes_are_exact_and_isolated() {
         for route in pndr_private::s28_grant::WALLET_W06_W10_S09_ROUTES {

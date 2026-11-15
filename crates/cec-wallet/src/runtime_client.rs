@@ -2428,7 +2428,8 @@ impl RuntimeClient {
         #[cfg(feature = "pndr-send-candidate")]
         if matches!(
             &command,
-            TypedRuntimeCommand::DisclosurePreview { .. }
+            TypedRuntimeCommand::OrdinaryBalances
+                | TypedRuntimeCommand::DisclosurePreview { .. }
                 | TypedRuntimeCommand::DisclosureExport { .. }
                 | TypedRuntimeCommand::ControlPreview { .. }
                 | TypedRuntimeCommand::ControlStart { .. }
@@ -2439,7 +2440,7 @@ impl RuntimeClient {
                 | TypedRuntimeCommand::SnapshotCollect { .. }
                 | TypedRuntimeCommand::SnapshotCancel { .. }
         ) {
-            // Opening-bearing reads must never enter retained financial replies.
+            // Private direct reads must never enter retained financial replies.
             return Err(ClientError::Invalid);
         }
         private_directory(&self.state)?;
@@ -2545,7 +2546,8 @@ impl RuntimeClient {
         #[cfg(feature = "pndr-send-candidate")]
         if matches!(
             &record.request.command,
-            TypedRuntimeCommand::DisclosurePreview { .. }
+            TypedRuntimeCommand::OrdinaryBalances
+                | TypedRuntimeCommand::DisclosurePreview { .. }
                 | TypedRuntimeCommand::DisclosureExport { .. }
                 | TypedRuntimeCommand::ControlPreview { .. }
                 | TypedRuntimeCommand::ControlStart { .. }
@@ -3503,6 +3505,22 @@ impl RuntimeClient {
                 .payload
                 .filter(StatusPayload::valid)
                 .ok_or(ClientError::Invalid),
+            ResponseStatus::Deferred => Err(ClientError::Deferred),
+            ResponseStatus::Unknown => Err(ClientError::UnknownQueryOriginal),
+            _ => Err(ClientError::RuntimeRefused),
+        }
+    }
+
+    /// Acquire ordinary balances from the sole resident owner at one checked
+    /// cut. No financial request, discovery or retained receipt is created.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub fn ordinary_balances(&self) -> Result<crate::ordinary_balances::OrdinaryBalances> {
+        let response = self.call_runtime(TypedRuntimeCommand::OrdinaryBalances)?;
+        self.check_live()?;
+        // The transport has already validated the exact response union for
+        // this read; reuse that checked DATA without another scan or decode.
+        match response.status {
+            ResponseStatus::Observed => response.ordinary_balances.ok_or(ClientError::Invalid),
             ResponseStatus::Deferred => Err(ClientError::Deferred),
             ResponseStatus::Unknown => Err(ClientError::UnknownQueryOriginal),
             _ => Err(ClientError::RuntimeRefused),
@@ -8166,6 +8184,46 @@ mod tests {
         assert!(response.payload.is_none());
         assert!(response.received_spendability.is_none());
         assert!(peer.join().is_ok());
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn ordinary_balances_are_direct_reads_with_no_retained_financial_original() {
+        let fixture = Fixture::new();
+        let client = fixture.client();
+        assert!(matches!(
+            client.retain(TypedRuntimeCommand::OrdinaryBalances),
+            Err(ClientError::Invalid)
+        ));
+        let before = fs::read_dir(&client.state).unwrap().count();
+        let (channels, inbox) = runtime_ipc::bounded_actor_channels();
+        let _server = UnixServer::bind(&fixture.socket(), channels).unwrap();
+        let peer = std::thread::spawn(move || {
+            for status in [
+                ResponseStatus::Observed,
+                ResponseStatus::Deferred,
+                ResponseStatus::Refused,
+            ] {
+                let query = inbox.normal.recv_timeout(Duration::from_secs(2)).unwrap();
+                assert!(matches!(query.command, TypedRuntimeCommand::OrdinaryBalances));
+                assert!(query.reply.try_send(RuntimeResponse::new(status)).is_ok());
+            }
+        });
+        // A successful status without the owner projection is malformed DATA.
+        assert!(matches!(
+            client.ordinary_balances(),
+            Err(ClientError::UnknownQueryOriginal)
+        ));
+        assert!(matches!(
+            client.ordinary_balances(),
+            Err(ClientError::Deferred)
+        ));
+        assert!(matches!(
+            client.ordinary_balances(),
+            Err(ClientError::RuntimeRefused)
+        ));
+        assert!(peer.join().is_ok());
+        assert_eq!(fs::read_dir(&client.state).unwrap().count(), before);
     }
 
     #[test]

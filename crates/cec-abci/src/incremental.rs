@@ -1185,16 +1185,8 @@ impl CompletedReplay {
         &self.prefix
     }
     pub(crate) fn b06_keyed_prefix(&self) -> Option<NativePrefix> {
-        let descriptor = self.ledger.network_descriptor();
-        ((descriptor.dpos_b06_local()
-            || descriptor.dpos_b04_local()
-            || descriptor.dpos_b10_owner_local()
-            || descriptor.dpos_b10_supply_vesting_local()
-            || descriptor.dpos_b10_conditional_local()
-            || descriptor.dpos_b10_swap_local()
-            || descriptor.dpos_b10_unified_local())
-            && descriptor.network_admission_allowed())
-        .then(|| self.prefix.clone())
+        crate::observer::retains_keyed_native_prefix(self.ledger.network_descriptor())
+            .then(|| self.prefix.clone())
     }
     pub(crate) fn paged_descriptor(&self) -> &[u8] {
         &self.paged_descriptor

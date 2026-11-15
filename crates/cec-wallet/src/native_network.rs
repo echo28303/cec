@@ -481,6 +481,47 @@ impl NativeNetwork {
         let (a, s) = self.native()?;
         a.publish_session(s, publish).map_err(refused)
     }
+    /// Native current selection/account binding for the ordinary read cache.
+    pub(crate) fn ordinary_balance_binding(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+    ) -> Result<(ViewToken, Id, Id, AccountContext)> {
+        self.ordinary_balance_sample()?;
+        account.check_wallet(wallet, session)?;
+        let (authority, attached) = self.native()?;
+        require(Arc::ptr_eq(authority, &wallet.authority))?;
+        authority.check_session(attached).map_err(refused)?;
+        let (wallet_id, owner, context) = wallet.ordinary_balance_source(session)?;
+        require(
+            account.identity.owner == owner
+                && account.context() == context
+                && account.identity.context == self.state.selected.context,
+        )?;
+        Ok((self.token()?, account.digest()?, wallet_id, context))
+    }
+    fn ordinary_balance_sample(&self) -> Result<()> {
+        self.sample_current()?;
+        // A different native selector can edit the same authenticated store.
+        // Revision/history equality catches external A→B→A without polling in
+        // cached rendering or serializing the held immutable snapshot again.
+        require(self.store.snapshot()? == self.snapshot)
+    }
+    pub(crate) fn ordinary_balance_publish<T>(
+        &self,
+        token: &ViewToken,
+        publish: impl FnOnce() -> T,
+    ) -> Result<T> {
+        self.ordinary_balance_sample()?;
+        self.token_matches(token)?;
+        let (authority, session) = self.native()?;
+        authority.publish_session(session, publish).map_err(refused)
+    }
+    pub(crate) fn ordinary_balance_cached(&self, token: &ViewToken) -> Result<()> {
+        require(!self.uncertain)?;
+        self.token_matches(token)
+    }
     fn replay(&mut self, operation: Id, intent: Id) -> Result<bool> {
         self.sample_current()?;
         self.uncertain = true;

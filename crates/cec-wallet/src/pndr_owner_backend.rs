@@ -3774,6 +3774,12 @@ impl PndrOwnerBackend {
                 });
                 Ok(response)
             }
+            TypedRuntimeCommand::OrdinaryBalances => {
+                let balances = self.wallet.ordinary_balances(&mut self.view)?;
+                let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+                response.ordinary_balances = Some(balances);
+                Ok(response)
+            }
             TypedRuntimeCommand::ReceivedSpendability { tx_id_hex } => {
                 if self.frozen() {
                     return Err(WalletError::Busy);

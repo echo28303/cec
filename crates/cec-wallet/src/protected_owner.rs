@@ -318,6 +318,49 @@ fn validate_resume_verifier_scratch(parent: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 impl ProtectedSetup {
+    /// Read-only reconstruction of this one current component's authenticated
+    /// setup inputs. It issues no owner and cannot create or resume enrollment.
+    #[cfg(test)]
+    pub(crate) fn s02_retained_read_inputs(
+        &self,
+        env: &setup::SetupEnvironment<'_>,
+    ) -> Result<(AccountBinding, setup::CreateWallet)> {
+        let authority = self.directory.join("account");
+        let route = cec_core::pndr_in_process::OrdinaryBalanceRoute::for_authority(&authority)
+            .ok_or(WalletError::RecoveryGuarded)?;
+        if !route.authority.ends_with("/case-04/custody/account") {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let data = self.load()?;
+        let material = data.material.as_ref().ok_or(WalletError::RecoveryGuarded)?;
+        if material
+            .operation
+            .as_ref()
+            .is_none_or(|op| op.phase != OperationPhase::Enrolled || op.restore.is_some())
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let tag = b"CEC-PNDR-PROTECTED-INITIALIZATION\x01";
+        if !material.request.starts_with(tag) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let request = setup::CreateWallet {
+            command_id: material
+                .request
+                .get(tag.len()..tag.len() + 16)
+                .ok_or(WalletError::Artifact)?
+                .try_into()
+                .map_err(|_| WalletError::Artifact)?,
+            directory: authority,
+            transport: crate::pndr_recovery_kit::TransportMode::Off,
+        };
+        let binding = AccountBinding {
+            context: crate::wallet_accounts::AccountContext::from_setup(env),
+            backend: material.backend.clone(),
+        };
+        self.authenticate_selected(&data, &binding, &request, env)?;
+        Ok((binding, request))
+    }
     /// Test-only continuation of the exact failed pre-backend enrollment. This
     /// reads authenticated custody and returns only its public account binding;
     /// it cannot create material, advance a phase, or issue operational keys.
@@ -1715,10 +1758,11 @@ impl ProtectedSetup {
                     .try_into()
                     .map_err(|_| WalletError::Artifact)?,
             );
-            let worker = PinnedArchiveWorker::pin_protected(
+            let worker = PinnedArchiveWorker::pin_protected_selected(
                 &env.archive_worker.path,
                 env.archive_worker.sha256,
                 &request.directory,
+                &original,
             )?;
             let candidate = worker.enroll_protected_original(&original, &request.directory)?;
             let op = data.material.as_mut().unwrap().operation.as_mut().unwrap();
@@ -2714,9 +2758,14 @@ impl SelectedOwner {
         &self,
         pin: &crate::pndr_recovery_kit::ArchiveWorkerPin,
     ) -> Result<PinnedArchiveWorker> {
-        PinnedArchiveWorker::pin_protected(&pin.path, pin.sha256, &self.directory)?
-            .select_protected_backend(OriginalBackendCredential::from_custody(&self.backend)?)?
-            .select_protected_archive_identity(self.wrapping.clone())
+        PinnedArchiveWorker::pin_protected_selected(
+            &pin.path,
+            pin.sha256,
+            &self.directory,
+            &self.original,
+        )?
+        .select_protected_backend(OriginalBackendCredential::from_custody(&self.backend)?)?
+        .select_protected_archive_identity(self.wrapping.clone())
     }
     pub(crate) fn service_custody(
         &self,

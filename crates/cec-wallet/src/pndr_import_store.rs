@@ -7,6 +7,25 @@ const DELIVERY: &[u8] = b"p/nam-delivery/";
 const STATE: &[u8] = b"nam-delivery-state/";
 const RING: &[u8] = b"nam-delivery-ring/";
 
+// Test-only byte boundary over the real encrypted-index range reader. No note,
+// context or validation fact is synthesized by this seam.
+#[cfg(test)]
+thread_local! {
+    static TEST_NAM_NOTE_PAGE_BYTES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+#[cfg(test)]
+pub(crate) fn with_test_note_page_bytes<T>(bytes: usize, run: impl FnOnce() -> T) -> T {
+    assert!(bytes > 0 && bytes <= indexed_store::MAX_PAGE_BYTES);
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_NAM_NOTE_PAGE_BYTES.with(|value| value.set(self.0));
+        }
+    }
+    let _restore = Restore(TEST_NAM_NOTE_PAGE_BYTES.with(|value| value.replace(Some(bytes))));
+    run()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum ImportDisposition {
     WaitingKey,
@@ -291,7 +310,6 @@ impl WalletStore {
         }
         Ok(ids)
     }
-    #[cfg(test)]
     pub(crate) fn pndr_spent_association(&mut self, nf: &Id) -> Result<Option<OwnedSpendData>> {
         self.ensure_committed()?;
         self.optional(&key(b"p/nam-note-spent/", nf))
@@ -618,12 +636,18 @@ impl WalletStore {
         }
         let mut upper = prefix.to_vec();
         *upper.last_mut().ok_or(WalletError::Artifact)? += 1;
+        #[cfg(not(test))]
+        let page_bytes = indexed_store::MAX_PAGE_BYTES;
+        #[cfg(test)]
+        let page_bytes = TEST_NAM_NOTE_PAGE_BYTES
+            .with(|value| value.get())
+            .unwrap_or(indexed_store::MAX_PAGE_BYTES);
         let page = self.engine.range(
             Some(&lower),
             Some(&upper),
             None,
             usize::from(limit),
-            indexed_store::MAX_PAGE_BYTES,
+            page_bytes,
         )?;
         let mut notes = Vec::with_capacity(page.rows.len());
         for (row, raw) in page.rows {

@@ -20,6 +20,26 @@ use std::{
 };
 
 pub(crate) const MAX_REPLAY_BATCH: u64 = 2048;
+
+/// Select the existing keyed record format, independently of live admission.
+/// The only additional scope is the original read-only B03 descriptor; later
+/// authority-continuity profiles retain their own operational admission gates.
+pub(crate) fn retains_keyed_native_prefix(descriptor: &NetworkDescriptor) -> bool {
+    ((descriptor.dpos_b06_local()
+        || descriptor.dpos_b04_local()
+        || descriptor.dpos_b10_owner_local()
+        || descriptor.dpos_b10_supply_vesting_local()
+        || descriptor.dpos_b10_conditional_local()
+        || descriptor.dpos_b10_swap_local()
+        || descriptor.dpos_b10_unified_local())
+        && descriptor.network_admission_allowed())
+        || (descriptor.dpos_authority_continuity()
+            && !descriptor.network_admission_allowed()
+            && serde_json::from_slice::<serde_json::Value>(descriptor.bytes()).is_ok_and(|value| {
+                value["schema_version"] == "cec-network-dpos-b03-authority-continuity-local-v1"
+            }))
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ReplayError {
     #[error(transparent)]
@@ -627,21 +647,13 @@ impl NativePrefix {
         data: &crate::joint_head::RetainedReplay,
         genesis: &ApplicationGenesis,
     ) -> Result<Self, ReplayError> {
-        if genesis.ledger().descriptor().dpos_b08_local()
-            || genesis.ledger().descriptor().dpos_b07_local()
-            || genesis.ledger().descriptor().dpos_b06_local()
-            || genesis.ledger().descriptor().dpos_b04_local()
-            || genesis.ledger().descriptor().dpos_b10_owner_local()
-            || genesis.ledger().descriptor().dpos_b10_conditional_local()
-            || genesis.ledger().descriptor().dpos_b10_swap_local()
-            || genesis.ledger().descriptor().dpos_b10_unified_local()
-            || genesis
-                .ledger()
-                .descriptor()
-                .dpos_b10_supply_vesting_local()
+        let descriptor = genesis.ledger().descriptor();
+        if retains_keyed_native_prefix(descriptor)
+            // Preserve the historical B07/B08 restore-only routes.
+            || ((descriptor.dpos_b08_local() || descriptor.dpos_b07_local())
+                && descriptor.network_admission_allowed())
         {
-            if !genesis.ledger().descriptor().network_admission_allowed()
-                || genesis.native_power_mode() != NativePowerMode::S08Rotation
+            if genesis.native_power_mode() != NativePowerMode::S08Rotation
                 || data.context.network != genesis.ledger().context().network
                 || data.context.config != genesis.ledger().context().config
                 || data.context.profile != genesis.ledger().context().profile

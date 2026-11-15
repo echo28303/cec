@@ -2637,6 +2637,18 @@ mod late_read_tests {
 
     #[cfg(feature = "pndr-send-candidate")]
     #[test]
+    fn ordinary_balance_reads_require_new_owner_acquisition() {
+        let command = TypedRuntimeCommand::OrdinaryBalances;
+        assert!(LateReadKey::command(&command).is_none());
+        assert!(crate::native_chain_trust::requires_current(&command));
+        assert!(
+            crate::interactive_authority::classify(&command)
+                == crate::interactive_authority::ActionClass::Read
+        );
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
     fn disclosure_reads_never_enter_late_observation_cache() {
         let selector = crate::pndr_disclosure::DisclosureSelector::Outgoing {
             workflow_id: [1; 16],
