@@ -163,6 +163,21 @@ pub async fn collect(node: Arc<Node>, payment: Vec<u8>) -> Result<()> {
     collector::collect(node, payment).await
 }
 
+/// Drain exactly one packet accepted by the normal API's bounded admission
+/// registry. This mirrors runtime's lease scope; it cannot appoint candidate
+/// bytes, permission, a receipt or financial readiness on the caller's behalf.
+pub async fn collect_next_admitted(node: Arc<Node>) -> Result<(Id, Result<()>)> {
+    let lease = tokio::time::timeout(Duration::from_secs(5), node.next_admitted())
+        .await
+        .map_err(|_| Code::NotReady)??;
+    let tx = lease.checked().id;
+    let payment = lease.checked().bytes.to_vec();
+    let result = crate::admission::ACTIVE_LEASE
+        .scope(lease.clone(), collector::collect(node, payment))
+        .await;
+    Ok((tx, result))
+}
+
 pub async fn await_idle(node: &Arc<Node>) {
     node.admission.idle().await;
 }

@@ -56,6 +56,7 @@ def main():
                         help='build the closed offline S08 composed rotation/removal verifier')
     parser.add_argument('--s08-operational-entry', action='store_true',
                         help='build the closed S08-P6 keyed live and retained verifier')
+    parser.add_argument('--b10-swap-admission', action='store_true', help='build the distinct B10-P5 normal native Swap admission role')
     parser.add_argument('--b10-conditional-admission', action='store_true', help='build the distinct B10-P4 normal conditional fee admission role')
     parser.add_argument('--b10-supply-vesting-admission-f1', action='store_true', help='build the distinct fresh B10-P3 F1 normal supply/vesting admission role')
     parser.add_argument('--b10-supply-vesting-admission', action='store_true', help='build the distinct B10-P3 normal supply/vesting admission role')
@@ -68,12 +69,12 @@ def main():
     parser.add_argument('--candidate-lock', type=Path,
                         help='write a new private candidate lock; never replace the original public lock')
     args = parser.parse_args()
-    authority_continuity = args.b03_authority_continuity or args.b09_participation or args.b10_admission or args.b10_owner_admission or args.b10_supply_vesting_admission or args.b10_supply_vesting_admission_f1 or args.b10_conditional_admission
+    authority_continuity = args.b03_authority_continuity or args.b09_participation or args.b10_admission or args.b10_owner_admission or args.b10_supply_vesting_admission or args.b10_supply_vesting_admission_f1 or args.b10_conditional_admission or args.b10_swap_admission
     candidate_lock = None
     capabilities = (
         args.s06_known_subset, args.swaps_s04_fixed_four, args.s07_evidence,
         args.s08_rotation, args.s08_emergency_removal, args.s08_rotation_removal,
-        args.s08_operational_entry, args.b01_native_lifecycle, args.b03_authority_continuity, args.b09_participation, args.b10_admission, args.b10_owner_admission, args.b10_supply_vesting_admission, args.b10_supply_vesting_admission_f1, args.b10_conditional_admission,
+        args.s08_operational_entry, args.b01_native_lifecycle, args.b03_authority_continuity, args.b09_participation, args.b10_admission, args.b10_owner_admission, args.b10_supply_vesting_admission, args.b10_supply_vesting_admission_f1, args.b10_conditional_admission, args.b10_swap_admission,
     )
     if any(capabilities) or args.candidate_lock is not None:
         if (sum(capabilities) != 1
@@ -125,7 +126,7 @@ def main():
         source_files.append(ROOT / 'tools/engine-observer/b01_native_lifecycle_test.go')
     if args.b09_participation:
         source_files += [ROOT / "tools/engine-observer/participation_test.go", ROOT / "tools/engine-observer/participation_fixture_test.go"]
-    if args.b10_admission or args.b10_owner_admission or args.b10_supply_vesting_admission or args.b10_supply_vesting_admission_f1 or args.b10_conditional_admission:
+    if args.b10_admission or args.b10_owner_admission or args.b10_supply_vesting_admission or args.b10_supply_vesting_admission_f1 or args.b10_conditional_admission or args.b10_swap_admission:
         source_files.append(ROOT / "tools/engine-observer/b10_admission_test.go")
     source_hashes = {str(path.relative_to(ROOT)): sha(path) for path in source_files}
     # The signed 8192 fixture test explicitly skips without its exact compiled
@@ -198,7 +199,8 @@ def main():
     lock_path = original_lock_path
     if candidate_lock is not None:
         lock.update(original_observer_binary_sha256=original_lock['binary_sha256'],
-                    capability=('cec-dpos-b10-conditional-admission-v1' if args.b10_conditional_admission else
+                    capability=('cec-dpos-b10-swap-admission-v1' if args.b10_swap_admission else
+                                'cec-dpos-b10-conditional-admission-v1' if args.b10_conditional_admission else
                                 'cec-dpos-b10-supply-vesting-admission-f1-v1' if args.b10_supply_vesting_admission_f1 else
                                 'cec-dpos-b10-supply-vesting-admission-v1' if args.b10_supply_vesting_admission else
                                 'cec-dpos-b10-owner-admission-v1' if args.b10_owner_admission else

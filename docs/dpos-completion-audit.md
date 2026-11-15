@@ -1472,3 +1472,36 @@ bounded-lifetime/capacity completion, and D07's public durable fee policy remain
 D04, final public D05 and D07 stay OPEN. Historical P1/P2/P3 partial/F1 and B09
 coverage retain their original scopes. Stop after separate P4 topic publication
 and handback, before P5, qualification, release/profile freeze, main merge or activation.
+
+### 2026-11-15 UTC — B10-P5 native Swap admission and protected resolution
+
+**B10-P5 PASS at local native-Swap admission and protected-resolution continuity
+scope.** The [maintained P5 contract](dpos-b10-native-swap-admission.md) joins
+explicit policy, real native Swap proofs, one-use owner consent, encrypted
+originals and guarded preimage disclosure to the existing permission map and
+financial writers. A distinct checked two-owner local permit authenticates
+12-second blocks/five-block epochs without public activation.
+
+One retained primary funds two independent80-atom escrows at H12, with finite
+and NoExpiration Funding. Claim admits/reserves at equality H13, survives guarded
+reopen and all-old/all-target H15/H16 handover, and gains distinct late writer17.
+A genuinely withheld successful reply preserves UNKNOWN; original query precedes
+exact Continue/retry. Claim settles18; the other mature Refund admits17 and
+settles19. F20/genuine signed21, next roster22, four-writer agreement, payout
+opening imports and once-only fees4/subsidy80000000 accounting pass.
+
+Original setup/control failures, keys, signed history, proofs and locks remain
+preserved. Corrected exact-profile genesis acceptance, prequeue validation and
+completion debt retain current bounds; Funding still prepays its real resolution.
+Normal builds/parser, focused genuine/refusal checks, one bounded independent
+review and stopped cleanup establish the stated scope. Actual local encrypted
+frames and separate node calls do not qualify provider-backed P5 submission,
+external settlement, resident GUI, onward spending or live consensus.
+
+Full B10 remains incomplete: **1 backend + 4 testnet outcomes remain**. X01 GUI
+choice, coherent inactive profile/remaining callers, bounded lifetime/continuation
+and D07 durable public fee budgets remain. D04, final public D05 and D07 stay OPEN;
+B09 retains approved observation-only Choice1. All original A01 and earlier slice
+text/failures retain their dated scope. Stop after separate source/support topic
+publication and ownership return, before P6, T01–T04, main merge, release,
+deployment or activation.

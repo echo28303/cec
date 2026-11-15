@@ -699,7 +699,9 @@ impl Node {
         let p7 = descriptor.dpos_commission_share() && !p11;
         let p10 = descriptor.dpos_reserve_recovery();
         let p9 = descriptor.dpos_reserve_capture() && !p10;
-        let expected_profile = if descriptor.dpos_b10_conditional_local() {
+        let expected_profile = if descriptor.dpos_b10_swap_local() {
+            cec_core::pndr_dpos_b10_p5_binding::profile()
+        } else if descriptor.dpos_b10_conditional_local() {
             cec_core::pndr_dpos_b10_p4_binding::profile()
         } else if descriptor.dpos_b08_local() {
             cec_core::pndr_dpos_b08_binding::profile()
@@ -792,7 +794,7 @@ impl Node {
                 },
                 4,
             )?;
-        } else if descriptor.dpos_b10_conditional_local() {
+        } else if descriptor.dpos_b10_conditional_local() || descriptor.dpos_b10_swap_local() {
             return Err(Code::WrongProfile);
         } else if descriptor.nam_fee_local() {
             native_validators_exact_source(

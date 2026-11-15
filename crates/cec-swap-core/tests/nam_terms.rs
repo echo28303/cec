@@ -827,6 +827,7 @@ fn genuine_approved_native_intent_funding() {
     let start = Instant::now();
     let proof = prover
         .fund(
+            cec_nam::operation::AdmissionPolicy::HistoricalNam2,
             &escrow,
             SpendWitness::new(principal, principal_secret, tree.membership(0).unwrap()).unwrap(),
             vec![SpendWitness::new(fee_input, fee_secret, tree.membership(1).unwrap()).unwrap()],

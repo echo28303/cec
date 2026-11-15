@@ -459,11 +459,40 @@ impl ContactRuntime {
         quote: &Quote,
         now: u64,
     ) -> Result<(Vec<CheckedReceivingPolicy>, CheckedReceivingPolicy)> {
-        crate::check_wallet_admission(
-            quote.admission,
-            view.network_descriptor(),
+        self.revalidate_delivery_policy(
+            wallet,
+            view,
+            quote,
+            now,
             &cec_nam::operation::Kind::Transfer,
-        )?;
+        )
+    }
+    pub(crate) fn revalidate_swap_policy(
+        &self,
+        wallet: &mut WalletV2,
+        view: &VerifiedIncremental,
+        quote: &Quote,
+        now: u64,
+    ) -> Result<(Vec<CheckedReceivingPolicy>, CheckedReceivingPolicy)> {
+        self.revalidate_delivery_policy(
+            wallet,
+            view,
+            quote,
+            now,
+            &cec_nam::operation::Kind::Swap {
+                statement: Vec::new(),
+            },
+        )
+    }
+    fn revalidate_delivery_policy(
+        &self,
+        wallet: &mut WalletV2,
+        view: &VerifiedIncremental,
+        quote: &Quote,
+        now: u64,
+        kind: &cec_nam::operation::Kind,
+    ) -> Result<(Vec<CheckedReceivingPolicy>, CheckedReceivingPolicy)> {
+        crate::check_wallet_admission(quote.admission, view.network_descriptor(), kind)?;
         if !quote.valid() || digest_quote(quote)? != quote.quote_id {
             return Err(WalletError::Request);
         }

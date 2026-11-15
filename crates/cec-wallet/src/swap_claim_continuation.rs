@@ -191,6 +191,7 @@ impl Scope {
                 TypedRuntimeCommand::Swap {
                     operation:
                         crate::swap_owner::Command::ProtectiveClaim {
+                            admission: None,
                             command_id,
                             trade_id_hex,
                             fee: 1,
@@ -202,6 +203,7 @@ impl Scope {
                 TypedRuntimeCommand::Swap {
                     operation:
                         crate::swap_owner::Command::Fund {
+                            admission: None,
                             command_id,
                             approval_id_hex,
                             claimant_root_hex,
@@ -218,6 +220,7 @@ impl Scope {
                 TypedRuntimeCommand::Swap {
                     operation:
                         crate::swap_owner::Command::Fund {
+                            admission: None,
                             command_id,
                             approval_id_hex,
                             claimant_root_hex,
@@ -1756,6 +1759,7 @@ mod tests {
     fn original_claim_record_uses_lossless_ipc_bytes() {
         let command = TypedRuntimeCommand::Swap {
             operation: crate::swap_owner::Command::ProtectiveClaim {
+                admission: None,
                 command_id: COMMAND.into(),
                 trade_id_hex: TRADE.into(),
                 fee: 1,
@@ -1781,6 +1785,7 @@ mod tests {
     fn original_claim_selection_rejects_other_commands_and_expired_parent() {
         let exact = TypedRuntimeCommand::Swap {
             operation: crate::swap_owner::Command::ProtectiveClaim {
+                admission: None,
                 command_id: COMMAND.into(),
                 trade_id_hex: TRADE.into(),
                 fee: 1,
@@ -1789,21 +1794,25 @@ mod tests {
         assert!(exact_original(&exact));
         for operation in [
             crate::swap_owner::Command::ProtectiveClaim {
+                admission: None,
                 command_id: "11".repeat(16),
                 trade_id_hex: TRADE.into(),
                 fee: 1,
             },
             crate::swap_owner::Command::ProtectiveClaim {
+                admission: None,
                 command_id: COMMAND.into(),
                 trade_id_hex: "22".repeat(32),
                 fee: 1,
             },
             crate::swap_owner::Command::ProtectiveClaim {
+                admission: None,
                 command_id: COMMAND.into(),
                 trade_id_hex: TRADE.into(),
                 fee: 2,
             },
             crate::swap_owner::Command::Refund {
+                admission: None,
                 command_id: COMMAND.into(),
                 trade_id_hex: TRADE.into(),
                 fee: 1,
@@ -2058,6 +2067,7 @@ mod tests {
     #[test]
     fn original_fund_scope_codec_and_command_allowlist_are_exact() {
         let operation = crate::swap_owner::Command::Fund {
+            admission: None,
             command_id: FUND_COMMAND.into(),
             approval_id_hex: FUND_APPROVAL.into(),
             claimant_root_hex: FUND_CLAIMANT.into(),
@@ -2101,6 +2111,7 @@ mod tests {
             },
             TypedRuntimeCommand::Swap {
                 operation: crate::swap_owner::Command::Refund {
+                    admission: None,
                     command_id: FUND_COMMAND.into(),
                     trade_id_hex: FUND_TRADE.into(),
                     fee: 1,
@@ -2117,6 +2128,7 @@ mod tests {
         ] {
             assert!(!Scope::S06Fund.exact_original(&TypedRuntimeCommand::Swap {
                 operation: crate::swap_owner::Command::Fund {
+                    admission: None,
                     command_id: command.into(),
                     approval_id_hex: approval.into(),
                     claimant_root_hex: claimant.into(),
@@ -2277,6 +2289,7 @@ mod tests {
         let scope = Scope::S06R3Fund;
         let command = TypedRuntimeCommand::Swap {
             operation: crate::swap_owner::Command::Fund {
+                admission: None,
                 command_id: R3_FUND_COMMAND.into(),
                 approval_id_hex: R3_FUND_APPROVAL.into(),
                 claimant_root_hex: R3_FUND_CLAIMANT.into(),
@@ -2314,6 +2327,7 @@ mod tests {
         assert_ne!(scope.phase_deadline(), Scope::S06Fund.phase_deadline());
         let wrong = TypedRuntimeCommand::Swap {
             operation: crate::swap_owner::Command::Fund {
+                admission: None,
                 command_id: R3_FUND_COMMAND.into(),
                 approval_id_hex: FUND_APPROVAL.into(),
                 claimant_root_hex: R3_FUND_CLAIMANT.into(),

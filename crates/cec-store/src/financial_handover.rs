@@ -628,6 +628,46 @@ impl State {
             },
         )
     }
+    /// Derive the selected native-Swap debt from existing checked state only.
+    /// Imported dependencies and committed funding remain obligations even when
+    /// no local author retained that funding. A prospective Stage cannot erase
+    /// the committed scope's debt; check each scope and retain the maximum.
+    fn swap_completion_room(&self) -> Result<usize, StoreError> {
+        if !self.ledger.descriptor().dpos_b10_swap_local() {
+            return Ok(0);
+        }
+        let mut rows = Vec::new();
+        for committed in self.ledger.committed_payments() {
+            let candidate = committed
+                .payment()
+                .nam_candidate()
+                .ok_or(StoreError::Integrity)?;
+            rows.extend(swap_completion_row(candidate, false)?);
+        }
+        for dependency in self.financial.dependencies.values() {
+            let candidate = cec_nam::operation::Candidate::decode(&dependency.payment)
+                .map_err(|_| StoreError::Integrity)?;
+            rows.extend(swap_completion_row(&candidate, true)?);
+        }
+        let mut remaining =
+            swap_completion_room(&rows, &|nf| self.ledger.spends().contains_key(nf))?;
+        for prepared in self.staged.values() {
+            let mut prospective = rows.clone();
+            for payment in prepared.payments() {
+                let candidate = payment.nam_candidate().ok_or(StoreError::Integrity)?;
+                prospective.extend(swap_completion_row(candidate, false)?);
+            }
+            remaining = remaining.max(swap_completion_room(&prospective, &|nf| {
+                self.ledger.spends().contains_key(nf)
+                    || prepared
+                        .delta()
+                        .spends()
+                        .iter()
+                        .any(|(spent, _)| spent == nf)
+            })?);
+        }
+        Ok(remaining)
+    }
     fn exit_predecessor_retained(
         &self,
         statement: &cec_nam::dpos::Statement,
@@ -638,7 +678,7 @@ impl State {
         })
     }
     /// Trade only exact unspent local payout intents against prepaid claim room.
-    fn check_exit_note_headroom(&self) -> Result<(), StoreError> {
+    fn check_exit_note_headroom(&self, swap_remaining: usize) -> Result<(), StoreError> {
         let Some(staking) = self.ledger.staking() else {
             return Ok(());
         };
@@ -654,6 +694,13 @@ impl State {
             .local
             .obligated_leaves()
             .checked_add(reserved)
+            .and_then(|n| {
+                n.checked_add(
+                    u64::try_from(swap_remaining)
+                        .ok()?
+                        .checked_mul(cec_nam::operation::MAX_OUTPUTS as u64)?,
+                )
+            })
             .is_none_or(|n| n > self.local.budget())
         {
             return Err(StoreError::Busy);
@@ -1657,6 +1704,72 @@ fn p3_terminal_event(event: &Event) -> Result<bool, StoreError> {
             | cec_nam::operation::Kind::Vesting { .. }
     ))
 }
+/// Public projection of already authenticated native payment/dependency bytes.
+/// No deadline or marker can erase a protected escrow's possible resolution.
+#[derive(Clone, Copy)]
+struct SwapCompletionRow {
+    escrow: Id,
+    consumption: Id,
+    funding: bool,
+    retained_resolution: bool,
+}
+fn swap_completion_row(
+    candidate: &cec_nam::operation::Candidate,
+    retained: bool,
+) -> Result<Option<SwapCompletionRow>, StoreError> {
+    let cec_nam::operation::Kind::Swap { statement } = &candidate.body.kind else {
+        return Ok(None);
+    };
+    let statement =
+        cec_nam::swap::Statement::decode(statement).map_err(|_| StoreError::Integrity)?;
+    let funding = statement.branch == cec_nam::swap::Branch::Funding;
+    Ok(Some(SwapCompletionRow {
+        escrow: statement.escrow.bytes(),
+        consumption: statement.consumption.bytes(),
+        funding,
+        retained_resolution: retained && !funding,
+    }))
+}
+/// One future financial original per unresolved C/N. A retained exact terminal
+/// original occupies that prepaid fact; competing Claim/Refund facts cannot
+/// discharge a different escrow. Committed common nullifiers own final discharge.
+fn swap_completion_room(
+    rows: &[SwapCompletionRow],
+    spent: &impl Fn(&Id) -> bool,
+) -> Result<usize, StoreError> {
+    let mut obligations = BTreeMap::<(Id, Id), (bool, bool)>::new();
+    let mut commitments = BTreeMap::new();
+    let mut nullifiers = BTreeMap::new();
+    for row in rows {
+        if commitments
+            .insert(row.escrow, row.consumption)
+            .is_some_and(|old| old != row.consumption)
+            || nullifiers
+                .insert(row.consumption, row.escrow)
+                .is_some_and(|old| old != row.escrow)
+        {
+            return Err(StoreError::Integrity);
+        }
+        let obligation = obligations
+            .entry((row.escrow, row.consumption))
+            .or_default();
+        obligation.0 |= row.funding;
+        obligation.1 |= row.retained_resolution;
+    }
+    Ok(obligations
+        .into_iter()
+        .filter(|((_, nf), (funding, retained))| *funding && !*retained && !spent(nf))
+        .count())
+}
+fn p5_terminal_event(event: &Event) -> Result<bool, StoreError> {
+    let payment = match event {
+        Event::Reserve(payment) | Event::Publish { payment, .. } => payment,
+        _ => return Ok(false),
+    };
+    let candidate =
+        cec_nam::operation::Candidate::decode(payment).map_err(|_| StoreError::Integrity)?;
+    Ok(swap_completion_row(&candidate, true)?.is_some_and(|row| row.retained_resolution))
+}
 fn selected_completion_padding(
     new_optional: bool,
     event: &Event,
@@ -1665,6 +1778,9 @@ fn selected_completion_padding(
 ) -> Result<bool, StoreError> {
     // Select only from the checked ledger. Older profiles retain their exact
     // padding, even though P3 shares their unchanged B03 capacity envelope.
+    if new_optional && ledger.descriptor().dpos_b10_swap_local() && p5_terminal_event(event)? {
+        return Ok(false);
+    }
     if new_optional
         && ledger.descriptor().dpos_b10_supply_vesting_local()
         && p3_terminal_event(event)?
@@ -1736,14 +1852,18 @@ impl Inner {
             .staking()
             .is_some_and(|s| s.config().reserve_capture())
         {
-            let exit_remaining = next.exit_completion_room()?;
+            let swap_remaining = next.swap_completion_room()?;
+            let exit_remaining = next
+                .exit_completion_room()?
+                .checked_add(swap_remaining)
+                .ok_or(StoreError::Limit)?;
             let b04 = next.local.b04_local_capacity();
             if b04.is_some() && !next.ledger.descriptor().dpos_b04_local() {
                 return Err(StoreError::Integrity);
             }
             let padding =
                 selected_completion_padding(next.financial.new_optional, event, &next.ledger, b04)?;
-            next.check_exit_note_headroom()?;
+            next.check_exit_note_headroom(swap_remaining)?;
             if next.financial.new_optional || exit_remaining > 0 {
                 next.local.check_financial_completion_headroom(
                     exit_remaining
@@ -1757,11 +1877,18 @@ impl Inner {
             let dependency = cec_ledger::descriptor::P8_OWNER_CANDIDATE_BYTES
                 .checked_add(capacity_certificate_bytes(&next.ledger, capacity)? * 3 + 128)
                 .ok_or(StoreError::Limit)?;
+            // Existing P8 continuations have a 16KiB candidate bound. Swap
+            // retains the ordinary complete candidate bound; prepay its extra
+            // bytes without inflating older padding or changing any limit.
+            let swap_bytes = cec_nam::operation::MAX_CANDIDATE
+                .checked_sub(cec_ledger::descriptor::P8_OWNER_CANDIDATE_BYTES)
+                .and_then(|per| per.checked_mul(swap_remaining))
+                .ok_or(StoreError::Limit)?;
             check_p8_dependency_capacity_with_local_limit(
                 next.financial.authored.len(),
                 next.financial.dependencies.len(),
-                local,
-                global,
+                local.checked_add(swap_bytes).ok_or(StoreError::Limit)?,
+                global.checked_add(swap_bytes).ok_or(StoreError::Limit)?,
                 dependency,
                 padding,
                 exit_remaining,
@@ -3319,6 +3446,139 @@ fn check_p8_dependency_capacity_with_local_limit(
 #[cfg(test)]
 mod p8_capacity_tests {
     use super::*;
+    #[test]
+    fn p5_swap_funding_prepays_resolution_and_terminal_fact_trades_only_its_debt() {
+        use cec_nam::{
+            note::FieldBytes,
+            operation::{AdmissionPolicy, Candidate, Context},
+            swap::{Branch, Statement},
+        };
+        let field = |n: u8| {
+            let mut bytes = [0; 32];
+            bytes[0] = n;
+            FieldBytes::new(bytes).unwrap()
+        };
+        let context = Context {
+            bootstrap: [1; 32],
+            genesis: [2; 32],
+            proof: [3; 32],
+            policy: [4; 32],
+        };
+        // DATA only. These canonical candidates test debt arithmetic and branch
+        // classification, without claiming genuine proof or authorization.
+        let candidate = |escrow: u8, branch: Branch, admission| {
+            let statement = Statement {
+                context: context.identity(),
+                profile: [5; 32],
+                native_bindings: [6; 32],
+                refund_after: 100,
+                intent: field(30),
+                branch,
+                root: field(31),
+                escrow: field(escrow),
+                consumption: field(escrow + 1),
+                fee: 0,
+                nullifiers: vec![field(if branch == Branch::Funding {
+                    40
+                } else {
+                    escrow + 1
+                })],
+                outputs: vec![field(if branch == Branch::Funding {
+                    escrow
+                } else {
+                    41
+                })],
+                preimage: (branch == Branch::Claim).then_some([7; 32]),
+            };
+            Candidate {
+                body: statement.body(context.clone(), admission).unwrap(),
+                proof: vec![1],
+                signature: None,
+            }
+        };
+        let first = candidate(10, Branch::Funding, AdmissionPolicy::ThroughHeight(1));
+        let second = candidate(20, Branch::Funding, AdmissionPolicy::NoExpiration);
+        let first_row = swap_completion_row(&first, true).unwrap().unwrap();
+        let second_row = swap_completion_row(&second, true).unwrap().unwrap();
+        let mut rows = vec![first_row, second_row];
+        let debt = swap_completion_room(&rows, &|_| false).unwrap();
+        assert_eq!(debt, 2);
+        assert_eq!(2 + debt + P8_LOCAL_COMPLETIONS, 16);
+        let capacity = Capacity::DposB03Local;
+        assert_eq!(capacity.max_local_payments(), 16);
+        check_p8_dependency_capacity_with_capacity(2, 2, 0, 0, 1, true, debt, capacity).unwrap();
+        assert!(
+            check_p8_dependency_capacity_with_capacity(3, 3, 0, 0, 1, true, debt, capacity)
+                .is_err()
+        );
+        // Match the actual future-byte projection: existing P8 bytes pay the
+        // common certificate/framing costs, plus the ordinary Swap candidate
+        // bound's excess. Count limits and byte limits both remain unchanged.
+        let certificate =
+            41 + AuthorityTag::SIZE + capacity.max_slots().div_ceil(8) + capacity.max_slots() * 64;
+        let per = cec_ledger::descriptor::P8_OWNER_CANDIDATE_BYTES + certificate * 3 + 128;
+        let extra = (cec_nam::operation::MAX_CANDIDATE
+            - cec_ledger::descriptor::P8_OWNER_CANDIDATE_BYTES)
+            * debt;
+        check_p8_dependency_capacity_with_capacity(
+            2,
+            2,
+            2 * per + extra,
+            2 * per + extra,
+            per,
+            true,
+            debt,
+            capacity,
+        )
+        .unwrap();
+
+        // The expired first policy does not discharge anything: the function
+        // accepts no deadline/current-height input. Repeated committed/imported
+        // funding and the prospective same-block funding each retain one debt.
+        rows.push(first_row);
+        assert_eq!(swap_completion_room(&rows, &|_| false).unwrap(), 2);
+        assert_eq!(swap_completion_room(&[second_row], &|_| false).unwrap(), 1);
+        let mut staged = vec![first_row];
+        staged.push(second_row);
+        assert_eq!(swap_completion_room(&staged, &|_| false).unwrap(), 2);
+        for branch in [Branch::Claim, Branch::Refund] {
+            for admission in [
+                AdmissionPolicy::NoExpiration,
+                AdmissionPolicy::ThroughHeight(1),
+            ] {
+                let terminal = candidate(10, branch, admission);
+                let event = Event::Reserve(terminal.encode().unwrap());
+                assert!(p5_terminal_event(&event).unwrap());
+                // Historical profiles still retain their conservative padding.
+                assert!(optional_completion_padding(true, &event, capacity).unwrap());
+                let mut known = rows.clone();
+                known.push(swap_completion_row(&terminal, true).unwrap().unwrap());
+                assert_eq!(swap_completion_room(&known, &|_| false).unwrap(), 1);
+                // A non-retained Stage alone cannot stand in for a financial
+                // original; committed consumption is a separate discharge.
+                let mut stage_only = rows.clone();
+                stage_only.push(swap_completion_row(&terminal, false).unwrap().unwrap());
+                assert_eq!(swap_completion_room(&stage_only, &|_| false).unwrap(), 2);
+                assert_eq!(
+                    swap_completion_room(&stage_only, &|nf| *nf == field(11).bytes()).unwrap(),
+                    1
+                );
+            }
+        }
+        let claim = candidate(10, Branch::Claim, AdmissionPolicy::ThroughHeight(1));
+        let refund = candidate(10, Branch::Refund, AdmissionPolicy::ThroughHeight(2));
+        rows.push(swap_completion_row(&claim, true).unwrap().unwrap());
+        rows.push(swap_completion_row(&refund, true).unwrap().unwrap());
+        assert_eq!(swap_completion_room(&rows, &|_| false).unwrap(), 1);
+        // Two old funding facts + two terminal alternatives + the other escrow's
+        // outstanding resolution fits the same capacity, without another 12.
+        check_p8_dependency_capacity_with_capacity(4, 4, 0, 0, 1, false, 1, capacity).unwrap();
+        assert!(!p5_terminal_event(&Event::Reserve(first.encode().unwrap())).unwrap());
+        assert!(!p5_terminal_event(&Event::Receipt(vec![])).unwrap());
+        let mut crossed = first_row;
+        crossed.consumption = field(50).bytes();
+        assert!(swap_completion_room(&[first_row, crossed], &|_| false).is_err());
+    }
     #[test]
     fn p3_terminal_families_remove_only_blanket_completion_padding() {
         use cec_nam::{

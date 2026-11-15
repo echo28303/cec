@@ -2650,6 +2650,7 @@ mod tests {
                     trade_id_hex: "11".repeat(32),
                 },
                 Swap::ProtectiveClaim {
+                    admission: None,
                     command_id: "22".repeat(16),
                     trade_id_hex: "11".repeat(32),
                     fee: 1,

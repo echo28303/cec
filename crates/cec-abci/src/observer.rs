@@ -633,6 +633,7 @@ impl NativePrefix {
             || genesis.ledger().descriptor().dpos_b04_local()
             || genesis.ledger().descriptor().dpos_b10_owner_local()
             || genesis.ledger().descriptor().dpos_b10_conditional_local()
+            || genesis.ledger().descriptor().dpos_b10_swap_local()
             || genesis
                 .ledger()
                 .descriptor()
@@ -877,6 +878,7 @@ pub(crate) fn supported_native_staking(staking: &cec_ledger::staking::State) -> 
         || profile == cec_core::pndr_dpos_b10_p2_binding::profile()
         || profile == cec_core::pndr_dpos_b10_p3_binding::profile()
         || profile == cec_core::pndr_dpos_b10_p3_f1_binding::profile()
+        || profile == cec_core::pndr_dpos_b10_p5_binding::profile()
         || profile == cec_core::pndr_dpos_b10_p4_binding::profile()
         || profile == cec_ledger::staking::authority_continuity_profile()
         || cec_ledger::staking::pr01_h_profile(profile)

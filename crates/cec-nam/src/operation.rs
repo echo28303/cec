@@ -157,6 +157,7 @@ impl Body {
                         | Kind::Burn { .. }
                         | Kind::Rotate { .. }
                         | Kind::Vesting { .. }
+                        | Kind::Swap { .. }
                 )
             {
                 return Err(Reject::Shape);
@@ -198,7 +199,7 @@ impl Body {
             }
             Kind::Swap { statement } => {
                 let s = crate::swap::Statement::decode(statement)?;
-                s.check_body(self)?;
+                s.check_body(self, self.admission)?;
             }
             Kind::DposClaim { statement } => {
                 let claim =
@@ -828,17 +829,11 @@ mod tests {
             exclusion: [2; 32],
         };
         assert_eq!(c.body.validate(), Ok(()));
-        for kind in [
-            Kind::NativeReward {
-                eligible_index: 0,
-                amount: 1,
-            },
-            Kind::Swap { statement: vec![] },
-        ] {
-            c.body.kind = kind;
-            // The policy guard must refuse before unrelated statement decoding.
-            assert_eq!(c.body.validate(), Err(Reject::Shape));
-        }
+        c.body.kind = Kind::NativeReward {
+            eligible_index: 0,
+            amount: 1,
+        };
+        assert_eq!(c.body.validate(), Err(Reject::Shape));
         let request = crate::dpos::admin::ControlRequest {
             context: crate::dpos::admin::Context {
                 network: [1; 32],

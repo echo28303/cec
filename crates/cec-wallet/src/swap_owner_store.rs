@@ -18,6 +18,7 @@ const HANDOFF: &[u8] = b"p/swap-handoff/";
 const TRADE: &[u8] = b"p/swap-trade/";
 const RESERVATION: &[u8] = b"p/swap-consumption/";
 const LOCK: &[u8] = b"swap-consumption-lock/";
+const ADMISSION_EXPOSURE: &[u8] = b"p/swap-admission-exposure/";
 const EXPOSURE: &[u8] = b"p/swap-exposure/";
 const EXTERNAL_HISTORY: &[u8] = b"p/swap-external-history/";
 const BITCOIN_APPROVAL: &[u8] = b"p/swap-bitcoin-approval/";
@@ -332,6 +333,8 @@ impl PathData {
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SwapPlanData {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission: Option<crate::WalletAdmissionPolicy>,
     pub schema: String,
     pub trade: Id,
     pub branch: u8,
@@ -491,7 +494,10 @@ impl SwapPlanData {
             || candidate.body
                 != self
                     .public()?
-                    .body(escrow.intent().context.clone())
+                    .body(
+                        escrow.intent().context.clone(),
+                        crate::wallet_admission(self.admission),
+                    )
                     .map_err(|_| WalletError::Artifact)?
         {
             return Err(WalletError::Artifact);
@@ -599,7 +605,7 @@ impl HandoffData {
             || candidate.body.context != intent.context
             || statement.branch != Branch::Funding
             || statement
-                .body(intent.context.clone())
+                .body(intent.context.clone(), candidate.body.admission)
                 .map_err(|_| WalletError::Artifact)?
                 != candidate.body
             || statement.context != intent.context.identity()
@@ -1414,6 +1420,10 @@ pub(crate) struct ConsumptionData {
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ExposureData {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    admission: Option<crate::WalletAdmissionPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native: Option<NativeContext>,
     command: Id,
     trade: Id,
     preimage_digest: Id,
@@ -3147,7 +3157,8 @@ impl WalletStore {
             Branch::Claim => native.claim_fee_cap,
             Branch::Refund => native.refund_fee_cap,
         };
-        if plan.schema != "cec-swap-owner-plan-v1"
+        if plan.admission.is_some_and(|p| !p.valid())
+            || plan.schema != "cec-swap-owner-plan-v1"
             || plan.swap_profile == [0; 32]
             || plan.fee > cap
             || intent.inputs.len() != intent.witnesses.len()
@@ -3331,6 +3342,11 @@ impl WalletStore {
         self.check_swap_reservation(&intent, plan)?;
         let preimage = plan.preimage.ok_or(WalletError::Request)?;
         let data = ExposureData {
+            admission: plan.admission,
+            native: plan
+                .admission
+                .map(|_| self.swap_trade(&plan.trade).map(|t| t.native))
+                .transpose()?,
             command,
             trade: plan.trade,
             preimage_digest: Sha256::digest(preimage).into(),
@@ -3344,6 +3360,40 @@ impl WalletStore {
         }
         let mut batch = self.batch();
         batch.retained(key(EXPOSURE, &command), &data)?;
+        self.commit(batch)
+    }
+    pub(crate) fn swap_admission_exposed(&mut self, command: Id) -> Result<bool> {
+        let Some(saved) = self.optional::<Id>(&key(ADMISSION_EXPOSURE, &command))? else {
+            return Ok(false);
+        };
+        let row = self.pndr_outbox(&command)?.ok_or(WalletError::History)?;
+        let request = self
+            .pndr_send_request(&command)?
+            .ok_or(WalletError::History)?;
+        if request.admission.is_none()
+            || request.swap.as_ref().is_none_or(|p| p.branch != 2)
+            || saved != row.tx
+            || !self.swap_exposed(&command)?
+        {
+            return Err(WalletError::History);
+        }
+        Ok(true)
+    }
+    pub(crate) fn mark_swap_admission_exposed(&mut self, command: Id) -> Result<()> {
+        self.check_native_writable()?;
+        if self.swap_admission_exposed(command)? {
+            return Ok(());
+        }
+        let request = self
+            .pndr_send_request(&command)?
+            .ok_or(WalletError::History)?;
+        if request.admission.is_none() || request.swap.as_ref().is_none_or(|p| p.branch != 2) {
+            return Err(WalletError::Request);
+        }
+        let row = self.pndr_outbox(&command)?.ok_or(WalletError::History)?;
+        self.mark_swap_exposed(command)?;
+        let mut batch = self.batch();
+        batch.retained(key(ADMISSION_EXPOSURE, &command), &row.tx)?;
         self.commit(batch)
     }
     pub(crate) fn swap_exposed(&mut self, command: &Id) -> Result<bool> {
@@ -3459,7 +3509,7 @@ impl WalletStore {
     fn audit_swap_owner_rows(&mut self) -> Result<()> {
         self.ensure_committed()?;
         let mut expected: BTreeMap<Vec<u8>, BTreeSet<Vec<u8>>> = BTreeMap::new();
-        for p in [RESERVATION, EXPOSURE, HANDOFF] {
+        for p in [RESERVATION, EXPOSURE, ADMISSION_EXPOSURE, HANDOFF] {
             expected.insert(p.to_vec(), BTreeSet::new());
         }
         let lock_prefix = CurrentIndexKey::new(LOCK)?.as_bytes().to_vec();
@@ -3778,11 +3828,19 @@ impl WalletStore {
                 }
                 expected.get_mut(RESERVATION).unwrap().insert(row_key);
             }
+            if self.swap_admission_exposed(command)? {
+                expected
+                    .get_mut(ADMISSION_EXPOSURE)
+                    .unwrap()
+                    .insert(key(ADMISSION_EXPOSURE, &command));
+            }
             let exposure = self.optional::<ExposureData>(&key(EXPOSURE, &command))?;
             if let Some(exposure) = exposure {
                 let preimage = plan.preimage.ok_or(WalletError::Artifact)?;
                 if exposure
                     != (ExposureData {
+                        admission: plan.admission,
+                        native: plan.admission.map(|_| trade.native.clone()),
                         command,
                         trade: trade.id,
                         preimage_digest: Sha256::digest(preimage).into(),

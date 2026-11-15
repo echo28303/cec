@@ -940,6 +940,11 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                         .check_live_control(candidate, self.descriptor.retirement_context(staking))
                         .map_err(LedgerError::Staking)?;
                 }
+                // Cached proof evidence does not freeze refund maturity or the
+                // authenticated prior native timestamp. A marker has no real
+                // effect; earlier real consumption is rejected by nfs/unspent
+                // above, and earlier marker rows cannot provide protected backing.
+                check_swap_eligibility(self.view, self.descriptor, payment)?;
                 if let Some(claim) = payment.nam().and_then(|p| p.dpos_claim()) {
                     staking
                         .check(claim.statement())

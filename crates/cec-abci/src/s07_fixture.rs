@@ -358,6 +358,18 @@ impl Driver {
             cec_core::pndr_dpos_b10_p4_binding::MAX_NATIVE_HEIGHT,
         )
     }
+    /// Continue the exact fresh P5 primary; no replacement custody or signatures.
+    pub fn with_b10_p5_continuation(binary: &Path, root: &Path, timeout: Duration) -> Self {
+        Self::with_b10_supply_vesting_continuation(
+            binary,
+            root,
+            timeout,
+            cec_core::pndr_dpos_b10_p5_binding::RUN_ROOT,
+            "resume_b10_p5_exact_prefix",
+            "same-b10-p5-native-swap-01-complete-prefix",
+            cec_core::pndr_dpos_b10_p5_binding::MAX_NATIVE_HEIGHT,
+        )
+    }
     fn with_b10_supply_vesting_continuation(
         binary: &Path,
         root: &Path,

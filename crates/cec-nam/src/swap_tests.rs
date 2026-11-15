@@ -79,6 +79,7 @@ fn fixture(branch: Branch, asset: Id) -> (Statement, ComponentCircuit, EscrowOpe
         rho: FieldBytes::from_field(p.outputs[0].rho),
     };
     let (s, c) = assemble(
+        AdmissionPolicy::HistoricalNam2,
         &escrow,
         branch,
         tree.root(),
@@ -307,7 +308,9 @@ fn receipt_opening_is_an_ordinary_beneficiary_spend() {
 fn canonical_native_effect_projection() {
     let (s, _, _, _) = fixture(Branch::Funding, [0; 32]);
     let context = intent([3; 32], [0; 32], 6).context;
-    let body = s.body(context.clone()).unwrap();
+    let body = s
+        .body(context.clone(), AdmissionPolicy::HistoricalNam2)
+        .unwrap();
     body.validate().unwrap();
     let bytes = Candidate {
         body: body.clone(),
@@ -326,7 +329,9 @@ fn canonical_native_effect_projection() {
     assert!(Statement::decode(&old).is_err());
     let mut omitted = s.clone();
     omitted.outputs[1] = FieldBytes::from_field(Fp::ZERO);
-    let b = omitted.body(context.clone()).unwrap();
+    let b = omitted
+        .body(context.clone(), AdmissionPolicy::HistoricalNam2)
+        .unwrap();
     assert!(b.outputs == vec![s.outputs[0], s.outputs[2]]);
     assert_eq!(b.outputs.len(), 2);
     b.validate().unwrap();
@@ -450,6 +455,7 @@ fn real_native_public_paths() {
             let start = Instant::now();
             let funding = prover
                 .fund(
+                    AdmissionPolicy::HistoricalNam2,
                     &escrow,
                     witness(principal, 11, &tree, 0),
                     vec![witness(funding_fee, 44, &tree, 1)],
@@ -477,6 +483,7 @@ fn real_native_public_paths() {
             let payout = ordinary(asset, 100, if branch == Branch::Claim { 22 } else { 33 });
             let resolution = prover
                 .resolve(
+                    AdmissionPolicy::HistoricalNam2,
                     &escrow,
                     branch,
                     funded.membership(3).unwrap(),
@@ -524,7 +531,12 @@ fn real_native_public_paths() {
             };
             s.refund_after += 1;
             let bad = Candidate {
-                body: s.body(resolution.body.context.clone()).unwrap(),
+                body: s
+                    .body(
+                        resolution.body.context.clone(),
+                        AdmissionPolicy::HistoricalNam2,
+                    )
+                    .unwrap(),
                 proof: resolution.proof.clone(),
                 signature: None,
             };
@@ -548,9 +560,173 @@ fn unsorted_relation_slots_bind_sorted_native_union() {
             (s.nullifiers[0].bytes() > s.nullifiers[1].bytes()).then_some((s, c))
         })
         .expect("fresh nullifier ordering fixture");
-    let body = s.body(c.escrow.intent.context.clone()).unwrap();
+    let body = s
+        .body(
+            c.escrow.intent.context.clone(),
+            AdmissionPolicy::HistoricalNam2,
+        )
+        .unwrap();
     assert!(body.nullifiers[0].bytes() < body.nullifiers[1].bytes());
     assert!(body.nullifiers[0] == s.nullifiers[1]);
     body.validate().unwrap();
     assert!(satisfied(&s, &c));
+}
+
+/// Codec and full-projection coverage only; proof validity belongs to the
+/// genuine producer/verifier case below.
+#[test]
+fn native_admission_policy_projection_and_codec() {
+    for branch in [Branch::Funding, Branch::Claim, Branch::Refund] {
+        let (statement, _, escrow, _) = fixture(branch, note::NATIVE);
+        let context = escrow.intent.context.clone();
+        let historical = statement
+            .body(context.clone(), AdmissionPolicy::HistoricalNam2)
+            .unwrap();
+        let policy_offset =
+            historical.encode().unwrap().len() - 4 - statement.encode().unwrap().len();
+        for admission in [
+            AdmissionPolicy::NoExpiration,
+            AdmissionPolicy::ThroughHeight(1),
+            AdmissionPolicy::ThroughHeight(u64::MAX),
+        ] {
+            let body = statement.body(context.clone(), admission).unwrap();
+            body.validate().unwrap();
+            assert_ne!(historical.intent().unwrap(), body.intent().unwrap());
+            let candidate = Candidate {
+                body,
+                proof: vec![1],
+                signature: None,
+            };
+            let raw = candidate.encode().unwrap();
+            assert_eq!(Candidate::decode(&raw).unwrap().body.admission, admission);
+            let mut unknown = raw.clone();
+            unknown[policy_offset] = 2;
+            assert!(Candidate::decode(&unknown).is_err());
+            let mut missing = raw.clone();
+            missing.remove(policy_offset);
+            assert!(Candidate::decode(&missing).is_err());
+            if matches!(admission, AdmissionPolicy::ThroughHeight(_)) {
+                let mut overflow = raw;
+                overflow.insert(policy_offset + 9, 1);
+                assert!(Candidate::decode(&overflow).is_err());
+            }
+            // Reconstructing the exact body must continue comparing every
+            // contextual field and the complete ordered economic projection.
+            for field in 0..5 {
+                let mut bad = candidate.body.clone();
+                match field {
+                    0 => bad.context.policy[0] ^= 1,
+                    1 => bad.root = FieldBytes::from_field(bad.root.field() + Fp::ONE),
+                    2 => bad.nullifiers.clear(),
+                    3 => bad.outputs.reverse(),
+                    _ => bad.fee += 1,
+                }
+                assert!(statement.check_body(&bad, admission).is_err());
+            }
+        }
+        assert!(
+            statement
+                .body(context, AdmissionPolicy::ThroughHeight(0))
+                .is_err()
+        );
+    }
+}
+
+/// Genuine body-intent binding for each current policy and every branch. The
+/// zero-fee resolutions have no ordinary ownership proof that could accidentally
+/// supply the binding. Backing here is a synthetic component tree, not settlement.
+#[test]
+#[ignore = "B10-P5 genuine native admission-policy proofs; select explicitly"]
+fn real_native_admission_policy_paths() {
+    let artifacts =
+        Artifacts::shared(Arc::new(crate::proof::Artifacts::derive().unwrap())).unwrap();
+    let prover = Prover::new(artifacts.clone()).unwrap();
+    for (index, admission) in [
+        AdmissionPolicy::NoExpiration,
+        AdmissionPolicy::ThroughHeight(9),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let intent = intent(artifacts.nam.identity(), note::NATIVE, index as u8 + 1);
+        let verifier = crate::proof::Verifier::new(intent.context.clone(), artifacts.nam.clone())
+            .unwrap()
+            .with_swap_bindings(intent.native_bindings);
+        let escrow = EscrowOpening::new(intent).unwrap();
+        let principal = ordinary(note::NATIVE, 100, 11);
+        let tree = NoteTree::new(&[principal.commitment().unwrap()]).unwrap();
+        let funding = prover
+            .fund(
+                admission,
+                &escrow,
+                witness(principal, 11, &tree, 0),
+                vec![],
+                None,
+                &[],
+                0,
+            )
+            .unwrap();
+        assert_policy_proof_binding(&verifier, &funding, admission);
+        let funded = NoteTree::new(&[escrow.commitment().unwrap()]).unwrap();
+        for branch in [Branch::Claim, Branch::Refund] {
+            let payout = ordinary(
+                note::NATIVE,
+                100,
+                if branch == Branch::Claim { 22 } else { 33 },
+            );
+            let resolution = prover
+                .resolve(
+                    admission,
+                    &escrow,
+                    branch,
+                    funded.membership(0).unwrap(),
+                    vec![],
+                    &payout,
+                    &[],
+                    0,
+                    (branch == Branch::Claim).then_some([77; 32]),
+                )
+                .unwrap();
+            assert_eq!(resolution.body.fee, 0);
+            assert!(resolution.body.nullifiers == vec![escrow.consumption().unwrap()]);
+            assert!(resolution.body.outputs == vec![payout.commitment().unwrap()]);
+            assert_policy_proof_binding(&verifier, &resolution, admission);
+        }
+    }
+}
+fn assert_policy_proof_binding(
+    verifier: &crate::proof::Verifier,
+    candidate: &Candidate,
+    admission: AdmissionPolicy,
+) {
+    assert_eq!(candidate.body.admission, admission);
+    let original = candidate.encode().unwrap();
+    let decoded = Candidate::decode(&original).unwrap();
+    assert_eq!(decoded.body.admission, admission);
+    verifier.verify(&original).unwrap();
+    for changed in [
+        AdmissionPolicy::HistoricalNam2,
+        AdmissionPolicy::NoExpiration,
+        AdmissionPolicy::ThroughHeight(1),
+        AdmissionPolicy::ThroughHeight(8),
+        AdmissionPolicy::ThroughHeight(10),
+        AdmissionPolicy::ThroughHeight(u64::MAX),
+    ] {
+        if changed == admission {
+            continue;
+        }
+        let mut mutated = candidate.clone();
+        mutated.body.admission = changed;
+        // The shape is still valid. Only genuine proof verification owns the
+        // refusal of a removed, extended, shortened or relabeled policy.
+        let bytes = mutated.encode().unwrap();
+        assert_ne!(
+            candidate.body.intent().unwrap(),
+            mutated.body.intent().unwrap()
+        );
+        assert_eq!(verifier.verify(&bytes).err(), Some(Reject::Proof));
+    }
+    let mut zero = candidate.clone();
+    zero.body.admission = AdmissionPolicy::ThroughHeight(0);
+    assert_eq!(zero.encode(), Err(Reject::Shape));
 }

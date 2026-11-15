@@ -6,7 +6,7 @@ use crate::{
     circuit::{Config, Note, Payment, Spend},
     digest,
     note::{self, FieldBytes, INPUTS, OUTPUTS, Opening},
-    operation::{Body, Candidate, Context, Kind},
+    operation::{AdmissionPolicy, Body, Candidate, Context, Kind},
     proof::{Membership, SpendWitness},
 };
 use ff::Field;
@@ -602,11 +602,16 @@ impl Statement {
     }
     /// Canonical projection: slot order is proof-owned; native nullifiers are
     /// sorted unique, while nonzero outputs preserve their original order.
-    pub fn body(&self, context: Context) -> Result<Body> {
+    /// The explicit policy is selected before proving and joins the complete
+    /// body intent; it does not change the escrow or private trade grammar.
+    pub fn body(&self, context: Context, admission: AdmissionPolicy) -> Result<Body> {
+        if admission == AdmissionPolicy::ThroughHeight(0) {
+            return Err(Reject::Shape);
+        }
         let mut nullifiers = self.nullifiers.clone();
         nullifiers.sort_by_key(|n| n.bytes());
         Ok(Body {
-            admission: crate::operation::AdmissionPolicy::HistoricalNam2,
+            admission,
             context,
             root: self.root,
             nullifiers,
@@ -622,8 +627,10 @@ impl Statement {
             },
         })
     }
-    pub(crate) fn check_body(&self, body: &Body) -> Result<()> {
-        if self.context != body.context.identity() || self.body(body.context.clone())? != *body {
+    pub(crate) fn check_body(&self, body: &Body, admission: AdmissionPolicy) -> Result<()> {
+        if self.context != body.context.identity()
+            || self.body(body.context.clone(), admission)? != *body
+        {
             return Err(Reject::Context);
         }
         Ok(())
@@ -655,6 +662,7 @@ impl Prover {
     /// CEC fee inputs, protected output and at most five CEC fee-change outputs.
     pub fn fund(
         &self,
+        admission: AdmissionPolicy,
         escrow: &EscrowOpening,
         principal: SpendWitness,
         fee_inputs: Vec<SpendWitness>,
@@ -684,12 +692,13 @@ impl Prover {
             change.validate()?;
             payment.outputs[i + 2] = crate::proof::circuit_note(change);
         }
-        self.prove(escrow, Branch::Funding, root, payment, fee, None)
+        self.prove(admission, escrow, Branch::Funding, root, payment, fee, None)
     }
     /// Third parties may trigger the fixed beneficiary payout; no negotiation,
     /// viewing key or preimage permits redirecting or spending another output.
     pub fn resolve(
         &self,
+        admission: AdmissionPolicy,
         escrow: &EscrowOpening,
         branch: Branch,
         membership: Membership,
@@ -723,10 +732,11 @@ impl Prover {
             out.validate()?;
             payment.outputs[i + 1] = crate::proof::circuit_note(out);
         }
-        self.prove(escrow, branch, root, payment, fee, preimage)
+        self.prove(admission, escrow, branch, root, payment, fee, preimage)
     }
     fn prove(
         &self,
+        admission: AdmissionPolicy,
         escrow: &EscrowOpening,
         branch: Branch,
         root: FieldBytes,
@@ -742,6 +752,7 @@ impl Prover {
             return Err(Reject::Bounds);
         }
         let (statement, circuit) = assemble(
+            admission,
             escrow,
             branch,
             root,
@@ -750,7 +761,7 @@ impl Prover {
             preimage,
             self.artifacts.identity,
         )?;
-        let body = statement.body(escrow.intent.context.clone())?;
+        let body = statement.body(escrow.intent.context.clone(), admission)?;
         let public = statement.public(body.intent()?)?;
         let mut transcript = Blake2bWrite::<_, _, Challenge255<_>>::init(Vec::new());
         create_proof(
@@ -772,6 +783,7 @@ impl Prover {
     }
 }
 fn assemble(
+    admission: AdmissionPolicy,
     escrow: &EscrowOpening,
     branch: Branch,
     root: FieldBytes,
@@ -819,7 +831,7 @@ fn assemble(
         outputs,
         preimage,
     };
-    let body = statement.body(escrow.intent.context.clone())?;
+    let body = statement.body(escrow.intent.context.clone(), admission)?;
     let native_intent = body.intent()?;
     let public = statement.public(native_intent)?;
     payment.intent = note::asset_limbs(native_intent);
@@ -852,7 +864,7 @@ pub(crate) fn verify_native(
         return Err(Reject::Shape);
     };
     let s = Statement::decode(statement)?;
-    s.check_body(body)?;
+    s.check_body(body, body.admission)?;
     let a = Artifacts::shared(nam)?;
     if s.profile != a.identity {
         return Err(Reject::Artifact);

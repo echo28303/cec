@@ -321,6 +321,8 @@ impl WalletStore {
         let original = operation.swap().ok_or(WalletError::History)?;
         let quote = &original.delivery;
         if operation.command != request.local_command
+            || original.admission != plan.admission
+            || plan.admission != request.admission
             || original.trade != plan.trade
             || original.branch != plan.branch
             || original.fee != request.fee

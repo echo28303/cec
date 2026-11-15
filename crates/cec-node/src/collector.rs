@@ -391,28 +391,12 @@ pub(crate) async fn phase(
 /// retry must observe the marker in the writer's authenticated committed state.
 pub(crate) async fn ensure_reservation_admission(node: &Arc<Node>, payment: &[u8]) -> Result<()> {
     let candidate = cec_nam::operation::Candidate::decode(payment).map_err(|_| Code::Malformed)?;
-    if !matches!(
-        candidate.body.admission,
-        cec_nam::operation::AdmissionPolicy::ThroughHeight(_)
-    ) {
+    let cec_nam::operation::AdmissionPolicy::ThroughHeight(deadline) = candidate.body.admission
+    else {
         return Ok(());
-    }
-    let retained = payment.to_vec();
-    let admitted = node
-        .read(move |node| {
-            node.require_ready()?;
-            node.writer
-                .reservation_admitted(&retained)
-                .map_err(error::store)
-        })
-        .await?;
-    if admitted {
-        return Ok(());
-    }
+    };
     let entry = cec_ledger::admission::encode(payment).map_err(error::ledger)?;
-    node.require_ready()?;
-    node.engine.submit(&entry).await?;
-    Err(Code::NotReady)
+    ensure_admission_entry(node, payment, entry, deadline).await
 }
 /// A contribution's own finite permission uses the same canonical native map,
 /// but admission must authenticate its real target and full original Reserve.
@@ -436,6 +420,18 @@ pub(crate) async fn ensure_conditional_admission(
     };
     let entry = cec_ledger::admission::encode_conditional(payment, target, reserve)
         .map_err(error::ledger)?;
+    ensure_admission_entry(node, payment, entry, deadline).await
+}
+
+/// Both finite envelope forms use the owning common evaluator before broadcast.
+/// Proof work yields no financial duty; current permission, head and inclusive
+/// next-height eligibility are checked again immediately before queueing.
+async fn ensure_admission_entry(
+    node: &Arc<Node>,
+    payment: &[u8],
+    entry: Vec<u8>,
+    deadline: u64,
+) -> Result<()> {
     let checked_entry = entry.clone();
     let retained = payment.to_vec();
     let local = node.clone();
@@ -449,8 +445,8 @@ pub(crate) async fn ensure_conditional_admission(
             {
                 return Ok(None);
             }
-            // The common native checker owns both monetary proofs, target/current
-            // eligibility, historical weighted Reserve and inclusive next height.
+            // The common native checker owns the envelope's real proofs and
+            // current eligibility, including contextual target/Reserve when present.
             // It returns DATA evidence only; neither Stage nor signing occurs here.
             snapshot
                 .validate_checkpoint_entry(&local.writer.crypto(), &checked_entry)

@@ -16,7 +16,8 @@ impl LocalPndrAuthorization {
         &self.manifest
     }
     /// Exact selected encrypted owner namespace; present only on a checked P2,
-    /// P3 or P4 permit. Consumers still authenticate the current writable owner account.
+    /// P3, P4 or P5 permit. Consumers still authenticate the current writable
+    /// owner account.
     pub fn b10_owner(&self) -> Option<(Id, &str)> {
         if self.manifest["schema_version"]
             != cec_core::pndr_dpos_b10_p2_binding::AUTHORIZATION_SCHEMA
@@ -26,6 +27,8 @@ impl LocalPndrAuthorization {
                 != cec_core::pndr_dpos_b10_p3_f1_binding::AUTHORIZATION_SCHEMA
             && self.manifest["schema_version"]
                 != cec_core::pndr_dpos_b10_p4_binding::AUTHORIZATION_SCHEMA
+            && self.manifest["schema_version"]
+                != cec_core::pndr_dpos_b10_p5_binding::AUTHORIZATION_SCHEMA
         {
             return None;
         }
@@ -33,6 +36,25 @@ impl LocalPndrAuthorization {
             descriptor::hex_id(&self.manifest["owner_key_hex"]).ok()?,
             self.manifest["owner_root"].as_str()?,
         ))
+    }
+    /// Exact two-owner P5 native-only namespace. The caller supplies its actual
+    /// authenticated NAM owner key, then checks its opened canonical root.
+    /// Permit presence or a caller-selected role cannot appoint this lane.
+    pub fn b10_swap_owner(&self, actual_key: Id) -> Option<&str> {
+        if self.manifest["schema_version"]
+            != cec_core::pndr_dpos_b10_p5_binding::AUTHORIZATION_SCHEMA
+        {
+            return None;
+        }
+        for (key, root) in [
+            ("owner_key_hex", "owner_root"),
+            ("claimant_key_hex", "claimant_root"),
+        ] {
+            if descriptor::hex_id(&self.manifest[key]).ok()? == actual_key {
+                return self.manifest[root].as_str();
+            }
+        }
+        None
     }
 }
 
@@ -72,6 +94,13 @@ impl Ledger {
 
     pub fn authorize_dpos_b10_conditional_local(&mut self, raw: &[u8]) -> Result<()> {
         if !self.descriptor().dpos_b10_conditional_local() {
+            return Err(LedgerError::Descriptor);
+        }
+        self.authorize_b10_selected(raw)
+    }
+
+    pub fn authorize_dpos_b10_swap_local(&mut self, raw: &[u8]) -> Result<()> {
+        if !self.descriptor().dpos_b10_swap_local() {
             return Err(LedgerError::Descriptor);
         }
         self.authorize_b10_selected(raw)
@@ -535,7 +564,10 @@ impl LocalPndrAuthorization {
         let owner = descriptor.dpos_b10_owner_caller();
         use cec_core::pndr_dpos_b10_p3_f1_binding as f1;
         use cec_core::pndr_dpos_b10_p4_binding as p4;
-        let (schema, root, profile) = if descriptor.dpos_b10_conditional_local() {
+        let (schema, root, profile) = if descriptor.dpos_b10_swap_local() {
+            use cec_core::pndr_dpos_b10_p5_binding as p5;
+            (p5::AUTHORIZATION_SCHEMA, p5::RUN_ROOT, p5::profile())
+        } else if descriptor.dpos_b10_conditional_local() {
             (p4::AUTHORIZATION_SCHEMA, p4::RUN_ROOT, p4::profile())
         } else if descriptor.dpos_b10_supply_vesting_f1_local() {
             (f1::AUTHORIZATION_SCHEMA, f1::RUN_ROOT, f1::profile())
@@ -561,6 +593,9 @@ impl LocalPndrAuthorization {
         ];
         if owner {
             fields.extend(["owner_root", "owner_key_hex", "nodes"]);
+        }
+        if descriptor.dpos_b10_swap_local() {
+            fields.extend(["claimant_root", "claimant_key_hex"]);
         }
         let m = cj::exact_fields(&manifest, &fields)?;
         if !descriptor.admission_deadlines_enabled()
@@ -590,6 +625,14 @@ impl LocalPndrAuthorization {
         if owner
             && (descriptor::text(&m["owner_root"])? != format!("{root}/owner")
                 || descriptor::hex_id(&m["owner_key_hex"])? == [0; 32])
+        {
+            return Err(LedgerError::Descriptor);
+        }
+        if descriptor.dpos_b10_swap_local()
+            && (descriptor::text(&m["claimant_root"])? != format!("{root}/claimant")
+                || descriptor::hex_id(&m["claimant_key_hex"])? == [0; 32]
+                || descriptor::hex_id(&m["claimant_key_hex"])?
+                    == descriptor::hex_id(&m["owner_key_hex"])?)
         {
             return Err(LedgerError::Descriptor);
         }

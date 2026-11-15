@@ -118,6 +118,10 @@ fn local_api_endpoint(
         || address.to_string() != selected
         || if manifest["schema_version"] == "cec-dpos-i5-local-network-authorization-v1" {
             nodes.len() != 1
+        } else if manifest["schema_version"]
+            == cec_core::pndr_dpos_b10_p5_binding::AUTHORIZATION_SCHEMA
+        {
+            nodes.is_empty() || nodes.len() > cec_core::pndr_dpos_b10_p5_binding::MEMBERS
         } else if matches!(
             manifest["schema_version"].as_str(),
             Some(
@@ -208,7 +212,12 @@ impl CheckedLocalSelection {
             .local_pndr_authorization()
             .ok_or(Error::Configuration)?;
         let descriptor = genesis.ledger().descriptor();
-        let expected_schema = if descriptor.swaps_s09_local() {
+        let expected_schema = if descriptor.dpos_b10_swap_local() {
+            if !descriptor.network_admission_allowed() || permit.b10_owner().is_none() {
+                return Err(Error::Configuration);
+            }
+            cec_core::pndr_dpos_b10_p5_binding::AUTHORIZATION_SCHEMA
+        } else if descriptor.swaps_s09_local() {
             if !descriptor.dpos_enabled()
                 || !descriptor.nam_genesis().partition().is_dpos()
                 || !descriptor.network_admission_allowed()
@@ -781,7 +790,9 @@ fn check_selected_runtime_workers_with_custody(
     custody: Option<&dyn ProtectedRuntimeCustody>,
 ) -> Result<()> {
     let descriptor = genesis.ledger().descriptor();
-    if !descriptor.swaps_local() && config.escrow_worker.is_some() {
+    if !(descriptor.swaps_local() || descriptor.dpos_b10_swap_local())
+        && config.escrow_worker.is_some()
+    {
         return Err(Error::Configuration);
     }
     let value: serde_json::Value =
@@ -1659,7 +1670,10 @@ fn compose_after_genesis(
             eprintln!("PNDR_OWNER_STARTUP stage=LOCAL_WORKER_BINDING class={_error}");
         },
     )?;
-    if !genesis.ledger().descriptor().swaps_local() && config.escrow_worker.is_some() {
+    if !(genesis.ledger().descriptor().swaps_local()
+        || genesis.ledger().descriptor().dpos_b10_swap_local())
+        && config.escrow_worker.is_some()
+    {
         return Err(Error::Configuration);
     }
     let escrow_worker = config
@@ -1672,7 +1686,10 @@ fn compose_after_genesis(
                 .map_err(|_| Error::ArtifactPin)
         })
         .transpose()?;
-    if genesis.ledger().descriptor().swaps_local() && escrow_worker.is_none() {
+    if (genesis.ledger().descriptor().swaps_local()
+        || genesis.ledger().descriptor().dpos_b10_swap_local())
+        && escrow_worker.is_none()
+    {
         return Err(Error::Configuration);
     }
     if let Some(selected) = &config.swap_external {

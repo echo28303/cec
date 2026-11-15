@@ -115,6 +115,9 @@ func TestB10P2ExactNormalNativeObserverSelection(t *testing.T) {
 	}
 }
 
+func TestB10P5ExactNormalNativeObserverSelection(t *testing.T) {
+	testB10SupplyVestingExactSelection(t, b10SwapLocalSchema, b10SwapLocalProfile)
+}
 func TestB10P4ExactNormalNativeObserverSelection(t *testing.T) {
 	testB10SupplyVestingExactSelection(t, b10ConditionalLocalSchema, b10ConditionalLocalProfile)
 }

@@ -634,6 +634,8 @@ func s07RunFixture(t *testing.T, root string, input io.Reader, output io.Writer)
 			response, err = b05F1ResumeH2(&f, raw)
 		case "resume_b08_original_first_block":
 			response, err = b08ResumeOriginalFirstBlock(&f, raw)
+		case "resume_b10_p5_exact_prefix":
+			response, err = b10P5ResumeExactPrefix(&f, raw)
 		case "resume_b10_p4_exact_prefix":
 			response, err = b10P4ResumeExactPrefix(&f, raw)
 		case "resume_b10_p3_f1_exact_prefix":

@@ -2064,6 +2064,7 @@ fn representative_protected_owner_recovery() {
     } else {
         client
             .retain_swap(crate::swap_owner::Command::Refund {
+                admission: None,
                 command_id: hex::encode(&random()[..16]),
                 trade_id_hex: hex::encode(random()),
                 fee: 1,

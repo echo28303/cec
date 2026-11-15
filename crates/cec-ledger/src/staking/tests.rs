@@ -3114,3 +3114,6 @@ mod vesting_tests;
 
 #[path = "b10_p4_profile_tests.rs"]
 mod b10_p4_profile_tests;
+
+#[path = "b10_p5_profile_tests.rs"]
+mod b10_p5_profile_tests;

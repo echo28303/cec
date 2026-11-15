@@ -208,6 +208,7 @@ fn genuine_zero_fee_resolution_has_only_typed_n() {
     let prover = swap::Prover::new(swap_artifacts.clone()).unwrap();
     let funding = prover
         .fund(
+            cec_nam::operation::AdmissionPolicy::HistoricalNam2,
             &escrow,
             swaps::spend(&boot, &principal, 11, start),
             vec![swaps::spend(&boot, &funding_fee, 11, start + 1)],
@@ -285,6 +286,7 @@ fn genuine_zero_fee_resolution_has_only_typed_n() {
         .unwrap();
     let claim = prover
         .resolve(
+            cec_nam::operation::AdmissionPolicy::HistoricalNam2,
             &escrow,
             Branch::Claim,
             membership,

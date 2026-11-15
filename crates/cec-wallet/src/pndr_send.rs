@@ -676,6 +676,7 @@ impl PndrProofIntent {
                 }
                 let principal = inputs.remove(index);
                 prover.fund(
+                    admission,
                     &swap.escrow,
                     principal,
                     inputs,
@@ -685,6 +686,7 @@ impl PndrProofIntent {
                 )
             } else {
                 prover.resolve(
+                    admission,
                     &swap.escrow,
                     branch,
                     swap.plan.membership()?,
@@ -2598,6 +2600,12 @@ impl WalletV2 {
         timeout: Duration,
         trusted_now: &dyn Fn() -> Result<u64>,
     ) -> Result<cec_api::Response> {
+        // P5 appoints only the separately checked native-only owner lane. Its
+        // permit contains no provider capability; this public/protected route
+        // cannot infer one or mark disclosure during provider preparation.
+        if view.network_descriptor().dpos_b10_swap_local() {
+            return Err(WalletError::Network);
+        }
         // The actor's original parent crosses the thread boundary explicitly.
         // Its scope also bounds preparation and every nested provider guard;
         // no stage creates a new caller allowance.
@@ -3269,6 +3277,7 @@ impl WalletV2 {
         command: Id,
         trade: &crate::wallet_store::swap_owner_store::TradeData,
         branch: cec_nam::swap::Branch,
+        admission: Option<crate::WalletAdmissionPolicy>,
         fee: u64,
         preimage: Option<Id>,
     ) -> Result<(
@@ -3460,6 +3469,7 @@ impl WalletV2 {
             selection_hash: view.selection_hash(),
         };
         let mut plan = SwapPlanData {
+            admission,
             schema: "cec-swap-owner-plan-v1".into(),
             trade: trade.id,
             branch: branch as u8,
@@ -3500,6 +3510,168 @@ impl WalletV2 {
                 .map_err(|_| WalletError::Artifact)?,
         );
         Ok((draft, inputs, plan))
+    }
+
+    /// Dispatch the exact ordinary financial API request through the native
+    /// release boundary. Outbox retention is already conservative UNKNOWN;
+    /// transport errors cannot unlock, reprove or replace its candidate.
+    pub(crate) fn pndr_submit_native_swap(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        operation: &crate::wallet_store::pndr_workflow_store::WorkflowOperation,
+        trusted_now: u64,
+        submit: impl FnOnce(cec_api::Request) -> Result<cec_api::Response>,
+    ) -> Result<cec_api::Response> {
+        self.pndr_release_native_swap_admission(view, operation, trusted_now, |bytes| {
+            submit(cec_api::Request::SubmitPayment {
+                payment_b64: cec_api::encode(bytes),
+            })
+        })
+    }
+
+    /// First outward candidate release for the selected native-only route. This
+    /// stops at locally retained real ciphertexts; it never certifies a provider
+    /// publication. Every outward admission attempt passes this boundary, even
+    /// when the recipient returns NotReady or loses its reply.
+    pub(crate) fn pndr_release_native_swap_admission<T>(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        operation: &crate::wallet_store::pndr_workflow_store::WorkflowOperation,
+        trusted_now: u64,
+        emit: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> Result<T> {
+        crate::swap_owner::check_native_owner(self, view)?;
+        self.pndr_context(view)?;
+        let retained = self
+            .store
+            .pndr_workflow_operation(&operation.command)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        if retained != *operation {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let approval = retained.swap().ok_or(WalletError::Request)?;
+        let request = self
+            .store
+            .pndr_send_request(&operation.native_command)?
+            .ok_or(WalletError::Artifact)?;
+        let plan = request.swap.as_ref().ok_or(WalletError::Request)?;
+        crate::check_wallet_admission(
+            request.admission,
+            view.network_descriptor(),
+            &request.kind()?,
+        )?;
+        self.store.pndr_check_swap_workflow(&request)?;
+        if approval.admission != request.admission
+            || plan.admission != request.admission
+            || !self.pndr_owner_proof_dispatched(operation.native_command)?
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.pndr_validate_saved_creation(&request, trusted_now)?;
+        self.refresh_view(view)?;
+        let intent = self.store.intent_data(&operation.native_command)?;
+        let trade = self.store.check_swap_reservation(&intent, plan)?;
+        let (approved, _) = trade.restore(
+            &crate::swap_owner::native_context(view)?,
+            self.nam_owner()?.bytes(),
+        )?;
+        let row = self
+            .store
+            .pndr_outbox(&operation.native_command)?
+            .ok_or(WalletError::Artifact)?;
+        let checked = verify_nam(view, &row.bytes)?;
+        let candidate =
+            cec_nam::operation::Candidate::decode(&row.bytes).map_err(|_| WalletError::Crypto)?;
+        plan.check_candidate(&trade, &intent, &candidate)?;
+        if let Some(crate::WalletAdmissionPolicy::ThroughHeight(deadline)) = request.admission {
+            let permission = view
+                .staking()
+                .map_err(history)?
+                .ok_or(WalletError::Network)?
+                .admission_permission(&row.tx)
+                .map_err(|_| WalletError::History)?;
+            if permission.is_none()
+                && view
+                    .height()
+                    .checked_add(1)
+                    .ok_or(WalletError::Arithmetic)?
+                    > deadline
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        if view
+            .validate_retained_payment(&row.bytes)
+            .map_err(history)?
+            != row.tx
+        {
+            return Err(WalletError::History);
+        }
+        view.nam_registry()
+            .map_err(history)?
+            .check(&checked.candidate)
+            .map_err(|_| WalletError::Request)?;
+        if row.tx != checked.identity()
+            || view.applied(&row.tx).map_err(history)?.is_some()
+            || !view
+                .accepted_root(&checked.body().root.bytes())
+                .map_err(history)?
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        for nf in &intent.inputs {
+            if view.spend(nf).map_err(history)?.is_some()
+                || self
+                    .store
+                    .lock_data(nf)?
+                    .is_none_or(|l| l.original != row.tx)
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        match plan.branch()? {
+            cec_nam::swap::Branch::Funding => approved
+                .check_new_funding(approved.intent(), trusted_now)
+                .map_err(|_| WalletError::RecoveryGuarded)?,
+            branch => {
+                if view.spend(&trade.consumption).map_err(history)?.is_some() {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+                if branch == cec_nam::swap::Branch::Refund
+                    && view
+                        .consensus_time()
+                        .ok_or(WalletError::History)?
+                        .before_second(approved.intent().refund_after)
+                {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+            }
+        }
+        if plan.branch()? == cec_nam::swap::Branch::Claim
+            && !self
+                .store
+                .swap_admission_exposed(operation.native_command)?
+        {
+            approved
+                .check_new_reveal(approved.intent(), trusted_now)
+                .map_err(|_| WalletError::RecoveryGuarded)?;
+        }
+        self.pndr_claim_reveal_deadline(view, operation.native_command, trusted_now)?;
+        self.pndr_swap_monitor_deadline(view, operation.native_command, &|| Ok(trusted_now))?;
+        let frames = self
+            .store
+            .pndr_frames(&operation.native_command)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        if frames.len() != row.outputs.len() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        // The record is conservative and durable, and joins exact immutable
+        // approval, policy, native context, plan and outbox candidate by command.
+        if plan.branch()? == cec_nam::swap::Branch::Claim {
+            self.store
+                .mark_swap_admission_exposed(operation.native_command)?;
+        }
+        emit(&row.bytes)
     }
 
     pub(crate) fn pndr_begin_swap(
@@ -3543,6 +3715,13 @@ impl WalletV2 {
             return Err(WalletError::Request);
         }
         self.pndr_context(view)?;
+        crate::check_wallet_admission(
+            approval.admission,
+            view.network_descriptor(),
+            &cec_nam::operation::Kind::Swap {
+                statement: Vec::new(),
+            },
+        )?;
         let trade = self.store.swap_trade(&approval.trade)?;
         let actual = crate::swap_owner::native_context(view)?;
         let (retained, escrow) = trade.restore(&actual, self.nam_owner()?.bytes())?;
@@ -3598,11 +3777,12 @@ impl WalletV2 {
                     operation.native_command,
                     &trade,
                     branch,
+                    approval.admission,
                     approval.fee,
                     approval.preimage,
                 )?;
                 let request = crate::NamPaymentRequest {
-                    admission: None,
+                    admission: approval.admission,
                     network: view.context().network,
                     fee: approval.fee,
                     legs: vec![crate::NamPaymentLeg {
@@ -3642,6 +3822,8 @@ impl WalletV2 {
             || plan.branch != approval.branch
             || plan.fee != approval.fee
             || plan.preimage != approval.preimage
+            || plan.admission != approval.admission
+            || saved.admission != approval.admission
         {
             return Err(WalletError::Artifact);
         }
@@ -3686,7 +3868,7 @@ impl WalletV2 {
             context: native.context.clone(),
             artifacts: view.network_descriptor().nam_artifacts(),
             fee: plan.fee,
-            admission: None,
+            admission: saved.admission,
             genesis: view.genesis_hash(),
             signing_deadline: None,
             supply: None,

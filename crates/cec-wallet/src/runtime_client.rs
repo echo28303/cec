@@ -4502,6 +4502,7 @@ mod tests {
         #[cfg(feature = "pndr-send-candidate")]
         let action = TypedRuntimeCommand::Swap {
             operation: crate::swap_owner::Command::Refund {
+                admission: None,
                 command_id: "ab".repeat(16),
                 trade_id_hex: "11".repeat(32),
                 fee: 7,
@@ -5734,6 +5735,7 @@ mod tests {
         let client = fixture.client();
         let id = "ab".repeat(16);
         let command = Command::Claim {
+            admission: None,
             command_id: id.clone(),
             trade_id_hex: "11".repeat(32),
             fee: 7,
@@ -5946,6 +5948,7 @@ mod tests {
         let trade = "33".repeat(32);
         for operation in [
             Command::Fund {
+                admission: None,
                 command_id: "01".repeat(16),
                 approval_id_hex: "11".repeat(32),
                 claimant_root_hex: "22".repeat(32),
@@ -6008,17 +6011,20 @@ mod tests {
         let client = fixture.client();
         for command in [
             Command::Fund {
+                admission: None,
                 command_id: "01".repeat(16),
                 approval_id_hex: "11".repeat(32),
                 claimant_root_hex: "22".repeat(32),
                 fee: 1,
             },
             Command::ProtectiveClaim {
+                admission: None,
                 command_id: "03".repeat(16),
                 trade_id_hex: "33".repeat(32),
                 fee: 1,
             },
             Command::Refund {
+                admission: None,
                 command_id: "02".repeat(16),
                 trade_id_hex: "33".repeat(32),
                 fee: 1,
