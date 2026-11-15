@@ -3148,3 +3148,6 @@ mod lifetime_tests;
 
 #[path = "lifetime_feasibility_tests.rs"]
 mod lifetime_feasibility_tests;
+
+#[path = "reward_sufficiency_tests.rs"]
+mod reward_sufficiency_tests;
