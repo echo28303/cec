@@ -1,5 +1,12 @@
 # Protected owner payments
 
+The current typed DPoS preparation interface requires an explicit admission
+policy and retains the exact original owner command through encrypted plans,
+proofs and continuation. See [B10-P2 owner admission](dpos-b10-owner-admission.md)
+for the versioned plan boundary, action mapping and selected local component
+scope. Finite owner claims use its distinct P2 capability; the historical
+profiles below keep their original native grammar and protection requirements.
+
 ## S05-P6 fixed-four development profile
 
 P6 is an explicit loopback development profile. Its distinct native identity,

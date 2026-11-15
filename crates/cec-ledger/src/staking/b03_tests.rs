@@ -79,6 +79,7 @@ fn control(
     }
     let mut candidate = Candidate {
         body: Body {
+            admission: cec_nam::operation::AdmissionPolicy::HistoricalNam2,
             context: s.genesis.context().clone(),
             root: scalar(0),
             nullifiers: vec![],
@@ -290,6 +291,7 @@ fn b03_registration_financial_enrollment_append_only_historical_slots() {
         }
         let mut c = Candidate {
             body: Body {
+                admission: cec_nam::operation::AdmissionPolicy::HistoricalNam2,
                 context: s.genesis.context().clone(),
                 root: scalar(0),
                 nullifiers: vec![],

@@ -172,6 +172,7 @@ fn enroll(
 }
 fn quote() -> Quote {
     Quote {
+        admission: None,
         quote_id: "01".repeat(32),
         legs: vec![QuoteLeg {
             payment: PaymentLeg {

@@ -8544,6 +8544,7 @@ impl Run {
             )?;
             let issuer = token.issuer;
             let request = api::SupplyRequest::Burn {
+                admission: crate::WalletAdmissionPolicy::NoExpiration,
                 asset_hex: "03".repeat(32),
                 amount: 20,
                 fee: 0,
@@ -9042,6 +9043,7 @@ impl Run {
         };
         let mint = |asset_hex: String, amount| -> Check<_> {
             Ok(api::SupplyRequest::Mint {
+                admission: crate::WalletAdmissionPolicy::NoExpiration,
                 fee: 0,
                 legs: vec![api::PaymentLeg {
                     root_hex: self.card(1, false)?.0,
@@ -9053,6 +9055,7 @@ impl Run {
         };
         Ok(Some(match stage {
             0 => api::SupplyRequest::Register {
+                admission: crate::WalletAdmissionPolicy::NoExpiration,
                 fee: 0,
                 asset_hex: c,
                 precision: 0,
@@ -9060,6 +9063,7 @@ impl Run {
                 issuer_hex: key("issuer_k0")?,
             },
             1 => api::SupplyRequest::Register {
+                admission: crate::WalletAdmissionPolicy::NoExpiration,
                 fee: 0,
                 asset_hex: d,
                 precision: 0,
@@ -9070,16 +9074,19 @@ impl Run {
             3 => mint(d, 80)?,
             4 => return Ok(None),
             5 => api::SupplyRequest::Burn {
+                admission: crate::WalletAdmissionPolicy::NoExpiration,
                 asset_hex: c,
                 amount: 20,
                 fee: 7,
             },
             6 => api::SupplyRequest::Burn {
+                admission: crate::WalletAdmissionPolicy::NoExpiration,
                 asset_hex: d,
                 amount: 20,
                 fee: 0,
             },
             7 => api::SupplyRequest::Rotate {
+                admission: crate::WalletAdmissionPolicy::NoExpiration,
                 fee: 0,
                 asset_hex: c,
                 new_issuer_hex: key("issuer_k1")?,

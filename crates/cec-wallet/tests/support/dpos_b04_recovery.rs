@@ -951,6 +951,7 @@ fn b04_typed_command_data_roundtrip() {
         amount: 9,
     };
     let quote = api::Quote {
+        admission: None,
         quote_id: "33".repeat(32),
         legs: vec![api::QuoteLeg {
             payment: payment.clone(),
@@ -3103,7 +3104,7 @@ fn selected_saved_recovery_tail() {
         ))
         .unwrap();
         let data = result.response.staking.as_ref().unwrap();
-        assert_eq!(data["schema"], "cec-dpos-retained-plan-v1");
+        assert_eq!(data["schema"], "cec-dpos-retained-plan-v2");
         assert_eq!(data["freshness"], "retained");
         assert_eq!(data["audited"], true);
         assert_eq!(data["proof_started"], true);
@@ -3163,6 +3164,7 @@ fn selected_saved_recovery_tail() {
         let close = cec_wallet::dpos_owner::Command::Close {
             fee: unknown["prepared"]["fee"].as_u64().unwrap(),
             claim: unknown["exit"]["exit_claim"].as_str().unwrap().to_owned(),
+            admission: crate::WalletAdmissionPolicy::NoExpiration,
         };
         let preparation = retained_recovery_read(
             &client,

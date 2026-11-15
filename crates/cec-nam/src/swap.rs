@@ -606,6 +606,7 @@ impl Statement {
         let mut nullifiers = self.nullifiers.clone();
         nullifiers.sort_by_key(|n| n.bytes());
         Ok(Body {
+            admission: crate::operation::AdmissionPolicy::HistoricalNam2,
             context,
             root: self.root,
             nullifiers,

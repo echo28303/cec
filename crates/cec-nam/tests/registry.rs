@@ -136,6 +136,7 @@ fn sign(c: &mut Candidate, key: &SigningKey) {
 fn admission(f: &Fixture, asset: Id, policy: SupplyPolicy) -> Candidate {
     let mut c = Candidate {
         body: Body {
+            admission: cec_nam::operation::AdmissionPolicy::HistoricalNam2,
             context: f.context(),
             root: FieldBytes::from_field(Fp::from(0)),
             nullifiers: vec![],

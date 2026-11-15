@@ -21,8 +21,20 @@ import (
 )
 
 const b04ResumeRoot = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b04/financial-01/native"
+const b10P3ResumeRoot = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b10-p3/supply-vesting-01"
+const b10P3F1ResumeRoot = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b10-p3/supply-vesting-02"
+const b10P3F1ResumePurpose = "same-b10-p3-supply-vesting-02-f1-complete-prefix"
+const b10P3ResumePurpose = "same-b10-p3-supply-vesting-01-complete-prefix"
+const b10P3ResumeMaximumHeight int64 = 32
 const b04ResumePurpose = "same-b04-financial-01-complete-prefix"
 const b04SurvivingPurpose = "same-b04-financial-01-surviving-prefix"
+
+// A typed exact selection keeps the retained v1 and fresh F1 prefixes separate.
+// This is not a profile fallback or a retained-state conversion.
+type b10P3PrefixSelection struct{ root, operation, purpose, schema, profile string }
+
+var b10P3V1Prefix = b10P3PrefixSelection{b10P3ResumeRoot, "resume_b10_p3_exact_prefix", b10P3ResumePurpose, b10SupplyVestingLocalSchema, b10SupplyVestingLocalProfile}
+var b10P3F1Prefix = b10P3PrefixSelection{b10P3F1ResumeRoot, "resume_b10_p3_f1_exact_prefix", b10P3F1ResumePurpose, b10SupplyVestingF1LocalSchema, b10SupplyVestingF1LocalProfile}
 
 type b04ResumeRequest struct {
 	Op         string `json:"op"`
@@ -30,6 +42,21 @@ type b04ResumeRequest struct {
 	Height     int64  `json:"height"`
 	GenesisSHA string `json:"genesis_sha256"`
 	TipHash    string `json:"tip_block_hash_hex"`
+}
+
+// Only this exact selected root is externally dispatched. The shared reader
+// below verifies complete original duties and performs no initialization/signing.
+func b10P3ResumeExactPrefix(f *s03Fixture, raw []byte) (interface{}, error) {
+	return b10P3ResumeSelectedExactPrefix(f, raw, b10P3V1Prefix)
+}
+func b10P3F1ResumeExactPrefix(f *s03Fixture, raw []byte) (interface{}, error) {
+	return b10P3ResumeSelectedExactPrefix(f, raw, b10P3F1Prefix)
+}
+func b10P3ResumeSelectedExactPrefix(f *s03Fixture, raw []byte, selection b10P3PrefixSelection) (interface{}, error) {
+	if f.root != filepath.Join(selection.root, "public") {
+		return nil, errors.New("B10_P3_EXACT_ROOT")
+	}
+	return b04ReconcilePrefixSelection(f, raw, false, &selection)
 }
 
 func b04ResumeExactPrefix(f *s03Fixture, raw []byte) (interface{}, error) {
@@ -53,17 +80,38 @@ func b04ReconcilePrefix(f *s03Fixture, raw []byte) (interface{}, error) {
 	return b04ReconcilePrefixMode(f, raw, false)
 }
 func b04ReconcilePrefixMode(f *s03Fixture, raw []byte, surviving bool) (interface{}, error) {
+	return b04ReconcileSelectedPrefix(f, raw, surviving, false)
+}
+func b04ReconcileSelectedPrefix(f *s03Fixture, raw []byte, surviving, p3 bool) (interface{}, error) {
+	var selection *b10P3PrefixSelection
+	if p3 {
+		selection = &b10P3V1Prefix
+	}
+	return b04ReconcilePrefixSelection(f, raw, surviving, selection)
+}
+func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, selection *b10P3PrefixSelection) (interface{}, error) {
+	p3 := selection != nil
 	operation, purpose, minimumHeight := "resume_b04_exact_prefix", b04ResumePurpose, int64(1)
+	maximumHeight := int64(64)
+	if p3 {
+		if surviving {
+			return nil, errors.New("B10_P3_CROSSED_MODE")
+		}
+		operation, purpose, minimumHeight, maximumHeight = selection.operation, selection.purpose, 0, b10P3ResumeMaximumHeight
+	}
 	if surviving {
 		operation, purpose, minimumHeight = "resume_b04_surviving_prefix", b04SurvivingPurpose, 38
 	}
 	var request b04ResumeRequest
-	if f.genesis != nil || f.keys != nil || f.height != 0 || llwrDecode(raw, &request) != nil || request.Op != operation || request.Purpose != purpose || request.Height < minimumHeight || request.Height > 64 {
+	if f.genesis != nil || f.keys != nil || f.height != 0 || llwrDecode(raw, &request) != nil || request.Op != operation || request.Purpose != purpose || request.Height < minimumHeight || request.Height > maximumHeight {
 		return nil, errors.New("B04_RESUME_SHAPE")
 	}
 	component := filepath.Dir(f.root)
 	decisions, blocks := filepath.Join(component, "driver-decisions"), filepath.Join(f.root, "blocks")
 	custody := filepath.Join(component, "producer-custody")
+	if p3 {
+		custody = filepath.Join(component, "custody")
+	}
 	if surviving {
 		decisions, custody = filepath.Join(component, "surviving-driver-decisions"), filepath.Join(component, "surviving-producer-custody")
 	}
@@ -82,13 +130,21 @@ func b04ReconcilePrefixMode(f *s03Fixture, raw []byte, surviving bool) (interfac
 		return nil, errors.New("B04_GENESIS")
 	}
 	descriptor, err := readNativeDescriptorSelection(genesis)
-	if err != nil || descriptor.Schema != b04LocalSchema || descriptor.Staking.Profile != b03AuthorityContinuityProfile || s07FixtureKeyedCapability(genesis) != b03AuthorityContinuityCapability {
+	matched := descriptor.Schema == b04LocalSchema && descriptor.Staking.Profile == b03AuthorityContinuityProfile
+	if p3 {
+		matched = descriptor.Schema == selection.schema && descriptor.Staking.Profile == selection.profile
+	}
+	if err != nil || !matched || s07FixtureKeyedCapability(genesis) != b03AuthorityContinuityCapability {
 		return nil, errors.New("B04_MATCHED_PROFILE")
 	}
 	// Every entry is one complete request/response pair, except this one durable
 	// resume intent. Missing responses, extra duties and unrecognized ops refuse.
 	names, err := os.ReadDir(decisions)
-	if err != nil || len(names) < 5 || len(names)%2 != 1 || len(names) > 1025 {
+	minimumDecisions := 5
+	if p3 {
+		minimumDecisions = 3
+	}
+	if err != nil || len(names) < minimumDecisions || len(names)%2 != 1 || len(names) > 1025 {
 		return nil, errors.New("B04_DECISION_COUNT")
 	}
 	sequence := len(names) / 2
@@ -108,7 +164,7 @@ func b04ReconcilePrefixMode(f *s03Fixture, raw []byte, surviving bool) (interfac
 	if err != nil || llwrDecode(intent, &selected) != nil || selected != request {
 		return nil, errors.New("B04_RESUME_INTENT")
 	}
-	resumed := s03Fixture{root: f.root, genesis: genesis, genesisSHA: request.GenesisSHA, roster: roster, keys: make(map[string]ed25519.PrivKey, 4)}
+	resumed := s03Fixture{root: f.root, genesis: genesis, genesisSHA: request.GenesisSHA, roster: roster, keys: make(map[string]ed25519.PrivKey, 5), previousRoster: roster, previousCommit: &types.Commit{}, previousResults: types.NewResults(nil).Hash()}
 	accepted := false
 	defer func() {
 		if !accepted {
@@ -124,16 +180,30 @@ func b04ReconcilePrefixMode(f *s03Fixture, raw []byte, surviving bool) (interfac
 		if err := b04SurvivingInit(&resumed, component, decisions, initRaw, sequence); err != nil {
 			return nil, err
 		}
+	} else if p3 {
+		if err := b10P3OriginalInit(&resumed, component, initRaw); err != nil {
+			return nil, err
+		}
 	} else if err := b04OriginalInit(&resumed, component, initRaw); err != nil {
 		return nil, err
 	}
 	initResponse, err := b05F1Read(filepath.Join(decisions, "0000-response.json"))
 	var initialized struct {
-		Op      string          `json:"op"`
-		Genesis string          `json:"genesis_sha256"`
-		Params  json.RawMessage `json:"native_evidence_params"`
+		Op        string          `json:"op"`
+		Genesis   string          `json:"genesis_sha256"`
+		Params    json.RawMessage `json:"native_evidence_params"`
+		Successor string          `json:"successor_public_key_hex,omitempty"`
 	}
 	if err != nil || llwrDecode(initResponse, &initialized) != nil || initialized.Op != "init" || initialized.Genesis != request.GenesisSHA {
+		return nil, errors.New("B04_INIT_RESPONSE")
+	}
+	if p3 {
+		var params s07EvidenceParams
+		successor := resumed.keys[string(b10P3SuccessorAddress(resumed.keys, genesis))]
+		if json.Unmarshal(initialized.Params, &params) != nil || !reflect.DeepEqual(params, s07NativeEvidenceParams(&resumed)) || successor == nil || initialized.Successor != hex.EncodeToString(successor.PubKey().Bytes()) {
+			return nil, errors.New("B10_P3_INIT_RESPONSE")
+		}
+	} else if initialized.Successor != "" {
 		return nil, errors.New("B04_INIT_RESPONSE")
 	}
 	for seq := 1; seq < sequence; seq++ {
@@ -156,7 +226,7 @@ func b04ReconcilePrefixMode(f *s03Fixture, raw []byte, surviving bool) (interfac
 			if err := b04OriginalBlockSelected(&resumed, original, response, !surviving); err != nil {
 				return nil, err
 			}
-		case "resume_b04_exact_prefix", "resume_b04_surviving_prefix":
+		case "resume_b04_exact_prefix", "resume_b04_surviving_prefix", "resume_b10_p3_exact_prefix", "resume_b10_p3_f1_exact_prefix":
 			var prior b04ResumeRequest
 			var result struct {
 				Op         string `json:"op"`
@@ -165,7 +235,7 @@ func b04ReconcilePrefixMode(f *s03Fixture, raw []byte, surviving bool) (interfac
 				Tip        string `json:"block_hash_hex"`
 				Signatures *int   `json:"new_signatures"`
 			}
-			if llwrDecode(original, &prior) != nil || (prior.Op != "resume_b04_exact_prefix" || prior.Purpose != b04ResumePurpose) && (!surviving || prior.Op != "resume_b04_surviving_prefix" || prior.Purpose != b04SurvivingPurpose || prior.Height < 38) || prior.Height != resumed.height || prior.GenesisSHA != request.GenesisSHA || prior.TipHash != hex.EncodeToString(resumed.previousID.Hash) || llwrDecode(response, &result) != nil || result.Op != prior.Op || result.Height != prior.Height || result.Genesis != prior.GenesisSHA || result.Tip != prior.TipHash || result.Signatures == nil || *result.Signatures != 0 {
+			if llwrDecode(original, &prior) != nil || !b04PriorResumeSelected(prior, surviving, selection) || prior.Height != resumed.height || prior.GenesisSHA != request.GenesisSHA || prior.TipHash != hex.EncodeToString(resumed.previousID.Hash) || llwrDecode(response, &result) != nil || result.Op != prior.Op || result.Height != prior.Height || result.Genesis != prior.GenesisSHA || result.Tip != prior.TipHash || result.Signatures == nil || *result.Signatures != 0 {
 				return nil, errors.New("B04_PRIOR_RESUME")
 			}
 		default:
@@ -175,12 +245,24 @@ func b04ReconcilePrefixMode(f *s03Fixture, raw []byte, surviving bool) (interfac
 	if resumed.height != request.Height || hex.EncodeToString(resumed.previousID.Hash) != request.TipHash {
 		return nil, errors.New("B04_SIGNED_TIP")
 	}
-	if err := b04HistoryInventory(f.root, request.Height); err != nil {
-		return nil, err
-	}
 	history := newEvidenceHistory(true)
-	if err := runFromSelectedHistory(genesisPath, request.GenesisSHA, blocks, request.Height, nil, io.Discard, false, b03AuthorityContinuityCapability, history); err != nil {
-		return nil, fmt.Errorf("B04_SIGNED_PREFIX: %w", err)
+	if p3 && request.Height == 0 {
+		// Init writes no blocks, rosters or manifests. Any such H0 row is an
+		// unresolved original duty, never authority to discard signing history.
+		names, err := os.ReadDir(blocks)
+		if err != nil || len(names) != 0 || request.TipHash != "" {
+			return nil, errors.New("B10_P3_H0_HISTORY")
+		}
+		if err := b10P3PublicInventory(f.root); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := b04HistoryInventory(f.root, request.Height); err != nil {
+			return nil, err
+		}
+		if err := runFromSelectedHistory(genesisPath, request.GenesisSHA, blocks, request.Height, nil, io.Discard, false, b03AuthorityContinuityCapability, history); err != nil {
+			return nil, fmt.Errorf("B04_SIGNED_PREFIX: %w", err)
+		}
 	}
 	if surviving {
 		// A successor re-signs the selected tip's LastCommit. Both the tip
@@ -199,6 +281,46 @@ func b04ReconcilePrefixMode(f *s03Fixture, raw []byte, surviving bool) (interfac
 	*f = resumed
 	accepted = true
 	return map[string]interface{}{"op": request.Op, "height": request.Height, "genesis_sha256": request.GenesisSHA, "block_hash_hex": request.TipHash, "new_signatures": 0}, nil
+}
+
+func b04PriorResumeSelected(prior b04ResumeRequest, surviving bool, selection *b10P3PrefixSelection) bool {
+	if selection != nil {
+		return prior.Op == selection.operation && prior.Purpose == selection.purpose && prior.Height >= 0 && prior.Height <= b10P3ResumeMaximumHeight
+	}
+	return prior.Op == "resume_b04_exact_prefix" && prior.Purpose == b04ResumePurpose || surviving && prior.Op == "resume_b04_surviving_prefix" && prior.Purpose == b04SurvivingPurpose && prior.Height >= 38
+}
+
+func b10P3PublicInventory(root string) error {
+	names, err := os.ReadDir(root)
+	if err != nil || len(names) != 3 {
+		return errors.New("B10_P3_PUBLIC_INVENTORY")
+	}
+	for _, name := range names {
+		if name.Name() != "engine-genesis.json" && name.Name() != "native-roster.json" && name.Name() != "blocks" {
+			return errors.New("B10_P3_UNRECONCILED_PUBLIC_DUTY")
+		}
+	}
+	if _, err := b04ReadPublic(filepath.Join(root, "native-roster.json")); err != nil {
+		return err
+	}
+	return nil
+}
+
+// Return only the unique original successor's address. The init decoder below
+// guarantees four genesis keys plus this fifth retained key, never a fresh seed.
+func b10P3SuccessorAddress(keys map[string]ed25519.PrivKey, genesis *types.GenesisDoc) []byte {
+	for address := range keys {
+		original := false
+		for _, member := range genesis.Validators {
+			if bytes.Equal([]byte(address), member.Address) {
+				original = true
+			}
+		}
+		if !original {
+			return []byte(address)
+		}
+	}
+	return nil
 }
 
 func b04ReadPublic(path string) ([]byte, error) {
@@ -344,6 +466,164 @@ func b04SurvivingInit(f *s03Fixture, component, decisions string, raw []byte, se
 			return errors.New("B04_SURVIVING_SEED_BINDING")
 		}
 		f.keys[string(key.PubKey().Address())] = key
+	}
+	return nil
+}
+
+// This is a reader for the P3 producer's exact original init and custody. It
+// never invokes init or creates keys/custody/decisions. Reconstructing the same
+// private key objects requires the retained seed bytes and complete duties.
+func b10P3OriginalInit(f *s03Fixture, component string, raw []byte) error {
+	var fields map[string]json.RawMessage
+	if llwrDecode(raw, &fields) != nil {
+		return errors.New("B10_P3_ORIGINAL_INIT")
+	}
+	var successor string
+	if json.Unmarshal(fields["successor_seed_hex"], &successor) != nil {
+		return errors.New("B10_P3_ORIGINAL_SUCCESSOR")
+	}
+	delete(fields, "successor_seed_hex")
+	stripped, err := json.Marshal(fields)
+	if err != nil {
+		return err
+	}
+	defer clear(stripped)
+	var init s03InitRequest
+	if llwrDecode(stripped, &init) != nil || init.Op != "init" || len(init.Validators) != 4 || init.ChainID != f.genesis.ChainID || init.InitialSeconds != nil || init.InitialNanos != 0 {
+		return errors.New("B10_P3_ORIGINAL_INIT")
+	}
+	defer func() {
+		for i := range init.Validators {
+			init.Validators[i].SeedHex = ""
+		}
+	}()
+	app, err := hex.DecodeString(init.AppStateHex)
+	initial, hashErr := llwrHash(init.AppHashHex)
+	params := types.DefaultConsensusParams()
+	params.Block.MaxBytes = 32 * 1024 * 1024
+	params.ABCI.VoteExtensionsEnableHeight = 0
+	if err != nil || hashErr != nil || !bytes.Equal(app, f.genesis.AppState) || !bytes.Equal(initial, f.genesis.AppHash) || !f.genesis.GenesisTime.Equal(time.Unix(100, 123).UTC()) || !reflect.DeepEqual(params, f.genesis.ConsensusParams) || f.genesis.InitialHeight != 1 {
+		return errors.New("B10_P3_ORIGINAL_GENESIS")
+	}
+	custody := filepath.Join(component, "custody")
+	expected := map[string]bool{"finalizer.seed": true, "issuer.seed": true, "rotated.seed": true, "asset.id": true, "noexp-asset.id": true, "expired-asset.id": true, "unused-successor.seed": true, "owner.seed": true, "network.id": true}
+	for i := 0; i < 4; i++ {
+		expected[fmt.Sprintf("native-%d.seed", i)] = true
+		expected[fmt.Sprintf("operator-%d.seed", i)] = true
+	}
+	names, err := os.ReadDir(custody)
+	if err != nil || len(names) != len(expected) {
+		return errors.New("B10_P3_CUSTODY_COUNT")
+	}
+	for _, name := range names {
+		path := filepath.Join(custody, name.Name())
+		info, err := os.Lstat(path)
+		if !expected[name.Name()] || err != nil || b05F1Private(path, false) != nil || info.Size() != 32 {
+			return errors.New("B10_P3_CUSTODY_RECORD")
+		}
+	}
+	restore := func(seedHex, name string, power int64, original bool) error {
+		seed, err := llwrHex(seedHex, 32)
+		if err != nil || len(seed) != 32 {
+			clear(seed)
+			return errors.New("B10_P3_ORIGINAL_KEY")
+		}
+		saved, readErr := b05F1Read(filepath.Join(custody, name))
+		matches := readErr == nil && bytes.Equal(saved, seed)
+		key := ed25519.PrivKey(stded.NewKeyFromSeed(seed))
+		clear(seed)
+		clear(saved)
+		bound := false
+		for _, member := range f.genesis.Validators {
+			if bytes.Equal(member.PubKey.Bytes(), key.PubKey().Bytes()) && member.Power == power {
+				bound = true
+			}
+		}
+		address := string(key.PubKey().Address())
+		if !matches || original != bound || f.keys[address] != nil {
+			clear(key)
+			return errors.New("B10_P3_RETAINED_CUSTODY")
+		}
+		f.keys[address] = key
+		return nil
+	}
+	for i, v := range init.Validators {
+		if err := restore(v.SeedHex, fmt.Sprintf("native-%d.seed", i), v.Power, true); err != nil {
+			return err
+		}
+	}
+	if err := restore(successor, "unused-successor.seed", 0, false); err != nil {
+		return err
+	}
+	successor = ""
+	return b10P3GenesisDuties(component, f)
+}
+
+func b10P3GenesisDuties(component string, f *s03Fixture) error {
+	directory := filepath.Join(component, "genesis-signing")
+	if b05F1Private(directory, true) != nil {
+		return errors.New("B10_P3_GENESIS_DUTIES")
+	}
+	expected := map[string]bool{}
+	for _, purpose := range []string{"owner-proof-2", "genesis-finalizer"} {
+		for _, phase := range []string{"request", "response"} {
+			expected[purpose+"."+phase] = true
+		}
+	}
+	for i := 0; i < 4; i++ {
+		expected[fmt.Sprintf("transport-key-%d.request", i)] = true
+		for _, purpose := range []string{"operator-admin", "consensus-pop"} {
+			for _, phase := range []string{"request", "response"} {
+				expected[fmt.Sprintf("%s-%d.%s", purpose, i, phase)] = true
+			}
+		}
+	}
+	names, err := os.ReadDir(directory)
+	if err != nil || len(names) != len(expected) {
+		return errors.New("B10_P3_GENESIS_DUTY_COUNT")
+	}
+	for _, name := range names {
+		path := filepath.Join(directory, name.Name())
+		info, err := os.Lstat(path)
+		if !expected[name.Name()] || err != nil || b05F1Private(path, false) != nil || info.Size() == 0 {
+			return errors.New("B10_P3_GENESIS_DUTY_RECORD")
+		}
+	}
+	// These four are earlier actual native-key signing duties. Authenticate the
+	// exact request/response join under the same restored originals before use.
+	for i := 0; i < 4; i++ {
+		type duty struct {
+			Public    string  `json:"public"`
+			Message   string  `json:"message"`
+			Signature *string `json:"signature"`
+		}
+		requestRaw, err := b05F1Read(filepath.Join(directory, fmt.Sprintf("consensus-pop-%d.request", i)))
+		if err != nil {
+			return err
+		}
+		responseRaw, err := b05F1Read(filepath.Join(directory, fmt.Sprintf("consensus-pop-%d.response", i)))
+		if err != nil {
+			clear(requestRaw)
+			return err
+		}
+		var request, response duty
+		decodeErr := llwrDecode(requestRaw, &request)
+		responseErr := llwrDecode(responseRaw, &response)
+		clear(requestRaw)
+		clear(responseRaw)
+		if decodeErr != nil || responseErr != nil || request.Signature != nil || response.Signature == nil || request.Public != response.Public || request.Message != response.Message {
+			return errors.New("B10_P3_GENESIS_NATIVE_DUTY")
+		}
+		public, err := llwrHex(request.Public, 32)
+		message, messageErr := llwrHex(request.Message, 32)
+		signature, signatureErr := llwrHex(*response.Signature, 64)
+		if err != nil || messageErr != nil || signatureErr != nil || len(public) != 32 || len(message) != 32 || len(signature) != 64 {
+			return errors.New("B10_P3_GENESIS_NATIVE_SIGNATURE")
+		}
+		key := f.keys[string(ed25519.PubKey(public).Address())]
+		if key == nil || !key.PubKey().VerifySignature(message, signature) {
+			return errors.New("B10_P3_GENESIS_NATIVE_SIGNATURE")
+		}
 	}
 	return nil
 }
@@ -930,4 +1210,185 @@ func TestB04ResumeCompletePrefixAndRefusals(t *testing.T) {
 		}
 	})
 
+}
+
+// Fresh temporary P3 component keys and signed-format history only. The restore
+// operation itself never signs or changes any retained bytes, including at H0.
+func TestB10P3ResumeH0AndCompletePrefix(t *testing.T) {
+	testB10P3ResumeH0AndCompletePrefix(t, b10P3V1Prefix)
+}
+func TestB10P3F1ResumeH0AndCompletePrefix(t *testing.T) {
+	testB10P3ResumeH0AndCompletePrefix(t, b10P3F1Prefix)
+}
+func testB10P3ResumeH0AndCompletePrefix(t *testing.T, selection b10P3PrefixSelection) {
+	component := t.TempDir()
+	public, decisions, custody, genesisDuties := filepath.Join(component, "public"), filepath.Join(component, "driver-decisions"), filepath.Join(component, "custody"), filepath.Join(component, "genesis-signing")
+	for _, directory := range []string{public, decisions, custody, genesisDuties} {
+		if err := os.Mkdir(directory, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write := func(path string, value interface{}) []byte {
+		t.Helper()
+		raw, err := json.Marshal(value)
+		if err != nil || os.WriteFile(path, raw, 0600) != nil {
+			t.Fatal("test write", err)
+		}
+		return raw
+	}
+	request := map[string]interface{}{"op": "init", "chain_id": "cec-b10-p3-resume-component", "app_hash_hex": hex.EncodeToString(bytes.Repeat([]byte{1}, 32))}
+	var validators []map[string]interface{}
+	var roster []map[string]string
+	for i := 0; i < 5; i++ {
+		_, key, err := stded.GenerateKey(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		name := "unused-successor.seed"
+		if i < 4 {
+			name = fmt.Sprintf("native-%d.seed", i)
+			validators = append(validators, map[string]interface{}{"seed_hex": hex.EncodeToString(key.Seed()), "power": int64(10)})
+			roster = append(roster, map[string]string{"comet_public_key_hex": hex.EncodeToString(key.Public().(stded.PublicKey))})
+			message := bytes.Repeat([]byte{byte(i + 1)}, 32)
+			write(filepath.Join(genesisDuties, fmt.Sprintf("consensus-pop-%d.request", i)), map[string]interface{}{"public": hex.EncodeToString(key.Public().(stded.PublicKey)), "message": hex.EncodeToString(message), "signature": nil})
+			write(filepath.Join(genesisDuties, fmt.Sprintf("consensus-pop-%d.response", i)), map[string]interface{}{"public": hex.EncodeToString(key.Public().(stded.PublicKey)), "message": hex.EncodeToString(message), "signature": hex.EncodeToString(stded.Sign(key, message))})
+		} else {
+			request["successor_seed_hex"] = hex.EncodeToString(key.Seed())
+		}
+		if os.WriteFile(filepath.Join(custody, name), key.Seed(), 0600) != nil {
+			t.Fatal("custody")
+		}
+		clear(key)
+	}
+	request["validators"] = validators
+	otherCustody := []string{"finalizer.seed", "issuer.seed", "rotated.seed", "asset.id", "noexp-asset.id", "expired-asset.id", "owner.seed", "network.id"}
+	for i := 0; i < 4; i++ {
+		otherCustody = append(otherCustody, fmt.Sprintf("operator-%d.seed", i))
+	}
+	for _, name := range otherCustody {
+		if os.WriteFile(filepath.Join(custody, name), bytes.Repeat([]byte{9}, 32), 0600) != nil {
+			t.Fatal("other custody")
+		}
+	}
+	var otherDuties []string
+	for _, purpose := range []string{"owner-proof-2", "genesis-finalizer"} {
+		for _, phase := range []string{"request", "response"} {
+			otherDuties = append(otherDuties, purpose+"."+phase)
+		}
+	}
+	for i := 0; i < 4; i++ {
+		otherDuties = append(otherDuties, fmt.Sprintf("transport-key-%d.request", i))
+		for _, phase := range []string{"request", "response"} {
+			otherDuties = append(otherDuties, fmt.Sprintf("operator-admin-%d.%s", i, phase))
+		}
+	}
+	for _, name := range otherDuties {
+		if os.WriteFile(filepath.Join(genesisDuties, name), []byte("other original genesis duty\n"), 0600) != nil {
+			t.Fatal("other genesis duty")
+		}
+	}
+	descriptor, _ := json.Marshal(map[string]interface{}{"schema_version": selection.schema, "roster": roster, "staking": map[string]string{"local_profile_hex": selection.profile}})
+	app, _ := json.Marshal(map[string]string{"schema_version": "cec-engine-app-state-nam-v1", "network_descriptor_hex": hex.EncodeToString(descriptor)})
+	request["app_state_hex"] = hex.EncodeToString(app)
+	producer := s03Fixture{root: public}
+	t.Cleanup(producer.clearKeys)
+	initRaw := write(filepath.Join(decisions, "0000-request.json"), request)
+	initialized, err := s08FixtureInit(&producer, initRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initialized.(map[string]interface{})["native_evidence_params"] = s07NativeEvidenceParams(&producer)
+	write(filepath.Join(decisions, "0000-response.json"), initialized)
+	snapshot := func() map[string]string {
+		out := map[string]string{}
+		if err := filepath.WalkDir(component, func(path string, entry os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if !entry.IsDir() {
+				raw, err := os.ReadFile(path)
+				if err != nil {
+					return err
+				}
+				out[path] = digest(raw)
+				clear(raw)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	sequence := 1
+	resumeRequest := func(height int64, tip string) []byte {
+		return write(filepath.Join(decisions, fmt.Sprintf("%04d-request.json", sequence)), b04ResumeRequest{Op: selection.operation, Purpose: selection.purpose, Height: height, GenesisSHA: producer.genesisSHA, TipHash: tip})
+	}
+	restore := func(raw []byte) s03Fixture {
+		t.Helper()
+		before := snapshot()
+		restored := s03Fixture{root: public}
+		result, err := b04ReconcilePrefixSelection(&restored, raw, false, &selection)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.(map[string]interface{})["new_signatures"] != 0 || !reflect.DeepEqual(before, snapshot()) {
+			t.Fatal("restore signed or changed retained bytes")
+		}
+		write(filepath.Join(decisions, fmt.Sprintf("%04d-response.json", sequence)), result)
+		sequence++
+		return restored
+	}
+	// Repeat H0 restoration proves that an original zero-height resume remains
+	// ordinary retained history, without manufacturing a block or roster export.
+	h0 := restore(resumeRequest(0, ""))
+	defer h0.clearKeys()
+	h0Again := restore(resumeRequest(0, ""))
+	defer h0Again.clearKeys()
+	if h0.height != 0 || len(h0.keys) != 5 || !h0.previousID.IsZero() || len(h0Again.keys) != 5 {
+		t.Fatal("H0 restored a new identity or signing position")
+	}
+	if _, err := b10P3ResumeSelectedExactPrefix(&s03Fixture{root: public}, []byte(`{"op":"resume_b10_p3_exact_prefix"}`), selection); err == nil {
+		t.Fatal("foreign P3 root admitted")
+	}
+	for height := int64(1); height <= 2; height++ {
+		seconds := int64(100) + (height-1)*12
+		rows := evidenceSetWire(h0Again.roster)
+		raw := write(filepath.Join(decisions, fmt.Sprintf("%04d-request.json", sequence)), s07BlockRequest{Op: "block", Height: height, Header: request["app_hash_hex"].(string), Evidence: "none", Seconds: &seconds, Nanos: 123, PreviousKeyed: rows, CurrentKeyed: rows, NextKeyed: rows})
+		response, err := s07Block(&h0Again, raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(filepath.Join(decisions, fmt.Sprintf("%04d-response.json", sequence)), response)
+		sequence++
+	}
+	raw := resumeRequest(2, hex.EncodeToString(h0Again.previousID.Hash))
+	before := snapshot()
+	restored := s03Fixture{root: public}
+	result, err := b04ReconcilePrefixSelection(&restored, raw, false, &selection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restored.clearKeys()
+	if restored.height != 2 || !restored.previousID.Equals(h0Again.previousID) || result.(map[string]interface{})["new_signatures"] != 0 || !reflect.DeepEqual(before, snapshot()) {
+		t.Fatal("signed prefix restore changed state")
+	}
+	for _, path := range []string{filepath.Join(decisions, "0000-response.json"), filepath.Join(custody, "native-1.seed"), filepath.Join(genesisDuties, "consensus-pop-1.response")} {
+		saved, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if os.Remove(path) != nil {
+			t.Fatal("remove refusal fixture")
+		}
+		refused := s03Fixture{root: public}
+		before := snapshot()
+		_, err = b04ReconcilePrefixSelection(&refused, raw, false, &selection)
+		if err == nil || refused.genesis != nil || refused.keys != nil || !reflect.DeepEqual(before, snapshot()) {
+			t.Fatal("incomplete original duty accepted")
+		}
+		if os.WriteFile(path, saved, 0600) != nil {
+			t.Fatal("restore refusal fixture")
+		}
+		clear(saved)
+	}
 }

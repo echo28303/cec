@@ -1138,6 +1138,7 @@ mod nam_inclusion_tests {
                 nullifiers: vec![FieldBytes::new([3; 32]).unwrap()],
                 outputs: vec![cm],
                 fee: 0,
+                admission: cec_nam::operation::AdmissionPolicy::HistoricalNam2,
                 kind: Kind::Transfer,
             },
             proof: vec![1],

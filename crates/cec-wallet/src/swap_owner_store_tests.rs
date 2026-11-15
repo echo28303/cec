@@ -483,6 +483,7 @@ fn request_with_contact(
         recovery_locator: recipient.locator(),
     };
     let r = pndr_send_store::SendRequestData {
+        admission: None,
         command: intent.id,
         local_command: [2; 16],
         legs: vec![pndr_send_store::SendLegData {
@@ -540,6 +541,7 @@ fn confirm_request(store: &mut WalletStore, r: &pndr_send_store::SendRequestData
     )
     .unwrap();
     let mut quote = Quote {
+        admission: None,
         quote_id: String::new(),
         legs: vec![QuoteLeg {
             payment: PaymentLeg {

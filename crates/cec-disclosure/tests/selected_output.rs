@@ -34,6 +34,7 @@ fn fixture() -> (SelectedOutputDisclosureV1, Candidate) {
     other.rho = field(44);
     let candidate = Candidate {
         body: Body {
+            admission: cec_nam::operation::AdmissionPolicy::HistoricalNam2,
             context: context.clone(),
             root: field(19),
             nullifiers: vec![field(23)],

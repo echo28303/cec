@@ -421,6 +421,7 @@ impl Sender {
         let started = Instant::now();
         let amount = input.opening().unwrap().amount.checked_sub(fee).unwrap();
         let request = NamPaymentRequest {
+            admission: None,
             network: core.initial.context().network,
             legs: vec![NamPaymentLeg {
                 asset: NATIVE,

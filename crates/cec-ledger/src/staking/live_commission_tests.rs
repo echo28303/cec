@@ -165,6 +165,7 @@ fn b02_f1_common_state_history_refusals_and_identity_seam() {
     };
     let mut candidate = Candidate {
         body: Body {
+            admission: cec_nam::operation::AdmissionPolicy::HistoricalNam2,
             context: genesis.context().clone(),
             root: FieldBytes::new([0; 32]).unwrap(),
             nullifiers: vec![],

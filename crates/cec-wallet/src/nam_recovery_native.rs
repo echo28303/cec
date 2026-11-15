@@ -640,6 +640,7 @@ impl Run {
             "i" => Ok((
                 0,
                 Some(api::SupplyRequest::Mint {
+                    admission: crate::WalletAdmissionPolicy::NoExpiration,
                     asset_hex: b.clone(),
                     legs: vec![leg(self.card(1, false)?.0, b, 80)],
                     fee: 0,

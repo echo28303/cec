@@ -396,6 +396,8 @@ impl State {
         // commission-credit fallback is outside its prospective action permit.
         if self.config.native_financial()
             && !self.config.native_commission_shares()
+            && !self.config.admission_deadlines_p2()
+            && !self.config.admission_deadlines_p3()
             && s.action == Action::Adopt
         {
             self.entitlement(s.entitlement)?;

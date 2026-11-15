@@ -355,6 +355,7 @@ fn merge_two_private_inputs_memberships_and_self_payout_constraints() {
     assert!(duplicate.encode().is_err());
     let statement = &witness.statement;
     let body = Body {
+        admission: crate::operation::AdmissionPolicy::HistoricalNam2,
         context,
         root: statement.native_root,
         nullifiers: statement.nullifiers.clone(),

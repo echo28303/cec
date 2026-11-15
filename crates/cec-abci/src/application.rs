@@ -526,7 +526,9 @@ impl CecApplication {
         {
             return Err(cec_store::StoreError::Configuration);
         }
-        let operational_projection = if genesis.ledger().descriptor().dpos_operational_native() {
+        let operational_projection = if genesis.ledger().descriptor().dpos_operational_native()
+            && !genesis.ledger().descriptor().admission_deadlines_enabled()
+        {
             let source = native_source
                 .as_ref()
                 .filter(|source| {
@@ -567,7 +569,11 @@ impl CecApplication {
                 && profile != cec_core::pndr_s28_capacity::DposP7Local::identity()
                 && profile != cec_core::pndr_s28_capacity::DposP9Local::identity()
                 && profile != cec_core::pndr_s28_capacity::DposP10Local::identity()
-                && profile != cec_core::pndr_s28_capacity::DposP11Local::identity())
+                && profile != cec_core::pndr_s28_capacity::DposP11Local::identity()
+                && profile != cec_core::pndr_dpos_b10_binding::profile()
+                && profile != cec_core::pndr_dpos_b10_p2_binding::profile()
+                && profile != cec_core::pndr_dpos_b10_p3_binding::profile()
+                && profile != cec_core::pndr_dpos_b10_p3_f1_binding::profile())
                 && !s07_evidence_only
                 && operational_projection.is_none()
                 || native_source.is_none()
@@ -675,7 +681,9 @@ impl CecApplication {
                     .all(|tx| operational_entry::framed_control(tx, lifecycle));
         }
         txs.is_empty()
-            || (!ledger.descriptor().dpos_reward_only() && !ledger.descriptor().dpos_s07_core())
+            || (!ledger.descriptor().dpos_reward_only()
+                && (!ledger.descriptor().dpos_s07_core()
+                    || ledger.descriptor().admission_deadlines_enabled()))
     }
 
     fn rotation_conflicts_with_proposed_evidence(
@@ -741,8 +749,9 @@ impl Application for CecApplication {
             };
         }
         crate::callback_metrics::state_recheck();
-        if snapshot.descriptor().dpos_native_lifecycle()
-            || snapshot.descriptor().dpos_authority_continuity()
+        if self.operational_projection.is_some()
+            && (snapshot.descriptor().dpos_native_lifecycle()
+                || snapshot.descriptor().dpos_authority_continuity())
         {
             let Some(height) = snapshot.height().checked_add(1) else {
                 return ResponseCheckTx {
@@ -884,12 +893,14 @@ impl Application for CecApplication {
             return ResponsePrepareProposal { txs: selected };
         }
         let crypto = self.crypto.clone();
-        let mut offered =
-            if snapshot.descriptor().dpos_reward_only() || snapshot.descriptor().dpos_s07_core() {
-                Vec::new()
-            } else {
-                request.txs
-            };
+        let mut offered = if snapshot.descriptor().dpos_reward_only()
+            || (snapshot.descriptor().dpos_s07_core()
+                && !snapshot.descriptor().admission_deadlines_enabled())
+        {
+            Vec::new()
+        } else {
+            request.txs
+        };
         offered.truncate(limits.max_checkpoint_transactions.saturating_mul(4));
         let raw = offered
             .into_iter()
@@ -1066,6 +1077,14 @@ impl Application for CecApplication {
             );
         }
         let indices = selected.iter().map(|entry| entry.2).collect::<Vec<_>>();
+        if snapshot.descriptor().admission_deadlines_enabled() {
+            return ResponsePrepareProposal {
+                txs: require(checked.validate_continuity_selected(&indices))
+                    .into_iter()
+                    .map(Into::into)
+                    .collect(),
+            };
+        }
         // Copy only the selected response bytes; trust remains inside the batch.
         let selected = selected
             .into_iter()
@@ -1115,7 +1134,10 @@ impl Application for CecApplication {
                         status: response_process_proposal::ProposalStatus::Reject as i32,
                     };
                 };
-                if self.operational_projection.is_some() && !request.txs.is_empty() {
+                if (self.operational_projection.is_some()
+                    || snapshot.descriptor().admission_deadlines_enabled())
+                    && !request.txs.is_empty()
+                {
                     let entries = request.txs.iter().map(|tx| tx.to_vec()).collect::<Vec<_>>();
                     let result = snapshot.validate_operational_native_controls(
                         &self.crypto,

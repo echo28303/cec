@@ -3936,7 +3936,7 @@ impl PndrOwnerBackend {
                     {
                         if value["audited"] == true
                             && (value["retained"] == true
-                                || (value["schema"] == "cec-dpos-retained-plan-v1"
+                                || (value["schema"] == "cec-dpos-retained-plan-v2"
                                     && value["freshness"] == "retained"))
                         {
                             if let Some(plan) =
@@ -7361,6 +7361,7 @@ fn receiving_actor_refuses_original_continuation_and_financial_commands() {
             operation: Command::Supply {
                 command_id: "11".repeat(16),
                 request: api::SupplyRequest::Burn {
+                    admission: crate::WalletAdmissionPolicy::NoExpiration,
                     asset_hex: "11".repeat(32),
                     amount: 1,
                     fee: 1,
@@ -9806,6 +9807,7 @@ mod recovered_payment_scope_tests {
     #[test]
     fn recovered_contact_scope_refuses_valid_request_linked_and_reserved_payments() {
         let mut quote = api::Quote {
+            admission: None,
             quote_id: hex::encode([8; 32]),
             legs: vec![api::QuoteLeg {
                 payment: api::PaymentLeg {

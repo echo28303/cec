@@ -162,6 +162,7 @@ pub(crate) struct PndrProofIntent {
     context: cec_nam::operation::Context,
     artifacts: std::sync::Arc<cec_nam::proof::Artifacts>,
     fee: u64,
+    admission: Option<crate::WalletAdmissionPolicy>,
     genesis: Id,
     signing_deadline: Option<std::time::Instant>,
     supply: Option<crate::pndr_api::SupplyApproval>,
@@ -589,6 +590,7 @@ impl PndrProofIntent {
             context: view.network_descriptor().nam_context().clone(),
             artifacts: view.network_descriptor().nam_artifacts(),
             fee: saved.fee,
+            admission: saved.admission,
             genesis: view.genesis_hash(),
             signing_deadline: None,
             supply: saved.supply.clone(),
@@ -643,14 +645,13 @@ impl PndrProofIntent {
             return Err(WalletError::RecoveryGuarded);
         }
         let fee = self.fee;
-        if self
-            .supply
+        let admission = crate::wallet_admission(self.admission);
+        if self.supply.as_ref().is_some_and(|a| {
+            !a.valid() || a.request.fee() != fee || a.delivery.admission != self.admission
+        }) || self
+            .contribution
             .as_ref()
-            .is_some_and(|a| !a.valid() || a.request.fee() != fee)
-            || self
-                .contribution
-                .as_ref()
-                .is_some_and(|a| !a.valid() || a.request.fee != fee)
+            .is_some_and(|a| !a.valid() || a.request.fee != fee)
             || (self.supply.is_some() && self.contribution.is_some())
         {
             return Err(WalletError::Request);
@@ -707,7 +708,7 @@ impl PndrProofIntent {
             let prover = cec_nam::proof::Prover::new(self.artifacts.clone())
                 .map_err(|_| WalletError::Crypto)?;
             let mut candidate = prover
-                .funded(
+                .funded_with_admission(
                     &self.context,
                     kind,
                     self.inputs,
@@ -715,6 +716,7 @@ impl PndrProofIntent {
                     fee,
                     cec_nam::note::FieldBytes::new(self.request.anchor)
                         .map_err(|_| WalletError::History)?,
+                    admission,
                 )
                 .map_err(|_| WalletError::Crypto)?;
             if self
@@ -744,7 +746,7 @@ impl PndrProofIntent {
             let prover = cec_nam::proof::Prover::new(self.artifacts.clone())
                 .map_err(|_| WalletError::Crypto)?;
             prover
-                .build(
+                .build_with_admission(
                     &self.context,
                     match &self.contribution {
                         Some(approval) => match approval.request.kind()? {
@@ -758,6 +760,7 @@ impl PndrProofIntent {
                     self.inputs,
                     &openings,
                     fee,
+                    admission,
                 )
                 .map_err(|_| WalletError::Crypto)?
         };
@@ -1162,6 +1165,7 @@ impl WalletV2 {
         memo: &[u8],
     ) -> SendRequestData {
         SendRequestData {
+            admission: request.admission,
             swap: None,
             command,
             local_command,
@@ -1241,6 +1245,7 @@ impl WalletV2 {
                 .try_fill_bytes(&mut command)
                 .map_err(|_| WalletError::Entropy)?;
             let funding = crate::NamPaymentRequest {
+                admission: None,
                 network: view.context().network,
                 legs: vec![],
                 fee: request.fee(),
@@ -1299,6 +1304,7 @@ impl WalletV2 {
             .try_fill_bytes(&mut command)
             .map_err(|_| WalletError::Entropy)?;
         let funding = crate::NamPaymentRequest {
+            admission: None,
             network: view.context().network,
             legs: vec![],
             fee: request.fee,
@@ -1421,6 +1427,9 @@ impl WalletV2 {
     ) -> Result<PndrBegin> {
         self.pndr_context(view)?;
         let supply = operation.supply().cloned();
+        if supply.as_ref().is_some_and(|s| !s.valid()) {
+            return Err(WalletError::Artifact);
+        }
         let contribution = operation.contribution().cloned();
         let command = operation.native_command;
         let kind = match (&supply, &contribution) {
@@ -1432,10 +1441,12 @@ impl WalletV2 {
             _ => return Err(WalletError::Request),
         };
         let delivery = operation.delivery();
+        crate::check_wallet_admission(delivery.admission, view.network_descriptor(), &kind)?;
         if self.store.pndr_outbox(&command)?.is_some() {
             return Ok(PndrBegin::Retained);
         }
         let request = crate::NamPaymentRequest {
+            admission: delivery.admission,
             network: view.context().network,
             legs: delivery
                 .legs
@@ -1491,6 +1502,7 @@ impl WalletV2 {
         let (mut draft, inputs, changes) = match kind {
             cec_nam::operation::Kind::FeeContribution { .. } => {
                 let funding = crate::NamPaymentRequest {
+                    admission: None,
                     network: request.network,
                     legs: vec![],
                     fee: request.fee,
@@ -1512,6 +1524,7 @@ impl WalletV2 {
             }
             cec_nam::operation::Kind::Burn { asset, amount, .. } => {
                 let funding = crate::NamPaymentRequest {
+                    admission: None,
                     network: request.network,
                     legs: vec![],
                     fee: request.fee,
@@ -1524,6 +1537,7 @@ impl WalletV2 {
                 if request.fee > 0 =>
             {
                 let funding = crate::NamPaymentRequest {
+                    admission: None,
                     network: request.network,
                     legs: vec![],
                     fee: request.fee,
@@ -1579,6 +1593,11 @@ impl WalletV2 {
         memo: &[u8],
     ) -> Result<PndrBegin> {
         let context = self.pndr_context(view)?;
+        crate::check_wallet_admission(
+            request.admission,
+            view.network_descriptor(),
+            &cec_nam::operation::Kind::Transfer,
+        )?;
         if request.legs.is_empty()
             || request.legs.len() > cec_nam::note::OUTPUTS
             || request.legs.len() != recipients.len()
@@ -2010,6 +2029,8 @@ impl WalletV2 {
     ) -> Result<PndrProofIntent> {
         let mut outputs = Vec::new();
         let sender_owner = self.nam_owner()?;
+        crate::check_wallet_admission(saved.admission, view.network_descriptor(), &saved.kind()?)?;
+        self.store.pndr_check_admission_workflow(saved)?;
         if saved.legs.len() != recipients.len() || !saved.matches_intent(&intent)? {
             return Err(WalletError::Artifact);
         }
@@ -2062,6 +2083,7 @@ impl WalletV2 {
             context: view.network_descriptor().nam_context().clone(),
             artifacts: view.network_descriptor().nam_artifacts(),
             fee: saved.fee,
+            admission: saved.admission,
             genesis: view.genesis_hash(),
             signing_deadline: None,
             supply: saved.supply.clone(),
@@ -2317,7 +2339,14 @@ impl WalletV2 {
             .store
             .pndr_send_request(&intent.request.id)?
             .ok_or(WalletError::Artifact)?;
-        if *view.network_descriptor().nam_context() != intent.context
+        crate::check_wallet_admission(
+            request.admission,
+            view.network_descriptor(),
+            &request.kind()?,
+        )?;
+        self.store.pndr_check_admission_workflow(&request)?;
+        if request.admission != intent.admission
+            || *view.network_descriptor().nam_context() != intent.context
             || intent.genesis != view.genesis_hash()
             || !request.matches_intent(&intent.request)?
             || self.store.pndr_outbox(&intent.request.id)?.is_some()
@@ -2457,6 +2486,7 @@ impl WalletV2 {
             || (checked.body().needs_proof() && !view.accepted_root(&root).map_err(history)?)
             || checked.identity() != result.row.tx
             || checked.body().kind != request.kind()?
+            || checked.body().admission != crate::wallet_admission(request.admission)
             || checked.body().fee != request.fee
             || checked
                 .body()
@@ -2884,6 +2914,7 @@ impl WalletV2 {
         if payment.body().needs_proof() && !view.accepted_root(&root).map_err(history)?
             || payment.identity() != row.tx
             || payment.body().kind != request.kind()?
+            || payment.body().admission != crate::wallet_admission(request.admission)
         {
             return Err(WalletError::History);
         }
@@ -3575,6 +3606,7 @@ impl WalletV2 {
                     approval.preimage,
                 )?;
                 let request = crate::NamPaymentRequest {
+                    admission: None,
                     network: view.context().network,
                     fee: approval.fee,
                     legs: vec![crate::NamPaymentLeg {
@@ -3658,6 +3690,7 @@ impl WalletV2 {
             context: native.context.clone(),
             artifacts: view.network_descriptor().nam_artifacts(),
             fee: plan.fee,
+            admission: None,
             genesis: view.genesis_hash(),
             signing_deadline: None,
             supply: None,
@@ -3676,6 +3709,16 @@ impl WalletV2 {
 fn verify_nam(view: &VerifiedIncremental, bytes: &[u8]) -> Result<CheckedOwnerOperation> {
     let candidate =
         cec_nam::operation::Candidate::decode(bytes).map_err(|_| WalletError::Crypto)?;
+    let policy = match candidate.body.admission {
+        cec_nam::operation::AdmissionPolicy::HistoricalNam2 => None,
+        cec_nam::operation::AdmissionPolicy::NoExpiration => {
+            Some(crate::WalletAdmissionPolicy::NoExpiration)
+        }
+        cec_nam::operation::AdmissionPolicy::ThroughHeight(height) => {
+            Some(crate::WalletAdmissionPolicy::ThroughHeight(height))
+        }
+    };
+    crate::check_wallet_admission(policy, view.network_descriptor(), &candidate.body.kind)?;
     if candidate.body.context != *view.network_descriptor().nam_context() {
         return Err(WalletError::Network);
     }

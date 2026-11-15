@@ -496,6 +496,7 @@ fn signed_offline_current_to_successor_preserves_original_obligation() {
             .deliver(
                 initial.descriptor().nam_context(),
                 FieldBytes::new(initial.root()).unwrap(),
+                cec_nam::operation::AdmissionPolicy::HistoricalNam2,
                 statement.clone(),
                 locked_secret,
                 &output,

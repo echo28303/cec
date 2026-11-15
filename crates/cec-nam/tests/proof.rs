@@ -818,7 +818,7 @@ fn genuine_funded_entry_joins_principal_fee_change_and_private_owner() {
             pool: [9; 32],
             role,
             class: Class::PendingEntry,
-            units,
+            units: units.into(),
             effective_height: 1,
             maturity_seconds: 0,
             reservation: source,
@@ -892,7 +892,7 @@ fn genuine_funded_entry_joins_principal_fee_change_and_private_owner() {
                     }
                 }
                 2 => {
-                    statement.outputs[0].1.units = Units::new(59 * Q).unwrap();
+                    statement.outputs[0].1.units = Units::new(59 * Q).unwrap().into();
                     statement.outputs[0].1.exposures[0].basis = statement.outputs[0].1.units;
                 }
                 3 => statement.genesis_owner = owner(88),
@@ -931,5 +931,123 @@ fn genuine_funded_entry_joins_principal_fee_change_and_private_owner() {
                 .fund_claim(&context, &claims, &witness, vec![wrong_input], &[], fee)
                 .is_err()
         );
+    }
+}
+
+/// Real proof composition only: authenticated entitlement and native economics
+/// are exercised by the owner integration, rather than fabricated in this test.
+#[test]
+#[ignore = "genuine zero-/positive-fee owner policy proofs; primary owns bounded execution"]
+fn genuine_claim_admission_policy_binds_owner_proof_with_and_without_fee() {
+    use cec_nam::{
+        dpos::{Class, Evidence, Metadata, Units, Witness},
+        genesis_partition::Role,
+        operation::AdmissionPolicy,
+    };
+    let artifacts = Arc::new(Artifacts::derive().unwrap());
+    let context = Context {
+        bootstrap: [1; 32],
+        genesis: [2; 32],
+        proof: artifacts.identity(),
+        policy: [4; 32],
+    };
+    let prover = Prover::new(artifacts.clone()).unwrap();
+    let verifier = Verifier::new(context.clone(), artifacts).unwrap();
+    let claims = cec_nam::dpos::Artifacts::shared().unwrap();
+    // The sponsor's independent native note cannot be confused with claim value
+    // or with the claim owner's private opening.
+    let funding = opening(NATIVE, 10, 77);
+    let tree = NoteTree::new(&[funding.commitment().unwrap()]).unwrap();
+    let witness = Witness::adoption(
+        [3; 32],
+        [8; 32],
+        [42; 32],
+        Fp::from(11),
+        Metadata {
+            pool: [9; 32],
+            role: Role::Delegation,
+            class: Class::Pending,
+            units: Units::from_atoms(2).unwrap().into(),
+            effective_height: 1,
+            maturity_seconds: 0,
+            reservation: [0; 32],
+            target_lineage: [0; 32],
+            move_lineage: [0; 32],
+            exposures: vec![],
+        },
+        context.identity(),
+        tree.root(),
+    )
+    .unwrap();
+    assert_eq!(witness.statement.principal_atoms().unwrap(), 0);
+    for fee in [0, 3] {
+        for admission in [
+            AdmissionPolicy::NoExpiration,
+            AdmissionPolicy::ThroughHeight(9),
+        ] {
+            let inputs = if fee == 0 {
+                vec![]
+            } else {
+                vec![
+                    SpendWitness::new(funding.clone(), Fp::from(77), tree.membership(0).unwrap())
+                        .unwrap(),
+                ]
+            };
+            let change = if fee == 0 {
+                vec![]
+            } else {
+                vec![opening(NATIVE, 10 - fee, 77)]
+            };
+            let candidate = prover
+                .fund_claim_with_admission(
+                    &context, &claims, &witness, inputs, &change, fee, admission,
+                )
+                .unwrap();
+            let checked = verifier.verify(&candidate.encode().unwrap()).unwrap();
+            assert_eq!(checked.body().admission, admission);
+            assert_eq!(checked.body().fee, fee);
+            assert_eq!(
+                checked
+                    .body()
+                    .claim_funding_nullifiers(&witness.statement)
+                    .unwrap()
+                    .len(),
+                usize::from(fee != 0),
+            );
+            let (claim_proof, funding_proof) =
+                cec_nam::proof::decode_claim_proofs(&candidate.proof).unwrap();
+            assert_eq!(funding_proof.is_empty(), fee == 0);
+            let evidence = Evidence {
+                statement: witness.statement.clone(),
+                proof: claim_proof,
+            };
+            claims
+                .verify_bound(&evidence, candidate.body.intent().unwrap())
+                .unwrap();
+            for replacement in [
+                AdmissionPolicy::HistoricalNam2,
+                AdmissionPolicy::NoExpiration,
+                AdmissionPolicy::ThroughHeight(8),
+                AdmissionPolicy::ThroughHeight(9),
+                AdmissionPolicy::ThroughHeight(10),
+            ] {
+                if replacement == admission {
+                    continue;
+                }
+                let mut changed = candidate.clone();
+                changed.body.admission = replacement;
+                // Public encoding and fresh IDs remain well formed. Refusal
+                // must come from the unchanged genuine proof's authorization.
+                let bytes = changed.encode().unwrap();
+                assert_ne!(changed.identity().unwrap(), candidate.identity().unwrap());
+                assert!(
+                    claims
+                        .verify_bound(&evidence, changed.body.intent().unwrap())
+                        .is_err(),
+                    "claim proof accepted fee={fee} changed policy {replacement:?}",
+                );
+                assert_eq!(verifier.verify(&bytes).err(), Some(Reject::Proof));
+            }
+        }
     }
 }

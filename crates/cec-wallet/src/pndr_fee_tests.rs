@@ -130,6 +130,7 @@ fn retained_reserve_reuse_validates_original_bytes_without_recollection() {
 
 fn quote(fee: u64) -> crate::pndr_api::Quote {
     crate::pndr_api::Quote {
+        admission: None,
         quote_id: "11".repeat(32),
         legs: vec![],
         sender_bundle_id_hex: "22".repeat(32),
@@ -215,7 +216,9 @@ fn dispatch(
     } else {
         1
     };
+    let admission = Some(request.admission());
     let mut delivery = quote(fee);
+    delivery.admission = admission;
     delivery.legs = request
         .payments()
         .into_iter()
@@ -226,8 +229,10 @@ fn dispatch(
             bundle_generation: 1,
         })
         .collect();
+    delivery.quote_id = crate::pndr_contact_runtime::digest_quote(&delivery).unwrap();
     let recipient_outputs = delivery.legs.len();
     let approval = crate::pndr_api::SupplyApproval {
+        format_version: 1,
         request,
         signer_hex: hex::encode(key.verifying_key().to_bytes()),
         nonce,
@@ -276,6 +281,7 @@ fn dispatch(
         context,
         artifacts,
         fee,
+        admission,
         genesis: [2; 32],
         signing_deadline: Some(std::time::Instant::now() + Duration::from_secs(600)),
         supply: Some(approval),
@@ -303,6 +309,7 @@ fn funded_supply_owner_dispatch_binds_real_cec_and_all_effects() {
     let cases = vec![
         (
             crate::pndr_api::SupplyRequest::Register {
+                admission: crate::WalletAdmissionPolicy::NoExpiration,
                 asset_hex: hex::encode(asset),
                 precision: 0,
                 policy: crate::pndr_api::SupplyPolicy::LifetimeCap { cap: 100 },
@@ -314,6 +321,7 @@ fn funded_supply_owner_dispatch_binds_real_cec_and_all_effects() {
         ),
         (
             crate::pndr_api::SupplyRequest::Rotate {
+                admission: crate::WalletAdmissionPolicy::NoExpiration,
                 asset_hex: hex::encode(asset),
                 new_issuer_hex: signer,
                 fee: 2,
@@ -323,6 +331,7 @@ fn funded_supply_owner_dispatch_binds_real_cec_and_all_effects() {
         ),
         (
             crate::pndr_api::SupplyRequest::Mint {
+                admission: crate::WalletAdmissionPolicy::NoExpiration,
                 asset_hex: hex::encode(asset),
                 legs: vec![crate::pndr_api::PaymentLeg {
                     root_hex: "11".repeat(32),
@@ -336,6 +345,7 @@ fn funded_supply_owner_dispatch_binds_real_cec_and_all_effects() {
         ),
         (
             crate::pndr_api::SupplyRequest::Burn {
+                admission: crate::WalletAdmissionPolicy::NoExpiration,
                 asset_hex: hex::encode(asset),
                 amount: 20,
                 fee: 3,
@@ -376,10 +386,31 @@ fn funded_supply_owner_dispatch_binds_real_cec_and_all_effects() {
         let mut changed = candidate.clone();
         changed.body.fee += 1;
         assert!(verifier.verify(&changed.encode().unwrap()).is_err());
+        for policy in [
+            cec_nam::operation::AdmissionPolicy::ThroughHeight(7),
+            cec_nam::operation::AdmissionPolicy::HistoricalNam2,
+        ] {
+            let mut changed = candidate.clone();
+            changed.body.admission = policy;
+            // Re-encoding recomputes all public framing/identity. Both actual
+            // issuer authorization and the funded monetary proof bind policy.
+            let bytes = changed.encode().unwrap();
+            assert_ne!(changed.identity().unwrap(), candidate.identity().unwrap());
+            assert!(
+                changed
+                    .check_signature(
+                        &result.context,
+                        SigningKey::from_bytes(&[21; 32]).verifying_key().to_bytes()
+                    )
+                    .is_err()
+            );
+            assert!(verifier.verify(&bytes).is_err());
+        }
     }
     let signer = hex::encode(SigningKey::from_bytes(&[21; 32]).verifying_key().to_bytes());
     for request in [
         crate::pndr_api::SupplyRequest::Register {
+            admission: crate::WalletAdmissionPolicy::NoExpiration,
             asset_hex: hex::encode(asset),
             precision: 0,
             policy: crate::pndr_api::SupplyPolicy::LifetimeCap { cap: 100 },
@@ -387,6 +418,7 @@ fn funded_supply_owner_dispatch_binds_real_cec_and_all_effects() {
             fee: 0,
         },
         crate::pndr_api::SupplyRequest::Rotate {
+            admission: crate::WalletAdmissionPolicy::NoExpiration,
             asset_hex: hex::encode(asset),
             new_issuer_hex: signer,
             fee: 0,
@@ -406,10 +438,22 @@ fn funded_supply_owner_dispatch_binds_real_cec_and_all_effects() {
                 SigningKey::from_bytes(&[21; 32]).verifying_key().to_bytes(),
             )
             .unwrap();
+        let mut changed = candidate.clone();
+        changed.body.admission = cec_nam::operation::AdmissionPolicy::ThroughHeight(7);
+        assert_ne!(changed.identity().unwrap(), candidate.identity().unwrap());
+        assert!(
+            changed
+                .check_signature(
+                    &result.context,
+                    SigningKey::from_bytes(&[21; 32]).verifying_key().to_bytes()
+                )
+                .is_err()
+        );
     }
     for (request, inputs, outputs) in [
         (
             crate::pndr_api::SupplyRequest::Mint {
+                admission: crate::WalletAdmissionPolicy::NoExpiration,
                 asset_hex: hex::encode(asset),
                 legs: vec![crate::pndr_api::PaymentLeg {
                     root_hex: "11".repeat(32),
@@ -423,6 +467,7 @@ fn funded_supply_owner_dispatch_binds_real_cec_and_all_effects() {
         ),
         (
             crate::pndr_api::SupplyRequest::Burn {
+                admission: crate::WalletAdmissionPolicy::NoExpiration,
                 asset_hex: hex::encode(asset),
                 amount: 20,
                 fee: 0,
@@ -444,6 +489,7 @@ fn funded_supply_owner_dispatch_binds_real_cec_and_all_effects() {
 #[test]
 fn fee_request_grammar_requires_explicit_offer_on_every_supply_kind() {
     let request = crate::pndr_api::SupplyRequest::Mint {
+        admission: crate::WalletAdmissionPolicy::NoExpiration,
         asset_hex: "ab".repeat(32),
         legs: vec![crate::pndr_api::PaymentLeg {
             root_hex: "11".repeat(32),
@@ -484,6 +530,7 @@ fn contribution_approval_retains_public_target_own_funding_and_exact_slot() {
             nullifiers: vec![field(2)],
             outputs: vec![field(3)],
             fee: 1,
+            admission: cec_nam::operation::AdmissionPolicy::HistoricalNam2,
             kind: cec_nam::operation::Kind::Transfer,
         },
         proof: vec![1],
@@ -582,6 +629,7 @@ fn administrative_advice_binds_exact_request_without_authorizing_a_fee() {
         max_work: 1_000_000,
     };
     let request = crate::pndr_api::SupplyRequest::Burn {
+        admission: crate::WalletAdmissionPolicy::NoExpiration,
         asset_hex: "ab".repeat(32),
         amount: 20,
         fee: 3,
@@ -642,6 +690,7 @@ fn contact_result_fixture() -> (ContactProofResultTicket, PndrProofResult) {
             nullifiers: vec![FieldBytes::new(input).unwrap()],
             outputs: vec![output.commitment().unwrap()],
             fee: 1,
+            admission: cec_nam::operation::AdmissionPolicy::HistoricalNam2,
             kind: cec_nam::operation::Kind::Transfer,
         },
         proof: vec![7; cec_nam::operation::MAX_PROOF],

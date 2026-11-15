@@ -354,6 +354,7 @@ mod tests {
         use crate::operation::{Body, Context};
         Candidate {
             body: Body {
+                admission: crate::operation::AdmissionPolicy::HistoricalNam2,
                 context: Context {
                     bootstrap: [1; 32],
                     genesis: [2; 32],
@@ -449,6 +450,7 @@ mod tests {
         }
         let mut candidate = Candidate {
             body: Body {
+                admission: crate::operation::AdmissionPolicy::HistoricalNam2,
                 context: Context {
                     bootstrap: [1; 32],
                     genesis: [2; 32],

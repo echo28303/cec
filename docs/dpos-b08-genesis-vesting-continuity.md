@@ -257,3 +257,20 @@ failures and one bounded independent review/corrections are retained privately.
 No broad wallet/provider campaign, public configuration qualification, physical
 fault qualification, real distribution, D04 repair, main merge, release/deployment
 or activation is claimed. D01/B09, final D05, D07/B10 and T01–T04 remain separate.
+
+## B10-P3 explicit delivery admission
+
+The independent [P3 supply/vesting extension](dpos-b10-supply-vesting-admission.md)
+passes explicit NoExpiration/ThroughHeight into the maintained vesting producer
+and protected intent. Exact pending archive reopening authenticates original
+material without granting inclusion or spendability; the existing committed
+archive/spend-witness checks still require actual delivery. Historical B08 calls
+explicitly select HistoricalNam2. B08's used rights, schedule, capacity and original
+report above are unchanged; P3 uses its own synthetic context and private root.
+
+P3 remains PARTIAL at its retained F25/F26 authority boundary; see its linked note
+for the exact demonstrated scope and corrected-fixture NOT_RUN limitation.
+
+The separately owner-authorized fresh P3 F1 selection now passes the complete
+supply/vesting admission-continuity component contract, including F25/F26 and
+final reopen. The original partial run above remains retained; see the P3 note.

@@ -2700,6 +2700,7 @@ fn worker_completion_expiry(
                     crate::dpos_owner::Command::Adopt {
                         fee,
                         entitlement: source,
+                        admission: crate::WalletAdmissionPolicy::NoExpiration,
                     },
             } => {
                 assert_eq!(*fee, 0);
@@ -5314,7 +5315,7 @@ fn fresh_financial_setup() {
             &account,
             &request,
             "prepare",
-            json!({"op":"adopt","fee":0,"entitlement":entitlement["entitlement"]}),
+            json!({"op":"adopt","admission":{"policy":"no_expiration"},"fee":0,"entitlement":entitlement["entitlement"]}),
             deadline,
         );
         let plan = prepared["plan"].as_str().unwrap().to_owned();

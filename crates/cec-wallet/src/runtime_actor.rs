@@ -2818,6 +2818,7 @@ mod late_read_tests {
         let mut response = RuntimeResponse::new(ResponseStatus::Observed);
         response.contact_payment = Some(Response::Quote {
             quote: Quote {
+                admission: None,
                 quote_id: "55".repeat(32),
                 legs: legs
                     .iter()
@@ -2888,6 +2889,7 @@ mod late_read_tests {
         crate::dpos_owner::Command::Close {
             fee: 1,
             claim: "11".repeat(32),
+            admission: crate::WalletAdmissionPolicy::NoExpiration,
         }
     }
     #[cfg(feature = "pndr-local-network-candidate")]
@@ -3351,14 +3353,17 @@ mod late_read_tests {
             Command::Close {
                 fee: 2,
                 claim: "11".repeat(32),
+                admission: crate::WalletAdmissionPolicy::NoExpiration,
             },
             Command::Close {
                 fee: 1,
                 claim: "cc".repeat(32),
+                admission: crate::WalletAdmissionPolicy::NoExpiration,
             },
             Command::Redeem {
                 fee: 1,
                 claim: "11".repeat(32),
+                admission: crate::WalletAdmissionPolicy::NoExpiration,
             },
         ] {
             let changed_key = LateReadKey::command(&TypedRuntimeCommand::Staking {
@@ -3384,6 +3389,7 @@ mod late_read_tests {
             Command::LookupAdopt {
                 fee: 1,
                 entitlement: "11".repeat(32),
+                admission: crate::WalletAdmissionPolicy::NoExpiration,
             },
         ] {
             assert!(preparation_observation_key(&unsupported).is_none());
@@ -3510,6 +3516,7 @@ mod late_read_tests {
                     fee: 1,
                     claim: "11".repeat(32),
                     units: 1,
+                    admission: crate::WalletAdmissionPolicy::NoExpiration,
                 },
                 8,
             ),
@@ -3517,6 +3524,7 @@ mod late_read_tests {
                 crate::dpos_owner::Command::RealizeMove {
                     fee: 1,
                     claim: "11".repeat(32),
+                    admission: crate::WalletAdmissionPolicy::NoExpiration,
                 },
                 17,
             ),
@@ -3620,6 +3628,7 @@ mod late_read_tests {
             Command::Realize {
                 fee: 1,
                 claim: "11".repeat(32),
+                admission: crate::WalletAdmissionPolicy::NoExpiration,
             },
             Command::Sync { height: 8 },
         ] {

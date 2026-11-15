@@ -3291,6 +3291,7 @@ mod archive_codec_settings_tests {
                     proof: [3; 32],
                     policy: [4; 32],
                 },
+                admission: cec_nam::operation::AdmissionPolicy::HistoricalNam2,
                 kind: cec_nam::operation::Kind::Transfer,
                 root: cec_nam::note::FieldBytes::new([1; 32]).unwrap(),
                 nullifiers: vec![cec_nam::note::FieldBytes::new([2; 32]).unwrap()],
@@ -3452,6 +3453,7 @@ mod archive_codec_settings_tests {
         let target = Candidate {
             body: Body {
                 context: context.clone(),
+                admission: cec_nam::operation::AdmissionPolicy::HistoricalNam2,
                 kind: Kind::Transfer,
                 root: FieldBytes::new([1; 32]).unwrap(),
                 nullifiers: vec![FieldBytes::new([2; 32]).unwrap()],
@@ -3468,6 +3470,7 @@ mod archive_codec_settings_tests {
         let contribution = Candidate {
             body: Body {
                 context: context.clone(),
+                admission: cec_nam::operation::AdmissionPolicy::HistoricalNam2,
                 kind: Kind::FeeContribution {
                     target: target_id,
                     exclusion,

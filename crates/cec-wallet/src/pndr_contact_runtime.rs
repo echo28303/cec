@@ -115,6 +115,7 @@ mod tests {
     #[test]
     fn quote_identity_binds_exact_asset_amount_fee_recipient_and_context() {
         let mut quote = Quote {
+            admission: None,
             legs: vec![crate::pndr_api::QuoteLeg {
                 payment: crate::pndr_api::PaymentLeg {
                     root_hex: "11".repeat(32),
@@ -420,6 +421,7 @@ impl ContactRuntime {
             policies.push(policy.clone());
         }
         let mut quote = Quote {
+            admission: None,
             quote_id: String::new(),
             legs: quoted,
             sender_bundle_id_hex: hex::encode(sender.bundle_id()),
@@ -457,6 +459,11 @@ impl ContactRuntime {
         quote: &Quote,
         now: u64,
     ) -> Result<(Vec<CheckedReceivingPolicy>, CheckedReceivingPolicy)> {
+        crate::check_wallet_admission(
+            quote.admission,
+            view.network_descriptor(),
+            &cec_nam::operation::Kind::Transfer,
+        )?;
         if !quote.valid() || digest_quote(quote)? != quote.quote_id {
             return Err(WalletError::Request);
         }
@@ -473,6 +480,7 @@ impl ContactRuntime {
             return Err(WalletError::RecoveryGuarded);
         }
         current.valid_until = quote.valid_until;
+        current.admission = quote.admission;
         current.quote_id = digest_quote(&current)?;
         if &current != quote {
             return Err(WalletError::RecoveryGuarded);
@@ -575,6 +583,15 @@ impl ContactRuntime {
         if !request.valid() {
             return Err(WalletError::Request);
         }
+        let admission = request.selected_admission(view.network_descriptor())?;
+        // Family/profile admission is checked before selecting authority or
+        // retaining a nonce. A local quote timeout grants no native permission.
+        let kind = request.kind(if matches!(request, SupplyRequest::Register { .. }) {
+            0
+        } else {
+            1
+        })?;
+        crate::check_wallet_admission(admission, view.network_descriptor(), &kind)?;
         let registry = view.nam_registry().map_err(|_| WalletError::History)?;
         let asset = id(request.asset_hex())?;
         if matches!(request, SupplyRequest::Register { .. }) {
@@ -617,7 +634,7 @@ impl ContactRuntime {
             return Ok((old, false));
         }
         let (signer_hex, nonce) = self.supply_authority(view, request)?;
-        let (delivery, _, _) = self.delivery_with_policies(
+        let (mut delivery, _, _) = self.delivery_with_policies(
             wallet,
             view,
             &request.payments(),
@@ -627,7 +644,10 @@ impl ContactRuntime {
             now,
             true,
         )?;
+        delivery.admission = request.selected_admission(view.network_descriptor())?;
+        delivery.quote_id = digest_quote(&delivery)?;
         let approval = SupplyApproval {
+            format_version: 1,
             request: request.clone(),
             signer_hex,
             nonce,
@@ -740,6 +760,9 @@ impl ContactRuntime {
             return Err(WalletError::RecoveryGuarded);
         }
         current.valid_until = approval.delivery.valid_until;
+        current.admission = approval
+            .request
+            .selected_admission(view.network_descriptor())?;
         current.quote_id = digest_quote(&current)?;
         if current != approval.delivery {
             return Err(WalletError::RecoveryGuarded);
@@ -804,6 +827,7 @@ impl ContactRuntime {
                 eprintln!("PNDR_PREPARE stage=CURRENT_APPROVAL_POLICIES class={_error}");
             })?;
         let request = crate::NamPaymentRequest {
+            admission: operation.payment_quote()?.admission,
             network: self.context.network,
             legs: operation
                 .payment_quote()?

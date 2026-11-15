@@ -6390,6 +6390,153 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
+    fn admission_policy_survives_encrypted_plan_and_exact_owner_consent_join() {
+        use crate::WalletAdmissionPolicy::{NoExpiration, ThroughHeight};
+        // Genuine encrypted indexed DATA storage, deliberately no custody,
+        // proof generation, signing, network or financial admission.
+        let (old_directory, original, context, wallet) = recovery_audit_snapshot(true);
+        let metadata = original.metadata.clone();
+        drop(original);
+        std::fs::remove_dir_all(old_directory).unwrap();
+        let (_, mut operation, mut request, mut intent, _) = contact_scope_fixture();
+        // The pure recovery-scope fixture omits membership DATA; the real
+        // retained intent reader requires one path of the current exact shape.
+        // This path is synthetic DATA, never cryptographic spending evidence.
+        intent.witnesses = vec![WitnessData {
+            position: 0,
+            siblings: vec![[0; 32]; 32],
+        }];
+        assert_ne!(operation.command, request.local_command);
+        let WorkflowIntent::Payment(quote) = &mut operation.intent else {
+            unreachable!()
+        };
+        quote.network_hex = hex::encode(context.network);
+        quote.config_hex = hex::encode(context.config);
+        quote.profile_hex = hex::encode(context.profile);
+        quote.genesis_hex = hex::encode(context.genesis);
+        let legacy = serde_json::to_value(&request).unwrap();
+        assert!(legacy.get("admission").is_none());
+        let absent: super::super::pndr_send_store::SendRequestData =
+            serde_json::from_value(legacy).unwrap();
+        assert_eq!(
+            crate::wallet_admission(absent.admission),
+            cec_nam::operation::AdmissionPolicy::HistoricalNam2
+        );
+        let mut unknown = serde_json::to_value(&request).unwrap();
+        unknown["admission"] = serde_json::json!({"policy":"unknown"});
+        assert!(
+            serde_json::from_value::<super::super::pndr_send_store::SendRequestData>(unknown)
+                .is_err()
+        );
+
+        for selected in [ThroughHeight(7), NoExpiration] {
+            let WorkflowIntent::Payment(quote) = &mut operation.intent else {
+                unreachable!()
+            };
+            *quote = quote.clone().with_admission_policy(selected).unwrap();
+            let approved_id = quote.quote_id.clone();
+            request.admission = Some(selected);
+            intent.receiver = request.intent_commitment().unwrap().to_vec();
+            let approved_intent = intent.clone();
+            for mutation in 0..6 {
+                let mut changed_request = request.clone();
+                let mut changed_operation = operation.clone();
+                let mut changed_intent = approved_intent.clone();
+                match mutation {
+                    1 => changed_request.admission = Some(ThroughHeight(8)),
+                    2 => changed_request.admission = None,
+                    3 => {
+                        let WorkflowIntent::Payment(q) = &mut changed_operation.intent else {
+                            unreachable!()
+                        };
+                        q.genesis_hex = "ff".repeat(32);
+                    }
+                    4 => {
+                        let WorkflowIntent::Payment(q) = &mut changed_operation.intent else {
+                            unreachable!()
+                        };
+                        q.admission = Some(ThroughHeight(9));
+                        changed_request.admission = q.admission;
+                        // Keep the old consent ID to test policy-only mutation,
+                        // even when request and journal are rebound together.
+                        assert_eq!(q.quote_id, approved_id);
+                    }
+                    5 => {
+                        let WorkflowIntent::Payment(q) = &mut changed_operation.intent else {
+                            unreachable!()
+                        };
+                        q.profile_hex = "ff".repeat(32);
+                    }
+                    _ => (),
+                }
+                if matches!(mutation, 1 | 2 | 4) {
+                    assert!(!changed_request.matches_intent(&changed_intent).unwrap());
+                    // Rebinding just the journal cannot replace owner consent.
+                    changed_intent.receiver = changed_request.intent_commitment().unwrap().to_vec();
+                }
+                let mut rows = vec![
+                    (
+                        key(b"p/nam-send-request/", &request.command),
+                        encode(&changed_request).unwrap().to_vec(),
+                    ),
+                    (
+                        key(b"p/intent/", &request.command),
+                        encode(&changed_intent).unwrap().to_vec(),
+                    ),
+                ];
+                for (current, raw, retained) in [
+                    (
+                        command_key(OPERATION, &operation.command).unwrap(),
+                        encode(&changed_operation).unwrap(),
+                        retained_key(&changed_operation).unwrap(),
+                    ),
+                    (
+                        current_key(NATIVE, &request.command).unwrap(),
+                        encode(&operation.command).unwrap(),
+                        retained_key(&operation.command).unwrap(),
+                    ),
+                ] {
+                    rows.push((retained, raw.to_vec()));
+                    rows.push((current.as_bytes().to_vec(), raw.to_vec()));
+                }
+                let (directory, engine) = indexed_store::tests::workflow_audit_snapshot(
+                    encode(&metadata).unwrap().to_vec(),
+                    wallet,
+                    Sha256::digest(serde_json::to_vec(&context).unwrap()).into(),
+                    rows,
+                );
+                let mut reopened =
+                    super::super::pndr_recovery::retained_projection_store(engine).unwrap();
+                let stored = reopened
+                    .pndr_send_request(&request.command)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(stored.admission, changed_request.admission);
+                assert!(
+                    stored
+                        .matches_intent(&reopened.intent_data(&request.command).unwrap())
+                        .unwrap()
+                );
+                let joined = reopened.pndr_check_admission_workflow(&stored);
+                assert_eq!(
+                    joined.is_ok(),
+                    mutation == 0,
+                    "mutation {mutation}: {joined:?}"
+                );
+                if mutation == 0 {
+                    let consent = reopened
+                        .pndr_workflow_native_operation(request.command)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(consent.delivery().admission, Some(selected));
+                    assert_eq!(consent.delivery().quote_id, approved_id);
+                }
+                drop(reopened);
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+    }
+    #[test]
     fn contact_transfer_recovery_requires_the_pinned_owner_record() {
         for raw in [
             b"{}".as_slice(),
@@ -6414,6 +6561,7 @@ pub(crate) mod tests {
         let local = [53; 16];
         let input = [54; 32];
         let quote = Quote {
+            admission: None,
             quote_id: "55".repeat(32),
             legs: vec![crate::pndr_api::QuoteLeg {
                 payment: crate::pndr_api::PaymentLeg {
@@ -6455,6 +6603,7 @@ pub(crate) mod tests {
             recovery_locator: [63; 32],
         };
         let saved = SendRequestData {
+            admission: None,
             command: native,
             local_command: local,
             legs: vec![SendLegData {
@@ -10143,7 +10292,9 @@ pub(crate) mod tests {
             amount: 7,
         };
         let mut approval = SupplyApproval {
+            format_version: 1,
             request: SupplyRequest::Mint {
+                admission: crate::WalletAdmissionPolicy::NoExpiration,
                 asset_hex: payment.asset_hex.clone(),
                 legs: vec![payment.clone()],
                 fee: 0,
@@ -10151,6 +10302,7 @@ pub(crate) mod tests {
             signer_hex: "44".repeat(32),
             nonce: 1,
             delivery: Quote {
+                admission: None,
                 quote_id: "55".repeat(32),
                 legs: vec![QuoteLeg {
                     payment,
@@ -10174,6 +10326,7 @@ pub(crate) mod tests {
         };
         if rotation {
             approval.request = SupplyRequest::Rotate {
+                admission: crate::WalletAdmissionPolicy::NoExpiration,
                 asset_hex: "03".repeat(32),
                 new_issuer_hex: hex::encode(
                     ed25519_dalek::SigningKey::from_bytes(&[2; 32])
@@ -10202,6 +10355,7 @@ pub(crate) mod tests {
             recovery_locator: [8; 32],
         };
         let mut request = SendRequestData {
+            admission: None,
             swap: None,
             command: native,
             local_command: command,
@@ -10579,6 +10733,7 @@ pub(crate) mod tests {
             disposition: RequestDisposition::Pending,
         };
         let quote = Quote {
+            admission: None,
             quote_id: "aa".repeat(32),
             legs: vec![crate::pndr_api::QuoteLeg {
                 payment: crate::pndr_api::PaymentLeg {

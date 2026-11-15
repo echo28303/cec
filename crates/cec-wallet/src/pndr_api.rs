@@ -261,6 +261,8 @@ impl SupplyPolicy {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SupplyRequest {
     Register {
+        #[serde(deserialize_with = "required_supply_admission")]
+        admission: crate::WalletAdmissionPolicy,
         asset_hex: String,
         precision: u8,
         policy: SupplyPolicy,
@@ -269,12 +271,16 @@ pub enum SupplyRequest {
         fee: u64,
     },
     Mint {
+        #[serde(deserialize_with = "required_supply_admission")]
+        admission: crate::WalletAdmissionPolicy,
         asset_hex: String,
         legs: Vec<PaymentLeg>,
         #[serde(with = "atomic_fee")]
         fee: u64,
     },
     Burn {
+        #[serde(deserialize_with = "required_supply_admission")]
+        admission: crate::WalletAdmissionPolicy,
         asset_hex: String,
         #[serde(with = "atomic_supply")]
         amount: u128,
@@ -282,13 +288,49 @@ pub enum SupplyRequest {
         fee: u64,
     },
     Rotate {
+        #[serde(deserialize_with = "required_supply_admission")]
+        admission: crate::WalletAdmissionPolicy,
         asset_hex: String,
         new_issuer_hex: String,
         #[serde(with = "atomic_fee")]
         fee: u64,
     },
 }
+fn required_supply_admission<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<crate::WalletAdmissionPolicy, D::Error> {
+    let policy = crate::WalletAdmissionPolicy::deserialize(deserializer)?;
+    if !policy.valid() {
+        return Err(serde::de::Error::custom("invalid supply admission policy"));
+    }
+    Ok(policy)
+}
 impl SupplyRequest {
+    pub fn admission(&self) -> crate::WalletAdmissionPolicy {
+        match self {
+            Self::Register { admission, .. }
+            | Self::Mint { admission, .. }
+            | Self::Burn { admission, .. }
+            | Self::Rotate { admission, .. } => *admission,
+        }
+    }
+    /// The profile selects the wire grammar; the explicit owner choice is never
+    /// inferred from an old retained row or from a local service clock.
+    pub(crate) fn selected_admission(
+        &self,
+        descriptor: &cec_ledger::descriptor::NetworkDescriptor,
+    ) -> crate::Result<Option<crate::WalletAdmissionPolicy>> {
+        if !self.valid() {
+            return Err(crate::WalletError::Request);
+        }
+        if descriptor.admission_deadlines_enabled() {
+            Ok(Some(self.admission()))
+        } else if self.admission() == crate::WalletAdmissionPolicy::NoExpiration {
+            Ok(None)
+        } else {
+            Err(crate::WalletError::Request)
+        }
+    }
     pub fn asset_hex(&self) -> &str {
         match self {
             Self::Register { asset_hex, .. }
@@ -342,7 +384,10 @@ impl SupplyRequest {
         }
     }
     pub fn valid(&self) -> bool {
-        if !hex_id(self.asset_hex(), 64) || self.asset_hex() == "00".repeat(32) {
+        if !self.admission().valid()
+            || !hex_id(self.asset_hex(), 64)
+            || self.asset_hex() == "00".repeat(32)
+        {
             return false;
         }
         let key_valid = |v: &String| {
@@ -524,6 +569,7 @@ impl FeeReleaseEvidence {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SupplyApproval {
+    pub format_version: u8,
     pub request: SupplyRequest,
     pub signer_hex: String,
     pub nonce: u64,
@@ -531,7 +577,11 @@ pub(crate) struct SupplyApproval {
 }
 impl SupplyApproval {
     pub(crate) fn valid(&self) -> bool {
-        self.request.valid()
+        self.format_version == 1
+            && self.request.valid()
+            && (self.delivery.admission == Some(self.request.admission())
+                || (self.delivery.admission.is_none()
+                    && self.request.admission() == crate::WalletAdmissionPolicy::NoExpiration))
             && hex_id(&self.signer_hex, 64)
             && self.delivery.valid_context()
             && self.delivery.payments() == self.request.payments()
@@ -595,6 +645,8 @@ pub struct QuoteLeg {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Quote {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission: Option<crate::WalletAdmissionPolicy>,
     pub quote_id: String,
     pub legs: Vec<QuoteLeg>,
     pub sender_bundle_id_hex: String,
@@ -612,6 +664,20 @@ pub struct Quote {
     pub service_allowance: ServiceAllowance,
 }
 impl Quote {
+    /// Select an explicit admission policy before normal Confirm approval.
+    /// Recomputing the quote ID binds the chosen height independently of its
+    /// existing local service expiry. No duration or policy is selected here.
+    pub fn with_admission_policy(
+        mut self,
+        policy: crate::WalletAdmissionPolicy,
+    ) -> crate::Result<Self> {
+        if !policy.valid() {
+            return Err(crate::WalletError::Request);
+        }
+        self.admission = Some(policy);
+        self.quote_id = crate::pndr_contact_runtime::digest_quote(&self)?;
+        Ok(self)
+    }
     pub fn payments(&self) -> Vec<PaymentLeg> {
         self.legs.iter().map(|leg| leg.payment.clone()).collect()
     }
@@ -633,6 +699,9 @@ impl Quote {
         ]
         .iter()
         .all(|v| hex_id(v, 64))
+            && self
+                .admission
+                .is_none_or(crate::WalletAdmissionPolicy::valid)
             && self.sender_bundle_generation > 0
             && self.legs.len() <= cec_nam::note::OUTPUTS
             && (self.legs.is_empty() || legs_valid(&self.payments()))
@@ -1429,6 +1498,7 @@ mod tests {
             assert!(decode(&changed).is_err());
         }
         let quote = Quote {
+            admission: None,
             legs: vec![crate::pndr_api::QuoteLeg {
                 payment: crate::pndr_api::PaymentLeg {
                     root_hex: "11".repeat(32),
@@ -1751,7 +1821,7 @@ mod supply_tests {
     use super::*;
     #[test]
     fn supply_amount_edges_and_cross_asset_legs_refuse() {
-        let valid = r#"{"operation":"supply","command_id":"11111111111111111111111111111111","request":{"kind":"burn","asset_hex":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","amount":"340282366920938463463374607431768211455","fee":"7"}}"#;
+        let valid = r#"{"operation":"supply","command_id":"11111111111111111111111111111111","request":{"kind":"burn","admission":{"policy":"no_expiration"},"asset_hex":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","amount":"340282366920938463463374607431768211455","fee":"7"}}"#;
         let parsed: Command = serde_json::from_str(valid).unwrap();
         assert!(parsed.valid());
         for bad in [
@@ -1768,6 +1838,7 @@ mod supply_tests {
             assert!(serde_json::from_str::<Command>(&bad).is_err());
         }
         let mut mint = SupplyRequest::Mint {
+            admission: crate::WalletAdmissionPolicy::NoExpiration,
             asset_hex: "aa".repeat(32),
             legs: vec![PaymentLeg {
                 root_hex: "11".repeat(32),
@@ -1782,6 +1853,7 @@ mod supply_tests {
         }
         assert!(!mint.valid());
         let native = SupplyRequest::Burn {
+            admission: crate::WalletAdmissionPolicy::NoExpiration,
             asset_hex: "00".repeat(32),
             amount: 1,
             fee: 0,
@@ -1789,8 +1861,98 @@ mod supply_tests {
         assert!(!native.valid());
     }
     #[test]
+    fn current_supply_requires_exact_explicit_admission_on_every_kind() {
+        use crate::WalletAdmissionPolicy::{NoExpiration, ThroughHeight};
+        let issuer = hex::encode(
+            ed25519_dalek::SigningKey::from_bytes(&[31; 32])
+                .verifying_key()
+                .to_bytes(),
+        );
+        // The maintained command decoder uses RawValue to preserve duplicate
+        // fields and exact numeric spelling, so exercise its real byte boundary.
+        let parse = |value: &serde_json::Value| {
+            serde_json::from_slice::<Command>(&serde_json::to_vec(value).unwrap())
+        };
+        let asset = "aa".repeat(32);
+        let requests = [
+            SupplyRequest::Register {
+                admission: ThroughHeight(7),
+                asset_hex: asset.clone(),
+                precision: 0,
+                policy: SupplyPolicy::LifetimeCap { cap: 100 },
+                issuer_hex: issuer.clone(),
+                fee: 0,
+            },
+            SupplyRequest::Mint {
+                admission: ThroughHeight(7),
+                asset_hex: asset.clone(),
+                legs: vec![PaymentLeg {
+                    root_hex: "11".repeat(32),
+                    asset_hex: asset.clone(),
+                    amount: 20,
+                }],
+                fee: 3,
+            },
+            SupplyRequest::Burn {
+                admission: ThroughHeight(7),
+                asset_hex: asset.clone(),
+                amount: 10,
+                fee: 0,
+            },
+            SupplyRequest::Rotate {
+                admission: ThroughHeight(7),
+                asset_hex: asset,
+                new_issuer_hex: issuer,
+                fee: 0,
+            },
+        ];
+        for request in requests {
+            let command = Command::Supply {
+                command_id: "11".repeat(16),
+                request: request.clone(),
+            };
+            let encoded = serde_json::to_value(&command).unwrap();
+            let restored: Command = parse(&encoded).unwrap();
+            assert!(restored.valid());
+            assert!(
+                matches!(restored, Command::Supply { request: selected, .. } if selected == request)
+            );
+            let mut absent = encoded.clone();
+            absent["request"]
+                .as_object_mut()
+                .unwrap()
+                .remove("admission");
+            assert!(parse(&absent).is_err());
+            for invalid in [
+                serde_json::Value::Null,
+                serde_json::json!({"policy":"through_height", "height":0}),
+                serde_json::json!({"policy":"through_height", "height":"7"}),
+                serde_json::json!({"policy":"through_height", "height":-1}),
+                serde_json::from_str::<serde_json::Value>(
+                    r#"{"policy":"through_height","height":18446744073709551616}"#,
+                )
+                .unwrap(),
+                serde_json::json!({"policy":"no_expiration", "height":7}),
+                serde_json::json!({"policy":"unknown"}),
+            ] {
+                let mut changed = encoded.clone();
+                changed["request"]["admission"] = invalid;
+                assert!(parse(&changed).is_err());
+            }
+            let mut noexp = encoded;
+            noexp["request"]["admission"] = serde_json::to_value(NoExpiration).unwrap();
+            let restored: Command = parse(&noexp).unwrap();
+            assert!(restored.valid());
+            assert!(
+                matches!(restored, Command::Supply { request: selected, .. } if selected.admission() == NoExpiration)
+            );
+        }
+    }
+
+    #[test]
     fn zero_output_supply_does_not_enable_empty_ordinary_approval() {
         let quote = Quote {
+            admission: None,
             quote_id: "11".repeat(32),
             legs: Vec::new(),
             sender_bundle_id_hex: "22".repeat(32),
@@ -1808,7 +1970,9 @@ mod supply_tests {
         };
         assert!(!quote.valid());
         let mut approval = SupplyApproval {
+            format_version: 1,
             request: SupplyRequest::Burn {
+                admission: crate::WalletAdmissionPolicy::NoExpiration,
                 asset_hex: "aa".repeat(32),
                 amount: 20,
                 fee: 7,
@@ -1818,6 +1982,41 @@ mod supply_tests {
             delivery: quote,
         };
         assert!(approval.valid());
+        let mut current = approval.clone();
+        if let SupplyRequest::Burn { admission, .. } = &mut current.request {
+            *admission = crate::WalletAdmissionPolicy::ThroughHeight(7);
+        }
+        // A finite request cannot be represented by a historical delivery plan.
+        assert!(!current.valid());
+        current.delivery = current
+            .delivery
+            .with_admission_policy(crate::WalletAdmissionPolicy::ThroughHeight(7))
+            .unwrap();
+        assert!(current.valid());
+        let encoded = serde_json::to_value(&current).unwrap();
+        let restored: SupplyApproval = serde_json::from_value(encoded.clone()).unwrap();
+        assert!(restored == current && restored.valid());
+        for field in ["format_version", "request"] {
+            let mut old = encoded.clone();
+            if field == "request" {
+                old["request"].as_object_mut().unwrap().remove("admission");
+            } else {
+                old.as_object_mut().unwrap().remove(field);
+            }
+            assert!(serde_json::from_value::<SupplyApproval>(old).is_err());
+        }
+        for mutation in 0..3 {
+            let mut changed = current.clone();
+            match mutation {
+                0 => changed.format_version += 1,
+                1 => changed.delivery.admission = None,
+                _ => {
+                    changed.delivery.admission =
+                        Some(crate::WalletAdmissionPolicy::ThroughHeight(8))
+                }
+            }
+            assert!(!changed.valid());
+        }
         approval.delivery.fee = 0;
         assert!(!approval.valid());
     }

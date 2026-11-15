@@ -451,6 +451,7 @@ mod tests {
         *consensus_pop = possession;
         let mut candidate = Candidate {
             body: Body {
+                admission: crate::operation::AdmissionPolicy::HistoricalNam2,
                 context: nam,
                 root: FieldBytes::from_field(Fp::from(0)),
                 nullifiers: vec![],

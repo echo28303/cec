@@ -479,6 +479,7 @@ mod tests {
     fn payment_rows(count: u8) -> Vec<(Vec<u8>, Vec<u8>)> {
         use crate::pndr_api::{PaymentLeg, Quote, QuoteLeg, ServiceAllowance};
         let quote = Quote {
+            admission: None,
             quote_id: hex::encode([8; 32]),
             legs: vec![QuoteLeg {
                 payment: PaymentLeg {

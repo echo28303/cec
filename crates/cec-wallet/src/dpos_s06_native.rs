@@ -325,6 +325,7 @@ fn resident_session_admits_only_one_plan_and_fresh_original_namespace() {
         operation: Staking::RealizeEntry {
             fee: 1,
             claim: "33".repeat(32),
+            admission: crate::WalletAdmissionPolicy::NoExpiration,
         },
     };
     assert!(session_command_kind(&session, &request, None).is_ok());
@@ -679,6 +680,7 @@ mod confirmed_public_export_tests {
                 nullifiers: statement.nullifiers.clone(),
                 outputs: vec![],
                 fee: 0,
+                admission: cec_nam::operation::AdmissionPolicy::HistoricalNam2,
                 kind: Kind::DposClaim {
                     statement: statement.encode().unwrap(),
                 },
@@ -752,6 +754,7 @@ mod confirmed_public_export_tests {
                 Staking::RealizeMove {
                     fee: 1,
                     claim: "31".repeat(32),
+                    admission: crate::WalletAdmissionPolicy::NoExpiration,
                 },
             ),
             (6, "prove", Staking::Prove { plan: plan.clone() }),
@@ -1494,6 +1497,7 @@ fn transfer_query_first_keeps_exact_attempt_and_never_continues_unknown_observat
         amount: 98,
     }];
     let quote = api::Quote {
+        admission: None,
         legs: vec![api::QuoteLeg {
             payment: legs[0].clone(),
             bundle_id_hex: "33".repeat(32),
@@ -1881,6 +1885,7 @@ fn refused_deposit_continuation_reuses_plan_and_never_redispatches_unknown_child
             Staking::Adopt {
                 fee: 1,
                 entitlement: "51".repeat(32),
+                admission: crate::WalletAdmissionPolicy::NoExpiration,
             }
         } else {
             Staking::Deposit {
@@ -1889,6 +1894,7 @@ fn refused_deposit_continuation_reuses_plan_and_never_redispatches_unknown_child
                 role: crate::dpos_owner::DepositRole::Delegation,
                 principal_atoms: 20,
                 source: "41".repeat(32),
+                admission: crate::WalletAdmissionPolicy::NoExpiration,
             }
         };
         let original = client
@@ -2816,9 +2822,14 @@ impl Run {
                     role,
                     principal_atoms,
                     source,
+                    admission: crate::WalletAdmissionPolicy::NoExpiration,
                 } => json!({"schema":"cec-dpos-retained-deposit-v1","source":source,"pool":pool,
                         "role":role,"principal_atoms":principal_atoms,"fee":fee}),
-                Staking::Adopt { fee, entitlement } => {
+                Staking::Adopt {
+                    fee,
+                    entitlement,
+                    admission: crate::WalletAdmissionPolicy::NoExpiration,
+                } => {
                     json!({"schema":"cec-dpos-retained-adopt-v1","entitlement":entitlement,"fee":fee})
                 }
                 _ => return Err("S06_PREPARATION_KIND".into()),

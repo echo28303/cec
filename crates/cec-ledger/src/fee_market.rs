@@ -79,6 +79,11 @@ fn advisory_candidate(
         return Err(LedgerError::UnsupportedKind);
     }
     let mut body = Body {
+        admission: if descriptor.admission_deadlines_enabled() {
+            cec_nam::operation::AdmissionPolicy::NoExpiration
+        } else {
+            cec_nam::operation::AdmissionPolicy::HistoricalNam2
+        },
         context: descriptor.nam_context().clone(),
         root: advisory_field(if zero_control { 0 } else { 1 }),
         nullifiers: if zero_control || (fee == 0 && matches!(kind, Kind::Mint { .. })) {
@@ -337,7 +342,7 @@ pub fn enclose_resources(
 impl CheckedEntry {
     /// Reserve-only groups are optional; an ordinary Publish is a binding duty.
     pub fn mandatory(&self) -> bool {
-        self.fee_group.as_ref().is_none_or(|g| g.publish.is_some())
+        self.admission.is_none() && self.fee_group.as_ref().is_none_or(|g| g.publish.is_some())
     }
     pub fn offered_fee(&self) -> Result<u128> {
         self.payments.iter().try_fold(0u128, |n, p| {
@@ -633,7 +638,16 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             }
             payments.push(self.verify(crypto, &addition.payment)?);
         }
+        for payment in &payments {
+            let candidate = payment
+                .nam_candidate()
+                .ok_or(LedgerError::UnsupportedKind)?;
+            if !crate::admission::admitted(self.view, self.descriptor, candidate)? {
+                return Err(LedgerError::AdmissionRequired);
+            }
+        }
         Ok(CheckedEntry {
+            admission: None,
             admin: None,
             id,
             payments,
@@ -650,6 +664,18 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 cec_nam::fees::candidate_resources(c).map_err(LedgerError::Nam)?,
                 p.commitments().len() as u64,
             ));
+        }
+        if let Some(payment) = &checked.admission {
+            let candidate = payment
+                .nam_candidate()
+                .ok_or(LedgerError::UnsupportedKind)?;
+            let mut usage =
+                cec_nam::fees::candidate_resources(candidate).map_err(LedgerError::Nam)?;
+            // Admission validates ownership and current eligibility but does not
+            // spend or append. Its sole durable effect is one permission row.
+            usage.nullifier_writes = 0;
+            usage.output_appends = 0;
+            candidates.push((usage, 0));
         }
         let mut r = Reader::new(raw, self.descriptor.limits().max_checkpoint_bytes)?;
         let framed = r.bytes(self.descriptor.limits().max_checkpoint_bytes)?;

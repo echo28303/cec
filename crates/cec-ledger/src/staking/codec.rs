@@ -3,6 +3,7 @@ use monetary_state::{EconomicDebit, EconomicDebitKind};
 use scheduler::{
     BlockRecord, ExitResult, ObservedEvidence, PoolAccrual, Request, RequestMode, Scheduled,
 };
+const ADMISSION_MAGIC: &[u8; 8] = b"CECSTK\x1c\x00";
 const CONTINUITY_MAGIC: &[u8; 8] = b"CECSTK\x1b\x00";
 const LIVE_REGISTRY_MAGIC: &[u8; 8] = b"CECSTK\x1a\x00";
 const MAGIC: &[u8; 8] = b"CECSTK\x12\x00";
@@ -115,6 +116,36 @@ pub(super) fn config_bytes(c: Config) -> Vec<u8> {
     }
     b.extend(c.local_profile);
     b
+}
+fn encode_admission_permissions(
+    b: &mut Vec<u8>,
+    rows: &BTreeMap<Id, u64>,
+    limit: usize,
+) -> Result<()> {
+    if rows.len() > limit {
+        return Err(Reject::Bounds);
+    }
+    count(b, rows.len())?;
+    for (candidate, height) in rows {
+        b.extend(candidate);
+        u64b(b, *height);
+    }
+    Ok(())
+}
+fn read_admission_permissions(r: &mut Reader<'_>, limit: usize) -> Result<BTreeMap<Id, u64>> {
+    let n = r.count(limit)?;
+    let mut rows = BTreeMap::new();
+    let mut previous = None;
+    for _ in 0..n {
+        let candidate = r.id()?;
+        let height = r.u64()?;
+        if previous.is_some_and(|id| id >= candidate) {
+            return Err(Reject::Encoding);
+        }
+        previous = Some(candidate);
+        rows.insert(candidate, height);
+    }
+    Ok(rows)
 }
 fn u64b(b: &mut Vec<u8>, v: u64) {
     b.extend(v.to_le_bytes());
@@ -333,6 +364,13 @@ impl State {
         })
         .and_then(|n| n.checked_add(operational))
         .and_then(|n| {
+            n.checked_add(if self.config.admission_deadlines() {
+                4 + self.config.admission_marker_limit() * (32 + 8)
+            } else {
+                0
+            })
+        })
+        .and_then(|n| {
             n.checked_add(if self.config.live_registry() {
                 self.live_registry_capacity_bytes().ok()?
             } else {
@@ -386,7 +424,9 @@ impl State {
             .as_ref()
             .map(|e| e.for_state_height(self.height))
             .filter(|e| self.height > e.anchor().height);
-        let mut b = if self.config.authority_continuity() {
+        let mut b = if self.config.admission_deadlines() {
+            ADMISSION_MAGIC
+        } else if self.config.authority_continuity() {
             CONTINUITY_MAGIC
         } else if self.config.live_registry() {
             LIVE_REGISTRY_MAGIC
@@ -415,6 +455,13 @@ impl State {
         b.extend(self.genesis.artifact_identity());
         b.extend(self.genesis.partition().state_digest());
         b.extend(config_bytes(self.config));
+        if self.config.admission_deadlines() {
+            encode_admission_permissions(
+                &mut b,
+                &self.admission_permissions,
+                self.config.admission_marker_limit(),
+            )?;
+        }
         if self.config.live_registry() {
             count(&mut b, self.live.len())?;
             for (id, row) in &self.live {
@@ -783,6 +830,7 @@ impl State {
 
     fn reward_history_only(&self) -> bool {
         self.config.local_profile == cec_core::pndr_s28_capacity::SwapsS08Local::identity()
+            && self.admission_permissions.is_empty()
             && self.commitments.is_empty()
             && self.spent.is_empty()
             && self.consumed.is_empty()
@@ -895,7 +943,9 @@ impl State {
         let magic = r.take(8)?;
         if config.live_registry()
             && magic
-                != if config.authority_continuity() {
+                != if config.admission_deadlines() {
+                    ADMISSION_MAGIC
+                } else if config.authority_continuity() {
                     CONTINUITY_MAGIC
                 } else {
                     LIVE_REGISTRY_MAGIC
@@ -918,7 +968,9 @@ impl State {
         };
         if extension.is_none()
             && magic
-                != if config.authority_continuity() {
+                != if config.admission_deadlines() {
+                    ADMISSION_MAGIC
+                } else if config.authority_continuity() {
                     CONTINUITY_MAGIC
                 } else if config.live_registry() {
                     LIVE_REGISTRY_MAGIC
@@ -950,6 +1002,10 @@ impl State {
             || r.take(72)? != config_bytes(config)
         {
             return Err(Reject::Context);
+        }
+        if config.admission_deadlines() {
+            s.admission_permissions =
+                read_admission_permissions(&mut r, config.admission_marker_limit())?;
         }
         if config.live_registry() {
             s.live.clear();
@@ -1559,6 +1615,7 @@ impl State {
             }
     }
     pub(super) fn validate_durable(&self) -> Result<()> {
+        self.validate_admission_permissions()?;
         self.validate_native_lifecycle()?;
         self.validate_retirement()?;
         self.validate_rotation()?;
@@ -3095,5 +3152,99 @@ impl<'a> Reader<'a> {
             metadata: self.metadata()?,
             liability_deadline: self.u64()?,
         })
+    }
+}
+
+#[cfg(test)]
+mod admission_codec_tests {
+    use super::*;
+
+    #[test]
+    fn b10_p2_permission_capacity_is_distinct_from_p1() {
+        let rows = BTreeMap::from([([1; 32], 2), ([2; 32], 5)]);
+        let mut bytes = Vec::new();
+        encode_admission_permissions(
+            &mut bytes,
+            &rows,
+            cec_core::pndr_dpos_b10_binding::MAX_ADMISSION_MARKERS,
+        )
+        .unwrap();
+        assert!(
+            encode_admission_permissions(
+                &mut Vec::new(),
+                &rows,
+                cec_core::pndr_dpos_b10_p2_binding::MAX_ADMISSION_MARKERS
+            )
+            .is_err()
+        );
+        assert!(
+            read_admission_permissions(
+                &mut Reader { b: &bytes, pos: 0 },
+                cec_core::pndr_dpos_b10_p2_binding::MAX_ADMISSION_MARKERS
+            )
+            .is_err()
+        );
+        assert_eq!(bytes.len(), 4 + 2 * 40);
+    }
+
+    #[test]
+    fn b10_p3_permission_capacity_does_not_widen_p1_p2() {
+        let rows = (1u8..=8).map(|i| ([i; 32], u64::from(i))).collect();
+        let mut bytes = Vec::new();
+        encode_admission_permissions(
+            &mut bytes,
+            &rows,
+            cec_core::pndr_dpos_b10_p3_binding::MAX_ADMISSION_MARKERS,
+        )
+        .unwrap();
+        let mut reader = Reader { b: &bytes, pos: 0 };
+        assert_eq!(
+            read_admission_permissions(
+                &mut reader,
+                cec_core::pndr_dpos_b10_p3_binding::MAX_ADMISSION_MARKERS
+            )
+            .unwrap(),
+            rows
+        );
+        for limit in [
+            cec_core::pndr_dpos_b10_binding::MAX_ADMISSION_MARKERS,
+            cec_core::pndr_dpos_b10_p2_binding::MAX_ADMISSION_MARKERS,
+        ] {
+            assert!(encode_admission_permissions(&mut Vec::new(), &rows, limit).is_err());
+            assert!(read_admission_permissions(&mut Reader { b: &bytes, pos: 0 }, limit).is_err());
+        }
+    }
+
+    #[test]
+    fn b10_permission_rows_are_bounded_canonical_and_complete() {
+        let rows = BTreeMap::from([([1; 32], 2), ([2; 32], 5)]);
+        let mut bytes = Vec::new();
+        encode_admission_permissions(&mut bytes, &rows, 2).unwrap();
+        let mut reader = Reader { b: &bytes, pos: 0 };
+        assert_eq!(read_admission_permissions(&mut reader, 2).unwrap(), rows);
+        assert_eq!(reader.pos, bytes.len());
+        for malformed in [
+            bytes[..bytes.len() - 1].to_vec(),
+            // Duplicate exact IDs and descending IDs are both noncanonical.
+            [2u32.to_le_bytes().to_vec(), bytes[4..44].repeat(2)].concat(),
+            [
+                bytes[..4].to_vec(),
+                bytes[44..].to_vec(),
+                bytes[4..44].to_vec(),
+            ]
+            .concat(),
+            3u32.to_le_bytes().to_vec(),
+        ] {
+            assert!(
+                read_admission_permissions(
+                    &mut Reader {
+                        b: &malformed,
+                        pos: 0
+                    },
+                    2
+                )
+                .is_err()
+            );
+        }
     }
 }

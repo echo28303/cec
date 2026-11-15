@@ -1161,6 +1161,7 @@ fn genuine_genesis_many_note_fees_atomicity_reopen_and_replay() {
         expected.authority_nonce = expected.next_nonce().unwrap();
         let mut rotation = Candidate {
             body: cec_nam::operation::Body {
+                admission: cec_nam::operation::AdmissionPolicy::HistoricalNam2,
                 context: f.genesis.context().clone(),
                 root: field(0),
                 nullifiers: vec![],
@@ -1800,6 +1801,7 @@ fn genuine_supply_registry_notes_fees_reopen_and_replay() {
     };
     let control = |kind| Candidate {
         body: cec_nam::operation::Body {
+            admission: cec_nam::operation::AdmissionPolicy::HistoricalNam2,
             context: f.genesis.context().clone(),
             root: field(0),
             nullifiers: vec![],

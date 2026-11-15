@@ -275,6 +275,7 @@ fn same_root_requires_protected_parent_and_exact_retry_reuses_allocation() {
 
 fn quote() -> api::Quote {
     api::Quote {
+        admission: None,
         quote_id: hex::encode([21; 32]),
         legs: vec![api::QuoteLeg {
             payment: api::PaymentLeg {

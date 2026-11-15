@@ -449,6 +449,7 @@ fn p5_raw_verifier_allowlist_refuses_asset_controls_and_contributions() {
     let crypto = crate::NativeCrypto::new();
     let mut candidate = Candidate {
         body: Body {
+            admission: cec_nam::operation::AdmissionPolicy::HistoricalNam2,
             context: ledger.descriptor().nam_context().clone(),
             root: scalar(1),
             nullifiers: vec![scalar(2)],
@@ -546,6 +547,7 @@ fn p6_has_distinct_native_profile_and_transfer_only_evaluator() {
     assert!(!d.network_admission_allowed());
     let mut candidate = Candidate {
         body: Body {
+            admission: cec_nam::operation::AdmissionPolicy::HistoricalNam2,
             context: d.nam_context().clone(),
             root: scalar(1),
             nullifiers: vec![scalar(2)],
@@ -815,6 +817,7 @@ fn check_share_only_profile(schema: &str, profile: Id) {
     .unwrap();
     let mut candidate = Candidate {
         body: Body {
+            admission: cec_nam::operation::AdmissionPolicy::HistoricalNam2,
             context: d.nam_context().clone(),
             root: state.genesis.root(),
             nullifiers: vec![],
@@ -898,6 +901,7 @@ fn s05_p8_profile_reserves_all_pool_completion_and_closes_old_shapes() {
     // the separate maintained-proof and four-store joined tests.
     let mut candidate = cec_nam::operation::Candidate {
         body: cec_nam::operation::Body {
+            admission: cec_nam::operation::AdmissionPolicy::HistoricalNam2,
             context: f.state.genesis.context().clone(),
             root: f.state.genesis.root(),
             nullifiers: vec![],
@@ -1141,6 +1145,7 @@ fn p9_genuine_capture_and_realization_both_proposals() {
         artifacts.verify(&evidence).unwrap();
         Candidate {
             body: Body {
+                admission: cec_nam::operation::AdmissionPolicy::HistoricalNam2,
                 context: ledger.descriptor().nam_context().clone(),
                 root: witness.statement.native_root,
                 nullifiers: witness.statement.nullifiers.clone(),
@@ -1362,6 +1367,7 @@ fn p9_profile_reserves_all_pool_completion_and_closes_other_actions() {
     // the separate maintained-proof and four-store joined tests.
     let mut candidate = cec_nam::operation::Candidate {
         body: cec_nam::operation::Body {
+            admission: cec_nam::operation::AdmissionPolicy::HistoricalNam2,
             context: f.state.genesis.context().clone(),
             root: f.state.genesis.root(),
             nullifiers: vec![],

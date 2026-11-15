@@ -2533,6 +2533,7 @@ mod tests {
                 );
             }
             let quote = Quote {
+                admission: None,
                 quote_id: "22".repeat(32),
                 legs: vec![QuoteLeg {
                     payment,
@@ -2565,6 +2566,7 @@ mod tests {
                 Command::Supply {
                     command_id: "02".repeat(16),
                     request: SupplyRequest::Burn {
+                        admission: crate::WalletAdmissionPolicy::NoExpiration,
                         asset_hex: "aa".repeat(32),
                         amount: 1,
                         fee: 1,
@@ -3891,6 +3893,7 @@ mod s06_staking_ipc_tests {
                 role: crate::dpos_owner::DepositRole::SelfBond,
                 principal_atoms: 5,
                 source: hex::encode([2; 32]),
+                admission: crate::WalletAdmissionPolicy::NoExpiration,
             },
             crate::dpos_owner::Command::Confirm {
                 plan: hex::encode([3; 32]),
@@ -3916,6 +3919,7 @@ mod s06_staking_ipc_tests {
                     claim: hex::encode([1; 32]),
                     units: 10,
                     destination: hex::encode([2; 32]),
+                    admission: crate::WalletAdmissionPolicy::NoExpiration,
                 },
             },
         };

@@ -396,6 +396,7 @@ fn mixed_plan_capacity_retains_each_pending_completion() {
             nullifiers: zero_statement.nullifiers.clone(),
             outputs: vec![],
             fee: 0,
+            admission: cec_nam::operation::AdmissionPolicy::HistoricalNam2,
             kind: cec_nam::operation::Kind::DposClaim {
                 statement: zero_statement.encode().unwrap(),
             },

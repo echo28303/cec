@@ -59,6 +59,9 @@ pub(crate) struct SendLegData {
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SendRequestData {
+    // Absence preserves supported NAM2 rows, never current NoExpiration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission: Option<crate::WalletAdmissionPolicy>,
     pub command: Id,
     pub local_command: [u8; 16],
     pub legs: Vec<SendLegData>,
@@ -106,6 +109,18 @@ impl SendRequestData {
             .map(|leg| Ok((leg.asset, leg.amount, leg.recipient.owner()?)))
             .collect::<Result<Vec<_>>>()?;
         let payment = crate::nam_payment_intent_commitment(legs, self.fee);
+        let payment = if let Some(policy) = self.admission {
+            if !policy.valid() {
+                return Err(WalletError::Artifact);
+            }
+            let mut h = Sha256::new();
+            h.update(b"CEC-NAM-ADMISSION-OWNER-INTENT-v1");
+            h.update(payment);
+            h.update(serde_json::to_vec(&policy).map_err(|_| WalletError::Artifact)?);
+            h.finalize().into()
+        } else {
+            payment
+        };
         if let Some(swap) = &self.swap {
             let mut h = Sha256::new();
             h.update(b"CEC-NAM-SWAP-OWNER-INTENT-v1");
@@ -114,7 +129,10 @@ impl SendRequestData {
             Ok(h.finalize().into())
         } else if let Some(supply) = &self.supply {
             let mut h = Sha256::new();
-            h.update(b"CEC-NAM-SUPPLY-INTENT-v1");
+            if !supply.valid() || supply.delivery.admission != self.admission {
+                return Err(WalletError::Artifact);
+            }
+            h.update(b"CEC-NAM-SUPPLY-INTENT-v2");
             h.update(payment);
             h.update(serde_json::to_vec(supply).map_err(|_| WalletError::Artifact)?);
             Ok(h.finalize().into())
@@ -257,7 +275,38 @@ fn send_local_state(records: [Zeroizing<Vec<u8>>; 5]) -> Id {
 }
 
 impl WalletStore {
+    /// Current-format preparations keep their exact owner consent joined to
+    /// the retained plan. Native callers without workflow rows still bind
+    /// policy through the same immutable intent commitment and outbox bytes.
+    pub(crate) fn pndr_check_admission_workflow(
+        &mut self,
+        request: &SendRequestData,
+    ) -> Result<()> {
+        if request.admission.is_some_and(|policy| !policy.valid()) {
+            return Err(WalletError::Artifact);
+        }
+        if let Some(operation) = self.pndr_workflow_native_operation(request.command)? {
+            // Normal Transfer has an independent native IPC local_command.
+            // The retained owner reverse mapping joins the full native ID;
+            // these two local command identifiers need not be equal.
+            if operation.native_command != request.command
+                || operation.delivery().admission != request.admission
+            {
+                return Err(WalletError::History);
+            }
+            // Supported historical approvals retain their existing checks;
+            // explicit policy also requires the canonical consent commitment.
+            if request.admission.is_some()
+                && crate::pndr_contact_runtime::digest_quote(operation.delivery())?
+                    != operation.delivery().quote_id
+            {
+                return Err(WalletError::History);
+            }
+        }
+        Ok(())
+    }
     pub(crate) fn pndr_check_swap_workflow(&mut self, request: &SendRequestData) -> Result<()> {
+        self.pndr_check_admission_workflow(request)?;
         use crate::pndr_send_contact::CheckedReceivingPolicy;
         let Some(plan) = &request.swap else {
             return Ok(());
@@ -481,7 +530,10 @@ impl WalletStore {
         receipt_limit: u64,
     ) -> Result<IntentData> {
         self.pndr_check_swap_workflow(request)?;
-        if request.supply.as_ref().is_some_and(|s| !s.valid())
+        if request
+            .supply
+            .as_ref()
+            .is_some_and(|s| !s.valid() || s.delivery.admission != request.admission)
             || request.contribution.as_ref().is_some_and(|s| !s.valid())
             || (request.supply.is_some() && request.contribution.is_some())
             || (request.swap.is_some()
@@ -552,6 +604,7 @@ impl WalletStore {
             || row.command != *command
             || parsed.identity().map_err(|_| WalletError::Artifact)? != row.tx
             || parsed.body.kind != request.kind()?
+            || parsed.body.admission != crate::wallet_admission(request.admission)
             || parsed.body.context.proof != self.metadata.profile
             || parsed.body.fee != request.fee
             || row.outputs.len() != request.changes.len() + request.legs.len()
@@ -1053,6 +1106,7 @@ mod audit_tests {
                 nullifiers: Vec::new(),
                 outputs: Vec::new(),
                 fee: 0,
+                admission: cec_nam::operation::AdmissionPolicy::HistoricalNam2,
                 kind: request.kind().unwrap(),
             },
             proof: Vec::new(),

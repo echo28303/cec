@@ -88,6 +88,7 @@ pub fn seal_intent(
     seed: &[u8; 32],
     context: &Context,
     root: FieldBytes,
+    admission: cec_nam::operation::AdmissionPolicy,
     statement: &Statement,
     opening: &Opening,
     recipient: &x25519::Recipient,
@@ -98,6 +99,7 @@ pub fn seal_intent(
         nullifiers: vec![],
         outputs: vec![statement.output],
         fee: 0,
+        admission,
         kind: Kind::Vesting {
             statement: statement.encode().map_err(|_| WalletError::Artifact)?,
         },
@@ -212,12 +214,14 @@ impl RecoveredDelivery {
             .map_err(|_| WalletError::Note)
     }
 }
-/// Open from the encrypted archive alone and rejoin exact native committed
-/// history. A missing seed/opening/candidate or changed output must refuse.
-pub fn open_archive(
+/// Recover the exact retained candidate and owner/output custody, including a
+/// pending original. This authenticates the archive, proof and expected context;
+/// it establishes no admission permission, native inclusion or spendability.
+/// Missing seed/opening/candidate or changed output must refuse.
+pub fn open_retained(
     identity: &x25519::Identity,
     ciphertext: &[u8],
-    ledger: &Ledger,
+    expected_context: &Context,
 ) -> Result<RecoveredDelivery> {
     if ciphertext.len() > MAX_ARCHIVE + 8192 {
         return Err(WalletError::Limit);
@@ -239,12 +243,24 @@ pub fn open_archive(
     if candidate.body.encode().map_err(|_| WalletError::Artifact)? != data.body {
         return Err(WalletError::Artifact);
     }
+    if candidate.body.context != *expected_context {
+        return Err(WalletError::Network);
+    }
     private(&data.seed, &candidate.body, &opening, Some(&candidate))?;
-    let recovered = RecoveredDelivery {
+    Ok(RecoveredDelivery {
         candidate,
         opening,
         secret: crate::nam_spending_secret(&data.seed)?,
-    };
+    })
+}
+/// Open from the encrypted archive alone and rejoin exact native committed
+/// history. A missing seed/opening/candidate or changed output must refuse.
+pub fn open_archive(
+    identity: &x25519::Identity,
+    ciphertext: &[u8],
+    ledger: &Ledger,
+) -> Result<RecoveredDelivery> {
+    let recovered = open_retained(identity, ciphertext, ledger.descriptor().nam_context())?;
     recovered.included(ledger)?;
     Ok(recovered)
 }

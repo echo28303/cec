@@ -186,6 +186,7 @@ pub struct CheckedEntry {
     pub(crate) fee_group: Option<cec_core::conditional::FeeGroup>,
     pub(crate) admin: Option<CheckedAdmin>,
     pub(crate) payments: Vec<VerifiedPayment>,
+    pub(crate) admission: Option<VerifiedPayment>,
 }
 impl CheckedEntry {
     pub fn entry_id(&self) -> Id {
@@ -257,6 +258,22 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         }
         self.continuity_proposal = true;
         let result = self.evaluate(crypto, height, entries).map(|_| ());
+        self.continuity_proposal = false;
+        result
+    }
+    /// The same advisory fold with this snapshot's already checked entries.
+    /// Discard hypothetical effects; no checkpoint or native token escapes.
+    pub(crate) fn validate_checked_continuity_proposal(
+        &mut self,
+        height: u64,
+        entries: &[Vec<u8>],
+        checked: Vec<Result<CheckedEntry>>,
+    ) -> Result<()> {
+        if !self.descriptor.dpos_authority_continuity() || self.native.is_some() {
+            return Err(LedgerError::UnsupportedKind);
+        }
+        self.continuity_proposal = true;
+        let result = self.evaluate_checked(height, entries, checked).map(|_| ());
         self.continuity_proposal = false;
         result
     }
@@ -492,6 +509,73 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         let mut outer = Reader::new(raw, self.descriptor.limits().max_checkpoint_bytes)?;
         let body = outer.bytes(self.descriptor.limits().max_checkpoint_bytes)?;
         outer.finish()?;
+        if crate::admission::is_body(body) {
+            if !self.descriptor.admission_deadlines_enabled() {
+                return Err(LedgerError::UnsupportedKind);
+            }
+            let raw = crate::admission::decode_body(body)?;
+            let candidate = cec_nam::operation::Candidate::decode(raw).map_err(LedgerError::Nam)?;
+            let cec_nam::operation::AdmissionPolicy::ThroughHeight(deadline) =
+                candidate.body.admission
+            else {
+                return Err(LedgerError::UnsupportedKind);
+            };
+            let height = self
+                .view
+                .summary()
+                .height
+                .checked_add(1)
+                .ok_or(LedgerError::Arithmetic)?;
+            // CheckTx can supply the committed head context, while proposal and
+            // Finalize supply the next block. Neither creates permission here.
+            if height > deadline {
+                return Err(LedgerError::AdmissionExpired);
+            }
+            let id = crate::admission::identity(&candidate)?;
+            if self
+                .view
+                .staking()
+                .ok_or(LedgerError::UnsupportedKind)?
+                .admission_permission(&candidate.identity().map_err(LedgerError::Nam)?)
+                .map_err(LedgerError::Staking)?
+                .is_some()
+            {
+                return Err(LedgerError::Spent);
+            }
+            let payment = self.validate_candidate_inner(crypto, raw)?;
+            if let cec_nam::operation::Kind::Vesting { statement } = &candidate.body.kind {
+                // A marker never executes the financial fold. Validate the real
+                // current locked right here, including native proposal/Finalize.
+                // This read cannot consume the source or append the output.
+                let statement =
+                    cec_nam::vesting::Statement::decode(statement).map_err(LedgerError::Nam)?;
+                self.view
+                    .staking()
+                    .ok_or(LedgerError::UnsupportedKind)?
+                    .check_vesting(&statement, height)
+                    .map_err(LedgerError::Staking)?;
+            }
+            if self.native.is_some()
+                && let Some(claim) = payment.nam().and_then(|p| p.dpos_claim())
+            {
+                // A marker has no financial application below, so it must own
+                // the same dry current-state eligibility check as CheckTx.
+                // Discard the result: neither the marker nor this validation
+                // captures economics, advances a clock or consumes a claim.
+                self.view
+                    .staking()
+                    .ok_or(LedgerError::UnsupportedKind)?
+                    .check(claim.statement())
+                    .map_err(LedgerError::Staking)?;
+            }
+            return Ok(CheckedEntry {
+                id,
+                fee_group: None,
+                admin: None,
+                payments: vec![],
+                admission: Some(payment),
+            });
+        }
         if self.descriptor.dpos_operational_entry()
             && !cec_nam::dpos::admin::Rotate::is_request(body)
         {
@@ -512,6 +596,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 .check_retirement(&request, self.descriptor.retirement_context(&state))
                 .map_err(LedgerError::Staking)?;
             return Ok(CheckedEntry {
+                admission: None,
                 id: request.identity().map_err(LedgerError::Nam)?,
                 fee_group: None,
                 admin: Some(CheckedAdmin::Retire(checked)),
@@ -529,6 +614,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 )
                 .map_err(LedgerError::Staking)?;
             return Ok(CheckedEntry {
+                admission: None,
                 id: request.identity().map_err(LedgerError::Nam)?,
                 fee_group: None,
                 admin: Some(CheckedAdmin::EmergencyRemove(checked)),
@@ -546,6 +632,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 )
                 .map_err(LedgerError::Staking)?;
             return Ok(CheckedEntry {
+                admission: None,
                 id: request.identity().map_err(LedgerError::Nam)?,
                 fee_group: None,
                 admin: Some(CheckedAdmin::RemoveAfterRotation(checked)),
@@ -565,6 +652,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 .check_rotation(&request, self.descriptor.retirement_context(&state), &keys)
                 .map_err(LedgerError::Staking)?;
             return Ok(CheckedEntry {
+                admission: None,
                 id: request.identity().map_err(LedgerError::Nam)?,
                 fee_group: None,
                 admin: Some(CheckedAdmin::Rotate(checked)),
@@ -575,7 +663,13 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             return self.validate_fee_group(crypto, body);
         }
         let p = self.validate_payment(crypto, raw)?;
+        if let Some(candidate) = p.nam_candidate()
+            && !crate::admission::admitted(self.view, self.descriptor, candidate)?
+        {
+            return Err(LedgerError::AdmissionRequired);
+        }
         Ok(CheckedEntry {
+            admission: None,
             id: *p.tx_id(),
             fee_group: None,
             admin: None,
@@ -668,6 +762,10 @@ impl<'a, V: StateView> Evaluator<'a, V> {
     ) -> Result<Evaluation> {
         let base = self.preflight(height, entries)?;
         let mut deferred_commission = Vec::new();
+        let mut admission_count = self
+            .view
+            .staking()
+            .map_or(0, |s| s.admission_permission_count());
         let mut effects = Overlay {
             fees: base.fees,
             fee_digest: base.fee_digest,
@@ -762,6 +860,81 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             input.update((entry.len() as u32).to_le_bytes());
             input.update(entry);
             let checked = check(self, i, entry)?;
+            if let Some(payment) = &checked.admission {
+                // Immutable proof evidence does not freeze economic authority.
+                // Read the actual ordered state after earlier financial entries;
+                // earlier markers have changed only the permission map. Never
+                // apply a candidate to a hidden copy to test eligibility.
+                let candidate = payment
+                    .nam_candidate()
+                    .ok_or(LedgerError::UnsupportedKind)?;
+                if let Some(registry) = effects.registry.as_ref() {
+                    registry.check(candidate).map_err(LedgerError::Nam)?;
+                } else {
+                    self.view
+                        .registry()?
+                        .check(candidate)
+                        .map_err(LedgerError::Nam)?;
+                }
+                if !self.unspent(payment)? || payment.nullifiers().iter().any(|nf| nfs.contains(nf))
+                {
+                    return Err(LedgerError::Spent);
+                }
+                // Outputs in a marker remain unappended, but must still be
+                // eligible against committed state and earlier real payments.
+                for commitment in payment.commitments() {
+                    if cms.contains(commitment) || self.view.commitment_exists(commitment)? {
+                        return Err(LedgerError::Spent);
+                    }
+                }
+                let staking = effects
+                    .staking
+                    .as_ref()
+                    .ok_or(LedgerError::UnsupportedKind)?;
+                if let cec_nam::operation::Kind::Vesting { statement } = &candidate.body.kind {
+                    let statement =
+                        cec_nam::vesting::Statement::decode(statement).map_err(LedgerError::Nam)?;
+                    staking
+                        .check_vesting(&statement, height)
+                        .map_err(LedgerError::Staking)?;
+                }
+                if matches!(
+                    candidate.body.kind,
+                    cec_nam::operation::Kind::DposAdmin { .. }
+                ) {
+                    staking
+                        .check_live_control(candidate, self.descriptor.retirement_context(staking))
+                        .map_err(LedgerError::Staking)?;
+                }
+                if let Some(claim) = payment.nam().and_then(|p| p.dpos_claim()) {
+                    staking
+                        .check(claim.statement())
+                        .map_err(LedgerError::Staking)?;
+                }
+                admission_count = admission_count
+                    .checked_add(1)
+                    .ok_or(LedgerError::Arithmetic)?;
+                if admission_count
+                    > self
+                        .descriptor
+                        .staking_config()
+                        .ok_or(LedgerError::UnsupportedKind)?
+                        .admission_marker_limit()
+                {
+                    return Err(LedgerError::Capacity);
+                }
+                // Proposal checking never installs permission. A non-native
+                // PreparedCheckpoint cannot activate a staking ledger. Native
+                // Stage remains a private overlay until the existing Commit.
+                if native_authenticated {
+                    effects
+                        .staking
+                        .as_mut()
+                        .ok_or(LedgerError::UnsupportedKind)?
+                        .record_admission_permission(*payment.tx_id(), height)
+                        .map_err(LedgerError::Staking)?;
+                }
+            }
             if let Some(admin) = &checked.admin {
                 if !native_authenticated {
                     return Err(LedgerError::UnsupportedKind);

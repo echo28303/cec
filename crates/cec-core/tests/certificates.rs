@@ -181,6 +181,7 @@ fn nam_receipt_carrier_preserves_all_inputs_outputs_and_selected_context() {
     // carrier framing and authentic certificates, never monetary validity.
     let candidate = Candidate {
         body: Body {
+            admission: cec_nam::operation::AdmissionPolicy::HistoricalNam2,
             context: nam.clone(),
             root: field(1),
             nullifiers: (2..5).map(field).collect(),
@@ -311,6 +312,7 @@ fn framed_nam_payment(c: &Context) -> Vec<u8> {
     };
     Candidate {
         body: Body {
+            admission: cec_nam::operation::AdmissionPolicy::HistoricalNam2,
             context: NamContext {
                 bootstrap: [11; 32],
                 genesis: [12; 32],

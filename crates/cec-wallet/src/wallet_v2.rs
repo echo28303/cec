@@ -310,6 +310,7 @@ mod received_pndr_binding_tests {
             nullifiers: statement.nullifiers.clone(),
             outputs: vec![escrow, fee_change],
             fee: 1,
+            admission: cec_nam::operation::AdmissionPolicy::HistoricalNam2,
             kind: Kind::Swap {
                 statement: statement.encode().unwrap(),
             },

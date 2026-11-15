@@ -61,10 +61,22 @@ mod private_quantity {
     }
 }
 
+fn required_admission<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<crate::WalletAdmissionPolicy, D::Error> {
+    let policy = crate::WalletAdmissionPolicy::deserialize(deserializer)?;
+    if !policy.valid() {
+        return Err(serde::de::Error::custom("invalid admission policy"));
+    }
+    Ok(policy)
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
     Deposit {
+        #[serde(deserialize_with = "required_admission")]
+        admission: crate::WalletAdmissionPolicy,
         fee: u64,
         pool: String,
         role: DepositRole,
@@ -73,6 +85,8 @@ pub enum Command {
     },
     /// Read only the existing protected Deposit selected by these exact terms.
     LookupDeposit {
+        #[serde(deserialize_with = "required_admission")]
+        admission: crate::WalletAdmissionPolicy,
         fee: u64,
         pool: String,
         role: DepositRole,
@@ -80,14 +94,20 @@ pub enum Command {
         source: String,
     },
     RealizeEntry {
+        #[serde(deserialize_with = "required_admission")]
+        admission: crate::WalletAdmissionPolicy,
         fee: u64,
         claim: String,
     },
     RefundEntry {
+        #[serde(deserialize_with = "required_admission")]
+        admission: crate::WalletAdmissionPolicy,
         fee: u64,
         claim: String,
     },
     Move {
+        #[serde(deserialize_with = "required_admission")]
+        admission: crate::WalletAdmissionPolicy,
         fee: u64,
         claim: String,
         #[serde(with = "private_quantity")]
@@ -95,15 +115,21 @@ pub enum Command {
         destination: String,
     },
     RealizeMove {
+        #[serde(deserialize_with = "required_admission")]
+        admission: crate::WalletAdmissionPolicy,
         fee: u64,
         claim: String,
     },
     Adopt {
+        #[serde(deserialize_with = "required_admission")]
+        admission: crate::WalletAdmissionPolicy,
         fee: u64,
         entitlement: String,
     },
     /// Audit only the original entitlement and any exact retained Adopt plan.
     LookupAdopt {
+        #[serde(deserialize_with = "required_admission")]
+        admission: crate::WalletAdmissionPolicy,
         fee: u64,
         entitlement: String,
     },
@@ -114,27 +140,37 @@ pub enum Command {
     /// Only the requested cutoff is supplied. The verified owner history owns
     /// its financial key, pool, cursor, exact earned units and origin binding.
     Commission {
+        #[serde(deserialize_with = "required_admission")]
+        admission: crate::WalletAdmissionPolicy,
         fee: u64,
         pool: String,
         through_height: u64,
     },
     /// ALL_CURRENT_AT_EXECUTION; the pool alone selects the live source lane.
     CaptureReserve {
+        #[serde(deserialize_with = "required_admission")]
+        admission: crate::WalletAdmissionPolicy,
         fee: u64,
         pool: String,
     },
     /// Select one authenticated, already protected finalized capture result.
     RealizeReserve {
+        #[serde(deserialize_with = "required_admission")]
+        admission: crate::WalletAdmissionPolicy,
         fee: u64,
         result: String,
     },
     Split {
+        #[serde(deserialize_with = "required_admission")]
+        admission: crate::WalletAdmissionPolicy,
         fee: u64,
         claim: String,
         #[serde(with = "private_quantity")]
         units: u128,
     },
     Request {
+        #[serde(deserialize_with = "required_admission")]
+        admission: crate::WalletAdmissionPolicy,
         fee: u64,
         claim: String,
         #[serde(with = "private_quantity")]
@@ -142,31 +178,45 @@ pub enum Command {
     },
     /// Full withdrawal of one realized captured asset claim; core/archive only.
     WithdrawReserve {
+        #[serde(deserialize_with = "required_admission")]
+        admission: crate::WalletAdmissionPolicy,
         fee: u64,
         claim: String,
     },
     WithdrawAboveTarget {
+        #[serde(deserialize_with = "required_admission")]
+        admission: crate::WalletAdmissionPolicy,
         fee: u64,
         claim: String,
         target_atoms: u64,
     },
     RealizeTarget {
+        #[serde(deserialize_with = "required_admission")]
+        admission: crate::WalletAdmissionPolicy,
         fee: u64,
         claim: String,
     },
     Realize {
+        #[serde(deserialize_with = "required_admission")]
+        admission: crate::WalletAdmissionPolicy,
         fee: u64,
         claim: String,
     },
     Close {
+        #[serde(deserialize_with = "required_admission")]
+        admission: crate::WalletAdmissionPolicy,
         fee: u64,
         claim: String,
     },
     Redeem {
+        #[serde(deserialize_with = "required_admission")]
+        admission: crate::WalletAdmissionPolicy,
         fee: u64,
         claim: String,
     },
     Merge {
+        #[serde(deserialize_with = "required_admission")]
+        admission: crate::WalletAdmissionPolicy,
         fee: u64,
         left: String,
         right: String,
@@ -237,18 +287,131 @@ impl Command {
         )
     }
 
+    pub(crate) fn admission(&self) -> Option<crate::WalletAdmissionPolicy> {
+        match self {
+            Self::Deposit { admission, .. }
+            | Self::LookupDeposit { admission, .. }
+            | Self::RealizeEntry { admission, .. }
+            | Self::RefundEntry { admission, .. }
+            | Self::Move { admission, .. }
+            | Self::RealizeMove { admission, .. }
+            | Self::Adopt { admission, .. }
+            | Self::LookupAdopt { admission, .. }
+            | Self::Commission { admission, .. }
+            | Self::CaptureReserve { admission, .. }
+            | Self::RealizeReserve { admission, .. }
+            | Self::Split { admission, .. }
+            | Self::Request { admission, .. }
+            | Self::WithdrawReserve { admission, .. }
+            | Self::WithdrawAboveTarget { admission, .. }
+            | Self::RealizeTarget { admission, .. }
+            | Self::Realize { admission, .. }
+            | Self::Close { admission, .. }
+            | Self::Redeem { admission, .. }
+            | Self::Merge { admission, .. } => Some(*admission),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn owner_action(&self) -> Option<Action> {
+        Some(match self {
+            Self::Deposit { .. } => Action::Deposit,
+            Self::RealizeEntry { .. } => Action::RealizeEntry,
+            Self::RefundEntry { .. } => Action::RefundEntry,
+            Self::Move { .. } => Action::RequestMove,
+            Self::RealizeMove { .. } => Action::RealizeMove,
+            Self::Adopt { .. } => Action::Adopt,
+            Self::Commission { .. } => Action::Adopt,
+            Self::CaptureReserve { .. } => Action::CaptureReserve,
+            Self::RealizeReserve { .. } => Action::RealizeReserve,
+            Self::Split { .. } => Action::Split,
+            Self::Request { .. } => Action::RequestExit,
+            Self::WithdrawReserve { .. } => Action::RequestReserve,
+            Self::WithdrawAboveTarget { .. } => Action::RequestTarget,
+            Self::RealizeTarget { .. } => Action::RealizeTarget,
+            Self::Realize { .. } => Action::RealizeExit,
+            Self::Close { .. } => Action::Settle,
+            Self::Redeem { .. } => Action::Redeem,
+            Self::Merge { .. } => Action::Merge,
+            _ => return None,
+        })
+    }
+    pub(crate) fn owner_statement_matches(&self, statement: &dpos::Statement) -> bool {
+        if self.owner_action() != Some(statement.action) {
+            return false;
+        }
+        match self {
+            Self::Commission {
+                pool,
+                through_height,
+                ..
+            } => {
+                statement
+                    .commission_selection
+                    .is_some_and(|selection| selection.through_height == *through_height)
+                    && statement.reserve_selection.is_none()
+                    && statement
+                        .outputs
+                        .first()
+                        .is_some_and(|(_, metadata)| id(pool).ok() == Some(metadata.pool))
+            }
+            Self::Adopt { entitlement, .. } => {
+                statement.commission_selection.is_none()
+                    && statement.reserve_selection.is_none()
+                    && id(entitlement).ok() == Some(statement.entitlement)
+            }
+            Self::CaptureReserve { pool, .. } => statement
+                .reserve_selection
+                .is_some_and(|selection| id(pool).ok() == Some(selection.pool)),
+            Self::RealizeReserve { result, .. } => id(result).ok() == Some(statement.entitlement),
+            _ => true,
+        }
+    }
+    pub(crate) fn owner_fee(&self) -> Option<u64> {
+        match self {
+            Self::Deposit { fee, .. }
+            | Self::LookupDeposit { fee, .. }
+            | Self::RealizeEntry { fee, .. }
+            | Self::RefundEntry { fee, .. }
+            | Self::Move { fee, .. }
+            | Self::RealizeMove { fee, .. }
+            | Self::Adopt { fee, .. }
+            | Self::LookupAdopt { fee, .. }
+            | Self::Commission { fee, .. }
+            | Self::CaptureReserve { fee, .. }
+            | Self::RealizeReserve { fee, .. }
+            | Self::Split { fee, .. }
+            | Self::Request { fee, .. }
+            | Self::WithdrawReserve { fee, .. }
+            | Self::WithdrawAboveTarget { fee, .. }
+            | Self::RealizeTarget { fee, .. }
+            | Self::Realize { fee, .. }
+            | Self::Close { fee, .. }
+            | Self::Redeem { fee, .. }
+            | Self::Merge { fee, .. } => Some(*fee),
+            _ => None,
+        }
+    }
+    fn input_claims(&self) -> Vec<&str> {
+        match self {
+            Self::RealizeEntry { claim, .. }
+            | Self::RefundEntry { claim, .. }
+            | Self::Move { claim, .. }
+            | Self::RealizeMove { claim, .. }
+            | Self::Split { claim, .. }
+            | Self::Request { claim, .. }
+            | Self::WithdrawReserve { claim, .. }
+            | Self::WithdrawAboveTarget { claim, .. }
+            | Self::RealizeTarget { claim, .. }
+            | Self::Realize { claim, .. }
+            | Self::Close { claim, .. }
+            | Self::Redeem { claim, .. } => vec![claim],
+            Self::Merge { left, right, .. } => vec![left, right],
+            _ => vec![],
+        }
+    }
     fn claim_preparation(&self) -> bool {
-        matches!(
-            self,
-            Self::RealizeEntry { .. }
-                | Self::RefundEntry { .. }
-                | Self::Move { .. }
-                | Self::RealizeMove { .. }
-                | Self::Request { .. }
-                | Self::Realize { .. }
-                | Self::Close { .. }
-                | Self::Redeem { .. }
-        )
+        self.owner_action().is_some() && !matches!(self, Self::Deposit { .. } | Self::Adopt { .. })
     }
 
     pub(crate) fn preparation_lookup(&self) -> Option<Self> {
@@ -257,6 +420,7 @@ impl Command {
         }
         match self {
             Self::Deposit {
+                admission,
                 fee,
                 pool,
                 role,
@@ -268,10 +432,16 @@ impl Command {
                 role: *role,
                 principal_atoms: *principal_atoms,
                 source: source.clone(),
+                admission: *admission,
             }),
-            Self::Adopt { fee, entitlement } => Some(Self::LookupAdopt {
+            Self::Adopt {
+                admission,
+                fee,
+                entitlement,
+            } => Some(Self::LookupAdopt {
                 fee: *fee,
                 entitlement: entitlement.clone(),
+                admission: *admission,
             }),
             original if original.claim_preparation() => Some(Self::LookupPreparation {
                 original: Box::new(original.clone()),
@@ -282,6 +452,9 @@ impl Command {
 
     /// IPC shape checks carry no financial or replay authority.
     pub fn valid(&self) -> bool {
+        if self.admission().is_some_and(|policy| !policy.valid()) {
+            return false;
+        }
         let identity = |s: &str| id(s).is_ok_and(|id| id != [0; 32]);
         match self {
             Self::Deposit {
@@ -365,73 +538,12 @@ impl Command {
     }
 }
 
-struct ClaimPreparationTerms {
-    action: Action,
-    fee: u64,
-    claim: Id,
-    units: Option<u128>,
-    destination: Option<Id>,
-}
-impl ClaimPreparationTerms {
-    fn original(command: &Command) -> Result<Self> {
-        if !command.valid() {
-            return Err(WalletError::Request);
-        }
-        let (action, fee, claim, units, destination) = match command {
-            Command::RealizeEntry { fee, claim } => (Action::RealizeEntry, fee, claim, None, None),
-            Command::RefundEntry { fee, claim } => (Action::RefundEntry, fee, claim, None, None),
-            Command::RealizeMove { fee, claim } => (Action::RealizeMove, fee, claim, None, None),
-            Command::Request { fee, claim, units } => {
-                (Action::RequestExit, fee, claim, Some(*units), None)
-            }
-            Command::Move {
-                fee,
-                claim,
-                units,
-                destination,
-            } => (
-                Action::RequestMove,
-                fee,
-                claim,
-                Some(*units),
-                Some(id(destination)?),
-            ),
-            Command::Realize { fee, claim } => (Action::RealizeExit, fee, claim, None, None),
-            Command::Close { fee, claim } => (Action::Settle, fee, claim, None, None),
-            Command::Redeem { fee, claim } => (Action::Redeem, fee, claim, None, None),
-            _ => return Err(WalletError::Request),
-        };
-        Ok(Self {
-            action,
-            fee: *fee,
-            claim: id(claim)?,
-            units,
-            destination,
-        })
-    }
-
-    fn matches(&self, plan: &PlanData, statement: &dpos::Statement) -> bool {
-        statement.action == self.action
-            && plan.fee == self.fee
-            && statement.move_destination == self.destination
-            && self.units.is_none_or(|units| {
-                statement.outputs.last().is_some_and(|(_, metadata)| {
-                    metadata.units.get() == units
-                        && metadata.class
-                            == if self.action == Action::RequestMove {
-                                dpos::Class::MoveReserved
-                            } else {
-                                dpos::Class::Reserved
-                            }
-                })
-            })
-    }
-}
-
 /// Exact bounded key for an informational lookup of original claim preparation.
 /// The typed original includes every fee/source/units/destination selector.
 pub(crate) fn preparation_observation_key(original: &Command) -> Option<Vec<u8>> {
-    ClaimPreparationTerms::original(original).ok()?;
+    if !original.valid() || !original.claim_preparation() {
+        return None;
+    }
     let encoded = serde_json::to_vec(original).ok()?;
     (encoded.len() <= crate::runtime_ipc::MAX_FRAME).then_some(encoded)
 }
@@ -477,18 +589,29 @@ pub(crate) fn current_preparation_observation(value: &Value, original: &[u8]) ->
     let Ok(command) = serde_json::from_slice::<Command>(original) else {
         return false;
     };
-    let Ok(terms) = ClaimPreparationTerms::original(&command) else {
+    let (Some(action), Some(fee)) = (command.owner_action(), command.owner_fee()) else {
         return false;
     };
+    let expected_claims = command
+        .input_claims()
+        .iter()
+        .map(|claim| json!(claim))
+        .collect::<Vec<_>>();
     if preparation_observation_key(&command).as_deref() != Some(original) {
         return false;
     }
     let Ok(expected_original) = serde_json::to_value(&command) else {
         return false;
     };
-    let output_maximum = match terms.action {
-        Action::RequestExit | Action::RequestMove | Action::RealizeMove | Action::RealizeEntry => 2,
-        _ => 1,
+    let (minimum_outputs, maximum_outputs) = match action {
+        Action::CaptureReserve => (0, 0),
+        Action::Split => (2, 2),
+        Action::RequestExit
+        | Action::RealizeEntry
+        | Action::RequestMove
+        | Action::RealizeMove
+        | Action::RealizeTarget => (1, 2),
+        _ => (1, 1),
     };
     fields(
         value,
@@ -523,9 +646,16 @@ pub(crate) fn current_preparation_observation(value: &Value, original: &[u8]) ->
         && value["audited"] == true
         && value["retained"] == true
         && value["original"] == expected_original
-        && value["action"].as_u64() == Some(terms.action as u64)
-        && value["fee"].as_u64() == Some(terms.fee)
-        && value["input_claims"] == json!([hex::encode(terms.claim)])
+        && value["action"].as_u64() == Some(action as u64)
+        && value["fee"].as_u64() == Some(fee)
+        && hashes(
+            &value["input_claims"],
+            expected_claims.len(),
+            expected_claims.len(),
+        )
+        && value["input_claims"]
+            .as_array()
+            .is_some_and(|claims| expected_claims.iter().all(|claim| claims.contains(claim)))
         && [
             "plan",
             "owner",
@@ -536,11 +666,15 @@ pub(crate) fn current_preparation_observation(value: &Value, original: &[u8]) ->
         ]
         .iter()
         .all(|key| hash(&value[*key]))
-        && hashes(&value["inputs"], 1, 1)
-        && hashes(&value["outputs"], 1, output_maximum)
+        && hashes(
+            &value["inputs"],
+            expected_claims.len(),
+            expected_claims.len(),
+        )
+        && hashes(&value["outputs"], minimum_outputs, maximum_outputs)
         && hashes(
             &value["funding_inputs"],
-            usize::from(terms.fee > 0),
+            usize::from(fee > 0),
             cec_nam::note::INPUTS,
         )
         && value["payout_atoms"].as_u64().is_some()
@@ -557,32 +691,47 @@ pub(crate) fn current_preparation_observation(value: &Value, original: &[u8]) ->
         && value["original_advice_available"] == false
 }
 
-fn retained_claim_preparation(
+fn retained_owner_preparation(
     plans: Vec<PlanData>,
-    terms: &ClaimPreparationTerms,
+    original: &Command,
     secret: FieldBytes,
 ) -> Result<PlanData> {
+    if !original.valid() || !original.prepares_plan() {
+        return Err(WalletError::Request);
+    }
+    let exact = serde_json::to_string(original).map_err(|_| WalletError::Artifact)?;
     let mut selected = None;
     for plan in plans {
-        let witness = plan.witness(secret)?;
-        let statement = &witness.statement;
-        let inputs = witness
-            .input_claims()
-            .iter()
-            .map(|claim| {
-                checked(claim.commitment(statement.binding, statement.profile)).map(|cm| cm.bytes())
-            })
-            .collect::<Result<Vec<_>>>()?;
-        if inputs.contains(&terms.claim) {
-            if inputs.len() != 1
-                || !terms.matches(&plan, statement)
-                || selected.replace(plan).is_some()
-            {
-                return Err(WalletError::RecoveryGuarded);
-            }
+        plan.witness(secret)?;
+        if plan.owner_command == exact && selected.replace(plan).is_some() {
+            return Err(WalletError::RecoveryGuarded);
         }
     }
     selected.ok_or(WalletError::RecoveryGuarded)
+}
+
+/// The current P2 owner profile inherits the maintained full PR01-H/funded-entry
+/// economics. Historical native profiles keep their narrow handler selection.
+fn full_p2_owner_config(config: cec_ledger::staking::Config) -> bool {
+    config.admission_deadlines_p2() && config.pr01_h() && config.funded_entry()
+}
+pub(crate) fn check_owner_preparation_profile(
+    config: cec_ledger::staking::Config,
+    command: &Command,
+) -> Result<()> {
+    let s10 = config.local_profile == cec_core::pndr_s28_capacity::NamS10Local::identity();
+    let p2 = full_p2_owner_config(config);
+    match command {
+        Command::Commission { .. } if !s10 && !p2 && !config.native_commission_shares() => {
+            Err(WalletError::Network)
+        }
+        Command::CaptureReserve { .. } | Command::RealizeReserve { .. }
+            if !s10 && !p2 && !config.native_reserve_capture() =>
+        {
+            Err(WalletError::Network)
+        }
+        _ => Ok(()),
+    }
 }
 
 fn deposit_terms_match(
@@ -709,6 +858,7 @@ fn absent_deposit_lookup(
         role,
         principal_atoms,
         source,
+        ..
     } = command
     else {
         return Err(WalletError::Request);
@@ -779,6 +929,7 @@ pub struct PlanSummary {
     pub outputs: Vec<String>,
     pub payout_atoms: u64,
     pub fee: u64,
+    pub admission: crate::WalletAdmissionPolicy,
     pub policy: String,
     pub estimate: crate::fee_estimator::FeeEstimate,
     pub funding_inputs: Vec<String>,
@@ -1065,6 +1216,7 @@ pub(crate) fn retained_plan_observation(value: &Value, plan: &str) -> bool {
         "freshness",
         "audited",
         "plan",
+        "admission",
         "proof_started",
         "transaction",
         "candidate_sha256",
@@ -1076,11 +1228,13 @@ pub(crate) fn retained_plan_observation(value: &Value, plan: &str) -> bool {
         (row.len() == names.len()
             || (row.len() == names.len() + 1 && row.contains_key("submission_storage")))
             && names.iter().all(|name| row.contains_key(*name))
-    }) || value["schema"] != "cec-dpos-retained-plan-v1"
+    }) || value["schema"] != "cec-dpos-retained-plan-v2"
         || value["freshness"] != "retained"
         || value["audited"] != true
         || value["plan"].as_str() != Some(plan)
         || !hash(&value["plan"])
+        || !serde_json::from_value::<crate::WalletAdmissionPolicy>(value["admission"].clone())
+            .is_ok_and(|policy| policy.valid())
         || !value["proof_started"].is_boolean()
         || !(value["transaction"].is_null() || hash(&value["transaction"]))
         || !(value["candidate_sha256"].is_null() || hash(&value["candidate_sha256"]))
@@ -1137,7 +1291,7 @@ pub(crate) fn retained_plan_observation(value: &Value, plan: &str) -> bool {
             } else {
                 matches!(
                     storage["original"].as_str(),
-                    Some("archived" | "retained_sidecar")
+                    Some("archived" | "encrypted_local" | "retained_sidecar")
                 )
             })
             || !(if continuation.is_null() {
@@ -1147,7 +1301,7 @@ pub(crate) fn retained_plan_observation(value: &Value, plan: &str) -> bool {
             } else {
                 matches!(
                     storage["continuation_result"].as_str(),
-                    Some("archived" | "retained_sidecar")
+                    Some("archived" | "encrypted_local" | "retained_sidecar")
                 )
             }))
     {
@@ -1333,6 +1487,7 @@ fn summary(
             .collect(),
         payout_atoms: s.payout_atoms,
         fee: plan.fee,
+        admission: plan.admission,
         policy: hex::encode(policy),
         estimate,
         funding_inputs: plan.funding.iter().map(hex::encode).collect(),
@@ -1394,7 +1549,17 @@ fn check_descriptor_claim_actions(
     descriptor: &cec_ledger::NetworkDescriptor,
     statement: &dpos::Statement,
 ) -> Result<()> {
-    if descriptor.dpos_b04_local() {
+    if descriptor.dpos_b10_owner_caller() {
+        if !descriptor.network_admission_allowed()
+            || descriptor
+                .local_pndr_authorization()
+                .and_then(|p| p.b10_owner())
+                .is_none()
+        {
+            return Err(WalletError::Network);
+        }
+        Ok(())
+    } else if descriptor.dpos_b04_local() {
         if !descriptor.network_admission_allowed() {
             return Err(WalletError::Network);
         }
@@ -1443,6 +1608,9 @@ fn check_admitted_history(
         raw.get("schema_version").and_then(Value::as_str),
         Some(
             "cec-network-dpos-i5-local-v1"
+                | cec_core::pndr_dpos_b10_p2_binding::DESCRIPTOR_SCHEMA
+                | cec_core::pndr_dpos_b10_p3_binding::DESCRIPTOR_SCHEMA
+                | cec_core::pndr_dpos_b10_p3_f1_binding::DESCRIPTOR_SCHEMA
                 | "cec-network-dpos-s06-local-v3"
                 | cec_core::pndr_dpos_b06_binding::DESCRIPTOR_SCHEMA
                 | cec_core::pndr_dpos_b04_binding::DESCRIPTOR_SCHEMA
@@ -1719,21 +1887,60 @@ pub(crate) fn confirmed_liquid_note(
 }
 
 impl DposOwnerContext<'_> {
-    fn archived_submission_barriers(&self) -> bool {
+    fn publication_submission_barriers(&self) -> bool {
         let descriptor = self.genesis.ledger().descriptor();
         descriptor.dpos_b06_local() || descriptor.dpos_b04_local()
+    }
+    fn durable_submission_barriers(&self) -> bool {
+        self.publication_submission_barriers()
+            || self.genesis.ledger().descriptor().dpos_b10_owner_caller()
     }
     fn check_chain(&self) -> Result<()> {
         if self.retained_lookup {
             return Ok(());
         }
-        if self.archived_submission_barriers() && self.chain.is_none() {
+        if self.publication_submission_barriers() && self.chain.is_none() {
             return Err(WalletError::RecoveryGuarded);
         }
         self.chain.as_ref().map_or(Ok(()), |chain| chain.check())
     }
     fn dpos_gate(&mut self) -> Result<()> {
         let descriptor = self.genesis.ledger().descriptor();
+        if descriptor.dpos_b10_owner_caller() {
+            let (owner, root) = descriptor
+                .local_pndr_authorization()
+                .and_then(|permit| permit.b10_owner())
+                .ok_or(WalletError::Network)?;
+            let expected = std::path::Path::new(root).join("wallet");
+            if self.config.wallet_dir != expected
+                || self
+                    .config
+                    .wallet_dir
+                    .canonicalize()
+                    .map_err(|_| WalletError::Network)?
+                    != expected
+                || self.wallet.nam_owner()?.bytes() != owner
+                || self
+                    .wallet
+                    .store
+                    .joint_head()?
+                    .requires_publication_archive()
+            {
+                return Err(WalletError::Network);
+            }
+            check_admitted_history(
+                &self.genesis,
+                self.view.network_descriptor(),
+                self.view.context(),
+                self.view.genesis_hash(),
+            )?;
+            self.wallet
+                .store
+                .check_joint_selection(self.view.selection_hash())?;
+            self.wallet.store.check_native_writable()?;
+            self.wallet.store.audit_dpos_owner()?;
+            return self.check_chain();
+        }
         let raw: Value =
             serde_json::from_slice(descriptor.bytes()).map_err(|_| WalletError::Artifact)?;
         let root = if matches!(
@@ -1912,7 +2119,7 @@ impl DposOwnerContext<'_> {
         let s06 = self.genesis.ledger().descriptor().dpos_s06_local();
         if !s10
             && !s06
-            && !self.archived_submission_barriers()
+            && !self.durable_submission_barriers()
             && self.genesis.ledger().descriptor().dpos_reserve_capture()
             && !matches!(
                 &command,
@@ -1932,7 +2139,7 @@ impl DposOwnerContext<'_> {
         }
         if !s10
             && !s06
-            && !self.archived_submission_barriers()
+            && !self.durable_submission_barriers()
             && self.genesis.ledger().descriptor().dpos_commission_share()
             && !matches!(
                 &command,
@@ -1952,13 +2159,25 @@ impl DposOwnerContext<'_> {
         match command {
             Command::Status => self.dpos_status(),
             Command::LookupDeposit {
+                admission,
                 fee,
                 pool,
                 role,
                 principal_atoms,
                 source,
-            } => self.lookup_deposit(fee, id(&pool)?, role, principal_atoms, id(&source)?),
-            Command::LookupAdopt { fee, entitlement } => self.lookup_adopt(fee, id(&entitlement)?),
+            } => self.lookup_deposit(
+                admission,
+                fee,
+                id(&pool)?,
+                role,
+                principal_atoms,
+                id(&source)?,
+            ),
+            Command::LookupAdopt {
+                admission,
+                fee,
+                entitlement,
+            } => self.lookup_adopt(admission, fee, id(&entitlement)?),
             Command::LookupPreparation { original } => self.lookup_preparation(&original),
             Command::LookupPlan { plan } => self.lookup_plan(id(&plan)?),
             Command::Sync { height } => {
@@ -1988,14 +2207,36 @@ impl DposOwnerContext<'_> {
                     "height":self.view.height(),"eligible":true}))
             }
             Command::Submit { plan } => self
-                .prepare_submit(
-                    id(&plan)?,
-                    services.ok_or(WalletError::RecoveryGuarded)?,
-                    None,
-                    None,
-                )?
+                .prepare_submit_inner(id(&plan)?, services, None, None)?
                 .run()
-                .map(|r| r.response),
+                .and_then(|result| {
+                    let response = result.response.clone();
+                    self.record_submission_observation(result)?;
+                    Ok(response)
+                }),
+            continuation @ Command::ContinueSubmission { .. }
+                if self.genesis.ledger().descriptor().dpos_b10_owner_caller() =>
+            {
+                match self.prepare_submission_continuation_inner(
+                    &continuation,
+                    services,
+                    None,
+                    None,
+                )? {
+                    Some(job) => {
+                        let result = job.run()?;
+                        let response = result.response.clone();
+                        self.record_submission_observation(result)?;
+                        Ok(response)
+                    }
+                    None => {
+                        let Command::ContinueSubmission { plan, .. } = continuation else {
+                            unreachable!()
+                        };
+                        self.lookup_plan(id(&plan)?)
+                    }
+                }
+            }
             Command::ContinueSubmission { .. } => Err(WalletError::RecoveryGuarded),
             Command::Confirm { plan } => self.dpos_confirm(id(&plan)?, false),
             Command::LookupConfirmation { plan } => self.lookup_confirmation(id(&plan)?),
@@ -2005,15 +2246,14 @@ impl DposOwnerContext<'_> {
     }
     fn lookup_preparation(&mut self, original: &Command) -> Result<Value> {
         if !(self.genesis.ledger().descriptor().dpos_s06_local()
-            || self.archived_submission_barriers())
+            || self.durable_submission_barriers())
         {
             return Err(WalletError::Network);
         }
         // dpos_gate audited every protected plan/candidate/source/lock. Select
         // only the original exact claim opening; no plan is inferred or created.
-        let terms = ClaimPreparationTerms::original(original)?;
         let secret = self.wallet.nam_secret()?;
-        let plan = retained_claim_preparation(self.wallet.store.dpos_plans()?, &terms, secret)?;
+        let plan = retained_owner_preparation(self.wallet.store.dpos_plans()?, original, secret)?;
         let witness = plan.witness(secret)?;
         let statement = &witness.statement;
         let state = self
@@ -2025,25 +2265,33 @@ impl DposOwnerContext<'_> {
         if statement.binding != state.binding()
             || statement.profile != dpos::Artifacts::profile()
             || statement.nam_context != context.identity()
-            || statement.nullifiers.len() != 1
-            || !state
-                .commitments()
-                .iter()
-                .any(|cm| cm.bytes() == terms.claim)
         {
             return Err(WalletError::RecoveryGuarded);
         }
         self.check_selected_claim_actions(statement)?;
-        let nf = statement.nullifiers[0].bytes();
-        if !self.wallet.store.dpos_claim_locked(&nf)? {
-            return Err(WalletError::RecoveryGuarded);
-        }
         let status = self.wallet.store.dpos_status(&plan.id)?;
         let inclusion = match status.tx {
             Some(tx) => self.view.applied(&tx).map_err(|_| WalletError::History)?,
             None => None,
         };
-        check_retained_adopt_inclusion(state.claim_spent(nf), status.confirmed, inclusion)?;
+        for nf in &statement.nullifiers {
+            if !self.wallet.store.dpos_claim_locked(&nf.bytes())? {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            check_retained_adopt_inclusion(
+                state.claim_spent(nf.bytes()),
+                status.confirmed,
+                inclusion,
+            )?;
+        }
+        let input_claims = witness
+            .input_claims()
+            .iter()
+            .map(|claim| {
+                checked(claim.commitment(statement.binding, statement.profile))
+                    .map(|cm| hex::encode(cm.bytes()))
+            })
+            .collect::<Result<Vec<_>>>()?;
         if inclusion.is_some()
             && statement
                 .outputs
@@ -2061,7 +2309,7 @@ impl DposOwnerContext<'_> {
             json!({"schema":"cec-dpos-retained-preparation-v1","freshness":"current","audited":true,"retained":true,
             "plan":hex::encode(plan.id),"action":statement.action as u8,"original":original,
             "inputs":statement.nullifiers.iter().map(|nf|hex::encode(nf.bytes())).collect::<Vec<_>>(),
-            "input_claims":[hex::encode(terms.claim)],
+            "input_claims":input_claims,
             "outputs":statement.outputs.iter().map(|(cm,_)|hex::encode(cm.bytes())).collect::<Vec<_>>(),
             "fee":plan.fee,"payout_atoms":statement.payout_atoms,
             "funding_inputs":plan.funding.iter().map(hex::encode).collect::<Vec<_>>(),
@@ -2071,9 +2319,14 @@ impl DposOwnerContext<'_> {
             "proof_started":status.proof_started,"confirmed":status.confirmed,"included":inclusion,"original_advice_available":false}),
         )
     }
-    fn lookup_adopt(&mut self, fee: u64, entitlement: Id) -> Result<Value> {
+    fn lookup_adopt(
+        &mut self,
+        admission: crate::WalletAdmissionPolicy,
+        fee: u64,
+        entitlement: Id,
+    ) -> Result<Value> {
         if !(self.genesis.ledger().descriptor().dpos_s06_local()
-            || self.archived_submission_barriers())
+            || self.durable_submission_barriers())
         {
             return Err(WalletError::Network);
         }
@@ -2108,7 +2361,8 @@ impl DposOwnerContext<'_> {
         };
         let witness = plan.witness(self.wallet.nam_secret()?)?;
         let statement = &witness.statement;
-        if statement.binding != state.binding()
+        if plan.admission != admission
+            || statement.binding != state.binding()
             || statement.profile != dpos::Artifacts::profile()
             || statement.nam_context != context.identity()
             || !adopt_terms_match(statement, plan.fee, fee, entitlement, owner, &metadata)
@@ -2158,6 +2412,7 @@ impl DposOwnerContext<'_> {
     }
     fn lookup_deposit(
         &mut self,
+        admission: crate::WalletAdmissionPolicy,
         fee: u64,
         pool: Id,
         role: DepositRole,
@@ -2165,7 +2420,7 @@ impl DposOwnerContext<'_> {
         source: Id,
     ) -> Result<Value> {
         if !(self.genesis.ledger().descriptor().dpos_s06_local()
-            || self.archived_submission_barriers())
+            || self.durable_submission_barriers())
         {
             return Err(WalletError::Network);
         }
@@ -2191,6 +2446,7 @@ impl DposOwnerContext<'_> {
                     role,
                     principal_atoms,
                     source: hex::encode(source),
+                    admission,
                 },
                 self.wallet.nam_owner()?,
                 state.binding(),
@@ -2202,7 +2458,8 @@ impl DposOwnerContext<'_> {
         // selection, reservation, advice, proof or submission is performed here.
         let witness = plan.witness(self.wallet.nam_secret()?)?;
         let statement = &witness.statement;
-        if statement.binding != state.binding()
+        if plan.admission != admission
+            || statement.binding != state.binding()
             || statement.profile != dpos::Artifacts::profile()
             || statement.nam_context != self.view.network_descriptor().nam_context().identity()
             || !deposit_terms_match(
@@ -2269,7 +2526,7 @@ impl DposOwnerContext<'_> {
                 .submission_observation(plan.id)?
                 .map(|raw| serde_json::from_slice::<Value>(&raw).map_err(|_| WalletError::Artifact))
                 .transpose()?;
-            if self.archived_submission_barriers() && status.tx.is_some() && submission.is_none() {
+            if self.durable_submission_barriers() && status.tx.is_some() && submission.is_none() {
                 return Err(WalletError::RecoveryGuarded);
             }
             plans.push(json!({"submission_reply":submission,"plan":hex::encode(plan.id),"tx":status.tx.map(hex::encode),"confirmed":status.confirmed,"proof_started":status.proof_started,"action":statement.action as u8,"source":hex::encode(statement.entitlement),"inputs":input_claims,"nullifiers":statement.nullifiers.iter().map(|n|hex::encode(n.bytes())).collect::<Vec<_>>(),"outputs":statement.outputs.iter().map(|(cm,_)|hex::encode(cm.bytes())).collect::<Vec<_>>()}));
@@ -2296,14 +2553,27 @@ impl DposOwnerContext<'_> {
         )
     }
     fn dpos_prepare(&mut self, command: Command) -> Result<PlanSummary> {
-        let s10 = self
+        let admission = command
+            .admission()
+            .filter(|policy| policy.valid())
+            .ok_or(WalletError::Request)?;
+        if !self
+            .genesis
+            .ledger()
+            .descriptor()
+            .admission_deadlines_enabled()
+            && admission != crate::WalletAdmissionPolicy::NoExpiration
+        {
+            return Err(WalletError::Request);
+        }
+        let config = self
             .genesis
             .ledger()
             .descriptor()
             .staking_config()
-            .is_some_and(|c| {
-                c.local_profile == cec_core::pndr_s28_capacity::NamS10Local::identity()
-            });
+            .ok_or(WalletError::Network)?;
+        check_owner_preparation_profile(config, &command)?;
+        let p2 = full_p2_owner_config(config);
         let s06 = self.genesis.ledger().descriptor().dpos_s06_local();
         let state = s06_prepare_stage(
             s06,
@@ -2344,11 +2614,11 @@ impl DposOwnerContext<'_> {
                 | Command::Move { .. }
                 | Command::RealizeMove { .. }
         ) && !(self.genesis.ledger().descriptor().dpos_s06_local()
-            || self.archived_submission_barriers())
+            || self.durable_submission_barriers())
         {
             return Err(WalletError::Network);
         }
-        let witness = match command {
+        let witness = match command.clone() {
             Command::Deposit {
                 pool,
                 role,
@@ -2419,14 +2689,12 @@ impl DposOwnerContext<'_> {
                 )?
             }
             Command::CaptureReserve { pool, .. } => {
-                if !s10 && !self.genesis.ledger().descriptor().dpos_reserve_capture() {
-                    return Err(WalletError::Network);
-                }
                 let pool = id(&pool)?;
                 if checked(state.financial_owner(pool))? != self.wallet.nam_owner()? {
                     return Err(WalletError::Network);
                 }
                 if !s06
+                    && !p2
                     && self
                         .wallet
                         .store
@@ -2446,13 +2714,11 @@ impl DposOwnerContext<'_> {
                 ))?
             }
             Command::RealizeReserve { result, .. } => {
-                if !s10 && !self.genesis.ledger().descriptor().dpos_reserve_capture() {
-                    return Err(WalletError::Network);
-                }
                 // Live P9/P10 retain their original single-realization scope.
-                // The core store separately locks each immutable result, so
-                // archived R1 does not prohibit component continuation of R2.
+                // P2 uses the existing per-result/source locks and bounded store
+                // capacity, so retained R1 does not prohibit realization of R2.
                 if !s06
+                    && !p2
                     && self
                         .wallet
                         .store
@@ -2493,9 +2759,6 @@ impl DposOwnerContext<'_> {
                 through_height,
                 ..
             } => {
-                if !s10 && !self.genesis.ledger().descriptor().dpos_commission_share() {
-                    return Err(WalletError::Network);
-                }
                 let pool = id(&pool)?;
                 if checked(state.financial_owner(pool))? != self.wallet.nam_owner()? {
                     return Err(WalletError::Network);
@@ -2604,7 +2867,16 @@ impl DposOwnerContext<'_> {
         let mut plan = s06_prepare_stage(
             s06,
             PrepareStage::Funding,
-            PlanData::from_witness(&witness, self.view.root()),
+            PlanData::from_witness_with_admission(
+                &witness,
+                self.view.root(),
+                admission,
+                self.genesis
+                    .ledger()
+                    .descriptor()
+                    .admission_deadlines_enabled(),
+            )
+            .and_then(|plan| plan.with_owner_command(&command)),
         )?;
         let principal = s06_prepare_checked(
             s06,
@@ -2617,6 +2889,7 @@ impl DposOwnerContext<'_> {
                 PrepareStage::Funding,
                 (|| {
                     let request = crate::NamPaymentRequest {
+                        admission: None,
                         network: self.view.context().network,
                         legs: vec![],
                         fee,
@@ -2648,6 +2921,20 @@ impl DposOwnerContext<'_> {
             PrepareStage::Advice,
             (|| {
                 let bound = plan.resource_bound(self.view.network_descriptor())?;
+                if self.genesis.ledger().descriptor().dpos_b10_owner_caller() {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_err(|_| WalletError::History)?
+                        .as_secs();
+                    return crate::fee_estimator::manual_current_for_usage(
+                        self.view.network_descriptor().nam_context().identity(),
+                        &self.view.network_descriptor().resource_policy(),
+                        bound,
+                        vec![],
+                        now,
+                        crate::fee_estimator::MAX_AGE_SECONDS,
+                    );
+                }
                 crate::fee_estimator::estimate_current_for_usage(
                     self.view,
                     &self.genesis,
@@ -2730,7 +3017,7 @@ impl DposOwnerContext<'_> {
         &mut self,
         plan: Id,
     ) -> Result<(Option<zeroize::Zeroizing<Vec<u8>>>, &'static str)> {
-        if !self.archived_submission_barriers() {
+        if !self.durable_submission_barriers() {
             let raw = self
                 .wallet
                 .store
@@ -2805,7 +3092,7 @@ impl DposOwnerContext<'_> {
         &mut self,
         plan: Id,
     ) -> Result<(Option<Value>, &'static str)> {
-        if !self.archived_submission_barriers() {
+        if !self.durable_submission_barriers() {
             return Ok((None, "absent"));
         }
         let slot = submission_continuation_record(plan);
@@ -2852,8 +3139,17 @@ impl DposOwnerContext<'_> {
         parent: Option<std::time::Instant>,
         native_ready: Option<crate::pndr_owner_runtime::NativeReadyHook>,
     ) -> Result<DposSubmitJob> {
+        self.prepare_submit_inner(id, Some(services), parent, native_ready)
+    }
+    fn prepare_submit_inner(
+        &mut self,
+        id: Id,
+        services: Option<&crate::pndr_owner_services::PndrOwnerServices>,
+        parent: Option<std::time::Instant>,
+        native_ready: Option<crate::pndr_owner_runtime::NativeReadyHook>,
+    ) -> Result<DposSubmitJob> {
         self.dpos_gate()?;
-        let archived_barriers = self.archived_submission_barriers();
+        let archived_barriers = self.durable_submission_barriers();
         if archived_barriers {
             if self
                 .wallet
@@ -2922,27 +3218,39 @@ impl DposOwnerContext<'_> {
     fn checked_submit_job(
         &mut self,
         id: Id,
-        services: &crate::pndr_owner_services::PndrOwnerServices,
+        services: Option<&crate::pndr_owner_services::PndrOwnerServices>,
         parent: Option<std::time::Instant>,
         native_ready: Option<crate::pndr_owner_runtime::NativeReadyHook>,
     ) -> Result<DposSubmitJob> {
         let (tx, bytes) = self.dpos_checked_candidate(id)?;
+        let local_owner = self.genesis.ledger().descriptor().dpos_b10_owner_caller();
         let s06 = self.genesis.ledger().descriptor().dpos_s06_local();
-        if s06 || self.archived_submission_barriers() || self.wallet.store.dpos_plan(&id)?.fee > 0 {
-            services.dpos_claim_release_preflight(self.wallet, self.view, id)?;
-        }
-        if s06
-            || self.archived_submission_barriers()
-            || (self.genesis.ledger().descriptor().dpos_reserve_capture()
-                && self.wallet.store.dpos_plan(&id)?.public()?.action == Action::CaptureReserve)
+        if !local_owner
+            && (s06
+                || self.publication_submission_barriers()
+                || self.wallet.store.dpos_plan(&id)?.fee > 0)
         {
-            services.dpos_completion_preflight(self.wallet, id)?;
+            services
+                .ok_or(WalletError::RecoveryGuarded)?
+                .dpos_claim_release_preflight(self.wallet, self.view, id)?;
+        }
+        if !local_owner
+            && (s06
+                || self.publication_submission_barriers()
+                || (self.genesis.ledger().descriptor().dpos_reserve_capture()
+                    && self.wallet.store.dpos_plan(&id)?.public()?.action
+                        == Action::CaptureReserve))
+        {
+            services
+                .ok_or(WalletError::RecoveryGuarded)?
+                .dpos_completion_preflight(self.wallet, id)?;
             self.wallet.refresh_view(self.view)?;
         }
         let head = self.wallet.store.joint_head()?;
-        let authority = head
-            .publication_authority()
-            .ok_or(WalletError::RecoveryGuarded)?;
+        let authority = head.publication_authority();
+        if !local_owner && authority.is_none() {
+            return Err(WalletError::RecoveryGuarded);
+        }
         let selected = head.selection_hash().map_err(|_| WalletError::History)?;
         self.check_chain()?;
         Ok(DposSubmitJob {
@@ -2968,6 +3276,15 @@ impl DposOwnerContext<'_> {
         parent: Option<std::time::Instant>,
         native_ready: Option<crate::pndr_owner_runtime::NativeReadyHook>,
     ) -> Result<Option<DposSubmitJob>> {
+        self.prepare_submission_continuation_inner(command, Some(services), parent, native_ready)
+    }
+    fn prepare_submission_continuation_inner(
+        &mut self,
+        command: &Command,
+        services: Option<&crate::pndr_owner_services::PndrOwnerServices>,
+        parent: Option<std::time::Instant>,
+        native_ready: Option<crate::pndr_owner_runtime::NativeReadyHook>,
+    ) -> Result<Option<DposSubmitJob>> {
         let Command::ContinueSubmission {
             plan,
             original_request_sha256,
@@ -2978,7 +3295,7 @@ impl DposOwnerContext<'_> {
         else {
             return Err(WalletError::Request);
         };
-        if !command.valid() || !self.archived_submission_barriers() {
+        if !command.valid() || !self.durable_submission_barriers() {
             return Err(WalletError::Network);
         }
         self.dpos_gate()?;
@@ -3051,7 +3368,12 @@ impl DposOwnerContext<'_> {
             return Ok(None);
         }
         if original["submission"]["status"] != "UNKNOWN"
-            || observed["submission"]["status"] != "UNKNOWN"
+            || !(observed["submission"]["status"] == "UNKNOWN"
+                || (observed["submission"]["status"] == "DEFERRED"
+                    && observed["submission"]["observation"] == "NATIVE_ERROR_REPLY"
+                    && observed["submission"]["api_code"]
+                        == serde_json::to_value(cec_api::Code::NotReady)
+                            .map_err(|_| WalletError::Artifact)?))
         {
             return Err(WalletError::RecoveryGuarded);
         }
@@ -3130,7 +3452,7 @@ impl DposOwnerContext<'_> {
                 .b06_submission_records_write(&[(slot, &encoded)])?;
             return self.wallet.refresh_view(self.view);
         }
-        if self.archived_submission_barriers() {
+        if self.durable_submission_barriers() {
             let raw = self
                 .wallet
                 .store
@@ -3163,7 +3485,7 @@ impl DposOwnerContext<'_> {
             if prior["plan"] != result.response["plan"]
                 || prior["transaction"] != result.response["transaction"]
                 || prior["candidate_sha256"] != result.response["candidate_sha256"]
-                || (self.archived_submission_barriers()
+                || (self.durable_submission_barriers()
                     && prior != result.response
                     && prior["submission"]["observation"] != "SUBMIT_INTENT_RETAINED")
             {
@@ -3183,7 +3505,7 @@ impl DposOwnerContext<'_> {
         // dpos_gate authenticated the selected admission, current writer and
         // complete private graph. This result is retained DATA about one ID;
         // neither chain freshness nor permission to send is asserted.
-        self.wallet.store.dpos_plan(&id)?;
+        let plan = self.wallet.store.dpos_plan(&id)?;
         let status = self.wallet.store.dpos_status(&id)?;
         let candidate = self.wallet.store.dpos_candidate(&id)?;
         let completed = self
@@ -3198,23 +3520,37 @@ impl DposOwnerContext<'_> {
             None => completed.as_ref().map(|bytes| bytes.to_vec()),
         };
         let (submission, original_storage) = self.submission_observation_with_storage(id)?;
+        let original_storage = if self.genesis.ledger().descriptor().dpos_b10_owner_caller()
+            && original_storage == "archived"
+        {
+            "encrypted_local"
+        } else {
+            original_storage
+        };
         let submission = submission
             .map(|raw| serde_json::from_slice::<Value>(&raw).map_err(|_| WalletError::Artifact))
             .transpose()?;
-        if self.archived_submission_barriers() && candidate.is_some() && submission.is_none() {
+        if self.durable_submission_barriers() && candidate.is_some() && submission.is_none() {
             // Missing financial uncertainty is incomplete recovery DATA, never a
             // clean or never-submitted candidate that can be dispatched anew.
             return Err(WalletError::RecoveryGuarded);
         }
         let (continuation, continuation_storage) = self.submission_continuation_observation(id)?;
+        let continuation_storage = if self.genesis.ledger().descriptor().dpos_b10_owner_caller()
+            && continuation_storage == "archived"
+        {
+            "encrypted_local"
+        } else {
+            continuation_storage
+        };
         let mut value = json!({
-            "schema":"cec-dpos-retained-plan-v1", "freshness":"retained", "audited":true,
-            "plan":hex::encode(id), "proof_started":status.proof_started,
+            "schema":"cec-dpos-retained-plan-v2", "freshness":"retained", "audited":true,
+            "plan":hex::encode(id), "admission":plan.admission, "proof_started":status.proof_started,
             "transaction":status.tx.map(hex::encode),
             "candidate_sha256":bytes.as_ref().map(|bytes| hex::encode(Sha256::digest(bytes))),
             "submission_reply":submission, "submission_continuation":continuation, "confirmed":status.confirmed,
         });
-        if self.archived_submission_barriers() {
+        if self.durable_submission_barriers() {
             value["submission_storage"] =
                 json!({"original":original_storage,"continuation_result":continuation_storage});
         }
@@ -3754,7 +4090,7 @@ pub(crate) struct DposSubmitJob {
     tx: Id,
     bytes: Vec<u8>,
     address: std::net::SocketAddr,
-    authority: std::sync::Arc<cec_abci::pndr_publication::Authority>,
+    authority: Option<std::sync::Arc<cec_abci::pndr_publication::Authority>>,
     selected: Id,
     parent: Option<std::time::Instant>,
     native_ready: Option<crate::pndr_owner_runtime::NativeReadyHook>,
@@ -3777,13 +4113,14 @@ impl DposSubmitJob {
     }
     pub(crate) fn run(self) -> Result<DposSubmitResult> {
         let guard = || {
-            if self
-                .authority
-                .verified_current_head()
-                .map_err(|_| cec_api::Code::Unavailable)?
-                != self.selected
-            {
-                return Err(cec_api::Code::Unavailable);
+            if let Some(authority) = &self.authority {
+                if authority
+                    .verified_current_head()
+                    .map_err(|_| cec_api::Code::Unavailable)?
+                    != self.selected
+                {
+                    return Err(cec_api::Code::Unavailable);
+                }
             }
             // Provider readiness/head authentication can wait. Recheck the
             // native chain generation and freshness at the actual write edge.
@@ -4557,6 +4894,7 @@ pub(crate) struct DposProofJob {
     inputs: Vec<cec_nam::proof::SpendWitness>,
     change: Vec<Opening>,
     fee: u64,
+    admission: cec_nam::operation::AdmissionPolicy,
     context: cec_nam::operation::Context,
     artifacts: std::sync::Arc<cec_nam::proof::Artifacts>,
     deadline: std::time::Instant,
@@ -4581,13 +4919,14 @@ impl DposProofJob {
         let claim = dpos::Artifacts::shared().map_err(|_| WalletError::Crypto)?;
         let candidate = cec_nam::proof::Prover::new(self.artifacts.clone())
             .map_err(|_| WalletError::Crypto)?
-            .fund_claim(
+            .fund_claim_with_admission(
                 &self.context,
                 &claim,
                 &self.witness,
                 self.inputs,
                 &self.change,
                 self.fee,
+                self.admission,
             )
             .map_err(|_| WalletError::Crypto)?;
         // Preserve completed bytes even if observation elapsed during proving.
@@ -4630,7 +4969,7 @@ impl DposOwnerContext<'_> {
             return Err(WalletError::RecoveryGuarded);
         }
         if self.genesis.ledger().descriptor().dpos_s06_local()
-            || self.archived_submission_barriers()
+            || self.publication_submission_barriers()
         {
             services
                 .ok_or(WalletError::RecoveryGuarded)?
@@ -4666,6 +5005,7 @@ impl DposOwnerContext<'_> {
             inputs,
             change,
             fee: row.fee,
+            admission: row.native_admission(),
             context,
             artifacts,
             deadline,
@@ -4712,7 +5052,7 @@ impl DposOwnerContext<'_> {
         .verify(&bytes)
         .map_err(|_| WalletError::Crypto)?;
         self.check_chain()?;
-        if self.archived_submission_barriers() {
+        if self.durable_submission_barriers() {
             let transaction = result
                 .candidate
                 .identity()
@@ -4742,7 +5082,32 @@ impl DposOwnerContext<'_> {
 }
 
 impl CurrentWallet {
+    /// The isolated P2/P3 caller consumes genuine native approval of the exact
+    /// semantic owner command. A transport/session capability alone is not consent.
+    pub(crate) fn dpos_b10_authorized_command(
+        &mut self,
+        command: Command,
+        authority: &crate::interactive_authority::InteractiveAuthority,
+        authorization: &crate::interactive_authority::WireAuthorization,
+    ) -> Result<Value> {
+        if !self.genesis.ledger().descriptor().dpos_b10_owner_caller() || !command.valid() {
+            return Err(WalletError::Network);
+        }
+        let typed = crate::runtime_ipc::TypedRuntimeCommand::Staking {
+            operation: command.clone(),
+        };
+        authority
+            .admit_runtime(Some(authorization), &typed)
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        self.dpos_command_owned(command)
+    }
     pub fn dpos_command(&mut self, command: Command) -> Result<Value> {
+        if self.genesis.ledger().descriptor().dpos_b10_owner_caller() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.dpos_command_owned(command)
+    }
+    fn dpos_command_owned(&mut self, command: Command) -> Result<Value> {
         DposOwnerContext {
             retained_lookup: false,
             chain: None,
@@ -4995,6 +5360,7 @@ mod s06_command_tests {
                 Command::RealizeEntry {
                     fee: 0,
                     claim: hex::encode(cm.bytes()),
+                    admission: crate::WalletAdmissionPolicy::NoExpiration,
                 },
             )
         } else {
@@ -5013,6 +5379,7 @@ mod s06_command_tests {
                     fee: 0,
                     claim: hex::encode(cm.bytes()),
                     units: u128::from(requested.get()),
+                    admission: crate::WalletAdmissionPolicy::NoExpiration,
                 },
             )
         };
@@ -5039,47 +5406,43 @@ mod s06_command_tests {
     }
 
     #[test]
-    fn retained_preparation_lookup_selects_exact_original_and_refuses_conflicts() {
+    fn b10_exact_command_mapping_preserves_policy_and_refuses_changed_recovery() {
         for entry in [false, true] {
-            let (secret, plan, original) = retained_claim_fixture(entry);
-            let before = serde_json::to_vec(&plan).unwrap();
-            let terms = ClaimPreparationTerms::original(&original).unwrap();
-            assert_eq!(
-                retained_claim_preparation(vec![plan.clone()], &terms, secret)
-                    .unwrap()
-                    .id,
-                plan.id
-            );
-            assert!(retained_claim_preparation(vec![], &terms, secret).is_err());
+            let (secret, data, mut command) = retained_claim_fixture(entry);
+            match &mut command {
+                Command::Request { admission, .. } | Command::RealizeEntry { admission, .. } => {
+                    *admission = crate::WalletAdmissionPolicy::ThroughHeight(7)
+                }
+                _ => unreachable!(),
+            }
+            let witness = data.witness(secret).unwrap();
+            let plan = PlanData::from_witness_with_admission(
+                &witness,
+                data.native_root,
+                crate::WalletAdmissionPolicy::ThroughHeight(7),
+                true,
+            )
+            .unwrap()
+            .with_owner_command(&command)
+            .unwrap();
+            let encoded = serde_json::to_vec(&plan).unwrap();
+            let selected =
+                retained_owner_preparation(vec![plan.clone()], &command, secret).unwrap();
+            assert_eq!(selected.id, plan.id);
+            let mut crossed = command.clone();
+            match &mut crossed {
+                Command::Request { admission, .. } | Command::RealizeEntry { admission, .. } => {
+                    *admission = crate::WalletAdmissionPolicy::ThroughHeight(8)
+                }
+                _ => unreachable!(),
+            }
+            assert!(retained_owner_preparation(vec![plan.clone()], &crossed, secret).is_err());
             assert!(
-                retained_claim_preparation(vec![plan.clone(), plan.clone()], &terms, secret)
+                retained_owner_preparation(vec![plan.clone(), plan.clone()], &command, secret)
                     .is_err()
             );
-            let mut changed = ClaimPreparationTerms::original(&original).unwrap();
-            changed.fee += 1;
-            assert!(retained_claim_preparation(vec![plan.clone()], &changed, secret).is_err());
-            changed = ClaimPreparationTerms::original(&original).unwrap();
-            changed.claim = [5; 32];
-            assert!(retained_claim_preparation(vec![plan.clone()], &changed, secret).is_err());
-            changed = ClaimPreparationTerms::original(&original).unwrap();
-            changed.action = Action::Settle;
-            assert!(retained_claim_preparation(vec![plan.clone()], &changed, secret).is_err());
-            changed = ClaimPreparationTerms::original(&original).unwrap();
-            changed.destination = Some([4; 32]);
-            assert!(retained_claim_preparation(vec![plan.clone()], &changed, secret).is_err());
-            if !entry {
-                changed = ClaimPreparationTerms::original(&original).unwrap();
-                changed.units = Some(1);
-                assert!(retained_claim_preparation(vec![plan.clone()], &changed, secret).is_err());
-            }
-            let mut corrupt = plan.clone();
-            corrupt.statement = "invalid".into();
-            assert!(
-                retained_claim_preparation(vec![corrupt, plan.clone()], &terms, secret).is_err()
-            );
-            let wrong_owner = crate::nam_spending_secret(&[8; 32]).unwrap();
-            assert!(retained_claim_preparation(vec![plan.clone()], &terms, wrong_owner).is_err());
-            assert_eq!(serde_json::to_vec(&plan).unwrap(), before);
+            assert!(retained_owner_preparation(vec![], &command, secret).is_err());
+            assert_eq!(serde_json::to_vec(&plan).unwrap(), encoded);
         }
     }
 
@@ -5091,6 +5454,7 @@ mod s06_command_tests {
                 fee: 0,
                 claim: hex::encode([6; 32]),
                 units,
+                admission: crate::WalletAdmissionPolicy::NoExpiration,
             };
             assert!(command.valid());
             let value = serde_json::to_value(&command).unwrap();
@@ -5109,7 +5473,7 @@ mod s06_command_tests {
         ] {
             assert!(
                 serde_json::from_value::<Command>(
-                    json!({"op":"request","fee":0,"claim":hex::encode([6;32]),"units":value})
+                    json!({"op":"request","admission":{"policy":"no_expiration"},"fee":0,"claim":hex::encode([6;32]),"units":value})
                 )
                 .is_err()
             );
@@ -5123,37 +5487,45 @@ mod s06_command_tests {
             Command::RealizeEntry {
                 fee: 7,
                 claim: claim.clone(),
+                admission: crate::WalletAdmissionPolicy::NoExpiration,
             },
             Command::RefundEntry {
                 fee: 7,
                 claim: claim.clone(),
+                admission: crate::WalletAdmissionPolicy::NoExpiration,
             },
             Command::RealizeMove {
                 fee: 7,
                 claim: claim.clone(),
+                admission: crate::WalletAdmissionPolicy::NoExpiration,
             },
             Command::Request {
                 fee: 7,
                 claim: claim.clone(),
                 units: 3,
+                admission: crate::WalletAdmissionPolicy::NoExpiration,
             },
             Command::Move {
                 fee: 7,
                 claim: claim.clone(),
                 units: 3,
                 destination: hex::encode([8; 32]),
+                admission: crate::WalletAdmissionPolicy::NoExpiration,
             },
             Command::Realize {
                 fee: 7,
                 claim: claim.clone(),
+                admission: crate::WalletAdmissionPolicy::NoExpiration,
             },
             Command::Close {
                 fee: 7,
                 claim: claim.clone(),
+                admission: crate::WalletAdmissionPolicy::NoExpiration,
             },
             Command::Redeem {
                 fee: 7,
                 claim: claim.clone(),
+                admission: crate::WalletAdmissionPolicy::NoExpiration,
             },
         ];
         for original in supported {
@@ -5195,22 +5567,24 @@ mod s06_command_tests {
         ] {
             assert!(!not_prepared.prepares_plan());
         }
-        let unsupported = Command::Split {
+        let split = Command::Split {
             fee: 7,
             claim,
             units: 3,
+            admission: crate::WalletAdmissionPolicy::NoExpiration,
         };
-        assert!(unsupported.prepares_plan() && unsupported.preparation_lookup().is_none());
+        assert!(split.prepares_plan() && split.preparation_lookup().is_some());
         assert!(
-            !Command::LookupPreparation {
-                original: Box::new(unsupported)
+            Command::LookupPreparation {
+                original: Box::new(split)
             }
             .valid()
         );
         assert!(
             Command::RealizeEntry {
                 fee: 7,
-                claim: "00".repeat(32)
+                claim: "00".repeat(32),
+                admission: crate::WalletAdmissionPolicy::NoExpiration,
             }
             .preparation_lookup()
             .is_none()
@@ -5315,6 +5689,7 @@ mod s06_command_tests {
             role: DepositRole::Delegation,
             principal_atoms: 6,
             source: hex::encode(source),
+            admission: crate::WalletAdmissionPolicy::NoExpiration,
         };
         assert!(request.valid());
         assert!(matches!(
@@ -5330,6 +5705,7 @@ mod s06_command_tests {
             role: DepositRole::Delegation,
             principal_atoms: 6,
             source: hex::encode([6; 32]),
+            admission: crate::WalletAdmissionPolicy::NoExpiration,
         };
         let before = serde_json::to_vec(&request).unwrap();
         let mut owner = [0; 32];
@@ -5356,6 +5732,7 @@ mod s06_command_tests {
             role: DepositRole::Delegation,
             principal_atoms: 0,
             source: hex::encode([6; 32]),
+            admission: crate::WalletAdmissionPolicy::NoExpiration,
         };
         assert!(absent_deposit_lookup(invalid, owner, [2; 32], [3; 32], [4; 32]).is_err());
     }
@@ -5518,6 +5895,7 @@ mod s06_command_tests {
         let request = Command::LookupAdopt {
             fee: 7,
             entitlement: hex::encode(entitlement.identity),
+            admission: crate::WalletAdmissionPolicy::NoExpiration,
         };
         assert!(request.valid());
         assert!(matches!(
@@ -5527,7 +5905,8 @@ mod s06_command_tests {
         assert!(
             !Command::LookupAdopt {
                 fee: 7,
-                entitlement: "00".repeat(32)
+                entitlement: "00".repeat(32),
+                admission: crate::WalletAdmissionPolicy::NoExpiration,
             }
             .valid()
         );
@@ -5596,7 +5975,7 @@ mod s06_command_tests {
     }
     #[test]
     fn entry_command_binds_principal_role_pool_and_stable_source() {
-        let value = json!({"op":"deposit","fee":7,"pool":hex::encode([1;32]),"role":"delegation","principal_atoms":100,"source":hex::encode([2;32])});
+        let value = json!({"op":"deposit","admission":{"policy":"no_expiration"},"fee":7,"pool":hex::encode([1;32]),"role":"delegation","principal_atoms":100,"source":hex::encode([2;32])});
         let command: Command = serde_json::from_value(value.clone()).unwrap();
         assert!(command.valid());
         assert_eq!(serde_json::to_value(command.clone()).unwrap(), value);

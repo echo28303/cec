@@ -399,6 +399,7 @@ fn initialize(root: &Path) {
             .deliver(
                 ledger.descriptor().nam_context(),
                 FieldBytes::new(ledger.root()).unwrap(),
+                cec_nam::operation::AdmissionPolicy::HistoricalNam2,
                 statement.clone(),
                 locked_secret,
                 &output,

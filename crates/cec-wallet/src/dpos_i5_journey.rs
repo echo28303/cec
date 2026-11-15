@@ -3142,6 +3142,7 @@ fn onward_capacity_probe_reports_refusal_only_after_unchanged_journal() {
 fn onward_preparation_probe_binds_original_confirm_and_refuses_substitutions() {
     let command = "12".repeat(16);
     let quote = crate::pndr_api::Quote {
+        admission: None,
         quote_id: "11".repeat(32),
         legs: vec![crate::pndr_api::QuoteLeg {
             payment: PaymentLeg {

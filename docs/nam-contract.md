@@ -696,3 +696,45 @@ retained conflict authority and separate CEC fees are defined in the maintained
 [swap contract](swaps/nam-swap-contract.md). This is local native settlement;
 public admission, user-facing crosschain execution and wallet recovery remain
 disabled. Displaced standalone escrow statements/proof envelopes refuse.
+
+## Isolated B10-P1 admission grammar
+
+The [B10-P1 contract](dpos-b10-admission-deadline.md) adds profile-selected NAM3:
+explicit `NoExpiration` or inclusive native `ThroughHeight(D)` is part of the
+canonical body intent before proving or administrator authorization. Old supported
+profiles retain NAM2; absence is never converted to NAM3 NoExpiration. The fresh
+P1 capability admits ordinary Transfer and DPoS administration only.
+
+A finite original needs successful native commitment of its exact admission
+permission at H <= D before any private Reserve intent. Queueing, proposal and
+Stage confer no permission. The normal collector submits this entry and returns
+NotReady until exact-original reconciliation observes commitment. Existing signed
+partial duties and late certificates keep their original permission, locks and
+fees after D. Height is a chain coordinate; chain halt stalls the cutoff and
+expiration never authorizes cancellation or input reuse. Local quote/delivery
+clocks remain independent. The public quote's explicit policy is retained through
+Confirm, encrypted request/intent, proof and dispatch; GUI defaults remain X01.
+
+The independent [B10-P2 owner extension](dpos-b10-owner-admission.md) adds finite
+`DposClaim` under its distinct local capability. The genuine shielded claim proof
+binds the full body intent even at zero fee; positive fees retain independent
+CEC funding. Required owner policy and exact command survive encrypted plan v3,
+proof, UNKNOWN/reopen, lookup and same-original continuation. Marker validation
+checks current claim eligibility without applying the owner transition. P1's
+selector remains Transfer/admin only; public/default activation remains gated.
+
+## B10-P3 signed supply admission
+
+The [P3 supply/vesting admission contract](dpos-b10-supply-vesting-admission.md)
+adds explicit current owner policy to maintained Register/Mint/Burn/issuer Rotate
+requests, exact consent, encrypted originals and genuine proofs/signatures under
+its distinct inactive local profile. A native marker grants an attempt; it changes
+no supply, registry issuer/nonce, fee or note and freezes no later authority.
+Existing token policies, issuer-held burn and independent CEC fee rules above remain.
+
+P3 remains PARTIAL at its retained F25/F26 authority boundary; see its linked note
+for the exact demonstrated scope and corrected-fixture NOT_RUN limitation.
+
+The separately owner-authorized fresh P3 F1 selection now passes the complete
+supply/vesting admission-continuity component contract, including F25/F26 and
+final reopen. The original partial run above remains retained; see the P3 note.

@@ -309,6 +309,118 @@ impl Driver {
         assert_eq!(response["height"], height);
         driver
     }
+    /// Restore only the selected P3 producer's complete original prefix. The
+    /// worker authenticates custody and every retained signing decision before
+    /// returning the same H0/tip, without issuing any new signature.
+    pub fn with_b10_p3_continuation(binary: &Path, root: &Path, timeout: Duration) -> Self {
+        Self::with_b10_supply_vesting_continuation(
+            binary,
+            root,
+            timeout,
+            cec_core::pndr_dpos_b10_p3_binding::RUN_ROOT,
+            "resume_b10_p3_exact_prefix",
+            "same-b10-p3-supply-vesting-01-complete-prefix",
+        )
+    }
+    /// The fresh F1 selection uses its own exact root and never adopts v1 custody.
+    pub fn with_b10_p3_f1_retained_timeout(binary: &Path, root: &Path, timeout: Duration) -> Self {
+        assert_eq!(
+            root,
+            Path::new(cec_core::pndr_dpos_b10_p3_f1_binding::RUN_ROOT).join("public")
+        );
+        assert_eq!(root.canonicalize().unwrap(), root);
+        assert!(timeout.as_secs() > 0 && timeout.subsec_nanos() == 0 && timeout.as_secs() <= 900);
+        Self::with_retained_timeout(binary, root, timeout)
+    }
+    pub fn with_b10_p3_f1_continuation(binary: &Path, root: &Path, timeout: Duration) -> Self {
+        Self::with_b10_supply_vesting_continuation(
+            binary,
+            root,
+            timeout,
+            cec_core::pndr_dpos_b10_p3_f1_binding::RUN_ROOT,
+            "resume_b10_p3_f1_exact_prefix",
+            "same-b10-p3-supply-vesting-02-f1-complete-prefix",
+        )
+    }
+    fn with_b10_supply_vesting_continuation(
+        binary: &Path,
+        root: &Path,
+        timeout: Duration,
+        run_root: &str,
+        operation: &str,
+        purpose: &str,
+    ) -> Self {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        assert!(timeout.as_secs() > 0 && timeout.subsec_nanos() == 0 && timeout.as_secs() <= 900);
+        assert_eq!(root, Path::new(run_root).join("public"));
+        assert_eq!(root.canonicalize().unwrap(), root);
+        let decisions = root.parent().unwrap().join("driver-decisions");
+        for directory in [root, decisions.as_path()] {
+            let metadata = fs::symlink_metadata(directory).unwrap();
+            assert!(metadata.is_dir() && !metadata.file_type().is_symlink());
+            assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+        }
+        let count = fs::read_dir(&decisions).unwrap().count();
+        assert!(
+            count >= 2 && count % 2 == 0 && count <= 1024,
+            "incomplete original signing duty forbids P3 restart"
+        );
+        let mut height = 0u64;
+        let mut genesis = None;
+        let mut tip = json!("");
+        for sequence in 0..count / 2 {
+            let read = |kind: &str| {
+                let path = decisions.join(format!("{sequence:04}-{kind}.json"));
+                let metadata = fs::symlink_metadata(&path).unwrap();
+                assert!(
+                    metadata.is_file()
+                        && !metadata.file_type().is_symlink()
+                        && metadata.len() <= 64 * 1024 * 1024
+                );
+                assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
+                assert_eq!(metadata.nlink(), 1);
+                assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+                serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap()
+            };
+            let request = read("request");
+            let response = read("response");
+            assert_eq!(response["op"], request["op"]);
+            match request["op"].as_str().unwrap() {
+                "init" => {
+                    assert_eq!(sequence, 0);
+                    assert_eq!(response["genesis_sha256"].as_str().unwrap().len(), 64);
+                    genesis = Some(response["genesis_sha256"].clone());
+                }
+                "block" => {
+                    height += 1;
+                    assert!(height <= cec_core::pndr_dpos_b10_p3_binding::MAX_NATIVE_HEIGHT);
+                    assert_eq!(request["height"], height);
+                    assert_eq!(response["height"], height);
+                    tip = response["block_hash_hex"].clone();
+                }
+                selected if selected == operation => {
+                    assert_eq!(request["purpose"], purpose);
+                    assert_eq!(request["height"], height);
+                    assert_eq!(response["height"], height);
+                    assert_eq!(request["genesis_sha256"], genesis.clone().unwrap());
+                    assert_eq!(response["genesis_sha256"], genesis.clone().unwrap());
+                    assert_eq!(request["tip_block_hash_hex"], tip);
+                    assert_eq!(response["block_hash_hex"], tip);
+                    assert_eq!(response["new_signatures"], 0);
+                }
+                _ => panic!("unselected producer duty forbids P3 continuation"),
+            }
+        }
+        let mut driver = Self::spawn(binary, root, &format!("{}s", timeout.as_secs()));
+        driver.retained = Some((decisions, u64::try_from(count / 2).unwrap()));
+        let response = driver.call(json!({"op":operation,"purpose":purpose,
+            "height":height,"genesis_sha256":genesis.unwrap(),"tip_block_hash_hex":tip}));
+        assert_eq!(response["new_signatures"], 0);
+        assert_eq!(response["height"], height);
+        driver
+    }
+
     /// The handover-complete B04 tail needs only its authenticated surviving keys.
     /// Its independently frozen seedless projection retains all signing duties.
     pub fn with_b04_surviving_continuation(binary: &Path, root: &Path, timeout: Duration) -> Self {

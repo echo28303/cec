@@ -78,6 +78,7 @@ fn entry(ledger: &Ledger, bytes: &[u8], keys: &[SigningKey]) -> Vec<u8> {
 fn claim_entry(ledger: &Ledger, evidence: &dpos::Evidence, keys: &[SigningKey]) -> Vec<u8> {
     let candidate = Candidate {
         body: cec_nam::operation::Body {
+            admission: cec_nam::operation::AdmissionPolicy::HistoricalNam2,
             context: ledger.descriptor().nam_context().clone(),
             root: FieldBytes::new(ledger.root()).unwrap(),
             nullifiers: evidence.statement.nullifiers.clone(),

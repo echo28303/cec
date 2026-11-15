@@ -1358,3 +1358,91 @@ jail/unjail stays unimplemented/unclaimed. D04, final public D05 and unresolved
 D07 remain OPEN; preliminary D05, synthetic-only D06, D02/D03, PR01-H and all
 historical approvals retain their existing scope. Mainnet policy requires a later
 explicit decision. Stop after B09-P2; B10 needs its own packet/instruction.
+
+### 2026-11-14 UTC — B10-P1 signed admission and original continuity
+
+**B10-P1 PASS at the demonstrated deadline/continuity component scope.** The
+[maintained contract and evidence](dpos-b10-admission-deadline.md) define explicit
+NAM3 NoExpiration/ThroughHeight admission, authenticated native commitment before
+finite private Reserve, expired fresh refusal, hidden partial/late original
+completion, genuine Transfer/admin binding and once-only signed-history replay.
+The connected original context and read-only final collection passed their
+selected assertions; observed failures and corrections remain in the linked P1
+support summary. No live validator or public-profile qualification is claimed.
+
+**B10 remains incomplete: 1 backend + 4 testnet outcomes remain.** P1 does not
+decrement the count. D04, final public D05 and unresolved D07 stay OPEN. B09's
+approved observation-only scope, original coverage and historical reports are
+preserved. Public admission/activation remain disabled. Stop after P1 publication
+and handback, before B10-P2 or another policy/profile outcome.
+
+### 2026-11-14 UTC — B10-P2 owner admission and exact caller continuity
+
+**B10-P2 PASS at demonstrated DPoS owner-admission/caller-continuity scope.** The
+[owner contract and evidence](dpos-b10-owner-admission.md) extend the committed
+admission predicate to genuine shielded owner claims and exact native consent,
+encrypted plans, policy-bound proofs, UNKNOWN/reopen and original continuation.
+All maintained owner preparation variants share exact protected command lookup.
+The one signed-offline primary demonstrates NoExpiration adoption, independent
+CEC-funded finite Request, inclusive H3 admission, partial original and late
+distinct-writer completion, H5 settlement, exact clocks/accounting and signed
+F10/H11 replay. Original failed attempts, custody and private decisions are
+retained; corrections never replace a used proof or repeat genesis signing.
+
+This is component integration with actual node/native handlers, not a resident
+wallet, live validator, provider or public-profile campaign. The bounded review
+and affected checks found no remaining material defect. Historical P1/B09
+reports and audit coverage remain retained. **1 backend + 4 testnet outcomes
+remain**; full B10 is incomplete. D04, final public D05 and D07 remain OPEN.
+Stop after separate P2 topic publication and handback, before P3, public-profile
+qualification, T01-T04, new fee policy or activation.
+
+
+### 2026-11-15 UTC — B10-P3 supply/vesting implementation, retained F+1 refusal
+
+**B10-P3 PARTIAL at the supply/vesting admission-continuity scope.** The
+[maintained contract and retained boundary](dpos-b10-supply-vesting-admission.md)
+join Register/Mint/Burn/issuer Rotate/Vesting to explicit policy, actual consent,
+encrypted originals, genuine authorization/proofs, dry native markers and the
+existing collector/writer. All five kinds and a direct NoExpiration Register
+settled once; ordinary four-writer reconciliation and production replay agree
+at F25. Expired eligible controls, exact Mint partial/late/reopen continuity,
+issuer/cap/fee conservation and zero-issuance vesting passed their actual checks.
+
+The retained signed H26 used H24's next roster instead of the epoch update
+required at H27. Normal Rust follow-on authority verification correctly refuses.
+The fresh fixture is corrected, but its full integration remains NOT_RUN; no
+signed header, original proof, custody or financial effect was replaced. Original
+failures remain preserved. P3 is not PASS and no larger qualification is claimed.
+A separately authorized fresh selection is required to resolve that immutable
+signing boundary. Stop after this scoped source/support publication and handback.
+
+**1 backend + 4 testnet outcomes remain**; full B10 is incomplete. D04, final public
+D05 and D07 remain OPEN. B09 stays closed under Choice1. Original audit records,
+P1/P2/B08 reports and their narrower evidence are retained; no P4, swaps execution,
+T01-T04, main merge, release or activation is selected.
+
+
+### 2026-11-15 UTC — B10-P3 F1 fresh selection closes component acceptance
+
+**B10-P3 PASS at demonstrated supply/vesting admission-continuity scope.** After
+publication of the preserved original partial result, the owner explicitly
+authorized one fresh `supply-vesting-02` with fresh synthetic custody and distinct
+checked F1 profile/permit, retaining unchanged4-validator/12-second/5-block-epoch and
+32-height/12-original/8-marker bounds. Existing P3 family rules and capacities
+are shared; original v1 bindings, observer lock and private run remain unchanged.
+
+The [full F1 trace](dpos-b10-supply-vesting-admission.md#2026-11-15--authorized-fresh-f1-selection)
+passed in57.801 seconds. All five kinds plus NoExpiration Register settled once;
+actual policy refusals, current issuer/cap/fee accounting, dry markers, exact
+Mint partial/late/UNKNOWN/reopen and zero-issuance vesting passed. Production
+F25 replay, correctly scheduled signed F26, altered-data refusal, final owner
+confirmation and guarded writer/owner reopen passed. The original2,867 retained
+metadata identities are unchanged, owned helpers/listeners/workers stopped.
+The earlier PARTIAL history is preserved; it is not converted into PASS.
+
+Full B10 remains incomplete: **1 backend + 4 testnet outcomes remain**. Remaining
+family/caller, coherent inactive profile, bounded-lifetime/continuation and D07
+conditional-fee work stay on the maintained remaining-B10 table. D04, final public
+D05 and D07 remain OPEN; B09 stays closed under Choice1. Stop after separate topic
+publication and handback, before P4, swaps, T01-T04, release, main merge or activation.
