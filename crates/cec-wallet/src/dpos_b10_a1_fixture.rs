@@ -1339,6 +1339,10 @@ enum Primary {
     PartialDelegation,
 }
 pub(super) async fn run_partial_primary() {
+    if partial_fixture::retained_h10() {
+        partial_fixture::run_retained_h10().await;
+        return;
+    }
     run_fresh_primary(Primary::PartialDelegation).await;
 }
 async fn run_fresh_primary(kind: Primary) {

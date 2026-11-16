@@ -17,6 +17,10 @@ import (
 	"github.com/cometbft/cometbft/types"
 )
 
+const b10A3OriginalSource = "c107566dacd25081bd31d6fcc14b95e8628b3593"
+
+var b10A3H10Prefix = b10P3PrefixSelection{b10A3Root, "resume_b10_a3_h10", "same-a3-partial-exit-01-h10-original-owner", b10RetainedSchema, b10RetainedProfile}
+
 const b10A3Root = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b10-p7-a3/partial-exit-01"
 
 type b10A3Invocation struct {
@@ -125,9 +129,16 @@ func b10A3SelectExecution(f *s03Fixture, cleanup bool) (b10A3Execution, error) {
 	if err != nil {
 		return execution, err
 	}
-	execution, err = b10A3ParseExecution(permit, source)
+	originalSource := source
+	if p.Sequence != 1 {
+		originalSource = b10A3OriginalSource
+	}
+	execution, err = b10A3ParseExecution(permit, originalSource)
 	if err != nil {
 		return execution, err
+	}
+	if f.genesis != nil && digest(f.genesis.AppState) != execution.AppState {
+		return execution, errors.New("B10_A3_ORIGINAL_APP_STATE")
 	}
 	// DeadlineCommit checks this work deadline immediately before each key.Sign.
 	f.a1WorkExpires, f.a1Expires = p.Work, p.Expires
@@ -174,6 +185,118 @@ func b10A3ValidateInit(p b10A3Execution, raw []byte) error {
 		return errors.New("B10_A3_INIT_REQUEST")
 	}
 	return nil
+}
+
+func b10A3ParseH10Request(raw []byte, permit, source string) (b04ResumeRequest, error) {
+	var request b04ResumeRequest
+	var fields map[string]json.RawMessage
+	if llwrDecode(raw, &request) != nil || json.Unmarshal(raw, &fields) != nil || len(fields) != 7 || request.Op != b10A3H10Prefix.operation || request.Purpose != b10A3H10Prefix.purpose || request.Height != 10 || !b10A2Hex(source, 40) || request.SourceCommit != source || !b10A2Hex(permit, 64) || request.PermitSHA != permit || !b10A2Hex(request.GenesisSHA, 64) || !b10A2Hex(request.TipHash, 64) {
+		return request, errors.New("B10_A3_H10_REQUEST")
+	}
+	return request, nil
+}
+
+// Original clocks are retained DATA, checked at their own historical start.
+// Only the separately selected current invocation supplies execution authority.
+func b10A3CheckOriginalInit(raw []byte) error {
+	permit, err := b10A2ReadInvocation(filepath.Join(b10A3Root, "execution.json"))
+	if err != nil {
+		return err
+	}
+	execution, err := b10A3ParseExecution(permit, b10A3OriginalSource)
+	if err != nil {
+		return err
+	}
+	if err := b10A3ValidateInit(execution, raw); err != nil {
+		return err
+	}
+	path := filepath.Join(b10A3Root, "invocations/01.json")
+	invocation, err := b10A2ReadInvocation(path)
+	if err != nil {
+		return err
+	}
+	var original b10A3Invocation
+	if llwrDecode(invocation, &original) != nil {
+		return errors.New("B10_A3_ORIGINAL_INVOCATION")
+	}
+	_, err = b10A3ParseInvocation(invocation, path, digest(invocation), b10A3OriginalSource, original.NotBefore, false)
+	return err
+}
+
+// One exact H10 restoration after the diagnosed first owner-caller failure.
+// Normal Rust owner/Guard reopening precedes this native reader. This handler
+// authenticates all original duties, restores original keys and signs nothing.
+func b10A3ResumeH10(f *s03Fixture, raw []byte) (interface{}, error) {
+	if f.root != filepath.Join(b10A3Root, "public") || f.genesis != nil || f.keys != nil || f.height != 0 {
+		return nil, errors.New("B10_A3_H10_ROOT")
+	}
+	if sequence, err := b10A3InvocationPath(os.Getenv("CEC_B10_A3_INVOCATION_PATH")); err != nil || sequence != 2 {
+		return nil, errors.New("B10_A3_H10_INVOCATION")
+	}
+	request, err := b10A3ParseH10Request(raw, os.Getenv("CEC_B10_A3_INVOCATION_SHA256"), os.Getenv("CEC_B10_A3_SOURCE_COMMIT"))
+	if err != nil {
+		return nil, err
+	}
+	candidate := s03Fixture{root: f.root}
+	if err := b10A3CheckInvocation(&candidate, false); err != nil {
+		return nil, err
+	}
+	accepted := false
+	defer func() {
+		if !accepted {
+			candidate.clearKeys()
+		}
+	}()
+	result, err := b10P3ResumeSelectedExactPrefix(&candidate, raw, b10A3H10Prefix)
+	if err != nil {
+		return nil, err
+	}
+	if err := b10A3CheckInvocation(&candidate, false); err != nil {
+		return nil, err
+	}
+	*f = candidate
+	accepted = true
+	result.(map[string]interface{})["permit_sha256"] = request.PermitSHA
+	return result, nil
+}
+
+func TestB10A3H10ExactSelectionAndOriginalSource(t *testing.T) {
+	source, permit := strings.Repeat("a", 40), strings.Repeat("b", 64)
+	p := b04ResumeRequest{Op: b10A3H10Prefix.operation, Purpose: b10A3H10Prefix.purpose, Height: 10, SourceCommit: source, PermitSHA: permit, GenesisSHA: strings.Repeat("c", 64), TipHash: strings.Repeat("d", 64)}
+	raw, _ := json.Marshal(p)
+	if _, err := b10A3ParseH10Request(raw, permit, source); err != nil {
+		t.Fatal(err)
+	}
+	for _, mutate := range []func(*b04ResumeRequest){
+		func(p *b04ResumeRequest) { p.Height = 9 }, func(p *b04ResumeRequest) { p.Height = 11 }, func(p *b04ResumeRequest) { p.Op = "resume_b10_a2_h22" }, func(p *b04ResumeRequest) { p.Purpose += "-other" }, func(p *b04ResumeRequest) { p.PermitSHA = strings.Repeat("e", 64) }, func(p *b04ResumeRequest) { p.SourceCommit = b10A3OriginalSource }, func(p *b04ResumeRequest) { p.GenesisSHA = "" }, func(p *b04ResumeRequest) { p.TipHash = "" },
+	} {
+		changed := p
+		mutate(&changed)
+		encoded, _ := json.Marshal(changed)
+		if _, err := b10A3ParseH10Request(encoded, permit, source); err == nil {
+			t.Fatal("crossed H10 selection accepted")
+		}
+	}
+	f := s03Fixture{root: filepath.Join(b10A3Root, "public")}
+	for _, n := range []int{1, 3, 4, 5} {
+		t.Setenv("CEC_B10_A3_INVOCATION_PATH", filepath.Join(b10A3Root, "invocations", fmt.Sprintf("%02d.json", n)))
+		if _, err := b10A3ResumeH10(&f, raw); err == nil || err.Error() != "B10_A3_H10_INVOCATION" {
+			t.Fatal("unselected invocation", n, err)
+		}
+	}
+	// The original INIT remains C107 DATA even when invocation02's source is a
+	// corrected descendant. A new source cannot relabel the original execution.
+	e := b10A3Execution{Schema: "cec-dpos-b10-a3-execution-v1", Root: b10A3Root, Source: b10A3OriginalSource, Profile: b10RetainedProfile, Init: strings.Repeat("e", 64), AppState: strings.Repeat("f", 64), Maximum: 64, Fresh: 2, Originals: 12, Markers: 8, Handovers: 8}
+	encoded, _ := json.Marshal(e)
+	var fields map[string]json.RawMessage
+	_ = json.Unmarshal(encoded, &fields)
+	encoded, _ = json.Marshal(fields)
+	if _, err := b10A3ParseExecution(encoded, b10A3OriginalSource); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b10A3ParseExecution(encoded, source); err == nil {
+		t.Fatal("new source relabeled original")
+	}
 }
 
 func TestB10A3InvocationBinding(t *testing.T) {

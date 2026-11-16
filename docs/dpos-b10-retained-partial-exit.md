@@ -79,3 +79,29 @@ is resource-conditioned, not exclusively reserved physical lifetime completion.
 T01–T04, provider/GUI joins, A4/P8, public activation, main merges, releases,
 deployment and real funds remain unselected/NOT_RUN. Stop after the authorized
 separate topic publication when all A3 acceptance is proved.
+
+## Original H10 stop and diagnosed continuation
+
+Invocation01 used source `c107566dacd25081bd31d6fcc14b95e8628b3593` and immutable
+build `f54ef032676fd4a0ef78f7e58f7511a39f4d1796a19858c187d44f9947f3cb72`.
+It passed genuine H1/H5/H10, then stopped at the shared caller's self-contact
+maintenance request with `RecoveryGuarded`:24.05s, exit101, no descendants. The
+normal owner wallet/keyring, original contact bundles/keys and checked history
+were retained; no Adopt/Request plan or financial proof had been prepared.
+
+The merged current `VerifyContact` API maintains an already accepted exact
+contact; it cannot establish first trust. A3 requires no contacted recipient at
+all: each zero-fee staking command owns its claims, and Redeem creates its native
+opening directly for the normal wallet's NAM owner. The narrow correction removes
+that unnecessary contact ceremony only from A3. It changes no ContactRuntime
+acceptance policy and does not create an acceptance or delete original enrollments.
+
+The H10 continuation first opens the original normal owner and all four complete
+Guard/DBs, requires ready identical H10 state, zero financial originals and no
+owner DPoS plans, and restores the full original native signed prefix with zero
+new signatures. Go binds the original C107 INIT/execution record and private
+native duties independently of the new invocation's source and clock. Only
+invocation02 and the exact complete H10 prefix are admitted; no generic restart
+or new custody is provided. The same bounded review covers this correction.
+Earlier failed records/clocks remain unchanged; four continuation allowances were
+originally selected, and invocation02 is the first of those, not a second primary.

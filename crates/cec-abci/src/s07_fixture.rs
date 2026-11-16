@@ -299,6 +299,63 @@ impl Driver {
         assert_eq!(response["genesis_sha256"], hash(&genesis));
         driver
     }
+    /// Exact A3 H10: normal original private owners must be ready first.
+    pub fn with_a3_h10_continuation(
+        binary: &Path,
+        root: &Path,
+        timeout: Duration,
+        genesis: [u8; 32],
+        tip: [u8; 32],
+        writers: &[std::sync::Arc<cec_store::DurableWriter>],
+    ) -> Self {
+        assert_eq!(
+            root,
+            Path::new(cec_core::pndr_dpos_b10_a3_binding::RUN_ROOT).join("public")
+        );
+        assert_eq!(root.canonicalize().unwrap(), root);
+        assert_eq!(writers.len(), 4);
+        let state = writers[0].snapshot().unwrap().state_hash();
+        for writer in writers {
+            assert_eq!(writer.snapshot().unwrap().height(), 10);
+            assert_eq!(writer.snapshot().unwrap().state_hash(), state);
+            assert!(writer.financial_handover_status().unwrap().ready);
+            assert_eq!(
+                writer
+                    .financial_handover_status()
+                    .unwrap()
+                    .lifetime_known_originals,
+                0
+            );
+        }
+        let decisions = root.parent().unwrap().join("driver-decisions");
+        let mut names = fs::read_dir(&decisions)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect::<Vec<_>>();
+        names.sort();
+        let expected = (0..11)
+            .flat_map(|i| {
+                [
+                    format!("{i:04}-request.json"),
+                    format!("{i:04}-response.json"),
+                ]
+            })
+            .map(std::ffi::OsString::from)
+            .collect::<Vec<_>>();
+        assert_eq!(names, expected);
+        let mut driver = Self::spawn(binary, root, &format!("{}s", timeout.as_secs()));
+        driver.retained = Some((decisions, 11));
+        let permit = std::env::var("CEC_B10_A3_INVOCATION_SHA256").unwrap();
+        let response=driver.call(json!({"op":"resume_b10_a3_h10","purpose":"same-a3-partial-exit-01-h10-original-owner",
+            "height":10,"genesis_sha256":hex::encode(genesis),"tip_block_hash_hex":hex::encode(tip),
+            "permit_sha256":permit,"source_commit":std::env::var("CEC_B10_A3_SOURCE_COMMIT").unwrap()}));
+        assert_eq!(response["height"], 10);
+        assert_eq!(response["new_signatures"], 0);
+        assert_eq!(response["genesis_sha256"], hex::encode(genesis));
+        assert_eq!(response["block_hash_hex"], hex::encode(tip));
+        assert_eq!(response["permit_sha256"], permit);
+        driver
+    }
     /// Continue only A2's original H22 after complete normal Guard/DB opens.
     /// Public replay never supplies private signing knowledge at a writer.
     pub fn with_a2_retained_continuation(

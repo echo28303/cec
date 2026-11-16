@@ -2,10 +2,17 @@
 use super::*;
 use cec_core::pndr_dpos_b10_a3_binding as a3;
 use cec_nam::dpos::{Action, Class, Shares, Units};
+pub(super) fn retained_h10() -> bool {
+    match std::env::var("CEC_B10_A3_RETAINED_H10").as_deref() {
+        Err(std::env::VarError::NotPresent) => false,
+        Ok("1") => true,
+        _ => panic!("unselected A3 retained phase"),
+    }
+}
 pub(super) fn remaining_work() -> u64 {
     let path = PathBuf::from(std::env::var_os("CEC_B10_A3_INVOCATION_PATH").unwrap());
     let root = Path::new(a3::RUN_ROOT);
-    let sequence = 1;
+    let sequence = if retained_h10() { 2 } else { 1 };
     assert_eq!(path, root.join(format!("invocations/{sequence:02}.json")));
     let meta = fs::symlink_metadata(&path).unwrap();
     assert!(meta.is_file() && !meta.file_type().is_symlink());
@@ -173,36 +180,52 @@ pub(super) async fn run_trace(
     let genesis = h.inner.genesis.clone();
     let blocks = root.join("public/blocks");
     let deadline = lifetime_work_deadline();
-    let paths = caller::History {
-        helper: &h.inner.helper,
-        engine_genesis: &h.inner.engine,
-        blocks: &blocks,
-    };
-    let caller = caller::Caller::create(
-        &root.join("owner"),
+    // This zero-fee staking path has no contacted recipient. Use normal
+    // protected creation directly; contact setup cannot grant staking rights.
+    private_dir(&root.join("owner"));
+    let (mut wallet, mut view) = crate::pndr_import_history::create_fresh_local_network_until(
+        &root.join("owner/wallet"),
+        &root.join("owner/keyring"),
+        zeroize::Zeroizing::new(seed),
         &genesis,
-        &paths,
-        workers(&root),
-        seed,
-        finalizer.to_bytes(),
-        issuer.to_bytes(),
+        &crate::pndr_import_history::HistoryPaths {
+            helper: &h.inner.helper,
+            engine_genesis: &h.inner.engine,
+            blocks: &blocks,
+            pages: &root.join("owner/public-pages"),
+        },
         9,
-        1_800_000_000,
-        1_800_086_400,
-    );
-    let mut owner = CurrentWallet {
-        wallet: caller.wallet,
-        view: caller.view,
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        deadline,
+    )
+    .unwrap();
+    wallet
+        .provision_nam_authority(crate::NamAuthorityPurpose::Admission, finalizer.to_bytes())
+        .unwrap();
+    wallet
+        .provision_nam_authority(crate::NamAuthorityPurpose::Issuer, issuer.to_bytes())
+        .unwrap();
+    wallet.refresh_view(&mut view).unwrap();
+    let owner = CurrentWallet {
+        wallet,
+        view,
         config: crate::cli::Config {
             wallet_dir: root.join("owner/wallet"),
             api_address: api.local_addr().unwrap(),
             native_observer: h.inner.helper.clone(),
             engine_genesis_file: h.inner.engine.clone(),
-            history_cache: blocks.clone(),
+            history_cache: blocks,
             public_pages_v2: Some(root.join("owner/public-pages")),
         },
-        genesis: genesis.clone(),
+        genesis,
     };
+    run_owner_trace(h, owner, started).await;
+}
+
+async fn run_owner_trace(mut h: A1History, mut owner: CurrentWallet, started: Instant) {
+    let root = h.inner.root.clone();
+    let genesis = h.inner.genesis.clone();
+    let deadline = lifetime_work_deadline();
     let own = owner.wallet.nam_owner().unwrap();
     let initial = h.inner.writers[0].snapshot().unwrap();
     let entitlement = initial
@@ -523,4 +546,128 @@ pub(super) async fn run_trace(
       "residual_valid_unspent_unlocked":true,"owner_originals_reopened":5,"writer_original_counts":counts,
       "fee_atoms":0,"seconds":started.elapsed().as_secs_f64(),"component_time_only":true}),
     );
+}
+
+pub(super) async fn run_retained_h10() {
+    let started = Instant::now();
+    let remaining = remaining_work();
+    WORK_END
+        .set(started + Duration::from_secs(remaining))
+        .unwrap();
+    let root = PathBuf::from(a3::RUN_ROOT);
+    let original: Value =
+        serde_json::from_slice(&fs::read(root.join("invocation-01-result.json")).unwrap()).unwrap();
+    assert_eq!(original["exit_code"], 101);
+    assert_eq!(original["remaining_group_members"], json!([]));
+    let profile = cec_abci::cli::NamProfileFiles::load(&root.join("proof-profile")).unwrap();
+    let permit = fs::read(root.join("authorization.json")).unwrap();
+    let fields: Value = serde_json::from_slice(&permit).unwrap();
+    let helper = PathBuf::from(std::env::var_os("CEC_B10_A3_HELPER").unwrap());
+    let producer = PathBuf::from(std::env::var_os("CEC_B10_A3_FIXTURE_BIN").unwrap());
+    let engine = root.join("engine/config/genesis.json");
+    let blocks = root.join("public/blocks");
+    let mut loaded = ApplicationGenesis::load_b10_retained_local(
+        &helper,
+        &engine,
+        &blocks,
+        id(&fields["engine_genesis_sha256"]),
+        id(&fields["config_hash_hex"]),
+        profile.artifacts(),
+        profile.trust(),
+        &permit,
+        &root,
+    )
+    .unwrap();
+    let rpc = signed::PublicRpc::new(blocks.clone());
+    loaded
+        .bind_b10_local_rpc(&engine, id(&fields["engine_genesis_sha256"]), &rpc.url())
+        .unwrap();
+    let replay = loaded.ledger().replay_history_verifier(&blocks).unwrap();
+    let genesis = Arc::new(loaded);
+    let observed: Value =
+        serde_json::from_slice(&fs::read(root.join("observed-H10.json")).unwrap()).unwrap();
+    let writers = (0..4)
+        .map(|i| {
+            Arc::new(
+                DurableWriter::open_nam_with_limits_and_replay_history(
+                    config(&root, i),
+                    genesis.ledger().clone(),
+                    limits(),
+                    &replay,
+                )
+                .unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    for writer in &writers {
+        assert_eq!(writer.snapshot().unwrap().height(), 10);
+        assert_eq!(
+            hex::encode(writer.snapshot().unwrap().state_hash()),
+            observed["state"]
+        );
+        assert!(writer.financial_handover_status().unwrap().ready);
+        assert_eq!(
+            writer
+                .financial_handover_status()
+                .unwrap()
+                .lifetime_known_originals,
+            0
+        );
+    }
+    let (mut wallet, view) = crate::pndr_import_history::reopen(
+        &root.join("owner/wallet"),
+        &root.join("owner/keyring"),
+        &genesis,
+        &root.join("owner/public-pages"),
+    )
+    .unwrap();
+    assert!(wallet.store.dpos_plans().unwrap().is_empty());
+    let owner = CurrentWallet {
+        wallet,
+        view,
+        config: crate::cli::Config {
+            wallet_dir: root.join("owner/wallet"),
+            api_address: fields["nodes"][0]["api_address"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap(),
+            native_observer: helper.clone(),
+            engine_genesis_file: engine.clone(),
+            history_cache: blocks,
+            public_pages_v2: Some(root.join("owner/public-pages")),
+        },
+        genesis: genesis.clone(),
+    };
+    // The exact existing keyring, contact bundles and enrollments remain. No
+    // contacted recipient is used by this staking-only continuation.
+    retain_json(
+        &root.join("h10-original-reopen.json"),
+        &json!({"height":10,"writers":4,
+        "financial_originals":0,"owner_staking_plans":0,"same_custody":true,"contact_acceptance_not_requested":true}),
+    );
+    let remaining = lifetime_work_deadline()
+        .saturating_duration_since(Instant::now())
+        .as_secs();
+    assert!(remaining > 0);
+    let driver = signed::Driver::with_a3_h10_continuation(
+        &producer,
+        &root.join("public"),
+        Duration::from_secs(remaining),
+        id(&fields["engine_genesis_sha256"]),
+        id(&observed["block"]),
+        &writers,
+    );
+    let h = A1History {
+        inner: History {
+            root,
+            engine,
+            helper,
+            genesis,
+            rpc,
+            driver,
+            writers,
+        },
+    };
+    run_owner_trace(h, owner, started).await;
 }
