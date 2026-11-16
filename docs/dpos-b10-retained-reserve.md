@@ -60,3 +60,26 @@ Build/selector failures and all future invocation records remain private and
 retained. No T01–T04 qualification, provider/GUI join, public activation, main merge,
 release, real funds or A3/P8 is selected. D04, final public D05 and D07 remain open;
 B09 remains observation-only Choice 1.
+
+## Original H0 stop and diagnosed continuation
+
+Invocation01 used source `423bba363dcbc8ded6e0a55ef955ed290e52dd59`, immutable
+seven-role build `57f69282be70c98b1bc733d9b03da5fcc03cdec873a27e97a450430351bdd91f`,
+and stopped after 15.29 seconds with native initialization retained at H0. The
+ABCI loader rejected the separately selected A2 root with `Contract`; H1, writer
+DB creation, owner enrollment and financial operations were not reached. All
+owned descendants were reaped. The original invocation and failed data remain.
+
+The correction admits the exact A2 root at the remaining loader gate and derives
+public staking storage from the selected engine-genesis path. It cannot borrow
+A1's store. The focused path-selection check passes. A narrow H0 restoration
+checks the complete original INIT request/response, engine/genesis, original native
+keys/roster and private genesis signing decisions, requires absent block/DB/owner
+history and loads the original proof profile and genesis. It performs no INIT,
+proof generation or native signature. Its new intent retains exact JSON-plus-LF
+framing; that correction was checked offline before another native invocation.
+
+Invocation02 is a diagnosed continuation of this same original, within the four
+continuations authorized by A2, with a separately recorded 1,500+300-second clock.
+It is pending until corrected source, focused checks, immutable artifacts and the
+bounded review are joined. No financial operation has yet been performed.

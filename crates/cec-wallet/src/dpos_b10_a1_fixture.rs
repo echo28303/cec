@@ -1235,6 +1235,8 @@ async fn run_fresh_primary(reserve_fixture: bool) {
         _ => panic!("unsupported zero-init mode"),
     };
     assert!(!reserve_fixture || !zero_init);
+    let a2_h0 = reserve_fixture && reserve_fixture::retained_h0();
+    let retained = zero_init || a2_h0;
     let remaining = if reserve_fixture {
         reserve_fixture::remaining_work()
     } else if zero_init {
@@ -1273,13 +1275,16 @@ async fn run_fresh_primary(reserve_fixture: bool) {
     let helper = PathBuf::from(std::env::var_os(format!("{prefix}_HELPER")).unwrap());
     let producer = PathBuf::from(std::env::var_os(format!("{prefix}_FIXTURE_BIN")).unwrap());
 
-    let api_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addresses = a2_h0.then(reserve_fixture::h0_addresses);
+    let api_listener = TcpListener::bind(addresses.map_or("127.0.0.1:0".parse().unwrap(), |pair| pair.0)).unwrap();
     let api_address = api_listener.local_addr().unwrap();
-    let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_listener = TcpListener::bind(addresses.map_or("127.0.0.1:0".parse().unwrap(), |pair| pair.1)).unwrap();
     let proxy_address = proxy_listener.local_addr().unwrap();
     let max_candidate = cec_nam::operation::MAX_CANDIDATE;
     let max_marker = 2 * max_candidate + cec_core::conditional::MAX_CERTIFICATE_BYTES + 24;
-    if zero_init {
+    if a2_h0 {
+        reserve_fixture::validate_h0(&root);
+    } else if zero_init {
         for absent in [
             "engine",
             "public/engine-genesis.json",
@@ -1335,7 +1340,7 @@ async fn run_fresh_primary(reserve_fixture: bool) {
     let custody = root.join("custody");
     let identities = (0..4)
         .map(|i| {
-            if zero_init {
+            if retained {
                 ProvisionedIdentity::open_unbound(&config(&root, i).identity).unwrap()
             } else {
                 ProvisionedIdentity::provision(&config(&root, i).identity).unwrap()
@@ -1344,7 +1349,7 @@ async fn run_fresh_primary(reserve_fixture: bool) {
         .collect::<Vec<_>>();
     let public: [_; 4] = std::array::from_fn(|i| identities[i].public_key());
     let retained_seed = |name: &str| -> [u8; 32] {
-        if zero_init {
+        if retained {
             let path = custody.join(name);
             let meta = fs::symlink_metadata(&path).unwrap();
             assert!(meta.is_file() && !meta.file_type().is_symlink() && meta.mode() & 0o077 == 0);
@@ -1375,7 +1380,7 @@ async fn run_fresh_primary(reserve_fixture: bool) {
         bond_secret: bond,
         network: retained_seed("network.id"),
     };
-    let saved_profile = zero_init
+    let saved_profile = retained
         .then(|| cec_abci::cli::NamProfileFiles::load(&root.join("proof-profile")).unwrap());
     let artifacts = if let Some(profile) = &saved_profile {
         profile.artifacts()
@@ -1404,7 +1409,7 @@ async fn run_fresh_primary(reserve_fixture: bool) {
     let target_owner = FieldBytes::from_field(
         note::owner(crate::nam_spending_secret(&target_seed).unwrap().field()).unwrap(),
     );
-    let (mut fixture, plan) = if zero_init {
+    let (mut fixture, plan) = if retained {
         let profile = saved_profile.as_ref().unwrap();
         let genesis_bytes = fs::read(root.join("nam-genesis.bin")).unwrap();
         let trust = profile.trust().clone();
@@ -1457,7 +1462,7 @@ async fn run_fresh_primary(reserve_fixture: bool) {
         assert_eq!(pool.registration.commission, 250_000);
         assert_eq!(pool.registration.maximum_commission, 250_000);
     }
-    if zero_init {
+    if retained {
         let descriptor: Value = serde_json::from_slice(&fixture.descriptor).unwrap();
         assert_eq!(descriptor["schema_version"], schema);
         assert_eq!(
@@ -1488,7 +1493,7 @@ async fn run_fresh_primary(reserve_fixture: bool) {
     );
 
     let profile_root = root.join("proof-profile");
-    if !zero_init {
+    if !retained {
         private_dir(&profile_root);
     } else {
         assert!(profile_root.is_dir());
@@ -1561,46 +1566,57 @@ async fn run_fresh_primary(reserve_fixture: bool) {
     };
     let init_request = json!({"op":"init","chain_id":initial.chain_id(),"app_state_hex":hex::encode(app_state.encode().unwrap()),"app_hash_hex":hex::encode(initial.state_hash()),
         "validators":validators,"successor_seed_hex":hex::encode(successor.to_bytes())});
-    // The Go producer requires a genuinely empty public root at first init.
-    // Park only this still-pristine H0 public page directory; retain its exact
-    // inodes and return it immediately after the unchanged original init.
-    assert_eq!(initial.height(), 0);
-    let public_names = fs::read_dir(root.join("public"))
-        .unwrap()
-        .map(|e| e.unwrap().file_name())
-        .collect::<Vec<_>>();
-    assert_eq!(public_names, vec![std::ffi::OsString::from("staking")]);
-    let parked = root.join("pristine-staking-init");
-    assert!(!parked.exists());
-    fs::rename(root.join("public/staking"), &parked).unwrap();
-    fs::File::open(root.join("public"))
-        .unwrap()
-        .sync_all()
-        .unwrap();
-    fs::File::open(&root).unwrap().sync_all().unwrap();
-    let mut driver = if zero_init {
-        signed::Driver::with_a1_zero_sign_init(
-            &producer,
-            &root.join("public"),
-            Duration::from_secs(remaining),
-        )
+    let (mut driver, init) = if a2_h0 {
+        let driver = signed::Driver::with_a2_h0_continuation(
+            &producer, &root.join("public"), Duration::from_secs(remaining),
+        );
+        let init: Value = serde_json::from_slice(&fs::read(root.join("native-init-result.json")).unwrap()).unwrap();
+        (driver, init)
     } else {
-        signed::Driver::with_retained_timeout(
-            &producer,
-            &root.join("public"),
-            Duration::from_secs(remaining),
-        )
+        // The Go producer requires a genuinely empty public root at first init.
+        // Park only this still-pristine H0 public page directory; retain its exact
+        // inodes and return it immediately after the unchanged original init.
+        assert_eq!(initial.height(), 0);
+        let public_names = fs::read_dir(root.join("public"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(public_names, vec![std::ffi::OsString::from("staking")]);
+        let parked = root.join("pristine-staking-init");
+        assert!(!parked.exists());
+        fs::rename(root.join("public/staking"), &parked).unwrap();
+        fs::File::open(root.join("public"))
+            .unwrap()
+            .sync_all()
+            .unwrap();
+        fs::File::open(&root).unwrap().sync_all().unwrap();
+        let mut driver = if zero_init {
+            signed::Driver::with_a1_zero_sign_init(
+                &producer,
+                &root.join("public"),
+                Duration::from_secs(remaining),
+            )
+        } else {
+            signed::Driver::with_retained_timeout(
+                &producer,
+                &root.join("public"),
+                Duration::from_secs(remaining),
+            )
+        };
+        let init = driver.call(init_request);
+        fs::rename(&parked, root.join("public/staking")).unwrap();
+        fs::File::open(root.join("public"))
+            .unwrap()
+            .sync_all()
+            .unwrap();
+        fs::File::open(&root).unwrap().sync_all().unwrap();
+        (driver, init)
     };
-    let init = driver.call(init_request);
-    fs::rename(&parked, root.join("public/staking")).unwrap();
-    fs::File::open(root.join("public"))
-        .unwrap()
-        .sync_all()
-        .unwrap();
-    fs::File::open(&root).unwrap().sync_all().unwrap();
     retain_json(&root.join("native-init-result.json"), &init);
-    private_dir(&root.join("engine"));
-    private_dir(&root.join("engine/config"));
+    if !a2_h0 {
+        private_dir(&root.join("engine"));
+        private_dir(&root.join("engine/config"));
+    }
     let engine = root.join("engine/config/genesis.json");
     retain(
         &engine,

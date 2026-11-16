@@ -3,7 +3,9 @@ package main
 // A2 has one distinct primary and five finite invocation records. No A1 permit
 // or private file is consulted. The native descriptor/economics stay unchanged.
 import (
+	"bufio"
 	"bytes"
+	stded "crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -11,11 +13,13 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/cometbft/cometbft/crypto/ed25519"
 	"github.com/cometbft/cometbft/types"
 )
 
@@ -131,6 +135,377 @@ func b10A2GuardedCommit(f *s03Fixture, height int64, id types.BlockID, roster *t
 		return nil, err
 	}
 	return b10A1DeadlineCommit(f, height, id, roster, timestamp)
+}
+
+type b10A2H0Request struct {
+	Op            string `json:"op"`
+	Height        int64  `json:"height"`
+	Source        string `json:"source_commit"`
+	Genesis       string `json:"engine_genesis_sha256"`
+	InitRequest   string `json:"original_init_request_sha256"`
+	InitResponse  string `json:"original_init_response_sha256"`
+	Authorization string `json:"authorization_sha256"`
+}
+
+func b10A2ParseH0Request(raw []byte, source string) (b10A2H0Request, error) {
+	var request b10A2H0Request
+	var fields map[string]json.RawMessage
+	if llwrDecode(raw, &request) != nil || json.Unmarshal(raw, &fields) != nil || len(fields) != 7 || request.Op != "resume_b10_a2_h0" || request.Height != 0 || !b10A2Hex(source, 40) || request.Source != source {
+		return request, errors.New("B10_A2_H0_REQUEST")
+	}
+	for _, hash := range []string{request.Genesis, request.InitRequest, request.InitResponse, request.Authorization} {
+		if !b10A2Hex(hash, 64) {
+			return request, errors.New("B10_A2_H0_REQUEST_HASH")
+		}
+	}
+	return request, nil
+}
+
+// Rust retain writes exactly JSON plus one LF; the fixture Scanner removes LF.
+// Match that framing explicitly without accepting other whitespace changes.
+func b10A2SavedIntentMatches(saved, raw []byte) bool {
+	return len(saved) == len(raw)+1 && saved[len(raw)] == '\n' && bytes.Equal(saved[:len(raw)], raw)
+}
+
+func b10A2ExactNames(directory string, expected []string) error {
+	if b05F1Private(directory, true) != nil {
+		return errors.New("B10_A2_H0_DIRECTORY")
+	}
+	names, err := os.ReadDir(directory)
+	if err != nil || len(names) != len(expected) {
+		return errors.New("B10_A2_H0_INVENTORY")
+	}
+	want := make(map[string]bool, len(expected))
+	for _, name := range expected {
+		want[name] = true
+	}
+	for _, entry := range names {
+		if !want[entry.Name()] || b05F1Private(filepath.Join(directory, entry.Name()), entry.IsDir()) != nil {
+			return errors.New("B10_A2_H0_INVENTORY")
+		}
+	}
+	return nil
+}
+
+func b10A2H0Inventory(root string) error {
+	for _, row := range []struct {
+		directory string
+		names     []string
+	}{
+		{"public", []string{"engine-genesis.json", "native-roster.json", "blocks", "staking"}},
+		{"public/blocks", nil},
+		{"driver-decisions", []string{"0000-request.json", "0000-response.json", "0001-request.json"}},
+		{"requests", nil}, {"controls", nil}, {"engine", []string{"config"}}, {"engine/config", []string{"genesis.json"}},
+	} {
+		if err := b10A2ExactNames(filepath.Join(root, row.directory), row.names); err != nil {
+			return err
+		}
+	}
+	for i := 0; i < 4; i++ {
+		directory := filepath.Join(root, fmt.Sprintf("writer-v%d", i))
+		if err := b10A2ExactNames(directory, []string{"cec-continuity.bin", "cec-signing-key.bin"}); err != nil {
+			return err
+		}
+		for name, size := range map[string]int64{"cec-continuity.bin": 80, "cec-signing-key.bin": 32} {
+			info, err := os.Lstat(filepath.Join(directory, name))
+			if err != nil || !info.Mode().IsRegular() || info.Size() != size {
+				return errors.New("B10_A2_H0_WRITER_DUTY")
+			}
+		}
+	}
+	custody := []string{"bond.secret", "finalizer.seed", "issuer.seed", "network.id", "owner.seed", "target-owner.seed", "unused-successor.seed"}
+	for i := 0; i < 4; i++ {
+		custody = append(custody, fmt.Sprintf("native-%d.seed", i), fmt.Sprintf("operator-%d.seed", i))
+	}
+	if err := b10A2ExactNames(filepath.Join(root, "custody"), custody); err != nil {
+		return err
+	}
+	for _, name := range custody {
+		info, err := os.Lstat(filepath.Join(root, "custody", name))
+		if err != nil || !info.Mode().IsRegular() || info.Size() != 32 {
+			return errors.New("B10_A2_H0_CUSTODY")
+		}
+	}
+	for _, name := range []string{"owner", "claimant"} {
+		if _, err := os.Lstat(filepath.Join(root, name)); !os.IsNotExist(err) {
+			return errors.New("B10_A2_H0_OWNER_DUTY")
+		}
+	}
+	return nil
+}
+
+// This sole H0 restoration reads the original INIT and custody; it calls no
+// initialization writer, proof producer or signing function and changes no file.
+func b10A2ResumeH0(f *s03Fixture, raw []byte) (interface{}, error) {
+	if f.root != filepath.Join(b10A2Root, "public") || f.genesis != nil || f.keys != nil || f.height != 0 {
+		return nil, errors.New("B10_A2_H0_ROOT")
+	}
+	if sequence, err := b10A2InvocationPath(os.Getenv("CEC_B10_A2_INVOCATION_PATH")); err != nil || sequence != 2 {
+		return nil, errors.New("B10_A2_H0_INVOCATION")
+	}
+	if err := b10A2CheckInvocation(f, false); err != nil {
+		return nil, err
+	}
+	request, err := b10A2ParseH0Request(raw, os.Getenv("CEC_B10_A2_SOURCE_COMMIT"))
+	if err != nil {
+		return nil, err
+	}
+	if err := b10A2H0Inventory(b10A2Root); err != nil {
+		return nil, err
+	}
+	intent, err := b05F1Read(filepath.Join(b10A2Root, "driver-decisions/0001-request.json"))
+	if err != nil || !b10A2SavedIntentMatches(intent, raw) {
+		return nil, errors.New("B10_A2_H0_CURRENT_INTENT")
+	}
+	read := func(name, hash string) ([]byte, error) {
+		value, err := b05F1Read(filepath.Join(b10A2Root, name))
+		if err != nil || digest(value) != hash {
+			clear(value)
+			return nil, errors.New("B10_A2_H0_ORIGINAL_HASH")
+		}
+		return value, nil
+	}
+	original, err := read("driver-decisions/0000-request.json", request.InitRequest)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(original)
+	response, err := read("driver-decisions/0000-response.json", request.InitResponse)
+	if err != nil {
+		return nil, err
+	}
+	authorization, err := read("authorization.json", request.Authorization)
+	if err != nil {
+		return nil, err
+	}
+	genesisRaw, err := read("public/engine-genesis.json", request.Genesis)
+	if err != nil {
+		return nil, err
+	}
+	engineRaw, err := read("engine/config/genesis.json", request.Genesis)
+	if err != nil || !bytes.Equal(engineRaw, genesisRaw) {
+		return nil, errors.New("B10_A2_H0_ENGINE_GENESIS")
+	}
+	genesis, roster, err := loadGenesis(genesisRaw)
+	if err != nil || len(genesis.Validators) != 4 {
+		return nil, errors.New("B10_A2_H0_GENESIS")
+	}
+	descriptor, err := readNativeDescriptorSelection(genesis)
+	if err != nil || descriptor.Schema != b10RetainedSchema || descriptor.Staking.Profile != b10RetainedProfile || s07FixtureKeyedCapability(genesis) != b03AuthorityContinuityCapability {
+		return nil, errors.New("B10_A2_H0_PROFILE")
+	}
+	var auth struct {
+		Schema  string `json:"schema_version"`
+		Root    string `json:"run_root"`
+		Profile string `json:"local_profile_hex"`
+		Genesis string `json:"engine_genesis_sha256"`
+	}
+	if json.Unmarshal(authorization, &auth) != nil || auth.Schema != "cec-dpos-b10-retained-local-authorization-v1" || auth.Root != b10A2Root || auth.Profile != b10RetainedProfile || auth.Genesis != request.Genesis {
+		return nil, errors.New("B10_A2_H0_AUTHORIZATION")
+	}
+	candidate := s03Fixture{root: f.root, genesisSHA: request.Genesis, genesis: genesis, roster: roster, previousRoster: roster, previousCommit: &types.Commit{}, previousResults: types.NewResults(nil).Hash(), keys: map[string]ed25519.PrivKey{}, a1WorkExpires: f.a1WorkExpires, a1Expires: f.a1Expires}
+	accepted := false
+	defer func() {
+		if !accepted {
+			candidate.clearKeys()
+		}
+	}()
+	if err := b10A2RestoreH0Init(&candidate, original, response); err != nil {
+		return nil, err
+	}
+	if err := b10A2CheckInvocation(&candidate, false); err != nil {
+		return nil, err
+	}
+	*f = candidate
+	accepted = true
+	return map[string]interface{}{"op": request.Op, "height": 0, "genesis_sha256": request.Genesis, "block_hash_hex": strings.Repeat("0", 64), "new_signatures": 0}, nil
+}
+
+func b10A2RestoreH0Init(f *s03Fixture, raw, response []byte) error {
+	var fields map[string]json.RawMessage
+	if llwrDecode(raw, &fields) != nil {
+		return errors.New("B10_A2_H0_INIT")
+	}
+	var successor string
+	if json.Unmarshal(fields["successor_seed_hex"], &successor) != nil {
+		return errors.New("B10_A2_H0_SUCCESSOR")
+	}
+	delete(fields, "successor_seed_hex")
+	stripped, err := json.Marshal(fields)
+	if err != nil {
+		return err
+	}
+	defer clear(stripped)
+	var init s03InitRequest
+	if llwrDecode(stripped, &init) != nil || init.Op != "init" || len(init.Validators) != 4 || init.InitialSeconds != nil || init.InitialNanos != 0 || init.ChainID != f.genesis.ChainID {
+		return errors.New("B10_A2_H0_INIT")
+	}
+	defer func() {
+		successor = ""
+		for i := range init.Validators {
+			init.Validators[i].SeedHex = ""
+		}
+	}()
+	app, appErr := hex.DecodeString(init.AppStateHex)
+	initial, hashErr := llwrHash(init.AppHashHex)
+	params := types.DefaultConsensusParams()
+	params.Block.MaxBytes = 32 * 1024 * 1024
+	params.ABCI.VoteExtensionsEnableHeight = 0
+	if appErr != nil || hashErr != nil || !bytes.Equal(app, f.genesis.AppState) || !bytes.Equal(initial, f.genesis.AppHash) || !f.genesis.GenesisTime.Equal(time.Unix(100, 123).UTC()) || !reflect.DeepEqual(params, f.genesis.ConsensusParams) || f.genesis.InitialHeight != 1 {
+		return errors.New("B10_A2_H0_INIT_GENESIS")
+	}
+	var roster struct {
+		Schema  string   `json:"schema"`
+		Public  []string `json:"public_keys_hex"`
+		Powers  []int64  `json:"powers"`
+		Fixture bool     `json:"fixture_only"`
+	}
+	rosterRaw, err := b05F1Read(filepath.Join(b10A2Root, "public/native-roster.json"))
+	if err != nil || llwrDecode(rosterRaw, &roster) != nil || roster.Schema != "cec-swaps-s03-native-roster-v1" || !roster.Fixture || len(roster.Public) != 4 || len(roster.Powers) != 4 {
+		return errors.New("B10_A2_H0_ROSTER")
+	}
+	restore := func(encoded, name string, power int64, member bool) error {
+		seed, err := llwrHex(encoded, 32)
+		if err != nil || len(seed) != 32 {
+			clear(seed)
+			return errors.New("B10_A2_H0_KEY")
+		}
+		saved, err := b05F1Read(filepath.Join(b10A2Root, "custody", name))
+		matches := err == nil && bytes.Equal(seed, saved)
+		key := ed25519.PrivKey(stded.NewKeyFromSeed(seed))
+		clear(seed)
+		clear(saved)
+		bound := false
+		for _, v := range f.genesis.Validators {
+			if bytes.Equal(v.PubKey.Bytes(), key.PubKey().Bytes()) && v.Power == power {
+				bound = true
+			}
+		}
+		address := string(key.PubKey().Address())
+		if !matches || bound != member || f.keys[address] != nil {
+			clear(key)
+			return errors.New("B10_A2_H0_KEY_BINDING")
+		}
+		f.keys[address] = key
+		return nil
+	}
+	for i, v := range init.Validators {
+		if err := restore(v.SeedHex, fmt.Sprintf("native-%d.seed", i), v.Power, true); err != nil {
+			return err
+		}
+		key := f.keys[string(f.genesis.Validators[i].Address)]
+		if key == nil || roster.Public[i] != hex.EncodeToString(key.PubKey().Bytes()) || roster.Powers[i] != v.Power {
+			return errors.New("B10_A2_H0_ROSTER_BINDING")
+		}
+	}
+	if err := restore(successor, "unused-successor.seed", 0, false); err != nil {
+		return err
+	}
+	var result struct {
+		Op        string            `json:"op"`
+		Genesis   string            `json:"genesis_sha256"`
+		Successor string            `json:"successor_public_key_hex"`
+		Params    s07EvidenceParams `json:"native_evidence_params"`
+	}
+	if llwrDecode(response, &result) != nil || result.Op != "init" || result.Genesis != f.genesisSHA || !reflect.DeepEqual(result.Params, s07NativeEvidenceParams(f)) {
+		return errors.New("B10_A2_H0_INIT_RESPONSE")
+	}
+	for address, key := range f.keys {
+		if bytes.Equal([]byte(address), b10P3SuccessorAddress(f.keys, f.genesis)) && result.Successor != hex.EncodeToString(key.PubKey().Bytes()) {
+			return errors.New("B10_A2_H0_SUCCESSOR_RESPONSE")
+		}
+	}
+	return b10P3GenesisDuties(b10A2Root, f)
+}
+
+func TestB10A2H0Request(t *testing.T) {
+	p := b10A2H0Request{Op: "resume_b10_a2_h0", Height: 0, Source: strings.Repeat("a", 40), Genesis: strings.Repeat("b", 64), InitRequest: strings.Repeat("c", 64), InitResponse: strings.Repeat("d", 64), Authorization: strings.Repeat("e", 64)}
+	raw, _ := json.Marshal(p)
+	if _, err := b10A2ParseH0Request(raw, p.Source); err != nil {
+		t.Fatal(err)
+	}
+	for _, change := range []func(*b10A2H0Request){
+		func(p *b10A2H0Request) { p.Op = "init" }, func(p *b10A2H0Request) { p.Height = 1 }, func(p *b10A2H0Request) { p.Source = strings.Repeat("f", 40) }, func(p *b10A2H0Request) { p.Genesis = "" }, func(p *b10A2H0Request) { p.InitRequest = "" }, func(p *b10A2H0Request) { p.InitResponse = "" }, func(p *b10A2H0Request) { p.Authorization = "" },
+	} {
+		bad := p
+		change(&bad)
+		value, _ := json.Marshal(bad)
+		if _, err := b10A2ParseH0Request(value, p.Source); err == nil {
+			t.Fatal("crossed H0 request accepted")
+		}
+	}
+	if _, err := b10A2ParseH0Request(bytes.Replace(raw, []byte(`"height":0,`), nil, 1), p.Source); err == nil {
+		t.Fatal("missing H0 height accepted")
+	}
+	f := s03Fixture{root: filepath.Join(b10A2Root, "public")}
+	t.Setenv("CEC_B10_A2_INVOCATION_PATH", filepath.Join(b10A2Root, "invocations/01.json"))
+	if _, err := b10A2ResumeH0(&f, raw); err == nil || err.Error() != "B10_A2_H0_INVOCATION" {
+		t.Fatalf("H0 continuation borrowed invocation01: %v", err)
+	}
+}
+
+func TestB10A2H0IntentFraming(t *testing.T) {
+	raw := []byte(`{"op":"resume_b10_a2_h0","height":0}`)
+	saved := append(append([]byte(nil), raw...), '\n')
+	scanner := bufio.NewScanner(bytes.NewReader(saved))
+	if !scanner.Scan() || !b10A2SavedIntentMatches(saved, scanner.Bytes()) || scanner.Scan() || scanner.Err() != nil {
+		t.Fatal("Rust retained JSON+LF did not match scanner request")
+	}
+	for _, bad := range [][]byte{raw, append(append([]byte(nil), saved...), '\n'), append(append([]byte(nil), raw...), '\r', '\n'), append([]byte(" "), saved...)} {
+		if b10A2SavedIntentMatches(bad, raw) {
+			t.Fatal("changed intent payload or framing accepted")
+		}
+	}
+}
+
+func TestB10A2H0Inventory(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"public/blocks", "public/staking", "driver-decisions", "requests", "controls", "engine/config", "custody", "writer-v0", "writer-v1", "writer-v2", "writer-v3"} {
+		if err := os.MkdirAll(filepath.Join(root, name), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write := func(name string, size int) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(root, name), make([]byte, size), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"public/engine-genesis.json", "public/native-roster.json", "driver-decisions/0000-request.json", "driver-decisions/0000-response.json", "driver-decisions/0001-request.json", "engine/config/genesis.json"} {
+		write(name, 1)
+	}
+	for _, name := range []string{"bond.secret", "finalizer.seed", "issuer.seed", "network.id", "owner.seed", "target-owner.seed", "unused-successor.seed"} {
+		write("custody/"+name, 32)
+	}
+	for i := 0; i < 4; i++ {
+		write(fmt.Sprintf("custody/native-%d.seed", i), 32)
+		write(fmt.Sprintf("custody/operator-%d.seed", i), 32)
+		write(fmt.Sprintf("writer-v%d/cec-continuity.bin", i), 80)
+		write(fmt.Sprintf("writer-v%d/cec-signing-key.bin", i), 32)
+	}
+	if err := b10A2H0Inventory(root); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"public/blocks/block-1.json", "driver-decisions/0001-response.json", "writer-v0/guard.wal", "requests/unknown.json", "custody/replacement.seed"} {
+		write(name, 1)
+		if err := b10A2H0Inventory(root); err == nil {
+			t.Fatalf("unreconciled H0 duty accepted: %s", name)
+		}
+		if err := os.Remove(filepath.Join(root, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("writer-v0/cec-continuity.bin", 79)
+	if err := b10A2H0Inventory(root); err == nil {
+		t.Fatal("wrong H0 continuity size accepted")
+	}
+	write("writer-v0/cec-continuity.bin", 80)
+	if err := os.Mkdir(filepath.Join(root, "owner"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := b10A2H0Inventory(root); err == nil {
+		t.Fatal("prior owner duty accepted")
+	}
 }
 
 func TestB10A2InvocationBinding(t *testing.T) {

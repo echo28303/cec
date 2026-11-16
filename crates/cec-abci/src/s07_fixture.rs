@@ -249,6 +249,47 @@ impl Driver {
         driver.retained = Some((decisions, 0));
         driver
     }
+    /// The sole A2 H0 restore has a complete INIT pair but no native vote or
+    /// financial writer history. It authenticates that original without INIT,
+    /// a new key, or a new signature; later heads require their own full reader.
+    pub fn with_a2_h0_continuation(binary: &Path, root: &Path, timeout: Duration) -> Self {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::MetadataExt;
+        let parent = Path::new(cec_core::pndr_dpos_b10_a2_binding::RUN_ROOT);
+        assert_eq!(root, parent.join("public"));
+        assert_eq!(root.canonicalize().unwrap(), root);
+        let decisions = parent.join("driver-decisions");
+        let mut names = fs::read_dir(&decisions).unwrap().map(|e| e.unwrap().file_name()).collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(names, vec![std::ffi::OsString::from("0000-request.json"), std::ffi::OsString::from("0000-response.json")]);
+        let read = |path: &Path| {
+            let metadata = fs::symlink_metadata(path).unwrap();
+            assert!(metadata.is_file() && !metadata.file_type().is_symlink());
+            assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
+            assert_eq!(metadata.mode() & 0o777, 0o600);
+            assert_eq!(metadata.nlink(), 1);
+            assert!(metadata.len() <= 2_097_152);
+            fs::read(path).unwrap()
+        };
+        let hash = |raw: &[u8]| hex::encode(Sha256::digest(raw));
+        let init_request = read(&decisions.join("0000-request.json"));
+        let init_response = read(&decisions.join("0000-response.json"));
+        let authorization = read(&parent.join("authorization.json"));
+        let genesis = fs::read(parent.join("engine/config/genesis.json")).unwrap();
+        let mut driver = Self::spawn(binary, root, &format!("{}s", timeout.as_secs()));
+        driver.retained = Some((decisions, 1));
+        let response = driver.call(json!({"op":"resume_b10_a2_h0","height":0,
+            "source_commit":std::env::var("CEC_B10_A2_SOURCE_COMMIT").unwrap(),
+            "engine_genesis_sha256":hash(&genesis),
+            "original_init_request_sha256":hash(&init_request),
+            "original_init_response_sha256":hash(&init_response),
+            "authorization_sha256":hash(&authorization)}));
+        assert_eq!(response["op"], "resume_b10_a2_h0");
+        assert_eq!(response["height"], 0);
+        assert_eq!(response["new_signatures"], 0);
+        assert_eq!(response["genesis_sha256"], hash(&genesis));
+        driver
+    }
     /// Restore exactly the original A1 H10 producer after all four owning Guards
     /// have authenticated their unchanged private exclusions and reconciled DBs.
     /// The supplement is independently selected; it never renews the old clock.

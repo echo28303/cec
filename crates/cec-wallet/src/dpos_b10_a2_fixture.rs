@@ -4,10 +4,54 @@ use super::*;
 use cec_core::pndr_dpos_b10_a2_binding as a2;
 use cec_nam::dpos::{Action, Class, Q, Units};
 
+pub(super) fn retained_h0() -> bool {
+    match std::env::var("CEC_B10_A2_RETAINED_H0").as_deref() {
+        Err(std::env::VarError::NotPresent) => false,
+        Ok("1") => true,
+        _ => panic!("unselected A2 retained phase"),
+    }
+}
+
+pub(super) fn h0_addresses() -> (SocketAddr, SocketAddr) {
+    let permit: Value = serde_json::from_slice(
+        &fs::read(Path::new(a2::RUN_ROOT).join("authorization.json")).unwrap(),
+    )
+    .unwrap();
+    (
+        permit["nodes"][0]["api_address"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap(),
+        permit["nodes"][1]["api_address"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap(),
+    )
+}
+
+pub(super) fn validate_h0(root: &Path) {
+    for name in ["owner", "claimant", "db-v0", "db-v1", "db-v2", "db-v3"] {
+        assert!(
+            !root.join(name).exists(),
+            "H0 restore forbids later financial state"
+        );
+    }
+    for name in ["public/blocks", "requests", "controls"] {
+        assert!(fs::read_dir(root.join(name)).unwrap().next().is_none());
+    }
+    let old: Value =
+        serde_json::from_slice(&fs::read(root.join("invocation-01-result.json")).unwrap()).unwrap();
+    assert_eq!(old["exit_code"], 101);
+    assert_eq!(old["remaining_group_members"], json!([]));
+}
+
 pub(super) fn remaining_work() -> u64 {
     let path = PathBuf::from(std::env::var_os("CEC_B10_A2_INVOCATION_PATH").unwrap());
     let root = Path::new(a2::RUN_ROOT);
-    assert_eq!(path, root.join("invocations/01.json"), "fresh primary only");
+    let sequence = if retained_h0() { 2 } else { 1 };
+    assert_eq!(path, root.join(format!("invocations/{sequence:02}.json")));
     let meta = fs::symlink_metadata(&path).unwrap();
     assert!(meta.is_file() && !meta.file_type().is_symlink());
     assert_eq!(meta.mode() & 0o777, 0o600);
@@ -44,7 +88,7 @@ pub(super) fn remaining_work() -> u64 {
         fields["source_commit"],
         std::env::var("CEC_B10_A2_SOURCE_COMMIT").unwrap()
     );
-    assert_eq!(fields["sequence"], 1);
+    assert_eq!(fields["sequence"], sequence);
     for (key, expected) in [
         ("max_native_height", 64),
         ("max_fresh_work", 2),
@@ -391,21 +435,52 @@ pub(super) async fn run_trace(
         "candidates_and_confirmations_unchanged":true,"payout_atoms":81,"unspent":true,
         "scope":"normal same-custody protected owner reopen, no proof or effect repeated"}),
     );
+    let transactions = plans
+        .iter()
+        .map(|plan| {
+            Candidate::decode(&candidate(&mut owner, &hex::encode(plan.id)))
+                .unwrap()
+                .identity()
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let mut private_counts = Vec::new();
     for i in 0..4 {
-        let expected = if i == 3 { 5 } else { 6 };
+        // Bind this fixture's actual private knowledge and duties. A1's counts
+        // cannot appoint knowledge at an A2 writer through public inclusion.
+        let before_count = h.inner.writers[i]
+            .financial_handover_status()
+            .unwrap()
+            .lifetime_known_originals;
+        let before_duties = transactions
+            .iter()
+            .map(|tx| h.inner.writers[i].historical_payment_duties(*tx).unwrap())
+            .collect::<Vec<_>>();
+        h.inner.reopen(i);
         assert_eq!(
             h.inner.writers[i]
                 .financial_handover_status()
                 .unwrap()
                 .lifetime_known_originals,
-            expected
+            before_count
         );
-        h.inner.reopen(i);
+        let after_duties = transactions
+            .iter()
+            .map(|tx| h.inner.writers[i].historical_payment_duties(*tx).unwrap())
+            .collect::<Vec<_>>();
+        assert!(before_duties == after_duties);
+        private_counts.push(before_count);
         assert_eq!(
             h.inner.writers[i].snapshot().unwrap().state_hash(),
             final_state.state_hash()
         );
     }
+    retain_json(
+        &root.join("private-continuity-counts.json"),
+        &json!({
+            "known_originals_per_writer":private_counts,"all_six_original_duties_unchanged_after_full_reopen":true
+        }),
+    );
     h.inner.driver.finish();
     retain_json(
         &root.join("RESULT.json"),

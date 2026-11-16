@@ -119,6 +119,19 @@ enum ObserverProfile {
     SwapsS07,
 }
 
+fn retained_staking_directory(engine_genesis: &Path) -> Result<std::path::PathBuf, BootstrapError> {
+    for root in [
+        cec_core::pndr_dpos_b10_a1_binding::RUN_ROOT,
+        cec_core::pndr_dpos_b10_a2_binding::RUN_ROOT,
+    ] {
+        let root = Path::new(root);
+        if engine_genesis == root.join("engine/config/genesis.json") {
+            return Ok(root.join("public/staking"));
+        }
+    }
+    Err(BootstrapError::Contract)
+}
+
 fn native_validators(request: &RequestInitChain) -> Result<BTreeMap<Id, i64>, BootstrapError> {
     let mut validators = BTreeMap::new();
     let mut total = 0i64;
@@ -927,7 +940,10 @@ impl ApplicationGenesis {
         cancel: Arc<AtomicBool>,
         deadline: Instant,
     ) -> Result<Self, BootstrapError> {
-        if expected_root != Path::new(cec_core::pndr_dpos_b10_a1_binding::RUN_ROOT) {
+        if ![
+            cec_core::pndr_dpos_b10_a1_binding::RUN_ROOT,
+            cec_core::pndr_dpos_b10_a2_binding::RUN_ROOT,
+        ].iter().any(|root| expected_root == Path::new(root)) {
             return Err(BootstrapError::Contract);
         }
         let selected_genesis = expected_root.join("engine/config/genesis.json");
@@ -2832,7 +2848,7 @@ impl ApplicationGenesis {
                 &app_state.network_descriptor,
                 &app_state.nam_genesis,
                 trusted,
-                &Path::new(cec_core::pndr_dpos_b10_a1_binding::RUN_ROOT).join("public/staking"),
+                &retained_staking_directory(engine_genesis)?,
             )?
         } else {
             Ledger::initialize_nam(
@@ -3248,6 +3264,21 @@ pub(crate) use cec_ledger::native_context::decode_hex;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a2_retained_loader_uses_only_the_selected_roots_public_storage() {
+        for root in [
+            cec_core::pndr_dpos_b10_a1_binding::RUN_ROOT,
+            cec_core::pndr_dpos_b10_a2_binding::RUN_ROOT,
+        ] {
+            let root = Path::new(root);
+            assert_eq!(
+                retained_staking_directory(&root.join("engine/config/genesis.json")).unwrap(),
+                root.join("public/staking")
+            );
+        }
+        assert!(retained_staking_directory(Path::new("/tmp/other/engine/config/genesis.json")).is_err());
+    }
 
     #[test]
     #[cfg(feature = "pndr-local-network-candidate")]
