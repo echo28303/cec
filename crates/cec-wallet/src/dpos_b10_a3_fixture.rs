@@ -611,6 +611,126 @@ async fn run_after_request(
 pub(super) async fn run_retained_h10() {
     run_retained(10).await;
 }
+
+/// Completed-only owner audit. It opens no Guard, producer, provider or RPC,
+/// selects no new invocation, and issues no financial command or proof job.
+pub(super) fn completed_owner_payout_reopen() {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let root = PathBuf::from(a3::RUN_ROOT);
+    assert_eq!(root.canonicalize().unwrap(), root);
+    let result: Value =
+        serde_json::from_slice(&fs::read(root.join("RESULT.json")).unwrap()).unwrap();
+    assert_eq!(result["status"], "A3_NATIVE_PARTIAL_DELEGATION_PAYOUT_PASS");
+    assert_eq!(result["F"], 30);
+    assert_eq!(result["signed_follow_on"], 31);
+    assert_eq!(result["next_authority"], 32);
+    let payout_record: Value =
+        serde_json::from_slice(&fs::read(root.join("ordinary-payout.json")).unwrap()).unwrap();
+    assert_eq!(payout_record["verified_owning_intake"], true);
+    let tx = id(&payout_record["transaction"]);
+    let profile = cec_abci::cli::NamProfileFiles::load(&root.join("proof-profile")).unwrap();
+    let permit = fs::read(root.join("authorization.json")).unwrap();
+    let fields: Value = serde_json::from_slice(&permit).unwrap();
+    let helper = PathBuf::from(std::env::var_os("CEC_B10_A3_HELPER").unwrap());
+    let genesis = ApplicationGenesis::load_b10_retained_local(
+        &helper,
+        &root.join("engine/config/genesis.json"),
+        &root.join("public/blocks"),
+        id(&fields["engine_genesis_sha256"]),
+        id(&fields["config_hash_hex"]),
+        profile.artifacts(),
+        profile.trust(),
+        &permit,
+        &root,
+    )
+    .unwrap();
+    assert!(Instant::now() < deadline);
+    let (mut wallet, mut view) = crate::pndr_import_history::reopen(
+        &root.join("owner/wallet"),
+        &root.join("owner/keyring"),
+        &genesis,
+        &root.join("owner/public-pages"),
+    )
+    .unwrap();
+    assert_eq!(view.height(), 30);
+    let plans = wallet.store.dpos_plans().unwrap();
+    assert_eq!(plans.len(), 5);
+    let redeem_plan = plans
+        .iter()
+        .find(|plan| plan.public().unwrap().action == Action::Redeem)
+        .unwrap();
+    assert_eq!(
+        wallet
+            .store
+            .dpos_status(&redeem_plan.id)
+            .unwrap()
+            .confirmed
+            .unwrap()
+            .0,
+        29
+    );
+    let retained_candidate = wallet
+        .store
+        .dpos_candidate(&redeem_plan.id)
+        .unwrap()
+        .unwrap();
+    let bytes =
+        cec_api::decode(&retained_candidate.bytes, cec_nam::operation::MAX_CANDIDATE).unwrap();
+    let candidate = Candidate::decode(&bytes).unwrap();
+    assert_eq!(candidate.identity().unwrap(), tx);
+    let Kind::DposClaim { statement } = candidate.body.kind else {
+        panic!("original Redeem")
+    };
+    let redeem = cec_nam::dpos::Statement::decode(&statement).unwrap();
+    assert_eq!(redeem.action, Action::Redeem);
+    assert!(redeem.payout_atoms > 0);
+    assert_eq!(result["ordinary_payout_atoms"], redeem.payout_atoms);
+    assert_eq!(payout_record["amount"], redeem.payout_atoms);
+    assert_eq!(view.applied(&tx).unwrap().unwrap().0, 29);
+    let notes = wallet.store.nam_notes(None, 128).unwrap();
+    let matching = notes
+        .iter()
+        .filter(|note| note.origin == tx && note.output_index == 0)
+        .collect::<Vec<_>>();
+    assert_eq!(matching.len(), 1);
+    let payout = matching[0];
+    let opening = payout.opening().unwrap();
+    assert_eq!(opening.asset, NATIVE);
+    assert_eq!(opening.amount, redeem.payout_atoms);
+    assert!(opening.owner == wallet.nam_owner().unwrap());
+    let commitment = opening.commitment().unwrap();
+    assert!(Some(commitment) == redeem.payout_commitment);
+    assert_eq!(commitment.bytes(), payout.commitment);
+    assert_eq!(view.commitment(payout.position).unwrap(), payout.commitment);
+    assert_eq!(payout_record["position"], payout.position);
+    assert_eq!(payout_record["output_index"], payout.output_index);
+    assert!(
+        opening
+            .nullifier(wallet.nam_secret().unwrap().field())
+            .unwrap()
+            .bytes()
+            == payout.nullifier,
+        "private payout nullifier mismatch"
+    );
+    assert!(view.spend(&payout.nullifier).unwrap().is_none());
+    assert!(wallet.store.lock_data(&payout.nullifier).unwrap().is_none());
+    assert!(Instant::now() < deadline);
+    // Public result coordinates only. The original opening, owner secret and
+    // unspent note's private nullifier remain in the owning encrypted store.
+    retain_json(
+        &root.join("completed-owner-payout-reopen.json"),
+        &json!({
+            "status":"COMPLETED_NORMAL_OWNER_PAYOUT_REOPEN_PASS", "F":30,
+            "transaction":hex::encode(tx), "amount":opening.amount, "position":payout.position,
+            "output_index":payout.output_index, "normal_owner_reopened":true,
+            "original_redeem_confirmed_height":29, "original_opening_authenticated":true,
+            "native_asset_owner_amount_commitment_nullifier_position_checked":true,
+            "current_view_unspent_unlocked":true, "owner_original_plans":5,
+            "new_native_invocations":0, "new_guard_opens":0,
+            "new_proofs":0, "new_financial_commands":0,
+        }),
+    );
+}
 pub(super) async fn run_retained_h18() {
     run_retained(18).await;
 }

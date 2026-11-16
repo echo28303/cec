@@ -14,6 +14,9 @@ mod tail_resume;
 pub(super) fn diagnose_reserve() {
     reserve_fixture::diagnose();
 }
+pub(super) fn completed_partial_owner_payout_reopen() {
+    partial_fixture::completed_owner_payout_reopen();
+}
 pub(super) async fn run_reserve_primary() {
     if reserve_fixture::retained_h26() || reserve_fixture::retained_h22() {
         reserve_fixture::run_retained().await;

@@ -438,6 +438,8 @@ fn a3_genuine_genesis_partial_exit_prices_origin_branches_and_retained_crossing(
             selecting_block: [19; 32],
         })
         .unwrap();
+    finish(&mut state);
+    begin(&mut state, 20, 0);
     let request_id = scalar(2).bytes();
     let original_assets = state.owned_assets(&active).unwrap();
     let outputs = state
@@ -512,8 +514,7 @@ fn a3_genuine_genesis_partial_exit_prices_origin_branches_and_retained_crossing(
     unchanged_refusal(&state, &request);
     assert_eq!(state.monetary.as_ref().unwrap().reserved_branches, 2);
     assert!(state.realized_metadata(&pending).is_err());
-    finish(&mut state);
-    begin(&mut state, 20, 0);
+    assert!(state.redeemed_metadata(&pending).is_err());
     finish(&mut state);
     assert_eq!(state.retained_selected_end(), Some(40));
     assert!(state.result(request_id).is_none());
@@ -586,6 +587,7 @@ fn a3_genuine_genesis_partial_exit_prices_origin_branches_and_retained_crossing(
         .saturating_sub(seconds(25));
     let before_age = state.clone();
     assert!(before_age.closure_metadata(&effective.metadata).is_err());
+    assert!(before_age.redeemed_metadata(&effective.metadata).is_err());
     begin(&mut state, 25, age);
     let exit = state.realized_metadata(&pending).unwrap();
     let realization = statement(
@@ -659,7 +661,7 @@ fn a3_genuine_genesis_partial_exit_prices_origin_branches_and_retained_crossing(
     assert!(reopened == state);
     assert_eq!(reopened.encode().unwrap(), encoded);
     println!(
-        "A3_COMPONENT_QUOTE requested_shares={} original_assets_H19={} E={} exit_units={} payout_atoms={} carry_units={} residual_assets_E={} residual_assets_F={} claims={} reserved_claim_slots={} native_completion_reserve={} completion_block_reserve={}",
+        "A3_COMPONENT_QUOTE requested_shares={} original_assets_H20={} E={} exit_units={} payout_atoms={} carry_units={} residual_assets_E={} residual_assets_F={} claims={} reserved_claim_slots={} native_completion_reserve={} completion_block_reserve={}",
         units.get(),
         original_assets.get(),
         effective.effective_height,

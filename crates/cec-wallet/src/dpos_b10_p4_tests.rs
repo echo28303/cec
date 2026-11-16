@@ -88,6 +88,9 @@ mod lifetime;
 pub(crate) fn diagnose_retained_reserve() {
     a1::diagnose_reserve();
 }
+pub(crate) fn completed_retained_partial_owner_payout_reopen() {
+    a1::completed_partial_owner_payout_reopen();
+}
 pub(crate) async fn run_retained_partial_primary() {
     a1::run_partial_primary().await;
 }
