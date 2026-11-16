@@ -1,5 +1,6 @@
 """Inert mount/descriptor/clock checks; no S18 runtime or financial actor."""
 import importlib.util
+import copy
 import hashlib
 import json
 import os
@@ -20,6 +21,77 @@ spec.loader.exec_module(isolation)
 
 
 class RecoveryViewChecks(unittest.TestCase):
+    def standing_fixture(self, root):
+        prelaunch = dict(path=str(root / 'prelaunch-selection-0001.json'), sha256='c' * 64)
+        return dict(authorization_path=str(root.parent / 'authority/standing-0001.json'),
+            authorization_sha256=isolation.STANDING_AUTHORITY_SHA256,
+            parent=dict(root=str(root), prelaunch_selection=prelaunch),
+            window=dict(root=str(root), sequence=1, prelaunch_selection_sha256=prelaunch['sha256']),
+            window_path=str(root / 'operational-windows/window-0001.json'), window_sha256='a' * 64,
+            last_use=dict(root=str(root), ordinal=21, prelaunch_selection=prelaunch),
+            last_use_path=str(root / 'live-uses/use-0021.json'), last_use_sha256='b' * 64,
+            prelaunch=dict(root=str(root)),
+            prepared=dict(files_sha256={name: 'd' * 64 for name in
+                ('artifact-bindings.json', 'offline-validation.json', 'reviewed-plan.json')}))
+
+    def test_standing_authority_projects_only_seven_exact_read_only_files(self):
+        with tempfile.TemporaryDirectory(prefix='s18-standing-view-') as temporary:
+            root = Path(temporary) / 'r3'
+            isolation.directory(root)
+            context = self.standing_fixture(root)
+            expected = (str(root.parent / 'authority/standing-0001.json'),
+                'operational-windows/window-0001.json', 'live-uses/use-0021.json',
+                'prelaunch-selection-0001.json', 'artifact-bindings.json',
+                'offline-validation.json', 'reviewed-plan.json')
+            with patch.object(isolation, 'ROOT', root), patch.object(isolation, 'R3', root), \
+                    patch.object(isolation, '_standing_authority_reader', return_value=context) as reader:
+                selected = isolation.standing_authority_metadata(root)
+                self.assertEqual(selected, expected)
+                reader.assert_called_once_with(root)
+                view = isolation.RecoveryView.__new__(isolation.RecoveryView)
+                view.root, view.public_root, view.bindings = root, root / 'view-public', []
+                raw = b'{"inert":"public metadata"}'
+                for name in selected:
+                    source = root / name
+                    isolation.directory(source.parent)
+                    source.write_bytes(raw)
+                    source.chmod(0o600)
+                with patch.object(isolation, 'STANDING_AUTHORITY_SHA256', hashlib.sha256(raw).hexdigest()):
+                    for name in selected:
+                        view.add(name, 'file')
+                self.assertEqual(view.bindings, [(name, 'file', False) for name in selected])
+                self.assertFalse(any('w/q' in name or name.endswith('/authority') for name in selected))
+
+    def test_standing_metadata_refuses_crossed_paths_pins_and_context_without_body_reads(self):
+        root = isolation.R3
+        base = self.standing_fixture(root)
+        changes = (
+            ('authorization_path', str(root.parent / 'fresh-attempts/primary-0005.json')),
+            ('authorization_sha256', '0' * 64),
+            ('window_path', str(isolation.R2 / 'operational-windows/window-0001.json')),
+            ('last_use_path', str(root / 'live-uses/use-0022.json')),
+        )
+        contexts = []
+        for name, value in changes:
+            contexts.append({**copy.deepcopy(base), name: value})
+        wrong_root = copy.deepcopy(base)
+        wrong_root['parent']['root'] = str(isolation.R2)
+        contexts.append(wrong_root)
+        private = copy.deepcopy(base)
+        private['parent']['prelaunch_selection']['path'] = str(root / 'w/q/private')
+        contexts.append(private)
+        alias = copy.deepcopy(base)
+        alias['parent']['prelaunch_selection']['path'] = str(root) + '/./prelaunch-selection-0001.json'
+        contexts.append(alias)
+        with patch.object(isolation, 'ROOT', root), \
+                patch.object(Path, 'read_bytes', side_effect=AssertionError('unexpected body read')):
+            for context in contexts:
+                with patch.object(isolation, '_standing_authority_reader', return_value=context), \
+                        self.assertRaises(RuntimeError):
+                    isolation.standing_authority_metadata(root)
+            with patch.object(isolation, '_standing_authority_reader', side_effect=AssertionError('R3 authority used by R2')):
+                self.assertEqual(isolation.standing_authority_metadata(isolation.R2), ())
+
     def continuation_fixture(self, root):
         isolation.directory(root / 'recovery-view/public-root')
         records = {

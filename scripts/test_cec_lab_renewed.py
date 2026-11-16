@@ -114,6 +114,12 @@ def node_selection_subject_code(*, controller_fixture=False):
                  and node.args[0].value == "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source"]
         assert len(roots) == 1
         roots[0].args[0] = ast.Name(id="DPOS_CONTROLLER_TEST_ROOT", ctx=ast.Load())
+        for node in ast.walk(check):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                    and node.func.id == "Path" and len(node.args) == 1
+                    and isinstance(node.args[0], ast.Constant)
+                    and node.args[0].value == "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source"):
+                node.args[0] = ast.Name(id="S18_CONTROLLER_TEST_ROOT", ctx=ast.Load())
     body.append(ast.ClassDef(name="Run", bases=[], keywords=[], body=methods, decorator_list=[]))
     return compile(ast.fix_missing_locations(ast.Module(body=body, type_ignores=[])), str(DRIVER), "exec")
 
@@ -419,14 +425,17 @@ class ReviewedControllerBindingTests(unittest.TestCase):
                 "profile_id_hex": proof, "artifact_sha256": expected, "driver_sha256": original_driver,
                 "dpos_i5_local_profile_hex": local, **LOCAL_PROFILE_IDENTITIES}, expected
 
-    def configure(self, *, nam=False):
-        self.root = self.base / ("nam" if nam else "dpos")
-        relative = (".local/CEC-NAM/S08/integration-run-02/native" if nam
+    def configure(self, *, nam=False, s18=False):
+        self.root = self.base / ("s18" if s18 else "nam" if nam else "dpos")
+        relative = (".local/CEC-SWAPS/S18-P2/r3/native" if s18 else
+                    ".local/CEC-NAM/S08/integration-run-02/native" if nam
                     else ".local/CEC-DPoS/S04-I5/run-r3-01/native")
         self.run_path = self.root / relative
         (self.run_path / "bin").mkdir(mode=0o700, parents=True)
         scope = {"__file__": str(self.root / "scripts/cec-lab"), "ROOT": self.root,
                  "DPOS_CONTROLLER_TEST_ROOT": self.base / "dpos",
+                 "S18_CONTROLLER_TEST_ROOT": self.base / "s18",
+                 "SWAPS_S18_STANDING_AUTHORITY_SHA256": "6e7df53d7747be8727140c2744d63e66145d8c4bfc2fd63c10ae45ad12089b82",
                  "NAM_SUPPLY_SOURCE_ROOT": self.base / "nam",
                  "NAM_SUPPLY_ARTIFACT_STORE": self.base / "store",
                  "Path": Path, "os": os, "stat": stat, "re": re, "json": json,
@@ -438,7 +447,8 @@ class ReviewedControllerBindingTests(unittest.TestCase):
         self.run.path = self.run_path
         self.run.runtime_selection = self.run._s28_node_selection = self.run._context = None
         self.run._runtime_binaries = {}
-        self.run._dpos_i5 = not nam
+        self.run._dpos_i5 = not nam and not s18
+        self.run._swaps_s18 = s18
         self.run.manifest = {"run_id": "disposable-controller", "binaries": {
             role: {"file": "bin/original-"+role, "sha256": hashlib.sha256(role.encode()).hexdigest()}
             for role in ("generator", "driver")}}
@@ -464,6 +474,8 @@ class ReviewedControllerBindingTests(unittest.TestCase):
                 "original_generator_sha256": self.run.manifest["binaries"]["generator"]["sha256"],
                 "original_driver_sha256": self.run.manifest["binaries"]["driver"]["sha256"],
                 "original_runtime_sha256": self.subject.digest(self.run_path.parent / "runtime.json")}}
+        if s18:
+            self.build['provenance']['standing_authority_sha256'] = scope['SWAPS_S18_STANDING_AUTHORITY_SHA256']
         self.bind()
 
     def bind(self):
@@ -566,6 +578,103 @@ class ReviewedControllerBindingTests(unittest.TestCase):
         with self.query(changed):
             with self.assertRaisesRegex(self.subject.LabError, "REFERENCE_PROFILE_IDENTITY_MISMATCH"):
                 self.run.require_active_profile()
+
+
+class StandingR3ControllerBindingTests(unittest.TestCase):
+    write = ReviewedControllerBindingTests.write
+    configure = ReviewedControllerBindingTests.configure
+    profile_fixture = ReviewedControllerBindingTests.profile_fixture
+    bind = ReviewedControllerBindingTests.bind
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix='cec-lab-standing-r3-')
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name)
+        self.configure(s18=True)
+        self.helper = mock.Mock()
+        self.helper.validate_prelaunch.return_value = {'controller_build': self.build_id}
+        self.scope['swaps_s18_authority'] = mock.Mock(return_value=self.helper)
+        environment = mock.patch.dict(os.environ, {
+            'CEC_SWAPS_S18_PRELAUNCH_SELECTION': str(self.run_path.parent/'prelaunch.json'),
+            'CEC_SWAPS_S18_PRELAUNCH_SELECTION_SHA256': 'ab'*32,
+        })
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def test_r3_overlay_binds_original_native_context_and_selected_controller(self):
+        self.assertEqual(self.run._check_nam_supply_controller(),
+                         (self.build_id, self.build['roles']['controller']['sha256']))
+        self.helper.validate.assert_not_called()
+        self.helper.validate_prelaunch.assert_called_once_with(
+            self.run_path.parent, self.run_path.parent/'prelaunch.json', 'ab'*32)
+        self.helper.validate_prelaunch.return_value['controller_build'] = 'ff'*32
+        with self.assertRaisesRegex(self.subject.LabError, '^SWAPS_S18_CONTROLLER_PRELAUNCH_BUILD$'):
+            self.run._check_nam_supply_controller()
+
+    def test_r3_foreign_authority_or_route_cannot_select_overlay(self):
+        self.build['provenance']['standing_authority_sha256'] = 'ff'*32
+        self.bind()
+        with self.assertRaisesRegex(self.subject.LabError, '^NAM_SUPPLY_CONTROLLER_ORIGINAL_CONTEXT$'):
+            self.run._check_nam_supply_controller()
+        self.helper.validate.assert_not_called()
+        self.run.path = self.run_path.with_name('foreign')
+        with self.assertRaisesRegex(self.subject.LabError, '^NAM_SUPPLY_CONTROLLER_SCOPE$'):
+            self.run._check_nam_supply_controller()
+        self.run.path = self.run_path.parent.with_name('r2')/'native'
+        with self.assertRaisesRegex(self.subject.LabError, '^NAM_SUPPLY_CONTROLLER_SCOPE$'):
+            self.run._check_nam_supply_controller()
+
+    def test_r3_missing_or_invalid_prelaunch_authority_refuses(self):
+        self.helper.validate_prelaunch.side_effect = RuntimeError('standing grant refusal')
+        with self.assertRaisesRegex(self.subject.LabError, '^SWAPS_S18_CONTROLLER_PRELAUNCH_AUTHORITY$'):
+            self.run._check_nam_supply_controller()
+        self.helper.validate.assert_not_called()
+
+    def test_authority_helper_changed_bytes_or_symlink_refuse_before_execution(self):
+        tree = ast.parse(DRIVER.read_text())
+        loader = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                      and node.name == 'swaps_s18_authority')
+        raw = b'MARKER = 1\n'
+        source = self.root/'scripts/swaps_s18_authority.py'
+        self.write(source, raw)
+        scope = dict(ROOT=self.root, types=types, hashlib=hashlib,
+                     require=self.subject.require,
+                     SWAPS_S18_AUTHORITY_HELPER_SHA256=hashlib.sha256(raw).hexdigest())
+        exec(compile(ast.Module(body=[loader], type_ignores=[]), str(DRIVER), 'exec'), scope)
+        self.assertEqual(scope['swaps_s18_authority']().MARKER, 1)
+        self.write(source, b'raise AssertionError("unreviewed bytes executed")\n')
+        with self.assertRaisesRegex(self.subject.LabError, '^SWAPS_S18_AUTHORITY_HELPER_PIN$'):
+            scope['swaps_s18_authority']()
+        source.unlink()
+        target = self.root/'same-reviewed-bytes.py'
+        self.write(target, raw)
+        source.symlink_to(target)
+        with self.assertRaisesRegex(self.subject.LabError, '^SWAPS_S18_AUTHORITY_HELPER_FILE$'):
+            scope['swaps_s18_authority']()
+
+    def test_base_controller_selector_keeps_r3_standing_scope_and_r2_default(self):
+        tree = ast.parse(DRIVER.with_name('nam-payments.py').read_text())
+        selector = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                        and node.name == 'select_controller')
+        store = types.SimpleNamespace(root=self.base/'.local/artifact-store',
+                                      object=lambda pin:self.artifact)
+        scope = dict(C=self.root, ROOT=self.run_path.parent, MAIN=self.base,
+                     SUPPLY_ROOTS=(), FEE_ROOTS=(), Path=Path,
+                     need=self.subject.require, sha=self.subject.digest,
+                     read=lambda path:json.loads(path.read_text()),
+                     module=lambda *args:types.SimpleNamespace(Store=lambda:store),
+                     validated_build_selection=lambda selected, pin:(self.build_id,self.build))
+        exec(compile(ast.Module(body=[selector], type_ignores=[]), str(DRIVER), 'exec'), scope)
+        runtime = {'native_directory':str(self.run_path)}
+        self.assertEqual(scope['select_controller'](runtime, self.build_id),
+                         (self.build_id,self.build,self.artifact))
+        self.build['provenance']['standing_authority_sha256'] = 'ff'*32
+        self.bind()
+        with self.assertRaisesRegex(self.subject.LabError, '^CONTROLLER_ORIGINAL_CONTEXT_REQUIRED$'):
+            scope['select_controller'](runtime, self.build_id)
+        scope['ROOT'] = self.run_path.parent.with_name('r2')
+        with self.assertRaisesRegex(self.subject.LabError, '^EXACT_CONTROLLER_BUILD_REQUIRED$'):
+            scope['select_controller'](runtime, self.build_id)
 
 
 @unittest.skipUnless(hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"),
@@ -1825,27 +1934,49 @@ class SwapsS18LauncherSelectionTests(SwapsS06LauncherSelectionTests):
                 with self.assertRaisesRegex(self.scope['LabError'], '^SWAPS_S18_EXACT_FRESH_ROOT_REQUIRED$'):
                     exec(subject, self.scope)
 
-    def test_r3_start_refuses_pending_authority_before_signing_or_spawn(self):
+    def test_r3_start_requires_joined_standing_authority_before_signing_or_spawn(self):
         tree = ast.parse(DRIVER.read_text())
         run = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'Run')
-        start = next(node for node in run.body if isinstance(node, ast.FunctionDef) and node.name == 'start')
-        body = ast.ClassDef(name='StartRun', bases=[], keywords=[], body=[start], decorator_list=[])
+        methods = [node for node in run.body if isinstance(node, ast.FunctionDef)
+                   and node.name in ('start', '_check_swaps_s18_start')]
+        body = ast.ClassDef(name='StartRun', bases=[], keywords=[], body=methods, decorator_list=[])
         exec(compile(ast.fix_missing_locations(ast.Module(body=[body], type_ignores=[])), str(DRIVER), 'exec'), self.scope)
         subject = self.scope['StartRun']()
         subject.path = self.base/'S18-P2/r3/native'
         subject._context = None
+        subject._swaps_s18 = True
+        subject._nam_supply_controller = None
         subject.lock = mock.Mock(side_effect=RuntimeError('NORMAL_START_LOCK_REACHED'))
         subject.require_reference_signing = mock.Mock()
         subject.native_preflight = mock.Mock()
         subject.spawn = mock.Mock()
         with mock.patch.object(subprocess, 'Popen') as popen:
-            with self.assertRaisesRegex(self.scope['LabError'], '^SWAPS_S18_R3_FRESH_AUTHORITY_PENDING$'):
+            with self.assertRaisesRegex(self.scope['LabError'], '^SWAPS_S18_R3_REVIEWED_CONTROLLER_REQUIRED$'):
                 subject.start()
             subject.lock.assert_not_called()
             subject.require_reference_signing.assert_not_called()
             subject.native_preflight.assert_not_called()
             subject.spawn.assert_not_called()
             popen.assert_not_called()
+            helper = mock.Mock()
+            helper.validate_start.side_effect = RuntimeError('window/use/parent join refused')
+            self.scope['swaps_s18_authority'] = mock.Mock(return_value=helper)
+            subject._nam_supply_controller = ('ab'*32, {})
+            subject._check_nam_supply_controller = mock.Mock(return_value=('ab'*32, 'cd'*32))
+            subject.manifest_hash = '11'*32
+            subject.manifest = {'engine_genesis_sha256':'22'*32,
+                'immutable_files_sha256':{'pndr-local-authorization.json':'33'*32}}
+            with self.assertRaisesRegex(self.scope['LabError'], '^SWAPS_S18_R3_START_AUTHORITY$'):
+                subject.start()
+            subject.lock.assert_not_called()
+            helper.validate_start.assert_called_once_with(subject.path.parent,
+                manifest_sha256='11'*32, engine_genesis_sha256='22'*32,
+                permit_sha256='33'*32, controller_build_id='ab'*32)
+            helper.validate_start.side_effect = None
+            with self.assertRaisesRegex(RuntimeError, '^NORMAL_START_LOCK_REACHED$'):
+                subject.start()
+            subject.lock.assert_called_once_with()
+            subject.lock.reset_mock()
             # Retained R2 still reaches its unchanged normal startup guards.
             subject.path = self.base/'S18-P2/r2/native'
             with self.assertRaisesRegex(RuntimeError, '^NORMAL_START_LOCK_REACHED$'):

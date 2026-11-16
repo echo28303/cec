@@ -34,9 +34,9 @@ const PRIMARY_WINDOW_AUTHORIZATION_SHA256: &str =
     "9447e519bb3be6426d7a6125a21ad6b46b6e91e24409fbd7bce51dcdadb01a0c";
 const PRIMARY_RECOVERY_AUTHORIZATION_SHA256: &str =
     "7acc5664e91854ab1bd10cc038c985cf75663c74b9019fcbf909b1db72766638";
-// Filled only with the separately approved, immutable fresh-instance record.
-// A pin alone remains insufficient until its exact reader is implemented.
-const FRESH_R3_INSTANCE_AUTHORIZATION_SHA256: Option<&str> = None;
+const FRESH_R3_AUTHORIZATION_SHA256: &str =
+    "6e7df53d7747be8727140c2744d63e66145d8c4bfc2fd63c10ae45ad12089b82";
+const FRESH_R3_INSTANCE_AUTHORIZATION_SHA256: Option<&str> = Some(FRESH_R3_AUTHORIZATION_SHA256);
 
 fn checked_operational_route(
     root: &Path,
@@ -60,10 +60,422 @@ fn checked_operational_route(
                 "S18_FRESH_R3_NO_R2_CONTINUATION_AUTHORITY",
             )?;
         }
-        fresh_authority.ok_or("S18_FRESH_R3_AUTHORITY_PENDING")?;
-        return Err("S18_FRESH_R3_AUTHORITY_READER_REQUIRED".into());
+        need(
+            fresh_authority.ok_or("S18_FRESH_R3_AUTHORITY_PENDING")?
+                == FRESH_R3_AUTHORIZATION_SHA256,
+            "S18_FRESH_R3_AUTHORIZATION_PIN",
+        )?;
     }
     Ok(route)
+}
+
+const R3_PREPARED_FILES: [(&str, Option<&str>); 6] = [
+    ("reviewed-plan.json", Some("reviewed_plan_sha256")),
+    ("artifact-bindings.json", Some("artifact_bindings_sha256")),
+    ("native/manifest.json", Some("manifest_sha256")),
+    ("native/engine-genesis.json", Some("native_genesis_sha256")),
+    (
+        "native/pndr-local-authorization.json",
+        Some("permit_sha256"),
+    ),
+    ("offline-validation.json", None),
+];
+const R3_CONSTRAINTS: [&str; 12] = [
+    "compatible_prelaunch_controller_and_sdk_selection",
+    "do_not_renew_already_admitted_signed_terms",
+    "fresh_r3_uses_retained_prepared_identity_and_genesis",
+    "fresh_terms_after_prerequisites",
+    "full_tail_forecast_before_funding_and_disclosure",
+    "manual_first_protective_claim",
+    "no_monitor_enrollment",
+    "no_public_activation_real_funds_or_paid_services",
+    "preserve_all_r1_r2_state_and_failures",
+    "preserve_original_operation_on_uncertainty",
+    "preserve_protocol_accounting_privacy_and_signing_guards",
+    "same_local_btc_cec_goal_only",
+];
+
+// These records are local immutable DATA, never custody/journal bodies. Grant,
+// parent, selection, window and use are private; prepared native files are public.
+fn read_r3_record(path: &Path, cap: usize, private: bool) -> Check<Vec<u8>> {
+    use std::{
+        io::Read,
+        os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    };
+    need(
+        path.is_absolute()
+            && path
+                .canonicalize()
+                .is_ok_and(|p| p.as_os_str() == path.as_os_str()),
+        "S18_R3_RECORD_CANONICAL",
+    )?;
+    let before = ck(std::fs::symlink_metadata(path), "S18_R3_RECORD_METADATA")?;
+    let valid = |m: &std::fs::Metadata| {
+        m.is_file()
+            && !m.file_type().is_symlink()
+            && m.uid() == unsafe { libc::geteuid() }
+            && m.nlink() == 1
+            && m.len() <= cap as u64
+            && if private {
+                m.permissions().mode() & 0o7777 == 0o600
+            } else {
+                m.permissions().mode() & 0o022 == 0
+            }
+    };
+    need(valid(&before), "S18_R3_RECORD_PRIVATE_OWNER_MODE")?;
+    let identity = |m: &std::fs::Metadata| {
+        (
+            m.dev(),
+            m.ino(),
+            m.uid(),
+            m.mode(),
+            m.nlink(),
+            m.len(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec(),
+        )
+    };
+    let mut file = ck(
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path),
+        "S18_R3_RECORD_NOFOLLOW",
+    )?;
+    let opened = ck(file.metadata(), "S18_R3_RECORD_OPENED")?;
+    need(
+        valid(&opened) && identity(&before) == identity(&opened),
+        "S18_R3_RECORD_CHANGED",
+    )?;
+    let mut raw = Vec::new();
+    ck(
+        (&mut file).take(cap as u64 + 1).read_to_end(&mut raw),
+        "S18_R3_RECORD_READ",
+    )?;
+    let after = ck(file.metadata(), "S18_R3_RECORD_AFTER")?;
+    let named = ck(std::fs::symlink_metadata(path), "S18_R3_RECORD_NAMED")?;
+    need(
+        raw.len() <= cap
+            && valid(&after)
+            && valid(&named)
+            && identity(&before) == identity(&after)
+            && identity(&after) == identity(&named),
+        "S18_R3_RECORD_CHANGED",
+    )?;
+    Ok(raw)
+}
+
+fn r3_bound_json(raw: &[u8], pin: &str, cap: usize) -> Check<Value> {
+    // Verify the independent pin before decoding any authority or path fields.
+    need(
+        canonical_digest(&json!(pin)) && hex::encode(Sha256::digest(raw)) == pin,
+        "S18_R3_RECORD_SHA256",
+    )?;
+    ck(cec_core::cj::parse_unique(raw, cap), "S18_R3_RECORD_JSON")
+}
+
+fn checked_r3_standing_grant(grant: &Value) -> Check {
+    use cec_core::pndr_swaps_s18_binding::FRESH_R3;
+    let root = Path::new(FRESH_R3.root);
+    need(
+        grant["schema"] == "cec-swaps-s18-standing-operational-authorization-v1"
+            && grant["goal"] == "CEC-SWAPS-S18-P2-v0.1.0"
+            && grant["current_root"] == FRESH_R3.root
+            && grant["root_parent"] == json!(root.parent().ok_or("S18_R3_ROOT_PARENT")?)
+            && grant["window_seconds"] == 28800
+            && grant["cleanup_reserve_seconds"] == 1800
+            && ["attempt_limit", "reset_limit", "fresh_journey_limit"]
+                .into_iter()
+                .all(|name| grant.get(name).is_some_and(Value::is_null))
+            && grant["next_combined_invocation"] == 21
+            && grant["fresh_instance_ordinal"] == 2
+            && grant["initial_additional_reset_ordinal"] == 2
+            && grant["constraints"]
+                .as_object()
+                .is_some_and(|m| m.len() == R3_CONSTRAINTS.len())
+            && R3_CONSTRAINTS
+                .into_iter()
+                .all(|name| grant["constraints"][name] == true)
+            && grant["economics"]
+                == json!({"native_principal_atoms":40,
+            "external_principal_satoshis":1000000,"native_action_fee_atoms":1,
+            "bitcoin_action_fee_satoshis":1000,"signed_external_action_fee_ceiling":10000})
+            && grant["prepared"]["files_sha256"]
+                .as_object()
+                .is_some_and(|m| m.len() == R3_PREPARED_FILES.len())
+            && R3_PREPARED_FILES
+                .into_iter()
+                .all(|(name, _)| canonical_digest(&grant["prepared"]["files_sha256"][name]))
+            && canonical_digest(&grant["prepared"]["runtime_build"])
+            && canonical_digest(&grant["prepared"]["worker_build"]),
+        "S18_R3_STANDING_SCOPE",
+    )
+}
+
+fn checked_r3_schedule(
+    grant: &Value,
+    parent: &Value,
+    window: &Value,
+    use_record: &Value,
+    selection: &Value,
+    window_sha256: &str,
+    selection_sha256: &str,
+    runtime_sha256: &str,
+    boot: &str,
+) -> Check<(u64, u64, u64)> {
+    use cec_core::pndr_swaps_s18_binding::FRESH_R3;
+    checked_r3_standing_grant(grant)?;
+    let root = Path::new(FRESH_R3.root);
+    let selection_pin =
+        json!({"path":root.join("prelaunch-selection-0001.json"),"sha256":selection_sha256});
+    ck(
+        cec_core::cj::exact_fields(
+            window,
+            &[
+                "schema",
+                "root",
+                "authorization_sha256",
+                "sequence",
+                "first_combined_invocation",
+                "prelaunch_selection_sha256",
+                "boot_id",
+                "started_monotonic_ns",
+                "started_unix_seconds",
+                "work_deadline_monotonic_ns",
+                "deadline_monotonic_ns",
+                "budget_seconds",
+                "cleanup_reserve_seconds",
+            ],
+        ),
+        "S18_R3_WINDOW_FIELDS",
+    )?;
+    ck(
+        cec_core::cj::exact_fields(
+            use_record,
+            &[
+                "schema",
+                "ordinal",
+                "root",
+                "authorization_sha256",
+                "window_sha256",
+                "prelaunch_selection",
+                "admitted_monotonic_ns",
+            ],
+        ),
+        "S18_R3_USE_FIELDS",
+    )?;
+    let start = window["started_monotonic_ns"]
+        .as_u64()
+        .ok_or("S18_R3_WINDOW_START")?;
+    let work = window["work_deadline_monotonic_ns"]
+        .as_u64()
+        .ok_or("S18_R3_WINDOW_WORK")?;
+    let end = window["deadline_monotonic_ns"]
+        .as_u64()
+        .ok_or("S18_R3_WINDOW_END")?;
+    let admitted = use_record["admitted_monotonic_ns"]
+        .as_u64()
+        .ok_or("S18_R3_USE_TIME")?;
+    let parent_admitted = parent["attempt_admitted_monotonic_ns"]
+        .as_u64()
+        .ok_or("S18_R3_PARENT_TIME")?;
+    let mut fresh = parent["fresh_attempt_authority"].clone();
+    need(
+        fresh["ordinal"] == 21
+            && fresh["fresh_instance_ordinal"] == 2
+            && fresh["window_sha256"] == window_sha256
+            && fresh["window_path"] == json!(root.join("operational-windows/window-0001.json")),
+        "S18_R3_PARENT_FRESH_AUTHORITY",
+    )?;
+    for key in [
+        "ordinal",
+        "fresh_instance_ordinal",
+        "window_sha256",
+        "window_path",
+    ] {
+        fresh
+            .as_object_mut()
+            .ok_or("S18_R3_PARENT_FRESH_AUTHORITY")?
+            .remove(key);
+    }
+    need(
+        fresh == *window
+            && canonical_digest(&json!(window_sha256))
+            && canonical_digest(&json!(selection_sha256))
+            && window["schema"] == "cec-swaps-s18-r3-operational-window-v1"
+            && window["root"] == FRESH_R3.root
+            && window["authorization_sha256"] == FRESH_R3_AUTHORIZATION_SHA256
+            && window["sequence"] == 1
+            && window["first_combined_invocation"] == 21
+            && window["prelaunch_selection_sha256"] == selection_sha256
+            && window["boot_id"] == boot
+            && window["budget_seconds"] == 28800
+            && window["cleanup_reserve_seconds"] == 1800
+            && start > 0
+            && start.checked_add(28_800_000_000_000) == Some(end)
+            && end.checked_sub(1_800_000_000_000) == Some(work)
+            && window["started_unix_seconds"]
+                .as_u64()
+                .is_some_and(|v| v > 0)
+            && admitted >= start
+            && admitted <= parent_admitted
+            && parent_admitted < work
+            && parent["schema"] == "cec-swaps-s18-parent-v1"
+            && parent["root"] == FRESH_R3.root
+            && parent["fresh_instance_authorization_sha256"] == FRESH_R3_AUTHORIZATION_SHA256
+            && parent["prelaunch_selection_sha256"] == selection_sha256
+            && parent["prelaunch_selection"] == selection_pin
+            && parent["boot_id"] == boot
+            && parent["budget_seconds"] == 28800
+            && parent["cleanup_reserve_seconds"] == 1800
+            && parent["funded_journeys_max"] == 1
+            && parent["maximum_handovers"] == 50
+            && [
+                "started_monotonic_ns",
+                "started_unix_seconds",
+                "work_deadline_monotonic_ns",
+                "deadline_monotonic_ns",
+            ]
+            .into_iter()
+            .all(|key| parent[key] == window[key])
+            && R3_PREPARED_FILES.into_iter().all(|(file, field)| {
+                field.is_none_or(|key| parent[key] == grant["prepared"]["files_sha256"][file])
+            })
+            && use_record["schema"] == "cec-swaps-s18-r3-live-use-v1"
+            && use_record["root"] == FRESH_R3.root
+            && use_record["ordinal"] == 21
+            && use_record["authorization_sha256"] == FRESH_R3_AUTHORIZATION_SHA256
+            && use_record["window_sha256"] == window_sha256
+            && use_record["prelaunch_selection"] == selection_pin
+            && selection["schema"] == "cec-swaps-s18-r3-prelaunch-selection-v1"
+            && selection["root"] == FRESH_R3.root
+            && selection["authority_sha256"] == FRESH_R3_AUTHORIZATION_SHA256
+            && selection["selected_monotonic_ns"]
+                .as_u64()
+                .is_some_and(|v| v > 0 && v <= start)
+            && selection["original"]["runtime_build"] == grant["prepared"]["runtime_build"]
+            && selection["original"]["worker_build"] == grant["prepared"]["worker_build"]
+            && [
+                ("manifest_sha256", "native/manifest.json"),
+                ("engine_genesis_sha256", "native/engine-genesis.json"),
+                ("permit_sha256", "native/pndr-local-authorization.json"),
+                ("artifact_bindings_sha256", "artifact-bindings.json"),
+            ]
+            .into_iter()
+            .all(|(key, file)| {
+                selection["original"][key] == grant["prepared"]["files_sha256"][file]
+            })
+            && selection["original"]["runtime_sha256"] == runtime_sha256
+            && canonical_digest(&selection["controller_build"])
+            && canonical_digest(&selection["wallet_test_build"])
+            && selection["corrected_source"]["source_files"]
+                .as_object()
+                .is_some_and(|m| {
+                    !m.is_empty()
+                        && m.values().all(|v| {
+                            canonical_digest(&v["sha256"])
+                                && v["bytes"].as_u64().is_some_and(|n| n > 0)
+                        })
+                })
+            && selection["corrected_source"]["cargo_locks"]
+                .as_object()
+                .is_some_and(|m| !m.is_empty() && m.values().all(canonical_digest)),
+        "S18_R3_PARENT_WINDOW_USE_SELECTION",
+    )?;
+    Ok((start, work, end))
+}
+
+fn fresh_r3_operational_window(root: &Path) -> Check<OperationalWindow> {
+    let grant_path = root
+        .parent()
+        .ok_or("S18_R3_ROOT_PARENT")?
+        .join("authority/standing-0001.json");
+    let grant = r3_bound_json(
+        &read_r3_record(&grant_path, 262144, true)?,
+        FRESH_R3_AUTHORIZATION_SHA256,
+        262144,
+    )?;
+    checked_r3_standing_grant(&grant)?;
+    for (name, _) in R3_PREPARED_FILES {
+        let raw = read_r3_record(&root.join(name), 32 * 1024 * 1024, false)?;
+        need(
+            hex::encode(Sha256::digest(raw)) == grant["prepared"]["files_sha256"][name],
+            "S18_R3_PREPARED_FILE_CHANGED",
+        )?;
+    }
+    let runtime_sha256 = hex::encode(Sha256::digest(read_r3_record(
+        &root.join("runtime.json"),
+        262144,
+        false,
+    )?));
+    let parent_raw = read_r3_record(&root.join("controller-parent.json"), 262144, true)?;
+    let parent_sha256 = hex::encode(Sha256::digest(&parent_raw));
+    let parent = ck(
+        cec_core::cj::parse_unique(&parent_raw, 262144),
+        "S18_R3_PARENT_JSON",
+    )?;
+    let window_raw = read_r3_record(
+        &root.join("operational-windows/window-0001.json"),
+        65536,
+        true,
+    )?;
+    let window_sha256 = hex::encode(Sha256::digest(&window_raw));
+    need(
+        parent["fresh_attempt_authority"]["window_sha256"] == window_sha256,
+        "S18_R3_WINDOW_PIN",
+    )?;
+    let window = ck(
+        cec_core::cj::parse_unique(&window_raw, 65536),
+        "S18_R3_WINDOW_JSON",
+    )?;
+    let use_record = ck(
+        cec_core::cj::parse_unique(
+            &read_r3_record(&root.join("live-uses/use-0021.json"), 65536, true)?,
+            65536,
+        ),
+        "S18_R3_USE_JSON",
+    )?;
+    let selection_sha256 = parent["prelaunch_selection_sha256"]
+        .as_str()
+        .ok_or("S18_R3_SELECTION_PIN")?;
+    let selection = r3_bound_json(
+        &read_r3_record(
+            &root.join("prelaunch-selection-0001.json"),
+            2 * 1024 * 1024,
+            true,
+        )?,
+        selection_sha256,
+        2 * 1024 * 1024,
+    )?;
+    let boot = ck(
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id"),
+        "S18_R3_BOOT",
+    )?;
+    let (start, work, end) = checked_r3_schedule(
+        &grant,
+        &parent,
+        &window,
+        &use_record,
+        &selection,
+        &window_sha256,
+        selection_sha256,
+        &runtime_sha256,
+        boot.trim(),
+    )?;
+    // R3's first local window is its original parent, not an R2 extension. Its
+    // real bytes are independently checked above and pinned inside that parent.
+    Ok(OperationalWindow {
+        parent,
+        parent_sha256,
+        window: None,
+        window_sha256: None,
+        start,
+        work,
+        end,
+        selected_path: None,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -330,11 +742,14 @@ pub(super) fn checked_window_bounds(
 /// Operational scheduling is append-only. Original fixture, proof and device
 /// loss bindings continue to name the immutable controller parent.
 pub(super) fn operational_window(root: &Path) -> Check<OperationalWindow> {
-    checked_operational_route(
+    let route = checked_operational_route(
         root,
         FRESH_R3_INSTANCE_AUTHORIZATION_SHA256,
         std::env::vars_os().map(|(name, _)| name),
     )?;
+    if route == cec_core::pndr_swaps_s18_binding::FRESH_R3 {
+        return fresh_r3_operational_window(root);
+    }
     need(
         cec_core::pndr_swaps_s18_binding::is_fixture_root(root),
         "S18_WINDOW_EXACT_ROOT",
@@ -860,7 +1275,7 @@ impl Run {
 }
 
 #[test]
-fn s18_host_routes_authenticate_binding_and_keep_r3_authority_pending() {
+fn s18_host_routes_authenticate_binding_and_fresh_authority_scope() {
     use cec_core::pndr_swaps_s18_binding::{FRESH_R3, PRIMARY, ROLES, abi};
     let binding = |route: cec_core::pndr_swaps_s18_binding::Route| {
         let owners = [
@@ -910,11 +1325,18 @@ fn s18_host_routes_authenticate_binding_and_keep_r3_authority_pending() {
         checked_operational_route(Path::new(FRESH_R3.root), None, Vec::new()).unwrap_err(),
         "S18_FRESH_R3_AUTHORITY_PENDING"
     );
-    // A future pin edit alone must not enable a reader that has not been reviewed.
     assert_eq!(
+        checked_operational_route(
+            Path::new(FRESH_R3.root),
+            Some(FRESH_R3_AUTHORIZATION_SHA256),
+            Vec::new()
+        )
+        .unwrap(),
+        FRESH_R3
+    );
+    assert!(
         checked_operational_route(Path::new(FRESH_R3.root), Some(&"ab".repeat(32)), Vec::new())
-            .unwrap_err(),
-        "S18_FRESH_R3_AUTHORITY_READER_REQUIRED"
+            .is_err()
     );
     for name in [
         "CEC_SWAPS_S18_WINDOW_PATH",
@@ -930,6 +1352,144 @@ fn s18_host_routes_authenticate_binding_and_keep_r3_authority_pending() {
         assert_eq!(
             checked_operational_route(Path::new(PRIMARY.root), None, [name.into()]).unwrap(),
             PRIMARY
+        );
+    }
+}
+
+#[test]
+fn s18_fresh_r3_schedule_joins_real_hashes_root_and_clock() {
+    use cec_core::pndr_swaps_s18_binding::{FRESH_R3, PRIMARY};
+    let root = Path::new(FRESH_R3.root);
+    let files = R3_PREPARED_FILES
+        .into_iter()
+        .map(|(name, _)| (name.to_owned(), json!("11".repeat(32))))
+        .collect::<serde_json::Map<_, _>>();
+    let constraints = R3_CONSTRAINTS
+        .into_iter()
+        .map(|name| (name.to_owned(), json!(true)))
+        .collect::<serde_json::Map<_, _>>();
+    let grant = json!({"schema":"cec-swaps-s18-standing-operational-authorization-v1",
+        "goal":"CEC-SWAPS-S18-P2-v0.1.0","current_root":FRESH_R3.root,"root_parent":root.parent(),
+        "window_seconds":28800,"cleanup_reserve_seconds":1800,
+        "attempt_limit":null,"reset_limit":null,"fresh_journey_limit":null,
+        "next_combined_invocation":21,"fresh_instance_ordinal":2,"initial_additional_reset_ordinal":2,
+        "constraints":constraints,"economics":{"native_principal_atoms":40,"external_principal_satoshis":1000000,
+            "native_action_fee_atoms":1,"bitcoin_action_fee_satoshis":1000,"signed_external_action_fee_ceiling":10000},
+        "prepared":{"files_sha256":files,"runtime_build":"31".repeat(32),"worker_build":"32".repeat(32)}});
+    let start = 100_000_000_000u64;
+    let runtime = "33".repeat(32);
+    let selection = json!({"schema":"cec-swaps-s18-r3-prelaunch-selection-v1","root":FRESH_R3.root,
+        "authority_sha256":FRESH_R3_AUTHORIZATION_SHA256,"selected_monotonic_ns":start-1,
+        "controller_build":"34".repeat(32),"wallet_test_build":"35".repeat(32),
+        "corrected_source":{"source_files":{"src/lib.rs":{"sha256":"36".repeat(32),"bytes":1}},
+            "cargo_locks":{"Cargo.lock":"37".repeat(32)}},
+        "original":{"runtime_build":grant["prepared"]["runtime_build"],"worker_build":grant["prepared"]["worker_build"],
+            "manifest_sha256":files["native/manifest.json"],"engine_genesis_sha256":files["native/engine-genesis.json"],
+            "permit_sha256":files["native/pndr-local-authorization.json"],"artifact_bindings_sha256":files["artifact-bindings.json"],
+            "runtime_sha256":runtime}});
+    let selected_raw = serde_json::to_vec(&selection).unwrap();
+    let selected_sha = hex::encode(Sha256::digest(&selected_raw));
+    assert_eq!(
+        r3_bound_json(&selected_raw, &selected_sha, 65536).unwrap(),
+        selection
+    );
+    assert!(r3_bound_json(&selected_raw, &"ff".repeat(32), 65536).is_err());
+    let window = json!({"schema":"cec-swaps-s18-r3-operational-window-v1","root":FRESH_R3.root,
+        "authorization_sha256":FRESH_R3_AUTHORIZATION_SHA256,"sequence":1,"first_combined_invocation":21,
+        "prelaunch_selection_sha256":selected_sha,"boot_id":"boot","started_monotonic_ns":start,
+        "started_unix_seconds":1,"work_deadline_monotonic_ns":start+27_000_000_000_000,
+        "deadline_monotonic_ns":start+28_800_000_000_000,"budget_seconds":28800,"cleanup_reserve_seconds":1800});
+    let window_sha = hex::encode(Sha256::digest(serde_json::to_vec(&window).unwrap()));
+    let pin = json!({"path":root.join("prelaunch-selection-0001.json"),"sha256":selected_sha});
+    let mut fresh = window.clone();
+    fresh["ordinal"] = json!(21);
+    fresh["fresh_instance_ordinal"] = json!(2);
+    fresh["window_sha256"] = json!(window_sha);
+    fresh["window_path"] = json!(root.join("operational-windows/window-0001.json"));
+    let mut parent = json!({"schema":"cec-swaps-s18-parent-v1","root":FRESH_R3.root,
+        "fresh_instance_authorization_sha256":FRESH_R3_AUTHORIZATION_SHA256,
+        "prelaunch_selection_sha256":selected_sha,"prelaunch_selection":pin,"fresh_attempt_authority":fresh,
+        "attempt_admitted_monotonic_ns":start+2,"boot_id":"boot","budget_seconds":28800,
+        "cleanup_reserve_seconds":1800,"funded_journeys_max":1,"maximum_handovers":50});
+    for key in [
+        "started_monotonic_ns",
+        "started_unix_seconds",
+        "work_deadline_monotonic_ns",
+        "deadline_monotonic_ns",
+    ] {
+        parent[key] = window[key].clone();
+    }
+    for (file, key) in R3_PREPARED_FILES {
+        if let Some(key) = key {
+            parent[key] = files[file].clone();
+        }
+    }
+    let use_record = json!({"schema":"cec-swaps-s18-r3-live-use-v1","ordinal":21,"root":FRESH_R3.root,
+        "authorization_sha256":FRESH_R3_AUTHORIZATION_SHA256,"window_sha256":window_sha,
+        "prelaunch_selection":pin,"admitted_monotonic_ns":start+1});
+    let valid = |g: &Value, p: &Value, w: &Value, u: &Value, s: &Value| {
+        checked_r3_schedule(g, p, w, u, s, &window_sha, &selected_sha, &runtime, "boot")
+    };
+    assert_eq!(
+        valid(&grant, &parent, &window, &use_record, &selection).unwrap(),
+        (
+            start,
+            start + 27_000_000_000_000,
+            start + 28_800_000_000_000
+        )
+    );
+    for field in ["attempt_limit", "reset_limit", "fresh_journey_limit"] {
+        let mut wrong = grant.clone();
+        wrong[field] = json!(1);
+        assert!(valid(&wrong, &parent, &window, &use_record, &selection).is_err());
+    }
+    for (field, value) in [
+        ("root", json!(PRIMARY.root)),
+        ("boot_id", json!("old-boot")),
+        ("deadline_monotonic_ns", json!(start + 28_800_000_000_001)),
+        (
+            "fresh_instance_authorization_sha256",
+            json!(PRIMARY_RECOVERY_AUTHORIZATION_SHA256),
+        ),
+    ] {
+        let mut wrong = parent.clone();
+        wrong[field] = value;
+        assert!(valid(&grant, &wrong, &window, &use_record, &selection).is_err());
+    }
+    let mut wrong_window = window.clone();
+    wrong_window["sequence"] = json!(2);
+    assert!(valid(&grant, &parent, &wrong_window, &use_record, &selection).is_err());
+    let mut wrong_use = use_record.clone();
+    wrong_use["ordinal"] = json!(20);
+    assert!(valid(&grant, &parent, &window, &wrong_use, &selection).is_err());
+    wrong_use = use_record.clone();
+    wrong_use["admitted_monotonic_ns"] = json!(start - 1);
+    assert!(valid(&grant, &parent, &window, &wrong_use, &selection).is_err());
+    let mut crossed = selection.clone();
+    crossed["original"]["permit_sha256"] = json!("ff".repeat(32));
+    assert!(valid(&grant, &parent, &window, &use_record, &crossed).is_err());
+    crossed = selection;
+    crossed["root"] = json!(PRIMARY.root);
+    assert!(valid(&grant, &parent, &window, &use_record, &crossed).is_err());
+}
+
+#[test]
+#[ignore = "read-only real R3 standing grant and prepared public-pin preflight; no admission or services"]
+fn actual_swaps_s18_r3_standing_authority_preflight() {
+    let root = Path::new(cec_core::pndr_swaps_s18_binding::FRESH_R3.root);
+    let raw = read_r3_record(
+        &root.parent().unwrap().join("authority/standing-0001.json"),
+        262144,
+        true,
+    )
+    .unwrap();
+    let grant = r3_bound_json(&raw, FRESH_R3_AUTHORIZATION_SHA256, 262144).unwrap();
+    checked_r3_standing_grant(&grant).unwrap();
+    for (name, _) in R3_PREPARED_FILES {
+        let raw = read_r3_record(&root.join(name), 32 * 1024 * 1024, false).unwrap();
+        assert_eq!(
+            hex::encode(Sha256::digest(raw)),
+            grant["prepared"]["files_sha256"][name]
         );
     }
 }

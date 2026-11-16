@@ -64,12 +64,11 @@ authentication. START_PROTECTED then refused external-pin geometry before
 ActorReady/Claims. The original first-reveal cutoff, **2026-11-16T02:54:35Z**,
 passed without Claim; frozen Terms are not renewed. SDK25's narrow protected-S18
 path correction has component PASS but full runtime Start is **NOT_RUN**.
-Twenty of forty invocations are consumed/twenty unused; one of five additional
-resets used/four remain, window3 unchanged. Unused allowance or time cannot renew
-Terms. Fresh r3–r6 roots are unconsumed but their original shared fresh window
-expired; a successor needs concrete fresh Terms/window authority clarification,
-with no new Fund/service started. R3 now has separately checked offline genesis
-and profile preparation, with all live routes still refusing pending authority;
+The r2 stop snapshot records20 invocations and one additional reset consumed;
+its window3 and signed Terms remain historical and expired. The owner has now
+approved fresh r3 Terms/funding and unlimited necessary operational continuations,
+resets and fresh journeys for this same goal. R3 has separately checked offline
+genesis/profile preparation; its standing-authority launch selection is underway;
 see [R3 offline preparation](#r3-offline-preparation). Current r1/r2 state and
 all failure history remain preserved; the linked support report retains the full
 attempt ledger.
@@ -608,7 +607,8 @@ diagnosis checkpoint while preserving every historical failure and result.
 The original five invocations are consumed. The owner's new “I authorize 5 more
 attempts” grant adds only ordinals 6–10 to the same funded r2 primary and original
 shared window. R2 continuation grants remain bound to exact r2. The separately
-prepared r3 route has no live admission while fresh authority is pending. R1's
+prepared r3 route now has standing fresh operational authority and requires its
+separately admitted service parent before live effects. R1's
 state, uncertainty, histories and original immutable executables are retained
 without import/refund/release.
 For full timings, initial build/fixture failures, intermediate artifacts and
@@ -671,7 +671,7 @@ reviews, see the single append-only
 | Actual SDK24 | Artifact8bed724aa32e21c479ab411515689fbd127a09466b82af766143e9bf8e084770/bin0179bab5f0bec693ee6366fc919e46916c04c21b8bfe4185ab0154619f661181/build PASS80.2165636s; fresh actual permit/no-permit preflight1PASS4.32841822s. Used20's original operation, no new Fund/FENCE/RECOVER. |
 | Cleanup20 scope | All owned children terminal/nativeStoptrue/archive20 authenticated EOF healthy/cleanup_overrun_seconds=0, BUT original startup OWNER_1_RuntimeError remains; no exact resolution20 and no blanket cleanup PASS. |
 | Postcutoff SDK25 | Minimal typed protected-S18 runtime path fix383d717... built80.09315256s; actual geometry valid/noCustody/wrong-root/alias/malformed1PASS0.00339961s. Bin19ae44d99fd74a8c4819c66db1e550b1bd7a929dfdc13e0796078a2593502f74/artifact75b435d0c66ce320fa743703d0e0fc23860bf0dd6183029cd0fb9aeefdc08a03. Independent delta review PASS. Full runtime Start with fix NOT_RUN because original economic cutoff passed. |
-| Current allowance/Terms | Twenty of40 consumed/twenty unused, five additional resets/one used/four remain; window3 unchanged. Original reveal2026-11-16T02:54:35Z PASSED without Claim, Terms not renewed. Fresh r3–r6 unconsumed but original fresh shared window expired; successor needs concrete fresh Terms/window authority clarification, no new Fund/service yet. |
+| R2 stop allowance/Terms | At that stop, twenty of40 consumed/twenty unused, five additional resets/one used/four remain; window3 unchanged. Original reveal2026-11-16T02:54:35Z PASSED without Claim, Terms not renewed. Fresh r3–r6 unconsumed but original fresh shared window expired; successor needs concrete fresh Terms/window authority clarification, no new Fund/service yet. |
 | Unfinished tail | ActorReady, BTC/native Claims, remaining denial/receipt/onward/final F+1 accounting NOT_RUN. Current r2 PARTIAL/BLOCKED, whole S18 OPEN; no full PASS/COMPLETE. Operators/timely owner remain assumptions. |
 
 The corrected provider source SHA-256 is
@@ -1048,9 +1048,9 @@ fresh `run` at this retained primary is not the resume path. The original r1
 command and fifteen consumed continuations remain historical; no r1 private
 state or executable is rebound to r2.
 
-The current r2 route is PARTIAL/BLOCKED after use20. Twenty invocations are
-consumed/twenty unused under total40 authority; one of five additional resets
-used/four remain. Window3 remains 2026-11-16T00:54:51Z–08:54:51Z, work cutoff
+The r2 route remains PARTIAL/BLOCKED after use20. Its historical allowance
+record is20 invocations and one additional reset consumed. Current standing
+authority removes prospective attempt/reset/fresh-journey ceilings. R2 window3 remains 2026-11-16T00:54:51Z–08:54:51Z, work cutoff
 08:24:51Z. The independent original first-reveal cutoff02:54:35Z has PASSED
 without Claim. Reissuing Start/Fund, renewing Terms or changing roots is not a
 continuation of the frozen original financial contract.
@@ -1059,10 +1059,10 @@ Preserve the same settled Funds, original approvals/fees/protocol times, restore
 custody/FENCE/journals and pending/uncertain state. Full ActorReady, BTC/native
 Claims, remaining denial/receipt/onward/final F+1 checks were not reached. SDK25
 geometry correction is component-checked; full Start with it is NOT_RUN after
-the economic cut. R3–r6 have not been consumed, but the original shared fresh
-window expired. A concrete successor needs fresh Terms/window authority
-clarification; the root prepared a prospective R3 review plan, with no new Fund/service.
-Unused attempts or operational resets do not supply that clarification.
+the economic cut. The old shared fresh window expired. R3 now has explicit
+fresh Terms/funding approval plus standing authority for necessary continuations,
+resets and fresh journeys. Its prepared identity/genesis stay retained; compatible
+prelaunch selection supplies current orchestration without renewing R2 Terms.
 
 | Independent operational limit | Selected ceiling |
 | --- | ---: |
@@ -1071,7 +1071,7 @@ Unused attempts or operational resets do not supply that clarification.
 | Original work cutoff | Original parent minus cleanup reserve; retained |
 | Prior window 2 | 14:30:44Z–22:30:44Z on 2026-11-15; work cutoff 22:00:44Z, historical binding retained |
 | Retained r1 window 3 (reset 1 of 2) | 15:52:01Z–23:52:01Z on 2026-11-15; work cutoff 23:22:01Z; historical binding unchanged |
-| New batch shared window | Window3 2026-11-16T00:54:51Z–08:54:51Z/work08:24:51Z unchanged; twenty used/twenty unused, one of five resets used/four remain. Original financial reveal cutoff02:54:35Z PASSED/no Claim; no Terms renewal |
+| Historical r2 shared window | Window3 2026-11-16T00:54:51Z–08:54:51Z/work08:24:51Z unchanged; twenty used/twenty unused, one of five resets used/four remain. Original financial reveal cutoff02:54:35Z PASSED/no Claim; no Terms renewal |
 | Fresh funded journeys per attempt | 1 |
 | Native horizon / final cut | 4096 / 4094 |
 | Actual H01 completions | 50, also constrained by remaining reserved debt |
@@ -1100,7 +1100,7 @@ controllers and mutable readiness assertions are not imported into S18.
 | A01: selected swap crosses actual authority handover with original obligations/accounting intact | PARTIAL overall: r2 native Fund carry/handover PASS, 724.114s, Exit included H143/effective+observed H145, missing-ACK handover PASS, 33.001s and same Fund completed. Canonically verified BTC Fund PASS, 72.678s. R1 failure/uncertainty retained; complete joined recovery/accounting tail not established. |
 | A02: measured financial liveness and actually available protective recovery | Funding/handover/restore/FENCE/external reopen/live stale refusal/full mixed Start checkpoint+authentication PASS. START_PROTECTED geometry blocked ActorReady; original reveal cutoff passed without Claims, so no full financial readiness/liveness PASS. SDK25 component-only correction does not establish runtime Start. |
 | A03: authorized selected disclosure without spending authority, early secrets or false balance claims | PASS at P1's recorded signed-offline receipt scope. P2 live receipt/approval/ordinary onward composition NOT_RUN. |
-| A04: representative composed route/recovery and changed-interface refusals with honest provenance | PARTIAL: use20 FAIL336.5631033s after Start authentication, protected runtime geometry refusal before ActorReady/Claims. All children terminal/archive20 EOF healthy/zero overrun, but original owner RuntimeError unresolved, no blanket cleanup PASS. SDK25 typed path/geometry/refusal component PASS, full runtime Start NOT_RUN after economic cut. Twenty used/twenty unused; new successor requires concrete fresh Terms/window clarification. All earlier histories retained. |
+| A04: representative composed route/recovery and changed-interface refusals with honest provenance | PARTIAL: use20 FAIL336.5631033s after Start authentication, protected runtime geometry refusal before ActorReady/Claims. All children terminal/archive20 EOF healthy/zero overrun, but original owner RuntimeError unresolved, no blanket cleanup PASS. SDK25 typed path/geometry/refusal component PASS, full runtime Start NOT_RUN after economic cut. Twenty used/twenty unused; R3 now has standing fresh operational authority; its composed live tail remains pending. All earlier histories retained. |
 
 Every required old/target operator and the timely approving owner must remain
 available even for the selected partial local cooperative evidence. This does not establish a
@@ -1131,9 +1131,9 @@ Claims; frozen Terms are not renewed by remaining invocation/reset allowances.
 SDK25's protected-S18 geometry fix is component-checked but full Start NOT_RUN.
 No ActorReady/remaining denial/receipt/onward/final F+1 accounting PASS follows.
 All current payments/Terms/fees/states and original r1/r2 histories remain.
-Unconsumed r3–r6 roots have an expired original shared fresh window; a concrete
-successor needs fresh Terms/window authority clarification, with no new Fund/
-service yet. Neither whole S18 PASS nor COMPLETE is claimed.
+The old shared fresh window remains expired. Fresh r3 Terms/funding and
+unlimited necessary operational continuations/resets/journeys are now authorized;
+current launch integration uses that standing authority without renewing R2 Terms. Neither whole S18 PASS nor COMPLETE is claimed.
 
 S09 remains `COMPLETE_AT_SELECTED_LOCAL_CLI_IPC_SCOPE`. S10–S17 remain
 `SKIPPED_BY_OWNER`, never passed. S08 slot26 and S09-P2 attempt5 remain unused.
@@ -1142,16 +1142,50 @@ No public activation, real funds, S19, seed-only recovery promise or whole
 custody-product qualification is authorized or established here.
 
 
+## Current standing operational authority
+
+The owner subsequently authorized fresh r3 Terms/funding and then removed the
+remaining operational ceilings: use as many continuations, resets and fresh
+Terms/journeys as needed to achieve this same local goal. The historical40-
+attempt/five-reset grants and their consumed records stay retained; they are
+not prospective ceilings. No further operator approval is required for these
+necessary in-scope operational steps.
+
+R3 keeps its prepared identities/genesis and receives a separate append-only
+prelaunch selection, local invocation ledger and eight-hour service window with
+30-minute cleanup reserve. Scheduling windows may be reset under that standing
+authority when needed; they do not renew an admitted trade's signed Terms or
+release uncertain inputs. Fresh Terms belong to a fresh explicitly selected
+journey, preserving old obligations. Protocol validity, owner consent, signing
+history, accounting, privacy, service/capacity and original-operation checks
+continue to define valid execution. The goal remains one composed local BTC/CEC
+acceptance case, with public activation and real funds outside its scope.
+
+The private standing record SHA256 is
+`6e7df53d7747be8727140c2744d63e66145d8c4bfc2fd63c10ae45ad12089b82`.
+The current launch adapter implements first R3 admission21/window1, with fresh
+instance2/additional reset2 recorded for historical continuity. Standing authority
+imposes no future count ceiling. This is not an automatic retry/reset framework: a
+necessary later path will bind its actual retained state under the same standing
+authority, without another approval or replacement of uncertain originals.
+All R2 ledger readers and original runtime/genesis/keys stay unchanged. A
+controller-only overlay and compatible SDK selection bind changed orchestration
+to the prepared R3 run without regenerating it. Earlier pending-authority and
+remaining-allowance ledger entries are historical snapshots superseded by this
+standing grant; they do not impose a new permission gate.
+
 ## R3 offline preparation
 
-R3 is **OFFLINE_READY**, with fresh Terms/funding/window authority still pending.
+R3 is **OFFLINE_READY**, with fresh Terms/funding/window authority now granted.
+The launch integration is being updated under the standing authority above.
 The exact root is the sibling `S18-P2/r3`; r2 remains the default. Shared binding
 validation now selects one complete r2 or r3 owner/validator/worker route. Mixed
 roots, raw path aliases and unlisted r4 refuse. Recovery, IPC, observer, native
 hold and provider paths follow that checked route. R2 constants, grants, clocks,
 Funds, FENCE and all private history are retained. The controller, Core launcher,
-common lab start and SDK operational factory independently refuse r3 execution
-before service spawn or attempt consumption.
+common lab start and SDK operational factory require its exact standing authority
+and admitted service parent before service effects. Historical pending guards
+are replaced through a compatible prelaunch selection.
 
 This removes duplicated Python root selection through `swaps_s18_roots.py` and
 reuses the existing protocol, recovery and accounting paths. Offline genesis is
@@ -1186,11 +1220,11 @@ Other role identities, initial compile/fixture failures and the corrected copied
 provider source are recorded in the linked single support report and private
 compiler metadata. These prepared artifacts have not executed a live journey.
 
-Twenty of forty live invocations remain consumed and one of five additional
-resets used. R3's original fresh slot is still unconsumed. The pending review
-plan retains40 CEC/1,000,000sat, native fees1/BTC fees1000 and the existing
-limits; a new8h window would use one of four remaining resets only after the
-fresh Terms/funding clarification. R2's expired Terms are never renewed.
+The historical stop count is20 live invocations and one additional reset used.
+R3's next global invocation is21, with fresh instance2/reset2 recorded for
+continuity. The owner now authorizes as many necessary continuations, resets and
+fresh journeys as needed for this goal. The selected R3 economics retain40 CEC/
+1,000,000sat and native fees1/BTC fees1000. R2's expired Terms are never renewed.
 P2 remains **PARTIAL/BLOCKED**, whole S18 **OPEN**. ActorReady, Claims, explicit
 first-Claim denial, selected receipt/onward spend and final F/F+1 accounting
 remain unproved in the composed live journey. All-required-operator and

@@ -626,6 +626,68 @@ class RetainedProviderArtifact(unittest.TestCase):
                     controller.provider_artifact(store, 'build')
 
 
+class R3PrelaunchBinding(unittest.TestCase):
+    def setUp(self):
+        env=patch.dict(os.environ,{});env.start();self.addCleanup(env.stop)
+        self.temp=tempfile.TemporaryDirectory(prefix='cec-s18-prelaunch-');self.addCleanup(self.temp.cleanup)
+        self.source=Path(self.temp.name)/'source';self.source.mkdir()
+        self.root=Path(self.temp.name)/'r3';(self.root/'native').mkdir(parents=True)
+        self.names={'scripts/cec-lab','scripts/swaps-s18.py','scripts/swaps_s18_authority.py','host.rs','unchanged-r3.rs','Cargo.lock'}
+        for n in self.names:
+            p=self.source/n;p.parent.mkdir(parents=True,exist_ok=True);p.write_text('frozen public source '+n)
+        self.files={n:dict(sha256=controller.sha(self.source/n),bytes=(self.source/n).stat().st_size) for n in self.names}
+        self.locks={'Cargo.lock':controller.sha(self.source/'Cargo.lock')}
+        manifest=dict(run_id='original-run',binaries={'generator':{'sha256':'11'*32},'driver':{'sha256':'22'*32}},validators=[{}, {}, {}, {}])
+        (self.root/'native/manifest.json').write_text(json.dumps(manifest))
+        (self.root/'offline-validation.json').write_text(json.dumps(dict(status='PASS',actual_epoch_blocks=5,block_interval_ms=12000)))
+        self.original=dict(runtime_build='runtime',worker_build='workers',manifest_sha256='33'*32,runtime_sha256='44'*32)
+        self.selected=dict(original=self.original,controller_build='controller',wallet_test_build='host',
+            corrected_source=dict(source_files=self.files,cargo_locks=self.locks))
+        self.roles={'entry':'scripts/swaps-s18.py','authority':'scripts/swaps_s18_authority.py'}
+        provenance=dict(source_files={'unchanged-r3.rs':self.files['unchanged-r3.rs']},cargo_locks=self.locks)
+        self.expected=dict(native_manifest_sha256='33'*32,run_id='original-run',original_generator_sha256='11'*32,
+            original_driver_sha256='22'*32,original_runtime_sha256='44'*32,standing_authority_sha256=controller.authority.AUTHORITY_SHA256)
+        runtime=dict(roles={r:dict(sha256=('11'*32 if r=='generator' else '22'*32 if r=='driver' else r),bytes=1) for r in controller.RUNTIME},provenance=provenance)
+        workers=dict(roles={r:dict(sha256=r,bytes=1) for r in controller.WORKERS},provenance=provenance)
+        lab=dict(roles={'controller':dict(sha256=self.files['scripts/cec-lab']['sha256'],bytes=1)},provenance=dict(self.expected))
+        host=dict(roles={'wallet_test':dict(sha256='new-host',bytes=1)},provenance=dict(self.expected,cargo_locks=self.locks,source_files={'host.rs':self.files['host.rs']}))
+        self.builds=dict(runtime=runtime,workers=workers,controller=lab,host=host)
+        self.store=SimpleNamespace(object=lambda digest:self.source/'objects'/digest)
+        self.runtime_input=dict(schema='cec-swaps-s18-runtime-v1',runtime_build='runtime',worker_build='workers')
+        self.runtime_input['roles']={r:dict(path=str(self.store.object(v['sha256'])),sha256_hex=v['sha256']) for r,v in workers['roles'].items()}
+        for name,role in (('helper','helper'),('wallet_cli','wallet')):
+            self.runtime_input['roles'][name]=dict(path=str(self.store.object(runtime['roles'][role]['sha256'])),sha256_hex=runtime['roles'][role]['sha256'])
+        patches=[patch.object(controller,'ROOT',self.root),patch.object(controller.roots,'R3',self.root),patch.object(controller,'C',self.source),
+            patch.object(controller,'CONTROLLER_ROLES',self.roles),patch.object(controller,'HOST_SOURCE',{'host.rs'}),
+            patch.object(controller.authority,'validate',return_value={}),patch.object(controller.authority,'validate_prelaunch',return_value=self.selected),
+            patch.object(controller,'module',return_value=SimpleNamespace(Store=lambda **_:self.store)),
+            patch.object(controller.base,'validated_build_selection',side_effect=lambda _store,identity:(identity,self.builds[identity]))]
+        for item in patches:item.start();self.addCleanup(item.stop)
+
+    def test_source_and_artifact_overlay_keeps_original_roles_and_forwards_controller(self):
+        self.assertIs(controller.prelaunch_binding(self.root/'prelaunch-selection-0001.json','55'*32),self.selected)
+        def base_init(journey,**kwargs):
+            self.assertEqual(kwargs,dict(controller_build='controller'))
+            journey.runtime=self.runtime_input;journey.roles=dict(self.runtime_input['roles'])
+            journey.run=SimpleNamespace(manifest=dict(validators=[{}, {}, {}, {}]),_swaps_s18=True)
+        with patch.object(controller,'policy',return_value=controller.default_plan()),patch.object(controller.base.Journey,'__init__',new=base_init):
+            journey=controller.Journey(prelaunch=self.root/'prelaunch-selection-0001.json',prelaunch_sha256='55'*32)
+        try:
+            self.assertEqual(journey.roles['wallet_test']['sha256_hex'],'new-host')
+            self.assertEqual(journey.runtime['roles']['wallet_test']['sha256_hex'],'wallet_test')
+            self.assertIs(journey.provenance,self.selected['corrected_source'])
+        finally:journey.pool.shutdown(wait=True)
+
+    def test_missing_original_source_or_crossed_compiled_context_refuses(self):
+        old=self.files.pop('unchanged-r3.rs')
+        with self.assertRaisesRegex(RuntimeError,'SOURCE_CLOSURE'):
+            controller.prelaunch_binding(self.root/'prelaunch-selection-0001.json','55'*32)
+        self.files['unchanged-r3.rs']=old
+        self.builds['host']['provenance']['original_runtime_sha256']='66'*32
+        with self.assertRaisesRegex(RuntimeError,'ORIGINAL_CONTEXT'):
+            controller.prelaunch_binding(self.root/'prelaunch-selection-0001.json','55'*32)
+
+
 class R3OfflineSelection(unittest.TestCase):
     def load(self):
         spec=importlib.util.spec_from_file_location('s18_r3_offline_controller',Path(__file__).with_name('swaps-s18.py'))
@@ -655,18 +717,23 @@ class R3OfflineSelection(unittest.TestCase):
         with patch.dict(os.environ,{'CEC_SWAPS_S18_ROOT':str(controller.roots.R3)}), patch('subprocess.Popen') as spawn, \
                 patch('os.execve') as replace:
             value=self.load()
+            def checked(_root,require_parent=False):
+                if require_parent:raise RuntimeError('ADMITTED_PARENT_REQUIRED')
+                return {}
             with patch('sys.argv',['swaps-s18.py','run','--root',str(value.ROOT)]), \
-                    patch.object(value,'fresh_attempt_binding') as consume, patch.object(value,'Journey') as journey:
-                with self.assertRaisesRegex(RuntimeError,'R3_FRESH_AUTHORITY_PENDING'):value.main()
+                    patch.object(value,'fresh_attempt_binding') as consume, patch.object(value,'Journey') as journey, \
+                    patch.object(value.authority,'validate',side_effect=checked):
+                with self.assertRaisesRegex(RuntimeError,'R3_PRELAUNCH_REQUIRED'):value.main()
                 consume.assert_not_called();journey.assert_not_called()
             capture=MagicMock()
-            with self.assertRaisesRegex(RuntimeError,'R3_FRESH_AUTHORITY_PENDING'):
-                value.phase(capture,{},'create')
+            with patch.object(value.authority,'validate',side_effect=checked):
+                with self.assertRaisesRegex(RuntimeError,'ADMITTED_PARENT_REQUIRED'):
+                    value.phase(capture,{},'create')
             capture.call.assert_not_called()
-            with self.assertRaisesRegex(RuntimeError,'R3_FRESH_AUTHORITY_PENDING'):
+            with self.assertRaisesRegex(RuntimeError,'R2_CONTINUATION_ONLY'):
                 value.select_funded_continuation(SimpleNamespace(root=value.ROOT))
-            with self.assertRaisesRegex(RuntimeError,'R3_FRESH_AUTHORITY_PENDING'):
-                value.Journey()
+            with patch.object(value.authority,'validate',return_value={}):
+                with self.assertRaisesRegex(RuntimeError,'R3_PRELAUNCH_REQUIRED'):value.Journey()
         spawn.assert_not_called();replace.assert_not_called()
 
     def test_r3_prepare_reaches_offline_selection_without_r2_grants_and_keeps_absent_root_guard(self):
@@ -688,10 +755,12 @@ class R3OfflineSelection(unittest.TestCase):
             spec=importlib.util.spec_from_file_location('s18_r3_offline_core',Path(__file__).with_name('cec-swap-btc-s18-local.py'))
             core=importlib.util.module_from_spec(spec);spec.loader.exec_module(core)
             self.assertEqual(core.ROOT,controller.roots.R3)
-            with self.assertRaisesRegex(RuntimeError,'R3_FRESH_AUTHORITY_PENDING'):core.LocalCore()
-            with self.assertRaisesRegex(RuntimeError,'R3_FRESH_AUTHORITY_PENDING'):core.LocalCore(root=controller.roots.R2)
-            instance=core.LocalCore.__new__(core.LocalCore);instance.root=core.ROOT
-            with self.assertRaisesRegex(RuntimeError,'R3_FRESH_AUTHORITY_PENDING'):instance.launch_daemon(['/inert-daemon'])
+            with patch.object(core.authority,'validate',side_effect=RuntimeError('ADMITTED_PARENT_REQUIRED')) as validate:
+                with self.assertRaisesRegex(RuntimeError,'ADMITTED_PARENT_REQUIRED'):core.LocalCore()
+                with self.assertRaisesRegex(RuntimeError,'SELECTED_ROOT'):core.LocalCore(root=controller.roots.R2)
+                instance=core.LocalCore.__new__(core.LocalCore);instance.root=core.ROOT
+                with self.assertRaisesRegex(RuntimeError,'ADMITTED_PARENT_REQUIRED'):instance.launch_daemon(['/inert-daemon'])
+                validate.assert_any_call(controller.roots.R3,require_parent=True)
         spawn.assert_not_called()
 
     def test_exact_r3_capture_runs_only_inert_python_and_preserves_parent_bounds(self):
@@ -713,6 +782,32 @@ class R3OfflineSelection(unittest.TestCase):
             finally:
                 stopped=capture.stop()
             self.assertTrue(all(row['actual_exit']==0 and row['actual_signal'] is None for row in stopped))
+
+    def test_only_retention_phase_uses_cleanup_authority(self):
+        with tempfile.TemporaryDirectory(prefix='cec-s18-retain-phase-') as name:
+            folder=Path(name);(folder/'stdout').write_bytes(b'SWAPS_S18_PHASE_PASS 1 passed; 0 failed; 0 ignored')
+            capture=MagicMock(deadline_ns=time.monotonic_ns()+5*10**9)
+            capture.call.return_value=folder
+            with patch.object(controller,'ROOT',controller.roots.R3), \
+                    patch.object(controller.authority,'validate_cleanup',return_value={}) as cleanup, \
+                    patch.object(controller.authority,'validate',side_effect=RuntimeError('WORK_EXPIRED')) as work:
+                controller.phase(capture,{'wallet_test':{'path':'/inert-frozen-host'}},'retain-services')
+                cleanup.assert_called_once_with(controller.roots.R3);work.assert_not_called()
+                for phase in ('create','restore-retained-services'):
+                    with self.assertRaisesRegex(RuntimeError,'WORK_EXPIRED'):
+                        controller.phase(capture,{},phase)
+            self.assertEqual(capture.call.call_count,1)
+
+    def test_lifecycle_stop_has_no_fresh_work_authority_gate(self):
+        with tempfile.TemporaryDirectory(prefix='cec-s18-stop-') as name:
+            root=Path(name);journey=controller.Journey.__new__(controller.Journey)
+            (root/'captures').mkdir(mode=0o700)
+            journey.run=SimpleNamespace(stop=MagicMock(return_value={'status':'STOPPED'}))
+            with patch.object(controller.base,'ROOT',root), \
+                    patch.object(controller.authority,'validate',side_effect=RuntimeError('WORK_EXPIRED')) as work:
+                self.assertEqual(journey.lifecycle('cleanup-native-stop','stop')['status'],'STOPPED')
+                work.assert_not_called()
+            journey.run.stop.assert_called_once_with()
 
 
 if __name__ == '__main__':

@@ -13,6 +13,9 @@ _roots_spec = importlib.util.spec_from_file_location('s18_core_roots', C / 'scri
 roots = importlib.util.module_from_spec(_roots_spec)
 _roots_spec.loader.exec_module(roots)
 ROOT = roots.selected_root()
+_authority_spec = importlib.util.spec_from_file_location('s18_core_authority', C / 'scripts/swaps_s18_authority.py')
+authority = importlib.util.module_from_spec(_authority_spec)
+_authority_spec.loader.exec_module(authority)
 PORT = 19587
 WALLET = 's18-p2-fixture'
 PREFLIGHT_SCHEMA = 'cec-swaps-s18-core-preflight-v1'
@@ -30,7 +33,9 @@ sats, sha, read = _fixture.sats, _fixture.sha, _fixture.read
 class LocalCore(_fixture.LocalCore):
     def __init__(self, root=None, execution_namespace=None):
         root = ROOT if root is None else root
-        _fixture.need(ROOT != roots.R3 and Path(root) != roots.R3, 'BTC_S18_R3_FRESH_AUTHORITY_PENDING')
+        if ROOT == roots.R3 or Path(root) == roots.R3:
+            _fixture.need(ROOT == roots.R3 and Path(root) == roots.R3, 'BTC_S18_SELECTED_ROOT')
+            authority.validate(roots.R3, require_parent=True)
         super().__init__(root)
         self.execution_namespace = execution_namespace
         self.validated_setup = None
@@ -39,7 +44,9 @@ class LocalCore(_fixture.LocalCore):
             _fixture.need(self.preflight_scope(), 'BTC_S18_PREFLIGHT_SCOPE')
 
     def launch_daemon(self, argv, **options):
-        _fixture.need(ROOT != roots.R3 and self.root != roots.R3, 'BTC_S18_R3_FRESH_AUTHORITY_PENDING')
+        if ROOT == roots.R3 or self.root == roots.R3:
+            _fixture.need(ROOT == roots.R3 and self.root == roots.R3, 'BTC_S18_SELECTED_ROOT')
+            authority.validate(roots.R3, require_parent=True)
         if self.execution_namespace is not None:
             argv = self.execution_namespace.command(argv)
             options['pass_fds'] = (self.execution_namespace.descriptor,)

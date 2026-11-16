@@ -1043,7 +1043,8 @@ def select_controller(runtime, build_id):
              and sha(C/'scripts/cec_artifacts.py') == original['roles']['artifact_helper']['sha256'],
              'ORIGINAL_EXECUTING_CONTROLLER_SOURCE_REQUIRED')
         return None, None, store.object(row['sha256'])
-    need(ROOT in (*SUPPLY_ROOTS, *FEE_ROOTS) and len(build_id) == 64
+    s18_r3 = ROOT == C/'.local/CEC-SWAPS/S18-P2/r3'
+    need((ROOT in (*SUPPLY_ROOTS, *FEE_ROOTS) or s18_r3) and len(build_id) == 64
          and all(c in '0123456789abcdef' for c in build_id), 'EXACT_CONTROLLER_BUILD_REQUIRED')
     artifact = module('nam_payments_controller_artifacts', C/'scripts/cec_artifacts.py')
     store = artifact.Store()
@@ -1056,6 +1057,8 @@ def select_controller(runtime, build_id):
                 'original_generator_sha256': manifest['binaries']['generator']['sha256'],
                 'original_driver_sha256': manifest['binaries']['driver']['sha256'],
                 'original_runtime_sha256': sha(ROOT/'runtime.json')}
+    if s18_r3:
+        expected['standing_authority_sha256'] = '6e7df53d7747be8727140c2744d63e66145d8c4bfc2fd63c10ae45ad12089b82'
     need(isinstance(build['provenance'], dict)
          and all(build['provenance'].get(key) == value for key, value in expected.items()),
          'CONTROLLER_ORIGINAL_CONTEXT_REQUIRED')

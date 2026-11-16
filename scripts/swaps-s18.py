@@ -48,18 +48,22 @@ native.history_helpers.base = base
 readiness = module('s18_current_readiness', C / 'scripts/swaps-s06.py')
 readiness.base = base
 renewal = module('s18_continuation_window', C / 'scripts/swaps_s18_continuation.py')
+authority = module('s18_standing_authority', C / 'scripts/swaps_s18_authority.py')
 namespaces = module('s18_execution_namespace', C / 'scripts/swaps_s18_namespace.py')
 EXECUTION_NAMESPACE = None
 need, read, save, exact, sha, private_dir = (
     base.need, base.read, base.save, base.exact, base.sha, base.private_dir)
 
 
-def execution_authority():
-    need(ROOT != roots.R3, 'S18_R3_FRESH_AUTHORITY_PENDING')
+def execution_authority(require_parent=False):
+    if ROOT == roots.R3:
+        return authority.validate(ROOT, require_parent=require_parent)
 
 
 def fresh_attempt_binding(activate=False):
     """Five exact fresh roots share one new operational window; r1 is retained."""
+    if ROOT == roots.R3:
+        return authority.fresh_attempt_binding(ROOT, activate=activate)
     execution_authority()
     directory = ROOT.parent / 'fresh-attempts'
     grant_path = directory / 'authorization-0001.json'
@@ -69,14 +73,14 @@ def fresh_attempt_binding(activate=False):
          and info.st_nlink == 1 and info.st_size <= 262144, 'S18_FRESH_PRIVATE_AUTHORITY_FILE')
     need(sha(grant_path) == FRESH_AUTHORITY_SHA256, 'S18_FRESH_OWNER_AUTHORITY_PIN')
     grant = read(grant_path)
-    roots = [str(ROOT.parent / f'r{n}') for n in range(2, 7)]
+    fresh_roots = [str(ROOT.parent / f'r{n}') for n in range(2, 7)]
     need(grant['schema'] == 'cec-swaps-s18-fresh-attempt-authorization-v1'
          and grant['authority_message'] == 'I authorize 5 more attempts and a new deadline if needed.'
-         and grant['root_parent'] == str(ROOT.parent) and grant['attempt_roots'] == roots
+         and grant['root_parent'] == str(ROOT.parent) and grant['attempt_roots'] == fresh_roots
          and grant['maximum_attempts'] == 5 and grant['budget_seconds'] == 28800
-         and grant['cleanup_reserve_seconds'] == 1800 and str(ROOT) in roots,
+         and grant['cleanup_reserve_seconds'] == 1800 and str(ROOT) in fresh_roots,
          'S18_FIVE_EXACT_FRESH_ATTEMPTS')
-    ordinal = roots.index(str(ROOT)) + 1
+    ordinal = fresh_roots.index(str(ROOT)) + 1
     used = sorted(directory.glob('use-*.json'))
     need([p.name for p in used] == [f'use-{n:04}.json' for n in range(1, len(used) + 1)]
          and len(used) < 5 and ordinal == len(used) + 1, 'S18_NEXT_UNUSED_FRESH_ATTEMPT')
@@ -84,12 +88,12 @@ def fresh_attempt_binding(activate=False):
     for n, path in enumerate(used, 1):
         value = read(path)
         need(value['schema'] == 'cec-swaps-s18-fresh-attempt-use-v1'
-             and value['ordinal'] == n and value['root'] == roots[n - 1]
+             and value['ordinal'] == n and value['root'] == fresh_roots[n - 1]
              and value['authorization_sha256'] == FRESH_AUTHORITY_SHA256,
              'S18_FRESH_ATTEMPT_HISTORY')
         prior_uses.append(value)
-        cleanup = read(Path(roots[n - 1]) / 'cleanup.json')
-        need(cleanup['native_stop_complete'] and not (Path(roots[n - 1]) / 'retention-pending.json').exists()
+        cleanup = read(Path(fresh_roots[n - 1]) / 'cleanup.json')
+        need(cleanup['native_stop_complete'] and not (Path(fresh_roots[n - 1]) / 'retention-pending.json').exists()
              and all(r['actual_exit'] is not None or r['actual_signal'] is not None
                      for r in cleanup['owned_children']), 'S18_FRESH_PREVIOUS_PROCESSES_STOPPED')
     preserved = ROOT.parent / 'r1'
@@ -179,8 +183,11 @@ def policy(path):
 
 def phase(capture, roles, name, height=1, native_ready=None, wrapper=None,
           inherited_fds=(), **extra):
-    if name not in ('identity', 'validate-profile'):
-        execution_authority()
+    if name == 'retain-services':
+        if ROOT == roots.R3:
+            authority.validate_cleanup(ROOT)
+    elif name not in ('identity', 'validate-profile'):
+        execution_authority(require_parent=True)
     deadline = capture.deadline_ns
     need(time.monotonic_ns() < deadline, 'S18_ORIGINAL_PHASE_PARENT_EXPIRED')
     env = {**os.environ, 'RAYON_NUM_THREADS': '2', 'RUST_TEST_THREADS': '1',
@@ -217,6 +224,10 @@ def source_selection(metadata):
         changed.update(p.decode() for p in subprocess.check_output(argv, cwd=C).split(b'\0') if p)
     paths = {p for p in changed if p.startswith(('crates/', 'scripts/', 'tools/', 'artifacts/', 'experiments/'))
              and (C / p).is_file()}
+    paths.update(CONTROLLER_ROLES.values())
+    paths.update(HOST_SOURCE)
+    if ROOT == roots.R3 and (ROOT / 'artifact-bindings.json').is_file():
+        paths.update(read(ROOT / 'artifact-bindings.json')['runtime']['provenance']['source_files'])
     paths.update(('scripts/swaps-s18.py', 'scripts/nam-payments.py', 'scripts/cec-lab',
         'scripts/swaps_s18_roots.py',
         'scripts/cec-swap-btc-s18-local.py', 'scripts/swaps_s18_accounting.py',
@@ -344,6 +355,7 @@ def prepare_native(capture, store, runtime_id, runtime, roles, plan, engine_guar
 
 CONTROLLER_ROLES = {'entry': 'scripts/swaps-s18.py', 'base': 'scripts/nam-payments.py',
     'roots': 'scripts/swaps_s18_roots.py',
+    'authority': 'scripts/swaps_s18_authority.py',
     'final': 'scripts/swaps_s18_final.py', 'renewal': 'scripts/swaps_s18_continuation.py',
     'namespace': 'scripts/swaps_s18_namespace.py', 'isolation': 'scripts/swaps_s18_isolation.py',
     'cap_drop': 'scripts/swaps_s18_cap_drop.py', 'core': 'scripts/cec-swap-btc-s18-local.py',
@@ -379,6 +391,46 @@ PROVIDER_SOURCE = DISCOVERY_SOURCE | {
     'experiments/pndr-mailbox/src/bin/s17_coordinator/s19.rs',
     'experiments/pndr-mailbox/src/bin/s17_coordinator/s26.rs',
     'experiments/pndr-mailbox/src/laboratory.rs'}
+
+
+def prelaunch_binding(path, digest):
+    """Join a new controller/host to the SAME prepared R3 monetary context."""
+    need(ROOT == roots.R3, 'S18_PRELAUNCH_R3_ONLY')
+    selected = authority.validate_prelaunch(ROOT, path, digest)
+    artifacts = module('s18_prelaunch_artifacts', C / 'scripts/cec_artifacts.py')
+    store = artifacts.Store(create=False)
+    original = selected['original']
+    _, runtime = base.validated_build_selection(store, original['runtime_build'])
+    _, workers = base.validated_build_selection(store, original['worker_build'])
+    _, controller = base.validated_build_selection(store, selected['controller_build'])
+    _, host = base.validated_build_selection(store, selected['wallet_test_build'])
+    need(set(runtime['roles']) == RUNTIME and set(workers['roles']) == WORKERS
+         and runtime['provenance'] == workers['provenance']
+         and set(controller['roles']) == {'controller'} and set(host['roles']) == {'wallet_test'},
+         'S18_PRELAUNCH_ROLE_CLOSURE')
+    manifest = read(ROOT / 'native/manifest.json')
+    expected = dict(native_manifest_sha256=original['manifest_sha256'], run_id=manifest['run_id'],
+        original_generator_sha256=manifest['binaries']['generator']['sha256'],
+        original_driver_sha256=manifest['binaries']['driver']['sha256'],
+        original_runtime_sha256=original['runtime_sha256'], standing_authority_sha256=authority.AUTHORITY_SHA256)
+    need(all(all(build['provenance'].get(k) == v for k, v in expected.items())
+             for build in (controller, host)), 'S18_PRELAUNCH_ORIGINAL_CONTEXT')
+    source = selected['corrected_source']
+    files = source['source_files']
+    need(set(runtime['provenance']['source_files']) | set(CONTROLLER_ROLES.values()) | HOST_SOURCE <= set(files)
+         and source['cargo_locks'] == runtime['provenance']['cargo_locks'] == host['provenance']['cargo_locks'],
+         'S18_PRELAUNCH_SOURCE_CLOSURE')
+    for name, row in files.items():
+        file = C / name
+        need(not Path(name).is_absolute() and file.resolve(strict=True) == file and not file.is_symlink()
+             and file.is_file() and sha(file) == row['sha256'] and file.stat().st_size == row['bytes'],
+             'S18_PRELAUNCH_CURRENT_SOURCE')
+    for name, value in source['cargo_locks'].items():
+        need(sha(C / name) == value, 'S18_PRELAUNCH_CURRENT_LOCK')
+    need(controller['roles']['controller']['sha256'] == files['scripts/cec-lab']['sha256']
+         and all(host['provenance']['source_files'][name] == files[name] for name in HOST_SOURCE),
+         'S18_PRELAUNCH_COMPILED_SOURCE')
+    return selected
 
 
 def provider_artifact(store, build_id):
@@ -615,6 +667,8 @@ def continuation_artifact(selected):
     controller_roles = dict(CONTROLLER_ROLES)
     if ROOT == roots.R2 and 'scripts/swaps_s18_roots.py' not in selected['corrected_source']['source_files']:
         controller_roles.pop('roots')
+    if ROOT == roots.R2 and 'scripts/swaps_s18_authority.py' not in selected['corrected_source']['source_files']:
+        controller_roles.pop('authority')
     need(build['provenance']['parent_sha256'] == selected['parent_sha256']
          and build['provenance']['corrected_source'] == selected['corrected_source']
          and set(build['roles']) == (set(controller_roles) |
@@ -686,6 +740,7 @@ def selected_source_binding(selected, parent):
 
 
 def continuation_binding(path, digest, admission=True):
+    need(ROOT != roots.R3, 'S18_R2_CONTINUATION_ONLY')
     execution_authority()
     need(path.is_absolute() and path.resolve(strict=True) == path
          and path.parent in (ROOT / 'continuations', ROOT / 'primary-continuations') and sha(path) == digest,
@@ -735,6 +790,7 @@ def continuation_binding(path, digest, admission=True):
 
 
 def funded_binding(path, selected, admission=True):
+    need(ROOT != roots.R3, 'S18_R2_CONTINUATION_ONLY')
     execution_authority()
     recovering = selected['schema'] == 'cec-swaps-s18-recovery-continuation-v1'
     context = (renewal.recovery_context if recovering else renewal.primary_context)(ROOT, admission=admission)
@@ -828,6 +884,7 @@ def funded_binding(path, selected, admission=True):
 
 
 def select_funded_continuation(args):
+    need(ROOT != roots.R3, 'S18_R2_CONTINUATION_ONLY')
     execution_authority()
     need(args.root == ROOT, 'S18_SAME_FUNDED_ROOT')
     recovering = args.action == 'select-recovery-continuation'
@@ -937,6 +994,7 @@ def select_funded_continuation(args):
 
 
 def select_continuation(args):
+    need(ROOT != roots.R3, 'S18_R2_CONTINUATION_ONLY')
     execution_authority()
     need(args.root == ROOT and (ROOT / 'controller-parent.json').is_file(), 'S18_RETAINED_ORIGINAL_ROOT')
     folder = ROOT / 'continuations'
@@ -1017,8 +1075,18 @@ class Journey(native.Journey):
     """One parent and normal current services; no historical resume allowance."""
     financial_ready = readiness.Journey.financial_ready
 
-    def __init__(self, continuation=None, continuation_sha256=None):
+    def __init__(self, continuation=None, continuation_sha256=None, prelaunch=None, prelaunch_sha256=None):
         execution_authority()
+        self.prelaunch_path, self.prelaunch_sha256 = prelaunch, prelaunch_sha256
+        self.prelaunch_selection = None
+        if ROOT == roots.R3:
+            need(continuation is None and prelaunch is not None and prelaunch_sha256 is not None,
+                 'S18_R3_PRELAUNCH_REQUIRED')
+            self.prelaunch_selection = prelaunch_binding(prelaunch, prelaunch_sha256)
+            os.environ.update(CEC_SWAPS_S18_PRELAUNCH_SELECTION=str(prelaunch),
+                CEC_SWAPS_S18_PRELAUNCH_SELECTION_SHA256=prelaunch_sha256)
+        else:
+            need(prelaunch is None and prelaunch_sha256 is None, 'S18_R3_PRELAUNCH_ONLY')
         self.continuation_path = continuation
         self.continuation_sha256 = continuation_sha256
         self.continuation_selection = (continuation_binding(continuation, continuation_sha256)
@@ -1028,7 +1096,8 @@ class Journey(native.Journey):
         need(offline['status'] == 'PASS' and offline['actual_epoch_blocks'] == 5
              and offline['block_interval_ms'] == 12000, 'S18_OFFLINE_PROFILE_REQUIRED')
         # Skip the historical S04 constructor and its old correction selectors.
-        base.Journey.__init__(self)
+        base.Journey.__init__(self, **(dict(controller_build=self.prelaunch_selection['controller_build'])
+                                      if self.prelaunch_selection is not None else {}))
         artifacts = module('s18_selected_artifacts', C / 'scripts/cec_artifacts.py')
         self.store = artifacts.Store(create=False)
         _, runtime = base.validated_build_selection(self.store, self.runtime['runtime_build'])
@@ -1036,12 +1105,14 @@ class Journey(native.Journey):
         need(set(runtime['roles']) == RUNTIME and set(workers['roles']) == WORKERS
              and runtime['provenance'] == workers['provenance'], 'S18_MATCHED_EXECUTABLE_CLOSURE')
         provenance = runtime['provenance']
-        selected_source = (self.continuation_selection['corrected_source']
+        selected_source = (self.prelaunch_selection['corrected_source'] if self.prelaunch_selection is not None else
+            self.continuation_selection['corrected_source']
             if self.continuation_selection is not None else provenance)
-        for name, row in provenance['source_files'].items():
-            need(sha(C / name) == selected_source['source_files'][name]['sha256'], 'S18_SELECTED_SOURCE_CHANGED')
-        for name, digest in provenance['cargo_locks'].items():
-            need(sha(C / name) == digest, 'S18_SELECTED_LOCK_CHANGED')
+        if self.prelaunch_selection is None:
+            for name, row in provenance['source_files'].items():
+                need(sha(C / name) == selected_source['source_files'][name]['sha256'], 'S18_SELECTED_SOURCE_CHANGED')
+            for name, digest in provenance['cargo_locks'].items():
+                need(sha(C / name) == digest, 'S18_SELECTED_LOCK_CHANGED')
         expected = {n: dict(path=str(self.store.object(row['sha256'])), sha256_hex=row['sha256'])
                     for n, row in workers['roles'].items()}
         for name, role in (('helper', 'helper'), ('wallet_cli', 'wallet')):
@@ -1055,9 +1126,13 @@ class Journey(native.Journey):
             row = host['roles']['wallet_test']
             self.roles = {**self.roles, 'wallet_test':dict(path=str(self.store.object(row['sha256'])),
                 sha256_hex=row['sha256'])}
+        if self.prelaunch_selection is not None:
+            _, host = base.validated_build_selection(self.store, self.prelaunch_selection['wallet_test_build'])
+            row = host['roles']['wallet_test']
+            self.roles = {**self.roles, 'wallet_test':dict(path=str(self.store.object(row['sha256'])), sha256_hex=row['sha256'])}
         if self.continuation_selection is not None and self.continuation_selection.get('provider_build'):
             _, self.coordinator = provider_artifact(self.store, self.continuation_selection['provider_build'])
-        self.provenance = provenance
+        self.provenance = selected_source if self.prelaunch_selection is not None else provenance
         self.active_indices = [0, 1, 2, 3]
         need(len(self.run.manifest['validators']) == 4 and self.run._swaps_s18,
              'S18_INDEPENDENT_NATIVE_FOUR')
@@ -1159,7 +1234,9 @@ class Journey(native.Journey):
             native_genesis_sha256=sha(ROOT / 'native/engine-genesis.json'),
             permit_sha256=sha(ROOT / 'native/pndr-local-authorization.json'),
             source=self.provenance,
-            **(dict(root=str(ROOT), fresh_instance_authorization_sha256=fresh['authorization_sha256'])
+            **(dict(root=str(ROOT), fresh_instance_authorization_sha256=fresh['authorization_sha256'],
+                    prelaunch_selection_sha256=self.prelaunch_sha256,
+                    prelaunch_selection=dict(path=str(self.prelaunch_path), sha256=self.prelaunch_sha256))
                if ROOT == roots.R3 else {}))))
 
     def timed(self, name, action):
@@ -1317,6 +1394,7 @@ class Journey(native.Journey):
         self.history_manifest(through)
 
     def start_recovery_history(self, through):
+        execution_authority(require_parent=True)
         if self.history_server is not None and self.history_server.poll() is None \
                 and getattr(self, 'history_through', 0) >= through:
             return
@@ -1371,6 +1449,7 @@ class Journey(native.Journey):
         return hashlib.sha256(b'CEC-SWAPS-S18-P2\0' + label.encode()).digest()[:16].hex()
 
     def start_providers(self):
+        execution_authority(require_parent=True)
         def blob(path):
             raw = str(path).encode()
             return len(raw).to_bytes(4, 'big') + raw
@@ -1426,6 +1505,7 @@ class Journey(native.Journey):
                 os.close(fd)
 
     def open_resident(self, n, money=False, wrapper=None):
+        execution_authority(require_parent=True)
         need(n in range(4) and n not in self.residents, 'S18_ONE_RESIDENT_PER_OWNER')
         name = (*ACTORS, 'validator3')[n]
         target = self.current_cut()
@@ -2468,6 +2548,8 @@ def main():
     command.add_argument('--engine-guard-candidate', type=Path, default=C / 'artifacts/abci-engine-guard-swaps-s18-candidate-lock.json')
     command = commands.add_parser('run')
     command.add_argument('--root', type=Path, default=ROOT)
+    command.add_argument('--prelaunch-selection', type=Path)
+    command.add_argument('--selection-sha256')
     command = commands.add_parser('select-continuation')
     command.add_argument('--root', type=Path, default=ROOT)
     command.add_argument('--wallet-test-build')
@@ -2499,6 +2581,20 @@ def main():
         execution_authority()
         need(args.root == ROOT and not ROOT.is_symlink(), 'S18_EXACT_RUN_ROOT')
         continuing = args.action == 'continue'
+        if ROOT == roots.R3:
+            need(not continuing and args.prelaunch_selection is not None and args.selection_sha256 is not None,
+                 'S18_R3_PRELAUNCH_REQUIRED')
+            prelaunch_binding(args.prelaunch_selection, args.selection_sha256)
+            for key in ('CEC_SWAPS_S18_WINDOW_PATH', 'CEC_SWAPS_S18_WINDOW_SHA256',
+                        'CEC_SWAPS_S18_RECOVERY_AUTHORIZATION_PATH', 'CEC_SWAPS_S18_RECOVERY_AUTHORIZATION_SHA256',
+                        'CEC_SWAPS_S18_CONTINUATION_SEQUENCE', 'CEC_SWAPS_S18_RETENTION_SEQUENCE',
+                        'CEC_SWAPS_S18_RESTORE_SEQUENCE', 'CEC_SWAPS_S18_RESTORE_SHA256',
+                        'CEC_SWAPS_S18_HOLD_SOCKET', 'CEC_SWAPS_S18_HOLD_NONCE', 'CEC_SWAPS_S18_HOLD_DEADLINE_NS'):
+                os.environ.pop(key, None)
+            os.environ.update(CEC_SWAPS_S18_PRELAUNCH_SELECTION=str(args.prelaunch_selection),
+                CEC_SWAPS_S18_PRELAUNCH_SELECTION_SHA256=args.selection_sha256)
+        elif not continuing:
+            need(args.prelaunch_selection is None and args.selection_sha256 is None, 'S18_R3_PRELAUNCH_ONLY')
         need((ROOT / 'offline-validation.json').is_file()
              and ((ROOT / 'controller-parent.json').exists() == continuing), 'S18_ONE_PREPARED_ORIGINAL_RUN')
         if continuing:
@@ -2518,31 +2614,38 @@ def main():
                 '--die-with-parent', '--cap-drop', 'ALL', '--cap-add', 'CAP_SYS_ADMIN',
                 '--cap-add', 'CAP_SETPCAP', '--cap-add', 'CAP_SETFCAP',
                 '--bind', str(ROOT), str(ROOT), '--tmpfs', '/tmp']
-            authority = ROOT.parent / 'fresh-attempts'
-            argv += ['--bind', str(authority), str(authority)]
-            for ordinal in (18, 19):
-                resolution = ROOT / f'primary-continuations/terminal-startup-{ordinal:04}.json'
-                if resolution.exists():
-                    argv += ['--ro-bind', str(resolution), str(resolution)]
-            for leaf in ('authorization-0001.json', 'primary-0001.json', 'primary-0002.json',
-                         'primary-0003.json', 'primary-0004.json', 'primary-0005.json',
-                         'recovery-cut-0006.json',
-                         'recovery-cut-0007.json', 'recovery-cut-0008.json',
-                         'recovery-cut-0009.json'):
-                grant = authority / leaf
-                if grant.exists():
-                    argv += ['--ro-bind', str(grant), str(grant)]
+            if ROOT == roots.R3:
+                grant = ROOT.parent / 'authority/standing-0001.json'
+                argv += ['--ro-bind', str(grant), str(grant)]
+            else:
+                authority_dir = ROOT.parent / 'fresh-attempts'
+                argv += ['--bind', str(authority_dir), str(authority_dir)]
+                for ordinal in (18, 19):
+                    resolution = ROOT / f'primary-continuations/terminal-startup-{ordinal:04}.json'
+                    if resolution.exists():
+                        argv += ['--ro-bind', str(resolution), str(resolution)]
+                for leaf in ('authorization-0001.json', 'primary-0001.json', 'primary-0002.json',
+                             'primary-0003.json', 'primary-0004.json', 'primary-0005.json',
+                             'recovery-cut-0006.json', 'recovery-cut-0007.json', 'recovery-cut-0008.json',
+                             'recovery-cut-0009.json'):
+                    grant = authority_dir / leaf
+                    if grant.exists():
+                        argv += ['--ro-bind', str(grant), str(grant)]
             for directory in mounted:
                 argv += ['--tmpfs', str(directory)]
             argv += [os.sys.executable, '-B', str(Path(__file__).resolve()), args.action, '--root', str(ROOT)]
             if continuing:
                 argv += ['--selection', str(args.selection), '--selection-sha256', args.selection_sha256]
+            elif ROOT == roots.R3:
+                argv += ['--prelaunch-selection', str(args.prelaunch_selection), '--selection-sha256', args.selection_sha256]
             os.execve(argv[0], argv, {**os.environ, 'CEC_SWAPS_S18_NAMESPACE': '1',
                 'CEC_LAB_REPOSITORY': str(C)})
         for name in ('p', 'q', 'r', 'validator3', 'service-inputs', 'public-contacts', 'ipc'):
             (ROOT / name).chmod(0o700)
         Journey(args.selection if continuing else None,
-            args.selection_sha256 if continuing else None).execute()
+            args.selection_sha256 if continuing else None,
+            prelaunch=args.prelaunch_selection if ROOT == roots.R3 else None,
+            prelaunch_sha256=args.selection_sha256 if ROOT == roots.R3 else None).execute()
 
 
 if __name__ == '__main__':

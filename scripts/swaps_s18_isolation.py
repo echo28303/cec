@@ -42,6 +42,7 @@ CORE_FDS = ('CEC_SWAPS_S18_CORE_CMDLINE_FD', 'CEC_SWAPS_S18_CORE_STAT_FD',
 OUTER_CAPS = (1 << 21) | (1 << 8)  # Namespace-local SYS_ADMIN and SETPCAP.
 PRIMARY_WINDOW_AUTHORIZATION_SHA256 = '9447e519bb3be6426d7a6125a21ad6b46b6e91e24409fbd7bce51dcdadb01a0c'
 PRIMARY_ADDITIONAL_AUTHORIZATION_SHA256 = '7acc5664e91854ab1bd10cc038c985cf75663c74b9019fcbf909b1db72766638'
+STANDING_AUTHORITY_SHA256 = '6e7df53d7747be8727140c2744d63e66145d8c4bfc2fd63c10ae45ad12089b82'
 
 
 def need(value, code):
@@ -191,10 +192,58 @@ def primary_window_metadata(root, selected):
     return tuple(metadata)
 
 
+def _standing_authority_reader(root):
+    spec = importlib.util.spec_from_file_location('s18_view_standing_authority',
+        Path(__file__).with_name('swaps_s18_authority.py'))
+    authority = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(authority)
+    return authority.validate(root, require_parent=True)
+
+
+def standing_authority_metadata(root):
+    if root != R3:
+        return ()
+    need(root == ROOT, 'S18_VIEW_SELECTED_R3_AUTHORITY')
+    context = _standing_authority_reader(root)
+    grant = root.parent / 'authority/standing-0001.json'
+    need(context['authorization_path'] == str(grant)
+         and context['authorization_sha256'] == STANDING_AUTHORITY_SHA256,
+         'S18_VIEW_EXACT_STANDING_AUTHORITY')
+    parent, window, use = context['parent'], context['window'], context['last_use']
+    prelaunch = parent['prelaunch_selection']
+    need(parent['root'] == window['root'] == use['root'] == context['prelaunch']['root'] == str(root)
+         and type(window['sequence']) is int and window['sequence'] > 0
+         and type(use['ordinal']) is int and use['ordinal'] >= 21
+         and use['prelaunch_selection'] == prelaunch
+         and window['prelaunch_selection_sha256'] == prelaunch['sha256'],
+         'S18_VIEW_STANDING_CONTEXT')
+    window_path = root / f"operational-windows/window-{window['sequence']:04}.json"
+    use_path = root / f"live-uses/use-{use['ordinal']:04}.json"
+    selected_path = Path(prelaunch['path'])
+    match = re.fullmatch(r'prelaunch-selection-([0-9]+)\.json', selected_path.name)
+    need(context['window_path'] == str(window_path)
+         and context.get('last_use_path', str(use_path)) == str(use_path)
+         and str(selected_path) == prelaunch['path'] and selected_path.parent == root
+         and match is not None and int(match[1]) > 0
+         and selected_path.name == f'prelaunch-selection-{int(match[1]):04}.json',
+         'S18_VIEW_EXACT_STANDING_METADATA_PATHS')
+    files = context['prepared']['files_sha256']
+    prepared = ('artifact-bindings.json', 'offline-validation.json', 'reviewed-plan.json')
+    for digest in (context['window_sha256'], context['last_use_sha256'], prelaunch['sha256'],
+                   *(files[name] for name in prepared)):
+        need(type(digest) is str and re.fullmatch(r'[0-9a-f]{64}', digest) is not None,
+             'S18_VIEW_STANDING_METADATA_PIN')
+    # Only exact public DATA joins used by the independent native reader.
+    # The remaining prepared native files, parent and runtime are already RO.
+    return (str(grant), str(window_path.relative_to(root)), str(use_path.relative_to(root)),
+            str(selected_path.relative_to(root)), *prepared)
+
+
 class RecoveryView:
     def __init__(self, root: Path, execution_namespace=None, continuation_selection=None):
         checked(root, 'directory')
         selected_directory = selected_view_directory(root, continuation_selection)
+        standing_metadata = standing_authority_metadata(root)
         self.namespace, self.same_userns = namespace_context()
         self.execution_namespace = execution_namespace
         if execution_namespace is not None:
@@ -212,6 +261,8 @@ class RecoveryView:
         self.bindings = []
         self.closed = False
         for relative in PUBLIC_FILES:
+            self.add(relative, 'file')
+        for relative in standing_metadata:
             self.add(relative, 'file')
         primary_metadata = primary_window_metadata(root, continuation_selection)
         for relative in primary_metadata:
@@ -286,13 +337,16 @@ class RecoveryView:
     def add(self, relative, kind, writable=False):
         source = self.root / relative
         if Path(relative).is_absolute():
-            # This one immutable public grant is outside the hidden run root.
-            # It grants no general external-file or source-custody mount route.
-            need(self.root == R2 and source == self.root.parent / 'fresh-attempts/primary-0005.json'
-                 and kind == 'file' and not writable, 'S18_VIEW_EXACT_EXTERNAL_PRIMARY_GRANT')
+            # Exact immutable public grants outside the hidden run root grant
+            # no general external-file or source-custody mount route.
+            old = self.root == R2 and source == self.root.parent / 'fresh-attempts/primary-0005.json'
+            standing = self.root == R3 and source == self.root.parent / 'authority/standing-0001.json'
+            need((old or standing) and kind == 'file' and not writable,
+                 'S18_VIEW_EXACT_EXTERNAL_PRIMARY_GRANT')
             info = checked(source, 'file')
-            need(0 < info.st_size <= 2 * 1024 * 1024
-                 and hashlib.sha256(source.read_bytes()).hexdigest() == PRIMARY_ADDITIONAL_AUTHORIZATION_SHA256,
+            expected = STANDING_AUTHORITY_SHA256 if standing else PRIMARY_ADDITIONAL_AUTHORIZATION_SHA256
+            need(0 < info.st_size <= (4 if standing else 2) * 1024 * 1024
+                 and hashlib.sha256(source.read_bytes()).hexdigest() == expected,
                  'S18_VIEW_EXTERNAL_PRIMARY_GRANT_PIN')
             self.bindings.append((str(source), kind, False))
             return
