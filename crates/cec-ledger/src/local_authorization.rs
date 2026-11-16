@@ -15,11 +15,13 @@ impl LocalPndrAuthorization {
     pub fn manifest(&self) -> &Value {
         &self.manifest
     }
-    /// Present only after exact A1 schema and execution-pin validation. This
+    /// Present only after a checked retained execution selection. This
     /// is a run stop bound, never the protocol's terminal height.
     pub fn retained_execution_limit(&self) -> Option<u64> {
         (self.manifest["schema_version"]
-            == cec_core::pndr_dpos_b10_a1_binding::AUTHORIZATION_SCHEMA)
+            == cec_core::pndr_dpos_b10_a1_binding::AUTHORIZATION_SCHEMA
+            || self.manifest["schema_version"]
+                == cec_core::pndr_dpos_b10_a6_binding::AUTHORIZATION_SCHEMA)
             .then(|| self.manifest["execution"]["max_native_height"].as_u64())
             .flatten()
     }
@@ -47,6 +49,8 @@ impl LocalPndrAuthorization {
                 != cec_core::pndr_dpos_b10_p7_binding::AUTHORIZATION_SCHEMA
             && self.manifest["schema_version"]
                 != cec_core::pndr_dpos_b10_a1_binding::AUTHORIZATION_SCHEMA
+            && self.manifest["schema_version"]
+                != cec_core::pndr_dpos_b10_a6_binding::AUTHORIZATION_SCHEMA
         {
             return None;
         }
@@ -67,6 +71,8 @@ impl LocalPndrAuthorization {
                 != cec_core::pndr_dpos_b10_p7_binding::AUTHORIZATION_SCHEMA
             && self.manifest["schema_version"]
                 != cec_core::pndr_dpos_b10_a1_binding::AUTHORIZATION_SCHEMA
+            && self.manifest["schema_version"]
+                != cec_core::pndr_dpos_b10_a6_binding::AUTHORIZATION_SCHEMA
         {
             return None;
         }
@@ -80,6 +86,52 @@ impl LocalPndrAuthorization {
         }
         None
     }
+}
+
+/// Only height and fresh-work have consumers for narrower admission limits.
+/// The other fields must match the selected trace/launcher shape: they do not
+/// install lower original/marker quotas or independently shorten actor clocks.
+/// The locked writer still prices actual completion debt and journal headroom.
+fn validate_synthetic_execution(value: &Value) -> Result<()> {
+    use cec_core::pndr_dpos_b10_a1_binding as ceiling;
+    let fields = cj::exact_fields(
+        value,
+        &[
+            "max_native_height",
+            "max_fresh_work",
+            "max_originals",
+            "max_admission_markers",
+            "work_seconds",
+            "cleanup_seconds",
+        ],
+    )?;
+    let bounded = |name: &str, maximum: u64| -> Result<u64> {
+        fields[name]
+            .as_u64()
+            .filter(|v| *v > 0 && *v <= maximum)
+            .ok_or(LedgerError::Descriptor)
+    };
+    let height = bounded("max_native_height", ceiling::PRIMARY_MAX_HEIGHT)?;
+    let originals = bounded("max_originals", ceiling::PRIMARY_MAX_ORIGINALS as u64)?;
+    let fresh = bounded("max_fresh_work", ceiling::PRIMARY_MAX_FRESH_WORK as u64)?;
+    let markers = bounded(
+        "max_admission_markers",
+        ceiling::PRIMARY_MAX_ADMISSION_MARKERS as u64,
+    )?;
+    let work = bounded("work_seconds", ceiling::PRIMARY_WORK_SECONDS)?;
+    let cleanup = bounded("cleanup_seconds", ceiling::PRIMARY_CLEANUP_SECONDS)?;
+    if originals != ceiling::PRIMARY_MAX_ORIGINALS as u64
+        || markers != ceiling::PRIMARY_MAX_ADMISSION_MARKERS as u64
+        || work != ceiling::PRIMARY_WORK_SECONDS
+        || cleanup != ceiling::PRIMARY_CLEANUP_SECONDS
+        || fresh > originals
+        || originals > cec_core::handover::Capacity::DposB03Local.max_local_payments() as u64
+        || height.checked_add(1).is_none()
+        || work.checked_add(cleanup).is_none()
+    {
+        return Err(LedgerError::Descriptor);
+    }
+    Ok(())
 }
 
 fn endpoint(value: &Value) -> Result<SocketAddr> {
@@ -136,24 +188,15 @@ impl Ledger {
         Ok(())
     }
 
-    /// Exactly a selected A1–A5 primary. The finite permit is separate from the
-    /// repeatable retained-history semantics and cannot extend another context.
+    /// Historical selections keep their exact roots. The current closed synthetic
+    /// capability binds the independently configured canonical root instead.
+    /// Neither changes retained semantics or grants public-network authority.
     pub fn authorize_dpos_b10_retained_local(
         &mut self,
         raw: &[u8],
         expected_root: &Path,
     ) -> Result<()> {
-        if !self.descriptor().dpos_b10_retained_local()
-            || ![
-                cec_core::pndr_dpos_b10_a1_binding::RUN_ROOT,
-                cec_core::pndr_dpos_b10_a2_binding::RUN_ROOT,
-                cec_core::pndr_dpos_b10_a3_binding::RUN_ROOT,
-                cec_core::pndr_dpos_b10_a4_binding::RUN_ROOT,
-                cec_core::pndr_dpos_b10_a5_binding::RUN_ROOT,
-            ]
-            .iter()
-            .any(|root| expected_root == Path::new(root))
-        {
+        if !self.descriptor().dpos_b10_retained_local() {
             return Err(LedgerError::Descriptor);
         }
         let authorization = LocalPndrAuthorization::verify_integrated(
@@ -662,9 +705,17 @@ impl LocalPndrAuthorization {
         expected_root: &Path,
     ) -> Result<Self> {
         use cec_core::pndr_dpos_b10_p6_binding as selected;
+        let manifest = cj::parse(raw, descriptor::MAX_DESCRIPTOR_BYTES)?;
+        let current_synthetic = descriptor.dpos_b10_retained_local()
+            && manifest["schema_version"]
+                == cec_core::pndr_dpos_b10_a6_binding::AUTHORIZATION_SCHEMA;
         let (schema, profile) = if descriptor.dpos_b10_retained_local() {
             (
-                cec_core::pndr_dpos_b10_a1_binding::AUTHORIZATION_SCHEMA,
+                if current_synthetic {
+                    cec_core::pndr_dpos_b10_a6_binding::AUTHORIZATION_SCHEMA
+                } else {
+                    cec_core::pndr_dpos_b10_a1_binding::AUTHORIZATION_SCHEMA
+                },
                 cec_core::pndr_dpos_b10_a1_binding::profile(),
             )
         } else if descriptor.dpos_b10_lifetime_local() {
@@ -685,7 +736,21 @@ impl LocalPndrAuthorization {
             return Err(LedgerError::Descriptor);
         }
         let root = canonical.to_str().ok_or(LedgerError::Descriptor)?;
-        let manifest = cj::parse(raw, descriptor::MAX_DESCRIPTOR_BYTES)?;
+        if descriptor.dpos_b10_retained_local() {
+            let historical_root = [
+                cec_core::pndr_dpos_b10_a1_binding::RUN_ROOT,
+                cec_core::pndr_dpos_b10_a2_binding::RUN_ROOT,
+                cec_core::pndr_dpos_b10_a3_binding::RUN_ROOT,
+                cec_core::pndr_dpos_b10_a4_binding::RUN_ROOT,
+                cec_core::pndr_dpos_b10_a5_binding::RUN_ROOT,
+            ]
+            .contains(&root);
+            // A current capability cannot relabel historical custody in place;
+            // the old schema cannot acquire a fresh independently selected root.
+            if current_synthetic == historical_root {
+                return Err(LedgerError::Descriptor);
+            }
+        }
         let mut required_fields = vec![
             "schema_version",
             "run_root",
@@ -705,6 +770,9 @@ impl LocalPndrAuthorization {
         ];
         if descriptor.dpos_b10_retained_local() {
             required_fields.extend(["engine_genesis_sha256", "execution"]);
+            if current_synthetic {
+                required_fields.push("capability");
+            }
         }
         let m = cj::exact_fields(&manifest, &required_fields)?;
         if descriptor.dpos_b10_retained_local() {
@@ -717,10 +785,17 @@ impl LocalPndrAuthorization {
                 "work_seconds":a1::PRIMARY_WORK_SECONDS,
                 "cleanup_seconds":a1::PRIMARY_CLEANUP_SECONDS
             });
-            if m["execution"] != expected
-                || descriptor
-                    .native_genesis_sha()
-                    .is_none_or(|id| id == [0; 32])
+            if current_synthetic {
+                if m["capability"] != "inactive-synthetic-local-only" {
+                    return Err(LedgerError::Descriptor);
+                }
+                validate_synthetic_execution(&m["execution"])?;
+            } else if m["execution"] != expected {
+                return Err(LedgerError::Descriptor);
+            }
+            if descriptor
+                .native_genesis_sha()
+                .is_none_or(|id| id == [0; 32])
                 || Some(descriptor::hex_id(&m["engine_genesis_sha256"])?)
                     != descriptor.native_genesis_sha()
             {
@@ -1324,6 +1399,56 @@ impl LocalPndrAuthorization {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn inactive_synthetic_execution_narrows_live_limits_and_keeps_count_shape_exact() {
+        let valid = serde_json::json!({"max_native_height":48,"max_fresh_work":2,
+            "max_originals":12,"max_admission_markers":8,"work_seconds":1500,"cleanup_seconds":300});
+        super::validate_synthetic_execution(&valid).unwrap();
+        for field in [
+            "max_native_height",
+            "max_fresh_work",
+            "max_originals",
+            "max_admission_markers",
+            "work_seconds",
+            "cleanup_seconds",
+        ] {
+            for value in [
+                serde_json::json!(0),
+                serde_json::json!(-1),
+                serde_json::json!(u64::MAX),
+                serde_json::json!("18446744073709551616"),
+                serde_json::json!(null),
+            ] {
+                let mut wrong = valid.clone();
+                wrong[field] = value;
+                assert!(
+                    super::validate_synthetic_execution(&wrong).is_err(),
+                    "{field}"
+                );
+            }
+        }
+        let mut narrowed = valid.clone();
+        narrowed["max_native_height"] = serde_json::json!(20);
+        narrowed["max_fresh_work"] = serde_json::json!(1);
+        super::validate_synthetic_execution(&narrowed).unwrap();
+        for field in [
+            "max_originals",
+            "max_admission_markers",
+            "work_seconds",
+            "cleanup_seconds",
+        ] {
+            let mut lower_shape = valid.clone();
+            lower_shape[field] = serde_json::json!(valid[field].as_u64().unwrap() - 1);
+            assert!(
+                super::validate_synthetic_execution(&lower_shape).is_err(),
+                "{field} is a fixed shape assertion, not a lower runtime limit"
+            );
+        }
+        let mut extra = valid;
+        extra["public_activation"] = serde_json::json!(true);
+        assert!(super::validate_synthetic_execution(&extra).is_err());
+    }
+
     use super::*;
     #[test]
     fn local_candidate_endpoints_are_concrete_loopback_only() {

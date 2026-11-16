@@ -91,6 +91,9 @@ pub(crate) fn diagnose_retained_reserve() {
 pub(crate) fn completed_retained_partial_owner_payout_reopen() {
     a1::completed_partial_owner_payout_reopen();
 }
+pub(crate) async fn run_retained_target_primary() {
+    a1::run_target_primary().await;
+}
 pub(crate) async fn run_retained_move_descendants_primary() {
     a1::run_move_descendants_primary().await;
 }

@@ -1,6 +1,8 @@
 //! One fresh A1 financial primary. Ignored unless explicitly selected by the owning controller.
 use super::*;
 use cec_core::pndr_dpos_b10_a1_binding as a1;
+#[path = "dpos_b10_a6_admission.rs"]
+mod admission_fixture;
 #[path = "dpos_b10_a5_fixture.rs"]
 mod descendants_fixture;
 #[path = "dpos_b10_a1_materialized_resume.rs"]
@@ -15,6 +17,8 @@ mod reserve_fixture;
 mod resume;
 #[path = "dpos_b10_a1_tail_resume.rs"]
 mod tail_resume;
+#[path = "dpos_b10_a6_fixture.rs"]
+mod target_fixture;
 pub(super) fn diagnose_reserve() {
     reserve_fixture::diagnose();
 }
@@ -663,6 +667,9 @@ async fn execute_plan(
         panic!("claim operation")
     };
     let statement = cec_nam::dpos::Statement::decode(statement).unwrap();
+    if target_fixture::selected(&h.inner.root) {
+        target_fixture::check_capacity(h, &bytes, statement.action);
+    }
     if descendants_fixture::selected(&h.inner.root) {
         descendants_fixture::check_capacity(h, &bytes, statement.action);
     }
@@ -698,7 +705,8 @@ async fn execute_plan(
     let entry = if ((h.inner.root == Path::new(cec_core::pndr_dpos_b10_a2_binding::RUN_ROOT)
         && statement.action == cec_nam::dpos::Action::CaptureReserve)
         || a3_request
-        || a4_request)
+        || a4_request
+        || target_fixture::selected(&h.inner.root))
         && receipt_path.exists()
     {
         // A stopped proposal already owns this exact certificate. Authenticate
@@ -725,6 +733,7 @@ async fn execute_plan(
             == Path::new(cec_core::pndr_dpos_b10_a3_binding::RUN_ROOT)
             || h.inner.root == Path::new(cec_core::pndr_dpos_b10_a4_binding::RUN_ROOT)
             || h.inner.root == Path::new(cec_core::pndr_dpos_b10_a5_binding::RUN_ROOT)
+            || target_fixture::selected(&h.inner.root)
         {
             partial_fixture::certify_all(&connected.nodes, &ledger, &bytes).await
         } else {
@@ -744,7 +753,20 @@ async fn execute_plan(
     if a4_request {
         move_fixture::observe_h_and_h_plus_one(&h.inner, &statement);
     }
-    if a3_request || a4_request {
+    if target_fixture::selected(&h.inner.root) && inclusion == 40 {
+        assert_eq!(h.height(), 40);
+        for writer in &h.inner.writers {
+            writer.select_retained_segment().unwrap();
+        }
+        for index in 0..4 {
+            h.inner.reopen(index);
+        }
+    }
+    if a3_request
+        || a4_request
+        || (target_fixture::selected(&h.inner.root)
+            && statement.action == cec_nam::dpos::Action::RequestTarget)
+    {
         assert_eq!(h.height(), 20);
         for writer in &h.inner.writers {
             writer.select_retained_segment().unwrap();
@@ -1151,6 +1173,9 @@ impl A1History {
         work_budget();
         let before = self.inner.writers[0].snapshot().unwrap();
         let height = before.height() + 1;
+        if target_fixture::selected(&self.inner.root) {
+            target_fixture::check_offered_shape(height, &offered);
+        }
         assert!(height <= a1::PRIMARY_MAX_HEIGHT);
         println!("B10_CHECKPOINT_BEGIN H{height}");
         if before.descriptor().conditional_admission() && !offered.is_empty() {
@@ -1374,6 +1399,10 @@ enum Primary {
     PartialDelegation,
     Move,
     MoveDescendants,
+    Target,
+}
+pub(super) async fn run_target_primary() {
+    run_fresh_primary(Primary::Target).await;
 }
 pub(super) async fn run_move_descendants_primary() {
     run_fresh_primary(Primary::MoveDescendants).await;
@@ -1393,11 +1422,12 @@ pub(super) async fn run_partial_primary() {
     run_fresh_primary(Primary::PartialDelegation).await;
 }
 async fn run_fresh_primary(kind: Primary) {
+    let target_fixture = kind == Primary::Target;
     let reserve_fixture = kind == Primary::Reserve;
     let partial_fixture = kind == Primary::PartialDelegation;
     let descendants_fixture = kind == Primary::MoveDescendants;
     let move_fixture = kind == Primary::Move || descendants_fixture;
-    let delegation_fixture = partial_fixture || move_fixture;
+    let delegation_fixture = partial_fixture || move_fixture || target_fixture;
     assert_eq!(
         a1::SEGMENT_BLOCKS,
         20,
@@ -1411,7 +1441,9 @@ async fn run_fresh_primary(kind: Primary) {
     assert!(kind == Primary::Shares || !zero_init);
     let a2_h0 = reserve_fixture && reserve_fixture::retained_h0();
     let retained = zero_init || a2_h0;
-    let remaining = if descendants_fixture {
+    let remaining = if target_fixture {
+        target_fixture::remaining_work()
+    } else if descendants_fixture {
         descendants_fixture::remaining_work()
     } else if move_fixture {
         move_fixture::remaining_work()
@@ -1434,7 +1466,9 @@ async fn run_fresh_primary(kind: Primary) {
     WORK_END
         .set(started + Duration::from_secs(remaining))
         .unwrap();
-    let prefix = if descendants_fixture {
+    let prefix = if target_fixture {
+        "CEC_B10_A6"
+    } else if descendants_fixture {
         "CEC_B10_A5"
     } else if move_fixture {
         "CEC_B10_A4"
@@ -1446,7 +1480,9 @@ async fn run_fresh_primary(kind: Primary) {
         "CEC_B10_A1"
     };
     let root = PathBuf::from(std::env::var_os(format!("{prefix}_AREA")).expect("selected primary"));
-    let run_root = if descendants_fixture {
+    let run_root = if target_fixture {
+        cec_core::pndr_dpos_b10_a6_binding::RUN_ROOT
+    } else if descendants_fixture {
         cec_core::pndr_dpos_b10_a5_binding::RUN_ROOT
     } else if move_fixture {
         cec_core::pndr_dpos_b10_a4_binding::RUN_ROOT
@@ -1458,7 +1494,11 @@ async fn run_fresh_primary(kind: Primary) {
         a1::RUN_ROOT
     };
     let schema = a1::DESCRIPTOR_SCHEMA;
-    let permit_schema = a1::AUTHORIZATION_SCHEMA;
+    let permit_schema = if target_fixture {
+        cec_core::pndr_dpos_b10_a6_binding::AUTHORIZATION_SCHEMA
+    } else {
+        a1::AUTHORIZATION_SCHEMA
+    };
     let profile = a1::profile();
     assert_eq!(root, Path::new(run_root));
     assert_eq!(root.canonicalize().unwrap(), root);
@@ -1765,6 +1805,9 @@ async fn run_fresh_primary(kind: Primary) {
         "proof_profile_id_hex":hex::encode(initial.descriptor().profile_id()),"genesis_artifact_hex":hex::encode(fixture.genesis.artifact_identity()),
         "resource_policy_id_hex":hex::encode(initial.descriptor().nam_context().policy),"descriptor_id_hex":hex::encode(fixture.trust.descriptor),"owner_root":root.join("owner").to_str().unwrap(),"owner_key_hex":hex::encode(owner.bytes()),"nodes":[{"api_address":api_address.to_string()},{"api_address":proxy_address.to_string()}]});
 
+    if target_fixture {
+        permit["capability"] = json!("inactive-synthetic-local-only");
+    }
     permit["claimant_root"] = json!(root.join("claimant").to_str().unwrap());
     permit["claimant_key_hex"] = json!(hex::encode(target_owner.bytes()));
 
@@ -1777,7 +1820,9 @@ async fn run_fresh_primary(kind: Primary) {
     };
     let init_request = json!({"op":"init","chain_id":initial.chain_id(),"app_state_hex":hex::encode(app_state.encode().unwrap()),"app_hash_hex":hex::encode(initial.state_hash()),
         "validators":validators,"successor_seed_hex":hex::encode(successor.to_bytes())});
-    if descendants_fixture {
+    if target_fixture {
+        target_fixture::retain_execution(&root, &init_request, &app_state.encode().unwrap());
+    } else if descendants_fixture {
         descendants_fixture::retain_execution(&root, &init_request, &app_state.encode().unwrap());
     } else if move_fixture {
         move_fixture::retain_execution(&root, &init_request, &app_state.encode().unwrap());
@@ -1950,6 +1995,10 @@ async fn run_fresh_primary(kind: Primary) {
             &root.join(format!("basic-H{gate}.json")),
             &json!({"height":gate,"elapsed_seconds":observed.elapsed().as_secs_f64()}),
         );
+    }
+    if target_fixture {
+        target_fixture::run_trace(h, *seed, finalizer, issuer, started, api_listener).await;
+        return;
     }
     if move_fixture {
         move_fixture::run_trace(h, *seed, finalizer, issuer, started, api_listener).await;

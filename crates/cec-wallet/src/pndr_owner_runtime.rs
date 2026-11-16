@@ -120,6 +120,8 @@ fn local_api_endpoint(
             nodes.len() != 1
         } else if manifest["schema_version"]
             == cec_core::pndr_dpos_b10_a1_binding::AUTHORIZATION_SCHEMA
+            || manifest["schema_version"]
+                == cec_core::pndr_dpos_b10_a6_binding::AUTHORIZATION_SCHEMA
         {
             nodes.is_empty() || nodes.len() > cec_core::pndr_dpos_b10_p6_binding::MEMBERS
         } else if manifest["schema_version"]
@@ -188,6 +190,44 @@ fn local_api_endpoint(
     Ok(address)
 }
 
+/// Select only the already checked local capability. Parsing raw JSON never
+/// creates this value; the genesis loader owns context, root and finite bounds.
+#[cfg(feature = "pndr-local-network-candidate")]
+fn retained_runtime_schema(
+    permit: &cec_ledger::local_authorization::LocalPndrAuthorization,
+) -> Result<&'static str> {
+    if permit.b10_owner().is_none() || permit.retained_execution_limit().is_none() {
+        return Err(Error::Configuration);
+    }
+    if permit.manifest()["schema_version"]
+        == cec_core::pndr_dpos_b10_a6_binding::AUTHORIZATION_SCHEMA
+        && permit.manifest()["capability"] == "inactive-synthetic-local-only"
+    {
+        Ok(cec_core::pndr_dpos_b10_a6_binding::AUTHORIZATION_SCHEMA)
+    } else if permit.manifest()["schema_version"]
+        == cec_core::pndr_dpos_b10_a1_binding::AUTHORIZATION_SCHEMA
+        && permit.retained_execution_limit()
+            == Some(cec_core::pndr_dpos_b10_a1_binding::PRIMARY_MAX_HEIGHT)
+        && permit.manifest()["run_root"].as_str()
+            == Some(cec_core::pndr_dpos_b10_a1_binding::RUN_ROOT)
+    {
+        Ok(cec_core::pndr_dpos_b10_a1_binding::AUTHORIZATION_SCHEMA)
+    } else {
+        Err(Error::Configuration)
+    }
+}
+
+/// Derive from the configured pinned engine file, never the permit's claimed
+/// run_root. The owning genesis loader repeats canonical root/path validation.
+#[cfg(feature = "pndr-local-network-candidate")]
+fn retained_configured_root(engine: &Path) -> Result<&Path> {
+    let root = engine.ancestors().nth(3).ok_or(Error::Configuration)?;
+    if !root.is_absolute() || engine != root.join("engine/config/genesis.json") {
+        return Err(Error::Configuration);
+    }
+    Ok(root)
+}
+
 #[cfg(feature = "pndr-local-network-candidate")]
 fn local_selection_pin(
     context: cec_core::wire::Context,
@@ -225,16 +265,10 @@ impl CheckedLocalSelection {
             .ok_or(Error::Configuration)?;
         let descriptor = genesis.ledger().descriptor();
         let expected_schema = if descriptor.dpos_b10_retained_local() {
-            if !descriptor.network_admission_allowed()
-                || permit.b10_owner().is_none()
-                || permit.retained_execution_limit()
-                    != Some(cec_core::pndr_dpos_b10_a1_binding::PRIMARY_MAX_HEIGHT)
-                || permit.manifest()["run_root"].as_str()
-                    != Some(cec_core::pndr_dpos_b10_a1_binding::RUN_ROOT)
-            {
+            if !descriptor.network_admission_allowed() {
                 return Err(Error::Configuration);
             }
-            cec_core::pndr_dpos_b10_a1_binding::AUTHORIZATION_SCHEMA
+            retained_runtime_schema(permit)?
         } else if descriptor.dpos_b10_lifetime_local() {
             if !descriptor.network_admission_allowed() || permit.b10_owner().is_none() {
                 return Err(Error::Configuration);
@@ -835,16 +869,10 @@ fn check_selected_runtime_workers_with_custody(
             .filter(|_| descriptor.network_admission_allowed())
             .ok_or(Error::Configuration)?;
         let expected_schema = if descriptor.dpos_b10_retained_local() {
-            if !descriptor.network_admission_allowed()
-                || permit.b10_owner().is_none()
-                || permit.retained_execution_limit()
-                    != Some(cec_core::pndr_dpos_b10_a1_binding::PRIMARY_MAX_HEIGHT)
-                || permit.manifest()["run_root"].as_str()
-                    != Some(cec_core::pndr_dpos_b10_a1_binding::RUN_ROOT)
-            {
+            if !descriptor.network_admission_allowed() {
                 return Err(Error::Configuration);
             }
-            cec_core::pndr_dpos_b10_a1_binding::AUTHORIZATION_SCHEMA
+            retained_runtime_schema(permit)?
         } else if descriptor.dpos_b10_lifetime_local() {
             cec_core::pndr_dpos_b10_p7_binding::AUTHORIZATION_SCHEMA
         } else {
@@ -2637,7 +2665,16 @@ impl OwnerRuntimeHandle {
                     serde_json::from_slice(&raw).map_err(|_| Error::Configuration)?;
                 if manifest["schema_version"]
                     == cec_core::pndr_dpos_b10_a1_binding::AUTHORIZATION_SCHEMA
+                    || manifest["schema_version"]
+                        == cec_core::pndr_dpos_b10_a6_binding::AUTHORIZATION_SCHEMA
                 {
+                    let expected_root = if manifest["schema_version"]
+                        == cec_core::pndr_dpos_b10_a6_binding::AUTHORIZATION_SCHEMA
+                    {
+                        retained_configured_root(&config.engine_genesis.path)?
+                    } else {
+                        Path::new(cec_core::pndr_dpos_b10_a1_binding::RUN_ROOT)
+                    };
                     ApplicationGenesis::load_b10_retained_local_with_cancel(
                         &helper.path,
                         &config.engine_genesis.path,
@@ -2646,7 +2683,7 @@ impl OwnerRuntimeHandle {
                         profile.artifacts(),
                         profile.trust(),
                         &raw,
-                        Path::new(cec_core::pndr_dpos_b10_a1_binding::RUN_ROOT),
+                        expected_root,
                         Arc::new(AtomicBool::new(false)),
                         deadline,
                     )
@@ -3929,6 +3966,36 @@ mod dpos_i5_local_selection_tests {
         manifest["nodes"][1]["api_address"] = serde_json::json!("127.0.0.1:43001");
         manifest["nodes"].as_array_mut().unwrap().pop();
         assert!(local_api_endpoint(&manifest, "127.0.0.1:43000").is_err());
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    fn inactive_synthetic_runtime_uses_configured_engine_and_exact_loopback_member() {
+        let root = Path::new("/tmp/explicit-synthetic-selection");
+        assert_eq!(
+            retained_configured_root(&root.join("engine/config/genesis.json")).unwrap(),
+            root
+        );
+        for path in [
+            "relative/engine/config/genesis.json",
+            "/tmp/explicit-synthetic-selection/genesis.json",
+            "/tmp/explicit-synthetic-selection/engine/other/genesis.json",
+        ] {
+            assert!(retained_configured_root(Path::new(path)).is_err(), "{path}");
+        }
+        let mut manifest = serde_json::json!({"schema_version":cec_core::pndr_dpos_b10_a6_binding::AUTHORIZATION_SCHEMA,"nodes":[{"api_address":"127.0.0.1:44000"}]});
+        assert!(local_api_endpoint(&manifest, "127.0.0.1:44000").is_ok());
+        for address in [
+            "127.0.0.1:44001",
+            "0.0.0.0:44000",
+            "192.0.2.1:44000",
+            "localhost:44000",
+        ] {
+            assert!(local_api_endpoint(&manifest, address).is_err());
+        }
+        manifest["nodes"] = serde_json::json!([]);
+        assert!(local_api_endpoint(&manifest, "127.0.0.1:44000").is_err());
+        manifest["nodes"] = serde_json::json!([{"api_address":"127.0.0.1:44000"},{"api_address":"127.0.0.1:44000"}]);
+        assert!(local_api_endpoint(&manifest, "127.0.0.1:44000").is_err());
     }
     #[test]
     fn single_endpoint_requires_explicit_i5_manifest_shape_and_loopback() {

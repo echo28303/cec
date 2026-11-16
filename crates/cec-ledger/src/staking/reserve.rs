@@ -222,6 +222,31 @@ impl State {
         Ok(())
     }
     pub(super) fn reserve_origin(&self, pool: Id, predecessor: u64, through: u64) -> Result<Id> {
+        let prior = self.reserve_origin_prior(pool, predecessor)?;
+        let query = history_receipt::PrefixQuery::Reserve {
+            pool,
+            predecessor,
+            through,
+            prior: Self::reserve_prior_identity(&prior),
+        };
+        if let Some(identity) = self.checked_prefix(&query)? {
+            return Ok(identity);
+        }
+        let mut cursor = self.reserve_prefix_cursor(pool, predecessor, through, &prior)?;
+        while !cursor.step(retained_history::PREFIX_STEP_ROWS)? {}
+        for (generation, id) in prior {
+            cursor.tail(&generation.to_le_bytes())?;
+            cursor.tail(&id)?;
+        }
+        let identity = cursor.finish()?;
+        self.retain_checked_prefix(query, identity)?;
+        Ok(identity)
+    }
+    pub(super) fn reserve_origin_prior(
+        &self,
+        pool: Id,
+        predecessor: u64,
+    ) -> Result<Vec<(u64, Id)>> {
         let p = self.account(pool)?;
         let mut prior = Vec::new();
         for r in p
@@ -240,11 +265,20 @@ impl State {
             prior.push((c.reserve_predecessor, c.identity));
         }
         prior.sort_by_key(|(generation, _)| *generation);
+        Ok(prior)
+    }
+    pub(super) fn reserve_prefix_cursor(
+        &self,
+        pool: Id,
+        predecessor: u64,
+        through: u64,
+        prior: &[(u64, Id)],
+    ) -> Result<retained_history::PrefixCursor<'_>> {
         let tail_bytes = u64::try_from(prior.len())
             .map_err(|_| Reject::Bounds)?
             .checked_mul(40)
             .ok_or(Reject::Bounds)?;
-        let mut cursor = retained_history::PrefixCursor::new(
+        let cursor = retained_history::PrefixCursor::new(
             self.history_records(self.config.initial_height, through),
             pool,
             through,
@@ -258,12 +292,7 @@ impl State {
             ],
             tail_bytes,
         );
-        while !cursor.step(retained_history::PREFIX_STEP_ROWS)? {}
-        for (generation, id) in prior {
-            cursor.tail(&generation.to_le_bytes())?;
-            cursor.tail(&id)?;
-        }
-        cursor.finish()
+        Ok(cursor)
     }
     pub(super) fn apply_reserve_statement(&mut self, s: &Statement) -> Result<()> {
         let before = self.clone();

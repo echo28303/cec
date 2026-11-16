@@ -185,8 +185,12 @@ impl State {
                     .ok_or(Reject::Bounds)?
             }
         };
-        // E=H+2, then realization, Settle, Redeem and ordinary spend.
-        if snapshot.checked_add(6).ok_or(Reject::Bounds)? > terminal {
+        // E=H+2, then realization, Settle, Redeem and ordinary spend. A
+        // retained segment is a provisioning boundary, not a terminal economic
+        // height. Its owning block/writer gates still require authenticated
+        // successor selection and current completion/storage headroom.
+        let completion = snapshot.checked_add(6).ok_or(Reject::Bounds)?;
+        if !self.config.retained_history() && completion > terminal {
             return Err(Reject::Bounds);
         }
         Ok(())

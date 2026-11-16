@@ -7,6 +7,7 @@ mod emergency_removal;
 mod entry;
 mod evidence;
 mod hamilton_index;
+mod history_receipt;
 mod horizon;
 mod lifetime;
 mod live;
@@ -29,6 +30,7 @@ mod reserve;
 mod retained_authority;
 mod retained_blocks;
 mod retained_history;
+mod retained_mints;
 mod retained_work;
 mod retirement;
 mod rewards;
@@ -56,6 +58,7 @@ pub use evidence::{
     FinalizedEvidenceVerdict, MAX_EVIDENCE_OFFENDERS, SeriousAssessment, SeriousEventReference,
     s07_profile,
 };
+pub use history_receipt::{CheckedHistoricalRead, HISTORY_WORK_ROWS, HistoricalPreparation};
 pub use live::{
     ControlReceipt, LiveCandidate, MAX_CONTROLS, MAX_LIVE_POOLS, authority_continuity_profile,
     live_registry_profile,
@@ -397,6 +400,7 @@ pub struct State {
     // In-memory evidence for the unchanged, checked S08 reward/fee prefix.
     // Never encoded and never part of semantic State equality.
     checked_reward_history: codec::CheckedRewardHistory,
+    checked_historical_reads: history_receipt::CheckedHistoryCache,
 }
 
 /// Pool-local assets and rights. Sources, claim conflicts and activation are global.
@@ -872,6 +876,7 @@ impl State {
             transient_entry_units: BTreeMap::new(),
             operational_extension: None,
             checked_reward_history: codec::CheckedRewardHistory::default(),
+            checked_historical_reads: history_receipt::CheckedHistoryCache::default(),
         };
         if config.pr01_h() {
             state.monetary = Some(state.initial_monetary_book()?);

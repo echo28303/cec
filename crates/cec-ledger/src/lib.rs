@@ -1979,6 +1979,30 @@ impl Ledger {
             self.evidence_verifier.as_deref(),
         )
     }
+    /// Prepare against this immutable ledger while the owning writer schedules
+    /// bounded exact-history steps outside its mutable signing/store lock.
+    pub fn prepare_with_native_context_with_history_scheduler<F>(
+        &self,
+        crypto: &NativeCrypto,
+        block: BlockContext,
+        entries: &[Vec<u8>],
+        native: &NativeBlockInput,
+        scheduler: F,
+    ) -> Result<PreparedCheckpoint>
+    where
+        F: for<'s> FnMut(
+            staking::HistoricalPreparation<'s>,
+        ) -> Result<staking::CheckedHistoricalRead>,
+    {
+        self.prepare_with_native_verifier_and_history(
+            crypto,
+            block,
+            entries,
+            native,
+            self.evidence_verifier.as_deref(),
+            scheduler,
+        )
+    }
     /// Authenticate one retained Stage using explicit signed history. The
     /// ordinary native callback continues to use the original live RPC source.
     pub fn prepare_replay_with_native_context(
@@ -2000,6 +2024,37 @@ impl Ledger {
         native: &NativeBlockInput,
         verifier: Option<&evidence_verifier::EvidenceVerifier>,
     ) -> Result<PreparedCheckpoint> {
+        self.prepare_with_native_verifier_and_history(
+            crypto,
+            block,
+            entries,
+            native,
+            verifier,
+            |mut preparation| {
+                while !preparation
+                    .step(staking::HISTORY_WORK_ROWS)
+                    .map_err(LedgerError::Staking)?
+                {
+                    std::thread::yield_now();
+                }
+                preparation.finish().map_err(LedgerError::Staking)
+            },
+        )
+    }
+    fn prepare_with_native_verifier_and_history<F>(
+        &self,
+        crypto: &NativeCrypto,
+        block: BlockContext,
+        entries: &[Vec<u8>],
+        native: &NativeBlockInput,
+        verifier: Option<&evidence_verifier::EvidenceVerifier>,
+        scheduler: F,
+    ) -> Result<PreparedCheckpoint>
+    where
+        F: for<'s> FnMut(
+            staking::HistoricalPreparation<'s>,
+        ) -> Result<staking::CheckedHistoricalRead>,
+    {
         let checked = verify_native_evidence(
             self.descriptor(),
             verifier,
@@ -2014,6 +2069,7 @@ impl Ledger {
             .with_block_context(block)
             .with_native_context(native)
             .with_checked_evidence(checked)
+            .with_history_scheduler(scheduler)
             .evaluate(crypto, block.height, entries)?;
         self.materialize_checkpoint(entries.to_vec(), evaluation)
     }

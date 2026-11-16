@@ -4645,7 +4645,38 @@ impl DurableWriter {
         }
         let prepared = match native_input {
             Some(input) => {
-                snapshot.prepare_with_native_context(&self.crypto, context, entries, input)?
+                let source = snapshot.state_hash();
+                snapshot.prepare_with_native_context_with_history_scheduler(
+                    &self.crypto,
+                    context,
+                    entries,
+                    input,
+                    |mut preparation| {
+                        loop {
+                            // The snapshot and cursor remain immutable. This
+                            // brief lock checks live ownership only; no history
+                            // read/hash step runs while WriterGuard is held.
+                            {
+                                let current = self
+                                    .lock()
+                                    .map_err(|_| cec_ledger::LedgerError::PublicStateCorrupt)?;
+                                if current.state.ledger.state_hash() != source {
+                                    return Err(cec_ledger::LedgerError::Height);
+                                }
+                            }
+                            if preparation
+                                .step(cec_ledger::staking::HISTORY_WORK_ROWS)
+                                .map_err(cec_ledger::LedgerError::Staking)?
+                            {
+                                break;
+                            }
+                            std::thread::yield_now();
+                        }
+                        preparation
+                            .finish()
+                            .map_err(cec_ledger::LedgerError::Staking)
+                    },
+                )?
             }
             None => snapshot.prepare_with_context(&self.crypto, context, entries)?,
         };

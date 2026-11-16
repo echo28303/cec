@@ -3264,3 +3264,10 @@ fn a1_retained_state_roundtrip_and_publication_refusal() {
     drop(state);
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[path = "history_receipt_tests.rs"]
+mod history_receipt_tests;
+
+#[cfg(feature = "local-fault-tests")]
+#[path = "retained_family_tests.rs"]
+mod retained_family_tests;

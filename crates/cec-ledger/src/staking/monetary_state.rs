@@ -1138,7 +1138,19 @@ impl State {
                             return Err(Reject::Context);
                         }
                         if !matches!(request.mode, scheduler::RequestMode::Reserve { .. }) {
-                            self.economic_prepare_origins(book, &request.pending)?;
+                            // NO_EXCESS has no withdrawn economic portion. Its
+                            // internal zero pending placeholder has no exposure;
+                            // the authenticated original still owns every origin
+                            // and must be checked/prepared for the return duty.
+                            let source = match &request.mode {
+                                scheduler::RequestMode::Target(target)
+                                    if target.withdrawn_units == Units::ZERO =>
+                                {
+                                    &target.original
+                                }
+                                _ => &request.pending,
+                            };
+                            self.economic_prepare_origins(book, source)?;
                         }
                     } else if count == 0 {
                         return Err(Reject::Context);
@@ -1915,21 +1927,18 @@ impl State {
         }
         let mut any = false;
         let mut total = Shares::ZERO;
-        for row in self.history_records(credit.from_height, credit.through_height) {
-            let (height, block) = row?;
-            let minted = block
-                .allocations
-                .get(&m.pool)
-                .map_or(Units::ZERO, |a| a.minted);
-            if minted == Units::ZERO {
-                continue;
-            }
+        let mut visit_mint = |height: u64, minted: Units, block: Id| -> Result<()> {
             // Refuse an optional fractional split when it is proposed, never
             // at mandatory realization of an already accepted whole claim.
             let shares = Shares::from(minted)
                 .exact_split(exposure.basis, credit.metadata.units)?
                 .units()?;
-            let origin = self.commission_origin(m.pool, height)?;
+            // This is the same exact origin domain as commission_origin;
+            // the checked sparse row already owns the containing block bytes.
+            let origin = digest(
+                b"CEC/DPoS/commission-economic-origin/v1",
+                &[&self.binding, &m.pool, &height.to_le_bytes(), &block],
+            );
             visitor(EconomicPortion {
                 origin,
                 domain: origin,
@@ -1937,6 +1946,52 @@ impl State {
             })?;
             any = true;
             total = total.checked_add(shares)?;
+            Ok(())
+        };
+        let mut sparse = false;
+        if let Some(history) = &self.retained_blocks {
+            if history
+                .mint_count(m.pool, credit.from_height, credit.through_height)?
+                .is_some()
+            {
+                sparse = true;
+                let mut after = None;
+                loop {
+                    let rows = history
+                        .mint_page(
+                            m.pool,
+                            credit.from_height,
+                            credit.through_height,
+                            after,
+                            retained_blocks::HISTORY_PAGE_ROWS,
+                        )?
+                        .ok_or(Reject::State)?;
+                    if rows.is_empty() {
+                        break;
+                    }
+                    after = rows.last().map(|row| row.height);
+                    for row in rows {
+                        visit_mint(row.height, row.minted, row.block)?;
+                    }
+                    if after == Some(credit.through_height) {
+                        break;
+                    }
+                }
+            }
+        }
+        if !sparse {
+            // Cold independently decoded sources build their sparse index in
+            // this existing source traversal, never a second preparatory scan.
+            for row in self.history_records(credit.from_height, credit.through_height) {
+                let (height, block) = row?;
+                let minted = block
+                    .allocations
+                    .get(&m.pool)
+                    .map_or(Units::ZERO, |a| a.minted);
+                if minted != Units::ZERO {
+                    visit_mint(height, minted, block.block)?;
+                }
+            }
         }
         if total != exposure.basis || !any {
             return Err(Reject::State);

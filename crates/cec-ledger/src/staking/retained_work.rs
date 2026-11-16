@@ -104,6 +104,14 @@ pub(super) const RECORD_BRANCH: Charge = Charge {
     new_bytes: 8 * MIB,
     rows: 1,
 };
+// One additional sparse commission-history point publication per positive
+// minted origin. Includes the record and worst-case COW path/alias work.
+pub(super) const MINT_INDEX_ROW: Charge = Charge {
+    reads: 136,
+    writes: 68,
+    new_bytes: 2 * MIB,
+    rows: 1,
+};
 // One authenticated history append, current manifest/root and summary update.
 // These are finite upper allowances, never claims of actual retained bytes.
 const HISTORY_ROW: Charge = Charge {
@@ -172,7 +180,8 @@ impl WorkPlan {
             .checked_add(population_per_origin)?
             .checked_mul(starts)?
             .checked_add(RECORD_BRANCH.checked_mul(descendants)?)?
-            .checked_add(HISTORY_ROW.checked_mul(rows)?)?;
+            .checked_add(HISTORY_ROW.checked_mul(rows)?)?
+            .checked_add(MINT_INDEX_ROW.checked_mul(automatic_origins)?)?;
         Ok(Self {
             committed_cut,
             phase,

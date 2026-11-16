@@ -1549,6 +1549,25 @@ impl MonetaryBook {
     pub(super) fn begin_retained_candidate(&mut self) {
         self.candidate_work = CandidateWork::default();
     }
+    pub(super) fn charge_retained_history_index(
+        &mut self,
+        charge: retained_work::Charge,
+    ) -> Result<()> {
+        let work = &self.candidate_work.0;
+        let next = Work {
+            reads: work.reads.checked_sub(charge.reads).ok_or(Reject::Bounds)?,
+            writes: work
+                .writes
+                .checked_sub(charge.writes)
+                .ok_or(Reject::Bounds)?,
+            new_bytes: work
+                .new_bytes
+                .checked_sub(charge.new_bytes)
+                .ok_or(Reject::Bounds)?,
+        };
+        self.candidate_work.0 = next;
+        Ok(())
+    }
     pub(super) fn sync_retained(&mut self) -> Result<()> {
         if let Some(retained) = self.retained.as_mut() {
             retained.sync(&self.origins, &self.branches, &mut self.candidate_work.0)?;

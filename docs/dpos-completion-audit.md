@@ -1,5 +1,11 @@
 # DPoS completion audit A01
 
+**2026-11-16 A6 in progress:** [current retained backend work](dpos-b10-backend-finish.md)
+records the new Target horizon/no-excess repairs, exact checked historical reads,
+sparse monetary index and inactive configured-root integration. Focused component
+checks pass; the new native case and broader growing-retention engineering remain
+unfinished. This does not decrement the remaining B10 or T01–T04 outcomes.
+
 **Current initial synthetic-testnet applicability:** see the
 [B09-P2 Choice 1 override](#2026-11-14-utc--current-scope-override-b09-p2-choice-1)
 and [active observation contract](dpos-b09-observation-only.md). It supersedes the

@@ -119,20 +119,22 @@ enum ObserverProfile {
     SwapsS07,
 }
 
+/// Resolve public DATA storage from the independently configured canonical
+/// engine file. This path calculation grants no admission: the retained loader
+/// must authenticate the complete permit before returning a usable genesis.
 fn retained_staking_directory(engine_genesis: &Path) -> Result<std::path::PathBuf, BootstrapError> {
-    for root in [
-        cec_core::pndr_dpos_b10_a1_binding::RUN_ROOT,
-        cec_core::pndr_dpos_b10_a2_binding::RUN_ROOT,
-        cec_core::pndr_dpos_b10_a3_binding::RUN_ROOT,
-        cec_core::pndr_dpos_b10_a4_binding::RUN_ROOT,
-        cec_core::pndr_dpos_b10_a5_binding::RUN_ROOT,
-    ] {
-        let root = Path::new(root);
-        if engine_genesis == root.join("engine/config/genesis.json") {
-            return Ok(root.join("public/staking"));
-        }
+    let root = engine_genesis
+        .ancestors()
+        .nth(3)
+        .ok_or(BootstrapError::Contract)?;
+    if !root.is_absolute()
+        || engine_genesis != root.join("engine/config/genesis.json")
+        || root.canonicalize().ok().as_deref() != Some(root)
+        || engine_genesis.canonicalize().ok().as_deref() != Some(engine_genesis)
+    {
+        return Err(BootstrapError::Contract);
     }
-    Err(BootstrapError::Contract)
+    Ok(root.join("public/staking"))
 }
 
 fn native_validators(request: &RequestInitChain) -> Result<BTreeMap<Id, i64>, BootstrapError> {
@@ -943,24 +945,22 @@ impl ApplicationGenesis {
         cancel: Arc<AtomicBool>,
         deadline: Instant,
     ) -> Result<Self, BootstrapError> {
-        if ![
-            cec_core::pndr_dpos_b10_a1_binding::RUN_ROOT,
-            cec_core::pndr_dpos_b10_a2_binding::RUN_ROOT,
-            cec_core::pndr_dpos_b10_a3_binding::RUN_ROOT,
-            cec_core::pndr_dpos_b10_a4_binding::RUN_ROOT,
-            cec_core::pndr_dpos_b10_a5_binding::RUN_ROOT,
-        ]
-        .iter()
-        .any(|root| expected_root == Path::new(root))
-        {
-            return Err(BootstrapError::Contract);
-        }
         let selected_genesis = expected_root.join("engine/config/genesis.json");
         if !expected_root.is_absolute()
             || expected_root.canonicalize().ok().as_deref() != Some(expected_root)
             || engine_genesis != selected_genesis
             || engine_genesis.canonicalize().ok().as_deref() != Some(engine_genesis)
         {
+            return Err(BootstrapError::Contract);
+        }
+        // Early crossed-root refusal is not authorization. The full owning
+        // verifier below binds schema/capability, every context/genesis pin,
+        // actors, loopback endpoints and finite execution limits. It also keeps
+        // historical schemas confined to their original exact root allowlist.
+        let manifest =
+            cec_core::cj::parse(authorization, cec_ledger::descriptor::MAX_DESCRIPTOR_BYTES)
+                .map_err(|_| BootstrapError::Contract)?;
+        if manifest["run_root"].as_str() != expected_root.to_str() {
             return Err(BootstrapError::Contract);
         }
         let mut genesis = Self::load_nam_with_observer(
@@ -3275,23 +3275,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a2_retained_loader_uses_only_the_selected_roots_public_storage() {
-        for root in [
-            cec_core::pndr_dpos_b10_a1_binding::RUN_ROOT,
-            cec_core::pndr_dpos_b10_a2_binding::RUN_ROOT,
-            cec_core::pndr_dpos_b10_a3_binding::RUN_ROOT,
-            cec_core::pndr_dpos_b10_a4_binding::RUN_ROOT,
-            cec_core::pndr_dpos_b10_a5_binding::RUN_ROOT,
-        ] {
-            let root = Path::new(root);
-            assert_eq!(
-                retained_staking_directory(&root.join("engine/config/genesis.json")).unwrap(),
-                root.join("public/staking")
-            );
-        }
-        assert!(
-            retained_staking_directory(Path::new("/tmp/other/engine/config/genesis.json")).is_err()
+    fn retained_storage_uses_canonical_configured_engine_without_granting_authority() {
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        let root = parent.join(format!(
+            "cec-retained-loader-data-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("engine/config")).unwrap();
+        let engine = root.join("engine/config/genesis.json");
+        std::fs::write(&engine, b"public DATA path fixture only").unwrap();
+        assert_eq!(
+            retained_staking_directory(&engine).unwrap(),
+            root.join("public/staking")
         );
+        assert!(retained_staking_directory(&root.join("elsewhere/genesis.json")).is_err());
+        assert!(
+            retained_staking_directory(Path::new("relative/engine/config/genesis.json")).is_err()
+        );
+        let alias = root.join("engine/config/alias.json");
+        std::os::unix::fs::symlink(&engine, &alias).unwrap();
+        assert!(retained_staking_directory(&alias).is_err());
+        // Only disposable DATA created in this test is removed; no signer or
+        // retained historical primary is opened by path-resolution evidence.
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

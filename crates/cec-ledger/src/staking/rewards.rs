@@ -15,7 +15,9 @@ pub fn commission_core_profile() -> Id {
                 &cec_nam::dpos::Artifacts::profile(),
                 include_bytes!("rewards.rs"),
                 include_bytes!("retained_history.rs"),
+                include_bytes!("history_receipt.rs"),
                 include_bytes!("retained_blocks.rs"),
+                include_bytes!("retained_mints.rs"),
                 include_bytes!("mod.rs"),
                 include_bytes!("registry.rs"),
                 include_bytes!("scheduler.rs"),
@@ -285,7 +287,7 @@ impl State {
     pub fn commission_credits(&self, pool: Id) -> Result<&BTreeMap<Id, CommissionCredit>> {
         Ok(&self.account(pool)?.commission.credits)
     }
-    fn completed_height(&self) -> u64 {
+    pub(super) fn completed_height(&self) -> u64 {
         self.height - u64::from(self.in_progress.is_some())
     }
     pub fn commission_credit(&self, pool: Id, kind: CommissionKind) -> Result<CommissionCredit> {
@@ -316,6 +318,20 @@ impl State {
         if through == self.config.initial_height - 1 {
             return Ok(Shares::ZERO);
         }
+        if let Some(sum) = self.checked_minted_prefix(pool, through)? {
+            return Ok(sum);
+        }
+        if let Some(history) = &self.retained_blocks {
+            if let Some(sum) = history.minted_through(pool, through)? {
+                for (height, record) in self.blocks.range(..=through) {
+                    if history.get(*height)?.as_ref() != Some(record) {
+                        return Err(Reject::State);
+                    }
+                }
+                self.retain_checked_minted(pool, through, sum)?;
+                return Ok(sum);
+            }
+        }
         let mut expected = self.config.initial_height;
         let mut sum = Shares::ZERO;
         for row in self.history_records(self.config.initial_height, through) {
@@ -334,6 +350,7 @@ impl State {
         if expected != through.checked_add(1).ok_or(Reject::Bounds)? {
             return Err(Reject::Context);
         }
+        self.retain_checked_minted(pool, through, sum)?;
         Ok(sum)
     }
     fn credit_at(
@@ -437,7 +454,43 @@ impl State {
         if from > through {
             return Err(Reject::Context);
         }
-        let mut cursor = retained_history::PrefixCursor::new(
+        let query = Self::credit_query(
+            pool,
+            kind,
+            from,
+            through,
+            units,
+            after_reward,
+            reserve_predecessor,
+        );
+        if let Some(identity) = self.checked_prefix(&query)? {
+            return Ok(identity);
+        }
+        let mut cursor = self.credit_prefix_cursor(
+            pool,
+            kind,
+            from,
+            through,
+            units,
+            after_reward,
+            reserve_predecessor,
+        );
+        while !cursor.step(retained_history::PREFIX_STEP_ROWS)? {}
+        let identity = cursor.finish()?;
+        self.retain_checked_prefix(query, identity)?;
+        Ok(identity)
+    }
+    pub(super) fn credit_prefix_cursor(
+        &self,
+        pool: Id,
+        kind: CommissionKind,
+        from: u64,
+        through: u64,
+        units: Shares,
+        after_reward: bool,
+        reserve_predecessor: u64,
+    ) -> retained_history::PrefixCursor<'_> {
+        let cursor = retained_history::PrefixCursor::new(
             self.history_records(self.config.initial_height, through),
             pool,
             through,
@@ -458,8 +511,7 @@ impl State {
             ],
             0,
         );
-        while !cursor.step(retained_history::PREFIX_STEP_ROWS)? {}
-        cursor.finish()
+        cursor
     }
     pub(super) fn statement_credit(
         &self,

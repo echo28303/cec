@@ -1114,11 +1114,24 @@ impl State {
             fee_atoms,
         };
         if next.config.retained_history() {
+            let previous_history_scope = next.history_append_scope()?;
             let record = next.blocks.get(&height).ok_or(Reject::State)?.clone();
+            let indexed = record
+                .allocations
+                .values()
+                .filter(|a| a.minted != Units::ZERO)
+                .count();
+            next.monetary
+                .as_mut()
+                .ok_or(Reject::State)?
+                .charge_retained_history_index(
+                    retained_work::MINT_INDEX_ROW.checked_mul(indexed as u64)?,
+                )?;
             next.retained_blocks
                 .as_mut()
                 .ok_or(Reject::State)?
                 .put(height, &record)?;
+            next.advance_checked_history_append(previous_history_scope)?;
             next.blocks.retain(|h, _| *h == height);
         }
         next.inherit_checked_reward_history(self)?;
