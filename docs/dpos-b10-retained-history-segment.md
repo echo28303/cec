@@ -1,14 +1,15 @@
 # B10-P7-A1 retained-history segment — resumed implementation
 
 2026-11-16 UTC. **Path A APPROVED; A1 IN_PROGRESS, not PASS.** The same selected
-original is stopped at signed-offline H24. Its pre-boundary duty completed once
-at H21, and the exact historical Shares claim materialized at H23 with ordinary
-owner confirmation through H24. Request through native payout remains pending.
+original is stopped at signed-offline H34. Its pre-boundary duty completed once
+at H21. The historical Shares claim materialized at H23, its original Request
+committed H25 with actual E27, Realize H29, Close H31 and Redeem H33. The normal
+owner confirmed its ordinary native output through signed H34. Final accounting,
+independent current trust, public replay and final reopens remain pending.
 The owner subsequently authorized five more deadline resets and five more
-attempts. Three of seven resets and five of fifteen additional attempts are
-consumed before the latest correction; attempt six then completed native
-restoration and retained a proved Request before Reserve refused it. All owned
-actors are stopped pending exact Request reuse under the remaining authority. The selected
+attempts. Four of seven resets and seven of fifteen additional attempts are
+consumed. All owned actors are stopped pending final auditing under the remaining
+authority. The selected
 end state remains one retained segment through an unpinned dormant commission
 right, its real native payout, interrupted durable selection/same-custody reopen,
 and unchanged completion of this primary's original partial duty. This page does
@@ -55,6 +56,25 @@ The continuation authenticates the two saved plans and reuses the exact Request
 candidate through normal certification and confirmation, without preparing or
 proving it again. The failed first Reserve must have left no private Request
 duty at any of the four writers. The bounded review found no material defect.
+
+Attempt seven reused that exact proved Request without a second preparation or
+proof. Normal Reserve/Publish and native application completed its remaining
+lineage once at H25/29/31/33, with all four committed states agreeing. Owner
+confirmation through H34 verified the ordinary note's opening, commitment,
+asset, amount, nullifier and position. The later accounting assertion wrongly
+used `Ledger::fees()` as lifetime volume; this is the unallocated holding and
+is correctly zero after normal native funding. The collector now sums verified
+committed fees, checks the one atom at H21 and zero in the five claim operations,
+and reconciles staking funding, per-block funding records, issuance and holdings.
+
+The final mode reopens the five already-confirmed saved owner plans, verifies
+their exact candidates, lineage and spent claim inputs, and audits the existing
+payout. It prepares/proves/submits no financial operation. H31's handover to
+effective32 imported Close H31; Redeem H33 remains known only to its three
+certifiers, so the exact H34 private counts are `[6, 6, 6, 5]`. Only a signed H35
+trust anchor remains to be created, followed by current component trust/refusal,
+independent H0-to-H34 replay and all-four same-custody reopen. Permit01–03,
+failed assertions and all original money remain retained unchanged.
 
 ## Actual adopted decision and authority
 

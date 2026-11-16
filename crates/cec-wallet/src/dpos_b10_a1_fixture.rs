@@ -222,6 +222,26 @@ async fn run_materialized_commission_tail(
     assert_eq!(redeem.action, Action::Redeem);
     assert!(redeem.payout_atoms > 0);
     assert_eq!(confirmed["payout_atoms"], redeem.payout_atoms);
+    audit_commission_payout(
+        h,
+        owner,
+        &redeem,
+        &bytes,
+        realize_height,
+        age_offset,
+        deadline,
+    );
+}
+
+fn audit_commission_payout(
+    h: &mut A1History,
+    owner: &mut CurrentWallet,
+    redeem: &cec_nam::dpos::Statement,
+    bytes: &[u8],
+    realize_height: u64,
+    age_offset: u64,
+    deadline: Instant,
+) {
     let candidate = Candidate::decode(&bytes).unwrap();
     let tx = candidate.identity().unwrap();
     let notes = owner.wallet.store.nam_notes(None, 128).unwrap();
@@ -248,7 +268,51 @@ async fn run_materialized_commission_tail(
     let initial = h.inner.genesis.ledger();
     let subsidy =
         final_state.registry().native().future_issued - initial.registry().native().future_issued;
-    let fees = final_state.fees() - initial.fees();
+    // fees() is the current unallocated holding. Native finalization funds
+    // that holding into staking in the same block; it is not lifetime volume.
+    let fees = final_state
+        .committed_payments()
+        .iter()
+        .skip(initial.committed_payments().len())
+        .try_fold(0u128, |sum, committed| {
+            sum.checked_add(u128::from(committed.payment().fee()))
+        })
+        .unwrap();
+    for committed in final_state
+        .committed_payments()
+        .iter()
+        .skip(initial.committed_payments().len())
+    {
+        let expected_fee = if committed.height() == 21 { 1 } else { 0 };
+        assert_eq!(committed.payment().fee(), expected_fee);
+    }
+    let funded_fees = final_state
+        .staking()
+        .unwrap()
+        .funded_fee_atoms()
+        .checked_sub(initial.staking().unwrap().funded_fee_atoms())
+        .unwrap();
+    assert_eq!(fees, funded_fees.checked_add(final_state.fees()).unwrap());
+    assert_eq!(initial.fees(), 0);
+    assert_eq!(final_state.fees(), 0);
+    let mut native_fee_volume = 0u128;
+    let mut native_subsidy_volume = 0u128;
+    for height in initial.height() + 1..=final_state.height() {
+        let funding = final_state
+            .staking()
+            .unwrap()
+            .funding_record(height)
+            .unwrap();
+        assert_eq!(funding.fee_atoms, if height == 21 { 1 } else { 0 });
+        native_fee_volume = native_fee_volume
+            .checked_add(u128::from(funding.fee_atoms))
+            .unwrap();
+        native_subsidy_volume = native_subsidy_volume
+            .checked_add(u128::from(funding.reward_atoms))
+            .unwrap();
+    }
+    assert_eq!(native_fee_volume, fees);
+    assert_eq!(native_subsidy_volume, subsidy);
     assert!(final_state.registry().tokens() == initial.registry().tokens());
     assert_eq!(
         final_state.registry().native().genesis_issued,

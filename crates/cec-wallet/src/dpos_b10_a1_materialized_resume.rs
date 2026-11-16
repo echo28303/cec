@@ -5,6 +5,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(super) async fn run() {
     let started = Instant::now();
+    let finalize_payout = match std::env::var("CEC_B10_A1_FINALIZE_PAYOUT").as_deref() {
+        Err(std::env::VarError::NotPresent) => false,
+        Ok("1") => true,
+        _ => panic!("unsupported A1 payout audit selection"),
+    };
+    let height = if finalize_payout { 34 } else { 24 };
+    let expected_counts = if finalize_payout {
+        [6, 6, 6, 5]
+    } else {
+        [2, 2, 2, 1]
+    };
     let root = PathBuf::from(std::env::var_os("CEC_B10_A1_AREA").unwrap());
     assert_eq!(root, Path::new(a1::RUN_ROOT));
     assert_eq!(root.canonicalize().unwrap(), root);
@@ -38,9 +49,9 @@ pub(super) async fn run() {
         "cec-dpos-b10-a1-exact-prefix-continuation-v1"
     );
     assert_eq!(permit["run_root"], a1::RUN_ROOT);
-    assert_eq!(permit["height"], 24);
-    assert_eq!(permit["known_originals"], 2);
-    assert_eq!(permit["known_originals_per_writer"], json!([2, 2, 2, 1]));
+    assert_eq!(permit["height"], height);
+    assert_eq!(permit["known_originals"], expected_counts[0]);
+    assert_eq!(permit["known_originals_per_writer"], json!(expected_counts));
     assert_eq!(permit["local_profile_hex"], hex::encode(a1::profile()));
     let source: [u8; 20] =
         hex::decode(std::env::var("CEC_B10_A1_CONTINUATION_SOURCE_COMMIT").unwrap())
@@ -183,14 +194,14 @@ pub(super) async fn run() {
         })
         .collect::<Vec<_>>();
     let state = writers[0].snapshot().unwrap();
-    assert_eq!(state.height(), 24);
+    assert_eq!(state.height(), height);
     assert_eq!(hex::encode(state.state_hash()), permit["state_hash_hex"]);
-    assert_eq!(state.applied().len(), 2);
+    assert_eq!(state.applied().len(), if finalize_payout { 6 } else { 2 });
     assert_eq!(state.applied().get(&target).unwrap().0, 21);
     for (i, writer) in writers.iter().enumerate() {
         assert_eq!(writer.snapshot().unwrap().state_hash(), state.state_hash());
         let status = writer.financial_handover_status().unwrap();
-        let expected_known = if i < 3 { 2 } else { 1 };
+        let expected_known = expected_counts[i];
         assert!(
             status.ready,
             "writer {i} is not financially ready: {status:?}"
@@ -198,6 +209,12 @@ pub(super) async fn run() {
         assert_eq!(
             status.lifetime_known_originals, expected_known,
             "writer {i}"
+        );
+        assert!(
+            writer
+                .financial_candidate_status(target)
+                .unwrap()
+                .payment_known
         );
     }
     // The A1 fixture retained the original opening in this protected intent,
@@ -240,6 +257,11 @@ pub(super) async fn run() {
     };
     let mut caller =
         caller::Caller::open(&root.join("owner"), &genesis, workers(&root), 1_800_000_000);
+    if finalize_payout {
+        audit_saved_payout(&mut h, caller, api.local_addr().unwrap());
+        finish_trace(&mut h, target, height, started);
+        return;
+    }
     let plans = caller.wallet.store.dpos_plans().unwrap();
     assert_eq!(
         plans.len(),
@@ -380,6 +402,10 @@ pub(super) async fn run() {
         lifetime_work_deadline(),
     )
     .await;
+    finish_trace(&mut h, target, height, started);
+}
+
+fn finish_trace(h: &mut A1History, target: [u8; 32], resumed_from: u64, started: Instant) {
     let final_state = h.inner.writers[0].snapshot().unwrap();
     for i in 0..4 {
         h.inner.reopen(i);
@@ -390,7 +416,126 @@ pub(super) async fn run() {
     }
     h.inner.driver.finish();
     retain_json(
-        &root.join("RESULT.json"),
-        &json!({"status":"A1_FINANCIAL_TRACE_COMPLETED_REQUIRES_JOINED_AUDIT","F":final_state.height(),"target":hex::encode(target),"original_deadline":11,"target_settlement":21,"component_time_only":true,"resumed_from":24,"seconds":started.elapsed().as_secs_f64()}),
+        &h.inner.root.join("RESULT.json"),
+        &json!({"status":"A1_FINANCIAL_TRACE_COMPLETED_REQUIRES_JOINED_AUDIT","F":final_state.height(),"target":hex::encode(target),"original_deadline":11,"target_settlement":21,"component_time_only":true,"resumed_from":resumed_from,"seconds":started.elapsed().as_secs_f64()}),
+    );
+}
+
+fn audit_saved_payout(h: &mut A1History, mut caller: caller::Caller, api_address: SocketAddr) {
+    use cec_nam::dpos::Action;
+    let state = h.inner.writers[0].snapshot().unwrap();
+    let plans = caller.wallet.store.dpos_plans().unwrap();
+    assert_eq!(plans.len(), 5, "exact completed owner lineage only");
+    let mut previous: Option<cec_nam::dpos::Statement> = None;
+    let mut payout = None;
+    for (action, inclusion) in [
+        (Action::Adopt, 23),
+        (Action::RequestExit, 25),
+        (Action::RealizeExit, 29),
+        (Action::Settle, 31),
+        (Action::Redeem, 33),
+    ] {
+        let matching = plans
+            .iter()
+            .filter(|plan| plan.public().unwrap().action == action)
+            .collect::<Vec<_>>();
+        assert_eq!(matching.len(), 1);
+        let plan = matching[0];
+        let statement = plan.public().unwrap();
+        assert_eq!(
+            caller
+                .wallet
+                .store
+                .dpos_status(&plan.id)
+                .unwrap()
+                .confirmed
+                .unwrap()
+                .0,
+            inclusion
+        );
+        let row = caller
+            .wallet
+            .store
+            .dpos_candidate(&plan.id)
+            .unwrap()
+            .unwrap();
+        let bytes = cec_api::decode(&row.bytes, cec_nam::operation::MAX_CANDIDATE).unwrap();
+        assert!(
+            bytes
+                == private_file(
+                    &h.inner
+                        .root
+                        .join(format!("requests/{}.candidate", hex::encode(plan.id))),
+                    cec_nam::operation::MAX_CANDIDATE
+                )
+        );
+        let candidate = Candidate::decode(&bytes).unwrap();
+        let tx = candidate.identity().unwrap();
+        assert_eq!(state.applied().get(&tx).unwrap().0, inclusion);
+        let Kind::DposClaim { statement: encoded } = &candidate.body.kind else {
+            panic!("exact claim lineage");
+        };
+        assert!(statement.encode().unwrap() == *encoded);
+        for (index, writer) in h.inner.writers.iter().enumerate() {
+            // The H31 handover to effective32 imported Close H31 as well.
+            // Redeem H33 was certified by the first three writers only.
+            assert_eq!(
+                writer.financial_candidate_status(tx).unwrap().payment_known,
+                index < 3 || inclusion <= 31
+            );
+        }
+        if let Some(parent) = &previous {
+            assert!(
+                statement.inputs
+                    == parent
+                        .outputs
+                        .iter()
+                        .map(|(_, metadata)| metadata.clone())
+                        .collect::<Vec<_>>()
+            );
+            for nullifier in &statement.nullifiers {
+                assert!(state.staking().unwrap().claim_spent(nullifier.bytes()));
+            }
+        } else {
+            assert_eq!(statement.commission_selection.unwrap().through_height, 21);
+            assert!(statement.inputs.is_empty());
+        }
+        if action == Action::Redeem {
+            payout = Some((statement.clone(), bytes));
+        }
+        previous = Some(statement);
+    }
+    let mut owner = CurrentWallet {
+        wallet: caller.wallet,
+        view: caller.view,
+        config: crate::cli::Config {
+            wallet_dir: h.inner.root.join("owner/wallet"),
+            api_address,
+            native_observer: h.inner.helper.clone(),
+            engine_genesis_file: h.inner.engine.clone(),
+            history_cache: h.inner.root.join("public/blocks"),
+            public_pages_v2: Some(h.inner.root.join("owner/public-pages")),
+        },
+        genesis: h.inner.genesis.clone(),
+    };
+    owner
+        .advance_to_until(&NativeCrypto::new(), 33, None, lifetime_work_deadline())
+        .unwrap();
+    let aged: Value = serde_json::from_slice(&private_file(
+        &h.inner.root.join("effective-and-component-aging.json"),
+        8192,
+    ))
+    .unwrap();
+    assert_eq!(aged["E"], 27);
+    assert_eq!(aged["first_aged_height"], 29);
+    let (redeem, bytes) = payout.unwrap();
+    audit_commission_payout(
+        h,
+        &mut owner,
+        &redeem,
+        &bytes,
+        29,
+        aged["age_offset"].as_u64().unwrap(),
+        lifetime_work_deadline(),
     );
 }
