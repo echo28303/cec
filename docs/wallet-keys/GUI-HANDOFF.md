@@ -432,7 +432,8 @@ operational owner is already selected. Missing/uninitialized, restored/shared an
 viewing-only receiving routes refuse rather than manufacture enrollment.
 
 `NativeNetwork::open_read_only` keeps a fixed host-selected context in RAM without
-creating saved network state; persistence/drafts/follows/route operations refuse.
+creating saved network state. Existing/partial saved state refuses, later
+initialization revokes the fixed view, and persistence/drafts/follows/routes refuse.
 Both modes use the existing native account/current/session publication checks.
 Retain opaque `ReceivingDetails` in native RAM; `publish` rechecks these bindings,
 selection revision and original source identities under its setup lease. Do not

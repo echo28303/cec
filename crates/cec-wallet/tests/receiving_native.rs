@@ -131,7 +131,21 @@ fn normal_receiving_refuses_uninitialized_owner_and_reauthenticates_cold() {
     assert_eq!(receipt.command.request_id, [3; 32]);
     let owner = setup.public_owner(&custody).unwrap();
     put(&root.join("expected-owner"), &owner);
+    let mut fixed = NativeNetwork::open_read_only(&custody, configuration()).unwrap();
+    drop(custody);
+    let (fixed_wallet, fixed_session) = NativeWallet::begin_open(&directory, VAULT)
+        .unwrap()
+        .open_methods(credential())
+        .unwrap();
+    fixed.attach_native(&fixed_wallet, &fixed_session).unwrap();
+    let fixed_token = fixed.token().unwrap();
+    fixed.publish(&fixed_token, || ()).unwrap();
+    let mut custody = ProtectedSetup::open(&directory, VAULT, credential()).unwrap();
     let mut network = NativeNetwork::open(&mut custody, credential(), configuration()).unwrap();
+    assert!(fixed.publish(&fixed_token, || ()).is_err());
+    assert!(NativeNetwork::open_read_only(&custody, configuration()).is_err());
+    drop(fixed);
+    fixed_wallet.close().unwrap();
     // Opening the network advances CURRENT; authenticate setup again.
     setup.acquire_custody(&mut custody, credential()).unwrap();
     assert_eq!(setup.public_owner(&custody).unwrap(), owner);

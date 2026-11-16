@@ -684,7 +684,8 @@ financial capability and loads no monetary proof/genesis artifacts. The existing
 `acquire_receiving` also reads an already selected operational owner.
 
 Use `NativeNetwork::open_read_only` for a fixed host-selected context without
-opening or initializing saved network state. It reuses native session, CURRENT,
+opening or initializing saved network state. Existing/partial saved selection
+refuses, and later initialization revokes the fixed view. It reuses native session, CURRENT,
 account and publication gates. Selection/draft/follow/original-route persistence
 refuses; RAM configuration replacement revokes tokens. The ordinary saved-network
 mode retains its protected snapshot checks, including external A→B→A revision

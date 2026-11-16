@@ -378,12 +378,13 @@ impl NativeNetwork {
     /// resets a persisted network view. Selection is the supplied configuration's
     /// default for this open only; drafts, follows, saved originals and mutation
     /// operations are unavailable. Open another view to inspect another context.
-    /// CURRENT, account binding, lifecycle and publication checks are unchanged.
+    /// Existing or partial saved selection refuses. Later initialization revokes
+    /// this view; CURRENT/account/lifecycle/publication checks are unchanged.
     pub fn open_read_only(
         custody: &ProtectedSetup,
         configuration: NetworkConfiguration,
     ) -> Result<Self> {
-        let current = custody.configuration_check()?;
+        let current = custody.absent_network_view_check()?;
         require(current())?;
         let key = custody.exchange_record_key()?;
         let state = Self::initial_state(&configuration);

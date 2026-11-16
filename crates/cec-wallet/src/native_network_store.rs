@@ -189,6 +189,26 @@ fn lease(root: &Path) -> Result<File> {
     Ok(file)
 }
 impl ProtectedSetup {
+    /// A fixed read-only selection is available only before a saved selector
+    /// exists. Never bypass an existing selection or a partial initialization.
+    pub(crate) fn absent_network_view_check(&self) -> Result<Arc<dyn Fn() -> bool + Send + Sync>> {
+        if self.load()?.network_view_initialized.is_some() {
+            return Err(refused());
+        }
+        let current = self.configuration_check()?;
+        let directory = self.directory.clone();
+        let check: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+            current()
+                && [SELECTED, CANDIDATE, LOCK].iter().all(|name| {
+                    matches!(fs::symlink_metadata(directory.join(name)),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+                })
+        });
+        if !check() {
+            return Err(refused());
+        }
+        Ok(check)
+    }
     fn network_view_key(&self, data: &Payload) -> Result<SelectedRecordKey> {
         let mut key = Zeroizing::new([0; 32]);
         hkdf::Hkdf::<Sha256>::new(Some(&self.id), &data.catalog_key)
