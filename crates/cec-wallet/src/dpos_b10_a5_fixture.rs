@@ -385,6 +385,7 @@ pub(super) async fn complete(
         payouts.push(audit_payout(&mut owner, &final_state, branch, redeem, raw));
     }
     let mut counts = Vec::new();
+    let mut writer_final = Vec::new();
     for i in 0..4 {
         let status = h.inner.writers[i].financial_handover_status().unwrap();
         assert_eq!(status.lifetime_known_originals, 9);
@@ -409,6 +410,11 @@ pub(super) async fn complete(
         for (tx, duty) in transactions.iter().zip(duties) {
             assert!(h.inner.writers[i].historical_payment_duties(*tx).unwrap() == duty);
         }
+        let durable = h.inner.writers[i].status().unwrap();
+        writer_final.push(json!({"writer":i,"originals":status.lifetime_known_originals,
+            "handovers":status.completed_handovers,"remaining_handovers":status.remaining_handovers,
+            "reserve_count":durable.reserve_count,"reserve_budget":durable.reserve_budget,
+            "durable_sequence":durable.durable_sequence,"reserved_completion_bytes":status.reserved_journal_bytes}));
         counts.push(status.lifetime_known_originals);
     }
     for height in [31, 38] {
@@ -426,7 +432,7 @@ pub(super) async fn complete(
     h.inner.driver.finish();
     retain_json(
         &root.join("ordinary-payouts.json"),
-        &json!({"payouts":payouts,"owner_F":39,"durable_reopen":true,"no_private_openings_exported":true}),
+        &json!({"payouts":payouts,"writers":writer_final,"owner_F":39,"durable_reopen":true,"no_private_openings_exported":true}),
     );
     retain_json(
         &root.join("RESULT.json"),
@@ -618,6 +624,9 @@ fn audit_accounting(
         &json!({"transactions":9,"native_inputs":8,"native_outputs":2,
         "subsidy_atoms":subsidy.to_string(),"fee_atoms":0,"funded_quanta":funded.to_string(),"paid_quanta":paid.to_string(),
         "move_assets":q.assets.get(),"destination_cost":q.cost.get(),"source_residual":q.residual.get(),"pools":pools,
+        "claim_appends":state.staking().unwrap().commitments().len(),
+        "retained_native_completion_slots":state.staking().unwrap().native_completion_reserve(),
+        "retained_block_completion_debt":state.staking().unwrap().completion_block_reserve().unwrap(),
         "source_payout_plus_carry_equals_residual":true,"destination_payout_plus_carry_equals_exit":true}),
     );
 }
