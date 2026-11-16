@@ -1311,11 +1311,11 @@ class R3FundedContinuation(unittest.TestCase):
         self.assertEqual((self.root/'cleanup-primary-26.json').read_bytes(),old)
         self.assertEqual(json.loads(old)['owner_stop_errors'],['OWNER_1_RuntimeError'])
 
-    def accepted_native_runner(self, settled_first=False, unknown=False):
+    def accepted_native_runner(self, settled_first=False, unknown=False, resume_status='observed', unpause_lag=0):
         self.accepted_native_cut();selected=self.selected;command=selected['native_claim']['command_id_hex']
         for name in ('checkpoints/swap-intended.json','checkpoints/latest-swap-receipt.json','controller-parent.json'):
             self.write(name,{})
-        journey=controller.Journey.__new__(controller.Journey);events=[];paused=True;queries=0
+        journey=controller.Journey.__new__(controller.Journey);events=[];paused=True;queries=0;resuming=False
         journey.continuation_selection=selected;journey.continuation_sha256='a'*64;journey.history_captured=50
         journey.capture=SimpleNamespace(deadline_ns=time.monotonic_ns()+300*10**9)
         journey.ready_lock=threading.Lock();journey.plan=dict(proof_timeout_seconds=1800)
@@ -1327,10 +1327,14 @@ class R3FundedContinuation(unittest.TestCase):
             self.write('resident-1/ready-000037.json',dict(fixture='normal cold reader ready'))
         journey.open_resident=opening
         def resident(owner,label,action,**fields):
-            nonlocal paused,queries
+            nonlocal paused,queries,resuming,unpause_lag
             events.append((action,label));number=journey.residents[1]['sequence']
-            if action=='status':result=dict(response=dict(status='observed',payload=dict(paused=paused)))
-            elif action=='resume':paused=False;result=dict(response=dict(status='observed',error_code=None))
+            if action=='status':
+                if resuming:
+                    if unpause_lag:unpause_lag-=1
+                    else:paused=False
+                result=dict(response=dict(status='observed',error_code=None,payload=dict(paused=paused)))
+            elif action=='resume':resuming=True;result=dict(response=dict(status=resume_status,error_code=None))
             elif action=='continue_swap':result=dict(response=dict(status='accepted',command_id=command))
             else:
                 queries+=1;response=dict(status='unknown' if unknown else 'observed',error_code=None,command_id=command)
@@ -1344,7 +1348,10 @@ class R3FundedContinuation(unittest.TestCase):
         journey.close_resident=lambda *a:events.append(('stop',a[1]))
         def until(getter,predicate,label,**fields):
             if label=='S18_ACCEPTED_NATIVE_SIGNED_SUCCESSOR':return None
-            value=getter();self.assertTrue(predicate(value));return value
+            for _ in range(4):
+                value=getter()
+                if predicate(value):return value
+            self.fail('test native control did not become ready')
         journey.until=until
         return journey,events
 
@@ -1374,6 +1381,28 @@ class R3FundedContinuation(unittest.TestCase):
             journey.resume_accepted_native_claim()
         actions=[item[0] for item in events]
         self.assertNotIn('resume',actions);self.assertNotIn('continue_swap',actions)
+        self.assertFalse((self.root/'native-claim-reconciliation-0027.json').exists())
+        journey.swap.assert_not_called()
+
+    def test_resume_ack_can_be_accepted_but_continue_waits_for_actual_unpaused_status(self):
+        journey,events=self.accepted_native_runner(resume_status='accepted',unpause_lag=1)
+        self.assertEqual(journey.resume_accepted_native_claim(),'9'*64)
+        controls=[item for item in events if item[0] in ('resume','status','continue_swap')]
+        resume_at=next(n for n,item in enumerate(controls) if item[0]=='resume')
+        self.assertEqual([item[0] for item in controls[resume_at:resume_at+4]],
+            ['resume','status','status','continue_swap'])
+        audit=json.loads((self.root/'native-claim-reconciliation-0027.json').read_bytes())
+        resumed=json.loads((self.root/audit['actual_normal_resume']['path']).read_bytes())
+        active=json.loads((self.root/audit['actual_unpaused_status']['path']).read_bytes())
+        self.assertEqual(resumed['outcome']['result']['response']['status'],'accepted')
+        self.assertIs(active['outcome']['result']['response']['payload']['paused'],False)
+        journey.swap.assert_not_called()
+
+    def test_accepted_resume_ack_never_substitutes_for_actual_unpaused_status(self):
+        journey,events=self.accepted_native_runner(resume_status='accepted',unpause_lag=99)
+        with self.assertRaisesRegex(AssertionError,'did not become ready'):
+            journey.resume_accepted_native_claim()
+        self.assertNotIn('continue_swap',[item[0] for item in events])
         self.assertFalse((self.root/'native-claim-reconciliation-0027.json').exists())
         journey.swap.assert_not_called()
 

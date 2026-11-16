@@ -33,6 +33,65 @@ fn digest(value: &Value) -> bool {
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     })
 }
+
+fn resume_acknowledged(response: &RuntimeResponse) -> bool {
+    matches!(
+        response.status,
+        ResponseStatus::Accepted | ResponseStatus::Observed
+    ) && response.error_code.is_none()
+}
+fn unpaused_status(response: &RuntimeResponse) -> bool {
+    response.status == ResponseStatus::Observed
+        && response.error_code.is_none()
+        && response
+            .payload
+            .as_ref()
+            .is_some_and(|payload| !payload.paused)
+}
+
+#[test]
+fn resume_control_ack_requires_actual_unpaused_observation() {
+    use crate::runtime_ipc::{ResponseCode, StatusPayload, SyncPhase};
+    let mut control = RuntimeResponse::new(ResponseStatus::Accepted);
+    assert!(resume_acknowledged(&control));
+    control.status = ResponseStatus::Observed;
+    assert!(resume_acknowledged(&control));
+    for status in [
+        ResponseStatus::Unknown,
+        ResponseStatus::Refused,
+        ResponseStatus::Deferred,
+        ResponseStatus::Stopped,
+    ] {
+        control.status = status;
+        assert!(!resume_acknowledged(&control));
+    }
+    control.status = ResponseStatus::Accepted;
+    control.error_code = Some(ResponseCode::AuthorityGuarded);
+    assert!(!resume_acknowledged(&control));
+    let mut status = RuntimeResponse::new(ResponseStatus::Observed);
+    assert!(!unpaused_status(&status));
+    status.payload = Some(StatusPayload {
+        generation: 1,
+        verified_height: 1,
+        private_scan_height: 1,
+        pending_commands: 0,
+        paused: false,
+        sync_phase: SyncPhase::Cached,
+        seed_only_guard: false,
+        contradiction_guard: false,
+        requested_target_height: None,
+        untrusted_target_height: None,
+    });
+    assert!(unpaused_status(&status));
+    status.payload.as_mut().unwrap().paused = true;
+    assert!(!unpaused_status(&status));
+    status.payload.as_mut().unwrap().paused = false;
+    status.status = ResponseStatus::Accepted;
+    assert!(!unpaused_status(&status));
+    status.status = ResponseStatus::Observed;
+    status.error_code = Some(ResponseCode::AuthorityGuarded);
+    assert!(!unpaused_status(&status));
+}
 fn paused_original(run: &Run) -> Check<Option<PausedOriginal>> {
     let Some(flag) = std::env::var_os("CEC_SWAPS_S18_PAUSED_START") else {
         return Ok(None);
@@ -541,21 +600,46 @@ pub(super) fn run(run: &Run, target: u64) -> Check {
                                 client.managed_call(command, Some(&approval)),
                                 "S18_PAUSED_NORMAL_RESUME",
                             )?;
-                            need(
-                                response.status == ResponseStatus::Observed,
-                                "S18_PAUSED_RESUME_OBSERVED",
-                            )?;
-                            let status = ck(client.status(), "S18_PAUSED_RESUMED_STATUS")?;
-                            need(
-                                status
-                                    .payload
-                                    .as_ref()
-                                    .is_some_and(|payload| !payload.paused),
-                                "S18_PAUSED_RESUMED_POLICY",
-                            )?;
+                            let evidence = run.swap_result_directory(1);
+                            new_dir(&evidence)?;
+                            let control_path =
+                                evidence.join(format!("{}-resume-control.json", request.label));
+                            save(&control_path, &response)?;
+                            let until = deadline.min(Instant::now() + Duration::from_secs(30));
+                            let mut ordinal = 0u64;
+                            let (status, status_path) = loop {
+                                need(Instant::now() < until, "S18_PAUSED_RESUMED_POLICY")?;
+                                ordinal =
+                                    ordinal.checked_add(1).ok_or("S18_RESUME_STATUS_LIMIT")?;
+                                let status = ck(client.status(), "S18_PAUSED_RESUMED_STATUS")?;
+                                let path = evidence.join(format!(
+                                    "{}-resume-status-{ordinal:04}.json",
+                                    request.label
+                                ));
+                                save(&path, &status)?;
+                                // Preserve the real control reply even on refusal or
+                                // uncertainty. A control ACK alone never opens Continue.
+                                need(
+                                    resume_acknowledged(&response),
+                                    "S18_PAUSED_RESUME_CONTROL_REQUIRED",
+                                )?;
+                                if unpaused_status(&status) {
+                                    break (status, path);
+                                }
+                                need(
+                                    status.status == ResponseStatus::Observed
+                                        && status.error_code.is_none()
+                                        && status.payload.is_some()
+                                        && Instant::now() < until,
+                                    "S18_PAUSED_RESUMED_POLICY",
+                                )?;
+                                std::thread::sleep(Duration::from_secs(1));
+                            };
                             resumed = true;
                             return Ok(
-                                json!({"response":response,"status":status,"original_local_request_id":selected.original.local_request_id}),
+                                json!({"response":response,"status":status,"original_local_request_id":selected.original.local_request_id,
+                                    "control_response_file":control_path.strip_prefix(&run.root).map_err(|_|"S18_RESUME_CONTROL_SCOPE")?,
+                                    "status_response_file":status_path.strip_prefix(&run.root).map_err(|_|"S18_RESUME_STATUS_SCOPE")?}),
                             );
                         }
                     }

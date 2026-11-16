@@ -1378,3 +1378,14 @@ control/settlement receipts to the preserved old cleanup error. After verified
 settlement, normal actor opening owns payout intake, receipt and onward spend.
 Checked execution successor pins cover both coordinator roles without mutating
 enrolled worker configuration. Original Terms, fees, history and clocks persist.
+
+Use28 established the actual paused owner and queried the exact accepted native
+original. The query retained intent without a confirmed transaction. Its Resume
+checker then refused before ContinueOriginal and discarded the control reply;
+that reply remains UNKNOWN. The corrected checker saves the actual reply and
+accepts normal Accepted or Observed acknowledgments only with no error. It then
+requires an independent normal Status reporting `paused=false` before allowing
+continuation. An acknowledgment alone establishes no policy change or settlement.
+The SDK, controller and final collector share this distinction. This removes an
+incorrect synchronous-response assumption while preserving query-before-Resume,
+fresh approval, original-command identity and native settlement checks.

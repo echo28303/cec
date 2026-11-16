@@ -87,7 +87,7 @@ def observed_and_denied_fixture(root):
     return value, refusal, stopped
 
 
-def accepted_native_fixture(root, already_settled=False):
+def accepted_native_fixture(root, already_settled=False, resume_status='observed'):
     value = dict(selected(root), sequence=27, stage='accepted-native-claim-uncertain-before-payout')
     command = digest(b'CEC-SWAPS-S18-P2\0native-claim')[:32]
     request_sha, transaction = 'a' * 64, 'b' * 64
@@ -142,7 +142,7 @@ def accepted_native_fixture(root, already_settled=False):
     audit = dict(schema='cec-swaps-s18-native-claim-reconciliation-v1', root=str(root), sequence=27,
         original_command_id=command, original_request_sha256=request_sha, prior_cleanup=prior,
         actual_current_ready=ready_ref, actual_paused_status=control(37, 'paused-status', 'status', response(paused=True)),
-        actual_same_original_query=first_query, actual_normal_resume=control(39, 'resume', 'resume', response()),
+        actual_same_original_query=first_query, actual_normal_resume=control(39, 'resume', 'resume', response(resume_status)),
         actual_unpaused_status=control(40, 'unpaused-status', 'status', response(paused=False)),
         actual_settled_query=first_query if already_settled else control(42, 'query-1', 'query',
             response(same=True, transaction_id=transaction), same=True),
@@ -294,6 +294,31 @@ class FinalContinuationBoundaries(unittest.TestCase):
                 write(root / 'native-claim-reconciliation-0027.json', audit)
                 with self.assertRaisesRegex(RuntimeError, 'PRIOR_CLEANUP_ERROR_PRESERVED'):
                     final._accepted_native_claim_association(journey, final.Inputs(), transaction)
+
+    def test_accepted_resume_still_requires_observed_query_and_unpaused_status(self):
+        cases = ((None, None, None), ('actual_normal_resume', 'status', 'unknown'),
+                 ('actual_normal_resume', 'status', 'refused'), ('actual_normal_resume', 'error_code', 'RUNTIME_REFUSED'),
+                 ('actual_same_original_query', 'status', 'accepted'), ('actual_unpaused_status', 'status', 'accepted'),
+                 ('actual_unpaused_status', 'paused', True))
+        for reference, field, changed in cases:
+            with self.subTest(reference=reference, field=field, changed=changed), tempfile.TemporaryDirectory(
+                    prefix='s18-native-resume-') as temporary:
+                root = Path(temporary)
+                journey, transaction, audit = accepted_native_fixture(root, resume_status='accepted')
+                if reference:
+                    ref = audit[reference]
+                    row = json.loads((root / ref['path']).read_bytes())
+                    response = row['outcome']['result']['response']
+                    (response['payload'] if field == 'paused' else response)[field] = changed
+                    ref['sha256'] = write(root / ref['path'], row)
+                    write(root / 'native-claim-reconciliation-0027.json', audit)
+                with patch.multiple(final, ROOT=root, R3=root):
+                    if reference:
+                        with self.assertRaisesRegex(RuntimeError, 'ACCEPTED_NATIVE_CURRENT_RESPONSE|ACCEPTED_NATIVE_QUERY_BEFORE_NORMAL_RESUME'):
+                            final._accepted_native_claim_association(journey, final.Inputs(), transaction)
+                    else:
+                        self.assertEqual(final._accepted_native_claim_association(journey, final.Inputs(), transaction)[
+                            'transaction_id_hex'], transaction)
 
     def test_current_view_joins_original_imports_and_activation_without_new_record(self):
         with tempfile.TemporaryDirectory(prefix='s18-final-old-activation-') as temporary:

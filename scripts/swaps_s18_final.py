@@ -554,7 +554,8 @@ def _accepted_native_claim_association(journey, inputs, transaction):
              and request['action'] == action and row['outcome']['ok'] is True,
              'ACCEPTED_NATIVE_CURRENT_CONTROL')
         result = row['outcome']['result']; response = result['response']
-        need(response['schema'] == 'cec-wallet-runtime-ipc-v1' and response['status'] == 'observed'
+        statuses = ('accepted', 'observed') if action == 'resume' else ('observed',)
+        need(response['schema'] == 'cec-wallet-runtime-ipc-v1' and response['status'] in statuses
              and response['error_code'] is None, 'ACCEPTED_NATIVE_CURRENT_RESPONSE')
         if query:
             need(request['original_label'] == 'native-claim' and result['local_request_id'] == original['local_request_id']

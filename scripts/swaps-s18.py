@@ -3062,12 +3062,19 @@ class Journey(native.Journey):
         # already settled; Resume alone queues no financial operation.
         resumed = self.resident(1, prefix + 'accepted-native-resume', 'resume',
             original_label=selected['native_claim']['original_label'], approve=True)['response']
-        need(resumed['status'] == 'observed' and resumed['error_code'] is None,
+        need(resumed['status'] in ('accepted', 'observed') and resumed['error_code'] is None,
              'S18_R3_NORMAL_ORIGINAL_RESUME')
         audit['actual_normal_resume'] = self.resident_receipt_ref(1)
-        active = self.resident(1, prefix + 'accepted-native-unpaused-status', 'status')['response']
-        need(active['status'] == 'observed' and active['payload']['paused'] is False,
-             'S18_R3_ORIGINAL_POLICY_UNPAUSED')
+        status_polls = 0
+        def unpaused():
+            nonlocal status_polls
+            status_polls += 1
+            active = self.resident(1, prefix + f'accepted-native-unpaused-status-{status_polls}', 'status')['response']
+            need(active['status'] == 'observed' and active['error_code'] is None
+                 and type(active.get('payload')) is dict and type(active['payload'].get('paused')) is bool,
+                 'S18_R3_ORIGINAL_POLICY_STATUS')
+            return active if active['payload']['paused'] is False else None
+        self.until(unpaused, lambda row: row is not None, 'S18_R3_ORIGINAL_POLICY_UNPAUSED', seconds=120)
         audit['actual_unpaused_status'] = self.resident_receipt_ref(1)
         if settled is None:
             with self.ready_lock:
