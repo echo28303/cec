@@ -62,7 +62,11 @@ pub(super) fn remaining_work() -> u64 {
     let path = PathBuf::from(std::env::var_os("CEC_B10_A2_INVOCATION_PATH").unwrap());
     let root = Path::new(a2::RUN_ROOT);
     let sequence = if retained_h22() {
-        3
+        match path.file_name().and_then(|name| name.to_str()) {
+            Some("03.json") => 3,
+            Some("04.json") => 4,
+            _ => panic!("unselected H22 continuation"),
+        }
     } else if retained_h0() {
         2
     } else {

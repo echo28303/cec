@@ -740,13 +740,52 @@ impl State {
         } else if matches!(s.action, Action::CaptureReserve | Action::RealizeReserve) {
             next.apply_reserve_statement(s)?;
             if next.config.pr01_h() && s.action == Action::CaptureReserve {
-                let result = next
-                    .reserve_result(
-                        s.reserve_selection.ok_or(Reject::Encoding)?.pool,
-                        s.entitlement,
-                    )?
-                    .clone();
-                next.update_economic(|state, book| state.economic_capture(book, &result))?;
+                if next.history_record(next.height)?.is_some() {
+                    // Only the authenticated finalized block can create the
+                    // result identity, accrual origin and execution timestamp.
+                    let result = next
+                        .reserve_result(
+                            s.reserve_selection.ok_or(Reject::Encoding)?.pool,
+                            s.entitlement,
+                        )?
+                        .clone();
+                    next.update_economic(|state, book| state.economic_capture(book, &result))?;
+                } else {
+                    // Ordered proposal DATA has consumed the exact source but
+                    // has no block/result yet. Preserve its held assets in the
+                    // same monetary projection under that source, without
+                    // manufacturing a realizable ReserveResult. The existing
+                    // incomplete/transient fences forbid durable encoding.
+                    let (pool, _, amount) = *next
+                        .transient_reserve_captures
+                        .get(&s.entitlement)
+                        .ok_or(Reject::State)?;
+                    let source = s.entitlement;
+                    let height = next.height;
+                    if amount != Units::ZERO {
+                        next.update_economic(|_, book| {
+                            book.add_origin(
+                                source,
+                                monetary::Origin {
+                                    kind: monetary::OriginKind::Commission,
+                                    accepted_height: height,
+                                },
+                                source,
+                                monetary::Branch {
+                                    parent: None,
+                                    domain: source,
+                                    origin: source,
+                                    pool,
+                                    kind: monetary::BranchKind::Reserve,
+                                    shares: amount,
+                                    economic_shares: Units::ZERO,
+                                    lag_reward_weight: Units::ZERO,
+                                    assets: amount,
+                                },
+                            )
+                        })?;
+                    }
+                }
             }
         } else if matches!(s.action, Action::Adopt | Action::AdoptCommission) {
             if self.entitlement(s.entitlement).is_err() {

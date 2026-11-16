@@ -276,8 +276,11 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 	if a1Tail && sequence != 24 {
 		return nil, errors.New("A1_H22_EXACT_DECISION_COUNT")
 	}
-	if a2 && sequence != 24 {
-		return nil, errors.New("B10_A2_H22_EXACT_DECISION_COUNT")
+	if a2 {
+		want, err := b10A2H22DecisionSequence(os.Getenv("CEC_B10_A2_INVOCATION_PATH"))
+		if err != nil || sequence != want {
+			return nil, errors.New("B10_A2_H22_EXACT_DECISION_COUNT")
+		}
 	}
 	if a1 && sequence != 11 {
 		return nil, errors.New("A1_H10_EXACT_DECISION_COUNT")
@@ -360,7 +363,7 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 		}
 		switch operation.Op {
 		case "block":
-			if a2 && (seq < 2 || resumed.height != int64(seq-2)) {
+			if a2 && (seq < 2 || seq > 23 || resumed.height != int64(seq-2)) {
 				return nil, errors.New("B10_A2_H22_BLOCK_POSITION")
 			}
 			if a1 {
@@ -379,6 +382,13 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 				return nil, errors.New("B10_A2_H22_PRIOR_H0_POSITION")
 			}
 			if err := b10A2PriorH0Restore(original, response, initRaw, initResponse, &resumed); err != nil {
+				return nil, err
+			}
+		case "resume_b10_a2_h22":
+			if !a2 || seq != 24 || sequence != 25 || resumed.height != 22 {
+				return nil, errors.New("B10_A2_H22_PRIOR_H22_POSITION")
+			}
+			if err := b10A2PriorH22Restore(original, response, &resumed); err != nil {
 				return nil, err
 			}
 		case "resume_b10_a1_h10_pre_financial":

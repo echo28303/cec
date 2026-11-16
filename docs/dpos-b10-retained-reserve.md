@@ -105,3 +105,32 @@ all private native request/response/commit/roster history through H22 with zero 
 signatures, open all original Guards/DBs and the owner normally, then continue the
 original Capture without preparing or proving it again. Old invocation clocks,
 failed collectors and proof bytes remain unchanged.
+
+## H22 ordered-preview correction
+
+Invocation03 used source `63e7d63366c54185f53e684c2367bb0f24bafd7f` and immutable
+build `641cba72a75ce42c25131d7f83363af0aacbc2f18c8a44f0aa2fde8071abb3f2`.
+The corrected stopped admission passed on all four original writers in 41.05s,
+without signatures/effects. Native H22 restoration authenticated the entire
+original prefix and returned zero new signatures. The exact Capture obtained its
+original Reserve/Publish certificate, but H23 PrepareProposal stopped with
+`STAKING_REJECT: Authorization`, exit78 after 40.16s, before a native H23 request.
+All actors were reaped. The certificate and proof are retained unchanged.
+
+The actual defect was the ordered proposal's unconditional lookup of a finalized
+ReserveResult: no finalized H23 block exists in that preview, which correctly has
+only a transient capture. The correction preserves equal held assets in an
+explicitly ephemeral source-keyed monetary branch. It creates no realizable result,
+block, accrual-origin hash or timestamp. Existing transient/in-progress encoding
+fences remain. Finalized application still requires its exact authenticated block
+and ordinary result identity/origin, then performs the unchanged economic capture.
+The focused checked-owner-proof regression covers ordered preview, duplicate
+refusal, preserved holdings, forbidden durable preview and finalized retained
+reopen/replay. No authorization or economic rule is waived.
+
+Invocation04 is the diagnosed same-original continuation only after that check
+and required builds pass. It verifies historical invocation03's zero-signature
+restore as DATA, uses its own immutable clock, restores the same H22 prefix and
+reuses the exact saved Capture proof **and certificate** without certifying again.
+No H23 or money has yet been committed. One further continuation remains available
+within the original ceiling; it is not selected in advance.

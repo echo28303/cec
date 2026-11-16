@@ -27,6 +27,23 @@ const b10A2Root = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-i
 
 var b10A2H22Prefix = b10P3PrefixSelection{b10A2Root, "resume_b10_a2_h22", "same-a2-retained-01-h22-original-capture", b10RetainedSchema, b10RetainedProfile}
 
+// The diagnosed continuations select two exact, complete H22 decision sets.
+// Invocation04 adds only the verified zero-signature invocation03 restore pair.
+func b10A2H22DecisionSequence(path string) (int, error) {
+	invocation, err := b10A2InvocationPath(path)
+	if err != nil {
+		return 0, err
+	}
+	switch invocation {
+	case 3:
+		return 24, nil
+	case 4:
+		return 25, nil
+	default:
+		return 0, errors.New("B10_A2_H22_INVOCATION")
+	}
+}
+
 func b10A2ParseH22Request(raw []byte, permit, source string) (b04ResumeRequest, error) {
 	var request b04ResumeRequest
 	var fields map[string]json.RawMessage
@@ -40,7 +57,7 @@ func b10A2ResumeH22(f *s03Fixture, raw []byte) (interface{}, error) {
 	if f.root != filepath.Join(b10A2Root, "public") || f.genesis != nil || f.keys != nil || f.height != 0 {
 		return nil, errors.New("B10_A2_H22_ROOT")
 	}
-	if sequence, err := b10A2InvocationPath(os.Getenv("CEC_B10_A2_INVOCATION_PATH")); err != nil || sequence != 3 {
+	if _, err := b10A2H22DecisionSequence(os.Getenv("CEC_B10_A2_INVOCATION_PATH")); err != nil {
 		return nil, errors.New("B10_A2_H22_INVOCATION")
 	}
 	request, err := b10A2ParseH22Request(raw, os.Getenv("CEC_B10_A2_INVOCATION_SHA256"), os.Getenv("CEC_B10_A2_SOURCE_COMMIT"))
@@ -71,6 +88,47 @@ func b10A2ResumeH22(f *s03Fixture, raw []byte) (interface{}, error) {
 	accepted = true
 	result.(map[string]interface{})["permit_sha256"] = request.PermitSHA
 	return result, nil
+}
+
+func b10A2CheckHistoricalH22(raw, response, invocation []byte, genesis, tip string) error {
+	var old b10A2Invocation
+	if llwrDecode(invocation, &old) != nil {
+		return errors.New("B10_A2_H22_PRIOR_INVOCATION")
+	}
+	permit := digest(invocation)
+	path := filepath.Join(b10A2Root, "invocations/03.json")
+	// Historical record validation establishes its original bindings, not a
+	// current clock grant. The wrapper independently requires live invocation04.
+	if _, err := b10A2ParseInvocation(invocation, path, permit, old.Source, old.NotBefore, false); err != nil {
+		return err
+	}
+	prior, err := b10A2ParseH22Request(raw, permit, old.Source)
+	if err != nil || prior.GenesisSHA != genesis || prior.TipHash != tip {
+		return errors.New("B10_A2_H22_PRIOR_SELECTION")
+	}
+	var result struct {
+		Op         string `json:"op"`
+		Height     *int64 `json:"height"`
+		Genesis    string `json:"genesis_sha256"`
+		Tip        string `json:"block_hash_hex"`
+		Signatures *int   `json:"new_signatures"`
+		Permit     string `json:"permit_sha256"`
+	}
+	if llwrDecode(response, &result) != nil || result.Op != prior.Op || result.Height == nil || *result.Height != 22 || result.Genesis != genesis || result.Tip != tip || result.Signatures == nil || *result.Signatures != 0 || result.Permit != permit {
+		return errors.New("B10_A2_H22_PRIOR_RESPONSE")
+	}
+	return nil
+}
+
+func b10A2PriorH22Restore(raw, response []byte, f *s03Fixture) error {
+	if f.height != 22 {
+		return errors.New("B10_A2_H22_PRIOR_HEIGHT")
+	}
+	invocation, err := b10A2ReadInvocation(filepath.Join(b10A2Root, "invocations/03.json"))
+	if err != nil {
+		return err
+	}
+	return b10A2CheckHistoricalH22(raw, response, invocation, f.genesisSHA, hex.EncodeToString(f.previousID.Hash))
 }
 
 // A prior H0 restoration is a recorded zero-signature decision, not another
@@ -562,6 +620,57 @@ func TestB10A2H22Selection(t *testing.T) {
 	t.Setenv("CEC_B10_A2_INVOCATION_PATH", filepath.Join(b10A2Root, "invocations/02.json"))
 	if _, err := b10A2ResumeH22(&f, raw); err == nil || err.Error() != "B10_A2_H22_INVOCATION" {
 		t.Fatalf("H22 borrowed historical invocation02: %v", err)
+	}
+}
+
+func TestB10A2H22DiagnosedContinuation(t *testing.T) {
+	for invocation, want := range map[int]int{3: 24, 4: 25} {
+		got, err := b10A2H22DecisionSequence(filepath.Join(b10A2Root, "invocations", fmt.Sprintf("%02d.json", invocation)))
+		if err != nil || got != want {
+			t.Fatalf("invocation%d decisionsequence=%d: %v", invocation, got, err)
+		}
+	}
+	for _, invocation := range []int{1, 2, 5} {
+		if _, err := b10A2H22DecisionSequence(filepath.Join(b10A2Root, "invocations", fmt.Sprintf("%02d.json", invocation))); err == nil {
+			t.Fatal("unselected H22 continuation accepted")
+		}
+	}
+	old := b10A2Invocation{Schema: "cec-dpos-b10-a2-invocation-v1", Root: b10A2Root, Source: strings.Repeat("a", 40), Sequence: 3, NotBefore: 1000, Work: 2500, Expires: 2800, Maximum: 64, Fresh: 2, Originals: 12, Markers: 8, Handovers: 8}
+	value, _ := json.Marshal(old)
+	var canonical map[string]json.RawMessage
+	_ = json.Unmarshal(value, &canonical)
+	invocation, _ := json.Marshal(canonical)
+	p := b04ResumeRequest{Op: b10A2H22Prefix.operation, Purpose: b10A2H22Prefix.purpose, Height: 22, GenesisSHA: strings.Repeat("b", 64), TipHash: strings.Repeat("c", 64), PermitSHA: digest(invocation), SourceCommit: old.Source}
+	raw, _ := json.Marshal(p)
+	result := map[string]interface{}{"op": p.Op, "height": 22, "genesis_sha256": p.GenesisSHA, "block_hash_hex": p.TipHash, "new_signatures": 0, "permit_sha256": p.PermitSHA}
+	response, _ := json.Marshal(result)
+	// This old record expired long ago; DATA verification cannot renew it.
+	if err := b10A2CheckHistoricalH22(raw, response, invocation, p.GenesisSHA, p.TipHash); err != nil {
+		t.Fatal(err)
+	}
+	for key, bad := range map[string]interface{}{"op": "init", "height": 21, "genesis_sha256": strings.Repeat("d", 64), "block_hash_hex": strings.Repeat("d", 64), "new_signatures": 1, "permit_sha256": strings.Repeat("d", 64)} {
+		changed := make(map[string]interface{}, len(result))
+		for k, v := range result {
+			changed[k] = v
+		}
+		changed[key] = bad
+		encoded, _ := json.Marshal(changed)
+		if err := b10A2CheckHistoricalH22(raw, encoded, invocation, p.GenesisSHA, p.TipHash); err == nil {
+			t.Fatalf("crossed priorH22 %s accepted", key)
+		}
+		delete(changed, key)
+		encoded, _ = json.Marshal(changed)
+		if err := b10A2CheckHistoricalH22(raw, encoded, invocation, p.GenesisSHA, p.TipHash); err == nil {
+			t.Fatalf("missing priorH22 %s accepted", key)
+		}
+	}
+	for _, change := range []func(*b04ResumeRequest){func(p *b04ResumeRequest) { p.SourceCommit = strings.Repeat("e", 40) }, func(p *b04ResumeRequest) { p.PermitSHA = strings.Repeat("e", 64) }, func(p *b04ResumeRequest) { p.TipHash = strings.Repeat("e", 64) }, func(p *b04ResumeRequest) { p.Height = 23 }} {
+		bad := p
+		change(&bad)
+		encoded, _ := json.Marshal(bad)
+		if err := b10A2CheckHistoricalH22(encoded, response, invocation, p.GenesisSHA, p.TipHash); err == nil {
+			t.Fatal("crossed priorH22 request accepted")
+		}
 	}
 }
 

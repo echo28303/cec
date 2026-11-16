@@ -327,7 +327,15 @@ impl Driver {
             .map(|e| e.unwrap().file_name())
             .collect::<Vec<_>>();
         actual.sort();
-        let expected = (0..24)
+        let next_decision = match std::env::var("CEC_B10_A2_INVOCATION_PATH")
+            .unwrap()
+            .as_str()
+        {
+            path if Path::new(path).file_name().unwrap() == "03.json" => 24,
+            path if Path::new(path).file_name().unwrap() == "04.json" => 25,
+            _ => panic!("unselected H22 restore"),
+        };
+        let expected = (0..next_decision)
             .flat_map(|seq| {
                 [
                     format!("{seq:04}-request.json"),
@@ -338,7 +346,7 @@ impl Driver {
             .collect::<Vec<_>>();
         assert_eq!(actual, expected);
         let mut driver = Self::spawn(binary, root, &format!("{}s", timeout.as_secs()));
-        driver.retained = Some((decisions, 24));
+        driver.retained = Some((decisions, next_decision));
         let permit = std::env::var("CEC_B10_A2_INVOCATION_SHA256").unwrap();
         let response=driver.call(json!({"op":"resume_b10_a2_h22",
             "purpose":"same-a2-retained-01-h22-original-capture","height":22,

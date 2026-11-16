@@ -618,21 +618,42 @@ async fn execute_plan(
         assert_eq!(owner.wallet.store.generation(), generation);
         assert_eq!(candidate(owner, plan), bytes);
     }
-    let queue = SubmissionQueue::new();
-    let connected = cluster(&h.inner, &queue).await;
-    let (receipt, entry) = certify(
-        &connected.nodes,
-        &h.inner.writers[0].snapshot().unwrap(),
-        &bytes,
-        None,
-    )
-    .await;
-    retain(
-        &h.inner.root.join(format!("requests/{plan}.receipt")),
-        &receipt,
-    );
-    connected.shutdown().await.unwrap();
-    drop(queue);
+    let receipt_path = h.inner.root.join(format!("requests/{plan}.receipt"));
+    let entry = if h.inner.root == Path::new(cec_core::pndr_dpos_b10_a2_binding::RUN_ROOT)
+        && statement.action == cec_nam::dpos::Action::CaptureReserve
+        && receipt_path.exists()
+    {
+        // A stopped proposal already owns this exact certificate. Authenticate
+        // it against the original current roster; never create another duty.
+        let raw = fs::read(&receipt_path).unwrap();
+        let ledger = h.inner.writers[0].snapshot().unwrap();
+        let receipt = Receipt::decode_selected(
+            &raw,
+            &ledger.context(),
+            &ledger.cec_roster_at(inclusion).unwrap(),
+            ledger.descriptor().limits().max_transaction_bytes,
+            ledger.descriptor().receipt_profile(),
+        )
+        .unwrap();
+        assert_eq!(receipt.payment, bytes);
+        let mut entry = Vec::new();
+        put_bytes(&mut entry, &raw).unwrap();
+        entry
+    } else {
+        let queue = SubmissionQueue::new();
+        let connected = cluster(&h.inner, &queue).await;
+        let (receipt, entry) = certify(
+            &connected.nodes,
+            &h.inner.writers[0].snapshot().unwrap(),
+            &bytes,
+            None,
+        )
+        .await;
+        retain(&receipt_path, &receipt);
+        connected.shutdown().await.unwrap();
+        drop(queue);
+        entry
+    };
     h.advance(
         vec![entry],
         h.inner.root == Path::new(a1::RUN_ROOT),
