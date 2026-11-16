@@ -4,6 +4,17 @@ use super::*;
 use cec_core::pndr_dpos_b10_a2_binding as a2;
 use cec_nam::dpos::{Action, Class, Q, Units};
 
+pub(super) fn retained_h22() -> bool {
+    match std::env::var("CEC_B10_A2_RETAINED_H22").as_deref() {
+        Err(std::env::VarError::NotPresent) => false,
+        Ok("1") => {
+            assert!(!retained_h0());
+            true
+        }
+        _ => panic!("unselected A2 retained phase"),
+    }
+}
+
 pub(super) fn retained_h0() -> bool {
     match std::env::var("CEC_B10_A2_RETAINED_H0").as_deref() {
         Err(std::env::VarError::NotPresent) => false,
@@ -50,7 +61,13 @@ pub(super) fn validate_h0(root: &Path) {
 pub(super) fn remaining_work() -> u64 {
     let path = PathBuf::from(std::env::var_os("CEC_B10_A2_INVOCATION_PATH").unwrap());
     let root = Path::new(a2::RUN_ROOT);
-    let sequence = if retained_h0() { 2 } else { 1 };
+    let sequence = if retained_h22() {
+        3
+    } else if retained_h0() {
+        2
+    } else {
+        1
+    };
     assert_eq!(path, root.join(format!("invocations/{sequence:02}.json")));
     let meta = fs::symlink_metadata(&path).unwrap();
     assert!(meta.is_file() && !meta.file_type().is_symlink());
@@ -115,14 +132,15 @@ pub(super) fn remaining_work() -> u64 {
 }
 
 fn preflight_shape() {
-    use cec_core::handover::{Capacity, SIGNERS};
+    use cec_core::handover::Capacity;
     let cap = Capacity::DposB03Local;
     let optional = 1usize;
     let originals = 6usize;
-    let local = (optional + 3 * SIGNERS).max(originals + 1);
-    let global = optional + 3 * SIGNERS * SIGNERS;
-    // Four-member authority-tagged certificate upper bound, from max_size.
-    let cert = 41 + cec_core::certificate::AuthorityTag::SIZE + 1 + 4 * 64;
+    let local = originals + 1; // Full chain plus a possible same-owner carry Merge.
+    let global = local; // One shared source; signer copies do not create new originals.
+    // Price future certificate slots with the same bound as the owning writer.
+    let slots = cap.max_slots();
+    let cert = 41 + cec_core::certificate::AuthorityTag::SIZE + slots.div_ceil(8) + slots * 64;
     let per = cec_ledger::descriptor::P8_OWNER_CANDIDATE_BYTES + 3 * cert + 128;
     assert!(optional <= a2::PRIMARY_MAX_FRESH_WORK && originals <= a2::PRIMARY_MAX_ORIGINALS);
     assert!(local <= cap.max_local_payments() && global <= cap.max_payments());
@@ -220,6 +238,19 @@ pub(super) async fn run_trace(
     owner
         .advance_to_until(&NativeCrypto::new(), 21, None, deadline)
         .unwrap();
+    run_tail(h, owner, started, None).await;
+}
+
+async fn run_tail(
+    mut h: A1History,
+    mut owner: CurrentWallet,
+    started: Instant,
+    original_capture: Option<String>,
+) {
+    let root = h.inner.root.clone();
+    let genesis = h.inner.genesis.clone();
+    let deadline = lifetime_work_deadline();
+    assert_eq!(h.height(), 22);
     let state = h.inner.writers[0].snapshot().unwrap();
     let staking = state.staking().unwrap();
     let pool = staking
@@ -241,18 +272,22 @@ pub(super) async fn run_trace(
         "selected_originals":6,"fresh_originals":1,"segment_boundary":20,
         "scope":"actual unchanged signed native funded state; no positive amount manufactured"}),
     );
-    let (capture, _, _) = execute(
-        &mut owner,
-        &mut h,
-        Command::CaptureReserve {
-            admission: WalletAdmissionPolicy::NoExpiration,
-            fee: 0,
-            pool: hex::encode(pool),
-        },
-        23,
-        0,
-    )
-    .await;
+    let (capture, _, _) = if let Some(plan) = original_capture {
+        execute_plan(&mut owner, &mut h, &plan, 23, 0).await
+    } else {
+        execute(
+            &mut owner,
+            &mut h,
+            Command::CaptureReserve {
+                admission: WalletAdmissionPolicy::NoExpiration,
+                fee: 0,
+                pool: hex::encode(pool),
+            },
+            23,
+            0,
+        )
+        .await
+    };
     assert_eq!(capture.action, Action::CaptureReserve);
     let captured = h.inner.writers[0].snapshot().unwrap();
     let result = captured
@@ -495,6 +530,15 @@ pub(super) async fn run_trace(
 pub(super) fn low_space_refuses(history: &History, bytes: &[u8]) {
     let writer = &history.writers[1];
     let tx = Candidate::decode(bytes).unwrap().identity().unwrap();
+    if history.root.join("capture-low-space-refusal.json").exists() {
+        let retained: Value = serde_json::from_slice(
+            &fs::read(history.root.join("capture-low-space-refusal.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(retained["candidate"], hex::encode(tx));
+        assert_eq!(retained["before_effects"], true);
+        return;
+    }
     let before = writer.status().unwrap();
     let state = writer.snapshot().unwrap().state_hash();
     let duties = writer.historical_payment_duties(tx).unwrap();
@@ -517,4 +561,222 @@ pub(super) fn low_space_refuses(history: &History, bytes: &[u8]) {
         "state_duties_reservations_unchanged":true,"original_proof_and_wallet_retained":true,
         "trigger":"actual owning free-space callback refusal; limits unchanged"}),
     );
+}
+
+pub(super) fn diagnose() {
+    assert_eq!(std::env::var("CEC_B10_A2_STOPPED_DIAGNOSIS").unwrap(), "1");
+    let root = Path::new(a2::RUN_ROOT);
+    assert!(root.join("invocation-02-result.json").is_file());
+    let profile = cec_abci::cli::NamProfileFiles::load(&root.join("proof-profile")).unwrap();
+    let permit = fs::read(root.join("authorization.json")).unwrap();
+    let fields: Value = serde_json::from_slice(&permit).unwrap();
+    let helper = PathBuf::from(std::env::var_os("CEC_B10_A2_HELPER").unwrap());
+    let mut genesis = ApplicationGenesis::load_b10_retained_local(
+        &helper,
+        &root.join("engine/config/genesis.json"),
+        &root.join("public/blocks"),
+        id(&fields["engine_genesis_sha256"]),
+        id(&fields["config_hash_hex"]),
+        profile.artifacts(),
+        profile.trust(),
+        &permit,
+        root,
+    )
+    .unwrap();
+    let rpc = signed::PublicRpc::new(root.join("public/blocks"));
+    genesis
+        .bind_b10_local_rpc(
+            &root.join("engine/config/genesis.json"),
+            id(&fields["engine_genesis_sha256"]),
+            &rpc.url(),
+        )
+        .unwrap();
+    let (mut wallet, _view) = crate::pndr_import_history::reopen(
+        &root.join("owner/wallet"),
+        &root.join("owner/keyring"),
+        &genesis,
+        &root.join("owner/public-pages"),
+    )
+    .unwrap();
+    let plans = wallet.store.dpos_plans().unwrap();
+    assert_eq!(plans.len(), 1);
+    let plan = &plans[0];
+    assert_eq!(plan.public().unwrap().action, Action::CaptureReserve);
+    let candidate = wallet.store.dpos_candidate(&plan.id).unwrap().unwrap();
+    let bytes = cec_api::decode(&candidate.bytes, cec_nam::operation::MAX_CANDIDATE).unwrap();
+    let tx = Candidate::decode(&bytes).unwrap().identity().unwrap();
+    let replay = genesis
+        .ledger()
+        .replay_history_verifier(&root.join("public/blocks"))
+        .unwrap();
+    let mut facts = Vec::new();
+    for i in 0..4 {
+        let writer = DurableWriter::open_nam_with_limits_and_replay_history(
+            config(root, i),
+            genesis.ledger().clone(),
+            limits(),
+            &replay,
+        )
+        .unwrap();
+        let ledger = writer.snapshot().unwrap();
+        assert_eq!(ledger.height(), 22);
+        assert!(!ledger.applied().contains_key(&tx));
+        let status = writer.status().unwrap();
+        let duties = writer.historical_payment_duties(tx).unwrap();
+        let quote = writer.test_retained_capture_capacity_quote(&bytes).unwrap();
+        assert_eq!(
+            writer.status().unwrap().durable_sequence,
+            status.durable_sequence
+        );
+        assert_eq!(writer.snapshot().unwrap().state_hash(), ledger.state_hash());
+        assert!(writer.historical_payment_duties(tx).unwrap() == duties);
+        facts.push(json!({"writer":i,"height":22,"known_originals":writer.financial_handover_status().unwrap().lifetime_known_originals,
+          "original_has_duty":duties.has_duty(),"completion_remaining":quote.0,"generic_padding":quote.1,
+          "local_limit":quote.2,"capacity_refusal":quote.3,"durable_sequence":status.durable_sequence}));
+    }
+    let receipt = if facts.iter().all(|row| row["capacity_refusal"].is_null()) {
+        "stopped-capacity-corrected.json"
+    } else {
+        "stopped-capacity-diagnosis.json"
+    };
+    retain_json(
+        &root.join(receipt),
+        &json!({"candidate":hex::encode(tx),
+        "plan":hex::encode(plan.id),"proof_sha256":hex::encode(Sha256::digest(&bytes)),"writers":facts,
+        "signatures":0,"financial_effects":0,"scope":"normal locked original opens and prospective capacity on clones"}),
+    );
+}
+
+pub(super) async fn run_retained_h22() {
+    let started = Instant::now();
+    let remaining = remaining_work();
+    WORK_END
+        .set(started + Duration::from_secs(remaining))
+        .unwrap();
+    let root = PathBuf::from(a2::RUN_ROOT);
+    let profile = cec_abci::cli::NamProfileFiles::load(&root.join("proof-profile")).unwrap();
+    let permit = fs::read(root.join("authorization.json")).unwrap();
+    let fields: Value = serde_json::from_slice(&permit).unwrap();
+    let helper = PathBuf::from(std::env::var_os("CEC_B10_A2_HELPER").unwrap());
+    let producer = PathBuf::from(std::env::var_os("CEC_B10_A2_FIXTURE_BIN").unwrap());
+    let engine = root.join("engine/config/genesis.json");
+    let blocks = root.join("public/blocks");
+    let mut loaded = ApplicationGenesis::load_b10_retained_local(
+        &helper,
+        &engine,
+        &blocks,
+        id(&fields["engine_genesis_sha256"]),
+        id(&fields["config_hash_hex"]),
+        profile.artifacts(),
+        profile.trust(),
+        &permit,
+        &root,
+    )
+    .unwrap();
+    let rpc = signed::PublicRpc::new(blocks.clone());
+    loaded
+        .bind_b10_local_rpc(&engine, id(&fields["engine_genesis_sha256"]), &rpc.url())
+        .unwrap();
+    let replay = loaded.ledger().replay_history_verifier(&blocks).unwrap();
+    let genesis = Arc::new(loaded);
+    let observed: Value =
+        serde_json::from_slice(&fs::read(root.join("observed-H22.json")).unwrap()).unwrap();
+    let writers = (0..4)
+        .map(|i| {
+            Arc::new(
+                DurableWriter::open_nam_with_limits_and_replay_history(
+                    config(&root, i),
+                    genesis.ledger().clone(),
+                    limits(),
+                    &replay,
+                )
+                .unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    for writer in &writers {
+        assert_eq!(writer.snapshot().unwrap().height(), 22);
+        assert_eq!(
+            hex::encode(writer.snapshot().unwrap().state_hash()),
+            observed["state"]
+        );
+        assert!(writer.financial_handover_status().unwrap().ready);
+    }
+    let (wallet, view) = crate::pndr_import_history::reopen(
+        &root.join("owner/wallet"),
+        &root.join("owner/keyring"),
+        &genesis,
+        &root.join("owner/public-pages"),
+    )
+    .unwrap();
+    let mut owner = CurrentWallet {
+        wallet,
+        view,
+        config: crate::cli::Config {
+            wallet_dir: root.join("owner/wallet"),
+            api_address: h0_addresses().0,
+            native_observer: helper.clone(),
+            engine_genesis_file: engine.clone(),
+            history_cache: blocks,
+            public_pages_v2: Some(root.join("owner/public-pages")),
+        },
+        genesis: genesis.clone(),
+    };
+    let plans = owner.wallet.store.dpos_plans().unwrap();
+    assert_eq!(plans.len(), 1);
+    let original = &plans[0];
+    assert_eq!(original.public().unwrap().action, Action::CaptureReserve);
+    assert!(
+        owner
+            .wallet
+            .store
+            .dpos_status(&original.id)
+            .unwrap()
+            .confirmed
+            .is_none()
+    );
+    let plan = hex::encode(original.id);
+    let original_bytes = candidate(&mut owner, &plan);
+    assert!(original_bytes == fs::read(root.join(format!("requests/{plan}.candidate"))).unwrap());
+    let tx = Candidate::decode(&original_bytes)
+        .unwrap()
+        .identity()
+        .unwrap();
+    let original_pin: Value =
+        serde_json::from_slice(&fs::read(root.join("stopped-capacity-diagnosis.json")).unwrap())
+            .unwrap();
+    assert_eq!(original_pin["candidate"], hex::encode(tx));
+    assert_eq!(original_pin["plan"], plan);
+    assert_eq!(
+        original_pin["proof_sha256"],
+        hex::encode(Sha256::digest(&original_bytes))
+    );
+    for writer in &writers {
+        assert!(!writer.snapshot().unwrap().applied().contains_key(&tx));
+    }
+    command(&mut owner, Command::LookupPlan { plan: plan.clone() });
+    let remaining = lifetime_work_deadline()
+        .saturating_duration_since(Instant::now())
+        .as_secs();
+    assert!(remaining > 0);
+    let driver = signed::Driver::with_a2_h22_continuation(
+        &producer,
+        &root.join("public"),
+        Duration::from_secs(remaining),
+        id(&fields["engine_genesis_sha256"]),
+        id(&observed["block"]),
+        &writers,
+    );
+    let h = A1History {
+        inner: History {
+            root,
+            engine,
+            helper,
+            genesis,
+            rpc,
+            driver,
+            writers,
+        },
+    };
+    run_tail(h, owner, started, Some(plan)).await;
 }

@@ -2174,6 +2174,13 @@ fn selected_completion_padding(
     ledger: &Ledger,
     b04: Option<&cec_core::pndr_dpos_b04_capacity::VerifiedB04LocalCapacity>,
 ) -> Result<bool, StoreError> {
+    if let Some(padding) = retained_capture_padding(
+        new_optional,
+        ledger.descriptor().dpos_b10_retained_local(),
+        event,
+    )? {
+        return Ok(padding);
+    }
     // Select only from the checked ledger. Older profiles retain their exact
     // padding, even though P3 shares their unchanged B03 capacity envelope.
     if new_optional && ledger.descriptor().native_swap_admission() && p5_terminal_event(event)? {
@@ -2183,6 +2190,34 @@ fn selected_completion_padding(
         return Ok(false);
     }
     b04_completion_padding(new_optional, event, handover_capacity(ledger), b04)
+}
+/// A retained Capture's full source-specific future is already priced by
+/// exit_completion_room, including unknown-positive results and carry Merges.
+/// It stays fresh optional work; only the old untyped padding is redundant.
+fn retained_capture_padding(
+    new_optional: bool,
+    retained_profile: bool,
+    event: &Event,
+) -> Result<Option<bool>, StoreError> {
+    if !new_optional || !retained_profile {
+        return Ok(None);
+    }
+    let raw = match event {
+        Event::Reserve(raw) | Event::Publish { payment: raw, .. } => raw,
+        _ => return Ok(None),
+    };
+    let candidate =
+        cec_nam::operation::Candidate::decode(raw).map_err(|_| StoreError::Integrity)?;
+    if let cec_nam::operation::Kind::DposClaim { statement } = candidate.body.kind {
+        if cec_nam::dpos::Statement::decode(&statement)
+            .map_err(|_| StoreError::Integrity)?
+            .action
+            == cec_nam::dpos::Action::CaptureReserve
+        {
+            return Ok(Some(false));
+        }
+    }
+    Ok(None)
 }
 fn b04_completion_padding(
     new_optional: bool,
@@ -2516,6 +2551,41 @@ pub(super) fn financial_headroom(ledger: &Ledger, transitions: usize) -> Result<
         .ok_or(StoreError::Limit)
 }
 impl DurableWriter {
+    /// Stopped-component diagnosis only: run the real prospective admission
+    /// reducer and capacity owner on a clone, without persistence or signing.
+    #[cfg(feature = "local-fault-tests")]
+    pub fn test_retained_capture_capacity_quote(
+        &self,
+        payment: &[u8],
+    ) -> Result<(usize, bool, usize, Option<String>), StoreError> {
+        let event = Event::Reserve(payment.to_vec());
+        let validated = self.prevalidate(&event)?;
+        let g = self.lock()?;
+        validated.check_current(&g.state.ledger, &event)?;
+        if !g.state.ledger.descriptor().dpos_b10_retained_local() {
+            return Err(StoreError::Configuration);
+        }
+        let mut next = g.state.clone();
+        let seq = g
+            .guard
+            .committed_seq
+            .checked_add(1)
+            .ok_or(StoreError::Limit)?;
+        let (records, _) = next.apply(&self.crypto, &event, seq, Some(&validated), None)?;
+        let remaining = next.exit_completion_room()?;
+        let padding = selected_completion_padding(
+            next.financial.new_optional,
+            &event,
+            &next.ledger,
+            next.local.b04_local_capacity(),
+        )?;
+        let local_limit = next.local.installed_local_payment_limit();
+        let refusal = g
+            .check_financial_capacity(&next, &records, &event)
+            .err()
+            .map(|e| e.to_string());
+        Ok((remaining, padding, local_limit, refusal))
+    }
     pub fn financial_candidate_status(
         &self,
         tx: Id,
@@ -6228,6 +6298,125 @@ mod p8_capacity_tests {
         rows.push(merge);
         rows
     }
+    #[test]
+    fn a2_capture_uses_typed_debt_and_keeps_old_padding_and_capacity_refusals() {
+        use cec_nam::{
+            dpos::{ReserveSelection, Witness},
+            note::FieldBytes,
+            operation::{AdmissionPolicy, Body, Candidate, Context, Kind},
+        };
+        let field = |n| {
+            let mut raw = [0; 32];
+            raw[0] = n;
+            FieldBytes::new(raw).unwrap()
+        };
+        let context = Context {
+            bootstrap: [1; 32],
+            genesis: [2; 32],
+            proof: [3; 32],
+            policy: [4; 32],
+        };
+        let capture = Witness::reserve_capture(
+            [2; 32],
+            [3; 32],
+            ReserveSelection {
+                pool: [5; 32],
+                predecessor: 0,
+            },
+            field(7).field(),
+            context.identity(),
+            field(8),
+        )
+        .unwrap();
+        let encode = |statement: &cec_nam::dpos::Statement| {
+            Candidate {
+                body: Body {
+                    context: context.clone(),
+                    root: field(8),
+                    nullifiers: vec![],
+                    outputs: vec![],
+                    fee: 0,
+                    admission: AdmissionPolicy::NoExpiration,
+                    kind: Kind::DposClaim {
+                        statement: statement.encode().unwrap(),
+                    },
+                },
+                proof: vec![1],
+                signature: None,
+            }
+            .encode()
+            .unwrap()
+        };
+        let raw = encode(&capture.statement);
+        let reserve = Event::Reserve(raw.clone());
+        let publish = Event::Publish {
+            payment: raw,
+            rc: vec![],
+        };
+        for event in [&reserve, &publish] {
+            assert_eq!(
+                retained_capture_padding(true, true, event).unwrap(),
+                Some(false)
+            );
+            assert_eq!(retained_capture_padding(true, false, event).unwrap(), None);
+            assert_eq!(retained_capture_padding(false, true, event).unwrap(), None);
+            assert!(optional_completion_padding(true, event, Capacity::DposB03Local).unwrap());
+        }
+        let metadata = projected_reserve_statements()[1].1.outputs[0].1.clone();
+        let realized = Witness::reserve_realization(
+            [2; 32],
+            [3; 32],
+            [120; 32],
+            field(7).field(),
+            metadata,
+            context.identity(),
+            field(8),
+        )
+        .unwrap();
+        assert_eq!(
+            retained_capture_padding(true, true, &Event::Reserve(encode(&realized.statement)))
+                .unwrap(),
+            None
+        );
+        let rows = projected_reserve_statements();
+        let future =
+            exit_completion_room_with_reserves(&rows[..1], &|_| false, &|_| None, &|_, _| None)
+                .unwrap();
+        assert_eq!(future, 5);
+        let cap = Capacity::DposB03Local;
+        assert!(
+            check_p8_dependency_capacity_with_capacity(1, 1, 0, 0, 1, true, future, cap).is_err()
+        );
+        check_p8_dependency_capacity_with_capacity(1, 1, 0, 0, 1, false, future, cap).unwrap();
+        let per =
+            cec_ledger::descriptor::P8_OWNER_CANDIDATE_BYTES + 3 * (41 + 40 + 4 + 32 * 64) + 128;
+        let count = cap.max_local_payments() - future;
+        let local = cap.max_origin_dependency_bytes() - future * per;
+        let global = cap.global_dependency_bytes() - future * per;
+        check_p8_dependency_capacity_with_capacity(
+            count,
+            cap.max_payments() - future,
+            local,
+            global,
+            per,
+            false,
+            future,
+            cap,
+        )
+        .unwrap();
+        for (a, d, l, g) in [
+            (count + 1, cap.max_payments() - future, local, global),
+            (count, cap.max_payments() - future + 1, local, global),
+            (count, cap.max_payments() - future, local + 1, global),
+            (count, cap.max_payments() - future, local, global + 1),
+        ] {
+            assert!(
+                check_p8_dependency_capacity_with_capacity(a, d, l, g, per, false, future, cap)
+                    .is_err()
+            );
+        }
+    }
+
     #[test]
     fn s06_p7_capture_prepays_entire_chain_and_merge_at_count_and_byte_limits() {
         use cec_nam::dpos::Action;

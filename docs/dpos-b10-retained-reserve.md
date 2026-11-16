@@ -1,6 +1,6 @@
 # B10-P7-A2 — retained positive Reserve
 
-2026-11-16 UTC. **A2 IN_PROGRESS; native acceptance NOT_RUN.** This increment
+2026-11-16 UTC. **A2 IN_PROGRESS; native payout acceptance pending.** This increment
 selects one new isolated signed-offline primary, separately from the completed
 [A1 Shares payout](dpos-b10-retained-history-segment.md). P7 remains PARTIAL;
 B10 still has one backend and four testnet outcomes remaining.
@@ -81,5 +81,27 @@ framing; that correction was checked offline before another native invocation.
 
 Invocation02 is a diagnosed continuation of this same original, within the four
 continuations authorized by A2, with a separately recorded 1,500+300-second clock.
-It is pending until corrected source, focused checks, immutable artifacts and the
-bounded review are joined. No financial operation has yet been performed.
+It restored H0 without new signatures, passed signed H1/H5/H10, selected the genuine
+H20 segment and reached H22 in 52.06 seconds. The owner prepared/proved one original
+Capture. The actual low-space callback refused before effects; the next writer
+reservation failed `CoreCapacityExhausted` before a financial duty or H23 signature.
+All actors stopped and the proof, owner history and original failure remain.
+
+Four stopped normal writer opens authenticated H22 and durable sequence66 with zero
+known financial originals/duties. The real prospective admission on a cloned state
+showed five typed future completions plus obsolete generic twelve-operation padding
+exceeding the unchanged sixteen local slots. The generic padding predates typed
+obligations; it is not a second bank for latent rights. Retained Capture now uses
+its existing complete typed debt, as the existing Deposit/RequestExit terminal paths
+do. This narrow change applies only to fresh Capture Reserve/Publish in the checked
+retained profile. Older profiles, other families, fresh admission counters, carry
+Merge debt, seven prospective claim/result slots, bytes, horizon, journal, storage,
+proof, source and financial-owner checks retain their actual limits.
+
+The focused new count/byte exact-fit and one-over checks pass, as does the existing
+Capture chain-plus-Merge obligation test. Invocation03 is selected only after the
+same saved proof passes that actual corrected stopped admission. It must restore
+all private native request/response/commit/roster history through H22 with zero new
+signatures, open all original Guards/DBs and the owner normally, then continue the
+original Capture without preparing or proving it again. Old invocation clocks,
+failed collectors and proof bytes remain unchanged.

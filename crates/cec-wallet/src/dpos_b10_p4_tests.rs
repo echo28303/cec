@@ -79,12 +79,15 @@ use reply_cut::ReplyCut;
 mod caller;
 use cec_core::conditional::{ConditionalBinding, ConditionalEntry, FeeGroup};
 use cec_node::component_fixture::ComponentCluster;
+#[path = "dpos_b10_a1_fixture.rs"]
+mod a1;
 #[path = "dpos_b10_p6_fixture.rs"]
 mod integrated;
 #[path = "dpos_b10_p7_fixture.rs"]
 mod lifetime;
-#[path = "dpos_b10_a1_fixture.rs"]
-mod a1;
+pub(crate) fn diagnose_retained_reserve() {
+    a1::diagnose_reserve();
+}
 pub(crate) async fn run_retained_reserve_primary() {
     a1::run_reserve_primary().await;
 }

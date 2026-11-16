@@ -25,6 +25,95 @@ import (
 
 const b10A2Root = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b10-p7-a2/reserve-01"
 
+var b10A2H22Prefix = b10P3PrefixSelection{b10A2Root, "resume_b10_a2_h22", "same-a2-retained-01-h22-original-capture", b10RetainedSchema, b10RetainedProfile}
+
+func b10A2ParseH22Request(raw []byte, permit, source string) (b04ResumeRequest, error) {
+	var request b04ResumeRequest
+	var fields map[string]json.RawMessage
+	if llwrDecode(raw, &request) != nil || json.Unmarshal(raw, &fields) != nil || len(fields) != 7 || request.Op != b10A2H22Prefix.operation || request.Purpose != b10A2H22Prefix.purpose || request.Height != 22 || !b10A2Hex(source, 40) || request.SourceCommit != source || !b10A2Hex(permit, 64) || request.PermitSHA != permit || !b10A2Hex(request.GenesisSHA, 64) || !b10A2Hex(request.TipHash, 64) {
+		return request, errors.New("B10_A2_H22_REQUEST")
+	}
+	return request, nil
+}
+
+func b10A2ResumeH22(f *s03Fixture, raw []byte) (interface{}, error) {
+	if f.root != filepath.Join(b10A2Root, "public") || f.genesis != nil || f.keys != nil || f.height != 0 {
+		return nil, errors.New("B10_A2_H22_ROOT")
+	}
+	if sequence, err := b10A2InvocationPath(os.Getenv("CEC_B10_A2_INVOCATION_PATH")); err != nil || sequence != 3 {
+		return nil, errors.New("B10_A2_H22_INVOCATION")
+	}
+	request, err := b10A2ParseH22Request(raw, os.Getenv("CEC_B10_A2_INVOCATION_SHA256"), os.Getenv("CEC_B10_A2_SOURCE_COMMIT"))
+	if err != nil {
+		return nil, err
+	}
+	candidate := s03Fixture{root: f.root}
+	if err := b10A2CheckInvocation(&candidate, false); err != nil {
+		return nil, err
+	}
+	accepted := false
+	defer func() {
+		if !accepted {
+			candidate.clearKeys()
+		}
+	}()
+	result, err := b10P3ResumeSelectedExactPrefix(&candidate, raw, b10A2H22Prefix)
+	if err != nil {
+		return nil, err
+	}
+	if err := b10A1CheckRetainedSelection(&candidate, b10A1SegmentBlocks); err != nil {
+		return nil, err
+	}
+	if err := b10A2CheckInvocation(&candidate, false); err != nil {
+		return nil, err
+	}
+	*f = candidate
+	accepted = true
+	result.(map[string]interface{})["permit_sha256"] = request.PermitSHA
+	return result, nil
+}
+
+// A prior H0 restoration is a recorded zero-signature decision, not another
+// execution. Its old invocation is checked as historical DATA at its own start;
+// only the independently selected current invocation can authorize new work.
+func b10A2PriorH0Restore(raw, response, initRaw, initResponse []byte, f *s03Fixture) error {
+	var historical b10A2H0Request
+	if llwrDecode(raw, &historical) != nil {
+		return errors.New("B10_A2_H22_PRIOR_H0")
+	}
+	prior, err := b10A2ParseH0Request(raw, historical.Source)
+	if err != nil || prior.Genesis != f.genesisSHA || prior.InitRequest != digest(initRaw) || prior.InitResponse != digest(initResponse) {
+		return errors.New("B10_A2_H22_PRIOR_H0_ORIGINAL")
+	}
+	authorization, err := b05F1Read(filepath.Join(b10A2Root, "authorization.json"))
+	if err != nil || digest(authorization) != prior.Authorization {
+		return errors.New("B10_A2_H22_PRIOR_H0_AUTHORIZATION")
+	}
+	path := filepath.Join(b10A2Root, "invocations/02.json")
+	invocation, err := b10A2ReadInvocation(path)
+	if err != nil {
+		return err
+	}
+	var old b10A2Invocation
+	if llwrDecode(invocation, &old) != nil {
+		return errors.New("B10_A2_H22_PRIOR_INVOCATION")
+	}
+	if _, err := b10A2ParseInvocation(invocation, path, digest(invocation), prior.Source, old.NotBefore, false); err != nil {
+		return err
+	}
+	var result struct {
+		Op         string `json:"op"`
+		Height     *int64 `json:"height"`
+		Genesis    string `json:"genesis_sha256"`
+		Tip        string `json:"block_hash_hex"`
+		Signatures *int   `json:"new_signatures"`
+	}
+	if llwrDecode(response, &result) != nil || result.Op != prior.Op || result.Height == nil || *result.Height != 0 || result.Genesis != prior.Genesis || result.Tip != strings.Repeat("0", 64) || result.Signatures == nil || *result.Signatures != 0 {
+		return errors.New("B10_A2_H22_PRIOR_H0_RESPONSE")
+	}
+	return nil
+}
+
 type b10A2Invocation struct {
 	Schema    string `json:"schema"`
 	Root      string `json:"run_root"`
@@ -441,6 +530,38 @@ func TestB10A2H0Request(t *testing.T) {
 	t.Setenv("CEC_B10_A2_INVOCATION_PATH", filepath.Join(b10A2Root, "invocations/01.json"))
 	if _, err := b10A2ResumeH0(&f, raw); err == nil || err.Error() != "B10_A2_H0_INVOCATION" {
 		t.Fatalf("H0 continuation borrowed invocation01: %v", err)
+	}
+}
+
+func TestB10A2H22Selection(t *testing.T) {
+	p := b04ResumeRequest{Op: b10A2H22Prefix.operation, Purpose: b10A2H22Prefix.purpose, Height: 22, GenesisSHA: strings.Repeat("a", 64), TipHash: strings.Repeat("b", 64), PermitSHA: strings.Repeat("c", 64), SourceCommit: strings.Repeat("d", 40)}
+	raw, _ := json.Marshal(p)
+	if _, err := b10A2ParseH22Request(raw, p.PermitSHA, p.SourceCommit); err != nil {
+		t.Fatal(err)
+	}
+	for _, change := range []func(*b04ResumeRequest){
+		func(p *b04ResumeRequest) { p.Op = b10A1H22Prefix.operation }, func(p *b04ResumeRequest) { p.Purpose = b10A1H22Prefix.purpose }, func(p *b04ResumeRequest) { p.Height = 21 }, func(p *b04ResumeRequest) { p.Height = 23 }, func(p *b04ResumeRequest) { p.GenesisSHA = "" }, func(p *b04ResumeRequest) { p.TipHash = strings.Repeat("0", 64) }, func(p *b04ResumeRequest) { p.PermitSHA = strings.Repeat("e", 64) }, func(p *b04ResumeRequest) { p.SourceCommit = strings.Repeat("e", 40) },
+	} {
+		bad := p
+		change(&bad)
+		value, _ := json.Marshal(bad)
+		if _, err := b10A2ParseH22Request(value, p.PermitSHA, p.SourceCommit); err == nil {
+			t.Fatal("crossedH22selection accepted")
+		}
+	}
+	for _, height := range []int64{0, 21, 23, 32} {
+		bad := p
+		bad.Height = height
+		value, _ := json.Marshal(bad)
+		f := s03Fixture{root: t.TempDir()}
+		if _, err := b04ReconcilePrefixSelection(&f, value, false, &b10A2H22Prefix); err == nil || err.Error() != "B04_RESUME_SHAPE" {
+			t.Fatalf("A2 sharedreader accepted nonH22shape: %v", err)
+		}
+	}
+	f := s03Fixture{root: filepath.Join(b10A2Root, "public")}
+	t.Setenv("CEC_B10_A2_INVOCATION_PATH", filepath.Join(b10A2Root, "invocations/02.json"))
+	if _, err := b10A2ResumeH22(&f, raw); err == nil || err.Error() != "B10_A2_H22_INVOCATION" {
+		t.Fatalf("H22 borrowed historical invocation02: %v", err)
 	}
 }
 

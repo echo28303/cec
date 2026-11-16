@@ -259,9 +259,18 @@ impl Driver {
         assert_eq!(root, parent.join("public"));
         assert_eq!(root.canonicalize().unwrap(), root);
         let decisions = parent.join("driver-decisions");
-        let mut names = fs::read_dir(&decisions).unwrap().map(|e| e.unwrap().file_name()).collect::<Vec<_>>();
+        let mut names = fs::read_dir(&decisions)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect::<Vec<_>>();
         names.sort();
-        assert_eq!(names, vec![std::ffi::OsString::from("0000-request.json"), std::ffi::OsString::from("0000-response.json")]);
+        assert_eq!(
+            names,
+            vec![
+                std::ffi::OsString::from("0000-request.json"),
+                std::ffi::OsString::from("0000-response.json")
+            ]
+        );
         let read = |path: &Path| {
             let metadata = fs::symlink_metadata(path).unwrap();
             assert!(metadata.is_file() && !metadata.file_type().is_symlink());
@@ -288,6 +297,58 @@ impl Driver {
         assert_eq!(response["height"], 0);
         assert_eq!(response["new_signatures"], 0);
         assert_eq!(response["genesis_sha256"], hash(&genesis));
+        driver
+    }
+    /// Continue only A2's original H22 after complete normal Guard/DB opens.
+    /// Public replay never supplies private signing knowledge at a writer.
+    pub fn with_a2_h22_continuation(
+        binary: &Path,
+        root: &Path,
+        timeout: Duration,
+        genesis: [u8; 32],
+        tip: [u8; 32],
+        writers: &[std::sync::Arc<cec_store::DurableWriter>],
+    ) -> Self {
+        assert_eq!(
+            root,
+            Path::new(cec_core::pndr_dpos_b10_a2_binding::RUN_ROOT).join("public")
+        );
+        assert_eq!(root.canonicalize().unwrap(), root);
+        assert_eq!(writers.len(), 4);
+        let state = writers[0].snapshot().unwrap().state_hash();
+        for writer in writers {
+            assert_eq!(writer.snapshot().unwrap().height(), 22);
+            assert_eq!(writer.snapshot().unwrap().state_hash(), state);
+            assert!(writer.financial_handover_status().unwrap().ready);
+        }
+        let decisions = root.parent().unwrap().join("driver-decisions");
+        let mut actual = fs::read_dir(&decisions)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect::<Vec<_>>();
+        actual.sort();
+        let expected = (0..24)
+            .flat_map(|seq| {
+                [
+                    format!("{seq:04}-request.json"),
+                    format!("{seq:04}-response.json"),
+                ]
+            })
+            .map(std::ffi::OsString::from)
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+        let mut driver = Self::spawn(binary, root, &format!("{}s", timeout.as_secs()));
+        driver.retained = Some((decisions, 24));
+        let permit = std::env::var("CEC_B10_A2_INVOCATION_SHA256").unwrap();
+        let response=driver.call(json!({"op":"resume_b10_a2_h22",
+            "purpose":"same-a2-retained-01-h22-original-capture","height":22,
+            "genesis_sha256":hex::encode(genesis),"tip_block_hash_hex":hex::encode(tip),
+            "permit_sha256":permit,"source_commit":std::env::var("CEC_B10_A2_SOURCE_COMMIT").unwrap()}));
+        assert_eq!(response["height"], 22);
+        assert_eq!(response["new_signatures"], 0);
+        assert_eq!(response["genesis_sha256"], hex::encode(genesis));
+        assert_eq!(response["block_hash_hex"], hex::encode(tip));
+        assert_eq!(response["permit_sha256"], permit);
         driver
     }
     /// Restore exactly the original A1 H10 producer after all four owning Guards

@@ -3,13 +3,20 @@ use super::*;
 use cec_core::pndr_dpos_b10_a1_binding as a1;
 #[path = "dpos_b10_a1_materialized_resume.rs"]
 mod materialized_resume;
+#[path = "dpos_b10_a2_fixture.rs"]
+mod reserve_fixture;
 #[path = "dpos_b10_a1_resume.rs"]
 mod resume;
 #[path = "dpos_b10_a1_tail_resume.rs"]
 mod tail_resume;
-#[path = "dpos_b10_a2_fixture.rs"]
-mod reserve_fixture;
+pub(super) fn diagnose_reserve() {
+    reserve_fixture::diagnose();
+}
 pub(super) async fn run_reserve_primary() {
+    if reserve_fixture::retained_h22() {
+        reserve_fixture::run_retained_h22().await;
+        return;
+    }
     run_fresh_primary(true).await;
 }
 
@@ -248,7 +255,14 @@ fn audit_commission_payout(
     deadline: Instant,
 ) {
     audit_native_payout(
-        h, owner, redeem, bytes, realize_height, age_offset, deadline, true,
+        h,
+        owner,
+        redeem,
+        bytes,
+        realize_height,
+        age_offset,
+        deadline,
+        true,
     );
 }
 
@@ -327,7 +341,10 @@ fn audit_native_payout(
             .unwrap()
             .funding_record(height)
             .unwrap();
-        assert_eq!(funding.fee_atoms, if transfer_fee && height == 21 { 1 } else { 0 });
+        assert_eq!(
+            funding.fee_atoms,
+            if transfer_fee && height == 21 { 1 } else { 0 }
+        );
         native_fee_volume = native_fee_volume
             .checked_add(u128::from(funding.fee_atoms))
             .unwrap();
@@ -354,7 +371,8 @@ fn audit_native_payout(
             .all(|holding| holding.amount == 0)
     );
     assert_eq!(
-        fees, u128::from(transfer_fee),
+        fees,
+        u128::from(transfer_fee),
         "only the selected original Transfer pays one atom; claim lineage pays zero"
     );
     assert_eq!(final_state.applied().len() - initial.applied().len(), 6);
@@ -1254,7 +1272,11 @@ async fn run_fresh_primary(reserve_fixture: bool) {
     WORK_END
         .set(started + Duration::from_secs(remaining))
         .unwrap();
-    let prefix = if reserve_fixture { "CEC_B10_A2" } else { "CEC_B10_A1" };
+    let prefix = if reserve_fixture {
+        "CEC_B10_A2"
+    } else {
+        "CEC_B10_A1"
+    };
     let root = PathBuf::from(std::env::var_os(format!("{prefix}_AREA")).expect("selected primary"));
     let run_root = if reserve_fixture {
         cec_core::pndr_dpos_b10_a2_binding::RUN_ROOT
@@ -1276,9 +1298,11 @@ async fn run_fresh_primary(reserve_fixture: bool) {
     let producer = PathBuf::from(std::env::var_os(format!("{prefix}_FIXTURE_BIN")).unwrap());
 
     let addresses = a2_h0.then(reserve_fixture::h0_addresses);
-    let api_listener = TcpListener::bind(addresses.map_or("127.0.0.1:0".parse().unwrap(), |pair| pair.0)).unwrap();
+    let api_listener =
+        TcpListener::bind(addresses.map_or("127.0.0.1:0".parse().unwrap(), |pair| pair.0)).unwrap();
     let api_address = api_listener.local_addr().unwrap();
-    let proxy_listener = TcpListener::bind(addresses.map_or("127.0.0.1:0".parse().unwrap(), |pair| pair.1)).unwrap();
+    let proxy_listener =
+        TcpListener::bind(addresses.map_or("127.0.0.1:0".parse().unwrap(), |pair| pair.1)).unwrap();
     let proxy_address = proxy_listener.local_addr().unwrap();
     let max_candidate = cec_nam::operation::MAX_CANDIDATE;
     let max_marker = 2 * max_candidate + cec_core::conditional::MAX_CERTIFICATE_BYTES + 24;
@@ -1568,9 +1592,13 @@ async fn run_fresh_primary(reserve_fixture: bool) {
         "validators":validators,"successor_seed_hex":hex::encode(successor.to_bytes())});
     let (mut driver, init) = if a2_h0 {
         let driver = signed::Driver::with_a2_h0_continuation(
-            &producer, &root.join("public"), Duration::from_secs(remaining),
+            &producer,
+            &root.join("public"),
+            Duration::from_secs(remaining),
         );
-        let init: Value = serde_json::from_slice(&fs::read(root.join("native-init-result.json")).unwrap()).unwrap();
+        let init: Value =
+            serde_json::from_slice(&fs::read(root.join("native-init-result.json")).unwrap())
+                .unwrap();
         (driver, init)
     } else {
         // The Go producer requires a genuinely empty public root at first init.

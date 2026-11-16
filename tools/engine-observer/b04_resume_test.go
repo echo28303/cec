@@ -171,6 +171,7 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 	a1 := selection != nil && selection.operation == b10A1H10Prefix.operation
 	a1Tail := selection != nil && selection.operation == b10A1H22Prefix.operation
 	a1Exact := selection != nil && selection.operation == b10A1ExactPrefix.operation
+	a2 := selection != nil && selection.operation == b10A2H22Prefix.operation
 	operation, purpose, minimumHeight := "resume_b04_exact_prefix", b04ResumePurpose, int64(1)
 	maximumHeight := int64(64)
 	if p3 {
@@ -185,6 +186,9 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 	if a1Tail {
 		minimumHeight, maximumHeight = 22, 22
 	}
+	if a2 {
+		minimumHeight, maximumHeight = 22, 22
+	}
 	if a1Exact {
 		minimumHeight, maximumHeight = 1, 63
 	}
@@ -195,7 +199,7 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 	if f.genesis != nil || f.keys != nil || f.height != 0 || llwrDecode(raw, &request) != nil || request.Op != operation || request.Purpose != purpose || request.Height < minimumHeight || request.Height > maximumHeight {
 		return nil, errors.New("B04_RESUME_SHAPE")
 	}
-	if !a1 && !a1Tail && !a1Exact {
+	if !a1 && !a1Tail && !a1Exact && !a2 {
 		var fields map[string]json.RawMessage
 		if json.Unmarshal(raw, &fields) != nil {
 			return nil, errors.New("B04_UNSELECTED_SUPPLEMENT")
@@ -271,6 +275,9 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 	sequence := len(names) / 2
 	if a1Tail && sequence != 24 {
 		return nil, errors.New("A1_H22_EXACT_DECISION_COUNT")
+	}
+	if a2 && sequence != 24 {
+		return nil, errors.New("B10_A2_H22_EXACT_DECISION_COUNT")
 	}
 	if a1 && sequence != 11 {
 		return nil, errors.New("A1_H10_EXACT_DECISION_COUNT")
@@ -353,6 +360,9 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 		}
 		switch operation.Op {
 		case "block":
+			if a2 && (seq < 2 || resumed.height != int64(seq-2)) {
+				return nil, errors.New("B10_A2_H22_BLOCK_POSITION")
+			}
 			if a1 {
 				var block struct {
 					Entries []string `json:"entries_hex"`
@@ -362,6 +372,13 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 				}
 			}
 			if err := b04OriginalBlockSelected(&resumed, original, response, !surviving); err != nil {
+				return nil, err
+			}
+		case "resume_b10_a2_h0":
+			if !a2 || seq != 1 || resumed.height != 0 {
+				return nil, errors.New("B10_A2_H22_PRIOR_H0_POSITION")
+			}
+			if err := b10A2PriorH0Restore(original, response, initRaw, initResponse, &resumed); err != nil {
 				return nil, err
 			}
 		case "resume_b10_a1_h10_pre_financial":
@@ -416,7 +433,7 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 			return nil, err
 		}
 	} else {
-		if a1 || a1Tail || a1Exact {
+		if a1 || a1Tail || a1Exact || a2 {
 			if err := b10A1HistoryInventory(f.root, request.Height); err != nil {
 				return nil, err
 			}
@@ -651,7 +668,8 @@ func b10OriginalInitSelectedMode(f *s03Fixture, component string, raw []byte, se
 	a1 := selection != nil && selection.operation == b10A1H10Prefix.operation
 	a1Tail := selection != nil && selection.operation == b10A1H22Prefix.operation
 	a1Exact := selection != nil && selection.operation == b10A1ExactPrefix.operation
-	conditional := selection != nil && (selection.operation == b10P4Prefix.operation || (selection.operation == b10P6Prefix.operation || selection.operation == b10P7Prefix.operation)) || a1 || a1Tail || a1Exact
+	a2 := selection != nil && selection.operation == b10A2H22Prefix.operation
+	conditional := selection != nil && (selection.operation == b10P4Prefix.operation || (selection.operation == b10P6Prefix.operation || selection.operation == b10P7Prefix.operation)) || a1 || a1Tail || a1Exact || a2
 	nativeSwap := selection != nil && selection.operation == b10P5Prefix.operation
 	var fields map[string]json.RawMessage
 	if llwrDecode(raw, &fields) != nil {
@@ -692,7 +710,7 @@ func b10OriginalInitSelectedMode(f *s03Fixture, component string, raw []byte, se
 	if nativeSwap {
 		expected = map[string]bool{"finalizer.seed": true, "issuer.seed": true, "target-owner.seed": true, "bond.secret": true, "unused-successor.seed": true, "owner.seed": true, "network.id": true, "swap-claim.preimage": true, "swap-refund.preimage": true}
 	}
-	if a1Exact {
+	if a1Exact || a2 {
 		delete(expected, "target-output.opening")
 	}
 	if a1Tail {
