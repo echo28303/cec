@@ -2228,6 +2228,13 @@ fn selected_completion_padding(
     )? {
         return Ok(padding);
     }
+    if let Some(padding) = retained_move_padding(
+        new_optional,
+        ledger.descriptor().dpos_b10_retained_local(),
+        event,
+    )? {
+        return Ok(padding);
+    }
     // Select only from the checked ledger. Older profiles retain their exact
     // padding, even though P3 shares their unchanged B03 capacity envelope.
     if new_optional && ledger.descriptor().native_swap_admission() && p5_terminal_event(event)? {
@@ -2260,6 +2267,37 @@ fn retained_capture_padding(
             .map_err(|_| StoreError::Integrity)?
             .action
             == cec_nam::dpos::Action::CaptureReserve
+        {
+            return Ok(Some(false));
+        }
+    }
+    Ok(None)
+}
+/// A structurally exact retained Move has one typed completion owner:
+/// exit_completion_room reserves realization, the destination's full exit,
+/// any source residual and all possible carry Merges. Unknown H/E results keep
+/// the conservative branch promise until authenticated outputs replace it.
+/// This DATA classifier removes only the duplicate untyped padding; the Move
+/// remains fresh optional work and all proof, authority and capacity checks run.
+fn retained_move_padding(
+    new_optional: bool,
+    retained_profile: bool,
+    event: &Event,
+) -> Result<Option<bool>, StoreError> {
+    if !new_optional || !retained_profile {
+        return Ok(None);
+    }
+    let raw = match event {
+        Event::Reserve(raw) | Event::Publish { payment: raw, .. } => raw,
+        _ => return Ok(None),
+    };
+    let candidate =
+        cec_nam::operation::Candidate::decode(raw).map_err(|_| StoreError::Integrity)?;
+    if let cec_nam::operation::Kind::DposClaim { statement } = candidate.body.kind {
+        let statement =
+            cec_nam::dpos::Statement::decode(&statement).map_err(|_| StoreError::Integrity)?;
+        if statement.action == cec_nam::dpos::Action::RequestMove
+            && move_request_metadata_matches(&statement)
         {
             return Ok(Some(false));
         }
@@ -6016,6 +6054,178 @@ mod p8_capacity_tests {
             (rows[3].1.outputs[0].0, residual),
         ];
         vec![(rows[0].0, request), (rows[1].0, realization)]
+    }
+
+    #[test]
+    fn a4_retained_move_uses_typed_branches_without_duplicate_padding() {
+        use cec_nam::{
+            dpos::{Action, Class},
+            operation::{AdmissionPolicy, Body, Candidate, Context, Kind},
+        };
+        // Public DATA only. Proof/signing/E authentication remain in the owning
+        // paths; an unobserved E supplies no canonical outputs to this quote.
+        let encode = |s: &cec_nam::dpos::Statement| {
+            let context = Context {
+                bootstrap: [1; 32],
+                genesis: [2; 32],
+                proof: [3; 32],
+                policy: [4; 32],
+            };
+            let mut statement = s.clone();
+            statement.nam_context = context.identity();
+            statement.entitlement = [0; 32];
+            statement.genesis_owner = cec_nam::note::FieldBytes::new([0; 32]).unwrap();
+            statement.root = statement.native_root;
+            Candidate {
+                body: Body {
+                    context,
+                    root: statement.native_root,
+                    nullifiers: statement.nullifiers.clone(),
+                    outputs: vec![],
+                    fee: 0,
+                    admission: AdmissionPolicy::NoExpiration,
+                    kind: Kind::DposClaim {
+                        statement: statement.encode().unwrap(),
+                    },
+                },
+                proof: vec![1],
+                signature: None,
+            }
+            .encode()
+            .unwrap()
+        };
+        for partial in [false, true] {
+            let rows = projected_move_statements(partial);
+            let raw = encode(&rows[0].1);
+            for event in [
+                Event::Reserve(raw.clone()),
+                Event::Publish {
+                    payment: raw.clone(),
+                    rc: vec![],
+                },
+            ] {
+                assert_eq!(
+                    retained_move_padding(true, true, &event).unwrap(),
+                    Some(false)
+                );
+                assert_eq!(retained_move_padding(true, false, &event).unwrap(), None);
+                assert_eq!(retained_move_padding(false, true, &event).unwrap(), None);
+                assert!(optional_completion_padding(true, &event, Capacity::DposB03Local).unwrap());
+            }
+            let unknown = exit_completion_room(&rows[..1], &|_| false).unwrap();
+            // Realize1 + destination exit4 + residual2; a partial source adds
+            // Active exit4 and its same-source carry Merge1.
+            assert_eq!(unknown, if partial { 12 } else { 7 });
+            let cap = Capacity::DposB03Local;
+            let cert = 41 + AuthorityTag::SIZE + cap.max_slots().div_ceil(8) + 64 * cap.max_slots();
+            let per = cec_ledger::descriptor::P8_OWNER_CANDIDATE_BYTES + 3 * cert + 128;
+            assert_eq!(per, 22911);
+            // Adopt + Request remain occupied. Fresh-work counters are intact.
+            check_p8_dependency_capacity_with_capacity(
+                2,
+                2,
+                2 * per,
+                2 * per,
+                per,
+                false,
+                unknown,
+                cap,
+            )
+            .unwrap();
+            assert!(
+                check_p8_dependency_capacity_with_capacity(
+                    2,
+                    2,
+                    2 * per,
+                    2 * per,
+                    per,
+                    true,
+                    unknown,
+                    cap
+                )
+                .is_err()
+            );
+            let local = cap.max_origin_dependency_bytes() - unknown * per;
+            let global = cap.global_dependency_bytes() - unknown * per;
+            let authored = cap.max_local_payments() - unknown;
+            let dependencies = cap.max_payments() - unknown;
+            check_p8_dependency_capacity_with_capacity(
+                authored,
+                dependencies,
+                local,
+                global,
+                per,
+                false,
+                unknown,
+                cap,
+            )
+            .unwrap();
+            for (a, d, l, g) in [
+                (authored + 1, dependencies, local, global),
+                (authored, dependencies + 1, local, global),
+                (authored, dependencies, local + 1, global),
+                (authored, dependencies, local, global + 1),
+            ] {
+                assert!(
+                    check_p8_dependency_capacity_with_capacity(
+                        a, d, l, g, per, false, unknown, cap
+                    )
+                    .is_err()
+                );
+            }
+            let accepted = |tx: &Id| *tx == rows[0].0;
+            let outputs = rows[1]
+                .1
+                .outputs
+                .iter()
+                .map(|(_, m)| m.clone())
+                .collect::<Vec<_>>();
+            let quote = |outputs: Option<Vec<cec_nam::dpos::Metadata>>| {
+                exit_completion_room_with_moves(
+                    &rows[..1],
+                    &accepted,
+                    &|_| None,
+                    &|_, _| None,
+                    &|_, _| outputs.clone(),
+                )
+                .unwrap()
+            };
+            assert_eq!(quote(None), unknown); // Missing/wrong E never drops debt.
+            assert_eq!(quote(Some(outputs.clone())), unknown);
+            assert_eq!(
+                quote(Some(vec![outputs[0].clone()])),
+                unknown - if partial { 3 } else { 2 }
+            );
+            let retained = target_completion_statements(&rows, &accepted, &|_| None, &|_| false);
+            assert_eq!(retained.len(), 1); // Proof-only realization cannot release work.
+            let realized = target_completion_statements(
+                &rows,
+                &accepted,
+                &|input| (*input == rows[1].1.inputs[0]).then(|| outputs.clone()),
+                &|_| false,
+            );
+            assert_eq!(
+                exit_completion_room(&realized, &accepted).unwrap(),
+                unknown - 1
+            );
+            assert_eq!(
+                retained_move_padding(true, true, &Event::Reserve(encode(&rows[1].1))).unwrap(),
+                None
+            );
+            // An unsupported shape keeps the old margin even if it decodes.
+            let mut malformed = rows[0].1.clone();
+            malformed.outputs.last_mut().unwrap().1.pool = [3; 32];
+            assert!(!move_request_metadata_matches(&malformed));
+            assert_eq!(
+                retained_move_padding(true, true, &Event::Reserve(encode(&malformed))).unwrap(),
+                None
+            );
+            assert_eq!(rows[0].1.action, Action::RequestMove);
+            assert_eq!(outputs[0].class, Class::Active);
+            assert_ne!(outputs[0].pool, outputs[1].pool);
+        }
+        check_fresh_optional_capacity(true, 2, Some(2)).unwrap();
+        assert!(check_fresh_optional_capacity(true, 3, Some(2)).is_err());
     }
 
     #[test]

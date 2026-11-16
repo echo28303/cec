@@ -200,6 +200,213 @@ impl State {
         ))
     }
 
+    /// Bounded retained-Move economic selection DATA, before owner proving.
+    /// Only this clone receives placeholder headers and the unproved full-lot
+    /// request. The returned lot is not authenticated history or authorization;
+    /// the real execution must independently compare its quote and H/E heights.
+    /// The current owning check remains intact. This retained native-financial
+    /// profile owns finite completion debt in its financial path; the forecast
+    /// stops at H and never substitutes for the real retained-segment selector.
+    /// Its shared immutable PageStore publications incur real charged IO even
+    /// though no canonical selected state or authority is returned or changed.
+    #[cfg(feature = "local-fault-tests")]
+    pub fn retained_move_component_forecast(
+        &self,
+        movement: &cec_nam::dpos::Statement,
+        inclusion: u64,
+        reward_atoms: u64,
+    ) -> Result<MoveResult> {
+        use cec_nam::dpos::Action;
+        let steps = inclusion.checked_sub(self.height).ok_or(Reject::Bounds)?;
+        if !self.config.retained_history()
+            || !self.config.pr01_h()
+            || self.in_progress.is_some()
+            || !(1..=4).contains(&steps)
+            || inclusion % self.config.epoch_blocks() != 0
+            || movement.action != Action::RequestMove
+            || movement.inputs.len() != 1
+            || movement.outputs.len() != 1
+            || movement.nullifiers.len() != 1
+            || movement.inputs[0].class != Class::Active
+            || movement.inputs[0].role != Role::Delegation
+            || movement.inputs[0].units != movement.outputs[0].1.units
+            || movement.inputs[0].move_lineage != [0; 32]
+            || movement.inputs[0].target_lineage != [0; 32]
+            || self
+                .requests
+                .values()
+                .any(|r| matches!(r.mode, scheduler::RequestMode::Move(_)))
+            || !self.serious_events.is_empty()
+        {
+            return Err(Reject::Authorization);
+        }
+        self.check(movement)?;
+        let request = movement.nullifiers[0].bytes();
+        let statement = digest(b"CEC/DPoS/owner-request/v1", &[&movement.encode()?]);
+        let destination = movement.move_destination.ok_or(Reject::Encoding)?;
+        let mut forecast = self.clone();
+        while forecast.height < inclusion {
+            let height = forecast.height.checked_add(1).ok_or(Reject::Bounds)?;
+            let seconds = forecast.seconds.checked_add(12).ok_or(Reject::Bounds)?;
+            let block = digest(
+                b"CEC/DPoS/retained-move/component-forecast/v1",
+                &[&self.binding, &height.to_le_bytes()],
+            );
+            let evidence = digest(b"CEC/DPoS/retained-move/component-evidence/v1", &[&block]);
+            forecast.begin_finalized_checked(
+                height,
+                seconds,
+                forecast.nanos,
+                block,
+                evidence,
+                &[],
+                None,
+            )?;
+            if height == inclusion {
+                forecast.check(movement)?;
+                let before = forecast.clone();
+                forecast.reserved_slots = forecast
+                    .reserved_slots
+                    .checked_sub(forecast.claim_reserved_slots(&movement.inputs[0]))
+                    .and_then(|n| {
+                        movement.outputs.iter().try_fold(n, |n, (_, m)| {
+                            n.checked_add(forecast.claim_reserved_slots(m))
+                        })
+                    })
+                    .ok_or(Reject::Bounds)?;
+                forecast
+                    .commitments
+                    .extend(movement.outputs.iter().map(|(cm, _)| *cm));
+                forecast.spent.insert(request);
+                forecast.requests.insert(
+                    request,
+                    scheduler::Request {
+                        mode: scheduler::RequestMode::Move(redelegation::MoveRecord {
+                            accepted_operation: 0,
+                            destination,
+                            result: None,
+                        }),
+                        statement,
+                        pending: movement.outputs[0].1.clone(),
+                        requested_height: height,
+                        requested_seconds: seconds,
+                        effective_height: None,
+                        result: None,
+                        realized: false,
+                    },
+                );
+                forecast.apply_completion_transition(&before, movement, false)?;
+                let debit = EconomicDebit {
+                    height,
+                    operation_index: 0,
+                    statement,
+                    nullifier: request,
+                    second_nullifier: None,
+                    pool: movement.inputs[0].pool,
+                    role: movement.inputs[0].role,
+                    kind: EconomicDebitKind::ReserveBranches {
+                        count: u32::try_from(before.economic_reservation_count(movement)?)
+                            .map_err(|_| Reject::Bounds)?,
+                    },
+                    input_units: Units::ZERO,
+                    payout_atoms: 0,
+                    carry: Units::ZERO,
+                };
+                forecast.monetary_debits.push(debit.clone());
+                forecast.update_economic(|state, book| state.economic_apply_debit(book, &debit))?;
+            }
+            forecast.finish_finalized(reward_atoms, 0)?;
+        }
+        forecast
+            .move_result(request)
+            .cloned()
+            .ok_or(Reject::Context)
+    }
+
+    /// Bounded owning inspection of a committed H lot's H+1 attribution,
+    /// before another native signature. This returns scalar DATA, no trusted
+    /// token or replacement history. Promoting the disposable clone publishes
+    /// immutable shared PageStore objects and charges their physical work;
+    /// canonical selected roots and authority remain unchanged, not all IO.
+    #[cfg(feature = "local-fault-tests")]
+    pub fn retained_move_component_attribution(
+        &self,
+        request: Id,
+    ) -> Result<(Units, Units, usize)> {
+        use cec_core::pndr_dpos_b10_a1_binding as a1;
+        let lot = self.move_result(request).ok_or(Reject::Context)?;
+        if !self.config.retained_history()
+            || self.in_progress.is_some()
+            || self.height != lot.settled_height
+            || lot.effective_height != self.height.checked_add(2).ok_or(Reject::Bounds)?
+            || lot.quote.is_none()
+        {
+            return Err(Reject::Authorization);
+        }
+        let rows = self
+            .height
+            .checked_sub(self.config.initial_height)
+            .and_then(|n| n.checked_add(1))
+            .and_then(|n| n.checked_mul(2))
+            .ok_or(Reject::Bounds)?;
+        if rows > a1::HISTORY_STEP_ROWS as u64 {
+            return Err(Reject::Bounds);
+        }
+        let portions = self.economic_portions(&lot.source)?;
+        if portions.len() != 1 {
+            return Err(Reject::Context);
+        }
+        let origin = portions[0].origin;
+        let mut book = self.monetary.as_ref().ok_or(Reject::Context)?.clone();
+        book.begin_retained_candidate();
+        let limits = retained_work::Limits::selected();
+        let liabilities = book.events.values().try_fold(0usize, |sum, event| {
+            sum.checked_add(event.groups.len()).ok_or(Reject::Bounds)
+        })?;
+        for height in self.config.initial_height..=self.height {
+            let record = self.history_record(height)?.ok_or(Reject::Context)?;
+            for pool in [lot.source.pool, lot.destination] {
+                if record
+                    .allocations
+                    .get(&pool)
+                    .is_some_and(|a| a.minted != Units::ZERO)
+                {
+                    let commission = digest(
+                        b"CEC/DPoS/commission-economic-origin/v1",
+                        &[&self.binding, &pool, &height.to_le_bytes(), &record.block],
+                    );
+                    if !book.origins.contains_key(&commission) {
+                        limits.check_dense(
+                            book.origins.len().checked_add(1).ok_or(Reject::Bounds)?,
+                            book.branches.len().checked_add(1).ok_or(Reject::Bounds)?,
+                            book.reserved_branches,
+                            book.events.len(),
+                            liabilities,
+                        )?;
+                    }
+                    book.promote_retained(commission)?;
+                }
+            }
+        }
+        limits.check_dense(
+            book.origins.len(),
+            book.branches.len(),
+            book.reserved_branches,
+            book.events.len(),
+            liabilities,
+        )?;
+        book.validate()?;
+        let height = self.height.checked_add(1).ok_or(Reject::Bounds)?;
+        let authority = self.authority_at(height)?;
+        let source = self.economic_snapshot(&book, lot.source.pool, height, &authority)?;
+        let destination = book.snapshot(lot.destination)?;
+        Ok((
+            *source.basis.get(&origin).ok_or(Reject::Context)?,
+            *destination.basis.get(&origin).ok_or(Reject::Context)?,
+            source.scopes.get(&origin).ok_or(Reject::Context)?.len(),
+        ))
+    }
+
     pub(super) fn economic_reservation_count(
         &self,
         statement: &cec_nam::dpos::Statement,

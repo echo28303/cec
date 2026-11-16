@@ -136,7 +136,7 @@ impl Ledger {
         Ok(())
     }
 
-    /// Exactly a selected A1, A2 or A3 primary. The finite permit is separate from the
+    /// Exactly a selected A1–A4 primary. The finite permit is separate from the
     /// repeatable retained-history semantics and cannot extend another context.
     pub fn authorize_dpos_b10_retained_local(
         &mut self,
@@ -148,6 +148,7 @@ impl Ledger {
                 cec_core::pndr_dpos_b10_a1_binding::RUN_ROOT,
                 cec_core::pndr_dpos_b10_a2_binding::RUN_ROOT,
                 cec_core::pndr_dpos_b10_a3_binding::RUN_ROOT,
+                cec_core::pndr_dpos_b10_a4_binding::RUN_ROOT,
             ]
             .iter()
             .any(|root| expected_root == Path::new(root))

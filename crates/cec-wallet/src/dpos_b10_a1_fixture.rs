@@ -3,6 +3,8 @@ use super::*;
 use cec_core::pndr_dpos_b10_a1_binding as a1;
 #[path = "dpos_b10_a1_materialized_resume.rs"]
 mod materialized_resume;
+#[path = "dpos_b10_a4_fixture.rs"]
+mod move_fixture;
 #[path = "dpos_b10_a3_fixture.rs"]
 mod partial_fixture;
 #[path = "dpos_b10_a2_fixture.rs"]
@@ -306,7 +308,6 @@ fn audit_native_payout_with_count(
     expected_transactions: usize,
 ) {
     let finalized_height = realize_height + 5;
-    let follow_height = finalized_height + 1;
     let candidate = Candidate::decode(&bytes).unwrap();
     let tx = candidate.identity().unwrap();
     let notes = owner.wallet.store.nam_notes(None, 128).unwrap();
@@ -509,6 +510,12 @@ fn audit_native_payout_with_count(
         "amount":opening.amount,"position":payout.position,"output_index":payout.output_index,
         "verified_owning_intake":true,"exact_commit_replay_no_sequence":true}),
     );
+    audit_replay(h, finalized_height, age_offset, deadline);
+}
+
+fn audit_replay(h: &mut A1History, finalized_height: u64, age_offset: u64, deadline: Instant) {
+    let final_state = h.inner.writers[0].snapshot().unwrap();
+    let follow_height = finalized_height + 1;
     assert_eq!(h.height(), finalized_height);
     let previous = powers(&final_state, finalized_height);
     let current = powers(&final_state, follow_height);
@@ -655,6 +662,8 @@ async fn execute_plan(
     };
     let statement = cec_nam::dpos::Statement::decode(statement).unwrap();
     let receipt_path = h.inner.root.join(format!("requests/{plan}.receipt"));
+    let a4_request = h.inner.root == Path::new(cec_core::pndr_dpos_b10_a4_binding::RUN_ROOT)
+        && statement.action == cec_nam::dpos::Action::RequestMove;
     let a3_request = h.inner.root == Path::new(cec_core::pndr_dpos_b10_a3_binding::RUN_ROOT)
         && statement.action == cec_nam::dpos::Action::RequestExit;
     if a3_request {
@@ -682,7 +691,8 @@ async fn execute_plan(
     }
     let entry = if ((h.inner.root == Path::new(cec_core::pndr_dpos_b10_a2_binding::RUN_ROOT)
         && statement.action == cec_nam::dpos::Action::CaptureReserve)
-        || a3_request)
+        || a3_request
+        || a4_request)
         && receipt_path.exists()
     {
         // A stopped proposal already owns this exact certificate. Authenticate
@@ -705,12 +715,14 @@ async fn execute_plan(
         let queue = SubmissionQueue::new();
         let connected = cluster(&h.inner, &queue).await;
         let ledger = h.inner.writers[0].snapshot().unwrap();
-        let (receipt, entry) =
-            if h.inner.root == Path::new(cec_core::pndr_dpos_b10_a3_binding::RUN_ROOT) {
-                partial_fixture::certify_all(&connected.nodes, &ledger, &bytes).await
-            } else {
-                certify(&connected.nodes, &ledger, &bytes, None).await
-            };
+        let (receipt, entry) = if h.inner.root
+            == Path::new(cec_core::pndr_dpos_b10_a3_binding::RUN_ROOT)
+            || h.inner.root == Path::new(cec_core::pndr_dpos_b10_a4_binding::RUN_ROOT)
+        {
+            partial_fixture::certify_all(&connected.nodes, &ledger, &bytes).await
+        } else {
+            certify(&connected.nodes, &ledger, &bytes, None).await
+        };
         retain(&receipt_path, &receipt);
         connected.shutdown().await.unwrap();
         drop(queue);
@@ -722,7 +734,10 @@ async fn execute_plan(
         h.inner.root == Path::new(a1::RUN_ROOT),
         Some(seconds(inclusion, age_offset)),
     );
-    if a3_request {
+    if a4_request {
+        move_fixture::observe_h_and_h_plus_one(&h.inner, &statement);
+    }
+    if a3_request || a4_request {
         assert_eq!(h.height(), 20);
         for writer in &h.inner.writers {
             writer.select_retained_segment().unwrap();
@@ -1350,6 +1365,10 @@ enum Primary {
     Shares,
     Reserve,
     PartialDelegation,
+    Move,
+}
+pub(super) async fn run_move_primary() {
+    run_fresh_primary(Primary::Move).await;
 }
 pub(super) async fn run_partial_primary() {
     if partial_fixture::retained_h18() {
@@ -1365,6 +1384,8 @@ pub(super) async fn run_partial_primary() {
 async fn run_fresh_primary(kind: Primary) {
     let reserve_fixture = kind == Primary::Reserve;
     let partial_fixture = kind == Primary::PartialDelegation;
+    let move_fixture = kind == Primary::Move;
+    let delegation_fixture = partial_fixture || move_fixture;
     assert_eq!(
         a1::SEGMENT_BLOCKS,
         20,
@@ -1378,7 +1399,9 @@ async fn run_fresh_primary(kind: Primary) {
     assert!(kind == Primary::Shares || !zero_init);
     let a2_h0 = reserve_fixture && reserve_fixture::retained_h0();
     let retained = zero_init || a2_h0;
-    let remaining = if partial_fixture {
+    let remaining = if move_fixture {
+        move_fixture::remaining_work()
+    } else if partial_fixture {
         partial_fixture::remaining_work()
     } else if reserve_fixture {
         reserve_fixture::remaining_work()
@@ -1397,7 +1420,9 @@ async fn run_fresh_primary(kind: Primary) {
     WORK_END
         .set(started + Duration::from_secs(remaining))
         .unwrap();
-    let prefix = if partial_fixture {
+    let prefix = if move_fixture {
+        "CEC_B10_A4"
+    } else if partial_fixture {
         "CEC_B10_A3"
     } else if reserve_fixture {
         "CEC_B10_A2"
@@ -1405,7 +1430,9 @@ async fn run_fresh_primary(kind: Primary) {
         "CEC_B10_A1"
     };
     let root = PathBuf::from(std::env::var_os(format!("{prefix}_AREA")).expect("selected primary"));
-    let run_root = if partial_fixture {
+    let run_root = if move_fixture {
+        cec_core::pndr_dpos_b10_a4_binding::RUN_ROOT
+    } else if partial_fixture {
         cec_core::pndr_dpos_b10_a3_binding::RUN_ROOT
     } else if reserve_fixture {
         cec_core::pndr_dpos_b10_a2_binding::RUN_ROOT
@@ -1525,7 +1552,7 @@ async fn run_fresh_primary(kind: Primary) {
     let seed = zeroize::Zeroizing::new(retained_seed("owner.seed"));
     let spend = crate::nam_spending_secret(&seed).unwrap();
     let bond_seed =
-        partial_fixture.then(|| zeroize::Zeroizing::new(retained_seed("bond-owner.seed")));
+        delegation_fixture.then(|| zeroize::Zeroizing::new(retained_seed("bond-owner.seed")));
     let bond = crate::nam_spending_secret(bond_seed.as_deref().unwrap_or(&seed)).unwrap();
     retain(&custody.join("bond.secret"), &bond.bytes());
     let owner = FieldBytes::from_field(note::owner(spend.field()).unwrap());
@@ -1600,7 +1627,7 @@ async fn run_fresh_primary(kind: Primary) {
             },
             plan,
         )
-    } else if partial_fixture {
+    } else if delegation_fixture {
         financial::fixture_with_retained_delegation_funding(
             &public,
             artifacts.clone(),
@@ -1701,7 +1728,7 @@ async fn run_fresh_primary(kind: Primary) {
     let entitlement_count = fixture.genesis.partition().entitlements().len();
     let pool_count = fixture.genesis.partition().pools().len();
     let prepaid_claim_slots = 8 * entitlement_count + 16 * pool_count;
-    assert_eq!(entitlement_count, if partial_fixture { 7 } else { 4 });
+    assert_eq!(entitlement_count, if delegation_fixture { 7 } else { 4 });
     assert_eq!(pool_count, 4);
     assert_eq!(
         initial.staking().unwrap().native_completion_reserve(),
@@ -1732,6 +1759,9 @@ async fn run_fresh_primary(kind: Primary) {
     };
     let init_request = json!({"op":"init","chain_id":initial.chain_id(),"app_state_hex":hex::encode(app_state.encode().unwrap()),"app_hash_hex":hex::encode(initial.state_hash()),
         "validators":validators,"successor_seed_hex":hex::encode(successor.to_bytes())});
+    if move_fixture {
+        move_fixture::retain_execution(&root, &init_request, &app_state.encode().unwrap());
+    }
     if partial_fixture {
         partial_fixture::retain_execution(&root, &init_request, &app_state.encode().unwrap());
     }
@@ -1900,6 +1930,10 @@ async fn run_fresh_primary(kind: Primary) {
             &root.join(format!("basic-H{gate}.json")),
             &json!({"height":gate,"elapsed_seconds":observed.elapsed().as_secs_f64()}),
         );
+    }
+    if move_fixture {
+        move_fixture::run_trace(h, *seed, finalizer, issuer, started, api_listener).await;
+        return;
     }
     if partial_fixture {
         partial_fixture::run_trace(h, *seed, finalizer, issuer, started, api_listener).await;

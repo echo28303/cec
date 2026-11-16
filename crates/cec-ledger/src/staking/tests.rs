@@ -3095,6 +3095,8 @@ fn s06_fast_epoch_profile_capacity_horizon_and_terminal_reopen() {
 mod monetary_state_tests;
 #[path = "retained_partial_exit_tests.rs"]
 mod retained_partial_exit_tests;
+#[path = "retained_move_tests.rs"]
+mod retained_move_tests;
 #[path = "retirement_tests.rs"]
 mod retirement_tests;
 #[path = "rotation_tests.rs"]
