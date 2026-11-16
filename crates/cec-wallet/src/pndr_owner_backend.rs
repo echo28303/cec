@@ -1829,6 +1829,16 @@ pub(crate) fn recovered_native_start_checkpoint(
     contact: Id,
     genesis: &cec_abci::genesis::ApplicationGenesis,
 ) -> Result<Id> {
+    if view.network_descriptor().swaps_s18_local() {
+        #[cfg(feature = "pndr-local-network-candidate")]
+        {
+            return recovered_s18_start_checkpoint(store, view, contact, genesis);
+        }
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        {
+            return Err(WalletError::Network);
+        }
+    }
     if !view.network_descriptor().dpos_b04_local() {
         return recovered_start_checkpoint(store, view, contact);
     }
@@ -1841,6 +1851,114 @@ pub(crate) fn recovered_native_start_checkpoint(
         let _ = genesis;
         Err(WalletError::Network)
     }
+}
+
+/// An exact local permit is required. Recognizing the public descriptor alone
+/// grants no owning Start admission; the normal genesis loader authenticates it.
+#[cfg(feature = "pndr-local-network-candidate")]
+pub(crate) fn s18_start_descriptor_admitted(
+    descriptor: &cec_ledger::descriptor::NetworkDescriptor,
+) -> bool {
+    descriptor.swaps_s18_local()
+        && descriptor.network_admission_allowed()
+        && descriptor.local_pndr_authorization().is_some()
+}
+
+/// Fresh owning S18 audit, with no prepared token or original-operation queue.
+/// Retained Swap/DPoS uncertainty remains DATA protected by its normal locks.
+#[cfg(feature = "pndr-local-network-candidate")]
+fn s18_start_selection(
+    store: &mut crate::wallet_store::WalletStore,
+    view: &VerifiedIncremental,
+    contact: Id,
+    genesis: &cec_abci::genesis::ApplicationGenesis,
+) -> Result<Id> {
+    let ledger = genesis.ledger();
+    let descriptor = ledger.descriptor();
+    if !s18_start_descriptor_admitted(descriptor)
+        || descriptor.bytes() != view.network_descriptor().bytes()
+        || ledger.context() != view.context()
+        || ledger.genesis_hash() != view.genesis_hash()
+        || contact == [0; 32]
+    {
+        return Err(WalletError::Network);
+    }
+    store.check_joint_selection(view.selection_hash())?;
+    let head = store.joint_head()?;
+    let context = head.expected_context();
+    if head.keyring_directory().as_os_str()
+        != std::path::Path::new(cec_core::pndr_swaps_s18_binding::RESTORED_OWNER_ROOT)
+            .join("reconstruction/restored/keyring")
+            .as_os_str()
+        || context.network != view.context().network
+        || context.config != view.context().config
+        || context.profile != view.context().profile
+        || context.genesis != view.genesis_hash()
+        || head.replay_height().map_err(|_| WalletError::History)? != view.height()
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let mut digest = Sha256::new();
+    digest.update(b"CEC-S18-RECOVERED-START-SELECTION-v1\0");
+    digest.update(view.selection_hash());
+    digest.update(
+        head.private_manifest_hash()
+            .map_err(|_| WalletError::History)?,
+    );
+    digest.update(
+        head.generation()
+            .map_err(|_| WalletError::History)?
+            .to_le_bytes(),
+    );
+    digest.update(view.height().to_le_bytes());
+    digest.update(view.state_hash());
+    digest.update(view.root());
+    for id in [
+        context.network,
+        context.config,
+        context.profile,
+        context.genesis,
+    ] {
+        digest.update(id);
+    }
+    digest.update(cec_ledger::descriptor_digest(descriptor.bytes()));
+    digest.update(genesis.engine_sha256());
+    digest.update(contact);
+    digest.update(owner_policy_id(context.network, context.genesis, contact));
+    read_owner_policy(store, view.context().network, view.genesis_hash(), contact)?;
+    Ok(digest.finalize().into())
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+fn recovered_s18_start_checkpoint(
+    store: &mut crate::wallet_store::WalletStore,
+    view: &mut VerifiedIncremental,
+    contact: Id,
+    genesis: &cec_abci::genesis::ApplicationGenesis,
+) -> Result<Id> {
+    use crate::wallet_store::pndr_recovery::{InventoryCompletion, audit_commission_inventory};
+    let selected = s18_start_selection(store, view, contact, genesis)?;
+    let policy = owner_policy_id(view.context().network, view.genesis_hash(), contact);
+    let census = store.recovered_s18_native_census()?;
+    let runtime = store.recovered_start_runtime_inventory(policy)?;
+    audit_commission_inventory(
+        store,
+        view,
+        genesis.ledger(),
+        InventoryCompletion::PreserveOriginals,
+    )?;
+    if s18_start_selection(store, view, contact, genesis)? != selected
+        || store.recovered_s18_native_census()? != census
+        || store.recovered_start_runtime_inventory(policy)? != runtime
+    {
+        return Err(WalletError::JournalRollback);
+    }
+    let mut digest = Sha256::new();
+    digest.update(b"CEC-S18-RECOVERED-START-CHECKPOINT-v1\0");
+    digest.update(selected);
+    digest.update(census);
+    digest.update(runtime);
+    Ok(digest.finalize().into())
 }
 
 #[cfg(feature = "pndr-local-network-candidate")]

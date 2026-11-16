@@ -230,7 +230,11 @@ pub(super) fn retain(run: &Run) -> Check {
         )?;
     }
     need(
-        UnixStream::connect(run.s18_restored_owner().join("owner.sock")).is_err(),
+        UnixStream::connect(ck(
+            crate::protected_recovered_owner::recovered_socket(&run.s18_restored_owner()),
+            "S18_RETENTION_RECOVERED_SOCKET_SCOPE",
+        )?)
+        .is_err(),
         "S18_RETENTION_RECOVERED_OWNER_NOT_STOPPED",
     )?;
     let cycle = sequence("CEC_SWAPS_S18_RETENTION_SEQUENCE", false)?;
@@ -778,7 +782,11 @@ pub(super) fn restore(run: &Run) -> Check {
         )?;
     }
     need(
-        UnixStream::connect(run.s18_restored_owner().join("owner.sock")).is_err(),
+        UnixStream::connect(ck(
+            crate::protected_recovered_owner::recovered_socket(&run.s18_restored_owner()),
+            "S18_SERVICE_RESTORE_RECOVERED_SOCKET_SCOPE",
+        )?)
+        .is_err(),
         "S18_SERVICE_RESTORE_RECOVERED_OWNER_NOT_STOPPED",
     )?;
     empty_destinations(run)?;

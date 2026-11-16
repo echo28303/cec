@@ -1366,19 +1366,23 @@ fn check_staging_writer(
     )
 }
 
-// invoke_owner may create a missing capture. Discovery only reads the exact
-// completed original capture; a fresh owner-open below uses a validation copy.
-fn check_staging_owner(driver: &Driver, dir: &Path, role: u8, paths: &[&Path]) -> Result<()> {
-    let mut plan = if driver.sender.pair.capacity == w::Capacity::DposI5LocalV1 {
+fn staging_owner_request(
+    capacity: w::Capacity,
+    role: u8,
+    factors: [&Path; 2],
+    root: &Path,
+    paths: &[&Path],
+) -> Result<Vec<u8>> {
+    let mut plan = if capacity == w::Capacity::DposI5LocalV1 {
         b"PNDRS17A\x07"
     } else {
         b"PNDRS17A\x06"
     }
     .to_vec();
     plan.push(role);
-    path_blob(&mut plan, &driver.sender.original)?;
-    path_blob(&mut plan, &driver.owner_backend)?;
-    let root = driver.sender.work.parent().ok_or(Error::Denied)?;
+    for factor in factors {
+        path_blob(&mut plan, factor)?;
+    }
     for leaf in [
         "enrollment",
         "original-recovery-kit",
@@ -1390,8 +1394,80 @@ fn check_staging_owner(driver: &Driver, dir: &Path, role: u8, paths: &[&Path]) -
     for path in paths {
         path_blob(&mut plan, path)?;
     }
+    Ok(plan)
+}
+
+fn s18_rebound_staging_request(
+    work: &Path,
+    capacity: w::Capacity,
+    role: u8,
+    current_factors: [&Path; 2],
+    paths: &[&Path],
+    retained: &[u8],
+    mut read: impl FnMut(&Path, usize) -> Result<Zeroizing<Vec<u8>>>,
+) -> Result<[PathBuf; 2]> {
+    let run = l::current_local_root(work).ok_or(Error::Denied)?;
+    l::need(
+        l::is_swaps_s18_root(&run)
+            && work.as_os_str() == run.join("q/send").as_os_str()
+            && capacity == w::Capacity::DposI5LocalV1
+            && (2..=5).contains(&role)
+            && current_factors[0].as_os_str() == run.join("w/q/original").as_os_str()
+            && current_factors[1].as_os_str() == run.join("w/q/recovery-backend").as_os_str(),
+    )?;
+    let captured = [
+        run.join("q/restore-inputs/original"),
+        run.join("q/restore-inputs/software-backend"),
+    ];
+    let request = staging_owner_request(
+        capacity,
+        role,
+        [&captured[0], &captured[1]],
+        &run.join("q"),
+        paths,
+    )?;
+    // A retained post-rebind capture names the same original factors through
+    // their provider-local tmpfs stage. Only these two path fields may differ;
+    // all authority, operation and output bytes remain exactly retained.
+    l::need(retained == request)?;
+    for ((current, captured), length) in current_factors.into_iter().zip(&captured).zip([160, 234])
+    {
+        let current = read(current, length)?;
+        let captured = read(captured, length)?;
+        l::need(current.len() == length && current.as_slice() == captured.as_slice())?;
+    }
+    Ok(captured)
+}
+
+// invoke_owner may create a missing capture. Discovery only reads the exact
+// completed original capture; a fresh owner-open below uses a validation copy.
+fn check_staging_owner(driver: &Driver, dir: &Path, role: u8, paths: &[&Path]) -> Result<()> {
+    let root = driver.sender.work.parent().ok_or(Error::Denied)?;
+    let plan = staging_owner_request(
+        driver.sender.pair.capacity,
+        role,
+        [&driver.sender.original, &driver.owner_backend],
+        root,
+        paths,
+    )?;
     let name = format!("owner-{role}");
-    l::need(l::read(&dir.join(format!("{name}.request")), 8192)?.as_slice() == plan)?;
+    let retained = l::read(&dir.join(format!("{name}.request")), 8192)?;
+    if retained.as_slice() != plan {
+        let captured = s18_rebound_staging_request(
+            &driver.sender.work,
+            driver.sender.pair.capacity,
+            role,
+            [&driver.sender.original, &driver.owner_backend],
+            paths,
+            &retained,
+            l::read,
+        )?;
+        // The existing accessor owns the private tmpfs/offline and retained
+        // original kit/enrollment checks. A pathname or old success alone is
+        // never a replacement factor or a fresh writer authorization.
+        let imported = current_local::i5_recovery_inputs(driver)?.ok_or(Error::Denied)?;
+        l::need(imported[0] == captured[0] && imported[1] == captured[1])?;
+    }
     child_exit_success(&l::read(&dir.join(format!("{name}.exit")), 64)?)?;
     l::need(
         l::read(&dir.join(format!("{name}.stderr")), 4096)?.is_empty()
@@ -2131,6 +2207,149 @@ fn load_startup_pending_at(
 #[cfg(test)]
 mod startup_pending_tests {
     use super::*;
+    #[test]
+    fn swaps_s18_pending_owner_capture_rebinds_only_identical_provider_factor_paths() -> Result<()>
+    {
+        let run = Path::new(l::PRIVATE_SWAPS_S18_ROOTS[0]);
+        let work = run.join("q/send");
+        let current = [run.join("w/q/original"), run.join("w/q/recovery-backend")];
+        let captured = [
+            run.join("q/restore-inputs/original"),
+            run.join("q/restore-inputs/software-backend"),
+        ];
+        // This test exercises only the request/factor byte boundary. The normal
+        // signed-kit and fresh owner opener remain separate mandatory checks.
+        let original = vec![21; 160];
+        let backend = vec![22; 234];
+        let retained = std::collections::BTreeMap::from([
+            (current[0].clone(), original.clone()),
+            (current[1].clone(), backend.clone()),
+            (captured[0].clone(), original),
+            (captured[1].clone(), backend),
+        ]);
+        let directory = work.join("native-24");
+        for role in 2..=5 {
+            let paths = if role <= 3 {
+                ["descriptor", "archive", "capsule", "stream"]
+                    .map(|leaf| directory.join(leaf))
+                    .to_vec()
+            } else {
+                ["intent", "control"]
+                    .map(|leaf| directory.join(leaf))
+                    .to_vec()
+            };
+            let paths = paths.iter().map(PathBuf::as_path).collect::<Vec<_>>();
+            let request = staging_owner_request(
+                w::Capacity::DposI5LocalV1,
+                role,
+                [&captured[0], &captured[1]],
+                &run.join("q"),
+                &paths,
+            )?;
+            let read = |path: &Path, limit: usize| {
+                let bytes = retained.get(path).ok_or(Error::MissingObject)?;
+                l::need(bytes.len() <= limit)?;
+                Ok(Zeroizing::new(bytes.clone()))
+            };
+            assert_eq!(
+                s18_rebound_staging_request(
+                    &work,
+                    w::Capacity::DposI5LocalV1,
+                    role,
+                    [&current[0], &current[1]],
+                    &paths,
+                    &request,
+                    read,
+                )?,
+                captured
+            );
+            for index in 0..2 {
+                let changed = |path: &Path, limit| {
+                    let mut bytes = read(path, limit)?;
+                    if path == captured[index] {
+                        bytes[0] ^= 1;
+                    }
+                    Ok(bytes)
+                };
+                assert!(
+                    s18_rebound_staging_request(
+                        &work,
+                        w::Capacity::DposI5LocalV1,
+                        role,
+                        [&current[0], &current[1]],
+                        &paths,
+                        &request,
+                        changed,
+                    )
+                    .is_err()
+                );
+            }
+            let mut changed_request = request.clone();
+            *changed_request.last_mut().unwrap() ^= 1;
+            assert!(
+                s18_rebound_staging_request(
+                    &work,
+                    w::Capacity::DposI5LocalV1,
+                    role,
+                    [&current[0], &current[1]],
+                    &paths,
+                    &changed_request,
+                    |_, _| panic!("changed request must refuse before factor reads"),
+                )
+                .is_err()
+            );
+            for bad_work in [
+                run.join("p/send"),
+                run.join("r/send"),
+                run.join("validator3/send"),
+                run.join("q/send/other"),
+                run.join("restored/bob/send"),
+                Path::new(l::PRIVATE_SWAPS_S09_ROOTS[0]).join("q/send"),
+            ] {
+                assert!(
+                    s18_rebound_staging_request(
+                        &bad_work,
+                        w::Capacity::DposI5LocalV1,
+                        role,
+                        [&current[0], &current[1]],
+                        &paths,
+                        &request,
+                        |_, _| panic!("foreign scope must refuse before factor reads"),
+                    )
+                    .is_err()
+                );
+            }
+            assert!(
+                s18_rebound_staging_request(
+                    &work,
+                    w::Capacity::S28LocalV1,
+                    role,
+                    [&current[0], &current[1]],
+                    &paths,
+                    &request,
+                    |_, _| panic!("wrong capacity must refuse before factor reads"),
+                )
+                .is_err()
+            );
+            assert!(
+                s18_rebound_staging_request(
+                    &work,
+                    w::Capacity::DposI5LocalV1,
+                    role,
+                    [
+                        &run.join("restored/bob/original-inputs/original"),
+                        &current[1]
+                    ],
+                    &paths,
+                    &request,
+                    |_, _| panic!("destination wallet alias must refuse before factor reads"),
+                )
+                .is_err()
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn s09_signed_initial_recovery_and_two_device_transitions_keep_exact_predecessors() -> Result<()>
     {

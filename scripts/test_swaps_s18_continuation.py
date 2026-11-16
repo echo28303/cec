@@ -1363,5 +1363,396 @@ class PrearchiveRecoveryCut(unittest.TestCase):
         self.assertFalse((self.directory / 'use-0010.json').exists())
 
 
+class PostFenceContinuations(unittest.TestCase):
+    def setUp(self):
+        self.previous = PrearchiveRecoveryCut()
+        self.previous.setUp()
+        self.addCleanup(self.previous.doCleanups)
+        self.additional = self.previous.additional
+        self.base = self.additional.base
+        self.root, self.directory = self.additional.root, self.additional.directory
+        self.additional.admit(10); self.cleanup(10)
+        for name, mode in (('readonly-page', 0o400), ('public-page', 0o444)):
+            path = self.root / 'restored/bob/history-cache' / name
+            path.write_bytes(b'inert retained public DATA'); path.chmod(mode)
+        os.link(self.root / 'restored/bob/history-cache/readonly-page',
+                self.root / 'restored/bob/history-cache/readonly-page-retained-link')
+        previous = self.additional.grant
+        self.grant = {k: previous[k] for k in ('root', 'allowed_stage', 'native_fund_transaction',
+            'bitcoin_fund_transaction', 'original_authorization_sha256', 'primary_authorization_sha256',
+            'original_parent_sha256', 'window_sha256', 'retained_files_sha256', 'restored_master_inventory',
+            'original_owner_offline_sha256', 'recovery_view_prepared_sha256', 'constraints')}
+        inventory = self.inventory()
+        self.grant.update(schema='cec-swaps-s18-post-fence-continuation-authorization-v1',
+            authority_message='I authorize 10 more attempts and 2 deadline resets.',
+            first_sequence=11, additional_attempts=10, maximum_combined_attempts=20,
+            additional_deadline_resets=2, maximum_operational_window_sequence=4,
+            budget_seconds=28800, cleanup_reserve_seconds=1800, financial_claims_started=False,
+            retained_phase='verified-fence-history-publication-pending',
+            native_fence_outcome='VERIFIED_RETAINED_OWNING_API_MUST_RECONCILE',
+            native_restore_operation='PRESERVE_ORIGINAL_PENDING_CUSTODY_FENCE_AND_PUBLICATION',
+            previous_recovery_authorization_sha256=renewal.ADDITIONAL_RECOVERY_AUTHORIZATION_SHA256,
+            used_prefix={p.name: self.base.sha(p) for p in sorted(self.directory.glob('use-*.json'))},
+            previous_cleanup='cleanup-primary-10.json',
+            previous_cleanup_sha256=self.base.sha(self.root / 'cleanup-primary-10.json'),
+            service_retention=dict(sequence=10, report='retained-services-10.json',
+                sha256=self.base.sha(self.root / 'retained-services-10.json')),
+            current_operational_window=dict(path=str(self.base.selections / 'window-0002.json'),
+                sha256=self.base.sha(self.base.selections / 'window-0002.json')),
+            restored_destination_inventory=inventory, recorded_monotonic_ns=self.base.now,
+            additional_constraints={k: True for k in ('no_new_payment_or_credential', 'no_second_fence',
+                'operational_resets_only', 'original_clock_origin_terms_fees_services_limits_unchanged',
+                'owning_locked_reconciliation_required', 'preserve_uncertain_history_publication')})
+        self.base.patch('POST_FENCE_INITIAL_METADATA_ENTRIES', len(inventory))
+        self.base.patch('POST_FENCE_AUTHORIZATION_SHA256', renewal.POST_FENCE_AUTHORIZATION_SHA256)
+        self.pin_grant()
+
+    def inventory(self):
+        result = {}
+        for base in ('restored/master', 'restored/bob'):
+            selected = self.root / base
+            for path in [selected, *sorted(selected.rglob('*'))]:
+                result[str(path.relative_to(self.root))] = renewal._primary_master_metadata(path)
+        return result
+
+    def pin_grant(self):
+        path = self.directory / 'primary-0005.json'
+        self.base.put(path, self.grant)
+        renewal.POST_FENCE_AUTHORIZATION_SHA256 = self.base.sha(path)
+
+    def cleanup(self, sequence):
+        self.base.cleanup(sequence)
+        path = self.root / f'cleanup-primary-{sequence:02}.json'
+        value = renewal._read(path); value['service_state_active'] = True
+        self.base.put(path, value)
+
+    def inactive_cleanup(self, sequence):
+        self.base.put(self.root / f'cleanup-primary-{sequence:02}.json', dict(native_stop_complete=True,
+            owner_stop_errors=[], service_state_active=False,
+            owned_children=[dict(label='s18-restore-retained-services', actual_exit=101, actual_signal=None),
+                            dict(label='s18-public-history', actual_exit=0, actual_signal=None)]))
+
+    def selection(self, reset=False):
+        renewal.prepare_post_fence_cut(self.root, reset=reset)
+        context = renewal.recovery_selection_context(self.root, reset=reset)
+        value = dict(schema='cec-swaps-s18-recovery-continuation-v1', root=str(self.root),
+            sequence=context['sequence'], stage='captured-inactive-recovery',
+            recovery_authorization_sha256=renewal.POST_FENCE_AUTHORIZATION_SHA256,
+            post_fence_authorization=str(self.directory / 'primary-0005.json'),
+            post_fence_authorization_sha256=renewal.POST_FENCE_AUTHORIZATION_SHA256,
+            stopped_recovery_cut=context['stopped_recovery_cut'],
+            service_retention=context['service_retention'], **renewal.primary_reset_selection(self.root, reset=reset))
+        path = self.base.selections / f"post-fence-selection-{context['sequence']}.json"
+        self.base.put(path, value)
+        return path
+
+    def admit(self, reset=False):
+        selected = self.selection(reset=reset)
+        if reset:
+            renewal.activate_operational_window(self.root, selected, self.base.sha(selected))
+        return renewal.primary_admit(self.root, selected, self.base.sha(selected))
+
+    def test_ten_new_uses_reuse_window_two_and_preserve_first_ten(self):
+        old = {p: p.read_bytes() for p in sorted(self.directory.iterdir())}
+        for sequence in range(11, 21):
+            result = self.admit()
+            self.assertEqual(result['sequence'], sequence)
+            self.assertEqual(result['maximum_combined_attempts'], 20)
+            self.assertEqual(result['operational_window']['path'], str(self.base.selections / 'window-0002.json'))
+            used = renewal._read(self.directory / f'use-{sequence:04}.json')
+            self.assertEqual(used['operational_window'], result['operational_window']['path'])
+            self.cleanup(sequence)
+        with self.assertRaisesRegex(RuntimeError, 'WORK_CUTOFF_OR_LIMIT'):
+            renewal.primary_context(self.root)
+        self.assertEqual({p: p.read_bytes() for p in old}, old)
+        self.base.now += 2 * renewal.BUDGET_NS
+        self.assertEqual(renewal.recovery_context(self.root, admission=False)['sequence'], 20)
+
+    def test_two_optional_resets_keep_historical_per_use_windows(self):
+        self.admit(); self.cleanup(11)
+        old_window = renewal.primary_operational_window(self.root)
+        self.base.now = old_window['window']['work_deadline_monotonic_ns'] + 1
+        with self.assertRaisesRegex(RuntimeError, 'WORK_CUTOFF_OR_LIMIT'):
+            renewal.recovery_selection_context(self.root)
+        self.admit(reset=True); self.cleanup(12)
+        self.assertEqual(renewal.primary_operational_window(self.root)['path'], str(self.base.selections / 'window-0003.json'))
+        self.assertEqual(renewal.primary_operational_window(self.root, old_window['path']), old_window)
+        self.base.now += renewal.BUDGET_NS
+        self.admit(reset=True); self.cleanup(13)
+        self.assertEqual(renewal.primary_operational_window(self.root)['path'], str(self.base.selections / 'window-0004.json'))
+        with self.assertRaisesRegex(RuntimeError, 'TWO_OPTIONAL_RESETS_ONLY'):
+            renewal.primary_reset_selection(self.root, reset=True)
+        self.admit(); self.cleanup(14)
+        for sequence, number in ((11, 2), (12, 3), (13, 4), (14, 4)):
+            used = renewal._read(self.directory / f'use-{sequence:04}.json')
+            self.assertEqual(used['operational_window'], str(self.base.selections / f'window-{number:04}.json'))
+
+    def test_new_grant_bound_large_reader_and_exact_scope(self):
+        self.grant['metadata_fixture_padding'] = 'x' * 262144
+        self.pin_grant()
+        self.assertEqual(renewal.recovery_context(self.root)['sequence'], 11)
+        for name, value in [('additional_attempts', 11), ('maximum_combined_attempts', 21),
+                ('additional_deadline_resets', 3), ('maximum_operational_window_sequence', 5),
+                ('native_restore_operation', 'NEW_FENCE'), ('used_prefix', {})]:
+            with self.subTest(name=name):
+                old = self.grant[name]; self.grant[name] = value; self.pin_grant()
+                with self.assertRaisesRegex(RuntimeError, 'POST_FENCE_AUTHORIZATION_CONTEXT'):
+                    renewal.recovery_context(self.root)
+                self.grant[name] = old; self.pin_grant()
+
+    def test_current_cut_is_idempotent_and_changed_stopped_state_refuses(self):
+        self.admit(); self.cleanup(11)
+        cut = renewal.prepare_post_fence_cut(self.root)
+        self.assertEqual(renewal.prepare_post_fence_cut(self.root), cut)
+        path = Path(cut['path']); before = path.read_bytes()
+        value = renewal._primary_manifest(path)
+        self.base.put(path, dict(value, used_prefix={}))
+        with self.assertRaisesRegex(RuntimeError, 'STOPPED_CUT_CONTEXT'):
+            renewal.recovery_selection_context(self.root)
+        path.write_bytes(before)
+        inventory = dict(value['restored_destination_inventory'])
+        inventory['restored/source-bob'] = inventory['restored/bob']
+        self.base.put(path, dict(value, restored_destination_inventory=inventory))
+        with self.assertRaisesRegex(RuntimeError, 'DESTINATION_PATH'):
+            renewal.recovery_selection_context(self.root)
+        path.write_bytes(before)
+        (self.root / 'restored/bob/recovered-owner-pending').write_bytes(b'changed original operation')
+        with self.assertRaisesRegex(RuntimeError, 'STOPPED_MASTER_METADATA'):
+            renewal.prepare_post_fence_cut(self.root)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertFalse((self.directory / 'use-0012.json').exists())
+
+    def test_reset_alias_strict_boolean_and_changed_first_anchor_refuse_before_window(self):
+        for value in (1, None, 'true'):
+            with self.assertRaisesRegex(RuntimeError, 'RESET_BOOLEAN'):
+                renewal.primary_reset_selection(self.root, reset=value)
+        selected = self.selection(reset=True)
+        data = renewal._read(selected)
+        self.base.put(selected, dict(data, operational_window=str(self.base.selections) + '/./window-0003.json'))
+        with self.assertRaisesRegex(RuntimeError, 'OPERATIONAL_SELECTION'):
+            renewal.activate_operational_window(self.root, selected, self.base.sha(selected))
+        self.assertFalse((self.base.selections / 'window-0003.json').exists())
+        self.base.put(selected, data)
+        window = renewal.activate_operational_window(self.root, selected, self.base.sha(selected))
+        before = Path(window['path']).read_bytes()
+        other = self.base.selections / 'reset-reselection.json'
+        self.base.put(other, dict(data, changed_selection=True))
+        with self.assertRaisesRegex(RuntimeError, 'FIRST_SELECTION'):
+            renewal.activate_operational_window(self.root, other, self.base.sha(other))
+        self.assertEqual(Path(window['path']).read_bytes(), before)
+
+    def test_inactive_setup_carries_only_immediate_selected_source_with_unchanged_inventory(self):
+        self.admit(); self.inactive_cleanup(11)
+        context = renewal.primary_context(self.root)
+        self.assertEqual(context['service_retention']['sequence'], 10)
+        self.assertEqual(context['inactive_service_carry']['previous_sequence'], 11)
+        cut = renewal.prepare_post_fence_cut(self.root)
+        value = renewal._primary_manifest(Path(cut['path']))
+        self.assertEqual(value['restored_destination_inventory'], self.grant['restored_destination_inventory'])
+        self.assertEqual(value['inactive_service_carry'], context['inactive_service_carry'])
+        self.admit(); self.inactive_cleanup(12)
+        context = renewal.primary_context(self.root)
+        self.assertEqual(context['service_retention']['sequence'], 10)
+        self.assertEqual(context['inactive_service_carry']['previous_sequence'], 12)
+        self.admit()
+        self.assertEqual(renewal.recovery_context(self.root, admission=False)['sequence'], 13)
+        self.assertFalse((self.root / 'retained-services-11.json').exists())
+        self.assertFalse((self.root / 'retained-services-12.json').exists())
+        (self.root / 'restored/bob/recovered-owner-pending').write_bytes(b'owning resumed progress')
+        self.assertEqual(renewal.recovery_context(self.root, admission=False)['sequence'], 13)
+
+    def test_inactive_setup_cannot_snapshot_new_progress_or_choose_an_archive(self):
+        self.admit(); self.inactive_cleanup(11)
+        (self.root / 'restored/bob/recovered-owner-pending').write_bytes(b'changed original private state')
+        with self.assertRaisesRegex(RuntimeError, 'STOPPED_MASTER_METADATA'):
+            renewal.prepare_post_fence_cut(self.root)
+        self.assertFalse((self.base.selections / 'stopped-cut-0011.json').exists())
+        self.assertFalse((self.directory / 'use-0012.json').exists())
+
+    def test_inactive_carry_rejects_crossed_selection_and_non_setup_children(self):
+        self.admit(); self.inactive_cleanup(11)
+        cleanup_path = self.root / 'cleanup-primary-11.json'
+        cleanup = renewal._read(cleanup_path)
+        crossed = dict(cleanup, owned_children=[dict(label='financial-owner', actual_exit=0, actual_signal=None)])
+        self.base.put(cleanup_path, crossed)
+        with self.assertRaisesRegex(RuntimeError, 'INACTIVE_CARRY_CONTEXT'):
+            renewal.primary_context(self.root)
+        self.base.put(cleanup_path, cleanup)
+        used = renewal._read(self.directory / 'use-0011.json')
+        path = Path(used['selection']); original = path.read_bytes()
+        path.write_bytes(original + b' ')
+        with self.assertRaisesRegex(RuntimeError, 'SELECTION_SHA256'):
+            renewal.primary_context(self.root)
+        path.write_bytes(original)
+        self.assertFalse((self.directory / 'use-0012.json').exists())
+
+
+class TerminalStartup18(unittest.TestCase):
+    def setUp(self):
+        self.post = PostFenceContinuations()
+        self.post.setUp(); self.addCleanup(self.post.doCleanups)
+        self.root, self.base, self.directory = self.post.root, self.post.base, self.post.directory
+        for n in range(11, 19):
+            self.post.admit(); self.post.cleanup(n)
+        self.use_path = self.directory / 'use-0018.json'
+        self.used = renewal._read(self.use_path)
+        self.selection = Path(self.used['selection'])
+        selected = renewal._read(self.selection)
+        artifacts = self.root.parent / 'artifacts'; artifacts.mkdir(mode=0o700)
+        raw = b'inert executable identity fixture; never executed'
+        digest = hashlib.sha256(raw).hexdigest()
+        binary = artifacts / digest; binary.write_bytes(raw); binary.chmod(0o500)
+        role = dict(bytes=len(raw), sha256=digest)
+        source_name = 'crates/cec-wallet/src/swaps_s18_recovered_resident.rs'
+        source_pin = dict(bytes=8951, sha256='346ab351525bb40e9fe34b4509311222cd172440116f9e608693ca466976974f')
+        host = artifacts / 'host.json'; controller = artifacts / 'controller.json'
+        self.base.put(host, dict(roles=dict(wallet_test=role), provenance=dict(
+            parent_sha256=self.post.grant['original_parent_sha256'],
+            compiled_changed_source={source_name: source_pin}, source_files={source_name: source_pin})))
+        self.base.put(controller, dict(roles=dict(wallet_test=role)))
+        selected.update(host_build=self.base.sha(host), controller_build=self.base.sha(controller),
+                        corrected_source=dict(source_files={source_name: source_pin}))
+        self.base.put(self.selection, selected)
+        self.used['selection_sha256'] = self.base.sha(self.selection); self.base.put(self.use_path, self.used)
+        self.folder = self.root / 'captures/s18-resident-bob-07'; self.folder.mkdir(parents=True, mode=0o700)
+        self.base.put(self.folder / 'process.json', dict(label='s18-resident-bob', capture='s18-resident-bob-07',
+            pid=777, start_ticks='12345', boot_id=self.base.parent['boot_id'], argv=[str(binary),
+            'nam_payments_native::swaps_s18::native_swaps_s18_phase', '--ignored', '--exact', '--nocapture', '--test-threads=1']))
+        self.base.put(self.folder / 'wait.json', dict(actual_exit=101, timed_out=False, completed_without_native_ready=True))
+        for name, raw in [('stdout', b'\nrunning 1 test\ntest nam_payments_native::swaps_s18::native_swaps_s18_phase ... FAILED\ntest result: FAILED. 0 passed; 1 failed;\n'),
+                          ('stderr', b'SWAPS_S18_PHASE_FAIL class=S18_FRESH_RECOVERED_START_PREVIEW\n')]:
+            p = self.folder / name; p.write_bytes(raw); p.chmod(0o600)
+        self.cleanup_path = self.root / 'cleanup-primary-18.json'
+        self.cleanup = renewal._read(self.cleanup_path)
+        self.cleanup.update(owner_stop_errors=['OWNER_1_RuntimeError'],
+            operational_window_sha256=self.used['operational_window_sha256'], owned_children=[
+                dict(label=f'owned-{n}', pid=1000+n, actual_exit=0, actual_signal=None) for n in range(10)] +
+                [dict(label='s18-resident-bob', pid=777, actual_exit=101, actual_signal=None)])
+        self.base.put(self.cleanup_path, self.cleanup)
+        bi=binary.stat()
+        self.resolution = dict(schema='cec-swaps-s18-terminal-startup-resolution-v1', root=str(self.root), sequence=18,
+            reconciled_error='OWNER_1_RuntimeError', terminal_stage='S18_FRESH_RECOVERED_START_PREVIEW',
+            cleanup=dict(path=str(self.cleanup_path), sha256=self.base.sha(self.cleanup_path)),
+            use=dict(path=str(self.use_path), sha256=self.base.sha(self.use_path)),
+            selection=dict(path=str(self.selection), sha256=self.base.sha(self.selection)),
+            parent_sha256=self.post.grant['original_parent_sha256'],
+            operational_window=dict(path=self.used['operational_window'], sha256=self.used['operational_window_sha256']),
+            service_retention=dict(sequence=18, report='retained-services-18.json',
+                sha256=self.base.sha(self.root / 'retained-services-18.json')),
+            capture=dict(path=str(self.folder), **{n+'_sha256':self.base.sha(self.folder / n)
+                for n in ('process.json','wait.json','stdout','stderr')}),
+            host_build=dict(path=str(host),sha256=self.base.sha(host)),
+            controller_build=dict(path=str(controller),sha256=self.base.sha(controller)),
+            wallet_test=dict(path=str(binary), sha256=digest, bytes=bi.st_size,device=bi.st_dev,inode=bi.st_ino,
+                mode=0o500,uid=renewal._primary_mapped_id(bi.st_uid,'/proc/self/uid_map'),nlink=bi.st_nlink,
+                mtime_ns=bi.st_mtime_ns,ctime_ns=bi.st_ctime_ns),
+            compiled_source=dict(path=source_name,**source_pin,preview_start=3312,preview_propagation=3471,recovered_start_call=3766))
+        self.path = self.base.selections / 'terminal-startup-0018.json'
+        self.base.patch('TERMINAL_STARTUP_18_SHA256', renewal.TERMINAL_STARTUP_18_SHA256)
+        self.pin()
+
+    def pin(self):
+        self.base.put(self.path,self.resolution)
+        renewal.TERMINAL_STARTUP_18_SHA256=self.base.sha(self.path)
+
+    def test_exact_terminal_preview_failure_allows_nineteen_without_rewriting_cleanup(self):
+        before=self.cleanup_path.read_bytes()
+        context=renewal.primary_context(self.root)
+        self.assertEqual(context['sequence'],19)
+        selected=self.post.selection(); value=renewal._read(selected)
+        with self.assertRaisesRegex(RuntimeError,'SELECTED_RECONCILIATION'):
+            renewal.primary_admit(self.root,selected,self.base.sha(selected))
+        value['terminal_startup_reconciliation']=context['terminal_startup_reconciliation']
+        self.base.put(selected,value)
+        renewal.primary_admit(self.root,selected,self.base.sha(selected))
+        self.assertEqual(self.cleanup_path.read_bytes(),before)
+        self.assertEqual(renewal._read(self.directory/'use-0019.json')['terminal_startup_reconciliation_sha256'],
+                         renewal.TERMINAL_STARTUP_18_SHA256)
+
+    def test_changed_capture_hash_and_wrong_capture_refuse(self):
+        p=self.folder/'stderr'; old=p.read_bytes();p.write_bytes(old+b'changed')
+        with self.assertRaisesRegex(RuntimeError,'EXACT_CONTEXT'):renewal.primary_context(self.root)
+        p.write_bytes(old)
+        self.resolution['capture']['path']=str(self.folder.parent/'s18-resident-bob-08');self.pin()
+        with self.assertRaisesRegex(RuntimeError,'EXACT_CONTEXT'):renewal.primary_context(self.root)
+
+    def test_unknown_cleanup_error_is_not_reconciled(self):
+        self.cleanup['owner_stop_errors'].append('UNKNOWN_SIGNING_OR_STOP')
+        self.base.put(self.cleanup_path,self.cleanup)
+        self.resolution['cleanup']['sha256']=self.base.sha(self.cleanup_path);self.pin()
+        with self.assertRaisesRegex(RuntimeError,'EXACT_CONTEXT'):renewal.primary_context(self.root)
+
+    def test_late_start_failure_or_timeout_cannot_use_preview_resolution(self):
+        p=self.folder/'stderr';old=p.read_bytes()
+        p.write_bytes(b'SWAPS_S18_PHASE_FAIL class=S18_CURRENT_RECOVERED_RESIDENT_START\n')
+        self.resolution['capture']['stderr_sha256']=self.base.sha(p);self.pin()
+        with self.assertRaisesRegex(RuntimeError,'BEFORE_ACTOR_START'):renewal.primary_context(self.root)
+        p.write_bytes(old);self.resolution['capture']['stderr_sha256']=self.base.sha(p)
+        wait=renewal._read(self.folder/'wait.json');wait['timed_out']=True
+        self.base.put(self.folder/'wait.json',wait)
+        self.resolution['capture']['wait.json_sha256']=self.base.sha(self.folder/'wait.json');self.pin()
+        with self.assertRaisesRegex(RuntimeError,'BEFORE_ACTOR_START'):renewal.primary_context(self.root)
+
+
+class TerminalStartup19(unittest.TestCase):
+    def setUp(self):
+        self.previous=TerminalStartup18();self.previous.setUp();self.addCleanup(self.previous.doCleanups)
+        self.post,self.base,self.root,self.directory=self.previous.post,self.previous.base,self.previous.root,self.previous.directory
+        context=renewal.primary_context(self.root)
+        path=self.post.selection();selected=renewal._read(path);old_selected=renewal._read(self.previous.selection)
+        selected.update(terminal_startup_reconciliation=context['terminal_startup_reconciliation'],
+            **{n:old_selected[n] for n in ('host_build','controller_build','corrected_source')})
+        self.base.put(path,selected);renewal.primary_admit(self.root,path,self.base.sha(path));self.post.cleanup(19)
+        self.use=self.directory/'use-0019.json';used=renewal._read(self.use)
+        self.folder=self.root/'captures/s18-resident-bob-08';self.folder.mkdir(mode=0o700)
+        process=renewal._read(self.previous.folder/'process.json');process.update(capture='s18-resident-bob-08',pid=778)
+        self.base.put(self.folder/'process.json',process)
+        self.base.put(self.folder/'wait.json',renewal._read(self.previous.folder/'wait.json'))
+        for n in ('stdout','stderr'):
+            raw=(self.previous.folder/n).read_bytes()
+            if n=='stderr':raw=b'S23_HISTORY_STAGE stage=S18_START_PREVIEW_CHECKPOINT class=NETWORK\n'+raw
+            q=self.folder/n;q.write_bytes(raw);q.chmod(0o600)
+        self.cleanup_path=self.root/'cleanup-primary-19.json';cleanup=renewal._read(self.cleanup_path)
+        cleanup.update(owner_stop_errors=['OWNER_1_RuntimeError'],operational_window_sha256=used['operational_window_sha256'],
+            owned_children=[dict(v,pid=778) if v['label']=='s18-resident-bob' else v for v in self.previous.cleanup['owned_children']])
+        self.base.put(self.cleanup_path,cleanup)
+        self.resolution=dict(self.previous.resolution,sequence=19,
+            cleanup=dict(path=str(self.cleanup_path),sha256=self.base.sha(self.cleanup_path)),
+            use=dict(path=str(self.use),sha256=self.base.sha(self.use)),
+            selection=dict(path=str(path),sha256=self.base.sha(path)),
+            service_retention=dict(sequence=19,report='retained-services-19.json',sha256=self.base.sha(self.root/'retained-services-19.json')),
+            capture=dict(path=str(self.folder),**{n+'_sha256':self.base.sha(self.folder/n) for n in ('process.json','wait.json','stdout','stderr')}))
+        self.path=self.base.selections/'terminal-startup-0019.json'
+        self.base.patch('TERMINAL_STARTUP_19_SHA256',renewal.TERMINAL_STARTUP_19_SHA256);self.pin()
+
+    def pin(self):
+        self.base.put(self.path,self.resolution);renewal.TERMINAL_STARTUP_19_SHA256=self.base.sha(self.path)
+
+    def test_exact_checkpoint_network_preview_refusal_allows_twenty_preserving_both_cleanups(self):
+        old={p:p.read_bytes() for p in (self.previous.cleanup_path,self.cleanup_path)}
+        context=renewal.primary_context(self.root);self.assertEqual(context['sequence'],20)
+        self.assertEqual(context['terminal_startup_reconciliation']['path'],str(self.path))
+        selected=self.post.selection();value=renewal._read(selected)
+        value['terminal_startup_reconciliation']=context['terminal_startup_reconciliation'];self.base.put(selected,value)
+        renewal.primary_admit(self.root,selected,self.base.sha(selected))
+        self.assertEqual(renewal._read(self.directory/'use-0020.json')['terminal_startup_reconciliation_sha256'],renewal.TERMINAL_STARTUP_19_SHA256)
+        self.assertEqual({p:p.read_bytes() for p in old},old)
+        with self.assertRaisesRegex(RuntimeError,'WORK_CUTOFF_OR_LIMIT'):renewal.primary_context(self.root)
+
+    def test_other_checkpoint_class_or_native_ready_completion_refuses(self):
+        p=self.folder/'stderr';original=p.read_bytes();p.write_bytes(original.replace(b'class=NETWORK',b'class=UNKNOWN'))
+        self.resolution['capture']['stderr_sha256']=self.base.sha(p);self.pin()
+        with self.assertRaisesRegex(RuntimeError,'BEFORE_ACTOR_START'):renewal.primary_context(self.root)
+        p.write_bytes(original);self.resolution['capture']['stderr_sha256']=self.base.sha(p)
+        wait=renewal._read(self.folder/'wait.json');wait['completed_without_native_ready']=False
+        self.base.put(self.folder/'wait.json',wait);self.resolution['capture']['wait.json_sha256']=self.base.sha(self.folder/'wait.json');self.pin()
+        with self.assertRaisesRegex(RuntimeError,'BEFORE_ACTOR_START'):renewal.primary_context(self.root)
+
+    def test_eighteen_resolution_cannot_resolve_nineteen(self):
+        self.resolution['sequence']=18;self.pin()
+        with self.assertRaisesRegex(RuntimeError,'EXACT_CONTEXT'):renewal.primary_context(self.root)
+        self.assertFalse((self.directory/'use-0020.json').exists())
+
+
 if __name__ == '__main__':
     unittest.main()

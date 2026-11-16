@@ -163,7 +163,10 @@ pub(super) fn observe(run: &Run, target: u64, label: &str) -> Check {
 }
 
 pub(super) fn run(run: &Run, target: u64) -> Check {
-    let socket = run.s18_restored_owner().join("owner.sock");
+    let socket = ck(
+        crate::protected_recovered_owner::recovered_socket(&run.s18_restored_owner()),
+        "S18_RECOVERED_SOCKET_SCOPE",
+    )?;
     with_recovered(
         run,
         target,

@@ -104,6 +104,27 @@ fn fullwallet_checker_keeps_tmpfs_for_operation_lifetime() {
     let _selected = TestEnvironment::set("CEC_NAM_PAYMENTS_ROOT", &root);
     let run = Run::load().expect("S18_PUBLIC_RUNTIME_AND_GENESIS");
     assert!(run.swaps_s18_journey());
+    let descriptor = run.genesis.ledger().descriptor();
+    // The same gate used by both the owning Start and PreserveOriginals must
+    // admit this actual permit-loaded public runtime, before any wallet opens.
+    assert!(crate::pndr_owner_backend::s18_start_descriptor_admitted(
+        descriptor
+    ));
+    // Reparse the SAME public descriptor with the already loaded artifact and
+    // genesis objects. No permit is installed by descriptor recognition alone.
+    let component = cec_ledger::NetworkDescriptor::parse_nam(
+        descriptor.bytes(),
+        descriptor.nam_genesis(),
+        descriptor.nam_artifacts(),
+        cec_ledger::descriptor_digest(descriptor.bytes()),
+    )
+    .expect("S18_PUBLIC_DESCRIPTOR_WITHOUT_PERMIT");
+    assert!(component.swaps_s18_local());
+    assert!(!component.network_admission_allowed());
+    assert!(component.local_pndr_authorization().is_none());
+    assert!(!crate::pndr_owner_backend::s18_start_descriptor_admitted(
+        &component
+    ));
     let (guard, checker) = checker(&run).expect("S18_MEMORY_CHECKER");
     let path = checker.workspace.clone();
     assert_eq!(path, guard.path());
@@ -720,6 +741,7 @@ pub(super) fn activate(run: &Run, _target: u64) -> Check<Activated> {
         let package = super::swaps_s18_recovery::import_package(run)?;
         super::swaps_s18_recovery::attach_recovered(run, &owner, &config, &package)?;
     }
+    super::swaps_s18_recovery::project_recovered_fence(run, &owner)?;
     config.swap_external = Some(ck(
         owner.pin(
             &PathBuf::from(cec_core::pndr_swaps_s18_binding::RESTORED_OWNER_ROOT)
@@ -781,6 +803,10 @@ pub(super) fn activate(run: &Run, _target: u64) -> Check<Activated> {
         (
             "current_local_plan",
             json!(config.services.current_local_plan),
+        ),
+        (
+            "current_discovery_worker",
+            json!(config.services.current_discovery_worker),
         ),
         (
             "replacement_bootstrap",

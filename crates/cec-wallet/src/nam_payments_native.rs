@@ -5317,7 +5317,9 @@ fn swaps_s08_sdk_restored_config_and_guarded_onward_preflight() {
                 let message = error.to_string();
                 let class = match message.as_str() {
                     "NAM compiled proof material differs from launch pin" => "PROOF_IDENTITY",
-                    "NAM retained public material differs from compiled derivation" => "PUBLIC_MATERIAL",
+                    "NAM retained public material differs from compiled derivation" => {
+                        "PUBLIC_MATERIAL"
+                    }
                     "NAM dependency lock differs from compiled derivation" => "LOCK_IDENTITY",
                     "invalid NAM public material" => "PUBLIC_BOUND",
                     "invalid NAM initialization pins" => "PIN_BOUND",
@@ -10968,8 +10970,22 @@ fn native_ready_swaps_s18_loss_parent(
     now: u128,
     end: u128,
     phase: u128,
-    window: Option<(&Value, &str)>,
+    operational: Option<&swaps_s18::OperationalWindow>,
 ) -> bool {
+    if operational.is_some_and(|selected| {
+        selected.parent != *parent || selected.parent_sha256 != parent_sha256
+    }) {
+        return false;
+    }
+    let window = operational.and_then(|selected| {
+        selected
+            .window
+            .as_ref()
+            .zip(selected.window_sha256.as_deref())
+    });
+    let original_primary_marker = operational.is_some_and(|selected| selected.primary_schedule())
+        && marker.get("operational_window").is_none()
+        && marker.get("operational_window_sha256").is_none();
     let mut fields = vec![
         "schema",
         "root",
@@ -10979,7 +10995,7 @@ fn native_ready_swaps_s18_loss_parent(
         "original_deadline",
         "controller_parent_sha256",
     ];
-    if window.is_some() {
+    if window.is_some() && !original_primary_marker {
         fields.extend(["operational_window", "operational_window_sha256"]);
     }
     let exact = cec_core::cj::exact_fields(marker, &fields).is_ok();
@@ -10992,7 +11008,9 @@ fn native_ready_swaps_s18_loss_parent(
         return false;
     };
     let (active_start, active_work) = if let Some((window, digest)) = window {
-        if marker["operational_window"] != *window || marker["operational_window_sha256"] != digest
+        if !original_primary_marker
+            && (marker["operational_window"] != *window
+                || marker["operational_window_sha256"] != digest)
         {
             return false;
         }
@@ -12588,10 +12606,7 @@ fn native_ready_owned_supervisor(
                 now,
                 end,
                 phase,
-                operational
-                    .window
-                    .as_ref()
-                    .zip(operational.window_sha256.as_deref()),
+                Some(&operational),
             ));
         }
         if swaps_s08 {
@@ -13433,11 +13448,21 @@ fn native_ready_swaps_s18_private_pid_original_parent_contract() {
         "started_unix_seconds":1,"deadline_monotonic_ns":renewed_start+28_800_000_000_000,
         "work_deadline_monotonic_ns":renewed_start+27_000_000_000_000,
         "budget_seconds":28800,"cleanup_reserve_seconds":1800,"first_selection_sha256":"ef".repeat(32)});
-    let window_digest = "12".repeat(32);
+    let window_digest = hex::encode(Sha256::digest(serde_json::to_vec(&window).unwrap()));
     let mut renewed_marker = marker.clone();
     renewed_marker["operational_window"] = window.clone();
     renewed_marker["operational_window_sha256"] = json!(window_digest);
     let renewed = |marker: &Value, window: &Value, now, end, phase| {
+        let Ok(operational) = swaps_s18::checked_native_ready_test_window(
+            &parent,
+            &digest,
+            "current-boot",
+            &Path::new(root).join("continuations/window-0002.json"),
+            window,
+            &window_digest,
+        ) else {
+            return false;
+        };
         native_ready_swaps_s18_loss_parent(
             marker,
             &parent,
@@ -13446,7 +13471,7 @@ fn native_ready_swaps_s18_private_pid_original_parent_contract() {
             now,
             end,
             phase,
-            Some((window, &window_digest)),
+            Some(&operational),
         )
     };
     let now = u128::from(renewed_start) + 1;
@@ -13485,6 +13510,116 @@ fn native_ready_swaps_s18_private_pid_original_parent_contract() {
         assert!(
             !renewed(&crossed_marker, &crossed_window, now, end, work),
             "{field}"
+        );
+    }
+    // The immutable r2 loss marker predates its separately approved scheduling
+    // windows. Only a factory-validated primary family may retain those seven
+    // original fields while checking readiness against the current schedule.
+    for (number, first, maximum, authorization) in [
+        (
+            2,
+            8,
+            10,
+            "9447e519bb3be6426d7a6125a21ad6b46b6e91e24409fbd7bce51dcdadb01a0c",
+        ),
+        (
+            3,
+            11,
+            20,
+            "7acc5664e91854ab1bd10cc038c985cf75663c74b9019fcbf909b1db72766638",
+        ),
+        (
+            4,
+            20,
+            20,
+            "7acc5664e91854ab1bd10cc038c985cf75663c74b9019fcbf909b1db72766638",
+        ),
+    ] {
+        let mut primary = window.clone();
+        primary["first_sequence"] = json!(first);
+        primary["maximum_continuations"] = json!(maximum);
+        primary["authorization_sha256"] = json!(authorization);
+        let pin = hex::encode(Sha256::digest(serde_json::to_vec(&primary).unwrap()));
+        let path = Path::new(root).join(format!("primary-continuations/window-{number:04}.json"));
+        let operational = swaps_s18::checked_native_ready_test_window(
+            &parent,
+            &digest,
+            "current-boot",
+            &path,
+            &primary,
+            &pin,
+        )
+        .unwrap();
+        let ready = |marker: &Value, now, end, phase| {
+            native_ready_swaps_s18_loss_parent(
+                marker,
+                &parent,
+                &digest,
+                "current-boot",
+                now,
+                end,
+                phase,
+                Some(&operational),
+            )
+        };
+        assert!(ready(&marker, now, end, work));
+        assert!(!ready(&marker, now - 2, end, work));
+        assert!(!ready(&marker, now, end, work + 1));
+        assert!(!ready(&renewed_marker, now, end, work));
+        let mut embedded = marker.clone();
+        embedded["operational_window"] = primary.clone();
+        embedded["operational_window_sha256"] = json!(pin);
+        assert!(ready(&embedded, now, end, work));
+        embedded["operational_window_sha256"] = json!("00".repeat(32));
+        assert!(!ready(&embedded, now, end, work));
+        for field in [
+            "unexpected",
+            "operational_window",
+            "operational_window_sha256",
+        ] {
+            let mut bad = marker.clone();
+            bad[field] = json!(true);
+            assert!(!ready(&bad, now, end, work));
+        }
+        let mut crossed = marker.clone();
+        crossed["controller_parent_sha256"] = json!("00".repeat(32));
+        assert!(!ready(&crossed, now, end, work));
+        assert!(!native_ready_swaps_s18_loss_parent(
+            &marker,
+            &parent,
+            &digest,
+            "other-boot",
+            now,
+            end,
+            work,
+            Some(&operational),
+        ));
+        assert!(
+            swaps_s18::checked_native_ready_test_window(
+                &parent,
+                &digest,
+                "current-boot",
+                &path,
+                &primary,
+                &"00".repeat(32),
+            )
+            .is_err()
+        );
+        let mut wrong_authorization = primary.clone();
+        wrong_authorization["authorization_sha256"] = json!("00".repeat(32));
+        let wrong_pin = hex::encode(Sha256::digest(
+            serde_json::to_vec(&wrong_authorization).unwrap(),
+        ));
+        assert!(
+            swaps_s18::checked_native_ready_test_window(
+                &parent,
+                &digest,
+                "current-boot",
+                &path,
+                &wrong_authorization,
+                &wrong_pin,
+            )
+            .is_err()
         );
     }
 }

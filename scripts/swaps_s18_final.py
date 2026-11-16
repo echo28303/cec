@@ -23,6 +23,7 @@ C = Path(__file__).resolve().parents[1]
 ROOT = C / '.local/CEC-SWAPS/S18-P2/r2'
 DESIGN = '4a673c87f0e84fb5ffa4fa323fb8faefa9110cbf'
 PRIMARY_WINDOW_AUTHORIZATION_SHA256 = '9447e519bb3be6426d7a6125a21ad6b46b6e91e24409fbd7bce51dcdadb01a0c'
+PRIMARY_ADDITIONAL_AUTHORIZATION_SHA256 = '7acc5664e91854ab1bd10cc038c985cf75663c74b9019fcbf909b1db72766638'
 
 
 def need(value, code):
@@ -51,13 +52,14 @@ class Inputs:
         path = Path(path)
         if not path.is_absolute():
             path = ROOT / path
-        need(path.is_relative_to(ROOT) and path.resolve(strict=True) == path, 'EXACT_INPUT_PATH')
-        relative = str(path.relative_to(ROOT))
+        external_grant = path == ROOT.parent / 'fresh-attempts/primary-0005.json'
+        need((path.is_relative_to(ROOT) or external_grant) and path.resolve(strict=True) == path, 'EXACT_INPUT_PATH')
+        relative = str(path if external_grant else path.relative_to(ROOT))
         if relative not in self.values:
             info = path.lstat()
             need(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
                  and stat.S_IMODE(info.st_mode) in (0o400, 0o600) and info.st_nlink == 1
-                 and info.st_size <= 64 * 1024 * 1024, 'PRIVATE_SELECTED_INPUT')
+                 and info.st_size <= (2 * 1024 * 1024 if external_grant else 64 * 1024 * 1024), 'PRIVATE_SELECTED_INPUT')
             raw = path.read_bytes()
             value = json.loads(raw, object_pairs_hook=_pairs)
             self.files[relative] = dict(sha256=_digest(raw), bytes=len(raw))
@@ -255,7 +257,7 @@ def _recovery_association(journey, inputs):
     selected = getattr(journey, 'continuation_selection', None) or {}
     if selected.get('schema') != 'cec-swaps-s18-recovery-continuation-v1':
         return None
-    need(type(selected.get('sequence')) is int and 5 <= selected['sequence'] <= 10
+    need(type(selected.get('sequence')) is int and 5 <= selected['sequence'] <= 20
          and selected.get('stage') == 'captured-inactive-recovery'
          and selected.get('root') == str(ROOT), 'EXACT_RECOVERY_CONTINUATION')
     paths = dict(package_import='recovery-view/public-root/package-import.json',
@@ -293,12 +295,17 @@ def _uses_renewal_window(continuation):
 def _primary_window_paths(continuation):
     if 'operational_window' not in continuation or continuation.get('schema') != 'cec-swaps-s18-recovery-continuation-v1':
         return None
-    window = ROOT / 'primary-continuations/window-0002.json'
-    authorization = ROOT / 'primary-continuations/authorization-window-0002.json'
-    need(type(continuation.get('sequence')) is int and 8 <= continuation['sequence'] <= 10
-         and continuation['operational_window'] == str(window)
+    number = next((n for n in (2, 3, 4) if continuation['operational_window']
+                   == str(ROOT / f'primary-continuations/window-{n:04}.json')), None)
+    need(number is not None, 'EXACT_PRIMARY_WINDOW_PATH')
+    window = ROOT / f'primary-continuations/window-{number:04}.json'
+    authorization = (ROOT / 'primary-continuations/authorization-window-0002.json' if number == 2
+                     else ROOT.parent / 'fresh-attempts/primary-0005.json')
+    authorization_sha = PRIMARY_WINDOW_AUTHORIZATION_SHA256 if number == 2 else PRIMARY_ADDITIONAL_AUTHORIZATION_SHA256
+    need(type(continuation.get('sequence')) is int and 8 <= continuation['sequence'] <= 20
+         and (number == 2 or continuation['sequence'] >= 11)
          and continuation.get('operational_authorization') == str(authorization)
-         and continuation.get('operational_authorization_sha256') == PRIMARY_WINDOW_AUTHORIZATION_SHA256
+         and continuation.get('operational_authorization_sha256') == authorization_sha
          and type(continuation.get('reset_operational_window')) is bool,
          'EXACT_PRIMARY_WINDOW_SELECTION')
     return window, authorization
@@ -311,18 +318,30 @@ def _primary_window_inputs(journey, inputs):
         return None
     import sys
     controller = sys.modules[type(journey).__module__]
-    active = controller.renewal.primary_operational_window(ROOT)
     window, authorization = paths
+    active = controller.renewal.primary_operational_window(ROOT, window)
     need(active is not None and Path(active['path']) == window, 'ACTIVE_PRIMARY_WINDOW')
     value = inputs.read(window)
     inputs.read(authorization)
     relative = str(window.relative_to(ROOT))
+    authorization_key = str(authorization.relative_to(ROOT)) if authorization.is_relative_to(ROOT) else str(authorization)
     need(active['sha256'] == inputs.files[relative]['sha256']
          and value == active['window'] == journey.operational_window
-         and inputs.files[str(authorization.relative_to(ROOT))]['sha256'] == PRIMARY_WINDOW_AUTHORIZATION_SHA256,
+         and inputs.files[authorization_key]['sha256'] == continuation['operational_authorization_sha256'],
          'SAME_APPROVED_PRIMARY_WINDOW')
+    if continuation['sequence'] >= 11:
+        grant = ROOT.parent / 'fresh-attempts/primary-0005.json'
+        inputs.read(grant)
+        need(inputs.files[str(grant)]['sha256'] == PRIMARY_ADDITIONAL_AUTHORIZATION_SHA256,
+             'ADDITIONAL_PRIMARY_AUTHORIZATION')
     if continuation['reset_operational_window']:
-        need(continuation['sequence'] == 8 and 'operational_window_sha256' not in continuation,
+        need('operational_window_sha256' not in continuation
+             and ((window.name == 'window-0002.json' and continuation['sequence'] == 8)
+                  or (window.name in ('window-0003.json', 'window-0004.json')
+                      and continuation['sequence'] >= 11
+                      and type(continuation.get('previous_operational_window_sha256')) is str
+                      and len(continuation['previous_operational_window_sha256']) == 64
+                      and all(c in '0123456789abcdef' for c in continuation['previous_operational_window_sha256']))),
              'PRIMARY_RESET_WITHOUT_FUTURE_HASH')
     else:
         need(continuation.get('operational_window_sha256') == active['sha256'], 'PRIMARY_WINDOW_PIN')
@@ -416,8 +435,8 @@ def _bindings(journey, values):
             need(window == values[relative]
                  == journey.operational_window, 'SAME_AUTHORIZED_OPERATIONAL_WINDOW')
         elif _primary_window_paths(continuation) is not None:
-            active = controller.renewal.primary_operational_window(ROOT)
             window_path = _primary_window_paths(continuation)[0]
+            active = controller.renewal.primary_operational_window(ROOT, window_path)
             relative = str(window_path.relative_to(ROOT))
             need(active is not None and Path(active['path']) == window_path
                  and active['window'] == values[relative] == journey.operational_window,

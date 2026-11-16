@@ -1065,8 +1065,13 @@ impl NativeRecoveredWallet {
             .descriptor()
             .dpos_b04_local()
             .then(|| self.authority.clone());
-        let opened =
-            selected.open_current_guarded(config, genesis.clone(), deadline, native_authority);
+        let opened = selected
+            .open_current_guarded(config, genesis.clone(), deadline, native_authority)
+            .inspect_err(|error| {
+                if genesis.ledger().descriptor().swaps_s18_local() {
+                    crate::indexed_store::history_failure("S18_START_PREVIEW_OPEN", error);
+                }
+            });
         if b04 {
             eprintln!(
                 "PNDR_B04_START_TIMING stage=PREVIEW_OPEN elapsed_ms={} ok={}",
@@ -1120,6 +1125,11 @@ impl NativeRecoveredWallet {
                 checked.is_ok()
             );
         }
+        let checked = checked.inspect_err(|error| {
+            if genesis.ledger().descriptor().swaps_s18_local() {
+                crate::indexed_store::history_failure("S18_START_PREVIEW_CHECKPOINT", error);
+            }
+        });
         let checkpoint = match checked {
             Ok(checkpoint) => checkpoint,
             Err(error) => {

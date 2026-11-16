@@ -69,15 +69,15 @@ class RecoveryViewChecks(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'S18_VIEW_CONTINUATION_RECORD_CHANGED'):
                     isolation.selected_view_directory(root, selection)
 
-    def test_recovery_view_slots_are_bounded_at_ten(self):
+    def test_recovery_view_slots_are_bounded_at_twenty(self):
         with tempfile.TemporaryDirectory(prefix='s18-view-slots-') as temporary:
             root = Path(temporary)
             selection = self.continuation_fixture(root)
             with patch.object(isolation, 'ROOT', root):
-                for sequence in range(5, 11):
+                for sequence in range(5, 21):
                     self.assertEqual(isolation.selected_view_directory(root,
                         {**selection, 'sequence': sequence}), root / f'recovery-view-primary-{sequence:02}')
-                for sequence in (4, 11, True, 10.0, '10'):
+                for sequence in (4, 21, True, 20.0, '20'):
                     with self.subTest(sequence=sequence), self.assertRaisesRegex(RuntimeError,
                             'S18_VIEW_EXACT_RECOVERY_CONTINUATION'):
                         isolation.selected_view_directory(root, {**selection, 'sequence': sequence})
@@ -118,7 +118,14 @@ class RecoveryViewChecks(unittest.TestCase):
                 current = {**selected, 'sequence': sequence, 'reset_operational_window': False,
                            'operational_window_sha256': active['sha256']}
                 self.assertEqual(len(isolation.primary_window_metadata(root, current)), 2)
-            self.assertEqual(reader.call_count, 3)
+            for sequence in (11, 20):
+                current = {**selected, 'sequence': sequence, 'reset_operational_window': False,
+                           'operational_window_sha256': active['sha256']}
+                self.assertEqual(isolation.primary_window_metadata(root, current),
+                    ('primary-continuations/authorization-window-0002.json',
+                     'primary-continuations/window-0002.json',
+                     str(root.parent / 'fresh-attempts/primary-0005.json')))
+            self.assertEqual(reader.call_count, 5)
 
     def test_primary_window_metadata_refuses_reset_cycles_changed_pins_and_other_paths(self):
         root = isolation.ROOT
@@ -131,7 +138,7 @@ class RecoveryViewChecks(unittest.TestCase):
         active = dict(path=str(window), sha256='a' * 64,
             window=dict(authorization_sha256=isolation.PRIMARY_WINDOW_AUTHORIZATION_SHA256))
         with patch.object(isolation, '_primary_window_reader', return_value=active):
-            for changed in (dict(sequence=7), dict(sequence=11), dict(reset_operational_window=1),
+            for changed in (dict(sequence=7), dict(sequence=21), dict(reset_operational_window=1),
                     dict(operational_window=str(root / 'continuations/window-0002.json')),
                     dict(operational_authorization_sha256='0' * 64),
                     dict(operational_window_sha256=active['sha256']),
@@ -140,6 +147,50 @@ class RecoveryViewChecks(unittest.TestCase):
                     isolation.primary_window_metadata(root, {**selected, **changed})
         with patch.object(isolation, '_primary_window_reader', return_value=None), self.assertRaises(RuntimeError):
             isolation.primary_window_metadata(root, selected)
+
+    def test_optional_primary_resets_select_only_windows_three_and_four(self):
+        root = isolation.ROOT
+        grant = root.parent / 'fresh-attempts/primary-0005.json'
+        for number in (3, 4):
+            window = root / f'primary-continuations/window-{number:04}.json'
+            selected = dict(schema='cec-swaps-s18-recovery-continuation-v1', sequence=11,
+                operational_window=str(window), operational_authorization=str(grant),
+                operational_authorization_sha256=isolation.PRIMARY_ADDITIONAL_AUTHORIZATION_SHA256,
+                reset_operational_window=True, previous_operational_window_sha256='b' * 64)
+            active = dict(path=str(window), sha256='a' * 64,
+                window=dict(authorization_sha256=isolation.PRIMARY_ADDITIONAL_AUTHORIZATION_SHA256))
+            with patch.object(isolation, '_primary_window_reader', return_value=active) as reader:
+                self.assertEqual(isolation.primary_window_metadata(root, selected),
+                    (str(grant), f'primary-continuations/window-{number:04}.json'))
+                reader.assert_called_once_with(root, window)
+                for changed in (dict(sequence=10), dict(previous_operational_window_sha256=None),
+                        dict(operational_window_sha256=active['sha256']),
+                        dict(operational_window=str(root / 'primary-continuations/window-0005.json'))):
+                    with self.subTest(number=number, changed=changed), self.assertRaises(RuntimeError):
+                        isolation.primary_window_metadata(root, {**selected, **changed})
+
+    def test_external_primary_grant_mount_is_one_exact_pinned_read_only_file(self):
+        with tempfile.TemporaryDirectory(prefix='s18-external-grant-') as temporary:
+            root = Path(temporary) / 'r2'
+            isolation.directory(root)
+            grant = root.parent / 'fresh-attempts/primary-0005.json'
+            isolation.directory(grant.parent)
+            # The approved metadata includes retained public inventory pins and
+            # exceeds 64 KiB; match the native reader's bounded 2 MiB contract.
+            raw = b'inert public authorization' + b'x' * (128 * 1024)
+            grant.write_bytes(raw)
+            view = isolation.RecoveryView.__new__(isolation.RecoveryView)
+            view.root, view.bindings = root, []
+            with patch.object(isolation, 'PRIMARY_ADDITIONAL_AUTHORIZATION_SHA256', hashlib.sha256(raw).hexdigest()):
+                view.add(str(grant), 'file')
+                self.assertEqual(view.bindings, [(str(grant), 'file', False)])
+                for path, kind, writable in ((str(grant), 'file', True),
+                        (str(grant.parent), 'directory', False),
+                        (str(grant.with_name('other.json')), 'file', False)):
+                    with self.assertRaises(RuntimeError):
+                        view.add(path, kind, writable)
+            with self.assertRaisesRegex(RuntimeError, 'S18_VIEW_EXTERNAL_PRIMARY_GRANT_PIN'):
+                view.add(str(grant), 'file')
 
     def test_shared_s18_clock_uses_in_place_updates(self):
         selected = importlib.util.spec_from_file_location('s18_shared_clock', Path(__file__).with_name('nam-payments.py'))
@@ -171,11 +222,116 @@ class RecoveryViewChecks(unittest.TestCase):
                     journey.clock_thread.join(timeout=2)
             self.assertFalse(journey.clock_thread.is_alive())
 
+    def test_recovery_ipc_requires_private_empty_tmpfs(self):
+        with tempfile.TemporaryDirectory(prefix='s18-ipc-', dir='/dev/shm') as temporary:
+            root = Path(temporary)
+            path = root / 'ipc'
+            isolation.directory(path)
+            identity = isolation.recovery_ipc_identity(root, empty=True)
+            (path / 'unexpected').write_bytes(b'inert')
+            self.assertEqual(isolation.recovery_ipc_identity(root), identity)
+            with self.assertRaisesRegex(RuntimeError, 'S18_VIEW_RECOVERY_IPC_INITIAL_EMPTY'):
+                isolation.recovery_ipc_identity(root, empty=True)
+            path.chmod(0o755)
+            with self.assertRaisesRegex(RuntimeError, 'S18_VIEW_PRIVATE_RECOVERY_IPC'):
+                isolation.recovery_ipc_identity(root)
+            path.chmod(0o700)
+            with patch.object(isolation.subprocess, 'check_output', return_value=b'ef53'), \
+                    self.assertRaisesRegex(RuntimeError, 'S18_VIEW_RECOVERY_IPC_TMPFS'):
+                isolation.recovery_ipc_identity(root)
+
+    def test_recovery_ipc_socket_is_shared_across_actual_view_mount(self):
+        # Same outer/selected user namespaces and actual view wrapper as the
+        # controller; only one inert tmpfs directory and an echo socket exist.
+        socket_bytes = len(os.fsencode(isolation.ROOT / 'ipc/bob.sock'))
+        self.assertEqual(socket_bytes, 102)
+        self.assertLess(socket_bytes, 108)
+        code = r'''
+import importlib.util,json,os,select,socket,subprocess,sys,tempfile
+from pathlib import Path
+def load(name,path):
+ spec=importlib.util.spec_from_file_location(name,path)
+ value=importlib.util.module_from_spec(spec);spec.loader.exec_module(value);return value
+isolation=load('s18_ipc_view',sys.argv[1])
+namespace=load('s18_ipc_namespace',sys.argv[2])
+execution=namespace.SharedNamespace()
+try:
+ with tempfile.TemporaryDirectory(prefix='s18-ipc-view-') as temporary:
+  base=Path(temporary);padding=len(os.fsencode(isolation.ROOT))-len(os.fsencode(base))-1
+  assert padding>0
+  root=base/('r'*padding);isolation.directory(root/'ipc')
+  assert len(os.fsencode(root/'ipc/bob.sock'))==len(os.fsencode(isolation.ROOT/'ipc/bob.sock'))==102
+  (root/'clock').write_bytes(bytes(8))
+  view=isolation.RecoveryView.__new__(isolation.RecoveryView)
+  view.root=root;view.namespace,view.same_userns=isolation.namespace_context()
+  view.execution_namespace=execution;view.closed=False;view.bindings=[]
+  view.directory=root/'recovery-view';isolation.directory(view.directory)
+  view.public_root=Path(sys.argv[3])/'public-root'
+  isolation.directory(view.public_root/'q')
+  assert subprocess.check_output(['/usr/bin/stat','-f','-c','%t',str(view.public_root)]).strip()!=b'1021994'
+  info=(root/'clock').stat();view.clock_identity=(info.st_dev,info.st_ino)
+  view.recovery_ipc_identity=isolation.recovery_ipc_identity(root,empty=True)
+  view.add('ipc','directory',writable=True)
+  isolation.directory(root/'public-contacts/p')
+  cipher=root/'public-contacts/p/receive-key.cipher';cipher.write_bytes(b'inert-selected-cipher');cipher.chmod(0o600)
+  view.add('public-contacts/p/receive-key.cipher','file')
+  isolation.directory(root/'w/q');(root/'w/q/private-source').write_bytes(b'excluded-inert-source')
+  with socket.socket(socket.AF_UNIX) as server:
+   server.bind(str(root/'ipc/bob.sock'));server.listen(1);server.settimeout(3)
+   child=r"""import json,os,socket,subprocess,sys
+from pathlib import Path
+root=Path(sys.argv[1]);identity=tuple(map(int,sys.argv[2:4]))
+info=(root/'ipc').stat();assert (info.st_dev,info.st_ino)==identity
+assert info.st_mode&0o777==0o700
+assert subprocess.check_output(['/usr/bin/stat','-f','-c','%t',str(root/'ipc')]).strip()==b'1021994'
+contact=root/'public-contacts/p/receive-key.cipher'
+assert contact.read_bytes()==b'inert-selected-cipher'
+assert contact.parent.stat().st_mode&0o777==0o700
+assert subprocess.check_output(['/usr/bin/stat','-f','-c','%t',str(contact.parent)]).strip()==b'1021994'
+try:contact.write_bytes(b'refused')
+except OSError:pass
+else:raise AssertionError('cipher is not read-only')
+assert not (root/'w/q').exists()
+status=dict(line.split(':',1) for line in Path('/proc/self/status').read_text().splitlines() if ':' in line)
+assert os.geteuid()==1000 and int(status['NoNewPrivs'])==1
+assert all(int(status[name],16)==0 for name in ('CapInh','CapPrm','CapEff','CapBnd','CapAmb'))
+with socket.socket(socket.AF_UNIX) as channel:
+ channel.settimeout(3);channel.connect(str(root/'ipc/bob.sock'))
+ channel.sendall(b'shared-tmpfs');assert channel.recv(32)==b'exact-socket'
+print(json.dumps(dict(status='PASS',same_tmpfs_inode=True,caps_zero=True,cipher_parent_tmpfs=True)))
+"""
+   process=subprocess.Popen(view.wrapper([sys.executable,'-B','-c',child,str(root),*map(str,view.recovery_ipc_identity)]),
+    pass_fds=(execution.descriptor,),stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+   try:
+    with server.accept()[0] as channel:
+     channel.settimeout(3);assert channel.recv(32)==b'shared-tmpfs';channel.sendall(b'exact-socket')
+    stdout,stderr=process.communicate(timeout=5)
+    assert process.returncode==0,stderr
+    assert json.loads(stdout)==dict(status='PASS',same_tmpfs_inode=True,caps_zero=True,cipher_parent_tmpfs=True)
+    assert cipher.read_bytes()==b'inert-selected-cipher'
+   finally:
+    if process.poll() is None:process.kill();process.communicate(timeout=3)
+  print(json.dumps(dict(status='PASS',actual_view_wrapper=True,shared_tmpfs_socket=True,cipher_parent_tmpfs=True)))
+finally:execution.close()
+'''
+        with tempfile.TemporaryDirectory(prefix='s18-contact-view-', dir=isolation.C) as physical:
+            command = ['/usr/bin/bwrap', '--ro-bind', '/', '/', '--bind', physical, physical,
+                '--unshare-user', '--uid', '0', '--gid', '0', '--unshare-pid', '--unshare-net',
+                '--die-with-parent', '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp',
+                '--cap-drop', 'ALL', '--cap-add', 'CAP_SYS_ADMIN', '--cap-add', 'CAP_SETPCAP',
+                '--cap-add', 'CAP_SETFCAP', sys.executable, '-B', '-c', code,
+                str(Path(isolation.__file__).resolve()),
+                str(Path(isolation.__file__).with_name('swaps_s18_namespace.py').resolve()), physical]
+            completed = subprocess.run(command, capture_output=True, text=True, timeout=15)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(json.loads(completed.stdout),
+            dict(status='PASS', actual_view_wrapper=True, shared_tmpfs_socket=True, cipher_parent_tmpfs=True))
+
     def test_saved_view_denies_originals_proc_and_fds_and_keeps_clock_live(self):
         development = isolation.ROOT.parent / 'development'
         development.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.assertFalse(isolation.ROOT.exists())
-        with tempfile.TemporaryDirectory(prefix='isolation-inert-', dir=development) as temporary:
+        with tempfile.TemporaryDirectory(prefix='isolation-inert-', dir='/dev/shm') as temporary:
             root = Path(temporary) / 'shadow-root'
             isolation.directory(root)
             for relative in isolation.PUBLIC_FILES:
@@ -183,6 +339,7 @@ class RecoveryViewChecks(unittest.TestCase):
                 isolation.directory(target.parent)
                 target.write_bytes(b'inert-public')
                 target.chmod(0o600)
+            isolation.directory(root / 'ipc')
             for relative in ('history', 'recovery-inputs', 'checkpoints'):
                 isolation.directory(root / relative)
                 (root / relative / 'saved').write_bytes(b'inert-saved-material')

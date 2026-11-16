@@ -289,6 +289,33 @@ pub(super) fn attach_recovered(
     )
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FenceProjection {
+    schema: String,
+    destination: PathBuf,
+    certificate_b64: String,
+}
+
+pub(super) fn project_recovered_fence(
+    run: &Run,
+    owner: &crate::protected_recovered_owner::RecoveredOwner,
+) -> Check {
+    let certificate = ck(
+        owner.recovery_fence_certificate(),
+        "S18_AUTHENTICATED_RECOVERED_FENCE",
+    )?;
+    save(
+        &run.root
+            .join("recovery-results/retained-same-pair-fence.json"),
+        &FenceProjection {
+            schema: "cec-swaps-s18-retained-fence-v1".into(),
+            destination: owner.report().destination.clone(),
+            certificate_b64: cec_api::encode(&certificate),
+        },
+    )
+}
+
 pub(super) fn dispatch(run: &Run, phase: &str, target: u64) -> Check {
     match phase {
         "stale-source-refusal" => run.s18_stale_source_refusal(),
@@ -351,8 +378,16 @@ impl Run {
             let enrollment = ck(services.read_record(&config.services.endpoint_root.join("enrollment"), 16384),
                 "S18_STALE_SOURCE_ENROLLMENT")?;
             let (pair, _, _) = ck(crate::pndr_send_protection::enrollment_context(&enrollment), "S18_STALE_SOURCE_PAIR")?;
-            let fence = ck(crate::pndr_owner_restore::committed(&read(
-                &self.root.join("restored/bob/same-pair-fence"), pair.capacity.max_body())?, &pair),
+            let projected: FenceProjection = ck(serde_json::from_slice(&read(
+                &self.root.join("recovery-results/retained-same-pair-fence.json"),
+                pair.capacity.max_body() * 2) ?), "S18_STALE_SOURCE_FENCE_PROJECTION")?;
+            need(projected.schema == "cec-swaps-s18-retained-fence-v1"
+                && projected.destination.as_os_str() == Path::new(
+                    cec_core::pndr_swaps_s18_binding::RESTORED_OWNER_ROOT).as_os_str(),
+                "S18_STALE_SOURCE_FENCE_PROJECTION_SCOPE")?;
+            let fence = ck(crate::pndr_owner_restore::committed(&ck(cec_api::decode(
+                &projected.certificate_b64, pair.capacity.max_body()),
+                "S18_STALE_SOURCE_FENCE_ENCODING")?, &pair),
                 "S18_STALE_SOURCE_SIGNED_FENCE")?;
             let fence = fence.statement();
             need(fence.kind == FENCE, "S18_STALE_SOURCE_REAL_FENCE_REQUIRED")?;

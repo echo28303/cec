@@ -124,6 +124,7 @@ def actual_view(execution, files, core_pid):
             isolation.directory(target.parent)
             target.write_bytes(b'public-inert-original')
         (root / 'clock').write_bytes(int(time.time()).to_bytes(8, 'big'))
+        isolation.directory(root / 'ipc')
         channels = []
         view = capture = None
         try:

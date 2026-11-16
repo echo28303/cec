@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import socket
 import stat
+import subprocess
 import sys
 
 C = Path(__file__).resolve().parents[1]
@@ -29,13 +30,14 @@ PUBLIC_FILES = ('runtime.json', 'controller-parent.json', 'original-owner-offlin
     'core/data/bitcoin.conf', 'core/data/regtest/.cookie')
 PUBLIC_SOCKETS = ('q/c.sock', 'q/sa/m.sock', 'q/sb/m.sock', 'q/ra/m.sock', 'q/rb/m.sock')
 WRITABLE = ('restored', 'recovery-checks', 'resident-1', 'receipt-exports',
-            'recovery-results', 'recovery-inputs/native-check')
+            'recovery-results', 'recovery-inputs/native-check', 'ipc')
 ROOT_RESULTS = ('package-import.json', 'inactive-native-import.json',
                 'native-activation-complete.json')
 CORE_FDS = ('CEC_SWAPS_S18_CORE_CMDLINE_FD', 'CEC_SWAPS_S18_CORE_STAT_FD',
             'CEC_SWAPS_S18_CORE_EXE_FD')
 OUTER_CAPS = (1 << 21) | (1 << 8)  # Namespace-local SYS_ADMIN and SETPCAP.
 PRIMARY_WINDOW_AUTHORIZATION_SHA256 = '9447e519bb3be6426d7a6125a21ad6b46b6e91e24409fbd7bce51dcdadb01a0c'
+PRIMARY_ADDITIONAL_AUTHORIZATION_SHA256 = '7acc5664e91854ab1bd10cc038c985cf75663c74b9019fcbf909b1db72766638'
 
 
 def need(value, code):
@@ -75,6 +77,18 @@ def checked_tree(path: Path):
             checked(Path(current) / name, 'file')
 
 
+def recovery_ipc_identity(root, empty=False):
+    path = root / 'ipc'
+    info = checked(path, 'directory')
+    need(stat.S_IMODE(info.st_mode) == 0o700, 'S18_VIEW_PRIVATE_RECOVERY_IPC')
+    filesystem = subprocess.check_output(['/usr/bin/stat', '-f', '-c', '%t', str(path)],
+        stderr=subprocess.PIPE, timeout=2).strip()
+    need(filesystem == b'1021994', 'S18_VIEW_RECOVERY_IPC_TMPFS')
+    if empty:
+        need(not any(path.iterdir()), 'S18_VIEW_RECOVERY_IPC_INITIAL_EMPTY')
+    return info.st_dev, info.st_ino
+
+
 def namespace_context():
     status = dict(line.split(':', 1) for line in Path('/proc/self/status').read_text().splitlines() if ':' in line)
     caps = {name: int(status[name], 16) for name in ('CapEff', 'CapPrm', 'CapInh', 'CapAmb', 'CapBnd')}
@@ -99,7 +113,7 @@ def selected_view_directory(root, continuation_selection=None):
     selection = continuation_selection
     need(root == ROOT and type(selection) is dict
          and selection.get('schema') == 'cec-swaps-s18-recovery-continuation-v1'
-         and type(selection.get('sequence')) is int and 5 <= selection['sequence'] <= 10
+         and type(selection.get('sequence')) is int and 5 <= selection['sequence'] <= 20
          and selection.get('stage') == 'captured-inactive-recovery'
          and selection.get('root') == str(root), 'S18_VIEW_EXACT_RECOVERY_CONTINUATION')
     # Only public, independently pinned records select the new view. The old
@@ -127,37 +141,50 @@ def selected_view_directory(root, continuation_selection=None):
     return root / f"recovery-view-primary-{selection['sequence']:02}"
 
 
-def _primary_window_reader(root):
+def _primary_window_reader(root, path):
     spec = importlib.util.spec_from_file_location('s18_view_continuation_window',
         Path(__file__).with_name('swaps_s18_continuation.py'))
     renewal = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(renewal)
-    return renewal.primary_operational_window(root)
+    return renewal.primary_operational_window(root, path)
 
 
 def primary_window_metadata(root, selected):
     if selected is None or 'operational_window' not in selected:
         return ()
-    window = root / 'primary-continuations/window-0002.json'
-    authorization = root / 'primary-continuations/authorization-window-0002.json'
+    number = next((n for n in (2, 3, 4) if selected.get('operational_window')
+                   == str(root / f'primary-continuations/window-{n:04}.json')), None)
+    need(number is not None, 'S18_VIEW_EXACT_PRIMARY_WINDOW_PATH')
+    window = root / f'primary-continuations/window-{number:04}.json'
+    grant = root.parent / 'fresh-attempts/primary-0005.json'
+    authorization = root / 'primary-continuations/authorization-window-0002.json' if number == 2 else grant
+    authorization_sha = PRIMARY_WINDOW_AUTHORIZATION_SHA256 if number == 2 else PRIMARY_ADDITIONAL_AUTHORIZATION_SHA256
     need(root == ROOT and selected.get('schema') == 'cec-swaps-s18-recovery-continuation-v1'
-         and type(selected.get('sequence')) is int and 8 <= selected['sequence'] <= 10
-         and selected.get('operational_window') == str(window)
+         and type(selected.get('sequence')) is int and 8 <= selected['sequence'] <= 20
+         and (number == 2 or selected['sequence'] >= 11)
          and selected.get('operational_authorization') == str(authorization)
-         and selected.get('operational_authorization_sha256') == PRIMARY_WINDOW_AUTHORIZATION_SHA256
+         and selected.get('operational_authorization_sha256') == authorization_sha
          and type(selected.get('reset_operational_window')) is bool,
          'S18_VIEW_EXACT_PRIMARY_WINDOW_SELECTION')
-    active = _primary_window_reader(root)
+    active = _primary_window_reader(root, window)
     need(active is not None and Path(active['path']) == window
-         and active['window']['authorization_sha256'] == PRIMARY_WINDOW_AUTHORIZATION_SHA256,
+         and active['window']['authorization_sha256'] == authorization_sha,
          'S18_VIEW_ACTIVE_PRIMARY_WINDOW')
     if selected['reset_operational_window']:
-        need(selected['sequence'] == 8 and 'operational_window_sha256' not in selected,
+        need('operational_window_sha256' not in selected
+             and ((number == 2 and selected['sequence'] == 8)
+                  or (number in (3, 4) and selected['sequence'] >= 11
+                      and type(selected.get('previous_operational_window_sha256')) is str
+                      and re.fullmatch(r'[0-9a-f]{64}', selected['previous_operational_window_sha256']) is not None)),
              'S18_VIEW_PRIMARY_RESET_WITHOUT_FUTURE_HASH')
     else:
         need(selected.get('operational_window_sha256') == active['sha256'],
              'S18_VIEW_PRIMARY_WINDOW_PIN')
-    return (str(authorization.relative_to(root)), str(window.relative_to(root)))
+    metadata = [str(authorization.relative_to(root)) if number == 2 else str(authorization),
+                str(window.relative_to(root))]
+    if selected['sequence'] >= 11 and str(grant) not in metadata:
+        metadata.append(str(grant))
+    return tuple(metadata)
 
 
 class RecoveryView:
@@ -172,6 +199,7 @@ class RecoveryView:
         self.root = root
         self.directory = selected_directory
         need(not os.path.lexists(self.directory), 'S18_VIEW_NEVER_REPLACE_RETAINED_VIEW')
+        self.recovery_ipc_identity = recovery_ipc_identity(root, empty=True)
         directory(self.directory)
         self.public_root = self.directory / 'public-root'
         directory(self.public_root)
@@ -252,6 +280,17 @@ class RecoveryView:
 
     def add(self, relative, kind, writable=False):
         source = self.root / relative
+        if Path(relative).is_absolute():
+            # This one immutable public grant is outside the hidden run root.
+            # It grants no general external-file or source-custody mount route.
+            need(source == self.root.parent / 'fresh-attempts/primary-0005.json'
+                 and kind == 'file' and not writable, 'S18_VIEW_EXACT_EXTERNAL_PRIMARY_GRANT')
+            info = checked(source, 'file')
+            need(0 < info.st_size <= 2 * 1024 * 1024
+                 and hashlib.sha256(source.read_bytes()).hexdigest() == PRIMARY_ADDITIONAL_AUTHORIZATION_SHA256,
+                 'S18_VIEW_EXTERNAL_PRIMARY_GRANT_PIN')
+            self.bindings.append((str(source), kind, False))
+            return
         if kind == 'directory':
             checked_tree(source)
         else:
@@ -280,6 +319,8 @@ class RecoveryView:
         clock = checked(self.root / 'clock', 'file')
         need(clock.st_size == 8 and (clock.st_dev, clock.st_ino) == self.clock_identity,
              'S18_VIEW_CLOCK_INODE_CHANGED')
+        need(recovery_ipc_identity(self.root) == self.recovery_ipc_identity,
+             'S18_VIEW_RECOVERY_IPC_CHANGED')
         # The old root is hidden before the selected original bind sources are
         # installed. Bubblewrap resolves sources through its retained old root.
         args = ['/usr/bin/bwrap', '--ro-bind', '/', '/', '--dev', '/dev']
@@ -290,7 +331,12 @@ class RecoveryView:
         args += ['--unshare-pid', '--proc', '/proc', '--die-with-parent',
             '--new-session', '--tmpfs', '/tmp', '--chdir', str(self.root),
             '--bind', str(self.public_root), str(self.root), '--perms', '0700',
-            '--tmpfs', str(self.root / 'q')]
+            '--tmpfs', str(self.root / 'q'), '--perms', '0700',
+            '--tmpfs', str(self.root / 'public-contacts')]
+        # External recipient pins require a RAM-backed parent. Preserve every
+        # existing contact byte through the individual read-only mounts below.
+        for owner in ('p', 'q', 'r'):
+            args += ['--perms', '0700', '--dir', str(self.root / 'public-contacts' / owner)]
         if self.execution_namespace is not None:
             args += ['--setenv', 'CEC_SWAPS_S18_SAME_USERNS', self.execution_namespace.user_namespace,
                 '--setenv', 'CEC_SWAPS_S18_EXECUTION_UID', '1000']

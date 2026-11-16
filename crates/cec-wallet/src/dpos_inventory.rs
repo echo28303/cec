@@ -18,7 +18,7 @@ pub(crate) enum InventoryCompletion {
     Retain,
     /// Unsupported uncertain or included-but-unconfirmed state stays guarded.
     Complete,
-    /// Checked B04 recovery keeps original uncertainty and its locks/barriers.
+    /// Checked B04 or exact S18 recovery keeps original uncertainty and its locks/barriers.
     /// This authenticates retained dependencies, never a new effect or balance.
     PreserveOriginals,
 }
@@ -39,6 +39,7 @@ impl Domain {
     fn select(d: &NetworkDescriptor) -> Result<Self> {
         if d.dpos_s06_local()
             || d.dpos_b04_local()
+            || d.swaps_s18_local()
             || (d.staking_config().is_some_and(|c| {
                 c.local_profile == cec_ledger::staking::funded_entry_core_profile() || c.pr01_h()
             }) && !d.network_admission_allowed())
@@ -961,7 +962,8 @@ pub(crate) fn audit_commission_inventory(
 ) -> Result<InventorySummary> {
     let d = genesis.descriptor();
     if completion == InventoryCompletion::PreserveOriginals
-        && !(d.dpos_b04_local() && d.network_admission_allowed())
+        && !((d.dpos_b04_local() && d.network_admission_allowed())
+            || crate::pndr_owner_backend::s18_start_descriptor_admitted(d))
     {
         return Err(WalletError::Network);
     }
@@ -971,7 +973,7 @@ pub(crate) fn audit_commission_inventory(
     {
         return Err(WalletError::History);
     }
-    if d.dpos_s06_local() || d.dpos_b04_local() {
+    if d.dpos_s06_local() || d.dpos_b04_local() || d.swaps_s18_local() {
         audit_export_engine(&mut store.engine)?;
         audit_joint_runtime(store)?;
         if d.dpos_b04_local() {
@@ -986,6 +988,13 @@ pub(crate) fn audit_commission_inventory(
         } else {
             store.audit_p10_empty_ordinary_rows()?;
         }
+    }
+    if d.swaps_s18_local() {
+        // Negotiation is retained independently of the monetary approval. Its
+        // protected key and signing transcript require the normal owning audit.
+        store.audit_swap_offers()?;
+        audit_swap_native_history(store, view, d)?;
+        store.audit_swap_native_context(&crate::swap_owner::native_context_for_descriptor(d)?)?;
     }
     let state = view.staking()?.ok_or(WalletError::Network)?;
     if genesis
@@ -1043,6 +1052,11 @@ pub(crate) fn audit_commission_inventory(
             return Err(WalletError::History);
         }
     }
+    let swap_verifier = if d.swaps_s18_local() {
+        Some(crate::wallet_v2::native_verifier(d)?)
+    } else {
+        None
+    };
     let mut previous_at = None;
     for i in 0..view.payment_count()? {
         let row = view.payment(i)?;
@@ -1090,14 +1104,14 @@ pub(crate) fn audit_commission_inventory(
                 continue;
             }
             if !matches!(domain, Domain::MixedCore | Domain::FundedEntry)
-                || !(c.body.kind == cec_nam::operation::Kind::Transfer
-                    || ((d.dpos_s06_local() || d.dpos_b04_local())
-                        && matches!(
-                            c.body.kind,
-                            cec_nam::operation::Kind::FeeContribution { .. }
-                        )))
+                || !native_inventory_kind(d, &c.body.kind)
             {
                 return Err(WalletError::History);
+            }
+            if let Some(verifier) = &swap_verifier {
+                verifier
+                    .verify(&row.payment)
+                    .map_err(|_| WalletError::Crypto)?;
             }
             for nf in &c.body.nullifiers {
                 if view.spend(&nf.bytes())? != Some(row.tx)
@@ -1988,7 +2002,10 @@ fn audit_ordinary_inventory(
     native_outputs: &NativeOutputs,
     owned: &mut OwnedNotes,
 ) -> Result<()> {
-    if genesis.descriptor().dpos_s06_local() || genesis.descriptor().dpos_b04_local() {
+    if genesis.descriptor().dpos_s06_local()
+        || genesis.descriptor().dpos_b04_local()
+        || genesis.descriptor().swaps_s18_local()
+    {
         return audit_native_ordinary_inventory(
             store,
             view,
@@ -2438,7 +2455,15 @@ pub(crate) fn audit_sender_frame_inventory(
     Ok(())
 }
 
-/// Native S06 and B04 use the maintained PNDR domain audits, followed by a monetary
+fn native_inventory_kind(d: &NetworkDescriptor, kind: &cec_nam::operation::Kind) -> bool {
+    use cec_nam::operation::Kind;
+    *kind == Kind::Transfer
+        || ((d.dpos_s06_local() || d.dpos_b04_local() || d.swaps_s18_local())
+            && matches!(kind, Kind::FeeContribution { .. }))
+        || (d.swaps_s18_local() && matches!(kind, Kind::Swap { .. }))
+}
+
+/// Native S06, B04 and exact S18 use maintained PNDR domain audits and a monetary
 /// association join against the same authenticated replay. It admits current
 /// recipient intake and conditional obligations without the component fixture's
 /// zero-delivery/own-change grammar. Neither private rows nor this audit create
@@ -2453,7 +2478,10 @@ fn audit_native_ordinary_inventory(
     native_outputs: &NativeOutputs,
     claim_notes: &mut OwnedNotes,
 ) -> Result<()> {
-    if !(genesis.descriptor().dpos_s06_local() || genesis.descriptor().dpos_b04_local()) {
+    if !(genesis.descriptor().dpos_s06_local()
+        || genesis.descriptor().dpos_b04_local()
+        || genesis.descriptor().swaps_s18_local())
+    {
         return Err(WalletError::Network);
     }
     audit_conditional_send_history(store, view)?;
@@ -2466,8 +2494,7 @@ fn audit_native_ordinary_inventory(
         cec_nam::note::owner(secret.field()).map_err(|_| WalletError::Crypto)?,
     );
     let d = genesis.descriptor();
-    let verifier = cec_nam::proof::Verifier::new(d.nam_context().clone(), d.nam_artifacts())
-        .map_err(|_| WalletError::Artifact)?;
+    let verifier = crate::wallet_v2::native_verifier(d)?;
     let mut operations = BTreeMap::new();
     let mut pending_inputs = BTreeSet::new();
     let mut claims = BTreeMap::new();
@@ -2479,6 +2506,12 @@ fn audit_native_ordinary_inventory(
             let association = store
                 .pndr_association(&note.nullifier)?
                 .ok_or(WalletError::Note)?;
+            if let Some((candidate, _, _)) = public.get(&note.origin) {
+                crate::wallet_v2::require_ordinary_native_output(
+                    &candidate.body,
+                    usize::from(note.output_index),
+                )?;
+            }
             if opening.owner != owner
                 || opening
                     .nullifier(secret.field())
@@ -2559,11 +2592,8 @@ fn audit_native_ordinary_inventory(
             let candidate =
                 cec_nam::operation::Candidate::decode(&bytes).map_err(|_| WalletError::Artifact)?;
             let actual = view.applied(&op.tx)?;
-            if !matches!(
-                candidate.body.kind,
-                cec_nam::operation::Kind::Transfer
-                    | cec_nam::operation::Kind::FeeContribution { .. }
-            ) || candidate.identity().map_err(|_| WalletError::Artifact)? != op.tx
+            if !native_inventory_kind(d, &candidate.body.kind)
+                || candidate.identity().map_err(|_| WalletError::Artifact)? != op.tx
                 || candidate.body.context != *d.nam_context()
                 || candidate
                     .body
@@ -3284,5 +3314,380 @@ mod tests {
         assert!(!Domain::Reserve.allows(&settle));
         settle.outputs[0].1.role = Role::Delegation;
         assert!(!Domain::MixedCore.allows(&settle));
+    }
+}
+
+/// Exact S18 Start DATA census. Domain readers above own meaning; this closes
+/// the selected key space and binds every byte, including inactive originals.
+impl WalletStore {
+    pub(crate) fn recovered_s18_native_census(&mut self) -> Result<Id> {
+        self.ensure_committed()?;
+        let metadata = self.metadata()?;
+        if metadata.seed_only_guard || metadata.contradiction_guard {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let mut digest = Sha256::new();
+        digest.update(b"CEC-S18-RECOVERED-NATIVE-CENSUS-v1\0");
+        hash_frame(&mut digest, self.engine.metadata()?);
+        let mut cursor = None;
+        let mut rows = 0usize;
+        let mut bytes = 0usize;
+        loop {
+            let page = self.engine.page(cursor.as_ref(), 32)?;
+            for (key, value) in page.rows {
+                rows = rows.checked_add(1).ok_or(WalletError::Limit)?;
+                bytes = bytes
+                    .checked_add(key.len() + value.len())
+                    .ok_or(WalletError::Limit)?;
+                if rows > 65536 || bytes > 64 * 1024 * 1024 {
+                    return Err(WalletError::Limit);
+                }
+                if !s18_start_row(&key) {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+                hash_frame(&mut digest, &key);
+                hash_frame(&mut digest, &value);
+            }
+            cursor = page.next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(digest.finalize().into())
+    }
+}
+
+fn s18_start_row(key: &[u8]) -> bool {
+    // No monitor, automatic continuation, alternate recovery grant, request,
+    // predecessor money or unknown namespace is admitted by owning Start.
+    if matches!(
+        key,
+        b"p/private-transport-v1/"
+            | b"p/index/nam-delivery-progress/"
+            | b"p/index/nam-delivery-ring/"
+    ) {
+        return true;
+    }
+    for (prefix, suffix) in [
+        (b"p/event/".as_slice(), 8),
+        (b"p/op-seq/", 8),
+        (b"p/receipt-seq/", 8),
+        (b"p/intent-seq/", 8),
+        (b"p/nam-delivery/", 8),
+        (b"p/nam-note-position/", 8),
+        (b"p/index/nam-delivery-state/", 8),
+        (b"p/op/", 32),
+        (b"p/receipt/", 32),
+        (b"p/receipt-scope/", 64),
+        (b"p/intent/", 32),
+        (b"p/blob/", 32),
+        (b"p/chunk/", 36),
+        (b"p/credit-owner/", 32),
+        (b"p/credit-assignment/", 32),
+        (b"p/credit-final/", 32),
+        (b"p/nam-note/", 32),
+        (b"p/nam-commitment/", 32),
+        (b"p/nam-note-association/", 32),
+        (b"p/nam-note-spent/", 32),
+        (b"p/nam-send-request/", 32),
+        (b"p/nam-send-outbox/", 32),
+        (b"p/nam-send-frames/", 32),
+        (b"p/nam-send-evidence/", 32),
+        (b"p/nam-send-retired/", 32),
+        (b"p/nd1-contact-observation/", 32),
+        (b"p/s25-workflow/", 32),
+        (b"p/index/public-payment/", 32),
+        (b"p/index/nd1-contact/", 32),
+        (b"p/index/s25-contact/", 32),
+        (b"p/index/s25-operation/", 16),
+        (b"p/index/s25-native/", 32),
+        (b"p/index/s25-proof-dispatch/", 32),
+        (b"p/index/s25-initial-protection/", 32),
+        (b"p/index/state/", 32),
+        (b"p/index/lock/", 32),
+        (b"p/index/receipt-final/", 32),
+        (b"p/index/proof-intent/", 32),
+        (b"p/index/active-intent/", 32),
+        (b"p/index/completion/", 32),
+        (b"p/dpos-plan/", 32),
+        (b"p/dpos-claim/", 32),
+        (b"p/dpos-candidate/", 32),
+        (b"p/dpos-reserve-result/", 32),
+        (b"p/index/dpos-status/", 32),
+        (b"p/index/dpos-lock/", 32),
+        (b"p/index/dpos-adopt/", 32),
+        (b"p/swap-offer-key/", 32),
+        (b"p/swap-offer-ad/", 32),
+        (b"p/swap-offer-mutation/", 32),
+        (b"p/swap-offer-result/", 32),
+        (b"p/swap-offer-selected/", 32),
+        (b"p/swap-offer-terms/", 32),
+        (b"p/swap-offer-complete/", 32),
+        (b"p/swap-offer-cancel/", 32),
+        (b"p/swap-offer-cancelling/", 32),
+        (b"p/swap-approval/", 32),
+        (b"p/swap-funding/", 32),
+        (b"p/swap-handoff/", 32),
+        (b"p/swap-trade/", 32),
+        (b"p/swap-consumption/", 32),
+        (b"p/index/swap-consumption-lock/", 32),
+        (b"p/swap-exposure/", 32),
+        (b"p/swap-external-history/", 32),
+        (b"p/swap-bitcoin-approval/", 32),
+        (b"p/swap-bitcoin-reservation/", 32),
+        (b"p/swap-public-preimage/", 32),
+        (b"p/swap-external-recovery/", 32),
+    ] {
+        if key.starts_with(prefix) && key.len() == prefix.len() + suffix {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+#[allow(dead_code, unused_imports)]
+#[path = "../../cec-store/tests/nam/fixture.rs"]
+mod s18_native_fixture;
+
+#[cfg(test)]
+mod s18_start_tests {
+    use super::*;
+    #[allow(dead_code)]
+    mod financial_handover {
+        use super::super::s18_native_fixture::*;
+        use cec_core::{certificate::Roster, handover::Capacity};
+        use cec_store::VoteOutcome;
+        include!("../../cec-store/tests/nam/financial_fixture.rs");
+    }
+    #[allow(dead_code)]
+    mod swaps {
+        use super::super::s18_native_fixture::*;
+        use cec_ledger::native_context::{EngineAppState, NativeGenesisBinding};
+        use cec_nam::swap::{self, Branch, EscrowOpening, NativeIntent};
+        use sha2::{Digest, Sha256};
+        include!("../../cec-store/tests/nam/swaps_fixture.rs");
+        pub(super) fn initial(f: &Fixture) -> Ledger {
+            bind(f, &synthetic_genesis(f))
+        }
+    }
+
+    #[test]
+    fn s18_start_census_closes_unknown_and_automatic_domains() {
+        for (prefix, length) in [
+            (b"p/swap-offer-key/".as_slice(), 32),
+            (b"p/swap-offer-ad/", 32),
+            (b"p/swap-offer-mutation/", 32),
+            (b"p/swap-offer-result/", 32),
+            (b"p/swap-offer-selected/", 32),
+            (b"p/swap-offer-terms/", 32),
+            (b"p/swap-offer-complete/", 32),
+            (b"p/swap-offer-cancel/", 32),
+            (b"p/swap-offer-cancelling/", 32),
+            (b"p/swap-trade/".as_slice(), 32),
+            (b"p/swap-external-recovery/", 32),
+            (b"p/nam-note/", 32),
+            (b"p/index/s25-operation/", 16),
+            (b"p/receipt-scope/", 64),
+            (b"p/chunk/", 36),
+        ] {
+            let mut key = prefix.to_vec();
+            key.extend(vec![1; length]);
+            assert!(s18_start_row(&key));
+            key.push(1);
+            assert!(!s18_start_row(&key));
+        }
+        for prefix in [
+            b"p/swap-monitor/".as_slice(),
+            b"p/swap-unknown/",
+            b"p/swap-offer-unknown/",
+            b"p/index/s25-request/",
+            b"p/note/",
+            b"p/unknown/",
+        ] {
+            let mut key = prefix.to_vec();
+            key.extend([1; 32]);
+            assert!(!s18_start_row(&key));
+        }
+    }
+
+    #[test]
+    #[ignore = "one genuine S18 funding proof; component DATA only, no service or retained state"]
+    fn s18_start_genuine_swap_verifier_and_encrypted_census() {
+        use super::s18_native_fixture as f;
+        use std::sync::Arc;
+        let public = [11u8, 12, 13, 14].map(|n| {
+            ed25519_dalek::SigningKey::from_bytes(&[n; 32])
+                .verifying_key()
+                .to_bytes()
+        });
+        let mut fixture = financial_handover::fixture_with_shared(
+            &public,
+            Arc::new(cec_nam::proof::Artifacts::derive().unwrap()),
+        );
+        let mut descriptor: serde_json::Value =
+            serde_json::from_slice(&fixture.descriptor).unwrap();
+        descriptor["schema_version"] = "cec-network-swaps-s18-local-v1".into();
+        descriptor["staking"]["local_profile_hex"] =
+            hex::encode(cec_core::pndr_s28_capacity::SwapsS18Local::identity()).into();
+        fixture.descriptor = cec_core::cj::encode(&descriptor).unwrap();
+        fixture.trust.descriptor = cec_ledger::descriptor_digest(&fixture.descriptor);
+        let initial = swaps::initial(&fixture);
+        let descriptor = initial.descriptor();
+        assert!(matches!(
+            Domain::select(descriptor).unwrap(),
+            Domain::FundedEntry
+        ));
+        assert!(!descriptor.network_admission_allowed());
+        assert!(!crate::pndr_owner_backend::s18_start_descriptor_admitted(
+            descriptor
+        ));
+        let escrow = swaps::escrow(&initial, cec_nam::note::NATIVE, 1000, 7);
+        let choose = |secret: u64| {
+            (0..fixture.genesis.commitments().len())
+                .find_map(|position| {
+                    let note = fixture.genesis.opening(position).unwrap();
+                    (note.asset == cec_nam::note::NATIVE
+                        && note.owner == f::owner(secret)
+                        && note.amount > 100)
+                        .then_some((position, note))
+                })
+                .unwrap()
+        };
+        let (principal_position, principal) = choose(11);
+        let (fee_position, fee) = choose(77);
+        let prover = cec_nam::swap::Prover::new(
+            cec_nam::swap::Artifacts::shared(fixture.artifacts.clone()).unwrap(),
+        )
+        .unwrap();
+        let candidate = prover
+            .fund(
+                &escrow,
+                swaps::spend(&initial, &principal, 11, principal_position as u64),
+                vec![swaps::spend(&initial, &fee, 77, fee_position as u64)],
+                Some(f::output(cec_nam::note::NATIVE, principal.amount - 100, 11)),
+                &[f::output(cec_nam::note::NATIVE, fee.amount - 5, 77)],
+                5,
+            )
+            .unwrap();
+        assert!(native_inventory_kind(descriptor, &candidate.body.kind));
+        let raw = candidate.encode().unwrap();
+        crate::wallet_v2::native_verifier(descriptor)
+            .unwrap()
+            .verify(&raw)
+            .unwrap();
+        assert!(
+            cec_nam::proof::Verifier::new(
+                descriptor.nam_context().clone(),
+                descriptor.nam_artifacts()
+            )
+            .unwrap()
+            .verify(&raw)
+            .is_err()
+        );
+        let mut altered = candidate.clone();
+        altered.body.fee += 1;
+        // Body/statement mismatch already refuses at canonical encoding.
+        assert!(altered.encode().is_err());
+        let mut corrupt_proof = raw.clone();
+        *corrupt_proof.last_mut().unwrap() ^= 1;
+        assert!(
+            crate::wallet_v2::native_verifier(descriptor)
+                .unwrap()
+                .verify(&corrupt_proof)
+                .is_err()
+        );
+        assert!(crate::wallet_v2::require_ordinary_native_output(&candidate.body, 0).is_err());
+        crate::wallet_v2::require_ordinary_native_output(&candidate.body, 1).unwrap();
+        assert!(!native_inventory_kind(
+            descriptor,
+            &cec_nam::operation::Kind::DposClaim { statement: vec![] }
+        ));
+
+        let root = crate::tests::scratch();
+        let c = initial.context();
+        let context = cec_abci::joint_head::Context {
+            network: c.network,
+            config: c.config,
+            genesis: initial.genesis_hash(),
+            profile: c.profile,
+        };
+        let metadata = Metadata {
+            schema: DOMAIN.into(),
+            seed: [7; 32],
+            network: c.network,
+            profile: c.profile,
+            binding: Some(BindingData {
+                config: c.config,
+                genesis: initial.genesis_hash(),
+            }),
+            seed_only_guard: false,
+            contradiction_guard: false,
+            contradiction: None,
+            observed_floor: None,
+            private_floor: None,
+            operation_count: 0,
+            receipt_count: 0,
+            event_count: 0,
+            intent_count: 0,
+            public_scan_count: 0,
+            active_ordinary: 0,
+            admission: Admission {
+                ordinary_active: 4096,
+            },
+            completion: CompletionBudget::default(),
+        };
+        let engine = IndexedStore::component_create(
+            &root.join("wallet"),
+            encode(&metadata).unwrap().to_vec(),
+            [51; 32],
+            context,
+        )
+        .unwrap();
+        let generation = engine.generation();
+        let mut store = WalletStore {
+            engine,
+            metadata,
+            committed_metadata: None,
+            committed_generation: generation,
+            final_operation_failure: None,
+            intent_reservation_failure: None,
+        };
+        let before = store.recovered_s18_native_census().unwrap();
+        assert_eq!(before, store.recovered_s18_native_census().unwrap());
+        // Exercise the actual normal identity writer and owning offer audit,
+        // including retained key + mutation + result in the encrypted store.
+        let native = crate::swap_owner::native_context_for_descriptor(descriptor).unwrap();
+        crate::swap_offer::dispatch(
+            &mut store,
+            &crate::swap_offer::Command::Identity {
+                command_id: "01010101010101010101010101010101".into(),
+            },
+            &native,
+            1_700_000_000,
+            true,
+        )
+        .unwrap();
+        store.audit_swap_offers().unwrap();
+        let negotiated = store.recovered_s18_native_census().unwrap();
+        assert_ne!(before, negotiated);
+        assert_eq!(negotiated, store.recovered_s18_native_census().unwrap());
+        // A recognized key shape cannot substitute for a correctly typed row.
+        // This malformed Selected record must refuse in the owning offer audit.
+        let mut batch = store.batch();
+        batch
+            .retained(key(b"p/swap-offer-selected/", &[8; 32]), &1u8)
+            .unwrap();
+        store.commit(batch).unwrap();
+        assert!(store.audit_swap_offers().is_err());
+        let mut batch = store.batch();
+        batch.retained(b"p/unknown/".to_vec(), &1u8).unwrap();
+        store.commit(batch).unwrap();
+        assert!(matches!(
+            store.recovered_s18_native_census(),
+            Err(WalletError::RecoveryGuarded)
+        ));
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
