@@ -1737,3 +1737,26 @@ support A4-SUMMARY. This is signed-offline local evidence, not elapsed live matu
 or public qualification. P7/B10 remains incomplete: **1 backend + 4 testnet outcomes**;
 D04/final D05/D07 OPEN and B09 Choice1 observation-only. No A5/P8/T01–T04, main
 synchronization, release, deployment or activation follows this topic-only closeout.
+
+
+### 2026-11-16 UTC — A5 scoped Move descendant dual payout PASS
+
+**B10-P7-A5 PASS at scoped retained Move-descendant dual-closure and native-payout scope.**
+One fresh inactive Path A original Move completed both owner descendants: source
+Close29/Redeem31 paid19 native atoms plus2,571 owned carry quanta; destination
+RequestExit27/E32/Realize34/Close36/Redeem38 paid22,734,796 atoms plus2,646 carry.
+The production correction reads exact authenticated retained E authority after
+resident eviction, preserving vector checks, clocks and unchanged economics.
+
+Independent genesis→F39 replay, signed40/authority41, latest component trust and
+expiry refusal, duplicate Commit and normal owner/four Guard/DB reopens pass.
+Nine originals, seven handovers, two outputs and exact funding/transfer/fee/carry
+accounting reconcile. Invocation01's schema refused before custody or signatures;
+its diagnosed same-unused-root invocation02 passed, with all failed clocks kept.
+Two of five invocations consumed, actors stopped; no successful money was rerun.
+
+See the [maintained A5 result](dpos-b10-retained-move-descendants.md) and sole
+support A5-SUMMARY. P7/B10 remains incomplete: **1 backend + 4 testnet outcomes**;
+D04/final D05/D07 OPEN, B09 Choice1 observation-only. Signed-offline age is not live
+maturity or public qualification. Physical peak/callers/X01/provider/public and
+T01–T04 remain NOT_RUN. No A6/P8, main sync, release or activation follows.
