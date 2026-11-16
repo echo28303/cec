@@ -69,6 +69,24 @@ def confirmed_claim_fixture(root):
     return value, observation
 
 
+def observed_and_denied_fixture(root):
+    value, observation = confirmed_claim_fixture(root)
+    value.update(sequence=26, stage='public-secret-observed-manual-denial-before-native-review')
+    value['manual_denial'] = dict(report='manual-claim-refusal.json', observed=value['bob_public_observation'])
+    for path in ('resident-1/results/000021.json', 'resident-1/inbox/000021.json'):
+        value['retained'][path] = digest((root / path).read_bytes())
+    stop_path = 'recovery-view-live-0025/public-root/s18-recovered-bob-stop.json'
+    stopped = dict(schema='cec-pndr-owner-runtime-v3', outcome='stopped',
+                   proof_jobs_started=0, unfinished_workers=0, terminal_error=None)
+    stop_sha = write(root / stop_path, stopped)
+    refusal = dict(status='PASS', denied=dict(approved=False, dispatched=False, retained=False, state='OWNER_DENIED'),
+        actor_stop_report=stop_path, actor_stop_report_sha256=stop_sha, monitor_enrolled=False,
+        activity_before=dict(commands=0), activity_after=dict(commands=0))
+    value['retained'][stop_path] = stop_sha
+    value['retained']['manual-claim-refusal.json'] = write(root / 'manual-claim-refusal.json', refusal)
+    return value, refusal, stopped
+
+
 class Journey(SimpleNamespace):
     pass
 
@@ -87,6 +105,11 @@ class FinalContinuationBoundaries(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 final._uses_renewal_window({**value, 'sequence': 24,
                     'stage': 'bitcoin-claim-confirmed-before-native-claim'})
+            self.assertFalse(final._uses_renewal_window({**value, 'sequence': 26,
+                'stage': 'public-secret-observed-manual-denial-before-native-review'}))
+            with self.assertRaises(RuntimeError):
+                final._uses_renewal_window({**value, 'sequence': 25,
+                    'stage': 'public-secret-observed-manual-denial-before-native-review'})
             for changed in (dict(sequence=21), dict(sequence=True), dict(sequence=24.0), dict(sequence='24'),
                     dict(root=str(final.R2)), dict(stage='captured-inactive-recovery')):
                 with self.subTest(changed=changed), self.assertRaises(RuntimeError):
@@ -142,6 +165,36 @@ class FinalContinuationBoundaries(unittest.TestCase):
                         final._confirmed_bitcoin_claim_association(journey, final.Inputs())
                 value['bitcoin_claim']['transaction_id_hex'] = 'e' * 64
                 with self.assertRaisesRegex(RuntimeError, 'ORIGINAL_DELIVERED_BITCOIN_CLAIM'):
+                    final._confirmed_bitcoin_claim_association(journey, final.Inputs())
+
+    def test_observed_and_denied_stage_reuses_actual_prior_observation_and_zero_proof_stop(self):
+        with tempfile.TemporaryDirectory(prefix='s18-final-observed-denied-') as temporary:
+            root = Path(temporary)
+            value, _, _ = observed_and_denied_fixture(root)
+            with patch.multiple(final, ROOT=root, R3=root):
+                inputs = final.Inputs()
+                result = final._confirmed_bitcoin_claim_association(SimpleNamespace(continuation_selection=value), inputs)
+                self.assertEqual(len(inputs.files), 10)
+                self.assertEqual(result['files']['bob_public_observation']['path'], 'resident-1/results/000021.json')
+                self.assertEqual(result['files']['manual_claim_denial']['path'], 'manual-claim-refusal.json')
+                self.assertFalse((root / 'results/primary-26-bob-public-secret.json').exists())
+
+    def test_observed_and_denied_stage_refuses_dispatch_and_proof_jobs(self):
+        with tempfile.TemporaryDirectory(prefix='s18-final-denial-refusal-') as temporary:
+            root = Path(temporary)
+            value, refusal, stopped = observed_and_denied_fixture(root)
+            journey = SimpleNamespace(continuation_selection=value)
+            with patch.multiple(final, ROOT=root, R3=root):
+                refusal['denied']['dispatched'] = True
+                value['retained']['manual-claim-refusal.json'] = write(root / 'manual-claim-refusal.json', refusal)
+                with self.assertRaisesRegex(RuntimeError, 'ORIGINAL_MANUAL_CLAIM_DENIAL'):
+                    final._confirmed_bitcoin_claim_association(journey, final.Inputs())
+                refusal['denied']['dispatched'] = False
+                stopped['proof_jobs_started'] = 1
+                stop_path = refusal['actor_stop_report']
+                value['retained'][stop_path] = refusal['actor_stop_report_sha256'] = write(root / stop_path, stopped)
+                value['retained']['manual-claim-refusal.json'] = write(root / 'manual-claim-refusal.json', refusal)
+                with self.assertRaisesRegex(RuntimeError, 'ORIGINAL_MANUAL_DENIAL_NO_PROOF'):
                     final._confirmed_bitcoin_claim_association(journey, final.Inputs())
 
     def test_current_view_joins_original_imports_and_activation_without_new_record(self):

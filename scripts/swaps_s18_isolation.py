@@ -125,7 +125,8 @@ def selected_view_directory(root, continuation_selection=None):
           and selection.get('schema') == 'cec-swaps-s18-r3-funded-continuation-v1'
           and type(selection.get('sequence')) is int and selection['sequence'] >= 22
           and (selection.get('stage') == 'restored-ready-before-claims'
-               or (selection.get('stage') == 'bitcoin-claim-confirmed-before-native-claim' and selection['sequence'] >= 25))
+               or (selection.get('stage') == 'bitcoin-claim-confirmed-before-native-claim' and selection['sequence'] >= 25)
+               or (selection.get('stage') == 'public-secret-observed-manual-denial-before-native-review' and selection['sequence'] >= 26))
           and selection.get('root') == str(root))
     # The controller owns unique-use admission and the immediate stopped cut;
     # this selector only routes its already validated view and immutable DATA.
@@ -270,7 +271,8 @@ def completed_activation_projection(root, selected):
     need(root == ROOT == R3 and selected.get('root') == str(root)
          and type(selected.get('sequence')) is int and selected['sequence'] >= 22
          and (selected.get('stage') == 'restored-ready-before-claims'
-              or (selected.get('stage') == 'bitcoin-claim-confirmed-before-native-claim' and selected['sequence'] >= 25)),
+              or (selected.get('stage') == 'bitcoin-claim-confirmed-before-native-claim' and selected['sequence'] >= 25)
+              or (selected.get('stage') == 'public-secret-observed-manual-denial-before-native-review' and selected['sequence'] >= 26)),
          'S18_VIEW_EXACT_COMPLETED_REOPEN')
     relative = 'recovery-view/public-root/native-activation-complete.json'
     path = root / relative

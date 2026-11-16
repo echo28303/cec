@@ -1160,6 +1160,83 @@ class R3FundedContinuation(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'ORIGINAL_REVEAL_AND_PROTECTIVE_TAIL'):
                 journey.require_tail('native_claim_intake',protective=True)
 
+    def completed_manual_cut(self):
+        self.confirmed_claim_cut()
+        observed=self.selected['bob_public_observation'];result=Path(observed['result'])
+        request=f'resident-1/inbox/{result.name}'
+        self.write(request,dict(label=observed['label']))
+        self.write(str(result),dict(schema='cec-swaps-s18-resident-result-v1',owner=1,sequence=int(result.stem),
+            label=observed['label'],request_sha256=controller.sha(self.root/request),outcome=dict(ok=True,result=dict(
+                response=dict(status='observed',swap=dict(trade_id_hex='3'*64,observed_preimage_transaction_id_hex='4'*64))))))
+        stop='recovery-view-live-0025/public-root/s18-recovered-bob-stop.json'
+        self.write(stop,dict(schema='cec-pndr-owner-runtime-v3',outcome='stopped',proof_jobs_started=0,
+            unfinished_workers=0,terminal_error=None))
+        denied=dict(approved=False,dispatched=False,retained=False,state='OWNER_DENIED')
+        self.write('resident-1/inbox/000027.json',dict(label='first-claim-denied'))
+        self.write('resident-1/results/000027.json',dict(owner=1,sequence=27,label='first-claim-denied',
+            request_sha256=controller.sha(self.root/'resident-1/inbox/000027.json'),outcome=dict(ok=True,result=denied)))
+        self.write('manual-claim-refusal.json',dict(status='PASS',denied=denied,monitor_enrolled=False,
+            actor_stop_report=stop,actor_stop_report_sha256=controller.sha(self.root/stop),activity_before=[],activity_after=[]))
+        self.next_stopped_cut()
+        for name in (str(result),request,stop,'manual-claim-refusal.json','resident-1/results/000027.json',
+                     'resident-1/inbox/000027.json'):
+            self.cut['retained_files_sha256'][name]=controller.sha(self.root/name)
+        manual=dict(report='manual-claim-refusal.json',observed=observed)
+        self.cut.update(stage=controller.R3_MANUAL_DENIAL_STAGE,manual_denial=manual)
+        self.write('live-continuations/stopped-cut-0025.json',self.cut)
+        self.selected.update(stage=controller.R3_MANUAL_DENIAL_STAGE,manual_denial=manual)
+        self.selected['stopped_cut']['sha256']=controller.sha(self.folder/'stopped-cut-0025.json')
+        self.write(str(self.path.relative_to(self.root)),self.selected)
+
+    def test_completed_manual_stage_preserves_observation_denial_and_stops_before_new_native_review(self):
+        self.completed_manual_cut();self.assertEqual(self.binding(),self.selected)
+        original=(self.root/'manual-claim-refusal.json').read_bytes()
+        journey=controller.Journey.__new__(controller.Journey)
+        journey.continuation_selection=self.selected;journey.history_captured=350
+        journey.start_recovery_history=MagicMock();journey.reconcile_bitcoin_claim=MagicMock()
+        journey.prepare_first_bitcoin_claim=MagicMock();journey.external=MagicMock();journey.finish_native_claim=MagicMock()
+        journey.finish_recovered({},[],'3'*64,'1'*64)
+        journey.reconcile_bitcoin_claim.assert_called_once_with('3'*64)
+        journey.external.assert_not_called();journey.prepare_first_bitcoin_claim.assert_not_called()
+        journey.deny_first_native_claim=MagicMock();journey.native_claim_readiness=MagicMock()
+        journey.require_tail=MagicMock(side_effect=LookupError('stop at fresh protective forecast'));journey.swap=MagicMock()
+        with self.assertRaisesRegex(LookupError,'fresh protective forecast'):
+            controller.Journey.finish_native_claim(journey,{},[],'3'*64,'1'*64)
+        journey.deny_first_native_claim.assert_not_called();journey.swap.assert_not_called()
+        journey.native_claim_readiness.assert_called_once_with('primary-26-')
+        journey.require_tail.assert_called_once_with('native_claim_intake',protective=True)
+        self.assertEqual((self.root/'manual-claim-refusal.json').read_bytes(),original)
+
+    def test_native_claim_readiness_converges_owning_history_and_current_epoch_without_reopen_or_sign(self):
+        journey=controller.Journey.__new__(controller.Journey)
+        journey.capture=SimpleNamespace(deadline_ns=time.monotonic_ns()+300*10**9)
+        original_deadline=journey.capture.deadline_ns;journey.ready_lock=threading.Lock();events=[];iteration=0
+        journey.run=SimpleNamespace(manifest=dict(validators=[{}]*4));journey.history_captured=10
+        def ready(parent):
+            nonlocal iteration
+            iteration+=1;journey.history_captured=10+iteration;events.append(('financial',iteration))
+        journey.financial_ready=ready;journey.start_recovery_history=lambda target:events.append(('publish',target))
+        polls={}
+        def resident(owner,label,action):
+            events.append((action,iteration))
+            if action=='discover':return dict(response=dict(status='observed'))
+            polls[iteration]=polls.get(iteration,0)+1
+            return dict(response=dict(status='observed',payload=dict(verified_height=journey.history_captured,
+                private_scan_height=0 if polls[iteration]==1 else journey.history_captured,pending_commands=0,
+                paused=False,seed_only_guard=False,contradiction_guard=False)))
+        journey.resident=resident
+        def until(getter,predicate,*a,**k):
+            self.assertFalse(predicate(getter()));self.assertTrue(predicate(getter()))
+        journey.until=until
+        journey.fee_control=lambda *a:dict(financial_ready=iteration>1,consensus_ready=True)
+        journey.open_resident=MagicMock();journey.swap=MagicMock()
+        journey.native_claim_readiness('primary-26-')
+        self.assertEqual(iteration,2)
+        self.assertEqual(events[:3],[('financial',1),('publish',11),('discover',1)])
+        self.assertIn(('publish',12),events)
+        journey.open_resident.assert_not_called();journey.swap.assert_not_called()
+        self.assertEqual(journey.capture.deadline_ns,original_deadline)
+
 
 class CleanSourceClosure(unittest.TestCase):
     def test_committed_readiness_remains_pinned_and_cannot_be_omitted_from23(self):

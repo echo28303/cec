@@ -370,6 +370,8 @@ PRIMARY_SCHEMAS = {'cec-swaps-s18-funded-continuation-v1',
 R3_FUNDED_SCHEMA = 'cec-swaps-s18-r3-funded-continuation-v1'
 R3_PRECLAIM_STAGE = 'restored-ready-before-claims'
 R3_CONFIRMED_CLAIM_STAGE = 'bitcoin-claim-confirmed-before-native-claim'
+R3_MANUAL_DENIAL_STAGE = 'public-secret-observed-manual-denial-before-native-review'
+R3_POST_BITCOIN_STAGES = (R3_CONFIRMED_CLAIM_STAGE, R3_MANUAL_DENIAL_STAGE)
 HOST_SOURCE = {'crates/cec-wallet/src/pndr_recovery.rs',
     'crates/cec-wallet/src/dpos_inventory.rs',
     'crates/cec-abci/src/cli.rs',
@@ -442,7 +444,7 @@ def r3_host_correction(selected, original):
     correction = selected.get('host_correction')
     if correction is None:
         return None
-    need(selected['stage'] == R3_CONFIRMED_CLAIM_STAGE and set(correction) == {'build_id', 'sha256'},
+    need(selected['stage'] in R3_POST_BITCOIN_STAGES and set(correction) == {'build_id', 'sha256'},
          'S18_R3_HOST_CORRECTION_SCOPE')
     artifacts = module('s18_compatible_host', C / 'scripts/cec_artifacts.py')
     store = artifacts.Store(create=False)
@@ -594,11 +596,54 @@ def r3_confirmed_bitcoin_claim(selected, cut, admission):
     prefix = f"primary-{selected['sequence']:02}-bob-public-secret"
     observation = selected['bob_public_observation']
     path = Path(observation['result'])
-    need(set(observation) == {'label', 'result'} and observation['label'] == prefix
+    manual = selected['stage'] == R3_MANUAL_DENIAL_STAGE
+    need(set(observation) == {'label', 'result'} and (manual or observation['label'] == prefix)
          and path.parent == Path('resident-1/results') and path.stem.isascii() and path.stem.isdigit()
          and path.name == f'{int(path.stem):06}.json'
-         and (not admission or observation == r3_bob_observation(selected['sequence'])),
+         and (manual or not admission or observation == r3_bob_observation(selected['sequence'])),
          'S18_R3_SELECTED_CURRENT_PUBLIC_OBSERVATION')
+
+
+def r3_manual_denial(selected, cut):
+    manual = selected['manual_denial']
+    need(manual == cut['manual_denial'] and manual == dict(report='manual-claim-refusal.json',
+        observed=selected['bob_public_observation']), 'S18_R3_EXACT_COMPLETED_MANUAL_DENIAL')
+    report = read(ROOT / manual['report'])
+    stop = report['actor_stop_report']
+    observed = manual['observed'];result = Path(observed['result'])
+    request = f'resident-1/inbox/{result.name}'
+    need(all(name in selected['retained'] for name in (manual['report'], stop, observed['result'], request))
+         and report['status'] == 'PASS' and report['monitor_enrolled'] is False
+         and report['denied'] == dict(approved=False, dispatched=False, retained=False, state='OWNER_DENIED')
+         and report['activity_before'] == report['activity_after']
+         and report['actor_stop_report_sha256'] == selected['retained'][stop],
+         'S18_R3_COMPLETED_MANUAL_DENIAL_PROOF')
+    stopped = read(ROOT / stop)
+    need(stopped['schema'] == 'cec-pndr-owner-runtime-v3' and stopped['outcome'] == 'stopped'
+         and stopped['proof_jobs_started'] == 0 and stopped['unfinished_workers'] == 0
+         and stopped['terminal_error'] is None, 'S18_R3_MANUAL_DENIAL_NO_AUTOMATIC_PROOF')
+    denied = []
+    for name in selected['retained']:
+        path = Path(name)
+        if path.parent == Path('resident-1/results'):
+            value = read(ROOT / path)
+            if value.get('label') == 'first-claim-denied':
+                denied.append((path, value))
+    need(len(denied) == 1, 'S18_R3_ONE_ORIGINAL_MANUAL_DENIAL')
+    denied_path, value = denied[0]
+    denied_request = f'resident-1/inbox/{denied_path.name}'
+    need(denied_request in selected['retained'] and value['owner'] == 1
+         and value['sequence'] == int(denied_path.stem) and value['outcome']['ok'] is True
+         and value['outcome']['result'] == report['denied']
+         and value['request_sha256'] == selected['retained'][denied_request],
+         'S18_R3_ACTUAL_ORIGINAL_MANUAL_DENIAL')
+    row = read(ROOT / result);response = row['outcome']['result']['response']
+    need(row['schema'] == 'cec-swaps-s18-resident-result-v1' and row['owner'] == 1
+         and row['label'] == observed['label'] and row['sequence'] == int(result.stem)
+         and row['request_sha256'] == selected['retained'][request] and row['outcome']['ok'] is True
+         and response['status'] == 'observed' and response['swap']['trade_id_hex'] == selected['trade_id_hex']
+         and response['swap']['observed_preimage_transaction_id_hex'] == selected['bitcoin_claim']['transaction_id_hex'],
+         'S18_R3_ORIGINAL_PUBLIC_OBSERVATION_RETAINED')
 
 
 def r3_funded_binding(path, digest, admission=True):
@@ -611,7 +656,7 @@ def r3_funded_binding(path, digest, admission=True):
     selected, _ = authority.read(path, digest, strict=True)
     need(selected['schema'] == R3_FUNDED_SCHEMA and selected['root'] == str(ROOT)
          and type(selected['sequence']) is int and selected['sequence'] >= 22
-         and selected['stage'] in (R3_PRECLAIM_STAGE, R3_CONFIRMED_CLAIM_STAGE)
+         and selected['stage'] in (R3_PRECLAIM_STAGE, *R3_POST_BITCOIN_STAGES)
          and selected['authorization_sha256'] == authority.AUTHORITY_SHA256
          and selected['parent_sha256'] == context['parent_sha256']
          and selected['window_sha256'] == context['window_sha256']
@@ -626,8 +671,9 @@ def r3_funded_binding(path, digest, admission=True):
     cut_path = ROOT / 'live-continuations' / f'stopped-cut-{previous:04}.json'
     need(selected['stopped_cut']['path'] == str(cut_path), 'S18_R3_STOPPED_CUT_PATH')
     cut, _ = authority.read(cut_path, selected['stopped_cut']['sha256'], strict=True)
-    confirmed = selected['stage'] == R3_CONFIRMED_CLAIM_STAGE
+    confirmed = selected['stage'] in R3_POST_BITCOIN_STAGES
     need(not confirmed or sequence >= 25, 'S18_R3_CONFIRMED_CLAIM_STAGE_ORDER')
+    need(selected['stage'] != R3_MANUAL_DENIAL_STAGE or sequence >= 26, 'S18_R3_MANUAL_DENIAL_STAGE_ORDER')
     need(selected['stage'] == cut.get('stage', R3_PRECLAIM_STAGE), 'S18_R3_EXACT_STOPPED_STAGE')
     need(cut['schema'] == 'cec-swaps-s18-r3-restored-stopped-cut-v1' and cut['root'] == str(ROOT)
          and cut['sequence'] == previous and cut['next_sequence'] == sequence
@@ -667,7 +713,8 @@ def r3_funded_binding(path, digest, admission=True):
         need(prior_selected['schema'] == R3_FUNDED_SCHEMA and prior_selected['sequence'] == previous
              and prior_selected['root'] == str(ROOT)
              and (prior_selected['stage'] == selected['stage'] or
-                  confirmed and prior_selected['stage'] == R3_PRECLAIM_STAGE)
+                  selected['stage'] == R3_CONFIRMED_CLAIM_STAGE and prior_selected['stage'] == R3_PRECLAIM_STAGE or
+                  selected['stage'] == R3_MANUAL_DENIAL_STAGE and prior_selected['stage'] == R3_CONFIRMED_CLAIM_STAGE)
              and prior_selected['parent_sha256'] == context['parent_sha256']
              and prior_selected['window_sha256'] == context['window_sha256']
              and prior_selected['prelaunch_selection'] == selected['prelaunch_selection']
@@ -676,6 +723,11 @@ def r3_funded_binding(path, digest, admission=True):
              'S18_R3_SAME_PREVIOUS_PRIMARY')
         need(all(pins.get(name) == expected for name, expected in prior_selected['retained'].items()),
              'S18_R3_ORIGINAL_RETAINED_PREFIX')
+        if prior_selected['stage'] in R3_POST_BITCOIN_STAGES:
+            need(selected['bitcoin_claim'] == prior_selected['bitcoin_claim'], 'S18_R3_SAME_PRIOR_CONFIRMED_CLAIM')
+        if selected['stage'] == R3_MANUAL_DENIAL_STAGE:
+            need(selected['bob_public_observation'] == prior_selected['bob_public_observation'],
+                 'S18_R3_SAME_PRIOR_PUBLIC_OBSERVATION')
         required.update((str(prior_path.relative_to(ROOT)), str(previous_path.relative_to(ROOT)),
             f'live-continuations/stopped-cut-{previous-1:04}.json'))
     if sequence >= 24:
@@ -725,6 +777,8 @@ def r3_funded_binding(path, digest, admission=True):
     if confirmed:
         need(selected.get('host_correction') is not None, 'S18_R3_CONFIRMED_CLAIM_COMPATIBLE_HOST_REQUIRED')
         r3_confirmed_bitcoin_claim(selected, cut, admission)
+        if selected['stage'] == R3_MANUAL_DENIAL_STAGE:
+            r3_manual_denial(selected, cut)
     else:
         r3_claim_preparation_refusals(selected)
     use_path = ROOT / 'live-uses' / f'use-{sequence:04}.json'
@@ -779,9 +833,12 @@ def select_r3_funded(args):
                                     'native_fund_result', 'native_import_result')})
     if sequence > 22:
         selected.update(previous_use_sha256=cut['previous_use_sha256'], previous_selection=cut['previous_selection'])
-    if selected['stage'] == R3_CONFIRMED_CLAIM_STAGE:
+    if selected['stage'] in R3_POST_BITCOIN_STAGES:
         selected.update(bitcoin_claim=cut['bitcoin_claim'], bob_observe_refusal=cut['bob_observe_refusal'],
-            bob_public_observation=r3_bob_observation(sequence))
+            bob_public_observation=(cut['manual_denial']['observed'] if selected['stage'] == R3_MANUAL_DENIAL_STAGE
+                                    else r3_bob_observation(sequence)))
+        if selected['stage'] == R3_MANUAL_DENIAL_STAGE:
+            selected['manual_denial'] = cut['manual_denial']
         host_build = getattr(args, 'wallet_test_build', None)
         if host_build:
             artifacts = module('s18_claim_host_selection', C / 'scripts/cec_artifacts.py')
@@ -2799,11 +2856,14 @@ class Journey(native.Journey):
         # an older finite server must not appear to rewind that retained DATA.
         self.start_recovery_history(self.history_captured)
         confirmed = (selected is not None and selected['schema'] == R3_FUNDED_SCHEMA
-                     and selected['stage'] == R3_CONFIRMED_CLAIM_STAGE)
+                     and selected['stage'] in R3_POST_BITCOIN_STAGES)
         if confirmed:
             self.reconcile_bitcoin_claim(trade)
         else:
             self.prepare_first_bitcoin_claim(setup, trade, selected, prefix)
+        if confirmed and selected['stage'] == R3_MANUAL_DENIAL_STAGE:
+            self.finish_native_claim(setup, initial, trade, fund_tx)
+            return
         observation = (selected['bob_public_observation']['label'] if confirmed else 'bob-public-secret')
         if confirmed:
             result = Path(selected['bob_public_observation']['result'])
@@ -2860,7 +2920,7 @@ class Journey(native.Journey):
             2, trade, dict(kind='Claim', fee_coin=setup['coins']['carol_claim_fee'], fee_sats=1000), secret=True,
             **(dict(prepare_label=prefix + 'external-claim-prepare') if retry else {})))
 
-    def finish_native_claim(self, setup, initial, trade, fund_tx):
+    def deny_first_native_claim(self, trade):
         before = self.resident(1, 'before-claim-activity', 'activity')
         for serial in range(3):
             self.resident(1, f'observation-only-status-{serial}', 'status')
@@ -2879,9 +2939,48 @@ class Journey(native.Journey):
             actor_stop_report=str(reports[-1].relative_to(ROOT)), actor_stop_report_sha256=sha(reports[-1]),
             activity_before=before, activity_after=after, monitor_enrolled=False))
         self.open_resident(1, money=True, wrapper=self.recovery_view.wrapper)
+
+    def native_claim_readiness(self, prefix):
+        """Converge current authority and Bob's owning view under one deadline."""
+        serial = 0
+        while True:
+            need(time.monotonic_ns() < self.capture.deadline_ns, 'S18_NATIVE_CLAIM_CURRENT_PARENT')
+            with self.ready_lock:
+                self.financial_ready(self.capture.deadline_ns / 1e9)
+                self.start_recovery_history(self.history_captured)
+            target = self.history_captured
+            discovered = self.resident(1, f'{prefix}native-claim-discover-{serial}', 'discover')['response']
+            need(discovered['status'] in ('accepted', 'observed'), 'S18_NATIVE_CLAIM_DISCOVERY_REFUSED')
+            polls = 0
+            def observed():
+                nonlocal polls
+                polls += 1
+                response = self.resident(1, f'{prefix}native-claim-history-{serial}-{polls}', 'status')['response']
+                return response.get('payload') if response.get('status') == 'observed' else None
+            def current(row):
+                return (type(row) is dict and type(row.get('verified_height')) is int
+                    and row['verified_height'] >= target
+                    and row.get('private_scan_height') == row['verified_height']
+                    and row.get('pending_commands') == 0 and row.get('paused') is False
+                    and row.get('seed_only_guard') is False and row.get('contradiction_guard') is False)
+            self.until(observed, current, 'S18_NATIVE_CLAIM_OWNING_HISTORY', seconds=1800)
+            statuses = [self.fee_control(node, 'status') for node in self.run.manifest['validators']]
+            if all(row['financial_ready'] and row['consensus_ready'] for row in statuses):
+                return
+            # A slow first catch-up can cross E5. Reuse the checked prefix and
+            # reestablish only current authority/history; never reopen or sign.
+            serial += 1
+
+    def finish_native_claim(self, setup, initial, trade, fund_tx):
         selected = self.continuation_selection
+        completed = (selected is not None and selected['schema'] == R3_FUNDED_SCHEMA
+                     and selected['stage'] == R3_MANUAL_DENIAL_STAGE)
+        if not completed:
+            self.deny_first_native_claim(trade)
+        prefix = f"primary-{selected['sequence']:02}-" if selected else ''
+        self.native_claim_readiness(prefix)
         protective = (selected is not None and selected['schema'] == R3_FUNDED_SCHEMA
-                      and selected['stage'] == R3_CONFIRMED_CLAIM_STAGE)
+                      and selected['stage'] in R3_POST_BITCOIN_STAGES)
         self.require_tail('native_claim_intake', **(dict(protective=True) if protective else {}))
         reviewed = self.swap(1, 'fresh-first-claim-review', dict(op='status', trade_id_hex=trade))
         need(reviewed['trade_id_hex'] == trade

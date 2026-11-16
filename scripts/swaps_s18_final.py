@@ -324,7 +324,9 @@ def _r3_funded_continuation(continuation):
          and type(continuation.get('sequence')) is int and continuation['sequence'] >= 22
          and (continuation.get('stage') == 'restored-ready-before-claims'
               or (continuation.get('stage') == 'bitcoin-claim-confirmed-before-native-claim'
-                  and continuation['sequence'] >= 25)), 'EXACT_R3_FUNDED_CONTINUATION')
+                  and continuation['sequence'] >= 25)
+              or (continuation.get('stage') == 'public-secret-observed-manual-denial-before-native-review'
+                  and continuation['sequence'] >= 26)), 'EXACT_R3_FUNDED_CONTINUATION')
     return True
 
 
@@ -355,8 +357,10 @@ def _r3_source_supplement(journey, inputs):
 
 def _confirmed_bitcoin_claim_association(journey, inputs):
     selected = getattr(journey, 'continuation_selection', None) or {}
-    if not _r3_funded_continuation(selected) or selected['stage'] != 'bitcoin-claim-confirmed-before-native-claim':
+    if not _r3_funded_continuation(selected) or selected['stage'] not in (
+            'bitcoin-claim-confirmed-before-native-claim', 'public-secret-observed-manual-denial-before-native-review'):
         return None
+    retained_observation = selected['stage'] == 'public-secret-observed-manual-denial-before-native-review'
     claim = selected['bitcoin_claim']
     paths = dict(prepare_result='results/primary-24-external-claim-prepare.json',
         sign_result='results/external-claim-sign.json', submit_result='results/external-claim-submit.json',
@@ -409,7 +413,7 @@ def _confirmed_bitcoin_claim_association(journey, inputs):
          and refusal_response['command_id'] is None and refusal_response['swap'] is None,
          'ORIGINAL_BOB_OBSERVE_REFUSAL')
     files['prior_bob_refusal'] = dict(path=refusal, sha256=inputs.files[refusal]['sha256'])
-    label = f"primary-{selected['sequence']:02}-bob-public-secret"
+    label = 'primary-25-bob-public-secret' if retained_observation else f"primary-{selected['sequence']:02}-bob-public-secret"
     observation_path = selected['bob_public_observation']['result']
     path = Path(observation_path)
     need(type(observation_path) is str and str(path) == observation_path
@@ -421,6 +425,11 @@ def _confirmed_bitcoin_claim_association(journey, inputs):
     request_path = str(Path('resident-1/inbox') / path.name)
     request = inputs.read(request_path)
     observed = inputs.read(observation_path)
+    if retained_observation:
+        need(observation_path == 'resident-1/results/000021.json'
+             and inputs.files[observation_path]['sha256'] == selected['retained'][observation_path]
+             and inputs.files[request_path]['sha256'] == selected['retained'][request_path],
+             'RETAINED_BOB_PUBLIC_OBSERVATION_PIN')
     need(request['schema'] == 'cec-swaps-s18-resident-request-v1'
          and type(request['sequence']) is int and request['sequence'] == sequence and request['label'] == label
          and request['action'] == 'swap' and request['approve'] is True
@@ -439,6 +448,24 @@ def _confirmed_bitcoin_claim_association(journey, inputs):
          'CURRENT_BOB_PUBLIC_SECRET_RECEIPT')
     files['bob_public_observation'] = dict(path=observation_path, sha256=inputs.files[observation_path]['sha256'])
     files['bob_public_request'] = dict(path=request_path, sha256=inputs.files[request_path]['sha256'])
+    if retained_observation:
+        refusal_path = 'manual-claim-refusal.json'
+        need(selected['manual_denial'] == dict(report=refusal_path, observed=selected['bob_public_observation']),
+             'SELECTED_ORIGINAL_MANUAL_DENIAL')
+        refusal = inputs.read(refusal_path)
+        need(inputs.files[refusal_path]['sha256'] == selected['retained'][refusal_path]
+             and refusal['status'] == 'PASS' and refusal['monitor_enrolled'] is False
+             and refusal['denied'] == dict(approved=False, dispatched=False, retained=False, state='OWNER_DENIED')
+             and refusal['activity_before'] == refusal['activity_after'], 'ORIGINAL_MANUAL_CLAIM_DENIAL')
+        stop_path = 'recovery-view-live-0025/public-root/s18-recovered-bob-stop.json'
+        need(refusal['actor_stop_report'] == stop_path, 'ORIGINAL_MANUAL_DENIAL_STOP_PATH')
+        stopped = inputs.read(stop_path)
+        need(inputs.files[stop_path]['sha256'] == selected['retained'][stop_path] == refusal['actor_stop_report_sha256']
+             and stopped['schema'] == 'cec-pndr-owner-runtime-v3' and stopped['outcome'] == 'stopped'
+             and stopped['proof_jobs_started'] == 0 and stopped['unfinished_workers'] == 0
+             and stopped['terminal_error'] is None, 'ORIGINAL_MANUAL_DENIAL_NO_PROOF')
+        files['manual_claim_denial'] = dict(path=refusal_path, sha256=inputs.files[refusal_path]['sha256'])
+        files['manual_claim_actor_stop'] = dict(path=stop_path, sha256=inputs.files[stop_path]['sha256'])
     return dict(attempt_id_hex=claim['attempt_id_hex'], transaction_id_hex=claim['transaction_id_hex'], files=files)
 
 

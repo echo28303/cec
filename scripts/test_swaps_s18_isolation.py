@@ -190,6 +190,12 @@ Path(sys.argv[-1]).write_text(json.dumps(dict(status='inert-assembled',
                                  isolation.completed_activation_projection(root, selected))
                 with self.assertRaises(RuntimeError):
                     isolation.selected_view_directory(root, {**claimed, 'sequence': 24})
+                denied = {**selected, 'sequence': 26, 'stage': 'public-secret-observed-manual-denial-before-native-review'}
+                self.assertEqual(isolation.selected_view_directory(root, denied), root / 'recovery-view-live-0026')
+                self.assertEqual(isolation.completed_activation_projection(root, denied),
+                                 isolation.completed_activation_projection(root, selected))
+                with self.assertRaises(RuntimeError):
+                    isolation.selected_view_directory(root, {**denied, 'sequence': 25})
                 for changed in (dict(sequence=21), dict(sequence=True), dict(sequence=24.0), dict(sequence='24'),
                         dict(stage='captured-inactive-recovery'), dict(root=str(isolation.R2))):
                     with self.subTest(changed=changed), self.assertRaises(RuntimeError):

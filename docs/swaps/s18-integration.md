@@ -1344,3 +1344,18 @@ It is applied after historical prelaunch selection. Current readiness and native
 refund/tail checks remain required; the already public Claim is not disclosed
 or paid again. P2 still requires the native payout, receipt, exact onward input
 and final accounting.
+
+
+## Current native view and authority before first native Claim
+
+Use25 independently observed the retained Bitcoin Claim and passed the manual
+denial/zero-proof stop. Its later protective forecast correctly refused after
+financial authority changed during owner startup. Reuse those completed public
+observation and denial records; start a fresh managed actor for native review.
+
+After startup, establish current financial readiness and publish its captured
+history. Normal Discover/status must show the published cut fully scanned in
+Bob's native view before the protective forecast and approval. Native
+ProtectiveClaim consumes the loaded view; it does not refresh history like
+Bitcoin preparation. Current view and financial authority must hold together,
+under the original deadlines, capacity and first-Claim approval checks.
