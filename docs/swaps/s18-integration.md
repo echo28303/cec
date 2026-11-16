@@ -1301,3 +1301,27 @@ always starts with a clean handover. Four focused recovery/refusal cases and
 two inherited readiness checks PASS; independent owning-source review found
 no material issue. Controller23 and view/final boundary checks also PASS. The
 next native execution must still establish actual current financial readiness.
+
+
+## Current signed-history publication before disclosure
+
+Use23 completed the retained pending cut and established genuine current
+financial readiness. Carol's subsequent Claim preparation correctly refused
+`HISTORY_NOT_READY`: shared signed history reached247 while the published
+history worker still served235. The normal anti-rewind guard refused before
+replay. Capture a current signed successor before financial readiness, then publish
+the complete captured cut before the final disclosure forecast and normal Claim
+preparation. Preparation owns its full history refresh and native verification.
+
+Same-stage continuation selection follows the exact immediately preceding
+stopped invocation and latest encrypted archive without a numeric attempt
+ceiling. It still admits one explicit invocation and retains the complete
+original DATA prefix. New current-readiness records use unique sequence paths;
+earlier readiness and refused preparation records survive. This simplifies the
+recurring sequence-specific edits while preserving original-operation, history,
+current authority, Terms and privacy requirements.
+
+Before a subsequent Claim preparation, the normal owning Bitcoin Status must
+confirm the exact original trade, an empty attempt journal and no exposure. A
+public refused reply alone is insufficient because some refusal paths can occur
+after durable preparation. Existing attempts must retain their original route.

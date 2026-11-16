@@ -22,7 +22,7 @@ def digest(raw):
 
 def selected(root):
     return dict(schema='cec-swaps-s18-r3-funded-continuation-v1', root=str(root),
-                sequence=22, stage='restored-ready-before-claims')
+                sequence=22, stage='restored-ready-before-claims', parent_sha256='f' * 64)
 
 
 def write(path, value):
@@ -44,7 +44,9 @@ class FinalContinuationBoundaries(unittest.TestCase):
             self.assertFalse(final._uses_renewal_window(value))
             self.assertIsNone(final._primary_window_paths(value))
             self.assertFalse(final._uses_renewal_window({**value, 'sequence': 23}))
-            for changed in (dict(sequence=21), dict(sequence=24), dict(sequence=True),
+            self.assertFalse(final._uses_renewal_window({**value, 'sequence': 24}))
+            self.assertFalse(final._uses_renewal_window({**value, 'sequence': 1001}))
+            for changed in (dict(sequence=21), dict(sequence=True), dict(sequence=24.0), dict(sequence='24'),
                     dict(root=str(final.R2)), dict(stage='captured-inactive-recovery')):
                 with self.subTest(changed=changed), self.assertRaises(RuntimeError):
                     final._uses_renewal_window({**value, **changed})
@@ -65,19 +67,41 @@ class FinalContinuationBoundaries(unittest.TestCase):
                     writer_generation=2, actors_started=0),
             }
             value['retained'] = {name: write(root / name, row) for name, row in records.items()}
+            value['retained']['recovery-inputs/final-selection.json'] = write(
+                root / 'recovery-inputs/final-selection.json', dict(original='financial selection'))
+            readiness = dict(schema='cec-swaps-s18-protective-ready-v1', actual_open_resident=True,
+                activation_sha256=value['retained']['recovery-view/public-root/native-activation-complete.json'],
+                final_selection_sha256=value['retained']['recovery-inputs/final-selection.json'])
+            write(root / 'recovery-protection-ready.json', readiness)
+            original_ready = (root / 'recovery-protection-ready.json').read_bytes()
             journey = SimpleNamespace(continuation_selection=value, recovery_view=SimpleNamespace(
                 public_root=root / 'recovery-view-live-0022/public-root',
-                result_path=lambda name: self.fail('new activation requested')))
+                result_path=lambda name: self.fail('new activation requested')), continuation_sha256='d' * 64)
             with patch.multiple(final, ROOT=root, R3=root):
                 inputs = final.Inputs()
                 association = final._recovery_association(journey, inputs)
-                self.assertEqual(len(inputs.files), 3)
+                self.assertEqual(len(inputs.files), 4)
                 self.assertEqual(association['activation']['path'], 'recovery-view/public-root/native-activation-complete.json')
                 self.assertFalse((root / 'recovery-view-live-0022').exists())
                 value['sequence'] = 23
                 journey.recovery_view.public_root = root / 'recovery-view-live-0023/public-root'
                 self.assertEqual(final._recovery_association(journey, final.Inputs()), association)
                 self.assertFalse((root / 'recovery-view-live-0023').exists())
+                value['sequence'] = 24
+                journey.recovery_view.public_root = root / 'recovery-view-live-0024/public-root'
+                with self.assertRaises(FileNotFoundError):
+                    final._recovery_association(journey, final.Inputs())
+                current_ready = dict(readiness, continuation_sequence=24,
+                    continuation_selection_sha256=journey.continuation_sha256,
+                    original_parent_sha256=value['parent_sha256'])
+                write(root / 'recovery-protection-ready-0024.json', current_ready)
+                current = final._recovery_association(journey, final.Inputs())
+                self.assertEqual(current['activation'], association['activation'])
+                self.assertEqual(current['readiness']['path'], 'recovery-protection-ready-0024.json')
+                self.assertEqual((root / 'recovery-protection-ready.json').read_bytes(), original_ready)
+                write(root / 'recovery-protection-ready-0024.json', {**current_ready, 'continuation_sequence': 23})
+                with self.assertRaisesRegex(RuntimeError, 'CURRENT_CONTINUATION_READINESS'):
+                    final._recovery_association(journey, final.Inputs())
                 write(root / association['activation']['path'], dict(disk_reopened=True, writer_generation=3, actors_started=0))
                 with self.assertRaisesRegex(RuntimeError, 'ORIGINAL_ACTIVATION_PIN'):
                     final._recovery_association(journey, final.Inputs())

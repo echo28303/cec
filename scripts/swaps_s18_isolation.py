@@ -123,9 +123,11 @@ def selected_view_directory(root, continuation_selection=None):
          and selection.get('root') == str(root))
     r3 = (root == ROOT == R3 and type(selection) is dict
           and selection.get('schema') == 'cec-swaps-s18-r3-funded-continuation-v1'
-          and type(selection.get('sequence')) is int and selection['sequence'] in (22, 23)
+          and type(selection.get('sequence')) is int and selection['sequence'] >= 22
           and selection.get('stage') == 'restored-ready-before-claims'
           and selection.get('root') == str(root))
+    # The controller owns unique-use admission and the immediate stopped cut;
+    # this selector only routes its already validated view and immutable DATA.
     need(r2 or r3, 'S18_VIEW_EXACT_RECOVERY_CONTINUATION')
     # Only public, independently pinned records select the new view. The old
     # view and its inactive-import outputs remain in place; none are copied.
@@ -265,7 +267,7 @@ def completed_activation_projection(root, selected):
     if selected is None or selected.get('schema') != 'cec-swaps-s18-r3-funded-continuation-v1':
         return ()
     need(root == ROOT == R3 and selected.get('root') == str(root)
-         and type(selected.get('sequence')) is int and selected['sequence'] in (22, 23)
+         and type(selected.get('sequence')) is int and selected['sequence'] >= 22
          and selected.get('stage') == 'restored-ready-before-claims', 'S18_VIEW_EXACT_COMPLETED_REOPEN')
     relative = 'recovery-view/public-root/native-activation-complete.json'
     path = root / relative

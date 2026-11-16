@@ -789,7 +789,7 @@ class R3FundedContinuation(unittest.TestCase):
             self.assertNotIn('CEC_SWAPS_S18_CONTINUATION_SEQUENCE',os.environ)
         self.assertEqual(journey.work_deadline_ns,self.parent['work_deadline_monotonic_ns'])
         self.assertEqual((self.root/'controller-parent.json').read_bytes(),original)
-        with self.assertRaisesRegex(RuntimeError,'NO_PRIOR_CLAIM_OR_ADMISSION'): self.binding()
+        with self.assertRaisesRegex(RuntimeError,'NEXT_LOCAL_INVOCATION'): self.binding()
         (self.root/'restored/bob/new-live-journal').write_text('allowed live state after admission')
         self.assertEqual(self.binding(admission=False),self.selected)
 
@@ -813,39 +813,58 @@ class R3FundedContinuation(unittest.TestCase):
     def test_reopen_path_cannot_call_activation_import_or_stale_source(self):
         journey=controller.Journey.__new__(controller.Journey)
         journey.continuation_selection=self.selected;journey.capture=SimpleNamespace(deadline_ns=123000000000)
-        journey.prepare_recovery_view=MagicMock();journey.open_resident=MagicMock()
-        journey.recovery_view=SimpleNamespace(wrapper=object());journey.financial_ready=MagicMock()
+        events=[]
+        journey.prepare_recovery_view=MagicMock();journey.open_resident=MagicMock(side_effect=lambda *a,**k:events.append('open'))
+        journey.recovery_view=SimpleNamespace(wrapper=object())
+        # The real early-ready case adds no history itself.
+        journey.financial_ready=MagicMock(side_effect=lambda *a:events.append('ready'))
+        journey.until=MagicMock(side_effect=lambda getter,predicate,*a,**k:
+            (self.assertFalse(predicate(16)),self.assertTrue(predicate(17)),events.append('signed-successor')))
+        journey.history=MagicMock(side_effect=lambda target:events.append(('capture',target)))
         journey.height=MagicMock(return_value=15);journey.step=MagicMock();journey.activate_recovery=MagicMock()
         with patch.object(controller,'save') as saved,patch.object(controller,'sha',return_value='a'*64):
             journey.resume_restored_primary()
         journey.open_resident.assert_called_once_with(1,money=True,wrapper=journey.recovery_view.wrapper)
         journey.financial_ready.assert_called_once_with(123.0)
+        self.assertEqual(events,['open','signed-successor',('capture',16),'ready'])
         journey.step.assert_not_called();journey.activate_recovery.assert_not_called()
         self.assertEqual(saved.call_args.args[0],self.root/'recovery-protection-ready.json')
 
     def next_stopped_cut(self):
+        previous=self.selected['sequence'];sequence=previous+1
         previous_selection=dict(path=str(self.path),sha256=controller.sha(self.path))
-        self.write('live-uses/use-0022.json',dict(schema='cec-swaps-s18-r3-funded-use-v1',ordinal=22,
+        use_name=f'live-uses/use-{previous:04}.json'
+        self.write(use_name,dict(schema='cec-swaps-s18-r3-funded-use-v1',ordinal=previous,
             root=str(self.root),authorization_sha256=controller.authority.AUTHORITY_SHA256,
             parent_sha256='b'*64,window_sha256='c'*64,selection=previous_selection))
-        self.write('cleanup-primary-22.json',dict(native_stop_complete=True,owner_stop_errors=[],
-            service_state_active=True,retained_services='retained-services-22.json',
+        cleanup_name=f'cleanup-primary-{previous:02}.json';report_name=f'retained-services-{previous}.json'
+        self.write(cleanup_name,dict(native_stop_complete=True,owner_stop_errors=[],
+            service_state_active=True,retained_services=report_name,
             owned_children=[dict(actual_exit=None,actual_signal=15)]))
-        self.write('retained-services-22.json',dict(authenticated_by_owning_restore_only=True))
+        self.write(report_name,dict(authenticated_by_owning_restore_only=True))
         pins=dict(self.cut['retained_files_sha256'])
-        for name in ('cleanup-primary-22.json','retained-services-22.json','live-uses/use-0022.json',
-                     str(self.path.relative_to(self.root)),'live-continuations/stopped-cut-0021.json'):
+        added=[cleanup_name,report_name,use_name,str(self.path.relative_to(self.root)),
+            f'live-continuations/stopped-cut-{previous-1:04}.json']
+        if sequence>=24:
+            for name in ('recovery-protection-ready.json','results/external-claim-prepare.json'):
+                if not (self.root/name).exists():
+                    value=(dict(schema='cec-wallet-runtime-client-output-v1',original_command_id=None,
+                        response=dict(schema='cec-wallet-runtime-ipc-v1',status='refused',
+                            error_code='HISTORY_NOT_READY',command_id=None,swap=None))
+                        if name.startswith('results/') else {})
+                    self.write(name,value)
+                added.append(name)
+        for name in added:
             pins[name]=controller.sha(self.root/name)
-        retention=dict(sequence=22,report='retained-services-22.json',sha256=pins['retained-services-22.json'])
-        self.cut={**self.cut,'sequence':22,'next_sequence':23,'retained_files_sha256':pins,
-            'previous_use_sha256':pins['live-uses/use-0022.json'],'previous_selection':previous_selection,
+        retention=dict(sequence=previous,report=report_name,sha256=pins[report_name])
+        self.cut={**self.cut,'sequence':previous,'next_sequence':sequence,'retained_files_sha256':pins,
+            'previous_use_sha256':pins[use_name],'previous_selection':previous_selection,
             'service_retention':retention}
-        self.write('live-continuations/stopped-cut-0022.json',self.cut)
-        self.selected={**self.selected,'sequence':23,'retained':pins,'service_retention':retention,
-            'stopped_cut':dict(path=str(self.folder/'stopped-cut-0022.json'),
-                sha256=controller.sha(self.folder/'stopped-cut-0022.json')),
-            'previous_use_sha256':pins['live-uses/use-0022.json'],'previous_selection':previous_selection}
-        self.path=self.folder/'selection-0023-public.json'
+        cut_name=f'live-continuations/stopped-cut-{previous:04}.json';self.write(cut_name,self.cut)
+        self.selected={**self.selected,'sequence':sequence,'retained':pins,'service_retention':retention,
+            'stopped_cut':dict(path=str(self.root/cut_name),sha256=controller.sha(self.root/cut_name)),
+            'previous_use_sha256':pins[use_name],'previous_selection':previous_selection}
+        self.path=self.folder/f'selection-{sequence:04}-public.json'
         self.write(str(self.path.relative_to(self.root)),self.selected)
 
     def test_invocation23_uses_immediate_archive22_and_same_clock(self):
@@ -877,6 +896,76 @@ class R3FundedContinuation(unittest.TestCase):
         self.write(str(self.path.relative_to(self.root)),self.selected)
         with self.assertRaisesRegex(RuntimeError,'ORIGINAL_RETAINED_PREFIX'):self.binding()
         self.assertFalse((self.root/'live-uses/use-0023.json').exists())
+
+    def test_next_stopped_invocation_preserves_prior_readiness_and_has_no_count_ceiling(self):
+        self.next_stopped_cut();self.next_stopped_cut()
+        self.assertEqual(self.selected['sequence'],24)
+        self.assertEqual(self.binding(),self.selected)
+        original=(self.root/'recovery-protection-ready.json').read_bytes()
+        journey=controller.Journey.__new__(controller.Journey)
+        journey.continuation_selection=self.selected;journey.continuation_sha256='f'*64
+        journey.capture=SimpleNamespace(deadline_ns=123000000000)
+        journey.prepare_recovery_view=MagicMock();journey.open_resident=MagicMock()
+        journey.recovery_view=SimpleNamespace(wrapper=object());journey.financial_ready=MagicMock()
+        journey.height=MagicMock(return_value=15);journey.until=MagicMock();journey.history=MagicMock()
+        with patch.object(controller,'sha',return_value='a'*64):journey.resume_restored_primary()
+        ready=json.loads((self.root/'recovery-protection-ready-0024.json').read_bytes())
+        self.assertEqual(ready['continuation_sequence'],24)
+        self.assertEqual(ready['continuation_selection_sha256'],'f'*64)
+        self.assertEqual((self.root/'recovery-protection-ready.json').read_bytes(),original)
+        # The cursor checks contiguous names; it cannot skip an unconsumed use.
+        self.write('live-uses/use-0025.json',{})
+        with self.assertRaisesRegex(RuntimeError,'CONTIGUOUS_LOCAL_USES'):controller.r3_next_sequence()
+        self.write('live-uses/use-0024.json',{})
+        for number in range(26,44):self.write(f'live-uses/use-{number:04}.json',{})
+        self.assertEqual(controller.r3_next_sequence(),44)
+
+    def test_claim_retry_requires_owning_empty_journal_before_forecast_and_prepare(self):
+        self.next_stopped_cut();self.next_stopped_cut()
+        journey=controller.Journey.__new__(controller.Journey)
+        journey.continuation_selection=self.selected;journey.history_captured=247
+        events=[]
+        journey.start_recovery_history=lambda through:events.append(('publish',through))
+        status=dict(trade_id_hex='3'*64,backend='bitcoin',attempt_ids_hex=['pending-original'],possibly_exposed=True)
+        journey.external=lambda label,owner,trade,operation:(events.append(('status',operation)),status)[1]
+        journey.require_tail=lambda stage,**fields:events.append(('forecast',stage))
+        journey.transact_bitcoin=MagicMock(side_effect=LookupError('stop before test preparation'))
+        journey.timed=lambda name,action:action()
+        setup=dict(coins=dict(carol_claim_fee='same original fee coin'))
+        with self.assertRaisesRegex(RuntimeError,'ORIGINAL_EXTERNAL_ATTEMPT_RECONCILIATION_REQUIRED'):
+            journey.finish_recovered(setup,[], '3'*64,'1'*64)
+        journey.transact_bitcoin.assert_not_called()
+        self.assertFalse(any(row[0]=='forecast' for row in events))
+        events.clear();status.update(attempt_ids_hex=[],possibly_exposed=False)
+        with self.assertRaisesRegex(LookupError,'stop before test preparation'):
+            journey.finish_recovered(setup,[],'3'*64,'1'*64)
+        self.assertEqual([row[0] for row in events],['publish','status','forecast'])
+        self.assertEqual(journey.transact_bitcoin.call_args.kwargs['prepare_label'],
+            'primary-24-external-claim-prepare')
+
+    def test_unique_prepare_preserves_refusal_and_keeps_canonical_original_followup_labels(self):
+        self.next_stopped_cut();self.next_stopped_cut()
+        old=(self.root/'results/external-claim-prepare.json').read_bytes()
+        journey=controller.Journey.__new__(controller.Journey)
+        journey.external=MagicMock(side_effect=[dict(attempt_id_hex='attempt'),
+            dict(transaction_id_hex='transaction'),dict(transaction_id_hex='transaction'),
+            dict(canonical_charge={'same':'charge'}),dict(checked_delivery={'same':'delivery'})])
+        journey.transact_bitcoin('external-claim',2,'3'*64,dict(kind='Claim'),secret=True,
+            prepare_label='primary-24-external-claim-prepare')
+        labels=[call.args[0] for call in journey.external.call_args_list]
+        self.assertEqual(labels,['primary-24-external-claim-prepare','external-claim-sign',
+            'external-claim-submit','external-claim-query-0','external-claim-delivery'])
+        self.assertEqual((self.root/'results/external-claim-prepare.json').read_bytes(),old)
+        self.assertTrue((self.root/'results/external-terminal-external-claim.json').exists())
+
+    def test_history_publisher_cannot_return_an_older_finite_cut_than_retained_data(self):
+        journey=controller.Journey.__new__(controller.Journey)
+        journey.history_captured=247;journey.history_through=235
+        journey.history_server=SimpleNamespace(poll=lambda:None)
+        journey.history_manifest=MagicMock(side_effect=LookupError('selected cut reached'))
+        with self.assertRaisesRegex(LookupError,'selected cut reached'):
+            journey.start_recovery_history(235)
+        journey.history_manifest.assert_called_once_with(247)
 
 
 class CleanSourceClosure(unittest.TestCase):

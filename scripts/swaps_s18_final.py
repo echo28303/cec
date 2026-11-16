@@ -298,6 +298,22 @@ def _recovery_association(journey, inputs):
     if r3:
         need(inputs.files[relative]['sha256'] == selected['retained'][relative], 'ORIGINAL_ACTIVATION_PIN')
     association['activation'] = dict(path=relative, sha256=inputs.files[relative]['sha256'])
+    if r3:
+        relative = ('recovery-protection-ready.json' if selected['sequence'] < 24 else
+                    f"recovery-protection-ready-{selected['sequence']:04}.json")
+        readiness = inputs.read(relative)
+        need(readiness['schema'] == 'cec-swaps-s18-protective-ready-v1'
+             and readiness['actual_open_resident'] is True
+             and readiness['activation_sha256'] == association['activation']['sha256']
+             and readiness['final_selection_sha256'] == selected['retained']['recovery-inputs/final-selection.json'],
+             'SAME_CURRENT_RESTORED_READINESS')
+        if selected['sequence'] >= 24:
+            need(type(readiness['continuation_sequence']) is int
+                 and readiness['continuation_sequence'] == selected['sequence']
+                 and readiness['continuation_selection_sha256'] == journey.continuation_sha256
+                 and readiness['original_parent_sha256'] == selected['parent_sha256'],
+                 'CURRENT_CONTINUATION_READINESS')
+        association['readiness'] = dict(path=relative, sha256=inputs.files[relative]['sha256'])
     return association
 
 
@@ -305,7 +321,7 @@ def _r3_funded_continuation(continuation):
     if continuation.get('schema') != 'cec-swaps-s18-r3-funded-continuation-v1':
         return False
     need(ROOT == R3 and continuation.get('root') == str(ROOT)
-         and type(continuation.get('sequence')) is int and continuation['sequence'] in (22, 23)
+         and type(continuation.get('sequence')) is int and continuation['sequence'] >= 22
          and continuation.get('stage') == 'restored-ready-before-claims', 'EXACT_R3_FUNDED_CONTINUATION')
     return True
 

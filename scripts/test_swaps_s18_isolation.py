@@ -178,7 +178,13 @@ Path(sys.argv[-1]).write_text(json.dumps(dict(status='inert-assembled',
                 self.assertEqual(next_view, root / 'recovery-view-live-0023')
                 self.assertEqual(isolation.completed_activation_projection(root, successor),
                                  isolation.completed_activation_projection(root, selected))
-                for changed in (dict(sequence=21), dict(sequence=24), dict(sequence=True),
+                for sequence in (24, 1001):
+                    current = {**selected, 'sequence': sequence}
+                    self.assertEqual(isolation.selected_view_directory(root, current),
+                                     root / f'recovery-view-live-{sequence:04}')
+                    self.assertEqual(isolation.completed_activation_projection(root, current),
+                                     isolation.completed_activation_projection(root, selected))
+                for changed in (dict(sequence=21), dict(sequence=True), dict(sequence=24.0), dict(sequence='24'),
                         dict(stage='captured-inactive-recovery'), dict(root=str(isolation.R2))):
                     with self.subTest(changed=changed), self.assertRaises(RuntimeError):
                         isolation.selected_view_directory(root, {**selected, **changed})

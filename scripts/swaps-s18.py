@@ -441,7 +441,7 @@ def r3_current_source(selected, original):
     current = selected['corrected_source']
     old = original['corrected_source']
     files = current['source_files']
-    need(selected.get('sequence') != 23 or 'scripts/swaps-s06.py' in files,
+    need(selected.get('sequence', 22) < 23 or 'scripts/swaps-s06.py' in files,
          'S18_R3_READINESS_SOURCE_REQUIRED')
     need(set(old['source_files']) <= set(files)
          and set(CONTROLLER_ROLES.values()) | HOST_SOURCE <= set(files)
@@ -464,6 +464,46 @@ def r3_current_source(selected, original):
          == current['patch_sha256'], 'S18_R3_CURRENT_PATCH_PIN')
 
 
+def r3_next_sequence():
+    """Count only the canonical R3-local invocation ledger, starting at21."""
+    folder = ROOT / 'live-uses'
+    authority._directory(folder)
+    numbers = []
+    for file in folder.glob('use-*.json'):
+        raw = file.name[4:-5]
+        need(raw.isascii() and raw.isdigit() and int(raw) >= 21
+             and file.name == f'use-{int(raw):04}.json', 'S18_R3_CANONICAL_LOCAL_USE')
+        numbers.append(int(raw))
+    need(sorted(numbers) == list(range(21, 21 + len(numbers))) and numbers,
+         'S18_R3_CONTIGUOUS_LOCAL_USES')
+    return 21 + len(numbers)
+
+
+def r3_claim_preparation_refusals(selected):
+    """Preserve closed replies; the live owning Status still checks attempts."""
+    sequence = selected['sequence']
+    if sequence < 24:
+        return
+    names = ['results/external-claim-prepare.json'] + [
+        f'results/primary-{n:02}-external-claim-prepare.json' for n in range(24, sequence)]
+    for name in names:
+        path = ROOT / name
+        if not os.path.lexists(path):
+            # A stopped invocation can end before it sends preparation. Its
+            # ordered resident inbox still refuses any incomplete request.
+            continue
+        need(name in selected['retained'], 'S18_R3_ALL_PREPARATION_REFUSALS_PINNED')
+        value = read(path)
+        response = value['response']
+        need(value['schema'] == 'cec-wallet-runtime-client-output-v1'
+             and value['original_command_id'] is None
+             and response['schema'] == 'cec-wallet-runtime-ipc-v1'
+             and response['status'] == 'refused' and response['error_code'] == 'HISTORY_NOT_READY'
+             and all(response.get(key) is None for key in ('command_id', 'payload', 'swap',
+                 'contact_payment', 'recovered_operation', 'staking', 'received_spendability')),
+             'S18_R3_ONLY_CLOSED_HISTORY_REFUSAL')
+
+
 def r3_funded_binding(path, digest, admission=True):
     """Authenticate one stopped, already restored primary without new authority."""
     need(ROOT == roots.R3 and type(admission) is bool, 'S18_R3_FUNDED_SCOPE')
@@ -473,7 +513,7 @@ def r3_funded_binding(path, digest, admission=True):
          'S18_R3_FUNDED_SELECTION_PATH')
     selected, _ = authority.read(path, digest, strict=True)
     need(selected['schema'] == R3_FUNDED_SCHEMA and selected['root'] == str(ROOT)
-         and type(selected['sequence']) is int and selected['sequence'] in (22, 23)
+         and type(selected['sequence']) is int and selected['sequence'] >= 22
          and selected['stage'] == 'restored-ready-before-claims'
          and selected['authorization_sha256'] == authority.AUTHORITY_SHA256
          and selected['parent_sha256'] == context['parent_sha256']
@@ -482,6 +522,9 @@ def r3_funded_binding(path, digest, admission=True):
          and selected['prelaunch_selection'] == context['parent']['prelaunch_selection'],
          'S18_R3_SAME_ADMITTED_PRIMARY')
     sequence = selected['sequence']
+    next_sequence = r3_next_sequence()
+    need(sequence == next_sequence if admission else sequence < next_sequence,
+         'S18_R3_NEXT_LOCAL_INVOCATION')
     previous = sequence - 1
     cut_path = ROOT / 'live-continuations' / f'stopped-cut-{previous:04}.json'
     need(selected['stopped_cut']['path'] == str(cut_path), 'S18_R3_STOPPED_CUT_PATH')
@@ -503,16 +546,16 @@ def r3_funded_binding(path, digest, admission=True):
         'recovery-view/public-root/s18-recovered-bob-stop.json', 'stale-source-refusal.json',
         'results/external-terminal-external-fund.json',
         *(f's18-initial-reopened-owner-{n}-snapshot.json' for n in range(3))}
-    cleanup_name = 'cleanup.json' if sequence == 22 else 'cleanup-primary-22.json'
-    report_name = 'retained-services.json' if sequence == 22 else 'retained-services-22.json'
-    source_cycle = 0 if sequence == 22 else 22
+    cleanup_name = 'cleanup.json' if sequence == 22 else f'cleanup-primary-{previous:02}.json'
+    report_name = 'retained-services.json' if sequence == 22 else f'retained-services-{previous}.json'
+    source_cycle = 0 if sequence == 22 else previous
     required.update((cleanup_name, report_name))
-    if sequence == 23:
-        prior_path = ROOT / 'live-uses/use-0022.json'
+    if sequence > 22:
+        prior_path = ROOT / 'live-uses' / f'use-{previous:04}.json'
         prior, _ = authority.read(prior_path, cut['previous_use_sha256'], strict=True)
         previous_selection = cut['previous_selection']
         previous_path = Path(previous_selection['path'])
-        need(prior['schema'] == 'cec-swaps-s18-r3-funded-use-v1' and prior['ordinal'] == 22
+        need(prior['schema'] == 'cec-swaps-s18-r3-funded-use-v1' and prior['ordinal'] == previous
              and prior['root'] == str(ROOT) and prior['authorization_sha256'] == authority.AUTHORITY_SHA256
              and prior['parent_sha256'] == context['parent_sha256']
              and prior['window_sha256'] == context['window_sha256']
@@ -521,8 +564,9 @@ def r3_funded_binding(path, digest, admission=True):
              and selected['previous_use_sha256'] == cut['previous_use_sha256']
              and selected['previous_selection'] == previous_selection, 'S18_R3_IMMEDIATE_PREVIOUS_USE')
         prior_selected, _ = authority.read(previous_path, previous_selection['sha256'], strict=True)
-        need(prior_selected['schema'] == R3_FUNDED_SCHEMA and prior_selected['sequence'] == 22
+        need(prior_selected['schema'] == R3_FUNDED_SCHEMA and prior_selected['sequence'] == previous
              and prior_selected['root'] == str(ROOT)
+             and prior_selected['stage'] == selected['stage']
              and prior_selected['parent_sha256'] == context['parent_sha256']
              and prior_selected['window_sha256'] == context['window_sha256']
              and prior_selected['prelaunch_selection'] == selected['prelaunch_selection']
@@ -531,8 +575,10 @@ def r3_funded_binding(path, digest, admission=True):
              'S18_R3_SAME_PREVIOUS_PRIMARY')
         need(all(pins.get(name) == expected for name, expected in prior_selected['retained'].items()),
              'S18_R3_ORIGINAL_RETAINED_PREFIX')
-        required.update(('live-uses/use-0022.json', str(previous_path.relative_to(ROOT)),
-            'live-continuations/stopped-cut-0021.json'))
+        required.update((str(prior_path.relative_to(ROOT)), str(previous_path.relative_to(ROOT)),
+            f'live-continuations/stopped-cut-{previous-1:04}.json'))
+    if sequence >= 24:
+        required.update(('recovery-protection-ready.json', 'results/external-claim-prepare.json'))
     need(required <= set(pins) and selected['retained'] == pins, 'S18_R3_STOPPED_CONTEXT_COMPLETE')
     for name, expected in pins.items():
         file = ROOT / name
@@ -575,11 +621,15 @@ def r3_funded_binding(path, digest, admission=True):
     need(selected['original_owner_offline_sha256'] == pins['original-owner-offline.json']
          and selected['recovery_view_prepared_sha256'] == pins['recovery-view/prepared.json'],
          'S18_R3_ORIGINAL_SOURCE_DENIAL')
+    r3_claim_preparation_refusals(selected)
     use_path = ROOT / 'live-uses' / f'use-{sequence:04}.json'
     if admission:
         need(not os.path.lexists(use_path) and not (ROOT / f'recovery-view-live-{sequence:04}').exists()
-             and not (ROOT / 'recovery-protection-ready.json').exists()
+             and not (ROOT / (f'recovery-protection-ready-{sequence:04}.json' if sequence >= 24
+                             else 'recovery-protection-ready.json')).exists()
              and not (ROOT / 'results/external-terminal-external-claim.json').exists()
+             and not (ROOT / 'results/external-claim-sign.json').exists()
+             and not (ROOT / 'results/external-claim-submit.json').exists()
              and not (ROOT / 'requests/native-claim-review.json').exists(), 'S18_R3_NO_PRIOR_CLAIM_OR_ADMISSION')
         inventory = cut['restored_metadata']
         need(type(inventory) is dict and {'restored/master', 'restored/bob'} <= set(inventory)
@@ -604,17 +654,17 @@ def r3_funded_binding(path, digest, admission=True):
 def select_r3_funded(args):
     need(ROOT == roots.R3 and args.root == ROOT, 'S18_R3_FUNDED_SCOPE')
     context = authority.validate(ROOT, require_parent=True)
-    sequence = 23 if (ROOT / 'live-uses/use-0022.json').exists() else 22
+    sequence = r3_next_sequence()
     cut_path = ROOT / 'live-continuations' / f'stopped-cut-{sequence-1:04}.json'
     cut, _ = authority.read(cut_path, args.stopped_cut_sha256, strict=True)
-    report = 'retained-services.json' if sequence == 22 else 'retained-services-22.json'
+    report = 'retained-services.json' if sequence == 22 else f'retained-services-{sequence-1}.json'
     selected = dict(schema=R3_FUNDED_SCHEMA, root=str(ROOT), sequence=sequence,
         stage='restored-ready-before-claims', authorization_sha256=authority.AUTHORITY_SHA256,
         parent_sha256=context['parent_sha256'], window_sha256=context['window_sha256'],
         original_use_sha256=context['last_use_sha256'], prelaunch_selection=context['parent']['prelaunch_selection'],
         stopped_cut=dict(path=str(cut_path), sha256=args.stopped_cut_sha256),
         retained=cut['retained_files_sha256'],
-        service_retention=dict(sequence=0 if sequence == 22 else 22, report=report,
+        service_retention=dict(sequence=0 if sequence == 22 else sequence-1, report=report,
             sha256=cut['retained_files_sha256'][report]),
         corrected_source=source_selection(dict(scope='same funded R3 post-restore continuation')),
         original_owner_offline_sha256=cut['retained_files_sha256']['original-owner-offline.json'],
@@ -622,7 +672,7 @@ def select_r3_funded(args):
         selected_monotonic_ns=time.monotonic_ns(),
         **{key: cut[key] for key in ('native_fund_transaction', 'bitcoin_fund_transaction', 'trade_id_hex',
                                     'native_fund_result', 'native_import_result')})
-    if sequence == 23:
+    if sequence > 22:
         selected.update(previous_use_sha256=cut['previous_use_sha256'], previous_selection=cut['previous_selection'])
     raw = base.encoded(selected)
     path = ROOT / 'live-continuations' / f'selection-{sequence:04}-{hashlib.sha256(raw).hexdigest()[:16]}.json'
@@ -1623,6 +1673,10 @@ class Journey(native.Journey):
 
     def start_recovery_history(self, through):
         execution_authority(require_parent=True)
+        # Readiness can capture newer immutable pairs while the published
+        # server still serves an older finite cut. Never publish behind DATA
+        # already selected by the normal anti-rewind reader.
+        through = max(through, self.history_captured)
         if self.history_server is not None and self.history_server.poll() is None \
                 and getattr(self, 'history_through', 0) >= through:
             return
@@ -2021,8 +2075,8 @@ class Journey(native.Journey):
         self.core.refresh()
         return self.swap(n, label, dict(op='external', trade_id_hex=trade, operation=operation), secret=secret)
 
-    def transact_bitcoin(self, label, n, trade, action, secret=False):
-        prepared = self.external(label + '-prepare', n, trade,
+    def transact_bitcoin(self, label, n, trade, action, secret=False, prepare_label=None):
+        prepared = self.external(prepare_label or label + '-prepare', n, trade,
             dict(operation='prepare_bitcoin', action=action))
         attempt = prepared['attempt_id_hex']
         signed = self.external(label + '-sign', n, trade,
@@ -2588,18 +2642,47 @@ class Journey(native.Journey):
         self.final_selection_sha256 = sha(ROOT / 'recovery-inputs/final-selection.json')
         self.prepare_recovery_view(self.continuation_selection)
         self.open_resident(1, money=True, wrapper=self.recovery_view.wrapper)
+        # A stopped interval can age the cached native tip beyond the normal
+        # freshness bound. Capture a newly signed successor before readiness,
+        # including when readiness can return immediately without more DATA.
+        target = self.height() + 1
+        self.until(self.height, lambda height: height > target, 'S18_RESTORED_FRESH_SIGNED_SUCCESSOR', seconds=240)
+        self.history(target)
         self.financial_ready(self.capture.deadline_ns / 1e9)
-        save(ROOT / 'recovery-protection-ready.json', dict(schema='cec-swaps-s18-protective-ready-v1',
+        sequence = self.continuation_selection['sequence']
+        ready_path = ROOT / (f'recovery-protection-ready-{sequence:04}.json' if sequence >= 24
+                            else 'recovery-protection-ready.json')
+        save(ready_path, dict(schema='cec-swaps-s18-protective-ready-v1',
             activation_sha256=sha(ROOT / 'recovery-view/public-root/native-activation-complete.json'),
             independent_swap_expectation_sha256=sha(ROOT / 'checkpoints/swap-intended.json'),
             independently_selected_receipt_sha256=sha(ROOT / 'checkpoints/latest-swap-receipt.json'),
             final_selection_sha256=self.final_selection_sha256, actual_open_resident=True,
-            checked_monotonic_ns=time.monotonic_ns(), native_height=self.height()))
+            checked_monotonic_ns=time.monotonic_ns(), native_height=self.height(),
+            **(dict(continuation_sequence=sequence, continuation_selection_sha256=self.continuation_sha256,
+                original_parent_sha256=sha(ROOT / 'controller-parent.json')) if sequence >= 24 else {})))
 
     def finish_recovered(self, setup, initial, trade, fund_tx):
+        selected = self.continuation_selection
+        prefix = f"primary-{selected['sequence']:02}-" if selected else ''
+        # Financial readiness already captured the signed suffix. Publish all
+        # of it before the normal external command refreshes its owning wallet;
+        # an older finite server must not appear to rewind that retained DATA.
+        self.start_recovery_history(self.history_captured)
+        retry = selected is not None and selected['schema'] == R3_FUNDED_SCHEMA and selected['sequence'] >= 24
+        if retry:
+            r3_claim_preparation_refusals(selected)
+            # A History refusal can occur after adapter.prepare retained an
+            # attempt. Only this current owning journal reconciliation proves
+            # that a new request will not replace an accepted/unknown attempt.
+            original = self.external(prefix + 'external-claim-before-prepare-status', 2, trade,
+                dict(operation='status'))
+            need(original.get('trade_id_hex') == trade and original.get('backend') == 'bitcoin'
+                 and original.get('attempt_ids_hex') == [] and original.get('possibly_exposed') is False,
+                 'S18_R3_ORIGINAL_EXTERNAL_ATTEMPT_RECONCILIATION_REQUIRED')
         self.require_tail('bitcoin_claim_observation', disclosure=True)
         self.timed('explicit_carol_bitcoin_claim', lambda: self.transact_bitcoin('external-claim',
-            2, trade, dict(kind='Claim', fee_coin=setup['coins']['carol_claim_fee'], fee_sats=1000), secret=True))
+            2, trade, dict(kind='Claim', fee_coin=setup['coins']['carol_claim_fee'], fee_sats=1000), secret=True,
+            **(dict(prepare_label=prefix + 'external-claim-prepare') if retry else {})))
         self.timed('bob_independent_public_secret', lambda: self.external('bob-public-secret', 1,
             trade, dict(operation='observe')))
         before = self.resident(1, 'before-claim-activity', 'activity')
