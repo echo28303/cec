@@ -118,7 +118,7 @@ pub(super) async fn run_trace(
     api: TcpListener,
 ) {
     let root = h.inner.root.clone();
-    assert_eq!(root, Path::new(a4::RUN_ROOT));
+    assert!(root == Path::new(a4::RUN_ROOT) || descendants_fixture::selected(&root));
     let genesis = h.inner.genesis.clone();
     let blocks = root.join("public/blocks");
     let deadline = lifetime_work_deadline();
@@ -299,6 +299,12 @@ async fn run_owner_trace(mut h: A1History, mut owner: CurrentWallet, started: In
         "future_fact_peak":9,"dependency_bytes":206199,"local_cap":16,"per_origin_bytes":524288,
         "scope":"component forecast from authenticated current owner; accepted native lot checked separately"}),
     );
+    if descendants_fixture::selected(&root) {
+        assert!(
+            expected.residual.get() >= 4096,
+            "two positive payouts required before proving"
+        );
+    }
     let operation = Command::Move {
         admission: WalletAdmissionPolicy::NoExpiration,
         fee: 0,
@@ -516,6 +522,10 @@ async fn run_owner_trace(mut h: A1History, mut owner: CurrentWallet, started: In
             committed.state_hash()
         );
     }
+    if descendants_fixture::selected(&root) {
+        descendants_fixture::complete(h, owner, started, lot, realized, activation).await;
+        return;
+    }
     audit_accounting(&h, &lot, &realized);
     audit_replay(&mut h, 26, 0, deadline);
     owner
@@ -619,7 +629,7 @@ async fn run_owner_trace(mut h: A1History, mut owner: CurrentWallet, started: In
     );
 }
 
-fn reopen_owner(owner: CurrentWallet, root: &Path) -> CurrentWallet {
+pub(super) fn reopen_owner(owner: CurrentWallet, root: &Path) -> CurrentWallet {
     let CurrentWallet {
         wallet,
         view,

@@ -1,6 +1,8 @@
 //! One fresh A1 financial primary. Ignored unless explicitly selected by the owning controller.
 use super::*;
 use cec_core::pndr_dpos_b10_a1_binding as a1;
+#[path = "dpos_b10_a5_fixture.rs"]
+mod descendants_fixture;
 #[path = "dpos_b10_a1_materialized_resume.rs"]
 mod materialized_resume;
 #[path = "dpos_b10_a4_fixture.rs"]
@@ -661,8 +663,12 @@ async fn execute_plan(
         panic!("claim operation")
     };
     let statement = cec_nam::dpos::Statement::decode(statement).unwrap();
+    if descendants_fixture::selected(&h.inner.root) {
+        descendants_fixture::check_capacity(h, &bytes, statement.action);
+    }
     let receipt_path = h.inner.root.join(format!("requests/{plan}.receipt"));
-    let a4_request = h.inner.root == Path::new(cec_core::pndr_dpos_b10_a4_binding::RUN_ROOT)
+    let a4_request = (h.inner.root == Path::new(cec_core::pndr_dpos_b10_a4_binding::RUN_ROOT)
+        || h.inner.root == Path::new(cec_core::pndr_dpos_b10_a5_binding::RUN_ROOT))
         && statement.action == cec_nam::dpos::Action::RequestMove;
     let a3_request = h.inner.root == Path::new(cec_core::pndr_dpos_b10_a3_binding::RUN_ROOT)
         && statement.action == cec_nam::dpos::Action::RequestExit;
@@ -718,6 +724,7 @@ async fn execute_plan(
         let (receipt, entry) = if h.inner.root
             == Path::new(cec_core::pndr_dpos_b10_a3_binding::RUN_ROOT)
             || h.inner.root == Path::new(cec_core::pndr_dpos_b10_a4_binding::RUN_ROOT)
+            || h.inner.root == Path::new(cec_core::pndr_dpos_b10_a5_binding::RUN_ROOT)
         {
             partial_fixture::certify_all(&connected.nodes, &ledger, &bytes).await
         } else {
@@ -1366,6 +1373,10 @@ enum Primary {
     Reserve,
     PartialDelegation,
     Move,
+    MoveDescendants,
+}
+pub(super) async fn run_move_descendants_primary() {
+    run_fresh_primary(Primary::MoveDescendants).await;
 }
 pub(super) async fn run_move_primary() {
     run_fresh_primary(Primary::Move).await;
@@ -1384,7 +1395,8 @@ pub(super) async fn run_partial_primary() {
 async fn run_fresh_primary(kind: Primary) {
     let reserve_fixture = kind == Primary::Reserve;
     let partial_fixture = kind == Primary::PartialDelegation;
-    let move_fixture = kind == Primary::Move;
+    let descendants_fixture = kind == Primary::MoveDescendants;
+    let move_fixture = kind == Primary::Move || descendants_fixture;
     let delegation_fixture = partial_fixture || move_fixture;
     assert_eq!(
         a1::SEGMENT_BLOCKS,
@@ -1399,7 +1411,9 @@ async fn run_fresh_primary(kind: Primary) {
     assert!(kind == Primary::Shares || !zero_init);
     let a2_h0 = reserve_fixture && reserve_fixture::retained_h0();
     let retained = zero_init || a2_h0;
-    let remaining = if move_fixture {
+    let remaining = if descendants_fixture {
+        descendants_fixture::remaining_work()
+    } else if move_fixture {
         move_fixture::remaining_work()
     } else if partial_fixture {
         partial_fixture::remaining_work()
@@ -1420,7 +1434,9 @@ async fn run_fresh_primary(kind: Primary) {
     WORK_END
         .set(started + Duration::from_secs(remaining))
         .unwrap();
-    let prefix = if move_fixture {
+    let prefix = if descendants_fixture {
+        "CEC_B10_A5"
+    } else if move_fixture {
         "CEC_B10_A4"
     } else if partial_fixture {
         "CEC_B10_A3"
@@ -1430,7 +1446,9 @@ async fn run_fresh_primary(kind: Primary) {
         "CEC_B10_A1"
     };
     let root = PathBuf::from(std::env::var_os(format!("{prefix}_AREA")).expect("selected primary"));
-    let run_root = if move_fixture {
+    let run_root = if descendants_fixture {
+        cec_core::pndr_dpos_b10_a5_binding::RUN_ROOT
+    } else if move_fixture {
         cec_core::pndr_dpos_b10_a4_binding::RUN_ROOT
     } else if partial_fixture {
         cec_core::pndr_dpos_b10_a3_binding::RUN_ROOT
@@ -1759,7 +1777,9 @@ async fn run_fresh_primary(kind: Primary) {
     };
     let init_request = json!({"op":"init","chain_id":initial.chain_id(),"app_state_hex":hex::encode(app_state.encode().unwrap()),"app_hash_hex":hex::encode(initial.state_hash()),
         "validators":validators,"successor_seed_hex":hex::encode(successor.to_bytes())});
-    if move_fixture {
+    if descendants_fixture {
+        descendants_fixture::retain_execution(&root, &init_request, &app_state.encode().unwrap());
+    } else if move_fixture {
         move_fixture::retain_execution(&root, &init_request, &app_state.encode().unwrap());
     }
     if partial_fixture {

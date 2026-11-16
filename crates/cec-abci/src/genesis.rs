@@ -125,6 +125,7 @@ fn retained_staking_directory(engine_genesis: &Path) -> Result<std::path::PathBu
         cec_core::pndr_dpos_b10_a2_binding::RUN_ROOT,
         cec_core::pndr_dpos_b10_a3_binding::RUN_ROOT,
         cec_core::pndr_dpos_b10_a4_binding::RUN_ROOT,
+        cec_core::pndr_dpos_b10_a5_binding::RUN_ROOT,
     ] {
         let root = Path::new(root);
         if engine_genesis == root.join("engine/config/genesis.json") {
@@ -947,6 +948,7 @@ impl ApplicationGenesis {
             cec_core::pndr_dpos_b10_a2_binding::RUN_ROOT,
             cec_core::pndr_dpos_b10_a3_binding::RUN_ROOT,
             cec_core::pndr_dpos_b10_a4_binding::RUN_ROOT,
+            cec_core::pndr_dpos_b10_a5_binding::RUN_ROOT,
         ]
         .iter()
         .any(|root| expected_root == Path::new(root))
@@ -3279,6 +3281,7 @@ mod tests {
             cec_core::pndr_dpos_b10_a2_binding::RUN_ROOT,
             cec_core::pndr_dpos_b10_a3_binding::RUN_ROOT,
             cec_core::pndr_dpos_b10_a4_binding::RUN_ROOT,
+            cec_core::pndr_dpos_b10_a5_binding::RUN_ROOT,
         ] {
             let root = Path::new(root);
             assert_eq!(

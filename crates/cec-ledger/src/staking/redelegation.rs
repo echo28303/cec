@@ -227,11 +227,12 @@ impl State {
         let Some(block) = self.history_record(lot.effective_height)? else {
             return Ok(None);
         };
-        let powers = self
-            .history
-            .get(&lot.effective_height)
-            .ok_or(Reject::Context)?;
-        if lot.vector != vector_digest(powers) {
+        // E authority may have left the small resident projection. Authenticate
+        // its exact retained row; a floor from an earlier E cannot substitute.
+        let authority = self.authority_snapshot(lot.effective_height)?;
+        if authority.effective_height != lot.effective_height
+            || lot.vector != vector_digest(&authority.powers)
+        {
             return Err(Reject::Context);
         }
         Ok(Some(MoveActivation {

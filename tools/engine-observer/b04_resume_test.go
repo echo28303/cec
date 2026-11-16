@@ -63,7 +63,7 @@ func b10P6FixtureInitRoot(root string, raw []byte) error {
 		return nil
 	} // The ordinary init decoder owns malformed input.
 	descriptor, err := readNativeDescriptorSelection(&types.GenesisDoc{AppState: app})
-	if (root == filepath.Join(b10A2Root, "public") || root == filepath.Join(b10A3Root, "public") || root == filepath.Join(b10A4Root, "public")) && (err != nil || descriptor.Schema != b10RetainedSchema || descriptor.Staking.Profile != b10RetainedProfile) {
+	if (root == filepath.Join(b10A2Root, "public") || root == filepath.Join(b10A3Root, "public") || root == filepath.Join(b10A4Root, "public") || root == filepath.Join(b10A5Root, "public")) && (err != nil || descriptor.Schema != b10RetainedSchema || descriptor.Staking.Profile != b10RetainedProfile) {
 		return errors.New("B10_A2_EXACT_INIT_SELECTION")
 	}
 	if err != nil {
@@ -75,7 +75,7 @@ func b10P6FixtureInitRoot(root string, raw []byte) error {
 		}
 	}
 	if descriptor.Schema == b10RetainedSchema || descriptor.Staking.Profile == b10RetainedProfile {
-		if descriptor.Schema != b10RetainedSchema || descriptor.Staking.Profile != b10RetainedProfile || (root != filepath.Join(b10A1Root, "public") && root != filepath.Join(b10A2Root, "public") && root != filepath.Join(b10A3Root, "public") && root != filepath.Join(b10A4Root, "public")) {
+		if descriptor.Schema != b10RetainedSchema || descriptor.Staking.Profile != b10RetainedProfile || (root != filepath.Join(b10A1Root, "public") && root != filepath.Join(b10A2Root, "public") && root != filepath.Join(b10A3Root, "public") && root != filepath.Join(b10A4Root, "public") && root != filepath.Join(b10A5Root, "public")) {
 			return errors.New("B10_A1_EXACT_INIT_SELECTION")
 		}
 	}
