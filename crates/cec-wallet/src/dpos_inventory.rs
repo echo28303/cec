@@ -2236,6 +2236,7 @@ fn audit_ordinary_inventory(
                     position: *position,
                 };
                 let association = pndr_import::ImportAssociation {
+                    request: None,
                     network: metadata.network,
                     genesis: genesis.genesis_hash(),
                     profile: metadata.profile,

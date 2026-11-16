@@ -927,6 +927,7 @@ fn stage_nam_genesis_notes(
             position: position as u64,
         };
         let association = ImportAssociation {
+            request: None,
             network: context.network,
             genesis: genesis.ledger().genesis_hash(),
             profile: context.profile,

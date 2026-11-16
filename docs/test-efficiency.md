@@ -3431,3 +3431,50 @@ cutoff; never renew a consumed clock or regenerate settled money for a collector
 failure. The source's explicit retained-read selector and test-only custody input
 reconstruction are limited to this exact case. Original signing histories and
 all four failed invocation results remain retained.
+
+### W11–W15 S09-R2 native receiver correlation
+
+The owner's subsequent authorization to achieve R2 supersedes the packet's
+preapproval, single-attempt and continuation/time holds for this isolated goal.
+Retain every original, private signing history, reservation and failed attempt;
+an execution amendment is not permission to erase uncertainty or replace a
+possibly dispatched financial original. Main/public activation and S10 remain
+outside the selected task.
+
+The focused receiver fixture reuses B03's authenticated 12000-ms/five-block
+offline history and actual durable financial handovers. Select its own fresh
+identities and conserved 4+996 liquid split, with only 4 CEC belonging to the
+payer. Complete H1/H5/H10 before advanced setup. Use the ordinary request
+approval, proof-dispatch, send planner/prover and guarded release, including
+real paired provider stores, sender archive and ESCAPE. Only the released bytes
+enter the certified native checkpoint; only the actual accepted output enters
+recipient intake. These scripted native timestamps establish offline monetary
+integration, not live wall-clock or public-network qualification.
+
+Reuse the existing source-including worker and separate-graph in-process provider
+library, with matching immutable pins. Protected enrollment already retains
+generation-one delivery keys: preserve them and authenticate any fresh key
+generation in both the encrypted key ring and signed receiving policy. Use the
+recipient's enrolled issuer, and retain its signed original in the encrypted
+request owner before approval/proof. A cold receiver must reopen that same
+protected custody, original history, import and request, without another payment.
+
+Core route/marker refusals, actual source maps and focused native evidence own
+verification. Shared Cargo targets can contain stale outputs from another
+checkout: if compiler evidence contradicts current source, invalidate the
+affected crate's freshness and rebuild its consumers rather than cleaning the
+target or trusting HEAD. Keep one Rust builder and 16 Cargo jobs; freeze each
+compiler-selected executable before another build. Record actual outcomes and
+any diagnosed continuation in support `S09/FOLLOWUP-02.md`.
+
+Keep the registered outer component scope for the protected worker dialect; the
+in-process archive/coordinator uses a nested generic `protection` scope bound to
+the same original. Recipient acceptance must use the authenticated native history
+owner and exact review; legacy root+label trust deliberately cannot authorize Send.
+R2 exposed a live-writer check that rejected a 276011-byte contact update despite
+remaining inside the existing 4-MiB initial ancestry allowance. Candidate writes
+and retained-history validation now share that cumulative allowance, followed by
+the unchanged full per-generation limits. Keep aggregate caps, fresh audits,
+old-object inclusion and prospective completion reservations. The focused capacity
+and real ciphertext-walker checks plus the next genuine native case cover this
+correction; no repeated financial campaign is needed for formatting or reporting.

@@ -1019,6 +1019,27 @@ fn check_s28_generation_growth(
     }
     Ok(())
 }
+
+// The authenticated initial allowance is cumulative across the initial
+// history, including setup/contact generations after provider enrollment.
+// Once either initial allowance is exceeded, each new generation must satisfy
+// the unchanged growth bounds. Readers and candidate writers own the same rule.
+fn check_s28_history_growth(
+    before_bytes: u64,
+    after_bytes: u64,
+    total_objects: u64,
+    new_objects: u64,
+) -> Result<()> {
+    if after_bytes < before_bytes {
+        return Err(WalletError::JournalRollback);
+    }
+    if after_bytes <= S28Local::INITIAL_CIPHERTEXT_BYTES
+        && total_objects <= S28Local::INITIAL_CIPHERTEXT_OBJECTS
+    {
+        return Ok(());
+    }
+    check_s28_generation_growth(before_bytes, after_bytes, new_objects)
+}
 /// Opaque source-bound plan; only the maintained count pass constructs it.
 pub(crate) struct PreparedNativeExport {
     capacity: PublicationCapacity,
@@ -1906,11 +1927,12 @@ impl IndexedStore {
                     }
                 }
             }
-            if total > S28Local::INITIAL_CIPHERTEXT_BYTES
-                || seen.len() as u64 > S28Local::INITIAL_CIPHERTEXT_OBJECTS
-            {
-                check_s28_generation_growth(before, total, seen.len() as u64 - before_objects)?;
-            }
+            check_s28_history_growth(
+                before,
+                total,
+                seen.len() as u64,
+                seen.len() as u64 - before_objects,
+            )?;
         }
         Ok(())
     }
@@ -1950,9 +1972,10 @@ impl IndexedStore {
             return Err(WalletError::Limit);
         }
         let added_objects = new_objects.difference(&old_objects).count() as u64;
-        let growth = check_s28_generation_growth(
+        let growth = check_s28_history_growth(
             before.ciphertext_ancestry_bytes,
             after.ciphertext_ancestry_bytes,
+            after.seen_files,
             added_objects,
         );
         #[cfg(all(test, feature = "pndr-send-candidate"))]
@@ -6952,6 +6975,32 @@ pub(crate) mod tests {
         ));
         assert!(matches!(
             check_s28_generation_growth(4096, 4096 + S28Local::GENERATION_GROWTH_BYTES + 1, 0),
+            Err(WalletError::Limit)
+        ));
+        // Genuine exact-contact acceptance added 276011 bytes in seven
+        // objects. It fits the already authenticated 4-MiB initial allowance,
+        // even after a smaller initial provider publication.
+        assert!(check_s28_history_growth(69025, 345036, 32, 7).is_ok());
+        assert!(matches!(
+            check_s28_history_growth(345036, 69025, 32, 0),
+            Err(WalletError::JournalRollback)
+        ));
+        assert!(matches!(
+            check_s28_history_growth(
+                S28Local::INITIAL_CIPHERTEXT_BYTES,
+                S28Local::INITIAL_CIPHERTEXT_BYTES + S28Local::GENERATION_GROWTH_BYTES + 1,
+                32,
+                7,
+            ),
+            Err(WalletError::Limit)
+        ));
+        assert!(matches!(
+            check_s28_history_growth(
+                69025,
+                345036,
+                S28Local::INITIAL_CIPHERTEXT_OBJECTS + 1,
+                S28Local::GENERATION_GROWTH_OBJECTS + 1,
+            ),
             Err(WalletError::Limit)
         ));
         let send_objects = S28Local::MAX_SEND_GENERATIONS * S28Local::GENERATION_GROWTH_OBJECTS;

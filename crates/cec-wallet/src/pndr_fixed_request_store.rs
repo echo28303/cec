@@ -1,5 +1,6 @@
 //! V3 request originals in the existing encrypted workflow index. There is no
-//! second ledger, conversion or financial disposition for a portable request.
+//! second ledger or conversion; incoming payer approval uses the same atomic
+//! request/operation/native-command association as v2.
 use super::*;
 use cec_crypto::pndr_contacts::{FixedRequestBody, SignedFixedRequest};
 
@@ -20,9 +21,7 @@ impl WorkflowFixedRequest {
             .requester
             .verify_fixed_request(&request)
             .map_err(|_| WalletError::Artifact)?;
-        if fixed_identity(request.body()) != self.identity
-            || self.disposition != RequestDisposition::Pending
-        {
+        if fixed_identity(request.body()) != self.identity {
             return Err(WalletError::Artifact);
         }
         Ok(request)
@@ -52,6 +51,57 @@ fn fixed_identity(b: &FixedRequestBody) -> Id {
     hash.finalize().into()
 }
 impl WalletStore {
+    /// Actor checks the actual payer and current accepted receiving policy first.
+    pub(crate) fn pndr_workflow_receive_fixed_request(
+        &mut self,
+        request: &SignedFixedRequest,
+    ) -> Result<(WorkflowFixedRequest, bool)> {
+        self.ensure_committed()?;
+        let value = WorkflowFixedRequest {
+            identity: fixed_identity(request.body()),
+            signed: request.encode().map_err(|_| WalletError::Request)?.to_vec(),
+            creation_command: None,
+            disposition: RequestDisposition::Pending,
+        };
+        value.parsed()?;
+        if request.body().context != self.workflow_context()? {
+            return Err(WalletError::Network);
+        }
+        if let Some(old) = self.fixed_request_identity(&value.identity)? {
+            if !old
+                .parsed()?
+                .check_duplicate(request)
+                .map_err(|_| WalletError::Request)?
+            {
+                return Err(WalletError::Request);
+            }
+            return Ok((old, false));
+        }
+        let mut index = self
+            .workflow_request_index(&request.body().request_id)?
+            .unwrap_or(RequestIndex {
+                request_id: request.body().request_id,
+                identities: vec![],
+            });
+        if index.identities.len() >= 128 {
+            return Err(WalletError::Limit);
+        }
+        if index.identities.contains(&value.identity) {
+            return Err(WalletError::Artifact);
+        }
+        index.identities.push(value.identity);
+        index.identities.sort_unstable();
+        let mut batch = self.batch();
+        put(&mut batch, current_key(REQUEST, &value.identity)?, &value)?;
+        put(
+            &mut batch,
+            current_key(REQUEST_IDS, &request.body().request_id)?,
+            &index,
+        )?;
+        self.commit(batch)?;
+        Ok((value, true))
+    }
+
     fn fixed_creation(&mut self, command: &[u8; 16]) -> Result<Option<RequestCreation>> {
         let value: Option<RequestCreation> =
             self.optional(command_key(CREATION, command)?.as_bytes())?;
@@ -140,7 +190,10 @@ impl WalletStore {
         self.commit(batch)?;
         Ok((body.clone(), true))
     }
-    fn fixed_request_identity(&mut self, identity: &Id) -> Result<Option<WorkflowFixedRequest>> {
+    pub(super) fn fixed_request_identity(
+        &mut self,
+        identity: &Id,
+    ) -> Result<Option<WorkflowFixedRequest>> {
         let value: Option<WorkflowFixedRequest> =
             self.optional(current_key(REQUEST, identity)?.as_bytes())?;
         if let Some(v) = &value {
@@ -300,12 +353,20 @@ impl WalletStore {
         if !index.identities.contains(&value.identity) {
             return Err(WalletError::Artifact);
         }
-        let command = value.creation_command.ok_or(WalletError::Artifact)?;
-        let created = self
-            .pndr_workflow_created_fixed_request(&command)?
-            .ok_or(WalletError::Artifact)?;
-        if created != *value {
-            return Err(WalletError::Artifact);
+        if let Some(command) = value.creation_command {
+            let created = self
+                .pndr_workflow_created_fixed_request(&command)?
+                .ok_or(WalletError::Artifact)?;
+            if created != *value {
+                return Err(WalletError::Artifact);
+            }
+        }
+        if let RequestDisposition::Approved { command } = value.disposition {
+            let operation = self
+                .pndr_workflow_operation(&command)?
+                .ok_or(WalletError::Artifact)?;
+            WorkflowPaymentRequest::Fixed(value.clone())
+                .matches_quote(operation.payment_quote()?)?;
         }
         Ok(())
     }

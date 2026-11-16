@@ -135,6 +135,8 @@ fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, Duration) {
                     | crate::pndr_api::Command::Activity { .. }
                     | crate::pndr_api::Command::CreateFixedRequest { .. }
                     | crate::pndr_api::Command::InspectFixedRequest { .. }
+                    | crate::pndr_api::Command::ImportFixedRequest { .. }
+                    | crate::pndr_api::Command::RequestOriginal { .. }
                     | crate::pndr_api::Command::ExportFixedRequest { .. }
             }
         );
@@ -894,12 +896,14 @@ fn fixed_request_response_valid(response: &RuntimeResponse, command: &TypedRunti
         TypedRuntimeCommand::ContactPayment {
             operation: C::CreateFixedRequest { .. }
                 | C::InspectFixedRequest { .. }
+                | C::ImportFixedRequest { .. }
+                | C::RequestOriginal { .. }
                 | C::ExportFixedRequest { .. }
         }
     );
     let payload = matches!(
         response.contact_payment,
-        Some(R::FixedRequest { .. } | R::FixedRequestExport { .. })
+        Some(R::FixedRequest { .. } | R::FixedRequestExport { .. } | R::RequestOriginal { .. })
     );
     if !selected && !payload {
         return true;

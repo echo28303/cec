@@ -65,3 +65,11 @@ cec-wallet-catalog = { path = "../cec-wallet-catalog", version = "=0.1.0", optio
 [[example]]
 name = "swap_freshness_archive_verifier"
 required-features = ["local-fault-tests", "pndr-recovery-candidate"]
+
+[[example]]
+name = "share_intake"
+required-features = ["wallet-accounts-candidate", "pndr-local-network-candidate"]
+
+[[example]]
+name = "installation_privacy"
+required-features = ["wallet-accounts-candidate", "pndr-local-network-candidate"]

@@ -1532,7 +1532,7 @@ pub(crate) fn receiving_bundle(
     Ok(signed)
 }
 
-fn receiving_bundle_body(
+pub(crate) fn receiving_bundle_body(
     original: &Original,
     seed: &[u8],
     issuer: &ContactIssuer,

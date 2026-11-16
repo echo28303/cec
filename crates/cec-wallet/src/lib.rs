@@ -109,11 +109,15 @@ pub mod native_desktop_lifecycle;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod native_hardware;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub mod native_locked_receiving;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod native_network;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod native_network_input;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod native_passkey;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub mod native_privacy_display;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod native_receiving;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
@@ -233,6 +237,7 @@ mod wallet_v2;
     test,
     feature = "wallet-accounts-candidate",
     feature = "pndr-local-network-candidate",
+    feature = "local-fault-tests",
     target_os = "linux"
 ))]
 mod wallet_w04_w05_s01b_native;
@@ -240,6 +245,7 @@ mod wallet_w04_w05_s01b_native;
     test,
     feature = "wallet-accounts-candidate",
     feature = "pndr-local-network-candidate",
+    feature = "local-fault-tests",
     target_os = "linux"
 ))]
 mod wallet_w04_w05_s02_native;
@@ -247,6 +253,7 @@ mod wallet_w04_w05_s02_native;
     test,
     feature = "wallet-accounts-candidate",
     feature = "pndr-local-network-candidate",
+    feature = "local-fault-tests",
     target_os = "linux"
 ))]
 mod wallet_w04_w05_s02_recovery_native;
@@ -261,6 +268,7 @@ mod wallet_w04_w05_s05_native;
     test,
     feature = "wallet-accounts-candidate",
     feature = "pndr-local-network-candidate",
+    feature = "local-fault-tests",
     target_os = "linux"
 ))]
 mod wallet_w04_w05_s06_native;
@@ -268,6 +276,7 @@ mod wallet_w04_w05_s06_native;
     test,
     feature = "wallet-accounts-candidate",
     feature = "pndr-local-network-candidate",
+    feature = "local-fault-tests",
     target_os = "linux"
 ))]
 mod wallet_w04_w05_s07_native;
@@ -275,6 +284,7 @@ mod wallet_w04_w05_s07_native;
     test,
     feature = "wallet-accounts-candidate",
     feature = "pndr-local-network-candidate",
+    feature = "local-fault-tests",
     target_os = "linux"
 ))]
 mod wallet_w04_w05_s08_native;
@@ -282,6 +292,7 @@ mod wallet_w04_w05_s08_native;
     test,
     feature = "wallet-accounts-candidate",
     feature = "pndr-local-network-candidate",
+    feature = "local-fault-tests",
     target_os = "linux"
 ))]
 mod wallet_w04_w05_s09_native;
@@ -289,6 +300,7 @@ mod wallet_w04_w05_s09_native;
     test,
     feature = "wallet-accounts-candidate",
     feature = "pndr-local-network-candidate",
+    feature = "local-fault-tests",
     target_os = "linux"
 ))]
 mod wallet_w04_w05_s10_native;
@@ -296,6 +308,7 @@ mod wallet_w04_w05_s10_native;
     test,
     feature = "wallet-accounts-candidate",
     feature = "pndr-local-network-candidate",
+    feature = "local-fault-tests",
     target_os = "linux"
 ))]
 mod wallet_w06_w10_s05b_native;
@@ -303,6 +316,7 @@ mod wallet_w06_w10_s05b_native;
     test,
     feature = "wallet-accounts-candidate",
     feature = "pndr-local-network-candidate",
+    feature = "local-fault-tests",
     target_os = "linux"
 ))]
 mod wallet_w06_w10_s06_checkpoint;
@@ -310,6 +324,7 @@ mod wallet_w06_w10_s06_checkpoint;
     test,
     feature = "wallet-accounts-candidate",
     feature = "pndr-local-network-candidate",
+    feature = "local-fault-tests",
     target_os = "linux"
 ))]
 mod wallet_w06_w10_s06_checkpoint_tests;
@@ -324,6 +339,7 @@ mod wallet_w06_w10_s06_fee;
     test,
     feature = "wallet-accounts-candidate",
     feature = "pndr-local-network-candidate",
+    feature = "local-fault-tests",
     target_os = "linux"
 ))]
 mod wallet_w06_w10_s06_native;
@@ -331,6 +347,7 @@ mod wallet_w06_w10_s06_native;
     test,
     feature = "wallet-accounts-candidate",
     feature = "pndr-local-network-candidate",
+    feature = "local-fault-tests",
     target_os = "linux"
 ))]
 mod wallet_w06_w10_s06_r2_preflight;
@@ -613,6 +630,7 @@ mod tests;
     test,
     feature = "wallet-accounts-candidate",
     feature = "pndr-local-network-candidate",
+    feature = "local-fault-tests",
     target_os = "linux"
 ))]
 mod wallet_w06_w10_s07r1_fixture;
@@ -621,6 +639,7 @@ mod wallet_w06_w10_s07r1_fixture;
     test,
     feature = "wallet-accounts-candidate",
     feature = "pndr-local-network-candidate",
+    feature = "local-fault-tests",
     target_os = "linux"
 ))]
 mod wallet_w06_w10_s09_fixture;
@@ -671,6 +690,9 @@ mod swap_freshness_publication_fixture;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod native_requests;
 
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub mod native_share;
+
 #[cfg(all(
     test,
     feature = "local-fault-tests",
@@ -678,3 +700,10 @@ pub mod native_requests;
     feature = "pndr-local-network-candidate"
 ))]
 mod wallet_w11_w15_s08_fixture;
+
+#[cfg(all(
+    test,
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate"
+))]
+mod s09_r2_protection;

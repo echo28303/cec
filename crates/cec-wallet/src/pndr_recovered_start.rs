@@ -520,6 +520,7 @@ mod tests {
         for id in 1..=count {
             // Reverse native identities catch command/native paging confusion.
             let operation = pndr_workflow_store::WorkflowOperation {
+                request_association: None,
                 command: [id; 16],
                 native_command: [255 - id; 32],
                 intent: pndr_workflow_store::WorkflowIntent::Payment(quote.clone()),

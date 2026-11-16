@@ -11,21 +11,25 @@ use crate::{
     runtime_client::{ClientError, RuntimeClient},
     wallet_accounts::AccountContext,
 };
+use serde::Serialize;
 use std::sync::{Arc, Mutex};
 
 /// These are observations of the latest explicit acquisition, never permissions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum BalanceAcquisition {
     NotAcquired,
     Succeeded,
     TransientUnavailable,
     Refused,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum BalanceFreshness {
     Unavailable,
     LastVerifiedAtCut,
 }
+/// Native-only exact DATA; renderer callers use `cached_display` / `publish_display`.
 /// All cached values are last verified at this original cut. They never claim
 /// completion at an unsigned tip, whole-wallet coverage, or spend authority.
 #[derive(Clone)]
@@ -265,6 +269,33 @@ impl OrdinaryBalanceCache {
                 })
             })
             .map_err(refused)?
+    }
+    /// Ordinary renderer projection. Hidden DTOs own no exact monetary payload.
+    /// This is RAM-only; use publish_display at the external publication boundary.
+    pub fn cached_display(
+        &self,
+        network: &NativeNetwork,
+    ) -> Result<crate::native_privacy_display::OrdinaryBalanceDisplay> {
+        let hide = network.hide_amounts()?;
+        Ok(
+            crate::native_privacy_display::OrdinaryBalanceDisplay::project(
+                self.cached_view(network)?,
+                hide,
+            ),
+        )
+    }
+    /// Applies the protected installation setting before any renderer/copy callback.
+    /// The callback must not reenter native authority. Exact financial reviews use
+    /// their existing independent current native owner, never this passive surface.
+    pub fn publish_display<T>(
+        &self,
+        network: &NativeNetwork,
+        publish: impl FnOnce(crate::native_privacy_display::OrdinaryBalanceDisplay) -> T,
+    ) -> Result<T> {
+        let hide = network.hide_amounts()?;
+        self.publish(network, |view| {
+            publish(crate::native_privacy_display::OrdinaryBalanceDisplay::project(view, hide))
+        })
     }
     /// Explicit CURRENT/selection/session publication boundary. The callback
     /// must not reenter native authority; hosts conceal their copies on Lock.
@@ -810,4 +841,44 @@ fn data_native_cache_transport_boundaries() {
     };
     assert!(value.valid());
     verify_publication_data(value, wallet, context, &root);
+}
+
+// DATA-only test adapter: the original owner/transport acquisition remains
+// separately qualified. This exercises real session/token/cache publication.
+#[cfg(test)]
+pub(crate) fn privacy_display_data_cache(
+    wallet: &NativeWallet,
+    session: &Session,
+    network: &NativeNetwork,
+    value: OrdinaryBalances,
+) -> Result<OrdinaryBalanceCache> {
+    let context = AccountContext {
+        network: value.cut.network,
+        configuration: value.cut.config,
+        profile: value.cut.profile,
+        genesis: value.cut.genesis,
+    };
+    let cache = OrdinaryBalanceCache::bound(
+        wallet.authority.clone(),
+        session.clone(),
+        network.token()?,
+        value.wallet_id,
+        value.wallet_id,
+        context,
+    )?;
+    cache.complete(network, Ok(value))?;
+    Ok(cache)
+}
+#[cfg(test)]
+impl OrdinaryBalanceCache {
+    pub(crate) fn privacy_display_data_cleared(&self) -> bool {
+        self.state.lock().unwrap().successful.is_none()
+    }
+    pub(crate) fn privacy_display_late_data(
+        &self,
+        network: &NativeNetwork,
+        value: OrdinaryBalances,
+    ) -> Result<()> {
+        self.complete(network, Ok(value))
+    }
 }

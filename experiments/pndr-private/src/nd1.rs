@@ -220,7 +220,10 @@ fn fixture_output(raw: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         3 if raw.len() >= 10 + 1216 + codec::INFO_LEN => {
             let context =
                 Context::decode(&raw[1226..1226 + codec::INFO_LEN]).map_err(|_| Error::Input)?;
-            if raw.len() != 1226 + codec::INFO_LEN + context.purpose().plaintext_len() {
+            if !context
+                .purpose()
+                .accepts_plaintext_len(raw.len() - 1226 - codec::INFO_LEN)
+            {
                 return Err(Error::Input);
             }
             Zeroizing::new(seal(
@@ -266,6 +269,7 @@ mod tests {
                 generation: 1,
                 purpose: purpose.key_purpose(),
             },
+            request: None,
         }
     }
     #[test]
@@ -433,5 +437,90 @@ mod tests {
             plain.as_slice()
         );
         assert!(fixture_output(b"PNDRND1F\x01\x01").is_err());
+    }
+    #[test]
+    fn request_payload_real_hpke_reencrypt_and_worker_codec() {
+        let delivery = DeliveryKey::generate().unwrap();
+        let recovery = DeliveryKey::generate().unwrap();
+        assert_eq!(codec::RAW_PLAINTEXT_CAP, 886);
+        assert!(codec::REQUEST_PAYLOAD_LEN <= codec::RAW_PLAINTEXT_CAP);
+        for format in [2, 3] {
+            let c = context(Purpose::Delivery, 1, 1);
+            let mut p = payload(&delivery, &recovery, Purpose::Delivery);
+            let request = codec::RequestAssociation::new(format, [23; 32]).unwrap();
+            p.opening = request
+                .opening(
+                    &p.context,
+                    p.output_index,
+                    p.opening.asset,
+                    p.opening.amount,
+                    p.opening.owner,
+                )
+                .unwrap();
+            p.request = Some(request);
+            let plain = p.encode().unwrap();
+            let frame = seal(delivery.public_key(), &plain, &c).unwrap();
+            assert_eq!(frame.len(), codec::NOTE_FRAME_LEN);
+            let opened = open(&delivery, &frame, &c).unwrap();
+            assert_eq!(opened.as_slice(), plain.as_slice());
+            let opened_payload = Payload::decode(&opened).unwrap();
+            assert!(opened_payload.request == p.request);
+            let response = codec::encode_response([31; 32], &opened).unwrap();
+            assert!(
+                matches!(codec::decode_response(&response, &[31; 32], &c), Ok(codec::OpenResponse::Authenticated(bytes)) if bytes == plain.as_slice())
+            );
+            let seal_request = codec::SealRequest {
+                association: [32; 32],
+                context: c.clone(),
+                public_key: delivery.public_key().try_into().unwrap(),
+                plaintext: plain.clone(),
+            }
+            .encode()
+            .unwrap();
+            let sealed = seal_worker_output(&seal_request).unwrap();
+            let worker_frame =
+                codec::decode_seal_response(&sealed, &codec::request_binding(&seal_request), &c)
+                    .unwrap();
+            assert_eq!(
+                open(&delivery, worker_frame, &c).unwrap().as_slice(),
+                plain.as_slice()
+            );
+            // The real re-encryption boundary changes only the transport purpose;
+            // the associated private opening, digest and salt survive intact.
+            let mut recovered = Payload::decode(&opened).unwrap();
+            recovered.association.purpose = KeyPurpose::Recovery;
+            let recovery_context = context(Purpose::Recovery, 1, 1);
+            let recovery_plain = recovered.encode().unwrap();
+            let recovery_frame =
+                seal(recovery.public_key(), &recovery_plain, &recovery_context).unwrap();
+            let restored = open(&recovery, &recovery_frame, &recovery_context).unwrap();
+            assert!(Payload::decode(&restored).unwrap() == recovered);
+            assert!(recovered.request == p.request);
+            assert!(recovered.opening == p.opening);
+            assert!(open(&delivery, &recovery_frame, &c).is_err());
+            let mut fixture = Zeroizing::new(b"PNDRNAMF\x01\x03".to_vec());
+            fixture.extend(delivery.public_key());
+            fixture.extend(c.encode().as_slice());
+            fixture.extend(plain.as_slice());
+            let fixture_frame = fixture_output(&fixture).unwrap();
+            assert_eq!(
+                open(&delivery, &fixture_frame, &c).unwrap().as_slice(),
+                plain.as_slice()
+            );
+            fixture.push(0);
+            assert!(fixture_output(&fixture).is_err());
+            let mut padded = codec::EnvelopePolicy::Current
+                .encode_plaintext(&plain, &c)
+                .unwrap();
+            padded[..4].copy_from_slice(&(codec::RAW_PLAINTEXT_CAP as u32 + 1).to_be_bytes());
+            assert!(
+                codec::EnvelopePolicy::Current
+                    .decode_plaintext(&padded, &c)
+                    .is_err()
+            );
+            let mut malformed = plain.to_vec();
+            *malformed.last_mut().unwrap() ^= 1;
+            assert!(seal(delivery.public_key(), &malformed, &c).is_err());
+        }
     }
 }

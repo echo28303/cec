@@ -150,6 +150,7 @@ enum PlannedOpening {
     Escrow(cec_nam::swap::EscrowOpening),
 }
 struct PlannedOutput {
+    request_association: Option<cec_nam::private::RequestAssociation>,
     opening: PlannedOpening,
     role: u8,
     leg: Option<usize>,
@@ -798,6 +799,7 @@ impl PndrProofIntent {
                         output_index: index as u16,
                         opening: opening.clone(),
                         association: output.association.clone(),
+                        request: output.request_association.clone(),
                     }
                     .encode()
                     .map_err(|_| WalletError::Artifact)?
@@ -952,6 +954,7 @@ impl WalletV2 {
                         output_index: i as u16,
                         opening: opening.clone(),
                         association: output.association.clone(),
+                        request: output.request_association.clone(),
                     },
                     output.role,
                     output.leg,
@@ -2032,6 +2035,15 @@ impl WalletV2 {
         if saved.legs.len() != recipients.len() || !saved.matches_intent(&intent)? {
             return Err(WalletError::Artifact);
         }
+        let binding = self.store.pndr_request_binding(saved.command)?;
+        if binding.is_some()
+            && (saved.legs.len() != 1
+                || saved.supply.is_some()
+                || saved.contribution.is_some()
+                || saved.swap.is_some())
+        {
+            return Err(WalletError::Artifact);
+        }
         for output in saved
             .legs
             .iter()
@@ -2056,11 +2068,37 @@ impl WalletV2 {
             )
         {
             let (asset, amount, owner, policy, role, leg) = output?;
-            outputs.push(PlannedOutput {
-                opening: PlannedOpening::Ordinary(
-                    cec_nam::note::Opening::new(asset, amount, owner)
-                        .map_err(|_| WalletError::Note)?,
+            let request_association = if role == 1 {
+                binding
+                    .as_ref()
+                    .map(|(association, terms)| {
+                        if outputs.len() != 0
+                            || terms.asset != asset
+                            || terms.amount != amount
+                            || terms.destination != owner.bytes()
+                        {
+                            return Err(WalletError::Artifact);
+                        }
+                        Ok(association.clone())
+                    })
+                    .transpose()?
+            } else {
+                None
+            };
+            let opening = match &request_association {
+                Some(association) => association.opening(
+                    &view.network_descriptor().nam_context().identity(),
+                    outputs.len() as u16,
+                    asset,
+                    amount,
+                    owner,
                 ),
+                None => cec_nam::note::Opening::new(asset, amount, owner),
+            }
+            .map_err(|_| WalletError::Note)?;
+            outputs.push(PlannedOutput {
+                request_association,
+                opening: PlannedOpening::Ordinary(opening),
                 role,
                 leg,
                 association: cec_nam::private::Association {
@@ -3843,6 +3881,7 @@ impl WalletV2 {
         let mut outputs = Vec::new();
         if branch == Branch::Funding {
             outputs.push(PlannedOutput {
+                request_association: None,
                 opening: PlannedOpening::Escrow(escrow.clone()),
                 role: 3,
                 leg: Some(0),
@@ -3852,6 +3891,7 @@ impl WalletV2 {
         for (index, opening) in plan.ordinary_outputs()? {
             let payout = branch != Branch::Funding && index == 0;
             outputs.push(PlannedOutput {
+                request_association: None,
                 association: association(
                     if payout { &recipients[0] } else { sender },
                     opening.owner.bytes(),

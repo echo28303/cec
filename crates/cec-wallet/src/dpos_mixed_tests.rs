@@ -1149,6 +1149,7 @@ fn s10_funded_claim_liquid_fee_atomic_writer_and_archive() {
         position: index,
     };
     let association = ImportAssociation {
+        request: None,
         network: genesis.context().network,
         genesis: genesis.genesis_hash(),
         profile: genesis.context().profile,

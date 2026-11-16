@@ -1012,6 +1012,7 @@ mod disclosure_binding_tests {
             opening: vec![],
         };
         let association = crate::wallet_store::pndr_import::ImportAssociation {
+            request: None,
             network: location.context.network,
             genesis: location.genesis,
             profile: location.context.profile,
@@ -4465,6 +4466,38 @@ impl PndrOwnerBackend {
                             self.queue_discovery();
                             Ok(RuntimeResponse::new(ResponseStatus::Accepted))
                         }
+                    }
+                    Command::ImportFixedRequest { signed_request_b64 } => {
+                        if self.frozen() {
+                            return Err(WalletError::Busy);
+                        }
+                        let raw = cec_api::decode(
+                            &signed_request_b64,
+                            cec_crypto::pndr_contacts::FIXED_REQUEST_LEN,
+                        ).map_err(|_| WalletError::Request)?;
+                        let (request_id, command) = self.contact.import_fixed_request(
+                            &mut self.wallet, &raw, now,
+                        )?;
+                        self.response(
+                            ResponseStatus::Observed,
+                            Response::RequestOriginal {
+                                request_id: hex::encode(request_id),
+                                original_command_id: command.map(hex::encode),
+                            },
+                            None,
+                        )
+                    }
+                    Command::RequestOriginal { request_id } => {
+                        let original = self.wallet.store
+                            .pndr_workflow_request_original(&full_id(&request_id)?)?;
+                        self.response(
+                            ResponseStatus::Observed,
+                            Response::RequestOriginal {
+                                request_id,
+                                original_command_id: original.map(|o| hex::encode(o.command)),
+                            },
+                            None,
+                        )
                     }
                     Command::CreateFixedRequest {
                         command_id,
@@ -10128,6 +10161,7 @@ mod recovered_payment_scope_tests {
             service_allowance: api::ServiceAllowance::Covered,
         };
         let mut operation = WorkflowOperation {
+            request_association: None,
             command: [1; 16],
             native_command: [2; 32],
             intent: WorkflowIntent::Payment(quote.clone()),

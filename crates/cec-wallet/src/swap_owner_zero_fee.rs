@@ -305,6 +305,7 @@ fn genuine_zero_fee_resolution_has_only_typed_n() {
     assert_eq!(claim.body.fee, 0);
     assert!(claim.body.nullifiers == vec![escrow.consumption().unwrap()]);
     let payload = cec_nam::private::Payload {
+        request: None,
         context: claim.body.context.identity(),
         transaction: claim.identity().unwrap(),
         output_index: 0,

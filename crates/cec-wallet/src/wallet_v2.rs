@@ -357,6 +357,7 @@ mod received_pndr_binding_tests {
             position: 11,
         };
         let association = ImportAssociation {
+            request: None,
             network: context.network_id,
             genesis,
             profile: context.profile_id,

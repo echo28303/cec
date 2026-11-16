@@ -12,7 +12,7 @@ const TAG: &[u8] = b"CEC-PNDR-INPROCESS\x01";
 const MARKER: &str = "component-scope";
 const MARKER_BYTES: usize = TAG.len() + 32 + 160;
 
-/// Exact selected fresh S02-R1 and S04 component leaves. These are filesystem routes only;
+/// Exact selected fresh owning component leaves. These are filesystem routes only;
 /// enrollment and every consumer must independently authenticate the original.
 #[derive(Clone, Copy)]
 pub struct OrdinaryBalanceRoute {
@@ -20,7 +20,7 @@ pub struct OrdinaryBalanceRoute {
     pub component: &'static str,
     pub worker: &'static str,
 }
-pub const ORDINARY_BALANCE_ROUTES: [OrdinaryBalanceRoute; 6] = [
+pub const ORDINARY_BALANCE_ROUTES: [OrdinaryBalanceRoute; 8] = [
     OrdinaryBalanceRoute {
         authority: "/media/echo/WD4TB1/privacy_coin/cec_subagents/w11-w15/cec/.local/w11-w15/s02-r1/case-01/custody/account",
         component: "/media/echo/WD4TB1/privacy_coin/cec_subagents/w11-w15/cec/.local/w11-w15/s02-r1/case-01/component-scope",
@@ -56,6 +56,19 @@ pub const ORDINARY_BALANCE_ROUTES: [OrdinaryBalanceRoute; 6] = [
         component: "/media/echo/WD4TB1/privacy_coin/cec_subagents/w11-w15/cec/.local/w11-w15/s04/assets-operational-case-02/component-scope",
         worker: "/media/echo/WD4TB1/privacy_coin/cec_subagents/w11-w15/cec/.local/w11-w15/s04/assets-operational-case-02/component-scope/protected-worker",
     },
+    // S09-R2's independently enrolled payer and receiver. A route supplies
+    // filesystem identity only; the native original, custody and current
+    // authority remain authenticated by each existing consumer.
+    OrdinaryBalanceRoute {
+        authority: "/media/echo/WD4TB1/privacy_coin/cec_subagents/w11-w15/cec/.local/w11-w15/s09-r2/native-01/payer/account",
+        component: "/media/echo/WD4TB1/privacy_coin/cec_subagents/w11-w15/cec/.local/w11-w15/s09-r2/native-01/payer-scope",
+        worker: "/media/echo/WD4TB1/privacy_coin/cec_subagents/w11-w15/cec/.local/w11-w15/s09-r2/native-01/payer-scope/protected-worker",
+    },
+    OrdinaryBalanceRoute {
+        authority: "/media/echo/WD4TB1/privacy_coin/cec_subagents/w11-w15/cec/.local/w11-w15/s09-r2/native-01/recipient/account",
+        component: "/media/echo/WD4TB1/privacy_coin/cec_subagents/w11-w15/cec/.local/w11-w15/s09-r2/native-01/recipient-scope",
+        worker: "/media/echo/WD4TB1/privacy_coin/cec_subagents/w11-w15/cec/.local/w11-w15/s09-r2/native-01/recipient-scope/protected-worker",
+    },
 ];
 impl OrdinaryBalanceRoute {
     pub fn for_authority(path: &Path) -> Option<Self> {
@@ -88,7 +101,7 @@ mod tests {
                 Path::new(route.authority).join("child"),
                 PathBuf::from(format!("{}-other", route.authority)),
                 PathBuf::from(format!("{}/../account", route.authority)),
-                PathBuf::from(route.authority.replace("case-0", "case-00")),
+                PathBuf::from(format!("{}-other-case", route.authority)),
             ] {
                 assert!(OrdinaryBalanceRoute::for_authority(&denied).is_none());
             }

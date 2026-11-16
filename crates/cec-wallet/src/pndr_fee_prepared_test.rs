@@ -125,6 +125,7 @@ fn prepared_conditional_terminal_retains_unknown_proof_history_and_releases_only
         position: split_position,
     };
     let association = pndr_import::ImportAssociation {
+        request: None,
         network: genesis.context().network,
         genesis: genesis.genesis_hash(),
         profile: genesis.context().profile,

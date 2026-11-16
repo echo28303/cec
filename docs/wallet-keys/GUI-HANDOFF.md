@@ -443,7 +443,7 @@ unapproved exact payment leg. S06 first-use/changed-destination acceptance remai
 an explicit different action, followed by a separate normal financial review if
 later selected. Parsing, issuer signatures, expiry or a matching amount never
 mean Approved, Paid, sender identity, receiver fulfillment or universal one-time
-use. S09 owns payment association and duplicate tracking.
+use. W11–W15 S09 adds payer-local duplicate tracking; S09-R1 adds private construction/component evidence, and S09-R2 demonstrates genuine native recipient association/import and cold verification at bounded offline scope. Receiver evidence remains internal and read-only; no GUI Paid writer is exposed.
 
 Original creation, dispatch and signed output live in the existing encrypted
 workflow. A lost signer response is `SigningUnknown` and forbids another signature;
@@ -457,7 +457,7 @@ commands, signature bytes and payer-specific encrypted delivery unchanged.
 The [backend contract](W11-W15-BACKEND.md#requests) records source owners and
 qualification limits. The normal protected owner signing/IPC/native proposal and
 independent cold-reopen path passed at bounded local scope. No QR/resolver, GUI,
-automatic transport or payment is added. Stop before S09.
+automatic transport or payment is added. Its S08 stop boundary is historical. S09 adds incoming proposal import and original-command lookup through the same encrypted owner; no receiver Paid writer is implemented. The historical S09 stop before S10 is preserved in its reports; the selected S10 caller is described below.
 
 ### W11–W15 S07 receiving caller
 
@@ -492,8 +492,7 @@ independent intended contact, complete expected delivery context, destination an
 trusted time. It returns only public proposal DATA. Generation 1 uses unchanged
 signed bundle bytes; later generations carry all bounded signed ancestors. S06
 exact acceptance is a separate explicit act using the original records; import
-never chooses a network, accepts a payee or opens a payment draft. No S08 request,
-S10 QR/resolver or S11 locked display is implemented.
+never chooses a network, accepts a payee or opens a payment draft. S08 requests and S10 compact supplied-resolution intake have separate callers described here; S11 locked display remains unimplemented.
 
 The authorized original S10 w10b receiving read and independent cold process
 passed through this normal library path with original files mounted read-only.
@@ -502,7 +501,7 @@ validity, selection revocation and Lock preserve their separate results. This is
 bounded protected owning/offline evidence, not current provider or financial-profile
 qualification. FullWallet v3/receiver adjunct and W10 gaps remain unchanged. Initial
 S07 PARTIAL/BLOCKED history and its later closure remain preserved in its report.
-The separately authorized S08 request path is described above; stop before S09.
+The separately authorized S08 request path is described above. W11–W15 S09 adds durable v2/v3 payer originals and explicit query/reimport reconciliation after expiry. S09-R1 implements private request-to-output construction; S09-R2 passes genuine protected request-bound NAM payment, authenticated inclusion, recipient import, refusal/replay and independent cold verification at bounded offline scope. The verifier remains internal/read-only; no receiver Paid writer is exposed. See [backend requests](W11-W15-BACKEND.md#requests). The historical S09 stop before S10 is preserved in its reports; the selected S10 caller is described below.
 
 ### W11–W15 S03 restricted observations and CEC advice
 
@@ -1686,3 +1685,78 @@ activation. Exact final financial/clock/lifecycle scope and retained failure
 history are in [B04](../dpos-b04-owner-recovery.md#final-selected-result). Source/support
 codex/dpos SHAs/readback and overall handback are supplied externally; no further
 runtime invocation is required.
+
+
+## W11–W15 S10 compact share caller
+
+The normal Rust [`share_intake` example](../../crates/cec-wallet/examples/share_intake.rs)
+composes authenticated share bytes, protected method-session intake, encrypted
+unapproved drafts and a fresh-process reopen without a financial actor.
+[`native_share`](../../crates/cec-wallet/src/native_share.rs) provides strict
+215–278-byte `cecshare:1` encoder-ready text, complete receiving/v3 request
+fallback and bounded `local:<opaque-key>` supplied resolution. It performs no
+fetch, redirects, contact acceptance or network selection. Independently supply
+intended recipient, full delivery Context, destination, payer and trusted time;
+never populate these expectations from the code or resolver response.
+
+Capture `NativeNetwork::begin_share_intake(wallet, session, account)` before
+requesting resolution. Retain the opaque `ShareIntake`; use its `route` to suggest
+installed contexts and `publish` to show unapproved authenticated DATA. Account or
+network A→B→A, CURRENT, Lock and expiry invalidate late results. Every new intake
+supersedes the earlier one. Restricted native requests additionally require
+`begin_share_intake_with_trust` with the genuine protected payer. Imported identity
+always needs separate exact S06 acceptance before any future Send action.
+
+Opening is read-only. Explicitly select `save_share_draft` for a fixed request, or
+`save_receiving_share_draft` with separately selected amount/asset/memo/fee. Handle
+`Existing` by presenting resume/explicit replacement; never replace it implicitly.
+`Replace` requires exact draft ID/parent/revision, and exact-operation replay never
+rewinds a later draft. Reopen the same encrypted NetworkStore to recover full
+original bytes. These envelopes are deliberately unsupported by existing
+`prepare_batch`; no approval or financial route is created by saving them.
+
+The [backend contract](W11-W15-BACKEND.md#s10-compact-sharing-and-deliberate-intake)
+and [S10 report](https://github.com/echo28303/cec-support/blob/codex/w11-w15/reports/CEC-W11-W15/S10/SUMMARY.md)
+state actual test/binary scope. This caller does not qualify a camera, OS handler,
+GUI, public resolver, service availability, payment or receiver Paid writer.
+Historical v2 readers/originals remain unchanged; the new share envelope explicitly
+refuses v2 requests. Ordinary Lock remains strict; S11 installation privacy is described below.
+
+
+## W11–W15 S11 privacy caller contract
+
+1. Open/attach the normal protected `NativeNetwork`. Use `set_hide_amounts` for
+   installation-local ordinary display privacy; retain the exact operation ID for
+   retry. Use cache `publish_display` for presentation/copy and `cached_display`
+   for repeated RAM rendering. Never serialize a raw native view under a hidden
+   CSS layer. Hidden values have no exact payload/copy; preserve coverage and
+   last-verified cut instead of substituting zero. Financial reviews still use
+   their current native owner and show exact asset/amount/fee/destination.
+2. Offer a separate disabled-by-default locked-receiving choice for the current
+   authenticated account and full network/configuration/profile/genesis.
+   `set_locked_receiving` saves that exact scope; changing networks clears it.
+   Sync/import/portable restore cannot enable either local setting.
+3. While unlocked, acquire genuine S07 receiving details and call
+   `LockedReceiving::capture`. It returns the public scope for a dedicated public
+   surface. After actual native Lock, hide/destroy all private renderer data and
+   handles; only the separate public manager may publish this allowlisted snapshot.
+   Never retain custody/session/worker/provider to keep it available.
+4. Call `LockedReceiving::revoke` on opt-out, account/network/configuration change,
+   policy invalidity, suspend or uncheckable host event. Same-process selector
+   mutations also revoke automatically, including A→B→A. Cross-process private
+   changes are not polled while locked. Use only the qualified last-captured facts
+   (`LastCapturedWhileUnlocked`, services `NotChecked`), never Current or Ready.
+   Wrong scope, expiry, clock rollback or revoked consent suppresses the snapshot.
+   The public callback must not reenter native selectors.
+5. A cold process has no snapshot. Reauthenticate, reopen installation settings,
+   acquire the original policy and deliberately capture anew. No public disk cache
+   or background renewal exists; previously copied public data cannot be erased.
+
+The `installation_privacy` example supplies the bounded Linux normal-host caller.
+Its fresh protected receiving fixture reports `AwaitingProtection`, with no
+provider/financial action or readiness claim. The test-only producer uses a
+separately identified source/profile and is not a production receiver enrollment
+API. See the maintained [backend contract](W11-W15-BACKEND.md#s11-installation-privacy-and-locked-public-receiving)
+and [S11 evidence](https://github.com/echo28303/cec-support/blob/codex/w11-w15/reports/CEC-W11-W15/S11/SUMMARY.md).
+GUI/OS events, notifications/accessibility, live services and whole-wallet recovery
+retain their existing qualification gaps. S12 remains outside this slice.

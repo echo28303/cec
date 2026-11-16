@@ -1183,6 +1183,7 @@ pub(crate) fn classify(command: &TypedRuntimeCommand) -> ActionClass {
                 | C::Activity { .. }
                 | C::InspectRequest { .. }
                 | C::InspectFixedRequest { .. }
+                | C::RequestOriginal { .. }
                 | C::ExportFixedRequest { .. } => Read,
                 C::AcceptContact { .. }
                 | C::VerifyContact { .. }
@@ -1192,6 +1193,7 @@ pub(crate) fn classify(command: &TypedRuntimeCommand) -> ActionClass {
                 | C::Continue { .. }
                 | C::CreateRequest { .. }
                 | C::CreateFixedRequest { .. }
+                | C::ImportFixedRequest { .. }
                 | C::DismissRequest { .. }
                 | C::Discover { .. } => Ordinary,
             }
