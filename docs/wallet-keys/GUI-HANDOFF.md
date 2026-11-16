@@ -492,7 +492,7 @@ independent intended contact, complete expected delivery context, destination an
 trusted time. It returns only public proposal DATA. Generation 1 uses unchanged
 signed bundle bytes; later generations carry all bounded signed ancestors. S06
 exact acceptance is a separate explicit act using the original records; import
-never chooses a network, accepts a payee or opens a payment draft. S08 requests and S10 compact supplied-resolution intake have separate callers described here; S11 locked display remains unimplemented.
+never chooses a network, accepts a payee or opens a payment draft. S08 requests and S10 compact supplied-resolution intake have separate callers described here; S11 qualified locked public display is implemented; the S12 integrated caller below preserves its LastCapturedWhileUnlocked/NotChecked limits.
 
 The authorized original S10 w10b receiving read and independent cold process
 passed through this normal library path with original files mounted read-only.
@@ -1760,3 +1760,33 @@ API. See the maintained [backend contract](W11-W15-BACKEND.md#s11-installation-p
 and [S11 evidence](https://github.com/echo28303/cec-support/blob/codex/w11-w15/reports/CEC-W11-W15/S11/SUMMARY.md).
 GUI/OS events, notifications/accessibility, live services and whole-wallet recovery
 retain their existing qualification gaps. S12 remains outside this slice.
+
+## W11–W15 S12 foundation consumer
+
+The ordinary `native_backend_handoff` example now has an explicit `--s12` path;
+its other functions remain construction-only. The [maintained S12 contract](W11-W15-BACKEND.md#s12-integrated-ordinary-linux-host)
+and [30-decision report](https://github.com/echo28303/cec-support/blob/codex/w11-w15/reports/CEC-W11-W15/S12/SUMMARY.md)
+separate actual host/cold invocation from earlier monetary and display evidence.
+
+Compose native owners in order: authenticate the genuine selected account/network;
+save optional contact metadata; independently review and accept signed recipient
+facts; inspect request/share as unapproved DATA; deliberately save/replace its
+protected draft; acquire receiving details after closing the exclusive local
+contact-index capability; opt in to public Lock exposure; conceal private views,
+Lock, close owners, then cold reauthenticate. `open_recipient_trust` supports a
+completed original enrollment, while unfinished and restore operations refuse.
+Neither that capability nor an accepted contact authorizes spending.
+
+S12's own signed receiver is genuine protected custody with AwaitingProtection,
+NotChecked services and no current endpoint guarantee. Its independently signed
+remote test offer is public proposal evidence, not protected remote request
+creation. The additional grouped destination is advisory, with no independent
+acceptance claim. The protected share draft remains unapproved and the existing
+`prepare_batch` CECSHARE refusal remains in force. Exact request inspection remains
+visible under Hide Amounts; passive monetary redaction uses the S11 publisher.
+
+A fresh cold child verifies saved records after all parent leases close. It
+inherits no session, approval, private capability or public snapshot. S09-R2's
+internal native receiver proof/import correlation is reused at its offline scope;
+a public GUI Paid/fulfillment writer remains absent. No GUI or next-roadmap work
+is authorized by this foundation handoff.

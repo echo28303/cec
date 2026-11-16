@@ -1,4 +1,4 @@
-//! Narrow local contact-history custody before service enrollment. This opens
+//! Narrow local contact-history custody before or after original enrollment. This opens
 //! the existing encrypted financial index; it issues no operational owner,
 //! replay, runtime, proof, signing or spending capability.
 use super::*;
@@ -39,7 +39,24 @@ impl ProtectedSetup {
         let material = data.material.as_ref().ok_or(WalletError::RecoveryGuarded)?;
         // Operational publication retains its own selected-owner opener. This
         // local capability must never replace its service/writer admission.
-        if material.phase != FinancialPhase::Initialized || material.operation.is_some() {
+        // A completed original enrollment keeps its operation as durable
+        // history. It does not make local recipient acceptance a service or
+        // financial action. Unfinished enrollment and every restore still
+        // require their owning continuation and cannot use this local opener.
+        if material.phase != FinancialPhase::Initialized
+            || material
+                .operation
+                .as_ref()
+                .is_some_and(|operation| !operation.original_enrolled())
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        if material.operation.is_some()
+            && (material.association == [0; 32]
+                || material.request.is_empty()
+                || material.request.len() > 32768
+                || <Id>::from(Sha256::digest(&material.request)) != material.request_digest)
+        {
             return Err(WalletError::RecoveryGuarded);
         }
         let original = material

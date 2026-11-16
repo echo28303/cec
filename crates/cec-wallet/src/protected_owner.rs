@@ -41,6 +41,44 @@ pub(super) struct Operational {
     #[serde(default)]
     restore: Option<RestoreScope>,
 }
+impl Operational {
+    pub(super) fn original_enrolled(&self) -> bool {
+        self.phase == OperationPhase::Enrolled && self.backend.is_some() && self.restore.is_none()
+    }
+}
+#[cfg(test)]
+mod original_enrollment_tests {
+    use super::*;
+
+    #[test]
+    fn local_recipient_trust_requires_completed_original_enrollment() {
+        let mut operation = Operational {
+            record_key: [1; 32],
+            recovery_key: [2; 32],
+            cache_key: [3; 32],
+            annotation_identity: vec![],
+            backend: None,
+            phase: OperationPhase::Keys,
+            restore: None,
+        };
+        assert!(!operation.original_enrolled());
+        operation.backend = Some(vec![1]);
+        operation.phase = OperationPhase::Backend;
+        assert!(!operation.original_enrolled());
+        operation.phase = OperationPhase::Enrolled;
+        assert!(operation.original_enrolled());
+        operation.restore = Some(RestoreScope {
+            directory: PathBuf::from("unused"),
+            created: false,
+        });
+        assert!(!operation.original_enrolled());
+        operation.restore.as_mut().unwrap().created = true;
+        assert!(!operation.original_enrolled());
+        operation.restore = None;
+        operation.backend = None;
+        assert!(!operation.original_enrolled());
+    }
+}
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct RestoreScope {

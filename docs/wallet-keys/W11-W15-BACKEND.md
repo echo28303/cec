@@ -6,7 +6,7 @@ S00 establishes this implementation map and a normal Rust host preflight. The
 foundation target is a trusted native host, bounded private projections and the
 existing sole financial engine. **Thirty mapped records are not thirty delivered
 features. S01 supplies exact amounts; S02 adds the bounded ordinary-owner read
-path below. S03 adds restricted observations and CEC funding advice; its bounded offline owning/transport/native-attachment checks passed. S04 implements assets/detail, local follows and bounded activity; bounded offline checks passed, including corrected issuer-review publication in case-02. S05 adds protected contact organization, native private search and same-wallet manual sync. S06 adds exact native recipient acceptance, signed maintenance and protected cold-reopen evidence; S07 adds the original receiving read and full public-package verifier, with genuine protected owning/cold evidence at read-only retained scope; S08 implements explicit signed AnyPayer/restricted requests with genuine protected owner signing/cold reopen and normal native proposal intake PASS at bounded local scope; S09 adds payer-local durable duplicate protection and R2 demonstrates internal receiver correlation at bounded offline scope. S10 adds compact authenticated references and protected unapproved intake as described below. S11–S12 remain unimplemented.**
+path below. S03 adds restricted observations and CEC funding advice; its bounded offline owning/transport/native-attachment checks passed. S04 implements assets/detail, local follows and bounded activity; bounded offline checks passed, including corrected issuer-review publication in case-02. S05 adds protected contact organization, native private search and same-wallet manual sync. S06 adds exact native recipient acceptance, signed maintenance and protected cold-reopen evidence; S07 adds the original receiving read and full public-package verifier, with genuine protected owning/cold evidence at read-only retained scope; S08 implements explicit signed AnyPayer/restricted requests with genuine protected owner signing/cold reopen and normal native proposal intake PASS at bounded local scope; S09 adds payer-local durable duplicate protection and R2 demonstrates internal receiver correlation at bounded offline scope. S10 adds compact authenticated references and protected unapproved intake as described below. S11 adds protected installation-local privacy and qualified public receiving after Lock. S12 composes the bounded native foundation described below.**
 
 | Identity | Selected value |
 | --- | --- |
@@ -52,8 +52,8 @@ read path with bounded offline owning/native evidence below. S03 adds the restri
 attachment and advisory arithmetic described below, with bounded offline component evidence.
 S04 implements the asset read, local visibility preferences and advisory hooks below;
 its bounded offline checks passed, including corrected issuer-review publication
-in fresh case-02. Remaining consumers and S05+ stay **PLANNED**.
-Reentry requires a separately selected named slice with its dependencies met.
+in fresh case-02. S05–S11 implemented their bounded owning paths; S12 distinguishes newly executed integration from reused financial evidence.
+GUI and later roadmap work require separate selection.
 Recorded choice labels and scopes are unchanged.
 
 | Live ID | Recorded choice | Exact approved scope | Existing owner/reuse | Remaining work / planned reentry |
@@ -63,25 +63,25 @@ Recorded choice labels and scopes are unchanged.
 | L-W11.03 | A | last-verified amounts visible with explicit freshness/coverage qualification. | [Host / funds](#host-and-observation) | S02 coherent cut and last-success RAM cache implemented; positive operational acquisition demonstrated at offline component scope. |
 | L-W11.04 | A | independently safe operations during partial synchronization, guarded otherwise. | [Host / restrictions](#host-and-observation) | S03 preserves independently safe unlocked metadata and current financial guards; CEC funding prerequisites implemented, bounded offline checks PASS. |
 | L-W11.05 | C | asset amounts only initially; no fiat pricing. | [Amounts / assets](#amounts) | S01 exact scalar and S02 ordinary per-asset read; S04 asset facts implemented, bounded offline checks PASS; no fiat. |
-| L-W11.06 | A | remember per-installation Hide Amounts preference; exact financial reviews remain visible. | [Privacy](#privacy) | Installation-local remembered preference; exact consent stays visible; S11 (PLANNED). |
+| L-W11.06 | A | remember per-installation Hide Amounts preference; exact financial reviews remain visible. | [Privacy](#privacy) | S11 encrypted installation preference and native redaction; S12 setting/cold persistence, with S11 display evidence reused. |
 | L-W12.01 | Prior protocol fact; no new vote | native CEC precision zero; one CEC equals one atomic unit. | [Amounts](#amounts) | Precision-zero CEC boundary implemented in S01. |
 | L-W12.02 | B | full grouped numbers by default, no compact abbreviations. | [Amounts](#amounts) | Full-digit grouped formatter implemented in S01. |
 | L-W12.03 | A | preserve exact meaningful decimal digits, omit unnecessary trailing zeros for assets allowing fractions. | [Amounts / assets](#amounts) | Exact conversion/registry selection implemented in S01; S04 authenticated asset collector implemented, bounded offline checks PASS. |
 | L-W12.04 | A | full numeric amount entry and strict parsing; no K/M/B/T shorthand initially. | [Amounts](#amounts) | Strict full-numeric parser implemented in S01. |
-| L-W12.05 | A | monetary arithmetic in local native backend, exact monetary strings at frontend boundary. | [Amounts / host](#amounts) | S01 exact scalar; S03 exact restricted quanta/atoms/carry strings implemented, bounded offline checks PASS; remaining S12 adapters PLANNED. |
+| L-W12.05 | A | monetary arithmetic in local native backend, exact monetary strings at frontend boundary. | [Amounts / host](#amounts) | S01 exact scalar; S03 exact restricted quanta/atoms/carry strings implemented, bounded offline checks PASS; S12 executes signed request amount parsing; other adapters retain their individual evidence. |
 | L-W12.06 | A | copy ungrouped exact amount by default, explicit amount-with-asset alternative. | [Amounts](#amounts) | Both exact copy forms implemented in S01; original accessibility/export scope remains open. |
 | L-W13.01 | A | CEC, actually held assets and user-followed assets, not every admitted asset. | [Assets / personal records](#assets) | S04 held/followed union and protected installation-local follow preference implemented; bounded offline checks PASS. |
 | L-W13.02 | B | familiar names ordinarily, identity detail emphasized on unfamiliar/conflicting assets and always inspectable. | [Assets](#assets) | S04 full-ID identity and truthful unavailable friendly metadata implemented; bounded offline checks PASS. |
 | L-W13.03 | A | authenticated asset information; no arbitrary enrichment initially. | [Assets](#assets) | S04 verified-registry fact projection with unavailable friendly metadata implemented; bounded offline checks PASS. |
-| L-W13.04 | A | asset balance, activity, supported actions first. | [Assets / host](#assets) | S04 balance/detail, separately acquired bounded activity and advisory hooks implemented; earlier bounded checks retained; corrected issuer-review confirmation PASS at bounded offline scope; S12 composition PLANNED. |
+| L-W13.04 | A | asset balance, activity, supported actions first. | [Assets / host](#assets) | S04 balance/detail, separately acquired bounded activity and advisory hooks implemented; earlier bounded checks retained; corrected issuer-review confirmation PASS at bounded offline scope; S12 reuses these authenticated cuts; its receiver fixture does not collect assets. |
 | L-W13.05 | A | guided CEC fee shortfall handling within Send, without automatic conversion or cross-account funding. | [Restrictions / assets](#restrictions) | S03 exact CEC funding advice implemented, bounded offline checks PASS; S04 same-cut wrapper and explicit no-intent prerequisite implemented, bounded offline checks PASS; complete Send remains PLANNED. |
 | L-W13.06 | A | restricted issuer management with existing protocol powers and authenticated issuer authority. | [Assets](#assets) | S04 exact-request protected issuer advice implemented for existing review; corrected positive/publication confirmation PASS in case-02. |
 | L-W14.01 | A | receiving details first; optional exact payment request. | [Receiving / requests](#receiving) | S07 receiving and S08 exact signed request APIs implemented; owning checks are recorded in their support reports. |
 | L-W14.02 | A | one reusable receiving identity per account/network with authenticated receiving-policy updates. | [Receiving / trust](#receiving) | S06 authenticated exact-destination maintenance implemented; S07 original receiving projection and protected owning/cold checks PASS at retained offline scope. |
 | L-W14.03 | A | fixed-amount requests usable by any payer, optional payer-specific restriction; requires explicit backend extension from payer-bound model. | [Requests](#requests) | S08 explicit signed modes, protected runtime/durability and unapproved native intake implemented. |
 | L-W14.04 | A | tracked fulfillment and same-payer duplicate protection, no network-wide single-payment guarantee. | [Requests](#requests) | S09: durable same-payer originals; R2 genuine native receiver association/import/cold evidence passed at bounded offline scope. Internal read-only evidence; no receiver GUI/Paid writer (W14.04 product scope remains PARTIAL). |
-| L-W14.05 | A | compact authenticated QR/share references; complete-package alternatives; verify resolver data independently. | [Sharing](#sharing) | S07 complete signed public packages implemented; compact references/resolution and deliberate intake UI remain S10 (PLANNED). |
-| L-W14.06 | A | optional explicitly scoped locked-screen receiving details, off by default, without exposing wallet secrets. | [Privacy](#privacy) | Off-by-default scoped public locked projection without credentials; S11 (PLANNED). |
+| L-W14.05 | A | compact authenticated QR/share references; complete-package alternatives; verify resolver data independently. | [Sharing](#sharing) | S07 complete signed public packages implemented; S10 compact supplied resolution and protected unapproved draft; S12 invokes them. Camera/resolver UI remains deferred. |
+| L-W14.06 | A | optional explicitly scoped locked-screen receiving details, off by default, without exposing wallet secrets. | [Privacy](#privacy) | S11 off-by-default public RAM projection; S12 actual Lock/cold integration, services NotChecked. |
 | L-W15.01 | A | explicit save; one-off payments do not auto-add contacts. | [Personal records](#personal-records) | S05 explicit protected save and non-authoritative native actions implemented; bounded checks recorded in S05 report. |
 | L-W15.02 | A | user accepts exact first-use recipient identity, independent comparison optional. | [Recipient trust](#recipient-trust) | S06 exact native signed-recipient review and protected acceptance implemented; scoped checks in S06 report. |
 | L-W15.03 | A | authenticated routine maintenance automatically; changed identity/destination requires explicit acceptance; independent comparison optional. | [Recipient trust](#recipient-trust) | S06 owning path limits routine maintenance to accepted destinations; changes require exact native acceptance. |
@@ -1044,7 +1044,7 @@ read/public package path with genuine protected original/cold-reopen evidence at
 bounded retained offline scope. S08 implements explicit signed request modes,
 protected owner persistence and native unapproved intake. Its actual owning/cold
 result is recorded in the [S08 report](https://github.com/echo28303/cec-support/blob/codex/w11-w15/reports/CEC-W11-W15/S08/SUMMARY.md).
-S09 implements payer duplicate protection; its R2 report supplies bounded offline receiver association evidence. S10 implements compact references and protected unapproved intake. S11–S12 remain **PLANNED / NOT_RUN** and require their own selected packets.
+S09 implements payer duplicate protection; its R2 report supplies bounded offline receiver association evidence. S10 implements compact references and protected unapproved intake. S11 implements encrypted local privacy and qualified public Lock display. S12 integrates the supported ordinary host path; financial scopes remain reused and GUI remains deferred.
 
 | Slice | Required predecessors | Outcome |
 | --- | --- | --- |
@@ -1059,7 +1059,7 @@ S09 implements payer duplicate protection; its R2 report supplies bounded offlin
 | S09 | S02, S08 | Payer exact-original safeguards; R2 internal receiver association/import/cold evidence at bounded offline scope |
 | S10 | S06, S07, S08 | Compact authenticated references, bounded supplied resolution and protected unapproved draft intake |
 | S11 | S01, S02, S05, S07 | Installation display privacy |
-| S12 | S01–S11 | Normal native host composition and honest handoff |
+| S12 | S01–S11 | Bounded executed normal host, independent cold child and precise 30-decision foundation handoff |
 
 S09's historical stop before S10 remains in its reports. S10 stops before S11. Retained receiving evidence supplies no new service
 protection or financial authority. Missing normal-build capability blocks dependent paths;
@@ -1237,3 +1237,51 @@ private authority exception or new financial route was added. Exact evidence and
 fixture provenance are in the separate
 [S11 report](https://github.com/echo28303/cec-support/blob/codex/w11-w15/reports/CEC-W11-W15/S11/SUMMARY.md).
 S12 is not started by this implementation.
+
+## S12 integrated ordinary Linux host
+
+`examples/native_backend_handoff.rs --s12 <selected-private-fixture>` invokes
+`tests/support/native_foundation_host.rs` through normal public dependencies.
+The remaining example functions are **CONSTRUCTION_ONLY**, including hardware,
+FENCE, operational financial runtime and whole-wallet recovery composition.
+The S12 report owns the exact normal standalone build and executed binary pins.
+
+The genuine selected Derived receiver supplies authenticated original identity,
+public keys and signed policy. One host saves/searches favorite contact metadata,
+independently previews and accepts an exact signed recipient, inspects a signed
+AnyPayer request, resolves a supplied compact reference, and saves an explicitly
+unapproved request draft. A distinct replacement request and later memo edit
+survive exact original replay without rollback. Native selected-account/context,
+A→B→A, wrong-root and post-Lock publication checks retain their real boundaries.
+No renderer DTO constructs trust, readiness or a payment.
+
+Local contact custody now accepts a completed original enrollment as well as the
+pre-enrollment initialized index. It still rejects unfinished enrollment, missing
+backend and every restore operation, and retains credential, request association,
+context/original, key/root, complete encrypted index, lease and CURRENT checks.
+It issues no selected operational owner. Close that exclusive contact-index
+capability before independently acquiring the receiving observation; reopen local
+trust only when the host needs it again.
+
+The independently generated remote public test signer uses the genuine receiver's
+public KEM/destination fields for an unserved signed offer. This exercises public
+proposal verification and exact acceptance; it proves no second protected owner,
+request-creation actor or deliverability. The selected protected receiver remains
+**AwaitingProtection**, services **NotChecked**. No chain, provider, new header,
+monetary proof or payment runs in S12. S02/S03/S04 and S09 financial evidence is
+**REUSED_RECORDED_SCOPE**, never a new balance/asset cut or Paid writer.
+
+Hide Amounts and locked-public consent persist in the original encrypted selector.
+S12 exercises settings and exact request inspection; native passive redaction and
+financial review evidence remain reused S11/S01. After actual Lock all freshly
+publishable private capabilities refuse. Only the opted-in RAM public snapshot
+survives teardown, labelled LastCapturedWhileUnlocked/NotChecked. The parent
+closes every owner and lease before a distinct child reauthenticates, checks the
+same identity, contact acceptance original, draft revision/request association and
+local preferences. Cold starts with no public snapshot or live approval.
+
+[The S12 support report](https://github.com/echo28303/cec-support/blob/codex/w11-w15/reports/CEC-W11-W15/S12/SUMMARY.md)
+maps all thirty decisions to actual execution, predecessor reuse and limitations.
+The outcome is bounded native foundation handoff. GUI, external resolver/camera,
+OS Lock integration, issuer execution, live readiness, whole-wallet recovery and
+public Paid/fulfillment writing remain deferred or unsupported as stated above.
