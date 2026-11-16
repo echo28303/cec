@@ -2500,7 +2500,8 @@ mod passkey_tests;
     test,
     target_os = "linux",
     feature = "wallet-accounts-candidate",
-    feature = "pndr-local-network-candidate"
+    feature = "pndr-local-network-candidate",
+    feature = "local-fault-tests"
 ))]
 #[path = "dpos_b04_native.rs"]
 mod dpos_b04_native;
@@ -2509,7 +2510,12 @@ mod dpos_b04_native;
     test,
     target_os = "linux",
     feature = "wallet-accounts-candidate",
-    feature = "pndr-local-network-candidate"
+    feature = "pndr-local-network-candidate",
+    feature = "local-fault-tests"
 ))]
 #[path = "dpos_b06_f1_native.rs"]
 mod dpos_b06_f1_native;
+
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+#[path = "pndr_duplicate_tests.rs"]
+mod duplicate_tests;

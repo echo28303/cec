@@ -443,7 +443,7 @@ unapproved exact payment leg. S06 first-use/changed-destination acceptance remai
 an explicit different action, followed by a separate normal financial review if
 later selected. Parsing, issuer signatures, expiry or a matching amount never
 mean Approved, Paid, sender identity, receiver fulfillment or universal one-time
-use. S09 owns payment association and duplicate tracking.
+use. W11–W15 S09 adds payer-local duplicate tracking as described in the maintained backend map; receiver association remains BLOCKED.
 
 Original creation, dispatch and signed output live in the existing encrypted
 workflow. A lost signer response is `SigningUnknown` and forbids another signature;
@@ -457,7 +457,7 @@ commands, signature bytes and payer-specific encrypted delivery unchanged.
 The [backend contract](W11-W15-BACKEND.md#requests) records source owners and
 qualification limits. The normal protected owner signing/IPC/native proposal and
 independent cold-reopen path passed at bounded local scope. No QR/resolver, GUI,
-automatic transport or payment is added. Stop before S09.
+automatic transport or payment is added. Its S08 stop boundary is historical. S09 adds incoming proposal import and original-command lookup through the same encrypted owner; no receiver Paid writer is implemented. Stop before S10.
 
 ### W11–W15 S07 receiving caller
 
@@ -502,7 +502,7 @@ validity, selection revocation and Lock preserve their separate results. This is
 bounded protected owning/offline evidence, not current provider or financial-profile
 qualification. FullWallet v3/receiver adjunct and W10 gaps remain unchanged. Initial
 S07 PARTIAL/BLOCKED history and its later closure remain preserved in its report.
-The separately authorized S08 request path is described above; stop before S09.
+The separately authorized S08 request path is described above. W11–W15 S09 adds durable v2/v3 payer originals and explicit query/reimport reconciliation after expiry; receiver request-to-output association remains a reviewed proposal with genuine native execution BLOCKED. See [backend requests](W11-W15-BACKEND.md#requests). Stop before S10.
 
 ### W11–W15 S03 restricted observations and CEC advice
 

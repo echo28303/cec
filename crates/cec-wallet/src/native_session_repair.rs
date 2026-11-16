@@ -209,7 +209,11 @@ impl NativeWallet {
 /// The retained-history service already holds its immutable public corpus in
 /// memory, so removing this fresh fixture's cache leaf does not remove source
 /// evidence or create a fake downloader response.
-#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+#[cfg(all(
+    test,
+    feature = "pndr-local-network-candidate",
+    feature = "local-fault-tests"
+))]
 pub(crate) fn verify_native_selected_public_repair(
     coordinator: &NativeWallet,
     session: &Session,

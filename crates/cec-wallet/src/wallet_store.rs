@@ -2849,7 +2849,8 @@ mod dpos_mixed_tests;
 #[cfg(all(
     test,
     feature = "wallet-accounts-candidate",
-    feature = "pndr-local-network-candidate"
+    feature = "pndr-local-network-candidate",
+    feature = "local-fault-tests"
 ))]
 #[path = "ordinary_balances_tests.rs"]
 mod ordinary_balances_tests;

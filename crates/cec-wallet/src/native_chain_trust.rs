@@ -334,7 +334,8 @@ pub(crate) fn requires_current(command: &crate::runtime_ipc::TypedRuntimeCommand
         #[cfg(feature = "pndr-send-candidate")]
         T::ContactPayment {
             operation:
-                crate::pndr_api::Command::Query { .. } | crate::pndr_api::Command::Activity { .. },
+                crate::pndr_api::Command::Query { .. } | crate::pndr_api::Command::Activity { .. }
+                | crate::pndr_api::Command::RequestOriginal { .. },
         } => false,
         #[cfg(feature = "pndr-send-candidate")]
         T::RecoveredOperationReview { .. } | T::ControlCancel { .. } | T::SnapshotCancel { .. } => {

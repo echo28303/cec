@@ -646,7 +646,11 @@ fn annotation_removal_binding(
 
 /// The fresh S02 integration shares its real selected account and services with
 /// this focused view check; no second fixture or monetary run is created.
-#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+#[cfg(all(
+    test,
+    feature = "pndr-local-network-candidate",
+    feature = "local-fault-tests"
+))]
 pub(crate) fn verify_native_selected_views(
     coordinator: &mut NativeWallet,
     session: &Session,

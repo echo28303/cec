@@ -6,7 +6,7 @@ use crate::{
     pndr_api::{self as api, *},
     pndr_send_contact::{CheckedReceivingPolicy, PinnedContactWorker},
     wallet_store::pndr_workflow_store::{
-        OwnerRecoveryPermit, RequestDisposition, WorkflowOperation, WorkflowRequest,
+        OwnerRecoveryPermit, RequestDisposition, WorkflowOperation, WorkflowPaymentRequest,
     },
     wallet_v2::{WalletV2, pndr_send::PndrBegin},
 };
@@ -475,22 +475,92 @@ impl ContactRuntime {
         amount: u64,
         memo: &str,
         now: u64,
-    ) -> Result<WorkflowRequest> {
+    ) -> Result<WorkflowPaymentRequest> {
         let request = wallet
             .store
-            .pndr_workflow_request(&id(request_id)?)?
+            .pndr_workflow_payment_request_from(&id(request_id)?, Some(policy.root()))?
             .ok_or(WalletError::UnknownOperation)?;
-        let signed = request.parsed()?;
-        self.verify_request(&signed, policy, now)?;
-        let b = signed.body();
+        match &request {
+            WorkflowPaymentRequest::Legacy(r) => self.verify_request(&r.parsed()?, policy, now)?,
+            WorkflowPaymentRequest::Fixed(r) => {
+                self.verify_fixed_request(&r.parsed()?, policy, now)?
+            }
+        }
+        let b = request.terms()?;
         if b.asset != asset
             || b.amount != amount
             || b.memo != memo.as_bytes()
-            || request.disposition == RequestDisposition::Dismissed
+            || request.disposition() == &RequestDisposition::Dismissed
         {
             return Err(WalletError::Request);
         }
         Ok(request)
+    }
+    pub(crate) fn verify_fixed_request(
+        &self,
+        request: &cec_crypto::pndr_contacts::SignedFixedRequest,
+        policy: &CheckedReceivingPolicy,
+        now: u64,
+    ) -> Result<()> {
+        request
+            .verify_for(
+                ContactPublicKey::parse(policy.root()).map_err(|_| WalletError::Request)?,
+                &self.context,
+                ContactPublicKey::parse(self.own_root).map_err(|_| WalletError::Request)?,
+                now,
+            )
+            .map_err(|_| WalletError::Request)?;
+        let b = request.body();
+        if b.receiving_bundle_id != policy.bundle_id()
+            || b.receiving_bundle_generation != policy.generation()
+            || b.receiving_policy_commitment != policy.policy_commitment()
+            || b.destination != policy.destination()
+            || b.expires_at > policy.valid_until()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(())
+    }
+    pub(crate) fn import_fixed_request(
+        &self,
+        wallet: &mut WalletV2,
+        signed: &[u8],
+        now: u64,
+    ) -> Result<(Id, Option<[u8; 16]>)> {
+        use cec_crypto::pndr_contacts::SignedFixedRequest;
+        let request = SignedFixedRequest::parse(signed).map_err(|_| WalletError::Request)?;
+        let b = request.body();
+        // Retained lookup is allowed after expiry; authenticity/context/payer
+        // remain mandatory. Issuance is the signed valid boundary, not a clock renewal.
+        request
+            .verify_for(
+                b.requester,
+                &self.context,
+                ContactPublicKey::parse(self.own_root).map_err(|_| WalletError::Request)?,
+                b.issued_at,
+            )
+            .map_err(|_| WalletError::Request)?;
+        if let Some(old) = wallet.store.pndr_workflow_payment_request_from(
+            &b.request_id,
+            Some(b.requester.contact_exchange_bytes()),
+        )? {
+            match &old {
+                WorkflowPaymentRequest::Fixed(r)
+                    if r.parsed()?
+                        .check_duplicate(&request)
+                        .map_err(|_| WalletError::Request)? =>
+                {
+                    ()
+                }
+                _ => return Err(WalletError::Request),
+            }
+            let original = wallet.store.pndr_workflow_payment_original(&old)?;
+            return Ok((b.request_id, original.map(|o| o.command)));
+        }
+        let policy = self.selected(wallet, b.requester.contact_exchange_bytes(), 1, now)?;
+        self.verify_fixed_request(&request, &policy, now)?;
+        wallet.store.pndr_workflow_receive_fixed_request(&request)?;
+        Ok((b.request_id, None))
     }
     pub(crate) fn verify_request(
         &self,
@@ -599,7 +669,7 @@ impl ContactRuntime {
             if let Some(request_id) = &request_id {
                 let request =
                     self.check_request(wallet, request_id, policy, asset, leg.amount, memo, now)?;
-                until = until.min(request.parsed()?.body().expires_at);
+                until = until.min(request.terms()?.expires_at);
             }
             quoted.push(QuoteLeg {
                 payment: leg.clone(),
@@ -744,14 +814,14 @@ impl ContactRuntime {
             &quote.memo,
             now,
         )?;
-        if request.disposition
-            != (RequestDisposition::Approved {
+        if request.disposition()
+            != &(RequestDisposition::Approved {
                 command: operation.command,
             })
         {
             return Err(WalletError::RecoveryGuarded);
         }
-        Ok(request.parsed()?.body().expires_at)
+        Ok(request.terms()?.expires_at)
     }
     pub(crate) fn confirm(
         &self,
@@ -778,6 +848,30 @@ impl ContactRuntime {
                 return Err(WalletError::Request);
             }
             return Ok((old, false));
+        }
+        // Resolve a previous financial obligation before checking a fresh fee,
+        // policy or expiry. A new click/command cannot replace that original.
+        if let Some(request_id) = &quote.request_id {
+            let root = quote
+                .legs
+                .first()
+                .filter(|_| quote.legs.len() == 1)
+                .ok_or(WalletError::Request)?
+                .payment
+                .root_hex
+                .as_str();
+            if let Some(request) = wallet
+                .store
+                .pndr_workflow_payment_request_from(&id(request_id)?, Some(id(root)?))?
+            {
+                if wallet
+                    .store
+                    .pndr_workflow_payment_original(&request)?
+                    .is_some()
+                {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+            }
         }
         self.revalidate(wallet, view, quote, now)?;
         let mut hash = Sha256::new();

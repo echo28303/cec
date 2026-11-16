@@ -103,6 +103,15 @@ pub enum Command {
         memo: String,
         valid_until: u64,
     },
+    /// Retain an authenticated incoming proposal, or query its same original.
+    /// Reimport never approves, reserves or signs. Exact old imports survive expiry.
+    ImportFixedRequest {
+        signed_request_b64: String,
+    },
+    /// Query the immutable payer financial original; expiry does not erase it.
+    RequestOriginal {
+        request_id: String,
+    },
     InspectFixedRequest {
         request_id: String,
     },
@@ -281,6 +290,15 @@ impl Command {
                     && memo.len() <= 256
                     && *valid_until > 0
             }
+            Self::ImportFixedRequest { signed_request_b64 } => cec_api::decode(
+                signed_request_b64,
+                cec_crypto::pndr_contacts::FIXED_REQUEST_LEN,
+            )
+            .ok()
+            .filter(|raw| cec_api::encode(raw) == *signed_request_b64)
+            .and_then(|raw| cec_crypto::pndr_contacts::SignedFixedRequest::parse(&raw).ok())
+            .is_some(),
+            Self::RequestOriginal { request_id } => hex_id(request_id, 64),
             Self::CreateFixedRequest {
                 command_id,
                 payer_rule,
@@ -1283,6 +1301,10 @@ pub enum Response {
     Request {
         request: RequestView,
     },
+    RequestOriginal {
+        request_id: String,
+        original_command_id: Option<String>,
+    },
     FixedRequest {
         request: FixedRequestView,
     },
@@ -1512,6 +1534,22 @@ impl Response {
                     },
                     Command::Discover { limit },
                 ) => u32::from(*new_requests) + u32::from(*new_payments) <= u32::from(*limit),
+                (
+                    Self::RequestOriginal { request_id, .. },
+                    Command::RequestOriginal {
+                        request_id: expected,
+                    },
+                ) => request_id == expected,
+                (
+                    Self::RequestOriginal { request_id, .. },
+                    Command::ImportFixedRequest { signed_request_b64 },
+                ) => cec_api::decode(
+                    signed_request_b64,
+                    cec_crypto::pndr_contacts::FIXED_REQUEST_LEN,
+                )
+                .ok()
+                .and_then(|raw| cec_crypto::pndr_contacts::SignedFixedRequest::parse(&raw).ok())
+                .is_some_and(|s| *request_id == hex::encode(s.body().request_id)),
                 (Self::Dismissed, Command::DismissRequest { .. }) => true,
                 _ => false,
             }
@@ -1555,6 +1593,13 @@ impl Response {
                     && next_after
                         .as_ref()
                         .is_none_or(|id| activity_cursor(id).is_some())
+            }
+            Self::RequestOriginal {
+                request_id,
+                original_command_id,
+            } => {
+                hex_id(request_id, 64)
+                    && original_command_id.as_ref().is_none_or(|id| hex_id(id, 32))
             }
             Self::FixedRequest { request } => request.valid(),
             Self::FixedRequestExport {
@@ -2077,6 +2122,15 @@ enum CommandWire {
         memo: String,
         valid_until: u64,
     },
+    /// Retain an authenticated incoming proposal, or query its same original.
+    /// Reimport never approves, reserves or signs. Exact old imports survive expiry.
+    ImportFixedRequest {
+        signed_request_b64: String,
+    },
+    /// Query the immutable payer financial original; expiry does not erase it.
+    RequestOriginal {
+        request_id: String,
+    },
     InspectFixedRequest {
         request_id: String,
     },
@@ -2212,6 +2266,10 @@ impl<'de> Deserialize<'de> for Command {
                 memo,
                 valid_until,
             },
+            CommandWire::ImportFixedRequest { signed_request_b64 } => {
+                Self::ImportFixedRequest { signed_request_b64 }
+            }
+            CommandWire::RequestOriginal { request_id } => Self::RequestOriginal { request_id },
             CommandWire::InspectFixedRequest { request_id } => {
                 Self::InspectFixedRequest { request_id }
             }

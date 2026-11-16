@@ -72,7 +72,7 @@ pub use exchange::{
 };
 #[path = "native_session_repair.rs"]
 mod repair;
-#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+#[cfg(all(test, feature = "pndr-local-network-candidate", feature = "local-fault-tests"))]
 pub(crate) use repair::verify_native_selected_public_repair;
 #[path = "native_secret_output.rs"]
 mod secret_output;
@@ -119,7 +119,7 @@ pub(crate) use personal_records::{
     record_view as personal_record_view, view as restored_personal_view,
 };
 use views::NativeViews;
-#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+#[cfg(all(test, feature = "pndr-local-network-candidate", feature = "local-fault-tests"))]
 pub(crate) use views::verify_native_selected_views;
 pub use views::{AccountViewAction, AnnotationHandle, ObserverHandle, ObserverSummary};
 

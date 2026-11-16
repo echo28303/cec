@@ -6,7 +6,7 @@ S00 establishes this implementation map and a normal Rust host preflight. The
 foundation target is a trusted native host, bounded private projections and the
 existing sole financial engine. **Thirty mapped records are not thirty delivered
 features. S01 supplies exact amounts; S02 adds the bounded ordinary-owner read
-path below. S03 adds restricted observations and CEC funding advice; its bounded offline owning/transport/native-attachment checks passed. S04 implements assets/detail, local follows and bounded activity; bounded offline checks passed, including corrected issuer-review publication in case-02. S05 adds protected contact organization, native private search and same-wallet manual sync. S06 adds exact native recipient acceptance, signed maintenance and protected cold-reopen evidence; S07 adds the original receiving read and full public-package verifier, with genuine protected owning/cold evidence at read-only retained scope; S08 implements explicit signed AnyPayer/restricted requests with genuine protected owner signing/cold reopen and normal native proposal intake PASS at bounded local scope; S09–S12 remain unimplemented.**
+path below. S03 adds restricted observations and CEC funding advice; its bounded offline owning/transport/native-attachment checks passed. S04 implements assets/detail, local follows and bounded activity; bounded offline checks passed, including corrected issuer-review publication in case-02. S05 adds protected contact organization, native private search and same-wallet manual sync. S06 adds exact native recipient acceptance, signed maintenance and protected cold-reopen evidence; S07 adds the original receiving read and full public-package verifier, with genuine protected owning/cold evidence at read-only retained scope; S08 implements explicit signed AnyPayer/restricted requests with genuine protected owner signing/cold reopen and normal native proposal intake PASS at bounded local scope; S09 adds payer-local durable duplicate protection; receiver correlation remains BLOCKED. S10–S12 remain unimplemented.**
 
 | Identity | Selected value |
 | --- | --- |
@@ -79,7 +79,7 @@ Recorded choice labels and scopes are unchanged.
 | L-W14.01 | A | receiving details first; optional exact payment request. | [Receiving / requests](#receiving) | S07 receiving and S08 exact signed request APIs implemented; owning checks are recorded in their support reports. |
 | L-W14.02 | A | one reusable receiving identity per account/network with authenticated receiving-policy updates. | [Receiving / trust](#receiving) | S06 authenticated exact-destination maintenance implemented; S07 original receiving projection and protected owning/cold checks PASS at retained offline scope. |
 | L-W14.03 | A | fixed-amount requests usable by any payer, optional payer-specific restriction; requires explicit backend extension from payer-bound model. | [Requests](#requests) | S08 explicit signed modes, protected runtime/durability and unapproved native intake implemented. |
-| L-W14.04 | A | tracked fulfillment and same-payer duplicate protection, no network-wide single-payment guarantee. | [Requests](#requests) | Reviewed receiver association plus durable exact-original same-payer handling; S09 (PLANNED). |
+| L-W14.04 | A | tracked fulfillment and same-payer duplicate protection, no network-wide single-payment guarantee. | [Requests](#requests) | S09: durable exact-original same-payer handling; receiver construction reviewed as proposal only, genuine receiver evidence BLOCKED (W14.04 PARTIAL). |
 | L-W14.05 | A | compact authenticated QR/share references; complete-package alternatives; verify resolver data independently. | [Sharing](#sharing) | S07 complete signed public packages implemented; compact references/resolution and deliberate intake UI remain S10 (PLANNED). |
 | L-W14.06 | A | optional explicitly scoped locked-screen receiving details, off by default, without exposing wallet secrets. | [Privacy](#privacy) | Off-by-default scoped public locked projection without credentials; S11 (PLANNED). |
 | L-W15.01 | A | explicit save; one-off payments do not auto-add contacts. | [Personal records](#personal-records) | S05 explicit protected save and non-authoritative native actions implemented; bounded checks recorded in S05 report. |
@@ -826,22 +826,102 @@ normal consumer. No financial proof, reservation, payment or activation ran. Ear
 refusals, expired intents and a lost-reply original remain retained; that original
 was genuinely queried as unsigned Pending without another signature. The [S08
 report](https://github.com/echo28303/cec-support/blob/codex/w11-w15/reports/CEC-W11-W15/S08/SUMMARY.md)
-records exact scope, failed attempts and pins. Stop before S09.
+records exact scope, failed attempts and pins. Its stop-before-S09 boundary is historical; the selected S09 scope follows below.
 
 Current local Approved→Paid follows the associated original command's
 `FinancialState::VerifiedFinal`; it is not receiver fulfillment by arbitrary payers.
-S09 must preserve same-payer duplicate handling through the sole writer/journal,
-exact request, payer authority and original command. Restart, expiry, lost replies
-or missing ACK retain/reconcile that original; no network-wide once-only promise.
+S09 uses the same encrypted request/ID index, retained observations and atomic
+Approved→original-operation→native-command batch for historical v2 and portable
+v3. The common checked terms view verifies each original signature in its own
+version/domain; its in-memory v2 terms projection is never persisted or signed.
+No request/financial ledger, migration or new journal is added. Canonical content,
+including issuer/full context/request ID, is independent of randomized signatures;
+changed bodies and cross-version reuse of the same identity refuse. Exact first
+signed bytes remain retained. Issuer-qualified operation reads preserve previously
+resolvable originals when unrelated issuers happen to use the same request ID;
+ID-only queries refuse ambiguity.
 
-**S09 design dependency:** `pndr_contact_runtime::payment_memo` retains quote memo
-bytes; current NAM output payloads carry no request reference. A reviewed genuine
-pre-payment association must bind the request to the actual finalized output and
-receiver import, preventing reassignment of an unrelated receipt. Equal asset/amount,
-a signed sidecar, encryption or a payer assertion alone cannot establish Paid.
-Keep uncorrelated fulfillment Unknown. New consensus/proof/identity construction
-needs separately selected scope/review; S00 adds none. This gate does not prevent
-independent slices or excuse missing payer-local safeguards.
+`Command::ImportFixedRequest` retains a proposal only after the real payer root,
+full context and current accepted receiving policy verify. This performs no
+recipient acceptance, financial approval, input reservation or proof. Ordinary
+Quote→Confirm still owns exact fee/policy/current-consent checks. Approval is
+committed before begin-send/reservation/proof and binds the selected encrypted
+financial owner. Independent payer wallets have independent originals. Restricted
+requests must authenticate the selected payer, including on retained lookup.
+
+`Command::RequestOriginal` returns the retained original command ID (or no
+approved original for an existing unapproved request). It is a private observation,
+not payment permission or finality. Use ordinary Query on that exact command to
+obtain its actual financial state. Exact v3 reimport also returns that association
+after request expiry. A changed command/fee cannot replace an approved obligation:
+confirmation resolves the existing link before current expiry checks and refuses
+with RecoveryGuarded. Exact original-command retries retain the existing quote;
+UNKNOWN/lost ACK/restart never erase the association, release locks or reissue.
+Missing/corrupt retained state refuses. Contact metadata removal cannot remove
+this financial link. This is bounded to the supported owner/writer lineage, with
+no network-wide or independent-wallet single-payment guarantee.
+
+The [focused protected owner test](../../crates/cec-wallet/src/pndr_duplicate_tests.rs)
+passed with normal features and no local-fault-tests: two fresh unfunded protected
+owners at authenticated height zero, genuine contact/request signatures and pinned
+verification worker, exact native acceptance/new request import, atomic workflow
+approval, conflict/refusal and independent cold-process checks. Both received and
+created v3 originals pass native workflow audit; an unrelated issuer's colliding
+v2 ID cannot invalidate the approved original. Financial intents/outboxes remain
+zero. This establishes pre-effect owner durability, not full runtime financial
+approval, monetary finality or delivery. The [S09 support report](https://github.com/echo28303/cec-support/blob/codex/w11-w15/reports/CEC-W11-W15/S09/SUMMARY.md)
+records actual pins, scoped evidence and deferred receiver work.
+
+**Receiver construction decision: REVIEWED_PROPOSAL only; BLOCKED for Paid.**
+`payment_memo` and the current NAM payload carry no authenticated request reference.
+The reviewed compatible direction uses existing `Opening {asset,amount,owner,rho}`
+and unchanged monetary commitment/circuit. Define the byte transcript:
+
+```text
+D = existing v2/v3 body.content_id() = SHA256(exact canonical unsigned body)
+T = "CEC-W11-W15-S09-RHO\x01" || request_format_u8 || D[32]
+    || NAM_Context.identity()[32] || output_index_le16 || asset[32]
+    || amount_le64 || owner_canonical_le32 || fresh_secret_salt[32]
+rho = first canonical FieldBytes::new(SHA256(T || counter_le32))
+      accepted for counter in 0..1023; otherwise fail closed
+```
+
+Independent source review found this compatible in principle: rho is already a
+private witness constrained by the exact output commitment, with no distribution
+constraint in the circuit. Rejection sampling avoids modulo/masking bias under
+normal hash assumptions; fresh OS-CSPRNG 256-bit salt prevents dictionary links
+and deterministic note reuse. Binding has roughly 127-bit generic collision
+security at the field size, also limited by existing hashes/commitments. This
+makes no 256-bit binding claim. Normal positive amount/owner/opening/commitment
+validation remains mandatory. Final transaction identity cannot enter rho because
+it depends on the output commitments; verify final transaction/index/append
+position afterward at the existing genuine monetary import boundary.
+
+A future explicitly versioned private association would retain format/digest/salt
+with the exact preproof original/outbox and recovery records. The receiver must
+independently authenticate and retain the complete original signed request,
+recompute against its actually imported opening and actual output index, and
+atomically retain fulfillment plus a reverse commitment/nullifier association.
+Deduplication must cover copied openings in different candidates as well as
+repeated transaction/index/provider deliveries. The 2048-byte frame has 886 bytes
+raw plaintext capacity; a digest/salt extension fits, a full 717-byte signed v3
+request alongside the existing opening does not. Recover the original request
+through authenticated private retained history; keys/openings alone cannot
+reconstruct salt or request. Missing association preserves holdings with
+correlation Unknown. Re-encryption must preserve association bytes independently
+of mutable grants or transport purpose.
+
+This proposal is **not implemented or execution-proven**. The existing planner
+still uses fresh random `Opening::new`, private payload has no association, and
+no receiver Paid/CorrelatedFinal writer or receipt-matching fallback is added.
+The required native request-bound proof/payment/inclusion/import and
+cross-request reassignment experiment need separately authorized fresh execution;
+S08's historical allowance does not apply. S09 therefore closes only its payer
+scope and records receiver S09-A04..A06 PARTIAL/BLOCKED/NOT_RUN. Equal asset/amount,
+signed/HPKE notices, public transaction IDs and matching receipts remain
+Uncorrelated/Unknown. Correlation would establish neither sender contact identity,
+creation-before-expiry, delivery/protection/availability nor global uniqueness.
+Partial/overpayment/withdrawal and expiry product policy remain unselected.
 
 ### Sharing
 
@@ -919,7 +999,7 @@ read/public package path with genuine protected original/cold-reopen evidence at
 bounded retained offline scope. S08 implements explicit signed request modes,
 protected owner persistence and native unapproved intake. Its actual owning/cold
 result is recorded in the [S08 report](https://github.com/echo28303/cec-support/blob/codex/w11-w15/reports/CEC-W11-W15/S08/SUMMARY.md).
-S09–S12 remain **PLANNED / NOT_RUN** and require their own selected packets.
+S09 implements payer duplicate protection with receiver association BLOCKED; S10–S12 remain **PLANNED / NOT_RUN** and require their own selected packets.
 
 | Slice | Required predecessors | Outcome |
 | --- | --- | --- |
@@ -931,12 +1011,12 @@ S09–S12 remain **PLANNED / NOT_RUN** and require their own selected packets.
 | S06 | S05 | Implemented exact protected native acceptance and signed same-destination maintenance; bounded offline evidence |
 | S07 | S00, S04, S06 | Original receiving/native API and full package verifier; protected original/cold checks PASS at retained offline scope |
 | S08 | S01, S06, S07 | Implemented explicit AnyPayer/restricted signed requests, exact export and unapproved native intake |
-| S09 | S02, S08 | Fulfillment association and same-payer safeguards |
+| S09 | S02, S08 | Payer exact-original safeguards; receiver construction proposal only, association BLOCKED |
 | S10 | S06, S07, S08 | Compact authenticated sharing/intake |
 | S11 | S01, S02, S05, S07 | Installation display privacy |
 | S12 | S01–S11 | Normal native host composition and honest handoff |
 
-S08 stops before S09. Retained receiving evidence supplies no new service
+S09 stops before S10. Retained receiving evidence supplies no new service
 protection or financial authority. Missing normal-build capability blocks dependent paths;
 unresolved current context, ownership, trust, monetary/privacy/signing/recovery
 guarantees stop the affected consequential action. Continue independent authorized

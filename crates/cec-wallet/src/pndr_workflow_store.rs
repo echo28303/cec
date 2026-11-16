@@ -8,6 +8,9 @@ use cec_crypto::pndr_contacts::{PaymentRequestBody, RequestContext, SignedPaymen
 #[path = "pndr_fixed_request_store.rs"]
 mod fixed_requests;
 pub(crate) use fixed_requests::WorkflowFixedRequest;
+#[path = "pndr_payment_request.rs"]
+mod payment_request;
+pub(crate) use payment_request::WorkflowPaymentRequest;
 
 const CONTACT: &[u8] = b"s25-contact/";
 const CONTACT_ACCEPTANCE: &[u8] = b"s06-contact-acceptance/";
@@ -1556,8 +1559,9 @@ fn request_identity(request: &SignedPaymentRequest) -> Id {
     hash.finalize().into()
 }
 fn request_matches_quote(request: &WorkflowRequest, quote: &Quote) -> Result<()> {
-    let request = request.parsed()?;
-    let b = request.body();
+    WorkflowPaymentRequest::Legacy(request.clone()).matches_quote(quote)
+}
+fn request_terms_match_quote(b: &cec_crypto::pndr_contacts::FixedRequestBody, quote: &Quote) -> Result<()> {
     let leg = quote
         .legs
         .first()
@@ -1857,7 +1861,7 @@ impl WalletStore {
             self.check_workflow_retained(&selected)?;
             if value.delivery().request_id.is_some() {
                 let request = self.workflow_request_for_quote(value.payment_quote()?)?;
-                if request.disposition != (RequestDisposition::Approved { command: *command }) {
+                if request.disposition() != &(RequestDisposition::Approved { command: *command }) {
                     return Err(WalletError::Artifact);
                 }
             }
@@ -4885,15 +4889,11 @@ impl WalletStore {
         let mut batch = self.batch();
         if quote.request_id.is_some() {
             let mut request = self.workflow_request_for_quote(quote)?;
-            if request.disposition != RequestDisposition::Pending {
-                return Err(WalletError::Request);
+            if request.disposition() != &RequestDisposition::Pending {
+                return Err(WalletError::RecoveryGuarded);
             }
-            request.disposition = RequestDisposition::Approved { command };
-            put(
-                &mut batch,
-                current_key(REQUEST, &request.identity)?,
-                &request,
-            )?;
+            request.approve(command);
+            request.put(&mut batch)?;
         }
         put(&mut batch, command_key(OPERATION, &command)?, &value)?;
         put(&mut batch, current_key(NATIVE, &native_command)?, &command)?;
@@ -5074,36 +5074,27 @@ impl WalletStore {
         }
         Ok(Some(value))
     }
-    fn workflow_request_for_quote(&mut self, quote: &Quote) -> Result<WorkflowRequest> {
+    fn workflow_request_for_quote(&mut self, quote: &Quote) -> Result<WorkflowPaymentRequest> {
         let id: Id = hex::decode(quote.request_id.as_ref().ok_or(WalletError::Request)?)
             .map_err(|_| WalletError::Request)?
-            .try_into()
-            .map_err(|_| WalletError::Request)?;
-        let index = self
-            .workflow_request_index(&id)?
-            .ok_or(WalletError::Request)?;
+            .try_into().map_err(|_| WalletError::Request)?;
+        let index = self.workflow_request_index(&id)?.ok_or(WalletError::Request)?;
+        let root = quote.legs.first().filter(|_| quote.legs.len() == 1)
+            .ok_or(WalletError::Request)?.payment.root_hex.as_str();
         let mut found = None;
         for identity in index.identities {
-            let value = self
-                .workflow_request_identity(&identity)?
-                .ok_or(WalletError::Artifact)?;
-            let parsed = value.parsed()?;
-            if parsed.body().request_id != id {
-                return Err(WalletError::Artifact);
-            }
-            if quote.legs.len() == 1
-                && hex::encode(parsed.body().requester.contact_exchange_bytes())
-                    == quote.legs[0].payment.root_hex
-            {
-                if found.is_some() {
-                    return Err(WalletError::Request);
-                }
-                request_matches_quote(&value, quote)?;
-                found = Some(value);
+            let request = self.payment_request_identity(&identity)?;
+            let terms = request.terms()?;
+            if terms.request_id != id { return Err(WalletError::Artifact); }
+            if hex::encode(terms.requester.contact_exchange_bytes()) == root {
+                if found.is_some() { return Err(WalletError::Request); }
+                request.matches_quote(quote)?;
+                found = Some(request);
             }
         }
         found.ok_or(WalletError::Request)
     }
+
     fn workflow_plan_request(
         &mut self,
         request: &SignedPaymentRequest,
