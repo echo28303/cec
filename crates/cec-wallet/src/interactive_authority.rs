@@ -613,6 +613,60 @@ impl InteractiveAuthority {
             self.personal_import_digest(binding),
         )
     }
+    fn recipient_acceptance_digest(&self, binding: &[u8; 32]) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"CEC-W11-W15-EXACT-RECIPIENT-v1\0");
+        h.update(self.scope);
+        h.update(binding);
+        h.finalize().into()
+    }
+    pub(crate) fn preview_recipient_acceptance(
+        &self,
+        session: &Session,
+        binding: &[u8; 32],
+    ) -> Result<ActionPreview> {
+        self.preview_exact(
+            session,
+            ActionClass::Ordinary,
+            self.recipient_acceptance_digest(binding),
+        )
+    }
+    pub(crate) fn consume_recipient_acceptance(
+        &self,
+        wire: &WireAuthorization,
+        binding: &[u8; 32],
+    ) -> Result<()> {
+        self.consume(
+            Some(wire),
+            ActionClass::Ordinary,
+            self.recipient_acceptance_digest(binding),
+        )
+    }
+    pub(crate) fn pending_recipient_acceptance_deadline(
+        &self,
+        session: &Session,
+        preview: &ActionPreview,
+        binding: &[u8; 32],
+    ) -> Result<Instant> {
+        let state = self.checked_state()?;
+        if !self.session_valid(&state, session) || !self.session_valid(&state, &preview.session) {
+            return Err(AuthorityError::Refused);
+        }
+        let pending = state
+            .pending
+            .get(&preview.id)
+            .ok_or(AuthorityError::Refused)?;
+        if pending.approved
+            || pending.class != ActionClass::Ordinary
+            || pending.digest != self.recipient_acceptance_digest(binding)
+            || pending.generation != state.generation
+            || pending.configuration != state.configuration
+            || pending.deadline <= Instant::now()
+        {
+            return Err(AuthorityError::Refused);
+        }
+        Ok(pending.deadline)
+    }
     // S11 approves only the checked local preparation. This domain is neither
     // a payment grant nor a serializable routing capability.
     fn network_preparation_digest(&self, binding: &[u8; 32]) -> [u8; 32] {
@@ -1119,7 +1173,8 @@ pub(crate) fn classify(command: &TypedRuntimeCommand) -> ActionClass {
                     Ordinary => Read,
                     Cleanup | Read | Sensitive | Denied => Denied,
                 },
-                C::Contact { .. }
+                C::PreviewContact { .. }
+                | C::Contact { .. }
                 | C::Estimate { .. }
                 | C::EstimateContribution { .. }
                 | C::Quote { .. }
@@ -1127,7 +1182,8 @@ pub(crate) fn classify(command: &TypedRuntimeCommand) -> ActionClass {
                 | C::FeeEvidence { .. }
                 | C::Activity { .. }
                 | C::InspectRequest { .. } => Read,
-                C::VerifyContact { .. }
+                C::AcceptContact { .. }
+                | C::VerifyContact { .. }
                 | C::Confirm { .. }
                 | C::Reserve { .. }
                 | C::Contribute { .. }
@@ -1258,6 +1314,39 @@ mod tests {
         let stamp = gate.authentication_stamp().unwrap();
         let session = gate.open_session_if(&stamp).unwrap();
         (gate, session)
+    }
+    #[test]
+    fn exact_recipient_approval_is_scoped_one_use_and_revoked_before_commit() {
+        let (gate, session) = opened(true);
+        let approval = || {
+            let preview = gate
+                .preview_recipient_acceptance(&session, &[3; 32])
+                .unwrap();
+            gate.approve_ordinary(&session, &preview).unwrap()
+        };
+        let grant = approval();
+        assert!(gate.consume_recipient_acceptance(&grant, &[4; 32]).is_err());
+        assert!(gate.consume_recipient_acceptance(&grant, &[3; 32]).is_err());
+        let grant = approval();
+        assert!(gate.consume_personal_import(&grant, &[3; 32]).is_err());
+        let grant = approval();
+        assert!(
+            gate.admit_runtime(Some(&grant), &TypedRuntimeCommand::Resume)
+                .is_err()
+        );
+        let grant = approval();
+        gate.consume_recipient_acceptance(&grant, &[3; 32]).unwrap();
+        assert!(gate.consume_recipient_acceptance(&grant, &[3; 32]).is_err());
+        let preview = gate
+            .preview_recipient_acceptance(&session, &[5; 32])
+            .unwrap();
+        let grant = gate.approve_ordinary(&session, &preview).unwrap();
+        gate.revoke();
+        assert!(gate.consume_recipient_acceptance(&grant, &[5; 32]).is_err());
+        assert!(
+            gate.publish_session(&session, || panic!("revoked acceptance committed"))
+                .is_err()
+        );
     }
     #[test]
     fn native_factor_reads_original_sensitive_deadline_without_renewal() {

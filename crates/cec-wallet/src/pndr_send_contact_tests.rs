@@ -150,6 +150,20 @@ fn genuine_original_signed_contact_and_valid_at_boundaries() {
         checked.valid_at(NOW).is_ok() && checked.valid_at(199).is_ok(),
         "CONTACT_CONTROL_VALID_WINDOW"
     );
+    assert!(checked.contact_valid_at(NOW).is_ok());
+    assert!(matches!(
+        checked.contact_valid_at(200),
+        Err(WalletError::ContactExpired)
+    ));
+    assert!(matches!(
+        checked.contact_valid_at(149),
+        Err(WalletError::RecoveryGuarded)
+    ));
+    // Presentation expiry does not change the existing financial permit class.
+    assert!(matches!(
+        checked.valid_at(200),
+        Err(WalletError::RecoveryGuarded)
+    ));
     for time in [0, 99, 149, 200, u64::MAX] {
         assert!(
             matches!(checked.valid_at(time), Err(WalletError::RecoveryGuarded)),
@@ -345,4 +359,101 @@ fn protected_history_checks_expired_parent_link_key_floors_and_equivocation() {
         audit_contact_data(&changed).is_err(),
         "CONTACT_HISTORY_CONFLICT_FLAG_NOT_EVIDENCE"
     );
+}
+
+#[test]
+fn exact_acceptance_preserves_legacy_encoding_and_rejects_signed_retargeting() {
+    use crate::wallet_store::pndr_workflow_store::{ExactContactAcceptance, TrustedContact};
+    let issuer = good(ContactIssuer::generate());
+    let root = issuer.public_key().contact_exchange_bytes();
+    let raw = signed(&issuer, &unsigned_body(&issuer));
+    let first = good(verify(&raw, root, &context(), NOW));
+    let original = ExactContactAcceptance {
+        request_id: [21; 32],
+        request_hash: [22; 32],
+        context: base_context(&context()),
+        destination: first.destination(),
+        bundle_id: first.bundle_id(),
+        bundle_generation: first.generation(),
+        policy_commitment: first.policy_commitment(),
+        signed_bundle: raw.to_vec(),
+        history: vec![raw.to_vec()],
+        history_id: good(contact_history_id(&[raw.to_vec()])),
+        accepted_at: NOW,
+    };
+    let initial = ContactData {
+        root,
+        context: original.context.clone(),
+        history: vec![raw.to_vec()],
+        highwater: NOW,
+        conflict: None,
+    };
+    good(audit_contact_acceptance(root, &original, &initial));
+    good(matches_accepted_destination(root, &original, &first));
+
+    // A real signature and genuine continuous lineage do not imply consent to
+    // a different destination. Same destination maintenance still succeeds.
+    let mut next_body = unsigned_body(&issuer);
+    next_body[GENERATION..GENERATION + 8].copy_from_slice(&2u64.to_be_bytes());
+    next_body[PARENT..PARENT + 32].copy_from_slice(&first.bundle_id());
+    next_body[DIRECTORY..DIRECTORY + 32].fill(25);
+    let next_raw = signed(&issuer, &next_body);
+    let next = good(CheckedReceivingPolicy::verify_inner(
+        &next_raw,
+        root,
+        &context(),
+        NOW,
+        false,
+        true,
+    ));
+    let mut maintained = initial.clone();
+    maintained.history.push(next_raw.to_vec());
+    good(audit_contact_data(&maintained));
+    good(audit_contact_acceptance(root, &original, &maintained));
+    good(matches_accepted_destination(root, &original, &next));
+
+    let redirected = good(crate::nam_owner_from_seed(&[31; 32]));
+    assert_ne!(redirected, destination());
+    next_body[DESTINATION..DESTINATION + 32].copy_from_slice(&redirected);
+    let changed_raw = signed(&issuer, &next_body);
+    let changed = good(CheckedReceivingPolicy::verify_inner(
+        &changed_raw,
+        root,
+        &context(),
+        NOW,
+        false,
+        true,
+    ));
+    let mut changed_history = initial.clone();
+    changed_history.history.push(changed_raw.to_vec());
+    good(audit_contact_data(&changed_history));
+    // The old original remains valid historical DATA even while current policy
+    // requires another explicit acceptance.
+    good(audit_contact_acceptance(root, &original, &changed_history));
+    assert!(matches!(
+        matches_accepted_destination(root, &original, &changed),
+        Err(WalletError::RecoveryGuarded)
+    ));
+    assert!(matches_accepted_destination([32; 32], &original, &first).is_err());
+    for fault in 0..9 {
+        let mut tampered = original.clone();
+        match fault {
+            0 => tampered.destination = redirected,
+            1 => tampered.context[0] ^= 1,
+            2 => tampered.bundle_id[0] ^= 1,
+            3 => tampered.bundle_generation += 1,
+            4 => tampered.policy_commitment[0] ^= 1,
+            5 => tampered.history_id[0] ^= 1,
+            6 => tampered.accepted_at = 200,
+            7 => tampered.signed_bundle[BUNDLE_BODY_LEN] ^= 1,
+            _ => tampered.history[0][BUNDLE_BODY_LEN] ^= 1,
+        }
+        assert!(audit_contact_acceptance(root, &tampered, &maintained).is_err());
+    }
+
+    // Existing canonical protected root+label originals remain byte stable.
+    let legacy = serde_json::json!({"root":root,"label":"retained label"});
+    let decoded: TrustedContact = good(serde_json::from_value(legacy.clone()));
+    assert!(decoded.exact.is_none());
+    assert_eq!(good(serde_json::to_value(&decoded)), legacy);
 }

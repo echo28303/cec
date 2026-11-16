@@ -40,6 +40,12 @@ impl CheckedReceivingPolicy {
     pub(crate) fn generation(&self) -> u64 {
         self.bundle_generation
     }
+    pub(crate) fn parent(&self) -> Id {
+        self.parent
+    }
+    pub(crate) fn issued_at(&self) -> u64 {
+        self.issued_at
+    }
     pub(crate) fn verify(
         signed_s08_bundle: &[u8],
         independent_contact_root: Id,
@@ -229,6 +235,17 @@ impl CheckedReceivingPolicy {
     pub(crate) fn valid_until(&self) -> u64 {
         self.until
     }
+    /// Presentation-specific reason over an already authenticated policy. This
+    /// never changes the financial permit's existing guarded validity contract.
+    pub(crate) fn contact_valid_at(&self, trusted_now: u64) -> Result<()> {
+        if trusted_now < self.checked_at || trusted_now < self.issued_at {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        if trusted_now >= self.until {
+            return Err(WalletError::ContactExpired);
+        }
+        Ok(())
+    }
     pub(crate) fn valid_at(&self, trusted_now: u64) -> Result<()> {
         if trusted_now < self.checked_at
             || trusted_now < self.issued_at
@@ -407,6 +424,133 @@ pub(crate) fn audit_contact_data(data: &ContactData) -> Result<()> {
     }
     Ok(())
 }
+/// Exact offered signed history identity. This is an association, never an
+/// authority constructor: acceptance still requires the authenticated worker.
+pub(crate) fn contact_history_id(records: &[Vec<u8>]) -> Result<Id> {
+    if records.is_empty() || records.len() > MAX_CONTACT_RECORDS {
+        return Err(WalletError::Limit);
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"CEC-W11-W15-S06-OFFERED-CONTACT-HISTORY\x01");
+    hash.update((records.len() as u32).to_be_bytes());
+    for raw in records {
+        if raw.len() != BUNDLE_BODY_LEN + 64 {
+            return Err(WalletError::Request);
+        }
+        hash.update((raw.len() as u32).to_be_bytes());
+        hash.update(raw);
+    }
+    Ok(hash.finalize().into())
+}
+fn accepted_policy(
+    root: Id,
+    exact: &crate::wallet_store::pndr_workflow_store::ExactContactAcceptance,
+) -> Result<CheckedReceivingPolicy> {
+    let data = ContactData {
+        root,
+        context: exact.context.clone(),
+        history: Vec::new(),
+        highwater: exact.accepted_at,
+        conflict: None,
+    };
+    let context = selected_context(&data_context(&data)?, &exact.signed_bundle)?;
+    let policy = CheckedReceivingPolicy::verify_inner(
+        &exact.signed_bundle,
+        root,
+        &context,
+        exact.accepted_at,
+        false,
+        true,
+    )?;
+    if policy.destination() != exact.destination
+        || policy.bundle_id() != exact.bundle_id
+        || policy.generation() != exact.bundle_generation
+        || policy.policy_commitment() != exact.policy_commitment
+        || exact.request_id == [0; 32]
+        || exact.request_hash == [0; 32]
+    {
+        return Err(WalletError::Artifact);
+    }
+    Ok(policy)
+}
+pub(crate) fn audit_contact_acceptance(
+    root: Id,
+    exact: &crate::wallet_store::pndr_workflow_store::ExactContactAcceptance,
+    current: &ContactData,
+) -> Result<()> {
+    let policy = accepted_policy(root, exact)?;
+    if current.root != root
+        || current.context != exact.context
+        || current.highwater < exact.accepted_at
+        || exact.history.len() as u64 != exact.bundle_generation
+        || contact_history_id(&exact.history)? != exact.history_id
+        || exact.history.last().and_then(|b| b.get(..BUNDLE_BODY_LEN))
+            != policy.signed_bundle().get(..BUNDLE_BODY_LEN)
+        || exact.history.len() > current.history.len()
+        || exact
+            .history
+            .iter()
+            .zip(&current.history)
+            .any(|(a, b)| a.get(..BUNDLE_BODY_LEN) != b.get(..BUNDLE_BODY_LEN))
+    {
+        return Err(WalletError::Artifact);
+    }
+    // History admission at the accepted clock is a distinct fact from today's
+    // later highwater. Reuse signatures, but retain that original time check.
+    let issued_offset = 9 + 2 + 32 + 4 * 32 + 8 + 32;
+    for raw in &exact.history {
+        let issued = u64::from_be_bytes(
+            raw[issued_offset..issued_offset + 8]
+                .try_into()
+                .map_err(|_| WalletError::Artifact)?,
+        );
+        if issued > exact.accepted_at {
+            return Err(WalletError::Artifact);
+        }
+    }
+    // The owning reader already authenticated identical current-prefix bytes.
+    // Distinct original signature bytes still own an independent verification.
+    if !current.history.starts_with(&exact.history) {
+        let original = ContactData {
+            root,
+            context: exact.context.clone(),
+            history: exact.history.clone(),
+            highwater: exact.accepted_at,
+            conflict: None,
+        };
+        audit_chain(&original, &original.history)?;
+    }
+    Ok(())
+}
+fn matches_accepted_destination(
+    root: Id,
+    exact: &crate::wallet_store::pndr_workflow_store::ExactContactAcceptance,
+    policy: &CheckedReceivingPolicy,
+) -> Result<()> {
+    if policy.root() != root
+        || base_context(policy.context()) != exact.context
+        || policy.destination() != exact.destination
+        || policy.generation() < exact.bundle_generation
+        || (policy.generation() == exact.bundle_generation && policy.bundle_id() != exact.bundle_id)
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    Ok(())
+}
+fn contact_worker_error(error: crate::pndr_seal::SealError) -> WalletError {
+    use crate::pndr_seal::ErrorKind;
+    match error.kind() {
+        ErrorKind::Worker | ErrorKind::Spawn | ErrorKind::Io | ErrorKind::Timeout => {
+            WalletError::ContactUnavailable
+        }
+        // The pinned contact role exits 1 when signed history is refused. Its
+        // current wire format does not distinguish the particular refusal; do
+        // not turn a bad signature/lineage into an availability observation.
+        ErrorKind::Child if error.exit_code() == Some(1) => WalletError::RecoveryGuarded,
+        ErrorKind::Child => WalletError::ContactUnavailable,
+        ErrorKind::Input | ErrorKind::Random | ErrorKind::Output => WalletError::Request,
+    }
+}
 fn authenticate_history(
     worker: &PinnedContactWorker,
     data: &ContactData,
@@ -449,7 +593,7 @@ fn authenticate_history(
         }
     }
     let response = exchange_bounded(&worker.0, &request, Duration::from_secs(10))
-        .map_err(|_| WalletError::RecoveryGuarded)?;
+        .map_err(contact_worker_error)?;
     let mut r = Reader {
         bytes: &response,
         position: 0,
@@ -484,6 +628,20 @@ impl CheckedReceivingPolicy {
         Ok(())
     }
 }
+/// Unforgeable within the crate outside this signed-history owner. A signature
+/// parser alone cannot supply the worker's full key/history authentication.
+pub(crate) struct AuthenticatedContactHistory {
+    data: ContactData,
+    policy: CheckedReceivingPolicy,
+}
+impl AuthenticatedContactHistory {
+    pub(crate) fn data(&self) -> &ContactData {
+        &self.data
+    }
+    pub(crate) fn policy(&self) -> &CheckedReceivingPolicy {
+        &self.policy
+    }
+}
 impl WalletV2 {
     pub(crate) fn pndr_contact_roots(&mut self) -> Result<Vec<Id>> {
         self.store.pndr_contact_roots()
@@ -515,8 +673,11 @@ impl WalletV2 {
             highwater: 0,
             conflict: None,
         });
-        if data.context != base_context(expected_context) || data.conflict.is_some() {
+        if data.context != base_context(expected_context) {
             return Err(WalletError::RecoveryGuarded);
+        }
+        if data.conflict.is_some() {
+            return Err(WalletError::ContactConflicted);
         }
         let conflict = authenticate_history(worker, &data, records, trusted_now, delivery_seed)?;
         data.highwater = trusted_now;
@@ -531,7 +692,7 @@ impl WalletV2 {
             evidence.push(records[common].clone());
             data.conflict = Some(evidence);
             self.store.pndr_save_contact(&data)?;
-            return Err(WalletError::RecoveryGuarded);
+            return Err(WalletError::ContactConflicted);
         }
         let mut history = records.to_vec();
         for (retained, supplied) in data.history.iter().zip(&mut history) {
@@ -552,6 +713,107 @@ impl WalletV2 {
         )?;
         Ok((data, policy))
     }
+    /// Explicit native owner approval. Preparation never grants acceptance;
+    /// policy selection and the exact original are committed together.
+    pub(crate) fn pndr_accept_contact_history(
+        &mut self,
+        worker: &PinnedContactWorker,
+        root: Id,
+        expected_context: &Context,
+        records: &[Vec<u8>],
+        trusted_now: u64,
+        label: String,
+        request_id: Id,
+        request_hash: Id,
+        check_review: impl FnOnce(&CheckedReceivingPolicy) -> Result<()>,
+    ) -> Result<CheckedReceivingPolicy> {
+        self.pndr_accept_contact_history_guarded(
+            worker,
+            root,
+            expected_context,
+            records,
+            trusted_now,
+            label,
+            request_id,
+            request_hash,
+            check_review,
+            |commit| commit(),
+        )
+    }
+    pub(crate) fn pndr_accept_contact_history_guarded(
+        &mut self,
+        worker: &PinnedContactWorker,
+        root: Id,
+        expected_context: &Context,
+        records: &[Vec<u8>],
+        trusted_now: u64,
+        label: String,
+        request_id: Id,
+        request_hash: Id,
+        check_review: impl FnOnce(&CheckedReceivingPolicy) -> Result<()>,
+        publish: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<()>,
+    ) -> Result<CheckedReceivingPolicy> {
+        // Lost-reply reconciliation is independent of later current policy.
+        // Return the original fact without rewinding history or consent.
+        if let Some(original) = self.store.pndr_workflow_acceptance(&request_id)? {
+            let exact = original.exact.as_ref().ok_or(WalletError::Artifact)?;
+            if original.root != root
+                || original.label != label
+                || exact.request_hash != request_hash
+                || exact.context != base_context(expected_context)
+                || exact.history_id != contact_history_id(records)?
+                || expected_context.purpose() != Purpose::Delivery
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            let policy = accepted_policy(root, exact)?;
+            check_review(&policy)?;
+            return Ok(policy);
+        }
+        let (data, policy) = self.pndr_prepare_contact_history(
+            worker,
+            root,
+            expected_context,
+            records,
+            trusted_now,
+            None,
+        )?;
+        policy.contact_valid_at(trusted_now)?;
+        check_review(&policy)?;
+        let checked = AuthenticatedContactHistory { data, policy };
+        let mut committed = false;
+        let mut commit = || {
+            if committed {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            self.store.pndr_workflow_accept(
+                &checked,
+                label.clone(),
+                request_id,
+                request_hash,
+                records,
+            )?;
+            committed = true;
+            Ok(())
+        };
+        publish(&mut commit)?;
+        if !committed {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(checked.policy)
+    }
+    /// Every financial boundary owns this check. An observation without consent
+    /// can only target the actual protected account's own NAM destination.
+    fn pndr_require_exact_contact(&mut self, policy: &CheckedReceivingPolicy) -> Result<()> {
+        match self.store.pndr_workflow_contact(&policy.root())? {
+            Some(trusted) => {
+                let exact = trusted.exact.as_ref().ok_or(WalletError::RecoveryGuarded)?;
+                matches_accepted_destination(trusted.root, exact, policy)
+            }
+            None if policy.destination() == self.nam_owner()?.bytes() => Ok(()),
+            None => Err(WalletError::RecoveryGuarded),
+        }
+    }
     /// Authenticate and protect the chain, even when its selected record is
     /// historical. Only a currently valid selected record returns a permit.
     pub(crate) fn pndr_check_contact_history(
@@ -562,6 +824,24 @@ impl WalletV2 {
         records: &[Vec<u8>],
         trusted_now: u64,
     ) -> Result<CheckedReceivingPolicy> {
+        self.pndr_check_contact_history_guarded(
+            worker,
+            root,
+            expected_context,
+            records,
+            trusted_now,
+            |_, commit| commit(),
+        )
+    }
+    pub(crate) fn pndr_check_contact_history_guarded(
+        &mut self,
+        worker: &PinnedContactWorker,
+        root: Id,
+        expected_context: &Context,
+        records: &[Vec<u8>],
+        trusted_now: u64,
+        publish: impl FnOnce(u64, &mut dyn FnMut() -> Result<()>) -> Result<()>,
+    ) -> Result<CheckedReceivingPolicy> {
         let (data, policy) = self.pndr_prepare_contact_history(
             worker,
             root,
@@ -570,8 +850,26 @@ impl WalletV2 {
             trusted_now,
             None,
         )?;
-        self.store.pndr_save_contact(&data)?;
-        policy.valid_at(trusted_now)?;
+        // A signed observation may be enrolled before first-use consent. Once
+        // a trust original exists, ordinary history maintenance cannot retarget
+        // or upgrade a legacy root-only choice.
+        if self.store.pndr_workflow_contact(&root)?.is_some() {
+            self.pndr_require_exact_contact(&policy)?;
+        }
+        let mut committed = false;
+        let mut commit = || {
+            if committed {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            self.store.pndr_save_contact(&data)?;
+            committed = true;
+            Ok(())
+        };
+        publish(policy.valid_until(), &mut commit)?;
+        if !committed {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        policy.contact_valid_at(trusted_now)?;
         Ok(policy)
     }
     /// Recovery supplies its original root/base context only. The selected
@@ -597,7 +895,8 @@ impl WalletV2 {
             trusted_now,
             None,
         )?;
-        policy.valid_at(trusted_now)?;
+        policy.contact_valid_at(trusted_now)?;
+        self.pndr_require_exact_contact(&policy)?;
         Ok(policy)
     }
     pub(crate) fn pndr_contact_generation(&mut self, root: Id) -> Result<u64> {
@@ -606,7 +905,7 @@ impl WalletV2 {
             .pndr_contact(&root)?
             .ok_or(WalletError::RecoveryGuarded)?;
         if data.conflict.is_some() {
-            return Err(WalletError::RecoveryGuarded);
+            return Err(WalletError::ContactConflicted);
         }
         Ok(data.history.len() as u64)
     }
@@ -846,6 +1145,7 @@ impl WalletV2 {
         now: u64,
     ) -> Result<ContactData> {
         policy.valid_at(now)?;
+        self.pndr_require_exact_contact(policy)?;
         let mut data = match self.store.pndr_contact(&policy.root)? {
             Some(data) => data,
             None => {
@@ -864,8 +1164,10 @@ impl WalletV2 {
                 }
             }
         };
-        if data.conflict.is_some()
-            || now < data.highwater
+        if data.conflict.is_some() {
+            return Err(WalletError::ContactConflicted);
+        }
+        if now < data.highwater
             || data.context != base_context(policy.context())
             || data.history.last().and_then(|b| b.get(..BUNDLE_BODY_LEN))
                 != policy.signed_bundle().get(..BUNDLE_BODY_LEN)

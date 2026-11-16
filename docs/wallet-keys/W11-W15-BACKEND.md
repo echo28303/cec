@@ -6,7 +6,7 @@ S00 establishes this implementation map and a normal Rust host preflight. The
 foundation target is a trusted native host, bounded private projections and the
 existing sole financial engine. **Thirty mapped records are not thirty delivered
 features. S01 supplies exact amounts; S02 adds the bounded ordinary-owner read
-path below. S03 adds restricted observations and CEC funding advice; its bounded offline owning/transport/native-attachment checks passed. S04 implements assets/detail, local follows and bounded activity; bounded offline checks passed, including corrected issuer-review publication in case-02. S05 adds protected contact organization, native private search and same-wallet manual sync; S06–S12 remain unimplemented.**
+path below. S03 adds restricted observations and CEC funding advice; its bounded offline owning/transport/native-attachment checks passed. S04 implements assets/detail, local follows and bounded activity; bounded offline checks passed, including corrected issuer-review publication in case-02. S05 adds protected contact organization, native private search and same-wallet manual sync. S06 adds exact native recipient acceptance, signed maintenance and protected cold-reopen evidence; S07–S12 remain unimplemented.**
 
 | Identity | Selected value |
 | --- | --- |
@@ -24,13 +24,16 @@ matched the selected pins at S00 inspection. The [caller handoff](GUI-HANDOFF.md
 and [W06–W10 contract](W06-W10-BACKEND.md) retain their owning details. This
 [session's support result](https://github.com/echo28303/cec-support/blob/codex/w11-w15/reports/CEC-W11-W15/S00/SUMMARY.md)
 owns commands, compiler provenance, publication and cleanup.
+The [S06 report](https://github.com/echo28303/cec-support/blob/codex/w11-w15/reports/CEC-W11-W15/S06/SUMMARY.md)
+records actual signed acceptance, maintenance, cold reopen, refusals and paired
+topic publication; it does not qualify GUI, live-chain or financial execution.
 
 Evidence labels: **CONSTRUCTION_ONLY** means compiled callable composition without
 executing its functions; **REUSED_RECORDED_SCOPE** means earlier execution at its
 original report's scope; **PLANNED** means required later implementation;
 **PARTIAL/BLOCKED** names an unresolved dependency; **NOT_RUN** means no execution.
 An integrated ancestry or successful compilation is not combined runtime evidence.
-Todd owns product/policy choices; the executing session owns bounded S00 work.
+Todd owns product/policy choices; each selected session owns its bounded slice.
 Future slice names assign implementation routing, not unassigned crypto-review,
 enrollment, operator or external-review roles.
 
@@ -74,17 +77,17 @@ Recorded choice labels and scopes are unchanged.
 | L-W13.05 | A | guided CEC fee shortfall handling within Send, without automatic conversion or cross-account funding. | [Restrictions / assets](#restrictions) | S03 exact CEC funding advice implemented, bounded offline checks PASS; S04 same-cut wrapper and explicit no-intent prerequisite implemented, bounded offline checks PASS; complete Send remains PLANNED. |
 | L-W13.06 | A | restricted issuer management with existing protocol powers and authenticated issuer authority. | [Assets](#assets) | S04 exact-request protected issuer advice implemented for existing review; corrected positive/publication confirmation PASS in case-02. |
 | L-W14.01 | A | receiving details first; optional exact payment request. | [Receiving / requests](#receiving) | Bounded public receive details and optional exact request; S07, S08 (PLANNED). |
-| L-W14.02 | A | one reusable receiving identity per account/network with authenticated receiving-policy updates. | [Receiving / trust](#receiving) | Compose reusable original identity and authenticated policy maintenance; S07, S06 (PLANNED). |
+| L-W14.02 | A | one reusable receiving identity per account/network with authenticated receiving-policy updates. | [Receiving / trust](#receiving) | S06 authenticated exact-destination maintenance implemented; S07 reusable receiving projection remains planned. |
 | L-W14.03 | A | fixed-amount requests usable by any payer, optional payer-specific restriction; requires explicit backend extension from payer-bound model. | [Requests](#requests) | Real signed any-payer/restricted forms and runtime/durability extension; S08 (PLANNED). |
 | L-W14.04 | A | tracked fulfillment and same-payer duplicate protection, no network-wide single-payment guarantee. | [Requests](#requests) | Reviewed receiver association plus durable exact-original same-payer handling; S09 (PLANNED). |
 | L-W14.05 | A | compact authenticated QR/share references; complete-package alternatives; verify resolver data independently. | [Sharing](#sharing) | Bounded authenticated compact/full forms and deliberate unapproved intake; S10 (PLANNED). |
 | L-W14.06 | A | optional explicitly scoped locked-screen receiving details, off by default, without exposing wallet secrets. | [Privacy](#privacy) | Off-by-default scoped public locked projection without credentials; S11 (PLANNED). |
 | L-W15.01 | A | explicit save; one-off payments do not auto-add contacts. | [Personal records](#personal-records) | S05 explicit protected save and non-authoritative native actions implemented; bounded checks recorded in S05 report. |
-| L-W15.02 | A | user accepts exact first-use recipient identity, independent comparison optional. | [Recipient trust](#recipient-trust) | Compose explicit acceptance of the exact first-use identity; S06 (PLANNED). |
-| L-W15.03 | A | authenticated routine maintenance automatically; changed identity/destination requires explicit acceptance; independent comparison optional. | [Recipient trust](#recipient-trust) | Separate routine maintenance from changed identity/destination consent; S06 (PLANNED). |
-| L-W15.04 | A | one contact may group multiple independently accepted receiving destinations. | [Personal records / trust](#personal-records) | S05 full-identity advisory grouping implemented; S06 independent acceptance remains PLANNED. |
+| L-W15.02 | A | user accepts exact first-use recipient identity, independent comparison optional. | [Recipient trust](#recipient-trust) | S06 exact native signed-recipient review and protected acceptance implemented; scoped checks in S06 report. |
+| L-W15.03 | A | authenticated routine maintenance automatically; changed identity/destination requires explicit acceptance; independent comparison optional. | [Recipient trust](#recipient-trust) | S06 owning path limits routine maintenance to accepted destinations; changes require exact native acceptance. |
+| L-W15.04 | A | one contact may group multiple independently accepted receiving destinations. | [Personal records / trust](#personal-records) | S05 full-identity advisory grouping implemented; S06 each root/destination requires independent exact acceptance. |
 | L-W15.05 | A | search, favorites, private notes; no groups/tags initially. | [Personal records](#personal-records) | S05 bounded private search, favorites and notes implemented; no groups/tags. |
-| L-W15.06 | A | remove optional contact data, preserve original financial/trust and conflict evidence; no archive. | [Personal records / trust](#personal-records) | S05 terminal optional-data removal preserves originals/conflicts; S06 trust composition remains PLANNED. |
+| L-W15.06 | A | remove optional contact data, preserve original financial/trust and conflict evidence; no archive. | [Personal records / trust](#personal-records) | S05 terminal optional-data removal preserves originals/conflicts; S06 trust originals remain in the separate protected financial owner. |
 
 ## Existing owners and implementation seams
 
@@ -609,21 +612,65 @@ resolutions and bundle receipts; there is no archive or inferred blocking policy
 Protected reopen, manual same-wallet sync and current FullWallet v3 personal codec
 reuse their existing owners. Account sharing between independent wallets does not
 share contacts. Metadata is advisory after import, sync or restore as well as local
-creation. S06 still owns each destination's exact recipient acceptance and policy
-maintenance. No contact action signs, pays, reserves or approves a payment.
+creation. S06 keeps each destination's exact recipient acceptance and policy
+maintenance in the existing protected trust owner. No contact action signs, pays, reserves or approves a payment.
 
 ### Recipient trust
 
-Internal [`pndr_contact_runtime`](../../crates/cec-wallet/src/pndr_contact_runtime.rs)
-(`verify_contact`, `lookup_contact`, `selected`, `revalidate_current_policy`) and
-[private contact history](../../experiments/pndr-private/src/contacts.rs)
-(`ContactState`, `OwnerTrustEvent`) own signed identity/policy validation,
-monotonic floors and original journal evidence. S06 composes exact first-use and
-changed identity/destination acceptance; independent comparison is optional.
-Authenticated routine maintenance is automatic only within accepted bounds.
-A root signature alone does not silently accept a new destination, nor can a
-nickname, imported record, sync or UI flag appoint recipient trust. Retain original
-uncertain contact/control operations and current policy revalidation.
+[`NativeWallet::open_recipient_trust`](../../crates/cec-wallet/src/native_recipient_trust.rs)
+opens the already initialized selected owner's existing encrypted `WalletStore`
+for contact trust alone. It authenticates CURRENT and the original wallet/context/
+seed bindings, retains the setup lease and issues no enrolled runtime, signer,
+financial operation or spending capability. Missing initialization and recovered
+operational material refuse; this opener does not reconstruct or initialize them.
+Advisory personal/recovery inventory can read the authenticated initialization
+context at height zero. Full capture/export retains its existing nonzero-height
+requirement; this metadata correction grants no enrollment or recovery authority.
+
+`recipient_contact_preview` authenticates the complete signed history through the
+pinned contact-history worker and returns an opaque `ContactAcceptance` action.
+`recipient_contact_display` presents the full root, owner and network/configuration/
+profile/genesis, destination, signed policy/bundle/parent/generation, directory/
+arrangement/locator, delivery/recovery generations and key digests, issuance/expiry
+and exact history identity. Signature verification and the existing acceptance
+state are separate. Independent comparison is optional; no human identity proof
+is asserted. Presentation `ContactReview` DATA has no native authority. Contact
+conflict and genuine expiry have distinct native/IPC errors; a worker that cannot
+complete verification reports `ContactUnavailable` (IPC Deferred), never absence
+or a fabricated unaccepted state. Malformed bytes and known worker verification
+refusals remain hard refusals. Unavailability does not clear saved acceptance.
+
+An explicit native ordinary approval of `authorization_preview()` is consumed by
+`accept_recipient_contact`. The owner reauthenticates signed history and checks
+every reviewed fact before one atomic protected write selects policy and exact
+acceptance and retains its immutable original. The action binds the full original
+command, selected owner, protected generation and session. Lock, external CURRENT,
+network selection changes (including A→B→A), stale writers, changed review and
+expired policy refuse at their owning boundaries. The short commit guard runs
+after worker verification. The native original lookup reconciles the same exact
+request without rewriting a later selection or renewing an old clock.
+
+[`ContactRuntime`](../../crates/cec-wallet/src/pndr_contact_runtime.rs) and
+[`pndr_send_contact`](../../crates/cec-wallet/src/pndr_send_contact.rs) retain the
+existing signature, lineage, time, rollback and conflict rules. `VerifyContact`
+now performs routine maintenance only for an already exactly accepted destination.
+A new signed destination or root requires separate exact acceptance. The typed
+normal-host route exposes `PreviewContact` and native-authorized `AcceptContact`;
+unmanaged command structure cannot grant first-use trust. All send/current-creation
+paths enforce the accepted destination; an unaccepted internal self policy can
+only pay the actual protected owner's NAM destination. Quote, confirmation and
+financial authorization remain separate and unchanged.
+
+Historical canonical root+label trust rows decode without conversion and remain
+root-only historical evidence: they require fresh exact acceptance before current
+recipient use. New exact acceptance is an omitted-default extension in that same
+protected trust owner, with a retained request index. Each original includes the
+exact offered signed history, context, destination, policy and request identity.
+No original is inferred from a friendly name or signature alone. S05 search,
+favorites, grouping, import/sync/restore and metadata tombstones remain advisory
+and cannot appoint a payee or erase trust/conflict/financial originals. Historical
+financial commands retain their original policy/quote bytes when a new destination
+is accepted. No second identity database or trust bit is added to personal records.
 
 ### Receiving
 
@@ -740,8 +787,10 @@ implemented restricted observations/advice with bounded offline component eviden
 S04 implements assets/detail, local follows and activity/advisory joins; earlier
 bounded offline results are retained, and corrected issuer-review confirmation
 passed in fresh case-02. S05 implements protected contacts and bounded native search
-with encrypted metadata checks. S06–S12 remain **PLANNED / NOT_RUN**
-and require their own selected packets. S05 stops before S06.
+with encrypted metadata checks. S06 implements exact native recipient acceptance
+and signed maintenance over the existing encrypted financial index, with focused
+offline evidence recorded in its support report. S07–S12 remain **PLANNED / NOT_RUN**
+and require their own selected packets. S06 stops before S07.
 
 | Slice | Required predecessors | Outcome |
 | --- | --- | --- |
@@ -750,7 +799,7 @@ and require their own selected packets. S05 stops before S06.
 | S03 | S01, S02 | Restricted attachment and CEC advice implemented; bounded offline checks PASS |
 | S04 | S01, S02, S03 | Assets/detail, protected local follows and bounded activity implemented; corrected issuer-review confirmation PASS at bounded offline scope |
 | S05 | S00 | Implemented protected contact organization, bounded native search and manual same-wallet sync |
-| S06 | S05 | Exact recipient acceptance/maintenance |
+| S06 | S05 | Implemented exact protected native acceptance and signed same-destination maintenance; bounded offline evidence |
 | S07 | S00, S04, S06 | Reusable receiving details/full packages |
 | S08 | S01, S06, S07 | Any-payer/restricted signed requests |
 | S09 | S02, S08 | Fulfillment association and same-payer safeguards |
@@ -758,7 +807,7 @@ and require their own selected packets. S05 stops before S06.
 | S11 | S01, S02, S05, S07 | Installation display privacy |
 | S12 | S01–S11 | Normal native host composition and honest handoff |
 
-S06 may later proceed under separate selected authority and coordinated
+S07 may later proceed under separate selected authority and coordinated
 file/build ownership. Missing normal-build capability blocks dependent paths;
 unresolved current context, ownership, trust, monetary/privacy/signing/recovery
 guarantees stop the affected consequential action. Continue independent authorized

@@ -160,6 +160,9 @@ pub enum ClientError {
     UnknownQueryOriginal,
     Deferred,
     RuntimeRefused,
+    ContactConflicted,
+    ContactExpired,
+    ContactUnavailable,
     PublicLimit,
     PublicBudget,
     Authorization,
@@ -178,6 +181,9 @@ impl std::fmt::Display for ClientError {
             Self::UnknownQueryOriginal => "RUNTIME_CLIENT_UNKNOWN_QUERY_ORIGINAL_COMMAND",
             Self::Deferred => "RUNTIME_CLIENT_DEFERRED",
             Self::RuntimeRefused => "RUNTIME_CLIENT_RUNTIME_REFUSED",
+            Self::ContactConflicted => "RUNTIME_CLIENT_CONTACT_CONFLICTED",
+            Self::ContactExpired => "RUNTIME_CLIENT_CONTACT_EXPIRED",
+            Self::ContactUnavailable => "RUNTIME_CLIENT_CONTACT_UNAVAILABLE",
             Self::PublicLimit => "RUNTIME_CLIENT_PUBLIC_STORAGE_LIMIT",
             Self::PublicBudget => "RUNTIME_CLIENT_PUBLIC_STORAGE_AUTHORITY",
             Self::Authorization => "RUNTIME_CLIENT_INTERACTIVE_AUTHORIZATION",
@@ -3571,7 +3577,8 @@ impl RuntimeClient {
     ) -> Result<crate::pndr_api::Response> {
         if matches!(
             operation,
-            crate::pndr_api::Command::Confirm { .. }
+            crate::pndr_api::Command::AcceptContact { .. }
+                | crate::pndr_api::Command::Confirm { .. }
                 | crate::pndr_api::Command::Supply { .. }
                 | crate::pndr_api::Command::Contribute { .. }
                 | crate::pndr_api::Command::Reserve { .. }
@@ -3581,13 +3588,26 @@ impl RuntimeClient {
         ) {
             return Err(ClientError::Invalid);
         }
+        let expected = operation.clone();
         let response = self
             .call_runtime(TypedRuntimeCommand::ContactPayment { operation })
             .map_err(|_| ClientError::UnknownQueryOriginal)?;
+        match response.error_code {
+            Some(runtime_ipc::ResponseCode::ContactConflicted) => {
+                return Err(ClientError::ContactConflicted);
+            }
+            Some(runtime_ipc::ResponseCode::ContactExpired) => {
+                return Err(ClientError::ContactExpired);
+            }
+            Some(runtime_ipc::ResponseCode::ContactUnavailable) => {
+                return Err(ClientError::ContactUnavailable);
+            }
+            _ => (),
+        }
         match response.status {
             ResponseStatus::Observed => response
                 .contact_payment
-                .filter(crate::pndr_api::Response::valid)
+                .filter(|response| response.valid_for(&expected))
                 .ok_or(ClientError::Invalid),
             ResponseStatus::Deferred => Err(ClientError::Deferred),
             ResponseStatus::Unknown => Err(ClientError::UnknownQueryOriginal),

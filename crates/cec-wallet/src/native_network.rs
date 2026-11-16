@@ -509,6 +509,20 @@ impl NativeNetwork {
         let (a, s) = self.native()?;
         a.publish_session(s, publish).map_err(refused)
     }
+    /// Owning recipient review uses the actual current selected full context.
+    /// An opaque token retains the selection generation, including A -> B -> A.
+    pub(crate) fn recipient_trust_context(
+        &self,
+        token: &ViewToken,
+        wallet: &NativeWallet,
+    ) -> Result<AccountContext> {
+        self.ordinary_balance_sample()?;
+        self.token_matches(token)?;
+        let (authority, attached) = self.native()?;
+        require(Arc::ptr_eq(authority, &wallet.authority))?;
+        authority.check_session(attached).map_err(refused)?;
+        Ok(self.state.selected.context.into())
+    }
     /// Native current selection/account binding for the ordinary read cache.
     pub(crate) fn ordinary_balance_binding(
         &self,

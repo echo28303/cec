@@ -96,6 +96,7 @@ impl WalletStore {
             (b"p/index/public-payment/".as_slice(), 32),
             (b"p/index/nam-delivery-state/".as_slice(), 8),
             (b"p/index/s25-contact/".as_slice(), 32),
+            (b"p/index/s06-contact-acceptance/".as_slice(), 32),
         ] {
             if key.starts_with(prefix) && key.len() == prefix.len() + suffix {
                 return Ok(true);

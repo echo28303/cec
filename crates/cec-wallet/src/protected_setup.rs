@@ -1,6 +1,8 @@
 //! Trusted local custody through checked financial initialization, before
 //! recovery enrollment. Lock order: vault -> Catalog -> setup -> financial.
 //! No actor, root export, serialized credential transport or recovery substitute.
+#[path = "protected_setup/recipient_trust.rs"]
+pub(crate) mod recipient_trust;
 use crate::{
     Result, WalletError, local_vault as vault,
     native_hardware::{HardwareDescriptor, HardwareMaterial, HardwareReadback},

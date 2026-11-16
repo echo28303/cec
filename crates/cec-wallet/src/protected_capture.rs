@@ -47,7 +47,9 @@ pub(super) fn retained_inventory_context(
         directory: directory.join("account"),
         transport: TransportMode::Off,
     };
-    let source = source_request(data, &request)?;
+    // Advisory inventory may exist before operational enrollment at height0.
+    // Full source capture below retains its nonzero-height requirement.
+    let source = source_material_request_inner(material, &request, true)?;
     let c = source.binding.context;
     Ok(Some((
         [c.network, c.configuration, c.profile, c.genesis],
@@ -61,6 +63,13 @@ fn source_request(data: &Payload, request: &setup::CreateWallet) -> Result<Sourc
 fn source_material_request(
     material: &Material,
     request: &setup::CreateWallet,
+) -> Result<SourceRequest> {
+    source_material_request_inner(material, request, false)
+}
+fn source_material_request_inner(
+    material: &Material,
+    request: &setup::CreateWallet,
+    allow_height_zero_inventory: bool,
 ) -> Result<SourceRequest> {
     use crate::wallet_store::pndr_recovery::Decoder;
     let raw = &material.request;
@@ -94,7 +103,7 @@ fn source_material_request(
     }
     // Operational enrollment already requires a nonzero original height. This
     // preserves that historical precondition without asserting current height.
-    if reader.u64()? == 0 {
+    if reader.u64()? == 0 && !allow_height_zero_inventory {
         return Err(WalletError::RecoveryGuarded);
     }
     let mut paths = Vec::with_capacity(5);
@@ -891,6 +900,10 @@ mod tests {
         material.request[height_offset..height_offset + 8].fill(0);
         material.request_digest = Sha256::digest(&material.request).into();
         assert!(source_material_request(&material, &request).is_err());
+        let inventory = source_material_request_inner(&material, &request, true).unwrap();
+        assert!(inventory.binding.context == parsed.binding.context);
+        material.request_digest = [0; 32];
+        assert!(source_material_request_inner(&material, &request, true).is_err());
         material.request = raw_request(paths);
         material.request_digest = Sha256::digest(&material.request).into();
         let wrong_command = setup::CreateWallet {

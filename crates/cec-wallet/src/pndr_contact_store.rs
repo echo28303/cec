@@ -22,6 +22,7 @@ impl WalletStore {
                 return Err(WalletError::Artifact);
             }
             crate::pndr_send_contact::audit_contact_data(value)?;
+            self.check_contact_wallet_context(value)?;
         }
         Ok(value)
     }
@@ -36,6 +37,22 @@ impl WalletStore {
             return Err(WalletError::Limit);
         }
         let mut batch = self.batch();
+        self.pndr_stage_contacts(values, &mut batch)?;
+        if batch.current.is_empty() {
+            return Ok(());
+        }
+        self.commit(batch)
+    }
+    /// Join authenticated observations with their exact owner acceptance in the
+    /// same protected-index CAS. Staging never publishes a partial history.
+    pub(super) fn pndr_stage_contacts(
+        &mut self,
+        values: &[ContactData],
+        batch: &mut Batch,
+    ) -> Result<()> {
+        if values.is_empty() || values.len() > cec_nam::note::OUTPUTS + 1 {
+            return Err(WalletError::Limit);
+        }
         let mut added = 0;
         for (index, value) in values.iter().enumerate() {
             if let Some(previous) = values[..index].iter().find(|old| old.root == value.root) {
@@ -71,10 +88,7 @@ impl WalletStore {
         if added > 0 && self.pndr_contact_roots()?.len() + added > 128 {
             return Err(WalletError::Limit);
         }
-        if batch.current.is_empty() {
-            return Ok(());
-        }
-        self.commit(batch)
+        Ok(())
     }
     fn check_contact_wallet_context(&self, value: &ContactData) -> Result<()> {
         let m = &self.metadata;

@@ -417,6 +417,16 @@ pub enum WalletError {
     UnknownOperation,
     #[error("RECOVERY_NOT_AUTHORIZED_OR_GUARDED")]
     RecoveryGuarded,
+    /// Authenticated retained or newly observed signed contact equivocation.
+    #[error("CONTACT_SIGNED_HISTORY_CONFLICTED")]
+    ContactConflicted,
+    /// A genuinely authenticated contact policy has reached its expiry.
+    #[error("CONTACT_POLICY_EXPIRED")]
+    ContactExpired,
+    /// The owning contact worker could not complete verification; acceptance
+    /// remains unknown and existing protected trust is retained.
+    #[error("CONTACT_VERIFICATION_UNAVAILABLE")]
+    ContactUnavailable,
     #[error("PERSONAL_RECORD_CONFLICT")]
     PersonalConflict,
     /// A bounded personal history is missing authenticated causal ancestry.

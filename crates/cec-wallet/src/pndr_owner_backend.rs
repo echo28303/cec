@@ -778,6 +778,9 @@ fn backend_error_class(error: &WalletError) -> &'static str {
         WalletError::Entropy => "entropy",
         WalletError::UnknownOperation => "unknown_operation",
         WalletError::RecoveryGuarded => "recovery_guarded",
+        WalletError::ContactConflicted => "contact_conflicted",
+        WalletError::ContactExpired => "contact_expired",
+        WalletError::ContactUnavailable => "contact_unavailable",
         WalletError::PersonalConflict => "personal_record_conflict",
         WalletError::PersonalDependency => "personal_dependency",
         WalletError::TerminalOperation => "terminal_operation",
@@ -851,6 +854,9 @@ fn proof_stage<T>(stage: &'static str, action: impl FnOnce() -> Result<T>) -> Re
 }
 fn code(error: &WalletError) -> ResponseCode {
     match error {
+        WalletError::ContactConflicted => ResponseCode::ContactConflicted,
+        WalletError::ContactExpired => ResponseCode::ContactExpired,
+        WalletError::ContactUnavailable => ResponseCode::ContactUnavailable,
         WalletError::Insufficient => ResponseCode::InsufficientValue,
         WalletError::Consolidation => ResponseCode::ConsolidationRequired,
         WalletError::Limit => ResponseCode::CapacityDeferred,
@@ -3980,6 +3986,73 @@ impl PndrOwnerBackend {
                 }
                 let now = self.services.trusted_now()?;
                 match operation {
+                    Command::PreviewContact {
+                        root_hex,
+                        label,
+                        history_b64,
+                    } => {
+                        if self.frozen() {
+                            return Err(WalletError::Busy);
+                        }
+                        let (review, acceptance) = self.contact.preview_contact(
+                            &mut self.wallet,
+                            &root_hex,
+                            &label,
+                            &history_b64,
+                            now,
+                        )?;
+                        self.response(
+                            ResponseStatus::Observed,
+                            Response::ContactPreview { review, acceptance },
+                            None,
+                        )
+                    }
+                    Command::AcceptContact {
+                        acceptance_id_hex,
+                        review,
+                        label,
+                        history_b64,
+                    } => {
+                        if self.frozen() {
+                            return Err(WalletError::Busy);
+                        }
+                        // Exact acceptance is native-only. An unmanaged command
+                        // structure cannot stand in for an actual review grant.
+                        let gate = self.authority.clone().ok_or(WalletError::RecoveryGuarded)?;
+                        let wire = self
+                            .authorization
+                            .clone()
+                            .ok_or(WalletError::RecoveryGuarded)?;
+                        let services = self.services.clone();
+                        let valid_until = review.valid_until;
+                        let review = self.contact.accept_contact_guarded(
+                            &mut self.wallet,
+                            &acceptance_id_hex,
+                            &review,
+                            &label,
+                            &history_b64,
+                            now,
+                            |commit| {
+                                let actual_now = services.trusted_now()?;
+                                if actual_now < now {
+                                    return Err(WalletError::RecoveryGuarded);
+                                }
+                                if actual_now >= valid_until {
+                                    return Err(WalletError::ContactExpired);
+                                }
+                                gate.publish_wire(&wire, commit)
+                                    .map_err(|_| WalletError::RecoveryGuarded)?
+                            },
+                        )?;
+                        self.response(
+                            ResponseStatus::Observed,
+                            Response::ContactAccepted {
+                                acceptance_id_hex,
+                                review,
+                            },
+                            None,
+                        )
+                    }
                     Command::VerifyContact {
                         root_hex,
                         label,
@@ -3988,12 +4061,33 @@ impl PndrOwnerBackend {
                         if self.frozen() {
                             return Err(WalletError::Busy);
                         }
-                        let contact = self.contact.verify_contact(
+                        let gate = self.authority.clone();
+                        let wire = self.authorization.clone();
+                        let services = self.services.clone();
+                        let contact = self.contact.verify_contact_guarded(
                             &mut self.wallet,
                             &root_hex,
                             &label,
                             &history_b64,
                             now,
+                            |until, commit| {
+                                let actual_now = services.trusted_now()?;
+                                if actual_now < now {
+                                    return Err(WalletError::RecoveryGuarded);
+                                }
+                                if actual_now >= until {
+                                    return Err(WalletError::ContactExpired);
+                                }
+                                match gate {
+                                    Some(gate) => gate
+                                        .publish_wire(
+                                            wire.as_ref().ok_or(WalletError::RecoveryGuarded)?,
+                                            commit,
+                                        )
+                                        .map_err(|_| WalletError::RecoveryGuarded)?,
+                                    None => commit(),
+                                }
+                            },
                         )?;
                         self.response(
                             ResponseStatus::Observed,
@@ -8095,7 +8189,10 @@ impl Backend for PndrOwnerBackend {
         match result {
             Ok(response) => Ok(response),
             Err(error) => {
-                let response = RuntimeResponse::refused(code(&error));
+                let mut response = RuntimeResponse::refused(code(&error));
+                if matches!(error, WalletError::ContactUnavailable) {
+                    response.status = ResponseStatus::Deferred;
+                }
                 #[cfg(test)]
                 if let Some(kind) = financial_kind {
                     eprintln!(

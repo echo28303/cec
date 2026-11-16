@@ -6,6 +6,7 @@ use crate::pndr_api::{ContributionApproval, Quote, SupplyApproval};
 use cec_crypto::pndr_contacts::{PaymentRequestBody, RequestContext, SignedPaymentRequest};
 
 const CONTACT: &[u8] = b"s25-contact/";
+const CONTACT_ACCEPTANCE: &[u8] = b"s06-contact-acceptance/";
 const OPERATION: &[u8] = b"s25-operation/";
 const REQUEST: &[u8] = b"s25-request/";
 const REQUEST_IDS: &[u8] = b"s25-request-id/";
@@ -79,6 +80,25 @@ fn owner_recovery_kind_allowed(
 pub(crate) struct TrustedContact {
     pub root: Id,
     pub label: String,
+    // Omission is essential: historic root+label originals keep their exact
+    // canonical representation and never acquire destination consent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact: Option<ExactContactAcceptance>,
+}
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExactContactAcceptance {
+    pub request_id: Id,
+    pub request_hash: Id,
+    pub context: Vec<u8>,
+    pub destination: Id,
+    pub bundle_id: Id,
+    pub bundle_generation: u64,
+    pub policy_commitment: Id,
+    pub signed_bundle: Vec<u8>,
+    pub history: Vec<Vec<u8>>,
+    pub history_id: Id,
+    pub accepted_at: u64,
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1611,7 +1631,11 @@ impl WalletStore {
                 && !value.label.is_empty()
                 && value.label.len() <= 128
                 && !value.label.chars().any(char::is_control)
-                && self.pndr_workflow_contact(&value.root)?.is_some());
+                && if let Some(exact) = &value.exact {
+                    self.pndr_workflow_acceptance(&exact.request_id)?.as_ref() == Some(&value)
+                } else {
+                    self.pndr_workflow_contact(&value.root)?.is_some()
+                });
         }
         if let Ok(value) = decode::<WorkflowOperation>(raw) {
             return Ok(k == retained_key(&value)?
@@ -1657,26 +1681,61 @@ impl WalletStore {
         }
         Ok(())
     }
+    fn check_trusted_contact(&mut self, value: &TrustedContact) -> Result<()> {
+        if value.label.is_empty()
+            || value.label.len() > 128
+            || value.label.chars().any(char::is_control)
+        {
+            return Err(WalletError::Artifact);
+        }
+        self.check_workflow_retained(value)?;
+        let data = self
+            .pndr_contact(&value.root)?
+            .ok_or(WalletError::Artifact)?;
+        if let Some(exact) = &value.exact {
+            crate::pndr_send_contact::audit_contact_acceptance(value.root, exact, &data)?;
+        }
+        Ok(())
+    }
     pub(crate) fn pndr_workflow_contact(&mut self, root: &Id) -> Result<Option<TrustedContact>> {
         self.ensure_committed()?;
         let value: Option<TrustedContact> =
             self.optional(current_key(CONTACT, root)?.as_bytes())?;
         if let Some(value) = &value {
-            if value.root != *root
-                || value.label.is_empty()
-                || value.label.len() > 128
-                || value.label.chars().any(char::is_control)
-            {
+            if value.root != *root {
                 return Err(WalletError::Artifact);
             }
-            self.check_workflow_retained(value)?;
-            if self.pndr_contact(root)?.is_none() {
-                return Err(WalletError::Artifact);
+            if let Some(exact) = &value.exact {
+                let original = self
+                    .pndr_workflow_acceptance(&exact.request_id)?
+                    .ok_or(WalletError::Artifact)?;
+                if original != *value {
+                    return Err(WalletError::Artifact);
+                }
+            } else {
+                self.check_trusted_contact(value)?;
             }
         }
         Ok(value)
     }
-    /// Explicit owner-confirmed full-root trust event, separate from directory data.
+    /// An immutable command original, independent of the later selected payee.
+    pub(crate) fn pndr_workflow_acceptance(
+        &mut self,
+        request_id: &Id,
+    ) -> Result<Option<TrustedContact>> {
+        self.ensure_committed()?;
+        let value: Option<TrustedContact> =
+            self.optional(current_key(CONTACT_ACCEPTANCE, request_id)?.as_bytes())?;
+        if let Some(value) = &value {
+            if value.exact.as_ref().map(|x| x.request_id) != Some(*request_id) {
+                return Err(WalletError::Artifact);
+            }
+            self.check_trusted_contact(value)?;
+        }
+        Ok(value)
+    }
+    /// Historic root+label recording is retained for original callers. It is
+    /// deliberately unaccepted and cannot replace an exact acceptance.
     pub(crate) fn pndr_workflow_trust(
         &mut self,
         root: Id,
@@ -1689,12 +1748,81 @@ impl WalletStore {
         if self.pndr_contact(&root)?.is_none() {
             return Err(WalletError::Request);
         }
-        let value = TrustedContact { root, label };
-        if self.pndr_workflow_contact(&root)?.as_ref() == Some(&value) {
-            return Ok(value);
+        let value = TrustedContact {
+            root,
+            label,
+            exact: None,
+        };
+        if let Some(old) = self.pndr_workflow_contact(&root)? {
+            if old == value {
+                return Ok(value);
+            }
+            if old.exact.is_some() {
+                return Err(WalletError::RecoveryGuarded);
+            }
         }
         let mut batch = self.batch();
         put(&mut batch, current_key(CONTACT, &root)?, &value)?;
+        self.commit(batch)?;
+        Ok(value)
+    }
+    /// Only the checked-history owner calls this after authenticated preparation.
+    /// The native command identity and its exact offered signed bytes are retained
+    /// in the same durable write as the new policy and selected acceptance.
+    pub(crate) fn pndr_workflow_accept(
+        &mut self,
+        checked: &crate::pndr_send_contact::AuthenticatedContactHistory,
+        label: String,
+        request_id: Id,
+        request_hash: Id,
+        offered_history: &[Vec<u8>],
+    ) -> Result<TrustedContact> {
+        self.ensure_committed()?;
+        let data = checked.data();
+        let policy = checked.policy();
+        if label.is_empty()
+            || label.len() > 128
+            || label.chars().any(char::is_control)
+            || request_id == [0; 32]
+            || request_hash == [0; 32]
+            || policy.root() != data.root
+            || data.conflict.is_some()
+            || data.history.last().map(Vec::as_slice) != Some(policy.signed_bundle())
+        {
+            return Err(WalletError::Request);
+        }
+        policy.valid_at(data.highwater)?;
+        if self.pndr_workflow_acceptance(&request_id)?.is_some() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let value = TrustedContact {
+            root: policy.root(),
+            label,
+            exact: Some(ExactContactAcceptance {
+                request_id,
+                request_hash,
+                context: data.context.clone(),
+                destination: policy.destination(),
+                bundle_id: policy.bundle_id(),
+                bundle_generation: policy.generation(),
+                policy_commitment: policy.policy_commitment(),
+                signed_bundle: policy.signed_bundle().to_vec(),
+                history: offered_history.to_vec(),
+                history_id: crate::pndr_send_contact::contact_history_id(offered_history)?,
+                accepted_at: data.highwater,
+            }),
+        };
+        crate::pndr_send_contact::audit_contact_acceptance(
+            data.root,
+            value.exact.as_ref().ok_or(WalletError::Artifact)?,
+            data,
+        )?;
+        let mut batch = self.batch();
+        self.pndr_stage_contacts(std::slice::from_ref(data), &mut batch)?;
+        // One retained original serves both indexes. Duplicating `put` would
+        // stage the same retained key twice.
+        put(&mut batch, current_key(CONTACT, &data.root)?, &value)?;
+        batch.current(current_key(CONTACT_ACCEPTANCE, &request_id)?, &value)?;
         self.commit(batch)?;
         Ok(value)
     }
@@ -5732,6 +5860,7 @@ impl WalletStore {
         }
         for kind in [
             CONTACT,
+            CONTACT_ACCEPTANCE,
             OPERATION,
             REQUEST,
             REQUEST_IDS,
@@ -5762,6 +5891,18 @@ impl WalletStore {
                             return Err(WalletError::Artifact);
                         }
                         self.pndr_workflow_contact(&value.root)?
+                            .ok_or(WalletError::Artifact)?;
+                    } else if kind == CONTACT_ACCEPTANCE {
+                        let value: TrustedContact = decode(&raw)?;
+                        let id = value
+                            .exact
+                            .as_ref()
+                            .ok_or(WalletError::Artifact)?
+                            .request_id;
+                        if k != current_key(CONTACT_ACCEPTANCE, &id)?.as_bytes() {
+                            return Err(WalletError::Artifact);
+                        }
+                        self.pndr_workflow_acceptance(&id)?
                             .ok_or(WalletError::Artifact)?;
                     } else if kind == OPERATION {
                         let value: WorkflowOperation = decode(&raw)?;

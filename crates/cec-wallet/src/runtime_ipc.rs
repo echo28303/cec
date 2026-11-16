@@ -223,6 +223,9 @@ pub(crate) fn reply_response_diagnostic(
         Some(ResponseCode::AuthorityGuarded) => "authority_guarded",
         Some(ResponseCode::ChainTrustGuarded) => "chain_trust_guarded",
         Some(ResponseCode::HistoryNotReady) => "history_not_ready",
+        Some(ResponseCode::ContactConflicted) => "contact_conflicted",
+        Some(ResponseCode::ContactExpired) => "contact_expired",
+        Some(ResponseCode::ContactUnavailable) => "contact_unavailable",
     };
     eprintln!(
         "S08_REPLY1 stage={stage} status={} error_code={code} elapsed_ms={}",
@@ -368,6 +371,9 @@ pub enum ResponseCode {
     AuthorityGuarded,
     ChainTrustGuarded,
     HistoryNotReady,
+    ContactConflicted,
+    ContactExpired,
+    ContactUnavailable,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

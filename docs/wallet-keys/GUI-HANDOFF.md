@@ -758,6 +758,43 @@ payment through owning destination/context validation and fresh exact consent.
 See the [S02 backend contract](W06-W10-BACKEND.md#s02-protected-personal-records-and-backup-composition).
 
 
+### W11–W15 S06 exact recipient caller
+
+Use `NativeWallet::open_recipient_trust(session, current, worker, sha256)` only
+with an already initialized selected protected owner. This is an offline local
+trust capability over its real encrypted wallet index. It does not start a daemon,
+open a payment route, prove current chain readiness or promote a method-only session
+to a financial owner. Keep the pinned worker's actual source/binary provenance.
+
+Capture the current `NativeNetwork` token, then call `recipient_contact_preview`
+with a fresh acceptance ID and the exact signed full history. Display the native
+`recipient_contact_display` result, including complete owner/context/root/destination
+and the policy, generation, key and expiry facts. Display signature validity and
+`Unaccepted`, `CurrentAccepted` or `RequiresNewAcceptance` separately. Other errors
+retain their guarded meaning; they are not absence. `ContactConflicted` and
+`ContactExpired` are hard native refusals. `ContactUnavailable` leaves the current
+observation unknown and is preserved as Deferred plus `CONTACT_UNAVAILABLE` over
+IPC; it does not erase earlier acceptance. `RuntimeClient::contact_payment` retains
+these distinct error reasons. No independent comparison is recorded automatically.
+Accept only after the user explicitly approves this exact action via `approve` and
+`accept_recipient_contact`. Imported names, favorites and digests cannot supply
+that approval. Independent comparison remains optional.
+
+The opaque action fixes all signed bytes and selected owner/session/network/cut.
+Never build an approval from a renderer `ContactReview`. A changed identity or
+destination needs a new native preview and exact acceptance. Use
+`maintain_recipient_contact` for genuine continuous same-destination successors;
+it cannot introduce a new payee. `recipient_acceptance_original` reconciles the
+retained exact original without selecting an old policy. Lock or selection changes
+invalidate private publication and pending work, including A→B→A.
+
+For an already admitted managed runtime, typed `PreviewContact` returns DATA and
+`AcceptContact` requires an exact native runtime grant. Retain/deliver/query that
+original through the existing client machinery. `contact_payment` excludes this
+effect from its read helper. The historical `VerifyContact` route only maintains
+an already exactly accepted destination. Old root+label records are preserved but
+do not become destination acceptance. No contact action authorizes a payment.
+
 ### W11–W15 S05 contact organization caller
 
 Use the same authenticated `PersonalRecords` capability and deliberate

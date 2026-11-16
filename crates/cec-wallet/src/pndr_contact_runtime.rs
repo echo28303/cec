@@ -198,12 +198,172 @@ impl ContactRuntime {
     ) -> Result<CheckedReceivingPolicy> {
         if root != self.own_root
             && root != self.change_root
-            && wallet.store.pndr_workflow_contact(&root)?.is_none()
+            && wallet
+                .store
+                .pndr_workflow_contact(&root)?
+                .and_then(|t| t.exact)
+                .is_none()
         {
             return Err(WalletError::RecoveryGuarded);
         }
         wallet.pndr_current_contact(&self.worker, root, &self.context(role)?, now)
     }
+    fn offered_history(
+        root_hex: &str,
+        label: &str,
+        history_b64: &[String],
+    ) -> Result<(Id, Vec<Vec<u8>>)> {
+        if !(Command::PreviewContact {
+            root_hex: root_hex.into(),
+            label: label.into(),
+            history_b64: history_b64.into(),
+        })
+        .valid()
+        {
+            return Err(WalletError::Request);
+        }
+        Ok((
+            id(root_hex)?,
+            history_b64
+                .iter()
+                .map(|b| cec_api::decode(b, 4096).map_err(|_| WalletError::Request))
+                .collect::<Result<Vec<_>>>()?,
+        ))
+    }
+    fn review(
+        &self,
+        policy: &CheckedReceivingPolicy,
+        history: &[Vec<u8>],
+    ) -> Result<ContactReview> {
+        Ok(ContactReview {
+            accepting_owner_root_hex: hex::encode(self.own_root),
+            root_hex: hex::encode(policy.root()),
+            network_hex: hex::encode(self.context.network),
+            config_hex: hex::encode(self.context.config),
+            profile_hex: hex::encode(self.context.profile),
+            genesis_hex: hex::encode(self.context.genesis),
+            destination_hex: hex::encode(policy.destination()),
+            bundle_id_hex: hex::encode(policy.bundle_id()),
+            bundle_generation: policy.generation(),
+            parent_hex: hex::encode(policy.parent()),
+            policy_commitment_hex: hex::encode(policy.policy_commitment()),
+            directory_hex: hex::encode(policy.directory_root()),
+            arrangement_hex: hex::encode(policy.arrangement_root()),
+            locator_hex: hex::encode(policy.locator()),
+            delivery_generation: policy.context().generation(),
+            recovery_generation: policy.recovery_generation(),
+            delivery_key_digest_hex: hex::encode(Sha256::digest(policy.delivery_key())),
+            recovery_key_digest_hex: hex::encode(Sha256::digest(policy.recovery_key())),
+            issued_at: policy.issued_at(),
+            valid_until: policy.valid_until(),
+            history_id_hex: hex::encode(crate::pndr_send_contact::contact_history_id(history)?),
+        })
+    }
+    /// Signature authentication does not appoint a payee. A detected conflict
+    /// remains durably retained by the existing history owner.
+    pub(crate) fn preview_contact(
+        &self,
+        wallet: &mut WalletV2,
+        root_hex: &str,
+        label: &str,
+        history_b64: &[String],
+        now: u64,
+    ) -> Result<(ContactReview, ContactAcceptanceState)> {
+        let (root, history) = Self::offered_history(root_hex, label, history_b64)?;
+        let context = self.context(if root == self.change_root { 2 } else { 1 })?;
+        let (_, policy) = wallet.pndr_prepare_contact_history(
+            &self.worker,
+            root,
+            &context,
+            &history,
+            now,
+            None,
+        )?;
+        policy.contact_valid_at(now)?;
+        let acceptance = match wallet.store.pndr_workflow_contact(&root)? {
+            None => ContactAcceptanceState::Unaccepted,
+            Some(trusted) => match trusted.exact {
+                None => ContactAcceptanceState::RequiresNewAcceptance,
+                Some(exact) if exact.destination == policy.destination() => {
+                    ContactAcceptanceState::CurrentAccepted
+                }
+                Some(_) => ContactAcceptanceState::RequiresNewAcceptance,
+            },
+        };
+        Ok((self.review(&policy, &history)?, acceptance))
+    }
+    pub(crate) fn accept_contact(
+        &self,
+        wallet: &mut WalletV2,
+        acceptance_id_hex: &str,
+        expected: &ContactReview,
+        label: &str,
+        history_b64: &[String],
+        now: u64,
+    ) -> Result<ContactReview> {
+        self.accept_contact_guarded(
+            wallet,
+            acceptance_id_hex,
+            expected,
+            label,
+            history_b64,
+            now,
+            |commit| commit(),
+        )
+    }
+    pub(crate) fn accept_contact_guarded(
+        &self,
+        wallet: &mut WalletV2,
+        acceptance_id_hex: &str,
+        expected: &ContactReview,
+        label: &str,
+        history_b64: &[String],
+        now: u64,
+        publish: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<()>,
+    ) -> Result<ContactReview> {
+        let command = Command::AcceptContact {
+            acceptance_id_hex: acceptance_id_hex.into(),
+            review: expected.clone(),
+            label: label.into(),
+            history_b64: history_b64.into(),
+        };
+        if !command.valid()
+            || expected.accepting_owner_root_hex != hex::encode(self.own_root)
+            || expected.network_hex != hex::encode(self.context.network)
+            || expected.config_hex != hex::encode(self.context.config)
+            || expected.profile_hex != hex::encode(self.context.profile)
+            || expected.genesis_hex != hex::encode(self.context.genesis)
+        {
+            return Err(WalletError::Request);
+        }
+        let (root, history) = Self::offered_history(&expected.root_hex, label, history_b64)?;
+        let request_id = id(acceptance_id_hex)?;
+        let mut digest = Sha256::new();
+        digest.update(b"CEC-EXACT-RECIPIENT-ACCEPTANCE-REQUEST\x01");
+        digest.update(serde_json::to_vec(&command).map_err(|_| WalletError::Artifact)?);
+        let request_hash: Id = digest.finalize().into();
+        let context = self.context(if root == self.change_root { 2 } else { 1 })?;
+        wallet.pndr_accept_contact_history_guarded(
+            &self.worker,
+            root,
+            &context,
+            &history,
+            now,
+            label.into(),
+            request_id,
+            request_hash,
+            |policy| {
+                if self.review(policy, &history)? != *expected {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+                Ok(())
+            },
+            publish,
+        )?;
+        Ok(expected.clone())
+    }
+    /// The historical command is maintenance only. Neither its filename nor a
+    /// friendly label constitutes exact first-use or changed-target acceptance.
     pub(crate) fn verify_contact(
         &self,
         wallet: &mut WalletV2,
@@ -212,40 +372,42 @@ impl ContactRuntime {
         history_b64: &[String],
         now: u64,
     ) -> Result<ContactView> {
-        let command = Command::VerifyContact {
-            root_hex: root_hex.into(),
-            label: label.into(),
-            history_b64: history_b64.into(),
-        };
-        if !command.valid() {
-            return Err(WalletError::Request);
+        self.verify_contact_guarded(wallet, root_hex, label, history_b64, now, |_, commit| {
+            commit()
+        })
+    }
+    pub(crate) fn verify_contact_guarded(
+        &self,
+        wallet: &mut WalletV2,
+        root_hex: &str,
+        label: &str,
+        history_b64: &[String],
+        now: u64,
+        publish: impl FnOnce(u64, &mut dyn FnMut() -> Result<()>) -> Result<()>,
+    ) -> Result<ContactView> {
+        let (root, history) = Self::offered_history(root_hex, label, history_b64)?;
+        let trusted = wallet
+            .store
+            .pndr_workflow_contact(&root)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        if trusted.exact.is_none() {
+            return Err(WalletError::RecoveryGuarded);
         }
-        let root = id(root_hex)?;
-        let history = history_b64
-            .iter()
-            .map(|b| cec_api::decode(b, 4096).map_err(|_| WalletError::Request))
-            .collect::<Result<Vec<_>>>()?;
-        let partial = if wallet.store.pndr_workflow_contact(&root)?.is_none() {
-            wallet
-                .store
-                .pndr_contact(&root)?
-                .is_some_and(|retained| retained.conflict.is_none() && retained.history == history)
-        } else {
-            false
-        };
         let context = self.context(if root == self.change_root { 2 } else { 1 })?;
-        // The owner explicitly confirms the entire independent root. The
-        // existing contact-history verifier preserves monotonic floors.
-        let policy = if partial {
-            // The exact history publication survived before the explicit trust
-            // label did. Reauthenticate its current validity, then finish only
-            // that trust event without replacing the retained time floor.
-            wallet.pndr_current_contact(&self.worker, root, &context, now)?
-        } else {
-            wallet.pndr_check_contact_history(&self.worker, root, &context, &history, now)?
-        };
-        wallet.store.pndr_workflow_trust(root, label.to_owned())?;
-        Ok(contact_view(&policy, label))
+        let policy = wallet.pndr_check_contact_history_guarded(
+            &self.worker,
+            root,
+            &context,
+            &history,
+            now,
+            |until, commit| {
+                if now >= until {
+                    return Err(WalletError::ContactExpired);
+                }
+                publish(until, commit)
+            },
+        )?;
+        Ok(contact_view(&policy, &trusted.label))
     }
     pub(crate) fn contact(
         &self,

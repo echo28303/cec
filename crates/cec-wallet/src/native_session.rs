@@ -26,6 +26,9 @@ use std::{
     time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
+#[path = "native_recipient_trust.rs"]
+mod recipient_trust;
+pub use recipient_trust::{ContactAcceptance, RecipientTrust};
 #[path = "native_session_hardware.rs"]
 mod hardware;
 pub use hardware::HardwareScope;

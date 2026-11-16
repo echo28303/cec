@@ -10,7 +10,20 @@ pub const MAX_CONTACT_HISTORY: usize = 4;
 #[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
-    /// Explicit owner trust event: independently confirm the entire root.
+    /// Authenticate a complete offer without accepting its recipient.
+    PreviewContact {
+        root_hex: String,
+        label: String,
+        history_b64: Vec<String>,
+    },
+    /// Exact explicit acceptance, independently checked again by the owner.
+    AcceptContact {
+        acceptance_id_hex: String,
+        review: ContactReview,
+        label: String,
+        history_b64: Vec<String>,
+    },
+    /// Routine signed maintenance of an already exactly accepted destination.
     VerifyContact {
         root_hex: String,
         label: String,
@@ -141,7 +154,27 @@ impl Command {
     }
     pub fn valid(&self) -> bool {
         match self {
-            Self::VerifyContact {
+            Self::AcceptContact {
+                acceptance_id_hex,
+                review,
+                label,
+                history_b64,
+            } => {
+                hex_id(acceptance_id_hex, 64)
+                    && review.valid()
+                    && Self::PreviewContact {
+                        root_hex: review.root_hex.clone(),
+                        label: label.clone(),
+                        history_b64: history_b64.clone(),
+                    }
+                    .valid()
+            }
+            Self::PreviewContact {
+                root_hex,
+                label,
+                history_b64,
+            }
+            | Self::VerifyContact {
                 root_hex,
                 label,
                 history_b64,
@@ -756,6 +789,69 @@ pub struct ContactView {
     pub valid_until: u64,
 }
 
+/// Exact public facts from genuine signed history. This is presentation DATA;
+/// only native approval plus the protected owner can establish acceptance.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContactReview {
+    pub accepting_owner_root_hex: String,
+    pub root_hex: String,
+    pub network_hex: String,
+    pub config_hex: String,
+    pub profile_hex: String,
+    pub genesis_hex: String,
+    pub destination_hex: String,
+    pub bundle_id_hex: String,
+    pub bundle_generation: u64,
+    pub parent_hex: String,
+    pub policy_commitment_hex: String,
+    pub directory_hex: String,
+    pub arrangement_hex: String,
+    pub locator_hex: String,
+    pub delivery_generation: u64,
+    pub recovery_generation: u64,
+    pub delivery_key_digest_hex: String,
+    pub recovery_key_digest_hex: String,
+    pub issued_at: u64,
+    pub valid_until: u64,
+    pub history_id_hex: String,
+}
+impl ContactReview {
+    pub fn valid(&self) -> bool {
+        [
+            &self.accepting_owner_root_hex,
+            &self.root_hex,
+            &self.network_hex,
+            &self.config_hex,
+            &self.profile_hex,
+            &self.genesis_hex,
+            &self.destination_hex,
+            &self.bundle_id_hex,
+            &self.parent_hex,
+            &self.policy_commitment_hex,
+            &self.directory_hex,
+            &self.arrangement_hex,
+            &self.locator_hex,
+            &self.delivery_key_digest_hex,
+            &self.recovery_key_digest_hex,
+            &self.history_id_hex,
+        ]
+        .into_iter()
+        .all(|v| hex_id(v, 64))
+            && self.bundle_generation > 0
+            && self.delivery_generation > 0
+            && self.recovery_generation > 0
+            && self.issued_at < self.valid_until
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContactAcceptanceState {
+    Unaccepted,
+    CurrentAccepted,
+    RequiresNewAcceptance,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FinancialState {
@@ -970,6 +1066,14 @@ pub enum Response {
     ContactAbsent {
         root_hex: String,
     },
+    ContactPreview {
+        review: ContactReview,
+        acceptance: ContactAcceptanceState,
+    },
+    ContactAccepted {
+        acceptance_id_hex: String,
+        review: ContactReview,
+    },
     Contact {
         contact: ContactView,
     },
@@ -1013,6 +1117,35 @@ impl Response {
     pub fn valid_for(&self, command: &Command) -> bool {
         self.valid()
             && match (self, command) {
+                (
+                    Self::ContactPreview { review, .. },
+                    Command::PreviewContact {
+                        root_hex,
+                        history_b64,
+                        ..
+                    },
+                ) => {
+                    let history = history_b64
+                        .iter()
+                        .map(|b| cec_api::decode(b, 4096))
+                        .collect::<Result<Vec<_>, _>>();
+                    &review.root_hex == root_hex
+                        && history
+                            .ok()
+                            .and_then(|h| crate::pndr_send_contact::contact_history_id(&h).ok())
+                            .is_some_and(|h| hex::encode(h) == review.history_id_hex)
+                }
+                (
+                    Self::ContactAccepted {
+                        acceptance_id_hex: observed,
+                        review: accepted,
+                    },
+                    Command::AcceptContact {
+                        acceptance_id_hex,
+                        review,
+                        ..
+                    },
+                ) => observed == acceptance_id_hex && accepted == review,
                 (Self::ContactAbsent { root_hex: observed }, Command::Contact { root_hex }) => {
                     observed == root_hex
                 }
@@ -1173,6 +1306,11 @@ impl Response {
     }
     pub fn valid(&self) -> bool {
         match self {
+            Self::ContactPreview { review, .. } => review.valid(),
+            Self::ContactAccepted {
+                acceptance_id_hex,
+                review,
+            } => hex_id(acceptance_id_hex, 64) && review.valid(),
             Self::ContactAbsent { root_hex } => hex_id(root_hex, 64),
             Self::Contact { contact: c } => {
                 hex_id(&c.root_hex, 64)
@@ -1614,7 +1752,20 @@ mod tests {
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum CommandWire {
-    /// Explicit owner trust event: independently confirm the entire root.
+    /// Authenticate a complete offer without accepting its recipient.
+    PreviewContact {
+        root_hex: String,
+        label: String,
+        history_b64: Vec<String>,
+    },
+    /// Exact explicit acceptance, independently checked again by the owner.
+    AcceptContact {
+        acceptance_id_hex: String,
+        review: ContactReview,
+        label: String,
+        history_b64: Vec<String>,
+    },
+    /// Routine signed maintenance of an already exactly accepted destination.
     VerifyContact {
         root_hex: String,
         label: String,
@@ -1697,6 +1848,26 @@ impl<'de> Deserialize<'de> for Command {
         let wire: CommandWire =
             serde_json::from_str(&raw).map_err(|e| serde::de::Error::custom(format!("{e:?}")))?;
         Ok(match wire {
+            CommandWire::PreviewContact {
+                root_hex,
+                label,
+                history_b64,
+            } => Self::PreviewContact {
+                root_hex,
+                label,
+                history_b64,
+            },
+            CommandWire::AcceptContact {
+                acceptance_id_hex,
+                review,
+                label,
+                history_b64,
+            } => Self::AcceptContact {
+                acceptance_id_hex,
+                review,
+                label,
+                history_b64,
+            },
             CommandWire::VerifyContact {
                 root_hex,
                 label,
