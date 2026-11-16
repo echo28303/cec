@@ -177,7 +177,7 @@ pub(super) async fn run() {
             writers,
         },
     };
-    let caller = caller::Caller::open(&root.join("owner"), &genesis, workers(&root), 1_800_000_000);
+    let mut caller = caller::Caller::open(&root.join("owner"), &genesis, workers(&root), 1_800_000_000);
     assert!(
         caller.wallet.store.dpos_plans().unwrap().is_empty(),
         "H22 first commission preparation must still be unstarted"
