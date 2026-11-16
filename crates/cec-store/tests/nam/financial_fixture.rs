@@ -418,7 +418,84 @@ pub(crate) fn fixture_with_retained_commission_funding(
     )
 }
 
+/// A3-only genuine delegation from the existing ordinal-one allocation. Its
+/// owner and instruction are selected before genesis proofs and signatures;
+/// historical A1/A2 constructors retain their original self-bond-only plan.
+pub(crate) fn fixture_with_retained_delegation_funding(
+    public: &[Id; 4],
+    artifacts: Arc<Artifacts>,
+    native: &[SigningKey; 4],
+    keys: &OperationalEntryFixtureKeys<'_>,
+    contributor: FieldBytes,
+    target: FieldBytes,
+    delegator_secret: FieldBytes,
+    sink: &mut dyn FnMut(&str, Id, &[u8], Option<&[u8]>),
+) -> (Fixture, gp::Plan) {
+    let parts = [
+        (100, target),
+        (300, contributor),
+        (300, contributor),
+        (300, contributor),
+    ];
+    fixture_from_base_with_liquid_parts_and_delegation(
+        public,
+        true,
+        1,
+        false,
+        None,
+        Fixture::new_with_artifacts(public[0], artifacts),
+        Some(native),
+        None,
+        Some(keys),
+        Some((250_000, 250_000)),
+        Some(sink),
+        Some(ProspectiveGenesisParameters {
+            schedule: gp::Schedule {
+                origin_height: 0,
+                interval_blocks: 1,
+            },
+            self_bond_minimum: 10,
+            locked_owner: contributor,
+        }),
+        Some(&parts),
+        Some(delegator_secret),
+    )
+}
+
 fn fixture_from_base_with_liquid_parts(
+    public: &[Id; 4],
+    commissioned: bool,
+    scale: u64,
+    selector_extra: bool,
+    selected_policy: Option<ResourcePolicy>,
+    base: Fixture,
+    native_keys: Option<&[SigningKey; 4]>,
+    liquid_owner: Option<FieldBytes>,
+    operational: Option<&OperationalEntryFixtureKeys<'_>>,
+    initial_rates: Option<(u32, u32)>,
+    sign_sink: Option<&mut dyn FnMut(&str, Id, &[u8], Option<&[u8]>)>,
+    prospective: Option<ProspectiveGenesisParameters>,
+    liquid_parts: Option<&[(u64, FieldBytes)]>,
+) -> (Fixture, gp::Plan) {
+    fixture_from_base_with_liquid_parts_and_delegation(
+        public,
+        commissioned,
+        scale,
+        selector_extra,
+        selected_policy,
+        base,
+        native_keys,
+        liquid_owner,
+        operational,
+        initial_rates,
+        sign_sink,
+        prospective,
+        liquid_parts,
+        None,
+    )
+}
+
+fn fixture_from_base_with_liquid_parts_and_delegation(
     public: &[Id; 4],
     commissioned: bool,
     scale: u64,
@@ -432,6 +509,7 @@ fn fixture_from_base_with_liquid_parts(
     mut sign_sink: Option<&mut dyn FnMut(&str, Id, &[u8], Option<&[u8]>)>,
     prospective: Option<ProspectiveGenesisParameters>,
     liquid_parts: Option<&[(u64, FieldBytes)]>,
+    delegator_secret: Option<FieldBytes>,
 ) -> (Fixture, gp::Plan) {
     // Reuse proof material, but construct the required 150T public / 50T
     // PeerLync allocation classes before applying the staking partition.
@@ -449,6 +527,9 @@ fn fixture_from_base_with_liquid_parts(
         }
         if a.asset == NATIVE && a.ordinal == 1 {
             a.amount = 30 * gp::TRILLION - 1000;
+            if let Some(secret) = delegator_secret {
+                a.owner = FieldBytes::from_field(note::owner(secret.field()).unwrap());
+            }
         }
         if a.asset == NATIVE && a.ordinal == 2 {
             a.amount = 120 * gp::TRILLION;
@@ -636,7 +717,7 @@ fn fixture_from_base_with_liquid_parts(
         .unwrap();
     // The financial fixtures need separate delegation/self-bond owners. The
     // successor fixture needs just one owner instruction with four equal bonds.
-    let bond_instructions = if let Some(keys) = operational {
+    let mut bond_instructions = if let Some(keys) = operational {
         vec![(2, keys.bond_secret, Role::SelfBond, [10u64; 4])]
     } else {
         vec![
@@ -644,6 +725,12 @@ fn fixture_from_base_with_liquid_parts(
             (2, field(88), Role::SelfBond, [1, 10, 1, 1]),
         ]
     };
+    if let Some(secret) = delegator_secret {
+        assert!(operational.is_some());
+        assert!(FieldBytes::from_field(note::owner(secret.field()).unwrap()) != financial_owner);
+        bond_instructions.push((1, secret, Role::Delegation, [69u64, 0, 9, 9]));
+        bond_instructions.sort_by_key(|(ordinal, _, _, _)| *ordinal);
+    }
     for (ordinal, secret, role, amounts) in bond_instructions {
         let instruction = gp::Instruction {
             allocation: AllocationKey {
