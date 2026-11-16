@@ -2116,7 +2116,14 @@ pub(super) fn recovered_receipt(
         "S18_COMPILED_RECEIPT_CLI_PIN",
     )?;
     let authorization = ck(
-        wallet.s18_disclosure_authorize(master, credential(password), session, &action),
+        // The recovered master authenticates its destination factor; original
+        // S09 wallet custody has a different password slot.
+        wallet.s18_disclosure_authorize(
+            master,
+            super::swaps_s18_master::credential(password),
+            session,
+            &action,
+        ),
         "S18_RECOVERED_CURRENT_FACTOR_RECEIPT_APPROVAL",
     )?;
     ck(
@@ -2134,6 +2141,44 @@ pub(super) fn recovered_receipt(
         json!({"preview":preview,"explicit_private_export":destination,
         "compiled_wallet_cli":role.sha256_hex,"exported":true,"restored_owner":true}),
     )
+}
+
+#[test]
+fn recovered_receipt_factor_authenticates_destination_and_refuses_original_slot() {
+    use crate::local_vault::{self as vault, Vault};
+    let root = crate::tests::scratch();
+    let directory = root.join("master");
+    let password = b"disposable destination receipt factor";
+    let master = Vault::create(
+        &directory,
+        [0x51; 32],
+        b"disposable current master payload",
+        vault::Protection::Password {
+            slot: [0x18; 16],
+            password,
+        },
+    )
+    .unwrap();
+    let authenticate = |current| {
+        let Credential::Password { slot, password } = current else {
+            panic!("password fixture");
+        };
+        // This is the owning fresh CURRENT authentication used by
+        // ProtectedMasterRecovery::authenticate, with genuine password crypto.
+        master.authenticate_current(vault::Unlock::Password { slot, password })
+    };
+    authenticate(super::swaps_s18_master::credential(password)).unwrap();
+    assert!(matches!(
+        authenticate(credential(password)),
+        Err(vault::Error::Authentication)
+    ));
+    assert!(matches!(
+        authenticate(super::swaps_s18_master::credential(b"wrong password")),
+        Err(vault::Error::Authentication)
+    ));
+    authenticate(super::swaps_s18_master::credential(password)).unwrap();
+    drop(master);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 pub(super) fn archive_service_data(

@@ -596,6 +596,8 @@ def r3_current_source(selected, original):
             if selected.get('sequence', 0) >= 34:
                 host_delta.update(('crates/cec-wallet/src/swap_claim_continuation.rs',
                                    'crates/cec-wallet/src/swap_s18_continuation.rs'))
+            if selected.get('native_settlement') is not None:
+                host_delta.add('crates/cec-wallet/src/swaps_s09_resident.rs')
         need(not Path(name).is_absolute() and '..' not in Path(name).parts
              and file.resolve(strict=True) == file and not file.is_symlink()
              and (name in CORRECTABLE_SOURCE or row == prior
@@ -850,6 +852,46 @@ def r3_native_candidate(selected, cut):
          'S18_R3_NATIVE_CANDIDATE_ORIGINAL')
 
 
+def r3_native_settlement(selected, cut):
+    settled = selected.get('native_settlement')
+    need(settled == cut.get('native_settlement'), 'S18_R3_SAME_NATIVE_SETTLEMENT')
+    if settled is None:
+        return
+    need(selected['stage'] == R3_ACCEPTED_NATIVE_STAGE and type(settled) is dict
+         and set(settled) == {'transaction_id_hex', 'checkpoint_height', 'reconciliation'}
+         and settled['transaction_id_hex'] == selected['native_candidate']['transaction_id_hex']
+         and type(settled['checkpoint_height']) is int and settled['checkpoint_height'] == 663
+         and settled['reconciliation'] == 'native-claim-reconciliation-0034.json', 'S18_R3_NATIVE_SETTLEMENT_SCOPE')
+    name = settled['reconciliation'];query = 'resident-1/results/000102.json';request = 'resident-1/inbox/000102.json'
+    need({name, query, request} <= set(selected['retained']), 'S18_R3_NATIVE_SETTLEMENT_PINS')
+    audit = read(ROOT / name);original = selected['native_claim'];observed = audit['node_checkpointed']
+    need(audit['schema'] == 'cec-swaps-s18-native-claim-reconciliation-v1'
+         and audit['root'] == str(ROOT) and audit['sequence'] == 34
+         and audit['original_command_id'] == original['command_id_hex']
+         and audit['original_request_sha256'] == original['command_request_sha256']
+         and audit['actual_settled_query'] == dict(path=query, sha256=selected['retained'][query])
+         and observed['transaction_id_hex'] == settled['transaction_id_hex']
+         and observed['observation']['tx_id_hex'] == settled['transaction_id_hex']
+         and observed['observation']['status'] == 'CHECKPOINTED'
+         and observed['observation']['checkpoint_height'] == settled['checkpoint_height']
+         and observed['observation']['last_error'] is None, 'S18_R3_RETAINED_NATIVE_SETTLEMENT')
+    row = read(ROOT / query);inbox = read(ROOT / request)
+    result = row['outcome']['result'];response = result['response']
+    transaction = (response.get('swap') or {}).get('transaction_id_hex')
+    contact = ((response.get('contact_payment') or {}).get('operation') or {}).get('transaction_id_hex')
+    need(row['schema'] == 'cec-swaps-s18-resident-result-v1' and row['owner'] == 1
+         and row['sequence'] == inbox['sequence'] == 102 and row['label'] == inbox['label']
+         and row['request_sha256'] == selected['retained'][request] and inbox['action'] == 'query'
+         and inbox['original_label'] == 'native-claim' and row['outcome']['ok'] is True
+         and result['local_request_id'] == original['local_request_id']
+         and result['command_request_sha256'] == original['command_request_sha256']
+         and response['status'] == 'observed' and response['error_code'] is None
+         and response['command_id'] == original['command_id_hex']
+         and (transaction or contact) == settled['transaction_id_hex']
+         and all(tx is None or tx == settled['transaction_id_hex'] for tx in (transaction, contact)),
+         'S18_R3_OWNING_SETTLED_NATIVE_ORIGINAL')
+
+
 def r3_pending_owner_read(selected, cut, admission):
     pending = selected.get('pending_owner_read')
     need(pending == cut.get('pending_owner_read'), 'S18_R3_SAME_PENDING_OWNER_READ')
@@ -961,6 +1003,8 @@ def r3_funded_binding(path, digest, admission=True):
              'S18_R3_SAME_PREVIOUS_PRIMARY')
         need(prior_selected.get('native_candidate') is None
              or selected.get('native_candidate') == prior_selected['native_candidate'], 'S18_R3_SAME_PRIOR_NATIVE_CANDIDATE')
+        need(prior_selected.get('native_settlement') is None
+             or selected.get('native_settlement') == prior_selected['native_settlement'], 'S18_R3_SAME_PRIOR_NATIVE_SETTLEMENT')
         need(all(pins.get(name) == expected for name, expected in prior_selected['retained'].items()),
              'S18_R3_ORIGINAL_RETAINED_PREFIX')
         if prior_selected['stage'] in R3_POST_BITCOIN_STAGES:
@@ -988,10 +1032,12 @@ def r3_funded_binding(path, digest, admission=True):
     if selected['stage'] == R3_ACCEPTED_NATIVE_STAGE:
         r3_accepted_native_claim(selected, cut)
         r3_native_candidate(selected, cut)
+        r3_native_settlement(selected, cut)
         pending_read = r3_pending_owner_read(selected, cut, admission)
     else:
         need('native_candidate' not in selected and 'native_candidate' not in cut
-             and 'pending_owner_read' not in selected and 'pending_owner_read' not in cut, 'S18_R3_NATIVE_CANDIDATE_SCOPE')
+             and 'pending_owner_read' not in selected and 'pending_owner_read' not in cut
+             and 'native_settlement' not in selected and 'native_settlement' not in cut, 'S18_R3_NATIVE_CANDIDATE_SCOPE')
     cleanup = read(ROOT / cleanup_name)
     paused_audit = (selected['stage'] == R3_ACCEPTED_NATIVE_STAGE
                     and selected['cleanup_reconciliation']['required_mode'] == 'paused-owning-original-query'
@@ -1134,6 +1180,8 @@ def select_r3_funded(args):
             selected['native_candidate'] = cut['native_candidate']
         if 'pending_owner_read' in cut:
             selected['pending_owner_read'] = cut['pending_owner_read']
+        if 'native_settlement' in cut:
+            selected['native_settlement'] = cut['native_settlement']
         provider_build = getattr(args, 'provider_build', None)
         need(provider_build is not None, 'S18_R3_ACCEPTED_NATIVE_PROVIDER_SELECTION')
         artifacts = module('s18_claim_provider_selection', C / 'scripts/cec_artifacts.py')
@@ -3320,8 +3368,9 @@ class Journey(native.Journey):
         observed = envelope['data']
         if observed.get('status') != 'CHECKPOINTED':
             return None
-        need(type(observed.get('checkpoint_height')) is int and observed['checkpoint_height'] > 0,
-             'S18_R3_ORIGINAL_NATIVE_CHECKPOINT')
+        need(type(observed.get('checkpoint_height')) is int and observed['checkpoint_height'] > 0
+             and observed.get('tx_id_hex') == transaction and 'last_error' in observed
+             and observed['last_error'] is None, 'S18_R3_ORIGINAL_NATIVE_CHECKPOINT')
         return dict(transaction_id_hex=transaction, observation=observed)
 
     def resume_accepted_native_claim(self):
@@ -3346,6 +3395,11 @@ class Journey(native.Journey):
         original_query = self.resident_receipt_ref(1)
         settled_query = original_query
         settled = self.settled_native_claim(response)
+        settled_cursor = selected.get('native_settlement')
+        if settled_cursor is not None:
+            need(settled is not None and settled['transaction_id_hex'] == settled_cursor['transaction_id_hex']
+                 and settled['observation']['checkpoint_height'] == settled_cursor['checkpoint_height'],
+                 'S18_R3_FRESH_SETTLED_ORIGINAL_REQUIRED')
         audit = dict(schema='cec-swaps-s18-native-claim-reconciliation-v1', root=str(ROOT), sequence=sequence,
             original_command_id=selected['native_claim']['command_id_hex'],
             original_request_sha256=selected['native_claim']['command_request_sha256'],

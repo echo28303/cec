@@ -856,6 +856,35 @@ class R3PrelaunchBinding(unittest.TestCase):
             compiled['source_files'].pop('crates/cec-wallet/src/swap_s18_continuation.rs')
             with self.assertRaisesRegex(RuntimeError,'COMPATIBLE_COMPILED_HOST'):controller.r3_current_source(selected,original)
 
+    def test_receipt_factor_caller_delta_requires_settled_scope_and_current_compiled_host(self):
+        name='crates/cec-wallet/src/swaps_s09_resident.rs';file=self.source/name
+        file.parent.mkdir(parents=True);file.write_text('old receipt caller')
+        self.files[name]=dict(sha256=controller.sha(file),bytes=file.stat().st_size)
+        ready=self.source/'scripts/swaps-s06.py';ready.write_text('readiness')
+        self.files['scripts/swaps-s06.py']=dict(sha256=controller.sha(ready),bytes=ready.stat().st_size)
+        original=json.loads(json.dumps(self.selected));current=json.loads(json.dumps(original['corrected_source']))
+        file.write_text('corrected current sensitive factor context')
+        current['source_files'][name]=dict(sha256=controller.sha(file),bytes=file.stat().st_size)
+        current.update(source_head='head',source_tree='tree',support_head='support',patch_sha256=hashlib.sha256(b'diff').hexdigest())
+        selected=dict(stage=controller.R3_ACCEPTED_NATIVE_STAGE,sequence=35,parent_sha256='b'*64,
+            prelaunch_selection=dict(path=str(self.root/'prelaunch-selection-0001.json'),sha256='c'*64),
+            host_correction=dict(build_id='receipt-host',sha256='receipt-role'),corrected_source=current,
+            native_settlement={'unit_already_validated_cursor':True})
+        compiled=dict(self.expected,parent_sha256='b'*64,prelaunch_selection_sha256='c'*64,
+            original_wallet_test_build='host',cargo_locks=self.locks,
+            source_files={n:current['source_files'][n] for n in ('host.rs',name)})
+        self.builds['receipt-host']=dict(roles={'wallet_test':dict(sha256='receipt-role')},provenance=compiled)
+        def git(argv,**options):
+            if 'diff' in argv:return b'diff'
+            return 'tree' if argv[-1]=='HEAD^{tree}' else 'support' if options['cwd']==self.source.parent/'swaps-s01-support' else 'head'
+        with patch.object(controller,'HOST_SOURCE',{'host.rs',name}),patch.object(controller.subprocess,'check_output',side_effect=git):
+            controller.r3_current_source(selected,original)
+            selected.pop('native_settlement')
+            with self.assertRaisesRegex(RuntimeError,'CONTROLLER_ONLY_CORRECTION'):controller.r3_current_source(selected,original)
+            selected['native_settlement']={'unit_already_validated_cursor':True}
+            compiled['source_files'][name]=original['corrected_source']['source_files'][name]
+            with self.assertRaisesRegex(RuntimeError,'COMPATIBLE_COMPILED_HOST'):controller.r3_current_source(selected,original)
+
 
 class R3ResetScheduling(unittest.TestCase):
     setUp = R3PrelaunchBinding.setUp
@@ -1590,7 +1619,7 @@ class R3FundedContinuation(unittest.TestCase):
         responses=[dict(ok=False,code='NOT_FOUND',data=None),
                    dict(ok=True,code=None,data=dict(status='PENDING_UNKNOWN')),
                    dict(ok=False,code='RECOVERY_GUARDED',data=dict(detail='actual node reply')),
-                   dict(ok=True,code=None,data=dict(status='CHECKPOINTED',checkpoint_height=12))]
+                   dict(ok=True,code=None,data=dict(status='CHECKPOINTED',checkpoint_height=12,tx_id_hex='9'*64,last_error=None))]
         public=MagicMock(side_effect=responses)
         journey.run=SimpleNamespace(manifest=dict(validators=[{},dict(api_address='actual-pinned-node')]),public_request=public)
         self.assertEqual(journey.observe_native_candidate_start(),responses[0])
@@ -1700,6 +1729,70 @@ class R3FundedContinuation(unittest.TestCase):
         self.assertEqual((directory/'inbox/000073.json').read_bytes(),raw)
         self.assertFalse((directory/'inbox/000074.json').exists());self.assertFalse((directory/'results/000073.json').exists())
 
+    def settled_native_cut(self):
+        self.candidate_cut()
+        for _ in range(8):self.next_stopped_cut()
+        self.assertEqual(self.selected['sequence'],35)
+        original=self.selected['native_claim'];query='resident-1/results/000102.json';request='resident-1/inbox/000102.json'
+        self.write(request,dict(schema='cec-swaps-s18-resident-request-v1',sequence=102,
+            label='primary-34-accepted-native-query-24',action='query',original_label='native-claim'))
+        self.write(query,dict(schema='cec-swaps-s18-resident-result-v1',owner=1,sequence=102,
+            label='primary-34-accepted-native-query-24',request_sha256=controller.sha(self.root/request),
+            outcome=dict(ok=True,result=dict(local_request_id=original['local_request_id'],
+                command_request_sha256=original['command_request_sha256'],response=dict(status='observed',error_code=None,
+                    command_id=original['command_id_hex'],contact_payment=dict(operation=dict(transaction_id_hex='9'*64)))))))
+        audit=dict(schema='cec-swaps-s18-native-claim-reconciliation-v1',root=str(self.root),sequence=34,
+            original_command_id=original['command_id_hex'],original_request_sha256=original['command_request_sha256'],
+            actual_settled_query=dict(path=query,sha256=controller.sha(self.root/query)),node_checkpointed=dict(
+                transaction_id_hex='9'*64,observation=dict(status='CHECKPOINTED',tx_id_hex='9'*64,checkpoint_height=663,last_error=None)))
+        name='native-claim-reconciliation-0034.json';self.write(name,audit)
+        for item in (name,query,request):self.cut['retained_files_sha256'][item]=controller.sha(self.root/item)
+        settled=dict(transaction_id_hex='9'*64,checkpoint_height=663,reconciliation=name)
+        self.cut['native_settlement']=settled;self.selected['native_settlement']=settled
+        self.repin_latest_cleanup('cleanup-primary-34.json',controller.read(self.root/'cleanup-primary-34.json'))
+        return audit
+
+    def test_settlement_cursor_joins_original_owning_query_and_node_checkpoint(self):
+        audit=self.settled_native_cut();self.assertEqual(self.binding(),self.selected)
+        name='native-claim-reconciliation-0034.json';audit['node_checkpointed']['observation']['checkpoint_height']=664
+        self.write(name,audit);self.cut['retained_files_sha256'][name]=controller.sha(self.root/name)
+        self.repin_latest_cleanup('cleanup-primary-34.json',controller.read(self.root/'cleanup-primary-34.json'))
+        with self.assertRaisesRegex(RuntimeError,'RETAINED_NATIVE_SETTLEMENT'):self.binding()
+        self.assertFalse((self.root/'live-uses/use-0035.json').exists())
+
+    def test_settled_cursor_never_continues_and_refuses_missing_fresh_owning_or_node_confirmation(self):
+        journey,events=self.accepted_native_runner(settled_first=True)
+        journey.continuation_selection['native_settlement']=dict(transaction_id_hex='9'*64,checkpoint_height=48,
+            reconciliation='already-validated-public-audit')
+        self.assertEqual(journey.resume_accepted_native_claim(),'9'*64)
+        self.assertNotIn('continue_swap',[item[0] for item in events]);self.assertIn('resume',[item[0] for item in events])
+        (self.root/'native-claim-reconciliation-0027.json').unlink()
+        journey,events=self.accepted_native_runner()
+        journey.continuation_selection['native_settlement']=dict(transaction_id_hex='9'*64,checkpoint_height=48,
+            reconciliation='already-validated-public-audit')
+        with self.assertRaisesRegex(RuntimeError,'FRESH_SETTLED_ORIGINAL_REQUIRED'):journey.resume_accepted_native_claim()
+        self.assertNotIn('continue_swap',[item[0] for item in events]);self.assertNotIn('resume',[item[0] for item in events])
+        journey,events=self.accepted_native_runner(settled_first=True)
+        journey.continuation_selection['native_settlement']=dict(transaction_id_hex='9'*64,checkpoint_height=48,
+            reconciliation='already-validated-public-audit')
+        journey.run.public_request=lambda *a,**k:dict(ok=True,code=None,data=dict(status='PENDING_UNKNOWN'))
+        with self.assertRaisesRegex(RuntimeError,'FRESH_SETTLED_ORIGINAL_REQUIRED'):journey.resume_accepted_native_claim()
+        self.assertNotIn('continue_swap',[item[0] for item in events]);self.assertNotIn('resume',[item[0] for item in events])
+        self.assertFalse((self.root/'native-claim-reconciliation-0027.json').exists())
+
+    def test_fresh_settlement_node_must_name_same_transaction_and_have_no_error_before_resume(self):
+        for change in (dict(tx_id_hex='8'*64),dict(last_error='SAFETY_HALT')):
+            with self.subTest(change=change):
+                journey,events=self.accepted_native_runner(settled_first=True)
+                journey.continuation_selection['native_settlement']=dict(transaction_id_hex='9'*64,checkpoint_height=48,
+                    reconciliation='already-validated-public-audit')
+                data=dict(status='CHECKPOINTED',checkpoint_height=48,tx_id_hex='9'*64,last_error=None)
+                data.update(change)
+                journey.run.public_request=lambda *a,**k:dict(ok=True,code=None,data=data)
+                with self.assertRaisesRegex(RuntimeError,'ORIGINAL_NATIVE_CHECKPOINT'):journey.resume_accepted_native_claim()
+                self.assertNotIn('resume',[item[0] for item in events]);self.assertNotIn('continue_swap',[item[0] for item in events])
+                self.assertFalse((self.root/'native-claim-reconciliation-0027.json').exists())
+
     def accepted_native_runner(self, settled_first=False, unknown=False, resume_status='observed', unpause_lag=0, initial_busy=0, pending_busy=0):
         self.accepted_native_cut();selected=self.selected;command=selected['native_claim']['command_id_hex']
         for name in ('checkpoints/swap-intended.json','checkpoints/latest-swap-receipt.json','controller-parent.json'):
@@ -1740,7 +1833,7 @@ class R3FundedContinuation(unittest.TestCase):
             self.write(f'resident-1/results/{number:06}.json',dict(outcome=dict(result=result)))
             journey.residents[1]['sequence']+=1;return result
         journey.resident=resident
-        journey.api=lambda *a,**k:dict(status='CHECKPOINTED',checkpoint_height=48)
+        journey.api=lambda *a,**k:dict(status='CHECKPOINTED',checkpoint_height=48,tx_id_hex='9'*64,last_error=None)
         journey.run=SimpleNamespace(manifest=dict(validators=[{},dict(api_address='actual-pinned-node')]),
             public_request=lambda *a,**k:dict(ok=True,code=None,data=journey.api()))
         journey.included=lambda tx:events.append(('included',tx))

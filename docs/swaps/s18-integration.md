@@ -1459,3 +1459,18 @@ pinned unanswered query through the ordinary handler before publishing its next
 Ready sequence. That response grants no Resume credit; a new observed query is
 still required. Shutdown drains a queued read under its existing deadline before
 using the next request number for Stop. It never overwrites a pending request.
+
+Use34 settled the exact retained native Claim at checkpoint663. Its own
+Observed query and normal node checkpoint establish settlement of the original
+candidate; no further Claim or Continue is appropriate. Normal recovered payout
+intake then reached included=true, two owned and two witness-verified outputs,
+and matching private/verified height697. The explicit selected payout preview
+showed40 and denial exported nothing. Positive receipt authorization refused
+because this adapter used the original owner's factor slot for the recovered
+master. Use the recovered master's credential constructor for that call; keep
+fresh authentication, sensitive consent, custody and preview checks unchanged.
+An immutable settled cursor makes missing fresh settlement confirmation stop
+the continuation before Resume or any further financial release of that Claim.
+Both the owning original and normal node reply must identify the same candidate,
+with its exact checkpoint and no node error. This continuation can restore normal
+policy for payout work but never sends another Continue for the settled Claim.
