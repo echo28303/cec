@@ -1699,3 +1699,21 @@ and separate support A2-SUMMARY. Signed-offline component time does not qualify
 elapsed live maturity. P7/B10 remains incomplete, 1 backend + 4 testnet outcomes;
 D04/final D05/D07 remain open, B09 Choice 1 and all public-activation/later-slice holds
 remain. Stop after the authorized separate topic publication.
+
+### 2026-11-16 UTC — A3 scoped partial delegation native payout PASS
+
+**B10-P7-A3 PASS — scoped partial-delegation retained-history, E/maturity and
+native-payout continuity.** The distinct noncommission delegator split 282,624
+shares into a 141,312-share exit and usable Active residual. Exact original
+Request20 and both branches crossed genuine retained H20; actual E22 led through
+Realize25/Close27/Redeem29 to an unspent 8,660,322-atom native note with 1,546-quanta
+owned carry. Independent F30/F31/authority32 replay, exact accounting, refusals,
+normal owner durable F30/payout reopen and all four original Guard/DB reopens pass.
+Four of five bounded native invocations were used; earlier failures/proofs/duties
+remain, no successful payment/proof/certificate was repeated, all actors stopped.
+See the [maintained partial-delegation result](dpos-b10-retained-partial-exit.md)
+and separate support A3-SUMMARY. Signed-offline component time is not elapsed live
+maturity. P7/B10 remains incomplete: **1 backend + 4 testnet outcomes**, D04/final
+D05/D07 open, B09 Choice1 observation-only. No A4/P8/T01/public activation is
+selected. The earlier owner-directed main synchronization was one-time only;
+this closeout publishes source/support topics and preserves both mains.

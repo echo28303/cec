@@ -1,6 +1,7 @@
 # B10-P7-A3 — retained partial delegation
 
-2026-11-16 UTC. **A3 IN_PROGRESS; native acceptance NOT_RUN.** The launched
+2026-11-16 UTC. **B10-P7-A3 PASS — scoped partial-delegation retained-history,
+E/maturity and native-payout continuity.** The launched
 A3 contract selects one independently bound signed-offline primary, not A1/A2
 continuation. Entry source 865c7cc9/support ff9def0 are the compatible topic
 descendants created by the owner's separately authorized main synchronization.
@@ -165,3 +166,83 @@ The owner's intervening one-time main synchronization produced source
 `19876a3f5200f25c970321f728d6fa82f3bc8280`. It explicitly retained A3 IN_PROGRESS.
 Further A3 work and publication stay on the topic branches. That authorization
 does not recur; no further main merge or main remote synchronization is selected.
+
+## Native04 completed result
+
+Invocation04 executed source `5b5856bab66cf77307997a5c44cc85bb8b998833`, immutable
+build `e25547d7b9ec84775cfa988fdb6c4b8b4b9047f9a968fed7e961d2d5bcc73a53`:
+94.06s controller/93.88s genuine test, exit0, no descendants. The exact original
+selector, Request proof and receipt were preserved byte-for-byte. The H18 restore
+added zero signatures; Adopt11 was not repeated. Selector19, Request20, private
+retained selection/reopens before21, actual E22, Realize25, Close27 and Redeem29
+completed once. Native F30, genuinely signed31 and derived authority32 passed.
+
+The genuine 69-atom noncommission delegation owned 282,624 shares; Request consumed
+141,312 and left an unspent/unlocked, currently usable 141,312-share Active residual.
+Exit assets froze at 35,472,680,458 quanta. The positive ordinary unspent native
+note is 8,660,322 atoms at position12; owned carry is 1,546 quanta, exactly preserving
+the exit assets. Active residual assets are 36,883,763,755 at committed E22 and
+47,614,480,850 at F30. The State component samples E22 before its reward finalization
+(35,472,680,458 residual quanta); the native committed-E22 sample includes that
+block's reward. These are distinct H/H+1 accounting boundaries, not equal balances.
+
+Actual E22 time is seconds352/nanos123; maturity605153 and liability deadline518752
+derive the signed-offline age offset604765. This is component maturity continuity,
+not elapsed live maturity or a live-consensus/cadence claim. Five transactions,
+four input nullifiers and one native output account for 120,000,000 subsidy atoms,
+zero fees/holding, 491,520,000,000 funded pool quanta and 35,472,678,912 paid quanta.
+Funding, issuance, per-pool conservation, claim occupancy and public positions
+were checked from authenticated native state. Exact duplicate Commit adds no
+sequence or money. Independent genesis-to-F30 replay, signed31/current component
+trust and trust-expiry refusal passed. Normal owner reopen retained all five
+original plans/proofs/confirmations; all four full Guard/DB reopens preserved
+state, duties and actual original counts [5,5,5,5].
+
+Four of the five permitted native invocations were used. The unused continuation
+is not a new task permit. All previous failures, clocks, pending intent, private
+history and the successful original remain retained. No further native run is
+selected. The final completed-only owner audit separately checks the original
+payout opening, native asset, owner, amount, commitment, derived private nullifier,
+position and current unspent/unlocked state through the normal encrypted reopen;
+it uses no producer, Guard, proof, financial command or new invocation.
+
+The first completed-owner audit correctly exposed a collector assumption:
+14.78s, exit101 at expected view30 versus actual persisted view29. The native
+trace had confirmed Redeem29 with signed30; it had independently verified F30
+using signed31 without advancing the wallet to that later state. The correction
+uses normal `CurrentWallet::advance_to_until` to consume the already retained
+signed31 and authenticate F30, then drops and normally reopens that durable
+selection before checking the original payout. It creates no header, signature
+or payment, and preserves the failed collector record. A compile command that
+omitted the existing local-profile feature flags also remains in the logs;
+the corrected H20/refusal component passes in66.08s.
+
+The corrected completed-owner audit executed source
+`0160741863905fe7430954f17b3b57e5821c57d3`:18.29s controller/18.20s test, exit0,
+no descendants or new native invocation. It authenticated existing signed31,
+advanced the same owner from29 to30 and normally reopened durable F30. The original
+confirmed Redeem, one native payout opening/owner/amount/commitment/derived
+nullifier/position and current unspent/unlocked state all pass. Private opening,
+nullifier and keys remain private; failed assertions do not print the nullifier.
+
+Fresh final checks: corrected H20 State/refusal component1PASS66.08s; full wallet
+target/shape1PASS with the corrected owner audit compiled; native04 genuine1PASS;
+completed-owner audit1PASS18.20s; pinned Go A1/A2/A3 checks and normal node/wallet
+build58.14s PASS; refreshed four workers1.53s PASS. Earlier financial-debt and
+count/byte/provenance/refusal checks are reused unchanged. Rust builds selected
+16 jobs, runtime proving2 workers. All original failed logs/records remain.
+One bounded independent sensitive review continued through these corrections;
+no material finding remains. No broad suite, additional native campaign, provider,
+live maturity, public activation or later slice is claimed. The shared A1
+interruption mechanism is reused only at its existing scope; A3's actual stopped
+certified Request and exact continuation establish its own no-release/no-repeat
+recovery case. Nothing useful beyond the removed contact ceremony and duplicate
+selector composition needed removal; no new proof/history engine was introduced.
+
+See the [dated completion audit](dpos-completion-audit.md#2026-11-16-utc--a3-scoped-partial-delegation-native-payout-pass)
+and separate support `reports/CEC-DPoS/B10/P7/A3-SUMMARY.md`. P7/B10 remains
+incomplete: **1 backend + 4 testnet outcomes**, D04/final D05/D07 open and B09
+Choice1 observation-only. Provisioned growing retention is not exclusively reserved
+physical lifetime completion. All owned actors stopped; original private evidence
+and purpose-bound worktrees remain. Stop after separate topic publication: no A4,
+P8, T01, release, deployment, real funds, public activation or further main sync.
