@@ -39,6 +39,7 @@ pub(crate) mod owner;
 pub(crate) mod personal;
 #[path = "protected_recovery_inventory.rs"]
 mod recovery_inventory;
+pub(crate) use owner::ReceivingSources;
 pub(crate) use owner::{
     DeviceRestoreDecision, PendingSharedOwner, SharedImportBinding, SharedOwner,
 };

@@ -421,6 +421,38 @@ keep their separate scope. Live wall-clock, whole-wallet and GUI qualification
 remain outside this result.
 S03 is separately selected below; GUI integration remains unselected.
 
+### W11–W15 S07 receiving caller
+
+Use `NativeWallet::acquire_receiving(session, network, account)` after authenticating
+the real enrolled owning account. Method-only, restored/shared and viewing-only
+routes refuse. Retain the opaque `ReceivingDetails` in native RAM; `publish` is the
+explicit copy/export/presentation boundary and rechecks CURRENT, session, account,
+selection revision and protected source identities under the original setup lease.
+Do not reenter native authority from its closure. `cached_view` does no I/O and
+requires the host's normal lifecycle/current sampling; discard it on refusal.
+
+The view reports **original enrolled policy**, original setup/kit stages, retained
+original protection and current policy-time classification separately. Completed
+setup is a historical/local fact, not present receipt readiness. Services remain
+`NotChecked` and the protected receiver endpoint dependency `NotEstablished`.
+Do not display a green Ready/online guarantee from these fields. Acquisition may
+check the actual saved kit with its pinned isolated worker; rendering never does.
+No secrets, recovery records, private paths, worker details or grants enter the
+public view/export.
+
+For deliberate full-package import, call `ReceivingPackage::verify` with the
+independent intended contact, complete expected delivery context, destination and
+trusted time. It returns only public proposal DATA. Generation 1 uses unchanged
+signed bundle bytes; later generations carry all bounded signed ancestors. S06
+exact acceptance is a separate explicit act using the original records; import
+never chooses a network, accepts a payee or opens a payment draft. No S08 request,
+S10 QR/resolver or S11 locked display is implemented.
+
+The normal signature/codec checks and genuine protected uninitialized/cold refusal
+checks do not establish a protected-ready receiving positive. That S07 gate remains
+BLOCKED by the selected zero-service scope; source construction is not runtime
+qualification. FullWallet v3/receiver adjunct and W10 gaps remain unchanged.
+
 ### W11–W15 S03 restricted observations and CEC advice
 
 S03 extends the same `OrdinaryBalances` response and `OrdinaryBalanceView` with an
@@ -531,7 +563,8 @@ This slice stops before S05; no GUI or issuer financial workflow is qualified.
    `AssetSnapshot::transfer_fee_advice` delegates S03 with exact intent, selected
    fee and the same acquisition/policy context; otherwise `fee_prerequisite`
    returns `RequiresExactIntentAndFeeSelection`. Only eligible ordinary CEC funds
-   fees. `receive_cec` is `OpenReceivingDetails` navigation for later S07, without
+   fees. `receive_cec` is `OpenReceivingDetails` navigation to the S07 native
+   receiving acquisition, without
    a current receiving-readiness or automatic funding promise.
 
 Follows are installation-local, bound to custody plus complete runtime context,
