@@ -2,6 +2,7 @@
 """One fresh current-NAM CEC/native-ETH pair and exact original-payout onward spend."""
 from __future__ import annotations
 import argparse
+import base64
 import os
 from pathlib import Path
 import signal
@@ -157,6 +158,78 @@ def prepare(args):
     finally: save(ROOT/'prepare-cleanup.json',capture.stop())
 
 
+def _finish_s18_pending_handover(journey, nodes, rows):
+    """Finish an existing sealed cut, never select a replacement transition."""
+    if getattr(journey.run, '_swaps_s18', False) is not True or len(rows) != 4:
+        return False
+    if not all(row.get('consensus_ready') is True and not row.get('halted', False) for row in rows):
+        return False
+    if not any(row.get('sealed') or row.get('pending_transition_id_hex') is not None
+               or row.get('pending_transition_b64') is not None for row in rows):
+        return False
+    need(str(journey.native_directory) in tuple(str(C / '.local/CEC-SWAPS/S18-P2' / leaf / 'native')
+         for leaf in ('r2', 'r3')), 'S18_PENDING_EXACT_NATIVE_ROOT')
+    need(len(nodes) == 4 and all(row.get('sealed') is True and row.get('financial_ready') is False
+         for row in rows), 'S18_PENDING_ALL_ORIGINAL_SEALS')
+    transition_id, encoded = rows[0]['pending_transition_id_hex'], rows[0]['pending_transition_b64']
+    need(type(transition_id) is str and len(transition_id) == 64
+         and bytes.fromhex(transition_id).hex() == transition_id and transition_id != '00' * 32
+         and type(encoded) is str and all(row['pending_transition_id_hex'] == transition_id
+         and row['pending_transition_b64'] == encoded for row in rows), 'S18_PENDING_COMMON_ORIGINAL')
+    raw = base64.b64decode(encoded, validate=True)
+    need(0 < len(raw) <= 1024 and base64.b64encode(raw).decode() == encoded, 'S18_PENDING_CANONICAL_TRANSITION')
+    views = [journey.fee_control(node, 'transition') for node in nodes]
+    selected = views[0]
+    need(all(view == selected and view.get('pending') is True
+         and view.get('transition_id_hex') == transition_id and view.get('transition_b64') == encoded
+         for view in views), 'S18_PENDING_NATIVE_SELECTION')
+    keys = journey.financial_member_keys()
+    for side in ('old', 'target'):
+        members = selected[side + '_members']
+        need(len(members) == 4 and {row['key_hex'] for row in members} == keys
+             and [row['signer'] for row in members] == list(range(4))
+             and selected[side + '_signers'] == list(range(4))
+             and all(type(row['power']) is int and row['power'] > 0 for row in members),
+             'S18_PENDING_EXACT_ORIGINAL_FOUR')
+    tags = {}
+    for side in ('old', 'target'):
+        tag = selected[side + '_authority_hex']
+        need(type(tag) is str and len(tag) == 80 and bytes.fromhex(tag).hex() == tag,
+             'S18_PENDING_AUTHORITY_TAG')
+        raw_tag = bytes.fromhex(tag)
+        tags[side] = dict(effective_height=int.from_bytes(raw_tag[:8], 'little'), identity=list(raw_tag[8:]))
+    reference = tags['target']['effective_height'] - 1
+    need(0 < reference < journey.native_height_bounds()[0], 'S18_PENDING_ORIGINAL_REFERENCE')
+    journey.fee_height = reference
+    need(time.monotonic_ns() < journey.capture.deadline_ns, 'S06_ORIGINAL_READY_PARENT_EXPIRED')
+    # The normal writer returns the same retained report for this exact cut.
+    reports = [journey.fee_control(node, 'seal_transition', transition_b64=encoded)['report_b64'] for node in nodes]
+    manifest = journey.fee_assemble(dict(operation='manifest', reports_hex=[
+        base64.b64decode(report, validate=True).hex() for report in reports]))
+    for side in ('old', 'target'):
+        need(manifest[side + '_authority'] == tags[side]
+             and {row['cec_key_hex']: row['power'] for row in manifest[side + '_members']}
+                 == {row['key_hex']: row['power'] for row in selected[side + '_members']}
+             and len(manifest[side + '_members']) == 4, 'S18_PENDING_ASSEMBLED_ORIGINAL')
+    acks = []
+    for node in nodes:
+        digest = journey.fee_upload(node, 'manifest', bytes.fromhex(manifest['manifest_hex']))
+        installed = journey.fee_control(node, 'install', sha256_hex=digest)
+        need(installed['installed_root_hex'] == manifest['root_hex'], 'S18_PENDING_ORIGINAL_INSTALL')
+        acks.append(installed['ack_b64'])
+    completion = journey.fee_assemble(dict(operation='completion', manifest_hex=manifest['manifest_hex'],
+        acks_hex=[base64.b64decode(ack, validate=True).hex() for ack in acks]))
+    for node in nodes:
+        digest = journey.fee_upload(node, 'completion', bytes.fromhex(completion['completion_hex']))
+        need(journey.fee_control(node, 'release', sha256_hex=digest)['released'] is True,
+             'S18_PENDING_ORIGINAL_RELEASE')
+    need(time.monotonic_ns() < journey.capture.deadline_ns, 'S06_ORIGINAL_READY_PARENT_EXPIRED')
+    journey.fee_record('s18-pending-handover-completed', dict(transition_id_hex=transition_id,
+        target_authority_hex=selected['target_authority_hex'], original_reference=reference,
+        financial_readiness_inferred=False))
+    return True
+
+
 class Journey(native.Journey):
     def __init__(self):
         self.plan = policy(ROOT/'reviewed-plan.json')
@@ -221,7 +294,16 @@ class Journey(native.Journey):
                 'effective_authority_hex','financial_authority_hex','installed_root_hex','pending_transition_id_hex')} for r in rows]
         try:
             need(time.monotonic_ns() < self.capture.deadline_ns,'S06_ORIGINAL_READY_PARENT_EXPIRED')
-            rows = self.until(statuses,clean,'S06_CLEAN_BEFORE_HANDOVER',seconds=120)
+            completed_pending = False
+            def before_clean():
+                nonlocal completed_pending
+                values = statuses()
+                if not completed_pending and _finish_s18_pending_handover(self, nodes, values):
+                    completed_pending = True
+                    record_status('retained_handover_completed', values)
+                    return statuses()
+                return values
+            rows = self.until(before_clean,clean,'S06_CLEAN_BEFORE_HANDOVER',seconds=120)
             if all(r['financial_ready'] for r in rows):
                 need(time.monotonic_ns() < self.capture.deadline_ns,'S06_ORIGINAL_READY_PARENT_EXPIRED')
                 return

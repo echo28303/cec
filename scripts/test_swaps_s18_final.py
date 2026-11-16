@@ -38,12 +38,13 @@ class Journey(SimpleNamespace):
 
 
 class FinalContinuationBoundaries(unittest.TestCase):
-    def test_only_exact_r3_use22_avoids_legacy_window(self):
+    def test_only_selected_r3_funded_uses_avoid_legacy_window(self):
         with patch.object(final, 'ROOT', final.R3):
             value = selected(final.R3)
             self.assertFalse(final._uses_renewal_window(value))
             self.assertIsNone(final._primary_window_paths(value))
-            for changed in (dict(sequence=21), dict(sequence=23), dict(sequence=True),
+            self.assertFalse(final._uses_renewal_window({**value, 'sequence': 23}))
+            for changed in (dict(sequence=21), dict(sequence=24), dict(sequence=True),
                     dict(root=str(final.R2)), dict(stage='captured-inactive-recovery')):
                 with self.subTest(changed=changed), self.assertRaises(RuntimeError):
                     final._uses_renewal_window({**value, **changed})
@@ -73,6 +74,10 @@ class FinalContinuationBoundaries(unittest.TestCase):
                 self.assertEqual(len(inputs.files), 3)
                 self.assertEqual(association['activation']['path'], 'recovery-view/public-root/native-activation-complete.json')
                 self.assertFalse((root / 'recovery-view-live-0022').exists())
+                value['sequence'] = 23
+                journey.recovery_view.public_root = root / 'recovery-view-live-0023/public-root'
+                self.assertEqual(final._recovery_association(journey, final.Inputs()), association)
+                self.assertFalse((root / 'recovery-view-live-0023').exists())
                 write(root / association['activation']['path'], dict(disk_reopened=True, writer_generation=3, actors_started=0))
                 with self.assertRaisesRegex(RuntimeError, 'ORIGINAL_ACTIVATION_PIN'):
                     final._recovery_association(journey, final.Inputs())
@@ -95,6 +100,15 @@ class FinalContinuationBoundaries(unittest.TestCase):
                 self.assertEqual(len(inputs.files), 4)
                 write(path, {**value, 'changed': True})
                 with self.assertRaisesRegex(RuntimeError, 'R3_SOURCE_SUPPLEMENT_PIN'):
+                    final._r3_source_supplement(journey, final.Inputs())
+                successor = {**value, 'sequence': 23}
+                next_sha = digest(json.dumps(successor, sort_keys=True, separators=(',', ':')).encode())
+                next_path = root / f'live-continuations/selection-0023-{next_sha[:16]}.json'
+                write(next_path, successor)
+                journey.continuation_selection, journey.continuation_path, journey.continuation_sha256 = successor, next_path, next_sha
+                final._r3_source_supplement(journey, final.Inputs())
+                journey.continuation_path = path
+                with self.assertRaisesRegex(RuntimeError, 'R3_SOURCE_SUPPLEMENT_PATH'):
                     final._r3_source_supplement(journey, final.Inputs())
 
     def test_bindings_keep_original_provenance_with_separate_checked_correction(self):

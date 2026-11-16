@@ -282,7 +282,7 @@ def _recovery_association(journey, inputs):
     need(inactive['actors'] == 0 and inactive['financial_operations'] == 0
          and inactive['fence'] is False, 'ORIGINAL_NATIVE_IMPORT_INACTIVE')
     if r3:
-        need(Path(journey.recovery_view.public_root) == ROOT / 'recovery-view-live-0022/public-root',
+        need(Path(journey.recovery_view.public_root) == ROOT / f"recovery-view-live-{selected['sequence']:04}/public-root",
              'CURRENT_RESTORED_VIEW_PATH')
         activation_path = ROOT / 'recovery-view/public-root/native-activation-complete.json'
     else:
@@ -305,7 +305,7 @@ def _r3_funded_continuation(continuation):
     if continuation.get('schema') != 'cec-swaps-s18-r3-funded-continuation-v1':
         return False
     need(ROOT == R3 and continuation.get('root') == str(ROOT)
-         and type(continuation.get('sequence')) is int and continuation['sequence'] == 22
+         and type(continuation.get('sequence')) is int and continuation['sequence'] in (22, 23)
          and continuation.get('stage') == 'restored-ready-before-claims', 'EXACT_R3_FUNDED_CONTINUATION')
     return True
 
@@ -324,7 +324,8 @@ def _r3_source_supplement(journey, inputs):
         return
     path = Path(journey.continuation_path)
     need(path.parent == ROOT / 'live-continuations'
-         and path.name == f'selection-0022-{journey.continuation_sha256[:16]}.json', 'R3_SOURCE_SUPPLEMENT_PATH')
+         and path.name == f"selection-{selected['sequence']:04}-{journey.continuation_sha256[:16]}.json",
+         'R3_SOURCE_SUPPLEMENT_PATH')
     need(inputs.read(path) == selected
          and inputs.files[str(path.relative_to(ROOT))]['sha256'] == journey.continuation_sha256,
          'R3_SOURCE_SUPPLEMENT_PIN')

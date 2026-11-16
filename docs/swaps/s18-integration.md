@@ -1174,7 +1174,7 @@ to the prepared R3 run without regenerating it. Earlier pending-authority and
 remaining-allowance ledger entries are historical snapshots superseded by this
 standing grant; they do not impose a new permission gate.
 
-## R3 offline preparation
+## Historical R3 offline preparation
 
 R3 is **OFFLINE_READY**, with fresh Terms/funding/window authority now granted.
 The launch integration is being updated under the standing authority above.
@@ -1277,3 +1277,27 @@ readers still own full authentication before effects. SDK/controller artifacts
 remain unchanged; the correction is Python-only. Focused tests, one genuine
 read-only activation-alias namespace smoke, actual stopped-cut reconciliation
 and one bounded independent correction review pass. Full P2 remains incomplete.
+
+
+## Retained pending handover after invocation22
+
+Invocation22 reopened the same restored owner but stopped before Claims at
+`S06_CLEAN_BEFORE_HANDOVER`. All four native control statuses retain the same
+sealed original transition: invocation21's launcher failure occurred after
+sealing and before manifest assembly. Recovery must complete those original
+signed reports, real target ACKs and release through normal native controls
+before waiting for clean current authority. An overtaken target does not imply
+financial readiness; the ordinary next handover remains required.
+
+The same-funded invocation23 binds the actual stopped22 state and latest
+encrypted archive22, preserving original parent/window/Terms/Funds/FENCE and
+source denial. It neither repeats a financial operation nor resets signing
+history. Both failed invocations and cleanup.success=false remain historical
+facts. P2 still requires the actual Claim/receipt/onward/final-accounting tail.
+
+The correction reuses existing transition queries, report assembly, uploads,
+install ACKs and release. It removes the assumption that restored readiness
+always starts with a clean handover. Four focused recovery/refusal cases and
+two inherited readiness checks PASS; independent owning-source review found
+no material issue. Controller23 and view/final boundary checks also PASS. The
+next native execution must still establish actual current financial readiness.

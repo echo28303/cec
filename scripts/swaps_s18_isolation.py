@@ -123,7 +123,7 @@ def selected_view_directory(root, continuation_selection=None):
          and selection.get('root') == str(root))
     r3 = (root == ROOT == R3 and type(selection) is dict
           and selection.get('schema') == 'cec-swaps-s18-r3-funded-continuation-v1'
-          and type(selection.get('sequence')) is int and selection['sequence'] == 22
+          and type(selection.get('sequence')) is int and selection['sequence'] in (22, 23)
           and selection.get('stage') == 'restored-ready-before-claims'
           and selection.get('root') == str(root))
     need(r2 or r3, 'S18_VIEW_EXACT_RECOVERY_CONTINUATION')
@@ -149,7 +149,8 @@ def selected_view_directory(root, continuation_selection=None):
         if field == 'recovery_view_prepared_sha256':
             need(value.get('public_root') == str(root / 'recovery-view/public-root'),
                  'S18_VIEW_ORIGINAL_PUBLIC_ROOT')
-    return root / ('recovery-view-live-0022' if r3 else f"recovery-view-primary-{selection['sequence']:02}")
+    return root / (f"recovery-view-live-{selection['sequence']:04}" if r3
+                   else f"recovery-view-primary-{selection['sequence']:02}")
 
 
 def _primary_window_reader(root, path):
@@ -264,7 +265,7 @@ def completed_activation_projection(root, selected):
     if selected is None or selected.get('schema') != 'cec-swaps-s18-r3-funded-continuation-v1':
         return ()
     need(root == ROOT == R3 and selected.get('root') == str(root)
-         and type(selected.get('sequence')) is int and selected['sequence'] == 22
+         and type(selected.get('sequence')) is int and selected['sequence'] in (22, 23)
          and selected.get('stage') == 'restored-ready-before-claims', 'S18_VIEW_EXACT_COMPLETED_REOPEN')
     relative = 'recovery-view/public-root/native-activation-complete.json'
     path = root / relative

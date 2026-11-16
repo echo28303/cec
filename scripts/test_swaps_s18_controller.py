@@ -823,6 +823,80 @@ class R3FundedContinuation(unittest.TestCase):
         journey.step.assert_not_called();journey.activate_recovery.assert_not_called()
         self.assertEqual(saved.call_args.args[0],self.root/'recovery-protection-ready.json')
 
+    def next_stopped_cut(self):
+        previous_selection=dict(path=str(self.path),sha256=controller.sha(self.path))
+        self.write('live-uses/use-0022.json',dict(schema='cec-swaps-s18-r3-funded-use-v1',ordinal=22,
+            root=str(self.root),authorization_sha256=controller.authority.AUTHORITY_SHA256,
+            parent_sha256='b'*64,window_sha256='c'*64,selection=previous_selection))
+        self.write('cleanup-primary-22.json',dict(native_stop_complete=True,owner_stop_errors=[],
+            service_state_active=True,retained_services='retained-services-22.json',
+            owned_children=[dict(actual_exit=None,actual_signal=15)]))
+        self.write('retained-services-22.json',dict(authenticated_by_owning_restore_only=True))
+        pins=dict(self.cut['retained_files_sha256'])
+        for name in ('cleanup-primary-22.json','retained-services-22.json','live-uses/use-0022.json',
+                     str(self.path.relative_to(self.root)),'live-continuations/stopped-cut-0021.json'):
+            pins[name]=controller.sha(self.root/name)
+        retention=dict(sequence=22,report='retained-services-22.json',sha256=pins['retained-services-22.json'])
+        self.cut={**self.cut,'sequence':22,'next_sequence':23,'retained_files_sha256':pins,
+            'previous_use_sha256':pins['live-uses/use-0022.json'],'previous_selection':previous_selection,
+            'service_retention':retention}
+        self.write('live-continuations/stopped-cut-0022.json',self.cut)
+        self.selected={**self.selected,'sequence':23,'retained':pins,'service_retention':retention,
+            'stopped_cut':dict(path=str(self.folder/'stopped-cut-0022.json'),
+                sha256=controller.sha(self.folder/'stopped-cut-0022.json')),
+            'previous_use_sha256':pins['live-uses/use-0022.json'],'previous_selection':previous_selection}
+        self.path=self.folder/'selection-0023-public.json'
+        self.write(str(self.path.relative_to(self.root)),self.selected)
+
+    def test_invocation23_uses_immediate_archive22_and_same_clock(self):
+        self.next_stopped_cut()
+        self.assertEqual(self.binding(),self.selected)
+        self.write('controller-parent.json',self.parent)
+        journey=controller.Journey.__new__(controller.Journey)
+        journey.continuation_selection=self.selected;journey.continuation_path=self.path
+        journey.continuation_sha256=controller.sha(self.path);journey.capture=SimpleNamespace()
+        with patch.dict(os.environ,{},clear=True):
+            journey.enroll_parent()
+            self.assertEqual(os.environ['CEC_SWAPS_S18_RETENTION_SEQUENCE'],'23')
+            self.assertEqual(os.environ['CEC_SWAPS_S18_RESTORE_SEQUENCE'],'22')
+        self.assertEqual(journey.work_deadline_ns,self.parent['work_deadline_monotonic_ns'])
+        self.assertTrue((self.root/'live-uses/use-0022.json').is_file())
+        self.assertEqual(self.binding(admission=False),self.selected)
+
+    def test_invocation23_refuses_old_archive_and_changed_original_prefix(self):
+        self.next_stopped_cut()
+        retention=self.selected['service_retention']
+        self.selected['service_retention']=dict(sequence=0,report='retained-services.json',
+            sha256=self.selected['retained']['retained-services.json'])
+        self.write(str(self.path.relative_to(self.root)),self.selected)
+        with self.assertRaisesRegex(RuntimeError,'ORIGINAL_SERVICE_CUT'):self.binding()
+        self.selected['service_retention']=retention
+        self.cut['retained_files_sha256']['trade.json']='e'*64
+        self.write('live-continuations/stopped-cut-0022.json',self.cut)
+        self.selected['stopped_cut']['sha256']=controller.sha(self.folder/'stopped-cut-0022.json')
+        self.write(str(self.path.relative_to(self.root)),self.selected)
+        with self.assertRaisesRegex(RuntimeError,'ORIGINAL_RETAINED_PREFIX'):self.binding()
+        self.assertFalse((self.root/'live-uses/use-0023.json').exists())
+
+
+class CleanSourceClosure(unittest.TestCase):
+    def test_committed_readiness_remains_pinned_and_cannot_be_omitted_from23(self):
+        # No dirty/untracked files contribute to this selection. Source files
+        # are public checkout DATA; no runtime state or native process is used.
+        def git(argv,**options):
+            if not options.get('text'):return b''
+            if argv[1]=='remote':return 'git@github.com:echo28303/cec-support.git\n'
+            return '1'*40+'\n'
+        with tempfile.TemporaryDirectory(prefix='cec-s18-clean-source-') as directory, \
+                patch.object(controller,'ROOT',Path(directory)/'r3'), \
+                patch.object(controller.subprocess,'check_output',side_effect=git):
+            current=controller.source_selection(dict(scope='clean-tree source closure regression'))
+        row=current['source_files'].pop('scripts/swaps-s06.py')
+        self.assertEqual(row['sha256'],controller.sha(controller.C/'scripts/swaps-s06.py'))
+        original=dict(corrected_source=current)
+        with self.assertRaisesRegex(RuntimeError,'READINESS_SOURCE_REQUIRED'):
+            controller.r3_current_source(dict(sequence=23,corrected_source=current),original)
+
 
 class R3OfflineSelection(unittest.TestCase):
     def load(self):

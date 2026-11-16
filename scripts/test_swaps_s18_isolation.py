@@ -173,7 +173,12 @@ Path(sys.argv[-1]).write_text(json.dumps(dict(status='inert-assembled',
                 self.assertEqual(target, root / 'recovery-view-live-0022')
                 self.assertEqual(isolation.completed_activation_projection(root, selected),
                     ((str(original), 'native-activation-complete.json', hashlib.sha256(raw).hexdigest()),))
-                for changed in (dict(sequence=21), dict(sequence=23), dict(sequence=True),
+                successor = {**selected, 'sequence': 23}
+                next_view = isolation.selected_view_directory(root, successor)
+                self.assertEqual(next_view, root / 'recovery-view-live-0023')
+                self.assertEqual(isolation.completed_activation_projection(root, successor),
+                                 isolation.completed_activation_projection(root, selected))
+                for changed in (dict(sequence=21), dict(sequence=24), dict(sequence=True),
                         dict(stage='captured-inactive-recovery'), dict(root=str(isolation.R2))):
                     with self.subTest(changed=changed), self.assertRaises(RuntimeError):
                         isolation.selected_view_directory(root, {**selected, **changed})
@@ -185,6 +190,15 @@ Path(sys.argv[-1]).write_text(json.dumps(dict(status='inert-assembled',
                     isolation.RecoveryView(root, continuation_selection=selected)
                 self.assertEqual(original.read_bytes(), raw)
                 self.assertEqual((target / 'retained').read_bytes(), b'preserve')
+                self.assertFalse(next_view.exists())
+                isolation.directory(next_view)
+                (next_view / 'retained').write_bytes(b'preserve-next')
+                with patch.object(isolation, 'standing_authority_metadata', return_value=()), \
+                        patch.object(isolation, 'namespace_context', return_value=({}, False)), \
+                        self.assertRaisesRegex(RuntimeError, 'S18_VIEW_NEVER_REPLACE_RETAINED_VIEW'):
+                    isolation.RecoveryView(root, continuation_selection=successor)
+                self.assertEqual((target / 'retained').read_bytes(), b'preserve')
+                self.assertEqual((next_view / 'retained').read_bytes(), b'preserve-next')
                 with self.assertRaisesRegex(RuntimeError, 'S18_VIEW_ORIGINAL_ACTIVATION_CHANGED'):
                     isolation.completed_activation_projection(root, {**selected, 'retained': {
                         str(original.relative_to(root)): '0' * 64}})
