@@ -10984,7 +10984,8 @@ fn native_ready_swaps_s18_loss_parent(
             || !parent["fresh_instance_authorization_sha256"]
                 .as_str()
                 .is_some_and(|pin| hash(pin).is_ok_and(|id| hex::encode(id) == pin))
-            || operational.is_some_and(|selected| selected.window.is_some())
+            || operational
+                .is_some_and(|selected| selected.window.is_some() && !selected.fresh_r3_schedule())
             || marker.get("operational_window").is_some()
             || marker.get("operational_window_sha256").is_some())
     {
@@ -11004,6 +11005,8 @@ fn native_ready_swaps_s18_loss_parent(
     let original_primary_marker = operational.is_some_and(|selected| selected.primary_schedule())
         && marker.get("operational_window").is_none()
         && marker.get("operational_window_sha256").is_none();
+    let fresh_r3_schedule = route == cec_core::pndr_swaps_s18_binding::FRESH_R3
+        && operational.is_some_and(|selected| selected.fresh_r3_schedule());
     let mut fields = vec![
         "schema",
         "root",
@@ -11013,7 +11016,7 @@ fn native_ready_swaps_s18_loss_parent(
         "original_deadline",
         "controller_parent_sha256",
     ];
-    if window.is_some() && !original_primary_marker {
+    if window.is_some() && !original_primary_marker && !fresh_r3_schedule {
         fields.extend(["operational_window", "operational_window_sha256"]);
     }
     let exact = cec_core::cj::exact_fields(marker, &fields).is_ok();
@@ -11025,25 +11028,39 @@ fn native_ready_swaps_s18_loss_parent(
     ) else {
         return false;
     };
-    let (active_start, active_work) = if let Some((window, digest)) = window {
-        if !original_primary_marker
-            && (marker["operational_window"] != *window
-                || marker["operational_window_sha256"] != digest)
-        {
-            return false;
-        }
-        let Ok((selected_start, selected_work, _)) =
-            swaps_s18::checked_window_bounds(window, parent_sha256, boot)
-        else {
-            return false;
+    let (active_start, active_work) =
+        if let Some(selected) = operational.filter(|_| fresh_r3_schedule) {
+            // The R3 factory has authenticated the independent reset pin, full
+            // scheduling chain and consumed selection/use. Reuse those immutable
+            // bounds without interpreting an R3 reset as the distinct R2 codec or
+            // rewriting the original device-loss/financial parent.
+            if window.is_none()
+                || u128::from(selected.start) < start
+                || selected.start.checked_add(28_800_000_000_000) != Some(selected.end)
+                || selected.end.checked_sub(1_800_000_000_000) != Some(selected.work)
+            {
+                return false;
+            }
+            (u128::from(selected.start), u128::from(selected.work))
+        } else if let Some((window, digest)) = window {
+            if !original_primary_marker
+                && (marker["operational_window"] != *window
+                    || marker["operational_window_sha256"] != digest)
+            {
+                return false;
+            }
+            let Ok((selected_start, selected_work, _)) =
+                swaps_s18::checked_window_bounds(window, parent_sha256, boot)
+            else {
+                return false;
+            };
+            if u128::from(selected_start) < start {
+                return false;
+            }
+            (u128::from(selected_start), u128::from(selected_work))
+        } else {
+            (start, work)
         };
-        if u128::from(selected_start) < start {
-            return false;
-        }
-        (u128::from(selected_start), u128::from(selected_work))
-    } else {
-        (start, work)
-    };
     exact
         && marker["schema"] == "cec-swaps-s18-device-loss-v1"
         && marker["root"] == route.root

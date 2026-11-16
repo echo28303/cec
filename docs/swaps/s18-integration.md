@@ -1414,3 +1414,13 @@ Terms, monetary operations, fees, signing history and service capacity are never
 renewed by scheduling. The corrected controller-only artifact binds its actual
 source, original native context and active window without replacing the enrolled
 native driver or original prelaunch selection.
+
+Use30 found the remaining recovered NativeReady consumer still rejected R3
+reset windows. Its refusal preceded master activation, wallet opening and actor
+creation. That gate now reuses the private factory-issued R3 schedule marker
+after full context/chain/use validation. It preserves the original seven-field
+device-loss marker, parent pin and socket/nonce/phase checks; arbitrary windows
+and R2 reset decoding do not qualify. A latest terminal owner error may enter
+only the already-accepted-original paused reconciliation path, after exact
+original request/approval and mode validation. Native stop, terminal children
+and encrypted retention remain required. Historical cleanup errors remain errors.

@@ -583,7 +583,8 @@ def r3_current_source(selected, original):
             host_delta.update(('crates/cec-wallet/src/swaps_s18_recovered_resident.rs',
                                'crates/cec-wallet/src/pndr_owner_services.rs',
                                'crates/cec-wallet/src/swaps_s18_native.rs',
-                               'crates/cec-wallet/src/runtime_ipc.rs'))
+                               'crates/cec-wallet/src/runtime_ipc.rs',
+                               'crates/cec-wallet/src/nam_payments_native.rs'))
         need(not Path(name).is_absolute() and '..' not in Path(name).parts
              and file.resolve(strict=True) == file and not file.is_symlink()
              and (name in CORRECTABLE_SOURCE or row == prior
@@ -913,8 +914,13 @@ def r3_funded_binding(path, digest, admission=True):
         need(not Path(name).is_absolute() and '..' not in Path(name).parts
              and hashlib.sha256(authority._raw(file, maximum=64 * 1024 * 1024)).hexdigest() == expected,
              'S18_R3_STOPPED_CONTEXT_CHANGED')
+    # A stopped owner failure remains an error, not a healthy-cleanup claim.
+    # Only the exact retained accepted operation can enter the paused cold reader.
+    if selected['stage'] == R3_ACCEPTED_NATIVE_STAGE:
+        r3_accepted_native_claim(selected, cut)
     cleanup = read(ROOT / cleanup_name)
-    paused_audit = (selected['stage'] == R3_ACCEPTED_NATIVE_STAGE and cleanup_name == 'cleanup-primary-26.json'
+    paused_audit = (selected['stage'] == R3_ACCEPTED_NATIVE_STAGE
+                    and selected['cleanup_reconciliation']['required_mode'] == 'paused-owning-original-query'
                     and cleanup['owner_stop_errors'] == ['OWNER_1_RuntimeError'])
     need(cleanup['native_stop_complete'] is True and (cleanup['owner_stop_errors'] == [] or paused_audit)
          and cleanup['service_state_active'] is True and cleanup['retained_services'] == report_name
@@ -958,7 +964,6 @@ def r3_funded_binding(path, digest, admission=True):
             r3_manual_denial(selected, cut)
         if selected['stage'] == R3_ACCEPTED_NATIVE_STAGE:
             need(selected.get('provider_correction') is not None, 'S18_R3_ACCEPTED_NATIVE_CHECKED_PROVIDER_REQUIRED')
-            r3_accepted_native_claim(selected, cut)
     else:
         r3_claim_preparation_refusals(selected)
     use_path = ROOT / 'live-uses' / f'use-{sequence:04}.json'

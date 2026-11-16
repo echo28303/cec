@@ -19,6 +19,10 @@ impl OperationalWindow {
     pub(super) fn primary_schedule(&self) -> bool {
         matches!(self.selected_path, Some(WindowPath::PrimaryReset(2..=4)))
     }
+
+    pub(super) fn fresh_r3_schedule(&self) -> bool {
+        matches!(self.selected_path, Some(WindowPath::FreshR3Reset(2..)))
+    }
 }
 
 fn canonical_digest(value: &Value) -> bool {
@@ -582,9 +586,29 @@ fn fresh_r3_operational_window(root: &Path) -> Check<OperationalWindow> {
         &window_sha256,
         boot.trim(),
     )?;
-    let (window, window_sha256, (start, work, end)) = match reset {
-        Some((active, pin, bounds)) => (Some(active), Some(pin), bounds),
-        None => (None, None, (start, work, end)),
+    checked_fresh_r3_window(parent, parent_sha256, (start, work, end), reset)
+}
+
+fn checked_fresh_r3_window(
+    parent: Value,
+    parent_sha256: String,
+    original_bounds: (u64, u64, u64),
+    reset: Option<(Value, String, (u64, u64, u64))>,
+) -> Check<OperationalWindow> {
+    let (window, window_sha256, (start, work, end), selected_path) = match reset {
+        Some((active, pin, bounds)) => {
+            let sequence = active["sequence"]
+                .as_u64()
+                .filter(|sequence| *sequence >= 2)
+                .ok_or("S18_R3_SCHEDULING_SEQUENCE")?;
+            (
+                Some(active),
+                Some(pin),
+                bounds,
+                Some(WindowPath::FreshR3Reset(sequence)),
+            )
+        }
+        None => (None, None, original_bounds, None),
     };
     // Parent/window1/use21 remain the original financial context. An appended
     // reset changes only these independently checked scheduling bounds.
@@ -596,7 +620,7 @@ fn fresh_r3_operational_window(root: &Path) -> Check<OperationalWindow> {
         start,
         work,
         end,
-        selected_path: None,
+        selected_path,
     })
 }
 
@@ -604,6 +628,7 @@ fn fresh_r3_operational_window(root: &Path) -> Check<OperationalWindow> {
 enum WindowPath {
     Renewal(u64),
     PrimaryReset(u64),
+    FreshR3Reset(u64),
 }
 
 fn checked_window_path(root: &Path, path: &Path) -> Check<WindowPath> {
@@ -1608,7 +1633,12 @@ fn s18_r3_resets_keep_original_context_and_exact_consumed_scheduling_chain() {
         "started_unix_seconds":1,"work_deadline_monotonic_ns":27_000_000_000_010u64,
         "deadline_monotonic_ns":28_800_000_000_010u64,"budget_seconds":28800,"cleanup_reserve_seconds":1800});
     let original_sha = hex::encode(Sha256::digest(serde_json::to_vec(&original).unwrap()));
-    let parent = json!({"root":root,"boot_id":"boot","fresh_attempt_authority":{"window_sha256":original_sha},
+    let parent = json!({"schema":"cec-swaps-s18-parent-v1","root":root,"boot_id":"boot",
+        "fresh_instance_authorization_sha256":FRESH_R3_AUTHORIZATION_SHA256,
+        "started_monotonic_ns":10,"work_deadline_monotonic_ns":27_000_000_000_010u64,
+        "deadline_monotonic_ns":28_800_000_000_010u64,"budget_seconds":28800,
+        "cleanup_reserve_seconds":1800,"funded_journeys_max":1,"maximum_handovers":50,
+        "fresh_attempt_authority":{"window_sha256":original_sha},
         "prelaunch_selection":{"path":root.join("prelaunch-selection-0001.json"),"sha256":"11".repeat(32)}});
     let parent_sha = hex::encode(Sha256::digest(serde_json::to_vec(&parent).unwrap()));
     let original_ref =
@@ -1697,6 +1727,149 @@ fn s18_r3_resets_keep_original_context_and_exact_consumed_scheduling_chain() {
     assert!(checked_r3_scheduling_now(u128::from(bounds.0 - 1), bounds.0, admitted).is_err());
     // Metadata remains valid for cleanup after work and operational expiry.
     checked_r3_scheduling_now(u128::from(bounds.2) + 1, bounds.0, admitted).unwrap();
+    // The same factory used after full runtime validation issues the private
+    // R3 marker from this genuinely decoded, hash-joined reset and consumed use.
+    let original_bounds = (10, 27_000_000_000_010, 28_800_000_000_010);
+    let selected = checked_fresh_r3_window(
+        parent.clone(),
+        parent_sha.clone(),
+        original_bounds,
+        Some((active.clone(), pin.clone(), bounds)),
+    )
+    .unwrap();
+    assert!(selected.fresh_r3_schedule());
+    assert!(!selected.primary_schedule());
+    let marker = json!({"schema":"cec-swaps-s18-device-loss-v1","root":root,
+        "restored_owner":FRESH_R3.restored,"original_owner_processes_stopped":true,
+        "original_private_sources_excluded":true,"original_deadline":parent,
+        "controller_parent_sha256":parent_sha});
+    let ready = |root: &Path,
+                 marker: &Value,
+                 parent: &Value,
+                 pin: &str,
+                 boot: &str,
+                 now: u128,
+                 phase: u128,
+                 selected: &OperationalWindow| {
+        super::native_ready_swaps_s18_loss_parent(
+            root,
+            marker,
+            parent,
+            pin,
+            boot,
+            now,
+            now + 1,
+            phase,
+            Some(selected),
+        )
+    };
+    let now = u128::from(admitted) + 1;
+    assert!(ready(
+        root,
+        &marker,
+        &parent,
+        &parent_sha,
+        "boot",
+        now,
+        u128::from(bounds.1),
+        &selected
+    ));
+    assert!(!ready(
+        root,
+        &marker,
+        &parent,
+        &parent_sha,
+        "boot",
+        now,
+        u128::from(bounds.1) + 1,
+        &selected
+    ));
+    assert!(!ready(
+        root,
+        &marker,
+        &parent,
+        &"ff".repeat(32),
+        "boot",
+        now,
+        u128::from(bounds.1),
+        &selected
+    ));
+    assert!(!ready(
+        root,
+        &marker,
+        &parent,
+        &parent_sha,
+        "other-boot",
+        now,
+        u128::from(bounds.1),
+        &selected
+    ));
+    assert!(!ready(
+        Path::new(PRIMARY.root),
+        &marker,
+        &parent,
+        &parent_sha,
+        "boot",
+        now,
+        u128::from(bounds.1),
+        &selected
+    ));
+    let mut wrong_parent = parent.clone();
+    wrong_parent["maximum_handovers"] = json!(49);
+    assert!(!ready(
+        root,
+        &marker,
+        &wrong_parent,
+        &parent_sha,
+        "boot",
+        now,
+        u128::from(bounds.1),
+        &selected
+    ));
+    let mut changed_marker = marker.clone();
+    changed_marker["operational_window"] = active.clone();
+    assert!(!ready(
+        root,
+        &changed_marker,
+        &parent,
+        &parent_sha,
+        "boot",
+        now,
+        u128::from(bounds.1),
+        &selected
+    ));
+    let mut unsupported = checked_fresh_r3_window(
+        parent.clone(),
+        parent_sha.clone(),
+        original_bounds,
+        Some((active.clone(), pin.clone(), bounds)),
+    )
+    .unwrap();
+    unsupported.selected_path = Some(WindowPath::Renewal(2));
+    assert!(!unsupported.fresh_r3_schedule());
+    assert!(!ready(
+        root,
+        &marker,
+        &parent,
+        &parent_sha,
+        "boot",
+        now,
+        u128::from(bounds.1),
+        &unsupported
+    ));
+    let original_selected =
+        checked_fresh_r3_window(parent.clone(), parent_sha.clone(), original_bounds, None).unwrap();
+    assert!(!original_selected.fresh_r3_schedule());
+    assert!(ready(
+        root,
+        &marker,
+        &parent,
+        &parent_sha,
+        "boot",
+        11,
+        u128::from(original_bounds.1),
+        &original_selected
+    ));
     assert_eq!(
         parent["fresh_attempt_authority"]["window_sha256"],
         original_sha

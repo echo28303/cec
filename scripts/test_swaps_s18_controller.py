@@ -1403,6 +1403,53 @@ class R3FundedContinuation(unittest.TestCase):
         self.assertEqual((self.root/'cleanup-primary-26.json').read_bytes(),old)
         self.assertEqual(json.loads(old)['owner_stop_errors'],['OWNER_1_RuntimeError'])
 
+    def latest_failed_owner_cut(self):
+        self.accepted_native_cut()
+        for _ in range(4):self.next_stopped_cut()
+        self.assertEqual(self.selected['sequence'],31)
+        name='cleanup-primary-30.json';value=controller.read(self.root/name)
+        value['owner_stop_errors']=['OWNER_1_RuntimeError']
+        self.repin_latest_cleanup(name,value)
+        return name,value
+
+    def repin_latest_cleanup(self,name,value):
+        self.write(name,value)
+        self.cut['retained_files_sha256'][name]=controller.sha(self.root/name)
+        cutpath=self.selected['stopped_cut']['path']
+        self.write(str(Path(cutpath).relative_to(self.root)),self.cut)
+        self.selected['stopped_cut']['sha256']=controller.sha(Path(cutpath))
+        self.write(str(self.path.relative_to(self.root)),self.selected)
+
+    def test_latest_owner_error_allows_only_paused_original_reconciliation_and_preserves_errors(self):
+        name,value=self.latest_failed_owner_cut()
+        old26=(self.root/'cleanup-primary-26.json').read_bytes();old30=(self.root/name).read_bytes()
+        self.assertEqual(self.binding(),self.selected)
+        self.assertEqual(self.selected['cleanup_reconciliation']['prior_cleanup']['path'],'cleanup-primary-26.json')
+        self.assertEqual((self.root/name).read_bytes(),old30)
+        self.assertEqual((self.root/'cleanup-primary-26.json').read_bytes(),old26)
+        self.assertEqual(self.selected['service_retention']['sequence'],30)
+        self.assertFalse((self.root/'live-uses/use-0031.json').exists())
+
+    def test_latest_owner_error_refuses_wrong_error_live_children_or_native_stop_failure(self):
+        name,value=self.latest_failed_owner_cut()
+        for change in (dict(owner_stop_errors=['OWNER_1_UnknownError']),dict(native_stop_complete=False),
+                       dict(owned_children=[dict(actual_exit=None,actual_signal=None)])):
+            with self.subTest(change=change):
+                self.repin_latest_cleanup(name,dict(value,**change))
+                with self.assertRaisesRegex(RuntimeError,'PREVIOUS_OWNERS_STOPPED'):self.binding()
+        self.assertFalse((self.root/'live-uses/use-0031.json').exists())
+
+    def test_latest_owner_error_requires_exact_paused_mode_and_original_context(self):
+        self.latest_failed_owner_cut()
+        self.selected['cleanup_reconciliation'].pop('required_mode')
+        self.write(str(self.path.relative_to(self.root)),self.selected)
+        with self.assertRaisesRegex(RuntimeError,'PAUSED_COLD_RECONCILIATION_ONLY'):self.binding()
+        self.selected['cleanup_reconciliation']['required_mode']='paused-owning-original-query'
+        self.selected['native_claim']['command_request_sha256']='8'*64
+        self.write(str(self.path.relative_to(self.root)),self.selected)
+        with self.assertRaisesRegex(RuntimeError,'EXACT_ACCEPTED_NATIVE_CLAIM'):self.binding()
+        self.assertFalse((self.root/'live-uses/use-0031.json').exists())
+
     def accepted_native_runner(self, settled_first=False, unknown=False, resume_status='observed', unpause_lag=0):
         self.accepted_native_cut();selected=self.selected;command=selected['native_claim']['command_id_hex']
         for name in ('checkpoints/swap-intended.json','checkpoints/latest-swap-receipt.json','controller-parent.json'):
