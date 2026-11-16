@@ -105,3 +105,26 @@ invocation02 and the exact complete H10 prefix are admitted; no generic restart
 or new custody is provided. The same bounded review covers this correction.
 Earlier failed records/clocks remain unchanged; four continuation allowances were
 originally selected, and invocation02 is the first of those, not a second primary.
+
+## H10 restore framing and pending intent
+
+Invocation02 used source `5ddb18d32195871a0c78bbde922981389571ffd8`, immutable
+build `5f4c6862994a6c62dce6afd9c3aeb981b26a04acb7da38bf9d871759f7af2a09`.
+Normal original owner/four-Guard reopens passed at H10 with no staking plans or
+financial originals. The native restore then refused `B10_A3_INIT_REQUEST` before
+key restoration or signatures:15.78s, exit101, no descendants. H10 and the failed
+pending restore request remain unchanged.
+
+Read-only digest diagnosis confirms the exact original INIT was saved by Rust as
+JSON plus one LF, while its independently bound execution digest owns the original
+scanner JSON bytes without that framing LF. Restore must validate that exact
+framing, strip only the one required LF, and preserve both INIT/app-state digest
+checks. Fresh INIT parsing is not relaxed. The focused correction covers the real
+saved framing and refuses altered/trailing bytes.
+
+Invocation03 is selected only after those source/build checks. It preserves the
+old pending invocation02 request byte-for-byte as historical restore intent, checks
+its original source/permit and H10 context, requires no response/new header and
+restores the same complete private/native prefix with zero new signatures under
+its independently selected third clock. It does not overwrite or reexecute the
+failed pending request, create another owner, replay a header or repeat money.

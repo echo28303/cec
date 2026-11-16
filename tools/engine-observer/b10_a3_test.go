@@ -19,6 +19,11 @@ import (
 
 const b10A3OriginalSource = "c107566dacd25081bd31d6fcc14b95e8628b3593"
 
+const b10A3H10FailedSource = "5ddb18d32195871a0c78bbde922981389571ffd8"
+const b10A3H10FailedPermit = "d040baab09db3f84d3ce9c0e395d5330e4fe90a0650a2869ab75038a94b83442"
+
+var b10A3H10ReconcilePrefix = b10P3PrefixSelection{b10A3Root, "resume_b10_a3_h10_reconcile", "same-a3-partial-exit-01-h10-pending-restore", b10RetainedSchema, b10RetainedProfile}
+
 var b10A3H10Prefix = b10P3PrefixSelection{b10A3Root, "resume_b10_a3_h10", "same-a3-partial-exit-01-h10-original-owner", b10RetainedSchema, b10RetainedProfile}
 
 const b10A3Root = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b10-p7-a3/partial-exit-01"
@@ -188,12 +193,117 @@ func b10A3ValidateInit(p b10A3Execution, raw []byte) error {
 }
 
 func b10A3ParseH10Request(raw []byte, permit, source string) (b04ResumeRequest, error) {
+	return b10A3ParseH10RequestSelected(raw, permit, source, b10A3H10Prefix)
+}
+
+func b10A3ParseH10RequestSelected(raw []byte, permit, source string, selection b10P3PrefixSelection) (b04ResumeRequest, error) {
 	var request b04ResumeRequest
 	var fields map[string]json.RawMessage
-	if llwrDecode(raw, &request) != nil || json.Unmarshal(raw, &fields) != nil || len(fields) != 7 || request.Op != b10A3H10Prefix.operation || request.Purpose != b10A3H10Prefix.purpose || request.Height != 10 || !b10A2Hex(source, 40) || request.SourceCommit != source || !b10A2Hex(permit, 64) || request.PermitSHA != permit || !b10A2Hex(request.GenesisSHA, 64) || !b10A2Hex(request.TipHash, 64) {
+	if llwrDecode(raw, &request) != nil || json.Unmarshal(raw, &fields) != nil || len(fields) != 7 || request.Op != selection.operation || request.Purpose != selection.purpose || request.Height != 10 || !b10A2Hex(source, 40) || request.SourceCommit != source || !b10A2Hex(permit, 64) || request.PermitSHA != permit || !b10A2Hex(request.GenesisSHA, 64) || !b10A2Hex(request.TipHash, 64) {
 		return request, errors.New("B10_A3_H10_REQUEST")
 	}
 	return request, nil
+}
+
+// Driver retention adds exactly one record LF; the live scanner removes it.
+// This decoder is only for saved originals and never widens fresh INIT input.
+func b10A3SavedJSONBody(raw []byte) ([]byte, error) {
+	if len(raw) < 3 || raw[len(raw)-1] != '\n' {
+		return nil, errors.New("B10_A3_SAVED_JSON_FRAME")
+	}
+	body := raw[:len(raw)-1]
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(body, &fields) != nil || len(fields) == 0 {
+		return nil, errors.New("B10_A3_SAVED_JSON_FRAME")
+	}
+	canonical, err := json.Marshal(fields)
+	if err != nil || !bytes.Equal(canonical, body) {
+		return nil, errors.New("B10_A3_SAVED_JSON_FRAME")
+	}
+	return body, nil
+}
+
+func b10A3ParsePendingH10(raw []byte, genesis, tip string) error {
+	body, err := b10A3SavedJSONBody(raw)
+	if err != nil {
+		return err
+	}
+	request, err := b10A3ParseH10Request(body, b10A3H10FailedPermit, b10A3H10FailedSource)
+	if err != nil || request.GenesisSHA != genesis || request.TipHash != tip {
+		return errors.New("B10_A3_PENDING_H10_ORIGINAL")
+	}
+	return nil
+}
+
+func b10A3CheckPendingH10(raw []byte, f *s03Fixture) error {
+	if err := b10A3ParsePendingH10(raw, f.genesisSHA, hex.EncodeToString(f.previousID.Hash)); err != nil {
+		return err
+	}
+	path := filepath.Join(b10A3Root, "invocations/02.json")
+	invocation, err := b10A2ReadInvocation(path)
+	if err != nil {
+		return err
+	}
+	var historical b10A3Invocation
+	if llwrDecode(invocation, &historical) != nil {
+		return errors.New("B10_A3_PENDING_INVOCATION")
+	}
+	_, err = b10A3ParseInvocation(invocation, path, b10A3H10FailedPermit, b10A3H10FailedSource, historical.NotBefore, false)
+	return err
+}
+
+func TestB10A3SavedInitFramingAndPendingH10(t *testing.T) {
+	app := []byte(`{}`)
+	live, _ := json.Marshal(map[string]string{"op": "init", "app_state_hex": hex.EncodeToString(app)})
+	execution := b10A3Execution{Init: digest(live), AppState: digest(app)}
+	saved := append(append([]byte(nil), live...), '\n')
+	if b10A3ValidateInit(execution, saved) == nil {
+		t.Fatal("fresh INIT accepted retained LF")
+	}
+	body, err := b10A3SavedJSONBody(saved)
+	if err != nil || b10A3ValidateInit(execution, body) != nil {
+		t.Fatal("exact persisted Rust INIT frame refused", err)
+	}
+	for _, bad := range [][]byte{live, append(append([]byte(nil), saved...), '\n'), append([]byte(" "), saved...), append(append([]byte(nil), live...), ' ', '\n'), []byte("{\"op\":\"init\",\"op\":\"init\"}\n")} {
+		if _, err := b10A3SavedJSONBody(bad); err == nil {
+			t.Fatal("non-exact saved frame accepted")
+		}
+	}
+	p := b04ResumeRequest{Op: b10A3H10Prefix.operation, Purpose: b10A3H10Prefix.purpose, Height: 10, SourceCommit: b10A3H10FailedSource, PermitSHA: b10A3H10FailedPermit, GenesisSHA: strings.Repeat("c", 64), TipHash: strings.Repeat("d", 64)}
+	encode := func(p b04ResumeRequest) []byte {
+		raw, _ := json.Marshal(p)
+		var fields map[string]json.RawMessage
+		_ = json.Unmarshal(raw, &fields)
+		raw, _ = json.Marshal(fields)
+		return append(raw, '\n')
+	}
+	if err := b10A3ParsePendingH10(encode(p), p.GenesisSHA, p.TipHash); err != nil {
+		t.Fatal(err)
+	}
+	for _, mutate := range []func(*b04ResumeRequest){func(p *b04ResumeRequest) { p.Height = 11 }, func(p *b04ResumeRequest) { p.Op = b10A3H10ReconcilePrefix.operation }, func(p *b04ResumeRequest) { p.SourceCommit = b10A3OriginalSource }, func(p *b04ResumeRequest) { p.PermitSHA = strings.Repeat("e", 64) }, func(p *b04ResumeRequest) { p.GenesisSHA = strings.Repeat("f", 64) }, func(p *b04ResumeRequest) { p.TipHash = strings.Repeat("f", 64) }} {
+		changed := p
+		mutate(&changed)
+		if b10A3ParsePendingH10(encode(changed), p.GenesisSHA, p.TipHash) == nil {
+			t.Fatal("crossed pending original accepted")
+		}
+	}
+	current := p
+	current.Op = b10A3H10ReconcilePrefix.operation
+	current.Purpose = b10A3H10ReconcilePrefix.purpose
+	current.SourceCommit = strings.Repeat("a", 40)
+	current.PermitSHA = strings.Repeat("b", 64)
+	raw := encode(current)
+	raw = raw[:len(raw)-1]
+	if _, err := b10A3ParseH10RequestSelected(raw, current.PermitSHA, current.SourceCommit, b10A3H10ReconcilePrefix); err != nil {
+		t.Fatal(err)
+	}
+	f := s03Fixture{root: filepath.Join(b10A3Root, "public")}
+	for _, n := range []int{1, 2, 4, 5} {
+		t.Setenv("CEC_B10_A3_INVOCATION_PATH", filepath.Join(b10A3Root, "invocations", fmt.Sprintf("%02d.json", n)))
+		if _, err := b10A3ResumeH10Reconcile(&f, raw); err == nil || err.Error() != "B10_A3_H10_INVOCATION" {
+			t.Fatal("unselected reconcile invocation", n, err)
+		}
+	}
 }
 
 // Original clocks are retained DATA, checked at their own historical start.
@@ -207,7 +317,11 @@ func b10A3CheckOriginalInit(raw []byte) error {
 	if err != nil {
 		return err
 	}
-	if err := b10A3ValidateInit(execution, raw); err != nil {
+	body, err := b10A3SavedJSONBody(raw)
+	if err != nil {
+		return err
+	}
+	if err := b10A3ValidateInit(execution, body); err != nil {
 		return err
 	}
 	path := filepath.Join(b10A3Root, "invocations/01.json")
@@ -227,13 +341,19 @@ func b10A3CheckOriginalInit(raw []byte) error {
 // Normal Rust owner/Guard reopening precedes this native reader. This handler
 // authenticates all original duties, restores original keys and signs nothing.
 func b10A3ResumeH10(f *s03Fixture, raw []byte) (interface{}, error) {
+	return b10A3ResumeH10Selected(f, raw, b10A3H10Prefix, 2)
+}
+func b10A3ResumeH10Reconcile(f *s03Fixture, raw []byte) (interface{}, error) {
+	return b10A3ResumeH10Selected(f, raw, b10A3H10ReconcilePrefix, 3)
+}
+func b10A3ResumeH10Selected(f *s03Fixture, raw []byte, selection b10P3PrefixSelection, invocation uint64) (interface{}, error) {
 	if f.root != filepath.Join(b10A3Root, "public") || f.genesis != nil || f.keys != nil || f.height != 0 {
 		return nil, errors.New("B10_A3_H10_ROOT")
 	}
-	if sequence, err := b10A3InvocationPath(os.Getenv("CEC_B10_A3_INVOCATION_PATH")); err != nil || sequence != 2 {
+	if sequence, err := b10A3InvocationPath(os.Getenv("CEC_B10_A3_INVOCATION_PATH")); err != nil || sequence != invocation {
 		return nil, errors.New("B10_A3_H10_INVOCATION")
 	}
-	request, err := b10A3ParseH10Request(raw, os.Getenv("CEC_B10_A3_INVOCATION_SHA256"), os.Getenv("CEC_B10_A3_SOURCE_COMMIT"))
+	request, err := b10A3ParseH10RequestSelected(raw, os.Getenv("CEC_B10_A3_INVOCATION_SHA256"), os.Getenv("CEC_B10_A3_SOURCE_COMMIT"), selection)
 	if err != nil {
 		return nil, err
 	}
@@ -247,7 +367,7 @@ func b10A3ResumeH10(f *s03Fixture, raw []byte) (interface{}, error) {
 			candidate.clearKeys()
 		}
 	}()
-	result, err := b10P3ResumeSelectedExactPrefix(&candidate, raw, b10A3H10Prefix)
+	result, err := b10P3ResumeSelectedExactPrefix(&candidate, raw, selection)
 	if err != nil {
 		return nil, err
 	}

@@ -174,7 +174,8 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 	a2H22 := selection != nil && selection.operation == b10A2H22Prefix.operation
 	a2H26 := selection != nil && selection.operation == b10A2H26Prefix.operation
 	a2 := a2H22 || a2H26
-	a3 := selection != nil && selection.operation == b10A3H10Prefix.operation
+	a3 := selection != nil && (selection.operation == b10A3H10Prefix.operation || selection.operation == b10A3H10ReconcilePrefix.operation)
+	a3Reconcile := selection != nil && selection.operation == b10A3H10ReconcilePrefix.operation
 	operation, purpose, minimumHeight := "resume_b04_exact_prefix", b04ResumePurpose, int64(1)
 	maximumHeight := int64(64)
 	if p3 {
@@ -255,7 +256,7 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 	if p3 {
 		minimumDecisions = 3
 	}
-	if err != nil || len(names) < minimumDecisions || len(names)%2 != 1 || len(names) > 1025 {
+	if err != nil || len(names) < minimumDecisions || (len(names)%2 != 1 && !a3Reconcile) || (a3Reconcile && len(names) != 24) || len(names) > 1025 {
 		return nil, errors.New("B04_DECISION_COUNT")
 	}
 	if a1Exact {
@@ -291,7 +292,7 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 	if a2H26 && (sequence != 30 || os.Getenv("CEC_B10_A2_INVOCATION_PATH") != filepath.Join(b10A2Root, "invocations/05.json")) {
 		return nil, errors.New("B10_A2_H26_EXACT_DECISION_COUNT")
 	}
-	if (a1 || a3) && sequence != 11 {
+	if ((a1 || a3) && !a3Reconcile && sequence != 11) || (a3Reconcile && sequence != 12) {
 		return nil, errors.New("A1_H10_EXACT_DECISION_COUNT")
 	}
 	expected := map[string]bool{fmt.Sprintf("%04d-request.json", sequence): true}
@@ -299,6 +300,9 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 		for _, kind := range []string{"request", "response"} {
 			expected[fmt.Sprintf("%04d-%s.json", i, kind)] = true
 		}
+	}
+	if a3Reconcile {
+		delete(expected, "0011-response.json")
 	}
 	for _, name := range names {
 		if !expected[name.Name()] || b05F1Private(filepath.Join(decisions, name.Name()), false) != nil {
@@ -364,6 +368,15 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 		original, err := b05F1Read(filepath.Join(decisions, fmt.Sprintf("%04d-request.json", seq)))
 		if err != nil {
 			return nil, err
+		}
+		if a3Reconcile && seq == 11 {
+			if resumed.height != 10 {
+				return nil, errors.New("B10_A3_PENDING_POSITION")
+			}
+			if err := b10A3CheckPendingH10(original, &resumed); err != nil {
+				return nil, err
+			}
+			continue // Historical intent only; never fabricate its missing response.
 		}
 		response, err := b05F1Read(filepath.Join(decisions, fmt.Sprintf("%04d-response.json", seq)))
 		if err != nil {
@@ -694,7 +707,7 @@ func b10OriginalInitSelectedMode(f *s03Fixture, component string, raw []byte, se
 	a1Tail := selection != nil && selection.operation == b10A1H22Prefix.operation
 	a1Exact := selection != nil && selection.operation == b10A1ExactPrefix.operation
 	a2 := selection != nil && (selection.operation == b10A2H22Prefix.operation || selection.operation == b10A2H26Prefix.operation)
-	a3 := selection != nil && selection.operation == b10A3H10Prefix.operation
+	a3 := selection != nil && (selection.operation == b10A3H10Prefix.operation || selection.operation == b10A3H10ReconcilePrefix.operation)
 	conditional := selection != nil && (selection.operation == b10P4Prefix.operation || (selection.operation == b10P6Prefix.operation || selection.operation == b10P7Prefix.operation)) || a1 || a1Tail || a1Exact || a2 || a3
 	nativeSwap := selection != nil && selection.operation == b10P5Prefix.operation
 	var fields map[string]json.RawMessage

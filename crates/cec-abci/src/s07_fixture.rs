@@ -333,7 +333,11 @@ impl Driver {
             .map(|e| e.unwrap().file_name())
             .collect::<Vec<_>>();
         names.sort();
-        let expected = (0..11)
+        let reconcile = Path::new(&std::env::var("CEC_B10_A3_INVOCATION_PATH").unwrap())
+            .file_name()
+            .unwrap()
+            == "03.json";
+        let mut expected = (0..11)
             .flat_map(|i| {
                 [
                     format!("{i:04}-request.json"),
@@ -342,11 +346,16 @@ impl Driver {
             })
             .map(std::ffi::OsString::from)
             .collect::<Vec<_>>();
+        if reconcile {
+            expected.push(std::ffi::OsString::from("0011-request.json"));
+            expected.sort();
+        }
         assert_eq!(names, expected);
         let mut driver = Self::spawn(binary, root, &format!("{}s", timeout.as_secs()));
-        driver.retained = Some((decisions, 11));
+        driver.retained = Some((decisions, if reconcile { 12 } else { 11 }));
         let permit = std::env::var("CEC_B10_A3_INVOCATION_SHA256").unwrap();
-        let response=driver.call(json!({"op":"resume_b10_a3_h10","purpose":"same-a3-partial-exit-01-h10-original-owner",
+        let response=driver.call(json!({"op":if reconcile {"resume_b10_a3_h10_reconcile"}else{"resume_b10_a3_h10"},
+            "purpose":if reconcile {"same-a3-partial-exit-01-h10-pending-restore"}else{"same-a3-partial-exit-01-h10-original-owner"},
             "height":10,"genesis_sha256":hex::encode(genesis),"tip_block_hash_hex":hex::encode(tip),
             "permit_sha256":permit,"source_commit":std::env::var("CEC_B10_A3_SOURCE_COMMIT").unwrap()}));
         assert_eq!(response["height"], 10);

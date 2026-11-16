@@ -12,7 +12,15 @@ pub(super) fn retained_h10() -> bool {
 pub(super) fn remaining_work() -> u64 {
     let path = PathBuf::from(std::env::var_os("CEC_B10_A3_INVOCATION_PATH").unwrap());
     let root = Path::new(a3::RUN_ROOT);
-    let sequence = if retained_h10() { 2 } else { 1 };
+    let sequence = if retained_h10() {
+        match path.file_name().and_then(|s| s.to_str()) {
+            Some("02.json") => 2,
+            Some("03.json") => 3,
+            _ => panic!("unselected H10 continuation"),
+        }
+    } else {
+        1
+    };
     assert_eq!(path, root.join(format!("invocations/{sequence:02}.json")));
     let meta = fs::symlink_metadata(&path).unwrap();
     assert!(meta.is_file() && !meta.file_type().is_symlink());
