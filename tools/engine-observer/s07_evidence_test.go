@@ -389,6 +389,9 @@ func s07WriteValidators(f *s03Fixture, height int64, vals *types.ValidatorSet) e
 
 func s07Block(f *s03Fixture, raw []byte) (interface{}, error) {
 	var request s07BlockRequest
+	if err := b10A2CheckInvocation(f, false); err != nil {
+		return nil, err
+	}
 	if f.a1WorkExpires != 0 && time.Now().Unix() >= f.a1WorkExpires {
 		return nil, errors.New("A1_SUPPLEMENT_WORK_EXPIRED")
 	}
@@ -409,7 +412,7 @@ func s07Block(f *s03Fixture, raw []byte) (interface{}, error) {
 		}
 	}
 	if descriptor, err := readNativeDescriptorSelection(f.genesis); err == nil && descriptor.Schema == b10RetainedSchema && descriptor.Staking.Profile == b10RetainedProfile {
-		// This is the finite A1 producer invocation, not a protocol horizon.
+		// This is the finite A1/A2 producer invocation, not a protocol horizon.
 		if request.Height > 64 {
 			return nil, errors.New("B10_A1_EXECUTION_HEIGHT_BOUND")
 		}
@@ -521,7 +524,7 @@ func s07Block(f *s03Fixture, raw []byte) (interface{}, error) {
 			if f.a1WorkExpires != 0 && time.Now().Unix() >= f.a1WorkExpires {
 				return nil, errors.New("A1_SUPPLEMENT_WORK_EXPIRED")
 			}
-			last, err = b10A1DeadlineCommit(f, request.Height-1, f.previousID, previousVals, timestamp)
+			last, err = b10A2GuardedCommit(f, request.Height-1, f.previousID, previousVals, timestamp)
 			if err != nil {
 				return nil, err
 			}
@@ -563,7 +566,7 @@ func s07Block(f *s03Fixture, raw []byte) (interface{}, error) {
 	if f.a1WorkExpires != 0 && time.Now().Unix() >= f.a1WorkExpires {
 		return nil, errors.New("A1_SUPPLEMENT_WORK_EXPIRED")
 	}
-	commit, err := b10A1DeadlineCommit(f, request.Height, id, current, timestamp.Add(time.Second))
+	commit, err := b10A2GuardedCommit(f, request.Height, id, current, timestamp.Add(time.Second))
 	if err != nil {
 		return nil, err
 	}
@@ -596,6 +599,9 @@ func s07Block(f *s03Fixture, raw []byte) (interface{}, error) {
 // Finish uses the same selected original-key subset contract as S07 block
 // generation. The swaps fixture remains fixed-four and is not this replay lane.
 func s07Finish(t *testing.T, f *s03Fixture, raw []byte) (interface{}, error) {
+	if err := b10A2CheckInvocation(f, true); err != nil {
+		return nil, err
+	}
 	if f.a1Expires != 0 && time.Now().Unix() >= f.a1Expires {
 		return nil, errors.New("A1_SUPPLEMENT_CLEANUP_EXPIRED")
 	}
@@ -663,6 +669,10 @@ func s07RunFixture(t *testing.T, root string, input io.Reader, output io.Writer)
 		}
 		switch op.Op {
 		case "init":
+			if err := b10A2CheckInvocation(&f, false); err != nil {
+				clear(raw)
+				return err
+			}
 			if len(entries) != 0 {
 				clear(raw)
 				return errors.New("S07_ROOT_NOT_FRESH")

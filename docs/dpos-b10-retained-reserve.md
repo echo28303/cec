@@ -1,0 +1,62 @@
+# B10-P7-A2 — retained positive Reserve
+
+2026-11-16 UTC. **A2 IN_PROGRESS; native acceptance NOT_RUN.** This increment
+selects one new isolated signed-offline primary, separately from the completed
+[A1 Shares payout](dpos-b10-retained-history-segment.md). P7 remains PARTIAL;
+B10 still has one backend and four testnet outcomes remaining.
+
+The unchanged 25% commission, four equal ten-atom synthetic self-bonds and
+4,000,000-atom native subsidy produce equal 1,000,000-atom pool allocations.
+With Q=4096, the real quantized accrual leaves H22 backing 90,111,706,466 quanta,
+economic supply 109,165 and **Reserve 334,494 quanta = 81 atoms + 2,718 quanta**.
+This is rounding retained outside bonded Shares. No fee, Transfer, injected
+balance, altered rate, issuance rule or special Reserve producer is needed.
+
+Before any primary signing, the focused no-key/no-genesis test compares ordinary
+accrual with the real dense and retained MonetaryBook reward, issuance quote,
+origin insertion and valuation paths through H22. All agree. A separate State
+component uses real funded accrual and positive captures at generations zero and
+one across the selected twenty-block boundary, checks the exact previous-result
+origin, full reopen and source/context/refusal rules. Its block/selection/claim
+inputs are COMPONENT DATA, not native signatures or verified private-owner proofs.
+
+The selected genuine chronology is CaptureReserve23, RealizeReserve25,
+WithdrawReserve27 (ordinary RequestReserve and actual E), RealizeExit29,
+Close31, Redeem33, owner observation F34 and signed H35 with actual H36 authority.
+The fixture derives maturity and liability from the authenticated E result.
+Signed component aging is not elapsed wall-clock maturity or live consensus.
+One capture uses actual predecessor zero; the State case establishes nonempty
+prior-generation origin behavior without adding unnecessary native money.
+
+One optional original and its five continuations fit the unchanged twelve-original,
+two-fresh, eight-handover and H64 operational permit. The retained semantic profile
+still authenticates 12,000ms/five-block epochs and twenty-block storage intervals.
+It retains exact public/private history with conditional provisioning and safe
+resource refusal. Working origins, branches, claims, candidate bytes, dependency
+unions, protected journal credit and public/database headroom retain their owning
+checks; storage observations are not exclusive lifetime physical reservations.
+
+A2 admits only its separately bound source-local
+`.local/dpos-b10-p7-a2/reserve-01`, fresh identities and exact genesis/owner/context
+permit. Up to five independently selected invocation records each permit at most
+1,500 seconds of work and 300 seconds solely for cleanup. Native INIT and each
+signature boundary require the current record and selected source/digest. No A1
+root, key, private history, original operation or unused allowance is reused.
+Same-original continuation requires its own diagnosed retained-state join; the
+fresh initializer is not a restart or reset path.
+
+Simplification: share the existing fresh native initializer, ordinary owner
+operations and payout/accounting/replay audit with A1; supply explicit fee facts
+for the zero-fee Reserve trace. A2 adds no history database, proof relation, fee
+engine or economic compatibility layer. It performs one normal owner reopen and
+four normal complete writer reopens, and preserves the established A1 interruption
+evidence at its original scope. A new interruption campaign is unnecessary for
+these unchanged persistence mechanisms.
+
+One bounded independent sensitive review found no production defect and requested
+the real-book comparison, owning owner reopen/original lookups and independent
+wrong-owner refusal. Those checks are included; native results remain pending.
+Build/selector failures and all future invocation records remain private and
+retained. No T01–T04 qualification, provider/GUI join, public activation, main merge,
+release, real funds or A3/P8 is selected. D04, final public D05 and D07 remain open;
+B09 remains observation-only Choice 1.

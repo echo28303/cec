@@ -144,7 +144,7 @@ def main():
         source_files += [ROOT / 'tools/engine-observer' / name for name in
                          ['b01_native_lifecycle_test.go', 'b05_native_test.go',
                           'b05_f1_resume_test.go', 'b04_resume_test.go', 'view_control_fixture_test.go',
-                          'view_receipt_fixture_test.go', 'b10_lifetime_test.go', 'b10_retained_test.go', 'b10_a1_resume_test.go', 'b10_a1_exact_resume_test.go', 'b10_admission_test.go']]
+                          'view_receipt_fixture_test.go', 'b10_lifetime_test.go', 'b10_retained_test.go', 'b10_a2_test.go', 'b10_a1_resume_test.go', 'b10_a1_exact_resume_test.go', 'b10_admission_test.go']]
     if args.b01_native_lifecycle:
         source_files.append(ROOT / 'tools/engine-observer/b01_native_lifecycle_test.go')
     if args.b09_participation:

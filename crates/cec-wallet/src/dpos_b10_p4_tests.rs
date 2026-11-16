@@ -85,6 +85,9 @@ mod integrated;
 mod lifetime;
 #[path = "dpos_b10_a1_fixture.rs"]
 mod a1;
+pub(crate) async fn run_retained_reserve_primary() {
+    a1::run_reserve_primary().await;
+}
 pub(crate) async fn run_retained_primary() {
     a1::run_primary().await;
 }

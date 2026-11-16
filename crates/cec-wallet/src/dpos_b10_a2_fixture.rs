@@ -1,0 +1,445 @@
+//! A2 uses A1's checked native, owner, accounting and replay mechanisms once.
+//! Its custody, authority, exact operations and invocation are independently bound.
+use super::*;
+use cec_core::pndr_dpos_b10_a2_binding as a2;
+use cec_nam::dpos::{Action, Class, Q, Units};
+
+pub(super) fn remaining_work() -> u64 {
+    let path = PathBuf::from(std::env::var_os("CEC_B10_A2_INVOCATION_PATH").unwrap());
+    let root = Path::new(a2::RUN_ROOT);
+    assert_eq!(path, root.join("invocations/01.json"), "fresh primary only");
+    let meta = fs::symlink_metadata(&path).unwrap();
+    assert!(meta.is_file() && !meta.file_type().is_symlink());
+    assert_eq!(meta.mode() & 0o777, 0o600);
+    assert_eq!(meta.nlink(), 1);
+    assert_eq!(meta.uid(), unsafe { libc::geteuid() });
+    let raw = fs::read(path).unwrap();
+    assert_eq!(
+        hex::encode(Sha256::digest(&raw)),
+        std::env::var("CEC_B10_A2_INVOCATION_SHA256").unwrap()
+    );
+    let value = cec_core::cj::parse(&raw, 8192).unwrap();
+    assert_eq!(cec_core::cj::encode(&value).unwrap(), raw);
+    let fields = cec_core::cj::exact_fields(
+        &value,
+        &[
+            "schema",
+            "run_root",
+            "source_commit",
+            "sequence",
+            "not_before_unix",
+            "work_expires_unix",
+            "expires_unix",
+            "max_native_height",
+            "max_fresh_work",
+            "max_originals",
+            "max_admission_markers",
+            "max_handovers",
+        ],
+    )
+    .unwrap();
+    assert_eq!(fields["schema"], "cec-dpos-b10-a2-invocation-v1");
+    assert_eq!(fields["run_root"], a2::RUN_ROOT);
+    assert_eq!(
+        fields["source_commit"],
+        std::env::var("CEC_B10_A2_SOURCE_COMMIT").unwrap()
+    );
+    assert_eq!(fields["sequence"], 1);
+    for (key, expected) in [
+        ("max_native_height", 64),
+        ("max_fresh_work", 2),
+        ("max_originals", 12),
+        ("max_admission_markers", 8),
+        ("max_handovers", 8),
+    ] {
+        assert_eq!(fields[key], expected);
+    }
+    let start = fields["not_before_unix"].as_u64().unwrap();
+    let end = fields["work_expires_unix"].as_u64().unwrap();
+    let absolute = fields["expires_unix"].as_u64().unwrap();
+    assert!(end > start && end - start <= 1500);
+    assert_eq!(absolute.checked_sub(end), Some(300));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert!(now >= start && now < end);
+    let remaining = end.checked_sub(now).unwrap().saturating_sub(1);
+    assert!(remaining > 0);
+    preflight_shape();
+    remaining
+}
+
+fn preflight_shape() {
+    use cec_core::handover::{Capacity, SIGNERS};
+    let cap = Capacity::DposB03Local;
+    let optional = 1usize;
+    let originals = 6usize;
+    let local = (optional + 3 * SIGNERS).max(originals + 1);
+    let global = optional + 3 * SIGNERS * SIGNERS;
+    // Four-member authority-tagged certificate upper bound, from max_size.
+    let cert = 41 + cec_core::certificate::AuthorityTag::SIZE + 1 + 4 * 64;
+    let per = cec_ledger::descriptor::P8_OWNER_CANDIDATE_BYTES + 3 * cert + 128;
+    assert!(optional <= a2::PRIMARY_MAX_FRESH_WORK && originals <= a2::PRIMARY_MAX_ORIGINALS);
+    assert!(local <= cap.max_local_payments() && global <= cap.max_payments());
+    assert!(local * per <= cap.max_origin_dependency_bytes());
+    assert!(
+        local * per <= cap.local_dependency_bytes()
+            && global * per <= cap.global_dependency_bytes()
+    );
+    assert!(34 / 5 <= u64::from(cap.max_transitions()));
+    assert!(35 < a2::PRIMARY_MAX_HEIGHT); // Signed F+1 and real F+2 roster fit.
+    // Four original genesis rights and latent Shares/Reserve rights are priced
+    // by the unchanged actual monetary quote at every transition. The selected
+    // Reserve adds one complex origin and no share-origin expansion.
+    assert!(4 + 1 <= a1::MONETARY_COMPLEX_ORIGINS);
+    assert!(4 + 8 + 8 <= a1::MONETARY_RESIDENT_BRANCHES);
+}
+
+#[test]
+fn a2_selected_shape_fits_unchanged_completion_resources() {
+    preflight_shape();
+}
+
+pub(super) async fn run_trace(
+    mut h: A1History,
+    seed: [u8; 32],
+    finalizer: SigningKey,
+    issuer: SigningKey,
+    started: Instant,
+    api: TcpListener,
+) {
+    preflight_shape();
+    let root = h.inner.root.clone();
+    assert_eq!(root, Path::new(a2::RUN_ROOT));
+    let genesis = h.inner.genesis.clone();
+    let blocks = root.join("public/blocks");
+    let deadline = lifetime_work_deadline();
+    let paths = caller::History {
+        helper: &h.inner.helper,
+        engine_genesis: &h.inner.engine,
+        blocks: &blocks,
+    };
+    let owner = caller::Caller::create(
+        &root.join("owner"),
+        &genesis,
+        &paths,
+        workers(&root),
+        seed,
+        finalizer.to_bytes(),
+        issuer.to_bytes(),
+        9,
+        1_800_000_000,
+        1_800_086_400,
+    );
+    let mut owner = CurrentWallet {
+        wallet: owner.wallet,
+        view: owner.view,
+        config: crate::cli::Config {
+            wallet_dir: root.join("owner/wallet"),
+            api_address: api.local_addr().unwrap(),
+            native_observer: h.inner.helper.clone(),
+            engine_genesis_file: h.inner.engine.clone(),
+            history_cache: blocks.clone(),
+            public_pages_v2: Some(root.join("owner/public-pages")),
+        },
+        genesis: genesis.clone(),
+    };
+    for writer in &h.inner.writers {
+        let status = writer.financial_handover_status().unwrap();
+        assert!(status.ready && status.lifetime_known_originals == 0);
+        assert!(status.remaining_handovers >= 4);
+        assert!(status.reserved_journal_bytes + 16 * 1024 * 1024 <= status.max_journal_bytes);
+    }
+    while h.height() < 18 {
+        h.advance(vec![], false, None);
+    }
+    let cut = h.inner.writers[0].snapshot().unwrap();
+    let previous = h.inner.writers[0].checkpoint_record(18).unwrap().unwrap();
+    let native = cec_ledger::NativeBlockInput {
+        current: powers(&cut, 19),
+        next: powers(&cut, 20),
+        evidence_hash: previous.native_input.as_ref().unwrap().evidence_hash,
+        evidence: vec![],
+    };
+    let selection = cec_ledger::retained_lifetime::Transition::prepare(&cut, &native).unwrap();
+    let entry = selection.encode().unwrap();
+    retain(&root.join("requests/segment-selection.entry"), &entry);
+    h.advance(vec![entry], false, None);
+    h.advance(vec![], false, None);
+    for writer in &h.inner.writers {
+        writer.select_retained_segment().unwrap();
+    }
+    while h.height() < 22 {
+        h.advance(vec![], false, None);
+    }
+    owner
+        .advance_to_until(&NativeCrypto::new(), 21, None, deadline)
+        .unwrap();
+    let state = h.inner.writers[0].snapshot().unwrap();
+    let staking = state.staking().unwrap();
+    let pool = staking
+        .pool_ids()
+        .into_iter()
+        .find(|pool| staking.financial_owner(*pool).unwrap() == owner.wallet.nam_owner().unwrap())
+        .unwrap();
+    let before = staking.diagnostics_for(pool).unwrap();
+    assert_eq!(before.commission_reserve.get(), 334_494);
+    assert_eq!(before.backing.get(), 90_111_706_466);
+    assert_eq!(before.reserve_predecessor, 0);
+    assert_eq!(before.held_reserve, Units::ZERO);
+    retain_json(
+        &root.join("reserve-preflight.json"),
+        &json!({"pool":hex::encode(pool),
+        "first_positive_height":1,"selected_prefix_through":22,"predecessor":0,
+        "reserve_quanta":before.commission_reserve.get(),"payout_atoms":81,"carry_quanta":2718,
+        "source":hex::encode(staking.reserve_source(pool).unwrap()),"fee_atoms":0,
+        "selected_originals":6,"fresh_originals":1,"segment_boundary":20,
+        "scope":"actual unchanged signed native funded state; no positive amount manufactured"}),
+    );
+    let (capture, _, _) = execute(
+        &mut owner,
+        &mut h,
+        Command::CaptureReserve {
+            admission: WalletAdmissionPolicy::NoExpiration,
+            fee: 0,
+            pool: hex::encode(pool),
+        },
+        23,
+        0,
+    )
+    .await;
+    assert_eq!(capture.action, Action::CaptureReserve);
+    let captured = h.inner.writers[0].snapshot().unwrap();
+    let result = captured
+        .staking()
+        .unwrap()
+        .reserve_result(pool, capture.entitlement)
+        .unwrap()
+        .clone();
+    assert_eq!(result.amount, before.commission_reserve);
+    assert_eq!(result.predecessor, 0);
+    assert_eq!(result.applied_height, 23);
+    assert_eq!(result.source, capture.entitlement);
+    assert_eq!(
+        captured
+            .staking()
+            .unwrap()
+            .diagnostics_for(pool)
+            .unwrap()
+            .held_reserve,
+        result.amount
+    );
+    assert!(captured.staking().unwrap().source_consumed(result.source));
+    assert!(captured.staking().unwrap().check(&capture).is_err());
+    let (materialized, _, _) = execute(
+        &mut owner,
+        &mut h,
+        Command::RealizeReserve {
+            admission: WalletAdmissionPolicy::NoExpiration,
+            fee: 0,
+            result: hex::encode(result.identity),
+        },
+        25,
+        0,
+    )
+    .await;
+    assert_eq!(materialized.action, Action::RealizeReserve);
+    assert!(materialized.outputs[0].1 == result.metadata().unwrap());
+    let (withdraw, _, _) = execute(
+        &mut owner,
+        &mut h,
+        Command::WithdrawReserve {
+            admission: WalletAdmissionPolicy::NoExpiration,
+            fee: 0,
+            claim: hex::encode(materialized.outputs[0].0.bytes()),
+        },
+        27,
+        0,
+    )
+    .await;
+    assert_eq!(withdraw.action, Action::RequestReserve);
+    let pending = &withdraw.outputs[0];
+    assert_eq!(pending.1.class, Class::ReserveReserved);
+    let at_e = h.inner.writers[0].snapshot().unwrap();
+    let effective = at_e
+        .staking()
+        .unwrap()
+        .result(pending.1.reservation)
+        .unwrap()
+        .clone();
+    assert_eq!(effective.effective_height, 27);
+    assert_eq!(effective.requested_units, result.amount);
+    let maturity = u64::try_from(effective.metadata.maturity_seconds).unwrap();
+    let clearance = maturity.max(effective.liability_deadline.checked_add(1).unwrap());
+    let age_offset = clearance.saturating_sub(seconds(29, 0));
+    retain_json(
+        &root.join("effective-and-component-aging.json"),
+        &json!({
+        "E":effective.effective_height,"E_seconds":effective.effective_seconds,"E_nanos":effective.effective_nanos,
+        "maturity_seconds":maturity,"liability_deadline":effective.liability_deadline,
+        "first_aged_height":29,"age_offset":age_offset,"scope":"signed-offline component coordinates; not elapsed live time"}),
+    );
+    let (exit, _, _) = execute(
+        &mut owner,
+        &mut h,
+        Command::Realize {
+            admission: WalletAdmissionPolicy::NoExpiration,
+            fee: 0,
+            claim: hex::encode(pending.0.bytes()),
+        },
+        29,
+        age_offset,
+    )
+    .await;
+    let (closed, _, _) = execute(
+        &mut owner,
+        &mut h,
+        Command::Close {
+            admission: WalletAdmissionPolicy::NoExpiration,
+            fee: 0,
+            claim: hex::encode(exit.outputs[0].0.bytes()),
+        },
+        31,
+        age_offset,
+    )
+    .await;
+    let (redeem, confirmed, bytes) = execute(
+        &mut owner,
+        &mut h,
+        Command::Redeem {
+            admission: WalletAdmissionPolicy::NoExpiration,
+            fee: 0,
+            claim: hex::encode(closed.outputs[0].0.bytes()),
+        },
+        33,
+        age_offset,
+    )
+    .await;
+    assert_eq!(redeem.payout_atoms, 81);
+    assert_eq!(confirmed["payout_atoms"], 81);
+    assert_eq!(redeem.outputs[0].1.units, Units::new(2718).unwrap());
+    audit_native_payout(
+        &mut h, &mut owner, &redeem, &bytes, 29, age_offset, deadline, false,
+    );
+    let final_state = h.inner.writers[0].snapshot().unwrap();
+    let final_pool = final_state
+        .staking()
+        .unwrap()
+        .diagnostics_for(pool)
+        .unwrap();
+    assert_eq!(final_pool.held_reserve.get(), 2718);
+    assert_eq!(final_pool.commission_materialized_reserve, result.amount);
+    assert_eq!(final_pool.reserve_predecessor, 1);
+    let plans = owner.wallet.store.dpos_plans().unwrap();
+    assert_eq!(plans.len(), 6);
+    let original = plans
+        .iter()
+        .map(|plan| {
+            let id = hex::encode(plan.id);
+            let prepared = command(&mut owner, Command::LookupPlan { plan: id.clone() });
+            let confirmed = command(&mut owner, Command::LookupConfirmation { plan: id.clone() });
+            (id.clone(), prepared, confirmed, candidate(&mut owner, &id))
+        })
+        .collect::<Vec<_>>();
+    let CurrentWallet {
+        wallet,
+        view,
+        config,
+        genesis: owner_genesis,
+    } = owner;
+    drop(view);
+    drop(wallet);
+    let (wallet, view) = crate::pndr_import_history::reopen(
+        &root.join("owner/wallet"),
+        &root.join("owner/keyring"),
+        &genesis,
+        &root.join("owner/public-pages"),
+    )
+    .unwrap();
+    owner = CurrentWallet {
+        wallet,
+        view,
+        config,
+        genesis: owner_genesis,
+    };
+    for (plan, prepared, confirmed, bytes) in original {
+        assert_eq!(
+            command(&mut owner, Command::LookupPlan { plan: plan.clone() }),
+            prepared
+        );
+        assert_eq!(
+            command(
+                &mut owner,
+                Command::LookupConfirmation { plan: plan.clone() }
+            ),
+            confirmed
+        );
+        assert_eq!(candidate(&mut owner, &plan), bytes);
+    }
+    let payout_tx = Candidate::decode(&bytes).unwrap().identity().unwrap();
+    let notes = owner.wallet.store.nam_notes(None, 128).unwrap();
+    let payout = notes
+        .iter()
+        .find(|note| note.origin == payout_tx && note.output_index == 0)
+        .unwrap();
+    assert_eq!(payout.opening().unwrap().amount, 81);
+    assert!(owner.view.spend(&payout.nullifier).unwrap().is_none());
+    retain_json(
+        &root.join("owner-reopen-original-lookup.json"),
+        &json!({"plans":6,
+        "candidates_and_confirmations_unchanged":true,"payout_atoms":81,"unspent":true,
+        "scope":"normal same-custody protected owner reopen, no proof or effect repeated"}),
+    );
+    for i in 0..4 {
+        let expected = if i == 3 { 5 } else { 6 };
+        assert_eq!(
+            h.inner.writers[i]
+                .financial_handover_status()
+                .unwrap()
+                .lifetime_known_originals,
+            expected
+        );
+        h.inner.reopen(i);
+        assert_eq!(
+            h.inner.writers[i].snapshot().unwrap().state_hash(),
+            final_state.state_hash()
+        );
+    }
+    h.inner.driver.finish();
+    retain_json(
+        &root.join("RESULT.json"),
+        &json!({"status":"A2_NATIVE_RESERVE_PAYOUT_PASS",
+        "F":34,"signed_follow_on":35,"next_authority":36,"reserve_result":hex::encode(result.identity),
+        "reserve_origin":hex::encode(result.origin),"reserve_quanta":result.amount.get(),
+        "payout_atoms":81,"unspent":true,"held_carry_quanta":2718,"fee_atoms":0,
+        "writer_reopens":4,"component_time_only":true,"seconds":started.elapsed().as_secs_f64()}),
+    );
+}
+
+pub(super) fn low_space_refuses(history: &History, bytes: &[u8]) {
+    let writer = &history.writers[1];
+    let tx = Candidate::decode(bytes).unwrap().identity().unwrap();
+    let before = writer.status().unwrap();
+    let state = writer.snapshot().unwrap().state_hash();
+    let duties = writer.historical_payment_duties(tx).unwrap();
+    writer.test_set_retained_space_unavailable(true).unwrap();
+    assert!(matches!(
+        writer.continue_financial(Phase::Reserve, bytes, None),
+        Err(cec_store::StoreError::Busy)
+    ));
+    writer.test_set_retained_space_unavailable(false).unwrap();
+    let after = writer.status().unwrap();
+    assert_eq!(before.durable_sequence, after.durable_sequence);
+    assert_eq!(before.reserve_count, after.reserve_count);
+    assert_eq!(before.reserve_budget, after.reserve_budget);
+    assert_eq!(writer.snapshot().unwrap().state_hash(), state);
+    assert!(writer.historical_payment_duties(tx).unwrap() == duties);
+    retain_json(
+        &history.root.join("capture-low-space-refusal.json"),
+        &json!({
+        "candidate":hex::encode(tx),"before_effects":true,"durable_sequence":before.durable_sequence,
+        "state_duties_reservations_unchanged":true,"original_proof_and_wallet_retained":true,
+        "trigger":"actual owning free-space callback refusal; limits unchanged"}),
+    );
+}

@@ -7,6 +7,11 @@ mod materialized_resume;
 mod resume;
 #[path = "dpos_b10_a1_tail_resume.rs"]
 mod tail_resume;
+#[path = "dpos_b10_a2_fixture.rs"]
+mod reserve_fixture;
+pub(super) async fn run_reserve_primary() {
+    run_fresh_primary(true).await;
+}
 
 fn seconds(height: u64, age_offset: u64) -> u64 {
     100 + 12 * (height - 1) + age_offset
@@ -242,6 +247,21 @@ fn audit_commission_payout(
     age_offset: u64,
     deadline: Instant,
 ) {
+    audit_native_payout(
+        h, owner, redeem, bytes, realize_height, age_offset, deadline, true,
+    );
+}
+
+fn audit_native_payout(
+    h: &mut A1History,
+    owner: &mut CurrentWallet,
+    redeem: &cec_nam::dpos::Statement,
+    bytes: &[u8],
+    realize_height: u64,
+    age_offset: u64,
+    deadline: Instant,
+    transfer_fee: bool,
+) {
     let candidate = Candidate::decode(&bytes).unwrap();
     let tx = candidate.identity().unwrap();
     let notes = owner.wallet.store.nam_notes(None, 128).unwrap();
@@ -283,7 +303,11 @@ fn audit_commission_payout(
         .iter()
         .skip(initial.committed_payments().len())
     {
-        let expected_fee = if committed.height() == 21 { 1 } else { 0 };
+        let expected_fee = if transfer_fee && committed.height() == 21 {
+            1
+        } else {
+            0
+        };
         assert_eq!(committed.payment().fee(), expected_fee);
     }
     let funded_fees = final_state
@@ -303,7 +327,7 @@ fn audit_commission_payout(
             .unwrap()
             .funding_record(height)
             .unwrap();
-        assert_eq!(funding.fee_atoms, if height == 21 { 1 } else { 0 });
+        assert_eq!(funding.fee_atoms, if transfer_fee && height == 21 { 1 } else { 0 });
         native_fee_volume = native_fee_volume
             .checked_add(u128::from(funding.fee_atoms))
             .unwrap();
@@ -330,8 +354,8 @@ fn audit_commission_payout(
             .all(|holding| holding.amount == 0)
     );
     assert_eq!(
-        fees, 1,
-        "the original Transfer pays one atom; claim lineage pays zero"
+        fees, u128::from(transfer_fee),
+        "only the selected original Transfer pays one atom; claim lineage pays zero"
     );
     assert_eq!(final_state.applied().len() - initial.applied().len(), 6);
     assert_eq!(
@@ -568,6 +592,14 @@ async fn execute_plan(
         panic!("claim operation")
     };
     let statement = cec_nam::dpos::Statement::decode(statement).unwrap();
+    if h.inner.root == Path::new(cec_core::pndr_dpos_b10_a2_binding::RUN_ROOT)
+        && statement.action == cec_nam::dpos::Action::CaptureReserve
+    {
+        let generation = owner.wallet.store.generation();
+        reserve_fixture::low_space_refuses(&h.inner, &bytes);
+        assert_eq!(owner.wallet.store.generation(), generation);
+        assert_eq!(candidate(owner, plan), bytes);
+    }
     let queue = SubmissionQueue::new();
     let connected = cluster(&h.inner, &queue).await;
     let (receipt, entry) = certify(
@@ -583,7 +615,11 @@ async fn execute_plan(
     );
     connected.shutdown().await.unwrap();
     drop(queue);
-    h.advance(vec![entry], true, Some(seconds(inclusion, age_offset)));
+    h.advance(
+        vec![entry],
+        h.inner.root == Path::new(a1::RUN_ROOT),
+        Some(seconds(inclusion, age_offset)),
+    );
     h.advance(vec![], false, Some(seconds(inclusion + 1, age_offset)));
     owner
         .advance_to_until(
@@ -1184,6 +1220,10 @@ pub(super) async fn run_primary() {
         }
         _ => panic!("unsupported A1 continuation selection"),
     }
+    run_fresh_primary(false).await;
+}
+
+async fn run_fresh_primary(reserve_fixture: bool) {
     assert_eq!(
         a1::SEGMENT_BLOCKS,
         20,
@@ -1194,7 +1234,10 @@ pub(super) async fn run_primary() {
         Ok("1") => true,
         _ => panic!("unsupported zero-init mode"),
     };
-    let remaining = if zero_init {
+    assert!(!reserve_fixture || !zero_init);
+    let remaining = if reserve_fixture {
+        reserve_fixture::remaining_work()
+    } else if zero_init {
         let remaining = std::env::var("CEC_B10_A1_REMAINING_WORK_SECONDS")
             .unwrap()
             .parse::<u64>()
@@ -1209,9 +1252,13 @@ pub(super) async fn run_primary() {
     WORK_END
         .set(started + Duration::from_secs(remaining))
         .unwrap();
-    let prefix = "CEC_B10_A1";
+    let prefix = if reserve_fixture { "CEC_B10_A2" } else { "CEC_B10_A1" };
     let root = PathBuf::from(std::env::var_os(format!("{prefix}_AREA")).expect("selected primary"));
-    let run_root = a1::RUN_ROOT;
+    let run_root = if reserve_fixture {
+        cec_core::pndr_dpos_b10_a2_binding::RUN_ROOT
+    } else {
+        a1::RUN_ROOT
+    };
     let schema = a1::DESCRIPTOR_SCHEMA;
     let permit_schema = a1::AUTHORIZATION_SCHEMA;
     let profile = a1::profile();
@@ -1347,6 +1394,7 @@ pub(super) async fn run_primary() {
                 message,
             );
         } else {
+            work_budget();
             retain_json(
                 &root.join(format!("genesis-signing/{purpose}.{suffix}")),
                 &json!({"public":hex::encode(public),"message":hex::encode(message),"signature":signature.map(hex::encode)}),
@@ -1663,6 +1711,10 @@ pub(super) async fn run_primary() {
             &root.join(format!("basic-H{gate}.json")),
             &json!({"height":gate,"elapsed_seconds":observed.elapsed().as_secs_f64()}),
         );
+    }
+    if reserve_fixture {
+        reserve_fixture::run_trace(h, *seed, finalizer, issuer, started, api_listener).await;
+        return;
     }
     preflight(&h);
     run_trace(

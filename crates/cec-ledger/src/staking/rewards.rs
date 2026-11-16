@@ -657,6 +657,38 @@ mod lag_tests {
     use super::*;
 
     #[test]
+    fn a2_positive_reserve_preflight_uses_unchanged_funded_rounding() {
+        use cec_nam::dpos::Q;
+        // No keys, genesis, witnesses or proofs: price the proposed equal-pool
+        // fixture before creating its sole signed native primary. Four equal
+        // ten-atom self bonds split the actual four-million-atom subsidy equally.
+        let u = |n| Units::new(n).unwrap();
+        let mut pool = Pool::new(u(10 * Q), u(10 * Q)).unwrap();
+        let mut reserve = Units::ZERO;
+        let mut carry = 0;
+        let expected = [
+            11347, 119617, 126767, 177605, 43803, 17137, 221635, 91306, 56771, 162097, 210380,
+            402823, 399041, 576233, 302423, 90220, 111238, 362037, 80563, 81064, 734510, 334494,
+        ];
+        for (index, expected_reserve) in expected.into_iter().enumerate() {
+            let next = accrue(pool, reserve, u(1_000_000 * Q), 250_000, carry).unwrap();
+            assert!(next.minted > Units::ZERO);
+            assert_eq!(next.reserve, u(expected_reserve));
+            assert_eq!(next.rate_carry, 0);
+            assert_eq!(
+                next.pool.backing.checked_add(next.reserve).unwrap(),
+                u(10 * Q + (index as u64 + 1) * 1_000_000 * Q)
+            );
+            pool = next.pool;
+            reserve = next.reserve;
+            carry = next.rate_carry;
+        }
+        assert_eq!(pool.backing, u(90_111_706_466));
+        assert_eq!(pool.supply, u(109_165));
+        assert_eq!(reserve.atoms_and_carry(), (81, u(2718)));
+    }
+
+    #[test]
     fn zero_net_lag_commission_retains_operator_reserve_and_exact_carry() {
         let u = |n| Units::new(n).unwrap();
         let zero = Pool::new(u(0), u(0)).unwrap();

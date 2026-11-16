@@ -293,3 +293,83 @@ fn retained_actual_book_budget_refusal_keeps_selected_money_and_roots() {
     drop(actual);
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[test]
+fn a2_real_retained_book_matches_positive_reserve_preflight_without_keys() {
+    use super::super::rewards::accrue;
+    use cec_nam::dpos::{Pool, Q};
+    // The actual retained economic dispatch and ordinary quantized accrual
+    // must agree before any A2 genesis, financial proof or signer exists.
+    let mut dense = MonetaryBook::new(limits());
+    dense
+        .add_origin(
+            id(1),
+            Origin {
+                kind: OriginKind::Genesis,
+                accepted_height: 1,
+            },
+            id(1),
+            base_branch(id(1), Role::SelfBond, u(10 * Q), u(10 * Q)),
+        )
+        .unwrap();
+    let directory =
+        std::env::temp_dir().join(format!("cec-a2-money-preflight-{}", std::process::id()));
+    assert!(!directory.exists());
+    let retained = RetainedBook::open(
+        &directory,
+        id(305),
+        context(),
+        id(306),
+        PopulationLimits {
+            max_buckets: 64,
+            max_count_queries: 32768,
+        },
+    )
+    .unwrap();
+    let mut actual = dense.clone();
+    actual.begin_retained_candidate();
+    actual.enable_retained(retained).unwrap();
+    let mut pool = Pool::new(u(10 * Q), u(10 * Q)).unwrap();
+    let mut reserve = Units::ZERO;
+    for height in 1..=22 {
+        let quote = accrue(pool, reserve, u(1_000_000 * Q), 250_000, 0).unwrap();
+        for book in [&mut dense, &mut actual] {
+            book.begin_retained_candidate();
+            assert_eq!(book.reward(id(90), u(750_000 * Q)).unwrap(), Units::ZERO);
+            let (price, entry) = book
+                .issuance_quote(id(90), reserve.checked_add(u(250_000 * Q)).unwrap())
+                .unwrap();
+            assert_eq!(entry.units, quote.minted);
+            assert_eq!(entry.cost, quote.cost);
+            assert_eq!(entry.carry, quote.reserve);
+            let identity = id(100 + height);
+            book.add_origin(
+                identity,
+                Origin {
+                    kind: OriginKind::Commission,
+                    accepted_height: height,
+                },
+                identity,
+                base_branch(identity, Role::SelfBond, entry.units, entry.cost),
+            )
+            .unwrap();
+            book.revalue(id(90)).unwrap();
+            assert_eq!(book.pool_assets(id(90), None).unwrap(), quote.pool.backing);
+            assert_eq!(
+                book.pool_economic_shares(id(90)).unwrap(),
+                quote.pool.supply
+            );
+            assert_eq!(
+                price.backing.checked_add(entry.cost).unwrap(),
+                quote.pool.backing
+            );
+        }
+        equivalent(&dense, &actual);
+        pool = quote.pool;
+        reserve = quote.reserve;
+    }
+    assert_eq!(reserve.atoms_and_carry(), (81, u(2718)));
+    drop(actual);
+    drop(dense);
+    std::fs::remove_dir_all(directory).unwrap();
+}
