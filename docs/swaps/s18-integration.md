@@ -1480,3 +1480,8 @@ label. Sync has no financial command ID: an old UNKNOWN Sync cannot be queried
 through financial-original reconciliation. Keep that response unchanged and
 approve a fresh view refresh for the new signed cut. Financial original labels
 and their query-only continuation rules remain unchanged.
+
+Use35's retained `captures/s18-resident-bob-20/stderr` is genuinely empty.
+Authenticate that exact historical capture's empty bytes and private file
+identity without fabricating log output. Authority, request and state documents
+retain their nonempty decoding rules; this is no general empty-file waiver.

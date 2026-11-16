@@ -915,6 +915,31 @@ def r3_pending_owner_read(selected, cut, admission):
     return pending
 
 
+def retained_data_sha256(name, expected):
+    """Empty managed stderr is log DATA; authority documents remain nonempty."""
+    relative = Path(name)
+    need(type(name) is str and str(relative) == name and not relative.is_absolute()
+         and '..' not in relative.parts, 'S18_R3_CANONICAL_RETAINED_DATA')
+    path = ROOT / relative
+    empty_sha = hashlib.sha256(b'').hexdigest()
+    if expected != empty_sha:
+        return hashlib.sha256(authority._raw(path, maximum=64 * 1024 * 1024)).hexdigest()
+    need(name == 'captures/s18-resident-bob-20/stderr' and path.resolve(strict=True) == path,
+         'S18_R3_EMPTY_ACTOR_STDERR_ONLY')
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, 'rb') as stream:
+        before = os.fstat(stream.fileno())
+        need(stat.S_ISREG(before.st_mode) and before.st_uid == os.geteuid()
+             and stat.S_IMODE(before.st_mode) == 0o600 and before.st_nlink == 1 and before.st_size == 0,
+             'S18_R3_PRIVATE_EMPTY_STDERR')
+        need(stream.read(1) == b'', 'S18_R3_EMPTY_STDERR_EOF')
+        after = os.fstat(stream.fileno())
+    identity = lambda info: (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+                             info.st_uid, info.st_mode, info.st_nlink)
+    need(identity(before) == identity(after), 'S18_R3_EMPTY_STDERR_CHANGED')
+    return empty_sha
+
+
 def r3_funded_binding(path, digest, admission=True):
     """Authenticate one stopped, already restored primary without new authority."""
     need(ROOT == roots.R3 and type(admission) is bool, 'S18_R3_FUNDED_SCOPE')
@@ -1023,10 +1048,7 @@ def r3_funded_binding(path, digest, admission=True):
                          'native/manifest.json', 'native/engine-genesis.json'))
     need(required <= set(pins) and selected['retained'] == pins, 'S18_R3_STOPPED_CONTEXT_COMPLETE')
     for name, expected in pins.items():
-        file = ROOT / name
-        need(not Path(name).is_absolute() and '..' not in Path(name).parts
-             and hashlib.sha256(authority._raw(file, maximum=64 * 1024 * 1024)).hexdigest() == expected,
-             'S18_R3_STOPPED_CONTEXT_CHANGED')
+        need(retained_data_sha256(name, expected) == expected, 'S18_R3_STOPPED_CONTEXT_CHANGED')
     # A stopped owner failure remains an error, not a healthy-cleanup claim.
     # Only the exact retained accepted operation can enter the paused cold reader.
     if selected['stage'] == R3_ACCEPTED_NATIVE_STAGE:

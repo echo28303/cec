@@ -55,6 +55,44 @@ class TimingEvents(unittest.TestCase):
             self.assertEqual(target.read_bytes(), b'unchanged')
 
 
+class EmptyRetainedActorLogs(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory(prefix='s18-empty-retained-log-');self.addCleanup(self.temp.cleanup)
+        self.root=Path(self.temp.name);self.name='captures/s18-resident-bob-20/stderr'
+        self.path=self.root/self.name;self.path.parent.mkdir(parents=True);self.path.touch(mode=0o600)
+        self.empty=hashlib.sha256(b'').hexdigest()
+        patcher=patch.object(controller,'ROOT',self.root);patcher.start();self.addCleanup(patcher.stop)
+
+    def test_real_empty_actor_stderr_matches_pin_without_mutating_file(self):
+        before=self.path.stat()
+        self.assertEqual(controller.retained_data_sha256(self.name,self.empty),self.empty)
+        after=self.path.stat()
+        self.assertEqual((before.st_ino,before.st_size,before.st_mtime_ns,before.st_ctime_ns),
+                         (after.st_ino,after.st_size,after.st_mtime_ns,after.st_ctime_ns))
+        self.assertEqual(self.path.read_bytes(),b'')
+        with self.assertRaisesRegex(RuntimeError,'PRIVATE_FILE'):controller.authority._raw(self.path)
+
+    def test_empty_control_alias_nonprivate_linked_and_nonempty_wrong_hash_refuse(self):
+        control=self.root/'controller-parent.json';control.touch(mode=0o600)
+        with self.assertRaisesRegex(RuntimeError,'EMPTY_ACTOR_STDERR_ONLY'):
+            controller.retained_data_sha256('controller-parent.json',self.empty)
+        with self.assertRaisesRegex(RuntimeError,'EMPTY_ACTOR_STDERR_ONLY'):
+            controller.retained_data_sha256('captures/s18-resident-bob-21/stderr',self.empty)
+        with self.assertRaisesRegex(RuntimeError,'CANONICAL_RETAINED_DATA'):
+            controller.retained_data_sha256('captures/./s18-resident-bob-20/stderr',self.empty)
+        self.path.chmod(0o644)
+        with self.assertRaisesRegex(RuntimeError,'PRIVATE_EMPTY_STDERR'):controller.retained_data_sha256(self.name,self.empty)
+        self.path.chmod(0o600)
+        linked=self.root/'linked-log';os.link(self.path,linked)
+        with self.assertRaisesRegex(RuntimeError,'PRIVATE_EMPTY_STDERR'):controller.retained_data_sha256(self.name,self.empty)
+        linked.unlink();self.path.write_bytes(b'actual nonempty stderr')
+        with self.assertRaisesRegex(RuntimeError,'PRIVATE_EMPTY_STDERR'):controller.retained_data_sha256(self.name,self.empty)
+        wrong='f'*64
+        self.assertNotEqual(controller.retained_data_sha256(self.name,wrong),wrong)
+        self.path.unlink();self.path.symlink_to(control)
+        with self.assertRaisesRegex(RuntimeError,'EMPTY_ACTOR_STDERR_ONLY'):controller.retained_data_sha256(self.name,self.empty)
+
+
 class FreshAttempts(unittest.TestCase):
     def fixture(self, directory):
         root = directory / 'r2'; authority = directory / 'fresh-attempts'
@@ -1809,6 +1847,18 @@ class R3FundedContinuation(unittest.TestCase):
             journey.swap.assert_not_called();journey.resident.assert_not_called()
         self.assertEqual(len(set(labels)),2)
         self.assertNotIn('claim-payout-bob',labels)
+
+    def test_retained_pin_loop_accepts_empty_actor_stderr_and_refuses_changed_nonempty_bytes(self):
+        name='captures/s18-resident-bob-20/stderr'
+        file=self.root/name;file.parent.mkdir(parents=True);file.touch(mode=0o600)
+        self.cut['retained_files_sha256'][name]=hashlib.sha256(b'').hexdigest()
+        self.write('live-continuations/stopped-cut-0021.json',self.cut)
+        self.selected['stopped_cut']['sha256']=controller.sha(self.folder/'stopped-cut-0021.json')
+        self.write(str(self.path.relative_to(self.root)),self.selected)
+        self.assertEqual(self.binding(),self.selected)
+        file.write_bytes(b'changed genuine stderr')
+        with self.assertRaisesRegex(RuntimeError,'PRIVATE_EMPTY_STDERR'):self.binding()
+        self.assertFalse((self.root/'live-uses/use-0022.json').exists())
 
     def accepted_native_runner(self, settled_first=False, unknown=False, resume_status='observed', unpause_lag=0, initial_busy=0, pending_busy=0):
         self.accepted_native_cut();selected=self.selected;command=selected['native_claim']['command_id_hex']
