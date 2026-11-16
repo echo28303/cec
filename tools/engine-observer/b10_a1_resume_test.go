@@ -4,6 +4,7 @@ package main
 // expired execution record and every original duty remain unchanged.
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -668,6 +669,9 @@ func b10A1PriorH10Restore(raw, response []byte, f *s03Fixture) error {
 	if err != nil {
 		return err
 	}
+	return a1CheckPriorH10Restore(raw, response, original, f)
+}
+func a1CheckPriorH10Restore(raw, response, original []byte, f *s03Fixture) error {
 	var v a1H10Permit
 	if json.Unmarshal(original, &v) != nil {
 		return errors.New("A1_H22_ORIGINAL_PERMIT")
@@ -685,8 +689,25 @@ func b10A1PriorH10Restore(raw, response []byte, f *s03Fixture) error {
 		Signatures *int   `json:"new_signatures"`
 		Permit     string `json:"permit_sha256"`
 	}
-	if llwrDecode(raw, &request) != nil || llwrDecode(response, &result) != nil || request.Op != b10A1H10Prefix.operation || request.Purpose != b10A1H10Prefix.purpose || request.Height != 10 || request.GenesisSHA != f.genesisSHA || request.TipHash != fmt.Sprintf("%x", f.previousID.Hash) || request.PermitSHA != digest(original) || request.SourceCommit != p.Source || result.Op != request.Op || result.Height != 10 || result.Genesis != request.GenesisSHA || result.Tip != request.TipHash || result.Permit != request.PermitSHA || result.Signatures == nil || *result.Signatures != 0 {
+	if llwrDecode(raw, &request) != nil || llwrDecode(response, &result) != nil || request.Op != b10A1H10Prefix.operation || request.Purpose != b10A1H10Prefix.purpose || request.Height != 10 || request.GenesisSHA != f.genesisSHA || request.TipHash != hex.EncodeToString(f.previousID.Hash) || request.PermitSHA != digest(original) || request.SourceCommit != p.Source || result.Op != request.Op || result.Height != 10 || result.Genesis != request.GenesisSHA || result.Tip != request.TipHash || result.Permit != request.PermitSHA || result.Signatures == nil || *result.Signatures != 0 {
 		return errors.New("A1_H22_PRIOR_RESTORE")
+	}
+	return nil
+}
+func a1CheckH22Correction(raw []byte, expected, actual string, p a1H22Permit, permitSHA, pendingSHA string) error {
+	var c a1H10Correction
+	var v map[string]interface{}
+	if llwrDecode(raw, &c) != nil || json.Unmarshal(raw, &v) != nil {
+		return errors.New("A1_H22_CORRECTION_ENCODING")
+	}
+	canonical, _ := json.Marshal(v)
+	if len(expected) != 64 || digest(raw) != expected || !bytes.Equal(canonical, raw) || len(actual) != 40 || actual == p.Source || c.Schema != "cec-dpos-b10-a1-h22-continuation-correction-v1" || c.Root != b10A1Root || c.Permit != permitSHA || c.Authority != p.Source || c.Executed != actual || c.Pending != pendingSHA || c.Work != p.Work || c.Expires != p.Expires {
+		return errors.New("A1_H22_CORRECTION_BINDING")
+	}
+	for _, ch := range actual {
+		if !(ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'f') {
+			return errors.New("A1_H22_CORRECTION_SOURCE")
+		}
 	}
 	return nil
 }
@@ -706,8 +727,42 @@ func b10A1ResumeH22(f *s03Fixture, raw []byte) (interface{}, error) {
 	if err != nil {
 		return nil, err
 	}
-	if digest(permit) != request.PermitSHA || p.Source != request.SourceCommit || p.Source != os.Getenv("CEC_B10_A1_CONTINUATION_SOURCE_COMMIT") || p.Genesis != request.GenesisSHA || p.Tip != request.TipHash {
+	if digest(permit) != request.PermitSHA || p.Source != request.SourceCommit || p.Genesis != request.GenesisSHA || p.Tip != request.TipHash {
 		return nil, errors.New("A1_H22_SELECTION")
+	}
+	actual := os.Getenv("CEC_B10_A1_CONTINUATION_SOURCE_COMMIT")
+	correctionSHA := os.Getenv("CEC_B10_A1_H22_CORRECTION_SHA256")
+	if actual != p.Source {
+		value, selected := os.LookupEnv("CEC_B10_A1_H22_CORRECTION_SEQUENCE")
+		if !selected {
+			value = "1"
+		}
+		sequence, err := a1CorrectionSequence(value)
+		if err != nil {
+			return nil, err
+		}
+		correction, err := a1ReadSupplement(filepath.Join(b10A1Root, fmt.Sprintf("continuation-h22-01-correction-%02d.json", sequence)))
+		if err != nil {
+			return nil, err
+		}
+		pending, err := a1ReadSupplement(filepath.Join(b10A1Root, "driver-decisions/0024-request.json"))
+		if err != nil {
+			return nil, err
+		}
+		var v map[string]interface{}
+		if json.Unmarshal(raw, &v) != nil {
+			return nil, errors.New("A1_H22_PENDING_ENCODING")
+		}
+		canonical, _ := json.Marshal(v)
+		canonical = append(canonical, '\n')
+		if !bytes.Equal(pending, canonical) {
+			return nil, errors.New("A1_H22_PENDING_BYTES")
+		}
+		if err := a1CheckH22Correction(correction, correctionSHA, actual, p, request.PermitSHA, digest(pending)); err != nil {
+			return nil, err
+		}
+	} else if correctionSHA != "" {
+		return nil, errors.New("A1_H22_UNSELECTED_CORRECTION")
 	}
 	original, err := a1ReadSupplement(filepath.Join(b10A1Root, "continuation-h10-01.json"))
 	if err != nil {
@@ -755,6 +810,29 @@ func TestB10A1H22SupplementPure(t *testing.T) {
 		_ = json.Unmarshal(b, &v)
 		b, _ = json.Marshal(v)
 		return b
+	}
+	correction := a1H10Correction{Schema: "cec-dpos-b10-a1-h22-continuation-correction-v1", Root: b10A1Root, Permit: strings.Repeat("c", 64), Authority: p.Source, Executed: strings.Repeat("d", 40), Pending: strings.Repeat("e", 64), Work: p.Work, Expires: p.Expires}
+	correctionBytes := func(c a1H10Correction) []byte {
+		b, _ := json.Marshal(c)
+		var v map[string]interface{}
+		_ = json.Unmarshal(b, &v)
+		b, _ = json.Marshal(v)
+		return b
+	}
+	cb := correctionBytes(correction)
+	if err := a1CheckH22Correction(cb, digest(cb), correction.Executed, p, correction.Permit, correction.Pending); err != nil {
+		t.Fatal(err)
+	}
+	for _, mutate := range []func(*a1H10Correction){func(c *a1H10Correction) { c.Authority = c.Executed }, func(c *a1H10Correction) { c.Pending = strings.Repeat("f", 64) }, func(c *a1H10Correction) { c.Work++ }, func(c *a1H10Correction) { c.Expires++ }, func(c *a1H10Correction) { c.Permit = strings.Repeat("f", 64) }} {
+		bad := correction
+		mutate(&bad)
+		b := correctionBytes(bad)
+		if err := a1CheckH22Correction(b, digest(b), correction.Executed, p, correction.Permit, correction.Pending); err == nil {
+			t.Fatal("changed H22 correction accepted")
+		}
+	}
+	if err := a1CheckH22Correction(cb, strings.Repeat("0", 64), correction.Executed, p, correction.Permit, correction.Pending); err == nil {
+		t.Fatal("unpinned H22 correction accepted")
 	}
 	raw := canonical(p)
 	if _, err := a1ParseH22Permit(raw, p.NotBefore+1); err != nil {
@@ -837,5 +915,31 @@ func TestB10A1H22SupplementPure(t *testing.T) {
 	}
 	if err := b10A1HistoryInventory(public, 22); err == nil {
 		t.Fatal("extra H22 file accepted")
+	}
+}
+
+// Exercise the actual named Comet HexBytes type, whose Formatter emits uppercase
+// even for %x. The retained protocol uses lowercase canonical hex throughout.
+func TestB10A1H22PriorRestoreCanonicalHash(t *testing.T) {
+	f := s03Fixture{genesisSHA: strings.Repeat("b", 64), previousID: types.BlockID{Hash: bytes.Repeat([]byte{0xe6}, 32)}}
+	tip := hex.EncodeToString(f.previousID.Hash)
+	if fmt.Sprintf("%x", f.previousID.Hash) != strings.ToUpper(tip) || fmt.Sprintf("%x", f.previousID.Hash) == tip {
+		t.Fatal("test did not exercise the pinned Comet HexBytes Formatter")
+	}
+	p := a1H10Permit{Schema: "cec-dpos-b10-a1-h10-continuation-v1", Root: b10A1Root, Source: strings.Repeat("a", 40), Original: strings.Repeat("c", 64), Authorization: strings.Repeat("d", 64), Genesis: f.genesisSHA, Tip: tip, Profile: b10RetainedProfile, Height: 10, OriginalStarted: 1794778327, OriginalWork: 1794779827, OriginalExpires: 1794780127, NotBefore: 1794781000, Work: 1794782500, Expires: 1794782800, Maximum: 64, Fresh: 2, Originals: 12, Markers: 8, Handovers: 8}
+	original, _ := json.Marshal(p)
+	var v map[string]interface{}
+	_ = json.Unmarshal(original, &v)
+	original, _ = json.Marshal(v)
+	request := b04ResumeRequest{Op: b10A1H10Prefix.operation, Purpose: b10A1H10Prefix.purpose, Height: 10, GenesisSHA: f.genesisSHA, TipHash: tip, PermitSHA: digest(original), SourceCommit: p.Source}
+	raw, _ := json.Marshal(request)
+	response, _ := json.Marshal(map[string]interface{}{"op": request.Op, "height": 10, "genesis_sha256": f.genesisSHA, "block_hash_hex": tip, "new_signatures": 0, "permit_sha256": request.PermitSHA})
+	if err := a1CheckPriorH10Restore(raw, response, original, &f); err != nil {
+		t.Fatal("exact prior zero-sign restore refused", err)
+	}
+	request.TipHash = fmt.Sprintf("%x", f.previousID.Hash)
+	bad, _ := json.Marshal(request)
+	if err := a1CheckPriorH10Restore(bad, response, original, &f); err == nil {
+		t.Fatal("formatter-dependent tip accepted")
 	}
 }

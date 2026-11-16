@@ -30,7 +30,51 @@ pub(super) async fn run() {
             .unwrap()
             .try_into()
             .unwrap();
-    assert_eq!(permit["source_commit"], hex::encode(source));
+    match std::env::var("CEC_B10_A1_H22_CORRECTION_SHA256") {
+        Err(std::env::VarError::NotPresent) => {
+            assert!(std::env::var_os("CEC_B10_A1_H22_CORRECTION_SEQUENCE").is_none());
+            assert_eq!(permit["source_commit"], hex::encode(source));
+        }
+        Ok(expected_correction) => {
+            let raw_sequence = std::env::var("CEC_B10_A1_H22_CORRECTION_SEQUENCE").unwrap();
+            let sequence = raw_sequence.parse::<u8>().unwrap();
+            assert!((1..=10).contains(&sequence));
+            assert_eq!(raw_sequence, sequence.to_string());
+            let correction_bytes = private_file(
+                &root.join(format!("continuation-h22-01-correction-{sequence:02}.json")),
+                8192,
+            );
+            assert_eq!(
+                hex::encode(Sha256::digest(&correction_bytes)),
+                expected_correction
+            );
+            let correction: Value = serde_json::from_slice(&correction_bytes).unwrap();
+            assert!(cec_core::cj::encode(&correction).unwrap() == correction_bytes);
+            assert_eq!(correction.as_object().unwrap().len(), 8);
+            assert_eq!(
+                correction["schema"],
+                "cec-dpos-b10-a1-h22-continuation-correction-v1"
+            );
+            assert_eq!(correction["run_root"], a1::RUN_ROOT);
+            assert_eq!(correction["permit_sha256"], hex::encode(expected));
+            assert_eq!(
+                correction["authority_source_commit"],
+                permit["source_commit"]
+            );
+            assert_eq!(correction["executed_source_commit"], hex::encode(source));
+            assert_eq!(correction["work_expires_unix"], permit["work_expires_unix"]);
+            assert_eq!(correction["expires_unix"], permit["expires_unix"]);
+            let pending = private_file(
+                &root.join("driver-decisions/0024-request.json"),
+                64 * 1024 * 1024,
+            );
+            assert_eq!(
+                correction["pending_request_sha256"],
+                hex::encode(Sha256::digest(&pending))
+            );
+        }
+        _ => panic!("invalid H22 source correction"),
+    }
     let original_bytes = private_file(&root.join("continuation-h10-01.json"), 8192);
     let original_sha: [u8; 32] = Sha256::digest(&original_bytes).into();
     assert_eq!(
