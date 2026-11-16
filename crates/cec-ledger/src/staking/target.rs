@@ -220,7 +220,7 @@ impl State {
         height: u64,
     ) -> Result<Vec<Metadata>> {
         self.validate_durable()?;
-        if !self.blocks.contains_key(&height) {
+        if !self.history_record(height)?.is_some() {
             return Err(Reject::Context);
         }
         self.target_outputs(self.target_record(input)?, height)

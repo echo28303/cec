@@ -51,6 +51,281 @@ pub(super) fn check_journal_headroom(
     }
     Ok(())
 }
+/// Finite additional-space quote for the current retained interval. Existing
+/// files remain; free-space observation is not an exclusive physical reserve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RetainedSpaceQuote {
+    bytes: u64,
+    inodes: u64,
+}
+#[derive(Clone, Copy)]
+struct RetainedStoreSample {
+    sst_bytes: u64,
+    mem_bytes: u64,
+    sst_files: u64,
+}
+fn retained_store_sample(store: &Store) -> Result<RetainedStoreSample, StoreError> {
+    let mut sample = RetainedStoreSample {
+        sst_bytes: 0,
+        mem_bytes: 0,
+        sst_files: 0,
+    };
+    for name in std::iter::once("default").chain(crate::COLUMN_FAMILIES.iter().copied()) {
+        let cf = store.db.cf_handle(name).ok_or(StoreError::Layout)?;
+        let sst = store
+            .db
+            .property_int_value_cf(&cf, rocksdb::properties::TOTAL_SST_FILES_SIZE)?
+            .ok_or(StoreError::Busy)?;
+        let mem = store
+            .db
+            .property_int_value_cf(&cf, rocksdb::properties::CUR_SIZE_ALL_MEM_TABLES)?
+            .ok_or(StoreError::Busy)?;
+        sample.sst_bytes = sample.sst_bytes.checked_add(sst).ok_or(StoreError::Limit)?;
+        sample.mem_bytes = sample.mem_bytes.checked_add(mem).ok_or(StoreError::Limit)?;
+        // The unchanged default RocksDB level policy has seven levels. These
+        // are bounded metadata properties, never a directory/history scan.
+        for level in 0..7 {
+            let value = store
+                .db
+                .property_value_cf(&cf, &format!("rocksdb.num-files-at-level{level}"))?
+                .ok_or(StoreError::Busy)?;
+            if value.len() > 20 {
+                return Err(StoreError::Integrity);
+            }
+            let count = value.parse::<u64>().map_err(|_| StoreError::Integrity)?;
+            sample.sst_files = sample
+                .sst_files
+                .checked_add(count)
+                .ok_or(StoreError::Limit)?;
+        }
+    }
+    Ok(sample)
+}
+fn retained_space_quote(
+    public: cec_ledger::staking::RetainedIntervalResources,
+    sample: RetainedStoreSample,
+    retained_journal: u64,
+    private_credit: u64,
+) -> Result<RetainedSpaceQuote, StoreError> {
+    if public.selected_end < public.committed_cut || public.page_peak_bytes < public.page_new_bytes
+    {
+        return Err(StoreError::Integrity);
+    }
+    // Guard retains the exact logical write history. Count multiple DB/WAL
+    // materializations plus actual SST/memtable high water, rather than treating
+    // an empty private pending queue as absence of retained recovery data.
+    let logical = retained_journal.checked_mul(8).ok_or(StoreError::Limit)?;
+    let observed = sample
+        .sst_bytes
+        .checked_add(sample.mem_bytes.checked_mul(2).ok_or(StoreError::Limit)?)
+        .ok_or(StoreError::Limit)?;
+    let db = logical.max(observed);
+    // Additional original-DB compaction overlap and the replay-derived audit
+    // DB/WAL/SST copies. No all-prefix hash/read is needed to obtain this quote.
+    let audit_overlap = db
+        .checked_add(private_credit.checked_mul(8).ok_or(StoreError::Limit)?)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or(StoreError::Limit)?;
+    let bytes = public
+        .page_peak_bytes
+        .checked_add(audit_overlap)
+        .and_then(|n| n.checked_add(private_credit))
+        .and_then(|n| n.checked_add(64 * 1024 * 1024))
+        .ok_or(StoreError::Limit)?;
+    let inodes = public
+        .page_new_objects
+        .checked_mul(2)
+        .and_then(|n| n.checked_add(sample.sst_files.checked_mul(4)?))
+        .and_then(|n| n.checked_add(4096))
+        .ok_or(StoreError::Limit)?;
+    Ok(RetainedSpaceQuote { bytes, inodes })
+}
+fn retained_check_available(
+    quote: RetainedSpaceQuote,
+    bytes: u64,
+    inodes: u64,
+) -> Result<(), StoreError> {
+    if quote.bytes > bytes || quote.inodes > inodes {
+        return Err(StoreError::Busy);
+    }
+    Ok(())
+}
+fn retained_available(path: &std::path::Path) -> Result<(u64, u64), StoreError> {
+    use std::os::unix::ffi::OsStrExt;
+    let name =
+        std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| StoreError::Layout)?;
+    let mut result = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: the NUL-terminated pathname remains live, statvfs writes exactly
+    // one correctly aligned libc structure, and initialization is read only on0.
+    if unsafe { libc::statvfs(name.as_ptr(), result.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let result = unsafe { result.assume_init() };
+    let unit = if result.f_frsize == 0 {
+        result.f_bsize
+    } else {
+        result.f_frsize
+    };
+    if unit == 0 {
+        return Err(StoreError::Busy);
+    }
+    let bytes = u64::try_from(u128::from(result.f_bavail) * u128::from(unit))
+        .map_err(|_| StoreError::Limit)?;
+    Ok((bytes, result.f_favail))
+}
+struct RetainedPublicationPermit {
+    bytes: u64,
+    files: u64,
+}
+impl cec_ledger::page_store::PublicationPermit for RetainedPublicationPermit {
+    fn materialized(&self, bytes: i64, files: i64) -> std::result::Result<(), ()> {
+        if bytes < 0 || files < 0 || bytes as u64 > self.bytes || files as u64 > self.files {
+            return Err(());
+        }
+        Ok(())
+    }
+    fn published(self: Box<Self>) -> std::result::Result<(), ()> {
+        Ok(())
+    }
+}
+fn retained_publication_budget(
+    path: &std::path::Path,
+    quote: RetainedSpaceQuote,
+) -> Result<cec_ledger::page_store::PublicationBudget, StoreError> {
+    use std::os::unix::fs::MetadataExt;
+    let root = path.canonicalize()?;
+    let device = std::fs::metadata(&root)?.dev();
+    Ok(Arc::new(move |path, growth| {
+        let actual = path.canonicalize().map_err(|_| ())?;
+        if !actual.starts_with(&root) || std::fs::metadata(&actual).map_err(|_| ())?.dev() != device
+        {
+            return Err(());
+        }
+        let (bytes, inodes) = retained_available(&actual).map_err(|_| ())?;
+        let wanted = RetainedSpaceQuote {
+            bytes: quote.bytes.checked_add(growth.bytes).ok_or(())?,
+            inodes: quote.inodes.checked_add(growth.files).ok_or(())?,
+        };
+        retained_check_available(wanted, bytes, inodes).map_err(|_| ())?;
+        Ok(Box::new(RetainedPublicationPermit {
+            bytes: growth.bytes,
+            files: growth.files,
+        }))
+    }))
+}
+/// Before the single complete Guard fold is available, use its selected maximum
+/// journal allowance together with actual DB metadata. This deliberately
+/// over-reserves rather than rereading every predecessor merely to inventory it.
+pub(super) fn prepare_retained_audit(
+    store: &Store,
+    genesis: &Ledger,
+    resources: WriterResourceLimits,
+) -> Result<(), StoreError> {
+    use std::os::unix::fs::MetadataExt;
+    let staking = genesis.staking().ok_or(StoreError::Configuration)?;
+    let path = staking
+        .retained_directory()
+        .ok_or(StoreError::Configuration)?;
+    if std::fs::metadata(path)?.dev() != std::fs::metadata(store.db.path())?.dev() {
+        return Err(StoreError::Configuration);
+    }
+    let sample = retained_store_sample(store)?;
+    let credit = financial_headroom(
+        genesis,
+        handover_capacity(genesis).max_transitions() as usize,
+    )?;
+    let quote = retained_space_quote(
+        staking
+            .retained_interval_resources()
+            .map_err(cec_ledger::LedgerError::Staking)?,
+        sample,
+        resources.max_journal_bytes,
+        credit,
+    )?;
+    let (bytes, inodes) = retained_available(store.db.path())?;
+    retained_check_available(quote, bytes, inodes)?;
+    staking
+        .set_retained_publication_budget(Some(retained_publication_budget(path, quote)?))
+        .map_err(cec_ledger::LedgerError::Staking)?;
+    Ok(())
+}
+impl Inner {
+    /// Checked under the writer lock before COW preparation and again before
+    /// Guard/DB/signature effects. Public PageStore allocation guards remain a
+    /// separate owning boundary; this never grants spending or global admission.
+    fn retained_storage_quote(
+        &self,
+        next: &State,
+        records: Option<&codec::CheckedRecords>,
+    ) -> Result<Option<(std::path::PathBuf, RetainedSpaceQuote)>, StoreError> {
+        use std::os::unix::fs::MetadataExt;
+        if !next.ledger.descriptor().dpos_b10_retained_local() {
+            return Ok(None);
+        }
+        let staking = next.ledger.staking().ok_or(StoreError::Configuration)?;
+        let public_dir = staking
+            .retained_directory()
+            .ok_or(StoreError::Configuration)?;
+        let db_path = self.store.db.path();
+        // One free-space sample cannot price allocations on a different device.
+        if std::fs::metadata(public_dir)?.dev() != std::fs::metadata(db_path)?.dev() {
+            return Err(StoreError::Configuration);
+        }
+        let journal = match records {
+            Some(r) => self.guard.projected_len(r)?,
+            None => self.guard.len()?,
+        };
+        let sample = retained_store_sample(&self.store)?;
+        let quote = retained_space_quote(
+            staking
+                .retained_interval_resources()
+                .map_err(cec_ledger::LedgerError::Staking)?,
+            sample,
+            journal,
+            next.financial.credit,
+        )?;
+        Ok(Some((public_dir.to_path_buf(), quote)))
+    }
+    pub(super) fn check_retained_storage(
+        &self,
+        next: &State,
+        records: Option<&codec::CheckedRecords>,
+    ) -> Result<(), StoreError> {
+        #[cfg(feature = "local-fault-tests")]
+        if self.retained_space_unavailable && next.ledger.descriptor().dpos_b10_retained_local() {
+            return Err(StoreError::Busy);
+        }
+        let Some((_, quote)) = self.retained_storage_quote(next, records)? else {
+            return Ok(());
+        };
+        let (bytes, inodes) = retained_available(self.store.db.path())?;
+        retained_check_available(quote, bytes, inodes)
+    }
+    pub(super) fn install_retained_publication_budget(&self) -> Result<(), StoreError> {
+        let Some((path, mut quote)) = self.retained_storage_quote(&self.state, None)? else {
+            return Ok(());
+        };
+        // A not-yet-admitted candidate may allocate unselected COW pages. Its
+        // complete fixed work envelope is additional to original duties.
+        quote.bytes = quote
+            .bytes
+            .checked_add(2 * 512 * 1024 * 1024)
+            .ok_or(StoreError::Limit)?;
+        quote.inodes = quote
+            .inodes
+            .checked_add(2 * 200_000)
+            .ok_or(StoreError::Limit)?;
+        let (bytes, inodes) = retained_available(self.store.db.path())?;
+        retained_check_available(quote, bytes, inodes)?;
+        self.state
+            .ledger
+            .staking()
+            .ok_or(StoreError::Configuration)?
+            .set_retained_publication_budget(Some(retained_publication_budget(&path, quote)?))
+            .map_err(cec_ledger::LedgerError::Staking)?;
+        Ok(())
+    }
+}
 const P8_LOCAL_COMPLETIONS: usize = 3 * cec_core::handover::SIGNERS;
 const P8_GLOBAL_COMPLETIONS: usize = P8_LOCAL_COMPLETIONS * cec_core::handover::SIGNERS;
 
@@ -787,6 +1062,42 @@ impl State {
             return Ok(false);
         };
         let s = checked.statement();
+        // Reserve realization discloses the financial owner; its private full
+        // withdrawal deliberately carries no owner tag. Recognize that exact
+        // applied result without treating the withdrawal as new optional work.
+        if self.ledger.descriptor().dpos_b10_retained_local()
+            && retained_reserve_full_withdrawal(s, &self.exit_statements()?, &|tx, parent| {
+                let inclusion = self.ledger.applied().get(tx)?;
+                let result = staking
+                    .reserve_result_by_identity(parent.entitlement)
+                    .ok()?;
+                (result.realized_height == Some(inclusion.0)
+                    && staking.financial_owner(result.pool).ok()? == parent.genesis_owner)
+                    .then(|| result.clone())
+            })
+        {
+            return Ok(
+                self.ledger.applied().contains_key(payment.tx_id()) || staking.check(s).is_ok()
+            );
+        }
+        // A1's already materialized historical Shares right carries its prepaid
+        // full-exit duty. This is not another fresh optional original and does
+        // not widen any used profile or grant current monetary authorization.
+        if self.ledger.descriptor().dpos_b10_retained_local()
+            && retained_commission_full_exit(s, &self.exit_statements()?, &|tx, parent| {
+                let inclusion = self.ledger.applied().get(tx)?;
+                let pool = parent.outputs.first()?.1.pool;
+                let credit = staking
+                    .commission_credits(pool)
+                    .ok()?
+                    .get(&parent.entitlement)?;
+                (credit.applied_height == inclusion.0).then(|| credit.clone())
+            })
+        {
+            return Ok(
+                self.ledger.applied().contains_key(payment.tx_id()) || staking.check(s).is_ok()
+            );
+        }
         if matches!(
             s.action,
             cec_nam::dpos::Action::RequestExit
@@ -1881,6 +2192,13 @@ fn selected_completion_padding(
     ledger: &Ledger,
     b04: Option<&cec_core::pndr_dpos_b04_capacity::VerifiedB04LocalCapacity>,
 ) -> Result<bool, StoreError> {
+    if let Some(padding) = retained_capture_padding(
+        new_optional,
+        ledger.descriptor().dpos_b10_retained_local(),
+        event,
+    )? {
+        return Ok(padding);
+    }
     // Select only from the checked ledger. Older profiles retain their exact
     // padding, even though P3 shares their unchanged B03 capacity envelope.
     if new_optional && ledger.descriptor().native_swap_admission() && p5_terminal_event(event)? {
@@ -1890,6 +2208,34 @@ fn selected_completion_padding(
         return Ok(false);
     }
     b04_completion_padding(new_optional, event, handover_capacity(ledger), b04)
+}
+/// A retained Capture's full source-specific future is already priced by
+/// exit_completion_room, including unknown-positive results and carry Merges.
+/// It stays fresh optional work; only the old untyped padding is redundant.
+fn retained_capture_padding(
+    new_optional: bool,
+    retained_profile: bool,
+    event: &Event,
+) -> Result<Option<bool>, StoreError> {
+    if !new_optional || !retained_profile {
+        return Ok(None);
+    }
+    let raw = match event {
+        Event::Reserve(raw) | Event::Publish { payment: raw, .. } => raw,
+        _ => return Ok(None),
+    };
+    let candidate =
+        cec_nam::operation::Candidate::decode(raw).map_err(|_| StoreError::Integrity)?;
+    if let cec_nam::operation::Kind::DposClaim { statement } = candidate.body.kind {
+        if cec_nam::dpos::Statement::decode(&statement)
+            .map_err(|_| StoreError::Integrity)?
+            .action
+            == cec_nam::dpos::Action::CaptureReserve
+        {
+            return Ok(Some(false));
+        }
+    }
+    Ok(None)
 }
 fn b04_completion_padding(
     new_optional: bool,
@@ -2026,6 +2372,7 @@ impl Inner {
             next.financial.credit,
             self.resources.max_journal_bytes,
         )?;
+        self.check_retained_storage(next, Some(records))?;
         Ok(())
     }
     pub(super) fn sign_continuation(
@@ -2181,7 +2528,16 @@ pub(super) fn financial_headroom(ledger: &Ledger, transitions: usize) -> Result<
         .height()
         .saturating_add(1)
         .saturating_sub(staking.config().initial_height);
-    let blocks = staking.lifetime_native_height().saturating_sub(processed);
+    let blocks = if ledger.descriptor().dpos_b10_retained_local() {
+        // Provision only the next checked interval. This is not a lifetime
+        // reserve, and neither selection nor retry renews an original's quota.
+        cec_core::pndr_dpos_b10_a1_binding::interval_end(staking.height())
+            .map_err(|_| StoreError::Limit)?
+            .checked_sub(staking.height())
+            .ok_or(StoreError::Limit)?
+    } else {
+        staking.lifetime_native_height().saturating_sub(processed)
+    };
     // Keep all four encoded copies. The native encoder's field counts bound
     // emitted bytes more tightly than its unchanged outer parsing envelope.
     let per_native_block = h(staking
@@ -2195,6 +2551,13 @@ pub(super) fn financial_headroom(ledger: &Ledger, transitions: usize) -> Result<
     .ok_or(StoreError::Limit)?;
     let native = blocks
         .checked_mul(per_native_block)
+        .and_then(|n| {
+            n.checked_add(if ledger.descriptor().dpos_b10_retained_local() {
+                Guard::SEGMENT_SELECTION_BYTES
+            } else {
+                0
+            })
+        })
         .ok_or(StoreError::Limit)?;
     per_transition
         .checked_mul(u64::try_from(transitions).map_err(|_| StoreError::Limit)?)
@@ -2206,6 +2569,47 @@ pub(super) fn financial_headroom(ledger: &Ledger, transitions: usize) -> Result<
         .ok_or(StoreError::Limit)
 }
 impl DurableWriter {
+    /// Stopped-component diagnosis only: run the real prospective admission
+    /// reducer and capacity owner on a clone, without persistence or signing.
+    #[cfg(feature = "local-fault-tests")]
+    pub fn test_retained_claim_capacity_quote(
+        &self,
+        payment: &[u8],
+    ) -> Result<(usize, bool, usize, Option<String>, bool), StoreError> {
+        let event = Event::Reserve(payment.to_vec());
+        let validated = self.prevalidate(&event)?;
+        let g = self.lock()?;
+        validated.check_current(&g.state.ledger, &event)?;
+        if !g.state.ledger.descriptor().dpos_b10_retained_local() {
+            return Err(StoreError::Configuration);
+        }
+        let mut next = g.state.clone();
+        let seq = g
+            .guard
+            .committed_seq
+            .checked_add(1)
+            .ok_or(StoreError::Limit)?;
+        let (records, _) = next.apply(&self.crypto, &event, seq, Some(&validated), None)?;
+        let remaining = next.exit_completion_room()?;
+        let padding = selected_completion_padding(
+            next.financial.new_optional,
+            &event,
+            &next.ledger,
+            next.local.b04_local_capacity(),
+        )?;
+        let local_limit = next.local.installed_local_payment_limit();
+        let refusal = g
+            .check_financial_capacity(&next, &records, &event)
+            .err()
+            .map(|e| e.to_string());
+        Ok((
+            remaining,
+            padding,
+            local_limit,
+            refusal,
+            next.financial.new_optional,
+        ))
+    }
     pub fn financial_candidate_status(
         &self,
         tx: Id,
@@ -3240,6 +3644,113 @@ fn exit_completion_room_with_entries(
     })?;
     Ok(remaining)
 }
+/// Classify only the exact full withdrawal of an applied canonical Reserve
+/// realization. The caller owns inclusion and financial-owner authentication;
+/// this projection supplies no proof, current spend or capacity authorization.
+fn retained_reserve_full_withdrawal(
+    statement: &cec_nam::dpos::Statement,
+    statements: &[(Id, cec_nam::dpos::Statement)],
+    committed_result: &impl Fn(
+        &Id,
+        &cec_nam::dpos::Statement,
+    ) -> Option<cec_ledger::staking::ReserveResult>,
+) -> bool {
+    use cec_nam::dpos::{Action, Class};
+    if statement.action != Action::RequestReserve
+        || statement.inputs.len() != 1
+        || statement.outputs.len() != 1
+        || statement.nullifiers.len() != 1
+        || statement.genesis_owner.bytes() != [0; 32]
+    {
+        return false;
+    }
+    let input = &statement.inputs[0];
+    if input.class != Class::BondedReserve {
+        return false;
+    }
+    let mut pending = input.clone();
+    pending.class = Class::ReserveReserved;
+    pending.reservation = statement.nullifiers[0].bytes();
+    if statement.outputs[0].1 != pending {
+        return false;
+    }
+    statements.iter().any(|(tx, parent)| {
+        if parent.action != Action::RealizeReserve
+            || !parent.inputs.is_empty()
+            || !parent.nullifiers.is_empty()
+            || parent.outputs.len() != 1
+            || parent.outputs[0].1 != *input
+            || parent.binding != statement.binding
+            || parent.profile != statement.profile
+            || parent.nam_context != statement.nam_context
+        {
+            return false;
+        }
+        let Some(result) = committed_result(tx, parent) else {
+            return false;
+        };
+        result.identity == parent.entitlement
+            && result
+                .realized_height
+                .is_some_and(|height| height > result.applied_height)
+            && result.metadata().is_ok_and(|metadata| metadata == *input)
+    })
+}
+
+/// Narrow provenance check for the NEW A1 full historical Shares exit. The
+/// owning caller supplies an applied parent and its actual canonical credit;
+/// current proof/input/maturity/capacity checks remain with the monetary owner.
+fn retained_commission_full_exit(
+    statement: &cec_nam::dpos::Statement,
+    statements: &[(Id, cec_nam::dpos::Statement)],
+    committed_credit: &impl Fn(
+        &Id,
+        &cec_nam::dpos::Statement,
+    ) -> Option<cec_ledger::staking::CommissionCredit>,
+) -> bool {
+    use cec_nam::dpos::{Action, Class};
+    if statement.action != Action::RequestExit
+        || statement.inputs.len() != 1
+        || statement.outputs.len() != 1
+    {
+        return false;
+    }
+    let input = &statement.inputs[0];
+    let output = &statement.outputs[0].1;
+    if input.class != Class::Active
+        || output.class != Class::Reserved
+        || output.units != input.units
+        || output.pool != input.pool
+        || output.role != input.role
+    {
+        return false;
+    }
+    statements.iter().any(|(tx, parent)| {
+        if parent.action != Action::Adopt
+            || parent.commission_selection.is_none()
+            || !parent.inputs.is_empty()
+            || parent.outputs.len() != 1
+            || parent.outputs[0].1 != *input
+            || parent.binding != statement.binding
+            || parent.profile != statement.profile
+            || parent.nam_context != statement.nam_context
+        {
+            return false;
+        }
+        let Some(credit) = committed_credit(tx, parent) else {
+            return false;
+        };
+        credit.kind == cec_ledger::staking::CommissionKind::Shares
+            && credit.from_height > 0
+            && credit.from_height <= credit.through_height
+            && credit.applied_height > credit.through_height
+            && !credit.after_reward
+            && credit.identity == parent.entitlement
+            && credit.metadata == *input
+            && Some(credit.selection()) == parent.commission_selection
+    })
+}
+
 /// Current private-ownership rights with target, move or funded-entry provenance,
 /// reconstructed only from retained verified statements. The immutable request's source is unique
 /// to one owner. Ordinary transformations preserve that lineage in their proof.
@@ -5865,6 +6376,125 @@ mod p8_capacity_tests {
         rows
     }
     #[test]
+    fn a2_capture_uses_typed_debt_and_keeps_old_padding_and_capacity_refusals() {
+        use cec_nam::{
+            dpos::{ReserveSelection, Witness},
+            note::FieldBytes,
+            operation::{AdmissionPolicy, Body, Candidate, Context, Kind},
+        };
+        let field = |n| {
+            let mut raw = [0; 32];
+            raw[0] = n;
+            FieldBytes::new(raw).unwrap()
+        };
+        let context = Context {
+            bootstrap: [1; 32],
+            genesis: [2; 32],
+            proof: [3; 32],
+            policy: [4; 32],
+        };
+        let capture = Witness::reserve_capture(
+            [2; 32],
+            [3; 32],
+            ReserveSelection {
+                pool: [5; 32],
+                predecessor: 0,
+            },
+            field(7).field(),
+            context.identity(),
+            field(8),
+        )
+        .unwrap();
+        let encode = |statement: &cec_nam::dpos::Statement| {
+            Candidate {
+                body: Body {
+                    context: context.clone(),
+                    root: field(8),
+                    nullifiers: vec![],
+                    outputs: vec![],
+                    fee: 0,
+                    admission: AdmissionPolicy::NoExpiration,
+                    kind: Kind::DposClaim {
+                        statement: statement.encode().unwrap(),
+                    },
+                },
+                proof: vec![1],
+                signature: None,
+            }
+            .encode()
+            .unwrap()
+        };
+        let raw = encode(&capture.statement);
+        let reserve = Event::Reserve(raw.clone());
+        let publish = Event::Publish {
+            payment: raw,
+            rc: vec![],
+        };
+        for event in [&reserve, &publish] {
+            assert_eq!(
+                retained_capture_padding(true, true, event).unwrap(),
+                Some(false)
+            );
+            assert_eq!(retained_capture_padding(true, false, event).unwrap(), None);
+            assert_eq!(retained_capture_padding(false, true, event).unwrap(), None);
+            assert!(optional_completion_padding(true, event, Capacity::DposB03Local).unwrap());
+        }
+        let metadata = projected_reserve_statements()[1].1.outputs[0].1.clone();
+        let realized = Witness::reserve_realization(
+            [2; 32],
+            [3; 32],
+            [120; 32],
+            field(7).field(),
+            metadata,
+            context.identity(),
+            field(8),
+        )
+        .unwrap();
+        assert_eq!(
+            retained_capture_padding(true, true, &Event::Reserve(encode(&realized.statement)))
+                .unwrap(),
+            None
+        );
+        let rows = projected_reserve_statements();
+        let future =
+            exit_completion_room_with_reserves(&rows[..1], &|_| false, &|_| None, &|_, _| None)
+                .unwrap();
+        assert_eq!(future, 5);
+        let cap = Capacity::DposB03Local;
+        assert!(
+            check_p8_dependency_capacity_with_capacity(1, 1, 0, 0, 1, true, future, cap).is_err()
+        );
+        check_p8_dependency_capacity_with_capacity(1, 1, 0, 0, 1, false, future, cap).unwrap();
+        let per =
+            cec_ledger::descriptor::P8_OWNER_CANDIDATE_BYTES + 3 * (41 + 40 + 4 + 32 * 64) + 128;
+        let count = cap.max_local_payments() - future;
+        let local = cap.max_origin_dependency_bytes() - future * per;
+        let global = cap.global_dependency_bytes() - future * per;
+        check_p8_dependency_capacity_with_capacity(
+            count,
+            cap.max_payments() - future,
+            local,
+            global,
+            per,
+            false,
+            future,
+            cap,
+        )
+        .unwrap();
+        for (a, d, l, g) in [
+            (count + 1, cap.max_payments() - future, local, global),
+            (count, cap.max_payments() - future + 1, local, global),
+            (count, cap.max_payments() - future, local + 1, global),
+            (count, cap.max_payments() - future, local, global + 1),
+        ] {
+            assert!(
+                check_p8_dependency_capacity_with_capacity(a, d, l, g, per, false, future, cap)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn s06_p7_capture_prepays_entire_chain_and_merge_at_count_and_byte_limits() {
         use cec_nam::dpos::Action;
         let rows = projected_reserve_statements();
@@ -6551,5 +7181,354 @@ mod p8_capacity_tests {
             )
             .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod retained_provision_tests {
+    use super::*;
+    fn public() -> cec_ledger::staking::RetainedIntervalResources {
+        cec_ledger::staking::RetainedIntervalResources {
+            committed_cut: 0,
+            selected_end: cec_core::pndr_dpos_b10_a1_binding::SEGMENT_BLOCKS,
+            page_new_bytes: 10,
+            page_peak_bytes: 20,
+            page_new_objects: 2,
+        }
+    }
+    #[test]
+    fn retained_interval_space_exact_fit_refuses_one_over_and_overflow_without_effects() {
+        let sample = RetainedStoreSample {
+            sst_bytes: 100,
+            mem_bytes: 20,
+            sst_files: 3,
+        };
+        let quote = retained_space_quote(public(), sample, 1000, 2000).unwrap();
+        assert!(retained_check_available(quote, quote.bytes, quote.inodes).is_ok());
+        assert!(matches!(
+            retained_check_available(quote, quote.bytes - 1, quote.inodes),
+            Err(StoreError::Busy)
+        ));
+        assert!(matches!(
+            retained_check_available(quote, quote.bytes, quote.inodes - 1),
+            Err(StoreError::Busy)
+        ));
+        assert!(matches!(
+            retained_space_quote(public(), sample, u64::MAX, 0),
+            Err(StoreError::Limit)
+        ));
+        assert!(matches!(
+            retained_space_quote(public(), sample, 0, u64::MAX),
+            Err(StoreError::Limit)
+        ));
+        let mut crossed = public();
+        crossed.committed_cut = crossed.selected_end + 1;
+        assert!(matches!(
+            retained_space_quote(crossed, sample, 0, 0),
+            Err(StoreError::Integrity)
+        ));
+        let original = quote;
+        let mut more = public();
+        more.page_new_objects += 1;
+        let next = retained_space_quote(more, sample, 1000, 2000).unwrap();
+        assert!(next.inodes > quote.inodes);
+        assert_eq!(quote, original);
+    }
+    #[test]
+    fn retained_live_metadata_sampling_and_native_free_space_are_bounded() {
+        let path = std::env::temp_dir().join(format!(
+            "cec-retained-space-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = Store::create(&path).unwrap();
+        let sample = retained_store_sample(&store).unwrap();
+        assert_eq!(sample.sst_bytes, 0);
+        assert_eq!(sample.sst_files, 0);
+        let (bytes, inodes) = retained_available(&path).unwrap();
+        assert!(bytes > 0);
+        assert!(inodes > 0);
+        let quote = retained_space_quote(public(), sample, 80, 0).unwrap();
+        retained_check_available(quote, bytes, inodes).unwrap();
+        drop(store);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod retained_commission_completion_tests {
+    use super::*;
+    use cec_nam::{
+        dpos::{Action, Class, Exposure, Metadata, Units, Witness},
+        genesis_partition::Role,
+        note::FieldBytes,
+    };
+    fn field(value: u8) -> FieldBytes {
+        let mut b = [0; 32];
+        b[0] = value;
+        FieldBytes::new(b).unwrap()
+    }
+    #[test]
+    fn a2_private_reserve_withdrawal_keeps_exact_applied_result_and_fresh_cap() {
+        // Provenance DATA only. The native owner path still verifies the
+        // original private proof, input eligibility and canonical result.
+        let result = cec_ledger::staking::ReserveResult {
+            identity: [4; 32],
+            source: [6; 32],
+            statement: [7; 32],
+            pool: [1; 32],
+            predecessor: 0,
+            applied_height: 23,
+            applied_seconds: 364,
+            applied_nanos: 123,
+            block: [8; 32],
+            origin: [9; 32],
+            origin_height: 1,
+            amount: Units::new(5000).unwrap(),
+            realized_height: Some(25),
+        };
+        let metadata = result.metadata().unwrap();
+        let parent = Witness::reserve_realization(
+            [2; 32],
+            [3; 32],
+            result.identity,
+            field(7).field(),
+            metadata.clone(),
+            [5; 32],
+            field(8),
+        )
+        .unwrap()
+        .statement
+        .clone();
+        let owner = parent.genesis_owner;
+        assert_ne!(owner.bytes(), [0; 32]);
+        let mut request = parent.clone();
+        request.action = Action::RequestReserve;
+        request.entitlement = [0; 32];
+        request.genesis_owner = field(0);
+        request.inputs = vec![metadata.clone()];
+        request.nullifiers = vec![field(10)];
+        let mut pending = metadata;
+        pending.class = Class::ReserveReserved;
+        pending.reservation = request.nullifiers[0].bytes();
+        request.outputs = vec![(field(11), pending)];
+        let tx = [60; 32];
+        let rows = vec![(tx, parent.clone())];
+        let canonical = |id: &Id, s: &cec_nam::dpos::Statement| {
+            (*id == tx && s.genesis_owner == owner).then(|| result.clone())
+        };
+        assert!(!exit_predecessor_retained(&request, &rows, &|_| true));
+        assert!(retained_reserve_full_withdrawal(
+            &request, &rows, &canonical
+        ));
+        assert!(!retained_reserve_full_withdrawal(
+            &request,
+            &rows,
+            &|_, _| None
+        ));
+        for mutation in 0..8 {
+            let mut changed = request.clone();
+            match mutation {
+                0 => changed.binding[0] ^= 1,
+                1 => changed.profile[0] ^= 1,
+                2 => changed.nam_context[0] ^= 1,
+                3 => changed.genesis_owner = owner,
+                4 => changed.outputs[0].1.units = Units::new(4999).unwrap().into(),
+                5 => changed.outputs[0].1.reservation[0] ^= 1,
+                6 => changed.inputs[0].exposures[0].history[0] ^= 1,
+                _ => changed.action = Action::RequestExit,
+            }
+            assert!(!retained_reserve_full_withdrawal(
+                &changed, &rows, &canonical
+            ));
+        }
+        let mut wrong_owner = parent;
+        wrong_owner.genesis_owner = field(99);
+        assert!(!retained_reserve_full_withdrawal(
+            &request,
+            &[(tx, wrong_owner)],
+            &canonical
+        ));
+        for mutation in 0..3 {
+            let mut changed = result.clone();
+            match mutation {
+                0 => changed.identity[0] ^= 1,
+                1 => changed.realized_height = None,
+                _ => changed.amount = Units::new(4999).unwrap(),
+            }
+            assert!(!retained_reserve_full_withdrawal(
+                &request,
+                &rows,
+                &|_, _| Some(changed.clone())
+            ));
+        }
+        // Classification trades an existing duty; it never widens cap two for
+        // an independent third optional original or deletes typed future debt.
+        check_fresh_optional_capacity(false, 3, Some(2)).unwrap();
+        assert!(check_fresh_optional_capacity(true, 3, Some(2)).is_err());
+        let cap = Capacity::DposB03Local;
+        check_p8_dependency_capacity_with_capacity(3, 3, 0, 0, 1, false, 7, cap).unwrap();
+        assert!(
+            check_p8_dependency_capacity_with_capacity(10, 10, 0, 0, 1, false, 7, cap).is_err()
+        );
+    }
+    #[test]
+    fn a1_committed_historical_shares_full_exit_trades_only_exact_prepaid_duty() {
+        let metadata = Metadata {
+            pool: [1; 32],
+            role: Role::SelfBond,
+            class: Class::Active,
+            units: Units::new(5000).unwrap().into(),
+            effective_height: 1,
+            maturity_seconds: 0,
+            reservation: [0; 32],
+            target_lineage: [0; 32],
+            move_lineage: [0; 32],
+            exposures: vec![Exposure::new([4; 32], Units::new(5000).unwrap())],
+        };
+        let credit = cec_ledger::staking::CommissionCredit {
+            identity: [4; 32],
+            kind: cec_ledger::staking::CommissionKind::Shares,
+            from_height: 1,
+            through_height: 21,
+            applied_height: 23,
+            after_reward: false,
+            reserve_predecessor: 0,
+            metadata: metadata.clone(),
+        };
+        // DATA for the pure provenance boundary. The actual writer case still
+        // verifies owner proofs, native inclusion and current State::check.
+        let mut parent = Witness::adoption(
+            [2; 32],
+            [3; 32],
+            credit.identity,
+            field(7).field(),
+            metadata.clone(),
+            [5; 32],
+            field(8),
+        )
+        .unwrap()
+        .statement
+        .clone();
+        parent.commission_selection = Some(credit.selection());
+        let mut request = parent.clone();
+        request.action = Action::RequestExit;
+        request.commission_selection = None;
+        request.entitlement = [0; 32];
+        request.inputs = vec![metadata.clone()];
+        request.nullifiers = vec![field(9)];
+        let mut reserved = metadata.clone();
+        reserved.class = Class::Reserved;
+        reserved.reservation = field(9).bytes();
+        reserved.effective_height = 27;
+        request.outputs = vec![(field(10), reserved)];
+        let tx = [60; 32];
+        let statements = vec![(tx, parent.clone())];
+        let committed = |id: &Id, _: &cec_nam::dpos::Statement| (*id == tx).then(|| credit.clone());
+        assert!(retained_commission_full_exit(
+            &request,
+            &statements,
+            &committed
+        ));
+        assert!(!retained_commission_full_exit(
+            &request,
+            &statements,
+            &|_, _| None
+        ));
+        for action in [Action::RequestTarget, Action::RequestMove] {
+            let mut changed = request.clone();
+            changed.action = action;
+            assert!(!retained_commission_full_exit(
+                &changed,
+                &statements,
+                &committed
+            ));
+        }
+        let mut partial = request.clone();
+        partial.outputs[0].1.units = Units::new(2500).unwrap().into();
+        assert!(!retained_commission_full_exit(
+            &partial,
+            &statements,
+            &committed
+        ));
+        let mut split = request.clone();
+        split.outputs.push(split.outputs[0].clone());
+        assert!(!retained_commission_full_exit(
+            &split,
+            &statements,
+            &committed
+        ));
+        let mut foreign = request.clone();
+        foreign.binding[0] ^= 1;
+        assert!(!retained_commission_full_exit(
+            &foreign,
+            &statements,
+            &committed
+        ));
+        foreign = request.clone();
+        foreign.profile[0] ^= 1;
+        assert!(!retained_commission_full_exit(
+            &foreign,
+            &statements,
+            &committed
+        ));
+        foreign = request.clone();
+        foreign.nam_context[0] ^= 1;
+        assert!(!retained_commission_full_exit(
+            &foreign,
+            &statements,
+            &committed
+        ));
+        let mut unknown = parent.clone();
+        unknown.commission_selection = None;
+        assert!(!retained_commission_full_exit(
+            &request,
+            &[(tx, unknown)],
+            &committed
+        ));
+        let mut after = parent.clone();
+        after.action = Action::AdoptCommission;
+        assert!(!retained_commission_full_exit(
+            &request,
+            &[(tx, after)],
+            &committed
+        ));
+        let mut changed = credit.clone();
+        changed.after_reward = true;
+        assert!(!retained_commission_full_exit(
+            &request,
+            &statements,
+            &|_, _| Some(changed.clone())
+        ));
+        changed = credit.clone();
+        changed.kind = cec_ledger::staking::CommissionKind::Reserve;
+        assert!(!retained_commission_full_exit(
+            &request,
+            &statements,
+            &|_, _| Some(changed.clone())
+        ));
+        changed = credit.clone();
+        changed.from_height = 2;
+        assert!(!retained_commission_full_exit(
+            &request,
+            &statements,
+            &|_, _| Some(changed.clone())
+        ));
+        changed = credit.clone();
+        changed.metadata.effective_height = 2;
+        assert!(!retained_commission_full_exit(
+            &request,
+            &statements,
+            &|_, _| Some(changed.clone())
+        ));
+        // Completion never deletes original facts or expands the fresh limit.
+        check_fresh_optional_capacity(false, 3, Some(2)).unwrap();
+        assert!(matches!(
+            check_fresh_optional_capacity(true, 3, Some(2)),
+            Err(StoreError::Busy)
+        ));
     }
 }

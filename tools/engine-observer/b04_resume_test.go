@@ -63,12 +63,20 @@ func b10P6FixtureInitRoot(root string, raw []byte) error {
 		return nil
 	} // The ordinary init decoder owns malformed input.
 	descriptor, err := readNativeDescriptorSelection(&types.GenesisDoc{AppState: app})
+	if root == filepath.Join(b10A2Root, "public") && (err != nil || descriptor.Schema != b10RetainedSchema || descriptor.Staking.Profile != b10RetainedProfile) {
+		return errors.New("B10_A2_EXACT_INIT_SELECTION")
+	}
 	if err != nil {
 		return nil
 	}
 	if descriptor.Schema == b10IntegratedSchema || descriptor.Staking.Profile == b10IntegratedProfile {
 		if descriptor.Schema != b10IntegratedSchema || descriptor.Staking.Profile != b10IntegratedProfile || root != filepath.Join(b10P6ResumeRoot, "public") {
 			return errors.New("B10_P6_EXACT_INIT_SELECTION")
+		}
+	}
+	if descriptor.Schema == b10RetainedSchema || descriptor.Staking.Profile == b10RetainedProfile {
+		if descriptor.Schema != b10RetainedSchema || descriptor.Staking.Profile != b10RetainedProfile || (root != filepath.Join(b10A1Root, "public") && root != filepath.Join(b10A2Root, "public")) {
+			return errors.New("B10_A1_EXACT_INIT_SELECTION")
 		}
 	}
 	if descriptor.Schema == b10LifetimeSchema || descriptor.Staking.Profile == b10LifetimeProfile {
@@ -92,11 +100,13 @@ func TestB10P6FixtureInitExactRoot(t *testing.T) {
 }
 
 type b04ResumeRequest struct {
-	Op         string `json:"op"`
-	Purpose    string `json:"purpose"`
-	Height     int64  `json:"height"`
-	GenesisSHA string `json:"genesis_sha256"`
-	TipHash    string `json:"tip_block_hash_hex"`
+	Op           string `json:"op"`
+	Purpose      string `json:"purpose"`
+	Height       int64  `json:"height"`
+	GenesisSHA   string `json:"genesis_sha256"`
+	TipHash      string `json:"tip_block_hash_hex"`
+	PermitSHA    string `json:"permit_sha256,omitempty"`
+	SourceCommit string `json:"source_commit,omitempty"`
 }
 
 // Only this exact selected root is externally dispatched. The shared reader
@@ -158,6 +168,12 @@ func b04ReconcileSelectedPrefix(f *s03Fixture, raw []byte, surviving, p3 bool) (
 }
 func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, selection *b10P3PrefixSelection) (interface{}, error) {
 	p3 := selection != nil
+	a1 := selection != nil && selection.operation == b10A1H10Prefix.operation
+	a1Tail := selection != nil && selection.operation == b10A1H22Prefix.operation
+	a1Exact := selection != nil && selection.operation == b10A1ExactPrefix.operation
+	a2H22 := selection != nil && selection.operation == b10A2H22Prefix.operation
+	a2H26 := selection != nil && selection.operation == b10A2H26Prefix.operation
+	a2 := a2H22 || a2H26
 	operation, purpose, minimumHeight := "resume_b04_exact_prefix", b04ResumePurpose, int64(1)
 	maximumHeight := int64(64)
 	if p3 {
@@ -166,12 +182,39 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 		}
 		operation, purpose, minimumHeight, maximumHeight = selection.operation, selection.purpose, 0, b10P3ResumeMaximumHeight
 	}
+	if a1 {
+		minimumHeight, maximumHeight = 10, 10
+	}
+	if a1Tail {
+		minimumHeight, maximumHeight = 22, 22
+	}
+	if a2H22 {
+		minimumHeight, maximumHeight = 22, 22
+	}
+	if a2H26 {
+		minimumHeight, maximumHeight = 26, 26
+	}
+	if a1Exact {
+		minimumHeight, maximumHeight = 1, 63
+	}
 	if surviving {
 		operation, purpose, minimumHeight = "resume_b04_surviving_prefix", b04SurvivingPurpose, 38
 	}
 	var request b04ResumeRequest
 	if f.genesis != nil || f.keys != nil || f.height != 0 || llwrDecode(raw, &request) != nil || request.Op != operation || request.Purpose != purpose || request.Height < minimumHeight || request.Height > maximumHeight {
 		return nil, errors.New("B04_RESUME_SHAPE")
+	}
+	if !a1 && !a1Tail && !a1Exact && !a2 {
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(raw, &fields) != nil {
+			return nil, errors.New("B04_UNSELECTED_SUPPLEMENT")
+		}
+		if _, ok := fields["permit_sha256"]; ok {
+			return nil, errors.New("B04_UNSELECTED_SUPPLEMENT")
+		}
+		if _, ok := fields["source_commit"]; ok {
+			return nil, errors.New("B04_UNSELECTED_SUPPLEMENT")
+		}
 	}
 	component := filepath.Dir(f.root)
 	decisions, blocks := filepath.Join(component, "driver-decisions"), filepath.Join(f.root, "blocks")
@@ -214,7 +257,42 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 	if err != nil || len(names) < minimumDecisions || len(names)%2 != 1 || len(names) > 1025 {
 		return nil, errors.New("B04_DECISION_COUNT")
 	}
+	if a1Exact {
+		sequence := len(names) / 2
+		intent := fmt.Sprintf("%04d-request.json", sequence)
+		prior := make([]string, 0, len(names)-1)
+		intents := 0
+		for _, name := range names {
+			if name.Name() == intent {
+				intents++
+			} else {
+				prior = append(prior, name.Name())
+			}
+		}
+		if intents != 1 {
+			return nil, errors.New("A1_EXACT_CURRENT_INTENT")
+		}
+		count, err := a1CompleteDecisionNames(prior)
+		if err != nil || count != sequence {
+			return nil, errors.New("A1_EXACT_COMPLETE_PREFIX_REQUIRED")
+		}
+	}
 	sequence := len(names) / 2
+	if a1Tail && sequence != 24 {
+		return nil, errors.New("A1_H22_EXACT_DECISION_COUNT")
+	}
+	if a2H22 {
+		want, err := b10A2H22DecisionSequence(os.Getenv("CEC_B10_A2_INVOCATION_PATH"))
+		if err != nil || sequence != want {
+			return nil, errors.New("B10_A2_H22_EXACT_DECISION_COUNT")
+		}
+	}
+	if a2H26 && (sequence != 30 || os.Getenv("CEC_B10_A2_INVOCATION_PATH") != filepath.Join(b10A2Root, "invocations/05.json")) {
+		return nil, errors.New("B10_A2_H26_EXACT_DECISION_COUNT")
+	}
+	if a1 && sequence != 11 {
+		return nil, errors.New("A1_H10_EXACT_DECISION_COUNT")
+	}
 	expected := map[string]bool{fmt.Sprintf("%04d-request.json", sequence): true}
 	for i := 0; i < sequence; i++ {
 		for _, kind := range []string{"request", "response"} {
@@ -293,7 +371,54 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 		}
 		switch operation.Op {
 		case "block":
+			if a2 && !b10A2BlockPosition(seq, resumed.height, a2H26) {
+				return nil, errors.New("B10_A2_H22_BLOCK_POSITION")
+			}
+			if a1 {
+				var block struct {
+					Entries []string `json:"entries_hex"`
+				}
+				if json.Unmarshal(original, &block) != nil || len(block.Entries) != 0 {
+					return nil, errors.New("A1_H10_FINANCIAL_BLOCK")
+				}
+			}
 			if err := b04OriginalBlockSelected(&resumed, original, response, !surviving); err != nil {
+				return nil, err
+			}
+		case "resume_b10_a2_h0":
+			if !a2 || seq != 1 || resumed.height != 0 {
+				return nil, errors.New("B10_A2_H22_PRIOR_H0_POSITION")
+			}
+			if err := b10A2PriorH0Restore(original, response, initRaw, initResponse, &resumed); err != nil {
+				return nil, err
+			}
+		case "resume_b10_a2_h22":
+			position := a2H22 && seq == 24 && sequence == 25 || a2H26 && sequence == 30 && (seq == 24 || seq == 25)
+			if !position || resumed.height != 22 {
+				return nil, errors.New("B10_A2_H22_PRIOR_H22_POSITION")
+			}
+			if err := b10A2PriorH22Restore(original, response, &resumed, uint64(seq-21)); err != nil {
+				return nil, err
+			}
+		case "resume_b10_a1_h10_pre_financial":
+			if (!a1Tail && !a1Exact) || seq != 11 || resumed.height != 10 {
+				return nil, errors.New("A1_H22_PRIOR_RESTORE_POSITION")
+			}
+			if err := b10A1PriorH10Restore(original, response, &resumed); err != nil {
+				return nil, err
+			}
+		case "resume_b10_a1_h22_tail":
+			if !a1Exact || seq != 24 || resumed.height != 22 {
+				return nil, errors.New("A1_EXACT_PRIOR_H22_POSITION")
+			}
+			if err := b10A1PriorH22Restore(original, response, &resumed); err != nil {
+				return nil, err
+			}
+		case "resume_b10_a1_exact_prefix":
+			if !a1Exact {
+				return nil, errors.New("A1_EXACT_UNSELECTED_PRIOR")
+			}
+			if err := b10A1PriorExactRestore(original, response, &resumed); err != nil {
 				return nil, err
 			}
 		case "resume_b04_exact_prefix", "resume_b04_surviving_prefix", "resume_b10_p3_exact_prefix", "resume_b10_p3_f1_exact_prefix", "resume_b10_p4_exact_prefix", "resume_b10_p5_exact_prefix", "resume_b10_p6_exact_prefix", "resume_b10_p7_exact_prefix":
@@ -327,7 +452,11 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 			return nil, err
 		}
 	} else {
-		if err := b04HistoryInventory(f.root, request.Height); err != nil {
+		if a1 || a1Tail || a1Exact || a2 {
+			if err := b10A1HistoryInventory(f.root, request.Height); err != nil {
+				return nil, err
+			}
+		} else if err := b04HistoryInventory(f.root, request.Height); err != nil {
 			return nil, err
 		}
 		if err := runFromSelectedHistory(genesisPath, request.GenesisSHA, blocks, request.Height, nil, io.Discard, false, b03AuthorityContinuityCapability, history); err != nil {
@@ -555,7 +684,11 @@ func b10OriginalInitSelected(f *s03Fixture, component string, raw []byte, select
 	return b10OriginalInitSelectedMode(f, component, raw, selection, false)
 }
 func b10OriginalInitSelectedMode(f *s03Fixture, component string, raw []byte, selection *b10P3PrefixSelection, preProofH0 bool) error {
-	conditional := selection != nil && (selection.operation == b10P4Prefix.operation || (selection.operation == b10P6Prefix.operation || selection.operation == b10P7Prefix.operation))
+	a1 := selection != nil && selection.operation == b10A1H10Prefix.operation
+	a1Tail := selection != nil && selection.operation == b10A1H22Prefix.operation
+	a1Exact := selection != nil && selection.operation == b10A1ExactPrefix.operation
+	a2 := selection != nil && (selection.operation == b10A2H22Prefix.operation || selection.operation == b10A2H26Prefix.operation)
+	conditional := selection != nil && (selection.operation == b10P4Prefix.operation || (selection.operation == b10P6Prefix.operation || selection.operation == b10P7Prefix.operation)) || a1 || a1Tail || a1Exact || a2
 	nativeSwap := selection != nil && selection.operation == b10P5Prefix.operation
 	var fields map[string]json.RawMessage
 	if llwrDecode(raw, &fields) != nil {
@@ -595,6 +728,23 @@ func b10OriginalInitSelectedMode(f *s03Fixture, component string, raw []byte, se
 	}
 	if nativeSwap {
 		expected = map[string]bool{"finalizer.seed": true, "issuer.seed": true, "target-owner.seed": true, "bond.secret": true, "unused-successor.seed": true, "owner.seed": true, "network.id": true, "swap-claim.preimage": true, "swap-refund.preimage": true}
+	}
+	if a1Exact || a2 {
+		delete(expected, "target-output.opening")
+	}
+	if a1Tail {
+		if err := b10A1H22Namespaces(component); err != nil {
+			return err
+		}
+		// A1 keeps the sole claimant opening in its authenticated encrypted
+		// intent. It has never exported an opening into native signer custody.
+		delete(expected, "target-output.opening")
+	}
+	if a1 {
+		if err := b10A1PreFinancialNamespaces(component); err != nil {
+			return err
+		}
+		delete(expected, "target-output.opening")
 	}
 	if preProofH0 {
 		if selection == nil || (selection.operation != b10P6Prefix.operation && selection.operation != b10P7Prefix.operation) {

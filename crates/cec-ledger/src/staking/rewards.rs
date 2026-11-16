@@ -14,6 +14,8 @@ pub fn commission_core_profile() -> Id {
             &[
                 &cec_nam::dpos::Artifacts::profile(),
                 include_bytes!("rewards.rs"),
+                include_bytes!("retained_history.rs"),
+                include_bytes!("retained_blocks.rs"),
                 include_bytes!("mod.rs"),
                 include_bytes!("registry.rs"),
                 include_bytes!("scheduler.rs"),
@@ -314,18 +316,25 @@ impl State {
         if through == self.config.initial_height - 1 {
             return Ok(Shares::ZERO);
         }
-        let mut records = self.blocks.range(self.config.initial_height..=through);
-        if records.clone().count() as u64 != through + 1 - self.config.initial_height {
+        let mut expected = self.config.initial_height;
+        let mut sum = Shares::ZERO;
+        for row in self.history_records(self.config.initial_height, through) {
+            let (height, record) = row?;
+            if height != expected {
+                return Err(Reject::Context);
+            }
+            expected = expected.checked_add(1).ok_or(Reject::Bounds)?;
+            sum = sum.checked_add(
+                record
+                    .allocations
+                    .get(&pool)
+                    .map_or(Units::ZERO, |a| a.minted),
+            )?;
+        }
+        if expected != through.checked_add(1).ok_or(Reject::Bounds)? {
             return Err(Reject::Context);
         }
-        records.try_fold(Shares::ZERO, |sum, (_, b)| {
-            sum.checked_add(
-                b.allocations
-                    .get(&pool)
-                    .map(|a| a.minted)
-                    .unwrap_or(Units::ZERO),
-            )
-        })
+        Ok(sum)
     }
     fn credit_at(
         &self,
@@ -428,34 +437,11 @@ impl State {
         if from > through {
             return Err(Reject::Context);
         }
-        let mut origin = Vec::new();
-        for (h, b) in self.blocks.range(self.config.initial_height..=through) {
-            origin.extend(h.to_le_bytes());
-            if *h < through || !after_reward {
-                origin.extend(b.block);
-            }
-            origin.extend(b.reward_atoms.to_le_bytes());
-            origin.extend(b.fee_atoms.to_le_bytes());
-            origin.extend(b.authority);
-            origin.push(u8::from(b.allocations.contains_key(&pool)));
-            if let Some(a) = b.allocations.get(&pool) {
-                origin.extend(a.allocation_atoms.to_le_bytes());
-                for u in [
-                    a.quote_backing,
-                    a.quote_supply,
-                    a.reserve_before,
-                    a.commission,
-                    a.minted,
-                    a.cost,
-                ] {
-                    origin.extend(u.encode());
-                }
-                origin.extend(a.rate_carry.to_le_bytes());
-            } else {
-                origin.extend(0u64.to_le_bytes());
-            }
-        }
-        Ok(digest(
+        let mut cursor = retained_history::PrefixCursor::new(
+            self.history_records(self.config.initial_height, through),
+            pool,
+            through,
+            retained_history::PrefixKind::Credit { after_reward },
             b"CEC/DPoS/commission-credit/v3",
             &[
                 &self.binding,
@@ -469,9 +455,11 @@ impl State {
                 &units.encode(),
                 &[u8::from(after_reward)],
                 &reserve_predecessor.to_le_bytes(),
-                &origin,
             ],
-        ))
+            0,
+        );
+        while !cursor.step(retained_history::PREFIX_STEP_ROWS)? {}
+        cursor.finish()
     }
     pub(super) fn statement_credit(
         &self,
@@ -563,6 +551,15 @@ impl State {
         Ok(())
     }
     pub(super) fn validate_commission(&self, pool: Id) -> Result<()> {
+        self.validate_commission_inner(pool, !self.config.retained_history())
+    }
+    // External decode/genesis replay owns complete history validation. The
+    // live retained path checks changed credits at normal statement acceptance
+    // and carries an exact immutable-prefix receipt between transitions.
+    pub(super) fn audit_commission_history(&self, pool: Id) -> Result<()> {
+        self.validate_commission_inner(pool, true)
+    }
+    fn validate_commission_inner(&self, pool: Id, audit_history: bool) -> Result<()> {
         let p = self.account(pool)?;
         if p.commission.rate_carry >= COMMISSION_SCALE
             || p.commission.claimed_units > p.commission.minted
@@ -582,15 +579,16 @@ impl State {
                 || (c.after_reward && c.applied_height != c.through_height)
                 || (!c.after_reward && c.applied_height <= c.through_height)
                 || c.applied_height > self.height
-                || self.credit_identity(
-                    pool,
-                    c.kind,
-                    c.from_height,
-                    c.through_height,
-                    c.metadata.units,
-                    c.after_reward,
-                    c.reserve_predecessor,
-                )? != *id
+                || (audit_history
+                    && self.credit_identity(
+                        pool,
+                        c.kind,
+                        c.from_height,
+                        c.through_height,
+                        c.metadata.units,
+                        c.after_reward,
+                        c.reserve_predecessor,
+                    )? != *id)
                 || c.metadata.pool != pool
                 || c.metadata.role != Role::SelfBond
                 || c.metadata.effective_height != c.from_height
@@ -629,18 +627,8 @@ impl State {
                 if c.from_height != prior + 1 || c.through_height < c.from_height {
                     return Err(Reject::State);
                 }
-                if kind == CommissionKind::Shares {
-                    let total = self.blocks.range(..=c.through_height).try_fold(
-                        Shares::ZERO,
-                        |sum, (_, b)| {
-                            sum.checked_add(
-                                b.allocations
-                                    .get(&pool)
-                                    .map(|a| a.minted)
-                                    .unwrap_or(Units::ZERO),
-                            )
-                        },
-                    )?;
+                if kind == CommissionKind::Shares && audit_history {
+                    let total = self.minted_through(pool, c.through_height)?;
                     if total.checked_sub(prior_minted)? != c.metadata.units {
                         return Err(Reject::State);
                     }
@@ -667,6 +655,38 @@ impl State {
 #[cfg(test)]
 mod lag_tests {
     use super::*;
+
+    #[test]
+    fn a2_positive_reserve_preflight_uses_unchanged_funded_rounding() {
+        use cec_nam::dpos::Q;
+        // No keys, genesis, witnesses or proofs: price the proposed equal-pool
+        // fixture before creating its sole signed native primary. Four equal
+        // ten-atom self bonds split the actual four-million-atom subsidy equally.
+        let u = |n| Units::new(n).unwrap();
+        let mut pool = Pool::new(u(10 * Q), u(10 * Q)).unwrap();
+        let mut reserve = Units::ZERO;
+        let mut carry = 0;
+        let expected = [
+            11347, 119617, 126767, 177605, 43803, 17137, 221635, 91306, 56771, 162097, 210380,
+            402823, 399041, 576233, 302423, 90220, 111238, 362037, 80563, 81064, 734510, 334494,
+        ];
+        for (index, expected_reserve) in expected.into_iter().enumerate() {
+            let next = accrue(pool, reserve, u(1_000_000 * Q), 250_000, carry).unwrap();
+            assert!(next.minted > Units::ZERO);
+            assert_eq!(next.reserve, u(expected_reserve));
+            assert_eq!(next.rate_carry, 0);
+            assert_eq!(
+                next.pool.backing.checked_add(next.reserve).unwrap(),
+                u(10 * Q + (index as u64 + 1) * 1_000_000 * Q)
+            );
+            pool = next.pool;
+            reserve = next.reserve;
+            carry = next.rate_carry;
+        }
+        assert_eq!(pool.backing, u(90_111_706_466));
+        assert_eq!(pool.supply, u(109_165));
+        assert_eq!(reserve.atoms_and_carry(), (81, u(2718)));
+    }
 
     #[test]
     fn zero_net_lag_commission_retains_operator_reserve_and_exact_carry() {

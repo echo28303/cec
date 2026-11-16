@@ -222,31 +222,6 @@ impl State {
         Ok(())
     }
     pub(super) fn reserve_origin(&self, pool: Id, predecessor: u64, through: u64) -> Result<Id> {
-        let mut history = Vec::new();
-        for (h, b) in self.blocks.range(..=through) {
-            history.extend(h.to_le_bytes());
-            history.extend(b.block);
-            history.extend(b.reward_atoms.to_le_bytes());
-            history.extend(b.fee_atoms.to_le_bytes());
-            history.extend(b.authority);
-            if let Some(a) = b.allocations.get(&pool) {
-                history.push(1);
-                history.extend(a.allocation_atoms.to_le_bytes());
-                for u in [
-                    a.quote_backing,
-                    a.quote_supply,
-                    a.reserve_before,
-                    a.commission,
-                    a.minted,
-                    a.cost,
-                ] {
-                    history.extend(u.encode());
-                }
-                history.extend(a.rate_carry.to_le_bytes());
-            } else {
-                history.push(0);
-            }
-        }
         let p = self.account(pool)?;
         let mut prior = Vec::new();
         for r in p
@@ -265,20 +240,30 @@ impl State {
             prior.push((c.reserve_predecessor, c.identity));
         }
         prior.sort_by_key(|(generation, _)| *generation);
-        for (generation, id) in prior {
-            history.extend(generation.to_le_bytes());
-            history.extend(id);
-        }
-        Ok(digest(
+        let tail_bytes = u64::try_from(prior.len())
+            .map_err(|_| Reject::Bounds)?
+            .checked_mul(40)
+            .ok_or(Reject::Bounds)?;
+        let mut cursor = retained_history::PrefixCursor::new(
+            self.history_records(self.config.initial_height, through),
+            pool,
+            through,
+            retained_history::PrefixKind::Reserve,
             b"CEC/DPoS/reserve-accrual-origin/v1",
             &[
                 &self.binding,
                 &pool,
                 &predecessor.to_le_bytes(),
                 &through.to_le_bytes(),
-                &history,
             ],
-        ))
+            tail_bytes,
+        );
+        while !cursor.step(retained_history::PREFIX_STEP_ROWS)? {}
+        for (generation, id) in prior {
+            cursor.tail(&generation.to_le_bytes())?;
+            cursor.tail(&id)?;
+        }
+        cursor.finish()
     }
     pub(super) fn apply_reserve_statement(&mut self, s: &Statement) -> Result<()> {
         let before = self.clone();
@@ -286,7 +271,7 @@ impl State {
             Action::CaptureReserve => {
                 let selection = s.reserve_selection.ok_or(Reject::Encoding)?;
                 let amount = self.account(selection.pool)?.commission.reserve;
-                let finalized = self.blocks.get(&self.height);
+                let finalized = self.history_record(self.height)?;
                 let result = if let Some(b) = finalized {
                     let mut r = ReserveResult {
                         identity: [0; 32],
@@ -349,6 +334,12 @@ impl State {
         Ok(())
     }
     pub(super) fn validate_reserve(&self, pool: Id) -> Result<()> {
+        self.validate_reserve_inner(pool, !self.config.retained_history())
+    }
+    pub(super) fn audit_reserve_history(&self, pool: Id) -> Result<()> {
+        self.validate_reserve_inner(pool, true)
+    }
+    fn validate_reserve_inner(&self, pool: Id, audit_history: bool) -> Result<()> {
         let p = self.account(pool)?;
         if !self.config.reserve_capture()
             && (!p.commission.reserve_results.is_empty()
@@ -382,11 +373,14 @@ impl State {
                 || r.applied_nanos >= 1_000_000_000
                 || !self.consumed.contains(source)
                 || !generations.insert(r.predecessor)
-                || self.reserve_origin(pool, r.predecessor, r.applied_height - 1)? != r.origin
+                || (audit_history
+                    && self.reserve_origin(pool, r.predecessor, r.applied_height - 1)? != r.origin)
             {
                 return Err(Reject::State);
             }
-            let b = self.blocks.get(&r.applied_height).ok_or(Reject::State)?;
+            let b = self
+                .history_record(r.applied_height)?
+                .ok_or(Reject::State)?;
             if r.block != b.block || r.applied_seconds != b.seconds || r.applied_nanos != b.nanos {
                 return Err(Reject::State);
             }

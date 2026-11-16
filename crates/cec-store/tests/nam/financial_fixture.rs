@@ -376,6 +376,48 @@ pub(crate) fn fixture_with_conditional_funding(
     )
 }
 
+/// Fresh retained-history fixture: the same conserved 1000-atom liquid split
+/// as conditional funding, with positive commission selected before the normal
+/// registration/genesis signatures. Historical fixture constructors are unchanged.
+pub(crate) fn fixture_with_retained_commission_funding(
+    public: &[Id; 4],
+    artifacts: Arc<Artifacts>,
+    native: &[SigningKey; 4],
+    keys: &OperationalEntryFixtureKeys<'_>,
+    contributor: FieldBytes,
+    target: FieldBytes,
+    sink: &mut dyn FnMut(&str, Id, &[u8], Option<&[u8]>),
+) -> (Fixture, gp::Plan) {
+    let parts = [
+        (100, target),
+        (300, contributor),
+        (300, contributor),
+        (300, contributor),
+    ];
+    fixture_from_base_with_liquid_parts(
+        public,
+        true,
+        1,
+        false,
+        None,
+        Fixture::new_with_artifacts(public[0], artifacts),
+        Some(native),
+        None,
+        Some(keys),
+        Some((250_000, 250_000)),
+        Some(sink),
+        Some(ProspectiveGenesisParameters {
+            schedule: gp::Schedule {
+                origin_height: 0,
+                interval_blocks: 1,
+            },
+            self_bond_minimum: 10,
+            locked_owner: contributor,
+        }),
+        Some(&parts),
+    )
+}
+
 fn fixture_from_base_with_liquid_parts(
     public: &[Id; 4],
     commissioned: bool,

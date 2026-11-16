@@ -294,6 +294,7 @@ enum ObserverExecution {
     B10SwapAdmission,
     B10IntegratedAdmission,
     B10LifetimeAdmission,
+    B10RetainedAdmission,
     B09Participation,
 }
 pub struct NativeExecutable {
@@ -581,6 +582,26 @@ impl NativeExecutable {
         }
         Ok(executable)
     }
+
+    pub fn pin_b10_retained_local_controlled(
+        binary: &Path,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, NativeError> {
+        let executable = Self::pin_evidence_controlled(
+            binary,
+            cancel,
+            deadline,
+            include_bytes!("../../../artifacts/abci-observer-b10-a1-lock.json"),
+        )?;
+        if !matches!(
+            executable.execution,
+            ObserverExecution::B10RetainedAdmission
+        ) {
+            return Err(NativeError::BinaryPin);
+        }
+        Ok(executable)
+    }
     /// Fresh B08 helper pin; the historical B03 executable/lock remain unchanged.
     pub fn pin_b08_local_controlled(
         binary: &Path,
@@ -677,6 +698,7 @@ impl NativeExecutable {
             "cec-dpos-b10-swap-admission-v1" => ObserverExecution::B10SwapAdmission,
             "cec-dpos-b10-integrated-admission-v1" => ObserverExecution::B10IntegratedAdmission,
             "cec-dpos-b10-lifetime-admission-v1" => ObserverExecution::B10LifetimeAdmission,
+            "cec-dpos-b10-retained-admission-v1" => ObserverExecution::B10RetainedAdmission,
             "cec-dpos-b09-participation-v1" => ObserverExecution::B09Participation,
             _ => return Err(NativeError::BinaryPin),
         };
@@ -894,6 +916,7 @@ impl NativeExecutable {
                 | ObserverExecution::B10SwapAdmission
                 | ObserverExecution::B10IntegratedAdmission
                 | ObserverExecution::B10LifetimeAdmission
+                | ObserverExecution::B10RetainedAdmission
                 | ObserverExecution::B09Participation
         )
     }

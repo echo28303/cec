@@ -152,6 +152,29 @@ fn b10_p7_current_selection_dispatch_and_independent_permit() {
     changed.weights.output_appends += 1;
     assert!(crate::descriptor::check_integrated_resources(limits, changed).is_err());
     let mut ledger = initialize(&descriptor).unwrap();
+    // Read-only checks and retained snapshots share the exact selected state.
+    // A hypothetical mutable overlay must detach before changing its phase;
+    // it cannot alter the selected ledger or another retained snapshot.
+    {
+        use crate::state_view::{MemoryView, StateView};
+        let retained = ledger.clone();
+        assert!(std::ptr::eq(
+            StateView::staking(&MemoryView { ledger: &ledger }).unwrap(),
+            retained.staking().unwrap(),
+        ));
+        let before = retained.staking().unwrap().encode().unwrap();
+        let mut overlay = ledger.clone();
+        std::sync::Arc::make_mut(overlay.state.staking.as_mut().unwrap())
+            .begin_commission_proposal(1)
+            .unwrap();
+        assert_eq!(overlay.staking().unwrap().height(), 1);
+        assert_eq!(ledger.staking().unwrap().height(), 0);
+        assert_eq!(retained.staking().unwrap().encode().unwrap(), before);
+        assert!(!std::ptr::eq(
+            overlay.staking().unwrap(),
+            ledger.staking().unwrap(),
+        ));
+    }
     assert!(ledger.descriptor().dpos_b10_lifetime_local());
     assert!(!ledger.descriptor().dpos_b10_integrated_local());
     assert!(ledger.descriptor().dpos_b10_unified_local());

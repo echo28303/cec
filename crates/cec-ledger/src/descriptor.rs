@@ -71,6 +71,7 @@ pub struct NetworkDescriptor {
     dpos_b08_local: bool,
     dpos_b10_integrated_local: bool,
     dpos_b10_lifetime_local: bool,
+    dpos_b10_retained_local: bool,
     dpos_b10_local: bool,
     dpos_b10_owner_local: bool,
     dpos_b10_conditional_local: bool,
@@ -147,7 +148,10 @@ impl NetworkDescriptor {
             v["schema_version"] == cec_core::pndr_dpos_b10_p6_binding::DESCRIPTOR_SCHEMA;
         let dpos_b10_lifetime_local =
             v["schema_version"] == cec_core::pndr_dpos_b10_p7_binding::DESCRIPTOR_SCHEMA;
-        let dpos_b10_unified_local = dpos_b10_integrated_local || dpos_b10_lifetime_local;
+        let dpos_b10_retained_local =
+            v["schema_version"] == cec_core::pndr_dpos_b10_a1_binding::DESCRIPTOR_SCHEMA;
+        let dpos_b10_unified_local =
+            dpos_b10_integrated_local || dpos_b10_lifetime_local || dpos_b10_retained_local;
         let dpos_b10_swap_local =
             v["schema_version"] == cec_core::pndr_dpos_b10_p5_binding::DESCRIPTOR_SCHEMA;
         let swap_settlement = dpos_b10_unified_local
@@ -331,6 +335,8 @@ impl NetworkDescriptor {
                         cec_core::pndr_s28_capacity::NamS12Local::identity()
                     } else if nam_s10 {
                         cec_core::pndr_s28_capacity::NamS10Local::identity()
+                    } else if dpos_b10_retained_local {
+                        cec_core::pndr_dpos_b10_a1_binding::profile()
                     } else if dpos_b10_lifetime_local {
                         cec_core::pndr_dpos_b10_p7_binding::profile()
                     } else if dpos_b10_integrated_local {
@@ -642,6 +648,7 @@ impl NetworkDescriptor {
             dpos_b08_local,
             dpos_b10_integrated_local,
             dpos_b10_lifetime_local,
+            dpos_b10_retained_local,
             dpos_b10_local,
             dpos_b10_owner_local,
             dpos_b10_conditional_local,
@@ -865,16 +872,40 @@ impl NetworkDescriptor {
     pub fn dpos_b10_lifetime_local(&self) -> bool {
         self.dpos_b10_lifetime_local
     }
+    pub fn dpos_b10_retained_local(&self) -> bool {
+        self.dpos_b10_retained_local
+    }
     pub fn dpos_b10_unified_local(&self) -> bool {
-        self.dpos_b10_integrated_local || self.dpos_b10_lifetime_local
+        self.dpos_b10_integrated_local
+            || self.dpos_b10_lifetime_local
+            || self.dpos_b10_retained_local
     }
     pub fn dpos_b10_unified_fresh_work_limit(&self) -> Option<usize> {
+        if self.dpos_b10_retained_local {
+            #[cfg(feature = "pndr-local-network-candidate")]
+            return self
+                .local_authorization
+                .as_ref()
+                .and_then(|a| a.retained_fresh_work_limit());
+            #[cfg(not(feature = "pndr-local-network-candidate"))]
+            return None;
+        }
         if self.dpos_b10_lifetime_local {
             Some(cec_core::pndr_dpos_b10_p7_binding::MAX_FRESH_WORK)
         } else {
             self.dpos_b10_integrated_local
                 .then_some(cec_core::pndr_dpos_b10_p6_binding::MAX_FRESH_WORK)
         }
+    }
+    /// Finite selected invocation bound, independent of retained semantics.
+    pub fn retained_execution_limit(&self) -> Option<u64> {
+        #[cfg(feature = "pndr-local-network-candidate")]
+        return self
+            .local_authorization
+            .as_ref()
+            .and_then(|a| a.retained_execution_limit());
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        None
     }
     pub fn dpos_b10_integrated_fresh_work_limit(&self) -> Option<usize> {
         self.dpos_b10_integrated_local

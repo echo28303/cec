@@ -491,7 +491,7 @@ pub struct PreparedPagedCheckpoint {
     entries: Arc<Vec<Vec<u8>>>,
     payments: Arc<Vec<VerifiedPayment>>,
     next: PagedStateDescriptor,
-    staking: Option<crate::staking::State>,
+    staking: Option<Arc<crate::staking::State>>,
     native_authenticated: bool,
     validator_update: Option<Vec<crate::staking::Power>>,
     commitments: Arc<Vec<Id>>,
@@ -504,7 +504,7 @@ impl PreparedPagedCheckpoint {
         &self.fee_rates
     }
     pub fn staking(&self) -> Option<&crate::staking::State> {
-        self.staking.as_ref()
+        self.staking.as_deref()
     }
     pub fn native_authenticated(&self) -> bool {
         self.native_authenticated
@@ -569,7 +569,7 @@ pub struct PagedLedger {
     directory: PathBuf,
     descriptor: Arc<NetworkDescriptor>,
     head: PagedStateDescriptor,
-    staking: Option<crate::staking::State>,
+    staking: Option<Arc<crate::staking::State>>,
     evidence_verifier: Option<Arc<crate::evidence_verifier::EvidenceVerifier>>,
     stores: Vec<PageStore>,
     work: PagedLedgerWork,
@@ -865,7 +865,7 @@ impl PagedLedger {
                 directory: directory.to_path_buf(),
                 descriptor: Arc::new(ledger.descriptor().clone()),
                 head,
-                staking: ledger.staking().cloned(),
+                staking: ledger.state.staking.clone(),
                 evidence_verifier: ledger.evidence_verifier.clone(),
                 stores,
                 work: PagedLedgerWork::default(),
@@ -896,6 +896,30 @@ impl PagedLedger {
             descriptor,
             head,
             page_store::ReadAccess::SharedReadOnly,
+            None,
+        )
+    }
+    /// Explicit retained archive location; roots remain DATA until normal full
+    /// replay and independent native/canonical anchors select them.
+    pub fn open_nam_retained(
+        directory: &Path,
+        descriptor_bytes: &[u8],
+        genesis_bytes: &[u8],
+        trust: &crate::InitializationTrust,
+        artifacts: Arc<cec_nam::proof::Artifacts>,
+        head: &PagedStateDescriptor,
+        retained_directory: &Path,
+    ) -> Result<Self> {
+        let genesis = cec_nam::genesis::Genesis::authenticate(genesis_bytes, &trust.genesis)
+            .map_err(|_| LedgerError::Genesis)?;
+        let descriptor =
+            NetworkDescriptor::parse_nam(descriptor_bytes, &genesis, artifacts, trust.descriptor)?;
+        Self::open_selected(
+            directory,
+            descriptor,
+            head,
+            page_store::ReadAccess::SharedReadOnly,
+            Some(retained_directory),
         )
     }
     /// Native-bound reopening reuses the independently checked startup ledger.
@@ -912,6 +936,7 @@ impl PagedLedger {
             genesis.descriptor().clone(),
             head,
             page_store::ReadAccess::SharedReadOnly,
+            genesis.staking().and_then(|s| s.retained_directory()),
         )?;
         opened.evidence_verifier = genesis.evidence_verifier.clone();
         Ok(opened)
@@ -921,8 +946,12 @@ impl PagedLedger {
         descriptor: NetworkDescriptor,
         head: &PagedStateDescriptor,
         access: page_store::ReadAccess,
+        retained_directory: Option<&Path>,
     ) -> Result<Self> {
         head.check_shape()?;
+        if descriptor.dpos_b10_retained_local() != retained_directory.is_some() {
+            return Err(LedgerError::Descriptor);
+        }
         let native_bound = descriptor.swaps_enabled() || descriptor.dpos_s07_core();
         if (native_bound && descriptor.native_genesis_sha().is_none())
             || head.native_genesis_sha
@@ -975,12 +1004,19 @@ impl PagedLedger {
                 proof: genesis.context().proof,
                 policy: genesis.context().policy,
             };
-            let state = crate::staking::State::decode(
-                genesis,
-                &trust,
-                descriptor.staking_config().ok_or(LedgerError::Descriptor)?,
-                bytes,
-            )
+            let config = descriptor.staking_config().ok_or(LedgerError::Descriptor)?;
+            let state = if let Some(path) = retained_directory {
+                crate::staking::State::decode_retained(
+                    genesis,
+                    &trust,
+                    config,
+                    bytes,
+                    path,
+                    crate::staking::State::retained_page_context(genesis, config),
+                )
+            } else {
+                crate::staking::State::decode(genesis, &trust, config, bytes)
+            }
             .map_err(LedgerError::Staking)?;
             descriptor.check_rotation_state(&state)?;
             descriptor.check_emergency_removal_state(&state)?;
@@ -1006,7 +1042,7 @@ impl PagedLedger {
             {
                 return corrupt();
             }
-            Some(state)
+            Some(Arc::new(state))
         } else {
             None
         };
@@ -1023,7 +1059,7 @@ impl PagedLedger {
         )?;
         canonical = crate::staking_hash(
             canonical,
-            staking.as_ref(),
+            staking.as_deref(),
             head.block_context,
             head.native_context,
         )?;
@@ -1172,17 +1208,19 @@ impl PagedLedger {
         {
             return corrupt();
         }
-        self.staking
-            .as_mut()
-            .ok_or(LedgerError::PublicStateCorrupt)?
-            .arm_operational_extension(extension)
-            .map_err(LedgerError::Staking)
+        Arc::make_mut(
+            self.staking
+                .as_mut()
+                .ok_or(LedgerError::PublicStateCorrupt)?,
+        )
+        .arm_operational_extension(extension)
+        .map_err(LedgerError::Staking)
     }
     pub fn staking(&self) -> Option<&crate::staking::State> {
-        self.staking.as_ref()
+        self.staking.as_deref()
     }
     pub fn cec_roster_at(&self, height: u64) -> Result<cec_core::certificate::Roster> {
-        crate::cec_roster(&self.descriptor, self.staking.as_ref(), height)
+        crate::cec_roster(&self.descriptor, self.staking.as_deref(), height)
     }
 
     pub fn registry(&self) -> Result<cec_nam::registry::Registry> {
@@ -1261,13 +1299,17 @@ impl PagedLedger {
         entries: &[Vec<u8>],
     ) -> Result<PreparedPagedCheckpoint> {
         let base = self.head.summary;
-        let effects = evaluation.effects;
+        let mut effects = evaluation.effects;
         let mut next = self.head.clone();
-        let staking = effects.staking.clone().or_else(|| self.staking.clone());
+        let staking = effects
+            .staking
+            .take()
+            .map(Arc::new)
+            .or_else(|| self.staking.clone());
         // The prepared state is unchanged between its canonical bytes and hash.
         // Reuse one checked encoding, as memory materialization does.
         let checked_staking = staking
-            .as_ref()
+            .as_deref()
             .map(crate::staking::State::encode_with_hash)
             .transpose()
             .map_err(LedgerError::Staking)?;
@@ -1637,8 +1679,8 @@ impl PagedLedger {
     }
 }
 impl StateView for PagedLedger {
-    fn staking(&self) -> Option<crate::staking::State> {
-        self.staking.clone()
+    fn staking(&self) -> Option<&crate::staking::State> {
+        self.staking.as_deref()
     }
 
     fn registry(&mut self) -> Result<cec_nam::registry::Registry> {

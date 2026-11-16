@@ -6,6 +6,7 @@ mod codec;
 mod emergency_removal;
 mod entry;
 mod evidence;
+mod hamilton_index;
 mod horizon;
 mod lifetime;
 mod live;
@@ -15,6 +16,9 @@ mod live_commission_tests;
 mod live_tests;
 mod monetary;
 mod monetary_capacity;
+mod monetary_population;
+mod monetary_records;
+mod monetary_retained;
 mod monetary_state;
 mod native_lifecycle;
 mod participation;
@@ -22,6 +26,10 @@ mod pr01;
 mod redelegation;
 mod registry;
 mod reserve;
+mod retained_authority;
+mod retained_blocks;
+mod retained_history;
+mod retained_work;
 mod retirement;
 mod rewards;
 mod rotation;
@@ -84,6 +92,17 @@ pub const TRUST_SECONDS: u64 = 432000;
 pub const EVIDENCE_SECONDS: u64 = 518400;
 pub const UNBONDING_SECONDS: u64 = 604800;
 
+/// Checked incremental provisioning for the selected retained interval. These
+/// are conservative allowances, not observed bytes or exclusive reservations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetainedIntervalResources {
+    pub committed_cut: u64,
+    pub selected_end: u64,
+    pub page_new_bytes: u64,
+    pub page_peak_bytes: u64,
+    pub page_new_objects: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
     pub initial_height: u64,
@@ -95,6 +114,10 @@ pub struct Config {
     pub local_profile: Id,
 }
 impl Config {
+    pub fn retained_history(self) -> bool {
+        self.local_profile == cec_core::pndr_dpos_b10_a1_binding::profile()
+    }
+
     /// Explicit finite allowlist; never infer economics from committee size.
     pub fn live_registry(self) -> bool {
         self.local_profile == live_registry_profile() || self.authority_continuity()
@@ -112,7 +135,7 @@ impl Config {
         self.local_profile == cec_core::pndr_dpos_b10_p7_binding::profile()
     }
     pub fn integrated_admission(self) -> bool {
-        self.bounded_lifetime() || self.admission_deadlines_integrated()
+        self.retained_history() || self.bounded_lifetime() || self.admission_deadlines_integrated()
     }
     pub fn admission_deadlines_integrated(self) -> bool {
         self.local_profile == cec_core::pndr_dpos_b10_p6_binding::profile()
@@ -346,6 +369,13 @@ pub struct State {
     seconds: u64,
     nanos: u32,
     blocks: BTreeMap<u64, scheduler::BlockRecord>,
+    retained_blocks: Option<retained_blocks::RetainedBlockHistory>,
+    retained_authority: Option<retained_authority::RetainedAuthorityHistory>,
+    retained_selected_end: u64,
+    retained_selected_generation: u64,
+    retained_funded_subsidy: u128,
+    retained_funded_fees: u128,
+    retained_selected_segment: Option<crate::retained_lifetime::SelectedSegment>,
     current: Vec<Power>,
     schedules: BTreeMap<u64, scheduler::Scheduled>,
     history: BTreeMap<u64, Vec<Power>>,
@@ -442,6 +472,208 @@ impl State {
     }
 
     pub fn initialize(genesis: &Genesis, trust: &Trust, config: Config) -> Result<Self> {
+        if config.retained_history() {
+            return Err(Reject::Authorization);
+        }
+        Self::initialize_with_history(genesis, trust, config, None)
+    }
+    pub fn initialize_retained(
+        genesis: &Genesis,
+        trust: &Trust,
+        config: Config,
+        directory: &std::path::Path,
+        context: crate::page_store::Context,
+    ) -> Result<Self> {
+        if !config.retained_history() || context != Self::retained_page_context(genesis, config) {
+            return Err(Reject::Context);
+        }
+        // Authenticate genesis before opening or creating any selected storage.
+        let authenticated =
+            Genesis::authenticate(genesis.bytes(), trust).map_err(|_| Reject::Authorization)?;
+        if authenticated != *genesis {
+            return Err(Reject::Authorization);
+        }
+        let store_id = Self::retained_store_identity(genesis, config);
+        let history = retained_blocks::RetainedBlockHistory::open(
+            directory,
+            store_id,
+            context,
+            config.initial_height,
+            None,
+        )?;
+        Self::initialize_with_history(genesis, trust, config, Some(history))
+    }
+    fn retained_store_identity(genesis: &Genesis, config: Config) -> Id {
+        digest(
+            b"CEC/DPoS/A1/staking-block-store/v1",
+            &[
+                &genesis.artifact_identity(),
+                &genesis.partition().state_digest(),
+                &codec::config_bytes(config),
+            ],
+        )
+    }
+    pub fn retained_page_context(genesis: &Genesis, config: Config) -> crate::page_store::Context {
+        crate::page_store::Context {
+            network: genesis.allocations().bootstrap().network,
+            config: digest(
+                b"CEC/DPoS/A1/staking-page-config/v1",
+                &[&codec::config_bytes(config)],
+            ),
+            genesis: genesis.artifact_identity(),
+            profile: config.local_profile,
+        }
+    }
+    /// Root commitment and page generation identify selected public DATA, not
+    /// canonical authority, a financial allocation or a private signing floor.
+    pub fn retained_history_root(&self) -> Option<Id> {
+        self.retained_blocks
+            .as_ref()
+            .map(|history| history.root_identity())
+    }
+    pub fn retained_history_generation(&self) -> Option<u64> {
+        self.retained_blocks
+            .as_ref()
+            .map(|_| self.retained_selected_generation)
+    }
+    fn history_record(&self, height: u64) -> Result<Option<scheduler::BlockRecord>> {
+        if let Some(row) = self.blocks.get(&height) {
+            return Ok(Some(row.clone()));
+        }
+        match &self.retained_blocks {
+            Some(history) => history.get(height),
+            None => Ok(None),
+        }
+    }
+    fn history_records(&self, from: u64, through: u64) -> retained_blocks::HistoryRecords<'_> {
+        retained_blocks::HistoryRecords::new(
+            self.retained_blocks.as_ref(),
+            &self.blocks,
+            from,
+            through,
+        )
+    }
+    fn history_count(&self) -> Result<u64> {
+        let archived = self
+            .retained_blocks
+            .as_ref()
+            .map_or(0, |history| history.count());
+        let archived_end = self
+            .config
+            .initial_height
+            .checked_add(archived)
+            .ok_or(Reject::Bounds)?;
+        let extra = if self.retained_blocks.is_some() {
+            self.blocks.range(archived_end..).count()
+        } else {
+            self.blocks.len()
+        };
+        archived
+            .checked_add(u64::try_from(extra).map_err(|_| Reject::Bounds)?)
+            .ok_or(Reject::Bounds)
+    }
+    pub fn set_retained_publication_budget(
+        &self,
+        budget: Option<crate::page_store::PublicationBudget>,
+    ) -> Result<()> {
+        self.retained_blocks
+            .as_ref()
+            .ok_or(Reject::Context)?
+            .set_publication_budget(budget.clone())?;
+        self.retained_authority
+            .as_ref()
+            .ok_or(Reject::Context)?
+            .set_publication_budget(budget.clone())?;
+        self.monetary
+            .as_ref()
+            .ok_or(Reject::Context)?
+            .set_retained_publication_budget(budget)
+    }
+    pub fn retained_directory(&self) -> Option<&std::path::Path> {
+        self.retained_blocks
+            .as_ref()
+            .map(|history| history.directory())
+    }
+    pub fn retained_interval_resources(&self) -> Result<RetainedIntervalResources> {
+        let (plan, _) =
+            self.retained_monetary_quote(self.monetary.as_ref().ok_or(Reject::State)?)?;
+        Ok(RetainedIntervalResources {
+            committed_cut: plan.committed_cut,
+            selected_end: plan.selected_end,
+            page_new_bytes: plan.provisioned.new_bytes,
+            page_peak_bytes: plan
+                .provisioned
+                .new_bytes
+                .checked_mul(2)
+                .ok_or(Reject::Bounds)?,
+            page_new_objects: plan.provisioned.writes,
+        })
+    }
+    pub fn retained_page_generation(&self) -> Option<u64> {
+        self.retained_blocks
+            .as_ref()
+            .map(|history| history.generation())
+    }
+    pub fn retained_selection(&self) -> Option<&crate::retained_lifetime::SelectedSegment> {
+        self.retained_selected_segment.as_ref()
+    }
+    pub fn retained_selected_end(&self) -> Option<u64> {
+        self.config
+            .retained_history()
+            .then_some(self.retained_selected_end)
+    }
+    /// Called only by canonical native evaluation after the owning Ledger has
+    /// checked the exact prestate/native-input/context binding. This additional
+    /// state boundary checks the selected predecessor and original public rows.
+    pub(crate) fn select_retained_segment(
+        &mut self,
+        selected: crate::retained_lifetime::SelectedSegment,
+    ) -> Result<()> {
+        let transition = &selected.transition;
+        if !self.config.retained_history()
+            || self.in_progress.is_none()
+            || transition.body().is_err()
+            || transition.selection_height().map_err(|_| Reject::Bounds)? != self.height
+            || transition.predecessor_end != self.retained_selected_end
+            || transition.generation
+                != self
+                    .retained_selected_generation
+                    .checked_add(1)
+                    .ok_or(Reject::Bounds)?
+            || transition.predecessor
+                != self
+                    .retained_selected_segment
+                    .as_ref()
+                    .map(|prior| prior.transition.identity().map_err(|_| Reject::Encoding))
+                    .transpose()?
+                    .unwrap_or([0; 32])
+            || transition.context.network != self.genesis.allocations().bootstrap().network
+            || transition.context.profile != self.genesis.context().proof
+            || transition.genesis != self.genesis.context().genesis
+            || self.retained_history_root() != Some(transition.history_root)
+            || self
+                .history_record(transition.cut_height)?
+                .is_none_or(|row| row.block != transition.cut_block)
+            || self
+                .history_record(self.height)?
+                .is_none_or(|row| row.block != selected.selecting_block)
+        {
+            return Err(Reject::Authorization);
+        }
+        let previous = self.clone();
+        self.retained_selected_end = transition.successor_end().map_err(|_| Reject::Bounds)?;
+        self.retained_selected_generation = transition.generation;
+        self.retained_selected_segment = Some(selected);
+        self.validate()?;
+        self.inherit_checked_reward_history(&previous)?;
+        Ok(())
+    }
+    fn initialize_with_history(
+        genesis: &Genesis,
+        trust: &Trust,
+        config: Config,
+        retained_blocks: Option<retained_blocks::RetainedBlockHistory>,
+    ) -> Result<Self> {
         config.validate()?;
         let authenticated =
             Genesis::authenticate(genesis.bytes(), trust).map_err(|_| Reject::Context)?;
@@ -570,6 +802,19 @@ impl State {
         }
         let mut history = BTreeMap::new();
         history.insert(config.initial_height, current.clone());
+        let retained_authority = if let Some(retained) = &retained_blocks {
+            let mut authority = retained_authority::RetainedAuthorityHistory::open(
+                &retained.directory().join("authority"),
+                Self::retained_store_identity(genesis, config),
+                Self::retained_page_context(genesis, config),
+                config.initial_height,
+                None,
+            )?;
+            authority.put(config.initial_height, &current)?;
+            Some(authority)
+        } else {
+            None
+        };
         let mut state = Self {
             genesis: genesis.clone(),
             config,
@@ -601,6 +846,17 @@ impl State {
             seconds: 0,
             nanos: 0,
             blocks: BTreeMap::new(),
+            retained_blocks,
+            retained_authority,
+            retained_selected_end: if config.retained_history() {
+                cec_core::pndr_dpos_b10_a1_binding::SEGMENT_BLOCKS
+            } else {
+                0
+            },
+            retained_selected_generation: 0,
+            retained_funded_subsidy: 0,
+            retained_funded_fees: 0,
+            retained_selected_segment: None,
             current,
             schedules: BTreeMap::new(),
             history,
@@ -649,6 +905,9 @@ impl State {
             )
     }
     pub fn max_native_height(&self) -> u64 {
+        if self.config.retained_history() {
+            return self.retained_selected_end;
+        }
         if self.config.bounded_lifetime() {
             return if self.lifetime_selection.is_some() {
                 cec_core::pndr_dpos_b10_p7_binding::MAX_NATIVE_HEIGHT
@@ -748,6 +1007,11 @@ impl State {
     /// intentionally not an input. This reserves the worst current completion
     /// branch (all retained requests), including a snapshot/handover record.
     pub fn mandatory_fee_resources(&self) -> Result<cec_nam::fees::ResourceUsage> {
+        let history_rows = if self.config.retained_history() {
+            self.blocks.len()
+        } else {
+            usize::try_from(self.history_count()?).map_err(|_| Reject::Bounds)?
+        };
         let records = self
             .pools
             .len()
@@ -756,7 +1020,7 @@ impl State {
             .and_then(|n| n.checked_add(self.commitments.len()))
             .and_then(|n| n.checked_add(self.spent.len()))
             .and_then(|n| n.checked_add(self.consumed.len()))
-            .and_then(|n| n.checked_add(self.blocks.len()))
+            .and_then(|n| n.checked_add(history_rows))
             .and_then(|n| n.checked_add(self.controls.len()))
             .and_then(|n| n.checked_add(self.admission_permissions.len()))
             .and_then(|n| n.checked_add(self.schedules.len()))
@@ -778,6 +1042,18 @@ impl State {
         let requests =
             u64::try_from(self.requests.len() + self.entries.len()).map_err(|_| Reject::Bounds)?;
         let records = u64::try_from(records).map_err(|_| Reject::Bounds)?;
+        let monetary_work = if self.config.retained_history() {
+            let allocation = retained_work::Limits::selected().candidate;
+            // Reserve the one consumable candidate allocation. Its mutations
+            // debit this shared logical envelope independently of cache hits;
+            // no total-history row count or fee/subsidy lifetime is inferred.
+            allocation
+                .reads
+                .checked_add(allocation.writes)
+                .ok_or(Reject::Bounds)?
+        } else {
+            0
+        };
         Ok(cec_nam::fees::ResourceUsage {
             auth_signatures: self.controls.values().try_fold(0u64, |n, r| {
                 n.checked_add(r.request()?.authorization_signatures())
@@ -798,6 +1074,7 @@ impl State {
                 .and_then(|n| n.checked_add(4 * pools))
                 .and_then(|n| n.checked_add(4 * requests))
                 .and_then(|n| n.checked_add(12))
+                .and_then(|n| n.checked_add(monetary_work))
                 .ok_or(Reject::Bounds)?,
             ..Default::default()
         })
@@ -1104,6 +1381,7 @@ impl State {
         self.config.validate()?;
         self.validate_admission_permissions()?;
         self.validate_lifetime_selection()?;
+        self.validate_retained_selection()?;
         self.validate_live_registry()?;
         self.validate_completion_counters()?;
         if self.in_progress.is_none() && !self.halted_no_eligible {
@@ -1119,7 +1397,7 @@ impl State {
         if self.commitments.len() + self.reserved_slots as usize + self.reserve_record_slots()
             > MAX_CLAIMS
             || self.requests.len() + self.entries.len() > MAX_CLAIMS
-            || self.blocks.len() > self.max_native_height() as usize
+            || self.history_count()? > self.max_native_height()
             || self.evidence.len() > MAX_CLAIMS
         {
             return Err(Reject::State);

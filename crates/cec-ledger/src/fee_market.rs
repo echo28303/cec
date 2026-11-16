@@ -363,14 +363,13 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             .height
             .checked_add(1)
             .ok_or(LedgerError::Arithmetic)?;
-        let baseline = crate::cec_roster(self.descriptor, state.as_ref(), height)?;
+        let baseline = crate::cec_roster(self.descriptor, state, height)?;
         let roster = match Certificate::authority_tag_from_bytes(raw)? {
             Some(tag) => {
                 if !self.descriptor.dpos_enabled() || tag.effective_height > height {
                     return Err(cec_core::Error::InvalidCertificate.into());
                 }
-                let roster =
-                    crate::cec_roster(self.descriptor, state.as_ref(), tag.effective_height)?;
+                let roster = crate::cec_roster(self.descriptor, state, tag.effective_height)?;
                 if roster.authority_tag() != Some(tag) {
                     return Err(cec_core::Error::InvalidCertificate.into());
                 }
@@ -511,7 +510,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             .state_queries
             .checked_add(4 * n as u64)
             .ok_or(LedgerError::Arithmetic)?;
-        let usage = checkpoint_resources(self.view.staking().as_ref())?
+        let usage = checkpoint_resources(self.view.staking())?
             .checked_add(usage)
             .map_err(LedgerError::Nam)?;
         self.descriptor
@@ -606,7 +605,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         let mut outer = Vec::new();
         cec_core::wire::put_bytes(&mut outer, raw)?;
         let usage = self.entry_resources(&outer, &checked)?;
-        let resources = checkpoint_resources(self.view.staking().as_ref())?
+        let resources = checkpoint_resources(self.view.staking())?
             .checked_add(usage)
             .map_err(LedgerError::Nam)?;
         self.descriptor
@@ -698,6 +697,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         }
         Ok(CheckedEntry {
             lifetime: None,
+            retained: None,
             admission: None,
             admission_target: None,
             admin: None,

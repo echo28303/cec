@@ -26,7 +26,7 @@ impl State {
             || height != self.height
             || height < b10::INITIAL_HEIGHT
             || height > self.max_native_height()
-            || !self.blocks.contains_key(&height)
+            || !self.history_record(height)?.is_some()
         {
             return Err(Reject::Authorization);
         }
@@ -40,23 +40,32 @@ impl State {
         if self.admission_permissions.len() >= self.config.admission_marker_limit() {
             return Err(Reject::Bounds);
         }
+        let previous = self.config.retained_history().then(|| self.clone());
         self.admission_permissions.insert(candidate, height);
+        if let Some(previous) = previous {
+            self.validate()?;
+            self.inherit_checked_reward_history(&previous)?;
+        }
         Ok(())
     }
 
-    /// Bounded map validation adds no historical replay or data traversal. The
-    /// existing native/durable audits authenticate the retained block records.
+    /// Check retained original permissions against their exact history rows.
+    /// The A1 reader authenticates bounded point reads; this does not remove
+    /// the owning native/durable history audit or bound the complete caller.
     pub(super) fn validate_admission_permissions(&self) -> Result<()> {
         if (!self.config.admission_deadlines() && !self.admission_permissions.is_empty())
             || self.admission_permissions.len() > self.config.admission_marker_limit()
-            || self.admission_permissions.values().any(|height| {
-                *height < b10::INITIAL_HEIGHT
-                    || *height > self.max_native_height()
-                    || *height > self.height
-                    || !self.blocks.contains_key(height)
-            })
         {
             return Err(Reject::State);
+        }
+        for height in self.admission_permissions.values() {
+            if *height < b10::INITIAL_HEIGHT
+                || *height > self.max_native_height()
+                || *height > self.height
+                || self.history_record(*height)?.is_none()
+            {
+                return Err(Reject::State);
+            }
         }
         Ok(())
     }

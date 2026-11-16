@@ -119,6 +119,10 @@ fn local_api_endpoint(
         || if manifest["schema_version"] == "cec-dpos-i5-local-network-authorization-v1" {
             nodes.len() != 1
         } else if manifest["schema_version"]
+            == cec_core::pndr_dpos_b10_a1_binding::AUTHORIZATION_SCHEMA
+        {
+            nodes.is_empty() || nodes.len() > cec_core::pndr_dpos_b10_p6_binding::MEMBERS
+        } else if manifest["schema_version"]
             == cec_core::pndr_dpos_b10_p7_binding::AUTHORIZATION_SCHEMA
         {
             nodes.is_empty() || nodes.len() > cec_core::pndr_dpos_b10_p7_binding::MEMBERS
@@ -220,7 +224,18 @@ impl CheckedLocalSelection {
             .local_pndr_authorization()
             .ok_or(Error::Configuration)?;
         let descriptor = genesis.ledger().descriptor();
-        let expected_schema = if descriptor.dpos_b10_lifetime_local() {
+        let expected_schema = if descriptor.dpos_b10_retained_local() {
+            if !descriptor.network_admission_allowed()
+                || permit.b10_owner().is_none()
+                || permit.retained_execution_limit()
+                    != Some(cec_core::pndr_dpos_b10_a1_binding::PRIMARY_MAX_HEIGHT)
+                || permit.manifest()["run_root"].as_str()
+                    != Some(cec_core::pndr_dpos_b10_a1_binding::RUN_ROOT)
+            {
+                return Err(Error::Configuration);
+            }
+            cec_core::pndr_dpos_b10_a1_binding::AUTHORIZATION_SCHEMA
+        } else if descriptor.dpos_b10_lifetime_local() {
             if !descriptor.network_admission_allowed() || permit.b10_owner().is_none() {
                 return Err(Error::Configuration);
             }
@@ -813,7 +828,18 @@ fn check_selected_runtime_workers_with_custody(
             .local_pndr_authorization()
             .filter(|_| descriptor.network_admission_allowed())
             .ok_or(Error::Configuration)?;
-        let expected_schema = if descriptor.dpos_b10_lifetime_local() {
+        let expected_schema = if descriptor.dpos_b10_retained_local() {
+            if !descriptor.network_admission_allowed()
+                || permit.b10_owner().is_none()
+                || permit.retained_execution_limit()
+                    != Some(cec_core::pndr_dpos_b10_a1_binding::PRIMARY_MAX_HEIGHT)
+                || permit.manifest()["run_root"].as_str()
+                    != Some(cec_core::pndr_dpos_b10_a1_binding::RUN_ROOT)
+            {
+                return Err(Error::Configuration);
+            }
+            cec_core::pndr_dpos_b10_a1_binding::AUTHORIZATION_SCHEMA
+        } else if descriptor.dpos_b10_lifetime_local() {
             cec_core::pndr_dpos_b10_p7_binding::AUTHORIZATION_SCHEMA
         } else {
             cec_core::pndr_dpos_b10_p6_binding::AUTHORIZATION_SCHEMA
@@ -2594,6 +2620,21 @@ impl OwnerRuntimeHandle {
                 let manifest: serde_json::Value =
                     serde_json::from_slice(&raw).map_err(|_| Error::Configuration)?;
                 if manifest["schema_version"]
+                    == cec_core::pndr_dpos_b10_a1_binding::AUTHORIZATION_SCHEMA
+                {
+                    ApplicationGenesis::load_b10_retained_local_with_cancel(
+                        &helper.path,
+                        &config.engine_genesis.path,
+                        engine_sha,
+                        expected_context.config,
+                        profile.artifacts(),
+                        profile.trust(),
+                        &raw,
+                        Path::new(cec_core::pndr_dpos_b10_a1_binding::RUN_ROOT),
+                        Arc::new(AtomicBool::new(false)),
+                        deadline,
+                    )
+                } else if manifest["schema_version"]
                     == cec_core::pndr_dpos_b10_p7_binding::AUTHORIZATION_SCHEMA
                 {
                     ApplicationGenesis::load_b10_lifetime_local_with_cancel(

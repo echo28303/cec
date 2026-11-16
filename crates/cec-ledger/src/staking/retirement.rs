@@ -170,7 +170,7 @@ impl State {
         if context.network != self.genesis.allocations().bootstrap().network
             || context.genesis != self.genesis.artifact_identity()
             || context.profile != self.genesis.context().proof
-            || !self.blocks.contains_key(&r.accepted_height)
+            || !self.history_record(r.accepted_height)?.is_some()
         {
             return Err(Reject::Context);
         }

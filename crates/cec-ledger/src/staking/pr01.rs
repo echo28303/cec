@@ -69,7 +69,7 @@ fn exit_preview(
         if matches!(request.mode, RequestMode::Move(_)) {
             continue;
         }
-        let context = state.blocks.get(&height).ok_or(Reject::Context)?;
+        let context = state.history_record(height)?.ok_or(Reject::Context)?;
         let quote = Pool::new(
             preview.pool_assets(request.pending.pool, None)?,
             preview.pool_economic_shares(request.pending.pool)?,
@@ -106,7 +106,7 @@ pub(super) fn candidate(
     // materialize, the same authority projection needs neither a timestamp
     // nor a block identity. All finalized candidates and other profiles still
     // require their retained block context.
-    if !state.blocks.contains_key(&height)
+    if !state.history_record(height)?.is_some()
         && !(state.config.operational_native()
             && state.in_progress.is_some()
             && state.height == height
@@ -135,7 +135,7 @@ pub(super) fn candidate(
         let RequestMode::Move(movement) = &request.mode else {
             continue;
         };
-        let context = state.blocks.get(&height).ok_or(Reject::Context)?;
+        let context = state.history_record(height)?.ok_or(Reject::Context)?;
         if request.pending.class != Class::MoveReserved
             || request.pending.role != Role::Delegation
             || request.pending.reservation != *id

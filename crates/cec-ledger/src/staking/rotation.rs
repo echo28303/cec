@@ -205,7 +205,7 @@ impl State {
                 .schedules
                 .get(&e)
                 .is_some_and(|s| s.emitted_height == h && s.powers.iter().any(successor));
-        let effective = self.blocks.contains_key(&e)
+        let effective = self.history_record(e)?.is_some()
             && self
                 .history
                 .get(&e)
@@ -231,7 +231,7 @@ impl State {
         if c.network != self.genesis.allocations().bootstrap().network
             || c.genesis != self.genesis.artifact_identity()
             || c.profile != self.genesis.context().proof
-            || !self.blocks.contains_key(&r.accepted_height)
+            || !self.history_record(r.accepted_height)?.is_some()
             || self.used_consensus_keys().len() != 5
         {
             return Err(Reject::Context);
@@ -247,7 +247,7 @@ impl State {
                 .schedules
                 .get(&e)
                 .is_some_and(|s| s.emitted_height == h && s.powers.iter().any(successor));
-        let effective = self.blocks.contains_key(&e)
+        let effective = self.history_record(e)?.is_some()
             && self
                 .history
                 .get(&e)

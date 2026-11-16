@@ -341,6 +341,33 @@ fn options() -> Options {
 }
 
 impl Store {
+    /// Compare complete derived images in canonical column/key order without
+    /// materializing either lifetime database in memory.
+    pub(crate) fn compare_streamed(&self, expected: &Self) -> Result<(), StoreError> {
+        for family in COLUMN_FAMILIES {
+            let actual_cf = self.db.cf_handle(family).ok_or(StoreError::Layout)?;
+            let expected_cf = expected.db.cf_handle(family).ok_or(StoreError::Layout)?;
+            let mut actual = self
+                .db
+                .iterator_cf(&actual_cf, rocksdb::IteratorMode::Start);
+            let mut wanted = expected
+                .db
+                .iterator_cf(&expected_cf, rocksdb::IteratorMode::Start);
+            loop {
+                match (actual.next(), wanted.next()) {
+                    (None, None) => break,
+                    (Some(a), Some(b)) => {
+                        if a? != b? {
+                            return Err(StoreError::HistoryUnavailable);
+                        }
+                    }
+                    _ => return Err(StoreError::HistoryUnavailable),
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn backlog_error(error: StoreError) -> PaymentBacklogUnavailable {
         match error {
             StoreError::Storage(_) => PaymentBacklogUnavailable::StorageFailure,
@@ -723,6 +750,50 @@ mod lifetime_storage_feasibility_tests;
 #[cfg(test)]
 mod foundation_tests {
     use super::*;
+    #[test]
+    fn retained_streamed_database_comparison_checks_late_rows_and_extra_keys() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.local/dpos-b10-p7-a1/store-component")
+            .join(format!(
+                "{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut actual = Store::create(&root.join("actual")).unwrap();
+        let mut expected = Store::create(&root.join("expected")).unwrap();
+        let rows = [
+            ("meta", b"first".as_slice(), b"selected".as_slice()),
+            ("evidence", b"last".as_slice(), b"retained".as_slice()),
+        ];
+        actual.write(&rows).unwrap();
+        expected.write(&rows).unwrap();
+        actual.compare_streamed(&expected).unwrap();
+        expected
+            .write(&[("evidence", b"last", b"changed")])
+            .unwrap();
+        assert!(matches!(
+            actual.compare_streamed(&expected),
+            Err(StoreError::HistoryUnavailable)
+        ));
+        expected.write(&rows).unwrap();
+        actual.compare_streamed(&expected).unwrap();
+        actual
+            .write(&[("evidence", b"zz-extra", b"unaccounted")])
+            .unwrap();
+        assert!(matches!(
+            actual.compare_streamed(&expected),
+            Err(StoreError::HistoryUnavailable)
+        ));
+        assert!(matches!(
+            expected.compare_streamed(&actual),
+            Err(StoreError::HistoryUnavailable)
+        ));
+        // Disposable DATA only, no signer/custody. Retain the probe for inspection.
+    }
     #[test]
     fn real_database_sync_batch_lock_and_reopen() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/storage-probes");

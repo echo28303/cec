@@ -147,7 +147,7 @@ impl State {
                 .schedules
                 .get(&e)
                 .is_some_and(|s| s.emitted_height == r.accepted_height && excludes(&s.powers));
-        let effective = emitted && self.blocks.contains_key(&e) && history;
+        let effective = emitted && self.history_record(e)?.is_some() && history;
         Ok((emitted, effective))
     }
     pub(super) fn observe_remove_after_rotation(&mut self) -> Result<()> {
@@ -189,7 +189,7 @@ impl State {
         if c.network != self.genesis.allocations().bootstrap().network
             || c.genesis != self.genesis.artifact_identity()
             || c.profile != self.genesis.context().proof
-            || !self.blocks.contains_key(&r.accepted_height)
+            || !self.history_record(r.accepted_height)?.is_some()
         {
             return Err(Reject::Context);
         }

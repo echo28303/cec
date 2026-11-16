@@ -201,3 +201,10 @@ speculative lifetime claim with concrete counterexamples and exact unresolved
 relations. The bounded feasibility work is finished; **P7 remains PARTIAL** and
 the successor remains NO-GO at the stated gates. A new primary, changed economic
 rule, public trust relaxation, D04/D07 decision or activation is not selected.
+
+## 2026-11-15 UTC — G1 reward subconstruction
+
+The separately authorized [reward-history construction and discriminator](dpos-b10-successor-reward-sufficiency.md)
+rejects a concrete bounded-pin candidate with equal encoded Q and different
+production entitlement acceptance. This finishes that negative construction
+study; it does not close whole Gate 1 or either other gate. P7 remains PARTIAL.

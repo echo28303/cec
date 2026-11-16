@@ -1,5 +1,127 @@
 use super::*;
 
+#[test]
+fn a2_checked_capture_preview_preserves_assets_without_a_finalized_result() {
+    // A genuine owner proof enters the same checked operation path used by the
+    // ordered proposal and finalized evaluator. Headers remain COMPONENT DATA.
+    let fixture = build_fixture_count(100_000, true, 4);
+    let config = Config {
+        local_profile: cec_core::pndr_dpos_b10_a1_binding::profile(),
+        trust_seconds: TRUST_SECONDS,
+        evidence_seconds: EVIDENCE_SECONDS,
+        unbonding_seconds: UNBONDING_SECONDS,
+        ..fixture.state.config
+    };
+    let directory = std::env::temp_dir().join(format!(
+        "cec-a2-checked-capture-preview-{}",
+        std::process::id()
+    ));
+    assert!(!directory.exists());
+    let context = State::retained_page_context(&fixture.state.genesis, config);
+    let mut state = State::initialize_retained(
+        &fixture.state.genesis,
+        &fixture.trust,
+        config,
+        &directory,
+        context,
+    )
+    .unwrap();
+    block(&mut state, 1, 4_000_000);
+    block(&mut state, 2, 4_000_000);
+    let pool = state
+        .pool_ids()
+        .into_iter()
+        .find(|pool| state.commission_rate(*pool).unwrap() == 100_000)
+        .unwrap();
+    let before = state.diagnostics_for(pool).unwrap();
+    assert!(before.commission_reserve > Units::ZERO);
+    let witness = capture_witness(&state, pool);
+    let artifacts = Artifacts::derive().unwrap();
+    let checked = artifacts
+        .verify(&artifacts.prove(&witness).unwrap())
+        .unwrap();
+    let source = witness.statement.entitlement;
+
+    let mut preview = state.clone();
+    preview.begin_commission_proposal(3).unwrap();
+    preview.apply_checked_at_operation(&checked, 0).unwrap();
+    assert!(preview.history_record(3).unwrap().is_none());
+    assert!(preview.reserve_results(pool).unwrap().is_empty());
+    assert!(preview.reserve_result(pool, source).is_err());
+    assert_eq!(
+        preview.transient_reserve_captures[&source],
+        (pool, 0, before.commission_reserve)
+    );
+    let projected = preview.diagnostics_for(pool).unwrap();
+    assert_eq!(projected.backing, before.backing);
+    assert_eq!(projected.operator_units, before.operator_units);
+    assert_eq!(projected.commission_reserve, Units::ZERO);
+    assert_eq!(
+        projected.held_reserve,
+        before
+            .held_reserve
+            .checked_add(before.commission_reserve)
+            .unwrap()
+    );
+    let branch = &preview.monetary.as_ref().unwrap().branches[&source];
+    assert_eq!(branch.kind, monetary::BranchKind::Reserve);
+    assert_eq!(branch.assets, before.commission_reserve);
+    assert_eq!(branch.economic_shares, Units::ZERO);
+    preview.validate().unwrap();
+    assert!(preview.encode().is_err());
+    let unchanged = preview.clone();
+    assert!(preview.apply_checked_at_operation(&checked, 1).is_err());
+    assert!(preview == unchanged);
+
+    // Finalization starts from the original committed state, never the preview.
+    state
+        .begin_finalized(3, 36, 123, [83; 32], [99; 32], &[])
+        .unwrap();
+    state.apply_checked_at_operation(&checked, 0).unwrap();
+    let result = state.reserve_result(pool, source).unwrap().clone();
+    assert_eq!(result.amount, before.commission_reserve);
+    assert_eq!(result.applied_height, 3);
+    assert_eq!((result.applied_seconds, result.applied_nanos), (36, 123));
+    assert_eq!(result.block, [83; 32]);
+    assert_eq!(result.origin, state.reserve_origin(pool, 0, 2).unwrap());
+    assert!(state.transient_reserve_captures.is_empty());
+    assert!(
+        !state
+            .monetary
+            .as_ref()
+            .unwrap()
+            .branches
+            .contains_key(&source)
+    );
+    assert_eq!(
+        state.monetary.as_ref().unwrap().branches[&result.identity].assets,
+        result.amount
+    );
+    state.finish_finalized(4_000_000, 0).unwrap();
+    assert_eq!(
+        state.diagnostics_for(pool).unwrap().held_reserve,
+        result.amount
+    );
+    let raw = state.encode().unwrap();
+    let reopened = State::decode_retained(
+        &state.genesis,
+        &fixture.trust,
+        config,
+        &raw,
+        &directory,
+        context,
+    )
+    .unwrap();
+    assert!(reopened == state);
+    assert_eq!(reopened.reserve_result(pool, source).unwrap(), &result);
+    assert!(reopened.reserve_realization_metadata(source).is_err());
+    drop(reopened);
+    drop(unchanged);
+    drop(preview);
+    drop(state);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 pub(super) fn reserve_fixture() -> (State, Trust) {
     let f = build_fixture_count(100_000, true, 4);
     let mut config = f.state.config;
@@ -416,4 +538,188 @@ fn s06_p7_captured_asset_request_time_clearance_and_last_share_isolation() {
     assert!(s.historical_closure_metadata(&result.metadata, 7).unwrap() == resolved);
     assert!(s.historical_redeemed_metadata(&resolved, 7).unwrap() == (carry, atoms));
     assert!(codec::capacity_bytes(32, 32, 32, EPOCH).unwrap() <= MAX_STATE_BYTES);
+}
+
+#[test]
+fn a2_retained_reserve_origin_keeps_prior_generation_and_refuses_changed_sources() {
+    // Genuine authenticated existing genesis; block/claim application is COMPONENT
+    // DATA through the exact State/economic reducers, not native or owner proofs.
+    let fixture = build_fixture_count(100_000, true, 4);
+    let config = Config {
+        local_profile: cec_core::pndr_dpos_b10_a1_binding::profile(),
+        trust_seconds: TRUST_SECONDS,
+        evidence_seconds: EVIDENCE_SECONDS,
+        unbonding_seconds: UNBONDING_SECONDS,
+        ..fixture.state.config
+    };
+    let directory =
+        std::env::temp_dir().join(format!("cec-a2-reserve-generations-{}", std::process::id()));
+    assert!(!directory.exists());
+    let context = State::retained_page_context(&fixture.state.genesis, config);
+    let mut state = State::initialize_retained(
+        &fixture.state.genesis,
+        &fixture.trust,
+        config,
+        &directory,
+        context,
+    )
+    .unwrap();
+    let pool = state
+        .pool_ids()
+        .into_iter()
+        .find(|p| state.commission_rate(*p).unwrap() == 100_000)
+        .unwrap();
+    let mut first = None;
+    let mut second = None;
+    for height in 1..=24 {
+        let selection = if height == 19 {
+            Some(crate::retained_lifetime::Transition {
+                context: crate::Context {
+                    network: context.network,
+                    config: context.config,
+                    profile: state.genesis.context().proof,
+                },
+                genesis: state.genesis.context().genesis,
+                engine_genesis: [71; 32],
+                generation: 1,
+                predecessor: [0; 32],
+                predecessor_end: 20,
+                cut_height: 18,
+                cut_state: [72; 32],
+                cut_block: state.history_record(18).unwrap().unwrap().block,
+                history_root: state.retained_history_root().unwrap(),
+                native_input: [73; 32],
+            })
+        } else {
+            None
+        };
+        state
+            .begin_finalized(height, height * 12, 0, [height as u8; 32], [99; 32], &[])
+            .unwrap();
+        if let Some(transition) = selection {
+            state
+                .select_retained_segment(crate::retained_lifetime::SelectedSegment {
+                    transition,
+                    selecting_block: [height as u8; 32],
+                })
+                .unwrap();
+        }
+        if height == 3 || height == 23 {
+            let witness = capture_witness(&state, pool);
+            let before = state.clone();
+            let amount = state.diagnostics_for(pool).unwrap().commission_reserve;
+            assert!(amount > Units::ZERO);
+            state.check(&witness.statement).unwrap();
+            let (freed, added) = state.reserve_freed_added(&witness.statement).unwrap();
+            state.reserved_slots = state.reserved_slots - freed + added;
+            state.apply_reserve_statement(&witness.statement).unwrap();
+            let result = state
+                .reserve_result(pool, witness.statement.entitlement)
+                .unwrap()
+                .clone();
+            state
+                .update_economic(|current, book| current.economic_capture(book, &result))
+                .unwrap();
+            assert_eq!(result.amount, amount);
+            assert!(state.check(&witness.statement).is_err());
+            if height == 3 {
+                first = Some(result);
+            } else {
+                assert_eq!(result.predecessor, 1);
+                assert_eq!(result.origin, before.reserve_origin(pool, 1, 22).unwrap());
+                assert_ne!(result.origin, before.reserve_origin(pool, 0, 22).unwrap());
+                let unchanged = before.clone();
+                assert_eq!(before.check(&witness.statement), Ok(()));
+                let mut stale = witness.statement.clone();
+                stale.reserve_selection.as_mut().unwrap().predecessor = 0;
+                stale.entitlement = stale.reserve_selection.unwrap().source(before.binding());
+                assert_eq!(before.check(&stale), Err(Reject::Conflict));
+                let mut wrong_source = witness.statement.clone();
+                wrong_source.entitlement[0] ^= 1;
+                assert_eq!(before.check(&wrong_source), Err(Reject::Encoding));
+                let mut wrong_owner = witness.statement.clone();
+                wrong_owner.genesis_owner = scalar(99);
+                assert_eq!(before.check(&wrong_owner), Err(Reject::Authorization));
+                assert!(before == unchanged);
+                let premature = Witness::reserve_realization(
+                    state.binding(),
+                    state.checkpoint(),
+                    result.identity,
+                    scalar(77).field(),
+                    result.metadata().unwrap(),
+                    state.genesis.context().identity(),
+                    state.genesis.root(),
+                )
+                .unwrap();
+                let unchanged = state.clone();
+                assert_eq!(
+                    state.check(&premature.statement),
+                    Err(Reject::Authorization)
+                );
+                assert!(state == unchanged);
+                second = Some(result);
+            }
+        }
+        if height == 5 {
+            let source = first.as_ref().unwrap();
+            let witness = Witness::reserve_realization(
+                state.binding(),
+                state.checkpoint(),
+                source.identity,
+                scalar(77).field(),
+                source.metadata().unwrap(),
+                state.genesis.context().identity(),
+                state.genesis.root(),
+            )
+            .unwrap();
+            apply_component(&mut state, &witness);
+            assert!(state.reserve_realization_metadata(source.identity).is_err());
+        }
+        state.finish_finalized(4_000_000, 0).unwrap();
+    }
+    let first = first.unwrap();
+    let second = second.unwrap();
+    state.audit_reserve_history(pool).unwrap();
+    assert_eq!(state.reserve_selection(pool).unwrap().predecessor, 2);
+    let raw = state.encode().unwrap();
+    let reopen = |path: &std::path::Path, ctx| {
+        State::decode_retained(&state.genesis, &fixture.trust, config, &raw, path, ctx)
+    };
+    let reopened = reopen(&directory, context).unwrap();
+    assert!(reopened == state);
+    let mut missing_prior = state.clone();
+    missing_prior
+        .account_mut(pool)
+        .unwrap()
+        .commission
+        .reserve_results
+        .remove(&first.source);
+    assert!(missing_prior.audit_reserve_history(pool).is_err());
+    assert_ne!(
+        missing_prior.reserve_origin(pool, 1, 22).unwrap(),
+        second.origin
+    );
+    let mut tampered = state.clone();
+    tampered
+        .account_mut(pool)
+        .unwrap()
+        .commission
+        .reserve_results
+        .get_mut(&second.source)
+        .unwrap()
+        .origin[0] ^= 1;
+    assert!(tampered.audit_reserve_history(pool).is_err());
+    let mut crossed = context;
+    crossed.genesis[0] ^= 1;
+    assert!(reopen(&directory, crossed).is_err());
+    // A fresh decoder must own the original retained public objects. Empty
+    // replacement storage cannot authenticate the saved generation/root.
+    let absent = directory.with_extension("missing");
+    assert!(reopen(&absent, context).is_err());
+    drop(reopened);
+    drop(state);
+    std::fs::remove_dir_all(directory).unwrap();
+    if absent.exists() {
+        std::fs::remove_dir_all(absent).unwrap();
+    }
 }

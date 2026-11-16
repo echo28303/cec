@@ -1557,3 +1557,145 @@ Full B10 remains incomplete: **1 backend + 4 testnet outcomes remain**. Required
 caller/X01/provider joins, D07, D04 and final public D05 remain visible and OPEN.
 B09 stays at approved observation-only Choice1. Stop before P8, T01–T04, release,
 main synchronization or activation; no wider acceptance or waiver is inferred.
+
+### 2026-11-15 UTC — B10-P7-R1 lifetime decision proposed, not adopted
+
+The [R1 lifetime decision proposal](dpos-b10-lifetime-decision.md) recommends
+exact-history/provisioned growth for a future initial synthetic-testnet decision,
+with one unselected prospective bounded-representation alternative. It traces the
+existing acceptance versus compact-construction assumptions, growing retention
+and query work, current codec/journal/handover limits, resource-conditioned
+progress, exact UNAPPROVED amendment wording and one gated implementation work
+order. This is architecture review only; no policy table or owner decision is
+changed. Original P7, feasibility and G1 findings/coverage remain untouched.
+
+**R1 REVIEW_READY — proposal only. P7 PARTIAL; successor implementation/run NO-GO;
+1 backend + 4 testnet outcomes remain.** Independent genesis validity and private
+signing continuity remain required. D04, final public D05 and D07 remain OPEN;
+B09 remains accepted Choice 1 observation-only. No implementation, run, prefix
+pruning, main merge, qualification, release or activation follows automatically.
+
+### 2026-11-15 UTC — actual Path A adoption and launched A1 implementation
+
+The owner adopted the complete R1 draft section at source
+`25a1737e1cb881ab2deb426aa94eab0d44b22631` and launched the concrete A1 work
+order. **Path A APPROVED; A1 IN_PROGRESS, not PASS.** The
+[retained-history implementation note](dpos-b10-retained-history-segment.md)
+records the actual decision, narrower resource-conditioned lifetime acceptance,
+code completed so far, checks and outstanding canonical/native/durable joins.
+R1's architecture hold is superseded for A1; original failures and the draft
+section remain historical. No financial primary has been created or invoked.
+
+P7 remains PARTIAL; 1 backend + 4 testnet outcomes remain. D04, final public D05
+and D07 remain OPEN; B09 remains Choice 1. Independent validity/current trust,
+same-original duties, exact economics and private exclusions remain required.
+Path B, prefix deletion, old-context changes, main synchronization, T01–T04,
+release and activation remain unselected. Implementation dependency tests are
+not the selected segment, native payout or interrupted-custody completion proof.
+
+### 2026-11-15 UTC — A1 retained storage implemented partially; monetary dependency stops execution
+
+**A1 BLOCKED, not PASS.** [The maintained segment note](dpos-b10-retained-history-segment.md)
+records actual public/private paging and selection code, focused component/refusal
+checks and the independent review/corrections. The required current Hamilton/QN01
+projection still traverses the origin population before authority selection.
+An actual-reducer four-origin DATA witness rejects a pool/role-total summary;
+it is not an impossibility proof for richer exact indexing. A1 native/financial
+execution remains explicitly closed; the sole primary was not created or invoked.
+No selected ordinary native payout, original partial-duty recovery or whole Path A
+lifetime result is established. Those results remain NOT_RUN, with original scope
+intact. P7 remains PARTIAL; D04/final D05/D07 OPEN; B09 Choice 1; 1 backend +4 testnet.
+No economics change, new approval hold on Path A, pruning, main update or automatic
+successor is inferred. Resume engineering only when the missing exact bounded
+projection is available under an explicit compatible work scope.
+
+### 2026-11-15 UTC — A1 owner continuation resolves engineering dependencies
+
+The owner explicitly instructed continuing A1 through the complete goal, including
+designing and implementing missing bounded-work accounting. Engineering
+dependencies are implementation work, not stopping points. The preceding BLOCKED
+entry remains historical. Exact economics, private exclusions, original execution
+limits and all other hard stops remain in force. No additional owner decision
+is required for these in-scope corrections.
+
+**A1 IN_PROGRESS, not PASS.** The [maintained segment note](dpos-b10-retained-history-segment.md)
+records the paged exact Hamilton/QN01 projection, phase-preserving origin records,
+bounded authority history, checked candidate/interval resources and actual
+allocation guards. Focused canonical and legacy-differential checks pass at their
+recorded scopes. The sole selected primary remains unused pending final joined
+verification; no native payout or private financial continuity is inferred.
+P7 remains PARTIAL; D04/final D05/D07 OPEN; B09 Choice1; 1 backend +4 testnet.
+
+### 2026-11-15 UTC — A1 basic native gates passed; original execution window stopped
+
+The sole selected A1 primary committed signed-offline native H1/H5/H10 with all
+four original writers and positive commission Shares. It then failed before
+owner setup because the fixture used an older worker digest-field name. Earlier
+zero-init failures and their same-original corrections remain recorded in the
+[maintained segment note](dpos-b10-retained-history-segment.md#selected-primary-and-original-execution-stop).
+No owner payment or original financial duty was created; payout, interrupted
+selection and financial continuity remain NOT_RUN. **A1 IN_PROGRESS, not PASS.**
+
+The unchanged original work deadline expired at 21:57:07.043395 UTC. All owned
+processes were stopped within the cleanup reserve; original native requests,
+private Guards, DBs, keys, proof material, failures and clocks are retained.
+The metadata parser and distinct H10 same-custody loader are implemented, with
+joined compilation/pure refusal checks and focused review corrections. Actual
+restore remains NOT_RUN. Another service/signing execution window
+requires explicit supplemental authority. No second fresh primary, implicit
+renewal, reset or easier replacement is selected. P7 remains PARTIAL; all
+previously recorded release/activation and D04/final D05/D07 boundaries remain.
+
+### 2026-11-15 UTC — A1 supplemental authority and retained H10 restore correction
+
+The owner authorized continuing to the full goal, answering the explicit same-
+original supplemental request. The selected work/cleanup stops are 23:43:41 /
+23:48:41 UTC. All four normal financial Guard/DB reopen audits passed at H10;
+native zero-sign restoration failed on an incorrect private-mode assumption for
+the public `0775` PageStore. No H11/payment exists. The byte-exact pending restore
+request is retained and is being reconciled through a pinned source correction
+within those same deadlines. See the [maintained segment note](dpos-b10-retained-history-segment.md#authorized-h10-supplement-and-same-window-correction--2026-11-15-utc).
+A1 remains IN_PROGRESS, not PASS; no second primary or renewed window is selected.
+
+### 2026-11-16 UTC — A1 scoped retained-history path PASS
+
+**A1 PASS — scoped retained-history segment path.** The approved bounded monetary
+and interval-accounting implementation now joins the genuine dormant H21 Shares
+prefix across the H20 segment to Adopt H23, Request H25, actual E27, Realize H29,
+Close H31, Redeem H33 and owning ordinary-native-output confirmation through H34.
+The original pre-boundary partial Transfer settled once at H21 after actual
+DB/Guard selection interruption and same-custody recovery; actual low-space
+refusal preserved its existing duties and reservations. Exact accounting passes:
+15,306,471 payout atoms, one atom of fees, 136,000,000 subsidy atoms, six operations,
+zero unallocated fee holding, with backing/origin/claim/input/output conservation.
+
+Final audit source `dd699c7178c62fe6e6a98e39e618114ff3706976` passed without repeating
+money: independent genesis replay to F34, signed H35/current component trust and
+expiry refusal, actual next authority H36, exact checkpoint replay and all four
+complete same-key Guard/DB reopens. The added A1 cutoff/identity/context/conflict/
+rewind component checks also pass without changing runtime code or opening custody.
+All owned actors stopped. The owner authorized five more resets and five more
+attempts; cumulative consumption is four of seven resets and eight of fifteen
+additional attempts, with all other limits and original signed terms preserved.
+
+See the [current implementation and evidence](dpos-b10-retained-history-segment.md)
+and the separate support A1 handoff. Earlier BLOCKED/FAIL/NOT_RUN records remain
+historical. This uses signed-offline component time, not elapsed live consensus
+or maturity qualification. P7 remains PARTIAL; 1 backend + 4 testnet outcomes,
+D04/final D05/D07 and the unselected T01–T04/public-activation boundaries remain.
+
+
+### 2026-11-16 UTC — A2 scoped positive Reserve payout PASS
+
+**B10-P7-A2 PASS at scoped positive Reserve retained-history/capture/native-payout
+scope.** The distinct primary crossed genuine H20 retention, captured 334,494
+quanta at H23, realized H25, withdrew at actual E27 and reached ordinary unspent
+81-atom payout through owner F34, with 2,718-quanta carry. Independent genesis replay,
+signed H35/H36 authority, exact accounting, refusals and normal owner/four-writer
+reopens pass. Five of five bounded native invocations were consumed; original
+failures, proofs and duties remain, no successful money was repeated, all actors
+stopped. See the [maintained Reserve result and corrections](dpos-b10-retained-reserve.md)
+and separate support A2-SUMMARY. Signed-offline component time does not qualify
+elapsed live maturity. P7/B10 remains incomplete, 1 backend + 4 testnet outcomes;
+D04/final D05/D07 remain open, B09 Choice 1 and all public-activation/later-slice holds
+remain. Stop after the authorized separate topic publication.

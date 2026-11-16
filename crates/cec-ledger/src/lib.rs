@@ -1,5 +1,6 @@
 //! Deterministic, native-verified CEC genesis and checkpoint transitions.
-//! No network, database, clock, local reservations, worker cache or peer fetch.
+//! Retained public pages are authenticated DATA; storage never supplies native
+//! authority, a clock, private reservations or a trusted replay checkpoint.
 pub mod admission;
 pub mod descriptor;
 pub mod evidence_verifier;
@@ -8,6 +9,7 @@ pub mod lifetime;
 pub mod native_context;
 #[doc(hidden)]
 pub mod native_verifier;
+pub mod retained_lifetime;
 /// Canonical registry bound for callers reserving durable checkpoint capacity.
 pub const MAX_REGISTRY_STATE_BYTES: usize = cec_nam::registry::MAX_STATE_BYTES;
 mod checked_entry;
@@ -125,6 +127,8 @@ pub enum LedgerError {
     Arithmetic,
     #[error("LOCAL_RESOURCE_LIMIT")]
     ResourceLimit,
+    #[error("RETAINED_EXECUTION_AUTHORIZATION_REQUIRED")]
+    RetainedExecutionAuthorizationRequired,
     #[error(transparent)]
     Core(#[from] cec_core::Error),
     #[error(transparent)]
@@ -733,7 +737,8 @@ impl CheckpointDelta {
 #[derive(Clone)]
 struct State {
     registry: cec_nam::registry::Registry,
-    staking: Option<staking::State>,
+    // Immutable selected snapshots share retained history; overlays own mutation.
+    staking: Option<Arc<staking::State>>,
     native_context: Option<Id>,
     height: u64,
     tree: CommitmentTree,
@@ -1037,7 +1042,7 @@ impl PreparedCheckpoint {
         &self.fee_rates
     }
     pub fn staking(&self) -> Option<&staking::State> {
-        self.next.staking.as_ref()
+        self.next.staking.as_deref()
     }
     pub fn staking_bytes(&self) -> Option<&[u8]> {
         self.staking_bytes.as_ref().map(|bytes| bytes.as_slice())
@@ -1221,6 +1226,26 @@ impl Ledger {
             .map_err(LedgerError::Nam)?;
         Self::initialize_checked_nam(artifacts, descriptor_bytes, genesis, trust)
     }
+    /// Fresh retained-history genesis. Storage location is operational data;
+    /// exact descriptor/genesis pins still select all canonical semantics.
+    pub fn initialize_nam_retained(
+        _crypto: &NativeCrypto,
+        artifacts: Arc<cec_nam::proof::Artifacts>,
+        descriptor_bytes: &[u8],
+        genesis_bytes: &[u8],
+        trust: &InitializationTrust,
+        retained_directory: &std::path::Path,
+    ) -> Result<Self> {
+        let genesis = cec_nam::genesis::Genesis::authenticate(genesis_bytes, &trust.genesis)
+            .map_err(LedgerError::Nam)?;
+        Self::initialize_checked_nam_with_retained(
+            artifacts,
+            descriptor_bytes,
+            genesis,
+            trust,
+            Some(retained_directory),
+        )
+    }
     /// Reuse only the opaque immutable result of the ordinary NAM verifier.
     /// The receiving initialization still owns its independently selected pins
     /// and all descriptor, staking, commitment-tree and initial-state checks.
@@ -1229,6 +1254,21 @@ impl Ledger {
         descriptor_bytes: &[u8],
         genesis: cec_nam::genesis::Genesis,
         trust: &InitializationTrust,
+    ) -> Result<Self> {
+        Self::initialize_checked_nam_with_retained(
+            artifacts,
+            descriptor_bytes,
+            genesis,
+            trust,
+            None,
+        )
+    }
+    fn initialize_checked_nam_with_retained(
+        artifacts: Arc<cec_nam::proof::Artifacts>,
+        descriptor_bytes: &[u8],
+        genesis: cec_nam::genesis::Genesis,
+        trust: &InitializationTrust,
+        retained_directory: Option<&std::path::Path>,
     ) -> Result<Self> {
         if genesis.artifact_identity() != trust.genesis.artifact
             || genesis.context().proof != trust.genesis.proof
@@ -1243,6 +1283,9 @@ impl Ledger {
             config: descriptor.configuration_id(),
             profile: genesis.context().proof,
         };
+        if descriptor.dpos_b10_retained_local() != retained_directory.is_some() {
+            return Err(LedgerError::Descriptor);
+        }
         let commitments: Vec<Id> = genesis.commitments().iter().map(|v| v.bytes()).collect();
         let tree = CommitmentTree::from_commitments(&commitments)?;
         if tree.root().to_bytes() != genesis.root().bytes() {
@@ -1255,7 +1298,20 @@ impl Ledger {
             registry: genesis.registry().clone(),
             staking: descriptor
                 .staking_config()
-                .map(|config| staking::State::initialize(&genesis, &trust.genesis, config))
+                .map(|config| {
+                    let state = if let Some(path) = retained_directory {
+                        staking::State::initialize_retained(
+                            &genesis,
+                            &trust.genesis,
+                            config,
+                            path,
+                            staking::State::retained_page_context(&genesis, config),
+                        )
+                    } else {
+                        staking::State::initialize(&genesis, &trust.genesis, config)
+                    };
+                    state.map(Arc::new)
+                })
                 .transpose()
                 .map_err(LedgerError::Staking)?,
             native_context: None,
@@ -1306,7 +1362,7 @@ impl Ledger {
         )?;
         state.hash = staking_hash(
             state.hash,
-            state.staking.as_ref(),
+            state.staking.as_deref(),
             state.block_context,
             None,
         )?;
@@ -1369,11 +1425,12 @@ impl Ledger {
         {
             return Err(LedgerError::PublicStateCorrupt);
         }
-        let staking = self
-            .state
-            .staking
-            .as_mut()
-            .ok_or(LedgerError::PublicStateCorrupt)?;
+        let staking = Arc::make_mut(
+            self.state
+                .staking
+                .as_mut()
+                .ok_or(LedgerError::PublicStateCorrupt)?,
+        );
         let before = staking.encode().map_err(LedgerError::Staking)?;
         staking
             .arm_operational_extension(extension)
@@ -1461,7 +1518,7 @@ impl Ledger {
         &self.state.fee_holdings
     }
     pub fn staking(&self) -> Option<&staking::State> {
-        self.state.staking.as_ref()
+        self.state.staking.as_deref()
     }
     pub fn financial_mapping_at(&self, height: u64) -> Result<Vec<(Id, Id)>> {
         let slots = self.descriptor().financial_pool_slots()?;
@@ -1503,6 +1560,12 @@ impl Ledger {
         let mut reader = Reader::new(raw, self.descriptor.limits().max_checkpoint_bytes)?;
         let body = reader.bytes(self.descriptor.limits().max_checkpoint_bytes)?;
         reader.finish()?;
+        if body.starts_with(retained_lifetime::TAG) {
+            if !self.descriptor().dpos_b10_retained_local() {
+                return Err(LedgerError::UnsupportedKind);
+            }
+            return retained_lifetime::Transition::decode_body(body)?.identity();
+        }
         if body.starts_with(lifetime::TAG) {
             return lifetime::Transition::decode_body(body)?.identity();
         }
@@ -1962,10 +2025,10 @@ impl Ledger {
     ) -> Result<PreparedCheckpoint> {
         let height = evaluation.height;
         let view = state_view::MemoryView { ledger: self };
-        let effects = evaluation.effects;
+        let mut effects = evaluation.effects;
         let mut next = self.state.clone();
         next.height = height;
-        next.staking = effects.staking.clone().or_else(|| next.staking.clone());
+        next.staking = effects.staking.take().map(Arc::new).or(next.staking);
         next.native_context = evaluation.native_context.or(next.native_context);
         next.issued = effects
             .registry
@@ -2021,7 +2084,7 @@ impl Ledger {
         if evaluation.native_authenticated || next.staking.is_none() {
             let checked = next
                 .staking
-                .as_ref()
+                .as_deref()
                 .map(staking::State::encode_with_hash)
                 .transpose()
                 .map_err(LedgerError::Staking)?;

@@ -3,6 +3,7 @@ use monetary_state::{EconomicDebit, EconomicDebitKind};
 use scheduler::{
     BlockRecord, ExitResult, ObservedEvidence, PoolAccrual, Request, RequestMode, Scheduled,
 };
+const RETAINED_MAGIC: &[u8; 8] = b"CECSTK\x1e\x00";
 const LIFETIME_MAGIC: &[u8; 8] = b"CECSTK\x1d\x00";
 const ADMISSION_MAGIC: &[u8; 8] = b"CECSTK\x1c\x00";
 const CONTINUITY_MAGIC: &[u8; 8] = b"CECSTK\x1b\x00";
@@ -22,7 +23,7 @@ const _: () = assert!(MAX_STATE_BYTES == cec_core::pndr_dpos_b10_p6_binding::MAX
 
 /// A private receipt, not another representation of ledger state. A clone can
 /// reuse it only while its exact canonical bytes and omitted context still
-/// match. The public codec always performs its independent full-history audit.
+/// match. External decoding always performs its independent full-history audit.
 #[derive(Clone, Default)]
 pub(super) struct CheckedRewardHistory(Option<RewardHistorySeal>);
 
@@ -314,6 +315,13 @@ impl State {
     /// A durable writer can reserve native progress independently of local
     /// financial handover availability without duplicating this codec's sizes.
     pub fn maximum_encoded_bytes(&self) -> Result<usize> {
+        if self.config.retained_history() {
+            // Existing compact-checkpoint envelope, independent of historical
+            // height. Actual descriptors, resident rows and selected original
+            // descendants receive their own checked working allocation.
+            self.retained_monetary_quote(self.monetary.as_ref().ok_or(Reject::State)?)?;
+            return Ok(MAX_STATE_BYTES);
+        }
         let base = capacity_bytes_with_max(
             if self.config.live_registry() {
                 self.pools.len().max(32)
@@ -422,6 +430,9 @@ impl State {
         Ok(Some(Self::decode(&genesis, &trust, config, encoded)?))
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
+        if self.config.retained_history() {
+            return self.encode_with_hash().map(|(bytes, _)| bytes);
+        }
         self.validate()?;
         self.validate_durable()?;
         self.encode_fields()
@@ -433,7 +444,9 @@ impl State {
             .as_ref()
             .map(|e| e.for_state_height(self.height))
             .filter(|e| self.height > e.anchor().height);
-        let mut b = if self.config.bounded_lifetime() {
+        let mut b = if self.config.retained_history() {
+            RETAINED_MAGIC
+        } else if self.config.bounded_lifetime() {
             LIFETIME_MAGIC
         } else if self.config.admission_deadlines() {
             ADMISSION_MAGIC
@@ -466,6 +479,33 @@ impl State {
         b.extend(self.genesis.artifact_identity());
         b.extend(self.genesis.partition().state_digest());
         b.extend(config_bytes(self.config));
+        if self.config.retained_history() {
+            bytes(
+                &mut b,
+                &self
+                    .retained_blocks
+                    .as_ref()
+                    .ok_or(Reject::State)?
+                    .encoded_root(),
+            )?;
+            bytes(
+                &mut b,
+                &self
+                    .retained_authority
+                    .as_ref()
+                    .ok_or(Reject::State)?
+                    .encoded_root(),
+            )?;
+            u64b(&mut b, self.retained_selected_end);
+            u64b(&mut b, self.retained_selected_generation);
+            b.extend(self.retained_funded_subsidy.to_le_bytes());
+            b.extend(self.retained_funded_fees.to_le_bytes());
+            b.push(u8::from(self.retained_selected_segment.is_some()));
+            if let Some(selected) = &self.retained_selected_segment {
+                b.extend(selected.transition.body().map_err(|_| Reject::Encoding)?);
+                b.extend(selected.selecting_block);
+            }
+        }
         if self.config.bounded_lifetime() {
             match &self.lifetime_selection {
                 None => b.push(0),
@@ -514,11 +554,15 @@ impl State {
                 let offset = height
                     .checked_sub(self.config.initial_height)
                     .ok_or(Reject::State)?;
-                b.extend(
-                    u16::try_from(offset)
-                        .map_err(|_| Reject::Bounds)?
-                        .to_le_bytes(),
-                );
+                if self.config.retained_history() {
+                    u64b(&mut b, offset);
+                } else {
+                    b.extend(
+                        u16::try_from(offset)
+                            .map_err(|_| Reject::Bounds)?
+                            .to_le_bytes(),
+                    );
+                }
                 if paid % u128::from(cec_nam::dpos::Q) != 0 {
                     return Err(Reject::State);
                 }
@@ -850,6 +894,13 @@ impl State {
     }
 
     fn reward_history_only(&self) -> bool {
+        if self.config.retained_history() {
+            return self.retained_blocks.is_some()
+                && self
+                    .monetary
+                    .as_ref()
+                    .is_some_and(|book| book.retained_enabled());
+        }
         self.config.local_profile == cec_core::pndr_s28_capacity::SwapsS08Local::identity()
             && self.admission_permissions.is_empty()
             && self.commitments.is_empty()
@@ -935,6 +986,9 @@ impl State {
         let consecutive_phase = match (&previous.in_progress, &self.in_progress) {
             (None, Some(_)) => previous.height.checked_add(1) == Some(self.height),
             (Some(_), None) => previous.height == self.height,
+            (Some(_), Some(_)) | (None, None) if self.config.retained_history() => {
+                previous.height == self.height
+            }
             _ => false,
         };
         if !consecutive_phase {
@@ -957,6 +1011,31 @@ impl State {
 
     /// Rebuild immutable construction from independently authenticated genesis; no fallback/reset.
     pub fn decode(genesis: &Genesis, trust: &Trust, config: Config, b: &[u8]) -> Result<Self> {
+        if config.retained_history() {
+            return Err(Reject::Authorization);
+        }
+        Self::decode_with_retained_storage(genesis, trust, config, b, None)
+    }
+    pub fn decode_retained(
+        genesis: &Genesis,
+        trust: &Trust,
+        config: Config,
+        b: &[u8],
+        directory: &std::path::Path,
+        context: crate::page_store::Context,
+    ) -> Result<Self> {
+        if !config.retained_history() || context != Self::retained_page_context(genesis, config) {
+            return Err(Reject::Context);
+        }
+        Self::decode_with_retained_storage(genesis, trust, config, b, Some((directory, context)))
+    }
+    fn decode_with_retained_storage(
+        genesis: &Genesis,
+        trust: &Trust,
+        config: Config,
+        b: &[u8],
+        storage: Option<(&std::path::Path, crate::page_store::Context)>,
+    ) -> Result<Self> {
         if b.len() > MAX_STATE_BYTES {
             return Err(Reject::Bounds);
         }
@@ -964,7 +1043,9 @@ impl State {
         let magic = r.take(8)?;
         if config.live_registry()
             && magic
-                != if config.bounded_lifetime() {
+                != if config.retained_history() {
+                    RETAINED_MAGIC
+                } else if config.bounded_lifetime() {
                     LIFETIME_MAGIC
                 } else if config.admission_deadlines() {
                     ADMISSION_MAGIC
@@ -991,7 +1072,9 @@ impl State {
         };
         if extension.is_none()
             && magic
-                != if config.bounded_lifetime() {
+                != if config.retained_history() {
+                    RETAINED_MAGIC
+                } else if config.bounded_lifetime() {
                     LIFETIME_MAGIC
                 } else if config.admission_deadlines() {
                     ADMISSION_MAGIC
@@ -1017,7 +1100,11 @@ impl State {
         {
             return Err(Reject::Encoding);
         }
-        let mut s = Self::initialize(genesis, trust, config)?;
+        let mut s = if let Some((directory, context)) = storage {
+            Self::initialize_retained(genesis, trust, config, directory, context)?
+        } else {
+            Self::initialize(genesis, trust, config)?
+        };
         if let Some(extension) = extension {
             s.check_operational_extension_context(&extension)?;
             s.operational_extension = Some(extension);
@@ -1027,6 +1114,40 @@ impl State {
             || r.take(72)? != config_bytes(config)
         {
             return Err(Reject::Context);
+        }
+        if config.retained_history() {
+            let (directory, context) = storage.ok_or(Reject::Authorization)?;
+            let selected = r.blob(8192)?;
+            s.retained_blocks = Some(retained_blocks::RetainedBlockHistory::open(
+                directory,
+                Self::retained_store_identity(genesis, config),
+                context,
+                config.initial_height,
+                Some(selected),
+            )?);
+            let authority_root = r.blob(8192)?;
+            s.retained_authority = Some(retained_authority::RetainedAuthorityHistory::open(
+                &directory.join("authority"),
+                Self::retained_store_identity(genesis, config),
+                context,
+                config.initial_height,
+                Some(authority_root),
+            )?);
+            s.retained_selected_end = r.u64()?;
+            s.retained_selected_generation = r.u64()?;
+            s.retained_funded_subsidy = r.u128()?;
+            s.retained_funded_fees = r.u128()?;
+            s.retained_selected_segment = if r.boolean()? {
+                Some(crate::retained_lifetime::SelectedSegment {
+                    transition: crate::retained_lifetime::Transition::decode_body(
+                        r.take(crate::retained_lifetime::BODY_BYTES)?,
+                    )
+                    .map_err(|_| Reject::Encoding)?,
+                    selecting_block: r.id()?,
+                })
+            } else {
+                None
+            };
         }
         if config.bounded_lifetime() {
             s.lifetime_selection = match r.take(1)?[0] {
@@ -1102,12 +1223,15 @@ impl State {
             p.paid_native = r.u128()?;
             let rows = r.count(MAX_CLAIMS)?;
             for _ in 0..rows {
+                let offset = if config.retained_history() {
+                    r.u64()?
+                } else {
+                    u64::from(u16::from_le_bytes(r.take(2)?.try_into().unwrap()))
+                };
                 let height = s
                     .config
                     .initial_height
-                    .checked_add(u64::from(u16::from_le_bytes(
-                        r.take(2)?.try_into().unwrap(),
-                    )))
+                    .checked_add(offset)
                     .ok_or(Reject::Bounds)?;
                 let amount = u128::from(r.u64()?) * u128::from(cec_nam::dpos::Q);
                 if p.paid_by_height.insert(height, amount).is_some() {
@@ -1348,7 +1472,11 @@ impl State {
         s.height = r.u64()?;
         s.seconds = r.u64()?;
         s.nanos = r.u32()?;
-        let n = r.count(s.max_native_height() as usize)?;
+        let n = r.count(if config.retained_history() {
+            2
+        } else {
+            s.max_native_height() as usize
+        })?;
         for _ in 0..n {
             let h = r.u64()?;
             let seconds = r.u64()?;
@@ -1468,11 +1596,21 @@ impl State {
                 }
             }
             let length = r.count(MAX_STATE_BYTES)?;
-            s.monetary = Some(monetary::MonetaryBook::decode(
-                r.take(length)?,
-                s.monetary_limits()?,
-                MAX_STATE_BYTES,
-            )?);
+            let raw_monetary = r.take(length)?;
+            s.monetary = Some(if config.retained_history() {
+                monetary::MonetaryBook::decode_retained(
+                    raw_monetary,
+                    s.monetary_limits()?,
+                    &s.retained_directory()
+                        .ok_or(Reject::Context)?
+                        .join("monetary"),
+                    Self::retained_store_identity(genesis, config),
+                    Self::retained_page_context(genesis, config),
+                    s.binding,
+                )?
+            } else {
+                monetary::MonetaryBook::decode(raw_monetary, s.monetary_limits()?, MAX_STATE_BYTES)?
+            });
             let count = r.count(MAX_CLAIMS.min(s.commitments.len()))?;
             let mut previous = None;
             for _ in 0..count {
@@ -1542,8 +1680,11 @@ impl State {
         {
             return Err(Reject::Authorization);
         }
-        // encode performs both fresh audits once, before retaining a receipt.
-        let bytes = s.encode()?;
+        // Decoded roots are DATA. Neither an absent nor a copied in-memory
+        // receipt can replace the owning external decode/genesis audit.
+        s.validate()?;
+        s.validate_durable()?;
+        let bytes = s.encode_fields()?;
         if bytes != b {
             return Err(Reject::Encoding);
         }
@@ -1641,6 +1782,9 @@ impl State {
         Ok(())
     }
     fn authority_history_slots(&self) -> usize {
+        if self.config.retained_history() {
+            return 2;
+        }
         history_slots_with_max(
             self.config.epoch_blocks(),
             self.lifetime_native_height() as usize,
@@ -1653,6 +1797,12 @@ impl State {
             }
     }
     pub(super) fn validate_durable(&self) -> Result<()> {
+        if self.config.retained_history() {
+            for pool in self.pools.keys() {
+                self.audit_commission_history(*pool)?;
+                self.audit_reserve_history(*pool)?;
+            }
+        }
         self.validate_admission_permissions()?;
         self.validate_native_lifecycle()?;
         self.validate_retirement()?;
@@ -1714,7 +1864,7 @@ impl State {
         }
         let base = self.config.initial_height - 1;
         if self.height < base
-            || self.blocks.len() as u64 != self.height - base
+            || self.history_count()? != self.height - base
             || self.pools.len() != self.live.len()
         {
             return Err(Reject::State);
@@ -1834,7 +1984,9 @@ impl State {
             return Err(Reject::State);
         }
         for (id, r) in &self.requests {
-            let requested_block = self.blocks.get(&r.requested_height).ok_or(Reject::State)?;
+            let requested_block = self
+                .history_record(r.requested_height)?
+                .ok_or(Reject::State)?;
             let original = match &r.mode {
                 RequestMode::Fixed | RequestMode::Reserve { .. } | RequestMode::Move(_) => {
                     &r.pending
@@ -1937,7 +2089,7 @@ impl State {
                         r.pending.units,
                         *source,
                     )?
-                || !self.blocks.contains_key(&r.accepted_height)
+                || !self.history_record(r.accepted_height)?.is_some()
                 || !self.entry_precedes_retirement(r)
                 || !self.entry_precedes_emergency_removal(r)
                 || self.excluded_at(r.pending.pool, r.accepted_height)
@@ -1969,7 +2121,7 @@ impl State {
             for debit in &self.monetary_debits {
                 let order = (debit.height, debit.operation_index);
                 if previous.is_some_and(|old| old >= order)
-                    || !self.blocks.contains_key(&debit.height)
+                    || !self.history_record(debit.height)?.is_some()
                     || debit.statement == [0; 32]
                     || !statements.insert(debit.statement)
                     || debit.nullifier == [0; 32]
@@ -2020,10 +2172,15 @@ impl State {
             return Err(Reject::State);
         }
         for p in self.pools.values() {
-            if p.paid_by_height.iter().any(|(h, a)| {
-                !self.blocks.contains_key(h) || *a == 0 || *a % u128::from(cec_nam::dpos::Q) != 0
-            }) || p
-                .paid_by_height
+            for (height, amount) in &p.paid_by_height {
+                if self.history_record(*height)?.is_none()
+                    || *amount == 0
+                    || *amount % u128::from(cec_nam::dpos::Q) != 0
+                {
+                    return Err(Reject::State);
+                }
+            }
+            if p.paid_by_height
                 .values()
                 .try_fold(0u128, |s, a| s.checked_add(*a))
                 .ok_or(Reject::Bounds)?
@@ -2035,12 +2192,46 @@ impl State {
         let mut entry_assigned = BTreeMap::new();
         let mut current = registry::select_all(&accounts, &BTreeSet::new(), &live)?;
         let mut history = BTreeMap::from([(self.config.initial_height, current.clone())]);
+        let mut replay_authority = if self.config.retained_history() {
+            let mut archive = retained_authority::RetainedAuthorityHistory::open(
+                &self
+                    .retained_directory()
+                    .ok_or(Reject::Context)?
+                    .join("authority"),
+                Self::retained_store_identity(&self.genesis, self.config),
+                Self::retained_page_context(&self.genesis, self.config),
+                self.config.initial_height,
+                None,
+            )?;
+            archive.put(self.config.initial_height, &current)?;
+            Some(archive)
+        } else {
+            None
+        };
         let mut schedules: BTreeMap<u64, Scheduled> = BTreeMap::new();
         let mut assigned = BTreeMap::new();
         let mut time = (0, 0);
         let mut funded = 0u128;
+        let mut retained_subsidy = 0u128;
+        let mut retained_fees = 0u128;
         let mut halted_no_eligible = false;
-        for (index, (h, b)) in self.blocks.iter().enumerate() {
+        for (index, row) in self
+            .history_records(self.config.initial_height, self.height)
+            .enumerate()
+        {
+            let (height, record) = row?;
+            if self.config.retained_history()
+                && let Some(book) = monetary.as_mut()
+            {
+                book.begin_retained_candidate();
+            }
+            let (h, b) = (&height, &record);
+            retained_subsidy = retained_subsidy
+                .checked_add(u128::from(b.reward_atoms))
+                .ok_or(Reject::Bounds)?;
+            retained_fees = retained_fees
+                .checked_add(u128::from(b.fee_atoms))
+                .ok_or(Reject::Bounds)?;
             if halted_no_eligible
                 || *h != self.config.initial_height + index as u64
                 || b.nanos >= 1_000_000_000
@@ -2159,6 +2350,12 @@ impl State {
                 }
                 current = scheduled.powers;
                 history.insert(*h, current.clone());
+                if let Some(archive) = replay_authority.as_mut() {
+                    archive.put(*h, &current)?;
+                    while history.len() > 2 {
+                        history.pop_first();
+                    }
+                }
             }
             if let Some(book) = monetary.as_mut() {
                 for (pool, height) in &wanted_cuts {
@@ -2712,11 +2909,19 @@ impl State {
                 .checked_add(u128::from(Units::from_atoms(gross_atoms)?.get()))
                 .ok_or(Reject::Bounds)?;
         }
+        if self.config.retained_history()
+            && stop_at_bob.is_none()
+            && (retained_subsidy != self.retained_funded_subsidy
+                || retained_fees != self.retained_funded_fees)
+        {
+            return Err(Reject::State);
+        }
         if halted_no_eligible != self.halted_no_eligible
             || current != self.current
             || history != self.history
             || schedules != self.schedules
             || time != (self.seconds, self.nanos)
+            || replay_authority != self.retained_authority
         {
             return Err(Reject::State);
         }
@@ -2770,7 +2975,9 @@ impl State {
         }
         let mut seen = BTreeSet::new();
         for e in &self.evidence {
-            let b = self.blocks.get(&e.finalized_height).ok_or(Reject::State)?;
+            let b = self
+                .history_record(e.finalized_height)?
+                .ok_or(Reject::State)?;
             if e.identity == [0; 32]
                 || !seen.insert((
                     e.identity,

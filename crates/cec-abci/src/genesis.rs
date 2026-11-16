@@ -111,11 +111,25 @@ enum ObserverProfile {
     B10SwapLocal,
     B10IntegratedLocal,
     B10LifetimeLocal,
+    B10RetainedLocal,
     B04Local,
     SwapsS04,
     SwapsS08,
     SwapsS09,
     SwapsS07,
+}
+
+fn retained_staking_directory(engine_genesis: &Path) -> Result<std::path::PathBuf, BootstrapError> {
+    for root in [
+        cec_core::pndr_dpos_b10_a1_binding::RUN_ROOT,
+        cec_core::pndr_dpos_b10_a2_binding::RUN_ROOT,
+    ] {
+        let root = Path::new(root);
+        if engine_genesis == root.join("engine/config/genesis.json") {
+            return Ok(root.join("public/staking"));
+        }
+    }
+    Err(BootstrapError::Contract)
 }
 
 fn native_validators(request: &RequestInitChain) -> Result<BTreeMap<Id, i64>, BootstrapError> {
@@ -894,6 +908,67 @@ impl ApplicationGenesis {
         genesis
             .ledger
             .authorize_dpos_b10_lifetime_local(authorization, expected_root)?;
+        // Every P7 observer/fixture begins with the exact retained signed
+        // history source. This authenticates each native input; it supplies no
+        // current-time or financial signing authority.
+        let history = expected_root.join("public/blocks");
+        if history.canonicalize().ok().as_deref() != Some(history.as_path()) {
+            return Err(BootstrapError::Contract);
+        }
+        let verifier = cec_ledger::evidence_verifier::EvidenceVerifier::from_pinned(
+            genesis
+                .native_executable()
+                .ok_or(BootstrapError::Contract)?,
+            engine_genesis,
+            &history,
+            expected_engine_sha256,
+        )?;
+        genesis.ledger.bind_evidence_verifier(Arc::new(verifier))?;
+        check_control(&cancel, deadline)?;
+        Ok(genesis)
+    }
+
+    pub fn load_b10_retained_local_with_cancel(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+        expected_root: &Path,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, BootstrapError> {
+        if ![
+            cec_core::pndr_dpos_b10_a1_binding::RUN_ROOT,
+            cec_core::pndr_dpos_b10_a2_binding::RUN_ROOT,
+        ].iter().any(|root| expected_root == Path::new(root)) {
+            return Err(BootstrapError::Contract);
+        }
+        let selected_genesis = expected_root.join("engine/config/genesis.json");
+        if !expected_root.is_absolute()
+            || expected_root.canonicalize().ok().as_deref() != Some(expected_root)
+            || engine_genesis != selected_genesis
+            || engine_genesis.canonicalize().ok().as_deref() != Some(engine_genesis)
+        {
+            return Err(BootstrapError::Contract);
+        }
+        let mut genesis = Self::load_nam_with_observer(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            cancel.clone(),
+            deadline,
+            ObserverProfile::B10RetainedLocal,
+        )?;
+        check_control(&cancel, deadline)?;
+        genesis
+            .ledger
+            .authorize_dpos_b10_retained_local(authorization, expected_root)?;
         // Every P7 observer/fixture begins with the exact retained signed
         // history source. This authenticates each native input; it supplies no
         // current-time or financial signing authority.
@@ -2412,6 +2487,36 @@ impl ApplicationGenesis {
         )
     }
 
+    pub fn load_b10_retained_local(
+        helper: &Path,
+        engine_genesis: &Path,
+        blocks_directory: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+        expected_root: &Path,
+    ) -> Result<Self, BootstrapError> {
+        if blocks_directory != expected_root.join("public/blocks")
+            || blocks_directory.canonicalize().ok().as_deref() != Some(blocks_directory)
+        {
+            return Err(BootstrapError::Contract);
+        }
+        Self::load_b10_retained_local_with_cancel(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            authorization,
+            expected_root,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
+        )
+    }
+
     /// Bind the normal callback's byte source before this exact admitted B10
     /// genesis advances. RPC supplies public evidence, never financial authority.
     pub fn bind_b10_local_rpc(
@@ -2644,6 +2749,13 @@ impl ApplicationGenesis {
                     deadline,
                 )?
             }
+            ObserverProfile::B10RetainedLocal => {
+                NativeExecutable::pin_b10_retained_local_controlled(
+                    helper,
+                    cancel.clone(),
+                    deadline,
+                )?
+            }
             ObserverProfile::B10LifetimeLocal => {
                 NativeExecutable::pin_b10_lifetime_local_controlled(
                     helper,
@@ -2729,13 +2841,24 @@ impl ApplicationGenesis {
         let limits = Self::wrapper_limits();
         let app_state = EngineAppState::decode(&expected.app_state_bytes, limits)?;
         check_control(&cancel, deadline)?;
-        let mut ledger = Ledger::initialize_nam(
-            &crypto,
-            artifacts,
-            &app_state.network_descriptor,
-            &app_state.nam_genesis,
-            trusted,
-        )?;
+        let mut ledger = if matches!(observer, ObserverProfile::B10RetainedLocal) {
+            Ledger::initialize_nam_retained(
+                &crypto,
+                artifacts,
+                &app_state.network_descriptor,
+                &app_state.nam_genesis,
+                trusted,
+                &retained_staking_directory(engine_genesis)?,
+            )?
+        } else {
+            Ledger::initialize_nam(
+                &crypto,
+                artifacts,
+                &app_state.network_descriptor,
+                &app_state.nam_genesis,
+                trusted,
+            )?
+        };
         check_control(&cancel, deadline)?;
         if matches!(
             observer,
@@ -2768,6 +2891,7 @@ impl ApplicationGenesis {
                     | ObserverProfile::B10SwapLocal
                     | ObserverProfile::B10IntegratedLocal
                     | ObserverProfile::B10LifetimeLocal
+                    | ObserverProfile::B10RetainedLocal
                     | ObserverProfile::B10Local
                     | ObserverProfile::B08Local
                     | ObserverProfile::B07Local
@@ -2827,6 +2951,7 @@ impl ApplicationGenesis {
                 | ObserverProfile::B10SwapLocal
                 | ObserverProfile::B10IntegratedLocal
                 | ObserverProfile::B10LifetimeLocal
+                | ObserverProfile::B10RetainedLocal
                 | ObserverProfile::B10Local
                 | ObserverProfile::B08Local
                 | ObserverProfile::B07Local
@@ -2845,6 +2970,8 @@ impl ApplicationGenesis {
                     != ledger.descriptor().dpos_b10_integrated_local()
                 || matches!(observer, ObserverProfile::B10LifetimeLocal)
                     != ledger.descriptor().dpos_b10_lifetime_local()
+                || matches!(observer, ObserverProfile::B10RetainedLocal)
+                    != ledger.descriptor().dpos_b10_retained_local()
                 || matches!(
                     observer,
                     ObserverProfile::B10SupplyVestingLocal
@@ -3137,6 +3264,21 @@ pub(crate) use cec_ledger::native_context::decode_hex;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a2_retained_loader_uses_only_the_selected_roots_public_storage() {
+        for root in [
+            cec_core::pndr_dpos_b10_a1_binding::RUN_ROOT,
+            cec_core::pndr_dpos_b10_a2_binding::RUN_ROOT,
+        ] {
+            let root = Path::new(root);
+            assert_eq!(
+                retained_staking_directory(&root.join("engine/config/genesis.json")).unwrap(),
+                root.join("public/staking")
+            );
+        }
+        assert!(retained_staking_directory(Path::new("/tmp/other/engine/config/genesis.json")).is_err());
+    }
 
     #[test]
     #[cfg(feature = "pndr-local-network-candidate")]

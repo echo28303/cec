@@ -47,8 +47,7 @@ impl State {
             }
             if outputs.len() == 2 {
                 book.reserve_branches(
-                    self.economic_portions(&pending)?
-                        .len()
+                    self.economic_portion_count(&pending)?
                         .checked_mul(2)
                         .ok_or(Reject::Bounds)?,
                 )?;
@@ -558,7 +557,7 @@ impl State {
                         // independently accountable origins. Admit an optional
                         // split only if every origin share remains representable.
                         // Later debt never changes this original share partition.
-                        self.economic_portions(output)?;
+                        self.economic_portion_count(output)?;
                     }
                 }
             }
@@ -614,6 +613,14 @@ impl State {
         if self.config.pr01_h() {
             let count = self.economic_reservation_count(s)?;
             let mut book = self.monetary.clone().ok_or(Reject::State)?;
+            if self.config.retained_history()
+                && matches!(
+                    s.action,
+                    Action::RequestExit | Action::RequestMove | Action::RequestTarget
+                )
+            {
+                self.economic_prepare_origins(&mut book, &s.inputs[0])?;
+            }
             book.reserve_branches(count)?;
             self.check_monetary_capacity(&book)?;
         }
@@ -733,13 +740,52 @@ impl State {
         } else if matches!(s.action, Action::CaptureReserve | Action::RealizeReserve) {
             next.apply_reserve_statement(s)?;
             if next.config.pr01_h() && s.action == Action::CaptureReserve {
-                let result = next
-                    .reserve_result(
-                        s.reserve_selection.ok_or(Reject::Encoding)?.pool,
-                        s.entitlement,
-                    )?
-                    .clone();
-                next.update_economic(|state, book| state.economic_capture(book, &result))?;
+                if next.history_record(next.height)?.is_some() {
+                    // Only the authenticated finalized block can create the
+                    // result identity, accrual origin and execution timestamp.
+                    let result = next
+                        .reserve_result(
+                            s.reserve_selection.ok_or(Reject::Encoding)?.pool,
+                            s.entitlement,
+                        )?
+                        .clone();
+                    next.update_economic(|state, book| state.economic_capture(book, &result))?;
+                } else {
+                    // Ordered proposal DATA has consumed the exact source but
+                    // has no block/result yet. Preserve its held assets in the
+                    // same monetary projection under that source, without
+                    // manufacturing a realizable ReserveResult. The existing
+                    // incomplete/transient fences forbid durable encoding.
+                    let (pool, _, amount) = *next
+                        .transient_reserve_captures
+                        .get(&s.entitlement)
+                        .ok_or(Reject::State)?;
+                    let source = s.entitlement;
+                    let height = next.height;
+                    if amount != Units::ZERO {
+                        next.update_economic(|_, book| {
+                            book.add_origin(
+                                source,
+                                monetary::Origin {
+                                    kind: monetary::OriginKind::Commission,
+                                    accepted_height: height,
+                                },
+                                source,
+                                monetary::Branch {
+                                    parent: None,
+                                    domain: source,
+                                    origin: source,
+                                    pool,
+                                    kind: monetary::BranchKind::Reserve,
+                                    shares: amount,
+                                    economic_shares: Units::ZERO,
+                                    lag_reward_weight: Units::ZERO,
+                                    assets: amount,
+                                },
+                            )
+                        })?;
+                    }
+                }
             }
         } else if matches!(s.action, Action::Adopt | Action::AdoptCommission) {
             if self.entitlement(s.entitlement).is_err() {
@@ -808,7 +854,7 @@ impl State {
             );
             // Actual finalized operation position, before rewards. Proposals
             // retain only the opaque lock and cannot fabricate result time.
-            if next.blocks.contains_key(&next.height) {
+            if next.history_record(next.height)?.is_some() {
                 next.settle_request(id)?;
                 next.in_progress
                     .as_mut()
@@ -888,7 +934,12 @@ impl State {
         if next.config.pr01_h() {
             use monetary_state::{EconomicDebit, EconomicDebitKind};
             let count = self.economic_reservation_count(s)?;
-            let kind = if count != 0 {
+            let kind = if count != 0
+                || (next.config.retained_history()
+                    && matches!(
+                        s.action,
+                        Action::RequestExit | Action::RequestMove | Action::RequestTarget
+                    )) {
                 Some(EconomicDebitKind::ReserveBranches {
                     count: u32::try_from(count).map_err(|_| Reject::Bounds)?,
                 })
@@ -920,11 +971,14 @@ impl State {
                 // timestamp, finalized EconomicDebit/history, payout or native
                 // authorization; the incomplete-state encoding fence remains.
                 if next.config.authority_continuity()
-                    && !next.blocks.contains_key(&next.height)
+                    && !next.history_record(next.height)?.is_some()
                     && matches!(s.action, Action::RequestExit | Action::RequestMove)
                     && reservation
                 {
-                    next.update_economic(|_, book| book.reserve_branches(count))?;
+                    next.update_economic(|state, book| {
+                        state.economic_prepare_origins(book, &s.inputs[0])?;
+                        book.reserve_branches(count)
+                    })?;
                 } else {
                     let debit = EconomicDebit {
                         height: next.height,
@@ -953,7 +1007,8 @@ impl State {
                             s.outputs[0].1.units.units()?
                         },
                     };
-                    if next.config.authority_continuity() && !next.blocks.contains_key(&next.height)
+                    if next.config.authority_continuity()
+                        && !next.history_record(next.height)?.is_some()
                     {
                         // Full ordered monetary preview, with already observed
                         // maturity and identical payout/carry accounting. No
@@ -962,7 +1017,7 @@ impl State {
                             state.economic_preview_debit(book, &debit)
                         })?;
                     } else {
-                        if !next.blocks.contains_key(&next.height) {
+                        if !next.history_record(next.height)?.is_some() {
                             return Err(Reject::Context);
                         }
                         if next.monetary_debits.last().is_some_and(|old| {
@@ -980,6 +1035,7 @@ impl State {
             }
         }
         next.validate()?;
+        next.inherit_checked_reward_history(self)?;
         let effects = ClaimEffects {
             native_commitment: s.payout_commitment,
             payout_atoms: s.payout_atoms,

@@ -600,7 +600,7 @@ pub(super) fn projection(
                 let quote =
                     apply_entry(&mut candidate_accounts, &r.pending, candidate_book.as_mut())?;
                 if let Some(book) = candidate_book.as_mut() {
-                    let context = state.blocks.get(&height).ok_or(Reject::Context)?;
+                    let context = state.history_record(height)?.ok_or(Reject::Context)?;
                     // Ephemeral projected identity only. No future timestamp,
                     // accepted owner result or consensus authority is created.
                     let result = make_result(
