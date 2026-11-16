@@ -645,6 +645,49 @@ pub(super) fn completed_owner_payout_reopen() {
     )
     .unwrap();
     assert!(Instant::now() < deadline);
+    let (wallet, view) = crate::pndr_import_history::reopen(
+        &root.join("owner/wallet"),
+        &root.join("owner/keyring"),
+        &genesis,
+        &root.join("owner/public-pages"),
+    )
+    .unwrap();
+    assert!(matches!(view.height(), 29 | 30));
+    let starting_height = view.height();
+    let genesis = Arc::new(genesis);
+    let mut owner = CurrentWallet {
+        wallet,
+        view,
+        config: crate::cli::Config {
+            wallet_dir: root.join("owner/wallet"),
+            api_address: fields["nodes"][0]["api_address"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap(),
+            native_observer: helper,
+            engine_genesis_file: root.join("engine/config/genesis.json"),
+            history_cache: root.join("public/blocks"),
+            public_pages_v2: Some(root.join("owner/public-pages")),
+        },
+        genesis: genesis.clone(),
+    };
+    let observed: Value =
+        serde_json::from_slice(&fs::read(root.join("observed-H30.json")).unwrap()).unwrap();
+    // The completed trace confirmed Redeem29 using signed30. Consume only the
+    // already retained signed31 to authenticate F30 through the normal suffix
+    // path, then reopen that durable selection. No header or payment is made.
+    owner
+        .advance_to_until(
+            &NativeCrypto::new(),
+            30,
+            Some(id(&observed["state"])),
+            deadline,
+        )
+        .unwrap();
+    let CurrentWallet { wallet, view, .. } = owner;
+    drop(view);
+    drop(wallet);
     let (mut wallet, mut view) = crate::pndr_import_history::reopen(
         &root.join("owner/wallet"),
         &root.join("owner/keyring"),
@@ -721,6 +764,7 @@ pub(super) fn completed_owner_payout_reopen() {
         &root.join("completed-owner-payout-reopen.json"),
         &json!({
             "status":"COMPLETED_NORMAL_OWNER_PAYOUT_REOPEN_PASS", "F":30,
+            "starting_owner_height":starting_height, "existing_signed_follow_on":31,
             "transaction":hex::encode(tx), "amount":opening.amount, "position":payout.position,
             "output_index":payout.output_index, "normal_owner_reopened":true,
             "original_redeem_confirmed_height":29, "original_opening_authenticated":true,
