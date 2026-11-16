@@ -690,6 +690,10 @@ impl Drop for SealPart {
     }
 }
 pub(crate) enum OwnerNetworkJob {
+    SelectedS18Deadline {
+        deadline: Instant,
+        job: Box<OwnerNetworkJob>,
+    },
     Guarded {
         chain: ChainDispatch,
         job: Box<OwnerNetworkJob>,
@@ -722,6 +726,55 @@ pub(crate) enum OwnerNetworkResult {
     },
     Sealed(Vec<(usize, Purpose, Vec<u8>)>),
     Discovered(DiscoveredDeliveries),
+}
+
+fn selected_s18_network_deadline<T>(
+    deadline: Instant,
+    execute: impl FnOnce() -> std::result::Result<T, WorkerError>,
+) -> std::result::Result<T, WorkerError> {
+    let _parent = cec_abci::pndr_transport::request_deadline_scope(deadline);
+    if Instant::now() >= deadline {
+        return Err(WorkerError::Failed);
+    }
+    let result = execute();
+    if Instant::now() >= deadline {
+        return Err(WorkerError::Failed);
+    }
+    result
+}
+
+#[test]
+fn selected_s18_network_deadline_keeps_original_cut_and_refuses_expired_work() {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let before = cec_abci::pndr_transport::current_request_deadline();
+    assert_eq!(
+        selected_s18_network_deadline(deadline, || {
+            assert_eq!(
+                cec_abci::pndr_transport::current_request_deadline(),
+                Some(before.map_or(deadline, |old| old.min(deadline)))
+            );
+            Ok(7)
+        })
+        .unwrap(),
+        7
+    );
+    assert_eq!(cec_abci::pndr_transport::current_request_deadline(), before);
+    let mut executed = false;
+    assert!(
+        selected_s18_network_deadline(Instant::now(), || {
+            executed = true;
+            Ok(())
+        })
+        .is_err()
+    );
+    assert!(!executed);
+    assert!(
+        selected_s18_network_deadline(Instant::now() + Duration::from_millis(1), || {
+            std::thread::sleep(Duration::from_millis(5));
+            Ok(())
+        })
+        .is_err()
+    );
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RequestWork {
@@ -5837,6 +5890,21 @@ impl PndrOwnerBackend {
         &mut self,
         operation: &WorkflowOperation,
     ) -> Result<Option<Instant>> {
+        if let Some(deadline) = self
+            .config
+            .swap_original_continuation
+            .as_ref()
+            .and_then(|selected| selected.s18_effect_deadline())
+        {
+            if Instant::now() >= deadline {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            return Ok(Some(
+                self.config
+                    .observation_deadline
+                    .map_or(deadline, |old| old.min(deadline)),
+            ));
+        }
         let Some(plan) = operation.swap().filter(|plan| plan.branch == 2) else {
             return Ok(None);
         };
@@ -6725,6 +6793,13 @@ impl PndrOwnerBackend {
                             &operation,
                             self.services.trusted_now()?,
                         )?;
+                        if let Some(deadline) = selected.s18_effect_deadline() {
+                            self.config.observation_deadline = Some(
+                                self.config
+                                    .observation_deadline
+                                    .map_or(deadline, |old| old.min(deadline)),
+                            );
+                        }
                     } else if self
                         .wallet
                         .store
@@ -6954,6 +7029,12 @@ impl PndrOwnerBackend {
         Ok(Phase::ProtectionReady)
     }
     fn finish_release(&mut self, refreshed: ProtectionResult) -> Result<()> {
+        let _s18_parent = self
+            .config
+            .swap_original_continuation
+            .as_ref()
+            .and_then(|selected| selected.s18_effect_deadline())
+            .map(cec_abci::pndr_transport::request_deadline_scope);
         // Only a completed release-refresh job reaches this point. It cannot
         // carry a wallet or replace the native current-writer/ESCAPE fences.
         self.services
@@ -7162,6 +7243,25 @@ impl PndrOwnerBackend {
         job: WorkJob<OwnerProofJob, OwnerNetworkJob>,
         chain: Option<ChainDispatch>,
     ) -> std::result::Result<Option<WorkJob<OwnerProofJob, OwnerNetworkJob>>, ActorError> {
+        let job = if let Some(deadline) = self
+            .config
+            .swap_original_continuation
+            .as_ref()
+            .and_then(|selected| selected.s18_effect_deadline())
+        {
+            match job {
+                WorkJob::Network { ticket, job } => WorkJob::Network {
+                    ticket,
+                    job: OwnerNetworkJob::SelectedS18Deadline {
+                        deadline,
+                        job: Box::new(job),
+                    },
+                },
+                WorkJob::Proof { .. } => return Err(ActorError::Backend),
+            }
+        } else {
+            job
+        };
         let Some(chain) = chain else {
             return Ok(Some(job));
         };
@@ -8036,6 +8136,12 @@ impl Backend for PndrOwnerBackend {
         &mut self,
         pool: Pool,
     ) -> std::result::Result<Option<WorkJob<Self::ProofJob, Self::NetworkJob>>, ActorError> {
+        let _s18_parent = self
+            .config
+            .swap_original_continuation
+            .as_ref()
+            .and_then(|selected| selected.s18_effect_deadline())
+            .map(cec_abci::pndr_transport::request_deadline_scope);
         // No current permission survives an expiry or selected trust change.
         // Refusal leaves original operations and their input locks intact.
         let chain = match self.chain_dispatch() {
@@ -8768,6 +8874,9 @@ impl Backend for PndrOwnerBackend {
     }
     fn network(job: Self::NetworkJob) -> std::result::Result<Self::NetworkResult, WorkerError> {
         match job {
+            OwnerNetworkJob::SelectedS18Deadline { deadline, job } => {
+                selected_s18_network_deadline(deadline, || Self::network(*job))
+            }
             OwnerNetworkJob::Guarded { chain, job } => {
                 chain.check().map_err(|_| WorkerError::Failed)?;
                 Self::network(*job)

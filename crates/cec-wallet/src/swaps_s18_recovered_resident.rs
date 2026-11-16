@@ -24,7 +24,129 @@ struct AcceptedOriginal {
 }
 struct PausedOriginal {
     original: AcceptedOriginal,
-    selection_sha256: String,
+    selection: crate::pndr_owner_runtime::PinnedFile,
+    pending_read: Option<PendingOwnerRead>,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingOwnerRead {
+    owner: usize,
+    sequence: u64,
+    request: String,
+    request_sha256: String,
+}
+
+fn pending_owner_read(selected: &Value) -> Check<Option<PendingOwnerRead>> {
+    let Some(value) = selected.get("pending_owner_read") else {
+        return Ok(None);
+    };
+    let pending: PendingOwnerRead = ck(
+        serde_json::from_value(value.clone()),
+        "S18_PENDING_READ_SELECTION_CODEC",
+    )?;
+    need(
+        pending.owner == 1
+            && pending.sequence == 73
+            && pending.request == "resident-1/inbox/000073.json"
+            && digest(&json!(pending.request_sha256))
+            && selected["retained"][pending.request.as_str()] == pending.request_sha256,
+        "S18_PENDING_READ_SELECTION_SCOPE",
+    )?;
+    Ok(Some(pending))
+}
+
+impl PendingOwnerRead {
+    fn checked_request(&self, sequence: u64, raw: &[u8]) -> Check<Request> {
+        need(
+            sequence == self.sequence && hex::encode(Sha256::digest(raw)) == self.request_sha256,
+            "S18_PENDING_READ_CURRENT_QUEUE_AND_PIN",
+        )?;
+        let value = ck(
+            cec_core::cj::parse_unique(raw, 262144),
+            "S18_PENDING_READ_JSON",
+        )?;
+        ck(
+            cec_core::cj::exact_fields(
+                &value,
+                &["schema", "sequence", "label", "action", "original_label"],
+            ),
+            "S18_PENDING_READ_FIELDS",
+        )?;
+        let request: Request = ck(serde_json::from_value(value), "S18_PENDING_READ_CODEC")?;
+        need(
+            request.schema == "cec-swaps-s18-resident-request-v1"
+                && request.sequence == 73
+                && request.label == "primary-33-accepted-native-query-8"
+                && request.action == "query"
+                && request.original_label.as_deref() == Some("native-claim"),
+            "S18_PENDING_READ_EXACT_ORIGINAL_QUERY",
+        )?;
+        Ok(request)
+    }
+}
+
+fn save_resident_result(
+    results: &Path,
+    request: &Request,
+    raw: &[u8],
+    started: Instant,
+    outcome: Check<Value>,
+) -> Check {
+    let response = match outcome {
+        Ok(value) => json!({"ok":true,"result":value}),
+        Err(class) => json!({"ok":false,"error_class":class}),
+    };
+    save(
+        &results.join(format!("{:06}.json", request.sequence)),
+        &json!({
+            "schema":"cec-swaps-s18-resident-result-v1","owner":1,"sequence":request.sequence,
+            "label":request.label,"request_sha256":hex::encode(Sha256::digest(raw)),
+            "elapsed_ms":started.elapsed().as_millis(),"outcome":response,"recovered":true,
+        }),
+    )
+}
+
+#[test]
+fn pending_original_read_accepts_only_the_pinned_unanswered_query() {
+    let raw = br#"{"action":"query","label":"primary-33-accepted-native-query-8","original_label":"native-claim","schema":"cec-swaps-s18-resident-request-v1","sequence":73}"#;
+    let selection = |raw: &[u8]| {
+        let pin = hex::encode(Sha256::digest(raw));
+        json!({"pending_owner_read":{"owner":1,"sequence":73,
+            "request":"resident-1/inbox/000073.json","request_sha256":pin},
+            "retained":{"resident-1/inbox/000073.json":pin}})
+    };
+    let selected = selection(raw);
+    let pending = pending_owner_read(&selected).unwrap().unwrap();
+    assert_eq!(pending.checked_request(73, raw).unwrap().action, "query");
+    assert!(pending.checked_request(74, raw).is_err());
+    assert!(pending.checked_request(73, b"changed").is_err());
+    for (field, value) in [
+        ("schema", json!("foreign")),
+        ("sequence", json!(74)),
+        ("label", json!("other-query")),
+        ("action", json!("continue_swap")),
+        ("original_label", json!("new-claim")),
+        ("approve", json!(true)),
+        ("operation", Value::Null),
+    ] {
+        let mut changed: Value = serde_json::from_slice(raw).unwrap();
+        changed[field] = value;
+        let changed = serde_json::to_vec(&changed).unwrap();
+        let pending = pending_owner_read(&selection(&changed)).unwrap().unwrap();
+        assert!(pending.checked_request(73, &changed).is_err(), "{field}");
+    }
+    for (field, value) in [
+        ("owner", json!(0)),
+        ("sequence", json!(74)),
+        ("request", json!("resident-1/inbox/000074.json")),
+        ("request_sha256", json!("00".repeat(32))),
+        ("approve", json!(true)),
+    ] {
+        let mut changed = selected.clone();
+        changed["pending_owner_read"][field] = value;
+        assert!(pending_owner_read(&changed).is_err(), "{field}");
+    }
+    assert!(pending_owner_read(&json!({})).unwrap().is_none());
 }
 fn digest(value: &Value) -> bool {
     value.as_str().is_some_and(|v| {
@@ -213,7 +335,11 @@ fn paused_original(run: &Run) -> Check<Option<PausedOriginal>> {
     }
     Ok(Some(PausedOriginal {
         original,
-        selection_sha256: pin,
+        selection: crate::pndr_owner_runtime::PinnedFile {
+            path,
+            sha256_hex: pin,
+        },
+        pending_read: pending_owner_read(&selected)?,
     }))
 }
 impl PausedOriginal {
@@ -294,7 +420,11 @@ fn accepted_original_paused_controls_require_query_resume_and_fresh_approval() {
             local_request_id: "8a5cbf94f599df1c70838bfba9640856".into(),
             command_request_sha256: "ab".repeat(32),
         },
-        selection_sha256: "cd".repeat(32),
+        selection: crate::pndr_owner_runtime::PinnedFile {
+            path: "selected-operation.json".into(),
+            sha256_hex: "cd".repeat(32),
+        },
+        pending_read: None,
     };
     let request = |action: &str, original: Option<&str>, approve: Option<bool>| -> Request {
         serde_json::from_value(json!({"schema":"cec-swaps-s18-resident-request-v1",
@@ -476,7 +606,7 @@ fn with_recovered(
     target: u64,
     history_target: Option<u64>,
     stop_label: &str,
-    pause_first: bool,
+    paused: Option<&PausedOriginal>,
     operation: impl FnOnce(&RecoveredResident<'_>, &Session, &RuntimeClient, Instant, Instant) -> Check,
 ) -> Check {
     need(
@@ -500,6 +630,14 @@ fn with_recovered(
     let password = super::swaps_s18_master::password(run)?;
     let mut config = activated.config;
     config.history_target = history_target;
+    need(
+        config.swap_claim_continuation.is_none(),
+        "S18_RECOVERED_NO_OTHER_CONTINUATION",
+    )?;
+    if let Some(selected) = paused {
+        config.swap_claim_continuation = Some(selected.selection.clone());
+    }
+    let pause_first = paused.is_some();
     let socket = config.socket.clone();
     let opened = Instant::now();
     let (mut wallet, session) = ck(
@@ -585,7 +723,7 @@ pub(super) fn observe(run: &Run, target: u64, label: &str) -> Check {
         target,
         Some(target),
         &format!("{label}-stop"),
-        false,
+        None,
         |host, session, client, deadline, _| {
             Run::s09_authenticated_intake(host, session, client, 1, target, deadline)
         },
@@ -603,7 +741,7 @@ pub(super) fn run(run: &Run, target: u64) -> Check {
         target,
         None,
         "s18-recovered-bob-stop",
-        paused.is_some(),
+        paused.as_ref(),
         |host, session, client, deadline, opened| {
             let directory = run.root.join("resident-1");
             new_dir(&directory)?;
@@ -638,6 +776,28 @@ pub(super) fn run(run: &Run, target: u64) -> Check {
             while results.join(format!("{sequence:06}.json")).exists() {
                 sequence = sequence.checked_add(1).ok_or("S18_QUEUE_LIMIT")?;
             }
+            if let Some(selected) = paused.as_ref()
+                && let Some(pending) = selected.pending_read.as_ref()
+            {
+                // Complete only the independently selected old read. It never
+                // supplies this actor's fresh observed-query control gate.
+                let raw = read(&run.root.join(&pending.request), 262144)?;
+                let request = pending.checked_request(sequence, &raw)?;
+                selected.request(&request, false, false)?;
+                let mut stop = false;
+                let started = Instant::now();
+                let outcome = run
+                    .s09_resident_command(1, host, session, client, &requests, &request, &mut stop);
+                need(!stop, "S18_PENDING_READ_CANNOT_STOP_OR_MUTATE")?;
+                save_resident_result(&results, &request, &raw, started, outcome)?;
+                sequence = sequence.checked_add(1).ok_or("S18_QUEUE_LIMIT")?;
+            }
+            if paused.is_some() {
+                need(
+                    !inbox.join(format!("{sequence:06}.json")).exists(),
+                    "S18_PAUSED_NEXT_REQUEST_MUST_FOLLOW_READY",
+                )?;
+            }
             save(
                 &directory.join(format!("ready-{sequence:06}.json")),
                 &json!({
@@ -647,7 +807,7 @@ pub(super) fn run(run: &Run, target: u64) -> Check {
                     "paused_start":paused.is_some(),
                     "paused":initial_status.as_ref().and_then(|status| status.payload.as_ref()).map(|payload| payload.paused),
                     "initial_status":initial_status,
-                    "operation_selection_sha256":paused.as_ref().map(|selected| &selected.selection_sha256),
+                    "operation_selection_sha256":paused.as_ref().map(|selected| &selected.selection.sha256_hex),
                     "accepted_command_id_hex":paused.as_ref().map(|selected| &selected.original.command_id_hex),
                     "accepted_local_request_id":paused.as_ref().map(|selected| &selected.original.local_request_id),
                     "accepted_command_request_sha256":paused.as_ref().map(|selected| &selected.original.command_request_sha256),
@@ -750,18 +910,7 @@ pub(super) fn run(run: &Run, target: u64) -> Check {
                     }
                     Ok(value)
                 })();
-                let response = match outcome {
-                    Ok(value) => json!({"ok":true,"result":value}),
-                    Err(class) => json!({"ok":false,"error_class":class}),
-                };
-                save(
-                    &results.join(format!("{sequence:06}.json")),
-                    &json!({
-                        "schema":"cec-swaps-s18-resident-result-v1","owner":1,"sequence":sequence,
-                        "label":request.label,"request_sha256":hex::encode(Sha256::digest(&raw)),
-                        "elapsed_ms":started.elapsed().as_millis(),"outcome":response,"recovered":true,
-                    }),
-                )?;
+                save_resident_result(&results, &request, &raw, started, outcome)?;
                 if stop {
                     return Ok(());
                 }

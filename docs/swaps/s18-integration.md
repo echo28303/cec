@@ -1446,3 +1446,16 @@ writer includes command, output and purpose in 34 bytes. Start already supports
 pending originals; no checkpoint exception is needed. The census now recognizes
 only keys reproduced by the maintained frame-key encoder, including its output
 and purpose bounds. Full frame/body/native/lock audits remain required.
+
+Use33 reopened that state and queried the same candidate. Continue then returned
+AuthorityGuarded: a protected, unapplied outbox requires a selected-original
+release scope after restart. Generic Continue consent does not supply that scope.
+The S18 adapter must bind the existing selection, exact outbox and proof to the
+normal selected-release mechanism, preserving fresh consent and all current
+release checks. It must not remove the guard or borrow an older run's permit.
+
+An interrupted read is also retained. Paused startup completes only the exact
+pinned unanswered query through the ordinary handler before publishing its next
+Ready sequence. That response grants no Resume credit; a new observed query is
+still required. Shutdown drains a queued read under its existing deadline before
+using the next request number for Stop. It never overwrites a pending request.

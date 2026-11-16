@@ -392,6 +392,7 @@ HOST_SOURCE = {'crates/cec-wallet/src/pndr_recovery.rs',
     'crates/cec-wallet/src/swaps_s18_recovered_resident.rs',
     'crates/cec-wallet/src/swaps_s18_dpos.rs',
     'crates/cec-wallet/src/runtime_client.rs', 'crates/cec-wallet/src/runtime_ipc.rs',
+    'crates/cec-wallet/src/swap_claim_continuation.rs', 'crates/cec-wallet/src/swap_s18_continuation.rs',
     'crates/cec-wallet/src/swaps_s18_retention.rs', 'crates/cec-wallet/src/nam_payments_native.rs'}
 DISCOVERY_SOURCE = {'crates/cec-core/src/pndr_s28_grant.rs',
     'experiments/pndr-mailbox/src/bin/s17_coordinator/delivery.rs'}
@@ -404,9 +405,12 @@ PROVIDER_SOURCE = DISCOVERY_SOURCE | {
 
 
 def host_source_for(selected=None):
-    # Original frozen builds did not capture runtime_ipc.rs. New reset builds do.
-    return HOST_SOURCE if selected and selected.get('scheduling_window') else (
-        HOST_SOURCE - {'crates/cec-wallet/src/runtime_ipc.rs'})
+    # Preserve the actual compiler-input vintages of immutable earlier hosts.
+    files = HOST_SOURCE
+    if selected is None or selected.get('sequence', 0) < 34:
+        files = files - {'crates/cec-wallet/src/swap_claim_continuation.rs',
+                         'crates/cec-wallet/src/swap_s18_continuation.rs'}
+    return files if selected and selected.get('scheduling_window') else (files - {'crates/cec-wallet/src/runtime_ipc.rs'})
 
 
 def prelaunch_binding(path, digest):
@@ -471,6 +475,8 @@ def r3_host_correction(selected, original):
     need(set(host['roles']) == {'wallet_test'} and host['roles']['wallet_test']['sha256'] == correction['sha256']
          and all(provenance.get(key) == value for key, value in expected.items())
          and provenance['cargo_locks'] == original['corrected_source']['cargo_locks']
+         and host_source_for(selected) <= set(provenance['source_files'])
+         and host_source_for(selected) <= set(selected['corrected_source']['source_files'])
          and all(provenance['source_files'][name] == selected['corrected_source']['source_files'][name]
                  for name in host_source_for(selected)), 'S18_R3_COMPATIBLE_COMPILED_HOST')
     return dict(path=str(store.object(correction['sha256'])), sha256_hex=correction['sha256'])
@@ -587,6 +593,9 @@ def r3_current_source(selected, original):
                                'crates/cec-wallet/src/nam_payments_native.rs',
                                'crates/cec-wallet/src/pndr_owner_backend.rs',
                                'crates/cec-wallet/src/dpos_inventory.rs'))
+            if selected.get('sequence', 0) >= 34:
+                host_delta.update(('crates/cec-wallet/src/swap_claim_continuation.rs',
+                                   'crates/cec-wallet/src/swap_s18_continuation.rs'))
         need(not Path(name).is_absolute() and '..' not in Path(name).parts
              and file.resolve(strict=True) == file and not file.is_symlink()
              and (name in CORRECTABLE_SOURCE or row == prior
@@ -841,6 +850,29 @@ def r3_native_candidate(selected, cut):
          'S18_R3_NATIVE_CANDIDATE_ORIGINAL')
 
 
+def r3_pending_owner_read(selected, cut, admission):
+    pending = selected.get('pending_owner_read')
+    need(pending == cut.get('pending_owner_read'), 'S18_R3_SAME_PENDING_OWNER_READ')
+    if pending is None:
+        return None
+    name = 'resident-1/inbox/000073.json'
+    need(selected['stage'] == R3_ACCEPTED_NATIVE_STAGE and type(pending) is dict
+         and set(pending) == {'owner', 'sequence', 'request', 'request_sha256'}
+         and type(pending['owner']) is int and pending['owner'] == 1
+         and type(pending['sequence']) is int and pending['sequence'] == 73
+         and pending['request'] == name and name in selected['retained']
+         and type(pending['request_sha256']) is str and len(pending['request_sha256']) == 64
+         and all(c in '0123456789abcdef' for c in pending['request_sha256'])
+         and pending['request_sha256'] == selected['retained'][name],
+         'S18_R3_EXACT_PENDING_OWNER_READ')
+    need(read(ROOT / name) == dict(schema='cec-swaps-s18-resident-request-v1', sequence=73,
+         label='primary-33-accepted-native-query-8', action='query', original_label='native-claim'),
+         'S18_R3_PENDING_QUERY_ONLY')
+    need(not admission or not (ROOT / 'resident-1/results/000073.json').exists(),
+         'S18_R3_PENDING_QUERY_NOT_REPLACED')
+    return pending
+
+
 def r3_funded_binding(path, digest, admission=True):
     """Authenticate one stopped, already restored primary without new authority."""
     need(ROOT == roots.R3 and type(admission) is bool, 'S18_R3_FUNDED_SCOPE')
@@ -956,12 +988,15 @@ def r3_funded_binding(path, digest, admission=True):
     if selected['stage'] == R3_ACCEPTED_NATIVE_STAGE:
         r3_accepted_native_claim(selected, cut)
         r3_native_candidate(selected, cut)
+        pending_read = r3_pending_owner_read(selected, cut, admission)
     else:
-        need('native_candidate' not in selected and 'native_candidate' not in cut, 'S18_R3_NATIVE_CANDIDATE_SCOPE')
+        need('native_candidate' not in selected and 'native_candidate' not in cut
+             and 'pending_owner_read' not in selected and 'pending_owner_read' not in cut, 'S18_R3_NATIVE_CANDIDATE_SCOPE')
     cleanup = read(ROOT / cleanup_name)
     paused_audit = (selected['stage'] == R3_ACCEPTED_NATIVE_STAGE
                     and selected['cleanup_reconciliation']['required_mode'] == 'paused-owning-original-query'
-                    and cleanup['owner_stop_errors'] == ['OWNER_1_RuntimeError'])
+                    and (cleanup['owner_stop_errors'] == ['OWNER_1_RuntimeError']
+                         or pending_read is not None and cleanup['owner_stop_errors'] == ['OWNER_1_FileExistsError']))
     need(cleanup['native_stop_complete'] is True and (cleanup['owner_stop_errors'] == [] or paused_audit)
          and cleanup['service_state_active'] is True and cleanup['retained_services'] == report_name
          and cleanup['owned_children'] and all(row['actual_exit'] is not None or row['actual_signal'] is not None
@@ -1097,6 +1132,8 @@ def select_r3_funded(args):
         selected.update(native_claim=cut['native_claim'], cleanup_reconciliation=cut['cleanup_reconciliation'])
         if 'native_candidate' in cut:
             selected['native_candidate'] = cut['native_candidate']
+        if 'pending_owner_read' in cut:
+            selected['pending_owner_read'] = cut['pending_owner_read']
         provider_build = getattr(args, 'provider_build', None)
         need(provider_build is not None, 'S18_R3_ACCEPTED_NATIVE_PROVIDER_SELECTION')
         artifacts = module('s18_claim_provider_selection', C / 'scripts/cec_artifacts.py')
@@ -2261,6 +2298,11 @@ class Journey(native.Journey):
         sequence = 1
         while (directory / 'results' / f'{sequence:06}.json').exists():
             sequence += 1
+        pending = selection.get('pending_owner_read') if accepted and paused_start and n == 1 else None
+        if pending is not None:
+            need(sequence == pending['sequence'] and (directory / 'inbox' / f'{sequence:06}.json').exists(),
+                 'S18_R3_EXISTING_READ_BEFORE_NEW_READY')
+            sequence += 1  # SDK consumes only the pinned old query, then exposes this fresh queue slot.
         need(not (directory / 'inbox' / f'{sequence:06}.json').exists(),
              'S18_PENDING_ORIGINAL_OWNER_REQUEST')
         owner_capture = base.Capture(ROOT / 'captures')
@@ -2348,6 +2390,8 @@ class Journey(native.Journey):
             sequence=sequence, label=label, action=action, **fields)))
         os.link(temporary, request)
         temporary.unlink()
+        state['pending_read'] = dict(sequence=sequence, label=label, action=action, request_sha256=sha(request))
+        state['pending_read_deadline_ns'] = min(self.capture.deadline_ns, time.monotonic_ns() + 1800 * 10**9)
         result = directory / 'results' / f'{sequence:06}.json'
         def finished():
             if result.exists():
@@ -2369,15 +2413,48 @@ class Journey(native.Journey):
         need(row['request_sha256'] == sha(request) and row['sequence'] == sequence
              and row['label'] == label, 'S18_EXACT_OWNER_REPLY')
         state['sequence'] += 1
+        state.pop('pending_read', None)
+        state.pop('pending_read_deadline_ns', None)
         need(row['outcome']['ok'], 'S18_OWNER_' + str(row['outcome'].get('error_class', 'REFUSAL')))
         return row['outcome']['result']
 
+    def drain_resident_read(self, n):
+        """Join an already queued read without writing or repeating its request."""
+        state = self.residents[n];sequence = state['sequence']
+        directory = ROOT / f'resident-{n}';request = directory / 'inbox' / f'{sequence:06}.json'
+        if not request.exists():
+            return
+        inbox = read(request)
+        need(inbox.get('schema') == 'cec-swaps-s18-resident-request-v1'
+             and inbox.get('sequence') == sequence and inbox.get('action') == 'query'
+             and set(inbox) == {'schema', 'sequence', 'label', 'action', 'original_label'},
+             'S18_CLEANUP_PENDING_READ_ONLY')
+        committed = state.get('pending_read')
+        expected = dict(sequence=sequence,label=inbox['label'],action='query',request_sha256=sha(request))
+        need(committed is None or committed == expected, 'S18_CLEANUP_EXACT_PENDING_READ')
+        result = directory / 'results' / f'{sequence:06}.json'
+        end = min(self.total_deadline_ns, state.get('pending_read_deadline_ns', self.capture.deadline_ns))
+        while not result.exists():
+            need(not state['future'].done(), 'S18_CLEANUP_PENDING_READ_OWNER_TERMINAL')
+            need(time.monotonic_ns() < end, 'S18_CLEANUP_PENDING_READ_UNAVAILABLE')
+            time.sleep(.1)
+        row = read(result)
+        need(row['schema'] == 'cec-swaps-s18-resident-result-v1' and row['owner'] == n
+             and row['sequence'] == sequence and row['label'] == inbox['label']
+             and row['request_sha256'] == expected['request_sha256'], 'S18_CLEANUP_EXACT_READ_REPLY')
+        state['sequence'] += 1
+        state.pop('pending_read', None)
+        state.pop('pending_read_deadline_ns', None)
+        # A failed/unknown read remains its actual receipt; it cannot authorize work.
+
     def close_resident(self, n, label):
-        state = self.residents[n]
-        if not state['future'].done():
-            self.resident(n, label, 'stop')
-        state['future'].result(timeout=max(1, (self.total_deadline_ns - time.monotonic_ns()) / 1e9))
-        del self.residents[n]
+        with self.resident_locks[n]:
+            state = self.residents[n]
+            self.drain_resident_read(n)
+            if not state['future'].done():
+                self.resident_request(n, label, 'stop')
+            state['future'].result(timeout=max(1, (self.total_deadline_ns - time.monotonic_ns()) / 1e9))
+            del self.residents[n]
 
     def swap(self, n, label, operation, financial=False, secret=False, approve=True):
         result = self.resident(n, label, 'bitcoin_claim_sign' if secret else 'swap',

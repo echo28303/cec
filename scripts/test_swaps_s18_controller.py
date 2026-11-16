@@ -179,6 +179,52 @@ class ResidentCleanup(unittest.TestCase):
                 journey.resident(2, 'next-query', 'query')
             self.assertEqual(calls, ['query', 'stop'])
 
+    def test_shutdown_joins_existing_read_before_stop_without_rewriting_or_reusing_inbox(self):
+        with tempfile.TemporaryDirectory(prefix='s18-pending-drain-') as name:
+            root=Path(name);directory=root/'resident-1'
+            (directory/'inbox').mkdir(parents=True);(directory/'results').mkdir()
+            inbox=directory/'inbox/000073.json'
+            inbox.write_bytes(controller.base.encoded(dict(schema='cec-swaps-s18-resident-request-v1',sequence=73,
+                label='original-read',action='query',original_label='native-claim')))
+            original=inbox.read_bytes();future=controller.concurrent.futures.Future()
+            journey=controller.Journey.__new__(controller.Journey)
+            deadline=time.monotonic_ns()+2*10**9
+            journey.total_deadline_ns=deadline;journey.capture=SimpleNamespace(deadline_ns=deadline)
+            journey.residents={1:dict(sequence=73,future=future,pending_read_deadline_ns=deadline)}
+            journey.resident_locks={1:threading.Lock()};events=[]
+            def reply():
+                time.sleep(.03)
+                (directory/'results/000073.json').write_bytes(controller.base.encoded(dict(
+                    schema='cec-swaps-s18-resident-result-v1',owner=1,sequence=73,label='original-read',
+                    request_sha256=hashlib.sha256(original).hexdigest(),outcome=dict(ok=False,error_class='READ_UNKNOWN'))))
+            producer=threading.Thread(target=reply);producer.start()
+            def stop(n,label,action,**fields):
+                self.assertEqual(action,'stop');self.assertEqual(journey.residents[n]['sequence'],74)
+                self.assertEqual(inbox.read_bytes(),original)
+                events.append(('stop',74));future.set_result(None)
+            journey.resident_request=stop
+            with patch.object(controller,'ROOT',root):journey.close_resident(1,'cleanup-stop')
+            producer.join(timeout=2)
+            self.assertEqual(events,[('stop',74)]);self.assertNotIn(1,journey.residents)
+            self.assertEqual(inbox.read_bytes(),original)
+            self.assertEqual(json.loads((directory/'results/000073.json').read_bytes())['outcome']['error_class'],'READ_UNKNOWN')
+
+    def test_unavailable_or_nonread_pending_request_never_queues_stop_or_reuses_slot(self):
+        with tempfile.TemporaryDirectory(prefix='s18-pending-refuse-') as name:
+            root=Path(name);directory=root/'resident-1';(directory/'inbox').mkdir(parents=True);(directory/'results').mkdir()
+            request=dict(schema='cec-swaps-s18-resident-request-v1',sequence=73,label='existing',action='query',original_label='native-claim')
+            inbox=directory/'inbox/000073.json';inbox.write_bytes(controller.base.encoded(request))
+            journey=controller.Journey.__new__(controller.Journey);future=controller.concurrent.futures.Future()
+            journey.total_deadline_ns=time.monotonic_ns()+10**9;journey.capture=SimpleNamespace(deadline_ns=journey.total_deadline_ns)
+            journey.residents={1:dict(sequence=73,future=future,pending_read_deadline_ns=1)}
+            journey.resident_locks={1:threading.Lock()};journey.resident_request=MagicMock()
+            with patch.object(controller,'ROOT',root):
+                with self.assertRaisesRegex(RuntimeError,'PENDING_READ_UNAVAILABLE'):journey.close_resident(1,'stop')
+                request['action']='swap';inbox.write_bytes(controller.base.encoded(request))
+                with self.assertRaisesRegex(RuntimeError,'PENDING_READ_ONLY'):journey.close_resident(1,'stop')
+            journey.resident_request.assert_not_called();self.assertEqual(journey.residents[1]['sequence'],73)
+            self.assertFalse((directory/'inbox/000074.json').exists());self.assertFalse((directory/'results/000073.json').exists())
+
 
 class RetainedHistory(unittest.TestCase):
     def journey(self):
@@ -782,6 +828,33 @@ class R3PrelaunchBinding(unittest.TestCase):
             compiled['source_files'][name]=current['source_files'][name]
             selected['stage']=controller.R3_CONFIRMED_CLAIM_STAGE
             with self.assertRaisesRegex(RuntimeError,'CONTROLLER_ONLY_CORRECTION'):controller.r3_current_source(selected,original)
+
+    def test_original_release_requires_both_new_compiled_inputs_with_historical_vintages_preserved(self):
+        additions={'crates/cec-wallet/src/swap_claim_continuation.rs','crates/cec-wallet/src/swap_s18_continuation.rs'}
+        original=json.loads(json.dumps(self.selected));current=json.loads(json.dumps(original['corrected_source']))
+        for name in additions|{'scripts/swaps-s06.py'}:
+            file=self.source/name;file.parent.mkdir(parents=True,exist_ok=True);file.write_text('current source '+name)
+            current['source_files'][name]=dict(sha256=controller.sha(file),bytes=file.stat().st_size)
+        current.update(source_head='head',source_tree='tree',support_head='support',patch_sha256=hashlib.sha256(b'diff').hexdigest())
+        selected=dict(stage=controller.R3_ACCEPTED_NATIVE_STAGE,sequence=34,parent_sha256='b'*64,
+            scheduling_window=dict(path='checked-window-2',sha256='d'*64),
+            prelaunch_selection=dict(path=str(self.root/'prelaunch-selection-0001.json'),sha256='c'*64),
+            host_correction=dict(build_id='release-host',sha256='release-role'),corrected_source=current)
+        compiled=dict(self.expected,parent_sha256='b'*64,prelaunch_selection_sha256='c'*64,
+            original_wallet_test_build='host',cargo_locks=self.locks,
+            source_files={n:current['source_files'][n] for n in additions|{'host.rs'}})
+        self.builds['release-host']=dict(roles={'wallet_test':dict(sha256='release-role')},provenance=compiled)
+        def git(argv,**options):
+            if 'diff' in argv:return b'diff'
+            return 'tree' if argv[-1]=='HEAD^{tree}' else 'support' if options['cwd']==self.source.parent/'swaps-s01-support' else 'head'
+        with patch.object(controller,'HOST_SOURCE',additions|{'host.rs'}), \
+                patch.object(controller,'r3_controller_correction',return_value=None), \
+                patch.object(controller.subprocess,'check_output',side_effect=git):
+            self.assertEqual(controller.host_source_for(),{'host.rs'})
+            self.assertEqual(controller.host_source_for(dict(sequence=33,scheduling_window={})),{'host.rs'})
+            controller.r3_current_source(selected,original)
+            compiled['source_files'].pop('crates/cec-wallet/src/swap_s18_continuation.rs')
+            with self.assertRaisesRegex(RuntimeError,'COMPATIBLE_COMPILED_HOST'):controller.r3_current_source(selected,original)
 
 
 class R3ResetScheduling(unittest.TestCase):
@@ -1550,6 +1623,82 @@ class R3FundedContinuation(unittest.TestCase):
         row=json.loads((self.root/'native-claim-node-status-0027.jsonl').read_text())
         self.assertEqual(row['api_error_class'],'TimeoutError');self.assertNotIn('response',row)
         self.assertNotIn('not retained in DATA',json.dumps(row))
+
+    def pending_read_cut(self):
+        self.accepted_native_cut()
+        for _ in range(7):self.next_stopped_cut()
+        self.assertEqual(self.selected['sequence'],34)
+        name='resident-1/inbox/000073.json'
+        self.write(name,dict(schema='cec-swaps-s18-resident-request-v1',sequence=73,
+            label='primary-33-accepted-native-query-8',action='query',original_label='native-claim'))
+        self.cut['retained_files_sha256'][name]=controller.sha(self.root/name)
+        pending=dict(owner=1,sequence=73,request=name,request_sha256=controller.sha(self.root/name))
+        self.cut['pending_owner_read']=pending;self.selected['pending_owner_read']=pending
+        cleanup='cleanup-primary-33.json';value=controller.read(self.root/cleanup)
+        value['owner_stop_errors']=['OWNER_1_FileExistsError'];self.repin_latest_cleanup(cleanup,value)
+        return cleanup,value
+
+    def test_exact_pending_read_allows_guarded_fileexists_cleanup_without_changing_old_inbox(self):
+        name,value=self.pending_read_cut();raw=(self.root/'resident-1/inbox/000073.json').read_bytes()
+        self.assertEqual(self.binding(),self.selected)
+        self.assertEqual((self.root/'resident-1/inbox/000073.json').read_bytes(),raw)
+        self.assertEqual(controller.read(self.root/name)['owner_stop_errors'],['OWNER_1_FileExistsError'])
+        self.assertFalse((self.root/'resident-1/results/000073.json').exists())
+        self.assertFalse((self.root/'live-uses/use-0034.json').exists())
+
+    def test_fileexists_requires_exact_unanswered_read_not_financial_request_or_replayed_result(self):
+        self.pending_read_cut()
+        del self.selected['pending_owner_read'];self.cut.pop('pending_owner_read')
+        self.repin_latest_cleanup('cleanup-primary-33.json',controller.read(self.root/'cleanup-primary-33.json'))
+        with self.assertRaisesRegex(RuntimeError,'PREVIOUS_OWNERS_STOPPED'):self.binding()
+        name='resident-1/inbox/000073.json';pending=dict(owner=1,sequence=73,request=name,request_sha256=controller.sha(self.root/name))
+        self.selected['pending_owner_read']=pending;self.cut['pending_owner_read']=pending
+        self.write('resident-1/results/000073.json',dict(outcome=dict(ok=False)))
+        self.repin_latest_cleanup('cleanup-primary-33.json',controller.read(self.root/'cleanup-primary-33.json'))
+        with self.assertRaisesRegex(RuntimeError,'PENDING_QUERY_NOT_REPLACED'):self.binding()
+        (self.root/'resident-1/results/000073.json').unlink()
+        request=controller.read(self.root/name);request['action']='swap';self.write(name,request)
+        self.cut['retained_files_sha256'][name]=controller.sha(self.root/name);pending['request_sha256']=controller.sha(self.root/name)
+        self.repin_latest_cleanup('cleanup-primary-33.json',controller.read(self.root/'cleanup-primary-33.json'))
+        with self.assertRaisesRegex(RuntimeError,'PENDING_QUERY_ONLY'):self.binding()
+        self.assertFalse((self.root/'live-uses/use-0034.json').exists())
+
+    def test_pending_read_without_actual_hash_pin_cannot_qualify_even_if_null_values_match(self):
+        self.pending_read_cut()
+        name='resident-1/inbox/000073.json'
+        self.cut['retained_files_sha256'].pop(name)
+        self.selected['pending_owner_read']['request_sha256']=None
+        self.repin_latest_cleanup('cleanup-primary-33.json',controller.read(self.root/'cleanup-primary-33.json'))
+        with self.assertRaisesRegex(RuntimeError,'EXACT_PENDING_OWNER_READ'):self.binding()
+        self.assertFalse((self.root/'live-uses/use-0034.json').exists())
+
+    def test_pending_read_start_expects_ready74_without_writing_a_new_request73(self):
+        self.pending_read_cut();directory=self.root/'resident-1'
+        for number in range(1,73):
+            file=directory/'results'/f'{number:06}.json'
+            if not file.exists():self.write(str(file.relative_to(self.root)),dict(stopped_public_result=number))
+        raw=(directory/'inbox/000073.json').read_bytes()
+        journey=controller.Journey.__new__(controller.Journey);journey.continuation_selection=self.selected
+        journey.continuation_sha256='a'*64;journey.residents={};journey.recovery_view=SimpleNamespace(wrapper=lambda argv:argv)
+        journey.current_cut=lambda:1;journey.height=lambda:3;journey.history_captured=2;journey.history=MagicMock();journey.start_recovery_history=MagicMock()
+        journey.owner_captures=[];journey.work_deadline_ns=time.monotonic_ns()+10**9
+        journey.capture=SimpleNamespace(deadline_ns=journey.work_deadline_ns);journey.ready_lock=threading.Lock();journey.core_fds=()
+        journey.execution_namespace=SimpleNamespace(descriptor=17);journey.pool=SimpleNamespace(submit=lambda fn:controller.concurrent.futures.Future())
+        def until(getter,predicate,label,**fields):
+            if label=='S18_MANAGED_OWNER_READY':
+                self.assertEqual(journey.residents[1]['sequence'],74)
+                original=self.selected['native_claim']
+                self.write('resident-1/ready-000074.json',dict(managed_one_use_authority=True,paused_start=True,paused=True,
+                    initial_status=dict(status='observed',payload=dict(paused=True)),operation_selection_sha256='a'*64,
+                    accepted_command_id_hex=original['command_id_hex'],accepted_local_request_id=original['local_request_id'],
+                    accepted_command_request_sha256=original['command_request_sha256']))
+                self.assertTrue(predicate(getter()))
+        journey.until=until
+        with patch.object(controller,'execution_authority'),patch.object(controller.base,'Capture',return_value=SimpleNamespace(deadline_ns=None)):
+            journey.open_resident(1,money=True,wrapper=journey.recovery_view.wrapper,paused_start=True)
+        self.assertEqual(journey.residents[1]['sequence'],74)
+        self.assertEqual((directory/'inbox/000073.json').read_bytes(),raw)
+        self.assertFalse((directory/'inbox/000074.json').exists());self.assertFalse((directory/'results/000073.json').exists())
 
     def accepted_native_runner(self, settled_first=False, unknown=False, resume_status='observed', unpause_lag=0, initial_busy=0, pending_busy=0):
         self.accepted_native_cut();selected=self.selected;command=selected['native_claim']['command_id_hex']
