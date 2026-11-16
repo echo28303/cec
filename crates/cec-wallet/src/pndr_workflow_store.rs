@@ -5,6 +5,10 @@ use super::*;
 use crate::pndr_api::{ContributionApproval, Quote, SupplyApproval};
 use cec_crypto::pndr_contacts::{PaymentRequestBody, RequestContext, SignedPaymentRequest};
 
+#[path = "pndr_fixed_request_store.rs"]
+mod fixed_requests;
+pub(crate) use fixed_requests::WorkflowFixedRequest;
+
 const CONTACT: &[u8] = b"s25-contact/";
 const CONTACT_ACCEPTANCE: &[u8] = b"s06-contact-acceptance/";
 const OPERATION: &[u8] = b"s25-operation/";
@@ -5866,6 +5870,7 @@ impl WalletStore {
             REQUEST_IDS,
             NATIVE,
             CREATION,
+            fixed_requests::FIXED_DISPATCH,
             ENVELOPE,
             PROTECTED,
             UPLOAD,
@@ -5916,6 +5921,11 @@ impl WalletStore {
                         if k != current_key(REQUEST, &value.identity)?.as_bytes() {
                             return Err(WalletError::Artifact);
                         }
+                        if value.signed.starts_with(b"PNDRS25R\x03") {
+                            let fixed: WorkflowFixedRequest = decode(&raw)?;
+                            self.audit_fixed_request(&fixed)?;
+                            continue;
+                        }
                         let request = self.check_workflow_request(&value)?;
                         self.check_workflow_retained(&value)?;
                         let index = self
@@ -5946,11 +5956,24 @@ impl WalletStore {
                         self.workflow_request_index(&value.request_id)?
                             .ok_or(WalletError::Artifact)?;
                         for id in value.identities {
-                            let request = self
-                                .workflow_request_identity(&id)?
+                            let bytes = self
+                                .engine
+                                .read(current_key(REQUEST, &id)?.as_bytes())?
                                 .ok_or(WalletError::Artifact)?;
-                            if request.parsed()?.body().request_id != value.request_id {
-                                return Err(WalletError::Artifact);
+                            let row: WorkflowRequest = decode(&bytes)?;
+                            if row.signed.starts_with(b"PNDRS25R\x03") {
+                                let fixed: WorkflowFixedRequest = decode(&bytes)?;
+                                self.audit_fixed_request(&fixed)?;
+                                if fixed.parsed()?.body().request_id != value.request_id {
+                                    return Err(WalletError::Artifact);
+                                }
+                            } else {
+                                let request = self
+                                    .workflow_request_identity(&id)?
+                                    .ok_or(WalletError::Artifact)?;
+                                if request.parsed()?.body().request_id != value.request_id {
+                                    return Err(WalletError::Artifact);
+                                }
                             }
                         }
                     } else if kind == NATIVE {
@@ -5967,12 +5990,20 @@ impl WalletStore {
                         if k != command_key(CREATION, &value.command)?.as_bytes() {
                             return Err(WalletError::Artifact);
                         }
-                        self.workflow_creation(&value.command)?
-                            .ok_or(WalletError::Artifact)?;
-                        self.pndr_workflow_created_request(&value.command)?;
+                        if value.body.starts_with(b"PNDRS25R\x03") {
+                            self.pndr_workflow_fixed_request_draft(&value.command)?
+                                .ok_or(WalletError::Artifact)?;
+                            self.pndr_workflow_created_fixed_request(&value.command)?;
+                        } else {
+                            self.workflow_creation(&value.command)?
+                                .ok_or(WalletError::Artifact)?;
+                            self.pndr_workflow_created_request(&value.command)?;
+                        }
                         if self.pndr_workflow_operation(&value.command)?.is_some() {
                             return Err(WalletError::Artifact);
                         }
+                    } else if kind == fixed_requests::FIXED_DISPATCH {
+                        self.audit_fixed_dispatch(&k, &raw)?;
                     } else if kind == UPLOAD || kind == STORED_RECEIPT {
                         let value: RequestTransportData = decode(&raw)?;
                         if k != command_key(kind, &value.command)?.as_bytes() {

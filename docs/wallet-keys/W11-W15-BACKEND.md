@@ -6,7 +6,7 @@ S00 establishes this implementation map and a normal Rust host preflight. The
 foundation target is a trusted native host, bounded private projections and the
 existing sole financial engine. **Thirty mapped records are not thirty delivered
 features. S01 supplies exact amounts; S02 adds the bounded ordinary-owner read
-path below. S03 adds restricted observations and CEC funding advice; its bounded offline owning/transport/native-attachment checks passed. S04 implements assets/detail, local follows and bounded activity; bounded offline checks passed, including corrected issuer-review publication in case-02. S05 adds protected contact organization, native private search and same-wallet manual sync. S06 adds exact native recipient acceptance, signed maintenance and protected cold-reopen evidence; S07–S12 remain unimplemented.**
+path below. S03 adds restricted observations and CEC funding advice; its bounded offline owning/transport/native-attachment checks passed. S04 implements assets/detail, local follows and bounded activity; bounded offline checks passed, including corrected issuer-review publication in case-02. S05 adds protected contact organization, native private search and same-wallet manual sync. S06 adds exact native recipient acceptance, signed maintenance and protected cold-reopen evidence; S07 adds the original receiving read and full public-package verifier, with genuine protected owning/cold evidence at read-only retained scope; S08 implements explicit signed AnyPayer/restricted requests with genuine protected owner signing/cold reopen and normal native proposal intake PASS at bounded local scope; S09–S12 remain unimplemented.**
 
 | Identity | Selected value |
 | --- | --- |
@@ -76,11 +76,11 @@ Recorded choice labels and scopes are unchanged.
 | L-W13.04 | A | asset balance, activity, supported actions first. | [Assets / host](#assets) | S04 balance/detail, separately acquired bounded activity and advisory hooks implemented; earlier bounded checks retained; corrected issuer-review confirmation PASS at bounded offline scope; S12 composition PLANNED. |
 | L-W13.05 | A | guided CEC fee shortfall handling within Send, without automatic conversion or cross-account funding. | [Restrictions / assets](#restrictions) | S03 exact CEC funding advice implemented, bounded offline checks PASS; S04 same-cut wrapper and explicit no-intent prerequisite implemented, bounded offline checks PASS; complete Send remains PLANNED. |
 | L-W13.06 | A | restricted issuer management with existing protocol powers and authenticated issuer authority. | [Assets](#assets) | S04 exact-request protected issuer advice implemented for existing review; corrected positive/publication confirmation PASS in case-02. |
-| L-W14.01 | A | receiving details first; optional exact payment request. | [Receiving / requests](#receiving) | Bounded public receive details and optional exact request; S07, S08 (PLANNED). |
-| L-W14.02 | A | one reusable receiving identity per account/network with authenticated receiving-policy updates. | [Receiving / trust](#receiving) | S06 authenticated exact-destination maintenance implemented; S07 reusable receiving projection remains planned. |
-| L-W14.03 | A | fixed-amount requests usable by any payer, optional payer-specific restriction; requires explicit backend extension from payer-bound model. | [Requests](#requests) | Real signed any-payer/restricted forms and runtime/durability extension; S08 (PLANNED). |
+| L-W14.01 | A | receiving details first; optional exact payment request. | [Receiving / requests](#receiving) | S07 receiving and S08 exact signed request APIs implemented; owning checks are recorded in their support reports. |
+| L-W14.02 | A | one reusable receiving identity per account/network with authenticated receiving-policy updates. | [Receiving / trust](#receiving) | S06 authenticated exact-destination maintenance implemented; S07 original receiving projection and protected owning/cold checks PASS at retained offline scope. |
+| L-W14.03 | A | fixed-amount requests usable by any payer, optional payer-specific restriction; requires explicit backend extension from payer-bound model. | [Requests](#requests) | S08 explicit signed modes, protected runtime/durability and unapproved native intake implemented. |
 | L-W14.04 | A | tracked fulfillment and same-payer duplicate protection, no network-wide single-payment guarantee. | [Requests](#requests) | Reviewed receiver association plus durable exact-original same-payer handling; S09 (PLANNED). |
-| L-W14.05 | A | compact authenticated QR/share references; complete-package alternatives; verify resolver data independently. | [Sharing](#sharing) | Bounded authenticated compact/full forms and deliberate unapproved intake; S10 (PLANNED). |
+| L-W14.05 | A | compact authenticated QR/share references; complete-package alternatives; verify resolver data independently. | [Sharing](#sharing) | S07 complete signed public packages implemented; compact references/resolution and deliberate intake UI remain S10 (PLANNED). |
 | L-W14.06 | A | optional explicitly scoped locked-screen receiving details, off by default, without exposing wallet secrets. | [Privacy](#privacy) | Off-by-default scoped public locked projection without credentials; S11 (PLANNED). |
 | L-W15.01 | A | explicit save; one-off payments do not auto-add contacts. | [Personal records](#personal-records) | S05 explicit protected save and non-authoritative native actions implemented; bounded checks recorded in S05 report. |
 | L-W15.02 | A | user accepts exact first-use recipient identity, independent comparison optional. | [Recipient trust](#recipient-trust) | S06 exact native signed-recipient review and protected acceptance implemented; scoped checks in S06 report. |
@@ -542,7 +542,8 @@ No S04 read dispatches a supply command or performs a signing probe.
 intent/fee selection, NAM context and acquisition-cut/policy bindings; only eligible
 ordinary CEC funds the fee. Without that intent, `fee_prerequisite` returns
 `RequiresExactIntentAndFeeSelection`. `receive_cec` returns only
-`OpenReceivingDetails` navigation for later S07; it claims no ReadyToReceive and
+`OpenReceivingDetails` navigation to the S07 native receiving acquisition; it
+claims no ReadyToReceive and
 performs no conversion, sponsorship or cross-account funding. Asset reads create
 no financial intent, reservation, proof, signature, submission, reconciliation or
 automatic refresh; follow mutations write their protected local metadata only.
@@ -674,15 +675,78 @@ is accepted. No second identity database or trust bit is added to personal recor
 
 ### Receiving
 
-[`NativeSetup::receiving`](../../crates/cec-wallet/src/native_setup.rs) is currently
-Create-only. It requires actual `ReadyToReceive` protection from the owning
-[`pndr_owner_setup`](../../crates/cec-wallet/src/pndr_owner_setup.rs) enrollment,
-reads the original receive-bundle and reveals it through the native secret-output
-boundary. Root allocation or a bare key is not readiness. S07 must project bounded
-authenticated public receiving details and policy with genuine origin limits;
-it must not serialize custody, entire setup objects, private paths or bearer grants.
-A reusable account/network identity is not a permanent mainnet namespace or a
-freeze of DevV1 derivation. Changed destinations still need S06 acceptance.
+[`NativeWallet::acquire_receiving_read_only`](../../crates/cec-wallet/src/native_receiving.rs)
+is the normal credential-authenticated post-setup receiving read. A native method
+session supplies lifecycle only; fresh current credentials, real Catalog allocation,
+original protected setup material and an independently authenticated account/context
+supply the owning observation. This path exposes no operational wallet, signer or
+financial capability and loads no monetary proof/genesis artifacts. The existing
+`acquire_receiving` also reads an already selected operational owner.
+
+Use `NativeNetwork::open_read_only` for a fixed host-selected context without
+opening or initializing saved network state. Existing/partial saved selection
+refuses, and later initialization revokes the fixed view. It reuses native session, CURRENT,
+account and publication gates. Selection/draft/follow/original-route persistence
+refuses; RAM configuration replacement revokes tokens. The ordinary saved-network
+mode retains its protected snapshot checks, including external A→B→A revision
+refusal at explicit publication.
+
+Both readers require a genuine enrolled original. The exact role-1 receiving root
+and destination come from authenticated protected custody, not a Catalog nickname,
+third-party contact or own change route. Initial derived owning routes are supported;
+uninitialized, restored/shared and viewing-only roots without this owning route
+refuse. This is not permanent mainnet or pregenesis enrollment.
+
+The accessor reads the immutable original protected `receive-bundle` at the
+writer's exact `BUNDLE_BODY_LEN+64` cap. It authenticates its genuine signature,
+root, destination and full context. The result deliberately describes the
+**original enrolled policy**, not an unobserved newer external selection. There
+is no own-policy rotation writer in this owner. It distinguishes original setup
+completion, retained original protection, missing recovery factors/kit stages and
+policy validity at the observed time. Completed setup requires semantic checking
+of the actual saved kit/card through its original pinned worker, not just green
+markers. Service availability stays `NotChecked`; the separately protected
+receiver endpoint dependency stays `NotEstablished`. These fields never assert
+current receipt readiness, online delivery or permanent protection.
+
+`ReceivingDetails::publish` rechecks session, account, CURRENT, local/external
+selection revision and the original dependency identities under the setup lease.
+Use its closure for explicit copy/export/presentation; it must not reenter native
+authority. `cached_view` uses RAM and time only; it cannot observe external changes
+until the host samples/current publication runs. Lock conceals the held view.
+The native host must discard held results on lifecycle/selection refusal. No
+bundle reserialization, protected reopen, worker or poll belongs in a render loop.
+
+[`ReceivingPackage::verify`](../../crates/cec-wallet/src/receiving_package.rs)
+requires a host-selected independent intended contact, complete delivery context,
+exact destination and trusted time. Generation 1 preserves exact `PNDRS08B` bytes.
+Later generations use `CECRECVP\x01`, one count byte and 2–4 fixed signed records;
+full ancestry, ordinal, parent, monotonic key/time floors and current validity are
+checked through the existing contact-history auditor. Strict length/cap/version
+checks refuse alternate, partial and trailing encodings. The public package
+contains signed public KEM keys and arrangement identifiers, never secret keys,
+bearer grants, recovery kit or private paths. Debug is redacted.
+
+Import is a read-only proposal. It installs no route, writes no contact, accepts
+no trust and creates no draft/request/payment. Explicit S06 review/acceptance may
+subsequently use its original `records()` under the intended root/context; changed
+destinations still require exact acceptance. The outer history wrapper is not a
+new `SignedInput::Receiving` single-record format, QR grammar or resolver.
+
+Normal public signature/history/codec checks, genuine protected original read,
+independent cold reopen, missing saved factor, missing/corrupt policy, local/external
+selection revision and Lock checks have passed at bounded offline scope. The owner
+authorized read-only reuse of the original S10 w10b fixture; its files stayed
+unchanged. Kit/card checks used its actual pinned crypto worker. Historical signed
+bytes, service limits and monetary-profile identity were neither renewed nor
+reinterpreted. Current validity is checked separately from retained setup completion;
+this establishes no present service availability or delivery guarantee.
+
+The original Create-only `NativeSetup::receiving` retains its protection gate.
+FullWallet v3 still lacks the separate receiver adjunct; W10 G1–G5/S13/S14 and
+full offline/expired receiving semantics remain open. The [S07 support report](https://github.com/echo28303/cec-support/blob/codex/w11-w15/reports/CEC-W11-W15/S07/SUMMARY.md)
+records original PARTIAL/BLOCKED history, later authority, actual executed scope
+and exact artifact pins. Its S07 stop boundary is historical; S08 is described below.
 
 ### Requests
 
@@ -691,17 +755,78 @@ are real command/data seams. Internal
 [request runtime](../../crates/cec-wallet/src/pndr_request_runtime.rs),
 [worker](../../crates/cec-wallet/src/pndr_request_worker.rs),
 [mailbox](../../crates/cec-wallet/src/pndr_request_mailbox.rs),
-[workflow store](../../crates/cec-wallet/src/pndr_workflow_store.rs),
+[workflow store](../../crates/cec-wallet/src/pndr_workflow_store.rs) and its
+[fixed request records](../../crates/cec-wallet/src/pndr_fixed_request_store.rs),
 [private requests](../../experiments/pndr-private/src/payment_requests.rs) and
 [signed contact grammar](../../crates/cec-crypto/src/pndr_contacts.rs) own validation,
 request identity, durable originals and payer-specific delivery.
 
-The current request is payer-bound: CreateRequest requires `root_hex`, RequestView
-has `payer_root_hex`, and signed `PaymentRequestBody.intended_payer` plus envelope
-payer context are required. `PNDRS25R\x02` encodes the actual payer key. **S08 requires
-a genuine strict versioned any-payer and explicitly restricted-payer extension**
-through signatures, context validation, native runtime and durable original handling.
-A null/zero payer, UI wildcard or permanent Unsupported result cannot satisfy it.
+The historical v2 request remains payer-bound: `CreateRequest`, `RequestView`,
+`PaymentRequestBody.intended_payer`, `PNDRS25R\x02`, its signature domain and
+`PNDRS25E` mailbox retain their exact bytes and meaning. They do not interpret a
+missing/zero payer or a v3 object as a wildcard.
+
+S08 adds `FixedRequestBody` / `SignedFixedRequest`, `PNDRS25R\x03` and independent
+`CEC-PNDR-S25-REQUEST-AUTH\x03` authentication. `PayerRule::AnyPayer` and
+`RestrictedPayer(ContactPublicKey)` are explicit authenticated modes. The signed
+body includes requester, full network/configuration/profile/genesis, exact bundle,
+generation, policy, destination, asset, positive atomic amount, unpredictable ID,
+bounded UTF8 memo and original issuance/expiry. Canonical padding, lengths, mode,
+key, signature and EOF checks refuse unsupported data. AnyPayer authenticates the
+request issuer; it makes no claim about a payment sender.
+
+The normal actor commands are `CreateFixedRequest`, `InspectFixedRequest` and
+`ExportFixedRequest`, with `FixedPayerRule` and `FixedRequestView` DTOs. Export
+alone intentionally returns complete signed bytes, including the public memo.
+The request-specific worker operation 6 signs without HPKE, a payer kit or mailbox
+publication. Existing v2 operations and transport remain independent. Native
+clients retain the exact command and verify response exclusivity and all signed
+export fields.
+
+The normal owner actor authenticates enrolled custody, current consent and the
+existing publication authority before request creation. V3 selects the authenticated
+native `receive-bundle` through the exact protected service-custody reader, joins
+its root/full context/destination/time to the actual wallet, and preserves any
+existing application contact history/floors with an exact-byte join. A fresh owning
+wallet needs no duplicate own-contact enrollment. This currently supports the
+original generation1 protected native route; unsupported custody layouts and bare
+later generations refuse. The old v2 contact-selection path remains unchanged. Both modes persist the
+original body before a durable dispatch marker, and retain the first exact signed
+result. Missing results after dispatch report `SigningUnknown` and remain guarded;
+a restart cannot sign a replacement. `RuntimeClient::retry_original_fixed_request_authorized`
+queries the original first, returns retained results, refuses signing uncertainty
+and permits only the unchanged undispatched Pending creation with fresh native
+preview/approval. Original delivery/receipt records remain intact. Cold original lookups preserve signed bytes even after expiry;
+new signing still requires a current receiving policy. Storage reuses the existing
+encrypted creation/request/index/retained records, with strict version selection
+at the existing audit boundary; there is no second request ledger or conversion.
+A portable-only `RequestSettings` needs the pinned signer, protected authority
+input and timeout. Mailbox fields are optional as one complete capability; partial
+configuration refuses. Without it, v2 creation/discovery refuse and no mailbox
+lane is scheduled. Current publication and owner admission remain unchanged.
+
+[`verify_fixed_request_proposal` and native inspection](../../crates/cec-wallet/src/native_requests.rs)
+require independently supplied recipient root, full delivery context, destination
+and the complete S07 signed history. They join the exact request bundle, policy,
+generation and validity. The native wrapper derives payer identity from current
+protected custody and rechecks session, CURRENT, selected context, A→B→A and Lock
+before publication. `payment_proposal` returns only exact unapproved `PaymentLeg`
+DATA. S06 recipient acceptance and future Send consent remain separate explicit
+actions; inspection never accepts a recipient, creates an approved original,
+reserves inputs or dispatches money. Local cold reopen is covered separately from
+portable whole-wallet recovery; the latter's existing gaps remain open.
+
+S08's [normal owning consumer](../../crates/cec-wallet/tests/fixed_requests_owner.rs)
+passed actual protected owner Create/Inspect/Export, immutable operation6 signing,
+two protected native payer proposal imports and independent owner/client cold
+reopen with identical signed bytes. The [private setup fixture](../../crates/cec-wallet/src/wallet_w11_w15_s08_fixture.rs)
+uses separately authorized isolated enrollment/services and ten empty signed headers
+(12-second blocks/five-block epochs); its fault-enabled graph is separate from the
+normal consumer. No financial proof, reservation, payment or activation ran. Earlier
+refusals, expired intents and a lost-reply original remain retained; that original
+was genuinely queried as unsigned Pending without another signature. The [S08
+report](https://github.com/echo28303/cec-support/blob/codex/w11-w15/reports/CEC-W11-W15/S08/SUMMARY.md)
+records exact scope, failed attempts and pins. Stop before S09.
 
 Current local Approved→Paid follows the associated original command's
 `FinancialState::VerifiedFinal`; it is not receiver fulfillment by arbitrary payers.
@@ -789,8 +914,12 @@ bounded offline results are retained, and corrected issuer-review confirmation
 passed in fresh case-02. S05 implements protected contacts and bounded native search
 with encrypted metadata checks. S06 implements exact native recipient acceptance
 and signed maintenance over the existing encrypted financial index, with focused
-offline evidence recorded in its support report. S07–S12 remain **PLANNED / NOT_RUN**
-and require their own selected packets. S06 stops before S07.
+offline evidence recorded in its support report. S07 implements the receiving
+read/public package path with genuine protected original/cold-reopen evidence at
+bounded retained offline scope. S08 implements explicit signed request modes,
+protected owner persistence and native unapproved intake. Its actual owning/cold
+result is recorded in the [S08 report](https://github.com/echo28303/cec-support/blob/codex/w11-w15/reports/CEC-W11-W15/S08/SUMMARY.md).
+S09–S12 remain **PLANNED / NOT_RUN** and require their own selected packets.
 
 | Slice | Required predecessors | Outcome |
 | --- | --- | --- |
@@ -800,15 +929,15 @@ and require their own selected packets. S06 stops before S07.
 | S04 | S01, S02, S03 | Assets/detail, protected local follows and bounded activity implemented; corrected issuer-review confirmation PASS at bounded offline scope |
 | S05 | S00 | Implemented protected contact organization, bounded native search and manual same-wallet sync |
 | S06 | S05 | Implemented exact protected native acceptance and signed same-destination maintenance; bounded offline evidence |
-| S07 | S00, S04, S06 | Reusable receiving details/full packages |
-| S08 | S01, S06, S07 | Any-payer/restricted signed requests |
+| S07 | S00, S04, S06 | Original receiving/native API and full package verifier; protected original/cold checks PASS at retained offline scope |
+| S08 | S01, S06, S07 | Implemented explicit AnyPayer/restricted signed requests, exact export and unapproved native intake |
 | S09 | S02, S08 | Fulfillment association and same-payer safeguards |
 | S10 | S06, S07, S08 | Compact authenticated sharing/intake |
 | S11 | S01, S02, S05, S07 | Installation display privacy |
 | S12 | S01–S11 | Normal native host composition and honest handoff |
 
-S07 may later proceed under separate selected authority and coordinated
-file/build ownership. Missing normal-build capability blocks dependent paths;
+S08 stops before S09. Retained receiving evidence supplies no new service
+protection or financial authority. Missing normal-build capability blocks dependent paths;
 unresolved current context, ownership, trust, monetary/privacy/signing/recovery
 guarantees stop the affected consequential action. Continue independent authorized
 work. Never waive a guard to produce a green build or feature label.

@@ -79,6 +79,7 @@ fn tmpfs(path: &Path) {
 fn retained_runtime_resume() -> bool {
     [
         "CEC_S01B_RESUME_PROTECTION",
+        "CEC_S08_RESUME_PROTECTION",
         "CEC_W06_W10_S05B_RESUME_CAPTURE",
         "CEC_W04_W05_S09_RESUME_PROTECTED",
         "CEC_W04_W05_S09_RESUME_OWNER",
@@ -166,6 +167,31 @@ pub(crate) fn selected_roles(schema: &str) -> BTreeMap<String, Role> {
     selected.roles
 }
 
+/// The current public history server requires exactly the successor rosters
+/// named by signed hash transitions, rather than every generated roster file.
+pub(crate) fn s08_roster_pins(history: &Path, target: u64) -> Vec<Value> {
+    let mut needed = std::collections::BTreeSet::new();
+    for height in 1..=target {
+        let raw = fs::read(history.join(format!("block-{height}.json"))).unwrap();
+        let value: Value = serde_json::from_slice(&raw).unwrap();
+        let result = value.get("result").unwrap_or(&value);
+        let header = &result["block"]["header"];
+        let current = id(&header["validators_hash"]);
+        let next = id(&header["next_validators_hash"]);
+        if current != next {
+            needed.insert(height + 1);
+        }
+    }
+    needed
+        .into_iter()
+        .map(|height| {
+            let path = history.join(format!("validators-{height}.json"));
+            let raw = fs::read(&path).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+            json!({"height":height,"sha256":hex::encode(hash(&raw)),"bytes":raw.len()})
+        })
+        .collect()
+}
 pub(crate) struct NativeFixture {
     pub run: PathBuf,
     pub genesis: Arc<ApplicationGenesis>,
@@ -528,6 +554,26 @@ impl NativeFixture {
             None,
         )
     }
+    /// Fresh S08 enrollment over the existing generic protected-owner profile.
+    /// The launcher exposes a NEW private backing at the generic logical root;
+    /// no historical state, signing identity, permit or clock is selected.
+    pub(crate) fn build_s08(roles: BTreeMap<String, Role>, owner: Id) -> Self {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        Self::build_kind_with_clock(
+            roles,
+            owner,
+            false,
+            root(),
+            false,
+            false,
+            None,
+            Some(now),
+            10,
+        )
+    }
     fn build_kind(
         roles: BTreeMap<String, Role>,
         owner: Id,
@@ -536,6 +582,20 @@ impl NativeFixture {
         s09: bool,
         s10: bool,
         retained_driver: Option<&mut Option<signed_fixture::Driver>>,
+    ) -> Self {
+        Self::build_kind_with_clock(roles, owner, s02, run, s09, s10, retained_driver, None, 2)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn build_kind_with_clock(
+        roles: BTreeMap<String, Role>,
+        owner: Id,
+        s02: bool,
+        run: &Path,
+        s09: bool,
+        s10: bool,
+        retained_driver: Option<&mut Option<signed_fixture::Driver>>,
+        current_clock: Option<u64>,
+        history_target: u64,
     ) -> Self {
         let w06_s10 = cec_core::pndr_wallet_w06_s10_binding::for_root(run);
         let w06_s09 = cec_core::pndr_wallet_w06_s09_binding::for_root(run);
@@ -658,7 +718,16 @@ impl NativeFixture {
         let retain_driver = retained_driver.is_some();
         let mut local_driver = None;
         let driver_slot = retained_driver.unwrap_or(&mut local_driver);
-        *driver_slot = Some(if r2.is_some() {
+        *driver_slot = Some(if current_clock.is_some() {
+            // Retain private initialization and every exact request BEFORE
+            // handing them to this fresh signer. These owner-only transcripts
+            // permit reconciliation; they never authorize repeating a duty.
+            signed_fixture::Driver::with_retained_timeout(
+                &roles["signed_fixture"].path,
+                &public,
+                Duration::from_secs(600),
+            )
+        } else if r2.is_some() {
             signed_fixture::Driver::with_owned_lifetime(&roles["signed_fixture"].path, &public)
         } else {
             signed_fixture::Driver::with_timeout(
@@ -672,8 +741,13 @@ impl NativeFixture {
             )
         });
         let driver = driver_slot.as_mut().unwrap();
-        let initialized = driver.call(json!({"op":"init","chain_id":initial.chain_id(),"app_state_hex":hex::encode(state.encode().unwrap()),
-            "app_hash_hex":hex::encode(initial.state_hash()),"validators":validators}));
+        let mut init_request = json!({"op":"init","chain_id":initial.chain_id(),"app_state_hex":hex::encode(state.encode().unwrap()),
+            "app_hash_hex":hex::encode(initial.state_hash()),"validators":validators});
+        if let Some(now) = current_clock {
+            init_request["initial_seconds"] = json!(now - (history_target - 1) * 12);
+            init_request["initial_nanos"] = json!(123);
+        }
+        let initialized = driver.call(init_request);
         drop(native_keys);
         let engine = public.join("engine-genesis.json");
         let workers = binding::ROLES
@@ -830,16 +904,80 @@ impl NativeFixture {
         }
         let mut replay: Option<VerifiedReplay> = None;
         let mut checkpoints = Vec::new();
-        for height in 1..=2 {
+        for height in 1..=history_target {
             let before = replay
                 .as_ref()
                 .map_or(genesis.ledger(), VerifiedReplay::ledger);
             let mut request = signed_fixture::BlockRequest::new(height, before.state_hash(), &[]);
-            request.time = Some((100 + (height - 1) * 12, 123));
+            let first_time = current_clock.map_or(100, |now| now - (history_target - 1) * 12);
+            request.time = Some((first_time + (height - 1) * 12, 123));
+            // This authenticated DposS06 profile keeps the original four
+            // identities and accepts powers in lexicographic genesis-key order.
+            // It is not the separate keyed-rotation fixture capability.
+            let fixed_powers = current_clock.map(|_| {
+                let genesis_keys = initial
+                    .staking()
+                    .unwrap()
+                    .authority_at(1)
+                    .unwrap()
+                    .iter()
+                    .map(|p| p.consensus)
+                    .collect::<std::collections::BTreeSet<_>>();
+                assert_eq!(genesis_keys.len(), 4);
+                let powers = |at| {
+                    let mut rows = before.staking().unwrap().authority_at(at).unwrap();
+                    rows.sort_by_key(|p| p.consensus);
+                    assert!(
+                        rows.iter()
+                            .map(|p| p.consensus)
+                            .collect::<std::collections::BTreeSet<_>>()
+                            == genesis_keys,
+                        "S08_FIXED_GENESIS_IDENTITIES_REQUIRED"
+                    );
+                    rows.into_iter().map(|p| p.power).collect::<Vec<_>>()
+                };
+                (powers(height), powers(height + 1))
+            });
+            if let Some((current, next)) = &fixed_powers {
+                request.current_powers = Some(current);
+                request.next_powers = Some(next);
+            }
             driver.block(request);
-            let verified =
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let verified = if let Some(previous) =
+                replay.as_ref().filter(|_| current_clock.is_some())
+            {
+                previous.qualification_extend_until(
+                    &genesis,
+                    &roles["helper"].path,
+                    &engine,
+                    &history,
+                    height,
+                    deadline,
+                )
+            } else if current_clock.is_some() {
+                VerifiedReplay::replay_until(
+                    &genesis,
+                    &roles["helper"].path,
+                    &engine,
+                    &history,
+                    height,
+                    deadline,
+                )
+            } else {
                 VerifiedReplay::replay(&genesis, &roles["helper"].path, &engine, &history, height)
-                    .unwrap();
+            }
+            .unwrap();
+            if current_clock.is_some() && [1, 5, 10].contains(&height) {
+                assert_eq!(verified.ledger().height(), height);
+                assert_eq!(
+                    verified.ledger().staking().unwrap().config().epoch_blocks(),
+                    5
+                );
+                eprintln!(
+                    "S08_BASIC_GATE verified_height={height} epoch_blocks=5 block_interval_ms=12000"
+                );
+            }
             let ledger = verified.ledger();
             if let Some(custody) = certificates.as_mut() {
                 custody.advance(ledger, &[]).unwrap();
@@ -859,17 +997,28 @@ impl NativeFixture {
         if !retain_driver {
             driver.finish();
         }
+        let native_validators = if current_clock.is_some() {
+            s08_roster_pins(&history, history_target)
+        } else {
+            Vec::new()
+        };
         save(
             &history.join("manifest.json"),
-            &json!({"schema":"cec-retained-checkpoint-history-v3","checkpoint_format":"cometbft_result_v1", "archived_height":2,"checkpoints":checkpoints,"native_validators":[]}),
+            &json!({"schema":"cec-retained-checkpoint-history-v3","checkpoint_format":"cometbft_result_v1", "archived_height":history_target,"checkpoints":checkpoints,"native_validators":native_validators}),
         );
         fs::set_permissions(
             history.join("manifest.json"),
             fs::Permissions::from_mode(0o400),
         )
         .unwrap();
-        write(&run.join("clock"), &112u64.to_be_bytes());
-        write(&run.join("funding-origin"), &112u64.to_be_bytes());
+        write(
+            &run.join("clock"),
+            &current_clock.unwrap_or(112).to_be_bytes(),
+        );
+        write(
+            &run.join("funding-origin"),
+            &current_clock.unwrap_or(112).to_be_bytes(),
+        );
         let history_trust = native.join("history-trust");
         save(
             &history_trust,
@@ -914,13 +1063,13 @@ impl NativeFixture {
             &history.join("manifest.json"),
             &kept_history.join("manifest.json"),
         );
-        for height in 1..=2 {
+        for height in 1..=history_target {
             for kind in ["block", "commit"] {
                 let name = format!("{kind}-{height}.json");
                 copy_public(&history.join(&name), &kept_history.join(name));
             }
         }
-        for height in 1..=3 {
+        for height in 1..=history_target + 1 {
             let name = format!("validators-{height}.json");
             let path = history.join(&name);
             if path.exists() {
@@ -1199,11 +1348,15 @@ impl NativeFixture {
                 fs::read(&path).unwrap() == plan,
                 "retained service plan changed"
             );
+            let origin = fs::read(self.run.join("funding-origin")).unwrap();
+            let expected = if std::env::var("CEC_S08_RESUME_PROTECTION").as_deref() == Ok("1") {
+                assert_eq!(origin.len(), 8);
+                origin
+            } else {
+                112u64.to_be_bytes().to_vec()
+            };
             for name in ["clock", "funding-origin"] {
-                assert_eq!(
-                    fs::read(self.run.as_path().join(name)).unwrap(),
-                    112u64.to_be_bytes()
-                );
+                assert_eq!(fs::read(self.run.join(name)).unwrap(), expected);
             }
         } else {
             write(&path, &plan);
@@ -1239,14 +1392,20 @@ impl NativeFixture {
         &self,
         selected: &crate::protected_setup::SelectedOwner,
     ) -> ServiceProcess {
-        let manifest = self.history.join("manifest.json");
-        let digest = hex::encode(hash(&fs::read(&manifest).unwrap()));
+        self.history_service_manifest(selected, &self.history.join("manifest.json"))
+    }
+    pub(crate) fn history_service_manifest(
+        &self,
+        selected: &crate::protected_setup::SelectedOwner,
+        manifest: &Path,
+    ) -> ServiceProcess {
+        let digest = hex::encode(hash(&fs::read(manifest).unwrap()));
         let label = if retained_runtime_resume() {
             format!("history-protection-resume-{}", hex::encode(&random()[..16]))
         } else {
             "history".to_owned()
         };
-        let process = ServiceProcess::start_at(
+        let mut process = ServiceProcess::start_at(
             &self.run,
             &self.roles["history"],
             &[
@@ -1265,6 +1424,10 @@ impl NativeFixture {
         );
         let end = Instant::now() + Duration::from_secs(30);
         while std::net::TcpStream::connect(HISTORY_ADDRESS).is_err() {
+            assert!(
+                process.0.try_wait().unwrap().is_none(),
+                "history service exited before readiness"
+            );
             assert!(Instant::now() < end, "history service startup expired");
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -1297,10 +1460,17 @@ impl NativeFixture {
         selected: &crate::protected_setup::SelectedOwner,
         card: &crate::pndr_recovery_kit::KitTrust,
     ) -> crate::pndr_owner_runtime::OwnerRuntimeConfig {
+        serde_json::from_value(self.config_value(selected, card)).unwrap()
+    }
+    pub(crate) fn config_value(
+        &self,
+        selected: &crate::protected_setup::SelectedOwner,
+        card: &crate::pndr_recovery_kit::KitTrust,
+    ) -> Value {
         let c = self.genesis.ledger().context();
         let owner = selected.directory();
         let settings = self.settings(selected);
-        serde_json::from_value(json!({"schema":crate::pndr_owner_runtime::SCHEMA,"owner_root":owner,"wallet_directory":owner.join("wallet"),
+        json!({"schema":crate::pndr_owner_runtime::SCHEMA,"owner_root":owner,"wallet_directory":owner.join("wallet"),
             "keyring_directory":owner.join("keyring"),"socket":self.run.as_path().join("o"),"open_mode":"published",
             "expected":{"network_hex":hex::encode(c.network),"config_hex":hex::encode(c.config),"profile_hex":hex::encode(c.profile),"genesis_hex":hex::encode(self.genesis.ledger().genesis_hash())},
             "own_contact_root_hex":hex::encode(card.receive_root),"own_change_root_hex":hex::encode(card.change_root),
@@ -1308,7 +1478,7 @@ impl NativeFixture {
             "history_blocks":self.history,"public_pages":owner.join("public-pages"),"contact_history_worker":self.roles["contact"].pin(),"seal_worker":self.roles["seal"].pin(),
             "escrow_worker":null,"services":settings_value(&settings),"release":{"mode":"local","authorization":physical_pin(&self.run.as_path().join("native/pndr-local-authorization.json")),
             "api_address":"127.0.0.1:29300","maximum_response_bytes":65536,"timeout_ms":30000},"requests":null,
-            "startup_timeout_seconds":300,"proof_timeout_seconds":300,"seal_timeout_ms":30000,"history_target":2})).unwrap()
+            "startup_timeout_seconds":300,"proof_timeout_seconds":300,"seal_timeout_ms":30000,"history_target":2})
     }
 }
 pub(crate) fn settings_value(s: &crate::pndr_owner_runtime::ServiceSettings) -> Value {

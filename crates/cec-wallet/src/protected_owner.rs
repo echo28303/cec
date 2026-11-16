@@ -108,6 +108,94 @@ pub struct SelectedOwner {
     enrolled: bool,
     restored: Option<crate::pndr_owner_restore::OwnerRestoreReport>,
 }
+/// Private acquisition result, never a renderer or portable-recovery record.
+/// The bundle is the immutable originally enrolled receive policy, not a claim
+/// about the latest externally maintained policy or current provider health.
+pub(crate) struct ReceivingObservation {
+    pub(crate) root: Id,
+    pub(crate) destination: Id,
+    pub(crate) original: [u8; 160],
+    pub(crate) bundle: Option<Zeroizing<Vec<u8>>>,
+    pub(crate) setup_state: setup::SetupState,
+    pub(crate) protection_retained: bool,
+    pub(crate) sources: ReceivingSources,
+}
+// Metadata guards retain private source paths only in native RAM. They are not
+// authentication evidence by themselves; the owning readers authenticate bytes.
+// Their sole purpose is to reject publication after the authenticated inputs
+// change, without reopening a kit or repeating cryptographic work.
+#[derive(PartialEq, Eq)]
+struct ReceivingFileIdentity {
+    dev: u64,
+    ino: u64,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    nlink: u64,
+    size: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+fn receiving_file_identity(path: &Path) -> Result<Option<ReceivingFileIdentity>> {
+    use std::os::unix::fs::MetadataExt;
+    match fs::symlink_metadata(path) {
+        Ok(m) => Ok(Some(ReceivingFileIdentity {
+            dev: m.dev(),
+            ino: m.ino(),
+            mode: m.mode(),
+            uid: m.uid(),
+            gid: m.gid(),
+            nlink: m.nlink(),
+            size: m.size(),
+            mtime: m.mtime(),
+            mtime_nsec: m.mtime_nsec(),
+            ctime: m.ctime(),
+            ctime_nsec: m.ctime_nsec(),
+        })),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(WalletError::Io),
+    }
+}
+pub(crate) struct ReceivingSources {
+    directory: PathBuf,
+    vault_id: Id,
+    files: Vec<(PathBuf, Option<ReceivingFileIdentity>)>,
+}
+impl ReceivingSources {
+    /// Recheck retained source identity under the original existing lock. This
+    /// capability contains no decrypted custody or operational owner authority.
+    pub(crate) fn with_current<T>(&self, publish: impl FnOnce() -> T) -> Result<T> {
+        let _lease = setup::protected_setup_lease(&self.directory, self.vault_id)?;
+        self.check()?;
+        Ok(publish())
+    }
+    fn add(&mut self, path: PathBuf) -> Result<()> {
+        if let Some((_, expected)) = self.files.iter().find(|(p, _)| *p == path) {
+            if receiving_file_identity(&path)?.as_ref() != expected.as_ref() {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        } else {
+            let identity = receiving_file_identity(&path)?;
+            self.files.push((path, identity));
+        }
+        Ok(())
+    }
+    fn add_record(&mut self, path: PathBuf) -> Result<()> {
+        self.add(path.with_extension("authority-stage"))?;
+        self.add(path.with_extension("authority-lock"))?;
+        self.add(path)
+    }
+    fn check(&self) -> Result<()> {
+        for (path, expected) in &self.files {
+            if receiving_file_identity(path)?.as_ref() != expected.as_ref() {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        Ok(())
+    }
+}
 fn parsed_identity(bytes: &[u8]) -> Result<x25519::Identity> {
     std::str::from_utf8(bytes)
         .map_err(|_| WalletError::Artifact)?
@@ -1800,6 +1888,87 @@ impl ProtectedSetup {
         }
         self.issue(&data, binding)
     }
+    /// Read the original receiving evidence without reconstructing financial
+    /// genesis/proving artifacts or issuing a selected operational capability.
+    /// Independent account/context expectations still come from the native host.
+    pub(crate) fn receiving_observation_for_account(
+        &self,
+        current: Credential<'_>,
+        binding: &AccountBinding,
+    ) -> Result<ReceivingObservation> {
+        self.vault
+            .authenticate_current(current.unlock())
+            .map_err(vault_error)?;
+        let configuration = self.configuration_check()?;
+        if !configuration() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let account = self.network_account_binding(binding)?;
+        let data = self.load()?;
+        let material = data.material.as_ref().ok_or(WalletError::RecoveryGuarded)?;
+        let operation = material
+            .operation
+            .as_ref()
+            .ok_or(WalletError::RecoveryGuarded)?;
+        if material.phase != FinancialPhase::Initialized
+            || operation.phase != OperationPhase::Enrolled
+            || operation.restore.is_some()
+            || material.backend != binding.backend
+            || material.secrets.len() != 224
+            || material.wallet_id == [0; 32]
+            || material.association == [0; 32]
+            || material.request.is_empty()
+            || material.request.len() > 32768
+            || <Id>::from(Sha256::digest(&material.request)) != material.request_digest
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let expected = [
+            binding.context.network,
+            binding.context.configuration,
+            binding.context.profile,
+            binding.context.genesis,
+            material.wallet_id,
+        ]
+        .concat();
+        if material.original.as_deref() != Some(expected.as_slice()) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        if crate::nam_owner_from_seed(
+            material.secrets[..32]
+                .try_into()
+                .map_err(|_| WalletError::Artifact)?,
+        )? != account.owner
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        // Authenticate receiving/change public roots against canonical retained
+        // owner scalars. Importing recovery material here produces no signature.
+        for (secret, public) in [(96, 128), (160, 192)] {
+            let root = material.secrets[public..public + 32]
+                .try_into()
+                .map_err(|_| WalletError::Artifact)?;
+            cec_crypto::pndr_contacts::ContactIssuer::import_owner_recovery(
+                cec_crypto::pndr_contacts::OwnerRecoveryMaterial::from_owner_recovery_bytes(
+                    material.secrets[secret..secret + 32]
+                        .try_into()
+                        .map_err(|_| WalletError::Artifact)?,
+                ),
+                cec_crypto::pndr_contacts::ContactPublicKey::parse(root)
+                    .map_err(|_| WalletError::Artifact)?,
+            )
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        }
+        require_marker(&self.directory.join("account"), self.id)?;
+        require_marker(&self.directory.join("account/keyring"), self.id)?;
+        // issue() remains lexical: no SelectedOwner, secrets, backend or writer
+        // capability escapes this observation-only method.
+        let observation = self.issue(&data, binding)?.receiving_observation()?;
+        if !configuration() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(observation)
+    }
     /// Reauthenticate the same Catalog receipt and setup intent. Current signed
     /// financial progress is checked by the storage/service opening engine.
     pub(crate) fn selected_owner(
@@ -2682,6 +2851,193 @@ impl SelectedOwner {
         }
         Ok(())
     }
+    /// Explicit acquisition of the selected original receive identity. No
+    /// initialization, staged-record repair, service call or signing occurs.
+    /// A saved kit, when present, is checked semantically by its original pinned
+    /// isolated crypto worker; callers must cache the result rather than repeat
+    /// this acquisition while rendering.
+    pub(crate) fn receiving_observation(&self) -> Result<ReceivingObservation> {
+        use setup::SetupState;
+        // Recovered/shared destinations have a separate original/endpoint owner.
+        // Do not substitute their routes into the initial derived-owner reader.
+        if self.restored.is_some() || !self.enrolled {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let _lease = self.setup_lease()?;
+        let mut sources = ReceivingSources {
+            directory: self.directory.clone(),
+            vault_id: self.vault_id,
+            files: Vec::new(),
+        };
+        sources.add(self.directory.clone())?;
+        sources.add(self.directory.join("setup.lock"))?;
+        for name in [
+            "setup-secrets",
+            "setup-command",
+            "original",
+            "identity-ready",
+            "recovery-backend",
+            "receive-bundle",
+            "change-bundle",
+            "protection-ready",
+            "protection-context",
+            "saved-kit-exported",
+            "saved-kit-checked",
+            "saved-recovery-selection",
+        ] {
+            sources.add_record(self.directory.join(name))?;
+        }
+        let read = |sources: &ReceivingSources,
+                    name: &str,
+                    max: usize|
+         -> Result<Option<Zeroizing<Vec<u8>>>> {
+            sources.check()?;
+            let bytes = crate::private_authority_store::read_selected_protected(
+                &self.directory.join(name),
+                canonical_record_max(&self.directory.join(name), max),
+                &self.records,
+            )
+            .map(|value| value.map(Zeroizing::new))
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+            sources.check()?;
+            Ok(bytes)
+        };
+        if read(&sources, "original", 160)?
+            .as_deref()
+            .map(Vec::as_slice)
+            != Some(self.original.0.as_slice())
+            || read(&sources, "identity-ready", 32)?
+                .as_deref()
+                .map(Vec::as_slice)
+                != Some(Sha256::digest(self.original.0).as_slice())
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        if read(&sources, "setup-secrets", 224)?
+            .as_deref()
+            .map(Vec::as_slice)
+            != Some(self.secrets.as_slice())
+            || read(&sources, "setup-command", 32768)?
+                .as_deref()
+                .map(|bytes| <Id>::from(Sha256::digest(bytes.as_slice())))
+                != Some(self.request_digest)
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let original = self.original.0;
+        let root: Id = self.secrets[128..160].try_into().unwrap();
+        let destination = self.public_owner()?;
+        let bundle = read(
+            &sources,
+            "receive-bundle",
+            cec_crypto::pndr_contacts::BUNDLE_BODY_LEN + 64,
+        )?;
+        let mut observation = ReceivingObservation {
+            root,
+            destination,
+            original,
+            bundle,
+            setup_state: SetupState::RecoveryNeedsAttention,
+            protection_retained: false,
+            sources,
+        };
+        let Some(backend) = read(&observation.sources, "recovery-backend", 234)? else {
+            observation.setup_state = SetupState::MissingRecoveryFactor;
+            observation.sources.check()?;
+            return Ok(observation);
+        };
+        if backend.as_slice() != self.backend.as_slice() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let Some(protected) = read(&observation.sources, "protection-ready", 32)? else {
+            observation.setup_state = SetupState::AwaitingServiceProtection;
+            observation.sources.check()?;
+            return Ok(observation);
+        };
+        if protected.as_slice() != Sha256::digest(original).as_slice() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let protection = read(&observation.sources, "protection-context", 32)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        if protection.len() != 32 || observation.bundle.is_none() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        read(
+            &observation.sources,
+            "change-bundle",
+            cec_crypto::pndr_contacts::BUNDLE_BODY_LEN + 64,
+        )?
+        .ok_or(WalletError::RecoveryGuarded)?;
+        observation.protection_retained = true;
+        let Some(exported) = read(&observation.sources, "saved-kit-exported", 32)? else {
+            observation.setup_state = SetupState::SaveRecoveryKit;
+            observation.sources.check()?;
+            return Ok(observation);
+        };
+        if exported.as_slice() != protection.as_slice() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let Some(checked) = read(&observation.sources, "saved-kit-checked", 32)? else {
+            observation.setup_state = SetupState::CheckSavedKit;
+            observation.sources.check()?;
+            return Ok(observation);
+        };
+        if checked.as_slice() != protection.as_slice() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let Some(selection) = read(&observation.sources, "saved-recovery-selection", 8192)? else {
+            observation.setup_state = SetupState::CheckSavedKit;
+            observation.sources.check()?;
+            return Ok(observation);
+        };
+        let selection: SavedSelection =
+            serde_json::from_slice(&selection).map_err(|_| WalletError::RecoveryGuarded)?;
+        if selection.context.as_slice() != protection.as_slice()
+            || selection.kit == selection.card
+            || !selection.kit.starts_with(&self.directory)
+            || !selection.card.starts_with(&self.directory)
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        for path in [&selection.kit, &selection.card] {
+            observation.sources.add_record(path.clone())?;
+        }
+        for path in [&selection.kit, &selection.card] {
+            match fs::symlink_metadata(path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    observation.setup_state = SetupState::MissingRecoveryFactor;
+                    observation.sources.check()?;
+                    return Ok(observation);
+                }
+                Err(_) => return Err(WalletError::Io),
+                Ok(_) => (),
+            }
+        }
+        let trust = crate::pndr_recovery_kit::KitTrust {
+            original,
+            receive_root: root,
+            change_root: self.secrets[192..224].try_into().unwrap(),
+            required_until: selection.until,
+            transport: crate::pndr_recovery_kit::TransportMode::Off,
+        };
+        observation.sources.add(selection.worker.clone())?;
+        observation.sources.check()?;
+        self.with_kit_custody(&trust, |custody| {
+            crate::pndr_recovery_kit::SoftwareRecoveryKitV1::check_protected(
+                custody,
+                &crate::pndr_recovery_kit::ArchiveWorkerPin {
+                    path: selection.worker,
+                    sha256: selection.worker_sha,
+                },
+                &selection.kit,
+                &selection.card,
+            )
+            .map(|_| ())
+        })?;
+        observation.sources.check()?;
+        observation.setup_state = SetupState::ReadyToReceive;
+        Ok(observation)
+    }
     /// Durable readiness after this genuine protection handle and actual saved
     /// encrypted material have been checked. This is not a future health promise.
     pub(crate) fn protection_status(
@@ -2786,6 +3142,7 @@ impl SelectedOwner {
             "protection-context",
             "history-trust",
             "identity-ready",
+            "receive-bundle",
         ] {
             encrypted_paths.insert(self.directory.join(name));
         }
@@ -3096,6 +3453,46 @@ mod portable_source_tests {
         collections::BTreeMap,
         os::unix::fs::{MetadataExt, PermissionsExt},
     };
+
+    #[test]
+    fn receiving_metadata_guard_refuses_changed_missing_and_replaced_sources() {
+        let parent = std::env::var_os("CEC_S07_PRIVATE_ROOT").expect("S07 private root");
+        let root = PathBuf::from(parent).join(format!("metadata-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = root.join("receive-bundle");
+        fs::write(&path, b"public DATA").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let capture = || {
+            let mut sources = ReceivingSources {
+                directory: root.clone(),
+                vault_id: [2; 32],
+                files: Vec::new(),
+            };
+            sources.add_record(path.clone()).unwrap();
+            sources
+        };
+        let sources = capture();
+        sources.check().unwrap();
+        // Same-length mutation is detected without rehashing the content.
+        fs::write(&path, b"alteredDATA").unwrap();
+        assert!(sources.check().is_err());
+        let sources = capture();
+        let stage = path.with_extension("authority-stage");
+        fs::write(&stage, b"pending").unwrap();
+        fs::set_permissions(&stage, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(sources.check().is_err());
+        fs::remove_file(&stage).unwrap();
+        let sources = capture();
+        fs::remove_file(&path).unwrap();
+        assert!(sources.check().is_err());
+        let absent = capture();
+        fs::write(&path, b"public DATA").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(absent.check().is_err());
+        assert!(sources.check().is_err());
+        // Keep the bounded disposable fixture as evidence; never reset an owner.
+    }
 
     #[test]
     fn portable_source_reader_refuses_valid_retained_stage_without_installing() {

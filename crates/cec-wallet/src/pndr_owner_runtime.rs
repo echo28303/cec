@@ -11,7 +11,7 @@ use crate::{
     pndr_owner_backend::{PndrOwnerBackend, PndrOwnerBackendConfig, ReleaseTarget},
     pndr_owner_services::{OwnerServiceConfig, PndrOwnerServices, WorkerPin},
     pndr_request_mailbox::{PinnedRequestMailboxWorker, RequestCatalogFloor},
-    pndr_request_runtime::{RequestRuntime, RequestRuntimeConfig},
+    pndr_request_runtime::{RequestMailboxConfig, RequestRuntime, RequestRuntimeConfig},
     pndr_request_worker::PinnedRequestWorker,
     pndr_seal::PinnedSealWorker,
     pndr_send_contact::PinnedContactWorker,
@@ -741,12 +741,18 @@ pub struct RequestFloor {
 #[serde(deny_unknown_fields)]
 pub struct RequestSettings {
     pub signer_worker: PinnedFile,
-    pub mailbox_worker: PinnedFile,
     pub authority_file: PinnedFile,
-    pub incoming_kit: PinnedFile,
+    /// Absent for portable sign-only requests. All mailbox fields must either
+    /// retain the existing complete v2 configuration or be absent together.
+    #[serde(default)]
+    pub mailbox_worker: Option<PinnedFile>,
+    #[serde(default)]
+    pub incoming_kit: Option<PinnedFile>,
     /// Full independently trusted contact root -> original scoped mailbox kit.
+    #[serde(default)]
     pub outgoing_kits: BTreeMap<String, PinnedFile>,
-    pub incoming_floor: RequestFloor,
+    #[serde(default)]
+    pub incoming_floor: Option<RequestFloor>,
     pub timeout_ms: u64,
 }
 
@@ -1402,49 +1408,59 @@ impl PinnedFile {
 
 impl RequestSettings {
     fn checked(self, network: Id) -> Result<RequestRuntime> {
-        let signer = self.signer_worker.worker()?;
-        let mailbox = self.mailbox_worker.worker()?;
         if self.timeout_ms == 0 || self.timeout_ms > 120_000 {
             return Err(Error::Configuration);
         }
-        let mut outgoing_kits = BTreeMap::new();
-        for (root, kit) in self.outgoing_kits {
-            let root = id(&root)?;
-            cec_crypto::pndr_contacts::ContactPublicKey::parse(root)
-                .map_err(|_| Error::Configuration)?;
-            if outgoing_kits
-                .insert(root, kit.private_path(16384)?)
-                .is_some()
-            {
-                return Err(Error::Configuration);
+        // Preserve the old JSON field names and complete v2 configuration. A
+        // portable signer cannot synthesize any of its delivery capabilities.
+        let mailbox = match (self.mailbox_worker, self.incoming_kit, self.incoming_floor) {
+            (None, None, None) if self.outgoing_kits.is_empty() => None,
+            (Some(worker), Some(incoming_kit), Some(floor)) => {
+                let worker = worker.worker()?;
+                let mut outgoing_kits = BTreeMap::new();
+                for (root, kit) in self.outgoing_kits {
+                    let root = id(&root)?;
+                    cec_crypto::pndr_contacts::ContactPublicKey::parse(root)
+                        .map_err(|_| Error::Configuration)?;
+                    if outgoing_kits
+                        .insert(root, kit.private_path(16384)?)
+                        .is_some()
+                    {
+                        return Err(Error::Configuration);
+                    }
+                }
+                let floor = RequestCatalogFloor {
+                    network: id(&floor.network_hex)?,
+                    service: id(&floor.service_hex)?,
+                    namespace: id(&floor.namespace_hex)?,
+                    catalog: id(&floor.catalog_hex)?,
+                    config: id(&floor.config_hex)?,
+                    count: floor.count,
+                    tail: id(&floor.tail_hex)?,
+                };
+                if floor.network != network {
+                    return Err(Error::Configuration);
+                }
+                Some(RequestMailboxConfig {
+                    worker: Arc::new(
+                        PinnedRequestMailboxWorker::pin(&worker.path, worker.sha256)
+                            .map_err(|_| Error::ArtifactPin)?,
+                    ),
+                    incoming_kit: incoming_kit.private_path(16384)?,
+                    outgoing_kits,
+                    incoming_floor: floor,
+                })
             }
-        }
-        let floor = self.incoming_floor;
-        let floor = RequestCatalogFloor {
-            network: id(&floor.network_hex)?,
-            service: id(&floor.service_hex)?,
-            namespace: id(&floor.namespace_hex)?,
-            catalog: id(&floor.catalog_hex)?,
-            config: id(&floor.config_hex)?,
-            count: floor.count,
-            tail: id(&floor.tail_hex)?,
+            _ => return Err(Error::Configuration),
         };
-        if floor.network != network {
-            return Err(Error::Configuration);
-        }
+        let signer = self.signer_worker.worker()?;
         RequestRuntime::new(RequestRuntimeConfig {
             signer: Arc::new(
                 PinnedRequestWorker::pin(&signer.path, signer.sha256)
                     .map_err(|_| Error::ArtifactPin)?,
             ),
-            mailbox: Arc::new(
-                PinnedRequestMailboxWorker::pin(&mailbox.path, mailbox.sha256)
-                    .map_err(|_| Error::ArtifactPin)?,
-            ),
             authority_file: self.authority_file.private_path(16384)?,
-            incoming_kit: self.incoming_kit.private_path(16384)?,
-            outgoing_kits,
-            incoming_floor: floor,
+            mailbox,
             timeout: Duration::from_millis(self.timeout_ms),
         })
         .map_err(|_| Error::Configuration)
@@ -3987,4 +4003,56 @@ fn derived_account_directory_is_distinct_from_enclosing_service_scope() {
     assert!(
         check_derived_runtime_paths(scope, &selected, &wallet, &keyring, &pages, true).is_err()
     );
+}
+
+#[cfg(test)]
+mod s08_request_settings_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn s08_request_settings_portable_and_legacy_mailbox_are_explicit() {
+        // Relative placeholders deliberately fail before touching any file. The
+        // error distinguishes a valid capability selection from a partial one.
+        let pin = json!({"path":"not-a-worker", "sha256_hex":hex::encode([1;32])});
+        let portable = json!({"signer_worker":pin, "authority_file":pin, "timeout_ms":1000});
+        let parsed: RequestSettings = serde_json::from_value(portable.clone()).unwrap();
+        assert!(
+            parsed.mailbox_worker.is_none()
+                && parsed.incoming_kit.is_none()
+                && parsed.incoming_floor.is_none()
+                && parsed.outgoing_kits.is_empty()
+        );
+        assert!(matches!(parsed.checked([2; 32]), Err(Error::PrivateState)));
+        let floor = json!({"network_hex":hex::encode([2;32]), "service_hex":hex::encode([3;32]),
+            "namespace_hex":hex::encode([4;32]), "catalog_hex":hex::encode([5;32]),
+            "config_hex":hex::encode([6;32]), "count":0, "tail_hex":hex::encode([0;32])});
+        // Existing v2 field names and nesting remain unchanged. Deserializing
+        // old launch DATA never converts or writes a new representation.
+        let mut legacy = portable.clone();
+        legacy["mailbox_worker"] = pin.clone();
+        legacy["incoming_kit"] = pin.clone();
+        legacy["incoming_floor"] = floor.clone();
+        legacy["outgoing_kits"] = json!({});
+        let parsed: RequestSettings = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(
+            parsed.mailbox_worker.is_some()
+                && parsed.incoming_kit.is_some()
+                && parsed.incoming_floor.is_some()
+        );
+        assert!(matches!(parsed.checked([2; 32]), Err(Error::PrivateState)));
+        for missing in ["mailbox_worker", "incoming_kit", "incoming_floor"] {
+            let mut partial = legacy.clone();
+            partial.as_object_mut().unwrap().remove(missing);
+            let parsed: RequestSettings = serde_json::from_value(partial).unwrap();
+            assert!(matches!(parsed.checked([2; 32]), Err(Error::Configuration)));
+        }
+        let mut partial = portable.clone();
+        partial["outgoing_kits"] = json!({(hex::encode([7;32])):pin});
+        let parsed: RequestSettings = serde_json::from_value(partial).unwrap();
+        assert!(matches!(parsed.checked([2; 32]), Err(Error::Configuration)));
+        let mut invented = portable;
+        invented["public_mailbox"] = json!(true);
+        assert!(serde_json::from_value::<RequestSettings>(invented).is_err());
+    }
 }

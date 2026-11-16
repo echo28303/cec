@@ -13,7 +13,8 @@ use cec_abci::incremental::VerifiedIncremental;
 use cec_crypto::{
     NativeCrypto,
     pndr_contacts::{
-        ContactPublicKey, OwnerRecoveryMaterial, PaymentRequestBody, SignedPaymentRequest,
+        ContactPublicKey, FixedRequestBody, OwnerRecoveryMaterial, PaymentRequestBody,
+        SignedFixedRequest, SignedPaymentRequest,
     },
     pndr_nd1::{Context, Purpose},
 };
@@ -25,19 +26,29 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-pub(crate) struct RequestRuntimeConfig {
-    pub(crate) signer: Arc<PinnedRequestWorker>,
-    pub(crate) mailbox: Arc<PinnedRequestMailboxWorker>,
-    pub(crate) authority_file: PathBuf,
+/// Payer-addressed v2 mailbox capability. Portable v3 signing has no mailbox.
+pub(crate) struct RequestMailboxConfig {
+    pub(crate) worker: Arc<PinnedRequestMailboxWorker>,
     pub(crate) incoming_kit: PathBuf,
     pub(crate) outgoing_kits: BTreeMap<Id, PathBuf>,
     pub(crate) incoming_floor: RequestCatalogFloor,
+}
+pub(crate) struct RequestRuntimeConfig {
+    pub(crate) signer: Arc<PinnedRequestWorker>,
+    pub(crate) authority_file: PathBuf,
+    pub(crate) mailbox: Option<RequestMailboxConfig>,
     pub(crate) timeout: Duration,
 }
 pub(crate) struct RequestRuntime {
     pub(crate) config: RequestRuntimeConfig,
 }
 pub(crate) enum RequestJob {
+    SignFixed {
+        worker: Arc<PinnedRequestWorker>,
+        authority: OwnerRecoveryMaterial,
+        body: FixedRequestBody,
+        timeout: Duration,
+    },
     Sign {
         worker: Arc<PinnedRequestWorker>,
         authority: OwnerRecoveryMaterial,
@@ -84,6 +95,7 @@ pub(crate) enum RequestJob {
     },
 }
 pub(crate) enum RequestResult {
+    FixedSigned(SignedFixedRequest),
     Signed(SignedSealedRequest),
     Sealed(Zeroizing<Vec<u8>>),
     Upload(RetainedRequestUpload),
@@ -110,10 +122,12 @@ impl RequestRuntime {
     pub(crate) fn new(config: RequestRuntimeConfig) -> Result<Self> {
         if config.timeout.is_zero()
             || config.timeout > Duration::from_secs(120)
-            || config.outgoing_kits.len() > 128
             || !config.authority_file.is_absolute()
-            || !config.incoming_kit.is_absolute()
-            || config.outgoing_kits.values().any(|p| !p.is_absolute())
+            || config.mailbox.as_ref().is_some_and(|mailbox| {
+                mailbox.outgoing_kits.len() > 128
+                    || !mailbox.incoming_kit.is_absolute()
+                    || mailbox.outgoing_kits.values().any(|p| !p.is_absolute())
+            })
         {
             return Err(WalletError::Request);
         }
@@ -131,6 +145,7 @@ impl RequestRuntime {
         until: u64,
         now: u64,
     ) -> Result<RequestView> {
+        let mailbox = self.config.mailbox.as_ref().ok_or(WalletError::Request)?;
         let cmd = parse_id(command)?;
         let payer_root = parse_id(payer)?;
         if !(Command::CreateRequest {
@@ -142,7 +157,7 @@ impl RequestRuntime {
             valid_until: until,
         })
         .valid()
-            || !self.config.outgoing_kits.contains_key(&payer_root)
+            || !mailbox.outgoing_kits.contains_key(&payer_root)
         {
             return Err(WalletError::Request);
         }
@@ -189,13 +204,189 @@ impl RequestRuntime {
             RequestState::Pending,
         ))
     }
+    pub(crate) fn create_fixed(
+        &self,
+        wallet: &mut WalletV2,
+        contact: &ContactRuntime,
+        services: &crate::pndr_owner_services::PndrOwnerServices,
+        command: &str,
+        payer_rule: &FixedPayerRule,
+        asset: Id,
+        amount: u64,
+        memo: &str,
+        until: u64,
+        now: u64,
+    ) -> Result<FixedRequestView> {
+        let cmd = parse_id(command)?;
+        if !(Command::CreateFixedRequest {
+            command_id: command.into(),
+            payer_rule: payer_rule.clone(),
+            asset_hex: hex::encode(asset),
+            amount,
+            memo: memo.into(),
+            valid_until: until,
+        })
+        .valid()
+        {
+            return Err(WalletError::Request);
+        }
+        let rule = payer_rule.to_native().ok_or(WalletError::Request)?;
+        if let Some(body) = wallet.store.pndr_workflow_fixed_request_draft(&cmd)? {
+            if body.payer_rule != rule
+                || body.asset != asset
+                || body.amount != amount
+                || body.memo != memo.as_bytes()
+                || body.expires_at != until
+            {
+                return Err(WalletError::Request);
+            }
+            return self.query_fixed(wallet, command);
+        }
+        // No payer kit/contact selection exists for portable signing. The signed
+        // rule authenticates a restriction, not trust in an eventual sender.
+        let own = contact
+            .native_own_receiving_for_request(wallet, services, now)
+            .inspect_err(|_| {
+                eprintln!("PNDR_FIXED_REQUEST_DEFER stage=OWN_POLICY");
+            })?;
+        if now >= until || until > own.valid_until() {
+            eprintln!("PNDR_FIXED_REQUEST_DEFER stage=VALIDITY_WINDOW");
+            return Err(WalletError::Request);
+        }
+        let body = FixedRequestBody {
+            context: contact.context.clone(),
+            requester: error(ContactPublicKey::parse(contact.own_root))?,
+            payer_rule: rule,
+            receiving_bundle_id: own.bundle_id(),
+            receiving_bundle_generation: own.generation(),
+            receiving_policy_commitment: own.policy_commitment(),
+            destination: own.destination(),
+            asset,
+            amount,
+            memo: memo.as_bytes().to_vec(),
+            request_id: error(FixedRequestBody::unpredictable_id())?,
+            issued_at: now,
+            expires_at: until,
+        };
+        let (retained, _) = wallet
+            .store
+            .pndr_workflow_begin_fixed_request(cmd, &body)
+            .inspect_err(|_| {
+                eprintln!("PNDR_FIXED_REQUEST_DEFER stage=STORE_BEGIN");
+            })?;
+        Ok(FixedRequestView::from_body(
+            &retained,
+            command.into(),
+            FixedRequestState::Pending,
+        ))
+    }
+    pub(crate) fn query_fixed(
+        &self,
+        wallet: &mut WalletV2,
+        command: &str,
+    ) -> Result<FixedRequestView> {
+        let cmd = parse_id(command)?;
+        if let Some(row) = wallet.store.pndr_workflow_created_fixed_request(&cmd)? {
+            let signed = row.parsed()?;
+            return Ok(FixedRequestView::from_body(
+                signed.body(),
+                command.into(),
+                FixedRequestState::Retained,
+            ));
+        }
+        let body = wallet
+            .store
+            .pndr_workflow_fixed_request_draft(&cmd)?
+            .ok_or(WalletError::UnknownOperation)?;
+        let state = if wallet.store.pndr_workflow_fixed_request_dispatched(&cmd)? {
+            FixedRequestState::SigningUnknown
+        } else {
+            FixedRequestState::Pending
+        };
+        Ok(FixedRequestView::from_body(&body, command.into(), state))
+    }
+    pub(crate) fn inspect_fixed(
+        &self,
+        wallet: &mut WalletV2,
+        request_id: &str,
+    ) -> Result<FixedRequestView> {
+        let row = wallet
+            .store
+            .pndr_workflow_fixed_request(&parse_id(request_id)?)?
+            .ok_or(WalletError::UnknownOperation)?;
+        let command = row.creation_command.ok_or(WalletError::Artifact)?;
+        let signed = row.parsed()?;
+        Ok(FixedRequestView::from_body(
+            signed.body(),
+            hex::encode(command),
+            FixedRequestState::Retained,
+        ))
+    }
+    pub(crate) fn export_fixed(&self, wallet: &mut WalletV2, command: &str) -> Result<Response> {
+        let row = wallet
+            .store
+            .pndr_workflow_created_fixed_request(&parse_id(command)?)?
+            .ok_or(WalletError::UnknownOperation)?;
+        let signed = row.parsed()?;
+        let request =
+            FixedRequestView::from_body(signed.body(), command.into(), FixedRequestState::Retained);
+        let signed_request_b64 = cec_api::encode(&error(signed.encode())?);
+        Ok(Response::FixedRequestExport {
+            request,
+            signed_request_b64,
+        })
+    }
     pub(crate) fn outgoing(
         &self,
         wallet: &mut WalletV2,
         contact: &ContactRuntime,
+        services: &crate::pndr_owner_services::PndrOwnerServices,
         cmd: [u8; 16],
         now: u64,
     ) -> Result<Option<RequestJob>> {
+        // A signed portable request is the terminal outgoing step. In
+        // particular, it must never enter the payer-addressed v2 mailbox path.
+        if wallet
+            .store
+            .pndr_workflow_created_fixed_request(&cmd)?
+            .is_some()
+        {
+            return Ok(None);
+        }
+        if let Some(body) = wallet.store.pndr_workflow_fixed_request_draft(&cmd)? {
+            if now >= body.expires_at || body.context != contact.context {
+                return Err(WalletError::Request);
+            }
+            let own = contact.native_own_receiving_for_request(wallet, services, now)?;
+            if body.requester.contact_exchange_bytes() != contact.own_root
+                || body.receiving_bundle_id != own.bundle_id()
+                || body.receiving_bundle_generation != own.generation()
+                || body.receiving_policy_commitment != own.policy_commitment()
+                || body.destination != own.destination()
+                || body.expires_at > own.valid_until()
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            let raw = Zeroizing::new(crate::secret_store::read_private(
+                &self.config.authority_file,
+                32,
+            )?);
+            let authority = OwnerRecoveryMaterial::from_owner_recovery_bytes(
+                raw.as_slice()
+                    .try_into()
+                    .map_err(|_| WalletError::Artifact)?,
+            );
+            // Durable unknown-signing state precedes releasing this job. A lost
+            // response must never authorize another signature or replacement ID.
+            wallet.store.pndr_workflow_dispatch_fixed_request(cmd)?;
+            return Ok(Some(RequestJob::SignFixed {
+                worker: self.config.signer.clone(),
+                authority,
+                body,
+                timeout: self.config.timeout,
+            }));
+        }
+        let mailbox = self.config.mailbox.as_ref().ok_or(WalletError::Request)?;
         if wallet.store.pndr_workflow_receipt(&cmd)?.is_some() {
             return Ok(None);
         }
@@ -219,8 +410,7 @@ impl RequestRuntime {
         }
         let payer =
             contact.selected(wallet, body.intended_payer.contact_exchange_bytes(), 1, now)?;
-        let kit = self
-            .config
+        let kit = mailbox
             .outgoing_kits
             .get(&body.intended_payer.contact_exchange_bytes())
             .ok_or(WalletError::RecoveryGuarded)?
@@ -260,7 +450,7 @@ impl RequestRuntime {
         }
         let Some(raw) = wallet.store.pndr_workflow_upload(&cmd)? else {
             return Ok(Some(RequestJob::Prepare {
-                worker: self.config.mailbox.clone(),
+                worker: mailbox.worker.clone(),
                 kit,
                 frame: Zeroizing::new(frame.unwrap()),
                 expires: body.expires_at,
@@ -270,14 +460,14 @@ impl RequestRuntime {
         let upload = error(RetainedRequestUpload::from_retained(&raw))?;
         Ok(Some(if upload.has_ticket() {
             RequestJob::Put {
-                worker: self.config.mailbox.clone(),
+                worker: mailbox.worker.clone(),
                 kit,
                 upload,
                 timeout,
             }
         } else {
             RequestJob::Reserve {
-                worker: self.config.mailbox.clone(),
+                worker: mailbox.worker.clone(),
                 kit,
                 upload,
                 timeout,
@@ -290,13 +480,14 @@ impl RequestRuntime {
         contact: &ContactRuntime,
         now: u64,
     ) -> Result<RequestJob> {
+        let mailbox = self.config.mailbox.as_ref().ok_or(WalletError::Request)?;
         let previous = wallet
             .store
-            .pndr_workflow_discovery(&self.config.incoming_floor)?;
+            .pndr_workflow_discovery(&mailbox.incoming_floor)?;
         let floor = previous
             .as_ref()
             .map(|p| p.floor())
-            .unwrap_or(self.config.incoming_floor.clone());
+            .unwrap_or(mailbox.incoming_floor.clone());
         let known = previous.map(|p| p.known).unwrap_or_default();
         let ring = wallet.store.pndr_ring()?;
         let mut grants = Vec::new();
@@ -332,9 +523,9 @@ impl RequestRuntime {
             return Err(WalletError::Limit);
         }
         Ok(RequestJob::Discover {
-            worker: self.config.mailbox.clone(),
+            worker: mailbox.worker.clone(),
             crypto: self.config.signer.clone(),
-            kit: self.config.incoming_kit.clone(),
+            kit: mailbox.incoming_kit.clone(),
             floor,
             known,
             grants,
@@ -344,6 +535,22 @@ impl RequestRuntime {
     }
     pub(crate) fn run(job: RequestJob) -> Result<RequestResult> {
         Ok(match job {
+            RequestJob::SignFixed {
+                worker,
+                authority,
+                body,
+                timeout,
+            } => RequestResult::FixedSigned(
+                crypto::sign_fixed(&worker, &authority, &body, timeout).map_err(|error| {
+                    // Closed error categories only; never emit captured worker
+                    // bytes, secrets, request terms or private paths.
+                    eprintln!(
+                        "PNDR_FIXED_REQUEST_DEFER stage=SIGN kind={:?} transport={:?} exit={:?} signal={:?}",
+                        error.kind(), error.transport_kind(), error.exit_code(), error.signal()
+                    );
+                    WalletError::RecoveryGuarded
+                })?,
+            ),
             RequestJob::Sign {
                 worker,
                 authority,
@@ -502,6 +709,12 @@ impl RequestRuntime {
         now: u64,
     ) -> Result<u16> {
         match result {
+            RequestResult::FixedSigned(signed) => {
+                wallet.store.pndr_workflow_create_fixed_request(
+                    cmd.ok_or(WalletError::Artifact)?,
+                    &signed,
+                )?;
+            }
             RequestResult::Signed(value) => {
                 let cmd = cmd.ok_or(WalletError::Artifact)?;
                 wallet

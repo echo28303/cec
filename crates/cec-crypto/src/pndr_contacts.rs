@@ -79,6 +79,13 @@ impl ContactPublicKey {
         }
         self.verify(3, &request.body.encode()?, &request.signature)
     }
+    /// Verify the explicit v3 payer rule; this grants no payment authority.
+    pub fn verify_fixed_request(&self, request: &SignedFixedRequest) -> Result<()> {
+        if request.body.requester != *self {
+            return Err(Error::Key);
+        }
+        self.verify(5, &request.body.encode()?, &request.signature)
+    }
     /// S04 participant handoff authentication, independent of funding/release.
     pub fn verify_escrow_package(
         &self,
@@ -181,6 +188,15 @@ impl ContactIssuer {
         let signature = self.sign(3, &body.encode()?)?;
         Ok(SignedPaymentRequest { body, signature })
     }
+    /// Signs only v3 canonical request terms, including the explicit payer rule.
+    /// Sharing these signed terms does not identify a payer or prove payment.
+    pub fn sign_fixed_request(&self, body: FixedRequestBody) -> Result<SignedFixedRequest> {
+        if body.requester != self.public_key() {
+            return Err(Error::Key);
+        }
+        let signature = self.sign(5, &body.encode()?)?;
+        Ok(SignedFixedRequest { body, signature })
+    }
     /// Signs only the bounded typed S04 escrow package; never a native signer.
     pub fn sign_escrow_package(
         &self,
@@ -205,6 +221,7 @@ fn message(kind: u8, body: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         2 => (NOTICE_BODY_LEN, b"PNDRS08N\x01"),
         3 => (PAYMENT_REQUEST_BODY_LEN, b"PNDRS25R\x02"),
         4 => (crate::pndr_escrow::PACKAGE_LEN, b"CEC-SWAP-PARTICIPANT\x01"),
+        5 => (FIXED_REQUEST_BODY_LEN, b"PNDRS25R\x03"),
         _ => return Err(Error::Kind),
     };
     if body.len() != len || body.len() + 64 > OBJECT_CAP {
@@ -216,6 +233,7 @@ fn message(kind: u8, body: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     let mut out = Zeroizing::new(match kind {
         3 => b"CEC-PNDR-S25-REQUEST-AUTH\x02".to_vec(),
         4 => b"CEC-PNDR-S04-ESCROW-AUTH\x01".to_vec(),
+        5 => b"CEC-PNDR-S25-REQUEST-AUTH\x03".to_vec(),
         _ => b"CEC-PNDR-S08-AUTH\x02".to_vec(),
     });
     out.push(kind);
@@ -452,6 +470,266 @@ impl SignedPaymentRequest {
         Ok(false)
     }
 }
+/// Explicit payer semantics, authenticated as part of the v3 request body.
+/// AnyPayer makes no statement about the identity of an eventual sender.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PayerRule {
+    AnyPayer,
+    RestrictedPayer(ContactPublicKey),
+}
+impl std::fmt::Debug for PayerRule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AnyPayer => f.write_str("AnyPayer"),
+            Self::RestrictedPayer(_) => f.write_str("RestrictedPayer([REDACTED])"),
+        }
+    }
+}
+
+/// V3 adds an explicit mode byte and retains one fixed-width payer slot.
+/// AnyPayer requires zero *padding* in that slot; it never decodes a zero key.
+pub const FIXED_REQUEST_BODY_LEN: usize = 653;
+pub const FIXED_REQUEST_LEN: usize = FIXED_REQUEST_BODY_LEN + 64;
+
+/// Complete signed request terms. Sharing exposes the terms and bounded memo.
+/// Requester trust and the complete signed receiving arrangement are independent
+/// caller prerequisites; this object grants neither contact nor payment approval.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FixedRequestBody {
+    pub context: RequestContext,
+    pub requester: ContactPublicKey,
+    pub payer_rule: PayerRule,
+    pub receiving_bundle_id: [u8; 32],
+    pub receiving_bundle_generation: u64,
+    pub receiving_policy_commitment: [u8; 32],
+    pub destination: [u8; 32],
+    pub asset: [u8; 32],
+    pub amount: u64,
+    pub memo: Vec<u8>,
+    pub request_id: [u8; 32],
+    pub issued_at: u64,
+    pub expires_at: u64,
+}
+impl std::fmt::Debug for FixedRequestBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FixedRequestBody([REDACTED])")
+    }
+}
+impl FixedRequestBody {
+    pub fn unpredictable_id() -> Result<[u8; 32]> {
+        PaymentRequestBody::unpredictable_id()
+    }
+    fn validate(&self) -> Result<()> {
+        if self.amount == 0
+            || self.request_id == [0; 32]
+            || self.receiving_bundle_id == [0; 32]
+            || self.receiving_bundle_generation == 0
+            || self
+                .expires_at
+                .checked_sub(self.issued_at)
+                .filter(|n| *n > 0 && *n <= PAYMENT_REQUEST_MAX_LIFETIME)
+                .is_none()
+        {
+            return Err(Error::Policy);
+        }
+        if self.memo.len() > PAYMENT_REQUEST_MEMO_CAP || std::str::from_utf8(&self.memo).is_err() {
+            return Err(Error::Bounds);
+        }
+        let owner = cec_nam::note::FieldBytes::new(self.destination).map_err(|_| Error::Policy)?;
+        if owner.is_zero() {
+            return Err(Error::Policy);
+        }
+        Ok(())
+    }
+    /// Canonical v3 unsigned bytes; no old-format fallback or conversion.
+    pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>> {
+        self.validate()?;
+        let mut b = Zeroizing::new(b"PNDRS25R\x03".to_vec());
+        for v in [
+            &self.context.network,
+            &self.context.config,
+            &self.context.profile,
+            &self.context.genesis,
+        ] {
+            b.extend_from_slice(v);
+        }
+        b.extend_from_slice(&self.requester.contact_exchange_bytes());
+        match self.payer_rule {
+            PayerRule::AnyPayer => {
+                b.push(0);
+                b.extend_from_slice(&[0; 32]);
+            }
+            PayerRule::RestrictedPayer(payer) => {
+                b.push(1);
+                b.extend_from_slice(&payer.contact_exchange_bytes());
+            }
+        }
+        b.extend_from_slice(&self.receiving_bundle_id);
+        b.extend_from_slice(&self.receiving_bundle_generation.to_be_bytes());
+        b.extend_from_slice(&self.receiving_policy_commitment);
+        b.extend_from_slice(&self.destination);
+        b.extend_from_slice(&self.asset);
+        b.extend_from_slice(&self.amount.to_be_bytes());
+        b.push(u8::from(!self.memo.is_empty()));
+        b.extend_from_slice(&(self.memo.len() as u16).to_be_bytes());
+        b.extend_from_slice(&self.memo);
+        let padded_memo_end = b.len() + PAYMENT_REQUEST_MEMO_CAP - self.memo.len();
+        b.resize(padded_memo_end, 0);
+        b.extend_from_slice(&self.request_id);
+        b.extend_from_slice(&self.issued_at.to_be_bytes());
+        b.extend_from_slice(&self.expires_at.to_be_bytes());
+        debug_assert_eq!(b.len(), FIXED_REQUEST_BODY_LEN);
+        Ok(b)
+    }
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() != FIXED_REQUEST_BODY_LEN {
+            return Err(Error::Bounds);
+        }
+        let mut r = RequestReader { bytes, position: 0 };
+        if &r.array::<9>()? != b"PNDRS25R\x03" {
+            return Err(Error::Kind);
+        }
+        let context = RequestContext {
+            network: r.array()?,
+            config: r.array()?,
+            profile: r.array()?,
+            genesis: r.array()?,
+        };
+        let requester = ContactPublicKey::parse(r.array()?)?;
+        let mode = r.array::<1>()?[0];
+        let payer_bytes = r.array()?;
+        let payer_rule = match mode {
+            0 if payer_bytes == [0; 32] => PayerRule::AnyPayer,
+            0 => return Err(Error::Policy),
+            1 => PayerRule::RestrictedPayer(ContactPublicKey::parse(payer_bytes)?),
+            _ => return Err(Error::Kind),
+        };
+        let receiving_bundle_id = r.array()?;
+        let receiving_bundle_generation = u64::from_be_bytes(r.array()?);
+        let receiving_policy_commitment = r.array()?;
+        let destination = r.array()?;
+        let asset = r.array()?;
+        let amount = u64::from_be_bytes(r.array()?);
+        let memo_policy = r.array::<1>()?[0];
+        let memo_len = usize::from(u16::from_be_bytes(r.array()?));
+        let memo_bytes = r.array::<PAYMENT_REQUEST_MEMO_CAP>()?;
+        if memo_len > PAYMENT_REQUEST_MEMO_CAP
+            || memo_policy != u8::from(memo_len > 0)
+            || memo_bytes[memo_len..].iter().any(|b| *b != 0)
+        {
+            return Err(Error::Policy);
+        }
+        let body = Self {
+            context,
+            requester,
+            payer_rule,
+            receiving_bundle_id,
+            receiving_bundle_generation,
+            receiving_policy_commitment,
+            destination,
+            asset,
+            amount,
+            memo: memo_bytes[..memo_len].to_vec(),
+            request_id: r.array()?,
+            issued_at: u64::from_be_bytes(r.array()?),
+            expires_at: u64::from_be_bytes(r.array()?),
+        };
+        if r.position != bytes.len() {
+            return Err(Error::Bounds);
+        }
+        body.validate()?;
+        Ok(body)
+    }
+    /// Signature-independent, private identity of every canonical signed term.
+    pub fn content_id(&self) -> Result<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        Ok(Sha256::digest(&*self.encode()?).into())
+    }
+    pub fn validate_for(
+        &self,
+        context: &RequestContext,
+        payer: ContactPublicKey,
+        now: u64,
+    ) -> Result<()> {
+        self.validate()?;
+        if &self.context != context {
+            return Err(Error::Context);
+        }
+        if let PayerRule::RestrictedPayer(expected) = self.payer_rule {
+            if expected != payer {
+                return Err(Error::Recipient);
+            }
+        }
+        if now < self.issued_at {
+            return Err(Error::Future);
+        }
+        if now >= self.expires_at {
+            return Err(Error::Expired);
+        }
+        Ok(())
+    }
+}
+
+/// Parsed bytes remain untrusted until verification against the independently
+/// selected requester. This signed object is never an encrypted mailbox frame.
+#[derive(Clone)]
+pub struct SignedFixedRequest {
+    body: FixedRequestBody,
+    signature: [u8; 64],
+}
+impl std::fmt::Debug for SignedFixedRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SignedFixedRequest([REDACTED])")
+    }
+}
+impl SignedFixedRequest {
+    pub fn body(&self) -> &FixedRequestBody {
+        &self.body
+    }
+    pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>> {
+        let mut b = self.body.encode()?;
+        b.extend_from_slice(&self.signature);
+        Ok(b)
+    }
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() != FIXED_REQUEST_LEN {
+            return Err(Error::Bounds);
+        }
+        Ok(Self {
+            body: FixedRequestBody::parse(&bytes[..FIXED_REQUEST_BODY_LEN])?,
+            signature: bytes[FIXED_REQUEST_BODY_LEN..]
+                .try_into()
+                .map_err(|_| Error::Bounds)?,
+        })
+    }
+    pub fn verify_for(
+        &self,
+        requester: ContactPublicKey,
+        context: &RequestContext,
+        payer: ContactPublicKey,
+        now: u64,
+    ) -> Result<()> {
+        requester.verify_fixed_request(self)?;
+        self.body.validate_for(context, payer, now)
+    }
+    /// Authenticated identity collision refuses changed terms, including mode.
+    /// Durable command identity and approval remain the owner actor's duty.
+    pub fn check_duplicate(&self, retained: &Self) -> Result<bool> {
+        self.body.requester.verify_fixed_request(self)?;
+        retained.body.requester.verify_fixed_request(retained)?;
+        if self.body.requester == retained.body.requester
+            && self.body.context == retained.body.context
+            && self.body.request_id == retained.body.request_id
+        {
+            if self.body != retained.body {
+                return Err(Error::Conflict);
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
 struct RequestReader<'a> {
     bytes: &'a [u8],
     position: usize,

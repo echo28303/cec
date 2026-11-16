@@ -421,6 +421,89 @@ keep their separate scope. Live wall-clock, whole-wallet and GUI qualification
 remain outside this result.
 S03 is separately selected below; GUI integration remains unselected.
 
+### W11–W15 S08 signed request caller
+
+Use the explicit v3 `CreateFixedRequest` / `InspectFixedRequest` /
+`ExportFixedRequest` actor commands through the current native session, exact
+command preview/approval and ordinary protected owner runtime. The actor selects
+the actual authenticated native receiving original for this account/network.
+Current creation supports the original protected generation1 owner route; expose
+unsupported custody as unavailable.
+Select `FixedPayerRule::AnyPayer` or `RestrictedPayer { root_hex }`; do not encode
+wildcards in v2's required payer field. Retain the original command ID and terms
+for every retry. Export deliberately exposes the exact complete signed request,
+including memo, to its holder; there is no public AnyPayer mailbox destination.
+Worker operation 6 is request-specific and cannot sign another purpose.
+
+For deliberately opened incoming bytes, call `NativeWallet::inspect_fixed_request`
+with independently selected recipient root/destination/full context and complete
+S07 package. The native payer is authenticated from protected custody. Publish the
+opaque result through its guarded `publish`; its `payment_proposal()` is only an
+unapproved exact payment leg. S06 first-use/changed-destination acceptance remains
+an explicit different action, followed by a separate normal financial review if
+later selected. Parsing, issuer signatures, expiry or a matching amount never
+mean Approved, Paid, sender identity, receiver fulfillment or universal one-time
+use. S09 owns payment association and duplicate tracking.
+
+Original creation, dispatch and signed output live in the existing encrypted
+workflow. A lost signer response is `SigningUnknown` and forbids another signature;
+completed export/cold lookup returns the exact retained bytes. For an undispatched
+Pending original, use `retry_original_fixed_request_authorized` with fresh exact
+native preview/approval after querying it. Preserve the original client record,
+command ID, terms and expiry. Expiry does not
+clear existing money, reservations, approvals or request history. Native Lock,
+CURRENT and context changes prevent stale publication. Preserve the original v2
+commands, signature bytes and payer-specific encrypted delivery unchanged.
+The [backend contract](W11-W15-BACKEND.md#requests) records source owners and
+qualification limits. The normal protected owner signing/IPC/native proposal and
+independent cold-reopen path passed at bounded local scope. No QR/resolver, GUI,
+automatic transport or payment is added. Stop before S09.
+
+### W11–W15 S07 receiving caller
+
+Use `NativeWallet::acquire_receiving_read_only(session, current, network, account)`
+with the actual authenticated account and current credentials. A method-only native
+session grants lifecycle, while the read separately authenticates original enrolled
+custody, real Catalog allocation, exact context and receiving signature. It returns
+no financial/runtime owner. `acquire_receiving` remains available when an actual
+operational owner is already selected. Missing/uninitialized, restored/shared and
+viewing-only receiving routes refuse rather than manufacture enrollment.
+
+`NativeNetwork::open_read_only` keeps a fixed host-selected context in RAM without
+creating saved network state. Existing/partial saved state refuses, later
+initialization revokes the fixed view, and persistence/drafts/follows/routes refuse.
+Both modes use the existing native account/current/session publication checks.
+Retain opaque `ReceivingDetails` in native RAM; `publish` rechecks these bindings,
+selection revision and original source identities under its setup lease. Do not
+reenter native authority from its closure. `cached_view` does no I/O and requires
+the host's normal lifecycle/current sampling; discard it on refusal.
+
+The view reports **original enrolled policy**, original setup/kit stages, retained
+original protection and current policy-time classification separately. Completed
+setup is a historical/local fact, not present receipt readiness. Services remain
+`NotChecked` and the protected receiver endpoint dependency `NotEstablished`.
+Do not display a green Ready/online guarantee from these fields. Acquisition may
+check the actual saved kit with its pinned isolated worker; rendering never does.
+No secrets, recovery records, private paths, worker details or grants enter the
+public view/export.
+
+For deliberate full-package import, call `ReceivingPackage::verify` with the
+independent intended contact, complete expected delivery context, destination and
+trusted time. It returns only public proposal DATA. Generation 1 uses unchanged
+signed bundle bytes; later generations carry all bounded signed ancestors. S06
+exact acceptance is a separate explicit act using the original records; import
+never chooses a network, accepts a payee or opens a payment draft. No S08 request,
+S10 QR/resolver or S11 locked display is implemented.
+
+The authorized original S10 w10b receiving read and independent cold process
+passed through this normal library path with original files mounted read-only.
+Actual saved-kit semantic verification, missing/corrupt dependencies, current policy
+validity, selection revocation and Lock preserve their separate results. This is
+bounded protected owning/offline evidence, not current provider or financial-profile
+qualification. FullWallet v3/receiver adjunct and W10 gaps remain unchanged. Initial
+S07 PARTIAL/BLOCKED history and its later closure remain preserved in its report.
+The separately authorized S08 request path is described above; stop before S09.
+
 ### W11–W15 S03 restricted observations and CEC advice
 
 S03 extends the same `OrdinaryBalances` response and `OrdinaryBalanceView` with an
@@ -531,7 +614,8 @@ This slice stops before S05; no GUI or issuer financial workflow is qualified.
    `AssetSnapshot::transfer_fee_advice` delegates S03 with exact intent, selected
    fee and the same acquisition/policy context; otherwise `fee_prerequisite`
    returns `RequiresExactIntentAndFeeSelection`. Only eligible ordinary CEC funds
-   fees. `receive_cec` is `OpenReceivingDetails` navigation for later S07, without
+   fees. `receive_cec` is `OpenReceivingDetails` navigation to the S07 native
+   receiving acquisition, without
    a current receiving-readiness or automatic funding promise.
 
 Follows are installation-local, bound to custody plus complete runtime context,

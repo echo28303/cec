@@ -355,7 +355,10 @@ fn data_context(data: &ContactData) -> Result<Context> {
     )
     .map_err(|_| WalletError::Artifact)
 }
-fn audit_chain(data: &ContactData, records: &[Vec<u8>]) -> Result<Vec<CheckedReceivingPolicy>> {
+pub(crate) fn audit_chain(
+    data: &ContactData,
+    records: &[Vec<u8>],
+) -> Result<Vec<CheckedReceivingPolicy>> {
     if records.is_empty() || records.len() > MAX_CONTACT_RECORDS {
         return Err(WalletError::Limit);
     }

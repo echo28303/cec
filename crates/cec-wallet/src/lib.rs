@@ -113,6 +113,8 @@ pub mod native_network_input;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod native_passkey;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub mod native_receiving;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod native_restore_staging;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod native_session;
@@ -198,6 +200,8 @@ pub mod protected_setup;
 mod protected_worker;
 #[cfg(feature = "pndr-send-candidate")]
 mod receiver_endpoint;
+#[cfg(feature = "pndr-send-candidate")]
+pub mod receiving_package;
 #[cfg(feature = "pndr-send-candidate")]
 pub mod restricted_holdings;
 mod runtime_actor;
@@ -661,3 +665,14 @@ mod swap_freshness_native_fixture;
     feature = "pndr-local-network-candidate"
 ))]
 mod swap_freshness_publication_fixture;
+
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub mod native_requests;
+
+#[cfg(all(
+    test,
+    feature = "local-fault-tests",
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate"
+))]
+mod wallet_w11_w15_s08_fixture;

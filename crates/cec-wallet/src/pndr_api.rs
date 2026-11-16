@@ -94,6 +94,21 @@ pub enum Command {
         memo: String,
         valid_until: u64,
     },
+    CreateFixedRequest {
+        command_id: String,
+        payer_rule: FixedPayerRule,
+        asset_hex: String,
+        #[serde(with = "atomic_note")]
+        amount: u64,
+        memo: String,
+        valid_until: u64,
+    },
+    InspectFixedRequest {
+        request_id: String,
+    },
+    ExportFixedRequest {
+        command_id: String,
+    },
     InspectRequest {
         request_id: String,
     },
@@ -148,6 +163,8 @@ impl Command {
             | Self::FeeEvidence { command_id }
             | Self::Continue { command_id }
             | Self::CreateRequest { command_id, .. }
+            | Self::CreateFixedRequest { command_id, .. }
+            | Self::ExportFixedRequest { command_id }
             | Self::Query { command_id } => Some(command_id),
             _ => None,
         }
@@ -264,9 +281,26 @@ impl Command {
                     && memo.len() <= 256
                     && *valid_until > 0
             }
-            Self::InspectRequest { request_id } | Self::DismissRequest { request_id } => {
-                hex_id(request_id, 64)
+            Self::CreateFixedRequest {
+                command_id,
+                payer_rule,
+                asset_hex,
+                amount,
+                memo,
+                valid_until,
+            } => {
+                hex_id(command_id, 32)
+                    && payer_rule.valid()
+                    && hex_id(asset_hex, 64)
+                    && *amount > 0
+                    && memo_valid(memo)
+                    && memo.len() <= 256
+                    && *valid_until > 0
             }
+            Self::ExportFixedRequest { command_id } => hex_id(command_id, 32),
+            Self::InspectFixedRequest { request_id }
+            | Self::InspectRequest { request_id }
+            | Self::DismissRequest { request_id } => hex_id(request_id, 64),
             Self::Discover { limit } => *limit > 0 && *limit <= MAX_ACTIVITY,
         }
     }
@@ -1058,6 +1092,150 @@ pub struct RequestView {
     pub sender_identity: SenderIdentity,
 }
 
+/// An explicit request constraint, never a nullable old payer root.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FixedPayerRule {
+    AnyPayer,
+    RestrictedPayer { root_hex: String },
+}
+impl<'de> Deserialize<'de> for FixedPayerRule {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Serde's internally tagged unit variant can ignore extra fields. An
+        // empty struct variant owns the same wire object and refuses extras.
+        #[derive(Deserialize)]
+        #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+        enum Wire {
+            AnyPayer {},
+            RestrictedPayer { root_hex: String },
+        }
+        Ok(match Wire::deserialize(deserializer)? {
+            Wire::AnyPayer {} => Self::AnyPayer,
+            Wire::RestrictedPayer { root_hex } => Self::RestrictedPayer { root_hex },
+        })
+    }
+}
+impl FixedPayerRule {
+    pub fn valid(&self) -> bool {
+        self.to_native().is_some()
+    }
+    pub fn to_native(&self) -> Option<cec_crypto::pndr_contacts::PayerRule> {
+        use cec_crypto::pndr_contacts::{ContactPublicKey, PayerRule};
+        Some(match self {
+            Self::AnyPayer => PayerRule::AnyPayer,
+            Self::RestrictedPayer { root_hex } => {
+                if !hex_id(root_hex, 64) {
+                    return None;
+                }
+                let root = hex::decode(root_hex).ok()?.try_into().ok()?;
+                PayerRule::RestrictedPayer(ContactPublicKey::parse(root).ok()?)
+            }
+        })
+    }
+    pub(crate) fn from_native(rule: &cec_crypto::pndr_contacts::PayerRule) -> Self {
+        match rule {
+            cec_crypto::pndr_contacts::PayerRule::AnyPayer => Self::AnyPayer,
+            cec_crypto::pndr_contacts::PayerRule::RestrictedPayer(root) => Self::RestrictedPayer {
+                root_hex: hex::encode(root.contact_exchange_bytes()),
+            },
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FixedRequestState {
+    Pending,
+    /// Dispatch is durable but no checked signed result is retained. Never re-sign.
+    SigningUnknown,
+    Retained,
+}
+/// Public signed terms. This does not identify a sender or assert fulfillment.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FixedRequestView {
+    pub creation_command_id: String,
+    pub request_id: String,
+    pub network_hex: String,
+    pub config_hex: String,
+    pub profile_hex: String,
+    pub genesis_hex: String,
+    pub issuer_root_hex: String,
+    pub payer_rule: FixedPayerRule,
+    pub receiving_bundle_id_hex: String,
+    pub receiving_bundle_generation: u64,
+    pub receiving_policy_commitment_hex: String,
+    pub destination_hex: String,
+    pub asset_hex: String,
+    #[serde(with = "atomic_note")]
+    pub amount: u64,
+    pub memo: String,
+    pub issued_at: u64,
+    pub valid_until: u64,
+    pub state: FixedRequestState,
+}
+impl FixedRequestView {
+    pub(crate) fn from_body(
+        body: &cec_crypto::pndr_contacts::FixedRequestBody,
+        command: String,
+        state: FixedRequestState,
+    ) -> Self {
+        Self {
+            creation_command_id: command,
+            request_id: hex::encode(body.request_id),
+            network_hex: hex::encode(body.context.network),
+            config_hex: hex::encode(body.context.config),
+            profile_hex: hex::encode(body.context.profile),
+            genesis_hex: hex::encode(body.context.genesis),
+            issuer_root_hex: hex::encode(body.requester.contact_exchange_bytes()),
+            payer_rule: FixedPayerRule::from_native(&body.payer_rule),
+            receiving_bundle_id_hex: hex::encode(body.receiving_bundle_id),
+            receiving_bundle_generation: body.receiving_bundle_generation,
+            receiving_policy_commitment_hex: hex::encode(body.receiving_policy_commitment),
+            destination_hex: hex::encode(body.destination),
+            asset_hex: hex::encode(body.asset),
+            amount: body.amount,
+            memo: String::from_utf8_lossy(&body.memo).into_owned(),
+            issued_at: body.issued_at,
+            valid_until: body.expires_at,
+            state,
+        }
+    }
+    fn body(&self) -> Option<cec_crypto::pndr_contacts::FixedRequestBody> {
+        use cec_crypto::pndr_contacts::{ContactPublicKey, FixedRequestBody, RequestContext};
+        let id = |s: &str| -> Option<[u8; 32]> {
+            if !hex_id(s, 64) {
+                return None;
+            }
+            hex::decode(s).ok()?.try_into().ok()
+        };
+        Some(FixedRequestBody {
+            context: RequestContext {
+                network: id(&self.network_hex)?,
+                config: id(&self.config_hex)?,
+                profile: id(&self.profile_hex)?,
+                genesis: id(&self.genesis_hex)?,
+            },
+            requester: ContactPublicKey::parse(id(&self.issuer_root_hex)?).ok()?,
+            payer_rule: self.payer_rule.to_native()?,
+            receiving_bundle_id: id(&self.receiving_bundle_id_hex)?,
+            receiving_bundle_generation: self.receiving_bundle_generation,
+            receiving_policy_commitment: id(&self.receiving_policy_commitment_hex)?,
+            destination: id(&self.destination_hex)?,
+            asset: id(&self.asset_hex)?,
+            amount: self.amount,
+            memo: self.memo.as_bytes().to_vec(),
+            request_id: id(&self.request_id)?,
+            issued_at: self.issued_at,
+            expires_at: self.valid_until,
+        })
+    }
+    pub fn valid(&self) -> bool {
+        hex_id(&self.creation_command_id, 32)
+            && memo_valid(&self.memo)
+            && self.body().is_some_and(|body| body.encode().is_ok())
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Response {
@@ -1104,6 +1282,14 @@ pub enum Response {
     },
     Request {
         request: RequestView,
+    },
+    FixedRequest {
+        request: FixedRequestView,
+    },
+    /// Explicitly shared public signed terms and memo; no delivery promise.
+    FixedRequestExport {
+        request: FixedRequestView,
+        signed_request_b64: String,
     },
     Discovery {
         new_requests: u16,
@@ -1268,6 +1454,32 @@ impl Response {
                 (Self::Activity { items, .. }, Command::Activity { limit, .. }) => {
                     items.len() <= usize::from(*limit)
                 }
+                (Self::FixedRequest { request }, Command::InspectFixedRequest { request_id }) => {
+                    &request.request_id == request_id
+                }
+                (
+                    Self::FixedRequest { request },
+                    Command::CreateFixedRequest {
+                        command_id,
+                        payer_rule,
+                        asset_hex,
+                        amount,
+                        memo,
+                        valid_until,
+                    },
+                ) => {
+                    request.creation_command_id == *command_id
+                        && request.payer_rule == *payer_rule
+                        && request.asset_hex == *asset_hex
+                        && request.amount == *amount
+                        && request.memo == *memo
+                        && request.valid_until == *valid_until
+                }
+                (Self::FixedRequest { request }, Command::Query { command_id })
+                | (
+                    Self::FixedRequestExport { request, .. },
+                    Command::ExportFixedRequest { command_id },
+                ) => request.creation_command_id == *command_id,
                 (Self::Request { request }, Command::InspectRequest { request_id }) => {
                     &request.request_id == request_id
                 }
@@ -1343,6 +1555,31 @@ impl Response {
                     && next_after
                         .as_ref()
                         .is_none_or(|id| activity_cursor(id).is_some())
+            }
+            Self::FixedRequest { request } => request.valid(),
+            Self::FixedRequestExport {
+                request,
+                signed_request_b64,
+            } => {
+                use cec_crypto::pndr_contacts::{FIXED_REQUEST_LEN, SignedFixedRequest};
+                request.valid()
+                    && request.state == FixedRequestState::Retained
+                    && cec_api::decode(signed_request_b64, FIXED_REQUEST_LEN)
+                        .ok()
+                        .filter(|raw| cec_api::encode(raw) == *signed_request_b64)
+                        .and_then(|raw| SignedFixedRequest::parse(&raw).ok())
+                        .is_some_and(|signed| {
+                            signed
+                                .body()
+                                .requester
+                                .verify_fixed_request(&signed)
+                                .is_ok()
+                                && FixedRequestView::from_body(
+                                    signed.body(),
+                                    request.creation_command_id.clone(),
+                                    FixedRequestState::Retained,
+                                ) == *request
+                        })
             }
             Self::Request { request: r } => {
                 hex_id(&r.request_id, 64)
@@ -1831,6 +2068,21 @@ enum CommandWire {
         memo: String,
         valid_until: u64,
     },
+    CreateFixedRequest {
+        command_id: String,
+        payer_rule: FixedPayerRule,
+        asset_hex: String,
+        #[serde(with = "atomic_note")]
+        amount: u64,
+        memo: String,
+        valid_until: u64,
+    },
+    InspectFixedRequest {
+        request_id: String,
+    },
+    ExportFixedRequest {
+        command_id: String,
+    },
     InspectRequest {
         request_id: String,
     },
@@ -1945,6 +2197,27 @@ impl<'de> Deserialize<'de> for Command {
                 memo,
                 valid_until,
             },
+            CommandWire::CreateFixedRequest {
+                command_id,
+                payer_rule,
+                asset_hex,
+                amount,
+                memo,
+                valid_until,
+            } => Self::CreateFixedRequest {
+                command_id,
+                payer_rule,
+                asset_hex,
+                amount,
+                memo,
+                valid_until,
+            },
+            CommandWire::InspectFixedRequest { request_id } => {
+                Self::InspectFixedRequest { request_id }
+            }
+            CommandWire::ExportFixedRequest { command_id } => {
+                Self::ExportFixedRequest { command_id }
+            }
             CommandWire::InspectRequest { request_id } => Self::InspectRequest { request_id },
             CommandWire::DismissRequest { request_id } => Self::DismissRequest { request_id },
             CommandWire::Discover { limit } => Self::Discover { limit },
@@ -2213,5 +2486,157 @@ mod supply_tests {
         }
         approval.delivery.fee = 0;
         assert!(!approval.valid());
+    }
+}
+
+#[cfg(test)]
+mod s08_fixed_request_tests {
+    use super::*;
+    use cec_crypto::pndr_contacts::{ContactIssuer, FixedRequestBody, PayerRule, RequestContext};
+
+    pub(super) fn signed_export() -> (Command, Response) {
+        let issuer = ContactIssuer::generate().unwrap();
+        let body = FixedRequestBody {
+            context: RequestContext {
+                network: [1; 32],
+                config: [2; 32],
+                profile: [3; 32],
+                genesis: [4; 32],
+            },
+            requester: issuer.public_key(),
+            payer_rule: PayerRule::AnyPayer,
+            receiving_bundle_id: [5; 32],
+            receiving_bundle_generation: 1,
+            receiving_policy_commitment: [6; 32],
+            destination: crate::nam_owner_from_seed(&[7; 32]).unwrap(),
+            asset: [8; 32],
+            amount: 42,
+            memo: "shared terms".as_bytes().to_vec(),
+            request_id: [9; 32],
+            issued_at: 100,
+            expires_at: 200,
+        };
+        let signed = issuer.sign_fixed_request(body.clone()).unwrap();
+        let command_id = hex::encode([10; 16]);
+        (
+            Command::ExportFixedRequest {
+                command_id: command_id.clone(),
+            },
+            Response::FixedRequestExport {
+                request: FixedRequestView::from_body(
+                    &body,
+                    command_id,
+                    FixedRequestState::Retained,
+                ),
+                signed_request_b64: cec_api::encode(&signed.encode().unwrap()),
+            },
+        )
+    }
+
+    #[test]
+    fn s08_explicit_payer_dto_and_export_exact_signed_terms() {
+        let command = Command::CreateFixedRequest {
+            command_id: hex::encode([10; 16]),
+            payer_rule: FixedPayerRule::AnyPayer,
+            asset_hex: hex::encode([8; 32]),
+            amount: 42,
+            memo: "shared terms".into(),
+            valid_until: 200,
+        };
+        let encoded = serde_json::to_value(&command).unwrap();
+        let decoded: Command =
+            serde_json::from_slice(&serde_json::to_vec(&encoded).unwrap()).unwrap();
+        assert!(decoded == command && decoded.valid());
+        for (case, bad) in [
+            ("null payer rule", serde_json::Value::Null),
+            ("unknown payer mode", serde_json::json!({"mode":"unknown"})),
+            (
+                "AnyPayer extra root",
+                serde_json::json!({"mode":"any_payer","root_hex":hex::encode([0;32])}),
+            ),
+            (
+                "restricted zero root",
+                serde_json::json!({"mode":"restricted_payer","root_hex":hex::encode([0;32])}),
+            ),
+        ] {
+            let mut changed = encoded.clone();
+            changed["payer_rule"] = bad;
+            assert!(
+                serde_json::from_slice::<Command>(&serde_json::to_vec(&changed).unwrap())
+                    .map(|c| !c.valid())
+                    .unwrap_or(true),
+                "accepted invalid payer rule: {case}"
+            );
+        }
+        for (case, raw) in [
+            (
+                "duplicate mode",
+                r#"{"mode":"any_payer","mode":"any_payer"}"#,
+            ),
+            (
+                "unknown AnyPayer field",
+                r#"{"mode":"any_payer","public":true}"#,
+            ),
+            ("missing restricted root", r#"{"mode":"restricted_payer"}"#),
+        ] {
+            assert!(
+                serde_json::from_str::<FixedPayerRule>(raw).is_err(),
+                "accepted {case}"
+            );
+        }
+        let (export_command, export) = signed_export();
+        assert!(export.valid_for(&export_command));
+        let Response::FixedRequestExport {
+            request,
+            signed_request_b64,
+        } = export
+        else {
+            unreachable!()
+        };
+        let view = Response::FixedRequest {
+            request: request.clone(),
+        };
+        assert!(view.valid_for(&command));
+        assert!(!view.valid_for(&export_command));
+        for field in [
+            "network_hex",
+            "config_hex",
+            "profile_hex",
+            "genesis_hex",
+            "issuer_root_hex",
+            "receiving_bundle_id_hex",
+            "receiving_policy_commitment_hex",
+            "destination_hex",
+            "asset_hex",
+            "request_id",
+        ] {
+            let mut changed = serde_json::to_value(&request).unwrap();
+            changed[field] = serde_json::json!(hex::encode([11; 32]));
+            let changed = Response::FixedRequestExport {
+                request: serde_json::from_value(changed).unwrap(),
+                signed_request_b64: signed_request_b64.clone(),
+            };
+            assert!(!changed.valid());
+        }
+        let mut changed = request.clone();
+        changed.payer_rule = FixedPayerRule::RestrictedPayer {
+            root_hex: request.issuer_root_hex.clone(),
+        };
+        assert!(
+            !Response::FixedRequestExport {
+                request: changed,
+                signed_request_b64: signed_request_b64.clone()
+            }
+            .valid()
+        );
+        let mut changed = request.clone();
+        changed.state = FixedRequestState::Pending;
+        assert!(
+            !Response::FixedRequestExport {
+                request: changed,
+                signed_request_b64
+            }
+            .valid()
+        );
     }
 }

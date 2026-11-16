@@ -2091,6 +2091,20 @@ impl PndrOwnerServices {
         }
     }
 
+    /// Exact native enrollment source only. Other custody layouts do not fall
+    /// back to a raw public file when the protected original is unavailable.
+    pub(crate) fn native_receiving_bundle(&self) -> Result<Zeroizing<Vec<u8>>> {
+        let path = self.config.owner_root.join("receive-bundle");
+        let protected = self
+            .protected
+            .as_ref()
+            .ok_or(WalletError::RecoveryGuarded)?;
+        if !protected.encrypted_paths.contains(&path) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.read_record(&path, cec_crypto::pndr_contacts::BUNDLE_BODY_LEN + 64)
+    }
+
     pub(crate) fn read_record(&self, path: &Path, maximum: usize) -> Result<Zeroizing<Vec<u8>>> {
         let raw = read_service_record(self.protected.as_ref(), path, maximum)?;
         if path == self.config.writer_context
