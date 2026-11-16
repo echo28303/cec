@@ -658,9 +658,6 @@ func b10A1H22Namespaces(root string) error {
 			return errors.New("A1_H22_OWNING_NAMESPACE")
 		}
 	}
-	if _, err := b05F1Read(filepath.Join(root, "custody/target-output.opening")); err != nil {
-		return err
-	}
 	if _, err := b05F1Read(filepath.Join(root, "requests/target.receipt")); err != nil {
 		return err
 	}
@@ -788,10 +785,26 @@ func TestB10A1H22SupplementPure(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, n := range []string{"engine-genesis.json", "native-roster.json", "requests/target.receipt", "custody/target-output.opening"} {
+	for _, n := range []string{"engine-genesis.json", "native-roster.json", "requests/target.receipt"} {
 		if err := os.WriteFile(filepath.Join(root, n), []byte("retained"), 0600); err != nil {
 			t.Fatal(err)
 		}
+	}
+	custodyNames := []string{"finalizer.seed", "issuer.seed", "target-owner.seed", "bond.secret", "unused-successor.seed", "owner.seed", "network.id"}
+	for i := 0; i < 4; i++ {
+		custodyNames = append(custodyNames, fmt.Sprintf("native-%d.seed", i), fmt.Sprintf("operator-%d.seed", i))
+	}
+	for _, name := range custodyNames {
+		if err := os.WriteFile(filepath.Join(root, "custody", name), bytes.Repeat([]byte{1}, 32), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, err := os.ReadDir(filepath.Join(root, "custody"))
+	if err != nil || len(rows) != 15 {
+		t.Fatal("actual A1 native15-file custody shape", err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, "custody/target-output.opening")); !os.IsNotExist(err) {
+		t.Fatal("test invented plaintext opening")
 	}
 	if err := b10A1H22Namespaces(root); err != nil {
 		t.Fatal(err)

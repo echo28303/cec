@@ -654,6 +654,9 @@ func b10OriginalInitSelectedMode(f *s03Fixture, component string, raw []byte, se
 		if err := b10A1H22Namespaces(component); err != nil {
 			return err
 		}
+		// A1 keeps the sole claimant opening in its authenticated encrypted
+		// intent. It has never exported an opening into native signer custody.
+		delete(expected, "target-output.opening")
 	}
 	if a1 {
 		if err := b10A1PreFinancialNamespaces(component); err != nil {

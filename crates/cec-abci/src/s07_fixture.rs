@@ -679,14 +679,9 @@ impl Driver {
             assert_eq!(m.uid(), unsafe { libc::geteuid() });
             assert_eq!(path.canonicalize().unwrap(), path);
         }
-        let opening = fs::symlink_metadata(parent.join("custody/target-output.opening")).unwrap();
-        assert!(
-            opening.is_file()
-                && !opening.file_type().is_symlink()
-                && opening.mode() & 0o777 == 0o600
-                && opening.nlink() == 1
-        );
-        assert_eq!(opening.uid(), unsafe { libc::geteuid() });
+        // The original claimant opening belongs to its authenticated encrypted
+        // Caller store, opened by the owning H22 caller before this constructor.
+        // Native custody contains no exported plaintext output opening.
         assert_eq!(
             p["target_receipt_sha256"],
             digest(&read(

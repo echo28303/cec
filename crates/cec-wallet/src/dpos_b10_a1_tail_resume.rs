@@ -152,6 +152,19 @@ pub(super) async fn run() {
         let status = writer.financial_handover_status().unwrap();
         assert!(status.ready && status.lifetime_known_originals == 1);
     }
+    // The A1 fixture retained the original opening in this protected intent,
+    // never in a separate plaintext native-custody file. Its normal owning
+    // opener authenticates the saved wallet before the producer can restore.
+    let mut target_owner = caller::Caller::open(
+        &root.join("claimant"),
+        &genesis,
+        workers(&root),
+        1_800_000_000,
+    );
+    let retained_target = target_owner.lookup_transfer([6; 16]);
+    assert!(retained_target.bytes == target_bytes);
+    assert_eq!(retained_target.tx, target);
+    assert_eq!(retained_target.openings().len(), 1);
     work_budget();
     let remaining = lifetime_work_deadline()
         .saturating_duration_since(Instant::now())
@@ -177,7 +190,8 @@ pub(super) async fn run() {
             writers,
         },
     };
-    let mut caller = caller::Caller::open(&root.join("owner"), &genesis, workers(&root), 1_800_000_000);
+    let mut caller =
+        caller::Caller::open(&root.join("owner"), &genesis, workers(&root), 1_800_000_000);
     assert!(
         caller.wallet.store.dpos_plans().unwrap().is_empty(),
         "H22 first commission preparation must still be unstarted"
