@@ -1,6 +1,6 @@
 # CEC engineering instructions
 
-Updated 2026-11-08. Applies to CEC development, including DPoS, PNDR, NAM, wallets, swaps, and supporting tools.
+Updated 2026-11-16. Applies to CEC development, including DPoS, PNDR, NAM, wallets, swaps, and supporting tools.
 
 ## 1. Default: pre-testnet development
 
@@ -143,6 +143,27 @@ Complete authorized work autonomously. Honor current slice boundaries, stop cond
 | Optional worktrees | `/media/echo/WD4TB1/privacy_coin/cec_subagents/` |
 
 Resolve paths explicitly from worktrees. Routine in-scope local edits, dependency setup, available sudo, Git commits, and CEC-owned development services are authorized within existing permissions. Preserve unrelated work, configured tools, approval settings, model choices, and notifications. Never request or store sudo passwords. Keep development networks isolated and test APIs on loopback.
+
+### GitHub SSH transport: port 443
+
+For GitHub.com SSH Git operations in CEC checkouts, worktrees, Codex sessions, helpers, and subagents, **connect to `ssh.github.com` on TCP port `443` from the first attempt**. Use this for `clone`, `fetch`, `pull`, `push`, `ls-remote`, and remote publication verification. **Do not try `github.com:22` first or fall back to port 22**; diagnose an actual port-443, authentication, or host-key failure instead. This is a transport default, not new permission to publish. Do not alter non-GitHub SSH endpoints or working HTTPS remotes merely to enforce it.
+
+Prefer preserving existing identities and other settings while configuring the session user's `~/.ssh/config` (GitHub.com's documented SSH-over-443 mapping):
+
+```sshconfig
+Host github.com
+    HostName ssh.github.com
+    Port 443
+    User git
+```
+
+Where persistent SSH configuration is not available, use an explicit per-command override, including for readbacks (substitute the intended Git operation for `ls-remote`):
+
+```sh
+GIT_SSH_COMMAND='ssh -p 443 -o HostName=ssh.github.com -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=12 -o ServerAliveInterval=5 -o ServerAliveCountMax=2' git ls-remote origin HEAD
+```
+
+If the existing, **verified** `github.com` entry in `known_hosts` is to be reused, `-o HostKeyAlias=github.com` may be added as in proven prior sessions. Otherwise, verify the `[ssh.github.com]:443` host fingerprint against GitHub's published fingerprints and enroll it securely before unattended Git commands. **Never disable host-key checking or automatically trust an unverified key.** Check effective SSH configuration (for example, `ssh -G github.com`) before diagnosing a suspected port mismatch. Reference: [GitHub's SSH-over-443 instructions](https://docs.github.com/en/authentication/troubleshooting-ssh/using-ssh-over-the-https-port).
 
 Commit completed scoped changes in each affected repository unless instructed otherwise; keep source and support commits separate. Verify the intended remote before network Git operations. Pushes, PRs, merges, releases, deployment, paid resources, and real-fund actions require task authorization; do not ask again when it is already present. Keep experimental admission and public activation disabled unless separately authorized.
 
