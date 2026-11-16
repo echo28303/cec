@@ -1620,6 +1620,16 @@ fn check_partial_seal_frames(frames: &[(Purpose, Option<Vec<u8>>)], roles: &[u8]
 }
 impl ProtectionJob {
     pub(crate) fn run(self) -> Result<ProtectionResult> {
+        #[cfg(test)]
+        let started = Instant::now();
+        #[cfg(test)]
+        let kind = match &self {
+            Self::Upload { .. } => "UPLOAD",
+            Self::Refresh { .. } => "REFRESH",
+            Self::BlockedRemote { .. } => "BLOCKED_TEST",
+        };
+        #[cfg(test)]
+        eprintln!("PNDR_PROTECTION_JOB kind={kind} event=START");
         let (snapshot, mut protected) = match self {
             Self::Upload {
                 snapshot,
@@ -1669,6 +1679,11 @@ impl ProtectionJob {
         if let Some(binding) = &protected.original_sender {
             guarded(checked.attach_original_nam_sender(binding.clone()))?;
         }
+        #[cfg(test)]
+        eprintln!(
+            "PNDR_PROTECTION_JOB kind={kind} event=END status=PASS elapsed_ms={}",
+            started.elapsed().as_millis()
+        );
         Ok(ProtectionResult {
             snapshot,
             protected,
@@ -8635,6 +8650,10 @@ fn prepare_protection_material(
     if pair.original != ctx.original.0 {
         return Err(WalletError::RecoveryGuarded);
     }
+    #[cfg(test)]
+    let stage_started = Instant::now();
+    #[cfg(test)]
+    eprintln!("PNDR_PROTECTION_TIMING stage=INVENTORY_FETCH_DECODE event=START");
     let endpoint = ctx.endpoint.to_path_buf();
     let copies = Zeroizing::new(guarded(
         protection::coordinator_request_with_receiver_evidence(
@@ -8674,6 +8693,17 @@ fn prepare_protection_material(
         .take_while(|(kind, _)| *kind == 1)
         .map(|(_, bytes)| bytes.clone())
         .collect::<Vec<_>>();
+    #[cfg(test)]
+    eprintln!(
+        "PNDR_PROTECTION_TIMING stage=INVENTORY_FETCH_DECODE event=END status=PASS elapsed_ms={} members={} response_bytes={}",
+        stage_started.elapsed().as_millis(),
+        inventory.len(),
+        copies.len()
+    );
+    #[cfg(test)]
+    let stage_started = Instant::now();
+    #[cfg(test)]
+    eprintln!("PNDR_PROTECTION_TIMING stage=ARCHIVE_AUDIT event=START");
     let archive = ctx.archive.audit_existing_sender_archive_for_codec(
         &mut wallet.store,
         ctx.original,
@@ -8685,6 +8715,17 @@ fn prepare_protection_material(
         pair.capacity,
         ctx.archive_codec,
     )?;
+    #[cfg(test)]
+    eprintln!(
+        "PNDR_PROTECTION_TIMING stage=ARCHIVE_AUDIT event=END status=PASS elapsed_ms={} parts={} capsule_bytes={}",
+        stage_started.elapsed().as_millis(),
+        parts.len(),
+        inventory[latest].1.len()
+    );
+    #[cfg(test)]
+    let stage_started = Instant::now();
+    #[cfg(test)]
+    eprintln!("PNDR_PROTECTION_TIMING stage=MATERIAL_ENCODE event=START");
     #[cfg(test)]
     eprintln!("PNDR_PROTECTION_PREPARE frames-and-keys");
     let outbox = wallet
@@ -8984,6 +9025,14 @@ fn prepare_protection_material(
         });
     }
     snapshot.check(ProtectionSnapshot::capture(wallet, command)?)?;
+    #[cfg(test)]
+    eprintln!(
+        "PNDR_PROTECTION_TIMING stage=MATERIAL_ENCODE event=END status=PASS elapsed_ms={} outputs={} dependencies={} uploads={}",
+        stage_started.elapsed().as_millis(),
+        frames.len(),
+        obligation.nodes.len(),
+        uploads.len()
+    );
     Ok(PreparedProtectionMaterial {
         snapshot,
         archive,

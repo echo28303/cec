@@ -939,7 +939,16 @@ def native_proxy_listener(descriptor: int, expected_address: str) -> dict:
         raise LabError("NATIVE_PROXY_LISTENER_UNAVAILABLE") from None
 
 
-def request(address: str, body: dict, *, token: str | None = None, timeout: int = 5) -> dict:
+def api_envelope_selection(body, return_envelope):
+    # This observer hook grants no new request or checkpoint-decoding path.
+    require(type(return_envelope) is bool
+            and (not return_envelope or body.get("operation") == "get_payment_status"),
+            "API_ENVELOPE_READ_ONLY")
+
+
+def request(address: str, body: dict, *, token: str | None = None, timeout: int = 5,
+            return_envelope: bool = False) -> dict:
+    api_envelope_selection(body, return_envelope)
     host, port = address.rsplit(":", 1)
     require(host == "127.0.0.1" and 0 < int(port) < 65536, "LOOPBACK_ONLY")
     headers = {"Content-Type": "application/json"}
@@ -950,12 +959,15 @@ def request(address: str, body: dict, *, token: str | None = None, timeout: int 
         payload = response.read(MAX_RESPONSE + 1)
         if checkpoints.is_checkpoint(body):
             return checkpoints.data(payload, body, response.headers)
-    return api_payload(payload)
+    return api_payload(payload, return_envelope=return_envelope)
 
 
-def api_payload(payload: bytes) -> dict:
+def api_payload(payload: bytes, *, return_envelope: bool = False) -> dict:
     require(len(payload) <= MAX_RESPONSE, "API_RESPONSE_LIMIT")
     value = json.loads(payload, object_pairs_hook=pairs)
+    require(type(value) is dict, "API_REJECTED")
+    if return_envelope:
+        return value
     require(type(value) is dict and value.get("ok") is True and value.get("code") is None
             and isinstance(value.get("data"), dict), "API_REJECTED")
     return value["data"]
@@ -989,13 +1001,15 @@ def checked_private_api_socket(path: Path) -> tuple[int, int]:
     return metadata.st_dev, metadata.st_ino
 
 
-def request_unix(path: Path, body: dict, *, token: str | None = None, timeout: int = 5) -> dict:
+def request_unix(path: Path, body: dict, *, token: str | None = None, timeout: int = 5,
+                 return_envelope: bool = False) -> dict:
     """Controller/observer public API only. Never a wallet transport fallback.
 
     HTTP parsing uses the standard library, response decoding shares the direct
     client's bounds, and every socket operation shares one finite deadline.
     No resolver, proxy environment, redirects or AF_INET socket is involved.
     """
+    api_envelope_selection(body, return_envelope)
     require(type(timeout) in (int, float) and 0 < timeout <= 120, "PRIVATE_API_TIMEOUT")
     identity = checked_private_api_socket(path)
     deadline = time.monotonic() + timeout
@@ -1043,7 +1057,7 @@ def request_unix(path: Path, body: dict, *, token: str | None = None, timeout: i
         raw = response.read(MAX_RESPONSE + 1)
         if checkpoints.is_checkpoint(body):
             return checkpoints.data(raw, body, response.headers)
-        return api_payload(raw)
+        return api_payload(raw, return_envelope=return_envelope)
     except http.client.HTTPException:
         raise LabError("PRIVATE_API_HTTP_MALFORMED") from None
     finally:
@@ -2853,14 +2867,19 @@ class Run:
         require("network_id_hex" in self.manifest, "NETWORK_IDENTITY_REQUIRED")
         return generated_network_identity(self.path, self.manifest)
 
-    def public_request(self, address: str, body: dict, *, timeout: int = 5) -> dict:
+    def public_request(self, address: str, body: dict, *, timeout: int = 5,
+                       return_envelope: bool = False) -> dict:
+        """Optionally retain the exact payment-status envelope for observation."""
+        api_envelope_selection(body, return_envelope)
         context = getattr(self, "_context", None)
         if context is None:
-            return self._local_public_request(address, body, timeout=timeout)
+            return self._local_public_request(address, body, timeout=timeout, return_envelope=return_envelope)
+        if return_envelope:
+            return context.call("request", self, address, body, timeout=timeout, return_envelope=True)
         return context.call("request", self, address, body, timeout=timeout)
 
     def _local_public_request(self, address: str, body: dict, *, token: str | None = None,
-                              timeout: int = 5) -> dict:
+                              timeout: int = 5, return_envelope: bool = False) -> dict:
         # Select from exact immutable operator input, never an untrusted response
         # or an ambient proxy. Unix failure cannot reach the legacy TCP branch.
         operators = [item for item in self.manifest["validators"] if item.get("api_address") == address]
@@ -2878,9 +2897,9 @@ class Run:
             if root is not None:
                 endpoint = private_api_endpoint(Path(root), operator["operator_id"])
                 require(config.get("private_api_unix") == str(endpoint), "PRIVATE_API_CONFIG_BINDING")
-                return request_unix(endpoint, body, token=token, timeout=timeout)
+                return request_unix(endpoint, body, token=token, timeout=timeout, return_envelope=return_envelope)
             require("private_api_unix" not in config, "PRIVATE_API_SELECTION_REQUIRED")
-        return request(address, body, token=token, timeout=timeout)
+        return request(address, body, token=token, timeout=timeout, return_envelope=return_envelope)
 
     def binary(self, name: str) -> str:
         selected = getattr(self, "_s08_operational_selection", None)

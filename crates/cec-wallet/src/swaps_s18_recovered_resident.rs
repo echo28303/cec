@@ -217,6 +217,25 @@ fn paused_original(run: &Run) -> Check<Option<PausedOriginal>> {
     }))
 }
 impl PausedOriginal {
+    fn query_observed(&self, value: &Value) -> Check<bool> {
+        let response: RuntimeResponse = ck(
+            serde_json::from_value(value["response"].clone()),
+            "S18_PAUSED_QUERY_RESPONSE",
+        )?;
+        need(
+            value["local_request_id"] == self.original.local_request_id
+                && value["command_request_sha256"] == self.original.command_request_sha256
+                && response.command_id.as_deref() == Some(self.original.command_id_hex.as_str()),
+            "S18_PAUSED_OWNING_QUERY_REQUIRED",
+        )?;
+        match (response.status, response.error_code) {
+            (ResponseStatus::Observed, None) => Ok(true),
+            (ResponseStatus::Deferred, Some(crate::runtime_ipc::ResponseCode::TransportBusy)) => {
+                Ok(false)
+            }
+            _ => Err("S18_PAUSED_OWNING_QUERY_REQUIRED".into()),
+        }
+    }
     fn original(
         &self,
         client: &RuntimeClient,
@@ -302,6 +321,80 @@ fn accepted_original_paused_controls_require_query_resume_and_fresh_approval() {
     );
     let resume = request("resume", Some("native-claim"), Some(true));
     assert!(selected.request(&resume, false, false).is_err());
+    let query = |status, error_code, command_id: Option<String>| {
+        let mut response = RuntimeResponse::new(status);
+        response.error_code = error_code;
+        response.command_id = command_id;
+        json!({"local_request_id":selected.original.local_request_id,
+            "command_request_sha256":selected.original.command_request_sha256,
+            "response":response})
+    };
+    let busy = query(
+        ResponseStatus::Deferred,
+        Some(crate::runtime_ipc::ResponseCode::TransportBusy),
+        Some(selected.original.command_id_hex.clone()),
+    );
+    let queried = selected.query_observed(&busy).unwrap();
+    assert!(!queried);
+    assert!(selected.request(&resume, queried, false).is_err());
+    for status in [
+        ResponseStatus::Unknown,
+        ResponseStatus::Refused,
+        ResponseStatus::Accepted,
+    ] {
+        assert!(
+            selected
+                .query_observed(&query(
+                    status,
+                    Some(crate::runtime_ipc::ResponseCode::TransportBusy),
+                    Some(selected.original.command_id_hex.clone())
+                ))
+                .is_err()
+        );
+    }
+    for (field, value) in [
+        ("local_request_id", json!("00".repeat(16))),
+        ("command_request_sha256", json!("00".repeat(32))),
+    ] {
+        let mut foreign = busy.clone();
+        foreign[field] = value;
+        assert!(selected.query_observed(&foreign).is_err());
+    }
+    assert!(
+        selected
+            .query_observed(&query(
+                ResponseStatus::Deferred,
+                Some(crate::runtime_ipc::ResponseCode::TransportBusy),
+                Some("00".repeat(16))
+            ))
+            .is_err()
+    );
+    assert!(
+        selected
+            .query_observed(&query(
+                ResponseStatus::Deferred,
+                None,
+                Some(selected.original.command_id_hex.clone())
+            ))
+            .is_err()
+    );
+    let observed = query(
+        ResponseStatus::Observed,
+        None,
+        Some(selected.original.command_id_hex.clone()),
+    );
+    let queried = selected.query_observed(&observed).unwrap();
+    assert!(queried);
+    selected.request(&resume, queried, false).unwrap();
+    assert!(
+        selected
+            .query_observed(&query(
+                ResponseStatus::Observed,
+                Some(crate::runtime_ipc::ResponseCode::TransportBusy),
+                Some(selected.original.command_id_hex.clone())
+            ))
+            .is_err()
+    );
     selected.request(&resume, true, false).unwrap();
     assert!(selected.request(&resume, true, true).is_err());
     assert!(
@@ -648,20 +741,11 @@ pub(super) fn run(run: &Run, target: u64) -> Check {
                     )?;
                     if let Some(selected) = &paused {
                         if request.action == "query" {
-                            let response: RuntimeResponse = ck(
-                                serde_json::from_value(value["response"].clone()),
-                                "S18_PAUSED_QUERY_RESPONSE",
-                            )?;
-                            need(
-                                value["local_request_id"] == selected.original.local_request_id
-                                    && value["command_request_sha256"]
-                                        == selected.original.command_request_sha256
-                                    && response.status == ResponseStatus::Observed
-                                    && response.command_id.as_deref()
-                                        == Some(selected.original.command_id_hex.as_str()),
-                                "S18_PAUSED_OWNING_QUERY_REQUIRED",
-                            )?;
-                            queried = true;
+                            // The shared query has already saved the owning
+                            // OperatorResult. Return real matching busy DATA,
+                            // but only a fresh Observed reply opens controls.
+                            queried = false;
+                            queried = selected.query_observed(&value)?;
                         }
                     }
                     Ok(value)

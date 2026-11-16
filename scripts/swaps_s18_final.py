@@ -14,6 +14,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import time
@@ -473,6 +474,36 @@ def _confirmed_bitcoin_claim_association(journey, inputs):
     return dict(attempt_id_hex=claim['attempt_id_hex'], transaction_id_hex=claim['transaction_id_hex'], files=files)
 
 
+def _native_candidate_association(selected, inputs, original, transaction):
+    if 'native_candidate' not in selected:
+        return None
+    candidate = selected['native_candidate']
+    path, request_path = 'resident-1/results/000055.json', 'resident-1/inbox/000055.json'
+    need(type(candidate) is dict and set(candidate) == {'transaction_id_hex', 'source_result'}
+         and candidate['source_result'] == path and type(candidate['transaction_id_hex']) is str
+         and len(candidate['transaction_id_hex']) == 64
+         and all(c in '0123456789abcdef' for c in candidate['transaction_id_hex']), 'NATIVE_CANDIDATE_SELECTION')
+    row, request = inputs.read(path), inputs.read(request_path)
+    need(inputs.files[path]['sha256'] == selected['retained'][path]
+         and inputs.files[request_path]['sha256'] == selected['retained'][request_path]
+         and row['schema'] == 'cec-swaps-s18-resident-result-v1' and row['owner'] == 1 and row['sequence'] == 55
+         and row['label'] == request['label'] == 'primary-31-accepted-native-query-5'
+         and row['request_sha256'] == inputs.files[request_path]['sha256']
+         and request['schema'] == 'cec-swaps-s18-resident-request-v1' and request['sequence'] == 55
+         and request['action'] == 'query' and request['original_label'] == original['original_label']
+         and row['outcome']['ok'] is True, 'NATIVE_CANDIDATE_SOURCE_RECEIPT')
+    result = row['outcome']['result']; response = result['response']
+    need(result['local_request_id'] == original['local_request_id']
+         and result['command_request_sha256'] == original['command_request_sha256']
+         and response['schema'] == 'cec-wallet-runtime-ipc-v1' and response['status'] == 'observed'
+         and response['error_code'] is None and response['command_id'] == original['command_id_hex']
+         and response['contact_payment']['operation']['transaction_id_hex'] == candidate['transaction_id_hex'],
+         'NATIVE_CANDIDATE_SAME_ORIGINAL')
+    need(transaction == candidate['transaction_id_hex'], 'NATIVE_CANDIDATE_SETTLED_TRANSACTION')
+    return dict(transaction_id_hex=transaction, source_result=dict(path=path, sha256=inputs.files[path]['sha256']),
+                source_request=dict(path=request_path, sha256=inputs.files[request_path]['sha256']))
+
+
 def _accepted_native_claim_association(journey, inputs, transaction):
     selected = getattr(journey, 'continuation_selection', None) or {}
     if not _r3_funded_continuation(selected) or selected['stage'] != 'accepted-native-claim-uncertain-before-payout':
@@ -513,6 +544,7 @@ def _accepted_native_claim_association(journey, inputs, transaction):
              and not (response.get('swap') or {}).get('transaction_id_hex')
              and not ((response.get('contact_payment') or {}).get('operation') or {}).get('transaction_id_hex'),
              'ACCEPTED_NATIVE_ORIGINAL_NOT_SETTLEMENT')
+    candidate = _native_candidate_association(selected, inputs, original, transaction)
     prior = dict(path='cleanup-primary-26.json', sha256=selected['retained']['cleanup-primary-26.json'])
     need(selected['cleanup_reconciliation'] == dict(prior_cleanup=prior, required_mode='paused-owning-original-query'),
          'ACCEPTED_NATIVE_CLEANUP_CONTEXT')
@@ -565,7 +597,10 @@ def _accepted_native_claim_association(journey, inputs, transaction):
             need(request['original_label'] == 'native-claim' and request['approve'] is True, 'ACCEPTED_NATIVE_NORMAL_RESUME')
         return response, number
     paused, paused_number = control(audit['actual_paused_status'], 'paused-status', 'status')
-    _, query_number = control(audit['actual_same_original_query'], 'first-query', 'query', query=True)
+    _, query_number, _ = reference(audit['actual_same_original_query'])
+    need(query_number >= first + 1, 'ACCEPTED_NATIVE_INITIAL_QUERY_ORDER')
+    first_suffix = 'first-query' if query_number == first + 1 else f'first-query-busy-{query_number - first - 1}'
+    control(audit['actual_same_original_query'], first_suffix, 'query', query=True)
     _, resumed_number = control(audit['actual_normal_resume'], 'resume', 'resume')
     active_row, _, _ = reference(audit['actual_unpaused_status'])
     active_suffix = active_row['label'].removeprefix(prefix)
@@ -575,14 +610,15 @@ def _accepted_native_claim_association(journey, inputs, transaction):
          and str(int(poll)) == poll and int(poll) > 0), 'ACCEPTED_NATIVE_UNPAUSED_STATUS_LABEL')
     unpaused, active_number = control(audit['actual_unpaused_status'], active_suffix, 'status')
     need(paused['payload']['paused'] is True and unpaused['payload']['paused'] is False
-         and paused_number == first and query_number == first + 1 and resumed_number == first + 2
-         and active_number == first + 2 + (1 if legacy_status else int(poll)),
+         and paused_number == first and resumed_number == query_number + 1
+         and active_number == resumed_number + (1 if legacy_status else int(poll)),
          'ACCEPTED_NATIVE_QUERY_BEFORE_NORMAL_RESUME')
     settled_ref = audit['actual_settled_query']
     settled_row, settled_number, _ = reference(settled_ref)
     suffix = settled_row['label'].removeprefix(prefix)
-    need(settled_row['label'].startswith(prefix) and (suffix == 'first-query'
-         or suffix.startswith('query-') and suffix[6:].isdecimal() and int(suffix[6:]) > 0),
+    need(settled_row['label'].startswith(prefix) and (
+         (settled_number == query_number and suffix == first_suffix)
+         or (settled_number > active_number and re.fullmatch(r'query-[1-9][0-9]*(?:-busy-[1-9][0-9]*)?', suffix) is not None)),
          'ACCEPTED_NATIVE_SETTLED_QUERY_LABEL')
     settled, _ = control(settled_ref, suffix, 'query', query=True)
     actual_transaction = (settled.get('swap') or {}).get('transaction_id_hex') or (
@@ -594,9 +630,12 @@ def _accepted_native_claim_association(journey, inputs, transaction):
          and checkpoint['observation']['tx_id_hex'] == transaction
          and type(checkpoint['observation']['checkpoint_height']) is int and checkpoint['observation']['checkpoint_height'] > 0,
          'ACCEPTED_NATIVE_OWNING_QUERY_CHECKPOINTED_TRANSACTION')
-    return dict(command_id_hex=command, command_request_sha256=original['command_request_sha256'],
+    association = dict(command_id_hex=command, command_request_sha256=original['command_request_sha256'],
         transaction_id_hex=transaction, original_references=references, prior_cleanup=prior,
         audit=dict(path=path, sha256=inputs.files[path]['sha256']), settled_query=settled_ref)
+    if candidate is not None:
+        association['retained_candidate'] = candidate
+    return association
 
 
 def _primary_window_paths(continuation):

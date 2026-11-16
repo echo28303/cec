@@ -1424,3 +1424,18 @@ and R2 reset decoding do not qualify. A latest terminal owner error may enter
 only the already-accepted-original paused reconciliation path, after exact
 original request/approval and mode validation. Native stop, terminal children
 and encrypted retention remain required. Historical cleanup errors remain errors.
+
+Use31 continued the exact accepted original and retained a checked signed native
+candidate, but did not establish protection, dispatch or checkpoint. A later
+owning query returned UNKNOWN at the existing 180-second actor wait. The raw
+OperatorResult already survives that refusal; it must not be relabeled.
+
+Exact CommandStatus is an alias of the owning payment query. During its matching
+durable protection flight it now receives the existing Deferred/TransportBusy
+read response before refresh can queue behind that same protection job. The
+paused control gate remains closed until actual Observed/no-error. A bounded
+retry reads the same original; it creates neither another Continue nor approval.
+Once a signed candidate is known, later queries and settlement must retain its
+exact transaction. Normal startup also records the exact node status envelope
+before private owner effects, including refusals, in one private observation
+journal. Only normal positive checkpoint/history/accounting checks settle money.

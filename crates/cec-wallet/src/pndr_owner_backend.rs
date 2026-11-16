@@ -420,11 +420,12 @@ fn protection_query_deferral(
     phase: Phase,
     inflight: Option<(JobTicket, Pool)>,
 ) -> Option<RuntimeResponse> {
-    let TypedRuntimeCommand::ContactPayment {
-        operation: Command::Query { command_id },
-    } = request
-    else {
-        return None;
+    let command_id = match request {
+        TypedRuntimeCommand::CommandStatus { command_id }
+        | TypedRuntimeCommand::ContactPayment {
+            operation: Command::Query { command_id },
+        } => command_id,
+        _ => return None,
     };
     if local(command_id).ok() != Some(command)
         || !protection_inflight(phase, native_command, inflight)
@@ -1333,31 +1334,38 @@ mod protection_responsiveness_tests {
     fn protection_query_defers_only_the_matching_inflight_operation() {
         let command = [17; 16];
         let native_command = [18; 32];
-        let query = TypedRuntimeCommand::ContactPayment {
-            operation: Command::Query {
+        let queries = [
+            TypedRuntimeCommand::ContactPayment {
+                operation: Command::Query {
+                    command_id: hex::encode(command),
+                },
+            },
+            TypedRuntimeCommand::CommandStatus {
                 command_id: hex::encode(command),
             },
-        };
+        ];
         let ticket = JobTicket {
             scope: TicketScope::Durable,
             id: native_command,
             generation: 9,
         };
         for phase in [Phase::ProtectionFlight, Phase::ReleaseFlight] {
-            let response = protection_query_deferral(
-                &query,
-                command,
-                native_command,
-                phase,
-                Some((ticket, Pool::Network)),
-            )
-            .unwrap();
-            assert!(response.status == ResponseStatus::Deferred);
-            assert!(response.error_code == Some(ResponseCode::TransportBusy));
-            assert_eq!(response.command_id, Some(hex::encode(command)));
-            assert!(response.contact_payment.is_none());
-            assert!(response.payload.is_none());
-            assert!(response.received_spendability.is_none());
+            for query in &queries {
+                let response = protection_query_deferral(
+                    query,
+                    command,
+                    native_command,
+                    phase,
+                    Some((ticket, Pool::Network)),
+                )
+                .unwrap();
+                assert!(response.status == ResponseStatus::Deferred);
+                assert!(response.error_code == Some(ResponseCode::TransportBusy));
+                assert_eq!(response.command_id, Some(hex::encode(command)));
+                assert!(response.contact_payment.is_none());
+                assert!(response.payload.is_none());
+                assert!(response.received_spendability.is_none());
+            }
         }
         for (phase, inflight) in [
             (Phase::ProtectionReady, Some((ticket, Pool::Network))),
@@ -1397,10 +1405,12 @@ mod protection_responsiveness_tests {
                 )),
             ),
         ] {
-            assert!(
-                protection_query_deferral(&query, command, native_command, phase, inflight)
-                    .is_none()
-            );
+            for query in &queries {
+                assert!(
+                    protection_query_deferral(query, command, native_command, phase, inflight)
+                        .is_none()
+                );
+            }
         }
     }
 
@@ -1420,7 +1430,10 @@ mod protection_responsiveness_tests {
             TypedRuntimeCommand::Status,
             TypedRuntimeCommand::Sync,
             TypedRuntimeCommand::CommandStatus {
-                command_id: hex::encode(command),
+                command_id: hex::encode([19; 16]),
+            },
+            TypedRuntimeCommand::CommandStatus {
+                command_id: "invalid".into(),
             },
             TypedRuntimeCommand::ContactPayment {
                 operation: Command::Continue {

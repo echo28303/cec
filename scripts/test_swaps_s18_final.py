@@ -87,7 +87,8 @@ def observed_and_denied_fixture(root):
     return value, refusal, stopped
 
 
-def accepted_native_fixture(root, already_settled=False, resume_status='observed', unpaused_poll=None):
+def accepted_native_fixture(root, already_settled=False, resume_status='observed', unpaused_poll=None,
+                            initial_busy=0, settled_busy=0):
     value = dict(selected(root), sequence=27, stage='accepted-native-claim-uncertain-before-payout')
     command = digest(b'CEC-SWAPS-S18-P2\0native-claim')[:32]
     request_sha, transaction = 'a' * 64, 'b' * 64
@@ -137,15 +138,16 @@ def accepted_native_fixture(root, already_settled=False, resume_status='observed
         path = f'resident-1/results/{number:06}.json'
         return dict(path=path, sha256=write(root / path, dict(schema='cec-swaps-s18-resident-result-v1',
             owner=1, sequence=number, label=label, request_sha256=sha, outcome=dict(ok=True, result=result))))
-    first_query = control(38, 'first-query', 'query', response(same=True,
+    first_query = control(38 + initial_busy, 'first-query' if not initial_busy else f'first-query-busy-{initial_busy}', 'query', response(same=True,
         transaction_id=transaction if already_settled else None), same=True)
     audit = dict(schema='cec-swaps-s18-native-claim-reconciliation-v1', root=str(root), sequence=27,
         original_command_id=command, original_request_sha256=request_sha, prior_cleanup=prior,
         actual_current_ready=ready_ref, actual_paused_status=control(37, 'paused-status', 'status', response(paused=True)),
-        actual_same_original_query=first_query, actual_normal_resume=control(39, 'resume', 'resume', response(resume_status)),
-        actual_unpaused_status=control(40 if unpaused_poll is None else 39 + unpaused_poll,
+        actual_same_original_query=first_query, actual_normal_resume=control(39 + initial_busy, 'resume', 'resume', response(resume_status)),
+        actual_unpaused_status=control((40 if unpaused_poll is None else 39 + unpaused_poll) + initial_busy,
             'unpaused-status' if unpaused_poll is None else f'unpaused-status-{unpaused_poll}', 'status', response(paused=False)),
-        actual_settled_query=first_query if already_settled else control(42, 'query-1', 'query',
+        actual_settled_query=first_query if already_settled else control(42 + initial_busy + settled_busy,
+            'query-1' if not settled_busy else f'query-1-busy-{settled_busy}', 'query',
             response(same=True, transaction_id=transaction), same=True),
         node_checkpointed=dict(transaction_id_hex=transaction, observation=dict(status='CHECKPOINTED',
             tx_id_hex=transaction, checkpoint_height=123)))
@@ -296,6 +298,48 @@ class FinalContinuationBoundaries(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'PRIOR_CLEANUP_ERROR_PRESERVED'):
                     final._accepted_native_claim_association(journey, final.Inputs(), transaction)
 
+    def test_retained_native_candidate_is_same_original_data_and_binds_final_transaction(self):
+        command = '8a5cbf94f599df1c70838bfba9640856'
+        request_sha = 'b09fc496455cf95d4ec8683ba37912ca9f0d10d41808fcd9fb0f9145d9aa291c'
+        transaction = '8d126f27a5eb0dbfc0c50d50fd39307dd42c7db4434b55c3bf71f3133d22f111'
+        original = dict(original_label='native-claim', local_request_id=command, command_id_hex=command,
+            command_request_sha256=request_sha)
+        for changed in (None, 'settled_transaction', 'original_request', 'unknown', 'candidate_transaction', 'source_pin'):
+            with self.subTest(changed=changed), tempfile.TemporaryDirectory(prefix='s18-native-candidate-') as temporary:
+                root = Path(temporary)
+                path, request_path = 'resident-1/results/000055.json', 'resident-1/inbox/000055.json'
+                request = dict(schema='cec-swaps-s18-resident-request-v1', sequence=55,
+                    label='primary-31-accepted-native-query-5', action='query', original_label='native-claim')
+                request_pin = write(root / request_path, request)
+                response = dict(schema='cec-wallet-runtime-ipc-v1', status='observed', error_code=None, command_id=command,
+                    contact_payment=dict(operation=dict(transaction_id_hex=transaction)))
+                result = dict(local_request_id=command, command_request_sha256=request_sha, response=response)
+                if changed == 'original_request':
+                    result['command_request_sha256'] = 'f' * 64
+                if changed == 'unknown':
+                    response.update(status='unknown', error_code='QUERY_COMMAND')
+                if changed == 'candidate_transaction':
+                    response['contact_payment']['operation']['transaction_id_hex'] = 'f' * 64
+                row = dict(schema='cec-swaps-s18-resident-result-v1', owner=1, sequence=55, label=request['label'],
+                    request_sha256=request_pin, outcome=dict(ok=True, result=result))
+                value = dict(native_candidate=dict(transaction_id_hex=transaction, source_result=path),
+                    retained={path: write(root / path, row), request_path: request_pin})
+                if changed == 'source_pin':
+                    value['retained'][path] = 'f' * 64
+                with patch.multiple(final, ROOT=root, R3=root):
+                    self.assertIsNone(final._native_candidate_association({}, final.Inputs(), original, transaction))
+                    if changed:
+                        with self.assertRaisesRegex(RuntimeError, 'NATIVE_CANDIDATE_'):
+                            final._native_candidate_association(value, final.Inputs(), original,
+                                'f' * 64 if changed == 'settled_transaction' else transaction)
+                    else:
+                        inputs = final.Inputs()
+                        association = final._native_candidate_association(value, inputs, original, transaction)
+                        self.assertEqual(association['transaction_id_hex'], transaction)
+                        self.assertEqual(association['source_result']['sha256'], value['retained'][path])
+                        self.assertEqual(association['source_request']['sha256'], request_pin)
+                        self.assertEqual(len(inputs.files), 2)
+
     def test_accepted_resume_still_requires_observed_query_and_unpaused_status(self):
         cases = ((None, None, None), ('actual_normal_resume', 'status', 'unknown'),
                  ('actual_normal_resume', 'status', 'refused'), ('actual_normal_resume', 'error_code', 'RUNTIME_REFUSED'),
@@ -339,6 +383,43 @@ class FinalContinuationBoundaries(unittest.TestCase):
                     write(root / 'native-claim-reconciliation-0027.json', audit)
                     with self.assertRaisesRegex(RuntimeError, 'ACCEPTED_NATIVE_UNPAUSED_STATUS_LABEL|ACCEPTED_NATIVE_QUERY_BEFORE_NORMAL_RESUME'):
                         final._accepted_native_claim_association(journey, final.Inputs(), transaction)
+
+    def test_busy_queries_require_actual_observed_original_and_canonical_order(self):
+        for already_settled in (False, True):
+            with self.subTest(already_settled=already_settled), tempfile.TemporaryDirectory(prefix='s18-final-busy-') as temporary:
+                root = Path(temporary)
+                journey, transaction, _ = accepted_native_fixture(root, already_settled=already_settled,
+                    initial_busy=2, settled_busy=3, unpaused_poll=2)
+                with patch.multiple(final, ROOT=root, R3=root):
+                    final._accepted_native_claim_association(journey, final.Inputs(), transaction)
+        changes = (('actual_same_original_query', 'suffix', 'first-query-busy-1'),
+                   ('actual_same_original_query', 'suffix', 'first-query-busy-02'),
+                   ('actual_same_original_query', 'status', 'deferred'),
+                   ('actual_same_original_query', 'status', 'refused'),
+                   ('actual_settled_query', 'suffix', 'query-1-busy-0'),
+                   ('actual_settled_query', 'suffix', 'query-01-busy-3'),
+                   ('actual_settled_query', 'suffix', 'query-1-busy-03'),
+                   ('actual_normal_resume', 'number', 42))
+        for field, changed, value in changes:
+            with self.subTest(field=field, changed=changed, value=value), tempfile.TemporaryDirectory(prefix='s18-final-busy-refusal-') as temporary:
+                root = Path(temporary)
+                journey, transaction, audit = accepted_native_fixture(root, initial_busy=2, settled_busy=3, unpaused_poll=2)
+                ref = audit[field]
+                row = json.loads((root / ref['path']).read_bytes())
+                request = json.loads((root / f"resident-1/inbox/{row['sequence']:06}.json").read_bytes())
+                if changed == 'suffix':
+                    row['label'] = request['label'] = 'primary-27-accepted-native-' + value
+                elif changed == 'status':
+                    row['outcome']['result']['response']['status'] = value
+                else:
+                    row['sequence'] = request['sequence'] = value
+                    ref['path'] = f'resident-1/results/{value:06}.json'
+                row['request_sha256'] = write(root / f"resident-1/inbox/{row['sequence']:06}.json", request)
+                ref['sha256'] = write(root / ref['path'], row)
+                write(root / 'native-claim-reconciliation-0027.json', audit)
+                with patch.multiple(final, ROOT=root, R3=root), self.assertRaisesRegex(RuntimeError,
+                        'ACCEPTED_NATIVE_CURRENT_CONTROL|ACCEPTED_NATIVE_CURRENT_RESPONSE|ACCEPTED_NATIVE_SETTLED_QUERY_LABEL|ACCEPTED_NATIVE_QUERY_BEFORE_NORMAL_RESUME'):
+                    final._accepted_native_claim_association(journey, final.Inputs(), transaction)
 
     def test_r3_selected_scheduling_window_pins_use_and_active_cleanup_without_rewriting_original(self):
         with tempfile.TemporaryDirectory(prefix='s18-final-scheduling-') as temporary:

@@ -1450,11 +1450,84 @@ class R3FundedContinuation(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'EXACT_ACCEPTED_NATIVE_CLAIM'):self.binding()
         self.assertFalse((self.root/'live-uses/use-0031.json').exists())
 
-    def accepted_native_runner(self, settled_first=False, unknown=False, resume_status='observed', unpause_lag=0):
+    def candidate_cut(self):
+        self.accepted_native_cut();original=self.selected['native_claim']
+        name='resident-1/results/000055.json'
+        inbox='resident-1/inbox/000055.json'
+        self.write(inbox,dict(sequence=55,label='primary-31-accepted-native-query-5',action='query',original_label='native-claim'))
+        self.cut['retained_files_sha256'][inbox]=controller.sha(self.root/inbox)
+        row=dict(schema='cec-swaps-s18-resident-result-v1',owner=1,sequence=55,label='primary-31-accepted-native-query-5',
+            request_sha256=controller.sha(self.root/inbox),outcome=dict(ok=True,result=dict(local_request_id=original['local_request_id'],
+                command_request_sha256=original['command_request_sha256'],response=dict(status='observed',error_code=None,
+                    command_id=original['command_id_hex'],contact_payment=dict(operation=dict(transaction_id_hex='9'*64))))))
+        self.write(name,row);self.cut['retained_files_sha256'][name]=controller.sha(self.root/name)
+        descriptor=dict(transaction_id_hex='9'*64,source_result=name)
+        self.cut['native_candidate']=descriptor;self.selected['native_candidate']=descriptor
+        self.write('live-continuations/stopped-cut-0026.json',self.cut)
+        self.selected['stopped_cut']['sha256']=controller.sha(self.folder/'stopped-cut-0026.json')
+        self.write(str(self.path.relative_to(self.root)),self.selected)
+        return row
+
+    def test_native_candidate_binds_actual_observed_original_and_refuses_foreign_or_omitted_candidate(self):
+        row=self.candidate_cut();self.assertEqual(self.binding(),self.selected)
+        del self.selected['native_candidate']
+        self.write(str(self.path.relative_to(self.root)),self.selected)
+        with self.assertRaisesRegex(RuntimeError,'SAME_NATIVE_CANDIDATE'):self.binding()
+        self.selected['native_candidate']=self.cut['native_candidate']
+        name=self.selected['native_candidate']['source_result']
+        row['outcome']['result']['command_request_sha256']='8'*64
+        self.write(name,row);self.cut['retained_files_sha256'][name]=controller.sha(self.root/name)
+        self.write('live-continuations/stopped-cut-0026.json',self.cut)
+        self.selected['stopped_cut']['sha256']=controller.sha(self.folder/'stopped-cut-0026.json')
+        self.write(str(self.path.relative_to(self.root)),self.selected)
+        with self.assertRaisesRegex(RuntimeError,'NATIVE_CANDIDATE_ORIGINAL'):self.binding()
+
+    def test_raw_native_candidate_statuses_share_one_private_append_file_without_implying_settlement(self):
+        self.candidate_cut()
+        journey=controller.Journey.__new__(controller.Journey)
+        journey.continuation_selection=self.selected;journey.continuation_sha256='a'*64
+        responses=[dict(ok=False,code='NOT_FOUND',data=None),
+                   dict(ok=True,code=None,data=dict(status='PENDING_UNKNOWN')),
+                   dict(ok=False,code='RECOVERY_GUARDED',data=dict(detail='actual node reply')),
+                   dict(ok=True,code=None,data=dict(status='CHECKPOINTED',checkpoint_height=12))]
+        public=MagicMock(side_effect=responses)
+        journey.run=SimpleNamespace(manifest=dict(validators=[{},dict(api_address='actual-pinned-node')]),public_request=public)
+        self.assertEqual(journey.observe_native_candidate_start(),responses[0])
+        original=self.selected['native_claim']
+        response=dict(status='observed',command_id=original['command_id_hex'],
+            contact_payment=dict(operation=dict(transaction_id_hex='9'*64)))
+        self.assertIsNone(journey.settled_native_claim(response));self.assertIsNone(journey.settled_native_claim(response))
+        self.assertEqual(journey.settled_native_claim(response)['transaction_id_hex'],'9'*64)
+        file=self.root/'native-claim-node-status-0027.jsonl'
+        rows=[json.loads(raw) for raw in file.read_bytes().splitlines()]
+        self.assertEqual([row['response'] for row in rows],responses)
+        self.assertEqual(rows[0]['phase'],'startup-before-owner-open')
+        self.assertTrue(all(row['source_result']['sha256']==self.selected['retained']['resident-1/results/000055.json'] for row in rows))
+        self.assertEqual(stat.S_IMODE(file.stat().st_mode),0o600)
+        self.assertEqual(len(list(self.root.glob('native-claim-node-status-*'))),1)
+        before=file.read_bytes()
+        with self.assertRaisesRegex(RuntimeError,'NATIVE_STATUS_NO_CLOBBER'):journey.observe_native_candidate_start()
+        response['swap']=dict(transaction_id_hex='8'*64)
+        with self.assertRaisesRegex(RuntimeError,'NATIVE_CANDIDATE_CHANGED'):journey.settled_native_claim(response)
+        self.assertEqual(file.read_bytes(),before);self.assertEqual(public.call_count,4)
+        public.assert_called_with('actual-pinned-node',dict(operation='get_payment_status',tx_id_hex='9'*64),timeout=5,return_envelope=True)
+
+    def test_native_status_transport_failure_is_retained_without_success_or_new_operation(self):
+        self.candidate_cut()
+        journey=controller.Journey.__new__(controller.Journey)
+        journey.continuation_selection=self.selected;journey.continuation_sha256='a'*64
+        journey.run=SimpleNamespace(manifest=dict(validators=[{},dict(api_address='actual-pinned-node')]),
+            public_request=MagicMock(side_effect=TimeoutError('not retained in DATA')))
+        with self.assertRaises(TimeoutError):journey.observe_native_candidate_start()
+        row=json.loads((self.root/'native-claim-node-status-0027.jsonl').read_text())
+        self.assertEqual(row['api_error_class'],'TimeoutError');self.assertNotIn('response',row)
+        self.assertNotIn('not retained in DATA',json.dumps(row))
+
+    def accepted_native_runner(self, settled_first=False, unknown=False, resume_status='observed', unpause_lag=0, initial_busy=0, pending_busy=0):
         self.accepted_native_cut();selected=self.selected;command=selected['native_claim']['command_id_hex']
         for name in ('checkpoints/swap-intended.json','checkpoints/latest-swap-receipt.json','controller-parent.json'):
             self.write(name,{})
-        journey=controller.Journey.__new__(controller.Journey);events=[];paused=True;queries=0;resuming=False
+        journey=controller.Journey.__new__(controller.Journey);events=[];paused=True;queries=0;observed_queries=0;resuming=False
         journey.continuation_selection=selected;journey.continuation_sha256='a'*64;journey.history_captured=50
         journey.capture=SimpleNamespace(deadline_ns=time.monotonic_ns()+300*10**9)
         journey.ready_lock=threading.Lock();journey.plan=dict(proof_timeout_seconds=1800)
@@ -1466,7 +1539,7 @@ class R3FundedContinuation(unittest.TestCase):
             self.write('resident-1/ready-000037.json',dict(fixture='normal cold reader ready'))
         journey.open_resident=opening
         def resident(owner,label,action,**fields):
-            nonlocal paused,queries,resuming,unpause_lag
+            nonlocal paused,queries,observed_queries,resuming,unpause_lag,initial_busy,pending_busy
             events.append((action,label));number=journey.residents[1]['sequence']
             if action=='status':
                 if resuming:
@@ -1476,13 +1549,23 @@ class R3FundedContinuation(unittest.TestCase):
             elif action=='resume':resuming=True;result=dict(response=dict(status=resume_status,error_code=None))
             elif action=='continue_swap':result=dict(response=dict(status='accepted',command_id=command))
             else:
-                queries+=1;response=dict(status='unknown' if unknown else 'observed',error_code=None,command_id=command)
-                if settled_first or queries>1:response['contact_payment']=dict(operation=dict(transaction_id_hex='9'*64))
+                queries+=1
+                busy=(not resuming and initial_busy>0) or (resuming and pending_busy>0)
+                if busy:
+                    if resuming:pending_busy-=1
+                    else:initial_busy-=1
+                    response=dict(status='deferred',error_code='TRANSPORT_BUSY',command_id=command)
+                else:
+                    observed_queries+=1
+                    response=dict(status='unknown' if unknown else 'observed',error_code=None,command_id=command)
+                    if settled_first or observed_queries>1:response['contact_payment']=dict(operation=dict(transaction_id_hex='9'*64))
                 result=dict(local_request_id=command,command_request_sha256='7'*64,response=response)
             self.write(f'resident-1/results/{number:06}.json',dict(outcome=dict(result=result)))
             journey.residents[1]['sequence']+=1;return result
         journey.resident=resident
         journey.api=lambda *a,**k:dict(status='CHECKPOINTED',checkpoint_height=48)
+        journey.run=SimpleNamespace(manifest=dict(validators=[{},dict(api_address='actual-pinned-node')]),
+            public_request=lambda *a,**k:dict(ok=True,code=None,data=journey.api()))
         journey.included=lambda tx:events.append(('included',tx))
         journey.close_resident=lambda *a:events.append(('stop',a[1]))
         def until(getter,predicate,label,**fields):
@@ -1507,6 +1590,31 @@ class R3FundedContinuation(unittest.TestCase):
         self.assertIn('actual_paused_status',audit);self.assertIn('actual_unpaused_status',audit)
         self.assertNotIn('status',audit);self.assertNotIn('authenticated_eof',audit)
         self.assertEqual((self.root/'requests/native-claim-review.json').read_bytes(),review)
+
+    def test_exact_busy_queries_retry_without_approval_until_observed_and_without_another_continue(self):
+        journey,events=self.accepted_native_runner(initial_busy=1,pending_busy=1)
+        self.assertEqual(journey.resume_accepted_native_claim(),'9'*64)
+        actions=[item[0] for item in events]
+        self.assertEqual(actions[:actions.index('resume')].count('query'),2)
+        self.assertEqual(actions.count('continue_swap'),1)
+        query_labels=[item[1] for item in events if item[0]=='query']
+        self.assertEqual(len(query_labels),4)
+        self.assertTrue(query_labels[1].endswith('-busy-1'));self.assertTrue(query_labels[3].endswith('-busy-1'))
+        results=[json.loads(path.read_bytes()) for path in sorted((self.root/'resident-1/results').glob('*.json'))]
+        actual_busy=[row for row in results if row.get('outcome',{}).get('result',{}).get('response',{}).get('status')=='deferred']
+        self.assertEqual(len(actual_busy),2)
+        audit=json.loads((self.root/'native-claim-reconciliation-0027.json').read_bytes())
+        self.assertIn('actual_settled_query',audit);journey.swap.assert_not_called()
+
+    def test_busy_then_unknown_never_resumes_and_expired_query_never_dispatches(self):
+        journey,events=self.accepted_native_runner(initial_busy=1,unknown=True)
+        with self.assertRaisesRegex(RuntimeError,'FRESH_OWNING_SAME_NATIVE_ORIGINAL'):journey.resume_accepted_native_claim()
+        self.assertNotIn('resume',[row[0] for row in events]);self.assertNotIn('continue_swap',[row[0] for row in events])
+        count=len(events)
+        with self.assertRaisesRegex(RuntimeError,'ORIGINAL_QUERY_DEADLINE'):
+            journey.original_native_claim_query('expired',deadline_ns=1)
+        self.assertEqual(len(events),count)
+        self.assertFalse((self.root/'native-claim-reconciliation-0027.json').exists())
 
     def test_already_settled_original_is_never_continued_and_unknown_remains_paused(self):
         journey,events=self.accepted_native_runner(settled_first=True)

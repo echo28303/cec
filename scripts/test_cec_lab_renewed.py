@@ -701,6 +701,88 @@ class StandingR3ControllerBindingTests(unittest.TestCase):
             scope['select_controller'](runtime, self.build_id)
 
 
+class PublicStatusEnvelopeTests(unittest.TestCase):
+    def setUp(self):
+        import io
+        import urllib.request
+        tree=ast.parse(DRIVER.read_text())
+        names={'LabError','require','pairs','encoded','api_payload','api_envelope_selection','request','request_unix'}
+        body=[node for node in tree.body if isinstance(node,(ast.FunctionDef,ast.ClassDef)) and node.name in names]
+        run=next(node for node in tree.body if isinstance(node,ast.ClassDef) and node.name=='Run')
+        methods=[node for node in run.body if isinstance(node,ast.FunctionDef)
+                 and node.name in ('public_request','_local_public_request')]
+        body.append(ast.ClassDef(name='Run',bases=[],keywords=[],body=methods,decorator_list=[]))
+        self.opener=mock.Mock()
+        self.scope=dict(json=json,urllib=urllib,Path=Path,MAX_RESPONSE=1024,OPENER=self.opener,
+            checkpoints=types.SimpleNamespace(is_checkpoint=lambda body:body.get('operation')=='get_checkpoint'))
+        exec(compile(ast.fix_missing_locations(ast.Module(body=body,type_ignores=[])),str(DRIVER),'exec'),self.scope)
+        self.run=self.scope['Run']();self.run.manifest={'validators':[]}
+        self.body=dict(operation='get_payment_status',tx_id_hex='ab'*32)
+        self.io=io
+
+    def respond(self,value):
+        raw=value if type(value) is bytes else json.dumps(value).encode()
+        self.opener.open.side_effect=lambda *args,**kwargs:self.io.BytesIO(raw)
+
+    def test_normal_transport_retains_refusal_and_success_envelopes_only_when_requested(self):
+        for value in (dict(ok=True,code=None,data=dict(status='CHECKPOINTED')),
+                      dict(ok=False,code='NATIVE_GUARDED',data=dict(status='UNAVAILABLE'),error='actual node refusal')):
+            with self.subTest(ok=value['ok']):
+                self.respond(value)
+                self.assertEqual(self.run.public_request('127.0.0.1:12345',self.body,timeout=7,return_envelope=True),value)
+                query=self.opener.open.call_args.args[0]
+                self.assertEqual((query.full_url,query.get_method(),json.loads(query.data)),
+                    ('http://127.0.0.1:12345/v0','POST',self.body))
+                self.assertEqual(self.opener.open.call_args.kwargs,dict(timeout=7))
+                if value['ok']:
+                    self.assertEqual(self.run.public_request('127.0.0.1:12345',self.body),value['data'])
+                else:
+                    with self.assertRaisesRegex(self.scope['LabError'],'^API_REJECTED$'):
+                        self.run.public_request('127.0.0.1:12345',self.body)
+        self.respond(dict(ok=False,code='DENIED',data=None))
+        self.run._local_public_request('127.0.0.1:12345',self.body,token='inert-token',return_envelope=True)
+        self.assertEqual(self.opener.open.call_args.args[0].get_header('Authorization'),'Bearer inert-token')
+
+    def test_raw_status_keeps_bounds_unique_json_loopback_and_transport_failures(self):
+        for raw in (b' '*1025,b'{"ok":false,"ok":true}',b'[]'):
+            self.respond(raw)
+            with self.subTest(raw=raw[:30]),self.assertRaises(self.scope['LabError']):
+                self.run.public_request('127.0.0.1:12345',self.body,return_envelope=True)
+        self.opener.open.reset_mock()
+        for operation in ('submit_payment','get_checkpoint'):
+            with self.assertRaisesRegex(self.scope['LabError'],'API_ENVELOPE_READ_ONLY'):
+                self.run.public_request('127.0.0.1:12345',dict(operation=operation),return_envelope=True)
+            with self.assertRaisesRegex(self.scope['LabError'],'API_ENVELOPE_READ_ONLY'):
+                self.scope['request_unix'](Path('/not-opened'),dict(operation=operation),return_envelope=True)
+        with self.assertRaisesRegex(self.scope['LabError'],'LOOPBACK_ONLY'):
+            self.run.public_request('example.com:12345',self.body,return_envelope=True)
+        self.opener.open.assert_not_called()
+        self.opener.open.side_effect=TimeoutError('inert transport timeout')
+        with self.assertRaises(TimeoutError):
+            self.run.public_request('127.0.0.1:12345',self.body,return_envelope=True)
+
+    def test_context_remains_owner_and_private_unix_failure_never_falls_back(self):
+        self.run._context=mock.Mock();expected=dict(ok=False,code='OWNER_REFUSAL')
+        self.run._context.call.return_value=expected
+        self.assertEqual(self.run.public_request('127.0.0.1:12345',self.body,return_envelope=True),expected)
+        self.run._context.call.assert_called_once_with('request',self.run,'127.0.0.1:12345',self.body,
+            timeout=5,return_envelope=True)
+        self.run._context=None
+        self.run.path=Path('/inert/native')
+        self.run.manifest=dict(validators=[dict(api_address='127.0.0.1:12345',operator_id='v1',
+            node_config='validators/v1/node.json')],private_api_unix_root='/inert/unix',
+            immutable_files_sha256={'validators/v1/node.json':'pin'})
+        self.scope.update(immutable_file=lambda *args:Path('/inert/config'),digest=lambda path:'pin',
+            read_json=lambda path:dict(private_api_unix='/inert/unix/v1.sock'),
+            private_api_endpoint=lambda *args:Path('/inert/unix/v1.sock'))
+        unix=mock.Mock(side_effect=RuntimeError('inert Unix failure'))
+        with mock.patch.dict(self.scope,request_unix=unix):
+            with self.assertRaisesRegex(RuntimeError,'inert Unix failure'):
+                self.run.public_request('127.0.0.1:12345',self.body,return_envelope=True)
+        unix.assert_called_once_with(Path('/inert/unix/v1.sock'),self.body,token=None,timeout=5,return_envelope=True)
+        self.opener.open.assert_not_called()
+
+
 @unittest.skipUnless(hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"),
                      "Linux pidfd support required")
 

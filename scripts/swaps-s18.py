@@ -584,7 +584,8 @@ def r3_current_source(selected, original):
                                'crates/cec-wallet/src/pndr_owner_services.rs',
                                'crates/cec-wallet/src/swaps_s18_native.rs',
                                'crates/cec-wallet/src/runtime_ipc.rs',
-                               'crates/cec-wallet/src/nam_payments_native.rs'))
+                               'crates/cec-wallet/src/nam_payments_native.rs',
+                               'crates/cec-wallet/src/pndr_owner_backend.rs'))
         need(not Path(name).is_absolute() and '..' not in Path(name).parts
              and file.resolve(strict=True) == file and not file.is_symlink()
              and (name in CORRECTABLE_SOURCE or row == prior
@@ -806,6 +807,39 @@ def r3_accepted_native_claim(selected, cut):
         required_mode='paused-owning-original-query'), 'S18_R3_PAUSED_COLD_RECONCILIATION_ONLY')
 
 
+def r3_native_candidate(selected, cut):
+    candidate = selected.get('native_candidate')
+    need(candidate == cut.get('native_candidate'), 'S18_R3_SAME_NATIVE_CANDIDATE')
+    if candidate is None:
+        return
+    need(selected['stage'] == R3_ACCEPTED_NATIVE_STAGE and type(candidate) is dict
+         and set(candidate) == {'transaction_id_hex', 'source_result'}, 'S18_R3_NATIVE_CANDIDATE_SCOPE')
+    transaction, name = candidate['transaction_id_hex'], candidate['source_result']
+    need(type(transaction) is str and len(transaction) == 64
+         and all(c in '0123456789abcdef' for c in transaction)
+         and type(name) is str and Path(name).parent == Path('resident-1/results')
+         and Path(name).stem.isascii() and Path(name).stem.isdigit()
+         and name == f"resident-1/results/{int(Path(name).stem):06}.json"
+         and name in selected['retained'], 'S18_R3_NATIVE_CANDIDATE_PIN')
+    request = f'resident-1/inbox/{Path(name).name}'
+    need(request in selected['retained'], 'S18_R3_NATIVE_CANDIDATE_REQUEST_PIN')
+    row = read(ROOT / name);inbox = read(ROOT / request);original = selected['native_claim']
+    result = row.get('outcome', {}).get('result', {});response = result.get('response', {})
+    operation = (response.get('contact_payment') or {}).get('operation') or {}
+    need(row['schema'] == 'cec-swaps-s18-resident-result-v1' and row['owner'] == 1
+         and row['sequence'] == inbox['sequence'] == int(Path(name).stem)
+         and row['label'] == inbox['label'] and row['request_sha256'] == selected['retained'][request]
+         and inbox['action'] == 'query' and inbox['original_label'] == original['original_label']
+         and row['outcome']['ok'] is True
+         and result.get('local_request_id') == original['local_request_id']
+         and result.get('command_request_sha256') == original['command_request_sha256']
+         and response.get('status') == 'observed' and response.get('error_code') is None
+         and response.get('command_id') == original['command_id_hex']
+         and operation.get('transaction_id_hex') == transaction
+         and (response.get('swap') or {}).get('transaction_id_hex') in (None, transaction),
+         'S18_R3_NATIVE_CANDIDATE_ORIGINAL')
+
+
 def r3_funded_binding(path, digest, admission=True):
     """Authenticate one stopped, already restored primary without new authority."""
     need(ROOT == roots.R3 and type(admission) is bool, 'S18_R3_FUNDED_SCOPE')
@@ -892,6 +926,8 @@ def r3_funded_binding(path, digest, admission=True):
              and all(prior_selected[k] == selected[k] for k in ('native_fund_transaction',
                  'bitcoin_fund_transaction', 'trade_id_hex', 'native_fund_result', 'native_import_result')),
              'S18_R3_SAME_PREVIOUS_PRIMARY')
+        need(prior_selected.get('native_candidate') is None
+             or selected.get('native_candidate') == prior_selected['native_candidate'], 'S18_R3_SAME_PRIOR_NATIVE_CANDIDATE')
         need(all(pins.get(name) == expected for name, expected in prior_selected['retained'].items()),
              'S18_R3_ORIGINAL_RETAINED_PREFIX')
         if prior_selected['stage'] in R3_POST_BITCOIN_STAGES:
@@ -918,6 +954,9 @@ def r3_funded_binding(path, digest, admission=True):
     # Only the exact retained accepted operation can enter the paused cold reader.
     if selected['stage'] == R3_ACCEPTED_NATIVE_STAGE:
         r3_accepted_native_claim(selected, cut)
+        r3_native_candidate(selected, cut)
+    else:
+        need('native_candidate' not in selected and 'native_candidate' not in cut, 'S18_R3_NATIVE_CANDIDATE_SCOPE')
     cleanup = read(ROOT / cleanup_name)
     paused_audit = (selected['stage'] == R3_ACCEPTED_NATIVE_STAGE
                     and selected['cleanup_reconciliation']['required_mode'] == 'paused-owning-original-query'
@@ -1055,6 +1094,8 @@ def select_r3_funded(args):
             selected['host_correction'] = prior.get('host_correction')
     if selected['stage'] == R3_ACCEPTED_NATIVE_STAGE:
         selected.update(native_claim=cut['native_claim'], cleanup_reconciliation=cut['cleanup_reconciliation'])
+        if 'native_candidate' in cut:
+            selected['native_candidate'] = cut['native_candidate']
         provider_build = getattr(args, 'provider_build', None)
         need(provider_build is not None, 'S18_R3_ACCEPTED_NATIVE_PROVIDER_SELECTION')
         artifacts = module('s18_claim_provider_selection', C / 'scripts/cec_artifacts.py')
@@ -3021,6 +3062,8 @@ class Journey(native.Journey):
             self.service_state_active = True
             self.timed('native_original_restart', lambda: self.lifecycle('s18-native-start', 'start',
                 deadline_ns=self.capture.deadline_ns))
+            if ROOT == roots.R3 and self.continuation_selection.get('native_candidate') is not None:
+                self.observe_native_candidate_start()
             btc = module('s18_same_original_core', C / 'scripts/cec-swap-btc-s18-local.py')
             with btc.LocalCore(execution_namespace=self.execution_namespace) as self.core:
                 need(self.core.validated_setup is not None, 'S18_FUNDED_ORIGINAL_CORE_REQUIRED_NO_PREFLIGHT')
@@ -3105,30 +3148,98 @@ class Journey(native.Journey):
             **(dict(continuation_sequence=sequence, continuation_selection_sha256=self.continuation_sha256,
                 original_parent_sha256=sha(ROOT / 'controller-parent.json')) if sequence >= 24 else {})))
 
-    def original_native_claim_query(self, label):
+    def original_native_claim_query(self, label, deadline_ns=None):
         original = self.continuation_selection['native_claim']
-        result = self.resident(1, label, 'query', original_label=original['original_label'])
-        response = result['response']
-        need(result['local_request_id'] == original['local_request_id']
-             and result['command_request_sha256'] == original['command_request_sha256']
-             and response['status'] == 'observed' and response['error_code'] is None
-             and response['command_id'] == original['command_id_hex'],
-             'S18_R3_FRESH_OWNING_SAME_NATIVE_ORIGINAL')
-        return response
+        end = min(self.capture.deadline_ns, deadline_ns if deadline_ns is not None else
+                  time.monotonic_ns() + int(self.plan['proof_timeout_seconds'] * 10**9))
+        attempts = 0
+        def current():
+            nonlocal attempts
+            attempts += 1
+            result = self.resident(1, label if attempts == 1 else f'{label}-busy-{attempts-1}',
+                'query', original_label=original['original_label'])
+            response = result['response']
+            need(result['local_request_id'] == original['local_request_id']
+                 and result['command_request_sha256'] == original['command_request_sha256']
+                 and response.get('command_id') == original['command_id_hex'],
+                 'S18_R3_FRESH_OWNING_SAME_NATIVE_ORIGINAL')
+            self.check_native_candidate(response)
+            if response.get('status') == 'deferred' and response.get('error_code') == 'TRANSPORT_BUSY':
+                return None  # Busy DATA earns no approval and schedules no work.
+            need(response.get('status') == 'observed' and response.get('error_code') is None,
+                 'S18_R3_FRESH_OWNING_SAME_NATIVE_ORIGINAL')
+            need(time.monotonic_ns() < end, 'S18_R3_ORIGINAL_QUERY_DEADLINE')
+            return response
+        left = (end - time.monotonic_ns()) / 1e9
+        need(left > 0, 'S18_R3_ORIGINAL_QUERY_DEADLINE')
+        return self.until(current, lambda row: row is not None, 'S18_R3_SAME_NATIVE_BUSY_QUERY', seconds=left)
 
     def resident_receipt_ref(self, owner):
         number = self.residents[owner]['sequence'] - 1
         path = ROOT / f'resident-{owner}/results/{number:06}.json'
         return dict(path=str(path.relative_to(ROOT)), sha256=sha(path))
 
-    def settled_native_claim(self, response):
+    def check_native_candidate(self, response):
         operation = (response.get('contact_payment') or {}).get('operation') or {}
         transaction = (response.get('swap') or {}).get('transaction_id_hex') or operation.get('transaction_id_hex')
+        candidate = self.continuation_selection.get('native_candidate')
+        need(candidate is None or all(tx is None or tx == candidate['transaction_id_hex'] for tx in (
+             (response.get('swap') or {}).get('transaction_id_hex'), operation.get('transaction_id_hex'))),
+             'S18_R3_RETAINED_NATIVE_CANDIDATE_CHANGED')
+        return transaction
+
+    def native_status_observation(self, transaction, phase, exclusive=False):
+        selected = self.continuation_selection
+        candidate = selected.get('native_candidate')
+        need(candidate is None or transaction == candidate['transaction_id_hex'],
+             'S18_R3_RETAINED_NATIVE_CANDIDATE_CHANGED')
+        path = ROOT / f"native-claim-node-status-{selected['sequence']:04}.jsonl"
+        if exclusive:
+            need(not os.path.lexists(path), 'S18_R3_NATIVE_STATUS_NO_CLOBBER')
+        row = dict(schema='cec-swaps-s18-native-status-observation-v1', root=str(ROOT),
+            sequence=selected['sequence'], phase=phase, transaction_id_hex=transaction, node_index=1,
+            selection_sha256=self.continuation_sha256, original_parent_sha256=selected['parent_sha256'],
+            original_window_sha256=selected['window_sha256'], scheduling_window=selected.get('scheduling_window'),
+            original_command_id=selected['native_claim']['command_id_hex'],
+            original_request_sha256=selected['native_claim']['command_request_sha256'],
+            source_result=(dict(path=candidate['source_result'],sha256=selected['retained'][candidate['source_result']])
+                           if candidate is not None else None),
+            started_monotonic_ns=time.monotonic_ns())
+        try:
+            observed = self.run.public_request(self.run.manifest['validators'][1]['api_address'],
+                dict(operation='get_payment_status', tx_id_hex=transaction), timeout=5, return_envelope=True)
+            row['response'] = observed
+            return observed
+        except BaseException as error:
+            row['api_error_class'] = type(error).__name__
+            raise
+        finally:
+            row['finished_monotonic_ns'] = time.monotonic_ns()
+            flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_EXCL if exclusive else os.O_APPEND)
+            descriptor = os.open(path, flags, 0o600)
+            with os.fdopen(descriptor, 'ab') as output:
+                info = os.fstat(output.fileno())
+                need(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_nlink == 1
+                     and stat.S_IMODE(info.st_mode) == 0o600, 'S18_R3_PRIVATE_NATIVE_STATUS_FILE')
+                output.write(base.encoded(row) + b'\n');output.flush();os.fsync(output.fileno())
+
+    def observe_native_candidate_start(self):
+        candidate = self.continuation_selection['native_candidate']
+        # The normal public API owns its unchanged five-second read timeout.
+        # This DATA observation cannot select a financial operation or settle it.
+        return self.native_status_observation(candidate['transaction_id_hex'], 'startup-before-owner-open', exclusive=True)
+
+    def settled_native_claim(self, response):
+        transaction = self.check_native_candidate(response)
         if transaction is None:
             return None
         need(type(transaction) is str and len(transaction) == 64
              and all(c in '0123456789abcdef' for c in transaction), 'S18_R3_ORIGINAL_NATIVE_TRANSACTION')
-        observed = self.api(1, 'get_payment_status', tx_id_hex=transaction)
+        envelope = self.native_status_observation(transaction, 'owning-original-query')
+        if type(envelope) is not dict or envelope.get('ok') is not True or envelope.get('code') is not None \
+                or type(envelope.get('data')) is not dict:
+            return None  # Preserve the raw refusal; it establishes no settlement.
+        observed = envelope['data']
         if observed.get('status') != 'CHECKPOINTED':
             return None
         need(type(observed.get('checkpoint_height')) is int and observed['checkpoint_height'] > 0,
@@ -3151,7 +3262,9 @@ class Journey(native.Journey):
         need(status['status'] == 'observed' and status['payload']['paused'] is True,
              'S18_R3_ACCEPTED_NATIVE_ACTUALLY_PAUSED')
         paused_status = self.resident_receipt_ref(1)
-        response = self.original_native_claim_query(prefix + 'accepted-native-first-query')
+        query_deadline_ns = min(self.capture.deadline_ns, time.monotonic_ns()
+            + int(self.plan['proof_timeout_seconds'] * 10**9))
+        response = self.original_native_claim_query(prefix + 'accepted-native-first-query', query_deadline_ns)
         original_query = self.resident_receipt_ref(1)
         settled_query = original_query
         settled = self.settled_native_claim(response)
@@ -3195,11 +3308,12 @@ class Journey(native.Journey):
             def observed():
                 nonlocal polls, settled_query
                 polls += 1
-                current = self.original_native_claim_query(prefix + f'accepted-native-query-{polls}')
+                current = self.original_native_claim_query(prefix + f'accepted-native-query-{polls}', query_deadline_ns)
                 settled_query = self.resident_receipt_ref(1)
                 return self.settled_native_claim(current)
             settled = self.until(observed, lambda row: row is not None,
-                'S18_R3_ORIGINAL_NATIVE_CLAIM_PENDING', seconds=self.plan['proof_timeout_seconds'])
+                'S18_R3_ORIGINAL_NATIVE_CLAIM_PENDING',
+                seconds=max(.001, (query_deadline_ns-time.monotonic_ns()) / 1e9))
         self.included(settled['transaction_id_hex'])
         audit.update(actual_settled_query=settled_query, node_checkpointed=settled)
         save(ROOT / f'native-claim-reconciliation-{sequence:04}.json', audit)
