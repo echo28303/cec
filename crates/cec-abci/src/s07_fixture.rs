@@ -301,12 +301,13 @@ impl Driver {
     }
     /// Continue only A2's original H22 after complete normal Guard/DB opens.
     /// Public replay never supplies private signing knowledge at a writer.
-    pub fn with_a2_h22_continuation(
+    pub fn with_a2_retained_continuation(
         binary: &Path,
         root: &Path,
         timeout: Duration,
         genesis: [u8; 32],
         tip: [u8; 32],
+        height: u64,
         writers: &[std::sync::Arc<cec_store::DurableWriter>],
     ) -> Self {
         assert_eq!(
@@ -317,7 +318,7 @@ impl Driver {
         assert_eq!(writers.len(), 4);
         let state = writers[0].snapshot().unwrap().state_hash();
         for writer in writers {
-            assert_eq!(writer.snapshot().unwrap().height(), 22);
+            assert_eq!(writer.snapshot().unwrap().height(), height);
             assert_eq!(writer.snapshot().unwrap().state_hash(), state);
             assert!(writer.financial_handover_status().unwrap().ready);
         }
@@ -331,8 +332,9 @@ impl Driver {
             .unwrap()
             .as_str()
         {
-            path if Path::new(path).file_name().unwrap() == "03.json" => 24,
-            path if Path::new(path).file_name().unwrap() == "04.json" => 25,
+            path if height == 22 && Path::new(path).file_name().unwrap() == "03.json" => 24,
+            path if height == 22 && Path::new(path).file_name().unwrap() == "04.json" => 25,
+            path if height == 26 && Path::new(path).file_name().unwrap() == "05.json" => 30,
             _ => panic!("unselected H22 restore"),
         };
         let expected = (0..next_decision)
@@ -348,11 +350,11 @@ impl Driver {
         let mut driver = Self::spawn(binary, root, &format!("{}s", timeout.as_secs()));
         driver.retained = Some((decisions, next_decision));
         let permit = std::env::var("CEC_B10_A2_INVOCATION_SHA256").unwrap();
-        let response=driver.call(json!({"op":"resume_b10_a2_h22",
-            "purpose":"same-a2-retained-01-h22-original-capture","height":22,
+        let response=driver.call(json!({"op":if height == 26 {"resume_b10_a2_h26"} else {"resume_b10_a2_h22"},
+            "purpose":if height == 26 {"same-a2-retained-01-h26-original-withdraw"} else {"same-a2-retained-01-h22-original-capture"},"height":height,
             "genesis_sha256":hex::encode(genesis),"tip_block_hash_hex":hex::encode(tip),
             "permit_sha256":permit,"source_commit":std::env::var("CEC_B10_A2_SOURCE_COMMIT").unwrap()}));
-        assert_eq!(response["height"], 22);
+        assert_eq!(response["height"], height);
         assert_eq!(response["new_signatures"], 0);
         assert_eq!(response["genesis_sha256"], hex::encode(genesis));
         assert_eq!(response["block_hash_hex"], hex::encode(tip));

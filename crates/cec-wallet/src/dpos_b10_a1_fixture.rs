@@ -13,8 +13,8 @@ pub(super) fn diagnose_reserve() {
     reserve_fixture::diagnose();
 }
 pub(super) async fn run_reserve_primary() {
-    if reserve_fixture::retained_h22() {
-        reserve_fixture::run_retained_h22().await;
+    if reserve_fixture::retained_h26() || reserve_fixture::retained_h22() {
+        reserve_fixture::run_retained().await;
         return;
     }
     run_fresh_primary(true).await;

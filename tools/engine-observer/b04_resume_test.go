@@ -171,7 +171,9 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 	a1 := selection != nil && selection.operation == b10A1H10Prefix.operation
 	a1Tail := selection != nil && selection.operation == b10A1H22Prefix.operation
 	a1Exact := selection != nil && selection.operation == b10A1ExactPrefix.operation
-	a2 := selection != nil && selection.operation == b10A2H22Prefix.operation
+	a2H22 := selection != nil && selection.operation == b10A2H22Prefix.operation
+	a2H26 := selection != nil && selection.operation == b10A2H26Prefix.operation
+	a2 := a2H22 || a2H26
 	operation, purpose, minimumHeight := "resume_b04_exact_prefix", b04ResumePurpose, int64(1)
 	maximumHeight := int64(64)
 	if p3 {
@@ -186,8 +188,11 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 	if a1Tail {
 		minimumHeight, maximumHeight = 22, 22
 	}
-	if a2 {
+	if a2H22 {
 		minimumHeight, maximumHeight = 22, 22
+	}
+	if a2H26 {
+		minimumHeight, maximumHeight = 26, 26
 	}
 	if a1Exact {
 		minimumHeight, maximumHeight = 1, 63
@@ -276,11 +281,14 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 	if a1Tail && sequence != 24 {
 		return nil, errors.New("A1_H22_EXACT_DECISION_COUNT")
 	}
-	if a2 {
+	if a2H22 {
 		want, err := b10A2H22DecisionSequence(os.Getenv("CEC_B10_A2_INVOCATION_PATH"))
 		if err != nil || sequence != want {
 			return nil, errors.New("B10_A2_H22_EXACT_DECISION_COUNT")
 		}
+	}
+	if a2H26 && (sequence != 30 || os.Getenv("CEC_B10_A2_INVOCATION_PATH") != filepath.Join(b10A2Root, "invocations/05.json")) {
+		return nil, errors.New("B10_A2_H26_EXACT_DECISION_COUNT")
 	}
 	if a1 && sequence != 11 {
 		return nil, errors.New("A1_H10_EXACT_DECISION_COUNT")
@@ -363,7 +371,7 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 		}
 		switch operation.Op {
 		case "block":
-			if a2 && (seq < 2 || seq > 23 || resumed.height != int64(seq-2)) {
+			if a2 && !b10A2BlockPosition(seq, resumed.height, a2H26) {
 				return nil, errors.New("B10_A2_H22_BLOCK_POSITION")
 			}
 			if a1 {
@@ -385,10 +393,11 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 				return nil, err
 			}
 		case "resume_b10_a2_h22":
-			if !a2 || seq != 24 || sequence != 25 || resumed.height != 22 {
+			position := a2H22 && seq == 24 && sequence == 25 || a2H26 && sequence == 30 && (seq == 24 || seq == 25)
+			if !position || resumed.height != 22 {
 				return nil, errors.New("B10_A2_H22_PRIOR_H22_POSITION")
 			}
-			if err := b10A2PriorH22Restore(original, response, &resumed); err != nil {
+			if err := b10A2PriorH22Restore(original, response, &resumed, uint64(seq-21)); err != nil {
 				return nil, err
 			}
 		case "resume_b10_a1_h10_pre_financial":
@@ -678,7 +687,7 @@ func b10OriginalInitSelectedMode(f *s03Fixture, component string, raw []byte, se
 	a1 := selection != nil && selection.operation == b10A1H10Prefix.operation
 	a1Tail := selection != nil && selection.operation == b10A1H22Prefix.operation
 	a1Exact := selection != nil && selection.operation == b10A1ExactPrefix.operation
-	a2 := selection != nil && selection.operation == b10A2H22Prefix.operation
+	a2 := selection != nil && (selection.operation == b10A2H22Prefix.operation || selection.operation == b10A2H26Prefix.operation)
 	conditional := selection != nil && (selection.operation == b10P4Prefix.operation || (selection.operation == b10P6Prefix.operation || selection.operation == b10P7Prefix.operation)) || a1 || a1Tail || a1Exact || a2
 	nativeSwap := selection != nil && selection.operation == b10P5Prefix.operation
 	var fields map[string]json.RawMessage

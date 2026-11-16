@@ -134,3 +134,31 @@ restore as DATA, uses its own immutable clock, restores the same H22 prefix and
 reuses the exact saved Capture proof **and certificate** without certifying again.
 No H23 or money has yet been committed. One further continuation remains available
 within the original ceiling; it is not selected in advance.
+
+## H26 prepaid withdrawal correction
+
+Invocation04 used source `99d13fdabf9b2599858784937279ca75e4ea4451` and immutable
+build `74af61f927159371c25543cac365eb53fe054e5ca0ae8ebda0af2b0bbe8397f1`.
+It restored H22 without new signatures, reused the original certificate and
+committed positive Capture23 plus RealizeReserve25, both owner-confirmed through
+H26. It then prepared/proved one WithdrawReserve and stopped at its first Reserve
+with `Busy`, exit101 after 52.06s. No H27 was requested. All actors were reaped.
+
+The generic predecessor comparison expected equal public owner tags, while
+RealizeReserve deliberately discloses the financial owner and the private full
+withdrawal deliberately carries zero. That misclassified the prepaid withdrawal
+as a third fresh original. The correction recognizes only this checked retained
+profile's exact applied realization and actual canonical ReserveResult, including
+realized inclusion height, financial owner, unchanged complete input/output,
+reservation, metadata/exposure and contexts. Ordinary proof and current staking
+checks remain. It does not raise fresh-work limits or change old profiles. The
+existing debt projection remains conservative; the actual stopped quote must
+still fit all unchanged count/byte/journal/storage limits.
+
+The focused valid provenance, missing/wrong result, owner, context, metadata,
+reservation and independent-fresh refusal check passes. Invocation05 is the final
+authorized same-primary continuation, selected only after the original withdrawal
+passes actual corrected stopped admission on all four original writers. It restores
+the complete H26 native/private prefix, authenticates the two already confirmed
+operations, and resumes only the saved WithdrawReserve without Prepare/Prove.
+There is no allowance beyond this fifth native invocation.

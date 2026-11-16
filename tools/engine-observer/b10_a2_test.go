@@ -26,6 +26,7 @@ import (
 const b10A2Root = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b10-p7-a2/reserve-01"
 
 var b10A2H22Prefix = b10P3PrefixSelection{b10A2Root, "resume_b10_a2_h22", "same-a2-retained-01-h22-original-capture", b10RetainedSchema, b10RetainedProfile}
+var b10A2H26Prefix = b10P3PrefixSelection{b10A2Root, "resume_b10_a2_h26", "same-a2-retained-01-h26-original-withdraw", b10RetainedSchema, b10RetainedProfile}
 
 // The diagnosed continuations select two exact, complete H22 decision sets.
 // Invocation04 adds only the verified zero-signature invocation03 restore pair.
@@ -51,6 +52,59 @@ func b10A2ParseH22Request(raw []byte, permit, source string) (b04ResumeRequest, 
 		return request, errors.New("B10_A2_H22_REQUEST")
 	}
 	return request, nil
+}
+
+func b10A2ParseH26Request(raw []byte, permit, source string) (b04ResumeRequest, error) {
+	var request b04ResumeRequest
+	var fields map[string]json.RawMessage
+	if llwrDecode(raw, &request) != nil || json.Unmarshal(raw, &fields) != nil || len(fields) != 7 || request.Op != b10A2H26Prefix.operation || request.Purpose != b10A2H26Prefix.purpose || request.Height != 26 || !b10A2Hex(source, 40) || request.SourceCommit != source || !b10A2Hex(permit, 64) || request.PermitSHA != permit || !b10A2Hex(request.GenesisSHA, 64) || !b10A2Hex(request.TipHash, 64) {
+		return request, errors.New("B10_A2_H26_REQUEST")
+	}
+	return request, nil
+}
+
+func b10A2BlockPosition(sequence int, height int64, h26 bool) bool {
+	if sequence >= 2 && sequence <= 23 {
+		return height == int64(sequence-2)
+	}
+	return h26 && sequence >= 26 && sequence <= 29 && height == int64(sequence-4)
+}
+
+func b10A2ResumeH26(f *s03Fixture, raw []byte) (interface{}, error) {
+	if f.root != filepath.Join(b10A2Root, "public") || f.genesis != nil || f.keys != nil || f.height != 0 {
+		return nil, errors.New("B10_A2_H26_ROOT")
+	}
+	if sequence, err := b10A2InvocationPath(os.Getenv("CEC_B10_A2_INVOCATION_PATH")); err != nil || sequence != 5 {
+		return nil, errors.New("B10_A2_H26_INVOCATION")
+	}
+	request, err := b10A2ParseH26Request(raw, os.Getenv("CEC_B10_A2_INVOCATION_SHA256"), os.Getenv("CEC_B10_A2_SOURCE_COMMIT"))
+	if err != nil {
+		return nil, err
+	}
+	candidate := s03Fixture{root: f.root}
+	if err := b10A2CheckInvocation(&candidate, false); err != nil {
+		return nil, err
+	}
+	accepted := false
+	defer func() {
+		if !accepted {
+			candidate.clearKeys()
+		}
+	}()
+	result, err := b10P3ResumeSelectedExactPrefix(&candidate, raw, b10A2H26Prefix)
+	if err != nil {
+		return nil, err
+	}
+	if err := b10A1CheckRetainedSelection(&candidate, b10A1SegmentBlocks); err != nil {
+		return nil, err
+	}
+	if err := b10A2CheckInvocation(&candidate, false); err != nil {
+		return nil, err
+	}
+	*f = candidate
+	accepted = true
+	result.(map[string]interface{})["permit_sha256"] = request.PermitSHA
+	return result, nil
 }
 
 func b10A2ResumeH22(f *s03Fixture, raw []byte) (interface{}, error) {
@@ -91,14 +145,21 @@ func b10A2ResumeH22(f *s03Fixture, raw []byte) (interface{}, error) {
 }
 
 func b10A2CheckHistoricalH22(raw, response, invocation []byte, genesis, tip string) error {
+	return b10A2CheckHistoricalH22Selected(raw, response, invocation, genesis, tip, 3)
+}
+
+func b10A2CheckHistoricalH22Selected(raw, response, invocation []byte, genesis, tip string, sequence uint64) error {
+	if sequence != 3 && sequence != 4 {
+		return errors.New("B10_A2_H22_PRIOR_INVOCATION")
+	}
 	var old b10A2Invocation
 	if llwrDecode(invocation, &old) != nil {
 		return errors.New("B10_A2_H22_PRIOR_INVOCATION")
 	}
 	permit := digest(invocation)
-	path := filepath.Join(b10A2Root, "invocations/03.json")
+	path := filepath.Join(b10A2Root, "invocations", fmt.Sprintf("%02d.json", sequence))
 	// Historical record validation establishes its original bindings, not a
-	// current clock grant. The wrapper independently requires live invocation04.
+	// current clock grant. The wrapper independently requires its live invocation.
 	if _, err := b10A2ParseInvocation(invocation, path, permit, old.Source, old.NotBefore, false); err != nil {
 		return err
 	}
@@ -120,15 +181,15 @@ func b10A2CheckHistoricalH22(raw, response, invocation []byte, genesis, tip stri
 	return nil
 }
 
-func b10A2PriorH22Restore(raw, response []byte, f *s03Fixture) error {
-	if f.height != 22 {
+func b10A2PriorH22Restore(raw, response []byte, f *s03Fixture, sequence uint64) error {
+	if f.height != 22 || sequence != 3 && sequence != 4 {
 		return errors.New("B10_A2_H22_PRIOR_HEIGHT")
 	}
-	invocation, err := b10A2ReadInvocation(filepath.Join(b10A2Root, "invocations/03.json"))
+	invocation, err := b10A2ReadInvocation(filepath.Join(b10A2Root, "invocations", fmt.Sprintf("%02d.json", sequence)))
 	if err != nil {
 		return err
 	}
-	return b10A2CheckHistoricalH22(raw, response, invocation, f.genesisSHA, hex.EncodeToString(f.previousID.Hash))
+	return b10A2CheckHistoricalH22Selected(raw, response, invocation, f.genesisSHA, hex.EncodeToString(f.previousID.Hash), sequence)
 }
 
 // A prior H0 restoration is a recorded zero-signature decision, not another
@@ -671,6 +732,70 @@ func TestB10A2H22DiagnosedContinuation(t *testing.T) {
 		if err := b10A2CheckHistoricalH22(encoded, response, invocation, p.GenesisSHA, p.TipHash); err == nil {
 			t.Fatal("crossed priorH22 request accepted")
 		}
+	}
+	old.Sequence = 4
+	old.Source = strings.Repeat("f", 40)
+	old.NotBefore = 3000
+	old.Work = 4500
+	old.Expires = 4800
+	value, _ = json.Marshal(old)
+	_ = json.Unmarshal(value, &canonical)
+	invocation, _ = json.Marshal(canonical)
+	p.SourceCommit = old.Source
+	p.PermitSHA = digest(invocation)
+	raw, _ = json.Marshal(p)
+	result["permit_sha256"] = p.PermitSHA
+	response, _ = json.Marshal(result)
+	if err := b10A2CheckHistoricalH22Selected(raw, response, invocation, p.GenesisSHA, p.TipHash, 4); err != nil {
+		t.Fatal(err)
+	}
+	if err := b10A2CheckHistoricalH22Selected(raw, response, invocation, p.GenesisSHA, p.TipHash, 3); err == nil {
+		t.Fatal("historical invocation04 crossed into03")
+	}
+}
+
+func TestB10A2H26SelectionAndChronology(t *testing.T) {
+	p := b04ResumeRequest{Op: b10A2H26Prefix.operation, Purpose: b10A2H26Prefix.purpose, Height: 26, GenesisSHA: strings.Repeat("a", 64), TipHash: strings.Repeat("b", 64), PermitSHA: strings.Repeat("c", 64), SourceCommit: strings.Repeat("d", 40)}
+	raw, _ := json.Marshal(p)
+	if _, err := b10A2ParseH26Request(raw, p.PermitSHA, p.SourceCommit); err != nil {
+		t.Fatal(err)
+	}
+	for _, change := range []func(*b04ResumeRequest){func(p *b04ResumeRequest) { p.Op = b10A2H22Prefix.operation }, func(p *b04ResumeRequest) { p.Purpose = b10A2H22Prefix.purpose }, func(p *b04ResumeRequest) { p.Height = 22 }, func(p *b04ResumeRequest) { p.Height = 25 }, func(p *b04ResumeRequest) { p.Height = 27 }, func(p *b04ResumeRequest) { p.PermitSHA = strings.Repeat("e", 64) }, func(p *b04ResumeRequest) { p.SourceCommit = strings.Repeat("e", 40) }} {
+		bad := p
+		change(&bad)
+		value, _ := json.Marshal(bad)
+		if _, err := b10A2ParseH26Request(value, p.PermitSHA, p.SourceCommit); err == nil {
+			t.Fatal("crossed H26 selection accepted")
+		}
+	}
+	for _, height := range []int64{0, 22, 25, 27, 32} {
+		bad := p
+		bad.Height = height
+		value, _ := json.Marshal(bad)
+		f := s03Fixture{root: t.TempDir()}
+		if _, err := b04ReconcilePrefixSelection(&f, value, false, &b10A2H26Prefix); err == nil || err.Error() != "B04_RESUME_SHAPE" {
+			t.Fatalf("A2 sharedreader accepted nonH26shape: %v", err)
+		}
+	}
+	for sequence := 2; sequence <= 23; sequence++ {
+		if !b10A2BlockPosition(sequence, int64(sequence-2), true) || !b10A2BlockPosition(sequence, int64(sequence-2), false) {
+			t.Fatal("original H1-H22 chronology refused")
+		}
+	}
+	for sequence := 26; sequence <= 29; sequence++ {
+		if !b10A2BlockPosition(sequence, int64(sequence-4), true) || b10A2BlockPosition(sequence, int64(sequence-4), false) || b10A2BlockPosition(sequence, int64(sequence-3), true) {
+			t.Fatal("H23-H26 chronology crossed")
+		}
+	}
+	for _, sequence := range []int{0, 1, 24, 25, 30, 31} {
+		if b10A2BlockPosition(sequence, 22, true) {
+			t.Fatal("restore/extra decision treated as block")
+		}
+	}
+	f := s03Fixture{root: filepath.Join(b10A2Root, "public")}
+	t.Setenv("CEC_B10_A2_INVOCATION_PATH", filepath.Join(b10A2Root, "invocations/04.json"))
+	if _, err := b10A2ResumeH26(&f, raw); err == nil || err.Error() != "B10_A2_H26_INVOCATION" {
+		t.Fatalf("H26 borrowed invocation04: %v", err)
 	}
 }
 

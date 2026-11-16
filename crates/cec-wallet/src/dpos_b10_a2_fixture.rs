@@ -4,6 +4,17 @@ use super::*;
 use cec_core::pndr_dpos_b10_a2_binding as a2;
 use cec_nam::dpos::{Action, Class, Q, Units};
 
+pub(super) fn retained_h26() -> bool {
+    match std::env::var("CEC_B10_A2_RETAINED_H26").as_deref() {
+        Err(std::env::VarError::NotPresent) => false,
+        Ok("1") => {
+            assert!(!retained_h0() && !retained_h22());
+            true
+        }
+        _ => panic!("unselected A2 retained phase"),
+    }
+}
+
 pub(super) fn retained_h22() -> bool {
     match std::env::var("CEC_B10_A2_RETAINED_H22").as_deref() {
         Err(std::env::VarError::NotPresent) => false,
@@ -61,7 +72,9 @@ pub(super) fn validate_h0(root: &Path) {
 pub(super) fn remaining_work() -> u64 {
     let path = PathBuf::from(std::env::var_os("CEC_B10_A2_INVOCATION_PATH").unwrap());
     let root = Path::new(a2::RUN_ROOT);
-    let sequence = if retained_h22() {
+    let sequence = if retained_h26() {
+        5
+    } else if retained_h22() {
         match path.file_name().and_then(|name| name.to_str()) {
             Some("03.json") => 3,
             Some("04.json") => 4,
@@ -252,8 +265,6 @@ async fn run_tail(
     original_capture: Option<String>,
 ) {
     let root = h.inner.root.clone();
-    let genesis = h.inner.genesis.clone();
-    let deadline = lifetime_work_deadline();
     assert_eq!(h.height(), 22);
     let state = h.inner.writers[0].snapshot().unwrap();
     let staking = state.staking().unwrap();
@@ -329,18 +340,41 @@ async fn run_tail(
     .await;
     assert_eq!(materialized.action, Action::RealizeReserve);
     assert!(materialized.outputs[0].1 == result.metadata().unwrap());
-    let (withdraw, _, _) = execute(
-        &mut owner,
-        &mut h,
-        Command::WithdrawReserve {
-            admission: WalletAdmissionPolicy::NoExpiration,
-            fee: 0,
-            claim: hex::encode(materialized.outputs[0].0.bytes()),
-        },
-        27,
-        0,
-    )
-    .await;
+    run_after_materialized(h, owner, started, result, materialized, None).await;
+}
+
+async fn run_after_materialized(
+    mut h: A1History,
+    mut owner: CurrentWallet,
+    started: Instant,
+    result: cec_ledger::staking::ReserveResult,
+    materialized: cec_nam::dpos::Statement,
+    original_withdraw: Option<String>,
+) {
+    let root = h.inner.root.clone();
+    let genesis = h.inner.genesis.clone();
+    let deadline = lifetime_work_deadline();
+    let pool = result.pool;
+    assert_eq!(h.height(), 26);
+    assert_eq!(result.amount.get(), 334_494);
+    assert_eq!(result.predecessor, 0);
+    assert_eq!(result.applied_height, 23);
+    let (withdraw, _, _) = if let Some(plan) = original_withdraw {
+        execute_plan(&mut owner, &mut h, &plan, 27, 0).await
+    } else {
+        execute(
+            &mut owner,
+            &mut h,
+            Command::WithdrawReserve {
+                admission: WalletAdmissionPolicy::NoExpiration,
+                fee: 0,
+                claim: hex::encode(materialized.outputs[0].0.bytes()),
+            },
+            27,
+            0,
+        )
+        .await
+    };
     assert_eq!(withdraw.action, Action::RequestReserve);
     let pending = &withdraw.outputs[0];
     assert_eq!(pending.1.class, Class::ReserveReserved);
@@ -569,6 +603,8 @@ pub(super) fn low_space_refuses(history: &History, bytes: &[u8]) {
 
 pub(super) fn diagnose() {
     assert_eq!(std::env::var("CEC_B10_A2_STOPPED_DIAGNOSIS").unwrap(), "1");
+    let withdraw = std::env::var("CEC_B10_A2_STOPPED_WITHDRAW").as_deref() == Ok("1");
+    let height = if withdraw { 26 } else { 22 };
     let root = Path::new(a2::RUN_ROOT);
     assert!(root.join("invocation-02-result.json").is_file());
     let profile = cec_abci::cli::NamProfileFiles::load(&root.join("proof-profile")).unwrap();
@@ -603,9 +639,16 @@ pub(super) fn diagnose() {
     )
     .unwrap();
     let plans = wallet.store.dpos_plans().unwrap();
-    assert_eq!(plans.len(), 1);
-    let plan = &plans[0];
-    assert_eq!(plan.public().unwrap().action, Action::CaptureReserve);
+    assert_eq!(plans.len(), if withdraw { 3 } else { 1 });
+    let action = if withdraw {
+        Action::RequestReserve
+    } else {
+        Action::CaptureReserve
+    };
+    let plan = plans
+        .iter()
+        .find(|plan| plan.public().unwrap().action == action)
+        .unwrap();
     let candidate = wallet.store.dpos_candidate(&plan.id).unwrap().unwrap();
     let bytes = cec_api::decode(&candidate.bytes, cec_nam::operation::MAX_CANDIDATE).unwrap();
     let tx = Candidate::decode(&bytes).unwrap().identity().unwrap();
@@ -623,22 +666,28 @@ pub(super) fn diagnose() {
         )
         .unwrap();
         let ledger = writer.snapshot().unwrap();
-        assert_eq!(ledger.height(), 22);
+        assert_eq!(ledger.height(), height);
         assert!(!ledger.applied().contains_key(&tx));
         let status = writer.status().unwrap();
         let duties = writer.historical_payment_duties(tx).unwrap();
-        let quote = writer.test_retained_capture_capacity_quote(&bytes).unwrap();
+        let quote = writer.test_retained_claim_capacity_quote(&bytes).unwrap();
         assert_eq!(
             writer.status().unwrap().durable_sequence,
             status.durable_sequence
         );
         assert_eq!(writer.snapshot().unwrap().state_hash(), ledger.state_hash());
         assert!(writer.historical_payment_duties(tx).unwrap() == duties);
-        facts.push(json!({"writer":i,"height":22,"known_originals":writer.financial_handover_status().unwrap().lifetime_known_originals,
+        facts.push(json!({"writer":i,"height":height,"known_originals":writer.financial_handover_status().unwrap().lifetime_known_originals,
           "original_has_duty":duties.has_duty(),"completion_remaining":quote.0,"generic_padding":quote.1,
-          "local_limit":quote.2,"capacity_refusal":quote.3,"durable_sequence":status.durable_sequence}));
+          "local_limit":quote.2,"capacity_refusal":quote.3,"durable_sequence":status.durable_sequence,"fresh_optional":quote.4}));
     }
-    let receipt = if facts.iter().all(|row| row["capacity_refusal"].is_null()) {
+    let receipt = if withdraw {
+        if facts.iter().all(|row| row["capacity_refusal"].is_null()) {
+            "stopped-withdraw-corrected.json"
+        } else {
+            "stopped-withdraw-diagnosis.json"
+        }
+    } else if facts.iter().all(|row| row["capacity_refusal"].is_null()) {
         "stopped-capacity-corrected.json"
     } else {
         "stopped-capacity-diagnosis.json"
@@ -651,7 +700,13 @@ pub(super) fn diagnose() {
     );
 }
 
-pub(super) async fn run_retained_h22() {
+pub(super) async fn run_retained() {
+    let height = if retained_h26() {
+        26
+    } else {
+        assert!(retained_h22());
+        22
+    };
     let started = Instant::now();
     let remaining = remaining_work();
     WORK_END
@@ -684,7 +739,8 @@ pub(super) async fn run_retained_h22() {
     let replay = loaded.ledger().replay_history_verifier(&blocks).unwrap();
     let genesis = Arc::new(loaded);
     let observed: Value =
-        serde_json::from_slice(&fs::read(root.join("observed-H22.json")).unwrap()).unwrap();
+        serde_json::from_slice(&fs::read(root.join(format!("observed-H{height}.json"))).unwrap())
+            .unwrap();
     let writers = (0..4)
         .map(|i| {
             Arc::new(
@@ -699,7 +755,7 @@ pub(super) async fn run_retained_h22() {
         })
         .collect::<Vec<_>>();
     for writer in &writers {
-        assert_eq!(writer.snapshot().unwrap().height(), 22);
+        assert_eq!(writer.snapshot().unwrap().height(), height);
         assert_eq!(
             hex::encode(writer.snapshot().unwrap().state_hash()),
             observed["state"]
@@ -727,9 +783,38 @@ pub(super) async fn run_retained_h22() {
         genesis: genesis.clone(),
     };
     let plans = owner.wallet.store.dpos_plans().unwrap();
-    assert_eq!(plans.len(), 1);
-    let original = &plans[0];
-    assert_eq!(original.public().unwrap().action, Action::CaptureReserve);
+    assert_eq!(plans.len(), if height == 26 { 3 } else { 1 });
+    let action = if height == 26 {
+        Action::RequestReserve
+    } else {
+        Action::CaptureReserve
+    };
+    let original = plans
+        .iter()
+        .find(|plan| plan.public().unwrap().action == action)
+        .unwrap();
+    for prior in plans.iter().filter(|plan| plan.id != original.id) {
+        let confirmed = command(
+            &mut owner,
+            Command::LookupConfirmation {
+                plan: hex::encode(prior.id),
+            },
+        );
+        let included = if prior.public().unwrap().action == Action::CaptureReserve {
+            23
+        } else {
+            25
+        };
+        assert_eq!(confirmed["height"], included);
+        assert!(writers.iter().all(|writer| {
+            writer.snapshot().unwrap().applied().contains_key(
+                &Candidate::decode(&candidate(&mut owner, &hex::encode(prior.id)))
+                    .unwrap()
+                    .identity()
+                    .unwrap(),
+            )
+        }));
+    }
     assert!(
         owner
             .wallet
@@ -746,9 +831,15 @@ pub(super) async fn run_retained_h22() {
         .unwrap()
         .identity()
         .unwrap();
-    let original_pin: Value =
-        serde_json::from_slice(&fs::read(root.join("stopped-capacity-diagnosis.json")).unwrap())
-            .unwrap();
+    let original_pin: Value = serde_json::from_slice(
+        &fs::read(root.join(if height == 26 {
+            "stopped-withdraw-corrected.json"
+        } else {
+            "stopped-capacity-diagnosis.json"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
     assert_eq!(original_pin["candidate"], hex::encode(tx));
     assert_eq!(original_pin["plan"], plan);
     assert_eq!(
@@ -763,12 +854,13 @@ pub(super) async fn run_retained_h22() {
         .saturating_duration_since(Instant::now())
         .as_secs();
     assert!(remaining > 0);
-    let driver = signed::Driver::with_a2_h22_continuation(
+    let driver = signed::Driver::with_a2_retained_continuation(
         &producer,
         &root.join("public"),
         Duration::from_secs(remaining),
         id(&fields["engine_genesis_sha256"]),
         id(&observed["block"]),
+        height,
         &writers,
     );
     let h = A1History {
@@ -782,5 +874,28 @@ pub(super) async fn run_retained_h22() {
             writers,
         },
     };
-    run_tail(h, owner, started, Some(plan)).await;
+    if height == 26 {
+        let p = plans
+            .iter()
+            .find(|p| p.public().unwrap().action == Action::RealizeReserve)
+            .unwrap();
+        let bytes = candidate(&mut owner, &hex::encode(p.id));
+        let Kind::DposClaim { statement } = Candidate::decode(&bytes).unwrap().body.kind else {
+            panic!("claim")
+        };
+        let materialized = cec_nam::dpos::Statement::decode(&statement).unwrap();
+        let result = h.inner.writers[0]
+            .snapshot()
+            .unwrap()
+            .staking()
+            .unwrap()
+            .reserve_result_by_identity(materialized.entitlement)
+            .unwrap()
+            .clone();
+        assert_eq!(result.realized_height, Some(25));
+        assert!(materialized.outputs[0].1 == result.metadata().unwrap());
+        run_after_materialized(h, owner, started, result, materialized, Some(plan)).await;
+    } else {
+        run_tail(h, owner, started, Some(plan)).await;
+    }
 }

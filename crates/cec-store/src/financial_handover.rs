@@ -1062,6 +1062,24 @@ impl State {
             return Ok(false);
         };
         let s = checked.statement();
+        // Reserve realization discloses the financial owner; its private full
+        // withdrawal deliberately carries no owner tag. Recognize that exact
+        // applied result without treating the withdrawal as new optional work.
+        if self.ledger.descriptor().dpos_b10_retained_local()
+            && retained_reserve_full_withdrawal(s, &self.exit_statements()?, &|tx, parent| {
+                let inclusion = self.ledger.applied().get(tx)?;
+                let result = staking
+                    .reserve_result_by_identity(parent.entitlement)
+                    .ok()?;
+                (result.realized_height == Some(inclusion.0)
+                    && staking.financial_owner(result.pool).ok()? == parent.genesis_owner)
+                    .then(|| result.clone())
+            })
+        {
+            return Ok(
+                self.ledger.applied().contains_key(payment.tx_id()) || staking.check(s).is_ok()
+            );
+        }
         // A1's already materialized historical Shares right carries its prepaid
         // full-exit duty. This is not another fresh optional original and does
         // not widen any used profile or grant current monetary authorization.
@@ -2554,10 +2572,10 @@ impl DurableWriter {
     /// Stopped-component diagnosis only: run the real prospective admission
     /// reducer and capacity owner on a clone, without persistence or signing.
     #[cfg(feature = "local-fault-tests")]
-    pub fn test_retained_capture_capacity_quote(
+    pub fn test_retained_claim_capacity_quote(
         &self,
         payment: &[u8],
-    ) -> Result<(usize, bool, usize, Option<String>), StoreError> {
+    ) -> Result<(usize, bool, usize, Option<String>, bool), StoreError> {
         let event = Event::Reserve(payment.to_vec());
         let validated = self.prevalidate(&event)?;
         let g = self.lock()?;
@@ -2584,7 +2602,13 @@ impl DurableWriter {
             .check_financial_capacity(&next, &records, &event)
             .err()
             .map(|e| e.to_string());
-        Ok((remaining, padding, local_limit, refusal))
+        Ok((
+            remaining,
+            padding,
+            local_limit,
+            refusal,
+            next.financial.new_optional,
+        ))
     }
     pub fn financial_candidate_status(
         &self,
@@ -3620,6 +3644,59 @@ fn exit_completion_room_with_entries(
     })?;
     Ok(remaining)
 }
+/// Classify only the exact full withdrawal of an applied canonical Reserve
+/// realization. The caller owns inclusion and financial-owner authentication;
+/// this projection supplies no proof, current spend or capacity authorization.
+fn retained_reserve_full_withdrawal(
+    statement: &cec_nam::dpos::Statement,
+    statements: &[(Id, cec_nam::dpos::Statement)],
+    committed_result: &impl Fn(
+        &Id,
+        &cec_nam::dpos::Statement,
+    ) -> Option<cec_ledger::staking::ReserveResult>,
+) -> bool {
+    use cec_nam::dpos::{Action, Class};
+    if statement.action != Action::RequestReserve
+        || statement.inputs.len() != 1
+        || statement.outputs.len() != 1
+        || statement.nullifiers.len() != 1
+        || statement.genesis_owner.bytes() != [0; 32]
+    {
+        return false;
+    }
+    let input = &statement.inputs[0];
+    if input.class != Class::BondedReserve {
+        return false;
+    }
+    let mut pending = input.clone();
+    pending.class = Class::ReserveReserved;
+    pending.reservation = statement.nullifiers[0].bytes();
+    if statement.outputs[0].1 != pending {
+        return false;
+    }
+    statements.iter().any(|(tx, parent)| {
+        if parent.action != Action::RealizeReserve
+            || !parent.inputs.is_empty()
+            || !parent.nullifiers.is_empty()
+            || parent.outputs.len() != 1
+            || parent.outputs[0].1 != *input
+            || parent.binding != statement.binding
+            || parent.profile != statement.profile
+            || parent.nam_context != statement.nam_context
+        {
+            return false;
+        }
+        let Some(result) = committed_result(tx, parent) else {
+            return false;
+        };
+        result.identity == parent.entitlement
+            && result
+                .realized_height
+                .is_some_and(|height| height > result.applied_height)
+            && result.metadata().is_ok_and(|metadata| metadata == *input)
+    })
+}
+
 /// Narrow provenance check for the NEW A1 full historical Shares exit. The
 /// owning caller supplies an applied parent and its actual canonical credit;
 /// current proof/input/maturity/capacity checks remain with the monetary owner.
@@ -7193,6 +7270,110 @@ mod retained_commission_completion_tests {
         let mut b = [0; 32];
         b[0] = value;
         FieldBytes::new(b).unwrap()
+    }
+    #[test]
+    fn a2_private_reserve_withdrawal_keeps_exact_applied_result_and_fresh_cap() {
+        // Provenance DATA only. The native owner path still verifies the
+        // original private proof, input eligibility and canonical result.
+        let result = cec_ledger::staking::ReserveResult {
+            identity: [4; 32],
+            source: [6; 32],
+            statement: [7; 32],
+            pool: [1; 32],
+            predecessor: 0,
+            applied_height: 23,
+            applied_seconds: 364,
+            applied_nanos: 123,
+            block: [8; 32],
+            origin: [9; 32],
+            origin_height: 1,
+            amount: Units::new(5000).unwrap(),
+            realized_height: Some(25),
+        };
+        let metadata = result.metadata().unwrap();
+        let parent = Witness::reserve_realization(
+            [2; 32],
+            [3; 32],
+            result.identity,
+            field(7).field(),
+            metadata.clone(),
+            [5; 32],
+            field(8),
+        )
+        .unwrap()
+        .statement
+        .clone();
+        let owner = parent.genesis_owner;
+        assert_ne!(owner.bytes(), [0; 32]);
+        let mut request = parent.clone();
+        request.action = Action::RequestReserve;
+        request.entitlement = [0; 32];
+        request.genesis_owner = field(0);
+        request.inputs = vec![metadata.clone()];
+        request.nullifiers = vec![field(10)];
+        let mut pending = metadata;
+        pending.class = Class::ReserveReserved;
+        pending.reservation = request.nullifiers[0].bytes();
+        request.outputs = vec![(field(11), pending)];
+        let tx = [60; 32];
+        let rows = vec![(tx, parent.clone())];
+        let canonical = |id: &Id, s: &cec_nam::dpos::Statement| {
+            (*id == tx && s.genesis_owner == owner).then(|| result.clone())
+        };
+        assert!(!exit_predecessor_retained(&request, &rows, &|_| true));
+        assert!(retained_reserve_full_withdrawal(
+            &request, &rows, &canonical
+        ));
+        assert!(!retained_reserve_full_withdrawal(
+            &request,
+            &rows,
+            &|_, _| None
+        ));
+        for mutation in 0..8 {
+            let mut changed = request.clone();
+            match mutation {
+                0 => changed.binding[0] ^= 1,
+                1 => changed.profile[0] ^= 1,
+                2 => changed.nam_context[0] ^= 1,
+                3 => changed.genesis_owner = owner,
+                4 => changed.outputs[0].1.units = Units::new(4999).unwrap().into(),
+                5 => changed.outputs[0].1.reservation[0] ^= 1,
+                6 => changed.inputs[0].exposures[0].history[0] ^= 1,
+                _ => changed.action = Action::RequestExit,
+            }
+            assert!(!retained_reserve_full_withdrawal(
+                &changed, &rows, &canonical
+            ));
+        }
+        let mut wrong_owner = parent;
+        wrong_owner.genesis_owner = field(99);
+        assert!(!retained_reserve_full_withdrawal(
+            &request,
+            &[(tx, wrong_owner)],
+            &canonical
+        ));
+        for mutation in 0..3 {
+            let mut changed = result.clone();
+            match mutation {
+                0 => changed.identity[0] ^= 1,
+                1 => changed.realized_height = None,
+                _ => changed.amount = Units::new(4999).unwrap(),
+            }
+            assert!(!retained_reserve_full_withdrawal(
+                &request,
+                &rows,
+                &|_, _| Some(changed.clone())
+            ));
+        }
+        // Classification trades an existing duty; it never widens cap two for
+        // an independent third optional original or deletes typed future debt.
+        check_fresh_optional_capacity(false, 3, Some(2)).unwrap();
+        assert!(check_fresh_optional_capacity(true, 3, Some(2)).is_err());
+        let cap = Capacity::DposB03Local;
+        check_p8_dependency_capacity_with_capacity(3, 3, 0, 0, 1, false, 7, cap).unwrap();
+        assert!(
+            check_p8_dependency_capacity_with_capacity(10, 10, 0, 0, 1, false, 7, cap).is_err()
+        );
     }
     #[test]
     fn a1_committed_historical_shares_full_exit_trades_only_exact_prepaid_duty() {
