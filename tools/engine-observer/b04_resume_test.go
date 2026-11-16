@@ -166,6 +166,7 @@ func b04ReconcileSelectedPrefix(f *s03Fixture, raw []byte, surviving, p3 bool) (
 func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, selection *b10P3PrefixSelection) (interface{}, error) {
 	p3 := selection != nil
 	a1 := selection != nil && selection.operation == b10A1H10Prefix.operation
+	a1Tail := selection != nil && selection.operation == b10A1H22Prefix.operation
 	operation, purpose, minimumHeight := "resume_b04_exact_prefix", b04ResumePurpose, int64(1)
 	maximumHeight := int64(64)
 	if p3 {
@@ -177,6 +178,9 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 	if a1 {
 		minimumHeight, maximumHeight = 10, 10
 	}
+	if a1Tail {
+		minimumHeight, maximumHeight = 22, 22
+	}
 	if surviving {
 		operation, purpose, minimumHeight = "resume_b04_surviving_prefix", b04SurvivingPurpose, 38
 	}
@@ -184,7 +188,7 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 	if f.genesis != nil || f.keys != nil || f.height != 0 || llwrDecode(raw, &request) != nil || request.Op != operation || request.Purpose != purpose || request.Height < minimumHeight || request.Height > maximumHeight {
 		return nil, errors.New("B04_RESUME_SHAPE")
 	}
-	if !a1 {
+	if !a1 && !a1Tail {
 		var fields map[string]json.RawMessage
 		if json.Unmarshal(raw, &fields) != nil {
 			return nil, errors.New("B04_UNSELECTED_SUPPLEMENT")
@@ -238,6 +242,9 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 		return nil, errors.New("B04_DECISION_COUNT")
 	}
 	sequence := len(names) / 2
+	if a1Tail && sequence != 24 {
+		return nil, errors.New("A1_H22_EXACT_DECISION_COUNT")
+	}
 	if a1 && sequence != 11 {
 		return nil, errors.New("A1_H10_EXACT_DECISION_COUNT")
 	}
@@ -330,6 +337,13 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 			if err := b04OriginalBlockSelected(&resumed, original, response, !surviving); err != nil {
 				return nil, err
 			}
+		case "resume_b10_a1_h10_pre_financial":
+			if !a1Tail || seq != 11 || resumed.height != 10 {
+				return nil, errors.New("A1_H22_PRIOR_RESTORE_POSITION")
+			}
+			if err := b10A1PriorH10Restore(original, response, &resumed); err != nil {
+				return nil, err
+			}
 		case "resume_b04_exact_prefix", "resume_b04_surviving_prefix", "resume_b10_p3_exact_prefix", "resume_b10_p3_f1_exact_prefix", "resume_b10_p4_exact_prefix", "resume_b10_p5_exact_prefix", "resume_b10_p6_exact_prefix", "resume_b10_p7_exact_prefix":
 			var prior b04ResumeRequest
 			var result struct {
@@ -361,7 +375,7 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 			return nil, err
 		}
 	} else {
-		if a1 {
+		if a1 || a1Tail {
 			if err := b10A1HistoryInventory(f.root, request.Height); err != nil {
 				return nil, err
 			}
@@ -594,7 +608,8 @@ func b10OriginalInitSelected(f *s03Fixture, component string, raw []byte, select
 }
 func b10OriginalInitSelectedMode(f *s03Fixture, component string, raw []byte, selection *b10P3PrefixSelection, preProofH0 bool) error {
 	a1 := selection != nil && selection.operation == b10A1H10Prefix.operation
-	conditional := selection != nil && (selection.operation == b10P4Prefix.operation || (selection.operation == b10P6Prefix.operation || selection.operation == b10P7Prefix.operation)) || a1
+	a1Tail := selection != nil && selection.operation == b10A1H22Prefix.operation
+	conditional := selection != nil && (selection.operation == b10P4Prefix.operation || (selection.operation == b10P6Prefix.operation || selection.operation == b10P7Prefix.operation)) || a1 || a1Tail
 	nativeSwap := selection != nil && selection.operation == b10P5Prefix.operation
 	var fields map[string]json.RawMessage
 	if llwrDecode(raw, &fields) != nil {
@@ -634,6 +649,11 @@ func b10OriginalInitSelectedMode(f *s03Fixture, component string, raw []byte, se
 	}
 	if nativeSwap {
 		expected = map[string]bool{"finalizer.seed": true, "issuer.seed": true, "target-owner.seed": true, "bond.secret": true, "unused-successor.seed": true, "owner.seed": true, "network.id": true, "swap-claim.preimage": true, "swap-refund.preimage": true}
+	}
+	if a1Tail {
+		if err := b10A1H22Namespaces(component); err != nil {
+			return err
+		}
 	}
 	if a1 {
 		if err := b10A1PreFinancialNamespaces(component); err != nil {

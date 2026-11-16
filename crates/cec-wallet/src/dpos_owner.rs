@@ -713,7 +713,9 @@ fn retained_owner_preparation(
 /// Current owner admission inherits the maintained full PR01-H/funded-entry
 /// economics. Historical native profiles keep their narrow handler selection.
 fn full_p2_owner_config(config: cec_ledger::staking::Config) -> bool {
-    (config.admission_deadlines_p2() || config.admission_deadlines_integrated())
+    (config.admission_deadlines_p2()
+        || config.admission_deadlines_integrated()
+        || config.retained_history())
         && config.pr01_h()
         && config.funded_entry()
 }
@@ -6033,5 +6035,73 @@ mod s06_command_tests {
             panic!("deposit");
         };
         assert!(role.native() == cec_nam::genesis_partition::Role::SelfBond);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn retained_owner_preparation_selects_exact_a1_full_economic_path() {
+    let selected = cec_ledger::staking::Config {
+        initial_height: 1,
+        protocol_minimum: 2,
+        trust_seconds: cec_ledger::staking::TRUST_SECONDS,
+        evidence_seconds: cec_ledger::staking::EVIDENCE_SECONDS,
+        unbonding_seconds: cec_ledger::staking::UNBONDING_SECONDS,
+        local_profile: cec_core::pndr_dpos_b10_a1_binding::profile(),
+    };
+    let commands = [
+        Command::Commission {
+            admission: crate::WalletAdmissionPolicy::NoExpiration,
+            fee: 1,
+            pool: hex::encode([1; 32]),
+            through_height: 10,
+        },
+        Command::CaptureReserve {
+            admission: crate::WalletAdmissionPolicy::NoExpiration,
+            fee: 1,
+            pool: hex::encode([1; 32]),
+        },
+        Command::RealizeReserve {
+            admission: crate::WalletAdmissionPolicy::NoExpiration,
+            fee: 1,
+            result: hex::encode([2; 32]),
+        },
+        Command::Request {
+            admission: crate::WalletAdmissionPolicy::NoExpiration,
+            fee: 1,
+            claim: hex::encode([2; 32]),
+            units: 1,
+        },
+        Command::Close {
+            admission: crate::WalletAdmissionPolicy::NoExpiration,
+            fee: 1,
+            claim: hex::encode([2; 32]),
+        },
+        Command::Redeem {
+            admission: crate::WalletAdmissionPolicy::NoExpiration,
+            fee: 1,
+            claim: hex::encode([2; 32]),
+        },
+    ];
+    assert!(full_p2_owner_config(selected));
+    for command in &commands {
+        assert!(check_owner_preparation_profile(selected, command).is_ok());
+    }
+    // An exact new-context join does not widen the used P7 or P1 handlers.
+    for profile in [
+        cec_core::pndr_dpos_b10_p7_binding::profile(),
+        cec_core::pndr_dpos_b10_binding::profile(),
+    ] {
+        let old = cec_ledger::staking::Config {
+            local_profile: profile,
+            ..selected
+        };
+        assert!(!full_p2_owner_config(old));
+        for command in commands.iter().take(3) {
+            assert!(matches!(
+                check_owner_preparation_profile(old, command),
+                Err(WalletError::Network)
+            ));
+        }
     }
 }

@@ -3,6 +3,8 @@ use super::*;
 use cec_core::pndr_dpos_b10_a1_binding as a1;
 #[path = "dpos_b10_a1_resume.rs"]
 mod resume;
+#[path = "dpos_b10_a1_tail_resume.rs"]
+mod tail_resume;
 
 fn seconds(height: u64, age_offset: u64) -> u64 {
     100 + 12 * (height - 1) + age_offset
@@ -1020,6 +1022,23 @@ impl A1History {
     }
 }
 pub(super) async fn run_primary() {
+    match std::env::var("CEC_B10_A1_CONTINUE_H22").as_deref() {
+        Err(std::env::VarError::NotPresent) => {}
+        Ok("1") => {
+            for name in [
+                "CEC_B10_A1_CONTINUE_H10",
+                "CEC_B10_A1_ZERO_INIT",
+                "CEC_B10_A1_REMAINING_WORK_SECONDS",
+                "CEC_B10_A1_H10_CORRECTION_SHA256",
+                "CEC_B10_A1_H10_CORRECTION_SEQUENCE",
+            ] {
+                assert!(std::env::var_os(name).is_none());
+            }
+            tail_resume::run().await;
+            return;
+        }
+        _ => panic!("unsupported A1 H22 continuation selection"),
+    }
     match std::env::var("CEC_B10_A1_CONTINUE_H10").as_deref() {
         Err(std::env::VarError::NotPresent) => {}
         Ok("1") => {

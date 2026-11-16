@@ -4,7 +4,7 @@
 use super::*;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-fn private_file(path: &Path, maximum: usize) -> Vec<u8> {
+pub(super) fn private_file(path: &Path, maximum: usize) -> Vec<u8> {
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -32,7 +32,7 @@ fn private_file(path: &Path, maximum: usize) -> Vec<u8> {
     bytes
 }
 
-fn window(permit: &Value, now: u64) -> u64 {
+pub(super) fn window(permit: &Value, now: u64) -> u64 {
     assert_eq!(permit["schema"], "cec-dpos-b10-a1-h10-continuation-v1");
     assert_eq!(permit["run_root"], a1::RUN_ROOT);
     let begin = permit["not_before_unix"].as_u64().unwrap();

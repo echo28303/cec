@@ -546,6 +546,256 @@ impl Driver {
         );
         driver
     }
+    /// Restore the already-settled original target at H22; never prepare it again.
+    pub fn with_a1_h22_continuation(
+        binary: &Path,
+        root: &Path,
+        permit_path: &Path,
+        independent_permit_sha256: [u8; 32],
+        executed_source: [u8; 20],
+        remaining_work: Duration,
+        writers: &[std::sync::Arc<cec_store::DurableWriter>],
+    ) -> Self {
+        use cec_core::pndr_dpos_b10_a1_binding as a1;
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let read = |path: &Path, maximum: u64| {
+            let f = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(path)
+                .unwrap();
+            let m = f.metadata().unwrap();
+            assert!(
+                m.is_file()
+                    && m.mode() & 0o777 == 0o600
+                    && m.nlink() == 1
+                    && m.len() > 0
+                    && m.len() <= maximum
+            );
+            assert_eq!(m.uid(), unsafe { libc::geteuid() });
+            let mut raw = Vec::new();
+            f.take(maximum + 1).read_to_end(&mut raw).unwrap();
+            assert!(raw.len() as u64 <= maximum);
+            raw
+        };
+        let digest = |b: &[u8]| hex::encode(Sha256::digest(b));
+        let id = |v: &Value| -> [u8; 32] {
+            hex::decode(v.as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap()
+        };
+        let now = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        };
+        assert_eq!(root, Path::new(a1::RUN_ROOT).join("public"));
+        assert_eq!(root.canonicalize().unwrap(), root);
+        let parent = root.parent().unwrap();
+        assert_eq!(permit_path, parent.join("continuation-h22-01.json"));
+        assert!(independent_permit_sha256 != [0; 32] && executed_source != [0; 20]);
+        assert!(std::env::var_os("CEC_B10_A1_H10_CORRECTION_SHA256").is_none());
+        let raw = read(permit_path, 8192);
+        assert_eq!(digest(&raw), hex::encode(independent_permit_sha256));
+        let p: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(serde_json::to_vec(&p).unwrap(), raw);
+        let fields = [
+            "schema",
+            "run_root",
+            "source_commit",
+            "original_h10_permit_sha256",
+            "execution_reset_sha256",
+            "engine_genesis_sha256",
+            "tip_block_hash_hex",
+            "state_hash_hex",
+            "local_profile_hex",
+            "target_tx_hex",
+            "target_receipt_sha256",
+            "height",
+            "not_before_unix",
+            "work_expires_unix",
+            "expires_unix",
+            "max_native_height",
+            "max_fresh_work",
+            "max_originals",
+            "max_admission_markers",
+            "max_handovers",
+        ];
+        assert_eq!(p.as_object().unwrap().len(), fields.len());
+        assert!(fields.iter().all(|k| p.get(*k).is_some()));
+        assert_eq!(p["schema"], "cec-dpos-b10-a1-h22-continuation-v1");
+        assert_eq!(p["run_root"], a1::RUN_ROOT);
+        assert_eq!(p["local_profile_hex"], hex::encode(a1::profile()));
+        assert_eq!(p["source_commit"], hex::encode(executed_source));
+        assert_eq!(
+            std::env::var("CEC_B10_A1_CONTINUATION_SOURCE_COMMIT").unwrap(),
+            hex::encode(executed_source)
+        );
+        for (k, v) in [
+            ("height", 22),
+            ("max_native_height", 64),
+            ("max_fresh_work", 2),
+            ("max_originals", 12),
+            ("max_admission_markers", 8),
+            ("max_handovers", 8),
+        ] {
+            assert_eq!(p[k].as_u64(), Some(v));
+        }
+        let original = read(&parent.join("continuation-h10-01.json"), 8192);
+        assert_eq!(p["original_h10_permit_sha256"], digest(&original));
+        let original: Value = serde_json::from_slice(&original).unwrap();
+        let effective =
+            a1_effective_execution_permit(parent, &original, id(&p["original_h10_permit_sha256"]));
+        assert_eq!(
+            p["execution_reset_sha256"],
+            std::env::var("CEC_B10_A1_EXECUTION_RESET_SHA256").unwrap()
+        );
+        for k in [
+            "not_before_unix",
+            "work_expires_unix",
+            "expires_unix",
+            "engine_genesis_sha256",
+            "local_profile_hex",
+        ] {
+            assert_eq!(p[k], effective[k]);
+        }
+        let work = p["work_expires_unix"].as_u64().unwrap();
+        let expires = p["expires_unix"].as_u64().unwrap();
+        assert!(now() < work);
+        for name in [
+            "owner",
+            "claimant",
+            "requests",
+            "controls",
+            "driver-decisions",
+        ] {
+            let path = parent.join(name);
+            let m = fs::symlink_metadata(&path).unwrap();
+            assert!(m.is_dir() && !m.file_type().is_symlink() && m.mode() & 0o777 == 0o700);
+            assert_eq!(m.uid(), unsafe { libc::geteuid() });
+            assert_eq!(path.canonicalize().unwrap(), path);
+        }
+        let opening = fs::symlink_metadata(parent.join("custody/target-output.opening")).unwrap();
+        assert!(
+            opening.is_file()
+                && !opening.file_type().is_symlink()
+                && opening.mode() & 0o777 == 0o600
+                && opening.nlink() == 1
+        );
+        assert_eq!(opening.uid(), unsafe { libc::geteuid() });
+        assert_eq!(
+            p["target_receipt_sha256"],
+            digest(&read(
+                &parent.join("requests/target.receipt"),
+                64 * 1024 * 1024
+            ))
+        );
+        let decisions = parent.join("driver-decisions");
+        assert_eq!(fs::read_dir(&decisions).unwrap().count(), 48);
+        let mut height = 0u64;
+        for sequence in 0..24 {
+            let request: Value = serde_json::from_slice(&read(
+                &decisions.join(format!("{sequence:04}-request.json")),
+                64 * 1024 * 1024,
+            ))
+            .unwrap();
+            let response: Value = serde_json::from_slice(&read(
+                &decisions.join(format!("{sequence:04}-response.json")),
+                64 * 1024 * 1024,
+            ))
+            .unwrap();
+            assert_eq!(request["op"], response["op"]);
+            if sequence == 0 {
+                assert_eq!(request["op"], "init");
+                assert_eq!(response["genesis_sha256"], p["engine_genesis_sha256"]);
+            } else if sequence == 11 {
+                assert_eq!(request["op"], "resume_b10_a1_h10_pre_financial");
+                assert_eq!(
+                    request["purpose"],
+                    "same-b10-a1-retained-01-h10-pre-financial"
+                );
+                assert_eq!(request["height"], 10);
+                assert_eq!(response["height"], 10);
+                assert_eq!(response["new_signatures"], 0);
+                assert_eq!(request["permit_sha256"], p["original_h10_permit_sha256"]);
+                assert_eq!(response["permit_sha256"], request["permit_sha256"]);
+                assert_eq!(request["source_commit"], original["source_commit"]);
+                assert_eq!(request["genesis_sha256"], p["engine_genesis_sha256"]);
+                assert_eq!(response["genesis_sha256"], request["genesis_sha256"]);
+                assert_eq!(response["block_hash_hex"], request["tip_block_hash_hex"]);
+            } else {
+                height += 1;
+                assert_eq!(request["op"], "block");
+                assert_eq!(request["height"], height);
+                assert_eq!(response["height"], height);
+                if height == 22 {
+                    assert_eq!(response["block_hash_hex"], p["tip_block_hash_hex"]);
+                }
+            }
+        }
+        assert_eq!(height, 22);
+        assert_eq!(writers.len(), 4);
+        let first = writers[0].snapshot().unwrap();
+        assert!(first.descriptor().dpos_b10_retained_local());
+        assert_eq!(first.height(), 22);
+        assert_eq!(first.state_hash(), id(&p["state_hash_hex"]));
+        let expected = first
+            .descriptor()
+            .members()
+            .iter()
+            .map(|m| m.cec_public_key)
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut actual = std::collections::BTreeSet::new();
+        let target = id(&p["target_tx_hex"]);
+        for writer in writers {
+            assert_eq!(std::sync::Arc::strong_count(writer), 1);
+            assert!(actual.insert(writer.public_key().unwrap()));
+            let state = writer.snapshot().unwrap();
+            assert_eq!(state.height(), 22);
+            assert_eq!(state.state_hash(), first.state_hash());
+            assert!(state.context() == first.context());
+            assert_eq!(state.applied().len(), 1);
+            assert_eq!(state.applied().get(&target).unwrap().0, 21);
+            let status = writer.financial_handover_status().unwrap();
+            assert!(status.ready && status.lifetime_known_originals == 1);
+            let cp = writer.checkpoint_record(22).unwrap().unwrap();
+            assert!(cp.committed && cp.entries.is_empty());
+            assert_eq!(cp.engine_block_hash, id(&p["tip_block_hash_hex"]));
+            assert_eq!(cp.state_hash, first.state_hash());
+            let settled = writer.checkpoint_record(21).unwrap().unwrap();
+            assert!(settled.committed && settled.entries.len() == 1);
+        }
+        assert!(actual == expected);
+        assert!(
+            remaining_work > Duration::ZERO
+                && remaining_work.subsec_nanos() == 0
+                && remaining_work.as_secs() <= 1500
+        );
+        let budget = remaining_work
+            .checked_add(Duration::from_secs(300))
+            .unwrap()
+            .as_secs()
+            .min(expires.checked_sub(now()).unwrap());
+        assert!(budget > 0 && now() < work);
+        let mut driver = Self::spawn(binary, root, &format!("{budget}s"));
+        driver.retained = Some((decisions, 24));
+        driver.a1_continuation_deadlines = Some((work, expires));
+        let response=driver.call(json!({"op":"resume_b10_a1_h22_tail","purpose":"same-b10-a1-retained-01-h22-tail","height":22,"genesis_sha256":p["engine_genesis_sha256"],"tip_block_hash_hex":p["tip_block_hash_hex"],"permit_sha256":hex::encode(independent_permit_sha256),"source_commit":hex::encode(executed_source)}));
+        assert_eq!(response["op"], "resume_b10_a1_h22_tail");
+        assert_eq!(response["height"], 22);
+        assert_eq!(response["new_signatures"], 0);
+        assert_eq!(response["genesis_sha256"], p["engine_genesis_sha256"]);
+        assert_eq!(response["block_hash_hex"], p["tip_block_hash_hex"]);
+        assert_eq!(
+            response["permit_sha256"],
+            hex::encode(independent_permit_sha256)
+        );
+        driver
+    }
     /// Reconcile only A1's original init, refused before public output or key
     /// loading. The caller owns the unchanged absolute primary deadline; this
     /// remaining duration grants no new signing duty or execution allowance.
@@ -1647,7 +1897,9 @@ impl Driver {
                 .unwrap()
                 .as_secs();
             let deadline = match request["op"].as_str() {
-                Some("finish" | "resume_b10_a1_h10_pre_financial") => expires,
+                Some("finish" | "resume_b10_a1_h10_pre_financial" | "resume_b10_a1_h22_tail") => {
+                    expires
+                }
                 Some("block") => work,
                 _ => panic!("unselected A1 continuation operation"),
             };
