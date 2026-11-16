@@ -79,7 +79,7 @@ Recorded choice labels and scopes are unchanged.
 | L-W14.01 | A | receiving details first; optional exact payment request. | [Receiving / requests](#receiving) | S07 receiving and S08 exact signed request APIs implemented; owning checks are recorded in their support reports. |
 | L-W14.02 | A | one reusable receiving identity per account/network with authenticated receiving-policy updates. | [Receiving / trust](#receiving) | S06 authenticated exact-destination maintenance implemented; S07 original receiving projection and protected owning/cold checks PASS at retained offline scope. |
 | L-W14.03 | A | fixed-amount requests usable by any payer, optional payer-specific restriction; requires explicit backend extension from payer-bound model. | [Requests](#requests) | S08 explicit signed modes, protected runtime/durability and unapproved native intake implemented. |
-| L-W14.04 | A | tracked fulfillment and same-payer duplicate protection, no network-wide single-payment guarantee. | [Requests](#requests) | S09: durable exact-original same-payer handling; private request association implemented at component scope, genuine receiver evidence BLOCKED (W14.04 PARTIAL). |
+| L-W14.04 | A | tracked fulfillment and same-payer duplicate protection, no network-wide single-payment guarantee. | [Requests](#requests) | S09: durable same-payer originals; R2 genuine native receiver association/import/cold evidence passed at bounded offline scope. Internal read-only evidence; no receiver GUI/Paid writer (W14.04 product scope remains PARTIAL). |
 | L-W14.05 | A | compact authenticated QR/share references; complete-package alternatives; verify resolver data independently. | [Sharing](#sharing) | S07 complete signed public packages implemented; compact references/resolution and deliberate intake UI remain S10 (PLANNED). |
 | L-W14.06 | A | optional explicitly scoped locked-screen receiving details, off by default, without exposing wallet secrets. | [Privacy](#privacy) | Off-by-default scoped public locked projection without credentials; S11 (PLANNED). |
 | L-W15.01 | A | explicit save; one-off payments do not auto-add contacts. | [Personal records](#personal-records) | S05 explicit protected save and non-authoritative native actions implemented; bounded checks recorded in S05 report. |
@@ -882,7 +882,7 @@ duplicate history from keys, public replay or an address book. A future portable
 request recovery path needs explicit complete request/original retention and
 owning refusal/continuity evidence; whole-wallet recovery remains PARTIAL.
 
-**S09-R1: private construction implemented; receiver end-to-end BLOCKED.**
+**S09-R1 historical result: private construction/component PASS; native receiver execution was BLOCKED.**
 The private request association uses existing `Opening {asset,amount,owner,rho}`
 and the unchanged NAM monetary commitment/circuit. The exact transcript is:
 
@@ -945,11 +945,25 @@ request restrictions remain; no whole-wallet recovery capability is added.
 Focused normal-feature construction, signed-original refusals, encrypted import
 retention and protected pre-proof cold evidence are recorded in the
 [S09-R1 follow-up](https://github.com/echo28303/cec-support/blob/codex/w11-w15/reports/CEC-W11-W15/S09/FOLLOWUP-01.md).
-They establish component behavior only. Genuine request-bound monetary proof,
-payment, inclusion, private delivery/import and native receiver reassignment tests
-remain **BLOCKED / NOT_RUN**, requiring separately authorized fresh execution.
-There is no receiver Paid/CorrelatedFinal writer or full S09/W14.04 PASS. The
-unchanged original payer result retains its recorded scope. Correlation establishes
+They establish R1 component behavior only. The subsequently owner-authorized
+[S09-R2 native test](../../crates/cec-wallet/src/s09_r2_native_tests.rs) passed
+actual protected request approval, proof dispatch and one NAM Transfer, paired
+provider protection/guarded release, authenticated H11 inclusion through H12,
+recipient import and `pndr_verify_request_note`, with 4 CEC funding becoming
+2 CEC recipient, 1 CEC fee and 1 CEC change. Same-value request substitution,
+changed salt/context/index, duplicate import and missing-claim refusal preserve
+the genuine note/accounting. An independent cold receiver authenticates its
+retained signed original, imported note and native output without another payment.
+The [R2 follow-up](https://github.com/echo28303/cec-support/blob/codex/w11-w15/reports/CEC-W11-W15/S09/FOLLOWUP-02.md)
+records exact provenance, original failures and bounded offline scope.
+
+R2 also corrects the live private-history writer to honor the existing cumulative
+4-MiB initial allowance, as the retained-history validator already does. It shares
+that rule while retaining rewind, object inclusion, aggregate capacity and strict
+later-generation bounds; no profile constant changes.
+
+There is no receiver Paid/CorrelatedFinal writer, GUI activation or full product
+W14.04 PASS. The unchanged original payer result retains its recorded scope. Correlation establishes
 neither sender identity, payment-before-expiry, protection/availability nor global
 uniqueness. Multiple genuine payers may fulfill the request independently;
 partial/overpayment/withdrawal and expiry product policy remain unselected.

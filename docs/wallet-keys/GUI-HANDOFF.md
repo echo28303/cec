@@ -443,7 +443,7 @@ unapproved exact payment leg. S06 first-use/changed-destination acceptance remai
 an explicit different action, followed by a separate normal financial review if
 later selected. Parsing, issuer signatures, expiry or a matching amount never
 mean Approved, Paid, sender identity, receiver fulfillment or universal one-time
-use. W11–W15 S09 adds payer-local duplicate tracking as described in the maintained backend map; receiver end-to-end remains BLOCKED; S09-R1 adds private construction/component evidence.
+use. W11–W15 S09 adds payer-local duplicate tracking; S09-R1 adds private construction/component evidence, and S09-R2 demonstrates genuine native recipient association/import and cold verification at bounded offline scope. Receiver evidence remains internal and read-only; no GUI Paid writer is exposed.
 
 Original creation, dispatch and signed output live in the existing encrypted
 workflow. A lost signer response is `SigningUnknown` and forbids another signature;
@@ -502,7 +502,7 @@ validity, selection revocation and Lock preserve their separate results. This is
 bounded protected owning/offline evidence, not current provider or financial-profile
 qualification. FullWallet v3/receiver adjunct and W10 gaps remain unchanged. Initial
 S07 PARTIAL/BLOCKED history and its later closure remain preserved in its report.
-The separately authorized S08 request path is described above. W11–W15 S09 adds durable v2/v3 payer originals and explicit query/reimport reconciliation after expiry; S09-R1 implements private request-to-output construction and internal read-only verification at component scope, with genuine native receiver execution BLOCKED. No receiver Paid writer is exposed. See [backend requests](W11-W15-BACKEND.md#requests). Stop before S10.
+The separately authorized S08 request path is described above. W11–W15 S09 adds durable v2/v3 payer originals and explicit query/reimport reconciliation after expiry. S09-R1 implements private request-to-output construction; S09-R2 passes genuine protected request-bound NAM payment, authenticated inclusion, recipient import, refusal/replay and independent cold verification at bounded offline scope. The verifier remains internal/read-only; no receiver Paid writer is exposed. See [backend requests](W11-W15-BACKEND.md#requests). Stop before S10.
 
 ### W11–W15 S03 restricted observations and CEC advice
 

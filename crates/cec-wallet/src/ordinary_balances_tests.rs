@@ -81,6 +81,33 @@ mod financial {
         )
         .0
     }
+
+    pub(super) fn s09_r2_from_base(
+        base: Fixture,
+        public: &[Id; 4],
+        native: &[SigningKey; 4],
+        owner: FieldBytes,
+        remainder: FieldBytes,
+        keys: &OperationalEntryFixtureKeys<'_>,
+        sink: &mut dyn FnMut(&str, Id, &[u8], Option<&[u8]>),
+    ) -> Fixture {
+        fixture_from_base_with_liquid_parts(
+            public,
+            false,
+            1,
+            false,
+            None,
+            base,
+            Some(native),
+            None,
+            Some(keys),
+            None,
+            Some(sink),
+            None,
+            Some(&[(4, owner), (996, remainder)]),
+        )
+        .0
+    }
 }
 
 const TOKEN: Id = [1; 32];
@@ -1506,3 +1533,6 @@ fn retained_case04_owning_read_and_native_acquisition() {
 
 #[path = "assets_operational_tests.rs"]
 mod assets_operational_tests;
+
+#[path = "s09_r2_native_tests.rs"]
+mod s09_r2_native_tests;

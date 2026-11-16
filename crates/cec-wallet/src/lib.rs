@@ -691,3 +691,10 @@ pub mod native_requests;
     feature = "pndr-local-network-candidate"
 ))]
 mod wallet_w11_w15_s08_fixture;
+
+#[cfg(all(
+    test,
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate"
+))]
+mod s09_r2_protection;
