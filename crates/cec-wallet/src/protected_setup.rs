@@ -2519,3 +2519,7 @@ mod dpos_b06_f1_native;
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
 #[path = "pndr_duplicate_tests.rs"]
 mod duplicate_tests;
+
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+#[path = "pndr_request_association_tests.rs"]
+mod request_association_tests;

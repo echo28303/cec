@@ -1879,6 +1879,7 @@ pub(crate) fn confirmed_liquid_note(
         position,
     };
     let association = ImportAssociation {
+        request: None,
         network,
         genesis,
         profile: verified.body().context.proof,

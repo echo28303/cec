@@ -1,6 +1,9 @@
 //! Current NAM private delivery joins. Decryption, authenticated native output
 //! association and current spending eligibility are independently checked.
 use super::*;
+#[cfg(feature = "pndr-send-candidate")]
+#[path = "pndr_request_association.rs"]
+mod request_association;
 use crate::pndr_envelope::{self, DeliveryGrant, ErrorKind, PinnedWorker};
 use crate::wallet_store::{
     NamNoteData,
@@ -483,6 +486,12 @@ impl WalletV2 {
                 position,
                 accepted_height: row.height,
                 accepted_state: view.state_hash_at(row.height).map_err(history)?,
+                request: payload
+                    .request
+                    .as_ref()
+                    .map(|claim| claim.encode().map(|bytes| bytes.to_vec()))
+                    .transpose()
+                    .map_err(|_| WalletError::Note)?,
             };
             if self
                 .store

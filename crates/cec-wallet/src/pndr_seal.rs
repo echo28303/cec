@@ -198,6 +198,7 @@ mod tests {
         rho[0] = 13;
         let plain = good(
             Payload {
+                request: None,
                 context: [8; 32],
                 transaction: [9; 32],
                 output_index: 6,

@@ -84,6 +84,18 @@ pub(crate) struct ImportAssociation {
     pub position: u64,
     pub accepted_height: u64,
     pub accepted_state: Id,
+    // Private claims retained in the same encrypted batch as the actual note.
+    // Historical rows omit this field and remain unassociated byte-for-byte.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<Vec<u8>>,
+}
+impl Drop for ImportAssociation {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        if let Some(request) = self.request.as_mut() {
+            request.zeroize();
+        }
+    }
 }
 fn state_key(sequence: u64) -> Result<CurrentIndexKey> {
     CurrentIndexKey::new(&sequence_key(STATE, sequence))
@@ -267,6 +279,13 @@ impl WalletStore {
     pub(crate) fn pndr_association(&mut self, nf: &Id) -> Result<Option<ImportAssociation>> {
         self.ensure_committed()?;
         self.optional(&key(b"p/nam-note-association/", nf))
+    }
+    pub(crate) fn pndr_imported_nullifier_for_commitment(
+        &mut self,
+        commitment: &Id,
+    ) -> Result<Option<Id>> {
+        self.ensure_committed()?;
+        self.optional(&key(b"p/nam-commitment/", commitment))
     }
     /// Exact imported-output DATA index; ownership and current eligibility are
     /// still verified by the wallet against its checked native payment/history.
@@ -769,6 +788,19 @@ mod spent_import_tests {
     use super::*;
 
     #[test]
+    fn historical_import_encoding_omits_absent_request_claim() {
+        let historical = serde_json::json!({
+            "network": ([1u8; 32]), "genesis": ([2u8; 32]), "profile": ([3u8; 32]),
+            "tid": ([4u8; 32]), "output_index": 0, "commitment": ([5u8; 32]),
+            "nullifier": ([6u8; 32]), "position": 7, "accepted_height": 8,
+            "accepted_state": ([9u8; 32]),
+        });
+        let row: ImportAssociation = serde_json::from_value(historical.clone()).unwrap();
+        assert!(row.request.is_none());
+        assert!(serde_json::to_value(&row).unwrap() == historical);
+    }
+
+    #[test]
     fn repeated_spent_import_keeps_encrypted_head_progress_and_spend_evidence() {
         // Reuse the current encrypted component writer and maintained metadata
         // fixture. Native authentication happens upstream; this regression owns
@@ -808,7 +840,19 @@ mod spent_import_tests {
             .current(CurrentIndexKey::new(PROGRESS).unwrap(), &progress)
             .unwrap();
         for sequence in 1..=2 {
-            let opening = cec_nam::note::Opening::new([9; 32], sequence, owner).unwrap();
+            // COMPONENT retained DATA only: no native accepted output is
+            // synthesized by this encrypted-storage fixture.
+            let request = (sequence == 1).then(|| cec_nam::private::RequestAssociation {
+                request_format: 3,
+                digest: [101; 32],
+                salt: [102; 32],
+            });
+            let opening = match request.as_ref() {
+                Some(claim) => claim
+                    .opening(&[103; 32], 0, [9; 32], sequence, owner)
+                    .unwrap(),
+                None => cec_nam::note::Opening::new([9; 32], sequence, owner).unwrap(),
+            };
             let note = NamNoteData {
                 origin: [50 + sequence as u8; 32],
                 output_index: 0,
@@ -829,6 +873,7 @@ mod spent_import_tests {
                 position: note.position,
                 accepted_height: 5,
                 accepted_state: [70; 32],
+                request: request.map(|claim| claim.encode().unwrap().to_vec()),
             };
             let state = DeliveryState {
                 disposition: ImportDisposition::Imported,
@@ -895,6 +940,26 @@ mod spent_import_tests {
             }
         }
         for (sequence, state, note, association, spent) in &imports {
+            if association.request.is_some() {
+                for remove in [false, true] {
+                    let mut wrong = association.clone();
+                    if remove {
+                        wrong.request = None;
+                    } else {
+                        *wrong.request.as_mut().unwrap().last_mut().unwrap() ^= 1;
+                    }
+                    assert!(matches!(
+                        store.pndr_publish_import(
+                            *sequence,
+                            state.clone(),
+                            Some(note.clone()),
+                            Some(wrong),
+                            Some(spent.clone()),
+                        ),
+                        Err(WalletError::Note)
+                    ));
+                }
+            }
             for field in 0..4 {
                 let mut wrong = spent.clone();
                 match field {

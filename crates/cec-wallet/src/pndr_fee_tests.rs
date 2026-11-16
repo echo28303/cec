@@ -250,6 +250,7 @@ fn dispatch(
         .into_iter()
         .enumerate()
         .map(|(index, o)| PlannedOutput {
+            request_association: None,
             association: cec_nam::private::Association {
                 recipient: o.owner.bytes(),
                 delivery_key: [4; 32],
@@ -770,6 +771,7 @@ fn contact_result_fixture() -> (ContactProofResultTicket, PndrProofResult) {
     };
     let tx = candidate.identity().unwrap();
     let payload = cec_nam::private::Payload {
+        request: None,
         context: context.identity(),
         transaction: tx,
         output_index: 0,

@@ -10,6 +10,8 @@ mod fixed_requests;
 pub(crate) use fixed_requests::WorkflowFixedRequest;
 #[path = "pndr_payment_request.rs"]
 mod payment_request;
+#[path = "pndr_request_binding_store.rs"]
+mod request_binding;
 pub(crate) use payment_request::WorkflowPaymentRequest;
 
 const CONTACT: &[u8] = b"s25-contact/";
@@ -110,6 +112,10 @@ pub(crate) struct ExactContactAcceptance {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WorkflowOperation {
+    /// Private pre-proof choice, committed atomically with request approval.
+    /// Missing historical originals remain unbound; never backfill a salt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_association: Option<Vec<u8>>,
     pub command: [u8; 16],
     pub intent: WorkflowIntent,
     pub native_command: Id,
@@ -135,7 +141,22 @@ pub(crate) enum WorkflowIntent {
     Contribution(ContributionApproval),
     Swap(crate::swap_owner::SwapApproval),
 }
+impl Drop for WorkflowOperation {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.request_association.zeroize();
+    }
+}
 impl WorkflowOperation {
+    pub(crate) fn request_association(
+        &self,
+    ) -> Result<Option<cec_nam::private::RequestAssociation>> {
+        self.request_association
+            .as_deref()
+            .map(cec_nam::private::RequestAssociation::decode)
+            .transpose()
+            .map_err(|_| WalletError::Artifact)
+    }
     pub(crate) fn delivery(&self) -> &Quote {
         match &self.intent {
             WorkflowIntent::Payment(q) | WorkflowIntent::ReservedPayment(q) => q,
@@ -1617,7 +1638,11 @@ impl WalletStore {
         Ok(request)
     }
     fn check_workflow_operation(&self, operation: &WorkflowOperation) -> Result<()> {
-        if !operation.valid() || operation.native_command == [0; 32] {
+        if !operation.valid()
+            || operation.native_command == [0; 32]
+            || (operation.request_association.is_some()
+                && operation.delivery().request_id.is_none())
+        {
             return Err(WalletError::Artifact);
         }
         let context = self.workflow_context()?;
@@ -1861,6 +1886,7 @@ impl WalletStore {
             self.check_workflow_retained(&selected)?;
             if value.delivery().request_id.is_some() {
                 let request = self.workflow_request_for_quote(value.payment_quote()?)?;
+                Self::check_request_association(value, &request)?;
                 if request.disposition() != &(RequestDisposition::Approved { command: *command }) {
                     return Err(WalletError::Artifact);
                 }
@@ -4850,7 +4876,8 @@ impl WalletStore {
         reserve_only: bool,
     ) -> Result<(WorkflowOperation, bool)> {
         self.ensure_committed()?;
-        let value = WorkflowOperation {
+        let mut value = WorkflowOperation {
+            request_association: None,
             command,
             intent: if reserve_only {
                 WorkflowIntent::ReservedPayment(quote.clone())
@@ -4861,6 +4888,7 @@ impl WalletStore {
         };
         self.check_workflow_operation(&value)?;
         if let Some(old) = self.pndr_workflow_operation(&command)? {
+            value.request_association = old.request_association.clone();
             if old != value {
                 return Err(WalletError::Request);
             }
@@ -4892,6 +4920,13 @@ impl WalletStore {
             if request.disposition() != &RequestDisposition::Pending {
                 return Err(WalletError::RecoveryGuarded);
             }
+            let (format, digest, _) = request.association_terms()?;
+            value.request_association = Some(
+                cec_nam::private::RequestAssociation::new(format, digest)
+                    .and_then(|a| a.encode())
+                    .map_err(|_| WalletError::Entropy)?
+                    .to_vec(),
+            );
             request.approve(command);
             request.put(&mut batch)?;
         }
@@ -4909,6 +4944,7 @@ impl WalletStore {
     ) -> Result<(WorkflowOperation, bool)> {
         self.ensure_committed()?;
         let value = WorkflowOperation {
+            request_association: None,
             command,
             intent: WorkflowIntent::Supply(approval.clone()),
             native_command,
@@ -4961,6 +4997,7 @@ impl WalletStore {
     ) -> Result<(WorkflowOperation, bool)> {
         self.ensure_committed()?;
         let value = WorkflowOperation {
+            request_association: None,
             command,
             native_command,
             intent: WorkflowIntent::Contribution(approval.clone()),
@@ -4998,6 +5035,7 @@ impl WalletStore {
     ) -> Result<(WorkflowOperation, bool)> {
         self.ensure_committed()?;
         let value = WorkflowOperation {
+            request_association: None,
             command,
             native_command,
             intent: WorkflowIntent::Swap(approval.clone()),
@@ -6750,6 +6788,7 @@ pub(crate) mod tests {
             service_allowance: crate::pndr_api::ServiceAllowance::Covered,
         };
         let operation = WorkflowOperation {
+            request_association: None,
             command,
             native_command: native,
             intent: WorkflowIntent::Payment(quote.clone()),
@@ -7618,6 +7657,7 @@ pub(crate) mod tests {
     ) -> Vec<(Vec<u8>, Vec<u8>)> {
         let approval = request.supply.clone().unwrap();
         let operation = WorkflowOperation {
+            request_association: None,
             command: request.local_command,
             native_command: request.command,
             intent: WorkflowIntent::Supply(approval.clone()),
@@ -8785,6 +8825,7 @@ pub(crate) mod tests {
             };
             let context = cec_crypto::pndr_nd1::Context::decode(context).unwrap();
             let payload = cec_nam::private::Payload {
+                request: None,
                 context: candidate.body.context.identity(),
                 transaction: tx,
                 output_index: index,
@@ -10505,6 +10546,7 @@ pub(crate) mod tests {
         }
         assert!(approval.valid());
         let operation = WorkflowOperation {
+            request_association: None,
             command,
             native_command: native,
             intent: WorkflowIntent::Supply(approval.clone()),

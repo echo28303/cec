@@ -650,6 +650,7 @@ impl WalletStore {
         if let (Some(plan), Some(trade)) = (&request.swap, &swap_trade) {
             plan.check_candidate(trade, &intent, &parsed)?;
         }
+        let request_binding = self.pndr_request_binding(*command)?;
         for (index, output) in row.outputs.iter().enumerate() {
             if index == 0 && request.swap.as_ref().is_some_and(|s| s.branch == 1) {
                 let trade = swap_trade.as_ref().ok_or(WalletError::Artifact)?;
@@ -727,6 +728,19 @@ impl WalletStore {
             let c = nd1::Context::decode(context_raw).map_err(|_| WalletError::Artifact)?;
             let expected_delivery = nd1::key_id(delivery_key).map_err(|_| WalletError::Artifact)?;
             let expected_recovery = nd1::key_id(recovery_key).map_err(|_| WalletError::Artifact)?;
+            let expected_request = if index == 0 {
+                request_binding.as_ref().map(|(association, _)| association)
+            } else {
+                None
+            };
+            if p.request.as_ref() != expected_request {
+                return Err(WalletError::Artifact);
+            }
+            if let Some((_, terms)) = request_binding.as_ref().filter(|_| index == 0) {
+                if terms.asset != asset || terms.amount != amount || terms.destination != owner {
+                    return Err(WalletError::Artifact);
+                }
+            }
             if p.transaction != row.tx
                 || p.output_index as usize != index
                 || p.context != parsed.body.context.identity()

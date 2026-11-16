@@ -885,6 +885,7 @@ fn genuine_encrypted_ordinary_balances_and_native_publication() {
         position: foreign_position as u64,
     };
     let foreign_association = ImportAssociation {
+        request: None,
         network: view.context().network,
         genesis: view.genesis_hash(),
         profile: view.context().profile,
@@ -1028,6 +1029,7 @@ fn genuine_encrypted_ordinary_balances_and_native_publication() {
             position: row.first_position + index as u64,
         };
         let association = ImportAssociation {
+            request: None,
             network: view.context().network,
             genesis: view.genesis_hash(),
             profile: view.context().profile,
@@ -1154,6 +1156,7 @@ fn genuine_encrypted_ordinary_balances_and_native_publication() {
         position: foreign_position as u64,
     };
     let forged_association = ImportAssociation {
+        request: None,
         network: view.context().network,
         genesis: view.genesis_hash(),
         profile: view.context().profile,
@@ -1336,6 +1339,7 @@ fn retained_case04_owning_read_and_native_acquisition() {
             position: row.first_position + u64::from(index),
         };
         let association = ImportAssociation {
+            request: None,
             network: context.network,
             genesis: genesis_hash,
             profile: context.profile,
@@ -1464,6 +1468,7 @@ fn retained_case04_owning_read_and_native_acquisition() {
         position: foreign_position as u64,
     };
     let association = ImportAssociation {
+        request: None,
         network: context.network,
         genesis: genesis_hash,
         profile: context.profile,

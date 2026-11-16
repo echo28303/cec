@@ -1157,6 +1157,7 @@ mod nam_inclusion_tests {
             position: 42,
         };
         let association = crate::wallet_store::pndr_import::ImportAssociation {
+            request: None,
             network: [10; 32],
             genesis: [11; 32],
             profile: context.proof,

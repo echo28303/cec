@@ -76,6 +76,7 @@ fn retained_output(
     role: u8,
 ) -> RetainedOutput {
     let payload = Payload {
+        request: None,
         context,
         transaction: tx,
         output_index: index,
@@ -522,6 +523,7 @@ fn run_shared(
         .as_ref()
         .map(|change| {
             let association = pndr_import::ImportAssociation {
+                request: None,
                 network: c.network,
                 genesis: core.ledger.genesis_hash(),
                 profile: c.profile,

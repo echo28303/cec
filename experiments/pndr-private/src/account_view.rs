@@ -122,6 +122,7 @@ fn utility(content: &wire::Content) -> Result<()> {
             return Err(());
         }
         let mut payload = Payload {
+            request: None,
             context: [4; 32],
             transaction: [5; 32],
             output_index: 0,

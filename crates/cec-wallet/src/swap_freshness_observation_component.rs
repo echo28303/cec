@@ -169,6 +169,7 @@ fn pending_obligation(
     };
     let context = view.context();
     let association = ImportAssociation {
+        request: None,
         network: context.network,
         genesis: view.genesis_hash(),
         profile: context.profile,

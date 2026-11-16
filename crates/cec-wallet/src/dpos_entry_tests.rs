@@ -41,6 +41,7 @@ pub(super) fn append_genesis_note(
         position,
     };
     let association = ImportAssociation {
+        request: None,
         network: genesis.context().network,
         genesis: genesis.genesis_hash(),
         profile: genesis.context().profile,

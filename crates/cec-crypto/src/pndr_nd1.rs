@@ -1,7 +1,9 @@
 //! Current NAM private delivery DATA. Parsing conveys no history or wallet authority.
 //! One final output payload, one padded HPKE envelope, and no later reference.
 pub use cec_nam::note::{FieldBytes, Opening};
-pub use cec_nam::private::{Association, KeyPurpose, PAYLOAD_LEN, Payload};
+pub use cec_nam::private::{
+    Association, KeyPurpose, PAYLOAD_LEN, Payload, REQUEST_PAYLOAD_LEN, RequestAssociation,
+};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
@@ -39,8 +41,8 @@ pub enum Purpose {
     Recovery = 2,
 }
 impl Purpose {
-    pub fn plaintext_len(self) -> usize {
-        PAYLOAD_LEN
+    pub fn accepts_plaintext_len(self, len: usize) -> bool {
+        matches!(len, PAYLOAD_LEN | REQUEST_PAYLOAD_LEN)
     }
     pub fn frame_len(self) -> usize {
         NOTE_FRAME_LEN
@@ -215,6 +217,8 @@ pub enum EnvelopePolicy {
 }
 pub const PADDED_FRAME_LEN: usize = NOTE_FRAME_LEN;
 const PADDED_PLAIN_LEN: usize = PADDED_FRAME_LEN - HEADER_LEN - 16;
+/// 2048 - 1142-byte header - 16-byte AEAD tag - 4-byte raw-length prefix.
+pub const RAW_PLAINTEXT_CAP: usize = PADDED_PLAIN_LEN - 4;
 impl EnvelopePolicy {
     pub fn frame_len(self, _purpose: Purpose) -> usize {
         PADDED_FRAME_LEN
@@ -239,7 +243,7 @@ impl EnvelopePolicy {
             return Err(Reject::Length);
         }
         let n = u32::from_be_bytes(plaintext[..4].try_into().unwrap()) as usize;
-        if n != PAYLOAD_LEN {
+        if !context.purpose().accepts_plaintext_len(n) {
             return Err(Reject::Length);
         }
         let end = 4usize.checked_add(n).ok_or(Reject::Length)?;
@@ -367,9 +371,10 @@ pub fn request_binding(request: &[u8]) -> [u8; 32] {
     Sha256::digest(request).into()
 }
 pub fn encode_response(binding: [u8; 32], plaintext: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-    if plaintext.len() != PAYLOAD_LEN {
+    if !Purpose::Delivery.accepts_plaintext_len(plaintext.len()) {
         return Err(Reject::Length);
     }
+    Payload::decode(plaintext).map_err(|_| Reject::Encoding)?;
     let mut out = Zeroizing::new(RESPONSE_TAG.to_vec());
     out.extend(binding);
     out.push(0);
@@ -421,7 +426,7 @@ pub fn decode_response<'a>(
     if status != 0 {
         return Err(Reject::Tag);
     }
-    if n != context.purpose().plaintext_len() {
+    if !context.purpose().accepts_plaintext_len(n) {
         return Err(Reject::Length);
     }
     let plaintext = r.take(n)?;
@@ -482,7 +487,7 @@ impl SealRequest {
         let context = Context::decode(r.take(INFO_LEN)?)?;
         let public_key = r.array()?;
         let n = u32::from_be_bytes(r.array()?) as usize;
-        if n != context.purpose().plaintext_len() {
+        if !context.purpose().accepts_plaintext_len(n) {
             return Err(Reject::Length);
         }
         let plaintext = r.take(n)?;

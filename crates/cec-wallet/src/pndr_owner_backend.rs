@@ -1012,6 +1012,7 @@ mod disclosure_binding_tests {
             opening: vec![],
         };
         let association = crate::wallet_store::pndr_import::ImportAssociation {
+            request: None,
             network: location.context.network,
             genesis: location.genesis,
             profile: location.context.profile,
@@ -10160,6 +10161,7 @@ mod recovered_payment_scope_tests {
             service_allowance: api::ServiceAllowance::Covered,
         };
         let mut operation = WorkflowOperation {
+            request_association: None,
             command: [1; 16],
             native_command: [2; 32],
             intent: WorkflowIntent::Payment(quote.clone()),

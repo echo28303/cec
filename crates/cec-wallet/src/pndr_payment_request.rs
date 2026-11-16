@@ -11,26 +11,44 @@ impl WorkflowPaymentRequest {
     /// In-memory terms projection only. The signature is checked in its original
     /// domain before projecting; this value is never signed or persisted.
     pub(crate) fn terms(&self) -> Result<FixedRequestBody> {
+        self.association_terms().map(|(_, _, terms)| terms)
+    }
+    /// Authenticate the original signed version once; no persisted conversion.
+    pub(crate) fn association_terms(&self) -> Result<(u8, Id, FixedRequestBody)> {
         Ok(match self {
-            Self::Fixed(r) => r.parsed()?.body().clone(),
+            Self::Fixed(r) => {
+                let signed = r.parsed()?;
+                (
+                    3,
+                    signed
+                        .body()
+                        .content_id()
+                        .map_err(|_| WalletError::Artifact)?,
+                    signed.body().clone(),
+                )
+            }
             Self::Legacy(r) => {
                 let signed = r.parsed()?;
                 let b = signed.body();
-                FixedRequestBody {
-                    context: b.context.clone(),
-                    requester: b.requester,
-                    payer_rule: PayerRule::RestrictedPayer(b.intended_payer),
-                    receiving_bundle_id: b.receiving_bundle_id,
-                    receiving_bundle_generation: b.receiving_bundle_generation,
-                    receiving_policy_commitment: b.receiving_policy_commitment,
-                    destination: b.destination,
-                    asset: b.asset,
-                    amount: b.amount,
-                    memo: b.memo.clone(),
-                    request_id: b.request_id,
-                    issued_at: b.issued_at,
-                    expires_at: b.expires_at,
-                }
+                (
+                    2,
+                    b.content_id().map_err(|_| WalletError::Artifact)?,
+                    FixedRequestBody {
+                        context: b.context.clone(),
+                        requester: b.requester,
+                        payer_rule: PayerRule::RestrictedPayer(b.intended_payer),
+                        receiving_bundle_id: b.receiving_bundle_id,
+                        receiving_bundle_generation: b.receiving_bundle_generation,
+                        receiving_policy_commitment: b.receiving_policy_commitment,
+                        destination: b.destination,
+                        asset: b.asset,
+                        amount: b.amount,
+                        memo: b.memo.clone(),
+                        request_id: b.request_id,
+                        issued_at: b.issued_at,
+                        expires_at: b.expires_at,
+                    },
+                )
             }
         })
     }
