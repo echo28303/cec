@@ -1,0 +1,143 @@
+"""Finite final-source joins on public fixtures; no Git, wallets or replay."""
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+
+spec = importlib.util.spec_from_file_location('s18_final_boundary', Path(__file__).with_name('swaps_s18_final.py'))
+final = importlib.util.module_from_spec(spec)
+with patch.object(sys, 'path', [str(Path(__file__).parent), *sys.path]):
+    spec.loader.exec_module(final)
+
+
+def digest(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def selected(root):
+    return dict(schema='cec-swaps-s18-r3-funded-continuation-v1', root=str(root),
+                sequence=22, stage='restored-ready-before-claims')
+
+
+def write(path, value):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    raw = json.dumps(value, sort_keys=True, separators=(',', ':')).encode()
+    path.write_bytes(raw)
+    path.chmod(0o600)
+    return digest(raw)
+
+
+class Journey(SimpleNamespace):
+    pass
+
+
+class FinalContinuationBoundaries(unittest.TestCase):
+    def test_only_exact_r3_use22_avoids_legacy_window(self):
+        with patch.object(final, 'ROOT', final.R3):
+            value = selected(final.R3)
+            self.assertFalse(final._uses_renewal_window(value))
+            self.assertIsNone(final._primary_window_paths(value))
+            for changed in (dict(sequence=21), dict(sequence=23), dict(sequence=True),
+                    dict(root=str(final.R2)), dict(stage='captured-inactive-recovery')):
+                with self.subTest(changed=changed), self.assertRaises(RuntimeError):
+                    final._uses_renewal_window({**value, **changed})
+            with self.assertRaisesRegex(RuntimeError, 'R2_CONTINUATION_SCOPE'):
+                final._uses_renewal_window(dict(schema='cec-swaps-s18-controller-continuation-v1', sequence=22))
+        with patch.object(final, 'ROOT', final.R2):
+            self.assertTrue(final._uses_renewal_window(dict(schema='cec-swaps-s18-controller-continuation-v1', sequence=6)))
+
+    def test_current_view_joins_original_imports_and_activation_without_new_record(self):
+        with tempfile.TemporaryDirectory(prefix='s18-final-old-activation-') as temporary:
+            root = Path(temporary)
+            value = selected(root)
+            records = {
+                'recovery-view/public-root/package-import.json': dict(inactive=True,
+                    fence_or_signature_or_dispatch=False, source_denial=dict(original_sources_denied=True)),
+                'recovery-view/public-root/inactive-native-import.json': dict(actors=0, financial_operations=0, fence=False),
+                'recovery-view/public-root/native-activation-complete.json': dict(disk_reopened=True,
+                    writer_generation=2, actors_started=0),
+            }
+            value['retained'] = {name: write(root / name, row) for name, row in records.items()}
+            journey = SimpleNamespace(continuation_selection=value, recovery_view=SimpleNamespace(
+                public_root=root / 'recovery-view-live-0022/public-root',
+                result_path=lambda name: self.fail('new activation requested')))
+            with patch.multiple(final, ROOT=root, R3=root):
+                inputs = final.Inputs()
+                association = final._recovery_association(journey, inputs)
+                self.assertEqual(len(inputs.files), 3)
+                self.assertEqual(association['activation']['path'], 'recovery-view/public-root/native-activation-complete.json')
+                self.assertFalse((root / 'recovery-view-live-0022').exists())
+                write(root / association['activation']['path'], dict(disk_reopened=True, writer_generation=3, actors_started=0))
+                with self.assertRaisesRegex(RuntimeError, 'ORIGINAL_ACTIVATION_PIN'):
+                    final._recovery_association(journey, final.Inputs())
+
+    def test_source_supplement_is_selected_once_and_changed_bytes_refuse(self):
+        with tempfile.TemporaryDirectory(prefix='s18-final-supplement-') as temporary:
+            root = Path(temporary)
+            value = selected(root)
+            value['retained'] = {name: write(root / name, dict(original=name)) for name in
+                ('operational-windows/window-0001.json', 'live-uses/use-0021.json', 'prelaunch-selection-0001.json')}
+            raw = json.dumps(value, sort_keys=True, separators=(',', ':')).encode()
+            sha = digest(raw)
+            path = root / f'live-continuations/selection-0022-{sha[:16]}.json'
+            self.assertEqual(write(path, value), sha)
+            journey = SimpleNamespace(continuation_selection=value, continuation_path=path, continuation_sha256=sha)
+            with patch.multiple(final, ROOT=root, R3=root):
+                inputs = final.Inputs()
+                final._r3_source_supplement(journey, inputs)
+                final._r3_source_supplement(journey, inputs)
+                self.assertEqual(len(inputs.files), 4)
+                write(path, {**value, 'changed': True})
+                with self.assertRaisesRegex(RuntimeError, 'R3_SOURCE_SUPPLEMENT_PIN'):
+                    final._r3_source_supplement(journey, final.Inputs())
+
+    def test_bindings_keep_original_provenance_with_separate_checked_correction(self):
+        with tempfile.TemporaryDirectory(prefix='s18-final-source-') as temporary:
+            base = Path(temporary)
+            root, source_dir = base / 'r3', base / 'source'
+            source_dir.mkdir()
+            (source_dir / 'patch.py').write_bytes(b'checked controller correction')
+            (source_dir / 'Cargo.lock').write_bytes(b'original compiled lock')
+            locks = {'Cargo.lock': digest(b'original compiled lock')}
+            original = dict(source_head='1' * 40, source_tree='2' * 40, support_head='3' * 40,
+                design_head=final.DESIGN, cargo_locks=locks)
+            current = dict(source_head='4' * 40, source_tree='5' * 40, support_head='6' * 40,
+                patch_sha256=digest(b'new patch'), cargo_locks=locks,
+                source_files={'patch.py': dict(sha256=digest(b'checked controller correction'), bytes=29)})
+            value = dict(selected(root), corrected_source=current)
+            journey = Journey(provenance=original, continuation_selection=value,
+                continuation_path=root / 'live-continuations/selected.json', continuation_sha256='a' * 64)
+            values = {'controller-parent.json': dict(source=original, native_genesis_sha256='b' * 64),
+                'native/manifest.json': dict(canonical_path=str(root / 'native'), engine_genesis_sha256='b' * 64, config_hash_hex='c' * 64),
+                'native/pndr-local-authorization.json': dict(schema_version='cec-swaps-s18-local-network-authorization-v1',
+                    engine_genesis_sha256_hex='b' * 64, config_hash_hex='c' * 64)}
+            def git(argv, cwd, text=False):
+                if argv[1] == 'diff':
+                    return b'new patch'
+                self.assertEqual(argv[:2], ['git', 'rev-parse'])
+                key = 'support_head' if cwd == source_dir.parent / 'swaps-s01-support' else (
+                    'source_tree' if argv[2] == 'HEAD^{tree}' else 'source_head')
+                return current[key] + '\n'
+            with patch.multiple(final, ROOT=root, R3=root, C=source_dir), \
+                    patch.object(sys.modules[__name__], 'continuation_binding', create=True, return_value=value) as binding, \
+                    patch.object(final.subprocess, 'check_output', side_effect=git):
+                result = final._bindings(journey, values)
+                self.assertEqual(result, {name: original[name] for name in ('source_head', 'source_tree', 'support_head', 'design_head')})
+                binding.assert_called_once_with(journey.continuation_path, journey.continuation_sha256, admission=False)
+                journey.provenance = current
+                with self.assertRaisesRegex(RuntimeError, 'ORIGINAL_SOURCE_SELECTION'):
+                    final._bindings(journey, values)
+                journey.provenance = original
+                current['source_files']['patch.py']['sha256'] = '0' * 64
+                with self.assertRaisesRegex(RuntimeError, 'SELECTED_SOURCE_FILE'):
+                    final._bindings(journey, values)
+
+
+if __name__ == '__main__':
+    unittest.main()

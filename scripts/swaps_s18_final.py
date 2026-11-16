@@ -260,18 +260,20 @@ def _snapshot(inputs, rows, label):
 
 def _recovery_association(journey, inputs):
     selected = getattr(journey, 'continuation_selection', None) or {}
-    if selected.get('schema') != 'cec-swaps-s18-recovery-continuation-v1':
+    r3 = _r3_funded_continuation(selected)
+    if not r3 and selected.get('schema') != 'cec-swaps-s18-recovery-continuation-v1':
         return None
-    need(ROOT == R2 and type(selected.get('sequence')) is int and 5 <= selected['sequence'] <= 20
+    need(r3 or (ROOT == R2 and type(selected.get('sequence')) is int and 5 <= selected['sequence'] <= 20
          and selected.get('stage') == 'captured-inactive-recovery'
-         and selected.get('root') == str(ROOT), 'EXACT_RECOVERY_CONTINUATION')
+         and selected.get('root') == str(ROOT)), 'EXACT_RECOVERY_CONTINUATION')
     paths = dict(package_import='recovery-view/public-root/package-import.json',
         inactive_native_import='recovery-view/public-root/inactive-native-import.json')
     records, association = {}, {}
     for name, relative in paths.items():
         records[name] = inputs.read(relative)
         pin = inputs.files[relative]['sha256']
-        need(pin == selected[name + '_sha256'], 'ORIGINAL_INACTIVE_IMPORT_PIN')
+        need(pin == (selected['retained'][relative] if r3 else selected[name + '_sha256']),
+             'ORIGINAL_INACTIVE_IMPORT_PIN')
         association[name] = dict(path=relative, sha256=pin)
     package, inactive = records['package_import'], records['inactive_native_import']
     need(package['inactive'] is True and package['fence_or_signature_or_dispatch'] is False
@@ -279,23 +281,57 @@ def _recovery_association(journey, inputs):
          'ORIGINAL_SWAP_IMPORT_INACTIVE')
     need(inactive['actors'] == 0 and inactive['financial_operations'] == 0
          and inactive['fence'] is False, 'ORIGINAL_NATIVE_IMPORT_INACTIVE')
-    activation_path = Path(journey.recovery_view.result_path('native-activation-complete.json'))
-    expected_view = ROOT / f"recovery-view-primary-{selected['sequence']:02}"
-    need(activation_path == expected_view / 'public-root/native-activation-complete.json',
-         'CURRENT_RECOVERY_ACTIVATION_PATH')
+    if r3:
+        need(Path(journey.recovery_view.public_root) == ROOT / 'recovery-view-live-0022/public-root',
+             'CURRENT_RESTORED_VIEW_PATH')
+        activation_path = ROOT / 'recovery-view/public-root/native-activation-complete.json'
+    else:
+        activation_path = Path(journey.recovery_view.result_path('native-activation-complete.json'))
+        expected_view = ROOT / f"recovery-view-primary-{selected['sequence']:02}"
+        need(activation_path == expected_view / 'public-root/native-activation-complete.json',
+             'CURRENT_RECOVERY_ACTIVATION_PATH')
     activation = inputs.read(activation_path)
     need(activation['disk_reopened'] is True and type(activation['writer_generation']) is int
          and activation['writer_generation'] > 0 and activation['actors_started'] == 0,
          'CURRENT_RECOVERY_ACTIVATION')
     relative = str(activation_path.relative_to(ROOT))
+    if r3:
+        need(inputs.files[relative]['sha256'] == selected['retained'][relative], 'ORIGINAL_ACTIVATION_PIN')
     association['activation'] = dict(path=relative, sha256=inputs.files[relative]['sha256'])
     return association
 
 
+def _r3_funded_continuation(continuation):
+    if continuation.get('schema') != 'cec-swaps-s18-r3-funded-continuation-v1':
+        return False
+    need(ROOT == R3 and continuation.get('root') == str(ROOT)
+         and type(continuation.get('sequence')) is int and continuation['sequence'] == 22
+         and continuation.get('stage') == 'restored-ready-before-claims', 'EXACT_R3_FUNDED_CONTINUATION')
+    return True
+
+
 def _uses_renewal_window(continuation):
+    if _r3_funded_continuation(continuation):
+        return False
     need(not continuation or ROOT == R2, 'R2_CONTINUATION_SCOPE')
     return (continuation.get('schema') == 'cec-swaps-s18-controller-continuation-v1'
             and continuation.get('sequence', 0) > 5)
+
+
+def _r3_source_supplement(journey, inputs):
+    selected = getattr(journey, 'continuation_selection', None) or {}
+    if not _r3_funded_continuation(selected):
+        return
+    path = Path(journey.continuation_path)
+    need(path.parent == ROOT / 'live-continuations'
+         and path.name == f'selection-0022-{journey.continuation_sha256[:16]}.json', 'R3_SOURCE_SUPPLEMENT_PATH')
+    need(inputs.read(path) == selected
+         and inputs.files[str(path.relative_to(ROOT))]['sha256'] == journey.continuation_sha256,
+         'R3_SOURCE_SUPPLEMENT_PIN')
+    for relative in ('operational-windows/window-0001.json', 'live-uses/use-0021.json',
+                     'prelaunch-selection-0001.json'):
+        inputs.read(relative)
+        need(inputs.files[relative]['sha256'] == selected['retained'][relative], 'ORIGINAL_R3_ADMISSION_PIN')
 
 
 def _primary_window_paths(continuation):
@@ -372,6 +408,7 @@ def collect(journey, setup, trade, fund_tx, claim_tx, onward, initial, final, *,
         'receipt-verification.json')
     for name in fixed:
         inputs.read(name)
+    _r3_source_supplement(journey, inputs)
     recovery = _recovery_association(journey, inputs)
     _primary_window_inputs(journey, inputs)
     continuation = getattr(journey, 'continuation_selection', None) or {}
@@ -427,7 +464,8 @@ def _bindings(journey, values):
         need(type(value) is str and len(value) == 40 and all(c in '0123456789abcdef' for c in value), 'FULL40_SOURCE_PIN')
     continuation = getattr(journey, 'continuation_selection', None)
     if continuation is not None:
-        need(ROOT == R2, 'R2_CONTINUATION_SCOPE')
+        r3 = _r3_funded_continuation(continuation)
+        need(ROOT == R2 or r3, 'R2_CONTINUATION_SCOPE')
         # The original compiled roles and original parent remain immutable.
         # A separately hash-selected controller correction owns only its
         # declared Python source and current checkout/patch identities.
@@ -449,6 +487,8 @@ def _bindings(journey, values):
                  and active['window'] == values[relative] == journey.operational_window,
                  'SAME_AUTHORIZED_PRIMARY_WINDOW')
         current = continuation['corrected_source']
+        if r3:
+            need(current['cargo_locks'] == source['cargo_locks'], 'ORIGINAL_COMPILED_LOCKS')
     else:
         current = source
     for directory, expression, expected in ((C, 'HEAD', current['source_head']),
@@ -488,6 +528,7 @@ def verify(journey):
         inputs.read(relative)
         need(inputs.files[relative] == expected, 'RETAINED_INPUT_CHANGED')
     values = inputs.values
+    _r3_source_supplement(journey, inputs)
     continuation = getattr(journey, 'continuation_selection', None) or {}
     if _uses_renewal_window(continuation):
         relative = str(Path(continuation.get('operational_window',

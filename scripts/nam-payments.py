@@ -2432,8 +2432,13 @@ class Journey:
         while (ROOT/f'fee-assemble-{serial}-input.json').exists():serial+=1
         source=ROOT/f'fee-assemble-{serial}-input.json'; target=ROOT/f'fee-assemble-{serial}-output.json'
         save(source,request)
+        # This direct signed-history assembler consumes no Bitcoin process
+        # capability. Keep the parent's selected Core handles for their users.
+        launch_env={**os.environ,'RAYON_NUM_THREADS':'4'}
+        for name in ('CEC_SWAPS_S18_CORE_CMDLINE_FD','CEC_SWAPS_S18_CORE_STAT_FD','CEC_SWAPS_S18_CORE_EXE_FD'):
+            launch_env.pop(name,None)
         self.capture.call('fee-assemble',[self.run.binary('generator'),'__p5_assemble',self.native_directory,ROOT/'history',
-            self.fee_height,source,target],{**os.environ,'RAYON_NUM_THREADS':'4'},1800)
+            self.fee_height,source,target],launch_env,1800)
         return read(target)
 
     def fee_ready(self):

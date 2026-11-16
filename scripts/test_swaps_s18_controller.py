@@ -687,6 +687,142 @@ class R3PrelaunchBinding(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'ORIGINAL_CONTEXT'):
             controller.prelaunch_binding(self.root/'prelaunch-selection-0001.json','55'*32)
 
+    def test_funded_current_source_allows_entry_fix_but_not_changed_compiled_host(self):
+        original=json.loads(json.dumps(self.selected))
+        current=json.loads(json.dumps(self.selected['corrected_source']))
+        current.update(source_head='head',source_tree='tree',support_head='support',
+            patch_sha256=hashlib.sha256(b'diff').hexdigest())
+        name='scripts/swaps-s18.py';(self.source/name).write_text('new entry correction')
+        current['source_files'][name]=dict(sha256=controller.sha(self.source/name),bytes=(self.source/name).stat().st_size)
+        def git(argv,**options):
+            if 'diff' in argv:return b'diff'
+            return 'tree' if argv[-1]=='HEAD^{tree}' else 'support' if options['cwd']==self.source.parent/'swaps-s01-support' else 'head'
+        with patch.object(controller.subprocess,'check_output',side_effect=git):
+            controller.r3_current_source(dict(corrected_source=current),original)
+            (self.source/'host.rs').write_text('changed compiled host source')
+            current['source_files']['host.rs']=dict(sha256=controller.sha(self.source/'host.rs'),bytes=(self.source/'host.rs').stat().st_size)
+            with self.assertRaisesRegex(RuntimeError,'CONTROLLER_ONLY_CORRECTION'):
+                controller.r3_current_source(dict(corrected_source=current),original)
+
+
+class R3FundedContinuation(unittest.TestCase):
+    """Public stopped-cut DATA fixtures; no wallets, services or real ledger."""
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix='cec-s18-r3-funded-')
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name) / 'r3'; self.root.mkdir(mode=0o700)
+        self.folder = self.root / 'live-continuations'; self.folder.mkdir(mode=0o700)
+        (self.root / 'live-uses').mkdir(mode=0o700)
+        self.parent = dict(deadline_monotonic_ns=10**25, work_deadline_monotonic_ns=10**25-1,
+            prelaunch_selection=dict(path=str(self.root/'prelaunch-selection-0001.json'), sha256='a'*64),
+            prelaunch_selection_sha256='a'*64)
+        self.context = dict(parent=self.parent, parent_sha256='b'*64, window_sha256='c'*64,
+            last_use_sha256='d'*64, prelaunch={})
+        self.names = {'cleanup.json', 'retained-services.json', 'core/setup.json', 'trade.json',
+            'negotiation.json', 'held-fund.json', 'dpos-submitted.json', 'original-owner-offline.json',
+            'operational-windows/window-0001.json', 'live-uses/use-0021.json', 'prelaunch-selection-0001.json',
+            'recovery-inputs/final-selection.json', 'recovery-view/prepared.json',
+            'recovery-view/public-root/package-import.json', 'recovery-view/public-root/inactive-native-import.json',
+            'recovery-view/public-root/native-activation-complete.json',
+            'recovery-view/public-root/s18-recovered-bob-stop.json', 'stale-source-refusal.json',
+            'results/external-terminal-external-fund.json', 'resident-1/results/000001.json',
+            'resident-2/results/000001.json', *(f's18-initial-reopened-owner-{n}-snapshot.json' for n in range(3))}
+        for name in self.names: self.write(name, {})
+        self.write('cleanup.json', dict(native_stop_complete=True, owner_stop_errors=[], service_state_active=True,
+            retained_services='retained-services.json', owned_children=[dict(actual_exit=0, actual_signal=None)]))
+        self.write('held-fund.json', dict(transaction_hex='1'*64))
+        self.write('results/external-terminal-external-fund.json', dict(transaction_id_hex='2'*64))
+        self.write('recovery-view/public-root/native-activation-complete.json',
+            dict(schema='cec-swaps-s18-native-activation-v1',disk_reopened=True, writer_generation=2, actors_started=0))
+        self.write('recovery-view/public-root/s18-recovered-bob-stop.json',
+            dict(schema='cec-pndr-owner-runtime-v3',outcome='stopped', terminal_error=None, unfinished_workers=0, proof_jobs_started=0, network_jobs_started=0))
+        for owner, label in ((1, 'native-import'), (2, 'native-fund')):
+            self.write(f'resident-{owner}/results/000001.json', dict(label=label, outcome=dict(ok=True,
+                result=dict(response=dict(swap=dict(trade_id_hex='3'*64, transaction_id_hex='1'*64))))))
+        for leaf in ('master', 'bob'): (self.root / 'restored' / leaf).mkdir(parents=True, mode=0o700)
+        self.cut = dict(schema='cec-swaps-s18-r3-restored-stopped-cut-v1', root=str(self.root),
+            sequence=21, next_sequence=22, standing_authority_sha256=controller.authority.AUTHORITY_SHA256,
+            parent_sha256='b'*64, window_sha256='c'*64, prelaunch_selection_sha256='a'*64, use21_sha256='d'*64,
+            native_fund_transaction='1'*64, bitcoin_fund_transaction='2'*64, trade_id_hex='3'*64,
+            native_fund_result='resident-2/results/000001.json', native_import_result='resident-1/results/000001.json',
+            retained_files_sha256={n:controller.sha(self.root/n) for n in self.names},
+            restored_metadata={f'restored/{n}':controller.renewal._primary_master_metadata(self.root/'restored'/n)
+                for n in ('master', 'bob')})
+        self.write('live-continuations/stopped-cut-0021.json', self.cut)
+        pins = self.cut['retained_files_sha256']
+        self.selected = dict(schema=controller.R3_FUNDED_SCHEMA, root=str(self.root), sequence=22,
+            stage='restored-ready-before-claims', authorization_sha256=controller.authority.AUTHORITY_SHA256,
+            parent_sha256='b'*64, window_sha256='c'*64, original_use_sha256='d'*64,
+            prelaunch_selection=self.parent['prelaunch_selection'],
+            stopped_cut=dict(path=str(self.folder/'stopped-cut-0021.json'),
+                sha256=controller.sha(self.folder/'stopped-cut-0021.json')),
+            retained=pins, service_retention=dict(sequence=0, report='retained-services.json', sha256=pins['retained-services.json']),
+            original_owner_offline_sha256=pins['original-owner-offline.json'],
+            recovery_view_prepared_sha256=pins['recovery-view/prepared.json'], corrected_source={},
+            **{k:self.cut[k] for k in ('native_fund_transaction','bitcoin_fund_transaction','trade_id_hex',
+                'native_fund_result','native_import_result')})
+        self.path = self.folder/'selection-0022-public.json'; self.write(str(self.path.relative_to(self.root)), self.selected)
+        for patcher in (patch.object(controller,'ROOT',self.root),patch.object(controller.roots,'R3',self.root),
+                patch.object(controller.authority,'validate',return_value=self.context),
+                patch.object(controller.authority,'validate_cleanup',return_value=self.context),
+                patch.object(controller,'r3_current_source')):
+            patcher.start();self.addCleanup(patcher.stop)
+
+    def write(self, name, value):
+        file = self.root/name;file.parent.mkdir(parents=True,exist_ok=True)
+        file.write_bytes(controller.base.encoded(value));file.chmod(0o600)
+
+    def binding(self, admission=True):
+        return controller.r3_funded_binding(self.path,controller.sha(self.path),admission)
+
+    def test_admission_is_append_only_and_original_clock_anchor_survives(self):
+        self.assertEqual(self.binding(), self.selected)
+        journey=controller.Journey.__new__(controller.Journey)
+        journey.continuation_selection=self.selected;journey.continuation_path=self.path
+        journey.continuation_sha256=controller.sha(self.path);journey.capture=SimpleNamespace()
+        self.write('controller-parent.json', self.parent)
+        original=(self.root/'controller-parent.json').read_bytes()
+        with patch.dict(os.environ,{},clear=True):
+            journey.enroll_parent()
+            self.assertEqual(os.environ['CEC_SWAPS_S18_RETENTION_SEQUENCE'],'22')
+            self.assertEqual(os.environ['CEC_SWAPS_S18_RESTORE_SEQUENCE'],'0')
+            self.assertNotIn('CEC_SWAPS_S18_CONTINUATION_SEQUENCE',os.environ)
+        self.assertEqual(journey.work_deadline_ns,self.parent['work_deadline_monotonic_ns'])
+        self.assertEqual((self.root/'controller-parent.json').read_bytes(),original)
+        with self.assertRaisesRegex(RuntimeError,'NO_PRIOR_CLAIM_OR_ADMISSION'): self.binding()
+        (self.root/'restored/bob/new-live-journal').write_text('allowed live state after admission')
+        self.assertEqual(self.binding(admission=False),self.selected)
+
+    def test_changed_cut_destination_and_unknown_cleanup_refuse_before_admission(self):
+        (self.root/'restored/bob/unexpected').write_text('changed stopped state')
+        with self.assertRaisesRegex(RuntimeError,'DESTINATION_METADATA_CHANGED'): self.binding()
+        (self.root/'restored/bob/unexpected').unlink()
+        self.write('cleanup.json',dict(native_stop_complete=True,owner_stop_errors=['UNKNOWN']))
+        with self.assertRaisesRegex(RuntimeError,'STOPPED_CONTEXT_CHANGED'): self.binding()
+        self.assertFalse((self.root/'live-uses/use-0022.json').exists())
+
+    def test_original_fund_and_claim_outputs_cannot_be_replaced(self):
+        self.selected['native_fund_transaction']='4'*64
+        self.write(str(self.path.relative_to(self.root)),self.selected)
+        with self.assertRaisesRegex(RuntimeError,'SAME_FUNDED_OPERATIONS'): self.binding()
+        self.selected['native_fund_transaction']='1'*64
+        self.write(str(self.path.relative_to(self.root)),self.selected)
+        self.write('requests/native-claim-review.json',{})
+        with self.assertRaisesRegex(RuntimeError,'NO_PRIOR_CLAIM_OR_ADMISSION'): self.binding()
+
+    def test_reopen_path_cannot_call_activation_import_or_stale_source(self):
+        journey=controller.Journey.__new__(controller.Journey)
+        journey.continuation_selection=self.selected;journey.capture=SimpleNamespace(deadline_ns=123000000000)
+        journey.prepare_recovery_view=MagicMock();journey.open_resident=MagicMock()
+        journey.recovery_view=SimpleNamespace(wrapper=object());journey.financial_ready=MagicMock()
+        journey.height=MagicMock(return_value=15);journey.step=MagicMock();journey.activate_recovery=MagicMock()
+        with patch.object(controller,'save') as saved,patch.object(controller,'sha',return_value='a'*64):
+            journey.resume_restored_primary()
+        journey.open_resident.assert_called_once_with(1,money=True,wrapper=journey.recovery_view.wrapper)
+        journey.financial_ready.assert_called_once_with(123.0)
+        journey.step.assert_not_called();journey.activate_recovery.assert_not_called()
+        self.assertEqual(saved.call_args.args[0],self.root/'recovery-protection-ready.json')
+
 
 class R3OfflineSelection(unittest.TestCase):
     def load(self):

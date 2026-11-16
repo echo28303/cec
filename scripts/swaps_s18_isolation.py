@@ -116,11 +116,17 @@ def selected_view_directory(root, continuation_selection=None):
     if continuation_selection is None:
         return root / 'recovery-view'
     selection = continuation_selection
-    need(root == ROOT == R2 and type(selection) is dict
+    r2 = (root == ROOT == R2 and type(selection) is dict
          and selection.get('schema') == 'cec-swaps-s18-recovery-continuation-v1'
          and type(selection.get('sequence')) is int and 5 <= selection['sequence'] <= 20
          and selection.get('stage') == 'captured-inactive-recovery'
-         and selection.get('root') == str(root), 'S18_VIEW_EXACT_RECOVERY_CONTINUATION')
+         and selection.get('root') == str(root))
+    r3 = (root == ROOT == R3 and type(selection) is dict
+          and selection.get('schema') == 'cec-swaps-s18-r3-funded-continuation-v1'
+          and type(selection.get('sequence')) is int and selection['sequence'] == 22
+          and selection.get('stage') == 'restored-ready-before-claims'
+          and selection.get('root') == str(root))
+    need(r2 or r3, 'S18_VIEW_EXACT_RECOVERY_CONTINUATION')
     # Only public, independently pinned records select the new view. The old
     # view and its inactive-import outputs remain in place; none are copied.
     for relative, field, schema in (
@@ -143,7 +149,7 @@ def selected_view_directory(root, continuation_selection=None):
         if field == 'recovery_view_prepared_sha256':
             need(value.get('public_root') == str(root / 'recovery-view/public-root'),
                  'S18_VIEW_ORIGINAL_PUBLIC_ROOT')
-    return root / f"recovery-view-primary-{selection['sequence']:02}"
+    return root / ('recovery-view-live-0022' if r3 else f"recovery-view-primary-{selection['sequence']:02}")
 
 
 def _primary_window_reader(root, path):
@@ -239,11 +245,40 @@ def standing_authority_metadata(root):
             str(selected_path.relative_to(root)), *prepared)
 
 
+def _check_completed_activation(path, expected):
+    need(type(expected) is str and re.fullmatch(r'[0-9a-f]{64}', expected) is not None,
+         'S18_VIEW_ORIGINAL_ACTIVATION_PIN')
+    info = checked(path, 'file')
+    need(0 < info.st_size <= 65536, 'S18_VIEW_ORIGINAL_ACTIVATION_BOUND')
+    raw = path.read_bytes()
+    need(len(raw) == info.st_size and hashlib.sha256(raw).hexdigest() == expected,
+         'S18_VIEW_ORIGINAL_ACTIVATION_CHANGED')
+    value = json.loads(raw)
+    need(value.get('schema') == 'cec-swaps-s18-native-activation-v1'
+         and value.get('disk_reopened') is True and type(value.get('writer_generation')) is int
+         and value['writer_generation'] > 0 and value.get('actors_started') == 0,
+         'S18_VIEW_ORIGINAL_ACTIVATION_COMPLETED')
+
+
+def completed_activation_projection(root, selected):
+    if selected is None or selected.get('schema') != 'cec-swaps-s18-r3-funded-continuation-v1':
+        return ()
+    need(root == ROOT == R3 and selected.get('root') == str(root)
+         and type(selected.get('sequence')) is int and selected['sequence'] == 22
+         and selected.get('stage') == 'restored-ready-before-claims', 'S18_VIEW_EXACT_COMPLETED_REOPEN')
+    relative = 'recovery-view/public-root/native-activation-complete.json'
+    path = root / relative
+    expected = selected['retained'][relative]
+    _check_completed_activation(path, expected)
+    return ((str(path), 'native-activation-complete.json', expected),)
+
+
 class RecoveryView:
     def __init__(self, root: Path, execution_namespace=None, continuation_selection=None):
         checked(root, 'directory')
         selected_directory = selected_view_directory(root, continuation_selection)
         standing_metadata = standing_authority_metadata(root)
+        self.projections = completed_activation_projection(root, continuation_selection)
         self.namespace, self.same_userns = namespace_context()
         self.execution_namespace = execution_namespace
         if execution_namespace is not None:
@@ -332,6 +367,8 @@ class RecoveryView:
             same_user_namespace=self.same_userns, namespace=self.namespace, q_scratch='tmpfs',
             execution_namespace=(None if self.execution_namespace is None else
                 self.execution_namespace.context),
+            **({'projections': [dict(source=source, path=str(root / relative), sha256=expected)
+                for source, relative, expected in self.projections]} if self.projections else {}),
             root_results={name: str(self.result_path(name)) for name in ROOT_RESULTS}))
 
     def add(self, relative, kind, writable=False):
@@ -408,6 +445,9 @@ class RecoveryView:
             source = self.root / relative
             checked(source, kind)
             args += ['--bind' if writable else '--ro-bind', str(source), str(source)]
+        for source, relative, expected in getattr(self, 'projections', ()):
+            _check_completed_activation(Path(source), expected)
+            args += ['--ro-bind', source, str(self.root / relative)]
         args += ['--bind', str(self.directory), str(self.directory),
             '--setenv', 'CEC_NAM_NATIVE_READY_LAUNCHER', 'bwrap-private-pid',
             '--']

@@ -21,6 +21,55 @@ spec.loader.exec_module(isolation)
 
 
 class RecoveryViewChecks(unittest.TestCase):
+    def test_fee_assemble_drops_core_descriptor_env_only_for_non_core_child(self):
+        selected = importlib.util.spec_from_file_location('s18_fee_assemble_capture',
+            Path(__file__).with_name('nam-payments.py'))
+        shared = importlib.util.module_from_spec(selected)
+        selected.loader.exec_module(shared)
+        with tempfile.TemporaryDirectory(prefix='s18-fee-env-') as temporary:
+            root = Path(temporary)
+            generator = root / 'inert-assemble'
+            generator.write_text('#!' + sys.executable + '\n' + '''import json,os,sys
+from pathlib import Path
+assert sys.argv[1]=='__p5_assemble'
+assert all(name not in os.environ for name in ('CEC_SWAPS_S18_CORE_CMDLINE_FD',
+ 'CEC_SWAPS_S18_CORE_STAT_FD','CEC_SWAPS_S18_CORE_EXE_FD'))
+assert os.environ['RAYON_NUM_THREADS']=='4'
+assert json.loads(Path(sys.argv[-2]).read_text())['operation']=='manifest'
+Path(sys.argv[-1]).write_text(json.dumps(dict(status='inert-assembled',
+ root=os.environ['CEC_SWAPS_S18_ROOT'],unchanged=os.environ['S18_INERT_UNRELATED'])))
+''')
+            generator.chmod(0o700)
+            descriptors = []
+            capture = shared.Capture(root / 'captures')
+            capture.deadline_ns = time.monotonic_ns() + 5 * 10**9
+            journey = shared.Journey.__new__(shared.Journey)
+            journey.capture, journey.native_directory, journey.fee_height = capture, root / 'native', 7
+            journey.run = SimpleNamespace(binary=lambda role: generator)
+            try:
+                for name, flags in (('cmdline', os.O_RDONLY), ('stat', os.O_RDONLY), ('exe', os.O_PATH)):
+                    descriptors.append(os.open('/proc/self/' + name, flags | os.O_NOFOLLOW | os.O_CLOEXEC))
+                identities = [(os.fstat(fd).st_dev, os.fstat(fd).st_ino) for fd in descriptors]
+                core = dict(zip(isolation.CORE_FDS, map(str, descriptors)))
+                with patch.object(shared, 'ROOT', root), patch.object(shared, 'SWAPS_S18_ROOTS', (root,)), \
+                        patch.dict(os.environ, {**core, 'CEC_SWAPS_S18_ROOT': str(root), 'S18_INERT_UNRELATED': 'retained'}), \
+                        patch.object(capture, 'spawn', wraps=capture.spawn) as spawn:
+                    self.assertEqual(journey.fee_assemble(dict(operation='manifest', reports_hex=[])),
+                        dict(status='inert-assembled', root=str(root), unchanged='retained'))
+                    self.assertEqual(spawn.call_args.args[3], ())
+                    self.assertTrue(all(os.environ[name] == core[name] for name in isolation.CORE_FDS))
+                    self.assertEqual([(os.fstat(fd).st_dev, os.fstat(fd).st_ino) for fd in descriptors], identities)
+                    for supplied in ((), tuple(reversed(descriptors))):
+                        with self.subTest(supplied=supplied), self.assertRaisesRegex(RuntimeError,
+                                'S18_EXACT_CORE_KERNEL_DESCRIPTORS'):
+                            capture.call('must-refuse-core-env', [sys.executable, '-c', 'pass'],
+                                dict(os.environ), timeout=1, inherited_fds=supplied)
+                    self.assertEqual(spawn.call_count, 1)
+            finally:
+                capture.stop()
+                for fd in descriptors:
+                    os.close(fd)
+
     def standing_fixture(self, root):
         prelaunch = dict(path=str(root / 'prelaunch-selection-0001.json'), sha256='c' * 64)
         return dict(authorization_path=str(root.parent / 'authority/standing-0001.json'),
@@ -107,6 +156,38 @@ class RecoveryViewChecks(unittest.TestCase):
             (root / relative).write_bytes(raw)
             selection[field] = hashlib.sha256(raw).hexdigest()
         return selection
+
+    def test_r3_funded_reopen_selects_new_view_and_projects_pinned_original_completion(self):
+        with tempfile.TemporaryDirectory(prefix='s18-restored-view-') as temporary:
+            root = Path(temporary)
+            selected = {**self.continuation_fixture(root),
+                'schema': 'cec-swaps-s18-r3-funded-continuation-v1', 'sequence': 22,
+                'stage': 'restored-ready-before-claims'}
+            original = root / 'recovery-view/public-root/native-activation-complete.json'
+            raw = json.dumps(dict(schema='cec-swaps-s18-native-activation-v1',
+                disk_reopened=True, writer_generation=2, actors_started=0)).encode()
+            original.write_bytes(raw)
+            selected['retained'] = {str(original.relative_to(root)): hashlib.sha256(raw).hexdigest()}
+            with patch.object(isolation, 'ROOT', root), patch.object(isolation, 'R3', root):
+                target = isolation.selected_view_directory(root, selected)
+                self.assertEqual(target, root / 'recovery-view-live-0022')
+                self.assertEqual(isolation.completed_activation_projection(root, selected),
+                    ((str(original), 'native-activation-complete.json', hashlib.sha256(raw).hexdigest()),))
+                for changed in (dict(sequence=21), dict(sequence=23), dict(sequence=True),
+                        dict(stage='captured-inactive-recovery'), dict(root=str(isolation.R2))):
+                    with self.subTest(changed=changed), self.assertRaises(RuntimeError):
+                        isolation.selected_view_directory(root, {**selected, **changed})
+                isolation.directory(target)
+                (target / 'retained').write_bytes(b'preserve')
+                with patch.object(isolation, 'standing_authority_metadata', return_value=()), \
+                        patch.object(isolation, 'namespace_context', return_value=({}, False)), \
+                        self.assertRaisesRegex(RuntimeError, 'S18_VIEW_NEVER_REPLACE_RETAINED_VIEW'):
+                    isolation.RecoveryView(root, continuation_selection=selected)
+                self.assertEqual(original.read_bytes(), raw)
+                self.assertEqual((target / 'retained').read_bytes(), b'preserve')
+                with self.assertRaisesRegex(RuntimeError, 'S18_VIEW_ORIGINAL_ACTIVATION_CHANGED'):
+                    isolation.completed_activation_projection(root, {**selected, 'retained': {
+                        str(original.relative_to(root)): '0' * 64}})
 
     def test_exact_fifth_recovery_view_preserves_old_view_and_no_clobber(self):
         with tempfile.TemporaryDirectory(prefix='s18-view-selector-') as temporary:
@@ -370,7 +451,7 @@ class RecoveryViewChecks(unittest.TestCase):
         self.assertEqual(socket_bytes, 102)
         self.assertLess(socket_bytes, 108)
         code = r'''
-import importlib.util,json,os,select,socket,subprocess,sys,tempfile
+import hashlib,importlib.util,json,os,select,socket,subprocess,sys,tempfile
 from pathlib import Path
 def load(name,path):
  spec=importlib.util.spec_from_file_location(name,path)
@@ -388,7 +469,7 @@ try:
   view=isolation.RecoveryView.__new__(isolation.RecoveryView)
   view.root=root;view.namespace,view.same_userns=isolation.namespace_context()
   view.execution_namespace=execution;view.closed=False;view.bindings=[]
-  view.directory=root/'recovery-view';isolation.directory(view.directory)
+  view.directory=root/'recovery-view-live-0022';isolation.directory(view.directory)
   view.public_root=Path(sys.argv[3])/'public-root'
   isolation.directory(view.public_root/'q')
   assert subprocess.check_output(['/usr/bin/stat','-f','-c','%t',str(view.public_root)]).strip()!=b'1021994'
@@ -399,6 +480,12 @@ try:
   cipher=root/'public-contacts/p/receive-key.cipher';cipher.write_bytes(b'inert-selected-cipher');cipher.chmod(0o600)
   view.add('public-contacts/p/receive-key.cipher','file')
   isolation.directory(root/'w/q');(root/'w/q/private-source').write_bytes(b'excluded-inert-source')
+  activation=root/'recovery-view/public-root/native-activation-complete.json'
+  isolation.directory(activation.parent)
+  activation_raw=json.dumps(dict(schema='cec-swaps-s18-native-activation-v1',disk_reopened=True,
+   writer_generation=2,actors_started=0)).encode()
+  activation.write_bytes(activation_raw);activation.chmod(0o600)
+  view.projections=((str(activation),'native-activation-complete.json',hashlib.sha256(activation_raw).hexdigest()),)
   with socket.socket(socket.AF_UNIX) as server:
    server.bind(str(root/'ipc/bob.sock'));server.listen(1);server.settimeout(3)
    child=r"""import json,os,socket,subprocess,sys
@@ -415,6 +502,13 @@ try:contact.write_bytes(b'refused')
 except OSError:pass
 else:raise AssertionError('cipher is not read-only')
 assert not (root/'w/q').exists()
+activation=root/'native-activation-complete.json'
+assert json.loads(activation.read_bytes())==dict(schema='cec-swaps-s18-native-activation-v1',
+ disk_reopened=True,writer_generation=2,actors_started=0)
+assert not (root/'recovery-view').exists()
+try:activation.write_bytes(b'refused')
+except OSError:pass
+else:raise AssertionError('original activation projection is not read-only')
 status=dict(line.split(':',1) for line in Path('/proc/self/status').read_text().splitlines() if ':' in line)
 assert os.geteuid()==1000 and int(status['NoNewPrivs'])==1
 assert all(int(status[name],16)==0 for name in ('CapInh','CapPrm','CapEff','CapBnd','CapAmb'))
@@ -432,6 +526,7 @@ print(json.dumps(dict(status='PASS',same_tmpfs_inode=True,caps_zero=True,cipher_
     assert process.returncode==0,stderr
     assert json.loads(stdout)==dict(status='PASS',same_tmpfs_inode=True,caps_zero=True,cipher_parent_tmpfs=True)
     assert cipher.read_bytes()==b'inert-selected-cipher'
+    assert activation.read_bytes()==activation_raw
    finally:
     if process.poll() is None:process.kill();process.communicate(timeout=3)
   print(json.dumps(dict(status='PASS',actual_view_wrapper=True,shared_tmpfs_socket=True,cipher_parent_tmpfs=True)))

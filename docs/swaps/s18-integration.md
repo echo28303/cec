@@ -1229,3 +1229,51 @@ P2 remains **PARTIAL/BLOCKED**, whole S18 **OPEN**. ActorReady, Claims, explicit
 first-Claim denial, selected receipt/onward spend and final F/F+1 accounting
 remain unproved in the composed live journey. All-required-operator and
 timely-owner assumptions remain mandatory.
+
+
+## R3 invocation21 and same-funded continuation22
+
+Invocation21 used source48004313.../SDK40f7b9... and the standing grant. Native
+startup/12s-E5 gates, local Core, protected owners, initial stock, exact bilateral
+Terms and independent DPoS setup passed. The original native Fund crossed the
+real power handover; withheld ACK closure passed35.664s and the complete
+Fund/handover stage passed729.138s. Bitcoin Fund passed69.889s. Original native
+Fund `dee208c5e58cb1dfbb12dd77e8beaa028429b8629bcc823ff2fbdc498e2a37ab`,
+BTC Fund `1ecf555d2ab05720ebd41e4ecf93dd4a907a1931f4ed52e3a45534f5721481fa`.
+
+Saved-material capture, inactive imports, genuine native activation/FENCE,
+external association, typed stale-source refusal and restored Bob managed Start
+passed. Subsequent financial readiness failed at a Python fee-assembly launcher:
+`S18_EXACT_CORE_KERNEL_DESCRIPTORS`. The non-Core assembler inherited three Core
+descriptor environment names without those descriptors. Its caller now removes
+only those names from its child environment; parent handles and all actual
+kernel-descriptor guards remain intact. The reproducing regression and malformed
+launch refusals pass. No Claim or secret exposure followed this failure.
+
+Invocation21 ended2563.761s with all recorded children terminal/native stop
+complete/owner-stop errors empty/zero cleanup overrun. Encrypted retention
+passed15.282s. Raw cleanup.success=false remains the failed journey result; it
+is not rewritten to overall PASS. Restored Bob stopped without proof/network
+jobs or unfinished workers. SDK25's protected-runtime correction is now
+demonstrated by actual restored Start, while full financial readiness remains
+incomplete.
+
+Continuation22 uses the same Funds, trade, restored writer/FENCE, Core chain,
+parent/window1/use21/prelaunch and original Terms. Original service window
+13:56:02Z–21:56:02Z/work21:26:02Z remains unchanged. Quote21:07:28Z, new-exposure
+21:12:28Z, BTC refund23:07:28Z, native refund2026-11-17T02:07:28Z are unrenewed.
+The current implementation binds this concrete stopped state and current source
+through an R3-owned append-only selection/use22; no R2 allowance or ledger is
+changed. It queries original operations, restores retained services, opens the
+already-restored owner and resumes readiness/Claim/receipt/onward/final checks.
+The Fund/import/activation/FENCE creation paths are absent from this resume path.
+A new view uses exact read-only aliases of original completed import/activation
+DATA; old view files and original private source remain preserved.
+
+Stopped-cut21 SHA256
+`645024eeb77220f640b241a19eebdcd89707e448c637e95d75d3065ee838cd66`
+binds59 small DATA files and3856 lstat-only destination entries. Native locked
+readers still own full authentication before effects. SDK/controller artifacts
+remain unchanged; the correction is Python-only. Focused tests, one genuine
+read-only activation-alias namespace smoke, actual stopped-cut reconciliation
+and one bounded independent correction review pass. Full P2 remains incomplete.
