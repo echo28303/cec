@@ -4,9 +4,11 @@ use crate::{
     Id, Result, WalletError,
     interactive_authority::{InteractiveAuthority, Session},
     native_network::{AccountRoute, NativeNetwork, ViewToken},
-    native_session::NativeWallet,
+    native_session::{NativeWallet, borrow_credential},
     pndr_owner_setup::SetupState,
+    protected_setup::{Credential, ProtectedSetup, owner::ReceivingObservation},
     receiving_package::ReceivingPackage,
+    wallet_accounts::AccountContext,
 };
 use cec_crypto::{
     pndr_contacts::ContactPublicKey,
@@ -80,7 +82,6 @@ pub struct ReceivingDetails {
     session: Session,
     token: ViewToken,
     account: Id,
-    wallet: Id,
     view: ReceivingView,
     package: Option<ReceivingPackage>,
     sources: crate::protected_setup::ReceivingSources,
@@ -114,10 +115,67 @@ impl NativeWallet {
         network: &NativeNetwork,
         account: &AccountRoute,
     ) -> Result<ReceivingDetails> {
-        let (token, account_id, wallet_id, context) =
-            network.ordinary_balance_binding(self, session, account)?;
-        let acquired_at = now()?;
+        let (token, account_id, binding, owner) =
+            network.receiving_binding(self, session, account)?;
         let observation = self.selected(session)?.receiving_observation()?;
+        if observation.destination != owner {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.receiving_details(
+            session,
+            network,
+            account,
+            token,
+            account_id,
+            binding.context,
+            observation,
+        )
+    }
+    /// Read actual enrolled original custody under fresh current credentials,
+    /// without constructing a financial/runtime owner or loading monetary proof
+    /// material. Only the authenticated public observation escapes this call.
+    pub fn acquire_receiving_read_only(
+        &self,
+        session: &Session,
+        current: Credential<'_>,
+        network: &NativeNetwork,
+        account: &AccountRoute,
+    ) -> Result<ReceivingDetails> {
+        let (token, account_id, binding, owner) =
+            network.receiving_binding(self, session, account)?;
+        let custody =
+            ProtectedSetup::open(&self.directory, self.vault_id, borrow_credential(&current))?;
+        if custody.generation() != self.configuration_generation {
+            return Err(WalletError::JournalRollback);
+        }
+        let observation = custody.receiving_observation_for_account(current, &binding)?;
+        if observation.destination != owner {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        drop(custody);
+        self.receiving_details(
+            session,
+            network,
+            account,
+            token,
+            account_id,
+            binding.context,
+            observation,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn receiving_details(
+        &self,
+        session: &Session,
+        network: &NativeNetwork,
+        account: &AccountRoute,
+        token: ViewToken,
+        account_id: Id,
+        context: AccountContext,
+        observation: ReceivingObservation,
+    ) -> Result<ReceivingDetails> {
+        let acquired_at = now()?;
+        let wallet_id: Id = observation.original[128..].try_into().map_err(refused)?;
         let original_context: Vec<u8> = [
             context.network,
             context.configuration,
@@ -184,9 +242,12 @@ impl NativeWallet {
             receiver_endpoint: EndpointDependency::NotEstablished,
         };
         // Post-acquisition CURRENT/account and external selector revision check.
-        let (_, after_account, after_wallet, after_context) =
-            network.ordinary_balance_binding(self, session, account)?;
-        if after_account != account_id || after_wallet != wallet_id || after_context != context {
+        let (_, after_account, after_binding, after_owner) =
+            network.receiving_binding(self, session, account)?;
+        if after_account != account_id
+            || after_owner != observation.destination
+            || after_binding.context != context
+        {
             return Err(WalletError::RecoveryGuarded);
         }
         let details = ReceivingDetails {
@@ -194,15 +255,13 @@ impl NativeWallet {
             session: session.clone(),
             token: token.clone(),
             account: account_id,
-            wallet: wallet_id,
             view,
             package,
             sources: observation.sources,
         };
-        self.selected(session)?
-            .with_receiving_sources(&details.sources, || {
-                network.ordinary_balance_publish(&token, || ())
-            })??;
+        details
+            .sources
+            .with_current(|| network.ordinary_balance_publish(&token, || ()))??;
         Ok(details)
     }
 }
@@ -242,17 +301,25 @@ impl ReceivingDetails {
         if !Arc::ptr_eq(&self.authority, &wallet.authority) {
             return Err(WalletError::RecoveryGuarded);
         }
-        let (_, account, source, _) = network.ordinary_balance_binding(wallet, session, account)?;
-        if account != self.account || source != self.wallet {
+        let (_, account_id, binding, owner) =
+            network.receiving_binding(wallet, session, account)?;
+        if account_id != self.account
+            || owner != self.view.destination
+            || binding.context
+                != (AccountContext {
+                    network: self.view.network,
+                    configuration: self.view.configuration,
+                    profile: self.view.profile,
+                    genesis: self.view.genesis,
+                })
+        {
             return Err(WalletError::RecoveryGuarded);
         }
         let view = self.cached_view(network)?;
-        wallet
-            .selected(session)?
-            .with_receiving_sources(&self.sources, || {
-                network.ordinary_balance_publish(&self.token, || {
-                    publish(&view, self.package.as_ref().map(|p| p.export()))
-                })
-            })?
+        self.sources.with_current(|| {
+            network.ordinary_balance_publish(&self.token, || {
+                publish(&view, self.package.as_ref().map(|p| p.export()))
+            })
+        })?
     }
 }

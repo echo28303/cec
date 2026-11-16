@@ -351,8 +351,9 @@ impl PreparedBatch {
 }
 
 pub struct NativeNetwork {
-    store: NetworkStore,
-    snapshot: NetworkSnapshot,
+    store: Option<NetworkStore>,
+    snapshot: Option<NetworkSnapshot>,
+    current: Arc<dyn Fn() -> bool + Send + Sync>,
     state: State,
     configuration: NetworkConfiguration,
     instance: Id,
@@ -371,6 +372,36 @@ impl NativeNetwork {
         configuration: NetworkConfiguration,
     ) -> Result<Self> {
         Self::open_inner(custody, current, configuration, None)
+    }
+    /// Fixed host-selected read-only presentation for an already authenticated
+    /// custody. This creates no installation state and never opens, repairs or
+    /// resets a persisted network view. Selection is the supplied configuration's
+    /// default for this open only; drafts, follows, saved originals and mutation
+    /// operations are unavailable. Open another view to inspect another context.
+    /// CURRENT, account binding, lifecycle and publication checks are unchanged.
+    pub fn open_read_only(
+        custody: &ProtectedSetup,
+        configuration: NetworkConfiguration,
+    ) -> Result<Self> {
+        let current = custody.configuration_check()?;
+        require(current())?;
+        let key = custody.exchange_record_key()?;
+        let state = Self::initial_state(&configuration);
+        state.validate()?;
+        require(current())?;
+        Ok(Self {
+            store: None,
+            snapshot: None,
+            current,
+            state,
+            configuration,
+            instance: random()?,
+            generation: 0,
+            directory: key.root().to_owned(),
+            vault: key.vault_id(),
+            native: None,
+            uncertain: false,
+        })
     }
     /// Fresh authentication and exact-operation reconciliation after a local
     /// candidate/selection interruption. This cannot reset missing state.
@@ -394,18 +425,7 @@ impl NativeNetwork {
         configuration: NetworkConfiguration,
         original: Option<Id>,
     ) -> Result<Self> {
-        let selected = configuration.default_selection();
-        let testnet_enabled = configuration
-            .installed
-            .iter()
-            .any(|n| n.id == selected.id && n.kind == NetworkKind::Testnet);
-        let initial = State {
-            version: 1,
-            selected,
-            testnet_enabled,
-            drafts: Vec::new(),
-            follows: Vec::new(),
-        };
+        let initial = Self::initial_state(&configuration);
         let store = custody.open_network_view(current, &encode(&initial)?)?;
         if let Some(original) = original {
             require(store.reconcile(original)?.is_some())?;
@@ -416,8 +436,9 @@ impl NativeNetwork {
         require(encode(&state)? == snapshot.bytes())?;
         let key = custody.exchange_record_key()?;
         Ok(Self {
-            store,
-            snapshot,
+            current: store.current(),
+            store: Some(store),
+            snapshot: Some(snapshot),
             state,
             configuration,
             instance: random()?,
@@ -427,6 +448,23 @@ impl NativeNetwork {
             native: None,
             uncertain: false,
         })
+    }
+    fn initial_state(configuration: &NetworkConfiguration) -> State {
+        let selected = configuration.default_selection();
+        let testnet_enabled = configuration
+            .installed
+            .iter()
+            .any(|n| n.id == selected.id && n.kind == NetworkKind::Testnet);
+        State {
+            version: 1,
+            selected,
+            testnet_enabled,
+            drafts: Vec::new(),
+            follows: Vec::new(),
+        }
+    }
+    fn require_writable(&self) -> Result<()> {
+        require(self.store.is_some() && self.snapshot.is_some())
     }
     pub fn attach_native(&mut self, wallet: &NativeWallet, session: &Session) -> Result<()> {
         require(
@@ -446,7 +484,7 @@ impl NativeNetwork {
         require(!self.uncertain)?;
         let (a, s) = self.native()?;
         a.check_session(s).map_err(refused)?;
-        require((self.store.current())())
+        require((self.current)())
     }
     fn selectable(&self, n: &InstalledNetwork) -> bool {
         n.enabled
@@ -504,7 +542,7 @@ impl NativeNetwork {
     /// Rechecks CURRENT and lifecycle at publication. The closure must not
     /// reenter native authority or mutate routing; it only publishes acquired data.
     pub fn publish<T>(&self, token: &ViewToken, publish: impl FnOnce() -> T) -> Result<T> {
-        self.sample_current()?;
+        self.ordinary_balance_sample()?;
         self.token_matches(token)?;
         let (a, s) = self.native()?;
         a.publish_session(s, publish).map_err(refused)
@@ -522,6 +560,28 @@ impl NativeNetwork {
         require(Arc::ptr_eq(authority, &wallet.authority))?;
         authority.check_session(attached).map_err(refused)?;
         Ok(self.state.selected.context.into())
+    }
+    /// Receiving is a read of authenticated original custody, not a financial
+    /// owner startup. Bind its actual account and full context even when this
+    /// native session deliberately holds no operational capability.
+    pub(crate) fn receiving_binding(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+    ) -> Result<(ViewToken, Id, AccountBinding, Id)> {
+        self.ordinary_balance_sample()?;
+        account.check_wallet(wallet, session)?;
+        let (authority, attached) = self.native()?;
+        require(Arc::ptr_eq(authority, &wallet.authority))?;
+        authority.check_session(attached).map_err(refused)?;
+        require(account.identity.context == self.state.selected.context)?;
+        Ok((
+            self.token()?,
+            account.digest()?,
+            account.binding(),
+            account.identity.owner,
+        ))
     }
     /// Native current selection/account binding for the ordinary read cache.
     pub(crate) fn ordinary_balance_binding(
@@ -548,7 +608,11 @@ impl NativeNetwork {
         // A different native selector can edit the same authenticated store.
         // Revision/history equality catches external A→B→A without polling in
         // cached rendering or serializing the held immutable snapshot again.
-        require(self.store.snapshot()? == self.snapshot)
+        match (&self.store, &self.snapshot) {
+            (Some(store), Some(snapshot)) => require(store.snapshot()? == *snapshot),
+            (None, None) => Ok(()),
+            _ => Err(WalletError::RecoveryGuarded),
+        }
     }
     pub(crate) fn ordinary_balance_publish<T>(
         &self,
@@ -565,13 +629,18 @@ impl NativeNetwork {
         self.token_matches(token)
     }
     fn replay(&mut self, operation: Id, intent: Id) -> Result<bool> {
+        self.require_writable()?;
         self.sample_current()?;
         self.uncertain = true;
-        let replay = self.store.retry_intent(operation, intent)?;
+        let replay = self
+            .store
+            .as_ref()
+            .ok_or(WalletError::RecoveryGuarded)?
+            .retry_intent(operation, intent)?;
         if let Some(snapshot) = replay {
             self.state = serde_json::from_slice(snapshot.bytes()).map_err(refused)?;
             self.state.validate()?;
-            self.snapshot = snapshot;
+            self.snapshot = Some(snapshot);
             self.generation = self.generation.checked_add(1).ok_or(WalletError::Limit)?;
             self.uncertain = false;
             self.sample_current()?;
@@ -582,6 +651,7 @@ impl NativeNetwork {
         }
     }
     fn update(&mut self, operation: Id, intent: Id, state: State) -> Result<()> {
+        self.require_writable()?;
         self.sample_current()?;
         if self.replay(operation, intent)? {
             return Ok(());
@@ -595,15 +665,27 @@ impl NativeNetwork {
         // A failed publication may already be durable. Conceal cached DATA
         // until fresh authentication reconciles the same original operation.
         self.uncertain = true;
-        self.snapshot =
-            self.store
-                .update_intent(operation, self.snapshot.digest(), intent, &bytes)?;
-        self.state = serde_json::from_slice(self.snapshot.bytes()).map_err(refused)?;
+        let snapshot = self
+            .store
+            .as_ref()
+            .ok_or(WalletError::RecoveryGuarded)?
+            .update_intent(
+                operation,
+                self.snapshot
+                    .as_ref()
+                    .ok_or(WalletError::RecoveryGuarded)?
+                    .digest(),
+                intent,
+                &bytes,
+            )?;
+        self.state = serde_json::from_slice(snapshot.bytes()).map_err(refused)?;
+        self.snapshot = Some(snapshot);
         self.state.validate()?;
         self.uncertain = false;
         self.sample_current()
     }
     pub fn select(&mut self, operation: Id, network: Id) -> Result<()> {
+        self.require_writable()?;
         self.sample_current()?;
         let n = self
             .configuration
@@ -620,6 +702,7 @@ impl NativeNetwork {
         self.update(operation, intent, state)
     }
     pub fn enable_testnet(&mut self, operation: Id, enabled: bool) -> Result<()> {
+        self.require_writable()?;
         let mut state = self.state.clone();
         state.testnet_enabled = enabled;
         let intent = hash(&encode(&("testnet-visibility-v1", enabled))?);
@@ -635,6 +718,7 @@ impl NativeNetwork {
         asset: Id,
         followed: bool,
     ) -> Result<()> {
+        self.require_writable()?;
         self.sample_current()?;
         self.token_matches(token)?;
         let follow = AssetFollow {
@@ -673,6 +757,7 @@ impl NativeNetwork {
     /// Requires a live session and rechecks external selected-store revisions.
     /// Obtain a ViewToken with this acquisition and use it at final publication.
     pub fn followed_assets(&self) -> Result<Vec<Id>> {
+        self.require_writable()?;
         self.ordinary_balance_sample()?;
         require(self.selected().is_some())?;
         let (authority, session) = self.native()?;
@@ -683,6 +768,7 @@ impl NativeNetwork {
     /// RAM-only display under the acquisition token. No file/CURRENT polling.
     /// Explicit acquisition/publication still owns external revision checks.
     pub fn cached_followed_assets(&self, token: &ViewToken) -> Result<Vec<Id>> {
+        self.require_writable()?;
         self.ordinary_balance_cached(token)?;
         let (authority, session) = self.native()?;
         authority
@@ -706,6 +792,7 @@ impl NativeNetwork {
         revision: Id,
         fields: DraftFields,
     ) -> Result<()> {
+        self.require_writable()?;
         self.sample_current()?;
         self.token_matches(token)?;
         account.check()?;
@@ -752,6 +839,7 @@ impl NativeNetwork {
         self.update(revision, intent, state)
     }
     pub fn draft(&self, token: &ViewToken, account: &AccountRoute, id: Id) -> Result<DraftView> {
+        self.require_writable()?;
         self.publish(token, || ())?;
         require(account.identity.context == self.state.selected.context)?;
         let d = self
@@ -851,6 +939,7 @@ impl NativeNetwork {
         wallet: &NativeWallet,
         session: &Session,
     ) -> Result<BatchPreparation> {
+        self.require_writable()?;
         account.check_wallet(wallet, session)?;
         let command = self.checked_draft(token, account, id, revision, inputs, trusted_now)?;
         let binding = hash(&encode(&(
@@ -886,6 +975,7 @@ impl NativeNetwork {
         trusted_now: u64,
         approval: &WireAuthorization,
     ) -> Result<PreparedBatch> {
+        self.require_writable()?;
         require(prepared.account == account.identity)?;
         let command = self.checked_draft(
             &prepared.token,
@@ -917,6 +1007,7 @@ impl NativeNetwork {
         state_directory: &Path,
         command: TypedRuntimeCommand,
     ) -> Result<OriginalCommandRoute> {
+        self.require_writable()?;
         self.sample_current()?;
         self.token_matches(token)?;
         account.check()?;
@@ -941,6 +1032,7 @@ impl NativeNetwork {
         state_directory: &Path,
         id: &str,
     ) -> Result<OriginalCommandRoute> {
+        self.require_writable()?;
         self.sample_current()?;
         account.check()?;
         let client = Arc::new(

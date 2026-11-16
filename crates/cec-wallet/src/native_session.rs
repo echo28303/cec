@@ -803,7 +803,7 @@ impl Drop for NativeWallet {
         let _ = self.lock();
     }
 }
-fn borrow_credential<'a>(current: &'a Credential<'a>) -> Credential<'a> {
+pub(crate) fn borrow_credential<'a>(current: &'a Credential<'a>) -> Credential<'a> {
     match current {
         Credential::Unprotected => Credential::Unprotected,
         Credential::Password { slot, password } => Credential::Password {

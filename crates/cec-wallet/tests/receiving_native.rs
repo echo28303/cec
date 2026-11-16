@@ -147,6 +147,11 @@ fn normal_receiving_refuses_uninitialized_owner_and_reauthenticates_cold() {
             .acquire_receiving(&session, &network, &account)
             .is_err()
     );
+    assert!(
+        wallet
+            .acquire_receiving_read_only(&session, credential(), &network, &account)
+            .is_err()
+    );
     // Genuine local A -> B -> A invalidates the captured publication token.
     network.enable_testnet([70; 32], true).unwrap();
     let before = network.token().unwrap();
@@ -163,6 +168,24 @@ fn normal_receiving_refuses_uninitialized_owner_and_reauthenticates_cold() {
             .acquire_receiving(&session, &network, &account)
             .is_err()
     );
+    // An independent normal selector changes A -> B -> A without changing
+    // custody CURRENT. The explicit publication gate must detect its revision.
+    let held = network.token().unwrap();
+    network.publish(&held, || ()).unwrap();
+    let (external, external_session) = NativeWallet::begin_open(&directory, VAULT)
+        .unwrap()
+        .open_methods(credential())
+        .unwrap();
+    let mut external_network =
+        NativeNetwork::open_saved(&directory, VAULT, credential(), configuration(), None).unwrap();
+    external_network
+        .attach_native(&external, &external_session)
+        .unwrap();
+    external_network.select([73; 32], B).unwrap();
+    external_network.select([74; 32], A).unwrap();
+    assert!(network.publish(&held, || ()).is_err());
+    drop(external_network);
+    external.close().unwrap();
     // An unrelated authenticated custody/route cannot stand in for this owner.
     let mut foreign = ProtectedSetup::create(
         &root.join("foreign"),

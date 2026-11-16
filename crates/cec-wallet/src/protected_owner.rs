@@ -160,10 +160,17 @@ fn receiving_file_identity(path: &Path) -> Result<Option<ReceivingFileIdentity>>
 }
 pub(crate) struct ReceivingSources {
     directory: PathBuf,
-    owner: Id,
+    vault_id: Id,
     files: Vec<(PathBuf, Option<ReceivingFileIdentity>)>,
 }
 impl ReceivingSources {
+    /// Recheck retained source identity under the original existing lock. This
+    /// capability contains no decrypted custody or operational owner authority.
+    pub(crate) fn with_current<T>(&self, publish: impl FnOnce() -> T) -> Result<T> {
+        let _lease = setup::protected_setup_lease(&self.directory, self.vault_id)?;
+        self.check()?;
+        Ok(publish())
+    }
     fn add(&mut self, path: PathBuf) -> Result<()> {
         if let Some((_, expected)) = self.files.iter().find(|(p, _)| *p == path) {
             if receiving_file_identity(&path)?.as_ref() != expected.as_ref() {
@@ -1881,6 +1888,87 @@ impl ProtectedSetup {
         }
         self.issue(&data, binding)
     }
+    /// Read the original receiving evidence without reconstructing financial
+    /// genesis/proving artifacts or issuing a selected operational capability.
+    /// Independent account/context expectations still come from the native host.
+    pub(crate) fn receiving_observation_for_account(
+        &self,
+        current: Credential<'_>,
+        binding: &AccountBinding,
+    ) -> Result<ReceivingObservation> {
+        self.vault
+            .authenticate_current(current.unlock())
+            .map_err(vault_error)?;
+        let configuration = self.configuration_check()?;
+        if !configuration() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let account = self.network_account_binding(binding)?;
+        let data = self.load()?;
+        let material = data.material.as_ref().ok_or(WalletError::RecoveryGuarded)?;
+        let operation = material
+            .operation
+            .as_ref()
+            .ok_or(WalletError::RecoveryGuarded)?;
+        if material.phase != FinancialPhase::Initialized
+            || operation.phase != OperationPhase::Enrolled
+            || operation.restore.is_some()
+            || material.backend != binding.backend
+            || material.secrets.len() != 224
+            || material.wallet_id == [0; 32]
+            || material.association == [0; 32]
+            || material.request.is_empty()
+            || material.request.len() > 32768
+            || <Id>::from(Sha256::digest(&material.request)) != material.request_digest
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let expected = [
+            binding.context.network,
+            binding.context.configuration,
+            binding.context.profile,
+            binding.context.genesis,
+            material.wallet_id,
+        ]
+        .concat();
+        if material.original.as_deref() != Some(expected.as_slice()) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        if crate::nam_owner_from_seed(
+            material.secrets[..32]
+                .try_into()
+                .map_err(|_| WalletError::Artifact)?,
+        )? != account.owner
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        // Authenticate receiving/change public roots against canonical retained
+        // owner scalars. Importing recovery material here produces no signature.
+        for (secret, public) in [(96, 128), (160, 192)] {
+            let root = material.secrets[public..public + 32]
+                .try_into()
+                .map_err(|_| WalletError::Artifact)?;
+            cec_crypto::pndr_contacts::ContactIssuer::import_owner_recovery(
+                cec_crypto::pndr_contacts::OwnerRecoveryMaterial::from_owner_recovery_bytes(
+                    material.secrets[secret..secret + 32]
+                        .try_into()
+                        .map_err(|_| WalletError::Artifact)?,
+                ),
+                cec_crypto::pndr_contacts::ContactPublicKey::parse(root)
+                    .map_err(|_| WalletError::Artifact)?,
+            )
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        }
+        require_marker(&self.directory.join("account"), self.id)?;
+        require_marker(&self.directory.join("account/keyring"), self.id)?;
+        // issue() remains lexical: no SelectedOwner, secrets, backend or writer
+        // capability escapes this observation-only method.
+        let observation = self.issue(&data, binding)?.receiving_observation()?;
+        if !configuration() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(observation)
+    }
     /// Reauthenticate the same Catalog receipt and setup intent. Current signed
     /// financial progress is checked by the storage/service opening engine.
     pub(crate) fn selected_owner(
@@ -2778,12 +2866,14 @@ impl SelectedOwner {
         let _lease = self.setup_lease()?;
         let mut sources = ReceivingSources {
             directory: self.directory.clone(),
-            owner: self.interaction_scope(),
+            vault_id: self.vault_id,
             files: Vec::new(),
         };
         sources.add(self.directory.clone())?;
         sources.add(self.directory.join("setup.lock"))?;
         for name in [
+            "setup-secrets",
+            "setup-command",
             "original",
             "identity-ready",
             "recovery-backend",
@@ -2820,6 +2910,17 @@ impl SelectedOwner {
                 .as_deref()
                 .map(Vec::as_slice)
                 != Some(Sha256::digest(self.original.0).as_slice())
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        if read(&sources, "setup-secrets", 224)?
+            .as_deref()
+            .map(Vec::as_slice)
+            != Some(self.secrets.as_slice())
+            || read(&sources, "setup-command", 32768)?
+                .as_deref()
+                .map(|bytes| <Id>::from(Sha256::digest(bytes.as_slice())))
+                != Some(self.request_digest)
         {
             return Err(WalletError::RecoveryGuarded);
         }
@@ -2936,20 +3037,6 @@ impl SelectedOwner {
         observation.sources.check()?;
         observation.setup_state = SetupState::ReadyToReceive;
         Ok(observation)
-    }
-    /// Recheck the exact acquired source identities while holding the original
-    /// setup lease through publication. The callback must not reenter custody.
-    pub(crate) fn with_receiving_sources<T>(
-        &self,
-        sources: &ReceivingSources,
-        publish: impl FnOnce() -> T,
-    ) -> Result<T> {
-        if sources.directory != self.directory || sources.owner != self.interaction_scope() {
-            return Err(WalletError::RecoveryGuarded);
-        }
-        let _lease = self.setup_lease()?;
-        sources.check()?;
-        Ok(publish())
     }
     /// Durable readiness after this genuine protection handle and actual saved
     /// encrypted material have been checked. This is not a future health promise.
@@ -3378,7 +3465,7 @@ mod portable_source_tests {
         let capture = || {
             let mut sources = ReceivingSources {
                 directory: root.clone(),
-                owner: [1; 32],
+                vault_id: [2; 32],
                 files: Vec::new(),
             };
             sources.add_record(path.clone()).unwrap();

@@ -423,13 +423,21 @@ S03 is separately selected below; GUI integration remains unselected.
 
 ### W11–W15 S07 receiving caller
 
-Use `NativeWallet::acquire_receiving(session, network, account)` after authenticating
-the real enrolled owning account. Method-only, restored/shared and viewing-only
-routes refuse. Retain the opaque `ReceivingDetails` in native RAM; `publish` is the
-explicit copy/export/presentation boundary and rechecks CURRENT, session, account,
-selection revision and protected source identities under the original setup lease.
-Do not reenter native authority from its closure. `cached_view` does no I/O and
-requires the host's normal lifecycle/current sampling; discard it on refusal.
+Use `NativeWallet::acquire_receiving_read_only(session, current, network, account)`
+with the actual authenticated account and current credentials. A method-only native
+session grants lifecycle, while the read separately authenticates original enrolled
+custody, real Catalog allocation, exact context and receiving signature. It returns
+no financial/runtime owner. `acquire_receiving` remains available when an actual
+operational owner is already selected. Missing/uninitialized, restored/shared and
+viewing-only receiving routes refuse rather than manufacture enrollment.
+
+`NativeNetwork::open_read_only` keeps a fixed host-selected context in RAM without
+creating saved network state; persistence/drafts/follows/route operations refuse.
+Both modes use the existing native account/current/session publication checks.
+Retain opaque `ReceivingDetails` in native RAM; `publish` rechecks these bindings,
+selection revision and original source identities under its setup lease. Do not
+reenter native authority from its closure. `cached_view` does no I/O and requires
+the host's normal lifecycle/current sampling; discard it on refusal.
 
 The view reports **original enrolled policy**, original setup/kit stages, retained
 original protection and current policy-time classification separately. Completed
@@ -448,10 +456,13 @@ exact acceptance is a separate explicit act using the original records; import
 never chooses a network, accepts a payee or opens a payment draft. No S08 request,
 S10 QR/resolver or S11 locked display is implemented.
 
-The normal signature/codec checks and genuine protected uninitialized/cold refusal
-checks do not establish a protected-ready receiving positive. That S07 gate remains
-BLOCKED by the selected zero-service scope; source construction is not runtime
-qualification. FullWallet v3/receiver adjunct and W10 gaps remain unchanged.
+The authorized original S10 w10b receiving read and independent cold process
+passed through this normal library path with original files mounted read-only.
+Actual saved-kit semantic verification, missing/corrupt dependencies, current policy
+validity, selection revocation and Lock preserve their separate results. This is
+bounded protected owning/offline evidence, not current provider or financial-profile
+qualification. FullWallet v3/receiver adjunct and W10 gaps remain unchanged. Initial
+S07 PARTIAL/BLOCKED history is preserved in its support report; stop before S08.
 
 ### W11–W15 S03 restricted observations and CEC advice
 
