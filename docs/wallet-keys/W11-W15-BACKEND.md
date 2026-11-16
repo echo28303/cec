@@ -6,7 +6,7 @@ S00 establishes this implementation map and a normal Rust host preflight. The
 foundation target is a trusted native host, bounded private projections and the
 existing sole financial engine. **Thirty mapped records are not thirty delivered
 features. S01 supplies exact amounts; S02 adds the bounded ordinary-owner read
-path below. S03 adds restricted observations and CEC funding advice; its bounded offline owning/transport/native-attachment checks passed. S04 implements assets/detail, local follows and bounded activity; bounded offline checks passed, including corrected issuer-review publication in case-02. S05 adds protected contact organization, native private search and same-wallet manual sync. S06 adds exact native recipient acceptance, signed maintenance and protected cold-reopen evidence; S07 adds the original receiving read and full public-package verifier, with genuine protected owning/cold evidence at read-only retained scope; S08 implements explicit signed AnyPayer/restricted requests with genuine protected owner signing/cold reopen and normal native proposal intake PASS at bounded local scope; S09 adds payer-local durable duplicate protection; receiver correlation remains BLOCKED. S10–S12 remain unimplemented.**
+path below. S03 adds restricted observations and CEC funding advice; its bounded offline owning/transport/native-attachment checks passed. S04 implements assets/detail, local follows and bounded activity; bounded offline checks passed, including corrected issuer-review publication in case-02. S05 adds protected contact organization, native private search and same-wallet manual sync. S06 adds exact native recipient acceptance, signed maintenance and protected cold-reopen evidence; S07 adds the original receiving read and full public-package verifier, with genuine protected owning/cold evidence at read-only retained scope; S08 implements explicit signed AnyPayer/restricted requests with genuine protected owner signing/cold reopen and normal native proposal intake PASS at bounded local scope; S09 adds payer-local durable duplicate protection and R2 demonstrates internal receiver correlation at bounded offline scope. S10 adds compact authenticated references and protected unapproved intake as described below. S11–S12 remain unimplemented.**
 
 | Identity | Selected value |
 | --- | --- |
@@ -1044,7 +1044,7 @@ read/public package path with genuine protected original/cold-reopen evidence at
 bounded retained offline scope. S08 implements explicit signed request modes,
 protected owner persistence and native unapproved intake. Its actual owning/cold
 result is recorded in the [S08 report](https://github.com/echo28303/cec-support/blob/codex/w11-w15/reports/CEC-W11-W15/S08/SUMMARY.md).
-S09 implements payer duplicate protection with receiver association BLOCKED; S10–S12 remain **PLANNED / NOT_RUN** and require their own selected packets.
+S09 implements payer duplicate protection; its R2 report supplies bounded offline receiver association evidence. S10 implements compact references and protected unapproved intake. S11–S12 remain **PLANNED / NOT_RUN** and require their own selected packets.
 
 | Slice | Required predecessors | Outcome |
 | --- | --- | --- |
@@ -1056,12 +1056,12 @@ S09 implements payer duplicate protection with receiver association BLOCKED; S10
 | S06 | S05 | Implemented exact protected native acceptance and signed same-destination maintenance; bounded offline evidence |
 | S07 | S00, S04, S06 | Original receiving/native API and full package verifier; protected original/cold checks PASS at retained offline scope |
 | S08 | S01, S06, S07 | Implemented explicit AnyPayer/restricted signed requests, exact export and unapproved native intake |
-| S09 | S02, S08 | Payer exact-original safeguards; private association component; receiver end-to-end BLOCKED |
-| S10 | S06, S07, S08 | Compact authenticated sharing/intake |
+| S09 | S02, S08 | Payer exact-original safeguards; R2 internal receiver association/import/cold evidence at bounded offline scope |
+| S10 | S06, S07, S08 | Compact authenticated references, bounded supplied resolution and protected unapproved draft intake |
 | S11 | S01, S02, S05, S07 | Installation display privacy |
 | S12 | S01–S11 | Normal native host composition and honest handoff |
 
-S09 stops before S10. Retained receiving evidence supplies no new service
+S09's historical stop before S10 remains in its reports. S10 stops before S11. Retained receiving evidence supplies no new service
 protection or financial authority. Missing normal-build capability blocks dependent paths;
 unresolved current context, ownership, trust, monetary/privacy/signing/recovery
 guarantees stop the affected consequential action. Continue independent authorized
@@ -1111,3 +1111,64 @@ scope; separately selected S03 closed its restricted observation scope. S04 is
 implemented with earlier bounded results retained and corrected issuer-review
 confirmation PASS at bounded offline scope; it stops before S05. The remaining
 whole-wallet, platform and successor-slice gaps above stay explicit.
+
+
+## S10 compact sharing and deliberate intake
+
+[`native_share`](../../crates/cec-wallet/src/native_share.rs) owns one canonical
+reference: `cecshare:1:{r|f}:<context-sha256>:<root-hex>:<content-sha256>:local:<key>`.
+All three hashes/roots use 64 lowercase hex characters; the opaque key contains
+1–64 ASCII letters, digits, `_` or `-`. Exact encoder-ready text is **215–278
+bytes**. This measures payload bytes, not QR rendering or camera capability.
+The domain-separated context digest includes the complete canonical delivery
+Context (network/configuration/profile/genesis/purpose/role/generation) and share
+purpose. The content hash binds the entire strict `CECSHARE\x01` envelope:
+purpose byte, big-endian u32 receiving/request lengths, then exact complete public
+receiving and optional signed v3 fixed-request bytes. The caps are derived from
+`MAX_PACKAGE_BYTES` and `FIXED_REQUEST_LEN`; no truncation is allowed.
+
+`encode_complete_receiving` and `encode_complete_fixed_request` construct public
+DATA, while `verify_complete` authenticates it using independently selected
+`ShareExpectations` and trusted time. Generation 2+ requires the complete bounded
+S07 lineage. V3 AnyPayer/restricted modes use the S08 verifier unchanged. Historical
+v2 is explicitly `UnsupportedLegacyRequest` in this new envelope; its original
+reader and retained bytes remain unchanged. The authenticated proposal is still
+unapproved and carries no acceptance or financial capability.
+
+`resolve_supplied(reference, locator, bytes, expectations, now)` accepts exactly
+one bounded response for the selected opaque local locator, checks exact content
+hash/purpose and independent root/context, then invokes the same full verifier.
+`None` returns `Unresolved`. Missing/degraded resolution offers deliberate complete
+bytes through `verify_complete`; a pending reference can use `resolve_supplied`
+with those complete bytes to retain its exact digest binding. There is no URL,
+filesystem-path or redirect fetcher, service, secret forwarding or directory.
+
+`NativeNetwork::begin_share_intake` captures the authenticated account/selection
+before resolution. Starting another intake invalidates earlier results, including
+account A→B→A. `ShareIntake::{route,publish}` recheck native session, CURRENT,
+protected selection history, account and current time; route suggestions never
+switch/enable a network. `begin_share_intake_with_trust` additionally binds a
+restricted request to the actual protected payer. Without it, restricted native
+publication refuses. An AnyPayer signature establishes no payer identity.
+
+Opening and publication write nothing. On an explicit host choice,
+`save_share_draft` retains exact full envelope bytes and signed request terms in
+the existing encrypted NetworkStore. `save_receiving_share_draft` additionally
+requires explicit unapproved amount/asset/memo/fee terms. Create returns
+`Duplicate` for identical fields or `Existing` for an unfinished different draft.
+`Replace` requires an explicitly selected exact parent revision. Exact-operation
+replay acknowledges the retained operation without reverting later state; query
+`draft` for the current revision. Lifecycle serialization owns commit; uncertainty
+requires same-original reopening/reconciliation. No second draft database or
+request/trust ledger was added, and protected-store/historical schemas are unchanged.
+
+These are **unapproved intake drafts**. Existing `prepare_batch` cannot consume a
+CECSHARE envelope. A later Send adapter must join original bytes to fresh exact S06
+accepted-destination/current-policy checks and the existing request original owner;
+S10 supplies no preparation, acceptance, quote, reservation, signature, proof,
+submission or Paid writer. Earlier S09 duplicate/UNKNOWN semantics remain with
+that owner. Lock stays strict; S11 locked public sharing is not implemented.
+See the [S10 report](https://github.com/echo28303/cec-support/blob/codex/w11-w15/reports/CEC-W11-W15/S10/SUMMARY.md)
+for executed codec/protected-cold scope and binary provenance. Simplification is
+reuse of the existing history readers and encrypted draft owner, without another
+resolver service, QR framework, financial route or persistence schema.

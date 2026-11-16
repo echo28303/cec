@@ -19,6 +19,9 @@ pub struct RecipientTrust {
     clock_floor: u64,
 }
 impl RecipientTrust {
+    pub(crate) fn request_owner(&self) -> Id {
+        self.custody.owner
+    }
     pub(crate) fn request_scope(&self) -> (Id, Id, cec_crypto::pndr_contacts::RequestContext) {
         (self.id, self.custody.own_root, self.custody.context.clone())
     }

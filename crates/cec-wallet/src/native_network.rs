@@ -26,6 +26,10 @@ use std::{
 #[path = "native_network_tests.rs"]
 mod tests;
 
+#[path = "native_share_intake.rs"]
+mod share_intake;
+pub use share_intake::{ShareDraftChoice, ShareDraftOutcome, ShareIntake};
+
 pub const MAX_NETWORKS: usize = 8;
 pub const MAX_DRAFTS: usize = 16;
 pub const MAX_DRAFT_BYTES: usize = 64 * 1024;
@@ -359,6 +363,7 @@ pub struct NativeNetwork {
     instance: Id,
     generation: u64,
     directory: PathBuf,
+    share_generation: u64,
     vault: Id,
     native: Option<(Arc<InteractiveAuthority>, Session)>,
     uncertain: bool,
@@ -398,6 +403,7 @@ impl NativeNetwork {
             configuration,
             instance: random()?,
             generation: 0,
+            share_generation: 0,
             directory: key.root().to_owned(),
             vault: key.vault_id(),
             native: None,
@@ -444,6 +450,7 @@ impl NativeNetwork {
             configuration,
             instance: random()?,
             generation: 0,
+            share_generation: 0,
             directory: key.root().to_owned(),
             vault: key.vault_id(),
             native: None,

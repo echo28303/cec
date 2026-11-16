@@ -684,6 +684,9 @@ mod swap_freshness_publication_fixture;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod native_requests;
 
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub mod native_share;
+
 #[cfg(all(
     test,
     feature = "local-fault-tests",
