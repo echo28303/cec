@@ -761,6 +761,12 @@ fn s18_provider_bootstrap_after_loss(root: &Path, raw: &[u8], owners: &[Owner]) 
         Err(_) => return Err(Error::Denied),
         Ok(_) => s18_existing_file(&root.join("original-owner-offline.json"), 65536, None)?,
     }
+    s18_retained_provider_exports(root, raw, owners)?;
+    Ok(true)
+}
+
+fn s18_retained_provider_exports(root: &Path, raw: &[u8], owners: &[Owner]) -> Result<()> {
+    l::need(l::is_swaps_s18_root(root) && owners.len() == 4)?;
     // Provider provisioning has its own pre-loss export. The original plan's
     // /w paths must name that SAME private tmpfs bind, never source financial
     // custody or not-yet-created destination original-inputs. This is startup
@@ -789,7 +795,13 @@ fn s18_provider_bootstrap_after_loss(root: &Path, raw: &[u8], owners: &[Owner]) 
     // The generic producer may create a fresh seed/domain/work directory when
     // absent. A stopped after-loss restart may only reopen its complete cut.
     s18_existing_provider_layout(root, &locators)?;
-    Ok(true)
+    Ok(())
+}
+
+enum PlanContext<'a> {
+    Selected,
+    ProviderStartup,
+    ProtectedFinancial(&'a Driver),
 }
 
 struct Plan {
@@ -804,12 +816,32 @@ impl Plan {
         Self::parse_selected(raw, false)
     }
     fn parse_selected(raw: &[u8], swaps_s18: bool) -> Result<Self> {
-        Self::parse_selected_context(raw, swaps_s18, false)
+        Self::parse_selected_context(raw, swaps_s18, PlanContext::Selected)
     }
     fn parse_provider_selected(raw: &[u8], swaps_s18: bool) -> Result<Self> {
-        Self::parse_selected_context(raw, swaps_s18, true)
+        Self::parse_selected_context(raw, swaps_s18, PlanContext::ProviderStartup)
     }
-    fn parse_selected_context(raw: &[u8], swaps_s18: bool, provider_startup: bool) -> Result<Self> {
+    fn parse_workflow(raw: &[u8], driver: &Driver) -> Result<Self> {
+        let root = l::current_local_root(&driver.sender.work).ok_or(Error::Denied)?;
+        let swaps_s18 = l::is_swaps_s18_root(&root);
+        let context = if swaps_s18
+            && driver.sender.work.as_os_str() == root.join("q/send").as_os_str()
+            && root
+                .join("original-owner-offline.json")
+                .try_exists()
+                .map_err(|_| Error::Denied)?
+        {
+            PlanContext::ProtectedFinancial(driver)
+        } else {
+            PlanContext::Selected
+        };
+        Self::parse_selected_context(raw, swaps_s18, context)
+    }
+    fn parse_selected_context(
+        raw: &[u8],
+        swaps_s18: bool,
+        context: PlanContext<'_>,
+    ) -> Result<Self> {
         let mut r = l::Cursor::new(raw);
         r.tag(if swaps_s18 { SWAPS_S18_TAG } else { TAG })?;
         l::need(r.byte()? == 1)?;
@@ -893,10 +925,18 @@ impl Plan {
             let actual = p::hash(&setup_inputs(raw, &owners)?, &Metrics::default());
             l::need(l::read(&root.join("provider-setup-inputs"), 32)?.as_slice() == actual)?;
         }
-        let s18_bootstrap = provider_startup
-            && swaps_s18
-            && s18_provider_bootstrap_after_loss(&root, raw, &owners)?;
-        if !s18_bootstrap
+        let retained_s18 = match context {
+            PlanContext::Selected => false,
+            PlanContext::ProviderStartup => {
+                swaps_s18 && s18_provider_bootstrap_after_loss(&root, raw, &owners)?
+            }
+            PlanContext::ProtectedFinancial(driver) => {
+                l::need(swaps_s18)?;
+                s18_protected_financial_plan(&root, raw, &owners, driver)?;
+                true
+            }
+        };
+        if !retained_s18
             && let Some((index, _, _, _)) = same_pair_owner(&root)
             && let Some(imported) = recovery_imported_owner(&root, &owners[index])?
         {
@@ -974,14 +1014,13 @@ fn i5_recovery_enrollment(driver: &Driver, recipient: &RecipientDelivery) -> Res
     Ok(out)
 }
 
-fn s18_rebind_context(driver: &Driver) -> Result<[PathBuf; 3]> {
+fn s18_rebind_owner_context(driver: &Driver) -> Result<[PathBuf; 3]> {
     let root = l::current_local_root(&driver.sender.work).ok_or(Error::Denied)?;
-    let paths = s18_rebind_paths(&root, &driver.sender.work, &driver.recipient.work)?;
     let own = driver.own_receive.as_ref().ok_or(Error::Denied)?;
+    let paths = s18_financial_owner_paths(&root, &driver.sender.work, &own.work)?;
     l::need(
         driver.replacement.is_none()
             && driver.sender.pair.capacity == w::Capacity::DposI5LocalV1
-            && driver.recipient.pair.capacity == w::Capacity::DposI5LocalV1
             && own.pair.capacity == w::Capacity::DposI5LocalV1
             && own.pair.original == driver.sender.pair.original,
     )?;
@@ -997,11 +1036,111 @@ fn s18_rebind_context(driver: &Driver) -> Result<[PathBuf; 3]> {
     }
     l::need(
         i5_recovery_enrollment(driver, own)?.as_slice()
-            == l::read(&root.join("q/own-receive-enrollment"), 16384)?.as_slice()
+            == l::read(&root.join("q/own-receive-enrollment"), 16384)?.as_slice(),
+    )?;
+    Ok(paths)
+}
+
+fn s18_financial_owner_paths(
+    root: &Path,
+    sender: &Path,
+    own_receive: &Path,
+) -> Result<[PathBuf; 3]> {
+    let paths = s18_rebind_paths(root, sender, &root.join("q/recv"))?;
+    l::need(own_receive.as_os_str() == root.join("q/own-recv").as_os_str())?;
+    Ok(paths)
+}
+
+fn s18_rebind_context(driver: &Driver) -> Result<[PathBuf; 3]> {
+    let paths = s18_rebind_owner_context(driver)?;
+    let root = l::current_local_root(&driver.sender.work).ok_or(Error::Denied)?;
+    s18_rebind_paths(&root, &driver.sender.work, &driver.recipient.work)?;
+    l::need(
+        driver.recipient.pair.capacity == w::Capacity::DposI5LocalV1
             && i5_recovery_enrollment(driver, &driver.recipient)?.as_slice()
                 == l::read(&root.join("q/enrollment"), 16384)?.as_slice(),
     )?;
     Ok(paths)
+}
+
+/// Financial use of the retained exports additionally requires the original
+/// recovered factors and the authenticated current successor of the saved FENCE.
+/// A provider-startup plan alone never grants this route.
+fn s18_protected_financial_plan(
+    root: &Path,
+    raw: &[u8],
+    owners: &[Owner],
+    driver: &Driver,
+) -> Result<()> {
+    l::need(l::current_local_root(&driver.sender.work).as_deref() == Some(root))?;
+    let paths = s18_rebind_owner_context(driver)?;
+    s18_retained_provider_exports(root, raw, owners)?;
+    let inputs = pndr_mailbox::private_root(paths[0].parent().ok_or(Error::Denied)?)?;
+    s18_bootstrap_bind(&inputs, &inputs)?;
+    let original = l::read(&paths[0], 160)?;
+    let backend = l::read(&paths[1], 234)?;
+    let kit = l::read(&paths[2], 16384)?;
+    s18_financial_factor_binding(
+        [&original, &backend, &kit],
+        [
+            &l::read(&owners[1].original, 160)?,
+            &l::read(&owners[1].backend, 234)?,
+        ],
+        &driver.sender.pair.original,
+        &l::read(&root.join("q/original-recovery-kit"), 16384)?,
+        &l::read(&root.join("q/original-kit-binding"), 32)?,
+    )?;
+    let outgoing = l::read(&root.join("q/enrollment"), 16384)?;
+    let configs = [
+        l::read(&root.join("q/sa/config"), 16384)?,
+        l::read(&root.join("q/sb/config"), 16384)?,
+    ];
+    pndr_mailbox::pndr_s28_grant::verify_local_archive_authority(
+        &driver.sender.pair.original,
+        &outgoing,
+        &kit,
+        [&configs[0], &configs[1]],
+        w::Capacity::DposI5LocalV1.identity(),
+    )
+    .map_err(|_| Error::Denied)?;
+    let fence = v::Transaction::parse(
+        &l::read(
+            &driver.sender.work.join("fence/committed"),
+            driver.sender.pair.capacity.max_body(),
+        )?,
+        &driver.sender.pair,
+    )?;
+    let proof = certificate(&driver.sender.pair, &fence)?;
+    let writers = s19::saved_fence_writers(&driver.sender, &proof)?;
+    let current = driver.sender.current()?;
+    certificate(&driver.sender.pair, &current)?;
+    l::need(
+        current.statement == fence.statement
+            || (current.statement.kind == w::PUBLISH
+                && current.statement.pair == fence.statement.pair
+                && writers.iter().all(|writer| {
+                    current.statement.generation == writer.fields().generation
+                        && current.statement.session == writer.fields().session
+                })),
+    )
+}
+
+fn s18_financial_factor_binding(
+    factors: [&[u8]; 3],
+    exported: [&[u8]; 2],
+    original: &[u8; 160],
+    kit: &[u8],
+    kit_digest: &[u8],
+) -> Result<()> {
+    l::need(
+        factors[0] == original
+            && factors[0] == exported[0]
+            && factors[1].len() == 234
+            && factors[1] == exported[1]
+            && !factors[2].is_empty()
+            && factors[2] == kit
+            && kit_digest == p::hash(kit, &Metrics::default()),
+    )
 }
 
 fn s18_inline_rebind_factors(body: &[u8], original: &[u8; 160]) -> Result<[Zeroizing<Vec<u8>>; 3]> {
@@ -1873,9 +2012,9 @@ pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
                 );
                 (receive, change, Some(origin))
             } else {
-                let plan = Plan::parse_selected(
+                let plan = Plan::parse_workflow(
                     &l::read(&run.join("provider-setup-plan"), 16384)?,
-                    l::is_swaps_s18_root(&run),
+                    driver,
                 )?;
                 let owner = l::current_owner_names(&run)
                     .iter()
@@ -3335,6 +3474,63 @@ fn run_at_selected(raw: &[u8], swaps_s18: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swaps_s18_financial_plan_requires_exact_recovered_provider_and_original_factors() {
+        for selected in l::PRIVATE_SWAPS_S18_ROOTS {
+            let root = Path::new(selected);
+            assert_eq!(
+                s18_financial_owner_paths(root, &root.join("q/send"), &root.join("q/own-recv"))
+                    .unwrap(),
+                s18_rebind_paths(root, &root.join("q/send"), &root.join("q/recv")).unwrap(),
+            );
+            for (sender, own) in [
+                (root.join("p/send"), root.join("p/own-recv")),
+                (root.join("q/send"), root.join("q/recv")),
+                (root.join("q/send"), root.join("restored/bob/own-recv")),
+                (root.join("q/send"), root.join("q/own-recv/child")),
+            ] {
+                assert!(s18_financial_owner_paths(root, &sender, &own).is_err());
+            }
+            for foreign in l::PRIVATE_SWAPS_S18_ROOTS
+                .into_iter()
+                .filter(|other| *other != selected)
+            {
+                let other = Path::new(foreign);
+                assert!(
+                    s18_financial_owner_paths(
+                        root,
+                        &other.join("q/send"),
+                        &root.join("q/own-recv")
+                    )
+                    .is_err()
+                );
+                assert!(
+                    s18_financial_owner_paths(
+                        root,
+                        &root.join("q/send"),
+                        &other.join("q/own-recv")
+                    )
+                    .is_err()
+                );
+            }
+        }
+        let original = [7; 160];
+        let backend = [8; 234];
+        let kit = b"exact original provider-authenticated kit";
+        let digest = p::hash(kit, &Metrics::default());
+        let check = |factors: [&[u8]; 3], exported: [&[u8]; 2], digest: &[u8]| {
+            s18_financial_factor_binding(factors, exported, &original, kit, digest)
+        };
+        assert!(check([&original, &backend, kit], [&original, &backend], &digest).is_ok());
+        assert!(check([&[], &backend, kit], [&original, &backend], &digest).is_err());
+        assert!(check([&original, &[], kit], [&original, &backend], &digest).is_err());
+        assert!(check([&original, &backend, &[]], [&original, &backend], &digest).is_err());
+        assert!(check([&original, &backend, kit], [&[9; 160], &backend], &digest).is_err());
+        assert!(check([&original, &backend, kit], [&original, &[9; 234]], &digest).is_err());
+        assert!(check([&original, &backend, kit], [&original, &backend], &[]).is_err());
+        assert!(check([&original, &backend, kit], [&original, &backend], &[0; 32]).is_err());
+    }
 
     fn s18_inline_rebind_request(original: &[u8], backend: &[u8], recovery: &[u8]) -> Vec<u8> {
         let mut body = b"PNDRW09REBIND\x01".to_vec();

@@ -326,7 +326,9 @@ def _r3_funded_continuation(continuation):
               or (continuation.get('stage') == 'bitcoin-claim-confirmed-before-native-claim'
                   and continuation['sequence'] >= 25)
               or (continuation.get('stage') == 'public-secret-observed-manual-denial-before-native-review'
-                  and continuation['sequence'] >= 26)), 'EXACT_R3_FUNDED_CONTINUATION')
+                  and continuation['sequence'] >= 26)
+              or (continuation.get('stage') == 'accepted-native-claim-uncertain-before-payout'
+                  and continuation['sequence'] >= 27)), 'EXACT_R3_FUNDED_CONTINUATION')
     return True
 
 
@@ -358,9 +360,11 @@ def _r3_source_supplement(journey, inputs):
 def _confirmed_bitcoin_claim_association(journey, inputs):
     selected = getattr(journey, 'continuation_selection', None) or {}
     if not _r3_funded_continuation(selected) or selected['stage'] not in (
-            'bitcoin-claim-confirmed-before-native-claim', 'public-secret-observed-manual-denial-before-native-review'):
+            'bitcoin-claim-confirmed-before-native-claim', 'public-secret-observed-manual-denial-before-native-review',
+            'accepted-native-claim-uncertain-before-payout'):
         return None
-    retained_observation = selected['stage'] == 'public-secret-observed-manual-denial-before-native-review'
+    retained_observation = selected['stage'] in ('public-secret-observed-manual-denial-before-native-review',
+                                               'accepted-native-claim-uncertain-before-payout')
     claim = selected['bitcoin_claim']
     paths = dict(prepare_result='results/primary-24-external-claim-prepare.json',
         sign_result='results/external-claim-sign.json', submit_result='results/external-claim-submit.json',
@@ -469,6 +473,124 @@ def _confirmed_bitcoin_claim_association(journey, inputs):
     return dict(attempt_id_hex=claim['attempt_id_hex'], transaction_id_hex=claim['transaction_id_hex'], files=files)
 
 
+def _accepted_native_claim_association(journey, inputs, transaction):
+    selected = getattr(journey, 'continuation_selection', None) or {}
+    if not _r3_funded_continuation(selected) or selected['stage'] != 'accepted-native-claim-uncertain-before-payout':
+        return None
+    original = selected['native_claim']
+    command = hashlib.sha256(b'CEC-SWAPS-S18-P2\0native-claim').digest()[:16].hex()
+    paths = dict(review='requests/native-claim-review.json', request='resident-1/inbox/000034.json',
+        accepted_result='resident-1/results/000034.json', observed_query='resident-1/results/000035.json',
+        failed_query='resident-1/results/000036.json')
+    need(set(original) == set(paths) | {'command_id_hex', 'original_label', 'local_request_id', 'command_request_sha256'}
+         and all(original[name] == path for name, path in paths.items())
+         and original['command_id_hex'] == original['local_request_id'] == command
+         and original['original_label'] == 'native-claim'
+         and type(original['command_request_sha256']) is str and len(original['command_request_sha256']) == 64
+         and all(c in '0123456789abcdef' for c in original['command_request_sha256']), 'ACCEPTED_NATIVE_ORIGINAL')
+    # The controller reauthenticates retained review/request bytes. Keep those
+    # hash-only here; decode only original result DATA and the current audit.
+    references = {path: selected['retained'][path] for path in (*paths.values(),
+        'resident-1/inbox/000035.json', 'resident-1/inbox/000036.json')}
+    for pin in references.values():
+        need(type(pin) is str and len(pin) == 64 and all(c in '0123456789abcdef' for c in pin), 'ACCEPTED_NATIVE_REFERENCE_PIN')
+    for name, label, number in (('accepted_result', 'native-claim', 34),
+            ('observed_query', 'native-claim-query-1', 35), ('failed_query', 'native-claim-query-2', 36)):
+        path = paths[name]
+        row = inputs.read(path)
+        need(inputs.files[path]['sha256'] == references[path]
+             and row['schema'] == 'cec-swaps-s18-resident-result-v1' and row['owner'] == 1
+             and row['sequence'] == number and row['label'] == label
+             and row['request_sha256'] == references[f'resident-1/inbox/{number:06}.json'], 'ACCEPTED_NATIVE_ORIGINAL_RECEIPT')
+        if name == 'failed_query':
+            need(row['outcome']['ok'] is False, 'ACCEPTED_NATIVE_ORIGINAL_UNCERTAINTY')
+            continue
+        result = row['outcome']['result']; response = result['response']
+        need(row['outcome']['ok'] is True and result['local_request_id'] == original['local_request_id']
+             and result['command_request_sha256'] == original['command_request_sha256']
+             and response['schema'] == 'cec-wallet-runtime-ipc-v1' and response['command_id'] == command
+             and response['error_code'] is None and response['status'] == ('accepted' if name == 'accepted_result' else 'observed')
+             and not (response.get('swap') or {}).get('transaction_id_hex')
+             and not ((response.get('contact_payment') or {}).get('operation') or {}).get('transaction_id_hex'),
+             'ACCEPTED_NATIVE_ORIGINAL_NOT_SETTLEMENT')
+    prior = dict(path='cleanup-primary-26.json', sha256=selected['retained']['cleanup-primary-26.json'])
+    need(selected['cleanup_reconciliation'] == dict(prior_cleanup=prior, required_mode='paused-owning-original-query'),
+         'ACCEPTED_NATIVE_CLEANUP_CONTEXT')
+    cleanup = inputs.read(prior['path'])
+    need(inputs.files[prior['path']]['sha256'] == prior['sha256'] and cleanup['success'] is False
+         and cleanup['native_stop_complete'] is True and bool(cleanup['owner_stop_errors']), 'PRIOR_CLEANUP_ERROR_PRESERVED')
+    path = f"native-claim-reconciliation-{selected['sequence']:04}.json"
+    audit = inputs.read(path)
+    need(audit['schema'] == 'cec-swaps-s18-native-claim-reconciliation-v1' and audit['root'] == str(ROOT)
+         and type(audit['sequence']) is int and audit['sequence'] == selected['sequence']
+         and audit['original_command_id'] == command and audit['original_request_sha256'] == original['command_request_sha256']
+         and audit['prior_cleanup'] == prior, 'ACCEPTED_NATIVE_RECONCILIATION_CONTEXT')
+    def reference(ref, ready=False):
+        relative = ref['path']; item = Path(relative)
+        digits = item.stem.removeprefix('ready-') if ready else item.stem
+        need(type(relative) is str and str(item) == relative and digits.isdecimal() and int(digits) > 0
+             and item.parent == Path('resident-1' if ready else 'resident-1/results')
+             and item.name == (f'ready-{int(digits):06}.json' if ready else f'{int(digits):06}.json'),
+             'ACCEPTED_NATIVE_AUDIT_REFERENCE_PATH')
+        row = inputs.read(relative)
+        need(inputs.files[relative]['sha256'] == ref['sha256'], 'ACCEPTED_NATIVE_AUDIT_REFERENCE_PIN')
+        return row, int(digits), relative
+    ready, first, _ = reference(audit['actual_current_ready'], ready=True)
+    need(ready['schema'] == 'cec-swaps-s18-resident-ready-v1' and ready['owner'] == 1
+         and ready['next_sequence'] == first and ready['managed_one_use_authority'] is True
+         and ready['paused_start'] is True and ready['paused'] is True
+         and ready['operation_selection_sha256'] == journey.continuation_sha256
+         and ready['accepted_command_id_hex'] == command and ready['accepted_local_request_id'] == original['local_request_id']
+         and ready['accepted_command_request_sha256'] == original['command_request_sha256'], 'ACCEPTED_NATIVE_PAUSED_READY')
+    prefix = f"primary-{selected['sequence']:02}-accepted-native-"
+    def control(ref, suffix, action, query=False):
+        row, number, _ = reference(ref)
+        request_path = f'resident-1/inbox/{number:06}.json'
+        request = inputs.read(request_path)
+        need(row['schema'] == 'cec-swaps-s18-resident-result-v1' and row['owner'] == 1
+             and row['sequence'] == number and row['label'] == request['label'] == prefix + suffix
+             and row['request_sha256'] == inputs.files[request_path]['sha256']
+             and request['schema'] == 'cec-swaps-s18-resident-request-v1' and request['sequence'] == number
+             and request['action'] == action and row['outcome']['ok'] is True,
+             'ACCEPTED_NATIVE_CURRENT_CONTROL')
+        result = row['outcome']['result']; response = result['response']
+        need(response['schema'] == 'cec-wallet-runtime-ipc-v1' and response['status'] == 'observed'
+             and response['error_code'] is None, 'ACCEPTED_NATIVE_CURRENT_RESPONSE')
+        if query:
+            need(request['original_label'] == 'native-claim' and result['local_request_id'] == original['local_request_id']
+                 and result['command_request_sha256'] == original['command_request_sha256']
+                 and response['command_id'] == command, 'ACCEPTED_NATIVE_SAME_OWNING_QUERY')
+        elif action == 'resume':
+            need(request['original_label'] == 'native-claim' and request['approve'] is True, 'ACCEPTED_NATIVE_NORMAL_RESUME')
+        return response, number
+    paused, paused_number = control(audit['actual_paused_status'], 'paused-status', 'status')
+    _, query_number = control(audit['actual_same_original_query'], 'first-query', 'query', query=True)
+    _, resumed_number = control(audit['actual_normal_resume'], 'resume', 'resume')
+    unpaused, active_number = control(audit['actual_unpaused_status'], 'unpaused-status', 'status')
+    need(paused['payload']['paused'] is True and unpaused['payload']['paused'] is False
+         and paused_number == first and query_number == first + 1 and resumed_number == first + 2
+         and active_number == first + 3, 'ACCEPTED_NATIVE_QUERY_BEFORE_NORMAL_RESUME')
+    settled_ref = audit['actual_settled_query']
+    settled_row, settled_number, _ = reference(settled_ref)
+    suffix = settled_row['label'].removeprefix(prefix)
+    need(settled_row['label'].startswith(prefix) and (suffix == 'first-query'
+         or suffix.startswith('query-') and suffix[6:].isdecimal() and int(suffix[6:]) > 0),
+         'ACCEPTED_NATIVE_SETTLED_QUERY_LABEL')
+    settled, _ = control(settled_ref, suffix, 'query', query=True)
+    actual_transaction = (settled.get('swap') or {}).get('transaction_id_hex') or (
+        (settled.get('contact_payment') or {}).get('operation') or {}).get('transaction_id_hex')
+    checkpoint = audit['node_checkpointed']
+    need((settled_number == query_number or settled_number > active_number)
+         and actual_transaction == checkpoint['transaction_id_hex'] == transaction
+         and checkpoint['observation']['status'] == 'CHECKPOINTED'
+         and checkpoint['observation']['tx_id_hex'] == transaction
+         and type(checkpoint['observation']['checkpoint_height']) is int and checkpoint['observation']['checkpoint_height'] > 0,
+         'ACCEPTED_NATIVE_OWNING_QUERY_CHECKPOINTED_TRANSACTION')
+    return dict(command_id_hex=command, command_request_sha256=original['command_request_sha256'],
+        transaction_id_hex=transaction, original_references=references, prior_cleanup=prior,
+        audit=dict(path=path, sha256=inputs.files[path]['sha256']), settled_query=settled_ref)
+
+
 def _primary_window_paths(continuation):
     if 'operational_window' not in continuation or continuation.get('schema') != 'cec-swaps-s18-recovery-continuation-v1':
         return None
@@ -545,6 +667,7 @@ def collect(journey, setup, trade, fund_tx, claim_tx, onward, initial, final, *,
         inputs.read(name)
     _r3_source_supplement(journey, inputs)
     confirmed_bitcoin_claim = _confirmed_bitcoin_claim_association(journey, inputs)
+    accepted_native_claim = _accepted_native_claim_association(journey, inputs, claim_tx)
     recovery = _recovery_association(journey, inputs)
     _primary_window_inputs(journey, inputs)
     continuation = getattr(journey, 'continuation_selection', None) or {}
@@ -585,6 +708,8 @@ def collect(journey, setup, trade, fund_tx, claim_tx, onward, initial, final, *,
         completion['recovery'] = recovery
     if confirmed_bitcoin_claim is not None:
         completion['confirmed_bitcoin_claim'] = confirmed_bitcoin_claim
+    if accepted_native_claim is not None:
+        completion['accepted_native_claim'] = accepted_native_claim
     selection = dict(schema='cec-swaps-s18-final-inputs-v1', root=str(ROOT), checked_height=cut,
                      files=inputs.files)
     completion['selection_sha256'] = _save('final-input-selection.json', selection)
@@ -697,6 +822,9 @@ def verify(journey):
     confirmed_bitcoin_claim = _confirmed_bitcoin_claim_association(journey, inputs)
     if confirmed_bitcoin_claim is not None:
         need(completion['confirmed_bitcoin_claim'] == confirmed_bitcoin_claim, 'SAME_CONFIRMED_BITCOIN_CLAIM_ASSOCIATION')
+    accepted_native_claim = _accepted_native_claim_association(journey, inputs, completion['native_transactions'][1])
+    if accepted_native_claim is not None:
+        need(completion['accepted_native_claim'] == accepted_native_claim, 'SAME_ACCEPTED_NATIVE_CLAIM_ASSOCIATION')
     recovery = _recovery_association(journey, inputs)
     if recovery is not None:
         need(completion['recovery'] == recovery, 'SAME_RECOVERY_ASSOCIATION')

@@ -226,6 +226,7 @@ def source_selection(metadata):
              and (C / p).is_file()}
     paths.update(CONTROLLER_ROLES.values())
     paths.update(HOST_SOURCE)
+    paths.update(PROVIDER_SOURCE)
     if ROOT == roots.R3 and (ROOT / 'artifact-bindings.json').is_file():
         paths.update(read(ROOT / 'artifact-bindings.json')['runtime']['provenance']['source_files'])
     paths.update(('scripts/swaps-s18.py', 'scripts/swaps-s06.py', 'scripts/nam-payments.py', 'scripts/cec-lab',
@@ -371,7 +372,8 @@ R3_FUNDED_SCHEMA = 'cec-swaps-s18-r3-funded-continuation-v1'
 R3_PRECLAIM_STAGE = 'restored-ready-before-claims'
 R3_CONFIRMED_CLAIM_STAGE = 'bitcoin-claim-confirmed-before-native-claim'
 R3_MANUAL_DENIAL_STAGE = 'public-secret-observed-manual-denial-before-native-review'
-R3_POST_BITCOIN_STAGES = (R3_CONFIRMED_CLAIM_STAGE, R3_MANUAL_DENIAL_STAGE)
+R3_ACCEPTED_NATIVE_STAGE = 'accepted-native-claim-uncertain-before-payout'
+R3_POST_BITCOIN_STAGES = (R3_CONFIRMED_CLAIM_STAGE, R3_MANUAL_DENIAL_STAGE, R3_ACCEPTED_NATIVE_STAGE)
 HOST_SOURCE = {'crates/cec-wallet/src/pndr_recovery.rs',
     'crates/cec-wallet/src/dpos_inventory.rs',
     'crates/cec-abci/src/cli.rs',
@@ -467,12 +469,44 @@ def r3_host_correction(selected, original):
     return dict(path=str(store.object(correction['sha256'])), sha256_hex=correction['sha256'])
 
 
+def r3_provider_correction(selected, original):
+    correction = selected.get('provider_correction')
+    if correction is None:
+        return None
+    need(selected['stage'] == R3_ACCEPTED_NATIVE_STAGE and set(correction)
+         == {'build_id', 'worker', 'original_provider', 'original_current_discovery'},
+         'S18_R3_PROVIDER_CORRECTION_SCOPE')
+    artifacts = module('s18_compatible_provider', C / 'scripts/cec_artifacts.py')
+    store = artifacts.Store(create=False)
+    _, build = base.validated_build_selection(store, correction['build_id'])
+    runtime = read(ROOT / 'runtime.json');manifest = read(ROOT / 'native/manifest.json')
+    row = build['roles'].get('provider')
+    expected = dict(native_manifest_sha256=original['original']['manifest_sha256'], run_id=manifest['run_id'],
+        original_generator_sha256=manifest['binaries']['generator']['sha256'],
+        original_driver_sha256=manifest['binaries']['driver']['sha256'],
+        original_runtime_sha256=original['original']['runtime_sha256'],
+        standing_authority_sha256=authority.AUTHORITY_SHA256, parent_sha256=selected['parent_sha256'],
+        prelaunch_selection_sha256=selected['prelaunch_selection']['sha256'],
+        original_worker_build=original['original']['worker_build'], original_coordinator=runtime['coordinator'],
+        original_provider=runtime['roles']['provider'], original_current_discovery=runtime['roles']['current_discovery'])
+    need(set(build['roles']) == {'provider', 'current_discovery'} and row == build['roles']['current_discovery']
+         and correction['worker'] == dict(path=str(store.object(row['sha256'])), sha256_hex=row['sha256'])
+         and correction['original_provider'] == expected['original_provider']
+         and correction['original_current_discovery'] == expected['original_current_discovery']
+         and all(build['provenance'].get(key) == value for key, value in expected.items())
+         and build['provenance']['cargo_locks'] == original['corrected_source']['cargo_locks']
+         and all(build['provenance']['source_files'][name] == selected['corrected_source']['source_files'][name]
+                 for name in PROVIDER_SOURCE), 'S18_R3_COMPATIBLE_PROVIDER_EXECUTION')
+    return correction['worker']
+
+
 def r3_current_source(selected, original):
     """An entry correction does not relabel the original compiled source."""
     current = selected['corrected_source']
     old = original['corrected_source']
     files = current['source_files']
     host = r3_host_correction(selected, original)
+    provider = r3_provider_correction(selected, original)
     need(selected.get('sequence', 22) < 23 or 'scripts/swaps-s06.py' in files,
          'S18_R3_READINESS_SOURCE_REQUIRED')
     need(set(old['source_files']) <= set(files)
@@ -481,10 +515,18 @@ def r3_current_source(selected, original):
     for name, row in files.items():
         file = C / name
         prior = old['source_files'].get(name)
+        if prior is None and provider is not None and name in PROVIDER_SOURCE:
+            baseline = subprocess.check_output(['git', 'show', f"{old['source_head']}:{name}"], cwd=C)
+            prior = dict(sha256=hashlib.sha256(baseline).hexdigest(), bytes=len(baseline))
+        host_delta = {'crates/cec-wallet/src/pndr_owner_runtime.rs'}
+        if selected.get('stage') == R3_ACCEPTED_NATIVE_STAGE:
+            host_delta.update(('crates/cec-wallet/src/swaps_s18_recovered_resident.rs',
+                               'crates/cec-wallet/src/pndr_owner_services.rs'))
         need(not Path(name).is_absolute() and '..' not in Path(name).parts
              and file.resolve(strict=True) == file and not file.is_symlink()
              and (name in CORRECTABLE_SOURCE or row == prior
-                  or name == 'crates/cec-wallet/src/pndr_owner_runtime.rs' and host is not None)
+                  or name in host_delta and host is not None
+                  or name == 'experiments/pndr-mailbox/src/bin/s17_coordinator/current_local.rs' and provider is not None)
              and sha(file) == row['sha256'] and file.stat().st_size == row['bytes'],
              'S18_R3_CONTROLLER_ONLY_CORRECTION')
     for name, digest in old['cargo_locks'].items():
@@ -596,7 +638,7 @@ def r3_confirmed_bitcoin_claim(selected, cut, admission):
     prefix = f"primary-{selected['sequence']:02}-bob-public-secret"
     observation = selected['bob_public_observation']
     path = Path(observation['result'])
-    manual = selected['stage'] == R3_MANUAL_DENIAL_STAGE
+    manual = selected['stage'] in (R3_MANUAL_DENIAL_STAGE, R3_ACCEPTED_NATIVE_STAGE)
     need(set(observation) == {'label', 'result'} and (manual or observation['label'] == prefix)
          and path.parent == Path('resident-1/results') and path.stem.isascii() and path.stem.isdigit()
          and path.name == f'{int(path.stem):06}.json'
@@ -646,6 +688,60 @@ def r3_manual_denial(selected, cut):
          'S18_R3_ORIGINAL_PUBLIC_OBSERVATION_RETAINED')
 
 
+def r3_accepted_native_claim(selected, cut):
+    original = selected['native_claim']
+    fields = {'command_id_hex', 'original_label', 'review', 'request', 'accepted_result',
+              'observed_query', 'failed_query', 'local_request_id', 'command_request_sha256'}
+    expected_id = hashlib.sha256(b'CEC-SWAPS-S18-P2\0native-claim').digest()[:16].hex()
+    need(set(original) == fields and original == cut['native_claim']
+         and original['command_id_hex'] == original['local_request_id'] == expected_id
+         and original['original_label'] == 'native-claim'
+         and original['review'] == 'requests/native-claim-review.json'
+         and original['request'] == 'resident-1/inbox/000034.json'
+         and original['accepted_result'] == 'resident-1/results/000034.json'
+         and original['observed_query'] == 'resident-1/results/000035.json'
+         and original['failed_query'] == 'resident-1/results/000036.json', 'S18_R3_EXACT_ACCEPTED_NATIVE_CLAIM')
+    names = [original[key] for key in ('review', 'request', 'accepted_result', 'observed_query', 'failed_query')]
+    names += ['resident-1/inbox/000035.json', 'resident-1/inbox/000036.json']
+    need(all(name in selected['retained'] for name in names), 'S18_R3_ACCEPTED_NATIVE_CONTEXT_PINS')
+    review = read(ROOT / original['review']);trade = read(ROOT / 'trade.json')
+    need(review['command_id'] == expected_id and review['trade_id_hex'] == selected['trade_id_hex']
+         and review['terms_digest_hex'] == trade['terms_digest'] and review['owner'] == 'bob'
+         and review['restored'] is True and review['approval'] is True and review['automatic_monitor'] is False
+         and review['whole_native_atoms'] == 40 and review['independent_fee_atoms'] == 1,
+         'S18_R3_ORIGINAL_NATIVE_CLAIM_REVIEW')
+    for name, label in ((original['accepted_result'], 'native-claim'),
+                        (original['observed_query'], 'native-claim-query-1'),
+                        (original['failed_query'], 'native-claim-query-2')):
+        row = read(ROOT / name);request = f'resident-1/inbox/{Path(name).name}'
+        inbox = read(ROOT / request)
+        need(row['schema'] == 'cec-swaps-s18-resident-result-v1' and row['owner'] == 1
+             and row['sequence'] == inbox['sequence'] == int(Path(name).stem)
+             and row['label'] == inbox['label'] == label and row['request_sha256'] == selected['retained'][request],
+             'S18_R3_ORIGINAL_NATIVE_REPLY_CONTEXT')
+        if label == 'native-claim':
+            need(inbox['action'] == 'swap' and inbox['approve'] is True
+                 and inbox['operation'] == dict(op='protective_claim', command_id=expected_id,
+                     trade_id_hex=selected['trade_id_hex'], fee=1), 'S18_R3_ORIGINAL_NATIVE_CLAIM_REQUEST')
+        else:
+            need(inbox['action'] == 'query' and inbox['original_label'] == 'native-claim',
+                 'S18_R3_ORIGINAL_NATIVE_QUERY_ONLY')
+        if label == 'native-claim-query-2':
+            need(row['outcome']['ok'] is False and row['outcome']['error_class'] == 'S09_EXACT_RETAINED_QUERY',
+                 'S18_R3_ORIGINAL_NATIVE_UNCERTAINTY')
+        else:
+            result = row['outcome']['result'];response = result['response']
+            need(row['outcome']['ok'] is True and result['local_request_id'] == original['local_request_id']
+                 and result['command_request_sha256'] == original['command_request_sha256']
+                 and response['command_id'] == expected_id and response['error_code'] is None
+                 and response['status'] == ('accepted' if label == 'native-claim' else 'observed'),
+                 'S18_R3_SAME_ACCEPTED_NATIVE_ORIGINAL')
+    reconciliation = selected['cleanup_reconciliation']
+    need(reconciliation == cut['cleanup_reconciliation'] and reconciliation == dict(
+        prior_cleanup=dict(path='cleanup-primary-26.json', sha256=selected['retained']['cleanup-primary-26.json']),
+        required_mode='paused-owning-original-query'), 'S18_R3_PAUSED_COLD_RECONCILIATION_ONLY')
+
+
 def r3_funded_binding(path, digest, admission=True):
     """Authenticate one stopped, already restored primary without new authority."""
     need(ROOT == roots.R3 and type(admission) is bool, 'S18_R3_FUNDED_SCOPE')
@@ -674,6 +770,7 @@ def r3_funded_binding(path, digest, admission=True):
     confirmed = selected['stage'] in R3_POST_BITCOIN_STAGES
     need(not confirmed or sequence >= 25, 'S18_R3_CONFIRMED_CLAIM_STAGE_ORDER')
     need(selected['stage'] != R3_MANUAL_DENIAL_STAGE or sequence >= 26, 'S18_R3_MANUAL_DENIAL_STAGE_ORDER')
+    need(selected['stage'] != R3_ACCEPTED_NATIVE_STAGE or sequence >= 27, 'S18_R3_ACCEPTED_NATIVE_STAGE_ORDER')
     need(selected['stage'] == cut.get('stage', R3_PRECLAIM_STAGE), 'S18_R3_EXACT_STOPPED_STAGE')
     need(cut['schema'] == 'cec-swaps-s18-r3-restored-stopped-cut-v1' and cut['root'] == str(ROOT)
          and cut['sequence'] == previous and cut['next_sequence'] == sequence
@@ -714,7 +811,8 @@ def r3_funded_binding(path, digest, admission=True):
              and prior_selected['root'] == str(ROOT)
              and (prior_selected['stage'] == selected['stage'] or
                   selected['stage'] == R3_CONFIRMED_CLAIM_STAGE and prior_selected['stage'] == R3_PRECLAIM_STAGE or
-                  selected['stage'] == R3_MANUAL_DENIAL_STAGE and prior_selected['stage'] == R3_CONFIRMED_CLAIM_STAGE)
+                  selected['stage'] == R3_MANUAL_DENIAL_STAGE and prior_selected['stage'] == R3_CONFIRMED_CLAIM_STAGE or
+                  selected['stage'] == R3_ACCEPTED_NATIVE_STAGE and prior_selected['stage'] == R3_MANUAL_DENIAL_STAGE)
              and prior_selected['parent_sha256'] == context['parent_sha256']
              and prior_selected['window_sha256'] == context['window_sha256']
              and prior_selected['prelaunch_selection'] == selected['prelaunch_selection']
@@ -725,7 +823,7 @@ def r3_funded_binding(path, digest, admission=True):
              'S18_R3_ORIGINAL_RETAINED_PREFIX')
         if prior_selected['stage'] in R3_POST_BITCOIN_STAGES:
             need(selected['bitcoin_claim'] == prior_selected['bitcoin_claim'], 'S18_R3_SAME_PRIOR_CONFIRMED_CLAIM')
-        if selected['stage'] == R3_MANUAL_DENIAL_STAGE:
+        if selected['stage'] in (R3_MANUAL_DENIAL_STAGE, R3_ACCEPTED_NATIVE_STAGE):
             need(selected['bob_public_observation'] == prior_selected['bob_public_observation'],
                  'S18_R3_SAME_PRIOR_PUBLIC_OBSERVATION')
         required.update((str(prior_path.relative_to(ROOT)), str(previous_path.relative_to(ROOT)),
@@ -739,7 +837,9 @@ def r3_funded_binding(path, digest, admission=True):
              and hashlib.sha256(authority._raw(file, maximum=64 * 1024 * 1024)).hexdigest() == expected,
              'S18_R3_STOPPED_CONTEXT_CHANGED')
     cleanup = read(ROOT / cleanup_name)
-    need(cleanup['native_stop_complete'] is True and cleanup['owner_stop_errors'] == []
+    paused_audit = (selected['stage'] == R3_ACCEPTED_NATIVE_STAGE and cleanup_name == 'cleanup-primary-26.json'
+                    and cleanup['owner_stop_errors'] == ['OWNER_1_RuntimeError'])
+    need(cleanup['native_stop_complete'] is True and (cleanup['owner_stop_errors'] == [] or paused_audit)
          and cleanup['service_state_active'] is True and cleanup['retained_services'] == report_name
          and cleanup['owned_children'] and all(row['actual_exit'] is not None or row['actual_signal'] is not None
              for row in cleanup['owned_children']) and not (ROOT / 'retention-pending.json').exists(),
@@ -777,8 +877,11 @@ def r3_funded_binding(path, digest, admission=True):
     if confirmed:
         need(selected.get('host_correction') is not None, 'S18_R3_CONFIRMED_CLAIM_COMPATIBLE_HOST_REQUIRED')
         r3_confirmed_bitcoin_claim(selected, cut, admission)
-        if selected['stage'] == R3_MANUAL_DENIAL_STAGE:
+        if selected['stage'] in (R3_MANUAL_DENIAL_STAGE, R3_ACCEPTED_NATIVE_STAGE):
             r3_manual_denial(selected, cut)
+        if selected['stage'] == R3_ACCEPTED_NATIVE_STAGE:
+            need(selected.get('provider_correction') is not None, 'S18_R3_ACCEPTED_NATIVE_CHECKED_PROVIDER_REQUIRED')
+            r3_accepted_native_claim(selected, cut)
     else:
         r3_claim_preparation_refusals(selected)
     use_path = ROOT / 'live-uses' / f'use-{sequence:04}.json'
@@ -789,7 +892,8 @@ def r3_funded_binding(path, digest, admission=True):
              and (confirmed or not any((ROOT / name).exists() for name in (
                  'results/external-terminal-external-claim.json', 'results/external-claim-sign.json',
                  'results/external-claim-submit.json')))
-             and not (ROOT / 'requests/native-claim-review.json').exists(), 'S18_R3_NO_PRIOR_CLAIM_OR_ADMISSION')
+             and (selected['stage'] == R3_ACCEPTED_NATIVE_STAGE or
+                  not (ROOT / 'requests/native-claim-review.json').exists()), 'S18_R3_NO_PRIOR_CLAIM_OR_ADMISSION')
         inventory = cut['restored_metadata']
         need(type(inventory) is dict and {'restored/master', 'restored/bob'} <= set(inventory)
              and len(inventory) <= 20000, 'S18_R3_STOPPED_DESTINATION_INVENTORY')
@@ -835,9 +939,9 @@ def select_r3_funded(args):
         selected.update(previous_use_sha256=cut['previous_use_sha256'], previous_selection=cut['previous_selection'])
     if selected['stage'] in R3_POST_BITCOIN_STAGES:
         selected.update(bitcoin_claim=cut['bitcoin_claim'], bob_observe_refusal=cut['bob_observe_refusal'],
-            bob_public_observation=(cut['manual_denial']['observed'] if selected['stage'] == R3_MANUAL_DENIAL_STAGE
+            bob_public_observation=(cut['manual_denial']['observed'] if selected['stage'] in (R3_MANUAL_DENIAL_STAGE, R3_ACCEPTED_NATIVE_STAGE)
                                     else r3_bob_observation(sequence)))
-        if selected['stage'] == R3_MANUAL_DENIAL_STAGE:
+        if selected['stage'] in (R3_MANUAL_DENIAL_STAGE, R3_ACCEPTED_NATIVE_STAGE):
             selected['manual_denial'] = cut['manual_denial']
         host_build = getattr(args, 'wallet_test_build', None)
         if host_build:
@@ -849,6 +953,20 @@ def select_r3_funded(args):
             prior, _ = authority.read(Path(cut['previous_selection']['path']),
                 cut['previous_selection']['sha256'], strict=True)
             selected['host_correction'] = prior.get('host_correction')
+    if selected['stage'] == R3_ACCEPTED_NATIVE_STAGE:
+        selected.update(native_claim=cut['native_claim'], cleanup_reconciliation=cut['cleanup_reconciliation'])
+        provider_build = getattr(args, 'provider_build', None)
+        need(provider_build is not None, 'S18_R3_ACCEPTED_NATIVE_PROVIDER_SELECTION')
+        artifacts = module('s18_claim_provider_selection', C / 'scripts/cec_artifacts.py')
+        store = artifacts.Store(create=False)
+        _, provider = base.validated_build_selection(store, provider_build)
+        need(set(provider['roles']) == {'provider', 'current_discovery'}
+             and provider['roles']['provider'] == provider['roles']['current_discovery'],
+             'S18_R3_CORRECTION_PROVIDER_ROLE_PAIR')
+        row = provider['roles']['provider'];runtime = read(ROOT / 'runtime.json')
+        selected['provider_correction'] = dict(build_id=provider_build,
+            worker=dict(path=str(store.object(row['sha256'])), sha256_hex=row['sha256']),
+            original_provider=runtime['roles']['provider'], original_current_discovery=runtime['roles']['current_discovery'])
     raw = base.encoded(selected)
     path = ROOT / 'live-continuations' / f'selection-{sequence:04}-{hashlib.sha256(raw).hexdigest()[:16]}.json'
     exact(path, raw)
@@ -1569,6 +1687,8 @@ class Journey(native.Journey):
                 self.continuation_selection, self.prelaunch_selection)}
         if self.continuation_selection is not None and self.continuation_selection.get('provider_build'):
             _, self.coordinator = provider_artifact(self.store, self.continuation_selection['provider_build'])
+        if self.continuation_selection is not None and self.continuation_selection.get('provider_correction'):
+            self.coordinator = r3_provider_correction(self.continuation_selection, self.prelaunch_selection)
         self.provenance = (read(ROOT / 'controller-parent.json')['source']
             if ROOT == roots.R3 and continuation is not None else
             selected_source if self.prelaunch_selection is not None else provenance)
@@ -1620,6 +1740,9 @@ class Journey(native.Journey):
                 os.environ.update(CEC_SWAPS_S18_RETENTION_SEQUENCE=str(sequence),
                     CEC_SWAPS_S18_RESTORE_SEQUENCE=str(retained['sequence']),
                     CEC_SWAPS_S18_RESTORE_SHA256=retained['sha256'])
+                if selected['stage'] == R3_ACCEPTED_NATIVE_STAGE:
+                    os.environ.update(CEC_SWAPS_S18_OPERATION_SELECTION=str(self.continuation_path),
+                        CEC_SWAPS_S18_OPERATION_SELECTION_SHA256=self.continuation_sha256)
                 return
             if selected['schema'] in PRIMARY_SCHEMAS:
                 admitted = renewal.primary_admit(ROOT, self.continuation_path, self.continuation_sha256)
@@ -1967,9 +2090,16 @@ class Journey(native.Journey):
             finally:
                 os.close(fd)
 
-    def open_resident(self, n, money=False, wrapper=None):
+    def open_resident(self, n, money=False, wrapper=None, paused_start=False):
         execution_authority(require_parent=True)
         need(n in range(4) and n not in self.residents, 'S18_ONE_RESIDENT_PER_OWNER')
+        selection = getattr(self, 'continuation_selection', None)
+        accepted = (ROOT == roots.R3 and selection is not None
+                    and selection['stage'] == R3_ACCEPTED_NATIVE_STAGE)
+        need(not paused_start or accepted and n == 1 and money and wrapper is not None,
+             'S18_R3_PAUSED_ORIGINAL_OWNER_ONLY')
+        need(not accepted or n != 1 or paused_start or getattr(self, 'settled_original_native_claim', None) is not None,
+             'S18_R3_PAUSED_QUERY_BEFORE_NORMAL_REOPEN')
         name = (*ACTORS, 'validator3')[n]
         target = self.current_cut()
         self.until(self.height, lambda h: h > target, 'S18_OWNER_SIGNED_SUCCESSOR', seconds=240)
@@ -1995,6 +2125,9 @@ class Journey(native.Journey):
                 env.pop(f'CEC_SWAPS_S18_CORE_{leaf}_FD', None)
         if money:
             env['CEC_NAM_NATIVE_READY_NONCE'] = os.urandom(32).hex()
+        env.pop('CEC_SWAPS_S18_PAUSED_START', None)
+        if paused_start:
+            env['CEC_SWAPS_S18_PAUSED_START'] = '1'
         def ready(parent):
             with self.ready_lock:
                 self.financial_ready(parent)
@@ -2026,6 +2159,16 @@ class Journey(native.Journey):
         self.until(available, bool, 'S18_MANAGED_OWNER_READY', seconds=1800)
         ready_value = read(directory / f'ready-{sequence:06}.json')
         need(ready_value['managed_one_use_authority'] is True, 'S18_ACTUAL_MANAGED_AUTHORITY')
+        if paused_start:
+            original = self.continuation_selection['native_claim']
+            need(ready_value['paused_start'] is True and ready_value['paused'] is True
+                 and ready_value['initial_status']['status'] == 'observed'
+                 and ready_value['initial_status']['payload']['paused'] is True
+                 and ready_value['operation_selection_sha256'] == self.continuation_sha256
+                 and ready_value['accepted_command_id_hex'] == original['command_id_hex']
+                 and ready_value['accepted_local_request_id'] == original['local_request_id']
+                 and ready_value['accepted_command_request_sha256'] == original['command_request_sha256'],
+                 'S18_R3_ACTUAL_PAUSED_ORIGINAL_READY')
         if money:
             # NativeReady may have captured a newer suffix while opening this
             # owner. Publish it before any subsequent owning financial request.
@@ -2803,8 +2946,12 @@ class Journey(native.Journey):
                     self.intake(1, prefix + 'funded-bob')
                 initial = [read(ROOT / f's18-initial-reopened-owner-{n}-snapshot.json') for n in range(3)]
                 if restored:
-                    self.timed('reopen_original_restored_owner', self.resume_restored_primary)
-                    self.finish_recovered(setup, initial, trade, fund_tx)
+                    if self.continuation_selection['stage'] == R3_ACCEPTED_NATIVE_STAGE:
+                        claim_tx = self.timed('same_original_native_claim_reconciliation', self.resume_accepted_native_claim)
+                        self.finish_settled_native_claim(setup, initial, trade, fund_tx, claim_tx)
+                    else:
+                        self.timed('reopen_original_restored_owner', self.resume_restored_primary)
+                        self.finish_recovered(setup, initial, trade, fund_tx)
                 elif recovering:
                     self.require_tail('saved_material_recovery')
                     self.timed('saved_material_source_denied_recovery', self.resume_captured_recovery)
@@ -2847,6 +2994,113 @@ class Journey(native.Journey):
             checked_monotonic_ns=time.monotonic_ns(), native_height=self.height(),
             **(dict(continuation_sequence=sequence, continuation_selection_sha256=self.continuation_sha256,
                 original_parent_sha256=sha(ROOT / 'controller-parent.json')) if sequence >= 24 else {})))
+
+    def original_native_claim_query(self, label):
+        original = self.continuation_selection['native_claim']
+        result = self.resident(1, label, 'query', original_label=original['original_label'])
+        response = result['response']
+        need(result['local_request_id'] == original['local_request_id']
+             and result['command_request_sha256'] == original['command_request_sha256']
+             and response['status'] == 'observed' and response['error_code'] is None
+             and response['command_id'] == original['command_id_hex'],
+             'S18_R3_FRESH_OWNING_SAME_NATIVE_ORIGINAL')
+        return response
+
+    def resident_receipt_ref(self, owner):
+        number = self.residents[owner]['sequence'] - 1
+        path = ROOT / f'resident-{owner}/results/{number:06}.json'
+        return dict(path=str(path.relative_to(ROOT)), sha256=sha(path))
+
+    def settled_native_claim(self, response):
+        operation = (response.get('contact_payment') or {}).get('operation') or {}
+        transaction = (response.get('swap') or {}).get('transaction_id_hex') or operation.get('transaction_id_hex')
+        if transaction is None:
+            return None
+        need(type(transaction) is str and len(transaction) == 64
+             and all(c in '0123456789abcdef' for c in transaction), 'S18_R3_ORIGINAL_NATIVE_TRANSACTION')
+        observed = self.api(1, 'get_payment_status', tx_id_hex=transaction)
+        if observed.get('status') != 'CHECKPOINTED':
+            return None
+        need(type(observed.get('checkpoint_height')) is int and observed['checkpoint_height'] > 0,
+             'S18_R3_ORIGINAL_NATIVE_CHECKPOINT')
+        return dict(transaction_id_hex=transaction, observation=observed)
+
+    def resume_accepted_native_claim(self):
+        """Cold-open paused, query the accepted original, then resume only it."""
+        selected = self.continuation_selection
+        need(selected['stage'] == R3_ACCEPTED_NATIVE_STAGE, 'S18_R3_ACCEPTED_NATIVE_ONLY')
+        sequence = selected['sequence'];prefix = f'primary-{sequence:02}-'
+        target = self.height() + 1
+        self.until(self.height, lambda height: height > target, 'S18_ACCEPTED_NATIVE_SIGNED_SUCCESSOR', seconds=240)
+        self.history(target);self.start_recovery_history(self.history_captured)
+        self.final_selection_sha256 = sha(ROOT / 'recovery-inputs/final-selection.json')
+        self.prepare_recovery_view(selected)
+        self.open_resident(1, money=True, wrapper=self.recovery_view.wrapper, paused_start=True)
+        ready_path = ROOT / f"resident-1/ready-{self.residents[1]['sequence']:06}.json"
+        status = self.resident(1, prefix + 'accepted-native-paused-status', 'status')['response']
+        need(status['status'] == 'observed' and status['payload']['paused'] is True,
+             'S18_R3_ACCEPTED_NATIVE_ACTUALLY_PAUSED')
+        paused_status = self.resident_receipt_ref(1)
+        response = self.original_native_claim_query(prefix + 'accepted-native-first-query')
+        original_query = self.resident_receipt_ref(1)
+        settled_query = original_query
+        settled = self.settled_native_claim(response)
+        audit = dict(schema='cec-swaps-s18-native-claim-reconciliation-v1', root=str(ROOT), sequence=sequence,
+            original_command_id=selected['native_claim']['command_id_hex'],
+            original_request_sha256=selected['native_claim']['command_request_sha256'],
+            prior_cleanup=selected['cleanup_reconciliation']['prior_cleanup'],
+            actual_current_ready=dict(path=str(ready_path.relative_to(ROOT)), sha256=sha(ready_path)),
+            actual_paused_status=paused_status, actual_same_original_query=original_query)
+        if settled is not None:
+            audit['node_checkpointed'] = settled
+        # Pause is durable. Restore ordinary policy even if the original was
+        # already settled; Resume alone queues no financial operation.
+        resumed = self.resident(1, prefix + 'accepted-native-resume', 'resume',
+            original_label=selected['native_claim']['original_label'], approve=True)['response']
+        need(resumed['status'] == 'observed' and resumed['error_code'] is None,
+             'S18_R3_NORMAL_ORIGINAL_RESUME')
+        audit['actual_normal_resume'] = self.resident_receipt_ref(1)
+        active = self.resident(1, prefix + 'accepted-native-unpaused-status', 'status')['response']
+        need(active['status'] == 'observed' and active['payload']['paused'] is False,
+             'S18_R3_ORIGINAL_POLICY_UNPAUSED')
+        audit['actual_unpaused_status'] = self.resident_receipt_ref(1)
+        if settled is None:
+            with self.ready_lock:
+                self.financial_ready(self.capture.deadline_ns / 1e9)
+                self.start_recovery_history(self.history_captured)
+            continued = self.resident(1, prefix + 'accepted-native-continue', 'continue_swap',
+                original_label=selected['native_claim']['original_label'], approve=True)['response']
+            need(continued['status'] in ('accepted', 'observed', 'deferred')
+                 and continued.get('command_id') in (None, selected['native_claim']['command_id_hex']),
+                 'S18_R3_CONTINUE_SAME_NATIVE_ORIGINAL')
+            audit['actual_original_continue'] = self.resident_receipt_ref(1)
+            polls = 0
+            def observed():
+                nonlocal polls, settled_query
+                polls += 1
+                current = self.original_native_claim_query(prefix + f'accepted-native-query-{polls}')
+                settled_query = self.resident_receipt_ref(1)
+                return self.settled_native_claim(current)
+            settled = self.until(observed, lambda row: row is not None,
+                'S18_R3_ORIGINAL_NATIVE_CLAIM_PENDING', seconds=self.plan['proof_timeout_seconds'])
+        self.included(settled['transaction_id_hex'])
+        audit.update(actual_settled_query=settled_query, node_checkpointed=settled)
+        save(ROOT / f'native-claim-reconciliation-{sequence:04}.json', audit)
+        self.settled_original_native_claim = settled['transaction_id_hex']
+        self.close_resident(1, prefix + 'accepted-native-settled-stop')
+        self.open_resident(1, money=True, wrapper=self.recovery_view.wrapper)
+        self.financial_ready(self.capture.deadline_ns / 1e9)
+        self.start_recovery_history(self.history_captured)
+        save(ROOT / f'recovery-protection-ready-{sequence:04}.json', dict(
+            schema='cec-swaps-s18-protective-ready-v1',
+            activation_sha256=sha(ROOT / 'recovery-view/public-root/native-activation-complete.json'),
+            independent_swap_expectation_sha256=sha(ROOT / 'checkpoints/swap-intended.json'),
+            independently_selected_receipt_sha256=sha(ROOT / 'checkpoints/latest-swap-receipt.json'),
+            final_selection_sha256=self.final_selection_sha256, actual_open_resident=True,
+            checked_monotonic_ns=time.monotonic_ns(), native_height=self.height(),
+            continuation_sequence=sequence, continuation_selection_sha256=self.continuation_sha256,
+            original_parent_sha256=sha(ROOT / 'controller-parent.json')))
+        return settled['transaction_id_hex']
 
     def finish_recovered(self, setup, initial, trade, fund_tx):
         selected = self.continuation_selection
@@ -2999,6 +3253,9 @@ class Journey(native.Journey):
             dict(op='protective_claim', command_id=self.command_id('native-claim'),
                 trade_id_hex=trade, fee=1), financial=True))
         claim_tx = claimed['transaction_id_hex']
+        self.finish_settled_native_claim(setup, initial, trade, fund_tx, claim_tx)
+
+    def finish_settled_native_claim(self, setup, initial, trade, fund_tx, claim_tx):
         self.included(claim_tx)
         self.intake(1, 'claim-payout-bob', claim_tx)
         self.timed('selected_receipt_and_independent_verifier', lambda: self.export_payout_receipt(claim_tx))
@@ -3180,6 +3437,7 @@ def main():
     command.add_argument('--root', type=Path, default=ROOT)
     command.add_argument('--stopped-cut-sha256', required=True)
     command.add_argument('--wallet-test-build')
+    command.add_argument('--provider-build')
     args = parser.parse_args()
     os.umask(0o077)
     if args.action == 'default-plan':

@@ -1359,3 +1359,22 @@ Bob's native view before the protective forecast and approval. Native
 ProtectiveClaim consumes the loaded view; it does not refresh history like
 Bitcoin preparation. Current view and financial authority must hold together,
 under the original deadlines, capacity and first-Claim approval checks.
+
+
+## Reconcile the accepted original before native payout
+
+Use26 accepted the first native Claim but lost its original-query result after
+provider WorkflowOwnerKeyBinding refusal. Keep the original command and all
+reservations UNKNOWN until normal owning query and native inclusion resolve it.
+The protected financial provider route now authenticates existing original
+exports, q factors, enrollment and FENCE/successor rather than reading a legacy
+plaintext recovery path. Normal owner, route and capacity checks remain intact.
+
+Reconciliation starts the normal protected runtime paused with matching fresh
+approval and NativeReady. Query the exact accepted original before Resume; use
+ContinueOriginal only for that retained pending intent. No new Claim or review
+is created. A single completed reconciliation joins the actual paused/query/
+control/settlement receipts to the preserved old cleanup error. After verified
+settlement, normal actor opening owns payout intake, receipt and onward spend.
+Checked execution successor pins cover both coordinator roles without mutating
+enrolled worker configuration. Original Terms, fees, history and clocks persist.

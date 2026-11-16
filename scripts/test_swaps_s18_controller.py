@@ -782,6 +782,7 @@ class R3FundedContinuation(unittest.TestCase):
         self.write('cleanup.json', dict(native_stop_complete=True, owner_stop_errors=[], service_state_active=True,
             retained_services='retained-services.json', owned_children=[dict(actual_exit=0, actual_signal=None)]))
         self.write('held-fund.json', dict(transaction_hex='1'*64))
+        self.write('trade.json',dict(terms_digest='6'*64))
         self.write('results/external-terminal-external-fund.json', dict(transaction_id_hex='2'*64))
         self.write('recovery-view/public-root/native-activation-complete.json',
             dict(schema='cec-swaps-s18-native-activation-v1',disk_reopened=True, writer_generation=2, actors_started=0))
@@ -1236,6 +1237,117 @@ class R3FundedContinuation(unittest.TestCase):
         self.assertIn(('publish',12),events)
         journey.open_resident.assert_not_called();journey.swap.assert_not_called()
         self.assertEqual(journey.capture.deadline_ns,original_deadline)
+
+    def accepted_native_cut(self):
+        self.completed_manual_cut()
+        command=hashlib.sha256(b'CEC-SWAPS-S18-P2\0native-claim').digest()[:16].hex()
+        review='requests/native-claim-review.json'
+        self.write(review,dict(command_id=command,trade_id_hex='3'*64,terms_digest_hex='6'*64,
+            owner='bob',restored=True,approval=True,automatic_monitor=False,whole_native_atoms=40,independent_fee_atoms=1))
+        added=[review]
+        for number,label in ((34,'native-claim'),(35,'native-claim-query-1'),(36,'native-claim-query-2')):
+            inbox=f'resident-1/inbox/{number:06}.json';result=f'resident-1/results/{number:06}.json'
+            request=dict(sequence=number,label=label)
+            request.update(dict(action='swap',approve=True,operation=dict(op='protective_claim',command_id=command,
+                trade_id_hex='3'*64,fee=1)) if number==34 else dict(action='query',original_label='native-claim'))
+            self.write(inbox,request)
+            outcome=(dict(ok=False,error_class='S09_EXACT_RETAINED_QUERY') if number==36 else
+                dict(ok=True,result=dict(local_request_id=command,command_request_sha256='7'*64,
+                    response=dict(status='accepted' if number==34 else 'observed',error_code=None,command_id=command))))
+            self.write(result,dict(schema='cec-swaps-s18-resident-result-v1',owner=1,sequence=number,label=label,
+                request_sha256=controller.sha(self.root/inbox),outcome=outcome))
+            added.extend((inbox,result))
+        self.next_stopped_cut()
+        cleanup='cleanup-primary-26.json';value=json.loads((self.root/cleanup).read_bytes())
+        value['owner_stop_errors']=['OWNER_1_RuntimeError'];self.write(cleanup,value);added.append(cleanup)
+        for name in added:self.cut['retained_files_sha256'][name]=controller.sha(self.root/name)
+        native=dict(command_id_hex=command,original_label='native-claim',review=review,
+            request='resident-1/inbox/000034.json',accepted_result='resident-1/results/000034.json',
+            observed_query='resident-1/results/000035.json',failed_query='resident-1/results/000036.json',
+            local_request_id=command,command_request_sha256='7'*64)
+        reconciliation=dict(prior_cleanup=dict(path=cleanup,sha256=controller.sha(self.root/cleanup)),
+            required_mode='paused-owning-original-query')
+        self.cut.update(stage=controller.R3_ACCEPTED_NATIVE_STAGE,native_claim=native,cleanup_reconciliation=reconciliation)
+        self.write('live-continuations/stopped-cut-0026.json',self.cut)
+        self.selected.update(stage=controller.R3_ACCEPTED_NATIVE_STAGE,native_claim=native,
+            cleanup_reconciliation=reconciliation,provider_correction={'unit_checked':'provider'})
+        self.selected['stopped_cut']['sha256']=controller.sha(self.folder/'stopped-cut-0026.json')
+        self.write(str(self.path.relative_to(self.root)),self.selected)
+
+    def test_accepted_stage_preserves_exact_claim_and_allows_only_old_specific_stop_error(self):
+        self.accepted_native_cut();self.assertEqual(self.binding(),self.selected)
+        original=(self.root/'cleanup-primary-26.json').read_bytes()
+        self.selected['native_claim']['command_id_hex']='8'*32
+        self.write(str(self.path.relative_to(self.root)),self.selected)
+        with self.assertRaisesRegex(RuntimeError,'EXACT_ACCEPTED_NATIVE_CLAIM'):self.binding()
+        self.assertEqual((self.root/'cleanup-primary-26.json').read_bytes(),original)
+        self.assertFalse((self.root/'live-uses/use-0027.json').exists())
+
+    def accepted_native_runner(self, settled_first=False, unknown=False):
+        self.accepted_native_cut();selected=self.selected;command=selected['native_claim']['command_id_hex']
+        for name in ('checkpoints/swap-intended.json','checkpoints/latest-swap-receipt.json','controller-parent.json'):
+            self.write(name,{})
+        journey=controller.Journey.__new__(controller.Journey);events=[];paused=True;queries=0
+        journey.continuation_selection=selected;journey.continuation_sha256='a'*64;journey.history_captured=50
+        journey.capture=SimpleNamespace(deadline_ns=time.monotonic_ns()+300*10**9)
+        journey.ready_lock=threading.Lock();journey.plan=dict(proof_timeout_seconds=1800)
+        journey.height=lambda:50;journey.history=MagicMock();journey.start_recovery_history=MagicMock()
+        journey.prepare_recovery_view=lambda selected:None;journey.recovery_view=SimpleNamespace(wrapper=object())
+        journey.residents={};journey.swap=MagicMock();journey.financial_ready=MagicMock()
+        def opening(owner,**fields):
+            events.append(('open',fields.get('paused_start',False)));journey.residents[1]=dict(sequence=37)
+            self.write('resident-1/ready-000037.json',dict(fixture='normal cold reader ready'))
+        journey.open_resident=opening
+        def resident(owner,label,action,**fields):
+            nonlocal paused,queries
+            events.append((action,label));number=journey.residents[1]['sequence']
+            if action=='status':result=dict(response=dict(status='observed',payload=dict(paused=paused)))
+            elif action=='resume':paused=False;result=dict(response=dict(status='observed',error_code=None))
+            elif action=='continue_swap':result=dict(response=dict(status='accepted',command_id=command))
+            else:
+                queries+=1;response=dict(status='unknown' if unknown else 'observed',error_code=None,command_id=command)
+                if settled_first or queries>1:response['contact_payment']=dict(operation=dict(transaction_id_hex='9'*64))
+                result=dict(local_request_id=command,command_request_sha256='7'*64,response=response)
+            self.write(f'resident-1/results/{number:06}.json',dict(outcome=dict(result=result)))
+            journey.residents[1]['sequence']+=1;return result
+        journey.resident=resident
+        journey.api=lambda *a,**k:dict(status='CHECKPOINTED',checkpoint_height=48)
+        journey.included=lambda tx:events.append(('included',tx))
+        journey.close_resident=lambda *a:events.append(('stop',a[1]))
+        def until(getter,predicate,label,**fields):
+            if label=='S18_ACCEPTED_NATIVE_SIGNED_SUCCESSOR':return None
+            value=getter();self.assertTrue(predicate(value));return value
+        journey.until=until
+        return journey,events
+
+    def test_paused_accepted_original_is_queried_before_resume_and_pending_continue_only(self):
+        journey,events=self.accepted_native_runner()
+        review=(self.root/'requests/native-claim-review.json').read_bytes()
+        self.assertEqual(journey.resume_accepted_native_claim(),'9'*64)
+        actions=[item[0] for item in events]
+        self.assertLess(actions.index('query'),actions.index('resume'))
+        self.assertLess(actions.index('resume'),actions.index('continue_swap'))
+        self.assertEqual(actions.count('continue_swap'),1);journey.swap.assert_not_called()
+        audit=json.loads((self.root/'native-claim-reconciliation-0027.json').read_bytes())
+        self.assertEqual(audit['prior_cleanup']['path'],'cleanup-primary-26.json')
+        self.assertIn('actual_paused_status',audit);self.assertIn('actual_unpaused_status',audit)
+        self.assertNotIn('status',audit);self.assertNotIn('authenticated_eof',audit)
+        self.assertEqual((self.root/'requests/native-claim-review.json').read_bytes(),review)
+
+    def test_already_settled_original_is_never_continued_and_unknown_remains_paused(self):
+        journey,events=self.accepted_native_runner(settled_first=True)
+        self.assertEqual(journey.resume_accepted_native_claim(),'9'*64)
+        self.assertNotIn('continue_swap',[item[0] for item in events])
+        self.assertIn('resume',[item[0] for item in events]);journey.swap.assert_not_called()
+
+    def test_unknown_original_never_unpauses_or_continues(self):
+        journey,events=self.accepted_native_runner(unknown=True)
+        with self.assertRaisesRegex(RuntimeError,'FRESH_OWNING_SAME_NATIVE_ORIGINAL'):
+            journey.resume_accepted_native_claim()
+        actions=[item[0] for item in events]
+        self.assertNotIn('resume',actions);self.assertNotIn('continue_swap',actions)
+        self.assertFalse((self.root/'native-claim-reconciliation-0027.json').exists())
+        journey.swap.assert_not_called()
 
 
 class CleanSourceClosure(unittest.TestCase):

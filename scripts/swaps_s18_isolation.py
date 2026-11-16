@@ -126,7 +126,8 @@ def selected_view_directory(root, continuation_selection=None):
           and type(selection.get('sequence')) is int and selection['sequence'] >= 22
           and (selection.get('stage') == 'restored-ready-before-claims'
                or (selection.get('stage') == 'bitcoin-claim-confirmed-before-native-claim' and selection['sequence'] >= 25)
-               or (selection.get('stage') == 'public-secret-observed-manual-denial-before-native-review' and selection['sequence'] >= 26))
+               or (selection.get('stage') == 'public-secret-observed-manual-denial-before-native-review' and selection['sequence'] >= 26)
+               or (selection.get('stage') == 'accepted-native-claim-uncertain-before-payout' and selection['sequence'] >= 27))
           and selection.get('root') == str(root))
     # The controller owns unique-use admission and the immediate stopped cut;
     # this selector only routes its already validated view and immutable DATA.
@@ -272,7 +273,8 @@ def completed_activation_projection(root, selected):
          and type(selected.get('sequence')) is int and selected['sequence'] >= 22
          and (selected.get('stage') == 'restored-ready-before-claims'
               or (selected.get('stage') == 'bitcoin-claim-confirmed-before-native-claim' and selected['sequence'] >= 25)
-              or (selected.get('stage') == 'public-secret-observed-manual-denial-before-native-review' and selected['sequence'] >= 26)),
+              or (selected.get('stage') == 'public-secret-observed-manual-denial-before-native-review' and selected['sequence'] >= 26)
+              or (selected.get('stage') == 'accepted-native-claim-uncertain-before-payout' and selected['sequence'] >= 27)),
          'S18_VIEW_EXACT_COMPLETED_REOPEN')
     relative = 'recovery-view/public-root/native-activation-complete.json'
     path = root / relative
@@ -281,11 +283,46 @@ def completed_activation_projection(root, selected):
     return ((str(path), 'native-activation-complete.json', expected),)
 
 
+def accepted_operation_metadata(root, selected):
+    if selected is None or selected.get('stage') != 'accepted-native-claim-uncertain-before-payout':
+        return ()
+    need(root == ROOT == R3 and selected.get('schema') == 'cec-swaps-s18-r3-funded-continuation-v1'
+         and selected.get('root') == str(root) and type(selected.get('sequence')) is int
+         and selected['sequence'] >= 27, 'S18_VIEW_ACCEPTED_OPERATION_SCOPE')
+    pin = os.environ.get('CEC_SWAPS_S18_OPERATION_SELECTION_SHA256')
+    need(type(pin) is str and re.fullmatch(r'[0-9a-f]{64}', pin) is not None,
+         'S18_VIEW_OPERATION_SELECTION_PIN')
+    path = root / f"live-continuations/selection-{selected['sequence']:04}-{pin[:16]}.json"
+    need(os.environ.get('CEC_SWAPS_S18_OPERATION_SELECTION') == str(path), 'S18_VIEW_OPERATION_SELECTION_PATH')
+    info = checked(path, 'file')
+    need(0 < info.st_size <= 2 * 1024 * 1024, 'S18_VIEW_OPERATION_SELECTION_BOUND')
+    raw = path.read_bytes()
+    need(len(raw) == info.st_size and hashlib.sha256(raw).hexdigest() == pin and json.loads(raw) == selected,
+         'S18_VIEW_OPERATION_SELECTION_CHANGED')
+    used_path = root / f"live-uses/use-{selected['sequence']:04}.json"
+    info = checked(used_path, 'file')
+    need(0 < info.st_size <= 65536, 'S18_VIEW_OPERATION_USE_BOUND')
+    used = json.loads(used_path.read_bytes())
+    need(used['schema'] == 'cec-swaps-s18-r3-funded-use-v1' and used['root'] == str(root)
+         and type(used['ordinal']) is int and used['ordinal'] == selected['sequence']
+         and used['selection'] == dict(path=str(path), sha256=pin)
+         and used['parent_sha256'] == selected['parent_sha256'] and used['window_sha256'] == selected['window_sha256']
+         and used['authorization_sha256'] == selected['authorization_sha256'] == STANDING_AUTHORITY_SHA256,
+         'S18_VIEW_ACCEPTED_OPERATION_USE')
+    plan = root / 'provider-plan'
+    info = checked(plan, 'file')
+    need(0 < info.st_size <= 16384
+         and hashlib.sha256(plan.read_bytes()).hexdigest() == selected['retained']['provider-plan'],
+         'S18_VIEW_ACCEPTED_PROVIDER_PLAN')
+    return str(path.relative_to(root)), str(used_path.relative_to(root)), 'provider-plan'
+
+
 class RecoveryView:
     def __init__(self, root: Path, execution_namespace=None, continuation_selection=None):
         checked(root, 'directory')
         selected_directory = selected_view_directory(root, continuation_selection)
         standing_metadata = standing_authority_metadata(root)
+        operation_metadata = accepted_operation_metadata(root, continuation_selection)
         self.projections = completed_activation_projection(root, continuation_selection)
         self.namespace, self.same_userns = namespace_context()
         self.execution_namespace = execution_namespace
@@ -306,6 +343,8 @@ class RecoveryView:
         for relative in PUBLIC_FILES:
             self.add(relative, 'file')
         for relative in standing_metadata:
+            self.add(relative, 'file')
+        for relative in operation_metadata:
             self.add(relative, 'file')
         primary_metadata = primary_window_metadata(root, continuation_selection)
         for relative in primary_metadata:

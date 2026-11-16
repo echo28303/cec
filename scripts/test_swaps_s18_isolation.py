@@ -141,6 +141,40 @@ Path(sys.argv[-1]).write_text(json.dumps(dict(status='inert-assembled',
             with patch.object(isolation, '_standing_authority_reader', side_effect=AssertionError('R3 authority used by R2')):
                 self.assertEqual(isolation.standing_authority_metadata(isolation.R2), ())
 
+    def test_accepted_operation_projects_only_consumed_selection_use_and_provider_plan(self):
+        with tempfile.TemporaryDirectory(prefix='s18-accepted-operation-') as temporary:
+            root = Path(temporary)
+            plan = root / 'provider-plan'
+            plan.write_bytes(b'inert checked provider metadata')
+            selected = dict(schema='cec-swaps-s18-r3-funded-continuation-v1', root=str(root), sequence=27,
+                stage='accepted-native-claim-uncertain-before-payout', parent_sha256='a' * 64,
+                window_sha256='b' * 64, authorization_sha256=isolation.STANDING_AUTHORITY_SHA256,
+                retained={'provider-plan': hashlib.sha256(plan.read_bytes()).hexdigest()})
+            raw = json.dumps(selected).encode()
+            pin = hashlib.sha256(raw).hexdigest()
+            path = root / f'live-continuations/selection-0027-{pin[:16]}.json'
+            isolation.directory(path.parent)
+            path.write_bytes(raw)
+            used_path = root / 'live-uses/use-0027.json'
+            isolation.directory(used_path.parent)
+            used = dict(schema='cec-swaps-s18-r3-funded-use-v1', root=str(root), ordinal=27,
+                selection=dict(path=str(path), sha256=pin), parent_sha256=selected['parent_sha256'],
+                window_sha256=selected['window_sha256'], authorization_sha256=selected['authorization_sha256'])
+            used_path.write_text(json.dumps(used))
+            with patch.multiple(isolation, ROOT=root, R3=root), patch.dict(os.environ,
+                    {'CEC_SWAPS_S18_OPERATION_SELECTION': str(path), 'CEC_SWAPS_S18_OPERATION_SELECTION_SHA256': pin}):
+                self.assertEqual(isolation.accepted_operation_metadata(root, selected),
+                    (str(path.relative_to(root)), 'live-uses/use-0027.json', 'provider-plan'))
+                used['selection']['sha256'] = '0' * 64
+                used_path.write_text(json.dumps(used))
+                with self.assertRaisesRegex(RuntimeError, 'S18_VIEW_ACCEPTED_OPERATION_USE'):
+                    isolation.accepted_operation_metadata(root, selected)
+                used['selection']['sha256'] = pin
+                used_path.write_text(json.dumps(used))
+                plan.write_bytes(b'changed plan')
+                with self.assertRaisesRegex(RuntimeError, 'S18_VIEW_ACCEPTED_PROVIDER_PLAN'):
+                    isolation.accepted_operation_metadata(root, selected)
+
     def continuation_fixture(self, root):
         isolation.directory(root / 'recovery-view/public-root')
         records = {
@@ -196,6 +230,12 @@ Path(sys.argv[-1]).write_text(json.dumps(dict(status='inert-assembled',
                                  isolation.completed_activation_projection(root, selected))
                 with self.assertRaises(RuntimeError):
                     isolation.selected_view_directory(root, {**denied, 'sequence': 25})
+                accepted = {**selected, 'sequence': 27, 'stage': 'accepted-native-claim-uncertain-before-payout'}
+                self.assertEqual(isolation.selected_view_directory(root, accepted), root / 'recovery-view-live-0027')
+                self.assertEqual(isolation.completed_activation_projection(root, accepted),
+                                 isolation.completed_activation_projection(root, selected))
+                with self.assertRaises(RuntimeError):
+                    isolation.selected_view_directory(root, {**accepted, 'sequence': 26})
                 for changed in (dict(sequence=21), dict(sequence=True), dict(sequence=24.0), dict(sequence='24'),
                         dict(stage='captured-inactive-recovery'), dict(root=str(isolation.R2))):
                     with self.subTest(changed=changed), self.assertRaises(RuntimeError):

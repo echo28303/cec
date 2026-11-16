@@ -6,8 +6,274 @@ use crate::{
     interactive_authority::{ActionPreview, Session, WireAuthorization},
     native_session_recovered_master::NativeRecoveredWallet,
     protected_master_recovery::ProtectedMasterRecovery,
-    runtime_ipc::TypedRuntimeCommand,
+    runtime_ipc::{RuntimeResponse, TypedRuntimeCommand},
 };
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AcceptedOriginal {
+    command_id_hex: String,
+    original_label: String,
+    review: String,
+    request: String,
+    accepted_result: String,
+    observed_query: String,
+    failed_query: String,
+    local_request_id: String,
+    command_request_sha256: String,
+}
+struct PausedOriginal {
+    original: AcceptedOriginal,
+    selection_sha256: String,
+}
+fn digest(value: &Value) -> bool {
+    value.as_str().is_some_and(|v| {
+        v.len() == 64
+            && v.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+fn paused_original(run: &Run) -> Check<Option<PausedOriginal>> {
+    let Some(flag) = std::env::var_os("CEC_SWAPS_S18_PAUSED_START") else {
+        return Ok(None);
+    };
+    need(
+        flag == "1"
+            && run.root.as_os_str()
+                == Path::new(cec_core::pndr_swaps_s18_binding::FRESH_R3.root).as_os_str(),
+        "S18_PAUSED_ORIGINAL_SCOPE",
+    )?;
+    let path = PathBuf::from(
+        std::env::var_os("CEC_SWAPS_S18_OPERATION_SELECTION").ok_or("S18_PAUSED_SELECTION_PATH")?,
+    );
+    let pin = std::env::var("CEC_SWAPS_S18_OPERATION_SELECTION_SHA256")
+        .map_err(|_| "S18_PAUSED_SELECTION_PIN")?;
+    need(digest(&json!(pin)), "S18_PAUSED_SELECTION_PIN")?;
+    let suffix = format!("-{}.json", &pin[..16]);
+    let sequence = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("selection-"))
+        .and_then(|name| name.strip_suffix(&suffix))
+        .and_then(|name| name.parse::<u64>().ok())
+        .filter(|sequence| *sequence >= 27)
+        .ok_or("S18_PAUSED_SELECTION_SEQUENCE")?;
+    need(
+        path.as_os_str()
+            == run
+                .root
+                .join(format!(
+                    "live-continuations/selection-{sequence:04}-{}.json",
+                    &pin[..16]
+                ))
+                .as_os_str(),
+        "S18_PAUSED_SELECTION_PATH",
+    )?;
+    let raw = read(&path, 2 * 1024 * 1024)?;
+    need(
+        hex::encode(Sha256::digest(&raw)) == pin,
+        "S18_PAUSED_SELECTION_SHA256",
+    )?;
+    let selected = ck(
+        cec_core::cj::parse_unique(&raw, 2 * 1024 * 1024),
+        "S18_PAUSED_SELECTION_JSON",
+    )?;
+    need(
+        selected["sequence"] == sequence
+            && selected["schema"] == "cec-swaps-s18-r3-funded-continuation-v1"
+            && selected["root"] == json!(run.root)
+            && selected["stage"] == "accepted-native-claim-uncertain-before-payout",
+        "S18_PAUSED_SELECTION_CONTEXT",
+    )?;
+    let scheduling = crate::nam_payments_native::swaps_s18::operational_window(&run.root)?;
+    need(
+        selected["parent_sha256"] == scheduling.parent_sha256
+            && selected["window_sha256"]
+                == scheduling.parent["fresh_attempt_authority"]["window_sha256"],
+        "S18_PAUSED_ORIGINAL_PARENT_WINDOW",
+    )?;
+    let used = ck(
+        cec_core::cj::parse_unique(
+            &read(
+                &run.root.join(format!("live-uses/use-{sequence:04}.json")),
+                65536,
+            )?,
+            65536,
+        ),
+        "S18_PAUSED_USE_JSON",
+    )?;
+    need(
+        used["schema"] == "cec-swaps-s18-r3-funded-use-v1"
+            && used["root"] == json!(run.root)
+            && used["ordinal"] == sequence
+            && used["selection"] == json!({"path":path,"sha256":pin})
+            && used["parent_sha256"] == selected["parent_sha256"]
+            && used["window_sha256"] == selected["window_sha256"]
+            && digest(&selected["authorization_sha256"])
+            && used["authorization_sha256"] == selected["authorization_sha256"]
+            && selected["selected_monotonic_ns"]
+                .as_u64()
+                .is_some_and(|start| {
+                    used["admitted_monotonic_ns"]
+                        .as_u64()
+                        .is_some_and(|admitted| {
+                            admitted >= start
+                                && admitted >= scheduling.start
+                                && admitted < scheduling.work
+                        })
+                }),
+        "S18_PAUSED_CONSUMED_SELECTION",
+    )?;
+    let original: AcceptedOriginal = ck(
+        serde_json::from_value(selected["native_claim"].clone()),
+        "S18_PAUSED_ACCEPTED_ORIGINAL",
+    )?;
+    need(
+        original.command_id_hex == "8a5cbf94f599df1c70838bfba9640856"
+            && original.local_request_id == original.command_id_hex
+            && original.original_label == "native-claim"
+            && original.review == "requests/native-claim-review.json"
+            && original.request == "resident-1/inbox/000034.json"
+            && original.accepted_result == "resident-1/results/000034.json"
+            && original.observed_query == "resident-1/results/000035.json"
+            && original.failed_query == "resident-1/results/000036.json"
+            && digest(&json!(original.command_request_sha256)),
+        "S18_PAUSED_EXACT_ACCEPTED_ORIGINAL",
+    )?;
+    for name in [
+        &original.review,
+        &original.request,
+        &original.accepted_result,
+        &original.observed_query,
+        &original.failed_query,
+    ] {
+        need(
+            digest(&selected["retained"][name.as_str()]),
+            "S18_PAUSED_ORIGINAL_RECEIPT_PIN",
+        )?;
+    }
+    Ok(Some(PausedOriginal {
+        original,
+        selection_sha256: pin,
+    }))
+}
+impl PausedOriginal {
+    fn original(
+        &self,
+        client: &RuntimeClient,
+        requests: &Path,
+    ) -> Check<crate::runtime_client::RetainedCommand> {
+        let retained =
+            super::swaps_s09_resident::original(client, requests, &self.original.original_label)?;
+        need(
+            retained.local_request_id() == self.original.local_request_id
+                && retained.request_sha256_hex() == self.original.command_request_sha256
+                && matches!(retained.command(), TypedRuntimeCommand::Swap { operation: crate::swap_owner::Command::ProtectiveClaim { command_id, .. } } if command_id == &self.original.command_id_hex),
+            "S18_PAUSED_OWNING_ORIGINAL_MISMATCH",
+        )?;
+        Ok(retained)
+    }
+    fn request(&self, request: &Request, queried: bool, resumed: bool) -> Check {
+        need(request.operation.is_none(), "S18_PAUSED_NO_NEW_SWAP_INTENT")?;
+        match request.action.as_str() {
+            "status" | "stop" => Ok(()),
+            "query" => need(
+                request.original_label.as_deref() == Some(self.original.original_label.as_str()),
+                "S18_PAUSED_QUERY_EXACT_ORIGINAL",
+            ),
+            "resume" => need(
+                queried
+                    && !resumed
+                    && request.approve == Some(true)
+                    && request.original_label.as_deref()
+                        == Some(self.original.original_label.as_str()),
+                "S18_PAUSED_QUERY_BEFORE_RESUME",
+            ),
+            "continue_swap" => need(
+                queried
+                    && resumed
+                    && request.approve == Some(true)
+                    && request.original_label.as_deref()
+                        == Some(self.original.original_label.as_str()),
+                "S18_PAUSED_QUERY_BEFORE_ORIGINAL_CONTINUE",
+            ),
+            _ => Err("S18_PAUSED_ORIGINAL_ACTION_ONLY".into()),
+        }
+    }
+}
+
+#[test]
+fn accepted_original_paused_controls_require_query_resume_and_fresh_approval() {
+    let selected = PausedOriginal {
+        original: AcceptedOriginal {
+            command_id_hex: "8a5cbf94f599df1c70838bfba9640856".into(),
+            original_label: "native-claim".into(),
+            review: "requests/native-claim-review.json".into(),
+            request: "resident-1/inbox/000034.json".into(),
+            accepted_result: "resident-1/results/000034.json".into(),
+            observed_query: "resident-1/results/000035.json".into(),
+            failed_query: "resident-1/results/000036.json".into(),
+            local_request_id: "8a5cbf94f599df1c70838bfba9640856".into(),
+            command_request_sha256: "ab".repeat(32),
+        },
+        selection_sha256: "cd".repeat(32),
+    };
+    let request = |action: &str, original: Option<&str>, approve: Option<bool>| -> Request {
+        serde_json::from_value(json!({"schema":"cec-swaps-s18-resident-request-v1",
+            "sequence":37,"label":"original-query","action":action,
+            "original_label":original,"approve":approve}))
+        .unwrap()
+    };
+    for action in ["status", "stop"] {
+        selected
+            .request(&request(action, None, None), false, false)
+            .unwrap();
+    }
+    selected
+        .request(&request("query", Some("native-claim"), None), false, false)
+        .unwrap();
+    assert!(
+        selected
+            .request(
+                &request("query", Some("replacement-claim"), None),
+                false,
+                false
+            )
+            .is_err()
+    );
+    let resume = request("resume", Some("native-claim"), Some(true));
+    assert!(selected.request(&resume, false, false).is_err());
+    selected.request(&resume, true, false).unwrap();
+    assert!(selected.request(&resume, true, true).is_err());
+    assert!(
+        selected
+            .request(&request("resume", Some("native-claim"), None), true, false)
+            .is_err()
+    );
+    let continuation = request("continue_swap", Some("native-claim"), Some(true));
+    assert!(selected.request(&continuation, true, false).is_err());
+    selected.request(&continuation, true, true).unwrap();
+    assert!(
+        selected
+            .request(
+                &request("continue_swap", Some("native-claim"), Some(false)),
+                true,
+                true
+            )
+            .is_err()
+    );
+    for action in ["swap", "review", "sync", "discover", "transfer_confirm"] {
+        assert!(
+            selected
+                .request(
+                    &request(action, Some("native-claim"), Some(true)),
+                    true,
+                    true
+                )
+                .is_err()
+        );
+    }
+}
 
 struct RecoveredResident<'a> {
     wallet: &'a NativeRecoveredWallet,
@@ -58,6 +324,7 @@ fn with_recovered(
     target: u64,
     history_target: Option<u64>,
     stop_label: &str,
+    pause_first: bool,
     operation: impl FnOnce(&RecoveredResident<'_>, &Session, &RuntimeClient, Instant, Instant) -> Check,
 ) -> Check {
     need(
@@ -92,7 +359,13 @@ fn with_recovered(
         "S18_DESTINATION_CURRENT_OWNER_AUTHENTICATION",
     )?;
     let action = ck(
-        wallet.recovered_start_preview(&session, &config, run.genesis.clone(), false, deadline),
+        wallet.recovered_start_preview(
+            &session,
+            &config,
+            run.genesis.clone(),
+            pause_first,
+            deadline,
+        ),
         "S18_FRESH_RECOVERED_START_PREVIEW",
     )?;
     let approval = ck(
@@ -148,6 +421,10 @@ fn with_recovered(
 /// runtime before a snapshot cold-opens the durable destination head.
 pub(super) fn observe(run: &Run, target: u64, label: &str) -> Check {
     need(
+        std::env::var_os("CEC_SWAPS_S18_PAUSED_START").is_none(),
+        "S18_PAUSED_QUERY_BEFORE_INTAKE",
+    )?;
+    need(
         target > 0 && super::swaps_s09_resident::valid_label(label),
         "S18_RECOVERED_INTAKE_TARGET_LABEL",
     )?;
@@ -156,6 +433,7 @@ pub(super) fn observe(run: &Run, target: u64, label: &str) -> Check {
         target,
         Some(target),
         &format!("{label}-stop"),
+        false,
         |host, session, client, deadline, _| {
             Run::s09_authenticated_intake(host, session, client, 1, target, deadline)
         },
@@ -163,6 +441,7 @@ pub(super) fn observe(run: &Run, target: u64, label: &str) -> Check {
 }
 
 pub(super) fn run(run: &Run, target: u64) -> Check {
+    let paused = paused_original(run)?;
     let socket = ck(
         crate::protected_recovered_owner::recovered_socket(&run.s18_restored_owner()),
         "S18_RECOVERED_SOCKET_SCOPE",
@@ -172,6 +451,7 @@ pub(super) fn run(run: &Run, target: u64) -> Check {
         target,
         None,
         "s18-recovered-bob-stop",
+        paused.is_some(),
         |host, session, client, deadline, opened| {
             let directory = run.root.join("resident-1");
             new_dir(&directory)?;
@@ -181,6 +461,27 @@ pub(super) fn run(run: &Run, target: u64) -> Check {
             new_dir(&results)?;
             let requests = directory.join("requests");
             new_dir(&requests)?;
+            // Resolve the original through the normal current managed client;
+            // the pinned selection is scheduling DATA, never financial authority.
+            if let Some(selected) = &paused {
+                let _ = selected.original(client, &requests)?;
+            }
+            let initial_status = if paused.is_some() {
+                let status = ck(client.status(), "S18_PAUSED_INITIAL_STATUS")?;
+                need(
+                    status.status == ResponseStatus::Observed
+                        && status
+                            .payload
+                            .as_ref()
+                            .is_some_and(|payload| payload.paused),
+                    "S18_PAUSED_START_MUST_BE_DURABLE",
+                )?;
+                Some(status)
+            } else {
+                None
+            };
+            let mut queried = false;
+            let mut resumed = false;
             let mut sequence = 1u64;
             while results.join(format!("{sequence:06}.json")).exists() {
                 sequence = sequence.checked_add(1).ok_or("S18_QUEUE_LIMIT")?;
@@ -191,6 +492,13 @@ pub(super) fn run(run: &Run, target: u64) -> Check {
                     "schema":"cec-swaps-s18-resident-ready-v1","owner":1,"next_sequence":sequence,
                     "managed_one_use_authority":true,"socket":socket,"recovered":true,
                     "cold_open_seconds":opened.elapsed().as_secs_f64(),"start_approval_is_not_claim_approval":true,
+                    "paused_start":paused.is_some(),
+                    "paused":initial_status.as_ref().and_then(|status| status.payload.as_ref()).map(|payload| payload.paused),
+                    "initial_status":initial_status,
+                    "operation_selection_sha256":paused.as_ref().map(|selected| &selected.selection_sha256),
+                    "accepted_command_id_hex":paused.as_ref().map(|selected| &selected.original.command_id_hex),
+                    "accepted_local_request_id":paused.as_ref().map(|selected| &selected.original.local_request_id),
+                    "accepted_command_request_sha256":paused.as_ref().map(|selected| &selected.original.command_request_sha256),
                 }),
             )?;
             loop {
@@ -216,9 +524,65 @@ pub(super) fn run(run: &Run, target: u64) -> Check {
                 let started = Instant::now();
                 // New ProtectiveClaim admission reaches the same shared normal
                 // dispatch: absent/denied approval never retains or delivers it.
-                let response = match run
-                    .s09_resident_command(1, host, session, client, &requests, &request, &mut stop)
-                {
+                let outcome: Check<Value> = (|| {
+                    if let Some(selected) = &paused {
+                        selected.request(&request, queried, resumed)?;
+                        if request.action == "resume" {
+                            let command = TypedRuntimeCommand::Resume;
+                            let preview = ck(
+                                host.preview_command(session, &command),
+                                "S18_PAUSED_RESUME_PREVIEW",
+                            )?;
+                            let approval = ck(
+                                host.approve(session, &preview),
+                                "S18_PAUSED_RESUME_ONE_USE_APPROVAL",
+                            )?;
+                            let response = ck(
+                                client.managed_call(command, Some(&approval)),
+                                "S18_PAUSED_NORMAL_RESUME",
+                            )?;
+                            need(
+                                response.status == ResponseStatus::Observed,
+                                "S18_PAUSED_RESUME_OBSERVED",
+                            )?;
+                            let status = ck(client.status(), "S18_PAUSED_RESUMED_STATUS")?;
+                            need(
+                                status
+                                    .payload
+                                    .as_ref()
+                                    .is_some_and(|payload| !payload.paused),
+                                "S18_PAUSED_RESUMED_POLICY",
+                            )?;
+                            resumed = true;
+                            return Ok(
+                                json!({"response":response,"status":status,"original_local_request_id":selected.original.local_request_id}),
+                            );
+                        }
+                    }
+                    let value = run.s09_resident_command(
+                        1, host, session, client, &requests, &request, &mut stop,
+                    )?;
+                    if let Some(selected) = &paused {
+                        if request.action == "query" {
+                            let response: RuntimeResponse = ck(
+                                serde_json::from_value(value["response"].clone()),
+                                "S18_PAUSED_QUERY_RESPONSE",
+                            )?;
+                            need(
+                                value["local_request_id"] == selected.original.local_request_id
+                                    && value["command_request_sha256"]
+                                        == selected.original.command_request_sha256
+                                    && response.status == ResponseStatus::Observed
+                                    && response.command_id.as_deref()
+                                        == Some(selected.original.command_id_hex.as_str()),
+                                "S18_PAUSED_OWNING_QUERY_REQUIRED",
+                            )?;
+                            queried = true;
+                        }
+                    }
+                    Ok(value)
+                })();
+                let response = match outcome {
                     Ok(value) => json!({"ok":true,"result":value}),
                     Err(class) => json!({"ok":false,"error_class":class}),
                 };
