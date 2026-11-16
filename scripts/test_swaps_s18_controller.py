@@ -1260,6 +1260,9 @@ class R3FundedContinuation(unittest.TestCase):
         self.next_stopped_cut()
         cleanup='cleanup-primary-26.json';value=json.loads((self.root/cleanup).read_bytes())
         value['owner_stop_errors']=['OWNER_1_RuntimeError'];self.write(cleanup,value);added.append(cleanup)
+        for name in ('provider-plan','controller-parent.json','runtime.json','native/manifest.json','native/engine-genesis.json'):
+            if not (self.root/name).exists():self.write(name,{})
+            added.append(name)
         for name in added:self.cut['retained_files_sha256'][name]=controller.sha(self.root/name)
         native=dict(command_id_hex=command,original_label='native-claim',review=review,
             request='resident-1/inbox/000034.json',accepted_result='resident-1/results/000034.json',
@@ -1282,6 +1285,31 @@ class R3FundedContinuation(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'EXACT_ACCEPTED_NATIVE_CLAIM'):self.binding()
         self.assertEqual((self.root/'cleanup-primary-26.json').read_bytes(),original)
         self.assertFalse((self.root/'live-uses/use-0027.json').exists())
+
+    def test_accepted_admission_requires_provider_plan_pin_and_checks_its_actual_bytes(self):
+        self.accepted_native_cut()
+        pins=dict(self.cut['retained_files_sha256']);pins.pop('provider-plan')
+        self.cut['retained_files_sha256']=pins;self.selected['retained']=pins
+        self.write('live-continuations/stopped-cut-0026.json',self.cut)
+        self.selected['stopped_cut']['sha256']=controller.sha(self.folder/'stopped-cut-0026.json')
+        self.write(str(self.path.relative_to(self.root)),self.selected)
+        with self.assertRaisesRegex(RuntimeError,'STOPPED_CONTEXT_COMPLETE'):self.binding()
+        pins['provider-plan']=controller.sha(self.root/'provider-plan')
+        self.write('live-continuations/stopped-cut-0026.json',self.cut)
+        self.selected['stopped_cut']['sha256']=controller.sha(self.folder/'stopped-cut-0026.json')
+        self.write(str(self.path.relative_to(self.root)),self.selected)
+        self.write('provider-plan',dict(changed=True))
+        with self.assertRaisesRegex(RuntimeError,'STOPPED_CONTEXT_CHANGED'):self.binding()
+        self.assertFalse((self.root/'live-uses/use-0027.json').exists())
+
+    def test_later_healthy_cleanup_uses_latest_archive_without_erasing_old_owner_error(self):
+        self.accepted_native_cut();old=(self.root/'cleanup-primary-26.json').read_bytes()
+        self.next_stopped_cut()
+        self.assertEqual(self.selected['sequence'],28);self.assertEqual(self.binding(),self.selected)
+        self.assertEqual(self.selected['service_retention']['sequence'],27)
+        self.assertEqual(self.selected['cleanup_reconciliation']['prior_cleanup']['path'],'cleanup-primary-26.json')
+        self.assertEqual((self.root/'cleanup-primary-26.json').read_bytes(),old)
+        self.assertEqual(json.loads(old)['owner_stop_errors'],['OWNER_1_RuntimeError'])
 
     def accepted_native_runner(self, settled_first=False, unknown=False):
         self.accepted_native_cut();selected=self.selected;command=selected['native_claim']['command_id_hex']

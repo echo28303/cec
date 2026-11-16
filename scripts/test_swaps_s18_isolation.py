@@ -175,6 +175,15 @@ Path(sys.argv[-1]).write_text(json.dumps(dict(status='inert-assembled',
                 with self.assertRaisesRegex(RuntimeError, 'S18_VIEW_ACCEPTED_PROVIDER_PLAN'):
                     isolation.accepted_operation_metadata(root, selected)
 
+    def test_accepted_operation_missing_provider_plan_pin_refuses_before_metadata_reads(self):
+        root = isolation.R3
+        selected = dict(schema='cec-swaps-s18-r3-funded-continuation-v1', root=str(root), sequence=28,
+            stage='accepted-native-claim-uncertain-before-payout', retained={})
+        with patch.object(isolation, 'ROOT', root), \
+                patch.object(Path, 'read_bytes', side_effect=AssertionError('metadata body read before missing-pin refusal')):
+            with self.assertRaisesRegex(RuntimeError, '^S18_VIEW_ACCEPTED_PROVIDER_PLAN_PIN$'):
+                isolation.accepted_operation_metadata(root, selected)
+
     def continuation_fixture(self, root):
         isolation.directory(root / 'recovery-view/public-root')
         records = {

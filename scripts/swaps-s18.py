@@ -830,6 +830,11 @@ def r3_funded_binding(path, digest, admission=True):
             f'live-continuations/stopped-cut-{previous-1:04}.json'))
     if sequence >= 24:
         required.update(('recovery-protection-ready.json', 'results/external-claim-prepare.json'))
+    if selected['stage'] == R3_ACCEPTED_NATIVE_STAGE:
+        # The source-denied SDK execution selector reads these exact public
+        # joins. Require their pins here, before any service or view is started.
+        required.update(('provider-plan', 'controller-parent.json', 'runtime.json',
+                         'native/manifest.json', 'native/engine-genesis.json'))
     need(required <= set(pins) and selected['retained'] == pins, 'S18_R3_STOPPED_CONTEXT_COMPLETE')
     for name, expected in pins.items():
         file = ROOT / name

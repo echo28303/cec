@@ -289,6 +289,10 @@ def accepted_operation_metadata(root, selected):
     need(root == ROOT == R3 and selected.get('schema') == 'cec-swaps-s18-r3-funded-continuation-v1'
          and selected.get('root') == str(root) and type(selected.get('sequence')) is int
          and selected['sequence'] >= 27, 'S18_VIEW_ACCEPTED_OPERATION_SCOPE')
+    retained = selected.get('retained')
+    plan_pin = retained.get('provider-plan') if type(retained) is dict else None
+    need(type(plan_pin) is str and re.fullmatch(r'[0-9a-f]{64}', plan_pin) is not None,
+         'S18_VIEW_ACCEPTED_PROVIDER_PLAN_PIN')
     pin = os.environ.get('CEC_SWAPS_S18_OPERATION_SELECTION_SHA256')
     need(type(pin) is str and re.fullmatch(r'[0-9a-f]{64}', pin) is not None,
          'S18_VIEW_OPERATION_SELECTION_PIN')
@@ -312,7 +316,7 @@ def accepted_operation_metadata(root, selected):
     plan = root / 'provider-plan'
     info = checked(plan, 'file')
     need(0 < info.st_size <= 16384
-         and hashlib.sha256(plan.read_bytes()).hexdigest() == selected['retained']['provider-plan'],
+         and hashlib.sha256(plan.read_bytes()).hexdigest() == plan_pin,
          'S18_VIEW_ACCEPTED_PROVIDER_PLAN')
     return str(path.relative_to(root)), str(used_path.relative_to(root)), 'provider-plan'
 
