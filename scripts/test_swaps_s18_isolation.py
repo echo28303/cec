@@ -72,7 +72,7 @@ Path(sys.argv[-1]).write_text(json.dumps(dict(status='inert-assembled',
 
     def standing_fixture(self, root):
         prelaunch = dict(path=str(root / 'prelaunch-selection-0001.json'), sha256='c' * 64)
-        return dict(authorization_path=str(root.parent / 'authority/standing-0001.json'),
+        context = dict(authorization_path=str(root.parent / 'authority/standing-0001.json'),
             authorization_sha256=isolation.STANDING_AUTHORITY_SHA256,
             parent=dict(root=str(root), prelaunch_selection=prelaunch),
             window=dict(root=str(root), sequence=1, prelaunch_selection_sha256=prelaunch['sha256']),
@@ -82,6 +82,27 @@ Path(sys.argv[-1]).write_text(json.dumps(dict(status='inert-assembled',
             prelaunch=dict(root=str(root)),
             prepared=dict(files_sha256={name: 'd' * 64 for name in
                 ('artifact-bindings.json', 'offline-validation.json', 'reviewed-plan.json')}))
+        context.update(active_window=context['window'],active_window_path=context['window_path'],
+            active_window_sha256=context['window_sha256'],active_window_chain=[
+                dict(path=context['window_path'],sha256=context['window_sha256'])])
+        return context
+
+    def test_standing_reset_projects_exact_public_chain_without_original_context_replacement(self):
+        root=isolation.R3;context=self.standing_fixture(root)
+        chain=context['active_window_chain']+[
+            dict(path=str(root/f'operational-windows/window-{n:04}.json'),sha256=str(n)*64) for n in (2,3)]
+        context.update(active_window=dict(sequence=3),active_window_path=chain[-1]['path'],
+            active_window_sha256=chain[-1]['sha256'],active_window_chain=chain)
+        with patch.object(isolation,'ROOT',root),patch.object(isolation,'_standing_authority_reader',return_value=context), \
+                patch.object(Path,'read_bytes',side_effect=AssertionError('duplicate body read')):
+            metadata=isolation.standing_authority_metadata(root)
+            self.assertEqual(metadata[-2:],('operational-windows/window-0002.json','operational-windows/window-0003.json'))
+            self.assertEqual(metadata.count('operational-windows/window-0001.json'),1)
+            self.assertIn('live-uses/use-0021.json',metadata)
+            for changed in (str(isolation.R2/'operational-windows/window-0002.json'),str(root/'w/q/private')):
+                context['active_window_chain'][1]=dict(path=changed,sha256='2'*64)
+                with self.assertRaisesRegex(RuntimeError,'ACTIVE_WINDOW_REFERENCE'):
+                    isolation.standing_authority_metadata(root)
 
     def test_standing_authority_projects_only_seven_exact_read_only_files(self):
         with tempfile.TemporaryDirectory(prefix='s18-standing-view-') as temporary:
@@ -170,6 +191,11 @@ Path(sys.argv[-1]).write_text(json.dumps(dict(status='inert-assembled',
                 with self.assertRaisesRegex(RuntimeError, 'S18_VIEW_ACCEPTED_OPERATION_USE'):
                     isolation.accepted_operation_metadata(root, selected)
                 used['selection']['sha256'] = pin
+                used['scheduling_window'] = dict(path=str(root/'operational-windows/window-0002.json'),sha256='f'*64)
+                used_path.write_text(json.dumps(used))
+                with self.assertRaisesRegex(RuntimeError, 'S18_VIEW_OPERATION_SCHEDULING_USE'):
+                    isolation.accepted_operation_metadata(root, selected)
+                used.pop('scheduling_window')
                 used_path.write_text(json.dumps(used))
                 plan.write_bytes(b'changed plan')
                 with self.assertRaisesRegex(RuntimeError, 'S18_VIEW_ACCEPTED_PROVIDER_PLAN'):

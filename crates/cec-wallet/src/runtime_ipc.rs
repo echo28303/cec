@@ -41,6 +41,13 @@ fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, Duration) {
         // terminal report too. This finite drain wait grants no action time.
         return (Duration::from_secs(12), Duration::from_secs(13));
     }
+    if matches!(command, TypedRuntimeCommand::Resume) {
+        // Resume durably writes policy and refreshes the checked wallet before
+        // returning its actual ACK. Observed completion exceeded the old 800ms
+        // actor wait. Bound this control reply and one preceding queue wave;
+        // action/service deadlines and approval checks remain unchanged.
+        return (Duration::from_secs(5), Duration::from_secs(12));
+    }
     #[cfg(feature = "pndr-send-candidate")]
     if matches!(
         command,
@@ -2438,13 +2445,111 @@ mod tests {
             emergency_rx,
         )
     }
+
+    #[test]
+    fn managed_resume_delivers_delayed_actual_ack_without_reissue() {
+        use crate::{interactive_authority::InteractiveAuthority, runtime_client::RuntimeClient};
+        let directory = TestDirectory::new();
+        let (channels, _normal, control, _emergency) = channels();
+        let gate = InteractiveAuthority::new([81; 32], true, [82; 32]).unwrap();
+        let session = gate
+            .open_session_if(&gate.authentication_stamp().unwrap())
+            .unwrap();
+        let server =
+            UnixServer::bind_authorized(&directory.socket(), channels, Some(gate.clone())).unwrap();
+        let key = crate::protected_records::SelectedRecordKey::from_persisted(
+            [71; 32],
+            [72; 32],
+            [73; 32],
+            [74; 32],
+            &directory.path,
+        )
+        .unwrap();
+        let state = directory.path.join("client");
+        fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
+        let client = RuntimeClient::open_protected_managed(
+            &directory.socket(),
+            &state,
+            key,
+            gate.clone(),
+            session.clone(),
+        )
+        .unwrap();
+        // The exact selected managed API refuses missing approval before IPC.
+        assert!(
+            client
+                .managed_call(TypedRuntimeCommand::Resume, None)
+                .is_err()
+        );
+        let preview = gate
+            .preview_runtime(&session, &TypedRuntimeCommand::Resume)
+            .unwrap();
+        let approval = gate.approve_ordinary(&session, &preview).unwrap();
+        let actor_gate = gate.clone();
+        let actor = thread::spawn(move || {
+            let message = control.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(matches!(message.command, TypedRuntimeCommand::Resume));
+            actor_gate
+                .admit_runtime(message.authorization.as_ref(), &message.command)
+                .unwrap();
+            // Model only the synchronous control completion: policy has applied,
+            // but its checked refresh/ACK finishes after both former deadlines.
+            // No financial backend, signing engine or continuation is mocked.
+            thread::sleep(Duration::from_millis(2200));
+            let response = RuntimeResponse::new(ResponseStatus::Observed);
+            actor_gate.complete_runtime(
+                message.authorization.as_ref(),
+                &message.command,
+                &response,
+            );
+            message.reply.try_send(response).unwrap();
+            let status = control.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(matches!(status.command, TypedRuntimeCommand::Status));
+            actor_gate
+                .admit_runtime(status.authorization.as_ref(), &status.command)
+                .unwrap();
+            let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+            response.payload = Some(StatusPayload {
+                generation: 1,
+                verified_height: 1,
+                private_scan_height: 1,
+                pending_commands: 0,
+                paused: false,
+                sync_phase: SyncPhase::Cached,
+                seed_only_guard: false,
+                contradiction_guard: false,
+                requested_target_height: None,
+                untrusted_target_height: None,
+            });
+            status.reply.try_send(response).unwrap();
+            assert!(control.try_recv().is_err());
+        });
+        let started = Instant::now();
+        let response = client
+            .managed_call(TypedRuntimeCommand::Resume, Some(&approval))
+            .unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(2200));
+        assert!(response.status == ResponseStatus::Observed && response.error_code.is_none());
+        assert!(response.command_id.is_none());
+        let status = client.status().unwrap();
+        assert!(status.status == ResponseStatus::Observed && status.error_code.is_none());
+        assert!(!status.payload.unwrap().paused);
+        // The same native grant cannot authorize another Resume.
+        assert!(
+            client
+                .managed_call(TypedRuntimeCommand::Resume, Some(&approval))
+                .is_err()
+        );
+        actor.join().unwrap();
+        drop(server);
+    }
     fn send() -> TypedRuntimeCommand {
         TypedRuntimeCommand::CommandStatus {
             command_id: "0123456789abcdef0123456789abcdef".into(),
         }
     }
     #[test]
-    fn only_observational_commands_have_extended_reply_waits() {
+    fn reply_waits_preserve_observations_and_bound_resume_separately() {
         assert_eq!(
             command_reply_waits(&TypedRuntimeCommand::Status),
             (Duration::from_secs(30), Duration::from_secs(62))
@@ -2467,16 +2572,16 @@ mod tests {
             command_reply_waits(&TypedRuntimeCommand::Stop),
             (Duration::from_secs(12), Duration::from_secs(13))
         );
-        for command in [
-            TypedRuntimeCommand::Sync,
-            TypedRuntimeCommand::Pause,
-            TypedRuntimeCommand::Resume,
-        ] {
+        for command in [TypedRuntimeCommand::Sync, TypedRuntimeCommand::Pause] {
             assert_eq!(
                 command_reply_waits(&command),
                 (ACTOR_WAIT, Duration::from_millis(1800))
             );
         }
+        assert_eq!(
+            command_reply_waits(&TypedRuntimeCommand::Resume),
+            (Duration::from_secs(5), Duration::from_secs(12))
+        );
         #[cfg(feature = "pndr-send-candidate")]
         {
             use crate::pndr_api::{
@@ -3907,6 +4012,10 @@ mod s06_staking_ipc_tests {
         assert_eq!(
             command_reply_waits(&TypedRuntimeCommand::Pause),
             (Duration::from_millis(800), Duration::from_millis(1800))
+        );
+        assert_eq!(
+            command_reply_waits(&TypedRuntimeCommand::Resume),
+            (Duration::from_secs(5), Duration::from_secs(12))
         );
     }
     #[test]

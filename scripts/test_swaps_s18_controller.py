@@ -756,6 +756,98 @@ class R3PrelaunchBinding(unittest.TestCase):
             finally:journey.pool.shutdown(wait=True)
 
 
+class R3ResetScheduling(unittest.TestCase):
+    setUp = R3PrelaunchBinding.setUp
+    def reset_selection(self):
+        return dict(stage=controller.R3_ACCEPTED_NATIVE_STAGE, sequence=30,
+            parent_sha256='b'*64, window_sha256='c'*64,
+            scheduling_window=dict(path=str(self.root/'operational-windows/window-0002.json'),sha256='e'*64),
+            selected_monotonic_ns=time.monotonic_ns(),
+            controller_correction=dict(build_id='reset-controller',sha256=self.files['scripts/cec-lab']['sha256']),
+            corrected_source=self.selected['corrected_source'])
+
+    def test_controller_overlay_requires_exact_role_original_and_active_window(self):
+        selected=self.reset_selection()
+        provenance=dict(self.expected, original_controller_build='controller', original_parent_sha256='b'*64,
+            original_window_sha256='c'*64,scheduling_window=selected['scheduling_window'])
+        self.builds['reset-controller']=dict(roles={'controller':dict(sha256=self.files['scripts/cec-lab']['sha256'])},
+            provenance=provenance)
+        self.assertEqual(controller.r3_controller_correction(selected,self.selected),'reset-controller')
+        provenance['scheduling_window']=dict(selected['scheduling_window'],sha256='f'*64)
+        with self.assertRaisesRegex(RuntimeError,'COMPATIBLE_CONTROLLER'):
+            controller.r3_controller_correction(selected,self.selected)
+        provenance['scheduling_window']=selected['scheduling_window']
+        self.builds['reset-controller']['roles']['generator']={}
+        with self.assertRaisesRegex(RuntimeError,'COMPATIBLE_CONTROLLER'):
+            controller.r3_controller_correction(selected,self.selected)
+
+    def test_selected_active_bounds_are_admitted_without_replacing_parent(self):
+        selected=self.reset_selection()
+        selected.update(service_retention=dict(sequence=29,sha256='f'*64),authorization_sha256=controller.authority.AUTHORITY_SHA256)
+        parent=dict(deadline_monotonic_ns=10,work_deadline_monotonic_ns=9)
+        self.root.joinpath('controller-parent.json').write_text(json.dumps(parent))
+        original=self.root.joinpath('controller-parent.json').read_bytes()
+        self.root.joinpath('live-uses').mkdir()
+        now=time.monotonic_ns();active=dict(sequence=2,started_monotonic_ns=now-1000000000,
+            work_deadline_monotonic_ns=now+1000000000,deadline_monotonic_ns=now+2000000000)
+        context=dict(active_window=active,active_window_path=selected['scheduling_window']['path'],active_window_sha256='e'*64)
+        journey=controller.Journey.__new__(controller.Journey)
+        journey.continuation_selection=selected;journey.continuation_path=self.root/'live-continuations/selected.json'
+        journey.continuation_sha256='a'*64;journey.capture=SimpleNamespace()
+        with patch.object(controller,'continuation_binding',return_value=selected), \
+                patch.object(controller.authority,'validate',return_value=context),patch.dict(os.environ,{},clear=True):
+            journey.enroll_parent()
+            self.assertEqual(os.environ['CEC_SWAPS_S18_SCHEDULING_WINDOW_SHA256'],'e'*64)
+            self.assertEqual(os.environ['CEC_SWAPS_S18_OPERATION_SELECTION'],str(journey.continuation_path))
+            self.assertNotIn('CEC_SWAPS_S18_WINDOW_SHA256',os.environ)
+        self.assertEqual(journey.work_deadline_ns,active['work_deadline_monotonic_ns'])
+        self.assertEqual(journey.total_deadline_ns,active['deadline_monotonic_ns'])
+        use=controller.read(self.root/'live-uses/use-0030.json')
+        self.assertEqual(use['scheduling_window'],selected['scheduling_window'])
+        self.assertEqual(use['window_sha256'],'c'*64)
+        self.assertEqual(self.root.joinpath('controller-parent.json').read_bytes(),original)
+        crossed=dict(context,active_window_sha256='f'*64)
+        with self.assertRaisesRegex(RuntimeError,'ACTIVE_WINDOW_PIN'):controller.r3_scheduling(selected,crossed)
+
+    def test_current_controller_forwarded_before_base_constructor(self):
+        original=json.loads(json.dumps(self.selected));selected=self.reset_selection()
+        selected['prelaunch_selection']=dict(path=str(self.root/'prelaunch-selection-0001.json'),sha256='a'*64)
+        self.root.joinpath('controller-parent.json').write_text(json.dumps(dict(source=original['corrected_source'])))
+        def base_init(journey,**kwargs):
+            self.assertEqual(kwargs,dict(controller_build='reset-controller'))
+            self.assertEqual(os.environ['CEC_SWAPS_S18_OPERATION_SELECTION_SHA256'],'b'*64)
+            self.assertEqual(os.environ['CEC_SWAPS_S18_SCHEDULING_WINDOW_SHA256'],'e'*64)
+            journey.runtime=self.runtime_input;journey.roles=dict(self.runtime_input['roles'])
+            journey.run=SimpleNamespace(manifest=dict(validators=[{}, {}, {}, {}]),_swaps_s18=True)
+        with patch.object(controller,'r3_funded_binding',return_value=selected), \
+                patch.object(controller,'r3_controller_correction',return_value='reset-controller'), \
+                patch.object(controller,'r3_provider_correction',return_value=None), \
+                patch.object(controller.authority,'validate_prelaunch',return_value=original), \
+                patch.object(controller,'policy',return_value=controller.default_plan()), \
+                patch.object(controller.base.Journey,'__init__',new=base_init), patch.dict(os.environ,{},clear=True):
+            journey=controller.Journey(continuation=self.root/'live-continuations/selection.json',continuation_sha256='b'*64)
+        journey.pool.shutdown(wait=True)
+
+    def test_expired_shutdown_keeps_original_deadline_and_reports_active_overrun(self):
+        self.root.joinpath('controller-parent.json').write_text(json.dumps(dict(deadline_monotonic_ns=7)))
+        journey=controller.Journey.__new__(controller.Journey)
+        journey.stopping=threading.Event();journey.stop_clock=threading.Event();journey.clock_thread=None
+        journey.total_deadline_ns=1;journey.work_deadline_ns=1;journey.residents={};journey.provider=None
+        journey.capture=SimpleNamespace(stop=lambda:[]);journey.owner_captures=[];journey.core_fds=()
+        journey.recovery_view=None;journey.service_state_active=False;journey.pool=SimpleNamespace(shutdown=lambda **_:None)
+        journey.continuation_selection=dict(schema=controller.R3_FUNDED_SCHEMA,sequence=30)
+        journey.lifecycle=MagicMock()
+        with patch.dict(os.environ,{'CEC_SWAPS_S18_SCHEDULING_WINDOW_SHA256':'e'*64},clear=True):
+            journey.shutdown(False)
+        report=controller.read(self.root/'cleanup-primary-30.json')
+        self.assertEqual(report['original_parent_deadline_ns'],7)
+        self.assertEqual(report['operational_deadline_monotonic_ns'],1)
+        self.assertEqual(report['operational_window_sha256'],'e'*64)
+        self.assertGreater(report['cleanup_overrun_seconds'],0)
+        self.assertTrue(report['native_stop_complete'])
+        journey.lifecycle.assert_called_once_with('s18-native-stop','stop')
+
+
 class R3FundedContinuation(unittest.TestCase):
     """Public stopped-cut DATA fixtures; no wallets, services or real ledger."""
     def setUp(self):

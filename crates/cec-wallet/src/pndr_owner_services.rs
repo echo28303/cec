@@ -35,6 +35,7 @@ use cec_core::{
 };
 use cec_crypto::pndr_nd1::{self as nd1, Purpose};
 use rand_core::{OsRng, RngCore};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -204,6 +205,269 @@ fn execution_file(value: &serde_json::Value) -> Result<crate::pndr_owner_runtime
         serde_json::from_value(value.clone()).map_err(|_| WalletError::Artifact)?;
     execution_digest(&serde_json::json!(pin.sha256_hex))?;
     Ok(pin)
+}
+
+// The scheduler and selected-worker admission share this reset codec. Both
+// callers pass their checked original context and read only the reset chain.
+fn s18_scheduling_digest(value: &Value) -> bool {
+    execution_digest(value).is_ok()
+}
+fn s18_scheduling_need(value: bool) -> Result<()> {
+    if value {
+        Ok(())
+    } else {
+        Err(WalletError::RecoveryGuarded)
+    }
+}
+fn s18_scheduling_checked<T, E>(value: std::result::Result<T, E>) -> Result<T> {
+    value.map_err(|_| WalletError::Artifact)
+}
+
+fn selected_s18_r3_scheduling_reference(
+    selection: &Value,
+    path: Option<&std::ffi::OsStr>,
+    pin: Option<&std::ffi::OsStr>,
+) -> Result<Option<Value>> {
+    match (path, pin) {
+        (None, None) if selection.get("scheduling_window").is_none() => Ok(None),
+        (Some(path), Some(pin)) => {
+            let reference = json!({"path":path.to_str().ok_or(WalletError::Artifact)?,
+                "sha256":pin.to_str().ok_or(WalletError::Artifact)?});
+            s18_scheduling_need(selection["scheduling_window"] == reference)?;
+            Ok(Some(reference))
+        }
+        _ => Err(WalletError::Artifact),
+    }
+}
+
+pub(crate) fn checked_s18_r3_scheduling_reference(
+    root: &Path,
+    reference: &Value,
+) -> Result<(PathBuf, String, u64)> {
+    s18_scheduling_checked(cec_core::cj::exact_fields(reference, &["path", "sha256"]))?;
+    let path = PathBuf::from(reference["path"].as_str().ok_or(WalletError::Artifact)?);
+    let pin = reference["sha256"]
+        .as_str()
+        .filter(|_| s18_scheduling_digest(&reference["sha256"]))
+        .ok_or(WalletError::Artifact)?;
+    let sequence = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("window-"))
+        .and_then(|name| name.strip_suffix(".json"))
+        .and_then(|name| name.parse::<u64>().ok())
+        .filter(|sequence| *sequence > 0)
+        .ok_or(WalletError::Artifact)?;
+    s18_scheduling_need(
+        root.as_os_str() == Path::new(cec_core::pndr_swaps_s18_binding::FRESH_R3.root).as_os_str()
+            && path.as_os_str()
+                == root
+                    .join(format!("operational-windows/window-{sequence:04}.json"))
+                    .as_os_str(),
+    )?;
+    Ok((path, pin.to_owned(), sequence))
+}
+pub(crate) fn checked_s18_r3_reset(
+    reset: &Value,
+    sequence: u64,
+    parent_sha256: &str,
+    original_window_sha256: &str,
+    previous: &Value,
+    previous_reference: &Value,
+    boot: &str,
+) -> Result<(u64, u64, u64)> {
+    s18_scheduling_checked(cec_core::cj::exact_fields(
+        reset,
+        &[
+            "schema",
+            "root",
+            "authorization_sha256",
+            "sequence",
+            "original_parent_sha256",
+            "original_window_sha256",
+            "previous_window",
+            "first_combined_invocation",
+            "boot_id",
+            "started_monotonic_ns",
+            "started_unix_seconds",
+            "work_deadline_monotonic_ns",
+            "deadline_monotonic_ns",
+            "budget_seconds",
+            "cleanup_reserve_seconds",
+        ],
+    ))?;
+    let root = Path::new(cec_core::pndr_swaps_s18_binding::FRESH_R3.root);
+    let (_, _, previous_sequence) = checked_s18_r3_scheduling_reference(root, previous_reference)?;
+    let start = reset["started_monotonic_ns"]
+        .as_u64()
+        .ok_or(WalletError::Artifact)?;
+    let work = reset["work_deadline_monotonic_ns"]
+        .as_u64()
+        .ok_or(WalletError::Artifact)?;
+    let end = reset["deadline_monotonic_ns"]
+        .as_u64()
+        .ok_or(WalletError::Artifact)?;
+    s18_scheduling_need(
+        sequence >= 2
+            && previous_sequence.checked_add(1) == Some(sequence)
+            && previous["sequence"] == previous_sequence
+            && reset["schema"] == "cec-swaps-s18-r3-operational-reset-v1"
+            && reset["root"] == json!(root)
+            && reset["authorization_sha256"] == S18_R3_STANDING_SHA256
+            && reset["sequence"] == sequence
+            && s18_scheduling_digest(&json!(parent_sha256))
+            && s18_scheduling_digest(&json!(original_window_sha256))
+            && reset["original_parent_sha256"] == parent_sha256
+            && reset["original_window_sha256"] == original_window_sha256
+            && reset["previous_window"] == *previous_reference
+            && reset["first_combined_invocation"]
+                .as_u64()
+                .is_some_and(|first| {
+                    first >= 22
+                        && previous["first_combined_invocation"]
+                            .as_u64()
+                            .is_some_and(|old| first > old)
+                })
+            && reset["boot_id"] == boot
+            && reset["budget_seconds"] == 28800
+            && reset["cleanup_reserve_seconds"] == 1800
+            && start > 0
+            && previous["started_monotonic_ns"]
+                .as_u64()
+                .is_some_and(|old| start >= old)
+            && start.checked_add(28_800_000_000_000) == Some(end)
+            && end.checked_sub(1_800_000_000_000) == Some(work)
+            && reset["started_unix_seconds"]
+                .as_u64()
+                .is_some_and(|v| v > 0),
+    )?;
+    Ok((start, work, end))
+}
+pub(crate) fn checked_s18_r3_scheduling_use(
+    root: &Path,
+    path: &Path,
+    pin: &str,
+    selected: &Value,
+    used: &Value,
+    reference: &Value,
+    active: &Value,
+    parent: &Value,
+    parent_sha256: &str,
+    original_window_sha256: &str,
+) -> Result<()> {
+    let sequence = selected["sequence"]
+        .as_u64()
+        .filter(|sequence| *sequence >= 22)
+        .ok_or(WalletError::Artifact)?;
+    let start = active["started_monotonic_ns"]
+        .as_u64()
+        .ok_or(WalletError::Artifact)?;
+    let work = active["work_deadline_monotonic_ns"]
+        .as_u64()
+        .ok_or(WalletError::Artifact)?;
+    s18_scheduling_need(
+        s18_scheduling_digest(&json!(pin))
+            && path.as_os_str()
+                == root
+                    .join(format!(
+                        "live-continuations/selection-{sequence:04}-{}.json",
+                        pin.get(..16).ok_or(WalletError::Artifact)?
+                    ))
+                    .as_os_str()
+            && selected["schema"] == "cec-swaps-s18-r3-funded-continuation-v1"
+            && selected["root"] == json!(root)
+            && selected["authorization_sha256"] == S18_R3_STANDING_SHA256
+            && selected["parent_sha256"] == parent_sha256
+            && selected["window_sha256"] == original_window_sha256
+            && selected["prelaunch_selection"] == parent["prelaunch_selection"]
+            && selected["scheduling_window"] == *reference
+            && active["first_combined_invocation"]
+                .as_u64()
+                .is_some_and(|first| sequence >= first)
+            && used["schema"] == "cec-swaps-s18-r3-funded-use-v1"
+            && used["root"] == json!(root)
+            && used["ordinal"] == sequence
+            && used["authorization_sha256"] == S18_R3_STANDING_SHA256
+            && used["parent_sha256"] == parent_sha256
+            && used["window_sha256"] == original_window_sha256
+            && used["selection"] == json!({"path":path,"sha256":pin})
+            && used["scheduling_window"] == *reference
+            && selected["selected_monotonic_ns"]
+                .as_u64()
+                .is_some_and(|selected_at| {
+                    selected_at >= start
+                        && used["admitted_monotonic_ns"]
+                            .as_u64()
+                            .is_some_and(|admitted| admitted >= selected_at && admitted < work)
+                }),
+    )
+}
+
+pub(crate) fn checked_s18_r3_scheduling_reset(
+    root: &Path,
+    parent: &Value,
+    parent_sha256: &str,
+    original: &Value,
+    original_sha256: &str,
+    boot: &str,
+    reference: &Value,
+    selected_path: &Path,
+    selected_pin: &str,
+    selected: &Value,
+    used: &Value,
+    mut load: impl FnMut(&Path, usize) -> Result<Vec<u8>>,
+) -> Result<(Value, String, (u64, u64, u64))> {
+    let (_, pin, sequence) = checked_s18_r3_scheduling_reference(root, reference)?;
+    s18_scheduling_need(sequence >= 2)?;
+    let mut next_reference = reference.clone();
+    let mut chain = Vec::new();
+    loop {
+        let (path, pin, sequence) = checked_s18_r3_scheduling_reference(root, &next_reference)?;
+        if sequence == 1 {
+            s18_scheduling_need(pin == original_sha256)?;
+            break;
+        }
+        let raw = load(&path, 65536)?;
+        s18_scheduling_need(raw.len() <= 65536 && hex::encode(Sha256::digest(&raw)) == pin)?;
+        let reset = cec_core::cj::parse_unique(&raw, 65536).map_err(|_| WalletError::Artifact)?;
+        let previous_reference = reset["previous_window"].clone();
+        let (_, _, previous_sequence) =
+            checked_s18_r3_scheduling_reference(root, &previous_reference)?;
+        s18_scheduling_need(previous_sequence.checked_add(1) == Some(sequence))?;
+        chain.push((sequence, reset, next_reference));
+        next_reference = previous_reference;
+    }
+    let mut previous = original;
+    let mut previous_reference =
+        json!({"path":root.join("operational-windows/window-0001.json"),"sha256":original_sha256});
+    let mut bounds = None;
+    for (sequence, reset, reset_reference) in chain.iter().rev() {
+        bounds = Some(checked_s18_r3_reset(
+            reset,
+            *sequence,
+            parent_sha256,
+            original_sha256,
+            previous,
+            &previous_reference,
+            boot,
+        )?);
+        previous = reset;
+        previous_reference = reset_reference.clone();
+    }
+    let (_, active, _) = chain.first().ok_or(WalletError::Artifact)?;
+    checked_s18_r3_scheduling_use(
+        root,
+        selected_path,
+        selected_pin,
+        selected,
+        used,
+        reference,
+        active,
+        parent,
+        parent_sha256,
+        original_sha256,
+    )?;
+    Ok((active.clone(), pin, bounds.ok_or(WalletError::Artifact)?))
 }
 
 fn s18_discovery_stage(sequence: u64, stage: &serde_json::Value) -> bool {
@@ -7062,8 +7326,6 @@ impl PndrOwnerServices {
             || parent["deadline_monotonic_ns"] != end
             || parent["fresh_attempt_authority"]["window_sha256"] != window_sha256
             || selection["window_sha256"] != window_sha256
-            || now < u128::from(start)
-            || now >= u128::from(work)
             || admitted < start
             || u128::from(admitted) > now
             || selection["selected_monotonic_ns"]
@@ -7077,6 +7339,35 @@ impl PndrOwnerServices {
             || used["window_sha256"] != window_sha256
             || used["selection"] != serde_json::json!({"path":path,"sha256":pin})
         {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let scheduling_path = std::env::var_os("CEC_SWAPS_S18_SCHEDULING_WINDOW_PATH");
+        let scheduling_pin = std::env::var_os("CEC_SWAPS_S18_SCHEDULING_WINDOW_SHA256");
+        let scheduling = selected_s18_r3_scheduling_reference(
+            &selection,
+            scheduling_path.as_deref(),
+            scheduling_pin.as_deref(),
+        )?;
+        let (active_start, active_work, _) = if let Some(reference) = scheduling {
+            checked_s18_r3_scheduling_reset(
+                root,
+                &parent,
+                &parent_sha256,
+                &window,
+                &window_sha256,
+                boot.trim(),
+                &reference,
+                &path,
+                &pin,
+                &selection,
+                &used,
+                |path, maximum| Ok(read(path, maximum)?.to_vec()),
+            )?
+            .2
+        } else {
+            (start, work, end)
+        };
+        if now < u128::from(active_start) || now >= u128::from(active_work) {
             return Err(WalletError::RecoveryGuarded);
         }
         let build_id = selection["provider_correction"]["build_id"]
@@ -9102,6 +9393,54 @@ mod current_local_capacity_tests {
                 "{field}"
             );
         }
+    }
+
+    #[test]
+    fn s18_r3_active_scheduling_requires_selected_independent_env_pair() {
+        use std::ffi::OsStr;
+        let path = Path::new(cec_core::pndr_swaps_s18_binding::FRESH_R3.root)
+            .join("operational-windows/window-0002.json");
+        let pin = "ab".repeat(32);
+        let reference = serde_json::json!({"path":path,"sha256":pin});
+        let selected = serde_json::json!({"scheduling_window":reference});
+        assert_eq!(
+            selected_s18_r3_scheduling_reference(
+                &selected,
+                Some(path.as_os_str()),
+                Some(OsStr::new(&pin)),
+            )
+            .unwrap(),
+            Some(reference),
+        );
+        assert!(selected_s18_r3_scheduling_reference(&selected, None, None).is_err());
+        assert!(
+            selected_s18_r3_scheduling_reference(&selected, Some(path.as_os_str()), None).is_err()
+        );
+        assert!(
+            selected_s18_r3_scheduling_reference(&selected, None, Some(OsStr::new(&pin))).is_err()
+        );
+        assert!(
+            selected_s18_r3_scheduling_reference(
+                &selected,
+                Some(path.as_os_str()),
+                Some(OsStr::new(&"cd".repeat(32))),
+            )
+            .is_err()
+        );
+        let historical = serde_json::json!({});
+        assert!(
+            selected_s18_r3_scheduling_reference(&historical, None, None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            selected_s18_r3_scheduling_reference(
+                &historical,
+                Some(path.as_os_str()),
+                Some(OsStr::new(&pin)),
+            )
+            .is_err()
+        );
     }
 
     #[test]

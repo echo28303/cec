@@ -567,10 +567,17 @@ def _accepted_native_claim_association(journey, inputs, transaction):
     paused, paused_number = control(audit['actual_paused_status'], 'paused-status', 'status')
     _, query_number = control(audit['actual_same_original_query'], 'first-query', 'query', query=True)
     _, resumed_number = control(audit['actual_normal_resume'], 'resume', 'resume')
-    unpaused, active_number = control(audit['actual_unpaused_status'], 'unpaused-status', 'status')
+    active_row, _, _ = reference(audit['actual_unpaused_status'])
+    active_suffix = active_row['label'].removeprefix(prefix)
+    poll = active_suffix.removeprefix('unpaused-status-')
+    legacy_status = active_suffix == 'unpaused-status'
+    need(legacy_status or (active_suffix.startswith('unpaused-status-') and poll.isdecimal()
+         and str(int(poll)) == poll and int(poll) > 0), 'ACCEPTED_NATIVE_UNPAUSED_STATUS_LABEL')
+    unpaused, active_number = control(audit['actual_unpaused_status'], active_suffix, 'status')
     need(paused['payload']['paused'] is True and unpaused['payload']['paused'] is False
          and paused_number == first and query_number == first + 1 and resumed_number == first + 2
-         and active_number == first + 3, 'ACCEPTED_NATIVE_QUERY_BEFORE_NORMAL_RESUME')
+         and active_number == first + 2 + (1 if legacy_status else int(poll)),
+         'ACCEPTED_NATIVE_QUERY_BEFORE_NORMAL_RESUME')
     settled_ref = audit['actual_settled_query']
     settled_row, settled_number, _ = reference(settled_ref)
     suffix = settled_row['label'].removeprefix(prefix)
@@ -609,6 +616,50 @@ def _primary_window_paths(continuation):
          and type(continuation.get('reset_operational_window')) is bool,
          'EXACT_PRIMARY_WINDOW_SELECTION')
     return window, authorization
+
+
+def _r3_scheduling_inputs(journey, inputs, cleanup=None):
+    selected = getattr(journey, 'continuation_selection', None) or {}
+    if 'scheduling_window' not in selected:
+        return None
+    ref = selected['scheduling_window']
+    need(_r3_funded_continuation(selected) and type(ref) is dict and set(ref) == {'path', 'sha256'},
+         'R3_SCHEDULING_SELECTION')
+    path = Path(ref['path'])
+    number = path.stem.removeprefix('window-')
+    need(path.parent == ROOT / 'operational-windows' and number.isdecimal()
+         and int(number) >= 2 and path.name == f'window-{int(number):04}.json', 'R3_SCHEDULING_PATH')
+    import sys
+    controller = sys.modules[type(journey).__module__]
+    checked = controller.authority.validate_cleanup(ROOT, scheduling_window=ref)
+    original = dict(path=checked['window_path'], sha256=checked['window_sha256'])
+    chain = checked['active_window_chain']
+    need(checked['active_window_path'] == ref['path'] and checked['active_window_sha256'] == ref['sha256']
+         and chain[0] == original and chain[-1] == ref, 'R3_SCHEDULING_CONTEXT')
+    for entry in chain:
+        window_path = Path(entry['path'])
+        relative = str(window_path.relative_to(ROOT))
+        value = inputs.read(window_path)
+        need(inputs.files[relative]['sha256'] == entry['sha256'], 'R3_SCHEDULING_WINDOW_PIN')
+        if entry == ref:
+            need(value == checked['active_window'], 'R3_SCHEDULING_WINDOW_CONTEXT')
+    use_path = f"live-uses/use-{selected['sequence']:04}.json"
+    use = inputs.read(use_path)
+    need(use['schema'] == 'cec-swaps-s18-r3-funded-use-v1' and use['root'] == str(ROOT)
+         and use['ordinal'] == selected['sequence'] and use['scheduling_window'] == ref
+         and use['selection'] == dict(path=str(journey.continuation_path), sha256=journey.continuation_sha256)
+         and use['parent_sha256'] == checked['parent_sha256'] and use['window_sha256'] == checked['window_sha256'],
+         'R3_SCHEDULING_CONSUMED_USE')
+    if cleanup is not None:
+        active = checked['active_window']
+        need(cleanup['operational_window_sha256'] == ref['sha256']
+             and cleanup['operational_deadline_monotonic_ns'] == active['deadline_monotonic_ns']
+             and cleanup['original_parent_deadline_ns'] == checked['parent']['deadline_monotonic_ns']
+             and type(cleanup['cleanup_finished_monotonic_ns']) is int
+             and active['started_monotonic_ns'] <= cleanup['cleanup_finished_monotonic_ns'] <= active['deadline_monotonic_ns'],
+             'ACTUAL_R3_SCHEDULING_WINDOW_CLEANUP')
+    return dict(window=ref, original_window=original, window_chain=chain,
+                admitted_use=dict(path=use_path, sha256=inputs.files[use_path]['sha256']))
 
 
 def _primary_window_inputs(journey, inputs):
@@ -671,6 +722,7 @@ def collect(journey, setup, trade, fund_tx, claim_tx, onward, initial, final, *,
     accepted_native_claim = _accepted_native_claim_association(journey, inputs, claim_tx)
     recovery = _recovery_association(journey, inputs)
     _primary_window_inputs(journey, inputs)
+    scheduling = _r3_scheduling_inputs(journey, inputs)
     continuation = getattr(journey, 'continuation_selection', None) or {}
     if _uses_renewal_window(continuation):
         inputs.read('continuations/authorization-0002.json')
@@ -711,6 +763,8 @@ def collect(journey, setup, trade, fund_tx, claim_tx, onward, initial, final, *,
         completion['confirmed_bitcoin_claim'] = confirmed_bitcoin_claim
     if accepted_native_claim is not None:
         completion['accepted_native_claim'] = accepted_native_claim
+    if scheduling is not None:
+        completion['scheduling_window'] = scheduling
     selection = dict(schema='cec-swaps-s18-final-inputs-v1', root=str(ROOT), checked_height=cut,
                      files=inputs.files)
     completion['selection_sha256'] = _save('final-input-selection.json', selection)
@@ -793,6 +847,9 @@ def verify(journey):
         need(inputs.files[relative] == expected, 'RETAINED_INPUT_CHANGED')
     values = inputs.values
     _r3_source_supplement(journey, inputs)
+    scheduling = _r3_scheduling_inputs(journey, inputs, cleanup)
+    if scheduling is not None:
+        need(completion['scheduling_window'] == scheduling, 'SAME_R3_SCHEDULING_WINDOW')
     continuation = getattr(journey, 'continuation_selection', None) or {}
     if _uses_renewal_window(continuation):
         relative = str(Path(continuation.get('operational_window',
@@ -874,6 +931,8 @@ def verify(journey):
             cleanup_file=str(cleanup_path.relative_to(ROOT)), cleanup_sha256=inputs.files[str(cleanup_path.relative_to(ROOT))]['sha256'],
             native=native, bitcoin=external, held_original=carried, remaining_dpos_exit_obligation_atoms=1,
             deferred='Later DPoS exit completion and broader public qualification remain outside this join')
+        if scheduling is not None:
+            result['scheduling_window'] = scheduling
         if (ROOT / 'final-accounting.json').exists():
             need(inputs.read('final-accounting.json') == result, 'ORIGINAL_FINAL_RESULT_CHANGED')
         else:

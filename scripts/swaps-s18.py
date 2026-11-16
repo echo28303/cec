@@ -365,7 +365,8 @@ CORRECTABLE_SOURCE = set(CONTROLLER_ROLES.values()) | {
     'scripts/swaps-s06.py',
     'scripts/test_swaps_s18_controller.py', 'scripts/test_swaps_s18_continuation.py',
     'scripts/test_swaps_s18_isolation.py', 'scripts/test_swaps_s18_final.py',
-    'scripts/test_swaps_s18_pending_handover.py'}
+    'scripts/test_swaps_s18_pending_handover.py', 'scripts/test_swaps_s18_authority.py',
+    'scripts/test_cec_lab_renewed.py'}
 PRIMARY_SCHEMAS = {'cec-swaps-s18-funded-continuation-v1',
     'cec-swaps-s18-recovery-continuation-v1'}
 R3_FUNDED_SCHEMA = 'cec-swaps-s18-r3-funded-continuation-v1'
@@ -390,7 +391,7 @@ HOST_SOURCE = {'crates/cec-wallet/src/pndr_recovery.rs',
     'crates/cec-wallet/src/swaps_s09_resident.rs', 'crates/cec-wallet/src/swaps_s18_native.rs',
     'crates/cec-wallet/src/swaps_s18_recovered_resident.rs',
     'crates/cec-wallet/src/swaps_s18_dpos.rs',
-    'crates/cec-wallet/src/runtime_client.rs',
+    'crates/cec-wallet/src/runtime_client.rs', 'crates/cec-wallet/src/runtime_ipc.rs',
     'crates/cec-wallet/src/swaps_s18_retention.rs', 'crates/cec-wallet/src/nam_payments_native.rs'}
 DISCOVERY_SOURCE = {'crates/cec-core/src/pndr_s28_grant.rs',
     'experiments/pndr-mailbox/src/bin/s17_coordinator/delivery.rs'}
@@ -400,6 +401,12 @@ PROVIDER_SOURCE = DISCOVERY_SOURCE | {
     'experiments/pndr-mailbox/src/bin/s17_coordinator/s19.rs',
     'experiments/pndr-mailbox/src/bin/s17_coordinator/s26.rs',
     'experiments/pndr-mailbox/src/laboratory.rs'}
+
+
+def host_source_for(selected=None):
+    # Original frozen builds did not capture runtime_ipc.rs. New reset builds do.
+    return HOST_SOURCE if selected and selected.get('scheduling_window') else (
+        HOST_SOURCE - {'crates/cec-wallet/src/runtime_ipc.rs'})
 
 
 def prelaunch_binding(path, digest):
@@ -426,7 +433,7 @@ def prelaunch_binding(path, digest):
              for build in (controller, host)), 'S18_PRELAUNCH_ORIGINAL_CONTEXT')
     source = selected['corrected_source']
     files = source['source_files']
-    need(set(runtime['provenance']['source_files']) | set(CONTROLLER_ROLES.values()) | HOST_SOURCE <= set(files)
+    need(set(runtime['provenance']['source_files']) | set(CONTROLLER_ROLES.values()) | host_source_for() <= set(files)
          and source['cargo_locks'] == runtime['provenance']['cargo_locks'] == host['provenance']['cargo_locks'],
          'S18_PRELAUNCH_SOURCE_CLOSURE')
     for name, row in files.items():
@@ -437,7 +444,7 @@ def prelaunch_binding(path, digest):
     for name, value in source['cargo_locks'].items():
         need(sha(C / name) == value, 'S18_PRELAUNCH_CURRENT_LOCK')
     need(controller['roles']['controller']['sha256'] == files['scripts/cec-lab']['sha256']
-         and all(host['provenance']['source_files'][name] == files[name] for name in HOST_SOURCE),
+         and all(host['provenance']['source_files'][name] == files[name] for name in host_source_for()),
          'S18_PRELAUNCH_COMPILED_SOURCE')
     return selected
 
@@ -465,7 +472,7 @@ def r3_host_correction(selected, original):
          and all(provenance.get(key) == value for key, value in expected.items())
          and provenance['cargo_locks'] == original['corrected_source']['cargo_locks']
          and all(provenance['source_files'][name] == selected['corrected_source']['source_files'][name]
-                 for name in HOST_SOURCE), 'S18_R3_COMPATIBLE_COMPILED_HOST')
+                 for name in host_source_for(selected)), 'S18_R3_COMPATIBLE_COMPILED_HOST')
     return dict(path=str(store.object(correction['sha256'])), sha256_hex=correction['sha256'])
 
 
@@ -500,6 +507,58 @@ def r3_provider_correction(selected, original):
     return correction['worker']
 
 
+def r3_controller_correction(selected, original):
+    correction = selected.get('controller_correction')
+    if correction is None:
+        need(not selected.get('scheduling_window') or Path(selected['scheduling_window']['path']).name == 'window-0001.json',
+             'S18_R3_RESET_CONTROLLER_REQUIRED')
+        return None
+    need(selected['stage'] == R3_ACCEPTED_NATIVE_STAGE and type(correction) is dict
+         and set(correction) == {'build_id', 'sha256'} and selected.get('scheduling_window') is not None,
+         'S18_R3_CONTROLLER_CORRECTION_SCOPE')
+    artifacts = module('s18_compatible_controller', C / 'scripts/cec_artifacts.py')
+    store = artifacts.Store(create=False)
+    _, build = base.validated_build_selection(store, correction['build_id'])
+    manifest = read(ROOT / 'native/manifest.json')
+    expected = dict(native_manifest_sha256=original['original']['manifest_sha256'], run_id=manifest['run_id'],
+        original_generator_sha256=manifest['binaries']['generator']['sha256'],
+        original_driver_sha256=manifest['binaries']['driver']['sha256'],
+        original_runtime_sha256=original['original']['runtime_sha256'],
+        standing_authority_sha256=authority.AUTHORITY_SHA256,
+        original_controller_build=original['controller_build'], original_parent_sha256=selected['parent_sha256'],
+        original_window_sha256=selected['window_sha256'], scheduling_window=selected['scheduling_window'])
+    need(set(build['roles']) == {'controller'} and build['roles']['controller']['sha256'] == correction['sha256']
+         and all(build['provenance'].get(key) == value for key, value in expected.items())
+         and selected['corrected_source']['source_files']['scripts/cec-lab']['sha256'] == correction['sha256'],
+         'S18_R3_COMPATIBLE_CONTROLLER')
+    return correction['build_id']
+
+
+def r3_scheduling(selected, context):
+    reference = selected.get('scheduling_window')
+    if reference is None:
+        need(context.get('active_window', {}).get('sequence', 1) == 1, 'S18_R3_ACTIVE_WINDOW_REQUIRED')
+    else:
+        need(type(reference) is dict and set(reference) == {'path', 'sha256'}
+             and reference == dict(path=context['active_window_path'], sha256=context['active_window_sha256']),
+             'S18_R3_ACTIVE_WINDOW_PIN')
+        need(selected['stage'] == R3_ACCEPTED_NATIVE_STAGE
+             and type(selected['selected_monotonic_ns']) is int
+             and context['active_window']['started_monotonic_ns'] <= selected['selected_monotonic_ns']
+             <= time.monotonic_ns(), 'S18_R3_ACTIVE_WINDOW_SELECTION')
+    return reference
+
+
+def r3_selection_environment(selected, path, digest):
+    reference = selected.get('scheduling_window')
+    if reference is not None:
+        os.environ.update(CEC_SWAPS_S18_SCHEDULING_WINDOW_PATH=reference['path'],
+            CEC_SWAPS_S18_SCHEDULING_WINDOW_SHA256=reference['sha256'])
+    if selected['stage'] == R3_ACCEPTED_NATIVE_STAGE or selected.get('controller_correction'):
+        os.environ.update(CEC_SWAPS_S18_OPERATION_SELECTION=str(path),
+            CEC_SWAPS_S18_OPERATION_SELECTION_SHA256=digest)
+
+
 def r3_current_source(selected, original):
     """An entry correction does not relabel the original compiled source."""
     current = selected['corrected_source']
@@ -507,10 +566,11 @@ def r3_current_source(selected, original):
     files = current['source_files']
     host = r3_host_correction(selected, original)
     provider = r3_provider_correction(selected, original)
+    controller = r3_controller_correction(selected, original)
     need(selected.get('sequence', 22) < 23 or 'scripts/swaps-s06.py' in files,
          'S18_R3_READINESS_SOURCE_REQUIRED')
     need(set(old['source_files']) <= set(files)
-         and set(CONTROLLER_ROLES.values()) | HOST_SOURCE <= set(files)
+         and set(CONTROLLER_ROLES.values()) | host_source_for(selected) <= set(files)
          and current['cargo_locks'] == old['cargo_locks'], 'S18_R3_CONTINUATION_SOURCE_CLOSURE')
     for name, row in files.items():
         file = C / name
@@ -521,11 +581,14 @@ def r3_current_source(selected, original):
         host_delta = {'crates/cec-wallet/src/pndr_owner_runtime.rs'}
         if selected.get('stage') == R3_ACCEPTED_NATIVE_STAGE:
             host_delta.update(('crates/cec-wallet/src/swaps_s18_recovered_resident.rs',
-                               'crates/cec-wallet/src/pndr_owner_services.rs'))
+                               'crates/cec-wallet/src/pndr_owner_services.rs',
+                               'crates/cec-wallet/src/swaps_s18_native.rs',
+                               'crates/cec-wallet/src/runtime_ipc.rs'))
         need(not Path(name).is_absolute() and '..' not in Path(name).parts
              and file.resolve(strict=True) == file and not file.is_symlink()
              and (name in CORRECTABLE_SOURCE or row == prior
                   or name in host_delta and host is not None
+                  or name == 'scripts/cec-lab' and controller is not None
                   or name == 'experiments/pndr-mailbox/src/bin/s17_coordinator/current_local.rs' and provider is not None)
              and sha(file) == row['sha256'] and file.stat().st_size == row['bytes'],
              'S18_R3_CONTROLLER_ONLY_CORRECTION')
@@ -745,11 +808,13 @@ def r3_accepted_native_claim(selected, cut):
 def r3_funded_binding(path, digest, admission=True):
     """Authenticate one stopped, already restored primary without new authority."""
     need(ROOT == roots.R3 and type(admission) is bool, 'S18_R3_FUNDED_SCOPE')
-    context = (authority.validate(ROOT, require_parent=True) if admission else authority.validate_cleanup(ROOT))
     path = Path(path)
     need(path.parent == ROOT / 'live-continuations' and path.resolve(strict=True) == path,
          'S18_R3_FUNDED_SELECTION_PATH')
     selected, _ = authority.read(path, digest, strict=True)
+    context = (authority.validate(ROOT, require_parent=True, scheduling_window=selected.get('scheduling_window'))
+               if admission else authority.validate_cleanup(ROOT, scheduling_window=selected.get('scheduling_window')))
+    r3_scheduling(selected, context)
     need(selected['schema'] == R3_FUNDED_SCHEMA and selected['root'] == str(ROOT)
          and type(selected['sequence']) is int and selected['sequence'] >= 22
          and selected['stage'] in (R3_PRECLAIM_STAGE, *R3_POST_BITCOIN_STAGES)
@@ -806,6 +871,13 @@ def r3_funded_binding(path, digest, admission=True):
              and previous_path.parent == ROOT / 'live-continuations'
              and selected['previous_use_sha256'] == cut['previous_use_sha256']
              and selected['previous_selection'] == previous_selection, 'S18_R3_IMMEDIATE_PREVIOUS_USE')
+        previous_window = prior.get('scheduling_window')
+        if selected.get('scheduling_window') != previous_window:
+            original_window = dict(path=context['window_path'], sha256=context['window_sha256'])
+            need(context['active_window']['sequence'] > 1
+                 and context['active_window']['first_combined_invocation'] == sequence
+                 and context['active_window']['previous_window'] == (previous_window or original_window),
+                 'S18_R3_ACTIVE_WINDOW_SUCCESSOR')
         prior_selected, _ = authority.read(previous_path, previous_selection['sha256'], strict=True)
         need(prior_selected['schema'] == R3_FUNDED_SCHEMA and prior_selected['sequence'] == previous
              and prior_selected['root'] == str(ROOT)
@@ -914,15 +986,22 @@ def r3_funded_binding(path, digest, admission=True):
              and used['root'] == str(ROOT) and used['authorization_sha256'] == authority.AUTHORITY_SHA256
              and used['selection'] == dict(path=str(path), sha256=digest)
              and used['parent_sha256'] == context['parent_sha256']
-             and used['window_sha256'] == context['window_sha256'], 'S18_R3_CONSUMED_SELECTION')
+             and used['window_sha256'] == context['window_sha256']
+             and used.get('scheduling_window') == selected.get('scheduling_window'), 'S18_R3_CONSUMED_SELECTION')
     r3_current_source(selected, context['prelaunch'])
     return selected
 
 
 def select_r3_funded(args):
     need(ROOT == roots.R3 and args.root == ROOT, 'S18_R3_FUNDED_SCOPE')
-    context = authority.validate(ROOT, require_parent=True)
+    context = authority.validate_cleanup(ROOT)
     sequence = r3_next_sequence()
+    if getattr(args, 'reset_deadline', False):
+        context = authority.create_reset(ROOT, sequence)
+    else:
+        prior_use, _ = authority.read(ROOT / f'live-uses/use-{sequence-1:04}.json', strict=True)
+        context = authority.validate(ROOT, require_parent=True, scheduling_window=prior_use.get('scheduling_window'))
+
     cut_path = ROOT / 'live-continuations' / f'stopped-cut-{sequence-1:04}.json'
     cut, _ = authority.read(cut_path, args.stopped_cut_sha256, strict=True)
     report = 'retained-services.json' if sequence == 22 else f'retained-services-{sequence-1}.json'
@@ -940,6 +1019,17 @@ def select_r3_funded(args):
         selected_monotonic_ns=time.monotonic_ns(),
         **{key: cut[key] for key in ('native_fund_transaction', 'bitcoin_fund_transaction', 'trade_id_hex',
                                     'native_fund_result', 'native_import_result')})
+    if context.get('active_window', {}).get('sequence', 1) > 1:
+        selected['scheduling_window'] = dict(path=context['active_window_path'], sha256=context['active_window_sha256'])
+    controller_build = getattr(args, 'controller_build', None)
+    if controller_build:
+        artifacts = module('s18_controller_selection', C / 'scripts/cec_artifacts.py')
+        _, build = base.validated_build_selection(artifacts.Store(create=False), controller_build)
+        need(set(build['roles']) == {'controller'}, 'S18_R3_CORRECTION_CONTROLLER_ROLE_ONLY')
+        selected['controller_correction'] = dict(build_id=controller_build, sha256=build['roles']['controller']['sha256'])
+    elif selected.get('scheduling_window'):
+        prior, _ = authority.read(cut['previous_selection']['path'], cut['previous_selection']['sha256'], strict=True)
+        selected['controller_correction'] = prior.get('controller_correction')
     if sequence > 22:
         selected.update(previous_use_sha256=cut['previous_use_sha256'], previous_selection=cut['previous_selection'])
     if selected['stage'] in R3_POST_BITCOIN_STAGES:
@@ -1230,7 +1320,7 @@ def continuation_artifact(selected):
              and host['provenance']['parent_sha256'] == selected['parent_sha256']
              and host['provenance']['cargo_locks'] == read(ROOT / 'controller-parent.json')['source']['cargo_locks'],
              'S18_BOUND_COMPATIBLE_FIXTURE_HOST')
-        for name in HOST_SOURCE:
+        for name in host_source_for():
             need(host['provenance']['source_files'][name]['sha256']
                  == selected['corrected_source']['source_files'][name]['sha256'],
                  'S18_FIXTURE_HOST_COMPILATION_SOURCE')
@@ -1630,6 +1720,7 @@ class Journey(native.Journey):
         if ROOT == roots.R3:
             if continuation is not None:
                 selected = r3_funded_binding(continuation, continuation_sha256)
+                r3_selection_environment(selected, continuation, continuation_sha256)
                 prelaunch, prelaunch_sha256 = (selected['prelaunch_selection'][key] for key in ('path', 'sha256'))
                 prelaunch = Path(prelaunch)
                 self.prelaunch_selection = authority.validate_prelaunch(ROOT, prelaunch, prelaunch_sha256)
@@ -1650,9 +1741,14 @@ class Journey(native.Journey):
         offline = read(ROOT / 'offline-validation.json')
         need(offline['status'] == 'PASS' and offline['actual_epoch_blocks'] == 5
              and offline['block_interval_ms'] == 12000, 'S18_OFFLINE_PROFILE_REQUIRED')
+        # The current controller overlay is independent of the immutable original prelaunch.
+        controller_build = self.prelaunch_selection['controller_build'] if self.prelaunch_selection is not None else None
+        if ROOT == roots.R3 and self.continuation_selection is not None:
+            r3_selection_environment(self.continuation_selection, continuation, continuation_sha256)
+            controller_build = (r3_controller_correction(self.continuation_selection, self.prelaunch_selection)
+                                or controller_build)
         # Skip the historical S04 constructor and its old correction selectors.
-        base.Journey.__init__(self, **(dict(controller_build=self.prelaunch_selection['controller_build'])
-                                      if self.prelaunch_selection is not None else {}))
+        base.Journey.__init__(self, **(dict(controller_build=controller_build) if controller_build else {}))
         artifacts = module('s18_selected_artifacts', C / 'scripts/cec_artifacts.py')
         self.store = artifacts.Store(create=False)
         _, runtime = base.validated_build_selection(self.store, self.runtime['runtime_build'])
@@ -1731,15 +1827,19 @@ class Journey(native.Journey):
                 # The original use21 remains the SDK's admission anchor. This
                 # exclusive record counts a resumed invocation, not a new run.
                 sequence = selected['sequence']
+                context = authority.validate(ROOT, require_parent=True, scheduling_window=selected.get('scheduling_window'))
+                r3_scheduling(selected, context)
+                r3_selection_environment(selected, self.continuation_path, self.continuation_sha256)
+                extra = dict(scheduling_window=selected['scheduling_window']) if selected.get('scheduling_window') else {}
                 save(ROOT / 'live-uses' / f'use-{sequence:04}.json', dict(
                     schema='cec-swaps-s18-r3-funded-use-v1', ordinal=sequence, root=str(ROOT),
                     authorization_sha256=authority.AUTHORITY_SHA256,
                     parent_sha256=selected['parent_sha256'], window_sha256=selected['window_sha256'],
                     selection=dict(path=str(self.continuation_path), sha256=self.continuation_sha256),
-                    admitted_monotonic_ns=time.monotonic_ns()))
-                self.operational_window = parent
-                self.total_deadline_ns = parent['deadline_monotonic_ns']
-                self.work_deadline_ns = parent['work_deadline_monotonic_ns']
+                    admitted_monotonic_ns=time.monotonic_ns(), **extra))
+                self.operational_window = context.get('active_window', parent)
+                self.total_deadline_ns = self.operational_window['deadline_monotonic_ns']
+                self.work_deadline_ns = self.operational_window['work_deadline_monotonic_ns']
                 self.capture.deadline_ns = self.recovery_deadline_ns = self.work_deadline_ns
                 retained = selected['service_retention']
                 os.environ.update(CEC_SWAPS_S18_RETENTION_SEQUENCE=str(sequence),
@@ -3399,7 +3499,10 @@ class Journey(native.Journey):
             original_parent_deadline_ns=read(ROOT / 'controller-parent.json')['deadline_monotonic_ns'],
             cleanup_finished_monotonic_ns=time.monotonic_ns(),
             cleanup_overrun_seconds=max(0, (time.monotonic_ns() - self.total_deadline_ns) / 1e9))
-        if os.environ.get('CEC_SWAPS_S18_WINDOW_SHA256'):
+        if ROOT == roots.R3 and os.environ.get('CEC_SWAPS_S18_SCHEDULING_WINDOW_SHA256'):
+            cleanup.update(operational_window_sha256=os.environ['CEC_SWAPS_S18_SCHEDULING_WINDOW_SHA256'],
+                operational_deadline_monotonic_ns=self.total_deadline_ns)
+        elif os.environ.get('CEC_SWAPS_S18_WINDOW_SHA256'):
             cleanup.update(operational_window_sha256=os.environ['CEC_SWAPS_S18_WINDOW_SHA256'],
                 operational_deadline_monotonic_ns=self.total_deadline_ns)
         if self.service_state_active:
@@ -3450,6 +3553,8 @@ def main():
     command.add_argument('--stopped-cut-sha256', required=True)
     command.add_argument('--wallet-test-build')
     command.add_argument('--provider-build')
+    command.add_argument('--controller-build')
+    command.add_argument('--reset-deadline', action='store_true')
     args = parser.parse_args()
     os.umask(0o077)
     if args.action == 'default-plan':

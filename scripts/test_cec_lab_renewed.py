@@ -592,6 +592,7 @@ class StandingR3ControllerBindingTests(unittest.TestCase):
         self.base = Path(temporary.name)
         self.configure(s18=True)
         self.helper = mock.Mock()
+        self.helper.SCHEDULING_ENV = ('CEC_SWAPS_S18_SCHEDULING_WINDOW_PATH', 'CEC_SWAPS_S18_SCHEDULING_WINDOW_SHA256')
         self.helper.validate_prelaunch.return_value = {'controller_build': self.build_id}
         self.scope['swaps_s18_authority'] = mock.Mock(return_value=self.helper)
         environment = mock.patch.dict(os.environ, {
@@ -600,6 +601,29 @@ class StandingR3ControllerBindingTests(unittest.TestCase):
         })
         environment.start()
         self.addCleanup(environment.stop)
+        for name in self.helper.SCHEDULING_ENV:os.environ.pop(name,None)
+
+    def test_r3_reset_controller_requires_exact_correction_provenance_and_current_bytes(self):
+        reference=dict(path=str(self.run_path.parent/'operational-windows/window-0002.json'),sha256='ef'*32)
+        context=dict(prelaunch=dict(controller_build='10'*32),parent_sha256='20'*32,window_sha256='30'*32,
+            active_window_path=reference['path'],active_window_sha256=reference['sha256'])
+        self.helper.validate_controller.return_value=context
+        self.build['provenance'].update(original_controller_build=context['prelaunch']['controller_build'],
+            original_parent_sha256=context['parent_sha256'],original_window_sha256=context['window_sha256'],
+            scheduling_window=reference)
+        self.bind()
+        with mock.patch.dict(os.environ,dict(zip(self.helper.SCHEDULING_ENV,(reference['path'],reference['sha256'])))):
+            self.assertEqual(self.run._check_nam_supply_controller(),
+                (self.build_id,self.build['roles']['controller']['sha256']))
+            self.helper.validate_prelaunch.assert_not_called()
+            self.helper.validate_controller.assert_called_once_with(self.run_path.parent,self.build_id,
+                self.build['roles']['controller']['sha256'])
+            self.build['provenance']['original_window_sha256']='ff'*32;self.bind()
+            with self.assertRaisesRegex(self.subject.LabError,'CORRECTION_PROVENANCE'):
+                self.run._check_nam_supply_controller()
+            self.helper.validate_controller.side_effect=RuntimeError('crossed scheduling selection')
+            with self.assertRaisesRegex(self.subject.LabError,'PRELAUNCH_AUTHORITY'):
+                self.run._check_nam_supply_controller()
 
     def test_r3_overlay_binds_original_native_context_and_selected_controller(self):
         self.assertEqual(self.run._check_nam_supply_controller(),
@@ -1971,7 +1995,7 @@ class SwapsS18LauncherSelectionTests(SwapsS06LauncherSelectionTests):
             subject.lock.assert_not_called()
             helper.validate_start.assert_called_once_with(subject.path.parent,
                 manifest_sha256='11'*32, engine_genesis_sha256='22'*32,
-                permit_sha256='33'*32, controller_build_id='ab'*32)
+                permit_sha256='33'*32, controller_build_id='ab'*32, controller_sha256='cd'*32)
             helper.validate_start.side_effect = None
             with self.assertRaisesRegex(RuntimeError, '^NORMAL_START_LOCK_REACHED$'):
                 subject.start()

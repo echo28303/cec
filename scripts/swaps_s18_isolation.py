@@ -247,8 +247,25 @@ def standing_authority_metadata(root):
              'S18_VIEW_STANDING_METADATA_PIN')
     # Only exact public DATA joins used by the independent native reader.
     # The remaining prepared native files, parent and runtime are already RO.
-    return (str(grant), str(window_path.relative_to(root)), str(use_path.relative_to(root)),
-            str(selected_path.relative_to(root)), *prepared)
+    metadata = [str(grant), str(window_path.relative_to(root)), str(use_path.relative_to(root)),
+                str(selected_path.relative_to(root)), *prepared]
+    # The independent SDK reads the same selected chain; expose its exact
+    # public records, never the directory or any original private-owner path.
+    chain = context['active_window_chain']
+    need(type(chain) is list and len(chain) == context['active_window']['sequence']
+         and chain[0] == dict(path=str(window_path), sha256=context['window_sha256'])
+         and chain[-1] == dict(path=context['active_window_path'], sha256=context['active_window_sha256']),
+         'S18_VIEW_ACTIVE_WINDOW_CHAIN')
+    for number, reference in enumerate(chain, 1):
+        path = root / f'operational-windows/window-{number:04}.json'
+        need(type(reference) is dict and set(reference) == {'path', 'sha256'}
+             and reference['path'] == str(path) and type(reference['sha256']) is str
+             and re.fullmatch(r'[0-9a-f]{64}', reference['sha256']) is not None,
+             'S18_VIEW_ACTIVE_WINDOW_REFERENCE')
+        name = str(path.relative_to(root))
+        if name not in metadata:
+            metadata.append(name)
+    return tuple(metadata)
 
 
 def _check_completed_activation(path, expected):
@@ -313,6 +330,13 @@ def accepted_operation_metadata(root, selected):
          and used['parent_sha256'] == selected['parent_sha256'] and used['window_sha256'] == selected['window_sha256']
          and used['authorization_sha256'] == selected['authorization_sha256'] == STANDING_AUTHORITY_SHA256,
          'S18_VIEW_ACCEPTED_OPERATION_USE')
+    reference = selected.get('scheduling_window')
+    need(used.get('scheduling_window') == reference, 'S18_VIEW_OPERATION_SCHEDULING_USE')
+    if reference is not None:
+        values = [os.environ.get(name) for name in
+                  ('CEC_SWAPS_S18_SCHEDULING_WINDOW_PATH', 'CEC_SWAPS_S18_SCHEDULING_WINDOW_SHA256')]
+        need(type(reference) is dict and set(reference) == {'path', 'sha256'}
+             and reference == dict(path=values[0], sha256=values[1]), 'S18_VIEW_OPERATION_SCHEDULING_SELECTION')
     plan = root / 'provider-plan'
     info = checked(plan, 'file')
     need(0 < info.st_size <= 16384

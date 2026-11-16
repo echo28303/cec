@@ -1389,3 +1389,28 @@ continuation. An acknowledgment alone establishes no policy change or settlement
 The SDK, controller and final collector share this distinction. This removes an
 incorrect synchronous-response assumption while preserving query-before-Resume,
 fresh approval, original-command identity and native settlement checks.
+
+Use29 retained the actual Resume reply: UNKNOWN/QUERY_COMMAND, followed by an
+Observed Status with `paused=false`. The owning IPC server's 800-ms actor reply
+wait can expire after Resume persists policy but before its response returns.
+This is unresolved control delivery, not proof that the acknowledgment passed.
+The original query succeeded and no ContinueOriginal was sent. Preserve both
+raw responses and fix normal bounded response delivery before another attempt.
+
+Resume now has a separate five-second actor / twelve-second client reply
+allowance. Other command waits, one-use approvals, action deadlines and UNKNOWN
+handling are unchanged. A real managed Unix IPC test delays the actual reply
+2.2 seconds, verifies that acknowledgment and a separate unpaused Status, and
+refuses missing or reused approval. No financial command is dispatched by it.
+
+An explicit `select-r3-funded-continuation --reset-deadline` appends a scheduling
+window under standing authority. It preserves original parent/window1/use21 and
+binds the new window separately in the current selection and consumed use.
+Retries reuse that immutable window; another reset requires the next invocation.
+The same checked reset decoder serves normal provider selection and the native
+SDK. Current admission cannot be future-dated. Start respects active work bounds;
+Stop and encrypted retention remain available for cleanup after expiry. Signed
+Terms, monetary operations, fees, signing history and service capacity are never
+renewed by scheduling. The corrected controller-only artifact binds its actual
+source, original native context and active window without replacing the enrolled
+native driver or original prelaunch selection.

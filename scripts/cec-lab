@@ -143,7 +143,7 @@ MAX_GUARD_JOURNAL = 64 * 1024 * 1024
 NAM_SUPPLY_SOURCE_ROOT = Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source")
 NAM_SUPPLY_ARTIFACT_STORE = Path("/media/echo/WD4TB1/privacy_coin/cec/.local/artifact-store")
 SWAPS_S18_STANDING_AUTHORITY_SHA256 = "6e7df53d7747be8727140c2744d63e66145d8c4bfc2fd63c10ae45ad12089b82"
-SWAPS_S18_AUTHORITY_HELPER_SHA256 = "83594f1dd29b4e6dccc25f83e5d8735e06c476cb0dc109d1a5f56158dd401233"
+SWAPS_S18_AUTHORITY_HELPER_SHA256 = "17460855d82c3bfb9a4624fa905c317fb2cc44b6a90998ae461037500fe1319f"
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -2109,15 +2109,26 @@ class Run:
         if s18:
             helper = swaps_s18_authority()
             try:
-                selected = helper.validate_prelaunch(
-                    self.path.parent,
-                    Path(os.environ["CEC_SWAPS_S18_PRELAUNCH_SELECTION"]),
-                    os.environ["CEC_SWAPS_S18_PRELAUNCH_SELECTION_SHA256"],
-                )
+                correction = any(name in os.environ for name in helper.SCHEDULING_ENV)
+                if correction:
+                    context = helper.validate_controller(self.path.parent, build_id, row["sha256"])
+                else:
+                    selected = helper.validate_prelaunch(
+                        self.path.parent,
+                        Path(os.environ["CEC_SWAPS_S18_PRELAUNCH_SELECTION"]),
+                        os.environ["CEC_SWAPS_S18_PRELAUNCH_SELECTION_SHA256"],
+                    )
             except (RuntimeError, ValueError, OSError, KeyError):
                 raise LabError("SWAPS_S18_CONTROLLER_PRELAUNCH_AUTHORITY") from None
-            require(selected["controller_build"] == build_id,
-                    "SWAPS_S18_CONTROLLER_PRELAUNCH_BUILD")
+            if correction:
+                expected = dict(original_controller_build=context["prelaunch"]["controller_build"],
+                    original_parent_sha256=context["parent_sha256"], original_window_sha256=context["window_sha256"],
+                    scheduling_window=dict(path=context["active_window_path"], sha256=context["active_window_sha256"]))
+                require(all(build["provenance"].get(key) == value for key, value in expected.items()),
+                        "SWAPS_S18_CONTROLLER_CORRECTION_PROVENANCE")
+            else:
+                require(selected["controller_build"] == build_id,
+                        "SWAPS_S18_CONTROLLER_PRELAUNCH_BUILD")
         return build_id, row["sha256"]
 
     def _check_swaps_s18_start(self):
@@ -2126,7 +2137,7 @@ class Run:
         require(getattr(self, "_swaps_s18", False) is True
                 and getattr(self, "_nam_supply_controller", None) is not None,
                 "SWAPS_S18_R3_REVIEWED_CONTROLLER_REQUIRED")
-        build_id, _ = self._check_nam_supply_controller()
+        build_id, controller_sha256 = self._check_nam_supply_controller()
         try:
             swaps_s18_authority().validate_start(
                 self.path.parent,
@@ -2134,6 +2145,7 @@ class Run:
                 engine_genesis_sha256=self.manifest["engine_genesis_sha256"],
                 permit_sha256=self.manifest["immutable_files_sha256"]["pndr-local-authorization.json"],
                 controller_build_id=build_id,
+                controller_sha256=controller_sha256,
             )
         except (RuntimeError, ValueError, OSError, KeyError):
             raise LabError("SWAPS_S18_R3_START_AUTHORITY") from None

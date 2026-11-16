@@ -87,7 +87,7 @@ def observed_and_denied_fixture(root):
     return value, refusal, stopped
 
 
-def accepted_native_fixture(root, already_settled=False, resume_status='observed'):
+def accepted_native_fixture(root, already_settled=False, resume_status='observed', unpaused_poll=None):
     value = dict(selected(root), sequence=27, stage='accepted-native-claim-uncertain-before-payout')
     command = digest(b'CEC-SWAPS-S18-P2\0native-claim')[:32]
     request_sha, transaction = 'a' * 64, 'b' * 64
@@ -143,7 +143,8 @@ def accepted_native_fixture(root, already_settled=False, resume_status='observed
         original_command_id=command, original_request_sha256=request_sha, prior_cleanup=prior,
         actual_current_ready=ready_ref, actual_paused_status=control(37, 'paused-status', 'status', response(paused=True)),
         actual_same_original_query=first_query, actual_normal_resume=control(39, 'resume', 'resume', response(resume_status)),
-        actual_unpaused_status=control(40, 'unpaused-status', 'status', response(paused=False)),
+        actual_unpaused_status=control(40 if unpaused_poll is None else 39 + unpaused_poll,
+            'unpaused-status' if unpaused_poll is None else f'unpaused-status-{unpaused_poll}', 'status', response(paused=False)),
         actual_settled_query=first_query if already_settled else control(42, 'query-1', 'query',
             response(same=True, transaction_id=transaction), same=True),
         node_checkpointed=dict(transaction_id_hex=transaction, observation=dict(status='CHECKPOINTED',
@@ -319,6 +320,72 @@ class FinalContinuationBoundaries(unittest.TestCase):
                     else:
                         self.assertEqual(final._accepted_native_claim_association(journey, final.Inputs(), transaction)[
                             'transaction_id_hex'], transaction)
+
+    def test_unpaused_status_poll_has_actual_label_and_sequence(self):
+        with tempfile.TemporaryDirectory(prefix='s18-native-status-poll-') as temporary:
+            root = Path(temporary)
+            journey, transaction, audit = accepted_native_fixture(root, resume_status='accepted', unpaused_poll=2)
+            with patch.multiple(final, ROOT=root, R3=root):
+                final._accepted_native_claim_association(journey, final.Inputs(), transaction)
+                ref = audit['actual_unpaused_status']
+                row = json.loads((root / ref['path']).read_bytes())
+                for suffix in ('01', '0', '3'):
+                    row['label'] = f'primary-27-accepted-native-unpaused-status-{suffix}'
+                    request_path = root / f"resident-1/inbox/{row['sequence']:06}.json"
+                    request = json.loads(request_path.read_bytes())
+                    request['label'] = row['label']
+                    row['request_sha256'] = write(request_path, request)
+                    ref['sha256'] = write(root / ref['path'], row)
+                    write(root / 'native-claim-reconciliation-0027.json', audit)
+                    with self.assertRaisesRegex(RuntimeError, 'ACCEPTED_NATIVE_UNPAUSED_STATUS_LABEL|ACCEPTED_NATIVE_QUERY_BEFORE_NORMAL_RESUME'):
+                        final._accepted_native_claim_association(journey, final.Inputs(), transaction)
+
+    def test_r3_selected_scheduling_window_pins_use_and_active_cleanup_without_rewriting_original(self):
+        with tempfile.TemporaryDirectory(prefix='s18-final-scheduling-') as temporary:
+            root = Path(temporary)
+            original = dict(path=str(root / 'operational-windows/window-0001.json'),
+                sha256=write(root / 'operational-windows/window-0001.json', dict(deadline_monotonic_ns=100)))
+            active = dict(started_monotonic_ns=200, deadline_monotonic_ns=300)
+            ref = dict(path=str(root / 'operational-windows/window-0002.json'),
+                sha256=write(root / 'operational-windows/window-0002.json', active))
+            value = dict(selected(root), sequence=30, scheduling_window=ref)
+            journey = Journey(continuation_selection=value, continuation_path=root / 'live-continuations/selected.json',
+                continuation_sha256='a' * 64)
+            context = dict(window_path=original['path'], window_sha256=original['sha256'], parent_sha256='b' * 64,
+                parent=dict(deadline_monotonic_ns=100), active_window=active, active_window_path=ref['path'],
+                active_window_sha256=ref['sha256'], active_window_chain=[original, ref])
+            use = dict(schema='cec-swaps-s18-r3-funded-use-v1', root=str(root), ordinal=30, scheduling_window=ref,
+                selection=dict(path=str(journey.continuation_path), sha256=journey.continuation_sha256),
+                parent_sha256=context['parent_sha256'], window_sha256=original['sha256'])
+            use_path = root / 'live-uses/use-0030.json'
+            write(use_path, use)
+            cleanup = dict(operational_window_sha256=ref['sha256'], operational_deadline_monotonic_ns=300,
+                original_parent_deadline_ns=100, cleanup_finished_monotonic_ns=299)
+            authority = SimpleNamespace(validate_cleanup=lambda selected_root, scheduling_window: context)
+            original_bytes = Path(original['path']).read_bytes()
+            with patch.multiple(final, ROOT=root, R3=root), patch.object(sys.modules[__name__], 'authority', authority, create=True):
+                self.assertIsNone(final._r3_scheduling_inputs(Journey(continuation_selection=selected(root)), final.Inputs()))
+                for invalid in (None, {**ref, 'path': str(root.parent / 'r2/operational-windows/window-0002.json')}):
+                    with self.subTest(invalid=invalid), self.assertRaisesRegex(RuntimeError, 'R3_SCHEDULING_SELECTION|R3_SCHEDULING_PATH'):
+                        final._r3_scheduling_inputs(Journey(continuation_selection={**value, 'scheduling_window': invalid}),
+                            final.Inputs())
+                inputs = final.Inputs()
+                association = final._r3_scheduling_inputs(journey, inputs, cleanup)
+                self.assertEqual(association['window'], ref)
+                self.assertEqual(association['original_window'], original)
+                self.assertEqual(len(inputs.files), 3)
+                for changed in (dict(original_parent_deadline_ns=300), dict(operational_deadline_monotonic_ns=100),
+                        dict(cleanup_finished_monotonic_ns=301), dict(operational_window_sha256=original['sha256'])):
+                    with self.subTest(changed=changed), self.assertRaisesRegex(RuntimeError, 'ACTUAL_R3_SCHEDULING_WINDOW_CLEANUP'):
+                        final._r3_scheduling_inputs(journey, final.Inputs(), {**cleanup, **changed})
+                write(use_path, {**use, 'scheduling_window': original})
+                with self.assertRaisesRegex(RuntimeError, 'R3_SCHEDULING_CONSUMED_USE'):
+                    final._r3_scheduling_inputs(journey, final.Inputs(), cleanup)
+                write(use_path, use)
+                write(Path(ref['path']), {**active, 'changed': True})
+                with self.assertRaisesRegex(RuntimeError, 'R3_SCHEDULING_WINDOW_PIN'):
+                    final._r3_scheduling_inputs(journey, final.Inputs(), cleanup)
+                self.assertEqual(Path(original['path']).read_bytes(), original_bytes)
 
     def test_current_view_joins_original_imports_and_activation_without_new_record(self):
         with tempfile.TemporaryDirectory(prefix='s18-final-old-activation-') as temporary:

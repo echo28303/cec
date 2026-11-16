@@ -50,6 +50,8 @@ class StandingAuthority(unittest.TestCase):
         env=patch.dict(os.environ,{'CEC_SWAPS_S18_PRELAUNCH_SELECTION':str(self.selection_path),
             'CEC_SWAPS_S18_PRELAUNCH_SELECTION_SHA256':self.sha(self.selection_path)})
         env.start();self.addCleanup(env.stop)
+        clean=patch.dict(os.environ);clean.start();self.addCleanup(clean.stop)
+        for name in authority.SCHEDULING_ENV:os.environ.pop(name,None)
 
     @staticmethod
     def put(path,value):
@@ -134,6 +136,115 @@ class StandingAuthority(unittest.TestCase):
         self.assertEqual({p:p.read_bytes() for p in paths},original)
         use=paths[-1];row=json.loads(use.read_bytes());row['window_sha256']='00'*32;self.put(use,row)
         with self.assertRaisesRegex(RuntimeError,'ADMITTED_PARENT'):authority.validate_cleanup(self.root)
+
+    @staticmethod
+    def active_ref(context):
+        return dict(path=context['active_window_path'],sha256=context['active_window_sha256'])
+
+    def consume(self,ordinal,context):
+        self.put(self.root/f'live-uses/use-{ordinal:04}.json',dict(
+            schema='cec-swaps-s18-r3-funded-use-v1',root=str(self.root),ordinal=ordinal,
+            authorization_sha256=authority.AUTHORITY_SHA256,parent_sha256=context['parent_sha256'],
+            window_sha256=context['window_sha256'],scheduling_window=self.active_ref(context),
+            admitted_monotonic_ns=self.now))
+
+    def test_reset_reuses_original_admission_and_same_window_on_retry_after_expiry(self):
+        self.admit_parent()
+        original={p:p.read_bytes() for p in self.root.rglob('*.json')}
+        self.now+=29000*10**9
+        with self.assertRaisesRegex(RuntimeError,'ADMITTED_PARENT'):authority.validate(self.root,True)
+        reset=authority.create_reset(self.root,22);reference=self.active_ref(reset)
+        self.assertEqual(reset['window']['sequence'],1)
+        self.assertEqual(reset['active_window']['sequence'],2)
+        self.assertEqual(reset['active_window']['original_parent_sha256'],reset['parent_sha256'])
+        self.assertEqual(reset['active_window']['previous_window'],reset['active_window_chain'][0])
+        self.assertEqual({p:p.read_bytes() for p in original},original)
+        self.assertEqual(authority.validate(self.root,True,scheduling_window=reference)['active_window'],reset['active_window'])
+        frozen=Path(reference['path']).read_bytes();self.now+=100*10**9
+        self.assertEqual(self.active_ref(authority.create_reset(self.root,22)),reference)
+        self.assertEqual(Path(reference['path']).read_bytes(),frozen)
+        with patch.dict(os.environ,dict(zip(authority.SCHEDULING_ENV,(reference['path'],reference['sha256'])))):
+            self.assertEqual(authority.validate(self.root,True)['active_window'],reset['active_window'])
+            with self.assertRaisesRegex(RuntimeError,'SCHEDULING_SELECTION_MISMATCH'):
+                authority.validate(self.root,True,scheduling_window=reset['active_window_chain'][0])
+        self.now=reset['active_window']['work_deadline_monotonic_ns']
+        with self.assertRaisesRegex(RuntimeError,'ADMITTED_PARENT'):
+            authority.validate(self.root,True,scheduling_window=reference)
+        authority.validate_cleanup(self.root,scheduling_window=reference)
+
+    def test_reset_chain_has_no_old_four_window_limit_but_requires_next_consumed_use(self):
+        self.admit_parent()
+        for ordinal in range(22,28):
+            self.now+=authority.WINDOW_NS
+            context=authority.create_reset(self.root,ordinal)
+            self.assertEqual(context['active_window']['sequence'],ordinal-20)
+            self.assertEqual(len(context['active_window_chain']),ordinal-20)
+            with self.assertRaisesRegex(RuntimeError,'RESET_NEXT_INVOCATION'):
+                authority.create_reset(self.root,ordinal+1)
+            self.consume(ordinal,context)
+        checked=authority.validate(self.root,True,scheduling_window=self.active_ref(context))
+        self.assertEqual(checked['active_window']['sequence'],7)
+        reference=self.active_ref(context)
+        predecessor=Path(context['active_window']['previous_window']['path'])
+        predecessor.write_bytes(predecessor.read_bytes()+b' ')
+        with self.assertRaisesRegex(RuntimeError,'HASH_PIN'):
+            authority.validate(self.root,True,scheduling_window=reference)
+
+    def test_reset_refuses_crossed_context_aliases_gap_and_unpinned_environment(self):
+        self.admit_parent();context=authority.create_reset(self.root,22);reference=self.active_ref(context)
+        path=Path(reference['path']);original=json.loads(path.read_bytes())
+        for field,value in (('original_parent_sha256','f'*64),('original_window_sha256','e'*64),
+                            ('boot_id','foreign'),('sequence',3),('deadline_monotonic_ns',self.now+1)):
+            with self.subTest(field=field):
+                changed=dict(original,**{field:value});self.put(path,changed)
+                with self.assertRaisesRegex(RuntimeError,'RESET_CONTEXT'):
+                    authority.validate(self.root,True,scheduling_window=dict(path=str(path),sha256=self.sha(path)))
+        self.put(path,original)
+        for alias in (str(path).replace('/window-','/./window-'),str(path).replace('/r3/','/r2/')):
+            with self.assertRaisesRegex(RuntimeError,'SCHEDULING_PATH'):
+                authority.validate(self.root,True,scheduling_window=dict(path=alias,sha256=self.sha(path)))
+        with patch.dict(os.environ,{authority.SCHEDULING_ENV[0]:str(path)}):
+            with self.assertRaisesRegex(RuntimeError,'SCHEDULING_ENV_PAIR'):authority.validate(self.root,True)
+        wrong=dict(original,previous_window=dict(path=str(path),sha256=self.sha(path)));self.put(path,wrong)
+        with self.assertRaisesRegex(RuntimeError,'RESET_PREDECESSOR'):
+            authority.validate(self.root,True,scheduling_window=dict(path=str(path),sha256=self.sha(path)))
+
+    def test_corrected_controller_constructor_and_stop_are_read_only_but_start_requires_consumed_active_use(self):
+        self.admit_parent();context=authority.validate(self.root,True)
+        for ordinal in range(22,27):self.consume(ordinal,context)
+        self.now+=authority.WINDOW_NS
+        context=authority.create_reset(self.root,27);reference=self.active_ref(context)
+        selected=dict(schema='cec-swaps-s18-r3-funded-continuation-v1',root=str(self.root),sequence=27,
+            stage='accepted-native-claim-uncertain-before-payout',authorization_sha256=authority.AUTHORITY_SHA256,
+            parent_sha256=context['parent_sha256'],window_sha256=context['window_sha256'],
+            original_use_sha256=context['last_use_sha256'],prelaunch_selection=context['parent']['prelaunch_selection'],
+            scheduling_window=reference,controller_correction=dict(build_id='55'*32,sha256='66'*32),
+            selected_monotonic_ns=self.now)
+        directory=self.root/'live-continuations';directory.mkdir(mode=0o700)
+        temporary=directory/'selection.tmp';self.put(temporary,selected);pin=self.sha(temporary)
+        path=directory/f'selection-0027-{pin[:16]}.json';temporary.rename(path)
+        env=dict(zip(authority.SCHEDULING_ENV,(reference['path'],reference['sha256'])))
+        env.update(CEC_SWAPS_S18_OPERATION_SELECTION=str(path),CEC_SWAPS_S18_OPERATION_SELECTION_SHA256=pin)
+        files=self.grant['prepared']['files_sha256']
+        expected=dict(manifest_sha256=files['native/manifest.json'],engine_genesis_sha256=files['native/engine-genesis.json'],
+            permit_sha256=files['native/pndr-local-authorization.json'],controller_build_id='55'*32,controller_sha256='66'*32)
+        with patch.dict(os.environ,env):
+            checked=authority.validate_controller(self.root,'55'*32,'66'*32)
+            self.assertEqual(checked['controller_selection'],selected)
+            self.assertFalse((self.root/'live-uses/use-0027.json').exists())
+            with self.assertRaises(OSError):authority.validate_start(self.root,**expected)
+            self.consume(27,context)
+            used_path=self.root/'live-uses/use-0027.json';used=json.loads(used_path.read_bytes())
+            used['selection']=dict(path=str(path),sha256=pin);self.put(used_path,used)
+            authority.validate_start(self.root,**expected)
+            with self.assertRaisesRegex(RuntimeError,'CONTROLLER_CORRECTION_CONTEXT'):
+                authority.validate_controller(self.root,'55'*32,'77'*32)
+            used['scheduling_window']=context['active_window_chain'][0];self.put(used_path,used)
+            with self.assertRaisesRegex(RuntimeError,'START_CONSUMED_CORRECTION'):
+                authority.validate_start(self.root,**expected)
+            self.now=context['active_window']['deadline_monotonic_ns']+1
+            authority.validate_controller(self.root,'55'*32,'66'*32)
+            with self.assertRaisesRegex(RuntimeError,'ADMITTED_PARENT'):authority.validate_start(self.root,**expected)
 
 
 if __name__=='__main__':unittest.main()
