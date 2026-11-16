@@ -841,6 +841,311 @@ impl Driver {
         );
         driver
     }
+    /// Resume a complete A1 prefix under a separately approved finite window.
+    /// No incomplete native signing duty, new identity or financial replay is admitted.
+    pub fn with_a1_exact_prefix_continuation(
+        binary: &Path,
+        root: &Path,
+        permit_path: &Path,
+        independent_permit_sha: [u8; 32],
+        executed_source: [u8; 20],
+        remaining_work: Duration,
+        writers: &[std::sync::Arc<cec_store::DurableWriter>],
+    ) -> Self {
+        use cec_core::pndr_dpos_b10_a1_binding as a1;
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let read = |path: &Path, maximum: u64| {
+            let f = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(path)
+                .unwrap();
+            let m = f.metadata().unwrap();
+            assert!(
+                m.is_file()
+                    && m.mode() & 0o777 == 0o600
+                    && m.nlink() == 1
+                    && m.len() > 0
+                    && m.len() <= maximum
+            );
+            assert_eq!(m.uid(), unsafe { libc::geteuid() });
+            let mut bytes = Vec::new();
+            f.take(maximum + 1).read_to_end(&mut bytes).unwrap();
+            assert!(bytes.len() as u64 <= maximum);
+            bytes
+        };
+        let digest = |bytes: &[u8]| hex::encode(Sha256::digest(bytes));
+        let id = |v: &Value| -> [u8; 32] {
+            hex::decode(v.as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap()
+        };
+        let now = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        };
+        assert_eq!(root, Path::new(a1::RUN_ROOT).join("public"));
+        assert_eq!(root.canonicalize().unwrap(), root);
+        let parent = root.parent().unwrap();
+        assert_eq!(
+            permit_path,
+            parent.join("continuation-exact-prefix-01.json")
+        );
+        assert!(independent_permit_sha != [0; 32] && executed_source != [0; 20]);
+        assert_eq!(
+            std::env::var("CEC_B10_A1_EXACT_PERMIT_SHA256").unwrap(),
+            hex::encode(independent_permit_sha)
+        );
+        assert_eq!(
+            std::env::var("CEC_B10_A1_CONTINUATION_SOURCE_COMMIT").unwrap(),
+            hex::encode(executed_source)
+        );
+        let raw = read(permit_path, 8192);
+        assert_eq!(digest(&raw), hex::encode(independent_permit_sha));
+        let p: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(serde_json::to_vec(&p).unwrap(), raw);
+        let fields = [
+            "schema",
+            "run_root",
+            "source_commit",
+            "engine_genesis_sha256",
+            "authorization_sha256",
+            "original_execution_sha256",
+            "owner_authority_sha256",
+            "tip_block_hash_hex",
+            "state_hash_hex",
+            "local_profile_hex",
+            "height",
+            "known_originals",
+            "not_before_unix",
+            "work_expires_unix",
+            "expires_unix",
+            "max_native_height",
+            "max_fresh_work",
+            "max_originals",
+            "max_admission_markers",
+            "max_handovers",
+        ];
+        assert_eq!(p.as_object().unwrap().len(), fields.len());
+        assert!(fields.iter().all(|k| p.get(*k).is_some()));
+        assert_eq!(p["schema"], "cec-dpos-b10-a1-exact-prefix-continuation-v1");
+        assert_eq!(p["run_root"], a1::RUN_ROOT);
+        assert_eq!(p["local_profile_hex"], hex::encode(a1::profile()));
+        assert_eq!(p["source_commit"], hex::encode(executed_source));
+        for k in [
+            "engine_genesis_sha256",
+            "authorization_sha256",
+            "original_execution_sha256",
+            "owner_authority_sha256",
+            "tip_block_hash_hex",
+            "state_hash_hex",
+        ] {
+            let text = p[k].as_str().unwrap();
+            assert_eq!(text.len(), 64);
+            assert!(
+                id(&p[k]) != [0; 32]
+                    && text
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            );
+        }
+        for (k, v) in [
+            ("max_native_height", 64),
+            ("max_fresh_work", 2),
+            ("max_originals", 12),
+            ("max_admission_markers", 8),
+            ("max_handovers", 8),
+        ] {
+            assert_eq!(p[k].as_u64(), Some(v));
+        }
+        let height = p["height"].as_u64().unwrap();
+        assert!((1..=63).contains(&height));
+        let known = p["known_originals"].as_u64().unwrap();
+        assert!(known <= 12);
+        let begin = p["not_before_unix"].as_u64().unwrap();
+        let work = p["work_expires_unix"].as_u64().unwrap();
+        let expires = p["expires_unix"].as_u64().unwrap();
+        assert!(begin >= 1794790133 && work > begin && work - begin <= 1500);
+        assert_eq!(expires.checked_sub(work), Some(300));
+        assert!(begin <= now() && now() < work);
+        let authority = read(
+            &parent.join("continuation-exact-prefix-authority-01.json"),
+            8192,
+        );
+        assert_eq!(p["owner_authority_sha256"], digest(&authority));
+        let g: Value = serde_json::from_slice(&authority).unwrap();
+        assert_eq!(
+            g["schema"],
+            "cec-dpos-b10-a1-exact-prefix-execution-authority-v1"
+        );
+        assert_eq!(g["new_primary_authorized"], false);
+        for k in [
+            "run_root",
+            "engine_genesis_sha256",
+            "authorization_sha256",
+            "original_execution_sha256",
+            "not_before_unix",
+            "work_expires_unix",
+            "expires_unix",
+            "max_native_height",
+            "max_fresh_work",
+            "max_originals",
+            "max_admission_markers",
+            "max_handovers",
+        ] {
+            assert_eq!(g[k], p[k]);
+        }
+        for (k, name) in [
+            ("authorization_sha256", "authorization.json"),
+            ("original_execution_sha256", "EXECUTION-STARTED.json"),
+        ] {
+            assert_eq!(p[k], digest(&read(&parent.join(name), 8192)));
+        }
+        assert_eq!(
+            p["engine_genesis_sha256"],
+            digest(&fs::read(root.join("engine-genesis.json")).unwrap())
+        );
+        let decisions = parent.join("driver-decisions");
+        for directory in [parent, root, decisions.as_path()] {
+            let m = fs::symlink_metadata(directory).unwrap();
+            assert!(m.is_dir() && !m.file_type().is_symlink() && m.mode() & 0o777 == 0o700);
+            assert_eq!(m.uid(), unsafe { libc::geteuid() });
+            assert_eq!(directory.canonicalize().unwrap(), directory);
+        }
+        let count = fs::read_dir(&decisions).unwrap().count();
+        assert!(
+            count >= 4 && count <= 1024 && count % 2 == 0,
+            "incomplete native duty forbids A1 restoration"
+        );
+        let mut observed = 0u64;
+        let mut tip = Value::Null;
+        for sequence in 0..count / 2 {
+            let request: Value = serde_json::from_slice(&read(
+                &decisions.join(format!("{sequence:04}-request.json")),
+                64 * 1024 * 1024,
+            ))
+            .unwrap();
+            let response: Value = serde_json::from_slice(&read(
+                &decisions.join(format!("{sequence:04}-response.json")),
+                64 * 1024 * 1024,
+            ))
+            .unwrap();
+            assert_eq!(request["op"], response["op"]);
+            match request["op"].as_str().unwrap() {
+                "init" => {
+                    assert_eq!(sequence, 0);
+                    assert_eq!(response["genesis_sha256"], p["engine_genesis_sha256"]);
+                }
+                "block" => {
+                    observed += 1;
+                    assert!(observed <= height);
+                    assert_eq!(request["height"], observed);
+                    assert_eq!(response["height"], observed);
+                    tip = response["block_hash_hex"].clone();
+                }
+                "resume_b10_a1_h10_pre_financial"
+                | "resume_b10_a1_h22_tail"
+                | "resume_b10_a1_exact_prefix" => {
+                    let (purpose, prior) = match request["op"].as_str().unwrap() {
+                        "resume_b10_a1_h10_pre_financial" => {
+                            assert_eq!(sequence, 11);
+                            assert_eq!(observed, 10);
+                            (
+                                "same-b10-a1-retained-01-h10-pre-financial",
+                                read(&parent.join("continuation-h10-01.json"), 8192),
+                            )
+                        }
+                        "resume_b10_a1_h22_tail" => {
+                            assert_eq!(sequence, 24);
+                            assert_eq!(observed, 22);
+                            (
+                                "same-b10-a1-retained-01-h22-tail",
+                                read(&parent.join("continuation-h22-01.json"), 8192),
+                            )
+                        }
+                        _ => ("same-a1-retained-01-complete-prefix", raw.clone()),
+                    };
+                    let prior: Value = serde_json::from_slice(&prior).unwrap();
+                    assert_eq!(request["purpose"], purpose);
+                    assert_eq!(request["source_commit"], prior["source_commit"]);
+                    assert_eq!(
+                        request["permit_sha256"],
+                        digest(&serde_json::to_vec(&prior).unwrap())
+                    );
+                    assert_eq!(request["height"], observed);
+                    assert_eq!(response["height"], observed);
+                    assert_eq!(request["genesis_sha256"], p["engine_genesis_sha256"]);
+                    assert_eq!(response["genesis_sha256"], request["genesis_sha256"]);
+                    assert_eq!(request["tip_block_hash_hex"], tip);
+                    assert_eq!(response["block_hash_hex"], tip);
+                    assert_eq!(response["permit_sha256"], request["permit_sha256"]);
+                    assert_eq!(response["new_signatures"], 0);
+                }
+                _ => panic!("unselected original native duty"),
+            }
+        }
+        assert_eq!(observed, height);
+        assert_eq!(tip, p["tip_block_hash_hex"]);
+        assert_eq!(writers.len(), 4);
+        let first = writers[0].snapshot().unwrap();
+        assert!(first.descriptor().dpos_b10_retained_local());
+        assert_eq!(first.height(), height);
+        assert_eq!(first.state_hash(), id(&p["state_hash_hex"]));
+        let expected = first
+            .descriptor()
+            .members()
+            .iter()
+            .map(|m| m.cec_public_key)
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut actual = std::collections::BTreeSet::new();
+        for writer in writers {
+            assert_eq!(std::sync::Arc::strong_count(writer), 1);
+            assert!(actual.insert(writer.public_key().unwrap()));
+            let state = writer.snapshot().unwrap();
+            assert_eq!(state.height(), height);
+            assert_eq!(state.state_hash(), first.state_hash());
+            assert!(state.context() == first.context());
+            let status = writer.financial_handover_status().unwrap();
+            assert!(
+                status.ready && status.lifetime_known_originals == usize::try_from(known).unwrap()
+            );
+            let cp = writer.checkpoint_record(height).unwrap().unwrap();
+            assert!(cp.committed);
+            assert_eq!(cp.engine_block_hash, id(&p["tip_block_hash_hex"]));
+            assert_eq!(cp.state_hash, first.state_hash());
+        }
+        assert!(actual == expected);
+        assert!(
+            remaining_work > Duration::ZERO
+                && remaining_work.subsec_nanos() == 0
+                && remaining_work.as_secs() <= 1500
+        );
+        let budget = remaining_work
+            .checked_add(Duration::from_secs(300))
+            .unwrap()
+            .as_secs()
+            .min(expires.checked_sub(now()).unwrap());
+        assert!(budget > 0 && now() < work);
+        let mut driver = Self::spawn(binary, root, &format!("{budget}s"));
+        driver.retained = Some((decisions, u64::try_from(count / 2).unwrap()));
+        driver.a1_continuation_deadlines = Some((work, expires));
+        let response=driver.call(json!({"op":"resume_b10_a1_exact_prefix","purpose":"same-a1-retained-01-complete-prefix","height":height,"genesis_sha256":p["engine_genesis_sha256"],"tip_block_hash_hex":p["tip_block_hash_hex"],"permit_sha256":hex::encode(independent_permit_sha),"source_commit":hex::encode(executed_source)}));
+        assert_eq!(response["op"], "resume_b10_a1_exact_prefix");
+        assert_eq!(response["height"], height);
+        assert_eq!(response["new_signatures"], 0);
+        assert_eq!(response["genesis_sha256"], p["engine_genesis_sha256"]);
+        assert_eq!(response["block_hash_hex"], p["tip_block_hash_hex"]);
+        assert_eq!(
+            response["permit_sha256"],
+            hex::encode(independent_permit_sha)
+        );
+        driver
+    }
     /// Reconcile only A1's original init, refused before public output or key
     /// loading. The caller owns the unchanged absolute primary deadline; this
     /// remaining duration grants no new signing duty or execution allowance.
@@ -1942,9 +2247,12 @@ impl Driver {
                 .unwrap()
                 .as_secs();
             let deadline = match request["op"].as_str() {
-                Some("finish" | "resume_b10_a1_h10_pre_financial" | "resume_b10_a1_h22_tail") => {
-                    expires
-                }
+                Some(
+                    "finish"
+                    | "resume_b10_a1_h10_pre_financial"
+                    | "resume_b10_a1_h22_tail"
+                    | "resume_b10_a1_exact_prefix",
+                ) => expires,
                 Some("block") => work,
                 _ => panic!("unselected A1 continuation operation"),
             };

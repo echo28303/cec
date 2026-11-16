@@ -1,6 +1,8 @@
 //! One fresh A1 financial primary. Ignored unless explicitly selected by the owning controller.
 use super::*;
 use cec_core::pndr_dpos_b10_a1_binding as a1;
+#[path = "dpos_b10_a1_materialized_resume.rs"]
+mod materialized_resume;
 #[path = "dpos_b10_a1_resume.rs"]
 mod resume;
 #[path = "dpos_b10_a1_tail_resume.rs"]
@@ -60,7 +62,6 @@ async fn run_commission_tail(
     pool: [u8; 32],
     deadline: Instant,
 ) {
-    use cec_nam::dpos::{Action, Class};
     let (commission, _, _) = execute(
         owner,
         h,
@@ -74,9 +75,34 @@ async fn run_commission_tail(
         0,
     )
     .await;
-    assert_eq!(commission.action, Action::AdoptCommission);
+    run_materialized_commission_tail(h, owner, pool, commission, deadline).await;
+}
+
+async fn run_materialized_commission_tail(
+    h: &mut A1History,
+    owner: &mut CurrentWallet,
+    pool: [u8; 32],
+    commission: cec_nam::dpos::Statement,
+    deadline: Instant,
+) {
+    use cec_nam::dpos::{Action, Class};
+    // Ordinary historical Shares adoption is Adopt + commission_selection.
+    // AdoptCommission is the separate current-height after-reward core action.
+    assert_eq!(commission.action, Action::Adopt);
     assert_eq!(commission.commission_selection.unwrap().through_height, 21);
     assert_eq!(commission.outputs.len(), 1);
+    let checked = owner.view.staking().unwrap().unwrap();
+    let credit = checked
+        .commission_credits(pool)
+        .unwrap()
+        .get(&commission.entitlement)
+        .unwrap();
+    assert_eq!(credit.kind, cec_ledger::staking::CommissionKind::Shares);
+    assert_eq!(credit.identity, commission.entitlement);
+    assert_eq!(credit.selection(), commission.commission_selection.unwrap());
+    assert_eq!(credit.through_height, 21);
+    assert!(!credit.after_reward);
+    assert!(credit.metadata == commission.outputs[0].1);
     let claim = hex::encode(commission.outputs[0].0.bytes());
     let units = commission.outputs[0].1.units.get();
     assert!(units > 0);
@@ -1022,6 +1048,28 @@ impl A1History {
     }
 }
 pub(super) async fn run_primary() {
+    match std::env::var("CEC_B10_A1_CONTINUE_MATERIALIZED").as_deref() {
+        Err(std::env::VarError::NotPresent) => {}
+        Ok("1") => {
+            for name in [
+                "CEC_B10_A1_CONTINUE_H10",
+                "CEC_B10_A1_CONTINUE_H22",
+                "CEC_B10_A1_ZERO_INIT",
+                "CEC_B10_A1_REMAINING_WORK_SECONDS",
+                "CEC_B10_A1_EXECUTION_RESET_SHA256",
+                "CEC_B10_A1_EXECUTION_RESET_SEQUENCE",
+                "CEC_B10_A1_H10_CORRECTION_SHA256",
+                "CEC_B10_A1_H10_CORRECTION_SEQUENCE",
+                "CEC_B10_A1_H22_CORRECTION_SHA256",
+                "CEC_B10_A1_H22_CORRECTION_SEQUENCE",
+            ] {
+                assert!(std::env::var_os(name).is_none());
+            }
+            materialized_resume::run().await;
+            return;
+        }
+        _ => panic!("unsupported materialized A1 continuation selection"),
+    }
     match std::env::var("CEC_B10_A1_CONTINUE_H22").as_deref() {
         Err(std::env::VarError::NotPresent) => {}
         Ok("1") => {

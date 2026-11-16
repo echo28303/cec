@@ -238,7 +238,7 @@ func a1CheckH10Correction(raw []byte, expected, actual string, p a1H10Permit, pe
 	return nil
 }
 func b10A1HistoryInventory(root string, height int64) error {
-	if height != 10 && height != 22 {
+	if height < 1 || height > 64 {
 		return errors.New("A1_H10_HEIGHT")
 	}
 	rows, err := os.ReadDir(root)

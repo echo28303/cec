@@ -1,8 +1,11 @@
 # B10-P7-A1 retained-history segment — resumed implementation
 
-2026-11-15 UTC. **Path A APPROVED; A1 IN_PROGRESS, not PASS.** The single selected
-primary committed signed-offline H1 through H10, then failed before owner setup.
-Its original work window has expired and all owned processes are stopped. The selected
+2026-11-16 UTC. **Path A APPROVED; A1 IN_PROGRESS, not PASS.** The same selected
+original is stopped at signed-offline H24. Its pre-boundary duty completed once
+at H21, and the exact historical Shares claim materialized at H23 with ordinary
+owner confirmation through H24. Request through native payout remains pending.
+Both authorized execution resets are consumed; four of ten additional attempts
+are consumed. All owned actors are stopped. The selected
 end state remains one retained segment through an unpinned dormant commission
 right, its real native payout, interrupted durable selection/same-custody reopen,
 and unchanged completion of this primary's original partial duty. This page does
@@ -345,6 +348,44 @@ and native signatures retain their owning work-deadline checks. Focused review
 found no material issue in this delta. At this preparation checkpoint one of ten
 additional attempts and zero resets are consumed; the first reset and second
 attempt are prepared for selection only after the corrected build is frozen.
+
+## H24 retained result and prepared remaining path — 2026-11-16 UTC
+
+The original target retained its actual partial Reserve, proof, approval, inputs,
+fee, deadline H11 and locks across the real DB-write/Guard-selection interruption.
+Same-custody reopen, the owning low-space refusal and exact target settlement at
+H21 passed. Four writers committed H22. An omitted A1 preparation capability was
+corrected before the first commission plan existed; the target was never repeated.
+
+The ordinary historical Shares operation then proved, committed at H23 and was
+confirmed by the owning wallet through signed H24. The next assertion was wrong:
+historical commission uses `Adopt` plus `commission_selection`; `AdoptCommission`
+is the separate current-height after-reward operation. The committed selection
+is Shares through H21, with exact native-validated identity, owner and metadata.
+The correction checks that full contract and the ordinary phase; it changes no
+economic rule, claim or source. No replacement materialization is needed or allowed.
+
+The prepared H24 loader opens the same protected wallet, confirmed plan,
+candidate and claim. It authenticates the original target opening through the
+encrypted claimant store, where A1 actually retained it. No plaintext opening is
+exported to satisfy an invented native inventory. A reusable A1 complete-prefix
+reader authenticates every native signing duty, prior zero-sign restoration,
+four original Guard/DB histories, current committed state and original context.
+It refuses incomplete native pairs; public replay never supplies private authority.
+
+The remaining path starts only with the unissued Request, then actual E,
+liability/maturity, realization/settlement/Redeem, ordinary native owning intake,
+final independent replay/trust/accounting and exact replay checks. It requires a
+separate fresh bounded execution authority record and independently selected
+permit digest. The original and reset-1/reset-2 clocks, permits, failures and
+already applied money remain immutable. These future authority/permit files have
+not been created and no remaining financial step is claimed PASS.
+
+Reset 1 ran from 2026-11-15 23:45:59 to work stop 2026-11-16 00:10:59 UTC;
+reset 2 ran from 00:23:53 to work stop 00:48:53 UTC, absolute stop 00:53:53 UTC.
+The final actor was already terminal at 00:41:49 UTC with no owned descendants.
+An additional execution window beyond the two approved resets requires explicit
+owner authority; the unused attempt count does not renew a clock.
 
 ## Retention, limits and handback
 
