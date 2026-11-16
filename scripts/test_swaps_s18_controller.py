@@ -755,6 +755,34 @@ class R3PrelaunchBinding(unittest.TestCase):
                 self.assertEqual(journey.prelaunch_selection['wallet_test_build'],'host')
             finally:journey.pool.shutdown(wait=True)
 
+    def test_corrected_inventory_requires_current_compiled_row_and_accepted_original_scope(self):
+        name='crates/cec-wallet/src/dpos_inventory.rs'
+        file=self.source/name;file.parent.mkdir(parents=True);file.write_text('original inventory grammar')
+        self.files[name]=dict(sha256=controller.sha(file),bytes=file.stat().st_size)
+        ready=self.source/'scripts/swaps-s06.py';ready.write_text('maintained readiness')
+        self.files['scripts/swaps-s06.py']=dict(sha256=controller.sha(ready),bytes=ready.stat().st_size)
+        original=json.loads(json.dumps(self.selected));current=json.loads(json.dumps(original['corrected_source']))
+        current.update(source_head='head',source_tree='tree',support_head='support',patch_sha256=hashlib.sha256(b'diff').hexdigest())
+        file.write_text('corrected current frame suffix grammar')
+        current['source_files'][name]=dict(sha256=controller.sha(file),bytes=file.stat().st_size)
+        selected=dict(stage=controller.R3_ACCEPTED_NATIVE_STAGE,sequence=33,parent_sha256='b'*64,
+            prelaunch_selection=dict(path=str(self.root/'prelaunch-selection-0001.json'),sha256='c'*64),
+            host_correction=dict(build_id='inventory-host',sha256='inventory-role'),corrected_source=current)
+        compiled=dict(self.expected,parent_sha256='b'*64,prelaunch_selection_sha256='c'*64,
+            original_wallet_test_build='host',cargo_locks=self.locks,
+            source_files={n:current['source_files'][n] for n in ('host.rs',name)})
+        self.builds['inventory-host']=dict(roles={'wallet_test':dict(sha256='inventory-role',bytes=1)},provenance=compiled)
+        def git(argv,**options):
+            if 'diff' in argv:return b'diff'
+            return 'tree' if argv[-1]=='HEAD^{tree}' else 'support' if options['cwd']==self.source.parent/'swaps-s01-support' else 'head'
+        with patch.object(controller,'HOST_SOURCE',{'host.rs',name}),patch.object(controller.subprocess,'check_output',side_effect=git):
+            controller.r3_current_source(selected,original)
+            compiled['source_files'][name]=original['corrected_source']['source_files'][name]
+            with self.assertRaisesRegex(RuntimeError,'COMPATIBLE_COMPILED_HOST'):controller.r3_current_source(selected,original)
+            compiled['source_files'][name]=current['source_files'][name]
+            selected['stage']=controller.R3_CONFIRMED_CLAIM_STAGE
+            with self.assertRaisesRegex(RuntimeError,'CONTROLLER_ONLY_CORRECTION'):controller.r3_current_source(selected,original)
+
 
 class R3ResetScheduling(unittest.TestCase):
     setUp = R3PrelaunchBinding.setUp

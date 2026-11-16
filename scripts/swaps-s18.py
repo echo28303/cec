@@ -585,7 +585,8 @@ def r3_current_source(selected, original):
                                'crates/cec-wallet/src/swaps_s18_native.rs',
                                'crates/cec-wallet/src/runtime_ipc.rs',
                                'crates/cec-wallet/src/nam_payments_native.rs',
-                               'crates/cec-wallet/src/pndr_owner_backend.rs'))
+                               'crates/cec-wallet/src/pndr_owner_backend.rs',
+                               'crates/cec-wallet/src/dpos_inventory.rs'))
         need(not Path(name).is_absolute() and '..' not in Path(name).parts
              and file.resolve(strict=True) == file and not file.is_symlink()
              and (name in CORRECTABLE_SOURCE or row == prior

@@ -3368,6 +3368,23 @@ fn s18_start_row(key: &[u8]) -> bool {
     ) {
         return true;
     }
+    if let Some(frame) = key.strip_prefix(b"p/nam-send-frames/") {
+        if frame.len() != 34 {
+            return false;
+        }
+        let Ok(command) = <&Id>::try_from(&frame[..32]) else {
+            return false;
+        };
+        return [
+            cec_crypto::pndr_nd1::Purpose::Delivery,
+            cec_crypto::pndr_nd1::Purpose::Recovery,
+        ]
+        .into_iter()
+        .any(|purpose| {
+            pndr_send_store::frame_key(command, usize::from(frame[32]), purpose)
+                .is_ok_and(|expected| expected == key)
+        });
+    }
     for (prefix, suffix) in [
         (b"p/event/".as_slice(), 8),
         (b"p/op-seq/", 8),
@@ -3391,7 +3408,6 @@ fn s18_start_row(key: &[u8]) -> bool {
         (b"p/nam-note-spent/", 32),
         (b"p/nam-send-request/", 32),
         (b"p/nam-send-outbox/", 32),
-        (b"p/nam-send-frames/", 32),
         (b"p/nam-send-evidence/", 32),
         (b"p/nam-send-retired/", 32),
         (b"p/nd1-contact-observation/", 32),
@@ -3469,6 +3485,33 @@ mod s18_start_tests {
         include!("../../cec-store/tests/nam/swaps_fixture.rs");
         pub(super) fn initial(f: &Fixture) -> Ledger {
             bind(f, &synthetic_genesis(f))
+        }
+    }
+
+    #[test]
+    fn s18_start_census_accepts_only_current_bounded_frame_keys() {
+        use cec_crypto::pndr_nd1::Purpose;
+        let command = [11; 32];
+        for output in 0..cec_nam::note::OUTPUTS {
+            for purpose in [Purpose::Delivery, Purpose::Recovery] {
+                let key = pndr_send_store::frame_key(&command, output, purpose).unwrap();
+                assert!(s18_start_row(&key));
+                for remove in [1, 2] {
+                    assert!(!s18_start_row(&key[..key.len() - remove]));
+                }
+                let mut extra = key.clone();
+                extra.push(0);
+                assert!(!s18_start_row(&extra));
+                let mut wrong_output = key.clone();
+                wrong_output[key.len() - 2] = cec_nam::note::OUTPUTS as u8;
+                assert!(!s18_start_row(&wrong_output));
+                let mut wrong_purpose = key.clone();
+                wrong_purpose[key.len() - 1] = u8::MAX;
+                assert!(!s18_start_row(&wrong_purpose));
+                let mut foreign = key.clone();
+                foreign[0] = b'q';
+                assert!(!s18_start_row(&foreign));
+            }
         }
     }
 

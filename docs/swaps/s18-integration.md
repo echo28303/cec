@@ -1439,3 +1439,10 @@ Once a signed candidate is known, later queries and settlement must retain its
 exact transaction. Normal startup also records the exact node status envelope
 before private owner effects, including refusals, in one private observation
 journal. Only normal positive checkpoint/history/accounting checks settle money.
+
+Use32's raw node reply was UNKNOWN. Recovered Start then refused a valid saved
+sender-frame row: the census expected a 32-byte suffix, while the maintained
+writer includes command, output and purpose in 34 bytes. Start already supports
+pending originals; no checkpoint exception is needed. The census now recognizes
+only keys reproduced by the maintained frame-key encoder, including its output
+and purpose bounds. Full frame/body/native/lock audits remain required.
