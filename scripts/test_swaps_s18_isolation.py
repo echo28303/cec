@@ -184,6 +184,12 @@ Path(sys.argv[-1]).write_text(json.dumps(dict(status='inert-assembled',
                                      root / f'recovery-view-live-{sequence:04}')
                     self.assertEqual(isolation.completed_activation_projection(root, current),
                                      isolation.completed_activation_projection(root, selected))
+                claimed = {**selected, 'sequence': 25, 'stage': 'bitcoin-claim-confirmed-before-native-claim'}
+                self.assertEqual(isolation.selected_view_directory(root, claimed), root / 'recovery-view-live-0025')
+                self.assertEqual(isolation.completed_activation_projection(root, claimed),
+                                 isolation.completed_activation_projection(root, selected))
+                with self.assertRaises(RuntimeError):
+                    isolation.selected_view_directory(root, {**claimed, 'sequence': 24})
                 for changed in (dict(sequence=21), dict(sequence=True), dict(sequence=24.0), dict(sequence='24'),
                         dict(stage='captured-inactive-recovery'), dict(root=str(isolation.R2))):
                     with self.subTest(changed=changed), self.assertRaises(RuntimeError):

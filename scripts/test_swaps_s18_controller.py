@@ -704,6 +704,57 @@ class R3PrelaunchBinding(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'CONTROLLER_ONLY_CORRECTION'):
                 controller.r3_current_source(dict(corrected_source=current),original)
 
+    def test_compatible_host_allows_only_runtime_delta_and_is_applied_after_original_host(self):
+        runtime_path='crates/cec-wallet/src/pndr_owner_runtime.rs'
+        file=self.source/runtime_path;file.parent.mkdir(parents=True);file.write_text('original runtime source')
+        self.files[runtime_path]=dict(sha256=controller.sha(file),bytes=file.stat().st_size)
+        readiness_path='scripts/swaps-s06.py';readiness=self.source/readiness_path;readiness.write_text('maintained readiness')
+        self.files[readiness_path]=dict(sha256=controller.sha(readiness),bytes=readiness.stat().st_size)
+        original=json.loads(json.dumps(self.selected))
+        current=json.loads(json.dumps(original['corrected_source']))
+        current.update(source_head='head',source_tree='tree',support_head='support',
+            patch_sha256=hashlib.sha256(b'diff').hexdigest())
+        file.write_text('corrected typed owner directory geometry')
+        current['source_files'][runtime_path]=dict(sha256=controller.sha(file),bytes=file.stat().st_size)
+        selected=dict(stage=controller.R3_CONFIRMED_CLAIM_STAGE,sequence=25,parent_sha256='b'*64,
+            prelaunch_selection=dict(path=str(self.root/'prelaunch-selection-0001.json'),sha256='c'*64),
+            host_correction=dict(build_id='corrected-host',sha256='new-host-role'),corrected_source=current)
+        compiled=dict(self.expected,parent_sha256='b'*64,prelaunch_selection_sha256='c'*64,
+            original_wallet_test_build='host',cargo_locks=self.locks,
+            source_files={n:current['source_files'][n] for n in ('host.rs',runtime_path)})
+        self.builds['corrected-host']=dict(roles={'wallet_test':dict(sha256='new-host-role',bytes=1)},provenance=compiled)
+        def git(argv,**options):
+            if 'diff' in argv:return b'diff'
+            return 'tree' if argv[-1]=='HEAD^{tree}' else 'support' if options['cwd']==self.source.parent/'swaps-s01-support' else 'head'
+        with patch.object(controller,'HOST_SOURCE',{'host.rs',runtime_path}), \
+                patch.object(controller.subprocess,'check_output',side_effect=git):
+            controller.r3_current_source(selected,original)
+            compiled['prelaunch_selection_sha256']='d'*64
+            with self.assertRaisesRegex(RuntimeError,'COMPATIBLE_COMPILED_HOST'):
+                controller.r3_current_source(selected,original)
+            compiled['prelaunch_selection_sha256']='c'*64
+            old=current['source_files']['host.rs'];(self.source/'host.rs').write_text('unapproved second Rust delta')
+            current['source_files']['host.rs']=dict(sha256=controller.sha(self.source/'host.rs'),bytes=(self.source/'host.rs').stat().st_size)
+            compiled['source_files']['host.rs']=current['source_files']['host.rs']
+            with self.assertRaisesRegex(RuntimeError,'CONTROLLER_ONLY_CORRECTION'):
+                controller.r3_current_source(selected,original)
+            (self.source/'host.rs').write_text('frozen public source host.rs')
+            current['source_files']['host.rs']=old;compiled['source_files']['host.rs']=old
+            self.root.joinpath('controller-parent.json').write_text(json.dumps(dict(source=original['corrected_source'])))
+            def base_init(journey,**kwargs):
+                journey.runtime=self.runtime_input;journey.roles=dict(self.runtime_input['roles'])
+                journey.run=SimpleNamespace(manifest=dict(validators=[{}, {}, {}, {}]),_swaps_s18=True)
+            with patch.object(controller,'r3_funded_binding',return_value=selected), \
+                    patch.object(controller.authority,'validate_prelaunch',return_value=original), \
+                    patch.object(controller,'policy',return_value=controller.default_plan()), \
+                    patch.object(controller.base.Journey,'__init__',new=base_init):
+                journey=controller.Journey(continuation=self.root/'live-continuations/selection-0025.json',continuation_sha256='e'*64)
+            try:
+                self.assertEqual(journey.roles['wallet_test']['sha256_hex'],'new-host-role')
+                self.assertEqual(journey.runtime['roles']['wallet_test']['sha256_hex'],'wallet_test')
+                self.assertEqual(journey.prelaunch_selection['wallet_test_build'],'host')
+            finally:journey.pool.shutdown(wait=True)
+
 
 class R3FundedContinuation(unittest.TestCase):
     """Public stopped-cut DATA fixtures; no wallets, services or real ledger."""
@@ -966,6 +1017,148 @@ class R3FundedContinuation(unittest.TestCase):
         with self.assertRaisesRegex(LookupError,'selected cut reached'):
             journey.start_recovery_history(235)
         journey.history_manifest.assert_called_once_with(247)
+
+    def confirmed_claim_cut(self):
+        self.next_stopped_cut();self.next_stopped_cut();self.next_stopped_cut()
+        transaction='4'*64;attempt='5'*64
+        charge=dict(transaction=list(bytes.fromhex(transaction)),paid=1000,block=dict(height=194))
+        delivery=dict(transaction=list(bytes.fromhex(transaction)),paid=1000,principal_sats=1000000)
+        claim=dict(attempt_id_hex=attempt,transaction_id_hex=transaction,
+            prepare_result='results/primary-24-external-claim-prepare.json',
+            sign_result='results/external-claim-sign.json',submit_result='results/external-claim-submit.json',
+            terminal_result='results/external-terminal-external-claim.json',delivery_result='results/external-claim-delivery.json')
+        for key in ('prepare_result','sign_result','submit_result','delivery_result'):
+            swap=dict(trade_id_hex='3'*64,backend='bitcoin')
+            swap.update(dict(attempt_id_hex=attempt) if key=='prepare_result' else
+                dict(checked_delivery=delivery) if key=='delivery_result' else dict(transaction_id_hex=transaction))
+            self.write(claim[key],dict(schema='cec-wallet-runtime-client-output-v1',original_command_id=None,
+                response=dict(schema='cec-wallet-runtime-ipc-v1',status='observed',error_code=None,swap=swap)))
+        self.write(claim['terminal_result'],dict(owner=2,action='Claim',attempt_id_hex=attempt,
+            transaction_id_hex=transaction,canonical_charge=charge,checked_delivery=delivery))
+        refusal='resident-1/results/000019.json'
+        self.write(refusal,dict(schema='cec-swaps-s18-resident-result-v1',owner=1,label='bob-public-secret',
+            outcome=dict(ok=True,result=dict(response=dict(status='refused',error_code='RUNTIME_REFUSED')))))
+        for name in [claim[key] for key in ('prepare_result','sign_result','submit_result','terminal_result','delivery_result')]+[refusal]:
+            self.cut['retained_files_sha256'][name]=controller.sha(self.root/name)
+        self.cut.update(stage=controller.R3_CONFIRMED_CLAIM_STAGE,bitcoin_claim=claim,bob_observe_refusal=refusal)
+        self.write('live-continuations/stopped-cut-0024.json',self.cut)
+        self.selected.update(stage=controller.R3_CONFIRMED_CLAIM_STAGE,bitcoin_claim=claim,
+            bob_observe_refusal=refusal,host_correction=dict(build_id='checked-host',sha256='f'*64),
+            bob_public_observation=controller.r3_bob_observation(25))
+        self.selected['stopped_cut']['sha256']=controller.sha(self.folder/'stopped-cut-0024.json')
+        self.write(str(self.path.relative_to(self.root)),self.selected)
+        return charge,delivery
+
+    def test_confirmed_claim_stage_binds_receipts_and_preclaim_route_still_refuses(self):
+        self.confirmed_claim_cut()
+        self.assertEqual(self.binding(),self.selected)
+        self.selected['stage']=self.cut['stage']=controller.R3_PRECLAIM_STAGE
+        self.write('live-continuations/stopped-cut-0024.json',self.cut)
+        self.selected['stopped_cut']['sha256']=controller.sha(self.folder/'stopped-cut-0024.json')
+        self.write(str(self.path.relative_to(self.root)),self.selected)
+        with self.assertRaisesRegex(RuntimeError,'CLOSED_HISTORY_REFUSAL|NO_PRIOR_CLAIM_OR_ADMISSION'):self.binding()
+
+    def test_confirmed_claim_reconciliation_only_queries_delivery_then_bob_observation(self):
+        charge,delivery=self.confirmed_claim_cut()
+        journey=controller.Journey.__new__(controller.Journey)
+        journey.continuation_selection=self.selected;journey.history_captured=300
+        journey.start_recovery_history=MagicMock();journey.timed=lambda name,action:action()
+        journey.transact_bitcoin=MagicMock();journey.prepare_first_bitcoin_claim=MagicMock()
+        journey.finish_native_claim=MagicMock()
+        result=Path(self.selected['bob_public_observation']['result']);number=int(result.stem)
+        journey.residents={1:dict(sequence=number)}
+        identity=dict(trade_id_hex='3'*64,backend='bitcoin')
+        observed=dict(trade_id_hex='3'*64,observed_preimage_transaction_id_hex='4'*64)
+        def external(label,owner,trade,operation):
+            if operation['operation']=='query':return dict(identity,attempt_ids_hex=['5'*64],canonical_charge=charge)
+            if operation['operation']=='verify_delivery':return dict(identity,checked_delivery=delivery)
+            self.write(f'resident-1/inbox/{number:06}.json',dict(label=label))
+            self.write(str(result),dict(schema='cec-swaps-s18-resident-result-v1',owner=1,sequence=number,
+                label=label,request_sha256=controller.sha(self.root/f'resident-1/inbox/{number:06}.json'),
+                outcome=dict(ok=True,result=dict(response=dict(status='observed',swap=observed)))))
+            return observed
+        journey.external=MagicMock(side_effect=external)
+        journey.finish_recovered({},[],'3'*64,'1'*64)
+        self.assertEqual([call.args[3]['operation'] for call in journey.external.call_args_list],
+            ['query','verify_delivery','observe'])
+        self.assertEqual(journey.external.call_args_list[-1].args[0],'primary-25-bob-public-secret')
+        journey.transact_bitcoin.assert_not_called();journey.prepare_first_bitcoin_claim.assert_not_called()
+        journey.finish_native_claim.assert_called_once_with({},[],'3'*64,'1'*64)
+        journey.external=MagicMock(return_value=dict(identity,attempt_ids_hex=['5'*64],canonical_charge=None))
+        with self.assertRaisesRegex(RuntimeError,'ORIGINAL_BITCOIN_CLAIM_CANONICALITY'):
+            journey.reconcile_bitcoin_claim('3'*64)
+
+    def test_financial_owner_open_publishes_suffix_captured_during_readiness(self):
+        journey=controller.Journey.__new__(controller.Journey)
+        journey.residents={};journey.owner_captures=[];journey.recovery_view=None
+        journey.work_deadline_ns=10**25;journey.history_captured=10
+        journey.current_cut=lambda:9;journey.height=lambda:12
+        events=[];journey.history=lambda target:events.append(('capture',target))
+        journey.start_recovery_history=lambda target:events.append(('publish',target))
+        journey.until=lambda getter,predicate,*a,**k:self.assertTrue(predicate(getter()))
+        future=SimpleNamespace(done=lambda:False)
+        def opening(worker):
+            journey.history_captured=20
+            self.write('resident-0/ready-000001.json',dict(managed_one_use_authority=True))
+            events.append(('actual-ready',20));return future
+        journey.pool=SimpleNamespace(submit=opening)
+        with patch.object(controller.base,'Capture',return_value=SimpleNamespace()):journey.open_resident(0,money=True)
+        self.assertEqual(events,[('capture',10),('publish',10),('actual-ready',20),('publish',20)])
+
+    def test_both_native_ready_callbacks_publish_before_ack_under_the_ready_lock(self):
+        for interface in ('step','owner'):
+            with self.subTest(interface=interface):
+                journey=controller.Journey.__new__(controller.Journey)
+                journey.ready_lock=threading.Lock();journey.history_captured=10
+                journey.plan=dict(final_cut_ceiling=4094);journey.height=lambda:30
+                journey.until=lambda getter,predicate,*a,**k:self.assertTrue(predicate(getter()))
+                journey.history=MagicMock();events=[]
+                def financial(parent):
+                    events.append(('financial',journey.ready_lock.locked()));journey.history_captured=20
+                journey.financial_ready=financial
+                journey.start_recovery_history=lambda cut:events.append(('publish',cut,journey.ready_lock.locked()))
+                journey.capture=SimpleNamespace(deadline_ns=time.monotonic_ns()+300*10**9)
+                journey.roles=dict(wallet_test=dict(path='/public/test-only-no-exec'))
+                journey.core_fds=()
+                def consume_ready(callback):
+                    callback(123.0);events.append(('ack',journey.ready_lock.locked()))
+                if interface=='step':
+                    def phase(*a,**fields):consume_ready(fields['native_ready']);return 'returned'
+                    with patch.object(controller,'phase',side_effect=phase):
+                        self.assertEqual(journey.step('callback-order',height=9,release=True),'returned')
+                else:
+                    journey.current_cut=lambda:9;journey.residents={};journey.owner_captures=[]
+                    journey.recovery_view=None;journey.work_deadline_ns=journey.capture.deadline_ns
+                    journey.execution_namespace=SimpleNamespace(command=lambda argv:argv,descriptor=42)
+                    folder=self.root/'mock-callback-capture';folder.mkdir();(folder/'stdout').write_bytes(b'SWAPS_S18_PHASE_PASS')
+                    def capture_call(*a,**fields):
+                        consume_ready(fields['native_ready'])
+                        self.write('resident-0/ready-000001.json',dict(managed_one_use_authority=True));return folder
+                    def submit(worker):worker();return SimpleNamespace(done=lambda:False)
+                    journey.pool=SimpleNamespace(submit=submit)
+                    with patch.object(controller.base,'Capture',return_value=SimpleNamespace(call=capture_call)):
+                        journey.open_resident(0,money=True)
+                index=events.index(('financial',True))
+                self.assertEqual(events[index:index+3],[('financial',True),('publish',20,True),('ack',False)])
+
+    def test_protective_tail_keeps_native_deadline_after_bitcoin_reveal_is_past(self):
+        journey=controller.Journey.__new__(controller.Journey)
+        journey.plan=controller.default_plan();journey.total_deadline_ns=time.monotonic_ns()+40000*10**9
+        journey.height=lambda:1;journey.run=SimpleNamespace(manifest=dict(validators=[{}]*4));journey.residents={1:{}}
+        journey.continuation_selection=None
+        statuses=dict(remaining_handovers=50,reserved_journal_bytes=0,max_journal_bytes=100,
+            financial_ready=True,consensus_ready=True)
+        journey.fee_control=lambda *a:statuses
+        timing=dict(external_refund=int(time.time())-100,native_refund=int(time.time())+30000,
+            clock_uncertainty=1,external_claim=300,safety_margin=60)
+        self.write('trade.json',dict(terms=dict(timing=timing)))
+        with patch.object(controller,'save'):
+            journey.require_tail('native_claim_intake',protective=True)
+            with self.assertRaisesRegex(RuntimeError,'ORIGINAL_REVEAL_AND_PROTECTIVE_TAIL'):
+                journey.require_tail('native_claim_intake',disclosure=True)
+            timing['native_refund']=int(time.time())+1;self.write('trade.json',dict(terms=dict(timing=timing)))
+            with self.assertRaisesRegex(RuntimeError,'ORIGINAL_REVEAL_AND_PROTECTIVE_TAIL'):
+                journey.require_tail('native_claim_intake',protective=True)
 
 
 class CleanSourceClosure(unittest.TestCase):

@@ -1325,3 +1325,22 @@ Before a subsequent Claim preparation, the normal owning Bitcoin Status must
 confirm the exact original trade, an empty attempt journal and no exposure. A
 public refused reply alone is insufficient because some refusal paths can occur
 after durable preparation. Existing attempts must retain their original route.
+
+
+## Continue the confirmed Bitcoin Claim through restored observation
+
+Use24 completed the original Carol Bitcoin Claim and independent delivery.
+Bob's next observation refused because backend construction used the wallet's
+reconstruction parent instead of the already validated restored owner directory.
+Admission and backend construction now share the same typed S18 custody path
+resolver; legacy paths retain their existing derivation. The selection, external
+journal, protected owner and FENCE stay at their original locations.
+
+The explicit post-Claim continuation queries the retained Carol attempt and
+verifies existing delivery, then resumes Bob's independent observation and
+fresh manual native Claim. A compatible wallet_test-only artifact binds the
+one Rust correction to actual compiled source and the original admitted context.
+It is applied after historical prelaunch selection. Current readiness and native
+refund/tail checks remain required; the already public Claim is not disclosed
+or paid again. P2 still requires the native payout, receipt, exact onward input
+and final accounting.

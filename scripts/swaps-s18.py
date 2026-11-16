@@ -368,6 +368,8 @@ CORRECTABLE_SOURCE = set(CONTROLLER_ROLES.values()) | {
 PRIMARY_SCHEMAS = {'cec-swaps-s18-funded-continuation-v1',
     'cec-swaps-s18-recovery-continuation-v1'}
 R3_FUNDED_SCHEMA = 'cec-swaps-s18-r3-funded-continuation-v1'
+R3_PRECLAIM_STAGE = 'restored-ready-before-claims'
+R3_CONFIRMED_CLAIM_STAGE = 'bitcoin-claim-confirmed-before-native-claim'
 HOST_SOURCE = {'crates/cec-wallet/src/pndr_recovery.rs',
     'crates/cec-wallet/src/dpos_inventory.rs',
     'crates/cec-abci/src/cli.rs',
@@ -436,11 +438,39 @@ def prelaunch_binding(path, digest):
     return selected
 
 
+def r3_host_correction(selected, original):
+    correction = selected.get('host_correction')
+    if correction is None:
+        return None
+    need(selected['stage'] == R3_CONFIRMED_CLAIM_STAGE and set(correction) == {'build_id', 'sha256'},
+         'S18_R3_HOST_CORRECTION_SCOPE')
+    artifacts = module('s18_compatible_host', C / 'scripts/cec_artifacts.py')
+    store = artifacts.Store(create=False)
+    _, host = base.validated_build_selection(store, correction['build_id'])
+    manifest = read(ROOT / 'native/manifest.json')
+    expected = dict(native_manifest_sha256=original['original']['manifest_sha256'], run_id=manifest['run_id'],
+        original_generator_sha256=manifest['binaries']['generator']['sha256'],
+        original_driver_sha256=manifest['binaries']['driver']['sha256'],
+        original_runtime_sha256=original['original']['runtime_sha256'],
+        standing_authority_sha256=authority.AUTHORITY_SHA256,
+        parent_sha256=selected['parent_sha256'],
+        prelaunch_selection_sha256=selected['prelaunch_selection']['sha256'],
+        original_wallet_test_build=original['wallet_test_build'])
+    provenance = host['provenance']
+    need(set(host['roles']) == {'wallet_test'} and host['roles']['wallet_test']['sha256'] == correction['sha256']
+         and all(provenance.get(key) == value for key, value in expected.items())
+         and provenance['cargo_locks'] == original['corrected_source']['cargo_locks']
+         and all(provenance['source_files'][name] == selected['corrected_source']['source_files'][name]
+                 for name in HOST_SOURCE), 'S18_R3_COMPATIBLE_COMPILED_HOST')
+    return dict(path=str(store.object(correction['sha256'])), sha256_hex=correction['sha256'])
+
+
 def r3_current_source(selected, original):
     """An entry correction does not relabel the original compiled source."""
     current = selected['corrected_source']
     old = original['corrected_source']
     files = current['source_files']
+    host = r3_host_correction(selected, original)
     need(selected.get('sequence', 22) < 23 or 'scripts/swaps-s06.py' in files,
          'S18_R3_READINESS_SOURCE_REQUIRED')
     need(set(old['source_files']) <= set(files)
@@ -451,7 +481,8 @@ def r3_current_source(selected, original):
         prior = old['source_files'].get(name)
         need(not Path(name).is_absolute() and '..' not in Path(name).parts
              and file.resolve(strict=True) == file and not file.is_symlink()
-             and (name in CORRECTABLE_SOURCE or row == prior)
+             and (name in CORRECTABLE_SOURCE or row == prior
+                  or name == 'crates/cec-wallet/src/pndr_owner_runtime.rs' and host is not None)
              and sha(file) == row['sha256'] and file.stat().st_size == row['bytes'],
              'S18_R3_CONTROLLER_ONLY_CORRECTION')
     for name, digest in old['cargo_locks'].items():
@@ -504,6 +535,72 @@ def r3_claim_preparation_refusals(selected):
              'S18_R3_ONLY_CLOSED_HISTORY_REFUSAL')
 
 
+def r3_bob_observation(sequence):
+    number = 1
+    while (ROOT / f'resident-1/results/{number:06}.json').exists():
+        number += 1
+    need(not (ROOT / f'resident-1/inbox/{number:06}.json').exists(), 'S18_R3_PENDING_ORIGINAL_BOB_REQUEST')
+    return dict(label=f'primary-{sequence:02}-bob-public-secret', result=f'resident-1/results/{number:06}.json')
+
+
+def r3_confirmed_bitcoin_claim(selected, cut, admission):
+    """Bind the already delivered Claim; live queries still own canonicality."""
+    claim = selected['bitcoin_claim']
+    need(claim == cut['bitcoin_claim'] and selected['bob_observe_refusal'] == cut['bob_observe_refusal'],
+         'S18_R3_SAME_CONFIRMED_BITCOIN_CLAIM')
+    expected = dict(sign_result='results/external-claim-sign.json',
+        submit_result='results/external-claim-submit.json',
+        terminal_result='results/external-terminal-external-claim.json',
+        delivery_result='results/external-claim-delivery.json')
+    need(all(claim[key] == name for key, name in expected.items())
+         and claim['prepare_result'].startswith('results/primary-')
+         and claim['prepare_result'].endswith('-external-claim-prepare.json'),
+         'S18_R3_EXACT_CONFIRMED_CLAIM_RECEIPTS')
+    for key in ('prepare_result', *expected):
+        need(claim[key] in selected['retained'], 'S18_R3_CONFIRMED_CLAIM_PIN_REQUIRED')
+    terminal = read(ROOT / claim['terminal_result'])
+    need(terminal['owner'] == 2 and terminal['action'] == 'Claim'
+         and terminal['attempt_id_hex'] == claim['attempt_id_hex']
+         and terminal['transaction_id_hex'] == claim['transaction_id_hex']
+         and bytes(terminal['canonical_charge']['transaction']).hex() == claim['transaction_id_hex']
+         and terminal['canonical_charge']['paid'] == 1000
+         and bytes(terminal['checked_delivery']['transaction']).hex() == claim['transaction_id_hex']
+         and terminal['checked_delivery']['principal_sats'] == 1000000
+         and terminal['checked_delivery']['paid'] == 1000, 'S18_R3_ORIGINAL_CONFIRMED_CLAIM')
+    for key in ('prepare_result', 'sign_result', 'submit_result', 'delivery_result'):
+        receipt = read(ROOT / claim[key])
+        response = receipt['response']
+        swap = response['swap']
+        need(receipt['schema'] == 'cec-wallet-runtime-client-output-v1'
+             and response['schema'] == 'cec-wallet-runtime-ipc-v1'
+             and response['status'] == 'observed' and response['error_code'] is None
+             and swap['trade_id_hex'] == selected['trade_id_hex'] and swap['backend'] == 'bitcoin',
+             'S18_R3_OWNING_CONFIRMED_CLAIM_RECEIPT')
+        if key == 'prepare_result':
+            need(swap['attempt_id_hex'] == claim['attempt_id_hex'], 'S18_R3_SAME_CLAIM_ATTEMPT')
+        elif key in ('sign_result', 'submit_result'):
+            need(swap['transaction_id_hex'] == claim['transaction_id_hex'], 'S18_R3_SAME_CLAIM_TRANSACTION')
+        else:
+            need(swap['checked_delivery'] == terminal['checked_delivery'], 'S18_R3_SAME_CLAIM_DELIVERY')
+    refusal = selected['bob_observe_refusal']
+    need(Path(refusal).parent == Path('resident-1/results') and refusal in selected['retained'],
+         'S18_R3_ORIGINAL_BOB_OBSERVE_REPLY')
+    refused = read(ROOT / refusal)
+    old_response = refused['outcome']['result']['response']
+    need(refused['schema'] == 'cec-swaps-s18-resident-result-v1' and refused['owner'] == 1
+         and refused['label'] == 'bob-public-secret' and refused['outcome']['ok'] is True
+         and old_response['status'] == 'refused' and old_response['error_code'] == 'RUNTIME_REFUSED',
+         'S18_R3_EXACT_BOB_OBSERVE_LABEL')
+    prefix = f"primary-{selected['sequence']:02}-bob-public-secret"
+    observation = selected['bob_public_observation']
+    path = Path(observation['result'])
+    need(set(observation) == {'label', 'result'} and observation['label'] == prefix
+         and path.parent == Path('resident-1/results') and path.stem.isascii() and path.stem.isdigit()
+         and path.name == f'{int(path.stem):06}.json'
+         and (not admission or observation == r3_bob_observation(selected['sequence'])),
+         'S18_R3_SELECTED_CURRENT_PUBLIC_OBSERVATION')
+
+
 def r3_funded_binding(path, digest, admission=True):
     """Authenticate one stopped, already restored primary without new authority."""
     need(ROOT == roots.R3 and type(admission) is bool, 'S18_R3_FUNDED_SCOPE')
@@ -514,7 +611,7 @@ def r3_funded_binding(path, digest, admission=True):
     selected, _ = authority.read(path, digest, strict=True)
     need(selected['schema'] == R3_FUNDED_SCHEMA and selected['root'] == str(ROOT)
          and type(selected['sequence']) is int and selected['sequence'] >= 22
-         and selected['stage'] == 'restored-ready-before-claims'
+         and selected['stage'] in (R3_PRECLAIM_STAGE, R3_CONFIRMED_CLAIM_STAGE)
          and selected['authorization_sha256'] == authority.AUTHORITY_SHA256
          and selected['parent_sha256'] == context['parent_sha256']
          and selected['window_sha256'] == context['window_sha256']
@@ -529,6 +626,9 @@ def r3_funded_binding(path, digest, admission=True):
     cut_path = ROOT / 'live-continuations' / f'stopped-cut-{previous:04}.json'
     need(selected['stopped_cut']['path'] == str(cut_path), 'S18_R3_STOPPED_CUT_PATH')
     cut, _ = authority.read(cut_path, selected['stopped_cut']['sha256'], strict=True)
+    confirmed = selected['stage'] == R3_CONFIRMED_CLAIM_STAGE
+    need(not confirmed or sequence >= 25, 'S18_R3_CONFIRMED_CLAIM_STAGE_ORDER')
+    need(selected['stage'] == cut.get('stage', R3_PRECLAIM_STAGE), 'S18_R3_EXACT_STOPPED_STAGE')
     need(cut['schema'] == 'cec-swaps-s18-r3-restored-stopped-cut-v1' and cut['root'] == str(ROOT)
          and cut['sequence'] == previous and cut['next_sequence'] == sequence
          and cut['standing_authority_sha256'] == authority.AUTHORITY_SHA256
@@ -566,7 +666,8 @@ def r3_funded_binding(path, digest, admission=True):
         prior_selected, _ = authority.read(previous_path, previous_selection['sha256'], strict=True)
         need(prior_selected['schema'] == R3_FUNDED_SCHEMA and prior_selected['sequence'] == previous
              and prior_selected['root'] == str(ROOT)
-             and prior_selected['stage'] == selected['stage']
+             and (prior_selected['stage'] == selected['stage'] or
+                  confirmed and prior_selected['stage'] == R3_PRECLAIM_STAGE)
              and prior_selected['parent_sha256'] == context['parent_sha256']
              and prior_selected['window_sha256'] == context['window_sha256']
              and prior_selected['prelaunch_selection'] == selected['prelaunch_selection']
@@ -621,15 +722,19 @@ def r3_funded_binding(path, digest, admission=True):
     need(selected['original_owner_offline_sha256'] == pins['original-owner-offline.json']
          and selected['recovery_view_prepared_sha256'] == pins['recovery-view/prepared.json'],
          'S18_R3_ORIGINAL_SOURCE_DENIAL')
-    r3_claim_preparation_refusals(selected)
+    if confirmed:
+        need(selected.get('host_correction') is not None, 'S18_R3_CONFIRMED_CLAIM_COMPATIBLE_HOST_REQUIRED')
+        r3_confirmed_bitcoin_claim(selected, cut, admission)
+    else:
+        r3_claim_preparation_refusals(selected)
     use_path = ROOT / 'live-uses' / f'use-{sequence:04}.json'
     if admission:
         need(not os.path.lexists(use_path) and not (ROOT / f'recovery-view-live-{sequence:04}').exists()
              and not (ROOT / (f'recovery-protection-ready-{sequence:04}.json' if sequence >= 24
                              else 'recovery-protection-ready.json')).exists()
-             and not (ROOT / 'results/external-terminal-external-claim.json').exists()
-             and not (ROOT / 'results/external-claim-sign.json').exists()
-             and not (ROOT / 'results/external-claim-submit.json').exists()
+             and (confirmed or not any((ROOT / name).exists() for name in (
+                 'results/external-terminal-external-claim.json', 'results/external-claim-sign.json',
+                 'results/external-claim-submit.json')))
              and not (ROOT / 'requests/native-claim-review.json').exists(), 'S18_R3_NO_PRIOR_CLAIM_OR_ADMISSION')
         inventory = cut['restored_metadata']
         need(type(inventory) is dict and {'restored/master', 'restored/bob'} <= set(inventory)
@@ -659,7 +764,7 @@ def select_r3_funded(args):
     cut, _ = authority.read(cut_path, args.stopped_cut_sha256, strict=True)
     report = 'retained-services.json' if sequence == 22 else f'retained-services-{sequence-1}.json'
     selected = dict(schema=R3_FUNDED_SCHEMA, root=str(ROOT), sequence=sequence,
-        stage='restored-ready-before-claims', authorization_sha256=authority.AUTHORITY_SHA256,
+        stage=cut.get('stage', R3_PRECLAIM_STAGE), authorization_sha256=authority.AUTHORITY_SHA256,
         parent_sha256=context['parent_sha256'], window_sha256=context['window_sha256'],
         original_use_sha256=context['last_use_sha256'], prelaunch_selection=context['parent']['prelaunch_selection'],
         stopped_cut=dict(path=str(cut_path), sha256=args.stopped_cut_sha256),
@@ -674,6 +779,19 @@ def select_r3_funded(args):
                                     'native_fund_result', 'native_import_result')})
     if sequence > 22:
         selected.update(previous_use_sha256=cut['previous_use_sha256'], previous_selection=cut['previous_selection'])
+    if selected['stage'] == R3_CONFIRMED_CLAIM_STAGE:
+        selected.update(bitcoin_claim=cut['bitcoin_claim'], bob_observe_refusal=cut['bob_observe_refusal'],
+            bob_public_observation=r3_bob_observation(sequence))
+        host_build = getattr(args, 'wallet_test_build', None)
+        if host_build:
+            artifacts = module('s18_claim_host_selection', C / 'scripts/cec_artifacts.py')
+            _, host = base.validated_build_selection(artifacts.Store(create=False), host_build)
+            need(set(host['roles']) == {'wallet_test'}, 'S18_R3_CORRECTION_HOST_ROLE_ONLY')
+            selected['host_correction'] = dict(build_id=host_build, sha256=host['roles']['wallet_test']['sha256'])
+        else:
+            prior, _ = authority.read(Path(cut['previous_selection']['path']),
+                cut['previous_selection']['sha256'], strict=True)
+            selected['host_correction'] = prior.get('host_correction')
     raw = base.encoded(selected)
     path = ROOT / 'live-continuations' / f'selection-{sequence:04}-{hashlib.sha256(raw).hexdigest()[:16]}.json'
     exact(path, raw)
@@ -1387,6 +1505,11 @@ class Journey(native.Journey):
             _, host = base.validated_build_selection(self.store, self.prelaunch_selection['wallet_test_build'])
             row = host['roles']['wallet_test']
             self.roles = {**self.roles, 'wallet_test':dict(path=str(self.store.object(row['sha256'])), sha256_hex=row['sha256'])}
+        if self.continuation_selection is not None and self.continuation_selection.get('host_correction'):
+            # Original roles/prelaunch remain historical truth. Select the
+            # narrowly checked current SDK only after that original validation.
+            self.roles = {**self.roles, 'wallet_test':r3_host_correction(
+                self.continuation_selection, self.prelaunch_selection)}
         if self.continuation_selection is not None and self.continuation_selection.get('provider_build'):
             _, self.coordinator = provider_artifact(self.store, self.continuation_selection['provider_build'])
         self.provenance = (read(ROOT / 'controller-parent.json')['source']
@@ -1723,6 +1846,7 @@ class Journey(native.Journey):
         def ready(parent):
             with self.ready_lock:
                 self.financial_ready(parent)
+                self.start_recovery_history(self.history_captured)
         return phase(self.capture, self.roles, name, target,
             native_ready=ready if release else None, wrapper=wrapper,
             inherited_fds=self.core_fds if wrapper is not None else (), **extra)
@@ -1817,6 +1941,7 @@ class Journey(native.Journey):
         def ready(parent):
             with self.ready_lock:
                 self.financial_ready(parent)
+                self.start_recovery_history(self.history_captured)
         def worker():
             argv = [self.roles['wallet_test']['path'], SELECTOR, '--ignored', '--exact',
                     '--nocapture', '--test-threads=1']
@@ -1844,6 +1969,10 @@ class Journey(native.Journey):
         self.until(available, bool, 'S18_MANAGED_OWNER_READY', seconds=1800)
         ready_value = read(directory / f'ready-{sequence:06}.json')
         need(ready_value['managed_one_use_authority'] is True, 'S18_ACTUAL_MANAGED_AUTHORITY')
+        if money:
+            # NativeReady may have captured a newer suffix while opening this
+            # owner. Publish it before any subsequent owning financial request.
+            self.start_recovery_history(self.history_captured)
 
     def resident(self, n, label, action, **fields):
         # The Fund query worker and cleanup share this owner's single ordered
@@ -2026,7 +2155,7 @@ class Journey(native.Journey):
             exact_terms_sha256=hashlib.sha256(base64.b64decode(final['signed_terms_b64'])).hexdigest(),
             managed_one_use_authority=True))
 
-    def require_tail(self, stage, disclosure=False):
+    def require_tail(self, stage, disclosure=False, protective=False):
         ordered = ['native_fund_handover', 'bitcoin_fund', 'saved_material_recovery',
             'bitcoin_claim_observation', 'native_claim_intake', 'receipt_onward_intake',
             'final_replay_accounting', 'cleanup', 'contingency']
@@ -2054,10 +2183,10 @@ class Journey(native.Journey):
                 funding += self.plan['prospective_budget']['native_fund_handover']
             need(min(terms['quote_expiry'], terms['last_new_exposure']) - now > funding,
                  'S18_ORIGINAL_NEW_EXPOSURE_CUTOFF')
-        if disclosure:
+        if disclosure or protective:
             reveal_before = terms['external_refund'] + 1 - 2 * terms['clock_uncertainty'] \
                 - terms['external_claim'] - terms['safety_margin']
-            need(now < reveal_before and terms['native_refund'] - now > seconds,
+            need((not disclosure or now < reveal_before) and terms['native_refund'] - now > seconds,
                  'S18_ORIGINAL_REVEAL_AND_PROTECTIVE_TAIL')
             need(all(row['financial_ready'] and row['consensus_ready'] for row in statuses),
                  'S18_ACTUAL_CURRENT_PROTECTIVE_AUTHORITY')
@@ -2069,6 +2198,7 @@ class Journey(native.Journey):
             remaining_parent_seconds=remaining, priced_monotonic_ns=time.monotonic_ns(),
             actual_height=height, reserved_financial_cuts=cut_debt, current_statuses=statuses,
             original_terms_sha256=sha(ROOT / 'trade.json'), disclosure=disclosure,
+            **(dict(protective=True) if protective else {}),
             assumptions=['every required operator remains available', 'timely explicit owner review']))
 
     def external(self, label, n, trade, operation, secret=False):
@@ -2668,6 +2798,52 @@ class Journey(native.Journey):
         # of it before the normal external command refreshes its owning wallet;
         # an older finite server must not appear to rewind that retained DATA.
         self.start_recovery_history(self.history_captured)
+        confirmed = (selected is not None and selected['schema'] == R3_FUNDED_SCHEMA
+                     and selected['stage'] == R3_CONFIRMED_CLAIM_STAGE)
+        if confirmed:
+            self.reconcile_bitcoin_claim(trade)
+        else:
+            self.prepare_first_bitcoin_claim(setup, trade, selected, prefix)
+        observation = (selected['bob_public_observation']['label'] if confirmed else 'bob-public-secret')
+        if confirmed:
+            result = Path(selected['bob_public_observation']['result'])
+            need(self.residents[1]['sequence'] == int(result.stem) and not (ROOT / result).exists(),
+                 'S18_R3_BOB_OBSERVATION_SEQUENCE_UNCHANGED')
+        observed = self.timed('bob_independent_public_secret', lambda: self.external(observation, 1,
+            trade, dict(operation='observe')))
+        if confirmed:
+            need(observed.get('trade_id_hex') == trade
+                 and observed.get('observed_preimage_transaction_id_hex') == selected['bitcoin_claim']['transaction_id_hex'],
+                 'S18_R3_ORIGINAL_PUBLIC_CLAIM_OBSERVATION')
+            receipt = read(ROOT / result)
+            request = ROOT / 'resident-1/inbox' / result.name
+            need(receipt['schema'] == 'cec-swaps-s18-resident-result-v1' and receipt['owner'] == 1
+                 and receipt['sequence'] == int(result.stem) and receipt['label'] == observation
+                 and receipt['request_sha256'] == sha(request) and receipt['outcome']['ok'] is True
+                 and receipt['outcome']['result']['response']['status'] == 'observed'
+                 and receipt['outcome']['result']['response']['swap'] == observed,
+                 'S18_R3_ACTUAL_PUBLIC_OBSERVATION_RECEIPT')
+        self.finish_native_claim(setup, initial, trade, fund_tx)
+
+    def reconcile_bitcoin_claim(self, trade):
+        """Query the retained canonical attempt; no preparing or signing route."""
+        selected = self.continuation_selection
+        claim = selected['bitcoin_claim']
+        terminal = read(ROOT / claim['terminal_result'])
+        prefix = f"primary-{selected['sequence']:02}-"
+        observed = self.external(prefix + 'confirmed-bitcoin-claim-query', 2, trade,
+            dict(operation='query', attempt_id_hex=claim['attempt_id_hex']))
+        need(observed.get('trade_id_hex') == trade and observed.get('backend') == 'bitcoin'
+             and observed.get('attempt_ids_hex') == [claim['attempt_id_hex']]
+             and observed.get('canonical_charge') == terminal['canonical_charge'],
+             'S18_R3_ORIGINAL_BITCOIN_CLAIM_CANONICALITY')
+        delivered = self.external(prefix + 'confirmed-bitcoin-claim-delivery', 2, trade,
+            dict(operation='verify_delivery', transaction_id_hex=claim['transaction_id_hex'], action='Claim'))
+        need(delivered.get('trade_id_hex') == trade and delivered.get('backend') == 'bitcoin'
+             and delivered.get('checked_delivery') == terminal['checked_delivery'],
+             'S18_R3_ORIGINAL_BITCOIN_CLAIM_DELIVERY')
+
+    def prepare_first_bitcoin_claim(self, setup, trade, selected, prefix):
         retry = selected is not None and selected['schema'] == R3_FUNDED_SCHEMA and selected['sequence'] >= 24
         if retry:
             r3_claim_preparation_refusals(selected)
@@ -2683,8 +2859,8 @@ class Journey(native.Journey):
         self.timed('explicit_carol_bitcoin_claim', lambda: self.transact_bitcoin('external-claim',
             2, trade, dict(kind='Claim', fee_coin=setup['coins']['carol_claim_fee'], fee_sats=1000), secret=True,
             **(dict(prepare_label=prefix + 'external-claim-prepare') if retry else {})))
-        self.timed('bob_independent_public_secret', lambda: self.external('bob-public-secret', 1,
-            trade, dict(operation='observe')))
+
+    def finish_native_claim(self, setup, initial, trade, fund_tx):
         before = self.resident(1, 'before-claim-activity', 'activity')
         for serial in range(3):
             self.resident(1, f'observation-only-status-{serial}', 'status')
@@ -2703,7 +2879,10 @@ class Journey(native.Journey):
             actor_stop_report=str(reports[-1].relative_to(ROOT)), actor_stop_report_sha256=sha(reports[-1]),
             activity_before=before, activity_after=after, monitor_enrolled=False))
         self.open_resident(1, money=True, wrapper=self.recovery_view.wrapper)
-        self.require_tail('native_claim_intake')
+        selected = self.continuation_selection
+        protective = (selected is not None and selected['schema'] == R3_FUNDED_SCHEMA
+                      and selected['stage'] == R3_CONFIRMED_CLAIM_STAGE)
+        self.require_tail('native_claim_intake', **(dict(protective=True) if protective else {}))
         reviewed = self.swap(1, 'fresh-first-claim-review', dict(op='status', trade_id_hex=trade))
         need(reviewed['trade_id_hex'] == trade
              and reviewed['consumed_by_transaction_id_hex'] is None,
@@ -2901,6 +3080,7 @@ def main():
     command = commands.add_parser('select-r3-funded-continuation')
     command.add_argument('--root', type=Path, default=ROOT)
     command.add_argument('--stopped-cut-sha256', required=True)
+    command.add_argument('--wallet-test-build')
     args = parser.parse_args()
     os.umask(0o077)
     if args.action == 'default-plan':

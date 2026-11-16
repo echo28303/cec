@@ -322,7 +322,9 @@ def _r3_funded_continuation(continuation):
         return False
     need(ROOT == R3 and continuation.get('root') == str(ROOT)
          and type(continuation.get('sequence')) is int and continuation['sequence'] >= 22
-         and continuation.get('stage') == 'restored-ready-before-claims', 'EXACT_R3_FUNDED_CONTINUATION')
+         and (continuation.get('stage') == 'restored-ready-before-claims'
+              or (continuation.get('stage') == 'bitcoin-claim-confirmed-before-native-claim'
+                  and continuation['sequence'] >= 25)), 'EXACT_R3_FUNDED_CONTINUATION')
     return True
 
 
@@ -349,6 +351,95 @@ def _r3_source_supplement(journey, inputs):
                      'prelaunch-selection-0001.json'):
         inputs.read(relative)
         need(inputs.files[relative]['sha256'] == selected['retained'][relative], 'ORIGINAL_R3_ADMISSION_PIN')
+
+
+def _confirmed_bitcoin_claim_association(journey, inputs):
+    selected = getattr(journey, 'continuation_selection', None) or {}
+    if not _r3_funded_continuation(selected) or selected['stage'] != 'bitcoin-claim-confirmed-before-native-claim':
+        return None
+    claim = selected['bitcoin_claim']
+    paths = dict(prepare_result='results/primary-24-external-claim-prepare.json',
+        sign_result='results/external-claim-sign.json', submit_result='results/external-claim-submit.json',
+        terminal_result='results/external-terminal-external-claim.json', delivery_result='results/external-claim-delivery.json')
+    need(set(claim) == set(paths) | {'attempt_id_hex', 'transaction_id_hex'}
+         and all(claim[name] == path for name, path in paths.items()), 'ORIGINAL_BITCOIN_CLAIM_PATHS')
+    for name in ('attempt_id_hex', 'transaction_id_hex'):
+        value = claim[name]
+        need(type(value) is str and len(value) == 64 and all(c in '0123456789abcdef' for c in value),
+             'ORIGINAL_BITCOIN_CLAIM_ID')
+    records, files = {}, {}
+    for name, path in paths.items():
+        records[name] = inputs.read(path)
+        need(inputs.files[path]['sha256'] == selected['retained'][path], 'ORIGINAL_BITCOIN_CLAIM_PIN')
+        files[name] = dict(path=path, sha256=inputs.files[path]['sha256'])
+    terminal = records['terminal_result']
+    need(terminal['owner'] == 2 and terminal['action'] == 'Claim'
+         and terminal['attempt_id_hex'] == claim['attempt_id_hex']
+         and terminal['transaction_id_hex'] == claim['transaction_id_hex']
+         and bytes(terminal['canonical_charge']['transaction']).hex() == claim['transaction_id_hex']
+         and terminal['canonical_charge']['paid'] == 1000
+         and bytes(terminal['checked_delivery']['transaction']).hex() == claim['transaction_id_hex']
+         and terminal['checked_delivery']['paid'] == 1000
+         and terminal['checked_delivery']['principal_sats'] == 1000000, 'ORIGINAL_DELIVERED_BITCOIN_CLAIM')
+    for name in ('prepare_result', 'sign_result', 'submit_result', 'delivery_result'):
+        record = records[name]
+        response = record['response']
+        swap = response['swap']
+        need(record['schema'] == 'cec-wallet-runtime-client-output-v1'
+             and response['schema'] == 'cec-wallet-runtime-ipc-v1'
+             and response['status'] == 'observed' and response['error_code'] is None
+             and swap['trade_id_hex'] == selected['trade_id_hex'] and swap['backend'] == 'bitcoin',
+             'OWNING_BITCOIN_CLAIM_RECEIPT')
+        if name == 'prepare_result':
+            need(swap['attempt_id_hex'] == claim['attempt_id_hex'], 'SAME_BITCOIN_CLAIM_ATTEMPT')
+        elif name in ('sign_result', 'submit_result'):
+            need(swap['transaction_id_hex'] == claim['transaction_id_hex'], 'SAME_BITCOIN_CLAIM_TRANSACTION')
+        else:
+            need(swap['checked_delivery'] == terminal['checked_delivery'], 'SAME_BITCOIN_CLAIM_DELIVERY')
+    refusal = selected['bob_observe_refusal']
+    need(refusal == 'resident-1/results/000019.json', 'ORIGINAL_BOB_OBSERVE_REFUSAL_PATH')
+    refused = inputs.read(refusal)
+    refusal_response = refused['outcome']['result']['response']
+    need(inputs.files[refusal]['sha256'] == selected['retained'][refusal]
+         and refused['schema'] == 'cec-swaps-s18-resident-result-v1'
+         and refused['owner'] == 1 and refused['sequence'] == 19
+         and refused['label'] == 'bob-public-secret' and refused['outcome']['ok'] is True
+         and refusal_response['schema'] == 'cec-wallet-runtime-ipc-v1'
+         and refusal_response['status'] == 'refused' and refusal_response['error_code'] == 'RUNTIME_REFUSED'
+         and refusal_response['command_id'] is None and refusal_response['swap'] is None,
+         'ORIGINAL_BOB_OBSERVE_REFUSAL')
+    files['prior_bob_refusal'] = dict(path=refusal, sha256=inputs.files[refusal]['sha256'])
+    label = f"primary-{selected['sequence']:02}-bob-public-secret"
+    observation_path = selected['bob_public_observation']['result']
+    path = Path(observation_path)
+    need(type(observation_path) is str and str(path) == observation_path
+         and path.parent == Path('resident-1/results') and path.stem.isdecimal()
+         and int(path.stem) > 0 and path.name == f'{int(path.stem):06}.json'
+         and selected['bob_public_observation'] == dict(label=label, result=observation_path),
+         'CURRENT_BOB_OBSERVATION_PATH')
+    sequence = int(path.stem)
+    request_path = str(Path('resident-1/inbox') / path.name)
+    request = inputs.read(request_path)
+    observed = inputs.read(observation_path)
+    need(request['schema'] == 'cec-swaps-s18-resident-request-v1'
+         and type(request['sequence']) is int and request['sequence'] == sequence and request['label'] == label
+         and request['action'] == 'swap' and request['approve'] is True
+         and request['operation'] == dict(op='external', trade_id_hex=selected['trade_id_hex'], operation=dict(operation='observe'))
+         and observed['schema'] == 'cec-swaps-s18-resident-result-v1'
+         and type(observed['owner']) is int and observed['owner'] == 1
+         and type(observed['sequence']) is int and observed['sequence'] == sequence
+         and observed['label'] == label and observed['request_sha256'] == inputs.files[request_path]['sha256']
+         and observed['outcome']['ok'] is True, 'CURRENT_BOB_OBSERVATION_REQUEST')
+    response = observed['outcome']['result']['response']
+    swap = response['swap']
+    need(response['schema'] == 'cec-wallet-runtime-ipc-v1'
+         and response['status'] == 'observed' and response['error_code'] is None
+         and swap['backend'] == 'bitcoin' and swap['trade_id_hex'] == selected['trade_id_hex']
+         and swap['observed_preimage_transaction_id_hex'] == claim['transaction_id_hex'],
+         'CURRENT_BOB_PUBLIC_SECRET_RECEIPT')
+    files['bob_public_observation'] = dict(path=observation_path, sha256=inputs.files[observation_path]['sha256'])
+    files['bob_public_request'] = dict(path=request_path, sha256=inputs.files[request_path]['sha256'])
+    return dict(attempt_id_hex=claim['attempt_id_hex'], transaction_id_hex=claim['transaction_id_hex'], files=files)
 
 
 def _primary_window_paths(continuation):
@@ -426,6 +517,7 @@ def collect(journey, setup, trade, fund_tx, claim_tx, onward, initial, final, *,
     for name in fixed:
         inputs.read(name)
     _r3_source_supplement(journey, inputs)
+    confirmed_bitcoin_claim = _confirmed_bitcoin_claim_association(journey, inputs)
     recovery = _recovery_association(journey, inputs)
     _primary_window_inputs(journey, inputs)
     continuation = getattr(journey, 'continuation_selection', None) or {}
@@ -464,6 +556,8 @@ def collect(journey, setup, trade, fund_tx, claim_tx, onward, initial, final, *,
         final_snapshots=final_paths, external_accounting=bitcoin, terminal_observations=observations)
     if recovery is not None:
         completion['recovery'] = recovery
+    if confirmed_bitcoin_claim is not None:
+        completion['confirmed_bitcoin_claim'] = confirmed_bitcoin_claim
     selection = dict(schema='cec-swaps-s18-final-inputs-v1', root=str(ROOT), checked_height=cut,
                      files=inputs.files)
     completion['selection_sha256'] = _save('final-input-selection.json', selection)
@@ -573,6 +667,9 @@ def verify(journey):
          and held['context'] == dict(network_hex=permit['network_id_hex'], config_hex=permit['config_hash_hex'],
                                      profile_hex=permit['proof_profile_id_hex']), 'ORIGINAL_HELD_REQUEST_CONTEXT')
     source = _bindings(journey, values)
+    confirmed_bitcoin_claim = _confirmed_bitcoin_claim_association(journey, inputs)
+    if confirmed_bitcoin_claim is not None:
+        need(completion['confirmed_bitcoin_claim'] == confirmed_bitcoin_claim, 'SAME_CONFIRMED_BITCOIN_CLAIM_ASSOCIATION')
     recovery = _recovery_association(journey, inputs)
     if recovery is not None:
         need(completion['recovery'] == recovery, 'SAME_RECOVERY_ASSOCIATION')

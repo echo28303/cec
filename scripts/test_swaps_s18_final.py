@@ -33,6 +33,42 @@ def write(path, value):
     return digest(raw)
 
 
+def confirmed_claim_fixture(root):
+    value = dict(selected(root), sequence=25, stage='bitcoin-claim-confirmed-before-native-claim', trade_id_hex='a' * 64)
+    attempt, tx = 'b' * 64, 'c' * 64
+    delivery = dict(transaction=list(bytes.fromhex(tx)), paid=1000, principal_sats=1000000)
+    paths = dict(prepare_result='results/primary-24-external-claim-prepare.json',
+        sign_result='results/external-claim-sign.json', submit_result='results/external-claim-submit.json',
+        terminal_result='results/external-terminal-external-claim.json', delivery_result='results/external-claim-delivery.json')
+    value['bitcoin_claim'] = dict(paths, attempt_id_hex=attempt, transaction_id_hex=tx)
+    def response(**fields):
+        return dict(schema='cec-wallet-runtime-client-output-v1', response=dict(
+            schema='cec-wallet-runtime-ipc-v1', status='observed', error_code=None,
+            swap=dict(trade_id_hex=value['trade_id_hex'], backend='bitcoin', **fields)))
+    rows = dict(prepare_result=response(attempt_id_hex=attempt),
+        sign_result=response(transaction_id_hex=tx), submit_result=response(transaction_id_hex=tx),
+        delivery_result=response(checked_delivery=delivery),
+        terminal_result=dict(owner=2, action='Claim', attempt_id_hex=attempt, transaction_id_hex=tx,
+            canonical_charge=dict(transaction=list(bytes.fromhex(tx)), paid=1000), checked_delivery=delivery))
+    value['retained'] = {path: write(root / path, rows[name]) for name, path in paths.items()}
+    value['bob_observe_refusal'] = refusal = 'resident-1/results/000019.json'
+    value['retained'][refusal] = write(root / refusal, dict(schema='cec-swaps-s18-resident-result-v1',
+        owner=1, sequence=19, label='bob-public-secret', request_sha256='f' * 64,
+        outcome=dict(ok=True, result=dict(command_request_sha256='e' * 64, local_request_id='prior-refusal',
+            response=dict(schema='cec-wallet-runtime-ipc-v1', status='refused', error_code='RUNTIME_REFUSED',
+                          command_id=None, swap=None)))))
+    label = 'primary-25-bob-public-secret'
+    value['bob_public_observation'] = dict(label=label, result='resident-1/results/000021.json')
+    request_sha = write(root / 'resident-1/inbox/000021.json', dict(schema='cec-swaps-s18-resident-request-v1',
+        sequence=21, label=label, action='swap', approve=True,
+        operation=dict(op='external', trade_id_hex=value['trade_id_hex'], operation=dict(operation='observe'))))
+    observation = dict(schema='cec-swaps-s18-resident-result-v1', owner=1, sequence=21, label=label,
+        request_sha256=request_sha, outcome=dict(ok=True, result=dict(command_request_sha256='e' * 64,
+            local_request_id='current-observation', response=response(observed_preimage_transaction_id_hex=tx)['response'])))
+    write(root / value['bob_public_observation']['result'], observation)
+    return value, observation
+
+
 class Journey(SimpleNamespace):
     pass
 
@@ -46,6 +82,11 @@ class FinalContinuationBoundaries(unittest.TestCase):
             self.assertFalse(final._uses_renewal_window({**value, 'sequence': 23}))
             self.assertFalse(final._uses_renewal_window({**value, 'sequence': 24}))
             self.assertFalse(final._uses_renewal_window({**value, 'sequence': 1001}))
+            self.assertFalse(final._uses_renewal_window({**value, 'sequence': 25,
+                'stage': 'bitcoin-claim-confirmed-before-native-claim'}))
+            with self.assertRaises(RuntimeError):
+                final._uses_renewal_window({**value, 'sequence': 24,
+                    'stage': 'bitcoin-claim-confirmed-before-native-claim'})
             for changed in (dict(sequence=21), dict(sequence=True), dict(sequence=24.0), dict(sequence='24'),
                     dict(root=str(final.R2)), dict(stage='captured-inactive-recovery')):
                 with self.subTest(changed=changed), self.assertRaises(RuntimeError):
@@ -54,6 +95,54 @@ class FinalContinuationBoundaries(unittest.TestCase):
                 final._uses_renewal_window(dict(schema='cec-swaps-s18-controller-continuation-v1', sequence=22))
         with patch.object(final, 'ROOT', final.R2):
             self.assertTrue(final._uses_renewal_window(dict(schema='cec-swaps-s18-controller-continuation-v1', sequence=6)))
+
+    def test_confirmed_claim_joins_original_five_receipts_and_current_bob_observation(self):
+        with tempfile.TemporaryDirectory(prefix='s18-final-confirmed-claim-') as temporary:
+            root = Path(temporary)
+            value, _ = confirmed_claim_fixture(root)
+            journey = SimpleNamespace(continuation_selection=value)
+            with patch.multiple(final, ROOT=root, R3=root):
+                inputs = final.Inputs()
+                association = final._confirmed_bitcoin_claim_association(journey, inputs)
+                self.assertEqual(association['transaction_id_hex'], value['bitcoin_claim']['transaction_id_hex'])
+                self.assertEqual(len(inputs.files), 8)
+                self.assertEqual(association['files']['bob_public_observation']['path'],
+                                 'resident-1/results/000021.json')
+                self.assertEqual(association['files']['bob_public_request']['path'], 'resident-1/inbox/000021.json')
+                self.assertEqual(association['files']['prior_bob_refusal']['path'], 'resident-1/results/000019.json')
+                self.assertFalse((root / 'results/bob-public-secret.json').exists())
+
+    def test_confirmed_claim_refuses_missing_current_observation_and_crossed_transaction(self):
+        with tempfile.TemporaryDirectory(prefix='s18-final-claim-refusals-') as temporary:
+            root = Path(temporary)
+            value, observation = confirmed_claim_fixture(root)
+            journey = SimpleNamespace(continuation_selection=value)
+            path = root / value['bob_public_observation']['result']
+            with patch.multiple(final, ROOT=root, R3=root):
+                path.unlink()
+                write(root / 'results/bob-public-secret.json', observation)
+                with self.assertRaises(FileNotFoundError):
+                    final._confirmed_bitcoin_claim_association(journey, final.Inputs())
+                observation['outcome']['result']['response']['swap']['observed_preimage_transaction_id_hex'] = 'd' * 64
+                write(path, observation)
+                with self.assertRaisesRegex(RuntimeError, 'CURRENT_BOB_PUBLIC_SECRET_RECEIPT'):
+                    final._confirmed_bitcoin_claim_association(journey, final.Inputs())
+
+    def test_current_bob_receipt_refuses_crossed_request_and_host_failure(self):
+        with tempfile.TemporaryDirectory(prefix='s18-final-bob-request-') as temporary:
+            root = Path(temporary)
+            value, observation = confirmed_claim_fixture(root)
+            journey = SimpleNamespace(continuation_selection=value)
+            path = root / value['bob_public_observation']['result']
+            with patch.multiple(final, ROOT=root, R3=root):
+                for changed in (dict(request_sha256='0' * 64), dict(owner=2), dict(sequence=22),
+                        dict(label='bob-public-secret'), dict(outcome=dict(ok=False, error_class='RUNTIME_REFUSED'))):
+                    write(path, {**observation, **changed})
+                    with self.subTest(changed=changed), self.assertRaisesRegex(RuntimeError, 'CURRENT_BOB_OBSERVATION_REQUEST'):
+                        final._confirmed_bitcoin_claim_association(journey, final.Inputs())
+                value['bitcoin_claim']['transaction_id_hex'] = 'e' * 64
+                with self.assertRaisesRegex(RuntimeError, 'ORIGINAL_DELIVERED_BITCOIN_CLAIM'):
+                    final._confirmed_bitcoin_claim_association(journey, final.Inputs())
 
     def test_current_view_joins_original_imports_and_activation_without_new_record(self):
         with tempfile.TemporaryDirectory(prefix='s18-final-old-activation-') as temporary:

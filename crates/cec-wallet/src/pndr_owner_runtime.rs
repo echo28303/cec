@@ -1669,6 +1669,18 @@ fn swap_external_selection_path(
     indexed: Option<&Path>,
     protected_s18: Option<(&Path, &Path)>,
 ) -> Result<PathBuf> {
+    Ok(
+        swap_backend_owner_directory(owner, wallet, indexed, protected_s18)?
+            .join("swap-external-selection.json"),
+    )
+}
+
+fn swap_backend_owner_directory(
+    owner: &Path,
+    wallet: &Path,
+    indexed: Option<&Path>,
+    protected_s18: Option<(&Path, &Path)>,
+) -> Result<PathBuf> {
     if let Some((directory, inputs)) = protected_s18 {
         let route = cec_core::pndr_swaps_s18_binding::for_restored(directory)
             .ok_or(Error::Configuration)?;
@@ -1682,12 +1694,9 @@ fn swap_external_selection_path(
         {
             return Err(Error::Configuration);
         }
-        return Ok(expected.join("swap-external-selection.json"));
+        return Ok(expected.to_path_buf());
     }
-    Ok(wallet
-        .parent()
-        .ok_or(Error::Configuration)?
-        .join("swap-external-selection.json"))
+    Ok(wallet.parent().ok_or(Error::Configuration)?.to_path_buf())
 }
 
 fn compose_after_genesis(
@@ -2766,6 +2775,20 @@ impl OwnerRuntimeHandle {
             supplemental_auditor,
             protected,
         )?;
+        let backend_owner_directory = swap_backend_owner_directory(
+            &config.owner_root,
+            &config.wallet_directory,
+            config.restored_indexed_directory.as_deref(),
+            if genesis.ledger().descriptor().swaps_s18_local() {
+                protected.and_then(|custody| {
+                    custody
+                        .restored_inputs()
+                        .map(|inputs| (custody.directory(), inputs))
+                })
+            } else {
+                None
+            },
+        )?;
         let context = genesis.ledger().context();
         #[allow(unused_mut)]
         let mut startup_native_use: Option<cec_abci::pndr_publication::B06NativeUseGuard> = None;
@@ -2926,11 +2949,7 @@ impl OwnerRuntimeHandle {
                 escrow_worker,
                 swap_external: config.swap_external.clone(),
                 swap_original_continuation,
-                owner_directory: config
-                    .wallet_directory
-                    .parent()
-                    .ok_or(Error::Configuration)?
-                    .to_path_buf(),
+                owner_directory: backend_owner_directory,
             },
             protected,
         )
@@ -3919,12 +3938,21 @@ fn s18_protected_external_selection_keeps_exact_owner_geometry() {
         let inputs = owner.join("owner");
         let selected = owner.join("swap-external-selection.json");
         assert_eq!(
+            swap_backend_owner_directory(owner, &wallet, Some(&indexed), Some((owner, &inputs)))
+                .unwrap(),
+            owner
+        );
+        assert_eq!(
             swap_external_selection_path(owner, &wallet, Some(&indexed), Some((owner, &inputs)))
                 .unwrap(),
             selected
         );
         // No protected custody keeps the original wallet-parent rule. Naming the
         // restored owner in launch DATA cannot select the exception.
+        assert_eq!(
+            swap_backend_owner_directory(owner, &wallet, Some(&indexed), None).unwrap(),
+            owner.join("reconstruction")
+        );
         assert_eq!(
             swap_external_selection_path(owner, &wallet, Some(&indexed), None).unwrap(),
             owner.join("reconstruction/swap-external-selection.json")
@@ -3935,6 +3963,11 @@ fn s18_protected_external_selection_keeps_exact_owner_geometry() {
         );
         let source_owner = Path::new("/component/original");
         assert_eq!(
+            swap_backend_owner_directory(source_owner, &source_owner.join("account"), None, None,)
+                .unwrap(),
+            source_owner
+        );
+        assert_eq!(
             swap_external_selection_path(source_owner, &source_owner.join("account"), None, None)
                 .unwrap(),
             source_owner.join("swap-external-selection.json")
@@ -3943,6 +3976,15 @@ fn s18_protected_external_selection_keeps_exact_owner_geometry() {
             .into_iter()
             .filter(|other| *other != route)
         {
+            assert!(
+                swap_backend_owner_directory(
+                    owner,
+                    &wallet,
+                    Some(&indexed),
+                    Some((Path::new(crossed.restored), &inputs))
+                )
+                .is_err()
+            );
             assert!(
                 swap_external_selection_path(
                     owner,
@@ -4011,6 +4053,15 @@ fn s18_protected_external_selection_keeps_exact_owner_geometry() {
                 inputs.clone(),
             ),
         ] {
+            assert!(matches!(
+                swap_backend_owner_directory(
+                    &configured_owner,
+                    &configured_wallet,
+                    configured_indexed.as_deref(),
+                    Some((directory, &configured_inputs))
+                ),
+                Err(Error::Configuration)
+            ));
             assert!(matches!(
                 swap_external_selection_path(
                     &configured_owner,
