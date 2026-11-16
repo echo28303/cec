@@ -1474,3 +1474,9 @@ the continuation before Resume or any further financial release of that Claim.
 Both the owning original and normal node reply must identify the same candidate,
 with its exact checkpoint and no node error. This continuation can restore normal
 policy for payout work but never sends another Continue for the settled Claim.
+
+Each funded R3 continuation gives its fresh payout Sync/Discover a continuation
+label. Sync has no financial command ID: an old UNKNOWN Sync cannot be queried
+through financial-original reconciliation. Keep that response unchanged and
+approve a fresh view refresh for the new signed cut. Financial original labels
+and their query-only continuation rules remain unchanged.

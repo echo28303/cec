@@ -3620,7 +3620,10 @@ class Journey(native.Journey):
 
     def finish_settled_native_claim(self, setup, initial, trade, fund_tx, claim_tx):
         self.included(claim_tx)
-        self.intake(1, 'claim-payout-bob', claim_tx)
+        selected = self.continuation_selection
+        intake_label = (f"primary-{selected['sequence']:02}-claim-payout-bob"
+                        if selected is not None and selected['schema'] == R3_FUNDED_SCHEMA else 'claim-payout-bob')
+        self.intake(1, intake_label, claim_tx)
         self.timed('selected_receipt_and_independent_verifier', lambda: self.export_payout_receipt(claim_tx))
         self.require_tail('receipt_onward_intake')
         self.open_resident(0, money=True)

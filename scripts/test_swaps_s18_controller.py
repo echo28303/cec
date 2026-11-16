@@ -1793,6 +1793,23 @@ class R3FundedContinuation(unittest.TestCase):
                 self.assertNotIn('resume',[item[0] for item in events]);self.assertNotIn('continue_swap',[item[0] for item in events])
                 self.assertFalse((self.root/'native-claim-reconciliation-0027.json').exists())
 
+    def test_settled_payout_intake_uses_fresh_continuation_label_without_repeating_claim(self):
+        labels=[]
+        for sequence in (35,36):
+            journey=controller.Journey.__new__(controller.Journey)
+            journey.continuation_selection=dict(schema=controller.R3_FUNDED_SCHEMA,sequence=sequence,
+                native_settlement=dict(transaction_id_hex='9'*64,checkpoint_height=663))
+            journey.included=MagicMock();journey.intake=MagicMock();journey.swap=MagicMock();journey.resident=MagicMock()
+            journey.timed=MagicMock(side_effect=LookupError('stop before receipt export'))
+            with self.assertRaisesRegex(LookupError,'stop before receipt export'):
+                journey.finish_settled_native_claim({},[],'3'*64,'1'*64,'9'*64)
+            journey.included.assert_called_once_with('9'*64)
+            label=f'primary-{sequence:02}-claim-payout-bob'
+            journey.intake.assert_called_once_with(1,label,'9'*64);labels.append(label)
+            journey.swap.assert_not_called();journey.resident.assert_not_called()
+        self.assertEqual(len(set(labels)),2)
+        self.assertNotIn('claim-payout-bob',labels)
+
     def accepted_native_runner(self, settled_first=False, unknown=False, resume_status='observed', unpause_lag=0, initial_busy=0, pending_busy=0):
         self.accepted_native_cut();selected=self.selected;command=selected['native_claim']['command_id_hex']
         for name in ('checkpoints/swap-intended.json','checkpoints/latest-swap-receipt.json','controller-parent.json'):
