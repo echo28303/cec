@@ -821,7 +821,7 @@ impl State {
                 }
             })
             .collect::<Result<Vec<_>, StoreError>>()?;
-        Ok(target_completion_statements(
+        Ok(target_completion_statements_with_genesis(
             &statements,
             &|tx| self.ledger.applied().contains_key(tx),
             &|input| {
@@ -837,6 +837,7 @@ impl State {
                     .staking()
                     .is_some_and(|staking| staking.check(s).is_ok())
             },
+            self.ledger.descriptor().dpos_b10_retained_local(),
         ))
     }
     /// Ordinary requests prepay three facts; targets also prepay ownership
@@ -849,8 +850,14 @@ impl State {
     /// Exact metadata, accepted producer and membership proof own the public
     /// linkage; the wallet additionally retains the exact private predecessor.
     fn exit_completion_room(&self) -> Result<usize, StoreError> {
-        exit_completion_room_with_entries(
-            &self.exit_statements()?,
+        let statements = self.exit_statements()?;
+        let roots = retained_genesis_active_roots(
+            &statements,
+            &|tx| self.ledger.applied().contains_key(tx),
+            &|tx, s| retained_genesis_adoption(&self.ledger, tx, s),
+        );
+        exit_completion_room_with_genesis(
+            &statements,
             &|tx| self.ledger.applied().contains_key(tx),
             &|request| {
                 self.ledger.staking()?.target_selection(request).map(|s| {
@@ -925,6 +932,7 @@ impl State {
                 outputs.extend(result.residual_metadata().ok()?);
                 Some(outputs)
             },
+            &roots,
         )
     }
     /// Derive the selected native-Swap debt from existing checked state only.
@@ -972,9 +980,11 @@ impl State {
         statement: &cec_nam::dpos::Statement,
         statements: &[(Id, cec_nam::dpos::Statement)],
     ) -> bool {
-        exit_predecessor_retained(statement, statements, &|tx| {
-            self.ledger.applied().contains_key(tx)
-        })
+        let applied = |tx: &Id| self.ledger.applied().contains_key(tx);
+        let roots = retained_genesis_active_roots(statements, &applied, &|tx, s| {
+            retained_genesis_adoption(&self.ledger, tx, s)
+        });
+        exit_predecessor_retained_with_genesis(statement, statements, &applied, &roots)
     }
     /// Trade only exact unspent local payout intents against prepaid claim room.
     fn check_exit_note_headroom(&self, swap_remaining: usize) -> Result<(), StoreError> {
@@ -2192,6 +2202,25 @@ fn selected_completion_padding(
     ledger: &Ledger,
     b04: Option<&cec_core::pndr_dpos_b04_capacity::VerifiedB04LocalCapacity>,
 ) -> Result<bool, StoreError> {
+    if new_optional && ledger.descriptor().dpos_b10_retained_local() {
+        if let Event::Reserve(raw) | Event::Publish { payment: raw, .. } = event {
+            let candidate =
+                cec_nam::operation::Candidate::decode(raw).map_err(|_| StoreError::Integrity)?;
+            if let cec_nam::operation::Kind::DposClaim { statement } = &candidate.body.kind {
+                let statement = cec_nam::dpos::Statement::decode(statement)
+                    .map_err(|_| StoreError::Integrity)?;
+                if retained_genesis_adoption(
+                    ledger,
+                    &candidate.identity().map_err(|_| StoreError::Integrity)?,
+                    &statement,
+                ) {
+                    // Its exact Active leaf and residual frontier own all future
+                    // exit/carry facts. Keep this a fresh optional original.
+                    return Ok(false);
+                }
+            }
+        }
+    }
     if let Some(padding) = retained_capture_padding(
         new_optional,
         ledger.descriptor().dpos_b10_retained_local(),
@@ -3100,11 +3129,27 @@ mod status_tests {
 /// current result vector, may trade prepaid target work for their successors.
 /// Unknown/invalid dependencies remain retained and count toward byte/row caps;
 /// excluding them here preserves the original target's worst-case promises.
+#[cfg(test)]
 fn target_completion_statements(
     statements: &[(Id, cec_nam::dpos::Statement)],
     is_applied: &impl Fn(&Id) -> bool,
     canonical_outputs: &impl Fn(&cec_nam::dpos::Metadata) -> Option<Vec<cec_nam::dpos::Metadata>>,
     canonical_request: &impl Fn(&cec_nam::dpos::Statement) -> bool,
+) -> Vec<(Id, cec_nam::dpos::Statement)> {
+    target_completion_statements_with_genesis(
+        statements,
+        is_applied,
+        canonical_outputs,
+        canonical_request,
+        false,
+    )
+}
+fn target_completion_statements_with_genesis(
+    statements: &[(Id, cec_nam::dpos::Statement)],
+    is_applied: &impl Fn(&Id) -> bool,
+    canonical_outputs: &impl Fn(&cec_nam::dpos::Metadata) -> Option<Vec<cec_nam::dpos::Metadata>>,
+    canonical_request: &impl Fn(&cec_nam::dpos::Statement) -> bool,
+    retained_genesis: bool,
 ) -> Vec<(Id, cec_nam::dpos::Statement)> {
     use cec_nam::dpos::Action;
     statements
@@ -3152,7 +3197,17 @@ fn target_completion_statements(
                             .any(|original| original.history == history.history)
                 })
             });
-            if entry_lineage && matches!(s.action, Action::RequestExit | Action::RequestTarget) {
+            let genesis_lineage = retained_genesis
+                && s.inputs.iter().flat_map(|m| &m.exposures).any(|history| {
+                    statements.iter().any(|(_, prior)| {
+                        prior.action == Action::Adopt
+                            && prior.commission_selection.is_none()
+                            && prior.entitlement == history.history
+                    })
+                });
+            if (entry_lineage || genesis_lineage)
+                && matches!(s.action, Action::RequestExit | Action::RequestTarget)
+            {
                 return canonical_request(s);
             }
             if !s
@@ -3322,6 +3377,7 @@ fn exit_completion_room_with_moves(
         &|_, _| None,
     )
 }
+#[cfg(test)]
 fn exit_completion_room_with_entries(
     statements: &[(Id, cec_nam::dpos::Statement)],
     is_applied: &impl Fn(&Id) -> bool,
@@ -3329,6 +3385,25 @@ fn exit_completion_room_with_entries(
     captured: &impl Fn(&Id, &cec_nam::dpos::Statement) -> Option<(Id, Option<cec_nam::dpos::Metadata>)>,
     moved: &impl Fn(&Id, &cec_nam::dpos::Statement) -> Option<Vec<cec_nam::dpos::Metadata>>,
     entered: &impl Fn(&Id, &cec_nam::dpos::Statement) -> Option<Vec<cec_nam::dpos::Metadata>>,
+) -> Result<usize, StoreError> {
+    exit_completion_room_with_genesis(
+        statements,
+        is_applied,
+        target_branches,
+        captured,
+        moved,
+        entered,
+        &[],
+    )
+}
+fn exit_completion_room_with_genesis(
+    statements: &[(Id, cec_nam::dpos::Statement)],
+    is_applied: &impl Fn(&Id) -> bool,
+    target_branches: &impl Fn(Id) -> Option<(bool, bool)>,
+    captured: &impl Fn(&Id, &cec_nam::dpos::Statement) -> Option<(Id, Option<cec_nam::dpos::Metadata>)>,
+    moved: &impl Fn(&Id, &cec_nam::dpos::Statement) -> Option<Vec<cec_nam::dpos::Metadata>>,
+    entered: &impl Fn(&Id, &cec_nam::dpos::Statement) -> Option<Vec<cec_nam::dpos::Metadata>>,
+    genesis_roots: &[(Id, cec_nam::dpos::Metadata)],
 ) -> Result<usize, StoreError> {
     use cec_nam::dpos::{Action, Class};
     let mut used = BTreeSet::new();
@@ -3586,7 +3661,8 @@ fn exit_completion_room_with_entries(
     // well as all three continuations. Lineage is owner-proof constrained;
     // equal metadata within a lineage is a multiset of the same owner's rights.
     // Split/history changes are optional and replace exactly one prepaid leaf.
-    for (_, metadata) in target_active_frontier(statements, is_applied)? {
+    for (_, metadata) in target_active_frontier_with_genesis(statements, is_applied, genesis_roots)?
+    {
         remaining = remaining.checked_add(4).ok_or(StoreError::Limit)?;
         *carries
             .entry((metadata.pool, metadata.role as u8))
@@ -3751,15 +3827,95 @@ fn retained_commission_full_exit(
     })
 }
 
+/// Only this retained descriptor prepays a genuine genesis delegation's Active
+/// future. The genesis owner/metadata are authenticated by the normal ledger;
+/// retained owner proofs alone cannot invent an entitlement or its inclusion.
+fn retained_genesis_adoption_matches(
+    s: &cec_nam::dpos::Statement,
+    retained_profile: bool,
+    binding: Id,
+    context: Id,
+    expected: Option<(cec_nam::note::FieldBytes, cec_nam::dpos::Metadata)>,
+) -> bool {
+    use cec_nam::dpos::{Action, Class};
+    retained_profile
+        && s.action == Action::Adopt
+        && s.binding == binding
+        && s.nam_context == context
+        && s.profile == cec_nam::dpos::Artifacts::profile()
+        && s.commission_selection.is_none()
+        && s.reserve_selection.is_none()
+        && s.inputs.is_empty()
+        && s.nullifiers.is_empty()
+        && s.outputs.len() == 1
+        && expected.is_some_and(|(owner, metadata)| {
+            s.genesis_owner == owner
+                && metadata.class == Class::Active
+                && metadata.role == cec_nam::genesis_partition::Role::Delegation
+                && metadata.units != cec_nam::dpos::Shares::ZERO
+                && s.outputs[0].1 == metadata
+        })
+}
+
+fn retained_genesis_adoption(ledger: &Ledger, tx: &Id, s: &cec_nam::dpos::Statement) -> bool {
+    let Some(staking) = ledger.staking() else {
+        return false;
+    };
+    let expected = staking
+        .entitlement(s.entitlement)
+        .ok()
+        .and_then(|e| Some((e.owner, staking.initial_metadata(s.entitlement).ok()?)));
+    retained_genesis_adoption_matches(
+        s,
+        ledger.descriptor().dpos_b10_retained_local(),
+        staking.binding(),
+        ledger.descriptor().nam_genesis().context().identity(),
+        expected,
+    ) && if ledger.applied().contains_key(tx) {
+        staking.source_consumed(s.entitlement)
+    } else {
+        staking.check(s).is_ok()
+    }
+}
+
+/// Competing proof-valid adoptions of one source are alternatives. An applied
+/// original wins; its immutable economic source is counted once, even after a
+/// later request consumes the original claim and leaves an Active residual.
+fn retained_genesis_active_roots(
+    statements: &[(Id, cec_nam::dpos::Statement)],
+    is_applied: &impl Fn(&Id) -> bool,
+    canonical: &impl Fn(&Id, &cec_nam::dpos::Statement) -> bool,
+) -> Vec<(Id, cec_nam::dpos::Metadata)> {
+    let mut roots = BTreeMap::<Id, (Id, cec_nam::dpos::Metadata)>::new();
+    for (tx, s) in statements {
+        if canonical(tx, s)
+            && roots
+                .get(&s.entitlement)
+                .is_none_or(|(prior, _)| !is_applied(prior) && is_applied(tx))
+        {
+            roots.insert(s.entitlement, (*tx, s.outputs[0].1.clone()));
+        }
+    }
+    roots.into_values().collect()
+}
+
 /// Current private-ownership rights with target, move or funded-entry provenance,
 /// reconstructed only from retained verified statements. The immutable request's source is unique
 /// to one owner. Ordinary transformations preserve that lineage in their proof.
+#[cfg(test)]
 fn target_active_frontier(
     statements: &[(Id, cec_nam::dpos::Statement)],
     is_applied: &impl Fn(&Id) -> bool,
 ) -> Result<Vec<(Id, cec_nam::dpos::Metadata)>, StoreError> {
+    target_active_frontier_with_genesis(statements, is_applied, &[])
+}
+fn target_active_frontier_with_genesis(
+    statements: &[(Id, cec_nam::dpos::Statement)],
+    is_applied: &impl Fn(&Id) -> bool,
+    genesis_roots: &[(Id, cec_nam::dpos::Metadata)],
+) -> Result<Vec<(Id, cec_nam::dpos::Metadata)>, StoreError> {
     use cec_nam::dpos::{Action, Class};
-    let mut leaves = Vec::new();
+    let mut leaves = genesis_roots.to_vec();
     let mut consumed = BTreeSet::new();
     for (tx, s) in selected_exit_requests(statements, is_applied)?.values() {
         if s.action == Action::RequestMove {
@@ -3851,6 +4007,14 @@ fn exit_predecessor_retained(
     statements: &[(Id, cec_nam::dpos::Statement)],
     is_applied: &impl Fn(&Id) -> bool,
 ) -> bool {
+    exit_predecessor_retained_with_genesis(statement, statements, is_applied, &[])
+}
+fn exit_predecessor_retained_with_genesis(
+    statement: &cec_nam::dpos::Statement,
+    statements: &[(Id, cec_nam::dpos::Statement)],
+    is_applied: &impl Fn(&Id) -> bool,
+    genesis_roots: &[(Id, cec_nam::dpos::Metadata)],
+) -> bool {
     use cec_nam::dpos::Action;
     if statement.action == Action::Merge {
         return statement.inputs.len() == 2
@@ -3867,13 +4031,14 @@ fn exit_predecessor_retained(
     if statement.action == Action::RequestExit {
         return statement.inputs.len() == 1
             && statement.outputs.len() == 1
-            && target_active_frontier(
+            && target_active_frontier_with_genesis(
                 &statements
                     .iter()
                     .filter(|(_, s)| s.nullifiers != statement.nullifiers)
                     .cloned()
                     .collect::<Vec<_>>(),
                 is_applied,
+                genesis_roots,
             )
             .is_ok_and(|leaves| {
                 leaves
@@ -7530,5 +7695,182 @@ mod retained_commission_completion_tests {
             check_fresh_optional_capacity(true, 3, Some(2)),
             Err(StoreError::Busy)
         ));
+    }
+}
+
+#[cfg(test)]
+mod retained_genesis_completion_tests {
+    use super::*;
+    use cec_nam::{
+        dpos::{Action, Class, Exposure, Metadata, Units, Witness},
+        genesis_partition::Role,
+        note::FieldBytes,
+    };
+    fn field(n: u8) -> FieldBytes {
+        let mut bytes = [0; 32];
+        bytes[0] = n;
+        FieldBytes::new(bytes).unwrap()
+    }
+    #[test]
+    fn a3_genesis_partial_exit_prepays_exact_residual_and_carry() {
+        let active = Metadata {
+            pool: [1; 32],
+            role: Role::Delegation,
+            class: Class::Active,
+            units: Units::from_atoms(69).unwrap().into(),
+            effective_height: 1,
+            maturity_seconds: 0,
+            reservation: [0; 32],
+            target_lineage: [0; 32],
+            move_lineage: [0; 32],
+            exposures: vec![Exposure::new([4; 32], Units::from_atoms(69).unwrap())],
+        };
+        // Only deterministic statement/metadata construction; no proving keys,
+        // proof, Guard, native producer, signer or private runtime is opened.
+        let adoption = Witness::adoption(
+            [2; 32],
+            [3; 32],
+            [4; 32],
+            field(7).field(),
+            active.clone(),
+            [5; 32],
+            field(8),
+        )
+        .unwrap()
+        .statement.clone();
+        let expected = Some((adoption.genesis_owner, active.clone()));
+        let matches = |s: &cec_nam::dpos::Statement, retained: bool| {
+            retained_genesis_adoption_matches(
+                s,
+                retained,
+                adoption.binding,
+                adoption.nam_context,
+                expected.clone(),
+            )
+        };
+        assert!(matches(&adoption, true));
+        assert!(!matches(&adoption, false));
+        assert!(!retained_genesis_adoption_matches(
+            &adoption,
+            true,
+            adoption.binding,
+            adoption.nam_context,
+            None
+        ));
+        for change in 0..7 {
+            let mut wrong = adoption.clone();
+            match change {
+                0 => wrong.genesis_owner = field(99),
+                1 => wrong.binding[0] ^= 1,
+                2 => wrong.nam_context[0] ^= 1,
+                3 => wrong.profile[0] ^= 1,
+                4 => wrong.outputs[0].1.units = Units::from_atoms(70).unwrap().into(),
+                5 => wrong.outputs[0].1.exposures[0].history[0] ^= 1,
+                _ => {
+                    wrong.commission_selection = Some(cec_nam::dpos::CommissionSelection {
+                        predecessor: 0,
+                        through_height: 10,
+                    })
+                }
+            }
+            assert!(!matches(&wrong, true));
+        }
+        let mut request = adoption.clone();
+        request.action = Action::RequestExit;
+        request.entitlement = [0; 32];
+        request.genesis_owner = field(0);
+        request.inputs = vec![active.clone()];
+        request.nullifiers = vec![field(9)];
+        let mut split =
+            cec_nam::dpos::split_metadata(&active, Units::from_atoms(46).unwrap()).unwrap();
+        split[1].class = Class::Reserved;
+        split[1].reservation = field(9).bytes();
+        request.outputs = vec![(field(10), split[0].clone()), (field(11), split[1].clone())];
+        let rows = vec![([60; 32], adoption.clone()), ([61; 32], request.clone())];
+        let applied = |tx: &Id| *tx == rows[0].0;
+        let canonical = |_: &Id, s: &cec_nam::dpos::Statement| matches(s, true);
+        let roots = retained_genesis_active_roots(&rows, &applied, &canonical);
+        assert_eq!(roots.len(), 1);
+        let room = |facts: &[(Id, cec_nam::dpos::Statement)], roots: &[(Id, Metadata)]| {
+            exit_completion_room_with_genesis(
+                facts,
+                &applied,
+                &|_| None,
+                &|_, _| None,
+                &|_, _| None,
+                &|_, _| None,
+                roots,
+            )
+            .unwrap()
+        };
+        assert_eq!(room(&rows[..1], &roots), 4);
+        assert_eq!(room(&rows, &roots), 8); // exit3 + Active4 + eventual same-role Merge1.
+        assert_eq!(
+            exit_completion_room_with_entries(
+                &rows,
+                &applied,
+                &|_| None,
+                &|_, _| None,
+                &|_, _| None,
+                &|_, _| None
+            )
+            .unwrap(),
+            3
+        ); // Old profiles unchanged.
+        let frontier = target_active_frontier_with_genesis(&rows, &applied, &roots).unwrap();
+        assert!(frontier == vec![(rows[1].0, split[0].clone())]);
+        // An unapplied genesis original cannot supply a consumable predecessor.
+        let unknown = target_active_frontier_with_genesis(&rows, &|_| false, &roots).unwrap();
+        assert!(unknown == vec![(rows[0].0, active.clone())]);
+        let filtered =
+            target_completion_statements_with_genesis(&rows, &applied, &|_| None, &|_| false, true);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(room(&filtered, &roots), 4); // Refused imports cannot discharge or split debt.
+        let mut duplicate = rows.clone();
+        duplicate.push(([62; 32], adoption.clone()));
+        let deduplicated = retained_genesis_active_roots(&duplicate, &applied, &canonical);
+        assert!(deduplicated == roots);
+        assert_eq!(room(&duplicate, &deduplicated), 8);
+        let mut residual_exit = request;
+        residual_exit.inputs = vec![split[0].clone()];
+        residual_exit.nullifiers = vec![field(12)];
+        let mut pending = split[0].clone();
+        pending.class = Class::Reserved;
+        pending.reservation = field(12).bytes();
+        residual_exit.outputs = vec![(field(13), pending)];
+        assert!(!exit_predecessor_retained_with_genesis(
+            &residual_exit,
+            &rows,
+            &applied,
+            &roots
+        ));
+        assert!(exit_predecessor_retained_with_genesis(
+            &residual_exit,
+            &rows,
+            &|_| true,
+            &roots
+        ));
+        let cap = Capacity::DposB03Local;
+        let cert = 41 + AuthorityTag::SIZE + cap.max_slots().div_ceil(8) + 64 * cap.max_slots();
+        let per = cec_ledger::descriptor::P8_OWNER_CANDIDATE_BYTES + 3 * cert + 128;
+        assert_eq!(per, 22911);
+        // Selected peaks are Adopt: 1+4=5, strict partial: 2+8=10.
+        // Keeping blanket12 after adopting typed4 would refuse at 17.
+        assert!(check_p8_dependency_capacity_with_capacity(1, 1, 0, 0, per, true, 4, cap).is_err());
+        check_p8_dependency_capacity_with_capacity(1, 1, per, per, per, false, 4, cap).unwrap();
+        check_p8_dependency_capacity_with_capacity(2, 2, 2 * per, 2 * per, per, false, 8, cap)
+            .unwrap();
+        let bytes = cap.max_origin_dependency_bytes() - 8 * per;
+        check_p8_dependency_capacity_with_capacity(8, 8, bytes, bytes, per, false, 8, cap).unwrap();
+        assert!(
+            check_p8_dependency_capacity_with_capacity(9, 9, bytes, bytes, per, false, 8, cap)
+                .is_err()
+        );
+        assert!(
+            check_p8_dependency_capacity_with_capacity(8, 8, bytes + 1, bytes, per, false, 8, cap)
+                .is_err()
+        );
+        check_fresh_optional_capacity(true, 2, Some(2)).unwrap();
+        assert!(check_fresh_optional_capacity(true, 3, Some(2)).is_err());
     }
 }

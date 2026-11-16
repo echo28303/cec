@@ -123,6 +123,7 @@ fn retained_staking_directory(engine_genesis: &Path) -> Result<std::path::PathBu
     for root in [
         cec_core::pndr_dpos_b10_a1_binding::RUN_ROOT,
         cec_core::pndr_dpos_b10_a2_binding::RUN_ROOT,
+        cec_core::pndr_dpos_b10_a3_binding::RUN_ROOT,
     ] {
         let root = Path::new(root);
         if engine_genesis == root.join("engine/config/genesis.json") {
@@ -943,7 +944,11 @@ impl ApplicationGenesis {
         if ![
             cec_core::pndr_dpos_b10_a1_binding::RUN_ROOT,
             cec_core::pndr_dpos_b10_a2_binding::RUN_ROOT,
-        ].iter().any(|root| expected_root == Path::new(root)) {
+            cec_core::pndr_dpos_b10_a3_binding::RUN_ROOT,
+        ]
+        .iter()
+        .any(|root| expected_root == Path::new(root))
+        {
             return Err(BootstrapError::Contract);
         }
         let selected_genesis = expected_root.join("engine/config/genesis.json");
@@ -3270,6 +3275,7 @@ mod tests {
         for root in [
             cec_core::pndr_dpos_b10_a1_binding::RUN_ROOT,
             cec_core::pndr_dpos_b10_a2_binding::RUN_ROOT,
+            cec_core::pndr_dpos_b10_a3_binding::RUN_ROOT,
         ] {
             let root = Path::new(root);
             assert_eq!(
@@ -3277,7 +3283,9 @@ mod tests {
                 root.join("public/staking")
             );
         }
-        assert!(retained_staking_directory(Path::new("/tmp/other/engine/config/genesis.json")).is_err());
+        assert!(
+            retained_staking_directory(Path::new("/tmp/other/engine/config/genesis.json")).is_err()
+        );
     }
 
     #[test]

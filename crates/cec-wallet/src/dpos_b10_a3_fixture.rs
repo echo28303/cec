@@ -1,0 +1,681 @@
+//! A3's original genuine partial delegation, with separate custody and permit.
+use super::*;
+use cec_core::pndr_dpos_b10_a3_binding as a3;
+use cec_nam::dpos::{Action, Class, Shares, Units};
+pub(super) fn retained_h10() -> bool {
+    match std::env::var("CEC_B10_A3_RETAINED_H10").as_deref() {
+        Err(std::env::VarError::NotPresent) => false,
+        Ok("1") => true,
+        _ => panic!("unselected A3 retained phase"),
+    }
+}
+pub(super) fn remaining_work() -> u64 {
+    let path = PathBuf::from(std::env::var_os("CEC_B10_A3_INVOCATION_PATH").unwrap());
+    let root = Path::new(a3::RUN_ROOT);
+    let sequence = if retained_h10() {
+        match path.file_name().and_then(|s| s.to_str()) {
+            Some("02.json") => 2,
+            Some("03.json") => 3,
+            _ => panic!("unselected H10 continuation"),
+        }
+    } else {
+        1
+    };
+    assert_eq!(path, root.join(format!("invocations/{sequence:02}.json")));
+    let meta = fs::symlink_metadata(&path).unwrap();
+    assert!(meta.is_file() && !meta.file_type().is_symlink());
+    assert_eq!(meta.mode() & 0o777, 0o600);
+    assert_eq!(meta.nlink(), 1);
+    assert_eq!(meta.uid(), unsafe { libc::geteuid() });
+    let raw = fs::read(path).unwrap();
+    assert_eq!(
+        hex::encode(Sha256::digest(&raw)),
+        std::env::var("CEC_B10_A3_INVOCATION_SHA256").unwrap()
+    );
+    let value = cec_core::cj::parse(&raw, 8192).unwrap();
+    assert_eq!(cec_core::cj::encode(&value).unwrap(), raw);
+    let fields = cec_core::cj::exact_fields(
+        &value,
+        &[
+            "schema",
+            "run_root",
+            "source_commit",
+            "sequence",
+            "not_before_unix",
+            "work_expires_unix",
+            "expires_unix",
+            "max_native_height",
+            "max_fresh_work",
+            "max_originals",
+            "max_admission_markers",
+            "max_handovers",
+        ],
+    )
+    .unwrap();
+    assert_eq!(fields["schema"], "cec-dpos-b10-a3-invocation-v1");
+    assert_eq!(fields["run_root"], a3::RUN_ROOT);
+    assert_eq!(
+        fields["source_commit"],
+        std::env::var("CEC_B10_A3_SOURCE_COMMIT").unwrap()
+    );
+    assert_eq!(fields["sequence"], sequence);
+    for (key, expected) in [
+        ("max_native_height", 64),
+        ("max_fresh_work", 2),
+        ("max_originals", 12),
+        ("max_admission_markers", 8),
+        ("max_handovers", 8),
+    ] {
+        assert_eq!(fields[key], expected);
+    }
+    let start = fields["not_before_unix"].as_u64().unwrap();
+    let end = fields["work_expires_unix"].as_u64().unwrap();
+    let absolute = fields["expires_unix"].as_u64().unwrap();
+    assert!(end > start && end - start <= 1500);
+    assert_eq!(absolute.checked_sub(end), Some(300));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert!(now >= start && now < end);
+    let remaining = end.checked_sub(now).unwrap().saturating_sub(1);
+    assert!(remaining > 0);
+    preflight_shape();
+    remaining
+}
+
+fn preflight_shape() {
+    let cap = cec_core::handover::Capacity::DposB03Local;
+    assert!(2 <= a3::PRIMARY_MAX_FRESH_WORK);
+    assert!(5 <= a3::PRIMARY_MAX_ORIGINALS);
+    assert!(32 <= a3::PRIMARY_MAX_HEIGHT);
+    assert!(6 <= cap.max_transitions());
+    assert!(7 + 2 < a1::MONETARY_COMPLEX_ORIGINS);
+    let facts = 10usize; // Two originals, exit3, Active residual4 and carry Merge1.
+    let slots = cap.max_slots();
+    let certificate =
+        41 + cec_core::certificate::AuthorityTag::SIZE + slots.div_ceil(8) + slots * 64;
+    let per = cec_ledger::descriptor::P8_OWNER_CANDIDATE_BYTES + 3 * certificate + 128;
+    assert!(facts <= cap.max_local_payments() && facts <= cap.max_payments());
+    assert!(facts * per <= cap.max_origin_dependency_bytes());
+    assert!(
+        facts * per <= cap.local_dependency_bytes() && facts * per <= cap.global_dependency_bytes()
+    );
+    assert!(5 < crate::wallet_store::dpos_owner_store::MAX_PLANS);
+    assert!(7 + 2 < a1::MONETARY_RESIDENT_BRANCHES);
+}
+#[test]
+fn a3_selected_partial_shape_fits_unchanged_limits() {
+    preflight_shape();
+}
+
+pub(super) fn retain_execution(root: &Path, init: &Value, app: &[u8]) {
+    let value = json!({"schema":"cec-dpos-b10-a3-execution-v1","run_root":a3::RUN_ROOT,
+      "source_commit":std::env::var("CEC_B10_A3_SOURCE_COMMIT").unwrap(),
+      "local_profile_hex":hex::encode(a1::profile()),
+      "init_request_sha256":hex::encode(Sha256::digest(serde_json::to_vec(init).unwrap())),
+      "app_state_sha256":hex::encode(Sha256::digest(app)),"max_native_height":64,
+      "max_fresh_work":2,"max_originals":12,"max_admission_markers":8,"max_handovers":8});
+    retain(
+        &root.join("execution.json"),
+        &cec_core::cj::encode(&value).unwrap(),
+    );
+}
+
+pub(super) async fn certify_all(
+    nodes: &[Arc<cec_node::Node>],
+    ledger: &Ledger,
+    bytes: &[u8],
+) -> (Vec<u8>, Vec<u8>) {
+    // Delegation changes actual powers. All four current participants guarantee
+    // the owning weighted quorum; a positional first-three shortcut does not.
+    let mut reserve = Vec::new();
+    for node in nodes {
+        reserve.push(
+            component_fixture::peer_vote(node, bytes, None)
+                .await
+                .unwrap(),
+        );
+    }
+    let rc = certificate(ledger, Phase::Reserve, &reserve);
+    let mut publish = Vec::new();
+    let raw = rc.encode().unwrap();
+    for node in nodes {
+        publish.push(
+            component_fixture::peer_vote(node, bytes, Some(&raw))
+                .await
+                .unwrap(),
+        );
+    }
+    receipt(bytes, &rc, &certificate(ledger, Phase::Publish, &publish))
+}
+
+pub(super) fn low_space_refuses(history: &History, bytes: &[u8]) {
+    let writer = &history.writers[1];
+    let tx = Candidate::decode(bytes).unwrap().identity().unwrap();
+    let before = writer.status().unwrap();
+    let ledger = writer.snapshot().unwrap().state_hash();
+    let duties = writer.historical_payment_duties(tx).unwrap();
+    writer.test_set_retained_space_unavailable(true).unwrap();
+    assert!(matches!(
+        writer.continue_financial(Phase::Reserve, bytes, None),
+        Err(cec_store::StoreError::Busy)
+    ));
+    writer.test_set_retained_space_unavailable(false).unwrap();
+    let after = writer.status().unwrap();
+    assert_eq!(before.durable_sequence, after.durable_sequence);
+    assert_eq!(before.reserve_count, after.reserve_count);
+    assert_eq!(before.reserve_budget, after.reserve_budget);
+    assert_eq!(writer.snapshot().unwrap().state_hash(), ledger);
+    assert!(writer.historical_payment_duties(tx).unwrap() == duties);
+    retain_json(
+        &history.root.join("partial-low-space-refusal.json"),
+        &json!({"candidate":hex::encode(tx),
+      "before_effects":true,"durable_sequence":before.durable_sequence,"state_duties_reservations_unchanged":true}),
+    );
+}
+
+pub(super) async fn run_trace(
+    mut h: A1History,
+    seed: [u8; 32],
+    finalizer: SigningKey,
+    issuer: SigningKey,
+    started: Instant,
+    api: TcpListener,
+) {
+    let root = h.inner.root.clone();
+    assert_eq!(root, Path::new(a3::RUN_ROOT));
+    let genesis = h.inner.genesis.clone();
+    let blocks = root.join("public/blocks");
+    let deadline = lifetime_work_deadline();
+    // This zero-fee staking path has no contacted recipient. Use normal
+    // protected creation directly; contact setup cannot grant staking rights.
+    private_dir(&root.join("owner"));
+    let (mut wallet, mut view) = crate::pndr_import_history::create_fresh_local_network_until(
+        &root.join("owner/wallet"),
+        &root.join("owner/keyring"),
+        zeroize::Zeroizing::new(seed),
+        &genesis,
+        &crate::pndr_import_history::HistoryPaths {
+            helper: &h.inner.helper,
+            engine_genesis: &h.inner.engine,
+            blocks: &blocks,
+            pages: &root.join("owner/public-pages"),
+        },
+        9,
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        deadline,
+    )
+    .unwrap();
+    wallet
+        .provision_nam_authority(crate::NamAuthorityPurpose::Admission, finalizer.to_bytes())
+        .unwrap();
+    wallet
+        .provision_nam_authority(crate::NamAuthorityPurpose::Issuer, issuer.to_bytes())
+        .unwrap();
+    wallet.refresh_view(&mut view).unwrap();
+    let owner = CurrentWallet {
+        wallet,
+        view,
+        config: crate::cli::Config {
+            wallet_dir: root.join("owner/wallet"),
+            api_address: api.local_addr().unwrap(),
+            native_observer: h.inner.helper.clone(),
+            engine_genesis_file: h.inner.engine.clone(),
+            history_cache: blocks,
+            public_pages_v2: Some(root.join("owner/public-pages")),
+        },
+        genesis,
+    };
+    run_owner_trace(h, owner, started).await;
+}
+
+async fn run_owner_trace(mut h: A1History, mut owner: CurrentWallet, started: Instant) {
+    let root = h.inner.root.clone();
+    let genesis = h.inner.genesis.clone();
+    let deadline = lifetime_work_deadline();
+    let own = owner.wallet.nam_owner().unwrap();
+    let initial = h.inner.writers[0].snapshot().unwrap();
+    let entitlement = initial
+        .descriptor()
+        .nam_genesis()
+        .partition()
+        .entitlements()
+        .iter()
+        .filter(|e| e.owner == own && e.role == cec_nam::genesis_partition::Role::Delegation)
+        .max_by_key(|e| e.amount)
+        .unwrap()
+        .clone();
+    assert_eq!(entitlement.amount, 69);
+    assert!(
+        initial
+            .staking()
+            .unwrap()
+            .financial_owner(entitlement.pool)
+            .unwrap()
+            != own
+    );
+    let entitlement_id = entitlement.identity;
+    let (adopt, _, _) = execute(
+        &mut owner,
+        &mut h,
+        Command::Adopt {
+            admission: WalletAdmissionPolicy::NoExpiration,
+            fee: 0,
+            entitlement: hex::encode(entitlement_id),
+        },
+        11,
+        0,
+    )
+    .await;
+    assert_eq!(adopt.action, Action::Adopt);
+    assert_eq!(adopt.outputs.len(), 1);
+    let original = &adopt.outputs[0];
+    assert!(original.1.role == cec_nam::genesis_partition::Role::Delegation);
+    assert_eq!(original.1.class, Class::Active);
+    let total = original.1.units.get();
+    let requested = total / 2;
+    assert!(requested > 0 && requested < total);
+    while h.height() < 18 {
+        h.advance(vec![], false, None);
+    }
+    owner
+        .advance_to_until(&NativeCrypto::new(), 17, None, deadline)
+        .unwrap();
+    let (request, _, _) = execute(
+        &mut owner,
+        &mut h,
+        Command::Request {
+            admission: WalletAdmissionPolicy::NoExpiration,
+            fee: 0,
+            claim: hex::encode(original.0.bytes()),
+            units: requested,
+        },
+        19,
+        0,
+    )
+    .await;
+    assert_eq!(request.outputs.len(), 2);
+    let residual = request
+        .outputs
+        .iter()
+        .find(|(_, m)| m.class == Class::Active)
+        .unwrap()
+        .clone();
+    let pending = request
+        .outputs
+        .iter()
+        .find(|(_, m)| m.class == Class::Reserved)
+        .unwrap()
+        .clone();
+    assert_eq!(residual.1.units.get(), total - requested);
+    assert_eq!(pending.1.units.get(), requested);
+    assert!(residual.1.role == cec_nam::genesis_partition::Role::Delegation);
+    for writer in &h.inner.writers {
+        writer.select_retained_segment().unwrap();
+    }
+    for i in 0..4 {
+        h.inner.reopen(i);
+    }
+    for (_, metadata) in [&residual, &pending] {
+        assert_eq!(
+            metadata.exposures[0].history,
+            original.1.exposures[0].history
+        );
+    }
+    while h.height() < 22 {
+        h.advance(vec![], false, None);
+    }
+    let at_e = h.inner.writers[0].snapshot().unwrap();
+    let residual_assets_e = at_e.staking().unwrap().owned_assets(&residual.1).unwrap();
+    let pending_assets_e = at_e.staking().unwrap().owned_assets(&pending.1).unwrap();
+    assert!(residual_assets_e > Units::ZERO && pending_assets_e > Units::ZERO);
+    while h.height() < 24 {
+        h.advance(vec![], false, None);
+    }
+    owner
+        .advance_to_until(&NativeCrypto::new(), 23, None, deadline)
+        .unwrap();
+    let current = h.inner.writers[0].snapshot().unwrap();
+    let result = current
+        .staking()
+        .unwrap()
+        .result(pending.1.reservation)
+        .unwrap()
+        .clone();
+    assert!(result.effective_height > 20 && result.effective_height <= 24);
+    assert_eq!(result.requested_units.get(), requested);
+    assert_eq!(
+        u128::from(pending_assets_e.get()),
+        result.metadata.units.get()
+    );
+    let clear = u64::try_from(result.metadata.maturity_seconds)
+        .unwrap()
+        .max(result.liability_deadline.checked_add(1).unwrap());
+    let age = clear.saturating_sub(seconds(25, 0));
+    retain_json(
+        &root.join("partial-effective-and-aging.json"),
+        &json!({"E":result.effective_height,
+      "E_seconds":result.effective_seconds,"maturity_seconds":result.metadata.maturity_seconds,
+      "liability_deadline":result.liability_deadline,"component_age_offset":age,"original_units":total,
+      "requested_units":requested,"residual_units":residual.1.units.get(),"scope":"signed-offline component, not elapsed live maturity"}),
+    );
+    let (realized, _, _) = execute(
+        &mut owner,
+        &mut h,
+        Command::Realize {
+            admission: WalletAdmissionPolicy::NoExpiration,
+            fee: 0,
+            claim: hex::encode(pending.0.bytes()),
+        },
+        25,
+        age,
+    )
+    .await;
+    let (closed, _, _) = execute(
+        &mut owner,
+        &mut h,
+        Command::Close {
+            admission: WalletAdmissionPolicy::NoExpiration,
+            fee: 0,
+            claim: hex::encode(realized.outputs[0].0.bytes()),
+        },
+        27,
+        age,
+    )
+    .await;
+    let (redeem, _, bytes) = execute(
+        &mut owner,
+        &mut h,
+        Command::Redeem {
+            admission: WalletAdmissionPolicy::NoExpiration,
+            fee: 0,
+            claim: hex::encode(closed.outputs[0].0.bytes()),
+        },
+        29,
+        age,
+    )
+    .await;
+    assert!(redeem.payout_atoms > 0);
+    let carry = redeem.outputs[0].1.units.get();
+    assert_eq!(
+        u128::from(redeem.payout_atoms) * 4096 + carry,
+        result.metadata.units.get()
+    );
+    audit_native_payout_with_count(
+        &mut h, &mut owner, &redeem, &bytes, 25, age, deadline, false, 5,
+    );
+    let final_state = h.inner.writers[0].snapshot().unwrap();
+    let residual_assets_f = final_state
+        .staking()
+        .unwrap()
+        .owned_assets(&residual.1)
+        .unwrap();
+    assert!(residual_assets_f > Units::ZERO);
+    retain_json(
+        &root.join("partial-branch-accounting.json"),
+        &json!({
+      "original_entitlement":hex::encode(entitlement_id),"genesis_delegation_atoms":69,
+      "origin":hex::encode(original.1.exposures[0].history),"original_shares":total,
+      "exit_shares":requested,"residual_shares":residual.1.units.get(),
+      "E":result.effective_height,"residual_assets_at_E":residual_assets_e.get(),
+      "exit_assets_at_E":pending_assets_e.get(),"residual_assets_at_F":residual_assets_f.get(),
+      "payout_atoms":redeem.payout_atoms,"exit_carry_quanta":carry,
+      "both_original_lineages_preserved":true,"exit_payout_plus_carry_equals_frozen_assets":true}),
+    );
+    let residual_row = owner.wallet.store.dpos_claim(&residual.0.bytes()).unwrap();
+    let residual_opening = residual_row.opening().unwrap();
+    assert!(residual_opening.metadata == residual.1);
+    let nf = residual_opening
+        .nullifier(
+            residual_row.binding,
+            residual_row.profile,
+            owner.wallet.nam_secret().unwrap().field(),
+        )
+        .unwrap();
+    assert!(!final_state.staking().unwrap().claim_spent(nf.bytes()));
+    assert!(!owner.wallet.store.dpos_claim_locked(&nf.bytes()).unwrap());
+    let witness = crate::dpos_owner::continuation_witness(
+        final_state.staking().unwrap(),
+        owner.wallet.nam_secret().unwrap(),
+        vec![residual_opening],
+        Action::RequestExit,
+        Some(residual.1.units.get()),
+        final_state.descriptor().nam_context().identity(),
+        final_state.root(),
+    )
+    .unwrap();
+    final_state
+        .staking()
+        .unwrap()
+        .check(&witness.statement)
+        .unwrap();
+    // No residual operation is prepared, proved or signed: the ordinary owner
+    // composition and owning current check establish its surviving usability.
+    let plans = owner.wallet.store.dpos_plans().unwrap();
+    assert_eq!(plans.len(), 5);
+    let original_plans = plans
+        .iter()
+        .map(|p| {
+            let plan = hex::encode(p.id);
+            (
+                plan.clone(),
+                command(&mut owner, Command::LookupPlan { plan: plan.clone() }),
+                command(
+                    &mut owner,
+                    Command::LookupConfirmation { plan: plan.clone() },
+                ),
+                candidate(&mut owner, &plan),
+            )
+        })
+        .collect::<Vec<_>>();
+    let CurrentWallet {
+        wallet,
+        view,
+        config,
+        ..
+    } = owner;
+    drop(view);
+    drop(wallet);
+    let (wallet, view) = crate::pndr_import_history::reopen(
+        &root.join("owner/wallet"),
+        &root.join("owner/keyring"),
+        &genesis,
+        &root.join("owner/public-pages"),
+    )
+    .unwrap();
+    owner = CurrentWallet {
+        wallet,
+        view,
+        config,
+        genesis: genesis.clone(),
+    };
+    let mut transactions = Vec::new();
+    for (plan, prepared, confirmed, raw) in original_plans {
+        assert_eq!(
+            command(&mut owner, Command::LookupPlan { plan: plan.clone() }),
+            prepared
+        );
+        assert_eq!(
+            command(
+                &mut owner,
+                Command::LookupConfirmation { plan: plan.clone() }
+            ),
+            confirmed
+        );
+        assert_eq!(candidate(&mut owner, &plan), raw);
+        transactions.push(Candidate::decode(&raw).unwrap().identity().unwrap());
+    }
+    let reopened = owner
+        .wallet
+        .store
+        .dpos_claim(&residual.0.bytes())
+        .unwrap()
+        .opening()
+        .unwrap();
+    assert!(reopened.metadata == residual.1);
+    assert!(!owner.wallet.store.dpos_claim_locked(&nf.bytes()).unwrap());
+    let mut counts = Vec::new();
+    for i in 0..4 {
+        let before = h.inner.writers[i]
+            .financial_handover_status()
+            .unwrap()
+            .lifetime_known_originals;
+        let duties = transactions
+            .iter()
+            .map(|tx| h.inner.writers[i].historical_payment_duties(*tx).unwrap())
+            .collect::<Vec<_>>();
+        h.inner.reopen(i);
+        assert_eq!(
+            h.inner.writers[i]
+                .financial_handover_status()
+                .unwrap()
+                .lifetime_known_originals,
+            before
+        );
+        assert_eq!(
+            h.inner.writers[i].snapshot().unwrap().state_hash(),
+            final_state.state_hash()
+        );
+        assert!(
+            transactions
+                .iter()
+                .zip(duties)
+                .all(|(tx, d)| h.inner.writers[i].historical_payment_duties(*tx).unwrap() == d)
+        );
+        counts.push(before);
+    }
+    h.inner.driver.finish();
+    retain_json(
+        &root.join("RESULT.json"),
+        &json!({"status":"A3_NATIVE_PARTIAL_DELEGATION_PAYOUT_PASS",
+      "F":30,"signed_follow_on":31,"next_authority":32,"ordinary_payout_atoms":redeem.payout_atoms,
+      "original_units":total,"requested_units":requested,"active_residual_units":residual.1.units.get(),
+      "residual_valid_unspent_unlocked":true,"owner_originals_reopened":5,"writer_original_counts":counts,
+      "fee_atoms":0,"seconds":started.elapsed().as_secs_f64(),"component_time_only":true}),
+    );
+}
+
+pub(super) async fn run_retained_h10() {
+    let started = Instant::now();
+    let remaining = remaining_work();
+    WORK_END
+        .set(started + Duration::from_secs(remaining))
+        .unwrap();
+    let root = PathBuf::from(a3::RUN_ROOT);
+    let original: Value =
+        serde_json::from_slice(&fs::read(root.join("invocation-01-result.json")).unwrap()).unwrap();
+    assert_eq!(original["exit_code"], 101);
+    assert_eq!(original["remaining_group_members"], json!([]));
+    let profile = cec_abci::cli::NamProfileFiles::load(&root.join("proof-profile")).unwrap();
+    let permit = fs::read(root.join("authorization.json")).unwrap();
+    let fields: Value = serde_json::from_slice(&permit).unwrap();
+    let helper = PathBuf::from(std::env::var_os("CEC_B10_A3_HELPER").unwrap());
+    let producer = PathBuf::from(std::env::var_os("CEC_B10_A3_FIXTURE_BIN").unwrap());
+    let engine = root.join("engine/config/genesis.json");
+    let blocks = root.join("public/blocks");
+    let mut loaded = ApplicationGenesis::load_b10_retained_local(
+        &helper,
+        &engine,
+        &blocks,
+        id(&fields["engine_genesis_sha256"]),
+        id(&fields["config_hash_hex"]),
+        profile.artifacts(),
+        profile.trust(),
+        &permit,
+        &root,
+    )
+    .unwrap();
+    let rpc = signed::PublicRpc::new(blocks.clone());
+    loaded
+        .bind_b10_local_rpc(&engine, id(&fields["engine_genesis_sha256"]), &rpc.url())
+        .unwrap();
+    let replay = loaded.ledger().replay_history_verifier(&blocks).unwrap();
+    let genesis = Arc::new(loaded);
+    let observed: Value =
+        serde_json::from_slice(&fs::read(root.join("observed-H10.json")).unwrap()).unwrap();
+    let writers = (0..4)
+        .map(|i| {
+            Arc::new(
+                DurableWriter::open_nam_with_limits_and_replay_history(
+                    config(&root, i),
+                    genesis.ledger().clone(),
+                    limits(),
+                    &replay,
+                )
+                .unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    for writer in &writers {
+        assert_eq!(writer.snapshot().unwrap().height(), 10);
+        assert_eq!(
+            hex::encode(writer.snapshot().unwrap().state_hash()),
+            observed["state"]
+        );
+        assert!(writer.financial_handover_status().unwrap().ready);
+        assert_eq!(
+            writer
+                .financial_handover_status()
+                .unwrap()
+                .lifetime_known_originals,
+            0
+        );
+    }
+    let (mut wallet, view) = crate::pndr_import_history::reopen(
+        &root.join("owner/wallet"),
+        &root.join("owner/keyring"),
+        &genesis,
+        &root.join("owner/public-pages"),
+    )
+    .unwrap();
+    assert!(wallet.store.dpos_plans().unwrap().is_empty());
+    let owner = CurrentWallet {
+        wallet,
+        view,
+        config: crate::cli::Config {
+            wallet_dir: root.join("owner/wallet"),
+            api_address: fields["nodes"][0]["api_address"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap(),
+            native_observer: helper.clone(),
+            engine_genesis_file: engine.clone(),
+            history_cache: blocks,
+            public_pages_v2: Some(root.join("owner/public-pages")),
+        },
+        genesis: genesis.clone(),
+    };
+    // The exact existing keyring, contact bundles and enrollments remain. No
+    // contacted recipient is used by this staking-only continuation.
+    retain_json(
+        &root.join("h10-original-reopen.json"),
+        &json!({"height":10,"writers":4,
+        "financial_originals":0,"owner_staking_plans":0,"same_custody":true,"contact_acceptance_not_requested":true}),
+    );
+    let remaining = lifetime_work_deadline()
+        .saturating_duration_since(Instant::now())
+        .as_secs();
+    assert!(remaining > 0);
+    let driver = signed::Driver::with_a3_h10_continuation(
+        &producer,
+        &root.join("public"),
+        Duration::from_secs(remaining),
+        id(&fields["engine_genesis_sha256"]),
+        id(&observed["block"]),
+        &writers,
+    );
+    let h = A1History {
+        inner: History {
+            root,
+            engine,
+            helper,
+            genesis,
+            rpc,
+            driver,
+            writers,
+        },
+    };
+    run_owner_trace(h, owner, started).await;
+}

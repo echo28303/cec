@@ -389,7 +389,7 @@ func s07WriteValidators(f *s03Fixture, height int64, vals *types.ValidatorSet) e
 
 func s07Block(f *s03Fixture, raw []byte) (interface{}, error) {
 	var request s07BlockRequest
-	if err := b10A2CheckInvocation(f, false); err != nil {
+	if err := b10NativeCheckInvocation(f, false); err != nil {
 		return nil, err
 	}
 	if f.a1WorkExpires != 0 && time.Now().Unix() >= f.a1WorkExpires {
@@ -524,7 +524,7 @@ func s07Block(f *s03Fixture, raw []byte) (interface{}, error) {
 			if f.a1WorkExpires != 0 && time.Now().Unix() >= f.a1WorkExpires {
 				return nil, errors.New("A1_SUPPLEMENT_WORK_EXPIRED")
 			}
-			last, err = b10A2GuardedCommit(f, request.Height-1, f.previousID, previousVals, timestamp)
+			last, err = b10NativeGuardedCommit(f, request.Height-1, f.previousID, previousVals, timestamp)
 			if err != nil {
 				return nil, err
 			}
@@ -566,7 +566,7 @@ func s07Block(f *s03Fixture, raw []byte) (interface{}, error) {
 	if f.a1WorkExpires != 0 && time.Now().Unix() >= f.a1WorkExpires {
 		return nil, errors.New("A1_SUPPLEMENT_WORK_EXPIRED")
 	}
-	commit, err := b10A2GuardedCommit(f, request.Height, id, current, timestamp.Add(time.Second))
+	commit, err := b10NativeGuardedCommit(f, request.Height, id, current, timestamp.Add(time.Second))
 	if err != nil {
 		return nil, err
 	}
@@ -599,7 +599,7 @@ func s07Block(f *s03Fixture, raw []byte) (interface{}, error) {
 // Finish uses the same selected original-key subset contract as S07 block
 // generation. The swaps fixture remains fixed-four and is not this replay lane.
 func s07Finish(t *testing.T, f *s03Fixture, raw []byte) (interface{}, error) {
-	if err := b10A2CheckInvocation(f, true); err != nil {
+	if err := b10NativeCheckInvocation(f, true); err != nil {
 		return nil, err
 	}
 	if f.a1Expires != 0 && time.Now().Unix() >= f.a1Expires {
@@ -677,6 +677,10 @@ func s07RunFixture(t *testing.T, root string, input io.Reader, output io.Writer)
 				clear(raw)
 				return errors.New("S07_ROOT_NOT_FRESH")
 			}
+			if err := b10A3CheckInit(&f, raw); err != nil {
+				clear(raw)
+				return err
+			}
 			if err := b10P6FixtureInitRoot(root, raw); err != nil {
 				clear(raw)
 				return err
@@ -691,6 +695,10 @@ func s07RunFixture(t *testing.T, root string, input io.Reader, output io.Writer)
 			response, err = b08ResumeOriginalFirstBlock(&f, raw)
 		case "resume_b10_a1_exact_prefix":
 			response, err = b10A1ResumeExactPrefix(&f, raw)
+		case "resume_b10_a3_h10_reconcile":
+			response, err = b10A3ResumeH10Reconcile(&f, raw)
+		case "resume_b10_a3_h10":
+			response, err = b10A3ResumeH10(&f, raw)
 		case "resume_b10_a2_h0":
 			response, err = b10A2ResumeH0(&f, raw)
 		case "resume_b10_a2_h22":
