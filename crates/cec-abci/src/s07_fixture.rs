@@ -892,9 +892,21 @@ impl Driver {
         assert_eq!(root, Path::new(a1::RUN_ROOT).join("public"));
         assert_eq!(root.canonicalize().unwrap(), root);
         let parent = root.parent().unwrap();
+        assert_eq!(permit_path.parent(), Some(parent));
+        let suffix = permit_path
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .strip_prefix("continuation-exact-prefix-")
+            .unwrap()
+            .strip_suffix(".json")
+            .unwrap();
+        assert!(suffix.len() == 2 && suffix.bytes().all(|b| b.is_ascii_digit()));
+        assert!((1..=16).contains(&suffix.parse::<u8>().unwrap()));
         assert_eq!(
-            permit_path,
-            parent.join("continuation-exact-prefix-01.json")
+            std::path::PathBuf::from(std::env::var_os("CEC_B10_A1_EXACT_PERMIT_PATH").unwrap()),
+            permit_path
         );
         assert!(independent_permit_sha != [0; 32] && executed_source != [0; 20]);
         assert_eq!(
@@ -922,6 +934,7 @@ impl Driver {
             "local_profile_hex",
             "height",
             "known_originals",
+            "known_originals_per_writer",
             "not_before_unix",
             "work_expires_unix",
             "expires_unix",
@@ -967,6 +980,13 @@ impl Driver {
         assert!((1..=63).contains(&height));
         let known = p["known_originals"].as_u64().unwrap();
         assert!(known <= 12);
+        let known_per_writer = p["known_originals_per_writer"].as_array().unwrap();
+        assert_eq!(known_per_writer.len(), 4);
+        let known_per_writer = known_per_writer
+            .iter()
+            .map(|v| v.as_u64().filter(|v| *v <= known).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(known_per_writer.iter().copied().max(), Some(known));
         let begin = p["not_before_unix"].as_u64().unwrap();
         let work = p["work_expires_unix"].as_u64().unwrap();
         let expires = p["expires_unix"].as_u64().unwrap();
@@ -974,7 +994,7 @@ impl Driver {
         assert_eq!(expires.checked_sub(work), Some(300));
         assert!(begin <= now() && now() < work);
         let authority = read(
-            &parent.join("continuation-exact-prefix-authority-01.json"),
+            &parent.join(format!("continuation-exact-prefix-authority-{suffix}.json")),
             8192,
         );
         assert_eq!(p["owner_authority_sha256"], digest(&authority));
@@ -1024,6 +1044,21 @@ impl Driver {
         );
         let mut observed = 0u64;
         let mut tip = Value::Null;
+        // Keep old permits immutable and resolve historical zero-sign restores
+        // by their exact retained digest, never by the current selected source.
+        let mut prior_permits = std::collections::BTreeMap::new();
+        prior_permits.insert(hex::encode(independent_permit_sha), raw.clone());
+        for number in 1..=16 {
+            let path = parent.join(format!("continuation-exact-prefix-{number:02}.json"));
+            if path != permit_path && path.try_exists().unwrap() {
+                let bytes = read(&path, 8192);
+                let hash = digest(&bytes);
+                assert!(
+                    prior_permits.insert(hash, bytes).is_none(),
+                    "duplicate retained permit"
+                );
+            }
+        }
         for sequence in 0..count / 2 {
             let request: Value = serde_json::from_slice(&read(
                 &decisions.join(format!("{sequence:04}-request.json")),
@@ -1068,7 +1103,13 @@ impl Driver {
                                 read(&parent.join("continuation-h22-01.json"), 8192),
                             )
                         }
-                        _ => ("same-a1-retained-01-complete-prefix", raw.clone()),
+                        _ => (
+                            "same-a1-retained-01-complete-prefix",
+                            prior_permits
+                                .get(request["permit_sha256"].as_str().unwrap())
+                                .unwrap()
+                                .clone(),
+                        ),
                     };
                     let prior: Value = serde_json::from_slice(&prior).unwrap();
                     assert_eq!(request["purpose"], purpose);
@@ -1103,7 +1144,7 @@ impl Driver {
             .map(|m| m.cec_public_key)
             .collect::<std::collections::BTreeSet<_>>();
         let mut actual = std::collections::BTreeSet::new();
-        for writer in writers {
+        for (index, writer) in writers.iter().enumerate() {
             assert_eq!(std::sync::Arc::strong_count(writer), 1);
             assert!(actual.insert(writer.public_key().unwrap()));
             let state = writer.snapshot().unwrap();
@@ -1112,7 +1153,10 @@ impl Driver {
             assert!(state.context() == first.context());
             let status = writer.financial_handover_status().unwrap();
             assert!(
-                status.ready && status.lifetime_known_originals == usize::try_from(known).unwrap()
+                status.ready
+                    && status.lifetime_known_originals
+                        == usize::try_from(known_per_writer[index]).unwrap(),
+                "writer {index} private original count differs from selected permit: {status:?}"
             );
             let cp = writer.checkpoint_record(height).unwrap().unwrap();
             assert!(cp.committed);

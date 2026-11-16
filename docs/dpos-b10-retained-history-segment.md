@@ -4,12 +4,40 @@
 original is stopped at signed-offline H24. Its pre-boundary duty completed once
 at H21, and the exact historical Shares claim materialized at H23 with ordinary
 owner confirmation through H24. Request through native payout remains pending.
-Both authorized execution resets are consumed; four of ten additional attempts
-are consumed. All owned actors are stopped. The selected
+The owner subsequently authorized five more deadline resets and five more
+attempts. Three of seven resets and five of fifteen additional attempts are
+consumed; the third window remains finite and active. All owned actors are
+stopped pending the corrected same-window continuation. The selected
 end state remains one retained segment through an unpinned dormant commission
 right, its real native payout, interrupted durable selection/same-custody reopen,
 and unchanged completion of this primary's original partial duty. This page does
 not narrow that objective to the implementation dependencies completed so far.
+
+## H24 private knowledge correction — 2026-11-16 UTC
+
+The latest owner statement is **“I authorize 5 more deadline resets and 5 more
+attempts.”** The first new window retains 1,500 seconds work plus 300 seconds
+cleanup; all original terms, H64, two fresh items, twelve originals, eight markers,
+eight handovers, same custody and one-primary restrictions remain unchanged.
+
+Attempt five stopped before native restoration or new financial preparation on
+an incorrect uniform private-count assertion. The original target is known to
+all four writers. Shares certification uses the first three writers, so their
+retained counts at H24 are exactly `[2, 2, 2, 1]`; applying a public block does
+not create private signing knowledge at the fourth. The adapter now checks this
+exact vector, both candidate identities and each current ready committed state.
+No dependency is manufactured to normalize the counts.
+
+Current permits and paired authorities have bounded immutable numbered names,
+with an independently selected path/digest/source. Prior zero-sign restorations
+resolve their original permit by its exact digest; old records never become the
+current clock. The failed unissued permit01 remains retained. The next permit02
+uses the existing third window, without consuming another reset. The unchanged
+normal observer bytes and its reviewed lock are reused; the changed native
+producer is built from the current source separately. Five normal Go checks and
+two focused Rust checks pass after the correction. The genuine financial tail
+remains pending. This removes the duplicated assumption that private original
+knowledge equals the public applied-transaction count, without changing accounting.
 
 ## Actual adopted decision and authority
 

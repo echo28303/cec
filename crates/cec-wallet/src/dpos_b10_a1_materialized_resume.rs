@@ -12,7 +12,19 @@ pub(super) async fn run() {
     assert!(m.is_dir() && !m.file_type().is_symlink());
     assert_eq!(m.uid(), unsafe { libc::geteuid() });
     assert_eq!(m.mode() & 0o777, 0o700);
-    let permit_path = root.join("continuation-exact-prefix-01.json");
+    let permit_path = PathBuf::from(std::env::var_os("CEC_B10_A1_EXACT_PERMIT_PATH").unwrap());
+    assert_eq!(permit_path.parent(), Some(root.as_path()));
+    let suffix = permit_path
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .strip_prefix("continuation-exact-prefix-")
+        .unwrap()
+        .strip_suffix(".json")
+        .unwrap();
+    assert!(suffix.len() == 2 && suffix.bytes().all(|b| b.is_ascii_digit()));
+    assert!((1..=16).contains(&suffix.parse::<u8>().unwrap()));
     let raw = private_file(&permit_path, 8192);
     let expected: [u8; 32] = hex::decode(std::env::var("CEC_B10_A1_EXACT_PERMIT_SHA256").unwrap())
         .unwrap()
@@ -28,6 +40,7 @@ pub(super) async fn run() {
     assert_eq!(permit["run_root"], a1::RUN_ROOT);
     assert_eq!(permit["height"], 24);
     assert_eq!(permit["known_originals"], 2);
+    assert_eq!(permit["known_originals_per_writer"], json!([2, 2, 2, 1]));
     assert_eq!(permit["local_profile_hex"], hex::encode(a1::profile()));
     let source: [u8; 20] =
         hex::decode(std::env::var("CEC_B10_A1_CONTINUATION_SOURCE_COMMIT").unwrap())
@@ -36,7 +49,7 @@ pub(super) async fn run() {
             .unwrap();
     assert_eq!(permit["source_commit"], hex::encode(source));
     let authority_bytes = private_file(
-        &root.join("continuation-exact-prefix-authority-01.json"),
+        &root.join(format!("continuation-exact-prefix-authority-{suffix}.json")),
         8192,
     );
     assert_eq!(
@@ -174,10 +187,18 @@ pub(super) async fn run() {
     assert_eq!(hex::encode(state.state_hash()), permit["state_hash_hex"]);
     assert_eq!(state.applied().len(), 2);
     assert_eq!(state.applied().get(&target).unwrap().0, 21);
-    for writer in &writers {
+    for (i, writer) in writers.iter().enumerate() {
         assert_eq!(writer.snapshot().unwrap().state_hash(), state.state_hash());
         let status = writer.financial_handover_status().unwrap();
-        assert!(status.ready && status.lifetime_known_originals == 2);
+        let expected_known = if i < 3 { 2 } else { 1 };
+        assert!(
+            status.ready,
+            "writer {i} is not financially ready: {status:?}"
+        );
+        assert_eq!(
+            status.lifetime_known_originals, expected_known,
+            "writer {i}"
+        );
     }
     // The A1 fixture retained the original opening in this protected intent,
     // never in a separate plaintext native-custody file. Its normal owning
@@ -251,6 +272,24 @@ pub(super) async fn run() {
         .identity()
         .unwrap();
     assert_eq!(state.applied().get(&adopted_tx).unwrap().0, 23);
+    // Private knowledge follows the actual three-writer certificate. Applying
+    // its public block does not grant the fourth writer an authored dependency.
+    for (i, writer) in h.inner.writers.iter().enumerate() {
+        assert!(
+            writer
+                .financial_candidate_status(target)
+                .unwrap()
+                .payment_known
+        );
+        assert_eq!(
+            writer
+                .financial_candidate_status(adopted_tx)
+                .unwrap()
+                .payment_known,
+            i < 3,
+            "writer {i} must retain exactly its original adoption duty"
+        );
+    }
     let mut owner = CurrentWallet {
         wallet: caller.wallet,
         view: caller.view,

@@ -18,26 +18,27 @@ import (
 var b10A1ExactPrefix = b10P3PrefixSelection{b10A1Root, "resume_b10_a1_exact_prefix", "same-a1-retained-01-complete-prefix", b10RetainedSchema, b10RetainedProfile}
 
 type a1ExactPermit struct {
-	Schema        string `json:"schema"`
-	Root          string `json:"run_root"`
-	Source        string `json:"source_commit"`
-	Genesis       string `json:"engine_genesis_sha256"`
-	Authorization string `json:"authorization_sha256"`
-	Original      string `json:"original_execution_sha256"`
-	Owner         string `json:"owner_authority_sha256"`
-	Tip           string `json:"tip_block_hash_hex"`
-	State         string `json:"state_hash_hex"`
-	Profile       string `json:"local_profile_hex"`
-	Height        uint64 `json:"height"`
-	Known         uint64 `json:"known_originals"`
-	NotBefore     int64  `json:"not_before_unix"`
-	Work          int64  `json:"work_expires_unix"`
-	Expires       int64  `json:"expires_unix"`
-	Maximum       uint64 `json:"max_native_height"`
-	Fresh         uint64 `json:"max_fresh_work"`
-	Originals     uint64 `json:"max_originals"`
-	Markers       uint64 `json:"max_admission_markers"`
-	Handovers     uint64 `json:"max_handovers"`
+	Schema         string   `json:"schema"`
+	Root           string   `json:"run_root"`
+	Source         string   `json:"source_commit"`
+	Genesis        string   `json:"engine_genesis_sha256"`
+	Authorization  string   `json:"authorization_sha256"`
+	Original       string   `json:"original_execution_sha256"`
+	Owner          string   `json:"owner_authority_sha256"`
+	Tip            string   `json:"tip_block_hash_hex"`
+	State          string   `json:"state_hash_hex"`
+	Profile        string   `json:"local_profile_hex"`
+	Height         uint64   `json:"height"`
+	Known          uint64   `json:"known_originals"`
+	KnownPerWriter []uint64 `json:"known_originals_per_writer"`
+	NotBefore      int64    `json:"not_before_unix"`
+	Work           int64    `json:"work_expires_unix"`
+	Expires        int64    `json:"expires_unix"`
+	Maximum        uint64   `json:"max_native_height"`
+	Fresh          uint64   `json:"max_fresh_work"`
+	Originals      uint64   `json:"max_originals"`
+	Markers        uint64   `json:"max_admission_markers"`
+	Handovers      uint64   `json:"max_handovers"`
 }
 
 func a1ParseExactPermit(raw []byte, now int64) (a1ExactPermit, error) {
@@ -49,6 +50,19 @@ func a1ParseExactPermit(raw []byte, now int64) (a1ExactPermit, error) {
 	canonical, _ := json.Marshal(v)
 	if !bytes.Equal(canonical, raw) || p.Schema != "cec-dpos-b10-a1-exact-prefix-continuation-v1" || p.Root != b10A1Root || p.Profile != b10RetainedProfile || p.Height < 1 || p.Height > 63 || p.Known > 12 || p.Maximum != 64 || p.Fresh != 2 || p.Originals != 12 || p.Markers != 8 || p.Handovers != 8 || p.NotBefore < 1794790133 || p.Work <= p.NotBefore || p.Work-p.NotBefore > 1500 || p.Expires <= p.Work || p.Expires-p.Work != 300 || now < p.NotBefore || now >= p.Work {
 		return p, errors.New("A1_EXACT_PERMIT_BINDING")
+	}
+	if len(p.KnownPerWriter) != 4 {
+		return p, errors.New("A1_EXACT_WRITER_COUNTS")
+	}
+	maximumObserved := false
+	for _, known := range p.KnownPerWriter {
+		if known > p.Known {
+			return p, errors.New("A1_EXACT_WRITER_COUNTS")
+		}
+		maximumObserved = maximumObserved || known == p.Known
+	}
+	if !maximumObserved {
+		return p, errors.New("A1_EXACT_WRITER_COUNTS")
 	}
 	for _, v := range []string{p.Genesis, p.Authorization, p.Original, p.Owner, p.Tip, p.State, p.Profile} {
 		if len(v) != 64 || strings.Trim(v, "0") == "" {
@@ -130,23 +144,75 @@ func a1CheckPriorZeroRestore(raw, response []byte, selection b10P3PrefixSelectio
 	}
 	return nil
 }
-func b10A1PriorExactRestore(raw, response []byte, f *s03Fixture) error {
-	permit, err := a1ReadSupplement(filepath.Join(b10A1Root, "continuation-exact-prefix-01.json"))
-	if err != nil {
-		return err
+
+// Selection is explicit and confined to immutable numbered records in the
+// original A1 root. The matching authority shares the exact selected number.
+func a1ExactSelectedPaths(selected string) (string, string, error) {
+	if !filepath.IsAbs(selected) || filepath.Clean(selected) != selected || filepath.Dir(selected) != b10A1Root {
+		return "", "", errors.New("A1_EXACT_PERMIT_PATH")
 	}
+	for n := 1; n <= 16; n++ {
+		permit := filepath.Join(b10A1Root, fmt.Sprintf("continuation-exact-prefix-%02d.json", n))
+		if selected == permit {
+			return permit, filepath.Join(b10A1Root, fmt.Sprintf("continuation-exact-prefix-authority-%02d.json", n)), nil
+		}
+	}
+	return "", "", errors.New("A1_EXACT_PERMIT_PATH")
+}
+func a1CheckHistoricalExactPermit(permit []byte, expectedSHA string, f *s03Fixture) (a1ExactPermit, error) {
 	var v a1ExactPermit
-	if json.Unmarshal(permit, &v) != nil {
-		return errors.New("A1_EXACT_PRIOR_ENCODING")
+	if len(expectedSHA) != 64 || digest(permit) != expectedSHA || json.Unmarshal(permit, &v) != nil {
+		return v, errors.New("A1_EXACT_PRIOR_ENCODING")
 	}
 	p, err := a1ParseExactPermit(permit, v.NotBefore)
 	if err != nil {
-		return err
+		return p, err
 	}
 	if p.Height != uint64(f.height) || p.Genesis != f.genesisSHA || p.Tip != hex.EncodeToString(f.previousID.Hash) {
-		return errors.New("A1_EXACT_PRIOR_HEIGHT")
+		return p, errors.New("A1_EXACT_PRIOR_CONTEXT")
 	}
-	return a1CheckPriorZeroRestore(raw, response, b10A1ExactPrefix, p.Source, digest(permit), f)
+	return p, nil
+}
+func b10A1PriorExactRestore(raw, response []byte, f *s03Fixture) error {
+	var request b04ResumeRequest
+	if llwrDecode(raw, &request) != nil || len(request.PermitSHA) != 64 {
+		return errors.New("A1_EXACT_PRIOR_REQUEST")
+	}
+	var selected []byte
+	var authorityPath string
+	for n := 1; n <= 16; n++ {
+		path := filepath.Join(b10A1Root, fmt.Sprintf("continuation-exact-prefix-%02d.json", n))
+		permit, err := a1ReadSupplement(path)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if digest(permit) != request.PermitSHA {
+			continue
+		}
+		if selected != nil {
+			return errors.New("A1_EXACT_AMBIGUOUS_PRIOR_PERMIT")
+		}
+		selected = permit
+		authorityPath = filepath.Join(b10A1Root, fmt.Sprintf("continuation-exact-prefix-authority-%02d.json", n))
+	}
+	if selected == nil {
+		return errors.New("A1_EXACT_MISSING_PRIOR_PERMIT")
+	}
+	p, err := a1CheckHistoricalExactPermit(selected, request.PermitSHA, f)
+	if err != nil {
+		return err
+	}
+	authority, err := a1ReadSupplement(authorityPath)
+	if err != nil {
+		return err
+	}
+	if err := a1CheckExactAuthority(authority, p); err != nil {
+		return err
+	}
+	return a1CheckPriorZeroRestore(raw, response, b10A1ExactPrefix, p.Source, request.PermitSHA, f)
 }
 
 // Validate only the already-listed names; native contents are authenticated
@@ -180,7 +246,11 @@ func b10A1ResumeExactPrefix(f *s03Fixture, raw []byte) (interface{}, error) {
 	if llwrDecode(raw, &request) != nil {
 		return nil, errors.New("A1_EXACT_REQUEST")
 	}
-	permit, err := a1ReadSupplement(filepath.Join(b10A1Root, "continuation-exact-prefix-01.json"))
+	permitPath, authorityPath, err := a1ExactSelectedPaths(os.Getenv("CEC_B10_A1_EXACT_PERMIT_PATH"))
+	if err != nil {
+		return nil, err
+	}
+	permit, err := a1ReadSupplement(permitPath)
 	if err != nil {
 		return nil, err
 	}
@@ -191,7 +261,7 @@ func b10A1ResumeExactPrefix(f *s03Fixture, raw []byte) (interface{}, error) {
 	if digest(permit) != request.PermitSHA || request.PermitSHA != os.Getenv("CEC_B10_A1_EXACT_PERMIT_SHA256") || p.Source != request.SourceCommit || p.Source != os.Getenv("CEC_B10_A1_CONTINUATION_SOURCE_COMMIT") || p.Genesis != request.GenesisSHA || p.Tip != request.TipHash || p.Height != uint64(request.Height) {
 		return nil, errors.New("A1_EXACT_SELECTION")
 	}
-	authority, err := a1ReadSupplement(filepath.Join(b10A1Root, "continuation-exact-prefix-authority-01.json"))
+	authority, err := a1ReadSupplement(authorityPath)
 	if err != nil {
 		return nil, err
 	}
@@ -227,7 +297,7 @@ func b10A1ResumeExactPrefix(f *s03Fixture, raw []byte) (interface{}, error) {
 }
 
 func TestB10A1ExactPermitAndCompleteH24Pure(t *testing.T) {
-	p := a1ExactPermit{Schema: "cec-dpos-b10-a1-exact-prefix-continuation-v1", Root: b10A1Root, Source: strings.Repeat("1", 40), Genesis: strings.Repeat("2", 64), Authorization: strings.Repeat("3", 64), Original: strings.Repeat("4", 64), Tip: strings.Repeat("5", 64), State: strings.Repeat("6", 64), Profile: b10RetainedProfile, Height: 24, Known: 2, NotBefore: 1794791000, Work: 1794792500, Expires: 1794792800, Maximum: 64, Fresh: 2, Originals: 12, Markers: 8, Handovers: 8}
+	p := a1ExactPermit{Schema: "cec-dpos-b10-a1-exact-prefix-continuation-v1", Root: b10A1Root, Source: strings.Repeat("1", 40), Genesis: strings.Repeat("2", 64), Authorization: strings.Repeat("3", 64), Original: strings.Repeat("4", 64), Tip: strings.Repeat("5", 64), State: strings.Repeat("6", 64), Profile: b10RetainedProfile, Height: 24, Known: 2, KnownPerWriter: []uint64{2, 2, 2, 1}, NotBefore: 1794791000, Work: 1794792500, Expires: 1794792800, Maximum: 64, Fresh: 2, Originals: 12, Markers: 8, Handovers: 8}
 	grant := map[string]interface{}{"schema": "cec-dpos-b10-a1-exact-prefix-execution-authority-v1", "run_root": p.Root, "engine_genesis_sha256": p.Genesis, "authorization_sha256": p.Authorization, "original_execution_sha256": p.Original, "not_before_unix": p.NotBefore, "work_expires_unix": p.Work, "expires_unix": p.Expires, "max_native_height": 64, "max_fresh_work": 2, "max_originals": 12, "max_admission_markers": 8, "max_handovers": 8, "new_primary_authorized": false, "owner_statement": "future explicit authority is required", "recorded_utc": "fixture metadata only"}
 	authority, _ := json.MarshalIndent(grant, "", " ")
 	p.Owner = digest(authority)
@@ -251,6 +321,38 @@ func TestB10A1ExactPermitAndCompleteH24Pure(t *testing.T) {
 		if _, err := a1ParseExactPermit(canonical(bad), p.NotBefore+1); err == nil {
 			t.Fatal("unselected generic permit accepted")
 		}
+	}
+	for _, counts := range [][]uint64{nil, {}, {2, 2, 2}, {2, 2, 2, 1, 1}, {2, 2, 2, 3}, {1, 1, 1, 1}} {
+		bad := p
+		bad.KnownPerWriter = counts
+		if _, err := a1ParseExactPermit(canonical(bad), p.NotBefore+1); err == nil {
+			t.Fatal("invalid private writer-count vector accepted", counts)
+		}
+	}
+	for _, n := range []int{1, 2, 16} {
+		selected := filepath.Join(b10A1Root, fmt.Sprintf("continuation-exact-prefix-%02d.json", n))
+		permitPath, authorityPath, err := a1ExactSelectedPaths(selected)
+		if err != nil || permitPath != selected || authorityPath != filepath.Join(b10A1Root, fmt.Sprintf("continuation-exact-prefix-authority-%02d.json", n)) {
+			t.Fatal("numbered permit/authority selection refused", err)
+		}
+	}
+	for _, selected := range []string{"", "continuation-exact-prefix-02.json", filepath.Join(b10A1Root, "continuation-exact-prefix-00.json"), filepath.Join(b10A1Root, "continuation-exact-prefix-17.json"), filepath.Join(b10A1Root, "continuation-exact-prefix-2.json"), b10A1Root + "/../retained-01/continuation-exact-prefix-02.json", b10A1Root + "//continuation-exact-prefix-02.json", filepath.Join(b10A1Root, "nested/continuation-exact-prefix-02.json")} {
+		if _, _, err := a1ExactSelectedPaths(selected); err == nil {
+			t.Fatal("noncanonical or foreign selected permit accepted", selected)
+		}
+	}
+	currentFixture := s03Fixture{height: 24, genesisSHA: p.Genesis}
+	currentFixture.previousID.Hash, _ = hex.DecodeString(p.Tip)
+	if _, err := a1CheckHistoricalExactPermit(raw, digest(raw), &currentFixture); err != nil {
+		t.Fatal("exact historical selected vector refused", err)
+	}
+	tampered := p
+	tampered.KnownPerWriter = []uint64{2, 2, 1, 1}
+	if _, err := a1ParseExactPermit(canonical(tampered), p.NotBefore+1); err != nil {
+		t.Fatal("valid asymmetric vector shape refused", err)
+	}
+	if _, err := a1CheckHistoricalExactPermit(canonical(tampered), digest(raw), &currentFixture); err == nil {
+		t.Fatal("writer vector tampering escaped immutable permit digest")
 	}
 	for _, now := range []int64{p.NotBefore - 1, p.Work, p.Expires} {
 		if _, err := a1ParseExactPermit(raw, now); err == nil {
