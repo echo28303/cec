@@ -3,8 +3,9 @@
 //! environment, diagnostics formatting or a second signing-state store.
 use crate::pndr_seal::{self, PinnedSealWorker, SealError};
 use cec_crypto::pndr_contacts::{
-    ContactPublicKey, OwnerRecoveryMaterial, PAYMENT_REQUEST_LEN, PaymentRequestBody,
-    RequestContext, SignedPaymentRequest,
+    ContactPublicKey, FIXED_REQUEST_LEN, FixedRequestBody, OwnerRecoveryMaterial,
+    PAYMENT_REQUEST_LEN, PaymentRequestBody, RequestContext, SignedFixedRequest,
+    SignedPaymentRequest,
 };
 use std::{path::Path, time::Duration};
 use zeroize::Zeroizing;
@@ -170,6 +171,46 @@ pub(crate) fn sign_and_seal(
     raw.extend_from_slice(&delivery_generation.to_be_bytes());
     decode_signed_sealed(exchange(worker, &raw, timeout)?, body)
 }
+
+/// Sign the exact persisted S08 original for portable sharing. A payer kit is
+/// intentionally absent: AnyPayer has no public mailbox delivery destination.
+/// The child only accepts the canonical fixed-request grammar, never arbitrary
+/// bytes to sign, and checks recovery material against the body's issuer.
+pub(crate) fn sign_fixed(
+    worker: &PinnedRequestWorker,
+    issuer_material: &OwnerRecoveryMaterial,
+    body: &FixedRequestBody,
+    timeout: Duration,
+) -> Result<SignedFixedRequest> {
+    let encoded = body
+        .encode()
+        .map_err(|_| RequestWorkerError::new(ErrorKind::Input))?;
+    let mut raw = start(6);
+    raw.extend_from_slice(issuer_material.owner_recovery_bytes());
+    raw.extend_from_slice(&encoded);
+    let binding = cec_crypto::pndr_nd1::request_binding(&raw);
+    decode_signed_fixed(exchange(worker, &raw, timeout)?, body, &binding)
+}
+
+fn decode_signed_fixed(
+    output: Zeroizing<Vec<u8>>,
+    expected: &FixedRequestBody,
+    binding: &[u8; 32],
+) -> Result<SignedFixedRequest> {
+    if output.len() != 32 + FIXED_REQUEST_LEN || output[..32] != *binding {
+        return Err(RequestWorkerError::output(output));
+    }
+    match SignedFixedRequest::parse(&output[32..]) {
+        Ok(signed)
+            if signed.body() == expected
+                && expected.requester.verify_fixed_request(&signed).is_ok() =>
+        {
+            Ok(signed)
+        }
+        _ => Err(RequestWorkerError::output(output)),
+    }
+}
+
 fn decode_signed_sealed(
     output: Zeroizing<Vec<u8>>,
     expected: &PaymentRequestBody,
@@ -280,6 +321,117 @@ pub(crate) fn open(
 mod tests {
     use super::*;
     use cec_crypto::pndr_contacts::ContactIssuer;
+
+    #[test]
+    #[ignore = "requires source-reviewed immutable normal request and wrong-role worker pins"]
+    fn s08_actual_worker_signs_exact_original_and_refuses_hash_and_role_substitution() {
+        use cec_crypto::pndr_contacts::PayerRule;
+        use std::path::PathBuf;
+
+        let pin = |path_name: &str, hash_name: &str| {
+            let path = PathBuf::from(std::env::var_os(path_name).expect(path_name));
+            assert!(path.is_absolute());
+            let hash: [u8; 32] = hex::decode(std::env::var(hash_name).expect(hash_name))
+                .expect("public worker hash must be hex")
+                .try_into()
+                .expect("public worker hash must be 32 bytes");
+            (path, hash)
+        };
+        let (path, expected_hash) = pin("CEC_S08_REQUEST_WORKER", "CEC_S08_REQUEST_WORKER_SHA256");
+        let (wrong_path, wrong_hash) = pin("CEC_S08_WRONG_WORKER", "CEC_S08_WRONG_WORKER_SHA256");
+        let issuer = ContactIssuer::generate().unwrap();
+        let payer = ContactIssuer::generate().unwrap();
+        let body = FixedRequestBody {
+            context: RequestContext {
+                network: [1; 32],
+                config: [2; 32],
+                profile: [3; 32],
+                genesis: [4; 32],
+            },
+            requester: issuer.public_key(),
+            payer_rule: PayerRule::AnyPayer,
+            receiving_bundle_id: [5; 32],
+            receiving_bundle_generation: 1,
+            receiving_policy_commitment: [6; 32],
+            destination: crate::nam_owner_from_seed(&[7; 32]).unwrap(),
+            asset: [8; 32],
+            amount: 42,
+            memo: b"public signed request terms".to_vec(),
+            request_id: FixedRequestBody::unpredictable_id().unwrap(),
+            issued_at: 100,
+            expires_at: 200,
+        };
+        let authority = issuer.export_owner_recovery();
+        let worker = PinnedRequestWorker::pin(&path, expected_hash)
+            .unwrap_or_else(|_| panic!("reviewed request worker pin refused"));
+        let signed = sign_fixed(&worker, &authority, &body, Duration::from_secs(10))
+            .unwrap_or_else(|_| panic!("reviewed request worker refused valid original"));
+        assert!(signed.body() == &body);
+        assert!(issuer.public_key().verify_fixed_request(&signed).is_ok());
+        assert!(
+            signed
+                .verify_for(issuer.public_key(), &body.context, payer.public_key(), 150)
+                .is_ok()
+        );
+
+        // The incorrect expected digest refuses before a child can receive any
+        // private input. A reviewed executable of another role pins honestly,
+        // but its closed request grammar cannot provide an S08 signature.
+        let mut substituted_hash = expected_hash;
+        substituted_hash[0] ^= 1;
+        assert!(PinnedRequestWorker::pin(&path, substituted_hash).is_err());
+        let wrong_worker = PinnedRequestWorker::pin(&wrong_path, wrong_hash)
+            .unwrap_or_else(|_| panic!("reviewed wrong-role worker pin refused"));
+        assert!(sign_fixed(&wrong_worker, &authority, &body, Duration::from_secs(10)).is_err());
+    }
+
+    #[test]
+    fn s08_fixed_output_requires_original_binding_body_signature_and_eof() {
+        use cec_crypto::pndr_contacts::PayerRule;
+        let issuer = ContactIssuer::generate().unwrap();
+        let body = FixedRequestBody {
+            context: RequestContext {
+                network: [1; 32],
+                config: [2; 32],
+                profile: [3; 32],
+                genesis: [4; 32],
+            },
+            requester: issuer.public_key(),
+            payer_rule: PayerRule::AnyPayer,
+            receiving_bundle_id: [5; 32],
+            receiving_bundle_generation: 1,
+            receiving_policy_commitment: [6; 32],
+            destination: crate::nam_owner_from_seed(&[7; 32]).unwrap(),
+            asset: [8; 32],
+            amount: 42,
+            memo: Vec::new(),
+            request_id: [9; 32],
+            issued_at: 100,
+            expires_at: 200,
+        };
+        let signed = issuer.sign_fixed_request(body.clone()).unwrap();
+        let binding = [10; 32];
+        let mut output = Zeroizing::new(binding.to_vec());
+        output.extend_from_slice(&signed.encode().unwrap());
+        assert!(decode_signed_fixed(output.clone(), &body, &binding).is_ok());
+        assert!(decode_signed_fixed(output.clone(), &body, &[11; 32]).is_err());
+        let mut changed = body.clone();
+        changed.amount += 1;
+        assert!(decode_signed_fixed(output.clone(), &changed, &binding).is_err());
+        let mut changed = body.clone();
+        changed.payer_rule = PayerRule::RestrictedPayer(issuer.public_key());
+        assert!(decode_signed_fixed(output.clone(), &changed, &binding).is_err());
+        let mut invalid = output.clone();
+        let last = invalid.len() - 1;
+        invalid[last] ^= 1;
+        assert!(decode_signed_fixed(invalid, &body, &binding).is_err());
+        let mut invalid = output.clone();
+        invalid.push(0);
+        assert!(decode_signed_fixed(invalid, &body, &binding).is_err());
+        output.pop();
+        assert!(decode_signed_fixed(output, &body, &binding).is_err());
+    }
+
     #[test]
     fn refuses_substituted_worker_request_and_wrong_envelope_class() {
         let issuer = ContactIssuer::generate().unwrap();

@@ -2148,7 +2148,9 @@ impl PndrOwnerBackend {
                         .descriptor()
                         .dpos_b10_unified_local())
             || config.requests.as_ref().is_some_and(|requests| {
-                requests.config.incoming_floor.network != contact.context.network
+                requests.config.mailbox.as_ref().is_some_and(|mailbox| {
+                    mailbox.incoming_floor.network != contact.context.network
+                })
             })
         {
             return Err(WalletError::Network);
@@ -2893,8 +2895,12 @@ impl PndrOwnerBackend {
             // A receiving-only snapshot collects native payments, not request
             // creation/delivery work. Do not leave an unserviceable request
             // lane keeping the paired discovery completion pending.
-            self.request_discover_requested =
-                !self.config.receive_only && self.config.requests.is_some();
+            self.request_discover_requested = !self.config.receive_only
+                && self
+                    .config
+                    .requests
+                    .as_ref()
+                    .is_some_and(|requests| requests.config.mailbox.is_some());
         }
         // Explicit repeated discovery may retry the same retained nonfinancial
         // stage. Worker failures alone never select an automatic retry.
@@ -4397,6 +4403,24 @@ impl PndrOwnerBackend {
                             self.queried_contact = Some(operation.command);
                             Ok(response)
                         } else {
+                            if self
+                                .wallet
+                                .store
+                                .pndr_workflow_fixed_request_draft(&local(&command_id)?)?
+                                .is_some()
+                            {
+                                let request = self
+                                    .config
+                                    .requests
+                                    .as_ref()
+                                    .ok_or(WalletError::Request)?
+                                    .query_fixed(&mut self.wallet, &command_id)?;
+                                return self.response(
+                                    ResponseStatus::Observed,
+                                    Response::FixedRequest { request },
+                                    Some(command_id),
+                                );
+                            }
                             let request = self
                                 .config
                                 .requests
@@ -4441,6 +4465,98 @@ impl PndrOwnerBackend {
                             self.queue_discovery();
                             Ok(RuntimeResponse::new(ResponseStatus::Accepted))
                         }
+                    }
+                    Command::CreateFixedRequest {
+                        command_id,
+                        payer_rule,
+                        asset_hex,
+                        amount,
+                        memo,
+                        valid_until,
+                    } => {
+                        let asset = full_id(&asset_hex)?;
+                        let id = local(&command_id)?;
+                        let retained = self
+                            .wallet
+                            .store
+                            .pndr_workflow_fixed_request_draft(&id)?
+                            .is_some();
+                        if !retained
+                            && asset != cec_nam::note::NATIVE
+                            && !self
+                                .view
+                                .nam_registry()
+                                .map_err(|_| WalletError::History)?
+                                .tokens()
+                                .contains_key(&asset)
+                        {
+                            return Err(WalletError::Request);
+                        }
+                        if self.pending_request.is_some_and(|p| p != id) && !self.request_deferred
+                            || !retained && self.frozen()
+                        {
+                            return Err(WalletError::Busy);
+                        }
+                        let requests = self.config.requests.as_ref().ok_or_else(|| {
+                            eprintln!("PNDR_FIXED_REQUEST_DEFER stage=CONFIGURATION");
+                            WalletError::Request
+                        })?;
+                        let request = requests
+                            .create_fixed(
+                                &mut self.wallet,
+                                &self.contact,
+                                &self.services,
+                                &command_id,
+                                &payer_rule,
+                                asset,
+                                amount,
+                                &memo,
+                                valid_until,
+                                now,
+                            )
+                            .map_err(|error| {
+                                eprintln!(
+                                    "PNDR_FIXED_REQUEST_DEFER stage=CREATE class={}",
+                                    backend_error_class(&error)
+                                );
+                                error
+                            })?;
+                        if self
+                            .wallet
+                            .store
+                            .pndr_workflow_created_fixed_request(&id)?
+                            .is_none()
+                        {
+                            self.pending_request = Some(id);
+                            self.request_deferred = false;
+                        }
+                        self.response(
+                            ResponseStatus::Accepted,
+                            Response::FixedRequest { request },
+                            Some(command_id),
+                        )
+                    }
+                    Command::InspectFixedRequest { request_id } => {
+                        let request = self
+                            .config
+                            .requests
+                            .as_ref()
+                            .ok_or(WalletError::Request)?
+                            .inspect_fixed(&mut self.wallet, &request_id)?;
+                        self.response(
+                            ResponseStatus::Observed,
+                            Response::FixedRequest { request },
+                            None,
+                        )
+                    }
+                    Command::ExportFixedRequest { command_id } => {
+                        let exported = self
+                            .config
+                            .requests
+                            .as_ref()
+                            .ok_or(WalletError::Request)?
+                            .export_fixed(&mut self.wallet, &command_id)?;
+                        self.response(ResponseStatus::Observed, exported, Some(command_id))
                     }
                     Command::CreateRequest {
                         command_id,
@@ -8164,6 +8280,12 @@ impl Backend for PndrOwnerBackend {
             return Ok(RuntimeResponse::refused(ResponseCode::ChainTrustGuarded));
         }
         let requires_current = crate::native_chain_trust::requires_current(&request.command);
+        let fixed_create = matches!(
+            &request.command,
+            TypedRuntimeCommand::ContactPayment {
+                operation: Command::CreateFixedRequest { .. }
+            }
+        );
         let result = self.commands(request.command);
         if recovery_targeted && result.is_err() {
             // A refused attempt on the authorized command also exhausts the
@@ -8189,6 +8311,12 @@ impl Backend for PndrOwnerBackend {
         match result {
             Ok(response) => Ok(response),
             Err(error) => {
+                if fixed_create {
+                    eprintln!(
+                        "PNDR_FIXED_REQUEST_DEFER stage=ADMISSION class={}",
+                        backend_error_class(&error)
+                    );
+                }
                 let mut response = RuntimeResponse::refused(code(&error));
                 if matches!(error, WalletError::ContactUnavailable) {
                     response.status = ResponseStatus::Deferred;
@@ -8854,6 +8982,7 @@ impl Backend for PndrOwnerBackend {
                     .outgoing(
                         &mut self.wallet,
                         &self.contact,
+                        &self.services,
                         command,
                         self.services.trusted_now()?,
                     )
@@ -8879,7 +9008,11 @@ impl Backend for PndrOwnerBackend {
                     self.pending_request = None;
                     Ok(None)
                 }
-                Err(_) => {
+                Err(error) => {
+                    eprintln!(
+                        "PNDR_REQUEST_DEFER stage=SELECT class={}",
+                        backend_error_class(&error)
+                    );
                     self.request_deferred = true;
                     Ok(None)
                 }
@@ -9235,7 +9368,10 @@ impl Backend for PndrOwnerBackend {
                 if !matches {
                     return Ok(Apply::StaleRetained);
                 }
-                let stored = matches!(&result, RequestResult::Stored(_));
+                let stored = matches!(
+                    &result,
+                    RequestResult::Stored(_) | RequestResult::FixedSigned(_)
+                );
                 (|| -> Result<()> {
                     let count = self
                         .config
@@ -9633,6 +9769,12 @@ impl Backend for PndrOwnerBackend {
         match applied {
             Ok(()) => Ok(Apply::Applied),
             Err(error) => {
+                if matches!(request_work, Some(RequestWork::Outgoing(_))) {
+                    eprintln!(
+                        "PNDR_REQUEST_DEFER stage=APPLY class={}",
+                        backend_error_class(&error)
+                    );
+                }
                 #[cfg(test)]
                 if matches!(request_work, Some(RequestWork::Discovery)) {
                     eprintln!("S25_REQUEST_DISCOVERY RESULT_FAILED");

@@ -124,30 +124,14 @@ def main():
     source = support / 'upstream/cometbft-v0.38.26-cec-reference'
     source_files = [ROOT / 'tools/engine-observer' / name for name in [
         'main.go', 'main_test.go', 'llwr_suffix_test.go', 'llwr_history_fixture_test.go', 'llwr_competing_prefix_test.go', 'consensus_time_test.go']]
-    if args.s07_evidence or args.s08_rotation or args.s08_emergency_removal or args.s08_rotation_removal or args.s08_operational_entry or args.b01_native_lifecycle or authority_continuity:
-        source_files += [ROOT / 'tools/engine-observer' / name for name in
-                         ['swaps_fixture_test.go', 's07_evidence_test.go', 's07_native_test.go', 's07_terminal_native_test.go']]
-    if args.s08_rotation or args.s08_rotation_removal or args.s08_operational_entry or args.b01_native_lifecycle or authority_continuity:
-        source_files.append(ROOT / 'tools/engine-observer/s08_rotation_test.go')
-    if args.s08_emergency_removal or args.b01_native_lifecycle or authority_continuity:
-        source_files.append(ROOT / 'tools/engine-observer/s08_emergency_removal_test.go')
-    if args.s08_rotation_removal:
-        source_files.append(ROOT / 'tools/engine-observer/s08_rotation_removal_test.go')
-    if args.s08_operational_entry or args.b01_native_lifecycle or authority_continuity:
-        source_files.append(ROOT / 'tools/engine-observer/s08_operational_entry_test.go')
-    if authority_continuity:
-        source_files.append(ROOT / 'tools/engine-observer/b03_authority_continuity_test.go')
-        source_files.append(ROOT / 'tools/engine-observer/b08_native_test.go')
-        # The current signed-fixture switch references the retained B05 resume
-        # handler. Compile its real helper closure rather than a stale file list.
-        source_files += [ROOT / 'tools/engine-observer' / name for name in
-                         ['b01_native_lifecycle_test.go', 'b05_native_test.go',
-                          'b05_f1_resume_test.go', 'b04_resume_test.go', 'view_control_fixture_test.go',
-                          'view_receipt_fixture_test.go', 'b10_lifetime_test.go', 'b10_admission_test.go']]
-    if args.b01_native_lifecycle:
-        source_files.append(ROOT / 'tools/engine-observer/b01_native_lifecycle_test.go')
-    if args.b09_participation:
-        source_files += [ROOT / "tools/engine-observer/participation_test.go", ROOT / "tools/engine-observer/participation_fixture_test.go"]
+    if (args.s07_evidence or args.s08_rotation or args.s08_emergency_removal
+            or args.s08_rotation_removal or args.s08_operational_entry
+            or args.b01_native_lifecycle or authority_continuity):
+        # The shared fixture dispatches to handlers across this Go package.
+        # Build its real package closure; a hand-maintained subset silently
+        # goes stale when a handler gains a reference to another test helper.
+        source_files = [ROOT / 'tools/engine-observer/main.go',
+                        *sorted((ROOT / 'tools/engine-observer').glob('*_test.go'))]
     source_hashes = {str(path.relative_to(ROOT)): sha(path) for path in source_files}
     # The signed 8192 fixture test explicitly skips without its exact compiled
     # fixture driver. That qualification runs separately with recorded pins.

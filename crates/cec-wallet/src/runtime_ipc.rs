@@ -133,10 +133,15 @@ fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, Duration) {
                     | crate::pndr_api::Command::Query { .. }
                     | crate::pndr_api::Command::FeeEvidence { .. }
                     | crate::pndr_api::Command::Activity { .. }
+                    | crate::pndr_api::Command::CreateFixedRequest { .. }
+                    | crate::pndr_api::Command::InspectFixedRequest { .. }
+                    | crate::pndr_api::Command::ExportFixedRequest { .. }
             }
         );
-    // Observations perform current authenticated provider and policy checks
-    // without authorizing a financial command, including original-ID reads.
+    // Observations perform current authenticated provider and policy checks.
+    // Portable request admission also commits its original through the actual
+    // protected publisher; its reply must cover that durable operation. Neither
+    // this allowance nor original-ID reads grants financial authority.
     // Framing and admission queues retain their existing finite bounds.
     if extended {
         // One existing worker-queue wave can precede this connection: each
@@ -879,6 +884,66 @@ pub struct RuntimeResponse {
     pub swap: Option<serde_json::Value>,
 }
 
+/// Portable request replies have exactly one data variant and bind the exact
+/// operation. Refusals never carry a partial public signed object.
+#[cfg(feature = "pndr-send-candidate")]
+fn fixed_request_response_valid(response: &RuntimeResponse, command: &TypedRuntimeCommand) -> bool {
+    use crate::pndr_api::{Command as C, Response as R};
+    let selected = matches!(
+        command,
+        TypedRuntimeCommand::ContactPayment {
+            operation: C::CreateFixedRequest { .. }
+                | C::InspectFixedRequest { .. }
+                | C::ExportFixedRequest { .. }
+        }
+    );
+    let payload = matches!(
+        response.contact_payment,
+        Some(R::FixedRequest { .. } | R::FixedRequestExport { .. })
+    );
+    if !selected && !payload {
+        return true;
+    }
+    let exclusive = response.payload.is_none()
+        && response.received_spendability.is_none()
+        && response.ordinary_balances.is_none()
+        && response.assets.is_none()
+        && response.recovered_operation.is_none()
+        && response.staking.is_none()
+        && response.swap.is_none()
+        && response.disclosure_preview.is_none()
+        && response.disclosure_export.is_none()
+        && response.control_preview.is_none()
+        && response.control_job.is_none()
+        && response.snapshot_preview.is_none()
+        && response.snapshot_job.is_none()
+        && response.private_control_delivery.is_none();
+    if !matches!(
+        response.status,
+        ResponseStatus::Accepted | ResponseStatus::Observed
+    ) {
+        return exclusive && response.contact_payment.is_none();
+    }
+    exclusive
+        && response.error_code.is_none()
+        && payload
+        && response.command_id.as_deref() == command.command_id()
+        && match command {
+            TypedRuntimeCommand::ContactPayment { operation } => response
+                .contact_payment
+                .as_ref()
+                .is_some_and(|data| data.valid_for(operation)),
+            TypedRuntimeCommand::CommandStatus { command_id } => {
+                response.contact_payment.as_ref().is_some_and(|data| {
+                    data.valid_for(&C::Query {
+                        command_id: command_id.clone(),
+                    })
+                })
+            }
+            _ => false,
+        }
+}
+
 impl RuntimeResponse {
     /// Validate DATA against its delivered read/operation. This grants no current
     /// wallet authority; the native owner still binds session, account and cut.
@@ -912,7 +977,8 @@ impl RuntimeResponse {
                 }
                 _ => None,
             };
-            if !assets_response_valid(self, command)
+            if !fixed_request_response_valid(self, command)
+                || !assets_response_valid(self, command)
                 || !ordinary_balances_response_valid(self, command)
                 || !offer_response_valid(self, command)
                 || !recovered_operation_response_valid(self, command)
@@ -4223,5 +4289,88 @@ mod swap_external_fee_tests {
             assert!(decode_request(&request(invalid.clone(), json!(0))).is_err());
             assert!(decode_request(&request(json!(u128::MAX.to_string()), invalid)).is_err());
         }
+    }
+}
+
+#[cfg(all(test, feature = "pndr-send-candidate"))]
+mod s08_fixed_response_tests {
+    use super::*;
+    use crate::pndr_api::{Command, FixedPayerRule, FixedRequestState, FixedRequestView, Response};
+    #[test]
+    fn s08_normal_request_reply_is_exclusive_and_command_bound() {
+        let issuer = cec_crypto::pndr_contacts::ContactIssuer::generate().unwrap();
+        let body = cec_crypto::pndr_contacts::FixedRequestBody {
+            context: cec_crypto::pndr_contacts::RequestContext {
+                network: [1; 32],
+                config: [2; 32],
+                profile: [3; 32],
+                genesis: [4; 32],
+            },
+            requester: issuer.public_key(),
+            payer_rule: cec_crypto::pndr_contacts::PayerRule::AnyPayer,
+            receiving_bundle_id: [5; 32],
+            receiving_bundle_generation: 1,
+            receiving_policy_commitment: [6; 32],
+            destination: crate::nam_owner_from_seed(&[7; 32]).unwrap(),
+            asset: [8; 32],
+            amount: 42,
+            memo: Vec::new(),
+            request_id: [9; 32],
+            issued_at: 100,
+            expires_at: 200,
+        };
+        let command_id = hex::encode([10; 16]);
+        let operation = Command::CreateFixedRequest {
+            command_id: command_id.clone(),
+            payer_rule: FixedPayerRule::AnyPayer,
+            asset_hex: hex::encode(body.asset),
+            amount: 42,
+            memo: String::new(),
+            valid_until: 200,
+        };
+        let command = TypedRuntimeCommand::ContactPayment {
+            operation: operation.clone(),
+        };
+        assert_eq!(
+            command_reply_waits(&command),
+            (Duration::from_secs(30), Duration::from_secs(62))
+        );
+        let mut reply = RuntimeResponse::new(ResponseStatus::Accepted);
+        reply.command_id = Some(command_id.clone());
+        reply.contact_payment = Some(Response::FixedRequest {
+            request: FixedRequestView::from_body(
+                &body,
+                command_id.clone(),
+                FixedRequestState::Pending,
+            ),
+        });
+        assert!(reply.valid_for(&command));
+        let mut changed = reply.clone();
+        changed.command_id = None;
+        assert!(!changed.valid_for(&command));
+        let mut changed = reply.clone();
+        changed.swap = Some(serde_json::json!({}));
+        assert!(!changed.valid_for(&command));
+        let mut changed = reply.clone();
+        changed.error_code = Some(ResponseCode::AuthorityGuarded);
+        assert!(!changed.valid_for(&command));
+        let mut changed = reply.clone();
+        changed.status = ResponseStatus::Refused;
+        assert!(!changed.valid_for(&command));
+        let mut changed = operation.clone();
+        if let Command::CreateFixedRequest { amount, .. } = &mut changed {
+            *amount += 1;
+        }
+        assert!(!reply.valid_for(&TypedRuntimeCommand::ContactPayment { operation: changed }));
+        assert!(!reply.valid_for(&TypedRuntimeCommand::ContactPayment {
+            operation: Command::CreateRequest {
+                command_id,
+                root_hex: hex::encode(issuer.public_key().contact_exchange_bytes()),
+                asset_hex: hex::encode(body.asset),
+                amount: 42,
+                memo: String::new(),
+                valid_until: 200,
+            }
+        }));
     }
 }

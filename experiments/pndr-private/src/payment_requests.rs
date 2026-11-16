@@ -2,8 +2,9 @@
 //! This distinct 2,048-byte message class does not change any retained ND1 frame.
 use crate::nd1::DeliveryKey;
 use cec_crypto::pndr_contacts::{
-    ContactIssuer, ContactPublicKey, OwnerRecoveryMaterial, PAYMENT_REQUEST_BODY_LEN,
-    PAYMENT_REQUEST_LEN, PaymentRequestBody, RequestContext, SignedPaymentRequest,
+    ContactIssuer, ContactPublicKey, FIXED_REQUEST_BODY_LEN, FixedRequestBody,
+    OwnerRecoveryMaterial, PAYMENT_REQUEST_BODY_LEN, PAYMENT_REQUEST_LEN, PaymentRequestBody,
+    RequestContext, SignedPaymentRequest,
 };
 use hpke::{
     Deserializable, Kem, OpModeR, OpModeS, Serializable, aead::ChaCha20Poly1305, kdf::HkdfSha256,
@@ -335,6 +336,9 @@ pub fn open_escrow(
 /// output = escrow envelope2048. op5 = delivery seed32 + escrow envelope2048 +
 /// context200; output = authenticated package713 + signature64. Both S04 responses prepend the
 /// exact 32-byte request binding. Context includes pinned contacts.
+/// S08 op6 = issuer recovery32 + fixed request body653; output = exact 32-byte
+/// request binding + signed fixed request717. This portable sign-only operation
+/// has no delivery key, mailbox envelope or generic message-signing input.
 /// All inputs start PNDRS25W/version1 + operation. No generic signer exists.
 pub fn run_worker() -> Result<()> {
     let mut input = Zeroizing::new(Vec::new());
@@ -438,9 +442,22 @@ pub fn worker_output(input: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
             signed.extend_from_slice(&signature);
             signed
         }
+        6 => {
+            let recovery = OwnerRecoveryMaterial::from_owner_recovery_bytes(r.array()?);
+            let body = FixedRequestBody::parse(r.take(FIXED_REQUEST_BODY_LEN)?)
+                .map_err(|_| Error::Input)?;
+            r.end()?;
+            let issuer = ContactIssuer::import_owner_recovery(recovery, body.requester)
+                .map_err(|_| Error::Key)?;
+            issuer
+                .sign_fixed_request(body)
+                .map_err(|_| Error::Signature)?
+                .encode()
+                .map_err(|_| Error::Input)?
+        }
         _ => return Err(Error::Input),
     };
-    if matches!(operation, 4 | 5) {
+    if matches!(operation, 4 | 5 | 6) {
         let mut bound = Zeroizing::new(cec_crypto::pndr_nd1::request_binding(input).to_vec());
         bound.extend_from_slice(&output);
         Ok(bound)
@@ -490,6 +507,87 @@ mod tests {
     use crate::contacts::{
         BundleBody, OwnerTrustEvent, PlannedUpdate, SignedBundle, TrustedContext,
     };
+
+    #[test]
+    fn s08_fixed_request_worker_sign_only_and_strict_boundary() {
+        use cec_crypto::pndr_contacts::{FIXED_REQUEST_LEN, PayerRule, SignedFixedRequest};
+        let issuer = ContactIssuer::generate().unwrap();
+        let payer = ContactIssuer::generate().unwrap();
+        let other = ContactIssuer::generate().unwrap();
+        let body = FixedRequestBody {
+            context: RequestContext {
+                network: [1; 32],
+                config: [2; 32],
+                profile: [3; 32],
+                genesis: [4; 32],
+            },
+            requester: issuer.public_key(),
+            payer_rule: PayerRule::AnyPayer,
+            receiving_bundle_id: [5; 32],
+            receiving_bundle_generation: 1,
+            receiving_policy_commitment: [6; 32],
+            destination: {
+                let mut owner = [0; 32];
+                owner[0] = 7;
+                owner
+            },
+            asset: [8; 32],
+            amount: 42,
+            memo: b"portable signed terms".to_vec(),
+            request_id: FixedRequestBody::unpredictable_id().unwrap(),
+            issued_at: 100,
+            expires_at: 200,
+        };
+        let input = |body: &FixedRequestBody| {
+            let mut input = Zeroizing::new(WORKER_TAG.to_vec());
+            input.push(6);
+            input.extend_from_slice(issuer.export_owner_recovery().owner_recovery_bytes());
+            input.extend_from_slice(&body.encode().unwrap());
+            input
+        };
+        let raw = input(&body);
+        let output = worker_output(&raw).unwrap();
+        assert_eq!(output.len(), 32 + FIXED_REQUEST_LEN);
+        assert_eq!(&output[..32], &cec_crypto::pndr_nd1::request_binding(&raw));
+        let signed = SignedFixedRequest::parse(&output[32..]).unwrap();
+        assert!(signed.body() == &body);
+        for expected in [payer.public_key(), other.public_key()] {
+            signed
+                .verify_for(issuer.public_key(), &body.context, expected, 150)
+                .unwrap();
+        }
+        assert!(SignedPaymentRequest::parse(&output[32..]).is_err());
+
+        let mut restricted = body.clone();
+        restricted.payer_rule = PayerRule::RestrictedPayer(payer.public_key());
+        let restricted = worker_output(&input(&restricted)).unwrap();
+        let restricted = SignedFixedRequest::parse(&restricted[32..]).unwrap();
+        restricted
+            .verify_for(issuer.public_key(), &body.context, payer.public_key(), 150)
+            .unwrap();
+        assert!(
+            restricted
+                .verify_for(issuer.public_key(), &body.context, other.public_key(), 150)
+                .is_err()
+        );
+
+        let mut invalid = raw.to_vec();
+        invalid.push(0);
+        assert!(worker_output(&invalid).is_err());
+        assert!(worker_output(&raw[..raw.len() - 1]).is_err());
+        let mut invalid = raw.to_vec();
+        invalid[9] = 7;
+        assert!(worker_output(&invalid).is_err());
+        invalid[9] = 1;
+        assert!(worker_output(&invalid).is_err());
+        invalid[9] = 6;
+        invalid[8] ^= 1;
+        assert!(worker_output(&invalid).is_err());
+        let mut invalid = raw.to_vec();
+        invalid[10..42].copy_from_slice(other.export_owner_recovery().owner_recovery_bytes());
+        assert!(worker_output(&invalid).is_err());
+        assert!(worker_output(&vec![0; WORKER_INPUT_CAP + 1]).is_err());
+    }
 
     #[test]
     fn s04_participant_transport_distinct_context_key_and_exact_opening() {

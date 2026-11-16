@@ -2469,7 +2469,8 @@ impl RuntimeClient {
                     | crate::pndr_api::Command::Supply { .. }
                     | crate::pndr_api::Command::Contribute { .. }
                     | crate::pndr_api::Command::Reserve { .. }
-                    | crate::pndr_api::Command::CreateRequest { .. }),
+                    | crate::pndr_api::Command::CreateRequest { .. }
+                    | crate::pndr_api::Command::CreateFixedRequest { .. }),
             } => operation.command_id(),
             TypedRuntimeCommand::Swap {
                 operation: crate::swap_owner::Command::Offer { operation },
@@ -2843,6 +2844,30 @@ impl RuntimeClient {
                     },
                 })
                 .map_err(|_| ClientError::UnknownQueryOriginal);
+        }
+        #[cfg(feature = "pndr-send-candidate")]
+        if let TypedRuntimeCommand::ContactPayment {
+            operation: original @ crate::pndr_api::Command::CreateFixedRequest { command_id, .. },
+        } = &current.record.request.command
+        {
+            let response = self
+                .call_runtime(TypedRuntimeCommand::ContactPayment {
+                    operation: crate::pndr_api::Command::Query {
+                        command_id: command_id.clone(),
+                    },
+                })
+                .map_err(|_| ClientError::UnknownQueryOriginal)?;
+            if matches!(
+                response.status,
+                ResponseStatus::Accepted | ResponseStatus::Observed
+            ) && !response
+                .contact_payment
+                .as_ref()
+                .is_some_and(|data| data.valid_for(original))
+            {
+                return Err(ClientError::Context);
+            }
+            return Ok(response);
         }
         let id = retained.command_id().ok_or(ClientError::Invalid)?;
         #[cfg(feature = "pndr-send-candidate")]
@@ -3584,6 +3609,7 @@ impl RuntimeClient {
                 | crate::pndr_api::Command::Reserve { .. }
                 | crate::pndr_api::Command::Continue { .. }
                 | crate::pndr_api::Command::CreateRequest { .. }
+                | crate::pndr_api::Command::CreateFixedRequest { .. }
                 | crate::pndr_api::Command::Discover { .. }
         ) {
             return Err(ClientError::Invalid);
@@ -4045,6 +4071,102 @@ impl RuntimeClient {
         })
     }
 
+    /// Retain a portable fixed request before its first owner admission. Sharing
+    /// later requires explicit ExportFixedRequest; creation sends no mailbox job.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub fn retain_fixed_payment_request(
+        &self,
+        command_id: String,
+        payer_rule: crate::pndr_api::FixedPayerRule,
+        asset_hex: String,
+        amount: u64,
+        memo: String,
+        valid_until: u64,
+    ) -> Result<RetainedCommand> {
+        self.retain(TypedRuntimeCommand::ContactPayment {
+            operation: crate::pndr_api::Command::CreateFixedRequest {
+                command_id,
+                payer_rule,
+                asset_hex,
+                amount,
+                memo,
+                valid_until,
+            },
+        })
+    }
+
+    /// Explicitly reselect the same unsigned request original with fresh native
+    /// consent. A durable signer dispatch remains UNKNOWN until its signed
+    /// result exists and can never authorize another signature. The original
+    /// client request, attempt and receipt stay unchanged by this continuation.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub fn retry_original_fixed_request_authorized(
+        &self,
+        retained: &RetainedCommand,
+        authorization: &WireAuthorization,
+    ) -> Result<RuntimeResponse> {
+        use crate::pndr_api::{Command, FixedRequestState, Response};
+        self.managed_identity()?;
+        let current = self.load(retained.local_request_id())?;
+        if current.request_sha256_hex() != retained.request_sha256_hex() {
+            return Err(ClientError::Context);
+        }
+        let TypedRuntimeCommand::ContactPayment {
+            operation: original @ Command::CreateFixedRequest { command_id, .. },
+        } = current.command()
+        else {
+            return Err(ClientError::Invalid);
+        };
+        if command_id != current.local_request_id() {
+            return Err(ClientError::Context);
+        }
+        // A caller cannot use this method as another initial-delivery path.
+        // The initial durable attempted receipt must already own this command.
+        let receipt: ReceiptRecord = serde_json::from_slice(&self.read_record(
+            &self.receipt_path(current.local_request_id())?,
+            RECORD_BYTES,
+        )?)
+        .map_err(|_| ClientError::Invalid)?;
+        if receipt.schema != RECEIPT_SCHEMA
+            || receipt.local_request_id != current.local_request_id()
+            || receipt.request_sha256_hex != current.request_sha256_hex()
+            || !receipt.response.valid_for(current.command())
+            || matches!(receipt.phase, ReceiptPhase::DeliveryAttemptedUnknown)
+                != (receipt.response.status == ResponseStatus::Unknown)
+        {
+            return Err(ClientError::Context);
+        }
+        let observation = self.query_original(&current)?;
+        if observation.status != ResponseStatus::Observed
+            || observation.error_code.is_some()
+            || observation.command_id.as_deref() != Some(command_id)
+        {
+            return Err(ClientError::UnknownQueryOriginal);
+        }
+        let Some(Response::FixedRequest { request }) = observation.contact_payment.as_ref() else {
+            return Err(ClientError::Context);
+        };
+        match request.state {
+            FixedRequestState::Retained => return Ok(observation),
+            FixedRequestState::SigningUnknown => return Err(ClientError::UnknownQueryOriginal),
+            FixedRequestState::Pending => (),
+        }
+        if !observation
+            .contact_payment
+            .as_ref()
+            .is_some_and(|data| data.valid_for(original))
+        {
+            return Err(ClientError::Context);
+        }
+        // managed_call checks the live native session, exact one-use command
+        // grant and current chain context immediately before IPC dispatch.
+        let response = self.managed_call(current.command().clone(), Some(authorization))?;
+        if !response.valid_for(current.command()) {
+            return Err(ClientError::Context);
+        }
+        Ok(response)
+    }
+
     /// Ordinary repeated taps query the original operation. A discarded or
     /// missing reply never manufactures another ID or a replacement send.
     /// The current query protocol has no distinct authenticated "never admitted"
@@ -4064,6 +4186,7 @@ impl RuntimeClient {
                     | crate::pndr_api::Command::Contribute { .. }
                     | crate::pndr_api::Command::Reserve { .. }
                     | crate::pndr_api::Command::CreateRequest { .. }
+                    | crate::pndr_api::Command::CreateFixedRequest { .. }
             }
         ) {
             return Err(ClientError::Invalid);
@@ -5238,6 +5361,184 @@ mod tests {
             reopened.load(&id).unwrap().request_sha256_hex(),
             first.request_sha256_hex()
         );
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn s08_fixed_retry_queries_unknown_and_reuses_exact_authorized_original() {
+        use crate::pndr_api::{FixedPayerRule, FixedRequestState, FixedRequestView, Response};
+        use cec_crypto::pndr_contacts::{
+            ContactIssuer, FixedRequestBody, PayerRule, RequestContext,
+        };
+        let fixture = Fixture::new();
+        let authority = InteractiveAuthority::new([81; 32], true, [82; 32]).unwrap();
+        let session = authority
+            .open_session_if(&authority.authentication_stamp().unwrap())
+            .unwrap();
+        let client = RuntimeClient::open_protected_managed(
+            &fixture.socket(),
+            &fixture.directory.join("state"),
+            protected_key(&fixture),
+            authority.clone(),
+            session.clone(),
+        )
+        .unwrap();
+        let command_id = "ab".repeat(16);
+        let retained = client
+            .retain_fixed_payment_request(
+                command_id.clone(),
+                FixedPayerRule::AnyPayer,
+                hex::encode([8; 32]),
+                42,
+                "original terms".into(),
+                200,
+            )
+            .unwrap();
+        let approve = |command: &TypedRuntimeCommand| {
+            authority
+                .approve_ordinary(
+                    &session,
+                    &authority.preview_runtime(&session, command).unwrap(),
+                )
+                .unwrap()
+        };
+        let initial = approve(retained.command());
+        assert!(
+            client
+                .retry_original_fixed_request_authorized(&retained, &initial)
+                .is_err(),
+            "an unattempted original must use initial delivery"
+        );
+        assert!(
+            client
+                .deliver_once_authorized(&retained, &initial)
+                .unwrap()
+                .status
+                == ResponseStatus::Unknown
+        );
+        let request_before = fs::read(client.request_file(&retained).unwrap()).unwrap();
+        let receipt_before = fs::read(client.receipt_file(&retained).unwrap()).unwrap();
+        let issuer = ContactIssuer::generate().unwrap();
+        let body = FixedRequestBody {
+            context: RequestContext {
+                network: [1; 32],
+                config: [2; 32],
+                profile: [3; 32],
+                genesis: [4; 32],
+            },
+            requester: issuer.public_key(),
+            payer_rule: PayerRule::AnyPayer,
+            receiving_bundle_id: [5; 32],
+            receiving_bundle_generation: 1,
+            receiving_policy_commitment: [6; 32],
+            destination: crate::nam_owner_from_seed(&[7; 32]).unwrap(),
+            asset: [8; 32],
+            amount: 42,
+            memo: b"original terms".to_vec(),
+            request_id: [9; 32],
+            issued_at: 100,
+            expires_at: 200,
+        };
+        let original = retained.command().clone();
+        let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+        response.command_id = Some(command_id.clone());
+        response.contact_payment = Some(Response::FixedRequest {
+            request: FixedRequestView::from_body(
+                &body,
+                command_id.clone(),
+                FixedRequestState::Pending,
+            ),
+        });
+        let (channels, inbox) = runtime_ipc::bounded_actor_channels();
+        let _server = UnixServer::bind(&fixture.socket(), channels).unwrap();
+        let actor_authority = authority.clone();
+        let actor = std::thread::spawn(move || {
+            // This peer is a transport guard fixture. It does not assert an
+            // actual encrypted owner's request state or worker execution.
+            for state in [
+                FixedRequestState::SigningUnknown,
+                FixedRequestState::Retained,
+                FixedRequestState::Pending,
+                FixedRequestState::Pending,
+            ] {
+                let message = inbox.normal.recv_timeout(Duration::from_secs(2)).unwrap();
+                assert!(
+                    matches!(&message.command, TypedRuntimeCommand::ContactPayment {
+                    operation:crate::pndr_api::Command::Query { command_id:seen }
+                } if seen == &command_id)
+                );
+                actor_authority
+                    .admit_runtime(message.authorization.as_ref(), &message.command)
+                    .unwrap();
+                let mut observed = response.clone();
+                if let Some(Response::FixedRequest { request }) = &mut observed.contact_payment {
+                    request.state = state;
+                }
+                message.reply.send(observed).unwrap();
+            }
+            let message = inbox.normal.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(
+                serde_json::to_vec(&message.command).unwrap()
+                    == serde_json::to_vec(&original).unwrap(),
+                "only the complete unchanged create may dispatch"
+            );
+            actor_authority
+                .admit_runtime(message.authorization.as_ref(), &message.command)
+                .unwrap();
+            response.status = ResponseStatus::Accepted;
+            message.reply.send(response).unwrap();
+            assert!(
+                inbox
+                    .normal
+                    .recv_timeout(Duration::from_millis(100))
+                    .is_err()
+            );
+        });
+        let wire = approve(retained.command());
+        assert!(
+            matches!(
+                client.retry_original_fixed_request_authorized(&retained, &wire),
+                Err(ClientError::UnknownQueryOriginal)
+            ),
+            "SigningUnknown must never repeat signing"
+        );
+        let observed = client
+            .retry_original_fixed_request_authorized(&retained, &wire)
+            .unwrap();
+        assert!(
+            matches!(observed.contact_payment, Some(Response::FixedRequest { request })
+            if request.state == FixedRequestState::Retained)
+        );
+        let wrong = approve(&TypedRuntimeCommand::Pause);
+        assert!(
+            matches!(
+                client.retry_original_fixed_request_authorized(&retained, &wrong),
+                Err(ClientError::Authorization)
+            ),
+            "pending does not bypass exact current consent"
+        );
+        let wire = approve(retained.command());
+        assert!(
+            client
+                .retry_original_fixed_request_authorized(&retained, &wire)
+                .unwrap()
+                .status
+                == ResponseStatus::Accepted
+        );
+        actor.join().unwrap();
+        assert_eq!(
+            fs::read(client.request_file(&retained).unwrap()).unwrap(),
+            request_before
+        );
+        assert_eq!(
+            fs::read(client.receipt_file(&retained).unwrap()).unwrap(),
+            receipt_before
+        );
+        authority.revoke();
+        assert!(matches!(
+            client.retry_original_fixed_request_authorized(&retained, &wire),
+            Err(ClientError::Authorization)
+        ));
     }
 
     #[cfg(feature = "pndr-send-candidate")]

@@ -208,6 +208,33 @@ impl ContactRuntime {
         }
         wallet.pndr_current_contact(&self.worker, root, &self.context(role)?, now)
     }
+    /// V3 requests use the actual enrolled native receiving original. Owning
+    /// custody need not be imported as a third-party accepted contact first.
+    pub(crate) fn native_own_receiving_for_request(
+        &self,
+        wallet: &mut WalletV2,
+        services: &crate::pndr_owner_services::PndrOwnerServices,
+        now: u64,
+    ) -> Result<CheckedReceivingPolicy> {
+        let signed = services.native_receiving_bundle()?;
+        let policy = if wallet.store.pndr_contact(&self.own_root)?.is_some() {
+            // Preserve every existing signed-history/time floor. A different
+            // application selection cannot silently replace the native original.
+            let selected = self.selected(wallet, self.own_root, 1, now)?;
+            if selected.signed_bundle() != signed.as_slice() {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            selected
+        } else {
+            // The current native owner supports its original generation1 path;
+            // a bare later generation cannot manufacture missing ancestry.
+            CheckedReceivingPolicy::verify(&signed, self.own_root, &self.context(1)?, now)?
+        };
+        if policy.destination() != wallet.nam_owner()?.bytes() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(policy)
+    }
     fn offered_history(
         root_hex: &str,
         label: &str,

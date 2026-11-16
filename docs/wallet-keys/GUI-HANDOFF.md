@@ -421,6 +421,44 @@ keep their separate scope. Live wall-clock, whole-wallet and GUI qualification
 remain outside this result.
 S03 is separately selected below; GUI integration remains unselected.
 
+### W11–W15 S08 signed request caller
+
+Use the explicit v3 `CreateFixedRequest` / `InspectFixedRequest` /
+`ExportFixedRequest` actor commands through the current native session, exact
+command preview/approval and ordinary protected owner runtime. The actor selects
+the actual authenticated native receiving original for this account/network.
+Current creation supports the original protected generation1 owner route; expose
+unsupported custody as unavailable.
+Select `FixedPayerRule::AnyPayer` or `RestrictedPayer { root_hex }`; do not encode
+wildcards in v2's required payer field. Retain the original command ID and terms
+for every retry. Export deliberately exposes the exact complete signed request,
+including memo, to its holder; there is no public AnyPayer mailbox destination.
+Worker operation 6 is request-specific and cannot sign another purpose.
+
+For deliberately opened incoming bytes, call `NativeWallet::inspect_fixed_request`
+with independently selected recipient root/destination/full context and complete
+S07 package. The native payer is authenticated from protected custody. Publish the
+opaque result through its guarded `publish`; its `payment_proposal()` is only an
+unapproved exact payment leg. S06 first-use/changed-destination acceptance remains
+an explicit different action, followed by a separate normal financial review if
+later selected. Parsing, issuer signatures, expiry or a matching amount never
+mean Approved, Paid, sender identity, receiver fulfillment or universal one-time
+use. S09 owns payment association and duplicate tracking.
+
+Original creation, dispatch and signed output live in the existing encrypted
+workflow. A lost signer response is `SigningUnknown` and forbids another signature;
+completed export/cold lookup returns the exact retained bytes. For an undispatched
+Pending original, use `retry_original_fixed_request_authorized` with fresh exact
+native preview/approval after querying it. Preserve the original client record,
+command ID, terms and expiry. Expiry does not
+clear existing money, reservations, approvals or request history. Native Lock,
+CURRENT and context changes prevent stale publication. Preserve the original v2
+commands, signature bytes and payer-specific encrypted delivery unchanged.
+The [backend contract](W11-W15-BACKEND.md#requests) records source owners and
+qualification limits. The normal protected owner signing/IPC/native proposal and
+independent cold-reopen path passed at bounded local scope. No QR/resolver, GUI,
+automatic transport or payment is added. Stop before S09.
+
 ### W11–W15 S07 receiving caller
 
 Use `NativeWallet::acquire_receiving_read_only(session, current, network, account)`
@@ -463,7 +501,8 @@ Actual saved-kit semantic verification, missing/corrupt dependencies, current po
 validity, selection revocation and Lock preserve their separate results. This is
 bounded protected owning/offline evidence, not current provider or financial-profile
 qualification. FullWallet v3/receiver adjunct and W10 gaps remain unchanged. Initial
-S07 PARTIAL/BLOCKED history is preserved in its support report; stop before S08.
+S07 PARTIAL/BLOCKED history and its later closure remain preserved in its report.
+The separately authorized S08 request path is described above; stop before S09.
 
 ### W11–W15 S03 restricted observations and CEC advice
 

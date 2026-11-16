@@ -18,6 +18,14 @@ pub struct RecipientTrust {
     id: Id,
     clock_floor: u64,
 }
+impl RecipientTrust {
+    pub(crate) fn request_scope(&self) -> (Id, Id, cec_crypto::pndr_contacts::RequestContext) {
+        (self.id, self.custody.own_root, self.custody.context.clone())
+    }
+    pub(crate) fn request_now(&mut self) -> Result<u64> {
+        now(self)
+    }
+}
 
 /// Captured signed history and native review. Presentation DTOs cannot be
 /// deserialized into this action or used to replace its selected policy bytes.
@@ -114,7 +122,7 @@ impl NativeWallet {
             })
             .map_err(refused)
     }
-    fn check_recipient_trust(
+    pub(crate) fn check_recipient_trust(
         &self,
         session: &Session,
         trust: &RecipientTrust,

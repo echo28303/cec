@@ -661,3 +661,14 @@ mod swap_freshness_native_fixture;
     feature = "pndr-local-network-candidate"
 ))]
 mod swap_freshness_publication_fixture;
+
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub mod native_requests;
+
+#[cfg(all(
+    test,
+    feature = "local-fault-tests",
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate"
+))]
+mod wallet_w11_w15_s08_fixture;

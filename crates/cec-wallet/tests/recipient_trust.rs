@@ -1327,3 +1327,305 @@ fn recipient_trust_ciphertext_refusal() {
     }
     native.close().unwrap();
 }
+
+/// Reuse the existing offline native initialization, without enrolling a policy,
+/// starting an actor or attaching a provider. All signer identities are fresh.
+fn s08_initialize_payer(directory: &Path, env: &SetupEnvironment<'_>, ordinal: u8) {
+    let mut custody = ProtectedSetup::create(
+        directory,
+        VAULT,
+        Protection::Password {
+            slot: SLOT,
+            password: b"S06 disposable offline custody",
+        },
+        random(),
+        random(),
+        "S08 offline request payer",
+    )
+    .unwrap();
+    let context = AccountContext::from_setup(env);
+    let binding = AccountBinding {
+        backend: BackendReference {
+            opaque_id: [ordinal; 32],
+            version: 1,
+            genesis: context.genesis,
+            configuration: context.configuration,
+            profile: context.profile,
+        },
+        context,
+    };
+    custody
+        .initialize(
+            credential(),
+            &binding,
+            &CreateWallet {
+                command_id: [ordinal; 16],
+                directory: directory.join("account"),
+                transport: TransportMode::Off,
+            },
+            env,
+        )
+        .unwrap();
+    drop(custody);
+    // The advisory owner creates its existing CURRENT metadata transition before
+    // acquiring the final session/network/trust capabilities below.
+    let (mut metadata, session) = NativeWallet::begin_open(directory, VAULT)
+        .unwrap()
+        .open_methods(credential())
+        .unwrap();
+    drop(
+        metadata
+            .open_personal_records(&session, credential())
+            .unwrap(),
+    );
+    metadata.close().unwrap();
+}
+
+#[test]
+fn normal_native_s08_signed_request_two_payer_unapproved_intake() {
+    use cec_crypto::{
+        pndr_contacts::{FixedRequestBody, PayerRule, RequestContext},
+        pndr_nd1::{Context, Purpose},
+    };
+    use std::cell::Cell;
+
+    let base = std::env::var_os("CEC_S08_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| env_path("CEC_S06_ROOT"));
+    assert!(base.is_absolute());
+    let root = base.join(format!(
+        "normal-s08-intake-{}-{}",
+        std::process::id(),
+        hex::encode(random())
+    ));
+    mkdir(&root);
+    let helper = pinned("CEC_S06_HELPER", "CEC_S06_HELPER_SHA256");
+    let worker = pinned("CEC_S06_CONTACT_WORKER", "CEC_S06_CONTACT_WORKER_SHA256");
+    let worker_hash = env_id("CEC_S06_CONTACT_WORKER_SHA256");
+    let (genesis, engine, blocks) = genesis_fixture(&root, &helper);
+    let env = SetupEnvironment {
+        genesis,
+        history_helper: &helper,
+        engine_genesis: &engine,
+        history_blocks: &blocks,
+        original_height: 0,
+        archive_worker: ArchiveWorkerPin {
+            path: root.join("unused-archive-worker"),
+            sha256: [0x31; 32],
+        },
+    };
+    let context = AccountContext::from_setup(&env);
+    let expected_delivery = Context::new(
+        context.network,
+        context.configuration,
+        context.profile,
+        context.genesis,
+        Purpose::Delivery,
+        1,
+        1,
+    )
+    .unwrap();
+    let issuer = ContactIssuer::generate().unwrap();
+    let root_key = issuer.public_key();
+    let contact = hex::encode(root_key.contact_exchange_bytes());
+    let delivery = xwing_public();
+    let recovery = xwing_public();
+    let destination = public_owner(17);
+    let issued = time() - 1;
+    let until = issued + 3600;
+    let package = signed(
+        &issuer,
+        context,
+        1,
+        [0; 32],
+        destination,
+        issued,
+        until,
+        &delivery,
+        &recovery,
+    );
+    let body = FixedRequestBody {
+        context: RequestContext {
+            network: context.network,
+            config: context.configuration,
+            profile: context.profile,
+            genesis: context.genesis,
+        },
+        requester: root_key,
+        payer_rule: PayerRule::AnyPayer,
+        receiving_bundle_id: bundle_id(&package),
+        receiving_bundle_generation: 1,
+        receiving_policy_commitment: [9; 32],
+        destination,
+        asset: NATIVE,
+        amount: 42,
+        memo: b"public request terms; no approval".to_vec(),
+        request_id: FixedRequestBody::unpredictable_id().unwrap(),
+        issued_at: issued,
+        expires_at: until,
+    };
+    let signed_request = issuer.sign_fixed_request(body.clone()).unwrap();
+    let signed_bytes = signed_request.encode().unwrap();
+    let mut restricted = body.clone();
+    restricted.request_id = FixedRequestBody::unpredictable_id().unwrap();
+    restricted.payer_rule =
+        PayerRule::RestrictedPayer(ContactIssuer::generate().unwrap().public_key());
+    let restricted = issuer
+        .sign_fixed_request(restricted)
+        .unwrap()
+        .encode()
+        .unwrap();
+    let mut foreign_context = context;
+    foreign_context.genesis[0] ^= 1;
+    let foreign_package = signed(
+        &issuer,
+        foreign_context,
+        1,
+        [0; 32],
+        destination,
+        issued,
+        until,
+        &delivery,
+        &recovery,
+    );
+    let mut invalid_package = package.clone();
+    let last = invalid_package.len() - 1;
+    invalid_package[last] ^= 1;
+
+    // Each protected allocation independently derives its own payer contact key.
+    // Both inspect the same immutable signed request and independent recipient
+    // expectations. No request bytes are rewritten to fit either payer.
+    for ordinal in [0x71, 0x72] {
+        let directory = root.join(format!("payer-{ordinal}"));
+        s08_initialize_payer(&directory, &env, ordinal);
+        let mut custody = ProtectedSetup::open(&directory, VAULT, credential()).unwrap();
+        let mut network =
+            NativeNetwork::open(&mut custody, credential(), configuration(context)).unwrap();
+        drop(custody);
+        let (native, session) = NativeWallet::begin_open(&directory, VAULT)
+            .unwrap()
+            .open_methods(credential())
+            .unwrap();
+        network.attach_native(&native, &session).unwrap();
+        let token = network.token().unwrap();
+        let mut trust = native
+            .open_recipient_trust(&session, credential(), &worker, worker_hash)
+            .unwrap();
+        assert!(
+            native
+                .recipient_contact(&session, &mut trust, &network, &token, &contact)
+                .unwrap()
+                .is_none()
+        );
+        let proposal = native
+            .inspect_fixed_request(
+                &session,
+                &mut trust,
+                &network,
+                &token,
+                &signed_bytes,
+                root_key,
+                &expected_delivery,
+                destination,
+                &package,
+            )
+            .unwrap();
+        let published = proposal
+            .publish(&native, &session, &mut trust, &network, |data| {
+                assert!(data.request().body() == &body);
+                assert_eq!(data.receiving().destination(), destination);
+                (
+                    data.request().encode().unwrap(),
+                    data.receiving().export().to_vec(),
+                )
+            })
+            .unwrap();
+        assert_eq!(published.0.as_slice(), signed_bytes.as_slice());
+        assert_eq!(published.1, package);
+        // Native inspection creates no S06 acceptance. The user still needs the
+        // explicit recipient acceptance action before any financial proposal.
+        assert!(
+            native
+                .recipient_contact(&session, &mut trust, &network, &token, &contact)
+                .unwrap()
+                .is_none()
+        );
+        for (request, bundle) in [
+            (restricted.as_slice(), package.as_slice()),
+            (signed_bytes.as_slice(), invalid_package.as_slice()),
+            (signed_bytes.as_slice(), foreign_package.as_slice()),
+        ] {
+            assert!(
+                native
+                    .inspect_fixed_request(
+                        &session,
+                        &mut trust,
+                        &network,
+                        &token,
+                        request,
+                        root_key,
+                        &expected_delivery,
+                        destination,
+                        bundle,
+                    )
+                    .is_err()
+            );
+        }
+        let published_late = Cell::new(false);
+        network.select(random(), [2; 32]).unwrap();
+        network.select(random(), [1; 32]).unwrap();
+        assert!(
+            proposal
+                .publish(&native, &session, &mut trust, &network, |_| published_late
+                    .set(true))
+                .is_err()
+        );
+        assert!(!published_late.get());
+        let token = network.token().unwrap();
+        let proposal = native
+            .inspect_fixed_request(
+                &session,
+                &mut trust,
+                &network,
+                &token,
+                &signed_bytes,
+                root_key,
+                &expected_delivery,
+                destination,
+                &package,
+            )
+            .unwrap();
+        assert!(
+            native
+                .lifecycle_handle()
+                .notify(LifecycleEvent::ManualLock)
+                .unwrap()
+        );
+        assert!(
+            proposal
+                .publish(&native, &session, &mut trust, &network, |_| published_late
+                    .set(true))
+                .is_err()
+        );
+        assert!(!published_late.get());
+        assert!(
+            native
+                .inspect_fixed_request(
+                    &session,
+                    &mut trust,
+                    &network,
+                    &token,
+                    &signed_bytes,
+                    root_key,
+                    &expected_delivery,
+                    destination,
+                    &package,
+                )
+                .is_err()
+        );
+        drop(trust);
+        native.close().unwrap();
+        drop(network);
+    }
+    assert_eq!(env.genesis.ledger().height(), 0);
+}

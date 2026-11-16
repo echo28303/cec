@@ -3142,6 +3142,7 @@ impl SelectedOwner {
             "protection-context",
             "history-trust",
             "identity-ready",
+            "receive-bundle",
         ] {
             encrypted_paths.insert(self.directory.join(name));
         }
