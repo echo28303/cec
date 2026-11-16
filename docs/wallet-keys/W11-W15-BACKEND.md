@@ -872,6 +872,16 @@ zero. This establishes pre-effect owner durability, not full runtime financial
 approval, monetary finality or delivery. The [S09 support report](https://github.com/echo28303/cec-support/blob/codex/w11-w15/reports/CEC-W11-W15/S09/SUMMARY.md)
 records actual pins, scoped evidence and deferred receiver work.
 
+Recovery scope is retained owning custody plus its complete encrypted index/journal,
+as exercised by the separate cold process. This adds no personal-sync or portable
+backup/recovered-Start capability. In particular, the closed S06
+`recovered_payment_workflow_row` inventory does not admit request records; its
+unsupported-row path returns RecoveryGuarded. It cannot restore a v3 request
+barrier and then authorize a fresh payment without that state. Do not reconstruct
+duplicate history from keys, public replay or an address book. A future portable
+request recovery path needs explicit complete request/original retention and
+owning refusal/continuity evidence; whole-wallet recovery remains PARTIAL.
+
 **Receiver construction decision: REVIEWED_PROPOSAL only; BLOCKED for Paid.**
 `payment_memo` and the current NAM payload carry no authenticated request reference.
 The reviewed compatible direction uses existing `Opening {asset,amount,owner,rho}`
