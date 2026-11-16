@@ -1720,4 +1720,43 @@ and [S10 report](https://github.com/echo28303/cec-support/blob/codex/w11-w15/rep
 state actual test/binary scope. This caller does not qualify a camera, OS handler,
 GUI, public resolver, service availability, payment or receiver Paid writer.
 Historical v2 readers/originals remain unchanged; the new share envelope explicitly
-refuses v2 requests. **S11 NOT_STARTED**; ordinary Lock remains strict.
+refuses v2 requests. Ordinary Lock remains strict; S11 installation privacy is described below.
+
+
+## W11–W15 S11 privacy caller contract
+
+1. Open/attach the normal protected `NativeNetwork`. Use `set_hide_amounts` for
+   installation-local ordinary display privacy; retain the exact operation ID for
+   retry. Use cache `publish_display` for presentation/copy and `cached_display`
+   for repeated RAM rendering. Never serialize a raw native view under a hidden
+   CSS layer. Hidden values have no exact payload/copy; preserve coverage and
+   last-verified cut instead of substituting zero. Financial reviews still use
+   their current native owner and show exact asset/amount/fee/destination.
+2. Offer a separate disabled-by-default locked-receiving choice for the current
+   authenticated account and full network/configuration/profile/genesis.
+   `set_locked_receiving` saves that exact scope; changing networks clears it.
+   Sync/import/portable restore cannot enable either local setting.
+3. While unlocked, acquire genuine S07 receiving details and call
+   `LockedReceiving::capture`. It returns the public scope for a dedicated public
+   surface. After actual native Lock, hide/destroy all private renderer data and
+   handles; only the separate public manager may publish this allowlisted snapshot.
+   Never retain custody/session/worker/provider to keep it available.
+4. Call `LockedReceiving::revoke` on opt-out, account/network/configuration change,
+   policy invalidity, suspend or uncheckable host event. Same-process selector
+   mutations also revoke automatically, including A→B→A. Cross-process private
+   changes are not polled while locked. Use only the qualified last-captured facts
+   (`LastCapturedWhileUnlocked`, services `NotChecked`), never Current or Ready.
+   Wrong scope, expiry, clock rollback or revoked consent suppresses the snapshot.
+   The public callback must not reenter native selectors.
+5. A cold process has no snapshot. Reauthenticate, reopen installation settings,
+   acquire the original policy and deliberately capture anew. No public disk cache
+   or background renewal exists; previously copied public data cannot be erased.
+
+The `installation_privacy` example supplies the bounded Linux normal-host caller.
+Its fresh protected receiving fixture reports `AwaitingProtection`, with no
+provider/financial action or readiness claim. The test-only producer uses a
+separately identified source/profile and is not a production receiver enrollment
+API. See the maintained [backend contract](W11-W15-BACKEND.md#s11-installation-privacy-and-locked-public-receiving)
+and [S11 evidence](https://github.com/echo28303/cec-support/blob/codex/w11-w15/reports/CEC-W11-W15/S11/SUMMARY.md).
+GUI/OS events, notifications/accessibility, live services and whole-wallet recovery
+retain their existing qualification gaps. S12 remains outside this slice.

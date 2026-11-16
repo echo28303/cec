@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, OnceLock, Weak},
 };
 
 #[cfg(test)]
@@ -248,6 +248,15 @@ struct AssetFollow {
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct LockedReceivingConsent {
+    selection: Selection,
+    account: AccountIdentity,
+}
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct State {
     version: u8,
     selected: Selection,
@@ -257,6 +266,10 @@ struct State {
     // no preferences exist. This local DATA is never a portable wallet record.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     follows: Vec<AssetFollow>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    hide_amounts: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    locked_receiving: Option<LockedReceivingConsent>,
 }
 impl State {
     fn validate(&self) -> Result<()> {
@@ -266,6 +279,22 @@ impl State {
                 && self.selected.id != [0; 32]
                 && self.drafts.len() <= MAX_DRAFTS,
         )?;
+        if let Some(consent) = &self.locked_receiving {
+            require(
+                consent.selection == self.selected
+                    && consent.account.context == consent.selection.context
+                    && context_valid(consent.account.context.into())
+                    && [
+                        consent.account.custody,
+                        consent.account.wallet,
+                        consent.account.origin,
+                        consent.account.owner,
+                        consent.account.allocation,
+                    ]
+                    .iter()
+                    .all(|id| *id != [0; 32]),
+            )?;
+        }
         let mut contexts = vec![self.selected.context];
         for (i, d) in self.drafts.iter().enumerate() {
             require(
@@ -368,6 +397,13 @@ pub struct NativeNetwork {
     native: Option<(Arc<InteractiveAuthority>, Session)>,
     uncertain: bool,
 }
+// Only a revocation bit escapes to the public RAM publisher. The registry is
+// installation-local, contains no authority, and never polls private disk.
+type PublicSignals = std::collections::BTreeMap<(PathBuf, Id), Vec<Weak<Mutex<bool>>>>;
+fn public_signals() -> &'static Mutex<PublicSignals> {
+    static SIGNALS: OnceLock<Mutex<PublicSignals>> = OnceLock::new();
+    SIGNALS.get_or_init(|| Mutex::new(PublicSignals::new()))
+}
 impl NativeNetwork {
     /// Authenticate/initialize local DATA first, then open a fresh method session
     /// and attach it. No actor, provider or account initialization is performed.
@@ -469,6 +505,8 @@ impl NativeNetwork {
             testnet_enabled,
             drafts: Vec::new(),
             follows: Vec::new(),
+            hide_amounts: false,
+            locked_receiving: None,
         }
     }
     fn require_writable(&self) -> Result<()> {
@@ -487,12 +525,32 @@ impl NativeNetwork {
     fn native(&self) -> Result<&(Arc<InteractiveAuthority>, Session)> {
         self.native.as_ref().ok_or(WalletError::RecoveryGuarded)
     }
+    fn revoke_public_receiving(&self) {
+        if let Ok(mut signals) = public_signals().lock() {
+            if let Some(signals) = signals.get_mut(&(self.directory.clone(), self.vault)) {
+                signals.retain(|signal| {
+                    if let Some(signal) = signal.upgrade() {
+                        *signal
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = false;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+        }
+    }
     /// Explicit host acquisition. Pure cached rendering never polls CURRENT.
     pub fn sample_current(&self) -> Result<()> {
         require(!self.uncertain)?;
         let (a, s) = self.native()?;
         a.check_session(s).map_err(refused)?;
-        require((self.current)())
+        if !(self.current)() {
+            self.revoke_public_receiving();
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(())
     }
     fn selectable(&self, n: &InstalledNetwork) -> bool {
         n.enabled
@@ -616,11 +674,17 @@ impl NativeNetwork {
         // A different native selector can edit the same authenticated store.
         // Revision/history equality catches external A→B→A without polling in
         // cached rendering or serializing the held immutable snapshot again.
-        match (&self.store, &self.snapshot) {
-            (Some(store), Some(snapshot)) => require(store.snapshot()? == *snapshot),
+        let result = match (&self.store, &self.snapshot) {
+            (Some(store), Some(snapshot)) => store
+                .snapshot()
+                .and_then(|current| require(current == *snapshot)),
             (None, None) => Ok(()),
             _ => Err(WalletError::RecoveryGuarded),
+        };
+        if result.is_err() {
+            self.revoke_public_receiving();
         }
+        result
     }
     pub(crate) fn ordinary_balance_publish<T>(
         &self,
@@ -639,6 +703,7 @@ impl NativeNetwork {
     fn replay(&mut self, operation: Id, intent: Id) -> Result<bool> {
         self.require_writable()?;
         self.sample_current()?;
+        self.revoke_public_receiving();
         self.uncertain = true;
         let replay = self
             .store
@@ -706,6 +771,7 @@ impl NativeNetwork {
             id: n.id,
             context: n.context.into(),
         };
+        state.locked_receiving = None;
         let intent = hash(&encode(&("selection-v1", &state.selected))?);
         self.update(operation, intent, state)
     }
@@ -715,6 +781,78 @@ impl NativeNetwork {
         state.testnet_enabled = enabled;
         let intent = hash(&encode(&("testnet-visibility-v1", enabled))?);
         self.update(operation, intent, state)
+    }
+    /// Installation-local display policy. This RAM read does not open custody;
+    /// final display publication still checks CURRENT and external revisions.
+    pub fn hide_amounts(&self) -> Result<bool> {
+        require(!self.uncertain)?;
+        let (authority, session) = self.native()?;
+        authority
+            .publish_session_cached(session, || self.state.hide_amounts)
+            .map_err(refused)
+    }
+    /// Durable exact-operation mutation; not synchronized or portable material.
+    pub fn set_hide_amounts(&mut self, operation: Id, hidden: bool) -> Result<()> {
+        self.require_writable()?;
+        let mut state = self.state.clone();
+        state.hide_amounts = hidden;
+        let intent = hash(&encode(&("installation-hide-amounts-v1", hidden))?);
+        self.update(operation, intent, state)
+    }
+    /// Explicit consent for one authenticated selected account and full context.
+    /// No import, backup, sync or account switch creates this consent.
+    pub fn set_locked_receiving(
+        &mut self,
+        operation: Id,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+        enabled: bool,
+    ) -> Result<()> {
+        self.require_writable()?;
+        self.receiving_binding(wallet, session, account)?;
+        let consent = LockedReceivingConsent {
+            selection: self.state.selected.clone(),
+            account: account.identity.clone(),
+        };
+        let intent = hash(&encode(&(
+            "installation-locked-receiving-v1",
+            &consent,
+            enabled,
+        ))?);
+        let mut state = self.state.clone();
+        state.locked_receiving = enabled.then_some(consent);
+        self.update(operation, intent, state)
+    }
+    pub fn locked_receiving_enabled(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+    ) -> Result<bool> {
+        self.receiving_binding(wallet, session, account)?;
+        Ok(self.state.locked_receiving.as_ref().is_some_and(|consent| {
+            consent.selection == self.state.selected && consent.account == account.identity
+        }))
+    }
+    pub(crate) fn locked_receiving_permit(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+    ) -> Result<crate::native_locked_receiving::LockedReceivingPermit> {
+        require(self.locked_receiving_enabled(wallet, session, account)?)?;
+        let valid = Arc::new(Mutex::new(true));
+        let mut signals = public_signals().lock().map_err(refused)?;
+        let signals = signals
+            .entry((self.directory.clone(), self.vault))
+            .or_default();
+        signals.retain(|signal| signal.strong_count() != 0);
+        signals.push(Arc::downgrade(&valid));
+        Ok(crate::native_locked_receiving::LockedReceivingPermit {
+            context: account.context(),
+            valid,
+        })
     }
     /// Deliberate installation-local visibility preference, never token
     /// admission or financial authority. Unknown full IDs remain unresolved.
@@ -787,6 +925,7 @@ impl NativeNetwork {
     /// A same-ID replacement with another genesis becomes unavailable.
     pub fn replace_configuration(&mut self, configuration: NetworkConfiguration) -> Result<()> {
         self.sample_current()?;
+        self.revoke_public_receiving();
         self.generation = self.generation.checked_add(1).ok_or(WalletError::Limit)?;
         self.configuration = configuration;
         Ok(())

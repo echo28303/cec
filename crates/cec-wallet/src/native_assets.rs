@@ -14,6 +14,7 @@ use crate::{
 };
 use std::sync::{Arc, Mutex};
 
+/// Native-only exact DATA; renderer callers use `cached_display` / `publish_display`.
 /// Last verified DATA at its original cut, never spending or issuer authority.
 #[derive(Clone)]
 pub struct NativeAssetView {
@@ -325,6 +326,32 @@ impl NativeAssetCache {
                 })
             })
             .map_err(refused)?
+    }
+    /// RAM-only ordinary renderer DATA. All nested monetary facts, balances and
+    /// restrictions follow the installation setting; exact command inputs never
+    /// enter this DTO. Use publish_display before external publication.
+    pub fn cached_display(
+        &self,
+        network: &NativeNetwork,
+    ) -> Result<crate::native_privacy_display::NativeAssetDisplay> {
+        let hide = network.hide_amounts()?;
+        Ok(crate::native_privacy_display::NativeAssetDisplay::project(
+            self.cached_view(network)?,
+            hide,
+        ))
+    }
+    /// Session/CURRENT-checked passive display, never issuer review authority.
+    pub fn publish_display<T>(
+        &self,
+        network: &NativeNetwork,
+        publish: impl FnOnce(crate::native_privacy_display::NativeAssetDisplay) -> T,
+    ) -> Result<T> {
+        let hide = network.hide_amounts()?;
+        self.publish(network, |view| {
+            publish(crate::native_privacy_display::NativeAssetDisplay::project(
+                view, hide,
+            ))
+        })
     }
     /// Explicit CURRENT/selection/session publication. The callback must not
     /// reenter native authority; hosts conceal their own copies on Lock.
@@ -986,4 +1013,44 @@ pub(crate) fn verify_asset_publication_data(
     wallet.finish_pending_cleanup().unwrap();
     drop(client);
     drop(server);
+}
+
+// DATA-only test adapter: never an owner/chain/provider acquisition claim.
+#[cfg(test)]
+pub(crate) fn privacy_display_data_cache(
+    wallet: &NativeWallet,
+    session: &Session,
+    network: &NativeNetwork,
+    value: AssetSnapshot,
+) -> Result<NativeAssetCache> {
+    let context = AccountContext {
+        network: value.balances.cut.network,
+        configuration: value.balances.cut.config,
+        profile: value.balances.cut.profile,
+        genesis: value.balances.cut.genesis,
+    };
+    let cache = NativeAssetCache::bound(
+        wallet.authority.clone(),
+        session.clone(),
+        network.token()?,
+        value.balances.wallet_id,
+        value.balances.wallet_id,
+        context,
+        value.selection.clone(),
+    )?;
+    cache.complete(network, Ok(value))?;
+    Ok(cache)
+}
+#[cfg(test)]
+impl NativeAssetCache {
+    pub(crate) fn privacy_display_data_cleared(&self) -> bool {
+        self.state.lock().unwrap().successful.is_none()
+    }
+    pub(crate) fn privacy_display_late_data(
+        &self,
+        network: &NativeNetwork,
+        value: AssetSnapshot,
+    ) -> Result<()> {
+        self.complete(network, Ok(value))
+    }
 }

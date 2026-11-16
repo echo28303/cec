@@ -69,3 +69,7 @@ required-features = ["local-fault-tests", "pndr-recovery-candidate"]
 [[example]]
 name = "share_intake"
 required-features = ["wallet-accounts-candidate", "pndr-local-network-candidate"]
+
+[[example]]
+name = "installation_privacy"
+required-features = ["wallet-accounts-candidate", "pndr-local-network-candidate"]

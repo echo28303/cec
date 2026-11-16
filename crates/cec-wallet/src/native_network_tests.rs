@@ -320,6 +320,8 @@ fn asset_follows_preserve_canonical_old_shape_and_reject_invalid_records() {
     let mut state: State = serde_json::from_slice(&bytes).unwrap();
     state.validate().unwrap();
     assert!(state.follows.is_empty());
+    assert!(!state.hide_amounts);
+    assert!(state.locked_receiving.is_none());
     assert_eq!(encode(&state).unwrap(), bytes);
     let initial = OldState {
         version: 1,
@@ -365,6 +367,87 @@ fn asset_follows_preserve_canonical_old_shape_and_reject_invalid_records() {
     assert!(state.validate().is_err());
     state.follows.clear();
     assert_eq!(encode(&state).unwrap(), bytes);
+}
+
+#[test]
+fn installation_privacy_candidate_cut_reconciles_only_exact_original() {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/w11-w15/s11");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&base)
+        .unwrap();
+    let (fixture, mut custody) = Fixture::at(
+        base.canonicalize()
+            .unwrap()
+            .join(format!("privacy-candidate-{}", hex::encode(random()))),
+    );
+    let mut network = NativeNetwork::open(&mut custody, current(), configuration()).unwrap();
+    drop(custody);
+    let (mut wallet, session) = NativeWallet::begin_open(&fixture.directory, fixture.vault)
+        .unwrap()
+        .open_methods(current())
+        .unwrap();
+    network.attach_native(&wallet, &session).unwrap();
+    assert!(!network.hide_amounts().unwrap());
+    let before = fs::read(fixture.directory.join("network-view-v1")).unwrap();
+    let original = random();
+    crate::protected_setup::network_store::fail_after_next_candidate();
+    assert!(matches!(
+        network.set_hide_amounts(original, true),
+        Err(WalletError::PersistenceUncertain)
+    ));
+    assert!(network.hide_amounts().is_err());
+    assert_eq!(
+        fs::read(fixture.directory.join("network-view-v1")).unwrap(),
+        before
+    );
+    let candidate = fs::read(fixture.directory.join("network-view-v1-candidate")).unwrap();
+    wallet.lock().unwrap();
+    drop(wallet);
+    drop(network);
+    for operation in [None, Some(random())] {
+        assert!(
+            NativeNetwork::open_saved(
+                &fixture.directory,
+                fixture.vault,
+                current(),
+                configuration(),
+                operation
+            )
+            .is_err()
+        );
+        assert_eq!(
+            fs::read(fixture.directory.join("network-view-v1-candidate")).unwrap(),
+            candidate
+        );
+    }
+    let mut network = NativeNetwork::open_saved(
+        &fixture.directory,
+        fixture.vault,
+        current(),
+        configuration(),
+        Some(original),
+    )
+    .unwrap();
+    let (mut wallet, session) = NativeWallet::begin_open(&fixture.directory, fixture.vault)
+        .unwrap()
+        .open_methods(current())
+        .unwrap();
+    network.attach_native(&wallet, &session).unwrap();
+    assert!(network.hide_amounts().unwrap());
+    network.set_hide_amounts(random(), false).unwrap();
+    let later = fs::read(fixture.directory.join("network-view-v1")).unwrap();
+    network.set_hide_amounts(original, true).unwrap();
+    assert!(!network.hide_amounts().unwrap());
+    assert_eq!(
+        fs::read(fixture.directory.join("network-view-v1")).unwrap(),
+        later
+    );
+    assert!(network.set_hide_amounts(original, false).is_err());
+    wallet.lock().unwrap();
+    // Keep the exact protected interrupted original and successor as private evidence.
+    std::mem::forget(fixture);
 }
 
 #[test]

@@ -1167,8 +1167,73 @@ CECSHARE envelope. A later Send adapter must join original bytes to fresh exact 
 accepted-destination/current-policy checks and the existing request original owner;
 S10 supplies no preparation, acceptance, quote, reservation, signature, proof,
 submission or Paid writer. Earlier S09 duplicate/UNKNOWN semantics remain with
-that owner. Lock stays strict; S11 locked public sharing is not implemented.
+that owner. Lock stays strict; the separate S11 public-only receiving surface is described below.
 See the [S10 report](https://github.com/echo28303/cec-support/blob/codex/w11-w15/reports/CEC-W11-W15/S10/SUMMARY.md)
 for executed codec/protected-cold scope and binary provenance. Simplification is
 reuse of the existing history readers and encrypted draft owner, without another
 resolver service, QR framework, financial route or persistence schema.
+
+
+## S11 installation privacy and locked public receiving
+
+`NativeNetwork::{set_hide_amounts,hide_amounts}` and
+`{set_locked_receiving,locked_receiving_enabled}` use the existing encrypted
+installation NetworkStore, exact operation intent/CAS and cold reconciliation.
+Both start disabled. Optional false/absent fields are omitted, preserving the
+original canonical v1 body bytes and initial digest. Locked consent records one
+actual authenticated account and selected network/configuration/profile/genesis;
+selecting a network clears consent. Failure conceals uncertain state until fresh
+same-original reconciliation. These fields are absent from personal records,
+same-wallet synchronization, selected-account exports and portable FullWallet
+capture/import; a new installation starts disabled. Copying an entire installation
+with its credentials is not a portable import or an independent installation.
+
+Ordinary renderer consumers use `OrdinaryBalanceCache` and `NativeAssetCache`
+`cached_display` / `publish_display`. The latter checks external CURRENT/selector
+revisions immediately before its callback. `native_privacy_display::DisplayValue`
+has payload-free `Hidden` and exact `Visible` variants. Hidden ordinary rows,
+reservations, asset supply/policy facts and restricted holdings contain no exact
+payload, Debug value or copy accessor. Cut, freshness, coverage, public asset
+identity/precision and unresolved status remain explicit; missing data stays
+missing. Passive asset output omits exact command selection and grants no issuer
+review. Existing raw `cached_view` / `publish` remain native owner DATA, and must
+not be sent to a renderer as a hidden projection. The host conceals all private
+copies on Lock. Existing deliberately opened financial authorization/review paths
+retain exact typed asset, amount, CEC fee and destination/copy semantics; these
+settings never change a command, quote, reservation or authorization.
+
+`native_locked_receiving::LockedReceiving::capture` requires explicit saved consent
+and an acquired S07 `ReceivingDetails`, and calls its genuine current native
+`publish` boundary. It retains only a closed public signed package, receiving
+root/destination, complete public context, signed lineage/time facts and capture
+provenance. There is no private account/Catalog ID, label, balance, request, memo,
+path, key, session, custody, provider, worker, approval or private callback in the
+manager. Its only shared handle is a nonauthorizing revocation mutex. No new
+persistent public cache or receiver service exists.
+
+After actual `NativeWallet::lock`, `publish(expected_public_scope, callback)` can
+show this RAM snapshot even after all private owners have been dropped. It checks
+signed validity against wall-clock highwater and monotonic elapsed time, exact
+public scope and revocation. Expired, backward-clock, disabled, foreign or unknown
+snapshots refuse and are cleared. Mutations, including independent selectors in
+the same process, revoke captured snapshots before effects; callbacks serialize
+against revocation and must not reenter native selectors. Host scope/configuration,
+opt-out, suspend or policy-invalidity events call `revoke` immediately. A fresh
+process is empty; reopening settings alone never reconstructs a snapshot. A new
+capture requires fresh native unlock and original acquisition.
+
+Locked output explicitly says `LastCapturedWhileUnlocked` and `NotChecked` for
+services. It cannot observe cross-process private CURRENT or policy changes while
+locked; a learned external change or uncheckable host event requires revocation.
+It makes no Current/ReadyToReceive, endpoint, protection, offline-delivery or
+payment-authority promise. Independently copied public bytes cannot be recalled.
+Linux native tests do not qualify GUI/OS screen events, clipboard, notifications,
+accessibility, other platforms or production readiness.
+
+Simplification: reuse the encrypted selector, immutable monetary owners and S07
+signed publisher; add only two local settings, one display projection helper and
+one public RAM owner. No settings database, monetary cache, background watcher,
+private authority exception or new financial route was added. Exact evidence and
+fixture provenance are in the separate
+[S11 report](https://github.com/echo28303/cec-support/blob/codex/w11-w15/reports/CEC-W11-W15/S11/SUMMARY.md).
+S12 is not started by this implementation.
