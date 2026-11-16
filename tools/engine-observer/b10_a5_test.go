@@ -18,6 +18,25 @@ import (
 
 const b10A5Root = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b10-p7-a5/move-descendants-01"
 
+const b10A5FailedInvocation01 = "42dac39c664dc999850d863e6fd72f8a53377e84b89a1452608bba851723f0ec"
+const b10A5FailedTerminal01 = "25786951e8685e7ca04d2875f1fd5f1ea239abc855a2d09d0559f83ab6c81f69"
+const b10A5ZeroEffect02 = "8a934ca778b347642d4db3fd81818f814080327c6ce0d2aff47e54cf2e614660"
+
+func b10A5ZeroEffectSelection() bool {
+	return os.Getenv("CEC_B10_A5_ZERO_EFFECT_02") == b10A5ZeroEffect02
+}
+func b10A5CheckZeroEffect() error {
+	original, err := b10A2ReadInvocation(filepath.Join(b10A5Root, "invocations/01.json"))
+	if err != nil || digest(original) != b10A5FailedInvocation01 {
+		return errors.New("B10_A5_ZERO_EFFECT_ORIGINAL")
+	}
+	terminal, err := b10A2ReadInvocation(filepath.Join(filepath.Dir(b10A5Root), "control/native01-end.json"))
+	if err != nil || digest(terminal) != b10A5FailedTerminal01 {
+		return errors.New("B10_A5_ZERO_EFFECT_TERMINAL")
+	}
+	return nil
+}
+
 type b10A5Invocation struct {
 	Schema    string `json:"schema"`
 	Root      string `json:"run_root"`
@@ -111,8 +130,13 @@ func b10A5SelectExecution(f *s03Fixture, cleanup bool) (b10A5Execution, error) {
 	if err != nil {
 		return execution, err
 	}
-	if p.Sequence != 1 {
+	if p.Sequence != 1 && !(p.Sequence == 2 && b10A5ZeroEffectSelection()) {
 		return execution, errors.New("B10_A5_CONTINUATION_NOT_SELECTED")
+	}
+	if p.Sequence == 2 {
+		if err := b10A5CheckZeroEffect(); err != nil {
+			return execution, err
+		}
 	}
 	permit, err := b10A2ReadInvocation(filepath.Join(b10A5Root, "execution.json"))
 	if err != nil {
@@ -135,7 +159,7 @@ func b10A5CheckInit(f *s03Fixture, raw []byte) error {
 	if f.root != filepath.Join(b10A5Root, "public") {
 		return nil
 	}
-	if os.Getenv("CEC_B10_A5_INVOCATION_PATH") != filepath.Join(b10A5Root, "invocations/01.json") {
+	if os.Getenv("CEC_B10_A5_INVOCATION_PATH") != filepath.Join(b10A5Root, "invocations/01.json") && !(os.Getenv("CEC_B10_A5_INVOCATION_PATH") == filepath.Join(b10A5Root, "invocations/02.json") && b10A5ZeroEffectSelection()) {
 		return errors.New("B10_A5_INIT_INVOCATION")
 	}
 	p, err := b10A5SelectExecution(f, false)

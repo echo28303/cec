@@ -52,3 +52,19 @@ P7 and full B10 remain incomplete: **1 backend + 4 testnet outcomes**.
 D04/final D05/D07 stay OPEN, B09 stays Choice1 observation-only; physical lifetime
 peak, remaining callers/X01/provider/public capabilities and T01–T04 are NOT_RUN.
 A5 grants no A6/P8, release, deployment, real-fund or main-merge authority.
+
+## Invocation01 zero-effect refusal
+
+The first controller retained an A4 schema string in its A5 invocation record.
+A5's strict Rust guard refused it before custody, genesis proof, INIT, owner setup
+or any signature. Invocation01 consumed1/5, terminated in1.092829 seconds with
+exit101, zero cleanup overrun and no descendants. Its record, original role
+selection and failed log remain unchanged. The root contains only the original
+worker-role selection and invocation directory; no monetary original exists.
+
+The diagnosed invocation02 route selects that same unused sole-primary root.
+Rust requires its exact empty-before-effects inventory, and Rust/Go bind fixed
+hashes of failed01 and its terminal receipt plus an independently supplied
+selection. Invocation02 has its own current source/INIT and1,500+300 clock. No
+used custody, payment, signature history, original window or earlier record is
+reset or reconstructed. Other continuations remain unselected.

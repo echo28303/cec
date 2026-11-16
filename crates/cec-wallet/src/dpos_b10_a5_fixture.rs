@@ -3,10 +3,64 @@
 use super::*;
 use cec_core::pndr_dpos_b10_a5_binding as a5;
 use cec_nam::dpos::{Action, Class, Units};
+const FAILED_INVOCATION_01: &str =
+    "42dac39c664dc999850d863e6fd72f8a53377e84b89a1452608bba851723f0ec";
+const FAILED_TERMINAL_01: &str = "25786951e8685e7ca04d2875f1fd5f1ea239abc855a2d09d0559f83ab6c81f69";
+const ZERO_EFFECT_02: &str = "8a934ca778b347642d4db3fd81818f814080327c6ce0d2aff47e54cf2e614660";
+fn private_digest(path: &Path) -> String {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .unwrap();
+    let meta = file.metadata().unwrap();
+    assert!(
+        meta.is_file()
+            && meta.uid() == unsafe { libc::geteuid() }
+            && meta.mode() & 0o777 == 0o600
+            && meta.nlink() == 1
+            && meta.len() <= 8192
+    );
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw).unwrap();
+    hex::encode(Sha256::digest(raw))
+}
 pub(super) fn remaining_work() -> u64 {
     let path = PathBuf::from(std::env::var_os("CEC_B10_A5_INVOCATION_PATH").unwrap());
     let root = Path::new(a5::RUN_ROOT);
-    let sequence = 1; // Later invocations need a diagnosed exact-original route.
+    let sequence = if path == root.join("invocations/02.json") {
+        2
+    } else {
+        1
+    };
+    if sequence == 2 {
+        assert_eq!(
+            std::env::var("CEC_B10_A5_ZERO_EFFECT_02").unwrap(),
+            ZERO_EFFECT_02
+        );
+        assert_eq!(
+            private_digest(&root.join("invocations/01.json")),
+            FAILED_INVOCATION_01
+        );
+        assert_eq!(
+            private_digest(&root.parent().unwrap().join("control/native01-end.json")),
+            FAILED_TERMINAL_01
+        );
+        // First invocation refused its schema before any custody or INIT. Only
+        // this unchanged unused root can start the sole primary in invocation02.
+        let mut names = fs::read_dir(root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                std::ffi::OsString::from("invocations"),
+                std::ffi::OsString::from("worker-roles.json")
+            ]
+        );
+    }
     assert_eq!(path, root.join(format!("invocations/{sequence:02}.json")));
     let meta = fs::symlink_metadata(&path).unwrap();
     assert!(meta.is_file() && !meta.file_type().is_symlink());
