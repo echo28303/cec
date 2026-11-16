@@ -1717,3 +1717,23 @@ maturity. P7/B10 remains incomplete: **1 backend + 4 testnet outcomes**, D04/fin
 D05/D07 open, B09 Choice1 observation-only. No A4/P8/T01/public activation is
 selected. The earlier owner-directed main synchronization was one-time only;
 this closeout publishes source/support topics and preserves both mains.
+
+
+### 2026-11-16 UTC — A4 scoped retained Move H/H+1/E and owner PASS
+
+**B10-P7-A4 PASS at scoped retained-history cross-pool Move/H/H+1/E and owner continuity.**
+One genuine noncommission delegator moved its complete 282,624-share original:
+Adopt11, singleton selector19, Request/H20, H21 source/destination attribution,
+actual E22 and RealizeMove25. Positive destination 282,620 shares and legitimate
+80,395-quanta source residual conserve the fixed 68,381,069,165-quanta lot and
+real E clock. No new payout is required or performed. The pending original crosses
+actual retained H20; exact owner/certificate/lock continuity, actual low-space
+refusal, F26/signed27/authority28 replay/trust, once-only accounting and normal
+owner/four-Guard reopens pass. One of five independently clocked native invocations
+used; no actors remain. All initial component/build failures remain retained.
+
+See the [maintained Move result and scope](dpos-b10-retained-move.md) and separate
+support A4-SUMMARY. This is signed-offline local evidence, not elapsed live maturity
+or public qualification. P7/B10 remains incomplete: **1 backend + 4 testnet outcomes**;
+D04/final D05/D07 OPEN and B09 Choice1 observation-only. No A5/P8/T01–T04, main
+synchronization, release, deployment or activation follows this topic-only closeout.
