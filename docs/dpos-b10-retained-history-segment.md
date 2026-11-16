@@ -1,3 +1,72 @@
+# B10-P7-A1 — retained-history segment closeout
+
+2026-11-16 UTC. **A1 PASS — scoped retained-history segment path.** Path A's
+approved economics, accounting, security and recovery guarantees are preserved.
+The sole retained primary completed its original partial financial duty once at
+H21 across the interrupted segment selection, then paid the dormant historical
+Shares claim through the ordinary native output. All owned actors are stopped.
+
+| Required result | Authoritative evidence and scope |
+| --- | --- |
+| Exact dormant dependency and monetary consumer | H21 Shares prefix spans the H20 segment boundary; ordinary historical Adopt at H23, Request H25, actual E27, Realize H29, Close H31 and Redeem H33; original plans/candidates/proofs reused |
+| Actual payout and accounting | Normal owner confirmation through signed H34; unspent ordinary native note of 15,306,471 atoms; six committed operations, one atom of fees, 136,000,000 atoms of subsidy, zero unallocated fee holding; exact per-pool funding/backing/payout, nullifiers, outputs and issuance checks |
+| Interrupted original and same custody | Real writer0 interruption after DB write before Guard selection acknowledgement; full same-key/history/DB reopen; original Transfer with its unchanged H11 admission deadline settled once H21; actual low-space refusal preserved sequence, duties, reservations and ledger |
+| Current native trust and independent validity | F34 authenticated by signed H35 and actual next authority H36; current component trust positive and expiry refusal; independent genesis-to-H34 replay plus H35 follow-on matches the final state |
+| Durable replay and private knowledge | All four original Guards fully reopened and matched F34; exact checkpoint replay changed no durable sequence; private original counts [6, 6, 6, 5] match actual signing/handover history, rather than public transaction count |
+| Bounded work and exact source retention | Focused Hamilton/rank/paged-book, logical-byte, resident/work, authority, codec, interval provisioning and publication-refusal checks pass; retained sources/predecessors remain; no enlargement of the existing state/claim/journal limits, pruning, economics change or trusted checkpoint |
+| Relevant refusal coverage | A1 cutoff/identity/context/conflict/rewind checks preserve state, root and generation; missing/crossed predecessor, unsupported version, mixed DB, work/resource and finite-authority refusals; actual current-trust expiry and writer low-space refusal |
+| Review and ownership | One bounded review continued through material corrections; affected checks passed. No owned runtime process or child remains; unrelated owner work and the fifteen support files are preserved |
+
+These are genuine signed-offline native/component results. The authenticated
+profile remains 12-second blocks and five-block epochs; the declared maturity
+aging uses signed component coordinates, not elapsed live time or live consensus
+qualification.
+
+The executed final financial source was
+`38d81e165544223fb625d1e2b47bc06afb548d77`; it settled the existing Request and
+remaining lineage once, then stopped on a collector fee-balance assertion. Final
+audit source `dd699c7178c62fe6e6a98e39e618114ff3706976`, immutable build
+`4baf8714e0f21bb61d288a4fce8d2af10e47ce412daa72a5a7d2e3d6c9e5aae1`,
+passed the genuine selector in 34.94 seconds without preparing, proving or
+submitting another financial operation. The final publication adds component
+refusal coverage and documentation only; it is not relabeled as a fresh money run.
+Normal observer bytes remain the reviewed unchanged
+`d24f6d2a8c8e87a312d68303f95e66fc92fdb51e37ca36f8ebfaff32067cf650`;
+the corrected source-including native producer is pinned separately at source
+`4f27bf9f5fe7cef4461d140421d9eb3acc866c8c`. The original four private workers
+remain pinned to their actual earlier build.
+
+The owner's additional grant was **“I authorize 5 more deadline resets and 5 more
+attempts.”** Cumulative consumption is four of seven authorized resets and eight
+of fifteen additional attempts. Each new window retained 1,500 seconds work and
+300 seconds cleanup. Final actor termination at 02:41:00 UTC preceded reset4's
+02:49:38 work stop and 02:54:38 absolute stop. No clock, signed term, fee,
+original, key or allowance was silently renewed. Three resets and seven attempts
+remain unused; they do not select another goal or automatic successor.
+
+The implementation replaces repeated whole-origin monetary projection with exact
+paged rank/weight-class accounting and a bounded complex working allocation. It
+prices automatic, latent, fee-funded and selected continuation obligations at the
+affected owners, with actual filesystem/backpressure checks. The later corrections
+removed a uniform-private-knowledge assumption, reused the original Request rather
+than duplicating preparation/proving, and separated lifetime fee volume from the
+current unallocated holding.
+
+Growing retention, provisioning/data-availability dependence, rounding/carry,
+private exclusion and UNKNOWN remain protected. This is one scoped segment path,
+not fixed-total storage, guaranteed physical completion, all-family Path A
+closure, whole B10 closure or public readiness. P7 remains PARTIAL; 1 backend +
+4 testnet outcomes remain. D04/final D05/D07 remain OPEN; B09 remains Choice 1.
+T01–T04, public activation, real funds, paid resources, main synchronization,
+release and deployment remain NOT_RUN/unselected.
+
+## Preserved implementation and execution history
+
+The entries below record earlier checkpoints, failures and then-pending work.
+The closeout above supplies the current result. Earlier FAIL/BLOCKED/NOT_RUN
+history and approval text remain intact; no old campaign is relabeled PASS.
+
+
 # B10-P7-A1 retained-history segment — resumed implementation
 
 2026-11-16 UTC. **Path A APPROVED; A1 IN_PROGRESS, not PASS.** The same selected

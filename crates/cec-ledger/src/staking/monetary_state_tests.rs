@@ -175,7 +175,7 @@ fn a1_component_full_commission_request_reserves_origins_and_replays_at_effectiv
     let credit = state.commission_credit_through(pool, 7).unwrap();
     let mut adoption = statement(
         &state,
-        Action::AdoptCommission,
+        Action::Adopt,
         40,
         vec![],
         vec![credit.metadata.clone()],
@@ -183,10 +183,70 @@ fn a1_component_full_commission_request_reserves_origins_and_replays_at_effectiv
     adoption.entitlement = credit.identity;
     adoption.commission_selection = Some(credit.selection());
     adoption.genesis_owner = state.financial_owner(pool).unwrap();
+    // Owner association uses the canonical zero root (and zero inputs/NFs),
+    // unlike the ordinary private-claim statement helper above.
+    adoption.root = scalar(0);
+    assert!(!credit.after_reward);
+    assert_eq!(state.check(&adoption), Ok(()));
+    let refuse = |current: &State, changed: &Statement, expected: Reject| {
+        let before = current.clone();
+        let root = current.retained_history_root();
+        let generation = current.retained_page_generation();
+        assert_eq!(current.check(changed), Err(expected));
+        assert!(*current == before);
+        assert_eq!(current.retained_history_root(), root);
+        assert_eq!(current.retained_page_generation(), generation);
+    };
+    // This ordinary historical cutoff was never pinned by the owner. A wrong
+    // predecessor, identity, context or uncompleted cutoff creates no effect.
+    let mut conflicting = adoption.clone();
+    conflicting
+        .commission_selection
+        .as_mut()
+        .unwrap()
+        .predecessor += 1;
+    refuse(&state, &conflicting, Reject::Conflict);
+    let mut wrong_identity = adoption.clone();
+    wrong_identity.entitlement[0] ^= 1;
+    refuse(&state, &wrong_identity, Reject::Authorization);
+    let mut wrong_context = adoption.clone();
+    wrong_context.nam_context[0] ^= 1;
+    refuse(&state, &wrong_context, Reject::Context);
+    let mut future = adoption.clone();
+    future.commission_selection.as_mut().unwrap().through_height = 8;
+    refuse(&state, &future, Reject::Authorization);
     let before = state.clone();
     state.materialize_credit(credit.clone()).unwrap();
     state.consumed.insert(credit.identity);
     apply_claim_data(&mut state, &before, &adoption);
+    refuse(&state, &adoption, Reject::Conflict);
+    // A fresh current anchor and unused candidate identity cannot rewind the
+    // already materialized cutoff or claim its prefix a second time.
+    let mut rewind = statement(
+        &state,
+        Action::Adopt,
+        42,
+        vec![],
+        vec![credit.metadata.clone()],
+    );
+    rewind.entitlement = [74; 32];
+    rewind.genesis_owner = state.financial_owner(pool).unwrap();
+    rewind.root = scalar(0);
+    rewind.commission_selection = Some(credit.selection());
+    for cutoff in [7, 6] {
+        rewind.commission_selection.as_mut().unwrap().through_height = cutoff;
+        refuse(&state, &rewind, Reject::Conflict);
+        let before = state.clone();
+        let root = state.retained_history_root();
+        assert!(matches!(
+            state.commission_credit_through(pool, cutoff),
+            Err(Reject::Conflict)
+        ));
+        assert!(state == before);
+        assert_eq!(state.retained_history_root(), root);
+    }
+    rewind.nam_context[0] ^= 1;
+    refuse(&state, &rewind, Reject::Context);
     finish(&mut state, 4_000_000_000_000);
     begin(&mut state, 9, 108);
     let prior = state.monetary.as_ref().unwrap().origins.len();

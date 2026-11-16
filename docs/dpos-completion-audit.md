@@ -1656,3 +1656,30 @@ the public `0775` PageStore. No H11/payment exists. The byte-exact pending resto
 request is retained and is being reconciled through a pinned source correction
 within those same deadlines. See the [maintained segment note](dpos-b10-retained-history-segment.md#authorized-h10-supplement-and-same-window-correction--2026-11-15-utc).
 A1 remains IN_PROGRESS, not PASS; no second primary or renewed window is selected.
+
+### 2026-11-16 UTC — A1 scoped retained-history path PASS
+
+**A1 PASS — scoped retained-history segment path.** The approved bounded monetary
+and interval-accounting implementation now joins the genuine dormant H21 Shares
+prefix across the H20 segment to Adopt H23, Request H25, actual E27, Realize H29,
+Close H31, Redeem H33 and owning ordinary-native-output confirmation through H34.
+The original pre-boundary partial Transfer settled once at H21 after actual
+DB/Guard selection interruption and same-custody recovery; actual low-space
+refusal preserved its existing duties and reservations. Exact accounting passes:
+15,306,471 payout atoms, one atom of fees, 136,000,000 subsidy atoms, six operations,
+zero unallocated fee holding, with backing/origin/claim/input/output conservation.
+
+Final audit source `dd699c7178c62fe6e6a98e39e618114ff3706976` passed without repeating
+money: independent genesis replay to F34, signed H35/current component trust and
+expiry refusal, actual next authority H36, exact checkpoint replay and all four
+complete same-key Guard/DB reopens. The added A1 cutoff/identity/context/conflict/
+rewind component checks also pass without changing runtime code or opening custody.
+All owned actors stopped. The owner authorized five more resets and five more
+attempts; cumulative consumption is four of seven resets and eight of fifteen
+additional attempts, with all other limits and original signed terms preserved.
+
+See the [current implementation and evidence](dpos-b10-retained-history-segment.md)
+and the separate support A1 handoff. Earlier BLOCKED/FAIL/NOT_RUN records remain
+historical. This uses signed-offline component time, not elapsed live consensus
+or maturity qualification. P7 remains PARTIAL; 1 backend + 4 testnet outcomes,
+D04/final D05/D07 and the unselected T01–T04/public-activation boundaries remain.
