@@ -365,6 +365,70 @@ impl Driver {
         assert_eq!(response["permit_sha256"], permit);
         driver
     }
+    /// Exact A3 H18 continuation after all four original Guard/DB opens and
+    /// the original owner's two-plan reopen. No public replay replaces custody.
+    pub fn with_a3_h18_continuation(
+        binary: &Path,
+        root: &Path,
+        timeout: Duration,
+        genesis: [u8; 32],
+        tip: [u8; 32],
+        writers: &[std::sync::Arc<cec_store::DurableWriter>],
+    ) -> Self {
+        let parent = Path::new(cec_core::pndr_dpos_b10_a3_binding::RUN_ROOT);
+        assert_eq!(root, parent.join("public"));
+        assert_eq!(root.canonicalize().unwrap(), root);
+        assert_eq!(
+            Path::new(&std::env::var("CEC_B10_A3_INVOCATION_PATH").unwrap()),
+            parent.join("invocations/04.json")
+        );
+        assert_eq!(writers.len(), 4);
+        let state = writers[0].snapshot().unwrap().state_hash();
+        for writer in writers {
+            assert_eq!(writer.snapshot().unwrap().height(), 18);
+            assert_eq!(writer.snapshot().unwrap().state_hash(), state);
+            assert!(writer.financial_handover_status().unwrap().ready);
+            assert_eq!(
+                writer
+                    .financial_handover_status()
+                    .unwrap()
+                    .lifetime_known_originals,
+                2
+            );
+        }
+        let decisions = parent.join("driver-decisions");
+        let mut names = fs::read_dir(&decisions)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect::<Vec<_>>();
+        names.sort();
+        let mut expected = (0..21)
+            .flat_map(|i| {
+                [
+                    format!("{i:04}-request.json"),
+                    format!("{i:04}-response.json"),
+                ]
+            })
+            .filter(|name| name != "0011-response.json")
+            .map(std::ffi::OsString::from)
+            .collect::<Vec<_>>();
+        expected.sort();
+        assert_eq!(names, expected); // 41 original files; no current H19 duty.
+        let mut driver = Self::spawn(binary, root, &format!("{}s", timeout.as_secs()));
+        driver.retained = Some((decisions, 21));
+        let permit = std::env::var("CEC_B10_A3_INVOCATION_SHA256").unwrap();
+        let response = driver.call(json!({"op":"resume_b10_a3_h18",
+            "purpose":"same-a3-partial-exit-01-h18-original-partial-request", "height":18,
+            "genesis_sha256":hex::encode(genesis),"tip_block_hash_hex":hex::encode(tip),
+            "permit_sha256":permit,"source_commit":std::env::var("CEC_B10_A3_SOURCE_COMMIT").unwrap()}));
+        assert_eq!(response["op"], "resume_b10_a3_h18");
+        assert_eq!(response["height"], 18);
+        assert_eq!(response["new_signatures"], 0);
+        assert_eq!(response["genesis_sha256"], hex::encode(genesis));
+        assert_eq!(response["block_hash_hex"], hex::encode(tip));
+        assert_eq!(response["permit_sha256"], permit);
+        driver
+    }
     /// Continue only A2's original H22 after complete normal Guard/DB opens.
     /// Public replay never supplies private signing knowledge at a writer.
     pub fn with_a2_retained_continuation(

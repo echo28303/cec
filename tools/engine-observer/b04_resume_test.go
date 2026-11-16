@@ -174,8 +174,9 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 	a2H22 := selection != nil && selection.operation == b10A2H22Prefix.operation
 	a2H26 := selection != nil && selection.operation == b10A2H26Prefix.operation
 	a2 := a2H22 || a2H26
-	a3 := selection != nil && (selection.operation == b10A3H10Prefix.operation || selection.operation == b10A3H10ReconcilePrefix.operation)
-	a3Reconcile := selection != nil && selection.operation == b10A3H10ReconcilePrefix.operation
+	a3 := selection != nil && (selection.operation == b10A3H10Prefix.operation || selection.operation == b10A3H10ReconcilePrefix.operation || selection.operation == b10A3H18Prefix.operation)
+	a3Reconcile := selection != nil && selection.operation == b10A3H10ReconcilePrefix.operation || selection != nil && selection.operation == b10A3H18Prefix.operation
+	a3H18 := selection != nil && selection.operation == b10A3H18Prefix.operation
 	operation, purpose, minimumHeight := "resume_b04_exact_prefix", b04ResumePurpose, int64(1)
 	maximumHeight := int64(64)
 	if p3 {
@@ -186,6 +187,9 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 	}
 	if a1 || a3 {
 		minimumHeight, maximumHeight = 10, 10
+	}
+	if a3H18 {
+		minimumHeight, maximumHeight = 18, 18
 	}
 	if a1Tail {
 		minimumHeight, maximumHeight = 22, 22
@@ -249,14 +253,15 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 	if err != nil || !matched || s07FixtureKeyedCapability(genesis) != b03AuthorityContinuityCapability {
 		return nil, errors.New("B04_MATCHED_PROFILE")
 	}
-	// Every entry is one complete request/response pair, except this one durable
-	// resume intent. Missing responses, extra duties and unrecognized ops refuse.
+	// Every entry is one complete request/response pair, except the current
+	// durable resume intent and A3's exactly pinned failed decision11. Its
+	// original missing response stays absent; extra/unrecognized duties refuse.
 	names, err := os.ReadDir(decisions)
 	minimumDecisions := 5
 	if p3 {
 		minimumDecisions = 3
 	}
-	if err != nil || len(names) < minimumDecisions || (len(names)%2 != 1 && !a3Reconcile) || (a3Reconcile && len(names) != 24) || len(names) > 1025 {
+	if err != nil || len(names) < minimumDecisions || (len(names)%2 != 1 && !a3Reconcile) || (a3Reconcile && ((!a3H18 && len(names) != 24) || (a3H18 && len(names) != 42))) || len(names) > 1025 {
 		return nil, errors.New("B04_DECISION_COUNT")
 	}
 	if a1Exact {
@@ -292,7 +297,7 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 	if a2H26 && (sequence != 30 || os.Getenv("CEC_B10_A2_INVOCATION_PATH") != filepath.Join(b10A2Root, "invocations/05.json")) {
 		return nil, errors.New("B10_A2_H26_EXACT_DECISION_COUNT")
 	}
-	if ((a1 || a3) && !a3Reconcile && sequence != 11) || (a3Reconcile && sequence != 12) {
+	if ((a1 || a3) && !a3Reconcile && sequence != 11) || (a3Reconcile && ((!a3H18 && sequence != 12) || (a3H18 && sequence != 21))) {
 		return nil, errors.New("A1_H10_EXACT_DECISION_COUNT")
 	}
 	expected := map[string]bool{fmt.Sprintf("%04d-request.json", sequence): true}
@@ -389,11 +394,18 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 			return nil, errors.New("B04_PRIOR_REQUEST")
 		}
 		switch operation.Op {
+		case "resume_b10_a3_h10_reconcile":
+			if !a3H18 || seq != 12 || resumed.height != 10 {
+				return nil, errors.New("B10_A3_PRIOR_RESTORE_POSITION")
+			}
+			if err := b10A3CheckH10Restored(original, response, &resumed); err != nil {
+				return nil, err
+			}
 		case "block":
 			if a2 && !b10A2BlockPosition(seq, resumed.height, a2H26) {
 				return nil, errors.New("B10_A2_H22_BLOCK_POSITION")
 			}
-			if a1 || a3 {
+			if a1 || a3 && (!a3H18 || seq <= 10) {
 				var block struct {
 					Entries []string `json:"entries_hex"`
 				}
@@ -707,7 +719,7 @@ func b10OriginalInitSelectedMode(f *s03Fixture, component string, raw []byte, se
 	a1Tail := selection != nil && selection.operation == b10A1H22Prefix.operation
 	a1Exact := selection != nil && selection.operation == b10A1ExactPrefix.operation
 	a2 := selection != nil && (selection.operation == b10A2H22Prefix.operation || selection.operation == b10A2H26Prefix.operation)
-	a3 := selection != nil && (selection.operation == b10A3H10Prefix.operation || selection.operation == b10A3H10ReconcilePrefix.operation)
+	a3 := selection != nil && (selection.operation == b10A3H10Prefix.operation || selection.operation == b10A3H10ReconcilePrefix.operation || selection.operation == b10A3H18Prefix.operation)
 	conditional := selection != nil && (selection.operation == b10P4Prefix.operation || (selection.operation == b10P6Prefix.operation || selection.operation == b10P7Prefix.operation)) || a1 || a1Tail || a1Exact || a2 || a3
 	nativeSwap := selection != nil && selection.operation == b10P5Prefix.operation
 	var fields map[string]json.RawMessage

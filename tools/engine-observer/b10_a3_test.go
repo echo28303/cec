@@ -19,6 +19,11 @@ import (
 
 const b10A3OriginalSource = "c107566dacd25081bd31d6fcc14b95e8628b3593"
 
+const b10A3H10RestoredSource = "3dff0d3e6eb5ebbbbd3aa42d02803442d94da7d7"
+const b10A3H10RestoredPermit = "8a51123221926d428261a86968b6916d2c836992717b28bf07f083638ddddf07"
+
+var b10A3H18Prefix = b10P3PrefixSelection{b10A3Root, "resume_b10_a3_h18", "same-a3-partial-exit-01-h18-original-partial-request", b10RetainedSchema, b10RetainedProfile}
+
 const b10A3H10FailedSource = "5ddb18d32195871a0c78bbde922981389571ffd8"
 const b10A3H10FailedPermit = "d040baab09db3f84d3ce9c0e395d5330e4fe90a0650a2869ab75038a94b83442"
 
@@ -197,9 +202,13 @@ func b10A3ParseH10Request(raw []byte, permit, source string) (b04ResumeRequest, 
 }
 
 func b10A3ParseH10RequestSelected(raw []byte, permit, source string, selection b10P3PrefixSelection) (b04ResumeRequest, error) {
+	height := int64(10)
+	if selection.operation == b10A3H18Prefix.operation {
+		height = 18
+	}
 	var request b04ResumeRequest
 	var fields map[string]json.RawMessage
-	if llwrDecode(raw, &request) != nil || json.Unmarshal(raw, &fields) != nil || len(fields) != 7 || request.Op != selection.operation || request.Purpose != selection.purpose || request.Height != 10 || !b10A2Hex(source, 40) || request.SourceCommit != source || !b10A2Hex(permit, 64) || request.PermitSHA != permit || !b10A2Hex(request.GenesisSHA, 64) || !b10A2Hex(request.TipHash, 64) {
+	if llwrDecode(raw, &request) != nil || json.Unmarshal(raw, &fields) != nil || len(fields) != 7 || request.Op != selection.operation || request.Purpose != selection.purpose || request.Height != height || !b10A2Hex(source, 40) || request.SourceCommit != source || !b10A2Hex(permit, 64) || request.PermitSHA != permit || !b10A2Hex(request.GenesisSHA, 64) || !b10A2Hex(request.TipHash, 64) {
 		return request, errors.New("B10_A3_H10_REQUEST")
 	}
 	return request, nil
@@ -250,6 +259,109 @@ func b10A3CheckPendingH10(raw []byte, f *s03Fixture) error {
 	}
 	_, err = b10A3ParseInvocation(invocation, path, b10A3H10FailedPermit, b10A3H10FailedSource, historical.NotBefore, false)
 	return err
+}
+
+func b10A3ParseH10Restored(raw, response []byte, genesis, tip string) error {
+	body, err := b10A3SavedJSONBody(raw)
+	if err != nil {
+		return err
+	}
+	request, err := b10A3ParseH10RequestSelected(body, b10A3H10RestoredPermit, b10A3H10RestoredSource, b10A3H10ReconcilePrefix)
+	if err != nil || request.GenesisSHA != genesis || request.TipHash != tip {
+		return errors.New("B10_A3_H10_RESTORED_REQUEST")
+	}
+	var result struct {
+		Op         string `json:"op"`
+		Height     *int64 `json:"height"`
+		Genesis    string `json:"genesis_sha256"`
+		Tip        string `json:"block_hash_hex"`
+		Signatures *int   `json:"new_signatures"`
+		Permit     string `json:"permit_sha256"`
+	}
+	var fields map[string]json.RawMessage
+	if llwrDecode(response, &result) != nil || json.Unmarshal(response, &fields) != nil || len(fields) != 6 || result.Op != request.Op || result.Height == nil || *result.Height != 10 || result.Genesis != genesis || result.Tip != tip || result.Signatures == nil || *result.Signatures != 0 || result.Permit != b10A3H10RestoredPermit {
+		return errors.New("B10_A3_H10_RESTORED_RESPONSE")
+	}
+	return nil
+}
+
+func b10A3CheckH10Restored(raw, response []byte, f *s03Fixture) error {
+	if err := b10A3ParseH10Restored(raw, response, f.genesisSHA, hex.EncodeToString(f.previousID.Hash)); err != nil {
+		return err
+	}
+	path := filepath.Join(b10A3Root, "invocations/03.json")
+	invocation, err := b10A2ReadInvocation(path)
+	if err != nil {
+		return err
+	}
+	var historical b10A3Invocation
+	if llwrDecode(invocation, &historical) != nil {
+		return errors.New("B10_A3_H10_RESTORED_INVOCATION")
+	}
+	_, err = b10A3ParseInvocation(invocation, path, b10A3H10RestoredPermit, b10A3H10RestoredSource, historical.NotBefore, false)
+	return err
+}
+
+func TestB10A3H18ExactPrefixAndHistoricalRestore(t *testing.T) {
+	p := b04ResumeRequest{Op: b10A3H10ReconcilePrefix.operation, Purpose: b10A3H10ReconcilePrefix.purpose, Height: 10, SourceCommit: b10A3H10RestoredSource, PermitSHA: b10A3H10RestoredPermit, GenesisSHA: strings.Repeat("c", 64), TipHash: strings.Repeat("d", 64)}
+	encode := func(value interface{}) []byte {
+		raw, _ := json.Marshal(value)
+		var fields map[string]json.RawMessage
+		_ = json.Unmarshal(raw, &fields)
+		raw, _ = json.Marshal(fields)
+		return append(raw, '\n')
+	}
+	raw := encode(p)
+	response := map[string]interface{}{"op": p.Op, "height": 10, "genesis_sha256": p.GenesisSHA, "block_hash_hex": p.TipHash, "new_signatures": 0, "permit_sha256": p.PermitSHA}
+	if err := b10A3ParseH10Restored(raw, encode(response), p.GenesisSHA, p.TipHash); err != nil {
+		t.Fatal(err)
+	}
+	for key, wrong := range map[string]interface{}{"height": 11, "op": b10A3H10Prefix.operation, "genesis_sha256": strings.Repeat("e", 64), "block_hash_hex": strings.Repeat("e", 64), "new_signatures": 1, "permit_sha256": b10A3H10FailedPermit} {
+		changed := map[string]interface{}{}
+		for k, v := range response {
+			changed[k] = v
+		}
+		changed[key] = wrong
+		if b10A3ParseH10Restored(raw, encode(changed), p.GenesisSHA, p.TipHash) == nil {
+			t.Fatal("changed prior response accepted", key)
+		}
+	}
+	delete(response, "new_signatures")
+	if b10A3ParseH10Restored(raw, encode(response), p.GenesisSHA, p.TipHash) == nil {
+		t.Fatal("missing explicit zero signatures accepted")
+	}
+	response["new_signatures"] = 0
+	wrong := p
+	wrong.SourceCommit = b10A3H10FailedSource
+	if b10A3ParseH10Restored(encode(wrong), encode(response), p.GenesisSHA, p.TipHash) == nil {
+		t.Fatal("changed historical source accepted")
+	}
+	current := p
+	current.Op = b10A3H18Prefix.operation
+	current.Purpose = b10A3H18Prefix.purpose
+	current.Height = 18
+	current.SourceCommit = strings.Repeat("a", 40)
+	current.PermitSHA = strings.Repeat("b", 64)
+	live := encode(current)
+	live = live[:len(live)-1]
+	if _, err := b10A3ParseH10RequestSelected(live, current.PermitSHA, current.SourceCommit, b10A3H18Prefix); err != nil {
+		t.Fatal(err)
+	}
+	for _, height := range []int64{10, 17, 19} {
+		wrong := current
+		wrong.Height = height
+		bad := encode(wrong)
+		if _, err := b10A3ParseH10RequestSelected(bad, current.PermitSHA, current.SourceCommit, b10A3H18Prefix); err == nil {
+			t.Fatal("arbitrary prefix accepted", height)
+		}
+	}
+	f := s03Fixture{root: filepath.Join(b10A3Root, "public")}
+	for _, n := range []int{1, 2, 3, 5} {
+		t.Setenv("CEC_B10_A3_INVOCATION_PATH", filepath.Join(b10A3Root, "invocations", fmt.Sprintf("%02d.json", n)))
+		if _, err := b10A3ResumeH18(&f, live); err == nil || err.Error() != "B10_A3_H10_INVOCATION" {
+			t.Fatal("unselected H18 invocation", n, err)
+		}
+	}
 }
 
 func TestB10A3SavedInitFramingAndPendingH10(t *testing.T) {
@@ -345,6 +457,9 @@ func b10A3ResumeH10(f *s03Fixture, raw []byte) (interface{}, error) {
 }
 func b10A3ResumeH10Reconcile(f *s03Fixture, raw []byte) (interface{}, error) {
 	return b10A3ResumeH10Selected(f, raw, b10A3H10ReconcilePrefix, 3)
+}
+func b10A3ResumeH18(f *s03Fixture, raw []byte) (interface{}, error) {
+	return b10A3ResumeH10Selected(f, raw, b10A3H18Prefix, 4)
 }
 func b10A3ResumeH10Selected(f *s03Fixture, raw []byte, selection b10P3PrefixSelection, invocation uint64) (interface{}, error) {
 	if f.root != filepath.Join(b10A3Root, "public") || f.genesis != nil || f.keys != nil || f.height != 0 {

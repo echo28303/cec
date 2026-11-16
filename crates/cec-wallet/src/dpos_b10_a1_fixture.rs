@@ -651,6 +651,18 @@ async fn execute_plan(
         panic!("claim operation")
     };
     let statement = cec_nam::dpos::Statement::decode(statement).unwrap();
+    let receipt_path = h.inner.root.join(format!("requests/{plan}.receipt"));
+    let a3_request = h.inner.root == Path::new(cec_core::pndr_dpos_b10_a3_binding::RUN_ROOT)
+        && statement.action == cec_nam::dpos::Action::RequestExit;
+    if a3_request {
+        assert_eq!(inclusion, 20);
+        if partial_fixture::retained_h18() {
+            assert!(
+                receipt_path.is_file(),
+                "original H18 Request receipt is mandatory; no recertification"
+            );
+        }
+    }
     if h.inner.root == Path::new(cec_core::pndr_dpos_b10_a2_binding::RUN_ROOT)
         && statement.action == cec_nam::dpos::Action::CaptureReserve
     {
@@ -659,17 +671,15 @@ async fn execute_plan(
         assert_eq!(owner.wallet.store.generation(), generation);
         assert_eq!(candidate(owner, plan), bytes);
     }
-    if h.inner.root == Path::new(cec_core::pndr_dpos_b10_a3_binding::RUN_ROOT)
-        && statement.action == cec_nam::dpos::Action::RequestExit
-    {
+    if a3_request && !receipt_path.exists() {
         let generation = owner.wallet.store.generation();
         partial_fixture::low_space_refuses(&h.inner, &bytes);
         assert_eq!(owner.wallet.store.generation(), generation);
         assert_eq!(candidate(owner, plan), bytes);
     }
-    let receipt_path = h.inner.root.join(format!("requests/{plan}.receipt"));
-    let entry = if h.inner.root == Path::new(cec_core::pndr_dpos_b10_a2_binding::RUN_ROOT)
-        && statement.action == cec_nam::dpos::Action::CaptureReserve
+    let entry = if ((h.inner.root == Path::new(cec_core::pndr_dpos_b10_a2_binding::RUN_ROOT)
+        && statement.action == cec_nam::dpos::Action::CaptureReserve)
+        || a3_request)
         && receipt_path.exists()
     {
         // A stopped proposal already owns this exact certificate. Authenticate
@@ -703,32 +713,21 @@ async fn execute_plan(
         drop(queue);
         entry
     };
-    let mut offered = vec![entry];
-    if h.inner.root == Path::new(cec_core::pndr_dpos_b10_a3_binding::RUN_ROOT) && inclusion == 19 {
-        let cut = h.inner.writers[0].snapshot().unwrap();
-        assert_eq!(cut.height(), 18);
-        let prior = h.inner.writers[0].checkpoint_record(18).unwrap().unwrap();
-        let native = cec_ledger::NativeBlockInput {
-            current: powers(&cut, 19),
-            next: powers(&cut, 20),
-            evidence_hash: prior.native_input.as_ref().unwrap().evidence_hash,
-            evidence: vec![],
-        };
-        let entry = cec_ledger::retained_lifetime::Transition::prepare(&cut, &native)
-            .unwrap()
-            .encode()
-            .unwrap();
-        retain(
-            &h.inner.root.join("requests/segment-selection.entry"),
-            &entry,
-        );
-        offered.push(entry);
-    }
+    let offered = vec![entry];
     h.advance(
         offered,
         h.inner.root == Path::new(a1::RUN_ROOT),
         Some(seconds(inclusion, age_offset)),
     );
+    if a3_request {
+        assert_eq!(h.height(), 20);
+        for writer in &h.inner.writers {
+            writer.select_retained_segment().unwrap();
+        }
+        for index in 0..4 {
+            h.inner.reopen(index);
+        }
+    }
     h.advance(vec![], false, Some(seconds(inclusion + 1, age_offset)));
     owner
         .advance_to_until(
@@ -1053,11 +1052,22 @@ fn retained_worker_roles_use_artifact_selection_digest() {
 
 fn workers(root: &Path) -> caller::Workers {
     static VERIFIED: std::sync::OnceLock<(PathBuf, caller::Workers)> = std::sync::OnceLock::new();
+    let role_path = if root == Path::new(cec_core::pndr_dpos_b10_a3_binding::RUN_ROOT)
+        && partial_fixture::retained_h18()
+    {
+        assert!(!partial_fixture::retained_h10());
+        assert_eq!(
+            PathBuf::from(std::env::var_os("CEC_B10_A3_INVOCATION_PATH").unwrap()),
+            root.join("invocations/04.json")
+        );
+        root.join("worker-roles-04.json")
+    } else {
+        root.join("worker-roles.json")
+    };
     let (selected, workers) = VERIFIED.get_or_init(|| {
-        let roles: Value =
-            serde_json::from_slice(&fs::read(root.join("worker-roles.json")).unwrap()).unwrap();
+        let roles: Value = serde_json::from_slice(&fs::read(&role_path).unwrap()).unwrap();
         (
-            root.to_path_buf(),
+            role_path.clone(),
             caller::Workers {
                 fixture: worker_role(&roles["pndr-nd1-fixture"]),
                 contact: worker_role(&roles["pndr-contact-history-worker"]),
@@ -1068,7 +1078,7 @@ fn workers(root: &Path) -> caller::Workers {
     });
     // One immutable artifact selection per invocation; private owner contexts
     // and their current authority/signing checks remain independent.
-    assert_eq!(selected, root);
+    assert_eq!(selected, &role_path);
     workers.clone()
 }
 fn command(owner: &mut CurrentWallet, operation: Command) -> Value {
@@ -1339,6 +1349,10 @@ enum Primary {
     PartialDelegation,
 }
 pub(super) async fn run_partial_primary() {
+    if partial_fixture::retained_h18() {
+        partial_fixture::run_retained_h18().await;
+        return;
+    }
     if partial_fixture::retained_h10() {
         partial_fixture::run_retained_h10().await;
         return;

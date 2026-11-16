@@ -14,8 +14,8 @@ financial bond owner. Allocation totals, four ten-atom self-bonds, 25% commissio
 No Active claim or balance is fabricated. The normal protected delegator adopts
 its genuine largest entitlement and requests strictly half its 282,624 shares.
 
-The selected trace is Adopt 11, partial Request19, genuine H19 selection across
-H20, actual E22, Realize25, Close27, Redeem29, owner F30, signed31 and real next
+The corrected selected trace is Adopt 11, genuine H19 selection, partial Request20
+across H20, actual E22, Realize25, Close27, Redeem29, owner F30, signed31 and real next
 roster32. The original Active residual and separate pending exit both cross H20.
 Original E maturity/liability are read from authenticated state; later scripted
 component aging is not elapsed live maturity or live consensus qualification.
@@ -128,3 +128,40 @@ its original source/permit and H10 context, requires no response/new header and
 restores the same complete private/native prefix with zero new signatures under
 its independently selected third clock. It does not overwrite or reexecute the
 failed pending request, create another owner, replay a header or repeat money.
+
+## H18 original Request and singleton selection correction
+
+Invocation03 used source `3dff0d3e6eb5ebbbbd3aa42d02803442d94da7d7`, immutable
+build `d8ab3c37c9286ac6a3adb879417bd844c63b82a7dd338e4f371657ae6849cac5`.
+It restored the original H10 prefix with zero new signatures, confirmed Adopt11
+once and committed through H18. The owner then prepared/proved the strictly
+partial Request once, and all four current financial participants certified it.
+The H19 proposal combined its saved receipt with the retained selector and
+correctly refused `CHECKPOINT_CAPACITY_EXCEEDED`:55.66s, exit78, no descendants.
+No H19 request/header was produced. The H18 original, both owner plans, Request
+proof/receipt/input lock and all original native/private duties remain retained.
+
+The common Ledger requires a retained selector to be the block's sole entry.
+The prior State-only component did not exercise that composition gate. The
+fixture correction publishes the exact saved selector alone at H19, then the
+same NoExpiration Request proof and receipt at H20. Its original claim anchor
+is unaffected by rewards/selection; authority17 remains current through H20.
+Request20 precedes snapshot20 and preserves E22. Private segment selection and
+normal reopen occur after Request20, before H21, so both remaining Active and
+pending-exit rights cross the authenticated H20-to-H21 retained boundary.
+Neither the singleton rule nor the profile, limits, keys, clocks or money change.
+
+Invocation04 permits only the exact H18 prefix, authenticates the old failed
+pending restore and successful H10 reconciliation separately, and resumes the
+already certified Request without preparation, proving or certification again.
+Merged W11 source changes require refreshed worker compilation and an appended
+invocation04 worker selection; the original selection remains unchanged.
+No unsigned future-header test can establish native validity: the native
+evaluator requires genuine signed current headers. The bounded source/pure
+checks establish eligibility; invocation04 must establish actual signed progress.
+
+The owner's intervening one-time main synchronization produced source
+`65163da242539c9ca138727685feb1b7dda2ddc5` and support
+`19876a3f5200f25c970321f728d6fa82f3bc8280`. It explicitly retained A3 IN_PROGRESS.
+Further A3 work and publication stay on the topic branches. That authorization
+does not recur; no further main merge or main remote synchronization is selected.

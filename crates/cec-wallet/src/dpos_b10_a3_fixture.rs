@@ -9,10 +9,20 @@ pub(super) fn retained_h10() -> bool {
         _ => panic!("unselected A3 retained phase"),
     }
 }
+pub(super) fn retained_h18() -> bool {
+    match std::env::var("CEC_B10_A3_RETAINED_H18").as_deref() {
+        Err(std::env::VarError::NotPresent) => false,
+        Ok("1") => true,
+        _ => panic!("unselected A3 retained H18 phase"),
+    }
+}
 pub(super) fn remaining_work() -> u64 {
     let path = PathBuf::from(std::env::var_os("CEC_B10_A3_INVOCATION_PATH").unwrap());
     let root = Path::new(a3::RUN_ROOT);
-    let sequence = if retained_h10() {
+    assert!(!(retained_h10() && retained_h18()));
+    let sequence = if retained_h18() {
+        4
+    } else if retained_h10() {
         match path.file_name().and_then(|s| s.to_str()) {
             Some("02.json") => 2,
             Some("03.json") => 3,
@@ -72,6 +82,9 @@ pub(super) fn remaining_work() -> u64 {
     let end = fields["work_expires_unix"].as_u64().unwrap();
     let absolute = fields["expires_unix"].as_u64().unwrap();
     assert!(end > start && end - start <= 1500);
+    if retained_h18() {
+        assert_eq!(end - start, 1500);
+    }
     assert_eq!(absolute.checked_sub(end), Some(300));
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -282,19 +295,64 @@ async fn run_owner_trace(mut h: A1History, mut owner: CurrentWallet, started: In
     owner
         .advance_to_until(&NativeCrypto::new(), 17, None, deadline)
         .unwrap();
-    let (request, _, _) = execute(
+    let prepared = command(
         &mut owner,
-        &mut h,
         Command::Request {
             admission: WalletAdmissionPolicy::NoExpiration,
             fee: 0,
             claim: hex::encode(original.0.bytes()),
             units: requested,
         },
-        19,
-        0,
-    )
-    .await;
+    );
+    let plan = prepared["plan"].as_str().unwrap().to_owned();
+    command(&mut owner, Command::Prove { plan: plan.clone() });
+    select_original_h19(&mut h);
+    let (request, _, _) = execute_plan(&mut owner, &mut h, &plan, 20, 0).await;
+    run_after_request(h, owner, started, adopt, request).await;
+}
+
+fn select_original_h19(h: &mut A1History) {
+    assert_eq!(h.inner.root, Path::new(a3::RUN_ROOT));
+    let cut = h.inner.writers[0].snapshot().unwrap();
+    assert_eq!(cut.height(), 18);
+    let prior = h.inner.writers[0].checkpoint_record(18).unwrap().unwrap();
+    let native = cec_ledger::NativeBlockInput {
+        current: powers(&cut, 19),
+        next: powers(&cut, 20),
+        evidence_hash: prior.native_input.as_ref().unwrap().evidence_hash,
+        evidence: vec![],
+    };
+    let entry = cec_ledger::retained_lifetime::Transition::prepare(&cut, &native)
+        .unwrap()
+        .encode()
+        .unwrap();
+    // The failed combined proposal already retained this exact selector. Never
+    // replace it or the original Request's candidate/proof/certificates.
+    retain(
+        &h.inner.root.join("requests/segment-selection.entry"),
+        &entry,
+    );
+    h.advance(vec![entry], false, Some(seconds(19, 0)));
+    assert_eq!(h.height(), 19);
+}
+
+async fn run_after_request(
+    mut h: A1History,
+    mut owner: CurrentWallet,
+    started: Instant,
+    adopt: cec_nam::dpos::Statement,
+    request: cec_nam::dpos::Statement,
+) {
+    let root = h.inner.root.clone();
+    let genesis = h.inner.genesis.clone();
+    let deadline = lifetime_work_deadline();
+    assert_eq!(adopt.action, Action::Adopt);
+    assert_eq!(adopt.outputs.len(), 1);
+    let original = &adopt.outputs[0];
+    let entitlement_id = adopt.entitlement;
+    let total = original.1.units.get();
+    let requested = total / 2;
+    assert_eq!(h.height(), 21);
     assert_eq!(request.outputs.len(), 2);
     let residual = request
         .outputs
@@ -311,12 +369,6 @@ async fn run_owner_trace(mut h: A1History, mut owner: CurrentWallet, started: In
     assert_eq!(residual.1.units.get(), total - requested);
     assert_eq!(pending.1.units.get(), requested);
     assert!(residual.1.role == cec_nam::genesis_partition::Role::Delegation);
-    for writer in &h.inner.writers {
-        writer.select_retained_segment().unwrap();
-    }
-    for i in 0..4 {
-        h.inner.reopen(i);
-    }
     for (_, metadata) in [&residual, &pending] {
         assert_eq!(
             metadata.exposures[0].history,
@@ -343,7 +395,7 @@ async fn run_owner_trace(mut h: A1History, mut owner: CurrentWallet, started: In
         .result(pending.1.reservation)
         .unwrap()
         .clone();
-    assert!(result.effective_height > 20 && result.effective_height <= 24);
+    assert_eq!(result.effective_height, 22);
     assert_eq!(result.requested_units.get(), requested);
     assert_eq!(
         u128::from(pending_assets_e.get()),
@@ -557,6 +609,16 @@ async fn run_owner_trace(mut h: A1History, mut owner: CurrentWallet, started: In
 }
 
 pub(super) async fn run_retained_h10() {
+    run_retained(10).await;
+}
+pub(super) async fn run_retained_h18() {
+    run_retained(18).await;
+}
+async fn run_retained(height: u64) {
+    assert!(
+        (height == 10 && retained_h10() && !retained_h18())
+            || (height == 18 && retained_h18() && !retained_h10())
+    );
     let started = Instant::now();
     let remaining = remaining_work();
     WORK_END
@@ -593,7 +655,8 @@ pub(super) async fn run_retained_h10() {
     let replay = loaded.ledger().replay_history_verifier(&blocks).unwrap();
     let genesis = Arc::new(loaded);
     let observed: Value =
-        serde_json::from_slice(&fs::read(root.join("observed-H10.json")).unwrap()).unwrap();
+        serde_json::from_slice(&fs::read(root.join(format!("observed-H{height}.json"))).unwrap())
+            .unwrap();
     let writers = (0..4)
         .map(|i| {
             Arc::new(
@@ -608,7 +671,7 @@ pub(super) async fn run_retained_h10() {
         })
         .collect::<Vec<_>>();
     for writer in &writers {
-        assert_eq!(writer.snapshot().unwrap().height(), 10);
+        assert_eq!(writer.snapshot().unwrap().height(), height);
         assert_eq!(
             hex::encode(writer.snapshot().unwrap().state_hash()),
             observed["state"]
@@ -619,7 +682,7 @@ pub(super) async fn run_retained_h10() {
                 .financial_handover_status()
                 .unwrap()
                 .lifetime_known_originals,
-            0
+            if height == 18 { 2 } else { 0 }
         );
     }
     let (mut wallet, view) = crate::pndr_import_history::reopen(
@@ -629,8 +692,11 @@ pub(super) async fn run_retained_h10() {
         &root.join("owner/public-pages"),
     )
     .unwrap();
-    assert!(wallet.store.dpos_plans().unwrap().is_empty());
-    let owner = CurrentWallet {
+    assert_eq!(
+        wallet.store.dpos_plans().unwrap().len(),
+        if height == 18 { 2 } else { 0 }
+    );
+    let mut owner = CurrentWallet {
         wallet,
         view,
         config: crate::cli::Config {
@@ -649,24 +715,134 @@ pub(super) async fn run_retained_h10() {
     };
     // The exact existing keyring, contact bundles and enrollments remain. No
     // contacted recipient is used by this staking-only continuation.
-    retain_json(
-        &root.join("h10-original-reopen.json"),
-        &json!({"height":10,"writers":4,
+    if height == 10 {
+        retain_json(
+            &root.join("h10-original-reopen.json"),
+            &json!({"height":10,"writers":4,
         "financial_originals":0,"owner_staking_plans":0,"same_custody":true,"contact_acceptance_not_requested":true}),
-    );
+        );
+    }
+    let retained = if height == 18 {
+        let stopped: Value =
+            serde_json::from_slice(&fs::read(root.join("invocation-03-result.json")).unwrap())
+                .unwrap();
+        assert_eq!(stopped["exit_code"], 78);
+        assert_eq!(stopped["remaining_group_members"], json!([]));
+        let plans = owner.wallet.store.dpos_plans().unwrap();
+        let adopted = plans
+            .iter()
+            .find(|p| p.public().unwrap().action == Action::Adopt)
+            .unwrap();
+        let requested = plans
+            .iter()
+            .find(|p| p.public().unwrap().action == Action::RequestExit)
+            .unwrap();
+        assert_ne!(adopted.id, requested.id);
+        let adopted_plan = hex::encode(adopted.id);
+        let request_plan = hex::encode(requested.id);
+        assert_eq!(
+            command(
+                &mut owner,
+                Command::LookupConfirmation {
+                    plan: adopted_plan.clone()
+                }
+            )["height"],
+            11
+        );
+        assert!(
+            owner
+                .wallet
+                .store
+                .dpos_status(&requested.id)
+                .unwrap()
+                .confirmed
+                .is_none()
+        );
+        let adopted_bytes = candidate(&mut owner, &adopted_plan);
+        let request_bytes = candidate(&mut owner, &request_plan);
+        assert_eq!(
+            request_bytes,
+            fs::read(root.join(format!("requests/{request_plan}.candidate"))).unwrap()
+        );
+        let request_tx = Candidate::decode(&request_bytes)
+            .unwrap()
+            .identity()
+            .unwrap();
+        let adopted_candidate = Candidate::decode(&adopted_bytes).unwrap();
+        let adopted_tx = adopted_candidate.identity().unwrap();
+        let Kind::DposClaim { statement } = adopted_candidate.body.kind else {
+            panic!("original Adopt")
+        };
+        let adopted_statement = cec_nam::dpos::Statement::decode(&statement).unwrap();
+        assert_eq!(adopted_statement.action, Action::Adopt);
+        for writer in &writers {
+            let state = writer.snapshot().unwrap();
+            assert!(!state.applied().contains_key(&request_tx));
+            assert!(
+                writer
+                    .historical_payment_duties(request_tx)
+                    .unwrap()
+                    .has_duty()
+            );
+            assert!(state.applied().contains_key(&adopted_tx));
+        }
+        // Authenticate the exact original receipt before any successor header.
+        // execute_plan rechecks it against the actual H20 authority after H19.
+        let state = writers[0].snapshot().unwrap();
+        let receipt_bytes =
+            fs::read(root.join(format!("requests/{request_plan}.receipt"))).unwrap();
+        let receipt = Receipt::decode_selected(
+            &receipt_bytes,
+            &state.context(),
+            &state.cec_roster_at(19).unwrap(),
+            state.descriptor().limits().max_transaction_bytes,
+            state.descriptor().receipt_profile(),
+        )
+        .unwrap();
+        assert_eq!(receipt.payment, request_bytes);
+        command(
+            &mut owner,
+            Command::LookupPlan {
+                plan: request_plan.clone(),
+            },
+        );
+        retain_json(
+            &root.join("h18-original-reopen.json"),
+            &json!({"height":18,"writers":4,
+            "known_originals_per_writer":2,"owner_plans":2,"adopt_confirmed_height":11,
+            "request_plan":request_plan,"request_candidate":hex::encode(request_tx),
+            "request_proof_sha256":hex::encode(Sha256::digest(&request_bytes)),
+            "receipt_sha256":hex::encode(Sha256::digest(&receipt_bytes)),
+            "request_unconfirmed":true,"same_custody":true,"new_proofs":0,"new_certificates":0}),
+        );
+        Some((request_plan, adopted_statement))
+    } else {
+        None
+    };
     let remaining = lifetime_work_deadline()
         .saturating_duration_since(Instant::now())
         .as_secs();
     assert!(remaining > 0);
-    let driver = signed::Driver::with_a3_h10_continuation(
-        &producer,
-        &root.join("public"),
-        Duration::from_secs(remaining),
-        id(&fields["engine_genesis_sha256"]),
-        id(&observed["block"]),
-        &writers,
-    );
-    let h = A1History {
+    let driver = if height == 18 {
+        signed::Driver::with_a3_h18_continuation(
+            &producer,
+            &root.join("public"),
+            Duration::from_secs(remaining),
+            id(&fields["engine_genesis_sha256"]),
+            id(&observed["block"]),
+            &writers,
+        )
+    } else {
+        signed::Driver::with_a3_h10_continuation(
+            &producer,
+            &root.join("public"),
+            Duration::from_secs(remaining),
+            id(&fields["engine_genesis_sha256"]),
+            id(&observed["block"]),
+            &writers,
+        )
+    };
+    let mut h = A1History {
         inner: History {
             root,
             engine,
@@ -677,5 +853,11 @@ pub(super) async fn run_retained_h10() {
             writers,
         },
     };
-    run_owner_trace(h, owner, started).await;
+    if let Some((plan, adopted)) = retained {
+        select_original_h19(&mut h);
+        let (request, _, _) = execute_plan(&mut owner, &mut h, &plan, 20, 0).await;
+        run_after_request(h, owner, started, adopted, request).await;
+    } else {
+        run_owner_trace(h, owner, started).await;
+    }
 }
