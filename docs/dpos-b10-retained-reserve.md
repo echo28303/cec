@@ -1,6 +1,6 @@
 # B10-P7-A2 — retained positive Reserve
 
-2026-11-16 UTC. **A2 IN_PROGRESS; native payout acceptance pending.** This increment
+2026-11-16 UTC. **B10-P7-A2 PASS at scoped positive Reserve retained-history/capture/native-payout scope.** This increment
 selects one new isolated signed-offline primary, separately from the completed
 [A1 Shares payout](dpos-b10-retained-history-segment.md). P7 remains PARTIAL;
 B10 still has one backend and four testnet outcomes remaining.
@@ -53,9 +53,9 @@ four normal complete writer reopens, and preserves the established A1 interrupti
 evidence at its original scope. A new interruption campaign is unnecessary for
 these unchanged persistence mechanisms.
 
-One bounded independent sensitive review found no production defect and requested
-the real-book comparison, owning owner reopen/original lookups and independent
-wrong-owner refusal. Those checks are included; native results remain pending.
+One bounded independent sensitive review requested the real-book comparison,
+owning owner reopen/original lookups and independent wrong-owner refusal, then
+continued through the material corrections below. All affected checks pass.
 Build/selector failures and all future invocation records remain private and
 retained. No T01–T04 qualification, provider/GUI join, public activation, main merge,
 release, real funds or A3/P8 is selected. D04, final public D05 and D07 remain open;
@@ -132,7 +132,7 @@ Invocation04 is the diagnosed same-original continuation only after that check
 and required builds pass. It verifies historical invocation03's zero-signature
 restore as DATA, uses its own immutable clock, restores the same H22 prefix and
 reuses the exact saved Capture proof **and certificate** without certifying again.
-No H23 or money has yet been committed. One further continuation remains available
+At that stop no H23 or money had been committed. One further continuation remains available
 within the original ceiling; it is not selected in advance.
 
 ## H26 prepaid withdrawal correction
@@ -162,3 +162,58 @@ passes actual corrected stopped admission on all four original writers. It resto
 the complete H26 native/private prefix, authenticates the two already confirmed
 operations, and resumes only the saved WithdrawReserve without Prepare/Prove.
 There is no allowance beyond this fifth native invocation.
+
+
+## Final scoped result — 2026-11-16 UTC
+
+Final invocation05 used source `2c6839cf3e0381883e42da79c5c1bef76e8eaad4` and
+immutable seven-role build
+`ffe36bb4d9ebee3b9ba127f727015c475be41067542ce0c0ef3a598be694bf06`.
+It passed in 83.31s including cleanup, exit0 and no remaining descendants, before
+its 1,500+300-second stops. All five native invocations are consumed; no further
+native invocation or later slice is selected. Each failed invocation and stopped
+collector remains with its original source, result and clock.
+
+| Acceptance | Actual result |
+| --- | --- |
+| A2-01 economics/headroom | Real unchanged accrual, dense/retained book and actual H22 Reserve agree: 334,494 quanta. Initial admission preflight missed duplicate padding; its failure remains above. Corrected actual four-writer stopped quotes pass at H22 (5 future facts) and H26 (8 conservative future facts), without effects or cap changes. |
+| A2-02 exact history | Genuine H20 selection, complete predecessor/accrual prefix through H22, generation 0 native capture; the separate State case checks actual nonempty generation 1 origin, missing/tampered/crossed context and full retained decode. |
+| A2-03 native money | Capture23, RealizeReserve25, Withdraw27/actual E27, RealizeExit29, Close31, Redeem33, owner F34. Unspent ordinary native output 81 atoms, carry 2,718 quanta; claimed/materialized 334,494 quanta and generation 1 current predecessor. |
+| A2-04 refusals | Actual low-space refusal before duties/effects; stale/duplicate source, independent wrong owner, premature/double realization, missing/tampered/crossed retained data; exact count/byte and prepaid provenance refusals. Component DATA and native checks retain their stated scopes. |
+| A2-05 durability/replay | Independent genesis-to-F34 matches all writers; signed H35 and actual H36 authority/current component trust pass, expiry refuses before callback. Exact Commit replay adds no sequence or money. All six owner plans/candidates/confirmations and payout survive normal reopen; four full writer Guard/DB reopens preserve actual counts [6,6,6,5] and every original duty. |
+| A2-06 closeout | This maintained note, dated completion-audit link and separate support A2-SUMMARY provide the scoped handoff. Publication targets are the two authorized codex/dpos branches, never the independent mains. |
+
+Exact accounting: six transactions, four native inputs, one native output,
+136,000,000 subsidy atoms, zero fees or unallocated fee holding, pool funding
+557,056,000,000 quanta and paid 331,776 quanta. The owning wallet verifies opening,
+asset, amount, commitment, nullifier, position 12 and unspentness; no opening is
+published. Signed aging starts only from actual E27 (maturity 605213,
+liability 518812), with component offset 604777. This is signed-offline evidence,
+not elapsed live maturity, live cadence or consensus qualification.
+
+Simplification retained: reuse A1's owner/native/replay path, remove only obsolete
+retained Capture padding, and recognize only the exact prepaid private Reserve
+withdrawal. Preserve conservative remaining debt and ordinary current checks.
+The temporary proposal projection cannot be encoded or realized; finalized Reserve
+identity, lineage and accounting stay authenticated. No new history/proof engine
+or compatibility layer was introduced.
+
+Fresh focused checks include unchanged arithmetic 1 PASS, real-book comparison 1 PASS,
+corrected generation/refusal 1 PASS, existing Reserve group 3 PASS (one earlier stale-
+fixture assertion failed and was corrected separately), actual checked preview/
+finalized/reopen 1 PASS, new capacity 1 PASS, existing Capture/carry debt 1 PASS, prepaid
+withdrawal/refusal 1 PASS, exact-root 1 PASS, current wallet target/shape 1 PASS, pinned
+native Go checks and normal node/wallet builds. Actual stopped quotes passed in
+41.05s and 44.31s. No broad campaign was run. Earlier compilation/collector failures
+remain private; none is relabeled PASS. A1's unchanged interruption mechanism is
+reused at its original scope; no fresh A2 crash campaign is claimed.
+
+All original private state, proofs, certificates, duties, journals, predecessor
+segments and failed attempts remain in the sole A2 primary. No A1 custody was
+opened. The normal observer hash remains unchanged; the executed A2 owner and
+source-including producer are pinned to 2c6839cf, and four unchanged worker objects
+to their actual 5deb2cad compilation. The support report records all seven hashes.
+P7/B10 remains incomplete: one backend + four testnet outcomes, D04/final D05/D07
+open and B09 Choice 1. Provisioned growing retention is not guaranteed reserved
+physical completion. T01–T04, provider/GUI joins, A3/P8, main merge, deployment,
+release, real funds and public activation remain unselected/NOT_RUN.

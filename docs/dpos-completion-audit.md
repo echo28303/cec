@@ -1683,3 +1683,19 @@ and the separate support A1 handoff. Earlier BLOCKED/FAIL/NOT_RUN records remain
 historical. This uses signed-offline component time, not elapsed live consensus
 or maturity qualification. P7 remains PARTIAL; 1 backend + 4 testnet outcomes,
 D04/final D05/D07 and the unselected T01–T04/public-activation boundaries remain.
+
+
+### 2026-11-16 UTC — A2 scoped positive Reserve payout PASS
+
+**B10-P7-A2 PASS at scoped positive Reserve retained-history/capture/native-payout
+scope.** The distinct primary crossed genuine H20 retention, captured 334,494
+quanta at H23, realized H25, withdrew at actual E27 and reached ordinary unspent
+81-atom payout through owner F34, with 2,718-quanta carry. Independent genesis replay,
+signed H35/H36 authority, exact accounting, refusals and normal owner/four-writer
+reopens pass. Five of five bounded native invocations were consumed; original
+failures, proofs and duties remain, no successful money was repeated, all actors
+stopped. See the [maintained Reserve result and corrections](dpos-b10-retained-reserve.md)
+and separate support A2-SUMMARY. Signed-offline component time does not qualify
+elapsed live maturity. P7/B10 remains incomplete, 1 backend + 4 testnet outcomes;
+D04/final D05/D07 remain open, B09 Choice 1 and all public-activation/later-slice holds
+remain. Stop after the authorized separate topic publication.
