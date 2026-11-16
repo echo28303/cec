@@ -6,8 +6,9 @@ at H21, and the exact historical Shares claim materialized at H23 with ordinary
 owner confirmation through H24. Request through native payout remains pending.
 The owner subsequently authorized five more deadline resets and five more
 attempts. Three of seven resets and five of fifteen additional attempts are
-consumed; the third window remains finite and active. All owned actors are
-stopped pending the corrected same-window continuation. The selected
+consumed before the latest correction; attempt six then completed native
+restoration and retained a proved Request before Reserve refused it. All owned
+actors are stopped pending exact Request reuse under the remaining authority. The selected
 end state remains one retained segment through an unpinned dormant commission
 right, its real native payout, interrupted durable selection/same-custody reopen,
 and unchanged completion of this primary's original partial duty. This page does
@@ -38,6 +39,22 @@ producer is built from the current source separately. Five normal Go checks and
 two focused Rust checks pass after the correction. The genuine financial tail
 remains pending. This removes the duplicated assumption that private original
 knowledge equals the public applied-transaction count, without changing accounting.
+
+Attempt six passed those owning checks and restored H24 with zero new native
+signatures. It prepared and proved exactly one Request, then the first Reserve
+refused `Busy`: the previous completion classifier recognized target/move/entry
+frontiers but misclassified this prepaid commission exit as a third fresh item.
+The Request remains unapplied with its original saved plan, proof and inputs.
+
+The A1-only correction requires a whole Active-to-Reserved exit of the exact
+applied historical Shares adoption, including its canonical credit identity,
+selection, metadata, phase, inclusion and context. Current proof/staking checks
+and every capacity/headroom guard still run; the fresh ceiling remains two.
+Other profiles and partial, target or move requests gain no new exception.
+The continuation authenticates the two saved plans and reuses the exact Request
+candidate through normal certification and confirmation, without preparing or
+proving it again. The failed first Reserve must have left no private Request
+duty at any of the four writers. The bounded review found no material defect.
 
 ## Actual adopted decision and authority
 

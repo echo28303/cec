@@ -1062,6 +1062,24 @@ impl State {
             return Ok(false);
         };
         let s = checked.statement();
+        // A1's already materialized historical Shares right carries its prepaid
+        // full-exit duty. This is not another fresh optional original and does
+        // not widen any used profile or grant current monetary authorization.
+        if self.ledger.descriptor().dpos_b10_retained_local()
+            && retained_commission_full_exit(s, &self.exit_statements()?, &|tx, parent| {
+                let inclusion = self.ledger.applied().get(tx)?;
+                let pool = parent.outputs.first()?.1.pool;
+                let credit = staking
+                    .commission_credits(pool)
+                    .ok()?
+                    .get(&parent.entitlement)?;
+                (credit.applied_height == inclusion.0).then(|| credit.clone())
+            })
+        {
+            return Ok(
+                self.ledger.applied().contains_key(payment.tx_id()) || staking.check(s).is_ok()
+            );
+        }
         if matches!(
             s.action,
             cec_nam::dpos::Action::RequestExit
@@ -3532,6 +3550,60 @@ fn exit_completion_room_with_entries(
     })?;
     Ok(remaining)
 }
+/// Narrow provenance check for the NEW A1 full historical Shares exit. The
+/// owning caller supplies an applied parent and its actual canonical credit;
+/// current proof/input/maturity/capacity checks remain with the monetary owner.
+fn retained_commission_full_exit(
+    statement: &cec_nam::dpos::Statement,
+    statements: &[(Id, cec_nam::dpos::Statement)],
+    committed_credit: &impl Fn(
+        &Id,
+        &cec_nam::dpos::Statement,
+    ) -> Option<cec_ledger::staking::CommissionCredit>,
+) -> bool {
+    use cec_nam::dpos::{Action, Class};
+    if statement.action != Action::RequestExit
+        || statement.inputs.len() != 1
+        || statement.outputs.len() != 1
+    {
+        return false;
+    }
+    let input = &statement.inputs[0];
+    let output = &statement.outputs[0].1;
+    if input.class != Class::Active
+        || output.class != Class::Reserved
+        || output.units != input.units
+        || output.pool != input.pool
+        || output.role != input.role
+    {
+        return false;
+    }
+    statements.iter().any(|(tx, parent)| {
+        if parent.action != Action::Adopt
+            || parent.commission_selection.is_none()
+            || !parent.inputs.is_empty()
+            || parent.outputs.len() != 1
+            || parent.outputs[0].1 != *input
+            || parent.binding != statement.binding
+            || parent.profile != statement.profile
+            || parent.nam_context != statement.nam_context
+        {
+            return false;
+        }
+        let Some(credit) = committed_credit(tx, parent) else {
+            return false;
+        };
+        credit.kind == cec_ledger::staking::CommissionKind::Shares
+            && credit.from_height > 0
+            && credit.from_height <= credit.through_height
+            && credit.applied_height > credit.through_height
+            && !credit.after_reward
+            && credit.identity == parent.entitlement
+            && credit.metadata == *input
+            && Some(credit.selection()) == parent.commission_selection
+    })
+}
+
 /// Current private-ownership rights with target, move or funded-entry provenance,
 /// reconstructed only from retained verified statements. The immutable request's source is unique
 /// to one owner. Ordinary transformations preserve that lineage in their proof.
@@ -6917,5 +6989,176 @@ mod retained_provision_tests {
         retained_check_available(quote, bytes, inodes).unwrap();
         drop(store);
         std::fs::remove_dir_all(path).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod retained_commission_completion_tests {
+    use super::*;
+    use cec_nam::{
+        dpos::{Action, Class, Exposure, Metadata, Units, Witness},
+        genesis_partition::Role,
+        note::FieldBytes,
+    };
+    fn field(value: u8) -> FieldBytes {
+        let mut b = [0; 32];
+        b[0] = value;
+        FieldBytes::new(b).unwrap()
+    }
+    #[test]
+    fn a1_committed_historical_shares_full_exit_trades_only_exact_prepaid_duty() {
+        let metadata = Metadata {
+            pool: [1; 32],
+            role: Role::SelfBond,
+            class: Class::Active,
+            units: Units::new(5000).unwrap().into(),
+            effective_height: 1,
+            maturity_seconds: 0,
+            reservation: [0; 32],
+            target_lineage: [0; 32],
+            move_lineage: [0; 32],
+            exposures: vec![Exposure::new([4; 32], Units::new(5000).unwrap())],
+        };
+        let credit = cec_ledger::staking::CommissionCredit {
+            identity: [4; 32],
+            kind: cec_ledger::staking::CommissionKind::Shares,
+            from_height: 1,
+            through_height: 21,
+            applied_height: 23,
+            after_reward: false,
+            reserve_predecessor: 0,
+            metadata: metadata.clone(),
+        };
+        // DATA for the pure provenance boundary. The actual writer case still
+        // verifies owner proofs, native inclusion and current State::check.
+        let mut parent = Witness::adoption(
+            [2; 32],
+            [3; 32],
+            credit.identity,
+            field(7).field(),
+            metadata.clone(),
+            [5; 32],
+            field(8),
+        )
+        .unwrap()
+        .statement
+        .clone();
+        parent.commission_selection = Some(credit.selection());
+        let mut request = parent.clone();
+        request.action = Action::RequestExit;
+        request.commission_selection = None;
+        request.entitlement = [0; 32];
+        request.inputs = vec![metadata.clone()];
+        request.nullifiers = vec![field(9)];
+        let mut reserved = metadata.clone();
+        reserved.class = Class::Reserved;
+        reserved.reservation = field(9).bytes();
+        reserved.effective_height = 27;
+        request.outputs = vec![(field(10), reserved)];
+        let tx = [60; 32];
+        let statements = vec![(tx, parent.clone())];
+        let committed = |id: &Id, _: &cec_nam::dpos::Statement| (*id == tx).then(|| credit.clone());
+        assert!(retained_commission_full_exit(
+            &request,
+            &statements,
+            &committed
+        ));
+        assert!(!retained_commission_full_exit(
+            &request,
+            &statements,
+            &|_, _| None
+        ));
+        for action in [Action::RequestTarget, Action::RequestMove] {
+            let mut changed = request.clone();
+            changed.action = action;
+            assert!(!retained_commission_full_exit(
+                &changed,
+                &statements,
+                &committed
+            ));
+        }
+        let mut partial = request.clone();
+        partial.outputs[0].1.units = Units::new(2500).unwrap().into();
+        assert!(!retained_commission_full_exit(
+            &partial,
+            &statements,
+            &committed
+        ));
+        let mut split = request.clone();
+        split.outputs.push(split.outputs[0].clone());
+        assert!(!retained_commission_full_exit(
+            &split,
+            &statements,
+            &committed
+        ));
+        let mut foreign = request.clone();
+        foreign.binding[0] ^= 1;
+        assert!(!retained_commission_full_exit(
+            &foreign,
+            &statements,
+            &committed
+        ));
+        foreign = request.clone();
+        foreign.profile[0] ^= 1;
+        assert!(!retained_commission_full_exit(
+            &foreign,
+            &statements,
+            &committed
+        ));
+        foreign = request.clone();
+        foreign.nam_context[0] ^= 1;
+        assert!(!retained_commission_full_exit(
+            &foreign,
+            &statements,
+            &committed
+        ));
+        let mut unknown = parent.clone();
+        unknown.commission_selection = None;
+        assert!(!retained_commission_full_exit(
+            &request,
+            &[(tx, unknown)],
+            &committed
+        ));
+        let mut after = parent.clone();
+        after.action = Action::AdoptCommission;
+        assert!(!retained_commission_full_exit(
+            &request,
+            &[(tx, after)],
+            &committed
+        ));
+        let mut changed = credit.clone();
+        changed.after_reward = true;
+        assert!(!retained_commission_full_exit(
+            &request,
+            &statements,
+            &|_, _| Some(changed.clone())
+        ));
+        changed = credit.clone();
+        changed.kind = cec_ledger::staking::CommissionKind::Reserve;
+        assert!(!retained_commission_full_exit(
+            &request,
+            &statements,
+            &|_, _| Some(changed.clone())
+        ));
+        changed = credit.clone();
+        changed.from_height = 2;
+        assert!(!retained_commission_full_exit(
+            &request,
+            &statements,
+            &|_, _| Some(changed.clone())
+        ));
+        changed = credit.clone();
+        changed.metadata.effective_height = 2;
+        assert!(!retained_commission_full_exit(
+            &request,
+            &statements,
+            &|_, _| Some(changed.clone())
+        ));
+        // Completion never deletes original facts or expands the fresh limit.
+        check_fresh_optional_capacity(false, 3, Some(2)).unwrap();
+        assert!(matches!(
+            check_fresh_optional_capacity(true, 3, Some(2)),
+            Err(StoreError::Busy)
+        ));
     }
 }

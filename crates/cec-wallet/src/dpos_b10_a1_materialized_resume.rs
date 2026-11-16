@@ -243,10 +243,13 @@ pub(super) async fn run() {
     let plans = caller.wallet.store.dpos_plans().unwrap();
     assert_eq!(
         plans.len(),
-        1,
-        "only the already-confirmed Shares adoption may exist"
+        2,
+        "only the confirmed Shares adoption and its original proved Request may exist"
     );
-    let plan = &plans[0];
+    let plan = plans
+        .iter()
+        .find(|plan| plan.public().unwrap().action == cec_nam::dpos::Action::Adopt)
+        .unwrap();
     let status = caller.wallet.store.dpos_status(&plan.id).unwrap();
     assert_eq!(status.confirmed.unwrap().0, 23);
     let adopted = plan.public().unwrap();
@@ -272,6 +275,44 @@ pub(super) async fn run() {
         .identity()
         .unwrap();
     assert_eq!(state.applied().get(&adopted_tx).unwrap().0, 23);
+    let request_plan = plans.iter().find(|p| p.id != plan.id).unwrap();
+    let request = request_plan.public().unwrap();
+    assert_eq!(request.action, cec_nam::dpos::Action::RequestExit);
+    assert!(request.inputs == vec![adopted.outputs[0].1.clone()]);
+    assert_eq!(request.outputs.len(), 1);
+    assert_eq!(request.outputs[0].1.units, request.inputs[0].units);
+    assert!(
+        caller
+            .wallet
+            .store
+            .dpos_status(&request_plan.id)
+            .unwrap()
+            .confirmed
+            .is_none()
+    );
+    let retained_request = caller
+        .wallet
+        .store
+        .dpos_candidate(&request_plan.id)
+        .unwrap()
+        .unwrap();
+    let request_bytes =
+        cec_api::decode(&retained_request.bytes, cec_nam::operation::MAX_CANDIDATE).unwrap();
+    assert!(
+        request_bytes
+            == private_file(
+                &root.join(format!(
+                    "requests/{}.candidate",
+                    hex::encode(request_plan.id)
+                )),
+                cec_nam::operation::MAX_CANDIDATE,
+            )
+    );
+    let request_tx = Candidate::decode(&request_bytes)
+        .unwrap()
+        .identity()
+        .unwrap();
+    assert!(!state.applied().contains_key(&request_tx));
     // Private knowledge follows the actual three-writer certificate. Applying
     // its public block does not grant the fourth writer an authored dependency.
     for (i, writer) in h.inner.writers.iter().enumerate() {
@@ -288,6 +329,18 @@ pub(super) async fn run() {
                 .payment_known,
             i < 3,
             "writer {i} must retain exactly its original adoption duty"
+        );
+        assert!(
+            !writer
+                .financial_candidate_status(request_tx)
+                .unwrap()
+                .payment_known
+        );
+        assert!(
+            !writer
+                .historical_payment_duties(request_tx)
+                .unwrap()
+                .has_duty()
         );
     }
     let mut owner = CurrentWallet {
@@ -318,8 +371,15 @@ pub(super) async fn run() {
         .unwrap()
         .registration
         .pool;
-    run_materialized_commission_tail(&mut h, &mut owner, pool, adopted, lifetime_work_deadline())
-        .await;
+    run_materialized_commission_tail(
+        &mut h,
+        &mut owner,
+        pool,
+        adopted,
+        Some(hex::encode(request_plan.id)),
+        lifetime_work_deadline(),
+    )
+    .await;
     let final_state = h.inner.writers[0].snapshot().unwrap();
     for i in 0..4 {
         h.inner.reopen(i);

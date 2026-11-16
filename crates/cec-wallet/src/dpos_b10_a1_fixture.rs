@@ -75,7 +75,7 @@ async fn run_commission_tail(
         0,
     )
     .await;
-    run_materialized_commission_tail(h, owner, pool, commission, deadline).await;
+    run_materialized_commission_tail(h, owner, pool, commission, None, deadline).await;
 }
 
 async fn run_materialized_commission_tail(
@@ -83,6 +83,7 @@ async fn run_materialized_commission_tail(
     owner: &mut CurrentWallet,
     pool: [u8; 32],
     commission: cec_nam::dpos::Statement,
+    prepared_request: Option<String>,
     deadline: Instant,
 ) {
     use cec_nam::dpos::{Action, Class};
@@ -106,19 +107,25 @@ async fn run_materialized_commission_tail(
     let claim = hex::encode(commission.outputs[0].0.bytes());
     let units = commission.outputs[0].1.units.get();
     assert!(units > 0);
-    let (request, _, _) = execute(
-        owner,
-        h,
-        Command::Request {
-            admission: WalletAdmissionPolicy::NoExpiration,
-            fee: 0,
-            claim,
-            units,
-        },
-        a1::SEGMENT_BLOCKS + 5,
-        0,
-    )
-    .await;
+    let (request, _, _) = if let Some(plan) = prepared_request {
+        // A failed Reserve keeps the original plan, proof and protected inputs.
+        // Only certification is retried; preparation/proving is never repeated.
+        execute_plan(owner, h, &plan, a1::SEGMENT_BLOCKS + 5, 0).await
+    } else {
+        execute(
+            owner,
+            h,
+            Command::Request {
+                admission: WalletAdmissionPolicy::NoExpiration,
+                fee: 0,
+                claim,
+                units,
+            },
+            a1::SEGMENT_BLOCKS + 5,
+            0,
+        )
+        .await
+    };
     let pending = request.outputs.last().unwrap();
     assert_eq!(pending.1.class, Class::Reserved);
     let request_id = pending.1.reservation;
@@ -472,6 +479,17 @@ async fn execute(
     let prepared = command(owner, operation);
     let plan = prepared["plan"].as_str().unwrap().to_owned();
     command(owner, Command::Prove { plan: plan.clone() });
+    execute_plan(owner, h, &plan, inclusion, age_offset).await
+}
+
+async fn execute_plan(
+    owner: &mut CurrentWallet,
+    h: &mut A1History,
+    plan: &str,
+    inclusion: u64,
+    age_offset: u64,
+) -> (cec_nam::dpos::Statement, Value, Vec<u8>) {
+    assert_eq!(h.height() + 1, inclusion);
     let bytes = candidate(owner, &plan);
     assert!(
         bytes.len() <= cec_ledger::descriptor::P8_OWNER_CANDIDATE_BYTES,
@@ -511,7 +529,12 @@ async fn execute(
             lifetime_work_deadline(),
         )
         .unwrap();
-    let confirmed = command(owner, Command::Confirm { plan: plan.clone() });
+    let confirmed = command(
+        owner,
+        Command::Confirm {
+            plan: plan.to_owned(),
+        },
+    );
     assert_eq!(confirmed["height"], inclusion);
     assert_eq!(candidate(owner, &plan), bytes);
     (statement, confirmed, bytes)
