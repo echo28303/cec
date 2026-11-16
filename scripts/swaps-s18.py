@@ -20,7 +20,6 @@ import threading
 import time
 
 C = Path(__file__).resolve().parents[1]
-ROOT = C / '.local/CEC-SWAPS/S18-P2/r2'
 FRESH_AUTHORITY_SHA256 = 'bf2a5b5d18f1090e583d340374e23b1581c69748458a5eaf26c939e8fbb23fab'
 SELECTOR = 'nam_payments_native::swaps_s18::native_swaps_s18_phase'
 DESIGN = '4a673c87f0e84fb5ffa4fa323fb8faefa9110cbf'
@@ -38,6 +37,10 @@ def module(name, path):
     return value
 
 
+roots = module('s18_root_selection', C / 'scripts/swaps_s18_roots.py')
+ROOT = roots.selected_root()
+
+
 native = module('s18_shared_native', C / 'scripts/swaps-s04.py')
 base = native.base
 base.ROOT = ROOT
@@ -51,8 +54,13 @@ need, read, save, exact, sha, private_dir = (
     base.need, base.read, base.save, base.exact, base.sha, base.private_dir)
 
 
+def execution_authority():
+    need(ROOT != roots.R3, 'S18_R3_FRESH_AUTHORITY_PENDING')
+
+
 def fresh_attempt_binding(activate=False):
     """Five exact fresh roots share one new operational window; r1 is retained."""
+    execution_authority()
     directory = ROOT.parent / 'fresh-attempts'
     grant_path = directory / 'authorization-0001.json'
     info = grant_path.lstat()
@@ -171,6 +179,8 @@ def policy(path):
 
 def phase(capture, roles, name, height=1, native_ready=None, wrapper=None,
           inherited_fds=(), **extra):
+    if name not in ('identity', 'validate-profile'):
+        execution_authority()
     deadline = capture.deadline_ns
     need(time.monotonic_ns() < deadline, 'S18_ORIGINAL_PHASE_PARENT_EXPIRED')
     env = {**os.environ, 'RAYON_NUM_THREADS': '2', 'RUST_TEST_THREADS': '1',
@@ -208,6 +218,7 @@ def source_selection(metadata):
     paths = {p for p in changed if p.startswith(('crates/', 'scripts/', 'tools/', 'artifacts/', 'experiments/'))
              and (C / p).is_file()}
     paths.update(('scripts/swaps-s18.py', 'scripts/nam-payments.py', 'scripts/cec-lab',
+        'scripts/swaps_s18_roots.py',
         'scripts/cec-swap-btc-s18-local.py', 'scripts/swaps_s18_accounting.py',
         'experiments/pndr-mailbox/src/store.rs', 'experiments/pndr-mailbox/src/admission.rs',
         'experiments/pndr-mailbox/src/publication.rs',
@@ -261,7 +272,8 @@ def publish_selection(path):
 def prepare(args):
     plan = policy(args.plan)
     need(args.root == ROOT and not os.path.lexists(ROOT), 'S18_ABSENT_EXACT_ROOT')
-    fresh_attempt_binding()
+    if ROOT != roots.R3:
+        fresh_attempt_binding()
     store, runtime_id, worker_id, runtime, workers, roles = publish_selection(args.roles)
     # .local is a shared build cache. The CEC-SWAPS/S18 boundary and the
     # private run own confidentiality; do not change unrelated cache modes.
@@ -280,50 +292,58 @@ def prepare(args):
         escrow_worker=roles['escrow'], history_address=plan['history_address'],
         token_hex='01' * 32, token_b_hex='02' * 32, token_c_hex='03' * 32, token_d_hex='04' * 32))
     capture = base.Capture(ROOT / 'captures')
-    capture.deadline_ns = time.monotonic_ns() + 1800 * 10**9
+    # R3's offline preparation keeps the packet's short-component reserve.
+    # This clock is separate from the still-unstarted live-service window.
+    capture.deadline_ns = time.monotonic_ns() + (840 if ROOT == roots.R3 else 1800) * 10**9
     try:
         phase(capture, roles, 'identity')
-        lab = module('s18_initializer', C / 'scripts/cec-lab')
-        generator = runtime['roles']['generator']['sha256']
-        profile, query, _ = lab.reference_profile_identity(store.object(generator), generator)
-        save(ROOT / 'profile-query.json', query)
-        value = read(C / 'crates/cec-lab/examples/local-plan.json')
-        identities = read(ROOT / 'identities.json')
-        value.update(wallets=list(ACTORS), validator_count=4, nam_owners=read(ROOT / 'owners.json'),
-            nam_admission_key_hex=identities['admission_key_hex'], pndr_local_authorization=True,
-            resource_policy=plan['resource_policy'])
-        value['swaps_s18'] = dict(initial_height=1, protocol_minimum=1000000,
-            local_profile_hex=profile['swaps_s18_local_profile_hex'], **plan['clock'])
-        value['swaps_s18_binding'] = dict(capacity_id_hex=profile['nam_s12_service_capacity_hex'],
-            validator_keys_hex=[value['nam_owners'][f'validator{n}'] for n in range(4)],
-            owners=[dict(owner=n, owner_key_hex=value['nam_owners'][n],
-                owner_root=str(ROOT / 'w' / d / 'account'), endpoint_root=str(ROOT / d))
-                for n, d in zip(ACTORS, DEVICES)],
-            workers={r: {**roles[r], 'abi': abi} for r, abi in base.fee_worker_abis().items()})
-        value['swaps_s18_binding']['owners'].append(dict(owner='validator3',
-            owner_key_hex=value['nam_owners']['validator3'],
-            owner_root=str(ROOT / 'w/validator3/account'), endpoint_root=str(ROOT / 'validator3')))
-        value['swaps_s18_binding']['workers']['escrow'] = {
-            **roles['escrow'], 'abi': 'pndr-s04-escrow-stdio-v1'}
-        value['consensus_limits'].update(max_transaction_bytes=67000, max_frame_bytes=131072,
-            max_checkpoint_bytes=1048576, max_checkpoint_transactions=64)
-        value['local'].update(optional_selection=plan['optional_selection'], checkpoint_interval_ms=12000,
-            initializer_proof_threads=2, node_proof_threads=2, proof_workers=2, verification_workers=1,
-            collector_workers=1, engine_workers=1, aggregate_worker_budget=24, request_timeout_ms=30000)
-        save(ROOT / 'plan.json', value)
-        capture.call('s18-initialize', [os.sys.executable, '-B', C / 'scripts/cec-lab', 'init',
-            '--artifact-build', runtime_id, '--input', ROOT / 'plan.json', '--run', ROOT / 'native',
-            '--engine-guard-candidate', args.engine_guard_candidate],
-            {**os.environ, 'CEC_LAB_REPOSITORY': str(C)}, timeout=1800)
-        phase(capture, roles, 'validate-profile')
-        save(ROOT / 'offline-validation.json', dict(status='PASS', native_services_started=False,
-            clocks_started=False, actual_epoch_blocks=5, block_interval_ms=12000,
-            local_profile_hex=profile['swaps_s18_local_profile_hex']))
+        prepare_native(capture, store, runtime_id, runtime, roles, plan, args.engine_guard_candidate)
     finally:
         save(ROOT / 'prepare-cleanup.json', capture.stop())
 
 
+def prepare_native(capture, store, runtime_id, runtime, roles, plan, engine_guard_candidate):
+    """Finish offline genesis from the already retained identity; caller owns cleanup."""
+    lab = module('s18_initializer', C / 'scripts/cec-lab')
+    generator = runtime['roles']['generator']['sha256']
+    profile, query, _ = lab.reference_profile_identity(store.object(generator), generator)
+    save(ROOT / 'profile-query.json', query)
+    value = read(C / 'crates/cec-lab/examples/local-plan.json')
+    identities = read(ROOT / 'identities.json')
+    value.update(wallets=list(ACTORS), validator_count=4, nam_owners=read(ROOT / 'owners.json'),
+        nam_admission_key_hex=identities['admission_key_hex'], pndr_local_authorization=True,
+        resource_policy=plan['resource_policy'])
+    value['swaps_s18'] = dict(initial_height=1, protocol_minimum=1000000,
+        local_profile_hex=profile['swaps_s18_local_profile_hex'], **plan['clock'])
+    value['swaps_s18_binding'] = dict(capacity_id_hex=profile['nam_s12_service_capacity_hex'],
+        validator_keys_hex=[value['nam_owners'][f'validator{n}'] for n in range(4)],
+        owners=[dict(owner=n, owner_key_hex=value['nam_owners'][n],
+            owner_root=str(ROOT / 'w' / d / 'account'), endpoint_root=str(ROOT / d))
+            for n, d in zip(ACTORS, DEVICES)],
+        workers={r: {**roles[r], 'abi': abi} for r, abi in base.fee_worker_abis().items()})
+    value['swaps_s18_binding']['owners'].append(dict(owner='validator3',
+        owner_key_hex=value['nam_owners']['validator3'],
+        owner_root=str(ROOT / 'w/validator3/account'), endpoint_root=str(ROOT / 'validator3')))
+    value['swaps_s18_binding']['workers']['escrow'] = {
+        **roles['escrow'], 'abi': 'pndr-s04-escrow-stdio-v1'}
+    value['consensus_limits'].update(max_transaction_bytes=67000, max_frame_bytes=131072,
+        max_checkpoint_bytes=1048576, max_checkpoint_transactions=64)
+    value['local'].update(optional_selection=plan['optional_selection'], checkpoint_interval_ms=12000,
+        initializer_proof_threads=2, node_proof_threads=2, proof_workers=2, verification_workers=1,
+        collector_workers=1, engine_workers=1, aggregate_worker_budget=24, request_timeout_ms=30000)
+    save(ROOT / 'plan.json', value)
+    capture.call('s18-initialize', [os.sys.executable, '-B', C / 'scripts/cec-lab', 'init',
+        '--artifact-build', runtime_id, '--input', ROOT / 'plan.json', '--run', ROOT / 'native',
+        '--engine-guard-candidate', engine_guard_candidate],
+        {**os.environ, 'CEC_LAB_REPOSITORY': str(C)}, timeout=1800)
+    phase(capture, roles, 'validate-profile')
+    save(ROOT / 'offline-validation.json', dict(status='PASS', native_services_started=False,
+        clocks_started=False, actual_epoch_blocks=5, block_interval_ms=12000,
+        local_profile_hex=profile['swaps_s18_local_profile_hex']))
+
+
 CONTROLLER_ROLES = {'entry': 'scripts/swaps-s18.py', 'base': 'scripts/nam-payments.py',
+    'roots': 'scripts/swaps_s18_roots.py',
     'final': 'scripts/swaps_s18_final.py', 'renewal': 'scripts/swaps_s18_continuation.py',
     'namespace': 'scripts/swaps_s18_namespace.py', 'isolation': 'scripts/swaps_s18_isolation.py',
     'cap_drop': 'scripts/swaps_s18_cap_drop.py', 'core': 'scripts/cec-swap-btc-s18-local.py',
@@ -592,13 +612,16 @@ def continuation_artifact(selected):
     artifacts = module('s18_controller_artifacts', C / 'scripts/cec_artifacts.py')
     store = artifacts.Store(create=False)
     _, build = base.validated_build_selection(store, selected['controller_build'])
+    controller_roles = dict(CONTROLLER_ROLES)
+    if ROOT == roots.R2 and 'scripts/swaps_s18_roots.py' not in selected['corrected_source']['source_files']:
+        controller_roles.pop('roots')
     need(build['provenance']['parent_sha256'] == selected['parent_sha256']
          and build['provenance']['corrected_source'] == selected['corrected_source']
-         and set(build['roles']) == (set(CONTROLLER_ROLES) |
+         and set(build['roles']) == (set(controller_roles) |
              ({'wallet_test'} if selected.get('host_build') else set()) |
              ({'provider_daemon'} if selected.get('provider_build') else set()) |
              ({'current_discovery'} if selected.get('discovery_build') else set())), 'S18_IMMUTABLE_CONTROLLER_BUILD')
-    for role, name in CONTROLLER_ROLES.items():
+    for role, name in controller_roles.items():
         need(build['roles'][role]['sha256'] == selected['corrected_source']['source_files'][name]['sha256'],
              'S18_IMMUTABLE_CONTROLLER_ROLE')
     if selected.get('host_build'):
@@ -663,6 +686,7 @@ def selected_source_binding(selected, parent):
 
 
 def continuation_binding(path, digest, admission=True):
+    execution_authority()
     need(path.is_absolute() and path.resolve(strict=True) == path
          and path.parent in (ROOT / 'continuations', ROOT / 'primary-continuations') and sha(path) == digest,
          'S18_EXACT_CONTINUATION_SELECTION')
@@ -711,6 +735,7 @@ def continuation_binding(path, digest, admission=True):
 
 
 def funded_binding(path, selected, admission=True):
+    execution_authority()
     recovering = selected['schema'] == 'cec-swaps-s18-recovery-continuation-v1'
     context = (renewal.recovery_context if recovering else renewal.primary_context)(ROOT, admission=admission)
     grant = context['recovery_authorization'] if recovering else context['authorization']
@@ -803,6 +828,7 @@ def funded_binding(path, selected, admission=True):
 
 
 def select_funded_continuation(args):
+    execution_authority()
     need(args.root == ROOT, 'S18_SAME_FUNDED_ROOT')
     recovering = args.action == 'select-recovery-continuation'
     reset = bool(getattr(args, 'reset_deadline', False))
@@ -911,6 +937,7 @@ def select_funded_continuation(args):
 
 
 def select_continuation(args):
+    execution_authority()
     need(args.root == ROOT and (ROOT / 'controller-parent.json').is_file(), 'S18_RETAINED_ORIGINAL_ROOT')
     folder = ROOT / 'continuations'
     private_dir(folder)
@@ -991,6 +1018,7 @@ class Journey(native.Journey):
     financial_ready = readiness.Journey.financial_ready
 
     def __init__(self, continuation=None, continuation_sha256=None):
+        execution_authority()
         self.continuation_path = continuation
         self.continuation_sha256 = continuation_sha256
         self.continuation_selection = (continuation_binding(continuation, continuation_sha256)
@@ -1056,6 +1084,7 @@ class Journey(native.Journey):
         return self.plan['maximum_height'], self.plan['final_cut_ceiling']
 
     def enroll_parent(self):
+        execution_authority()
         if self.continuation_selection is not None:
             selected = continuation_binding(self.continuation_path, self.continuation_sha256)
             parent = read(ROOT / 'controller-parent.json')
@@ -1129,7 +1158,9 @@ class Journey(native.Journey):
             manifest_sha256=sha(ROOT / 'native/manifest.json'),
             native_genesis_sha256=sha(ROOT / 'native/engine-genesis.json'),
             permit_sha256=sha(ROOT / 'native/pndr-local-authorization.json'),
-            source=self.provenance)))
+            source=self.provenance,
+            **(dict(root=str(ROOT), fresh_instance_authorization_sha256=fresh['authorization_sha256'])
+               if ROOT == roots.R3 else {}))))
 
     def timed(self, name, action):
         started = time.monotonic_ns()
@@ -2060,6 +2091,7 @@ class Journey(native.Journey):
             checked_height=height, verifier_result=verified, historical_selected_output=True))
 
     def execute(self):
+        execution_authority()
         if self.continuation_selection is not None \
                 and self.continuation_selection['schema'] in PRIMARY_SCHEMAS:
             return self.execute_funded_primary()
@@ -2170,6 +2202,7 @@ class Journey(native.Journey):
 
     def execute_funded_primary(self):
         """Resume only the captured originals; neither Fund path is reachable."""
+        execution_authority()
         global EXECUTION_NAMESPACE
         recovering = self.continuation_selection['schema'] == 'cec-swaps-s18-recovery-continuation-v1'
         self.enroll_parent()
@@ -2419,9 +2452,15 @@ class Journey(native.Journey):
 
 
 def main():
+    global ROOT
+    ROOT = roots.selected_root()
+    base.ROOT, renewal.ROOT = ROOT, ROOT
+    os.environ['CEC_SWAPS_S18_ROOT'] = str(ROOT)
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--root', type=Path, default=ROOT)
     commands = parser.add_subparsers(dest='action', required=True)
-    commands.add_parser('default-plan')
+    command = commands.add_parser('default-plan')
+    command.add_argument('--root', type=Path, default=ROOT)
     command = commands.add_parser('prepare')
     command.add_argument('--root', type=Path, default=ROOT)
     command.add_argument('--plan', type=Path, required=True)
@@ -2457,6 +2496,7 @@ def main():
     elif args.action in ('select-funded-continuation', 'select-recovery-continuation'):
         select_funded_continuation(args)
     else:
+        execution_authority()
         need(args.root == ROOT and not ROOT.is_symlink(), 'S18_EXACT_RUN_ROOT')
         continuing = args.action == 'continue'
         need((ROOT / 'offline-validation.json').is_file()

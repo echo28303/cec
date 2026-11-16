@@ -655,6 +655,23 @@ mod p3 {
     fn swaps_s18(root: &Path) -> bool {
         cec_core::pndr_swaps_s18_binding::is_fixture_root(root)
     }
+    fn s18_genesis_binding(
+        root: &Path,
+        raw: &Value,
+    ) -> Check<cec_core::pndr_swaps_s18_binding::Binding> {
+        let binding = ck(
+            cec_core::pndr_swaps_s18_binding::verify(raw),
+            "S18_GENESIS_BINDING",
+        )?;
+        need(
+            swaps_s18(root)
+                && binding.owners.first().is_some_and(|owner| {
+                    owner.owner_root.as_os_str() == root.join("w/p/account").as_os_str()
+                }),
+            "S18_GENESIS_BINDING_ROOT",
+        )?;
+        Ok(binding)
+    }
     fn independent_validators(root: &Path) -> bool {
         swaps_s09(root) || swaps_s18(root)
     }
@@ -1853,10 +1870,7 @@ mod p3 {
                 "S09_EXACT_VALIDATOR_BINDING",
             )?;
             if swaps_s18(root) {
-                let binding = ck(
-                    cec_core::pndr_swaps_s18_binding::verify(&plan["swaps_s18_binding"]),
-                    "S18_GENESIS_BINDING",
-                )?;
+                let binding = s18_genesis_binding(root, &plan["swaps_s18_binding"])?;
                 need(
                     binding
                         .owners
@@ -2507,12 +2521,22 @@ mod p3 {
 
         #[test]
         fn swaps_s18_fresh_stock_keeps_partitions_and_independent_reweight_custody() {
+            for selected_root in cec_core::pndr_swaps_s18_binding::ROOTS {
+                check_swaps_s18_fresh_stock_keeps_partitions_and_independent_reweight_custody(
+                    selected_root,
+                );
+            }
+        }
+
+        fn check_swaps_s18_fresh_stock_keeps_partitions_and_independent_reweight_custody(
+            selected_root: &str,
+        ) {
             let owner = |n| {
                 let mut bytes = [0; 32];
                 bytes[0] = n;
                 FieldBytes::new(bytes).unwrap()
             };
-            let root = Path::new(cec_core::pndr_swaps_s18_binding::RUN_ROOT);
+            let root = Path::new(selected_root);
             assert!(swaps_s18(root));
             assert!(!swaps_s18(&root.parent().unwrap().join("r1")));
             assert!(!swaps_s09(root));
@@ -2604,6 +2628,38 @@ mod p3 {
             assert!(genesis_plan(&current, [1; 32]).is_err());
             assert_eq!(RATES[3], 1_000_000);
             assert!(BONDS[3] - S18_DPOS_EXIT_ATOMS >= prepared().protocol_minimum);
+        }
+
+        #[test]
+        fn swaps_s18_genesis_binds_the_fully_verified_original_root() {
+            use cec_core::pndr_swaps_s18_binding as selected;
+            for route in selected::ROUTES {
+                let root = Path::new(route.root);
+                let raw = json!({
+                    "capacity_id_hex":hex::encode(cec_core::pndr_publication::Capacity::DposI5LocalV1.identity()),
+                    "validator_keys_hex":([4u8,5,6,7]).map(|n|hex::encode([n;32])),
+                    "owners": ([("alice","p",1u8),("bob","q",2),("carol","r",3),("validator3","validator3",7)])
+                        .into_iter().map(|(owner,role,n)|json!({"owner":owner,"owner_key_hex":hex::encode([n;32]),
+                            "owner_root":root.join("w").join(role).join("account"),"endpoint_root":root.join(role)})).collect::<Vec<_>>(),
+                    "workers":selected::ROLES.into_iter().enumerate().map(|(n,role)|(role.to_owned(),json!({
+                        "path":format!("/immutable/{role}"),"sha256_hex":hex::encode([n as u8+10;32]),"abi":selected::abi(role)})))
+                        .collect::<serde_json::Map<_,_>>()});
+                assert!(s18_genesis_binding(root, &raw).is_ok());
+                for other in selected::ROUTES.into_iter().filter(|other| *other != route) {
+                    assert!(s18_genesis_binding(Path::new(other.root), &raw).is_err());
+                    let mut crossed = raw.clone();
+                    crossed["owners"][1]["endpoint_root"] = json!(Path::new(other.root).join("q"));
+                    assert!(s18_genesis_binding(root, &crossed).is_err());
+                }
+                for bad_root in [
+                    format!("{}/.", route.root),
+                    format!("{}/", route.root),
+                    format!("{}-other", route.root),
+                    route.root.replace("/r2", "/r1").replace("/r3", "/r1"),
+                ] {
+                    assert!(s18_genesis_binding(Path::new(&bad_root), &raw).is_err());
+                }
+            }
         }
 
         #[test]

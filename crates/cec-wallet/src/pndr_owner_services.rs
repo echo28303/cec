@@ -744,7 +744,7 @@ fn is_recovered_master(restored: &Path) -> bool {
     }
     (restored.as_os_str()
         == Path::new(cec_core::pndr_dpos_b04_binding::RESTORED_OWNER_ROOT).as_os_str())
-        || restored == Path::new(cec_core::pndr_swaps_s18_binding::RESTORED_OWNER_ROOT)
+        || cec_core::pndr_swaps_s18_binding::for_restored(restored).is_some()
         || restored == Path::new(cec_core::pndr_dpos_b06_binding::RESTORED_OWNER_ROOT)
         || restored == Path::new(cec_core::pndr_wallet_s09_binding::RESTORED_OWNER_ROOT)
         || restored == Path::new(cec_core::pndr_wallet_s10_binding::RESTORED_OWNER_ROOT)
@@ -6689,7 +6689,13 @@ impl PndrOwnerServices {
         {
             return Err(WalletError::RecoveryGuarded);
         }
-        let root = Path::new(cec_core::pndr_swaps_s18_binding::RUN_ROOT);
+        let route = self
+            .config
+            .endpoint_root
+            .parent()
+            .and_then(cec_core::pndr_swaps_s18_binding::for_root)
+            .ok_or(WalletError::Network)?;
+        let root = Path::new(route.root);
         let path = PathBuf::from(path.ok_or(WalletError::Artifact)?);
         let digest = digest.ok_or(WalletError::Artifact)?;
         execution_digest(&serde_json::json!(digest))?;
@@ -9356,6 +9362,7 @@ pub(crate) fn recovery_same_pair_restore_layout(
     }
     for profile in [
         crate::pndr_owner_restore::RecoveryProfile::SwapsS18,
+        crate::pndr_owner_restore::RecoveryProfile::SwapsS18R3,
         crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S09Primary,
         crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S09Replacement,
         crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S09Final,
@@ -10565,6 +10572,72 @@ mod selected_service_custody_tests {
                 )
                 .is_none()
             );
+        }
+    }
+
+    #[test]
+    fn s18_recovery_routes_keep_both_exact_roots_and_refuse_crossed_inputs() {
+        for route in cec_core::pndr_swaps_s18_binding::ROUTES {
+            let root = Path::new(route.root);
+            let restored = Path::new(route.restored);
+            let original = restored.join("owner/original");
+            let endpoint = root.join("q");
+            let writer = restored.join("writer-context");
+            assert!(is_recovered_master(restored));
+            assert_eq!(restored_service_inputs(restored), restored.join("owner"));
+            assert_eq!(
+                original_discovery_endpoint(restored).unwrap(),
+                Some(endpoint.clone())
+            );
+            for owner in [restored.to_path_buf(), restored.join("owner")] {
+                assert_eq!(
+                    recovery_same_pair_restore_layout(&original, &endpoint, &writer, &owner),
+                    Some(restored.to_path_buf())
+                );
+                for other in cec_core::pndr_swaps_s18_binding::ROUTES
+                    .into_iter()
+                    .filter(|other| *other != route)
+                {
+                    assert!(
+                        recovery_same_pair_restore_layout(
+                            &original,
+                            &Path::new(other.root).join("q"),
+                            &writer,
+                            &owner
+                        )
+                        .is_none()
+                    );
+                    assert!(
+                        recovery_same_pair_restore_layout(
+                            &original,
+                            &endpoint,
+                            &Path::new(other.restored).join("writer-context"),
+                            &owner
+                        )
+                        .is_none()
+                    );
+                    assert!(
+                        recovery_same_pair_restore_layout(
+                            &Path::new(other.restored).join("owner/original"),
+                            &endpoint,
+                            &writer,
+                            &owner
+                        )
+                        .is_none()
+                    );
+                }
+            }
+            for denied in [
+                root.with_file_name("r4").join("restored/bob"),
+                restored.join("child"),
+                root.join("restored/./bob"),
+            ] {
+                assert!(!is_recovered_master(&denied));
+                assert!(
+                    recovery_same_pair_restore_layout(&original, &endpoint, &writer, &denied)
+                        .is_none()
+                );
+            }
         }
     }
 

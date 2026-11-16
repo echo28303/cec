@@ -3085,6 +3085,9 @@ mod tests {
                 .as_object_mut()
                 .unwrap()
                 .remove("restored_owner_root");
+            binding["owners"].as_array_mut().unwrap().push(json!({"owner":"validator3",
+                "owner_key_hex":value["nam_owners"]["validator3"],"owner_root":root.join("w/validator3/account"),
+                "endpoint_root":root.join("validator3")}));
             binding["validator_keys_hex"] = json!(
                 ["validator0", "validator1", "validator2", "validator3"]
                     .map(|name| value["nam_owners"][name].clone())
@@ -3099,6 +3102,15 @@ mod tests {
                 let mut bad = plan.clone();
                 bad.local.checkpoint_interval_ms = interval;
                 assert!(bad.validate().is_err());
+            }
+            for other in cec_core::pndr_swaps_s18_binding::ROOTS
+                .into_iter()
+                .filter(|other| *other != selected)
+            {
+                let mut crossed = plan.clone();
+                crossed.swaps_s18_binding.as_mut().unwrap()["owners"][1]["owner_root"] =
+                    json!(Path::new(other).join("w/q/account"));
+                assert!(crossed.validate().is_err());
             }
             let mut bad = plan.clone();
             bad.swaps_s18.as_mut().unwrap().evidence_seconds += 1;

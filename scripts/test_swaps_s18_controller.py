@@ -2,6 +2,7 @@
 import importlib.util
 import hashlib
 import json
+import os
 from pathlib import Path
 import stat
 import tempfile
@@ -623,6 +624,95 @@ class RetainedProviderArtifact(unittest.TestCase):
                 next(iter(files.values()))['sha256'] = '00' * 32
                 with self.assertRaisesRegex(RuntimeError, 'PROVIDER_ACTUAL_COMPILATION_SOURCE'):
                     controller.provider_artifact(store, 'build')
+
+
+class R3OfflineSelection(unittest.TestCase):
+    def load(self):
+        spec=importlib.util.spec_from_file_location('s18_r3_offline_controller',Path(__file__).with_name('swaps-s18.py'))
+        value=importlib.util.module_from_spec(spec);spec.loader.exec_module(value);return value
+
+    def test_selected_r3_data_and_roots_role_preserve_financial_defaults(self):
+        with patch.dict(os.environ,{'CEC_SWAPS_S18_ROOT':str(controller.roots.R3)}), patch('subprocess.Popen') as spawn:
+            value=self.load()
+        self.assertEqual(value.ROOT,controller.roots.R3)
+        self.assertEqual(value.base.ROOT,value.ROOT)
+        self.assertEqual(value.renewal.ROOT,value.ROOT)
+        self.assertEqual(value.CONTROLLER_ROLES['roots'],'scripts/swaps_s18_roots.py')
+        self.assertEqual((value.default_plan()['checkpoint_interval_ms'],value.default_plan()['epoch_blocks'],
+            value.default_plan()['principal_atoms'],value.default_plan()['external_atoms']),(12000,5,40,'1000000'))
+        spawn.assert_not_called()
+
+    def test_default_plan_accepts_root_before_action_without_effects(self):
+        with patch.dict(os.environ,{'CEC_SWAPS_S18_ROOT':str(controller.roots.R3)}), \
+                patch('sys.argv',['swaps-s18.py','--root',str(controller.roots.R3),'default-plan']), \
+                patch('subprocess.Popen') as spawn, patch('builtins.print') as output:
+            value=self.load();value.main()
+            self.assertEqual(value.ROOT,controller.roots.R3)
+            self.assertEqual(json.loads(output.call_args.args[0])['principal_atoms'],40)
+        spawn.assert_not_called()
+
+    def test_r3_run_and_direct_execution_refuse_before_spawn_or_attempt_consumption(self):
+        with patch.dict(os.environ,{'CEC_SWAPS_S18_ROOT':str(controller.roots.R3)}), patch('subprocess.Popen') as spawn, \
+                patch('os.execve') as replace:
+            value=self.load()
+            with patch('sys.argv',['swaps-s18.py','run','--root',str(value.ROOT)]), \
+                    patch.object(value,'fresh_attempt_binding') as consume, patch.object(value,'Journey') as journey:
+                with self.assertRaisesRegex(RuntimeError,'R3_FRESH_AUTHORITY_PENDING'):value.main()
+                consume.assert_not_called();journey.assert_not_called()
+            capture=MagicMock()
+            with self.assertRaisesRegex(RuntimeError,'R3_FRESH_AUTHORITY_PENDING'):
+                value.phase(capture,{},'create')
+            capture.call.assert_not_called()
+            with self.assertRaisesRegex(RuntimeError,'R3_FRESH_AUTHORITY_PENDING'):
+                value.select_funded_continuation(SimpleNamespace(root=value.ROOT))
+            with self.assertRaisesRegex(RuntimeError,'R3_FRESH_AUTHORITY_PENDING'):
+                value.Journey()
+        spawn.assert_not_called();replace.assert_not_called()
+
+    def test_r3_prepare_reaches_offline_selection_without_r2_grants_and_keeps_absent_root_guard(self):
+        with patch.dict(os.environ,{'CEC_SWAPS_S18_ROOT':str(controller.roots.R3)}):value=self.load()
+        args=SimpleNamespace(root=value.ROOT,plan=Path('/inert-plan'),roles=Path('/inert-roles'))
+        with patch.object(value,'policy',return_value=value.default_plan()), \
+                patch.object(value,'fresh_attempt_binding') as old_grant, \
+                patch.object(value,'publish_selection',side_effect=RuntimeError('OFFLINE_SELECTION_REACHED')) as publish, \
+                patch.object(value.os.path,'lexists',return_value=False):
+            with self.assertRaisesRegex(RuntimeError,'OFFLINE_SELECTION_REACHED'):value.prepare(args)
+            old_grant.assert_not_called();publish.assert_called_once()
+        with patch.object(value,'policy',return_value=value.default_plan()), \
+                patch.object(value.os.path,'lexists',return_value=True), patch.object(value,'publish_selection') as publish:
+            with self.assertRaisesRegex(RuntimeError,'ABSENT_EXACT_ROOT'):value.prepare(args)
+            publish.assert_not_called()
+
+    def test_r3_core_cannot_launch_even_with_a_constructed_instance(self):
+        with patch.dict(os.environ,{'CEC_SWAPS_S18_ROOT':str(controller.roots.R3)}), patch('subprocess.Popen') as spawn:
+            spec=importlib.util.spec_from_file_location('s18_r3_offline_core',Path(__file__).with_name('cec-swap-btc-s18-local.py'))
+            core=importlib.util.module_from_spec(spec);spec.loader.exec_module(core)
+            self.assertEqual(core.ROOT,controller.roots.R3)
+            with self.assertRaisesRegex(RuntimeError,'R3_FRESH_AUTHORITY_PENDING'):core.LocalCore()
+            with self.assertRaisesRegex(RuntimeError,'R3_FRESH_AUTHORITY_PENDING'):core.LocalCore(root=controller.roots.R2)
+            instance=core.LocalCore.__new__(core.LocalCore);instance.root=core.ROOT
+            with self.assertRaisesRegex(RuntimeError,'R3_FRESH_AUTHORITY_PENDING'):instance.launch_daemon(['/inert-daemon'])
+        spawn.assert_not_called()
+
+    def test_exact_r3_capture_runs_only_inert_python_and_preserves_parent_bounds(self):
+        with tempfile.TemporaryDirectory(prefix='cec-s18-r3-capture-') as name, \
+                patch.object(controller.base,'ROOT',controller.roots.R3):
+            capture=controller.base.Capture(Path(name)/'captures')
+            env={'CEC_SWAPS_S18_ROOT':str(controller.roots.R3)}
+            try:
+                folder=capture.call('inert-r3',[os.sys.executable,'-B','-c',
+                    'import os,time; print("R3_INERT_READY_FD="+str("CEC_NAM_NATIVE_READY_FD" in os.environ),flush=True); time.sleep(.05)'],
+                    env,timeout=5)
+                self.assertEqual((folder/'stdout').read_text().strip(),'R3_INERT_READY_FD=False')
+                self.assertEqual(controller.read(folder/'wait.json')['actual_exit'],0)
+                with patch.object(capture,'spawn') as spawn:
+                    with self.assertRaisesRegex(RuntimeError,'EXPLICIT_ORIGINAL_NATIVE_READY_PARENT_REQUIRED'):
+                        capture.call('over-bound',['/inert-unused'],env,timeout=28801,native_ready=lambda _:None,
+                            native_ready_deadline_ns=time.monotonic_ns()+28801*10**9)
+                    spawn.assert_not_called()
+            finally:
+                stopped=capture.stop()
+            self.assertTrue(all(row['actual_exit']==0 and row['actual_signal'] is None for row in stopped))
 
 
 if __name__ == '__main__':

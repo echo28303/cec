@@ -12,6 +12,7 @@ import time
 import threading
 import unittest
 from unittest.mock import patch
+from types import SimpleNamespace
 
 spec = importlib.util.spec_from_file_location('s18_isolation', Path(__file__).with_name('swaps_s18_isolation.py'))
 isolation = importlib.util.module_from_spec(spec)
@@ -40,7 +41,7 @@ class RecoveryViewChecks(unittest.TestCase):
             root = Path(temporary)
             selection = self.continuation_fixture(root)
             original = (root / 'recovery-view/prepared.json').read_bytes()
-            with patch.object(isolation, 'ROOT', root):
+            with patch.object(isolation, 'ROOT', root), patch.object(isolation, 'R2', root):
                 self.assertEqual(isolation.selected_view_directory(root), root / 'recovery-view')
                 selected = isolation.selected_view_directory(root, selection)
                 self.assertEqual(selected, root / 'recovery-view-primary-05')
@@ -58,7 +59,7 @@ class RecoveryViewChecks(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='s18-view-refusals-') as temporary:
             root = Path(temporary)
             selection = self.continuation_fixture(root)
-            with patch.object(isolation, 'ROOT', root):
+            with patch.object(isolation, 'ROOT', root), patch.object(isolation, 'R2', root):
                 for field, value in (('sequence', 4), ('sequence', True),
                         ('stage', 'funded-resume'), ('schema', 'other'), ('root', str(root / 'other')),
                         ('original_owner_offline_sha256', '0' * 64),
@@ -73,7 +74,7 @@ class RecoveryViewChecks(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='s18-view-slots-') as temporary:
             root = Path(temporary)
             selection = self.continuation_fixture(root)
-            with patch.object(isolation, 'ROOT', root):
+            with patch.object(isolation, 'ROOT', root), patch.object(isolation, 'R2', root):
                 for sequence in range(5, 21):
                     self.assertEqual(isolation.selected_view_directory(root,
                         {**selection, 'sequence': sequence}), root / f'recovery-view-primary-{sequence:02}')
@@ -90,7 +91,7 @@ class RecoveryViewChecks(unittest.TestCase):
                 path = root / f'recovery-view-primary-{sequence:02}'
                 isolation.directory(path)
                 (path / 'retained').write_bytes(bytes([sequence]))
-            with patch.object(isolation, 'ROOT', root), \
+            with patch.object(isolation, 'ROOT', root), patch.object(isolation, 'R2', root), \
                     patch.object(isolation, 'namespace_context', return_value=({}, False)), \
                     self.assertRaisesRegex(RuntimeError, 'S18_VIEW_NEVER_REPLACE_RETAINED_VIEW'):
                 isolation.RecoveryView(root, continuation_selection=selection)
@@ -181,7 +182,8 @@ class RecoveryViewChecks(unittest.TestCase):
             grant.write_bytes(raw)
             view = isolation.RecoveryView.__new__(isolation.RecoveryView)
             view.root, view.bindings = root, []
-            with patch.object(isolation, 'PRIMARY_ADDITIONAL_AUTHORIZATION_SHA256', hashlib.sha256(raw).hexdigest()):
+            with patch.object(isolation, 'R2', root), \
+                    patch.object(isolation, 'PRIMARY_ADDITIONAL_AUTHORIZATION_SHA256', hashlib.sha256(raw).hexdigest()):
                 view.add(str(grant), 'file')
                 self.assertEqual(view.bindings, [(str(grant), 'file', False)])
                 for path, kind, writable in ((str(grant), 'file', True),
@@ -189,8 +191,57 @@ class RecoveryViewChecks(unittest.TestCase):
                         (str(grant.with_name('other.json')), 'file', False)):
                     with self.assertRaises(RuntimeError):
                         view.add(path, kind, writable)
-            with self.assertRaisesRegex(RuntimeError, 'S18_VIEW_EXTERNAL_PRIMARY_GRANT_PIN'):
+            with patch.object(isolation, 'R2', root), \
+                    self.assertRaisesRegex(RuntimeError, 'S18_VIEW_EXTERNAL_PRIMARY_GRANT_PIN'):
                 view.add(str(grant), 'file')
+
+    def test_r3_fresh_view_selection_refuses_r2_continuation_authority(self):
+        selected = importlib.util.spec_from_file_location('s18_isolation_r3', isolation.__file__)
+        view = importlib.util.module_from_spec(selected)
+        with patch.dict(os.environ, {'CEC_SWAPS_S18_ROOT': str(isolation.R3)}):
+            selected.loader.exec_module(view)
+        self.assertEqual(view.ROOT, isolation.R3)
+        self.assertEqual(view.selected_view_directory(view.ROOT), view.ROOT / 'recovery-view')
+        sentinel = object()
+        with patch.object(view, 'RecoveryView', return_value=sentinel) as constructor:
+            self.assertIs(view.prepare(view.R3), sentinel)
+            constructor.assert_called_once_with(view.R3, None, None)
+            with self.assertRaisesRegex(RuntimeError, 'S18_VIEW_EXACT_ROOT'):
+                view.prepare(view.R2)
+        recovery = dict(schema='cec-swaps-s18-recovery-continuation-v1', sequence=5,
+            stage='captured-inactive-recovery', root=str(view.R3))
+        with self.assertRaisesRegex(RuntimeError, 'S18_VIEW_EXACT_RECOVERY_CONTINUATION'):
+            view.selected_view_directory(view.R3, recovery)
+        external = view.RecoveryView.__new__(view.RecoveryView)
+        external.root, external.bindings = view.R3, []
+        with self.assertRaisesRegex(RuntimeError, 'S18_VIEW_EXACT_EXTERNAL_PRIMARY_GRANT'):
+            external.add(str(view.R3.parent / 'fresh-attempts/primary-0005.json'), 'file')
+        primary = dict(recovery, sequence=11, operational_window=str(view.R3 / 'primary-continuations/window-0002.json'))
+        with patch.object(view, '_primary_window_reader', side_effect=AssertionError('R2 authority read')):
+            with self.assertRaisesRegex(RuntimeError, 'S18_VIEW_EXACT_PRIMARY_WINDOW_SELECTION'):
+                view.primary_window_metadata(view.R3, primary)
+
+    def test_r3_final_inputs_refuse_cross_root_receipts_snapshots_and_replay(self):
+        selected = importlib.util.spec_from_file_location('s18_final_r3',
+            Path(isolation.__file__).with_name('swaps_s18_final.py'))
+        final = importlib.util.module_from_spec(selected)
+        with patch.dict(os.environ, {'CEC_SWAPS_S18_ROOT': str(isolation.R3)}), \
+                patch.object(sys, 'path', [str(Path(isolation.__file__).parent), *sys.path]):
+            selected.loader.exec_module(final)
+        self.assertEqual(final.ROOT, isolation.R3)
+        with patch.object(Path, 'read_bytes', side_effect=AssertionError('cross-root read')):
+            for path in (final.R2 / 'receipt-verification.json', final.R2 / 'history/commit-1.json',
+                    final.R2 / 's18-initial-reopened-owner-0-snapshot.json',
+                    final.R2.parent / 'fresh-attempts/primary-0005.json'):
+                with self.subTest(path=path), self.assertRaisesRegex(RuntimeError, 'S18_FINAL_EXACT_INPUT_PATH'):
+                    final.Inputs().read(path)
+            with self.assertRaisesRegex(RuntimeError, 'S18_FINAL_EXACT_INPUT_PATH'):
+                final._snapshot(final.Inputs(), [final.R2 / 'snapshot.json'] * 3, 'initial')
+            journey = SimpleNamespace(native_directory=final.R2 / 'native', residents={})
+            with self.assertRaisesRegex(RuntimeError, 'S18_FINAL_STOPPED_EXACT_JOURNEY'):
+                final.verify(journey)
+        with self.assertRaisesRegex(RuntimeError, 'S18_FINAL_R2_CONTINUATION_SCOPE'):
+            final._uses_renewal_window(dict(schema='cec-swaps-s18-controller-continuation-v1', sequence=11))
 
     def test_shared_s18_clock_uses_in_place_updates(self):
         selected = importlib.util.spec_from_file_location('s18_shared_clock', Path(__file__).with_name('nam-payments.py'))

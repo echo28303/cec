@@ -1754,5 +1754,18 @@ class TerminalStartup19(unittest.TestCase):
         self.assertFalse((self.directory/'use-0020.json').exists())
 
 
+class R3GrantSeparation(unittest.TestCase):
+    def test_r3_selection_cannot_read_or_reinterpret_r2_continuation_grants(self):
+        with patch.dict(os.environ,{'CEC_SWAPS_S18_ROOT':str(renewal.roots.R3)}):
+            spec=importlib.util.spec_from_file_location('s18_r3_continuation',Path(__file__).with_name('swaps_s18_continuation.py'))
+            selected=importlib.util.module_from_spec(spec);spec.loader.exec_module(selected)
+        self.assertEqual(selected.ROOT,renewal.roots.R3)
+        with patch.object(selected,'_read') as read:
+            with self.assertRaisesRegex(RuntimeError,'R2_CONTINUATION_ONLY'):selected.primary_context(selected.ROOT)
+            with self.assertRaisesRegex(RuntimeError,'R2_CONTINUATION_ONLY'):selected.recovery_selection_context(selected.ROOT)
+            with self.assertRaisesRegex(RuntimeError,'R2_CONTINUATION_ONLY'):selected.primary_operational_window(selected.ROOT)
+            read.assert_not_called()
+
+
 if __name__ == '__main__':
     unittest.main()

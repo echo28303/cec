@@ -5780,6 +5780,9 @@ impl Run {
             native,
             engine,
         };
+        if run.swaps_s18_journey() {
+            run.s18_route()?;
+        }
         if run.swaps_s08_journey()
             && operational.as_ref().is_some_and(|paths| {
                 matches!(
@@ -10963,6 +10966,7 @@ fn native_ready_swaps_s18_private_pid_scope(
 }
 
 fn native_ready_swaps_s18_loss_parent(
+    root: &Path,
     marker: &Value,
     parent: &Value,
     parent_sha256: &str,
@@ -10972,6 +10976,20 @@ fn native_ready_swaps_s18_loss_parent(
     phase: u128,
     operational: Option<&swaps_s18::OperationalWindow>,
 ) -> bool {
+    let Some(route) = cec_core::pndr_swaps_s18_binding::for_root(root) else {
+        return false;
+    };
+    if route == cec_core::pndr_swaps_s18_binding::FRESH_R3
+        && (parent["root"] != route.root
+            || !parent["fresh_instance_authorization_sha256"]
+                .as_str()
+                .is_some_and(|pin| hash(pin).is_ok_and(|id| hex::encode(id) == pin))
+            || operational.is_some_and(|selected| selected.window.is_some())
+            || marker.get("operational_window").is_some()
+            || marker.get("operational_window_sha256").is_some())
+    {
+        return false;
+    }
     if operational.is_some_and(|selected| {
         selected.parent != *parent || selected.parent_sha256 != parent_sha256
     }) {
@@ -11028,8 +11046,8 @@ fn native_ready_swaps_s18_loss_parent(
     };
     exact
         && marker["schema"] == "cec-swaps-s18-device-loss-v1"
-        && marker["root"] == cec_core::pndr_swaps_s18_binding::RUN_ROOT
-        && marker["restored_owner"] == cec_core::pndr_swaps_s18_binding::RESTORED_OWNER_ROOT
+        && marker["root"] == route.root
+        && marker["restored_owner"] == route.restored
         && marker["original_owner_processes_stopped"] == true
         && marker["original_private_sources_excluded"] == true
         && marker["original_deadline"] == *parent
@@ -12599,6 +12617,7 @@ fn native_ready_owned_supervisor(
                 &std::env::var("CEC_NAM_NATIVE_READY_NONCE").map_err(|_| "NATIVE_READY_NONCE")?,
             )?;
             return Ok(native_ready_swaps_s18_loss_parent(
+                &root,
                 &marker,
                 &operational.parent,
                 &selected,
@@ -13331,6 +13350,68 @@ fn native_ready_w03_private_pid_contract() {
 }
 
 #[test]
+fn native_ready_swaps_s18_r3_requires_its_fresh_parent_and_destination() {
+    use cec_core::pndr_swaps_s18_binding::{FRESH_R3, PRIMARY};
+    let root = Path::new(FRESH_R3.root);
+    let start = 100_000_000_000u64;
+    let parent = json!({"schema":"cec-swaps-s18-parent-v1","root":FRESH_R3.root,
+        "fresh_instance_authorization_sha256":"cd".repeat(32),"boot_id":"boot",
+        "started_monotonic_ns":start,"deadline_monotonic_ns":start+28_800_000_000_000,
+        "work_deadline_monotonic_ns":start+27_000_000_000_000,
+        "budget_seconds":28800,"cleanup_reserve_seconds":1800,
+        "funded_journeys_max":1,"maximum_handovers":50});
+    let digest = "ab".repeat(32);
+    let marker = json!({"schema":"cec-swaps-s18-device-loss-v1","root":FRESH_R3.root,
+        "restored_owner":FRESH_R3.restored,"original_owner_processes_stopped":true,
+        "original_private_sources_excluded":true,"original_deadline":parent,
+        "controller_parent_sha256":digest});
+    let valid = |root: &Path, marker: &Value, parent: &Value| {
+        native_ready_swaps_s18_loss_parent(
+            root,
+            marker,
+            parent,
+            &digest,
+            "boot",
+            u128::from(start) + 1,
+            u128::from(start) + 2,
+            u128::from(start) + 3,
+            None,
+        )
+    };
+    assert!(valid(root, &marker, &parent));
+    assert!(!valid(Path::new(PRIMARY.root), &marker, &parent));
+    let mut crossed = marker.clone();
+    crossed["restored_owner"] = json!(PRIMARY.restored);
+    assert!(!valid(root, &crossed, &parent));
+    for field in ["root", "fresh_instance_authorization_sha256"] {
+        let mut old_parent = parent.clone();
+        old_parent.as_object_mut().unwrap().remove(field);
+        let mut matching = marker.clone();
+        matching["original_deadline"] = old_parent.clone();
+        assert!(!valid(root, &matching, &old_parent));
+    }
+    for field in ["operational_window", "operational_window_sha256"] {
+        let mut renewed = marker.clone();
+        renewed[field] = json!(true);
+        assert!(!valid(root, &renewed, &parent));
+    }
+    let mut wrong_root = parent.clone();
+    wrong_root["root"] = json!(PRIMARY.root);
+    assert!(!valid(root, &marker, &wrong_root));
+    assert!(native_ready_swaps_s18_private_pid_scope(
+        root,
+        true,
+        Some(std::ffi::OsStr::new("bwrap-private-pid")),
+        0,
+        1234,
+        1234,
+        Some(500)
+    ));
+    // DATA context above cannot activate R3: the operational factory is still
+    // independently closed until the new immutable authority reader is supplied.
+}
+
+#[test]
 fn native_ready_swaps_s18_private_pid_original_parent_contract() {
     let root = Path::new(cec_core::pndr_swaps_s18_binding::RUN_ROOT);
     let launcher = Some(std::ffi::OsStr::new("bwrap-private-pid"));
@@ -13368,6 +13449,7 @@ fn native_ready_swaps_s18_private_pid_original_parent_contract() {
         "original_deadline":parent,"controller_parent_sha256":digest});
     let valid = |marker: &Value, parent: &Value, now, end, phase| {
         native_ready_swaps_s18_loss_parent(
+            root,
             marker,
             parent,
             &digest,
@@ -13464,6 +13546,7 @@ fn native_ready_swaps_s18_private_pid_original_parent_contract() {
             return false;
         };
         native_ready_swaps_s18_loss_parent(
+            root,
             marker,
             &parent,
             &digest,
@@ -13552,6 +13635,7 @@ fn native_ready_swaps_s18_private_pid_original_parent_contract() {
         .unwrap();
         let ready = |marker: &Value, now, end, phase| {
             native_ready_swaps_s18_loss_parent(
+                root,
                 marker,
                 &parent,
                 &digest,
@@ -13585,6 +13669,7 @@ fn native_ready_swaps_s18_private_pid_original_parent_contract() {
         crossed["controller_parent_sha256"] = json!("00".repeat(32));
         assert!(!ready(&crossed, now, end, work));
         assert!(!native_ready_swaps_s18_loss_parent(
+            root,
             &marker,
             &parent,
             &digest,

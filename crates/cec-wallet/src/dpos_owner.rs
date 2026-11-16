@@ -1960,21 +1960,18 @@ impl DposOwnerContext<'_> {
             let permit = descriptor
                 .local_pndr_authorization()
                 .ok_or(WalletError::Network)?;
-            let binding =
-                cec_core::pndr_swaps_s18_binding::verify(&permit.manifest()["pndr_binding"])
-                    .map_err(|_| WalletError::Network)?;
+            let value = &permit.manifest()["pndr_binding"];
+            let route = cec_core::pndr_swaps_s18_binding::route_for_binding(value)
+                .map_err(|_| WalletError::Network)?;
+            let binding = cec_core::pndr_swaps_s18_binding::verify(value)
+                .map_err(|_| WalletError::Network)?;
             let owner_key = self.wallet.nam_owner()?.bytes();
             let selected = binding
                 .owners
                 .iter()
                 .find(|owner| owner.owner == "validator3" && owner.owner_key == owner_key)
                 .ok_or(WalletError::Network)?;
-            if selected.owner_root
-                != std::path::Path::new(cec_core::pndr_swaps_s18_binding::RUN_ROOT)
-                    .join("w/validator3/account")
-            {
-                return Err(WalletError::Network);
-            }
+            s18_validator3_source_root(route, &selected.owner_root)?;
             selected
                 .owner_root
                 .canonicalize()
@@ -6039,5 +6036,39 @@ mod s06_command_tests {
             panic!("deposit");
         };
         assert!(role.native() == cec_nam::genesis_partition::Role::SelfBond);
+    }
+}
+
+fn s18_validator3_source_root(
+    route: cec_core::pndr_swaps_s18_binding::Route,
+    owner: &std::path::Path,
+) -> Result<()> {
+    if cec_core::pndr_swaps_s18_binding::for_root(std::path::Path::new(route.root)) != Some(route)
+        || owner.as_os_str()
+            != std::path::Path::new(route.root)
+                .join("w/validator3/account")
+                .as_os_str()
+    {
+        return Err(WalletError::Network);
+    }
+    Ok(())
+}
+
+#[test]
+fn s18_dpos_validator3_source_is_bound_to_authenticated_route() {
+    use cec_core::pndr_swaps_s18_binding::ROUTES;
+    for route in ROUTES {
+        let selected = std::path::Path::new(route.root).join("w/validator3/account");
+        s18_validator3_source_root(route, &selected).unwrap();
+        for other in ROUTES.into_iter().filter(|other| *other != route) {
+            assert!(s18_validator3_source_root(other, &selected).is_err());
+        }
+        for path in [
+            std::path::PathBuf::from(format!("{}/w/validator3/account/", route.root)),
+            std::path::Path::new(route.root).join("w/validator3/./account"),
+            std::path::Path::new(route.root).join("w/p/account"),
+        ] {
+            assert!(s18_validator3_source_root(route, &path).is_err());
+        }
     }
 }

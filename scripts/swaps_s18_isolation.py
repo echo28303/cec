@@ -15,7 +15,11 @@ import subprocess
 import sys
 
 C = Path(__file__).resolve().parents[1]
-ROOT = C / '.local/CEC-SWAPS/S18-P2/r2'
+_roots_spec = importlib.util.spec_from_file_location('s18_view_roots', Path(__file__).with_name('swaps_s18_roots.py'))
+_roots = importlib.util.module_from_spec(_roots_spec)
+_roots_spec.loader.exec_module(_roots)
+C, R2, R3 = _roots.C, _roots.R2, _roots.R3
+ROOT = _roots.selected_root()
 DENIED = ('w/p', 'w/q', 'w/r', 'w/validator3', 'fixture-inputs', 'service-inputs',
           'core/actors', 'identities.json', 'trade.json', 'requests', 'results')
 PUBLIC_FILES = ('runtime.json', 'controller-parent.json', 'original-owner-offline.json', 'clock',
@@ -111,7 +115,7 @@ def selected_view_directory(root, continuation_selection=None):
     if continuation_selection is None:
         return root / 'recovery-view'
     selection = continuation_selection
-    need(root == ROOT and type(selection) is dict
+    need(root == ROOT == R2 and type(selection) is dict
          and selection.get('schema') == 'cec-swaps-s18-recovery-continuation-v1'
          and type(selection.get('sequence')) is int and 5 <= selection['sequence'] <= 20
          and selection.get('stage') == 'captured-inactive-recovery'
@@ -159,7 +163,7 @@ def primary_window_metadata(root, selected):
     grant = root.parent / 'fresh-attempts/primary-0005.json'
     authorization = root / 'primary-continuations/authorization-window-0002.json' if number == 2 else grant
     authorization_sha = PRIMARY_WINDOW_AUTHORIZATION_SHA256 if number == 2 else PRIMARY_ADDITIONAL_AUTHORIZATION_SHA256
-    need(root == ROOT and selected.get('schema') == 'cec-swaps-s18-recovery-continuation-v1'
+    need(root == ROOT == R2 and selected.get('schema') == 'cec-swaps-s18-recovery-continuation-v1'
          and type(selected.get('sequence')) is int and 8 <= selected['sequence'] <= 20
          and (number == 2 or selected['sequence'] >= 11)
          and selected.get('operational_authorization') == str(authorization)
@@ -213,6 +217,7 @@ class RecoveryView:
         for relative in primary_metadata:
             self.add(relative, 'file')
         if not primary_metadata and os.environ.get('CEC_SWAPS_S18_WINDOW_SHA256'):
+            need(root == R2, 'S18_VIEW_R2_WINDOW_SCOPE')
             window = Path(os.environ.get('CEC_SWAPS_S18_WINDOW_PATH',
                 str(root / 'continuations/window-0002.json')))
             number = next((n for n in (2, 3, 4)
@@ -283,7 +288,7 @@ class RecoveryView:
         if Path(relative).is_absolute():
             # This one immutable public grant is outside the hidden run root.
             # It grants no general external-file or source-custody mount route.
-            need(source == self.root.parent / 'fresh-attempts/primary-0005.json'
+            need(self.root == R2 and source == self.root.parent / 'fresh-attempts/primary-0005.json'
                  and kind == 'file' and not writable, 'S18_VIEW_EXACT_EXTERNAL_PRIMARY_GRANT')
             info = checked(source, 'file')
             need(0 < info.st_size <= 2 * 1024 * 1024
@@ -374,7 +379,7 @@ class RecoveryView:
 
 def prepare(root, execution_namespace=None, continuation_selection=None):
     root = Path(root)
-    need(root == ROOT, 'S18_VIEW_EXACT_ROOT')
+    need(root == ROOT and root in (R2, R3), 'S18_VIEW_EXACT_ROOT')
     return RecoveryView(root, execution_namespace, continuation_selection)
 
 

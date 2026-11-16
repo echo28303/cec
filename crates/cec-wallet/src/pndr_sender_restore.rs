@@ -8,10 +8,8 @@ type Association = [u8; 140];
 type CatalogObjects = [(Association, Vec<u8>)];
 
 fn original_protected_archive_destination(destination: &Path) -> bool {
-    // S18 admits only its current bound restored owner, with no path aliases.
-    if destination.as_os_str()
-        == Path::new(cec_core::pndr_swaps_s18_binding::RESTORED_OWNER_ROOT).as_os_str()
-    {
+    // Each S18 context admits its exact bound restored owner, with no aliases.
+    if cec_core::pndr_swaps_s18_binding::for_restored(destination).is_some() {
         return true;
     }
     [
@@ -567,6 +565,7 @@ impl PinnedArchiveWorker {
                     // selected-custody branch above, never the file route.
                     crate::pndr_owner_restore::RecoveryProfile::DposB04
                     | crate::pndr_owner_restore::RecoveryProfile::SwapsS18
+                    | crate::pndr_owner_restore::RecoveryProfile::SwapsS18R3
                     | crate::pndr_owner_restore::RecoveryProfile::DposB06
                     | crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S01b
                     | crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S09
@@ -881,21 +880,26 @@ mod tests {
     #[test]
     fn imported_guarded_archive_refuses_other_profile_owner_pair_or_fence() {
         use cec_abci::pndr_transport::ArchiveCodec;
-        let s18 = Path::new(cec_core::pndr_swaps_s18_binding::RESTORED_OWNER_ROOT);
-        assert!(original_protected_archive_destination(s18));
-        assert!(original_protected_archive_destination(Path::new(
-            cec_core::pndr_wallet_s09_binding::RESTORED_OWNER_ROOT
-        )));
-        for foreign in [
-            s18.parent().unwrap().join("alice"),
-            s18.join("child"),
-            s18.parent().unwrap().join("./bob"),
-            Path::new(cec_core::pndr_swaps_s18_binding::RUN_ROOT)
-                .with_file_name("r1")
-                .join("restored/bob"),
-            Path::new(cec_core::pndr_swaps_s18_binding::RUN_ROOT).join("w/bob"),
-        ] {
-            assert!(!original_protected_archive_destination(&foreign));
+        for route in cec_core::pndr_swaps_s18_binding::ROUTES {
+            let s18 = Path::new(route.restored);
+            assert!(original_protected_archive_destination(s18));
+            assert!(original_protected_archive_destination(Path::new(
+                cec_core::pndr_wallet_s09_binding::RESTORED_OWNER_ROOT
+            )));
+            for foreign in [
+                s18.parent().unwrap().join("alice"),
+                s18.join("child"),
+                s18.parent().unwrap().join("./bob"),
+                Path::new(route.root)
+                    .with_file_name("r1")
+                    .join("restored/bob"),
+                Path::new(route.root)
+                    .with_file_name("r4")
+                    .join("restored/bob"),
+                Path::new(route.root).join("w/bob"),
+            ] {
+                assert!(!original_protected_archive_destination(&foreign));
+            }
         }
         let (mut pair, mut current, _) = fixture_for_capsule(0x28);
         pair.capacity = Capacity::DposI5LocalV1;

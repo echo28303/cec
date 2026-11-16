@@ -6,6 +6,20 @@ use serde_json::Value;
 use std::{collections::BTreeSet, path::Path};
 pub const RUN_ROOT: &str = ROOTS[0];
 pub const RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S18-P2/r2/restored/bob";
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Route {
+    pub root: &'static str,
+    pub restored: &'static str,
+}
+pub const PRIMARY: Route = Route {
+    root: RUN_ROOT,
+    restored: RESTORED_OWNER_ROOT,
+};
+pub const FRESH_R3: Route = Route {
+    root: ROOTS[1],
+    restored: "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S18-P2/r3/restored/bob",
+};
+pub const ROUTES: [Route; 2] = [PRIMARY, FRESH_R3];
 pub const PROFILE: &str = "cec-swaps-s18-local-v1";
 pub const AUTHORIZATION_SCHEMA: &str = "cec-swaps-s18-local-network-authorization-v1";
 pub const ROLES: [&str; 8] = crate::pndr_swaps_s07_binding::ROLES;
@@ -13,7 +27,17 @@ pub fn abi(role: &str) -> Option<&'static str> {
     crate::pndr_swaps_s07_binding::abi(role)
 }
 pub fn is_fixture_root(root: &Path) -> bool {
-    root.as_os_str() == Path::new(RUN_ROOT).as_os_str()
+    for_root(root).is_some()
+}
+pub fn for_root(root: &Path) -> Option<Route> {
+    ROUTES
+        .into_iter()
+        .find(|route| root.as_os_str() == Path::new(route.root).as_os_str())
+}
+pub fn for_restored(restored: &Path) -> Option<Route> {
+    ROUTES
+        .into_iter()
+        .find(|route| restored.as_os_str() == Path::new(route.restored).as_os_str())
 }
 pub fn validator_keys(value: &Value) -> Result<[[u8; 32]; 4]> {
     let values = value["validator_keys_hex"]
@@ -38,6 +62,25 @@ pub fn validator_keys(value: &Value) -> Result<[[u8; 32]; 4]> {
     keys.try_into().map_err(|_| Error::Malformed)
 }
 pub fn verify(value: &Value) -> Result<Binding> {
+    verify_selected(value).map(|(_, binding)| binding)
+}
+/// Select a named route only after authenticating the entire original binding.
+/// The first owner path selects a candidate; it is not authorization by itself.
+pub fn route_for_binding(value: &Value) -> Result<Route> {
+    verify_selected(value).map(|(route, _)| route)
+}
+fn verify_selected(value: &Value) -> Result<(Route, Binding)> {
+    let first = value["owners"]
+        .as_array()
+        .and_then(|owners| owners.first())
+        .and_then(|owner| owner["owner_root"].as_str())
+        .ok_or(Error::Malformed)?;
+    let route = ROUTES
+        .into_iter()
+        .find(|route| {
+            Path::new(first).as_os_str() == Path::new(route.root).join("w/p/account").as_os_str()
+        })
+        .ok_or(Error::InvalidAuthorization)?;
     let validators = validator_keys(value)?;
     let mut original = value.clone();
     original
@@ -53,7 +96,7 @@ pub fn verify(value: &Value) -> Result<Binding> {
         pndr_p6_binding::verify_worker(&escrow, abi("escrow").ok_or(Error::InvalidAuthorization)?)?;
     let mut binding = pndr_p6_binding::verify_for_capacity(
         &original,
-        RUN_ROOT,
+        route.root,
         &[
             ("alice", "p/account", "p"),
             ("bob", "q/account", "q"),
@@ -70,7 +113,7 @@ pub fn verify(value: &Value) -> Result<Binding> {
         return Err(Error::InvalidAuthorization);
     }
     binding.workers.insert("escrow".into(), escrow);
-    Ok(binding)
+    Ok((route, binding))
 }
 #[cfg(test)]
 mod tests {
@@ -100,7 +143,7 @@ mod tests {
             format!("{RUN_ROOT}/."),
             format!("{RUN_ROOT}/"),
             RUN_ROOT.replace("/r2", "/r1"),
-            RUN_ROOT.replace("/r2", "/r3"),
+            RUN_ROOT.replace("/r2", "/r4"),
             crate::pndr_swaps_s07_binding::RUN_ROOT.into(),
             crate::pndr_swaps_s08_binding::RUN_ROOT.into(),
         ] {
@@ -138,5 +181,62 @@ mod tests {
         let mut bad = value;
         bad["restored_owner_root"] = json!(format!("{RUN_ROOT}/restored/bob"));
         assert!(verify(&bad).is_err());
+    }
+
+    #[test]
+    fn named_s18_routes_require_one_complete_exact_binding() {
+        assert_eq!(PRIMARY.root, RUN_ROOT);
+        assert_eq!(PRIMARY.restored, RESTORED_OWNER_ROOT);
+        for route in ROUTES {
+            assert_eq!(for_root(Path::new(route.root)), Some(route));
+            assert_eq!(for_restored(Path::new(route.restored)), Some(route));
+            assert!(is_fixture_root(Path::new(route.root)));
+            let value = selected(route.root);
+            assert_eq!(route_for_binding(&value).unwrap(), route);
+            let binding = verify(&value).unwrap();
+            assert_eq!(binding.workers.len(), 8);
+            assert_eq!(binding.owners.len(), 4);
+            for owner in &binding.owners {
+                assert!(owner.owner_root.starts_with(route.root));
+                assert!(owner.endpoint_root.starts_with(route.root));
+            }
+            let other = ROUTES.into_iter().find(|other| *other != route).unwrap();
+            let foreign = selected(other.root);
+            for owner in 0..4 {
+                for field in ["owner_root", "endpoint_root"] {
+                    let mut crossed = value.clone();
+                    crossed["owners"][owner][field] = foreign["owners"][owner][field].clone();
+                    assert!(verify(&crossed).is_err());
+                    assert!(route_for_binding(&crossed).is_err());
+                }
+            }
+            for (pointer, replacement) in [
+                ("/workers/escrow/sha256_hex", json!(hex::encode([0; 32]))),
+                ("/workers/provider/abi", json!(abi("contact"))),
+                ("/validator_keys_hex/3", json!(hex::encode([8; 32]))),
+                ("/owners/0/owner", json!("bob")),
+            ] {
+                let mut bad = value.clone();
+                *bad.pointer_mut(pointer).unwrap() = replacement;
+                assert!(route_for_binding(&bad).is_err(), "{pointer}");
+            }
+            for root in [format!("{}/", route.root), format!("{}/.", route.root)] {
+                assert_eq!(for_root(Path::new(&root)), None);
+                assert!(route_for_binding(&selected(&root)).is_err());
+            }
+            for restored in [
+                format!("{}/", route.restored),
+                format!("{}/.", route.restored),
+                format!("{}/restored/../restored/bob", route.root),
+            ] {
+                assert_eq!(for_restored(Path::new(&restored)), None);
+            }
+        }
+        for suffix in ["r1", "r4"] {
+            let root = Path::new(RUN_ROOT).with_file_name(suffix);
+            assert_eq!(for_root(&root), None);
+            assert_eq!(for_restored(&root.join("restored/bob")), None);
+            assert!(route_for_binding(&selected(root.to_str().unwrap())).is_err());
+        }
     }
 }

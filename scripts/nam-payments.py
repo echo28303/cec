@@ -45,7 +45,7 @@ SWAPS_S06_ROOTS = (C/'.local/CEC-SWAPS/S06/r3',)
 SWAPS_S07_ROOTS = (C/'.local/CEC-SWAPS/S07/r1',)
 SWAPS_S08_ROOTS = (C/'.local/CEC-SWAPS/S08/r2',)
 SWAPS_S09_ROOTS = (C/'.local/CEC-SWAPS/S09-P2/r1',)
-SWAPS_S18_ROOTS = (C/'.local/CEC-SWAPS/S18-P2/r2',)
+SWAPS_S18_ROOTS = (C/'.local/CEC-SWAPS/S18-P2/r2', C/'.local/CEC-SWAPS/S18-P2/r3')
 FEE_ROOTS = (FEE_ROOT, FEE_PREFLIGHT_ROOT, *S12_ROOTS)
 ROOT = MIXED_ROOT
 os.environ.setdefault('CEC_ARTIFACT_STORE', str(MAIN / '.local/artifact-store'))

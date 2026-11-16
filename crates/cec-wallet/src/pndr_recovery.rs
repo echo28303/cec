@@ -5492,15 +5492,17 @@ fn s09_protected_authority_scope(path: &Path) -> bool {
             path.as_os_str() == root.join(role).as_os_str()
                 || path.as_os_str() == root.join("w").join(role).join("account").as_os_str()
         })
-        || {
-            let root = Path::new(cec_core::pndr_swaps_s18_binding::RUN_ROOT);
-            path.as_os_str()
-                == Path::new(cec_core::pndr_swaps_s18_binding::RESTORED_OWNER_ROOT).as_os_str()
-                || ["p", "q", "r", "validator3"].into_iter().any(|role| {
-                    path.as_os_str() == root.join(role).as_os_str()
-                        || path.as_os_str() == root.join("w").join(role).join("account").as_os_str()
-                })
-        }
+        || cec_core::pndr_swaps_s18_binding::ROUTES
+            .into_iter()
+            .any(|route| {
+                let root = Path::new(route.root);
+                path.as_os_str() == Path::new(route.restored).as_os_str()
+                    || ["p", "q", "r", "validator3"].into_iter().any(|role| {
+                        path.as_os_str() == root.join(role).as_os_str()
+                            || path.as_os_str()
+                                == root.join("w").join(role).join("account").as_os_str()
+                    })
+            })
 }
 
 /// Select only the maintained local contexts. A root selects candidate DATA;
@@ -5516,18 +5518,20 @@ fn s28_archive_run(path: &Path) -> Result<std::path::PathBuf> {
     {
         return Err(WalletError::Permissions);
     }
-    let swaps_s18 = Path::new(cec_core::pndr_swaps_s18_binding::RUN_ROOT);
-    if path.starts_with(swaps_s18) {
-        return if path == swaps_s18
-            || path.starts_with(cec_core::pndr_swaps_s18_binding::RESTORED_OWNER_ROOT)
-            || ["p", "q", "r", "validator3"].into_iter().any(|role| {
-                path.starts_with(swaps_s18.join(role))
-                    || path.starts_with(swaps_s18.join("w").join(role).join("account"))
-            }) {
-            Ok(swaps_s18.to_owned())
-        } else {
-            Err(WalletError::Permissions)
-        };
+    for route in cec_core::pndr_swaps_s18_binding::ROUTES {
+        let swaps_s18 = Path::new(route.root);
+        if path.starts_with(swaps_s18) {
+            return if path == swaps_s18
+                || path.starts_with(route.restored)
+                || ["p", "q", "r", "validator3"].into_iter().any(|role| {
+                    path.starts_with(swaps_s18.join(role))
+                        || path.starts_with(swaps_s18.join("w").join(role).join("account"))
+                }) {
+                Ok(swaps_s18.to_owned())
+            } else {
+                Err(WalletError::Permissions)
+            };
+        }
     }
     let swaps_s09 = Path::new(cec_core::pndr_swaps_s09_binding::RUN_ROOT);
     if path.starts_with(swaps_s09) {
@@ -7241,41 +7245,44 @@ mod protected_worker_tests {
 
     #[test]
     fn swaps_s18_protected_authority_and_four_archive_routes_are_exact() {
-        let run = Path::new(cec_core::pndr_swaps_s18_binding::RUN_ROOT);
-        for role in ["p", "q", "r", "validator3"] {
-            for path in [run.join(role), run.join("w").join(role).join("account")] {
-                assert!(s09_protected_authority_scope(&path));
-                assert_eq!(s28_archive_run(&path).unwrap(), run);
-                assert_eq!(
-                    local_archive_capacity(&path).unwrap(),
-                    cec_core::pndr_publication::Capacity::DposI5LocalV1
-                );
-                assert!(!s09_protected_authority_scope(&path.join("child")));
-                let alias = std::path::PathBuf::from(format!("{}/.", path.display()));
-                assert!(!s09_protected_authority_scope(&alias));
-                assert!(s28_archive_run(&alias).is_err());
+        for route in cec_core::pndr_swaps_s18_binding::ROUTES {
+            let run = Path::new(route.root);
+            for role in ["p", "q", "r", "validator3"] {
+                for path in [run.join(role), run.join("w").join(role).join("account")] {
+                    assert!(s09_protected_authority_scope(&path));
+                    assert_eq!(s28_archive_run(&path).unwrap(), run);
+                    assert_eq!(
+                        local_archive_capacity(&path).unwrap(),
+                        cec_core::pndr_publication::Capacity::DposI5LocalV1
+                    );
+                    assert!(!s09_protected_authority_scope(&path.join("child")));
+                    let alias = std::path::PathBuf::from(format!("{}/.", path.display()));
+                    assert!(!s09_protected_authority_scope(&alias));
+                    assert!(s28_archive_run(&alias).is_err());
+                }
             }
+            let restored = Path::new(route.restored);
+            assert!(s09_protected_authority_scope(restored));
+            assert_eq!(s28_archive_run(restored).unwrap(), run);
+            for path in [
+                run.join("w/p"),
+                run.join("master"),
+                run.join("service-inputs"),
+                run.join("validator0"),
+                run.join("restored/alice"),
+                run.parent().unwrap().join("r1/w/p/account"),
+                run.parent().unwrap().join("r4/w/p/account"),
+            ] {
+                assert!(!s09_protected_authority_scope(&path));
+                assert!(s28_archive_run(&path).is_err());
+            }
+            assert!(!s09_protected_authority_scope(run));
+            assert_eq!(
+                s28_archive_roles(run, false),
+                &["p", "q", "r", "validator3"]
+            );
+            assert_eq!(s28_archive_roles(run, true), &["p", "q", "r", "validator3"]);
         }
-        let restored = Path::new(cec_core::pndr_swaps_s18_binding::RESTORED_OWNER_ROOT);
-        assert!(s09_protected_authority_scope(restored));
-        assert_eq!(s28_archive_run(restored).unwrap(), run);
-        for path in [
-            run.join("w/p"),
-            run.join("master"),
-            run.join("service-inputs"),
-            run.join("validator0"),
-            run.join("restored/alice"),
-            run.parent().unwrap().join("r1/w/p/account"),
-        ] {
-            assert!(!s09_protected_authority_scope(&path));
-            assert!(s28_archive_run(&path).is_err());
-        }
-        assert!(!s09_protected_authority_scope(run));
-        assert_eq!(
-            s28_archive_roles(run, false),
-            &["p", "q", "r", "validator3"]
-        );
-        assert_eq!(s28_archive_roles(run, true), &["p", "q", "r", "validator3"]);
     }
 
     #[test]

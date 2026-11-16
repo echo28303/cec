@@ -2210,7 +2210,18 @@ mod startup_pending_tests {
     #[test]
     fn swaps_s18_pending_owner_capture_rebinds_only_identical_provider_factor_paths() -> Result<()>
     {
-        let run = Path::new(l::PRIVATE_SWAPS_S18_ROOTS[0]);
+        for selected_root in l::PRIVATE_SWAPS_S18_ROOTS {
+            check_swaps_s18_pending_owner_capture_rebinds_only_identical_provider_factor_paths(
+                selected_root,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn check_swaps_s18_pending_owner_capture_rebinds_only_identical_provider_factor_paths(
+        selected_root: &str,
+    ) -> Result<()> {
+        let run = Path::new(selected_root);
         let work = run.join("q/send");
         let current = [run.join("w/q/original"), run.join("w/q/recovery-backend")];
         let captured = [
@@ -2298,6 +2309,23 @@ mod startup_pending_tests {
                 )
                 .is_err()
             );
+            for other in l::PRIVATE_SWAPS_S18_ROOTS
+                .into_iter()
+                .filter(|other| *other != selected_root)
+            {
+                assert!(
+                    s18_rebound_staging_request(
+                        &Path::new(other).join("q/send"),
+                        w::Capacity::DposI5LocalV1,
+                        role,
+                        [&current[0], &current[1]],
+                        &paths,
+                        &request,
+                        |_, _| panic!("crossed original root must refuse before factor reads")
+                    )
+                    .is_err()
+                );
+            }
             for bad_work in [
                 run.join("p/send"),
                 run.join("r/send"),

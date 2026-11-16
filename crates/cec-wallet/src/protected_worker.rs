@@ -73,23 +73,20 @@ impl OriginalBackendCandidate {
 }
 
 fn selected_endpoint_scope(endpoint: &Path) -> bool {
-    if endpoint.as_os_str()
-        == Path::new(cec_core::pndr_swaps_s18_binding::RUN_ROOT)
-            .join("validator3")
-            .as_os_str()
+    if cec_core::pndr_swaps_s18_binding::ROUTES
+        .into_iter()
+        .any(|route| {
+            ["p", "q", "r", "validator3"]
+                .into_iter()
+                .any(|role| endpoint.as_os_str() == Path::new(route.root).join(role).as_os_str())
+        })
+        || ["p", "q", "r"].into_iter().any(|role| {
+            endpoint.as_os_str()
+                == Path::new(cec_core::pndr_swaps_s09_binding::RUN_ROOT)
+                    .join(role)
+                    .as_os_str()
+        })
     {
-        return true;
-    }
-    if [
-        cec_core::pndr_swaps_s09_binding::RUN_ROOT,
-        cec_core::pndr_swaps_s18_binding::RUN_ROOT,
-    ]
-    .into_iter()
-    .any(|root| {
-        ["p", "q", "r"]
-            .into_iter()
-            .any(|role| endpoint.as_os_str() == Path::new(root).join(role).as_os_str())
-    }) {
         return true;
     }
     if ["p", "q"].into_iter().any(|role| {
@@ -375,14 +372,14 @@ mod workspace_tests {
     }
     #[test]
     fn swaps_s09_workspace_selects_exact_original_endpoints() {
-        for root in [
-            cec_core::pndr_swaps_s09_binding::RUN_ROOT,
-            cec_core::pndr_swaps_s18_binding::RUN_ROOT,
-        ] {
+        for root in [cec_core::pndr_swaps_s09_binding::RUN_ROOT]
+            .into_iter()
+            .chain(cec_core::pndr_swaps_s18_binding::ROUTES.map(|route| route.root))
+        {
             let run = Path::new(root);
             assert_eq!(
                 selected_endpoint_scope(&run.join("validator3")),
-                root == cec_core::pndr_swaps_s18_binding::RUN_ROOT
+                cec_core::pndr_swaps_s18_binding::for_root(run).is_some()
             );
             assert!(!selected_endpoint_scope(&run.join("validator3/child")));
             for role in ["p", "q", "r"] {
@@ -394,7 +391,7 @@ mod workspace_tests {
                 run.join("w/q/account"),
                 run.join("q/child"),
                 run.join("restored/bob"),
-                run.parent().unwrap().join("r3/q"),
+                run.parent().unwrap().join("r4/q"),
                 PathBuf::from(format!("{}/q/.", run.display())),
             ] {
                 assert!(!selected_endpoint_scope(&denied));

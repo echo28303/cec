@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
 import stat
 import time
 
-ROOT = Path(__file__).resolve().parents[1] / '.local/CEC-SWAPS/S18-P2/r2'
+_roots_spec = importlib.util.spec_from_file_location('s18_continuation_roots', Path(__file__).with_name('swaps_s18_roots.py'))
+roots = importlib.util.module_from_spec(_roots_spec)
+_roots_spec.loader.exec_module(roots)
+ROOT = roots.selected_root()
 AUTHORITY_MESSAGES = ['I authorize 5 more continuations.', 'Start a new deadline.']
 AUTHORITY_MESSAGES_3 = ['I authorize 10 more continuations for a total of 20, and 2 deadline resets if needed.']
 BUDGET_NS = 28_800 * 10**9
@@ -55,6 +59,7 @@ def _need(value, code):
 
 
 def _root(root):
+    _need(ROOT != roots.R3, 'R2_CONTINUATION_ONLY')
     root = Path(root)
     _need(root == ROOT and root.resolve(strict=True) == root, 'EXACT_ROOT')
     info = root.lstat()

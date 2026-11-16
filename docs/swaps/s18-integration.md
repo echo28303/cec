@@ -68,8 +68,11 @@ Twenty of forty invocations are consumed/twenty unused; one of five additional
 resets used/four remain, window3 unchanged. Unused allowance or time cannot renew
 Terms. Fresh r3–r6 roots are unconsumed but their original shared fresh window
 expired; a successor needs concrete fresh Terms/window authority clarification,
-with no new Fund/service started. Current r1/r2 state and all failure history
-remain preserved; the linked support report retains the full attempt ledger.
+with no new Fund/service started. R3 now has separately checked offline genesis
+and profile preparation, with all live routes still refusing pending authority;
+see [R3 offline preparation](#r3-offline-preparation). Current r1/r2 state and
+all failure history remain preserved; the linked support report retains the full
+attempt ledger.
 
 The selected component passed: CEC Claim100, NAM Refund100, actual onward
 Claim spend98 plus fee2, six monetary effects and24 CEC fees at cut F6/signed R7.
@@ -604,8 +607,10 @@ diagnosis checkpoint while preserving every historical failure and result.
 
 The original five invocations are consumed. The owner's new “I authorize 5 more
 attempts” grant adds only ordinals 6–10 to the same funded r2 primary and original
-shared window. Current source admits only exact r2; other roots remain unselected. R1's state, uncertainty, histories
-and original immutable executables are retained without import/refund/release.
+shared window. R2 continuation grants remain bound to exact r2. The separately
+prepared r3 route has no live admission while fresh authority is pending. R1's
+state, uncertainty, histories and original immutable executables are retained
+without import/refund/release.
 For full timings, initial build/fixture failures, intermediate artifacts and
 reviews, see the single append-only
 [S18-P2 report](https://github.com/echo28303/cec-support/blob/codex/swaps-s01/reports/CEC-SWAPS/S18-P2/SUMMARY.md).
@@ -796,16 +801,18 @@ campaign controller.
 
 The sections below describe implemented contracts. R1 reached a genuine held
 Fund and real Exit proof but not successful handover, recovery or receipt closure.
-R2 subsequently passed native handover and canonical BTC Fund, then failed the
-native-master recovery preview before source denial; the remainder is incomplete.
+R2 subsequently passed native handover, canonical BTC Fund, restore/FENCE and
+fresh Start authentication. Protected runtime startup failed before ActorReady
+and Claims; its original reveal deadline then expired.
 
-The selected source remains this `codex/swaps-s01` worktree; its one admitted
-private root is now
+The selected source remains this `codex/swaps-s01` worktree. Its executed r2
+private root remains
 `/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S18-P2/r2`.
 The packet `CEC-SWAPS-S18-P2-v0.1.0` defines the bounded local composition; the
-subsequent explicit finite grant authorizes fresh r2–r6 attempts. Only r2 is
-currently selected. No historical S06/S08/S09 permit, arbitrary root, public
-admission or real funds are authorized. S09's completed zero-CEC/bootstrap case
+subsequent explicit finite grant names fresh r2–r6 slots. R3 is now separately
+prepared offline. The maintained binding accepts only exact, coherent r2 or r3
+paths; selecting r3 grants no live authority. No historical S06/S08/S09 permit,
+arbitrary root, public admission or real funds are authorized. S09's completed zero-CEC/bootstrap case
 is reused at its original scope; P2 does not repeat that extra transfer.
 
 [`SwapsS18Local`](../../crates/cec-core/src/pndr_s28_capacity.rs) authenticates
@@ -1133,3 +1140,58 @@ S09 remains `COMPLETE_AT_SELECTED_LOCAL_CLI_IPC_SCOPE`. S10–S17 remain
 Their private histories, signing state and original permits are not consumed.
 No public activation, real funds, S19, seed-only recovery promise or whole
 custody-product qualification is authorized or established here.
+
+
+## R3 offline preparation
+
+R3 is **OFFLINE_READY**, with fresh Terms/funding/window authority still pending.
+The exact root is the sibling `S18-P2/r3`; r2 remains the default. Shared binding
+validation now selects one complete r2 or r3 owner/validator/worker route. Mixed
+roots, raw path aliases and unlisted r4 refuse. Recovery, IPC, observer, native
+hold and provider paths follow that checked route. R2 constants, grants, clocks,
+Funds, FENCE and all private history are retained. The controller, Core launcher,
+common lab start and SDK operational factory independently refuse r3 execution
+before service spawn or attempt consumption.
+
+This removes duplicated Python root selection through `swaps_s18_roots.py` and
+reuses the existing protocol, recovery and accounting paths. Offline genesis is
+separated from identity creation so a corrected generator can finish using the
+retained identity. No retry CLI or automatic financial monitor was added. The
+original absent-root guard remains: do not reissue `prepare` at retained r3.
+
+Verification: 28 focused Rust library cases, 12 provider/archive boundary cases,
+one genuine frozen-worker r3 archive case and 24 current controller cases PASS.
+The three focused lab-driver checks, root/continuation/isolation coverage and
+unchanged kernel evidence remain applicable. Changed Python syntax and scoped
+diff checks PASS. Rust builds used one owner, Cargo16, release/offline/locked
+and the isolated target with the retained NAM source-lock override.
+
+Initial offline preparation FAIL in 16.298s after identity creation: the reused
+build workspace contained an older embedded `scripts/cec-lab`. Rebuilding only
+the generator corrected its identity. Offline continuation then PASS in 92.403s
+without repeating identity creation; the four retained identity files have
+unchanged metadata. Genesis and profile validation authenticate 12000ms/five
+blocks and four independent validator owners. All three preparation children
+exited0; no live-service window, live attempt, native service or Fund started.
+The 92.403s is the complete offline continuation, not a proving-only measurement.
+
+Prepared runtime build
+`f581ab03bf930005d5df4f7deb9c39dfd0b02570226c1a3b290326cf9d055927`,
+workers `acde5f1f2b3b8355a371994c89ff9f1118b7ae9e70a365fab54ef3f839940b11`.
+Generator SHA256
+`d26b29259196d31864923013b28ea106ed0d95fc96ccad2d0f640aadb1f4c9ed`
+embeds current driver
+`7a4ee3d041c82349ee42196923e1703b0a3692e9b940523a9ddc9d30aa2fd0e5`.
+Other role identities, initial compile/fixture failures and the corrected copied
+provider source are recorded in the linked single support report and private
+compiler metadata. These prepared artifacts have not executed a live journey.
+
+Twenty of forty live invocations remain consumed and one of five additional
+resets used. R3's original fresh slot is still unconsumed. The pending review
+plan retains40 CEC/1,000,000sat, native fees1/BTC fees1000 and the existing
+limits; a new8h window would use one of four remaining resets only after the
+fresh Terms/funding clarification. R2's expired Terms are never renewed.
+P2 remains **PARTIAL/BLOCKED**, whole S18 **OPEN**. ActorReady, Claims, explicit
+first-Claim denial, selected receipt/onward spend and final F/F+1 accounting
+remain unproved in the composed live journey. All-required-operator and
+timely-owner assumptions remain mandatory.

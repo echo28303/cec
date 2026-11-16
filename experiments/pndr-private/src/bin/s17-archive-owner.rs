@@ -1461,6 +1461,20 @@ mod tests {
         );
     }
 
+    #[test]
+    #[ignore = "requires CEC_SWAPS_S18_ARCHIVE_WORKER, CEC_SWAPS_S18_ARCHIVE_WORKER_SHA256 and bubblewrap"]
+    fn swaps_s18_r3_frozen_binary_keeps_original_factors_and_exact_bob_restore() {
+        let worker =
+            PathBuf::from(std::env::var_os("CEC_SWAPS_S18_ARCHIVE_WORKER").expect("FROZEN_WORKER"));
+        let expected =
+            std::env::var("CEC_SWAPS_S18_ARCHIVE_WORKER_SHA256").expect("FROZEN_WORKER_HASH");
+        frozen_archive_namespaces(
+            Path::new(pndr_private::s28_grant::SWAPS_S18_ROOTS[1]),
+            &worker,
+            &expected,
+        );
+    }
+
     fn frozen_archive_namespaces(root: &Path, worker: &Path, expected: &str) {
         use sha2::{Digest, Sha256};
         use std::{os::unix::fs::DirBuilderExt, process::Command, time::SystemTime};
@@ -1604,6 +1618,9 @@ mod tests {
         let invoke = |name: &str, raw: &[u8]| {
             write_private(&shadow.join(name), raw);
             check_selected_worker();
+            // Hide the retained family before making either selected run path.
+            // In particular, an absent R3 is created only in this child tmpfs;
+            // neither its host path nor any retained sibling is opened here.
             let output = Command::new("bwrap")
                 .args([
                     "--ro-bind",
@@ -1967,7 +1984,12 @@ mod tests {
 
     #[test]
     fn swaps_s18_archive_scope_keeps_four_originals_and_selected_bob_restore() {
-        let root = Path::new(pndr_private::s28_grant::SWAPS_S18_ROOTS[0]);
+        for selected in pndr_private::s28_grant::SWAPS_S18_ROOTS {
+            check_swaps_s18_archive_scope(Path::new(selected));
+        }
+    }
+
+    fn check_swaps_s18_archive_scope(root: &Path) {
         let restored = root.join("restored/bob/original-inputs/original");
         for role in ["p", "q", "r", "validator3"] {
             let original = root.join(format!("service-inputs/w/{role}/original"));
@@ -1988,10 +2010,28 @@ mod tests {
                 root.join("w/validator3/../p/original"),
                 root.parent().unwrap().join("r1/q/enrollment"),
                 PathBuf::from(format!("{}-other/q/enrollment", root.display())),
+                PathBuf::from(format!("{}/./q/enrollment", root.display())),
+                PathBuf::from(format!("{}//q/enrollment", root.display())),
+                PathBuf::from(format!("{}/q/enrollment/", root.display())),
                 Path::new(pndr_private::s28_grant::SWAPS_S09_ROOTS[0]).join("q/enrollment"),
             ] {
                 assert!(s28_scope(&[&original, &bad]).is_err());
                 assert!(s28_scope(&[&restored, &bad]).is_err());
+            }
+            for other in pndr_private::s28_grant::SWAPS_S18_ROOTS
+                .into_iter()
+                .map(Path::new)
+                .filter(|other| *other != root)
+            {
+                assert!(s28_scope(&[&original, &other.join("q/enrollment")]).is_err());
+                assert!(s28_scope(&[&restored, &other.join("q/enrollment")]).is_err());
+                assert!(
+                    s28_scope(&[
+                        &other.join("restored/bob/original-inputs/original"),
+                        &enrollment
+                    ])
+                    .is_err()
+                );
             }
             let backend = root.join(format!("service-inputs/w/{role}/recovery-backend"));
             let request = |tag: &[u8], action: u8| {

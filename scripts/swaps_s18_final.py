@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -20,7 +21,11 @@ import time
 import swaps_s18_accounting as accountant
 
 C = Path(__file__).resolve().parents[1]
-ROOT = C / '.local/CEC-SWAPS/S18-P2/r2'
+_roots_spec = importlib.util.spec_from_file_location('s18_final_roots', Path(__file__).with_name('swaps_s18_roots.py'))
+_roots = importlib.util.module_from_spec(_roots_spec)
+_roots_spec.loader.exec_module(_roots)
+C, R2, R3 = _roots.C, _roots.R2, _roots.R3
+ROOT = _roots.selected_root()
 DESIGN = '4a673c87f0e84fb5ffa4fa323fb8faefa9110cbf'
 PRIMARY_WINDOW_AUTHORIZATION_SHA256 = '9447e519bb3be6426d7a6125a21ad6b46b6e91e24409fbd7bce51dcdadb01a0c'
 PRIMARY_ADDITIONAL_AUTHORIZATION_SHA256 = '7acc5664e91854ab1bd10cc038c985cf75663c74b9019fcbf909b1db72766638'
@@ -52,7 +57,7 @@ class Inputs:
         path = Path(path)
         if not path.is_absolute():
             path = ROOT / path
-        external_grant = path == ROOT.parent / 'fresh-attempts/primary-0005.json'
+        external_grant = ROOT == R2 and path == ROOT.parent / 'fresh-attempts/primary-0005.json'
         need((path.is_relative_to(ROOT) or external_grant) and path.resolve(strict=True) == path, 'EXACT_INPUT_PATH')
         relative = str(path if external_grant else path.relative_to(ROOT))
         if relative not in self.values:
@@ -257,7 +262,7 @@ def _recovery_association(journey, inputs):
     selected = getattr(journey, 'continuation_selection', None) or {}
     if selected.get('schema') != 'cec-swaps-s18-recovery-continuation-v1':
         return None
-    need(type(selected.get('sequence')) is int and 5 <= selected['sequence'] <= 20
+    need(ROOT == R2 and type(selected.get('sequence')) is int and 5 <= selected['sequence'] <= 20
          and selected.get('stage') == 'captured-inactive-recovery'
          and selected.get('root') == str(ROOT), 'EXACT_RECOVERY_CONTINUATION')
     paths = dict(package_import='recovery-view/public-root/package-import.json',
@@ -288,6 +293,7 @@ def _recovery_association(journey, inputs):
 
 
 def _uses_renewal_window(continuation):
+    need(not continuation or ROOT == R2, 'R2_CONTINUATION_SCOPE')
     return (continuation.get('schema') == 'cec-swaps-s18-controller-continuation-v1'
             and continuation.get('sequence', 0) > 5)
 
@@ -302,7 +308,7 @@ def _primary_window_paths(continuation):
     authorization = (ROOT / 'primary-continuations/authorization-window-0002.json' if number == 2
                      else ROOT.parent / 'fresh-attempts/primary-0005.json')
     authorization_sha = PRIMARY_WINDOW_AUTHORIZATION_SHA256 if number == 2 else PRIMARY_ADDITIONAL_AUTHORIZATION_SHA256
-    need(type(continuation.get('sequence')) is int and 8 <= continuation['sequence'] <= 20
+    need(ROOT == R2 and type(continuation.get('sequence')) is int and 8 <= continuation['sequence'] <= 20
          and (number == 2 or continuation['sequence'] >= 11)
          and continuation.get('operational_authorization') == str(authorization)
          and continuation.get('operational_authorization_sha256') == authorization_sha
@@ -421,6 +427,7 @@ def _bindings(journey, values):
         need(type(value) is str and len(value) == 40 and all(c in '0123456789abcdef' for c in value), 'FULL40_SOURCE_PIN')
     continuation = getattr(journey, 'continuation_selection', None)
     if continuation is not None:
+        need(ROOT == R2, 'R2_CONTINUATION_SCOPE')
         # The original compiled roles and original parent remain immutable.
         # A separately hash-selected controller correction owns only its
         # declared Python source and current checkout/patch identities.

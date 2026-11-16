@@ -34,6 +34,37 @@ const PRIMARY_WINDOW_AUTHORIZATION_SHA256: &str =
     "9447e519bb3be6426d7a6125a21ad6b46b6e91e24409fbd7bce51dcdadb01a0c";
 const PRIMARY_RECOVERY_AUTHORIZATION_SHA256: &str =
     "7acc5664e91854ab1bd10cc038c985cf75663c74b9019fcbf909b1db72766638";
+// Filled only with the separately approved, immutable fresh-instance record.
+// A pin alone remains insufficient until its exact reader is implemented.
+const FRESH_R3_INSTANCE_AUTHORIZATION_SHA256: Option<&str> = None;
+
+fn checked_operational_route(
+    root: &Path,
+    fresh_authority: Option<&str>,
+    names: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Check<cec_core::pndr_swaps_s18_binding::Route> {
+    use cec_core::pndr_swaps_s18_binding::{FRESH_R3, for_root};
+    let route = for_root(root).ok_or("S18_WINDOW_EXACT_ROOT")?;
+    if route == FRESH_R3 {
+        for name in names {
+            need(
+                ![
+                    "CEC_SWAPS_S18_WINDOW_PATH",
+                    "CEC_SWAPS_S18_WINDOW_SHA256",
+                    "CEC_SWAPS_S18_RECOVERY_AUTHORIZATION_PATH",
+                    "CEC_SWAPS_S18_RECOVERY_AUTHORIZATION_SHA256",
+                    "CEC_SWAPS_S18_CONTINUATION_SEQUENCE",
+                ]
+                .into_iter()
+                .any(|forbidden| name.as_os_str() == std::ffi::OsStr::new(forbidden)),
+                "S18_FRESH_R3_NO_R2_CONTINUATION_AUTHORITY",
+            )?;
+        }
+        fresh_authority.ok_or("S18_FRESH_R3_AUTHORITY_PENDING")?;
+        return Err("S18_FRESH_R3_AUTHORITY_READER_REQUIRED".into());
+    }
+    Ok(route)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WindowPath {
@@ -299,6 +330,11 @@ pub(super) fn checked_window_bounds(
 /// Operational scheduling is append-only. Original fixture, proof and device
 /// loss bindings continue to name the immutable controller parent.
 pub(super) fn operational_window(root: &Path) -> Check<OperationalWindow> {
+    checked_operational_route(
+        root,
+        FRESH_R3_INSTANCE_AUTHORIZATION_SHA256,
+        std::env::vars_os().map(|(name, _)| name),
+    )?;
     need(
         cec_core::pndr_swaps_s18_binding::is_fixture_root(root),
         "S18_WINDOW_EXACT_ROOT",
@@ -509,7 +545,38 @@ fn identity(root: &Path) -> Check {
     )
 }
 
+fn checked_host_route(
+    root: &Path,
+    native: &Path,
+    binding: &Value,
+) -> Check<cec_core::pndr_swaps_s18_binding::Route> {
+    let route = ck(
+        cec_core::pndr_swaps_s18_binding::route_for_binding(binding),
+        "S18_ROUTE_BINDING",
+    )?;
+    need(
+        root.as_os_str() == Path::new(route.root).as_os_str()
+            && native.as_os_str() == Path::new(route.root).join("native").as_os_str(),
+        "S18_ROUTE_ROOT_AND_NATIVE",
+    )?;
+    Ok(route)
+}
+
 impl Run {
+    pub(super) fn s18_route(&self) -> Check<cec_core::pndr_swaps_s18_binding::Route> {
+        need(
+            self.genesis.ledger().descriptor().swaps_s18_local(),
+            "S18_ROUTE_PROFILE",
+        )?;
+        let permit = self
+            .genesis
+            .ledger()
+            .descriptor()
+            .local_pndr_authorization()
+            .ok_or("S18_ROUTE_AUTHORIZATION")?;
+        checked_host_route(&self.root, &self.native, &permit.manifest()["pndr_binding"])
+    }
+
     /// Source owners complete managed intake at the caller's one signed cut,
     /// then stop before the cold reopen. Restored Bob uses the recovered owner
     /// lifecycle; source custody remains forbidden after loss.
@@ -789,6 +856,81 @@ impl Run {
                 .into(),
         );
         Ok(Value::Object(selected))
+    }
+}
+
+#[test]
+fn s18_host_routes_authenticate_binding_and_keep_r3_authority_pending() {
+    use cec_core::pndr_swaps_s18_binding::{FRESH_R3, PRIMARY, ROLES, abi};
+    let binding = |route: cec_core::pndr_swaps_s18_binding::Route| {
+        let owners = [
+            ("alice", "p"),
+            ("bob", "q"),
+            ("carol", "r"),
+            ("validator3", "validator3"),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (owner, role))| {
+            json!({
+                "owner":owner,"owner_key_hex":hex::encode([if i==3 {7} else {i as u8+1};32]),
+                "owner_root":format!("{}/w/{role}/account",route.root),
+                "endpoint_root":format!("{}/{role}",route.root)
+            })
+        })
+        .collect::<Vec<_>>();
+        json!({
+            "capacity_id_hex":hex::encode(cec_core::pndr_publication::Capacity::DposI5LocalV1.identity()),
+            "validator_keys_hex":([4u8,5,6,7]).map(|i|hex::encode([i;32])),
+            "owners": owners,
+            "workers":ROLES.into_iter().enumerate().map(|(i,role)|(role.to_owned(),json!({
+                "path":format!("/immutable/{role}"),"sha256_hex":hex::encode([i as u8+10;32]),"abi":abi(role)
+            }))).collect::<serde_json::Map<_,_>>()
+        })
+    };
+    for (selected, other) in [(PRIMARY, FRESH_R3), (FRESH_R3, PRIMARY)] {
+        let value = binding(selected);
+        let root = Path::new(selected.root);
+        assert_eq!(
+            checked_host_route(root, &root.join("native"), &value).unwrap(),
+            selected
+        );
+        assert!(checked_host_route(Path::new(other.root), &root.join("native"), &value).is_err());
+        assert!(checked_host_route(root, &Path::new(other.root).join("native"), &value).is_err());
+        assert!(checked_host_route(&root.join("."), &root.join("native"), &value).is_err());
+        let mut crossed = value;
+        crossed["owners"][1]["owner_root"] = json!(format!("{}/w/q/account", other.root));
+        assert!(checked_host_route(root, &root.join("native"), &crossed).is_err());
+    }
+    assert_eq!(
+        checked_operational_route(Path::new(PRIMARY.root), None, Vec::new()).unwrap(),
+        PRIMARY
+    );
+    assert_eq!(
+        checked_operational_route(Path::new(FRESH_R3.root), None, Vec::new()).unwrap_err(),
+        "S18_FRESH_R3_AUTHORITY_PENDING"
+    );
+    // A future pin edit alone must not enable a reader that has not been reviewed.
+    assert_eq!(
+        checked_operational_route(Path::new(FRESH_R3.root), Some(&"ab".repeat(32)), Vec::new())
+            .unwrap_err(),
+        "S18_FRESH_R3_AUTHORITY_READER_REQUIRED"
+    );
+    for name in [
+        "CEC_SWAPS_S18_WINDOW_PATH",
+        "CEC_SWAPS_S18_WINDOW_SHA256",
+        "CEC_SWAPS_S18_RECOVERY_AUTHORIZATION_PATH",
+        "CEC_SWAPS_S18_RECOVERY_AUTHORIZATION_SHA256",
+        "CEC_SWAPS_S18_CONTINUATION_SEQUENCE",
+    ] {
+        assert_eq!(
+            checked_operational_route(Path::new(FRESH_R3.root), None, [name.into()]).unwrap_err(),
+            "S18_FRESH_R3_NO_R2_CONTINUATION_AUTHORITY"
+        );
+        assert_eq!(
+            checked_operational_route(Path::new(PRIMARY.root), None, [name.into()]).unwrap(),
+            PRIMARY
+        );
     }
 }
 

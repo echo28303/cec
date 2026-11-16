@@ -1081,7 +1081,16 @@ fn check_protected_wallet_restored_runtime(
     }
     let binding = protected_wallet_binding(permit.manifest())?;
     let dest = if descriptor.swaps_s18_local() {
-        Path::new(cec_core::pndr_swaps_s18_binding::RESTORED_OWNER_ROOT)
+        let root = binding
+            .owners
+            .first()
+            .and_then(|owner| owner.endpoint_root.parent())
+            .ok_or(Error::Configuration)?;
+        Path::new(
+            cec_core::pndr_swaps_s18_binding::for_root(root)
+                .ok_or(Error::Configuration)?
+                .restored,
+        )
     } else if descriptor.dpos_b04_local() {
         Path::new(cec_core::pndr_dpos_b04_binding::RESTORED_OWNER_ROOT)
     } else if descriptor.dpos_b06_local() {
@@ -1661,7 +1670,9 @@ fn swap_external_selection_path(
     protected_s18: Option<(&Path, &Path)>,
 ) -> Result<PathBuf> {
     if let Some((directory, inputs)) = protected_s18 {
-        let expected = Path::new(cec_core::pndr_swaps_s18_binding::RESTORED_OWNER_ROOT);
+        let route = cec_core::pndr_swaps_s18_binding::for_restored(directory)
+            .ok_or(Error::Configuration)?;
+        let expected = Path::new(route.restored);
         if directory.as_os_str() != expected.as_os_str()
             || owner.as_os_str() != expected.as_os_str()
             || inputs.as_os_str() != expected.join("owner").as_os_str()
@@ -3901,92 +3912,114 @@ fn derived_account_directory_is_distinct_from_enclosing_service_scope() {
 
 #[test]
 fn s18_protected_external_selection_keeps_exact_owner_geometry() {
-    let owner = Path::new(cec_core::pndr_swaps_s18_binding::RESTORED_OWNER_ROOT);
-    let wallet = owner.join("reconstruction/restored");
-    let indexed = wallet.join("data");
-    let inputs = owner.join("owner");
-    let selected = owner.join("swap-external-selection.json");
-    assert_eq!(
-        swap_external_selection_path(owner, &wallet, Some(&indexed), Some((owner, &inputs)))
-            .unwrap(),
-        selected
-    );
-    // No protected custody keeps the original wallet-parent rule. Naming the
-    // restored owner in launch DATA cannot select the exception.
-    assert_eq!(
-        swap_external_selection_path(owner, &wallet, Some(&indexed), None).unwrap(),
-        owner.join("reconstruction/swap-external-selection.json")
-    );
-    assert_ne!(
-        swap_external_selection_path(owner, &wallet, Some(&indexed), None).unwrap(),
-        selected
-    );
-    let source_owner = Path::new("/component/original");
-    assert_eq!(
-        swap_external_selection_path(source_owner, &source_owner.join("account"), None, None)
-            .unwrap(),
-        source_owner.join("swap-external-selection.json")
-    );
-    let foreign = Path::new("/component/foreign");
-    for (directory, configured_owner, configured_wallet, configured_indexed, configured_inputs) in [
-        (
-            foreign,
-            owner.to_owned(),
-            wallet.clone(),
-            Some(indexed.clone()),
-            inputs.clone(),
-        ),
-        (
-            owner,
-            foreign.to_owned(),
-            wallet.clone(),
-            Some(indexed.clone()),
-            inputs.clone(),
-        ),
-        (
-            owner,
-            owner.to_owned(),
-            foreign.join("reconstruction/restored"),
-            Some(indexed.clone()),
-            inputs.clone(),
-        ),
-        (
-            owner,
-            owner.to_owned(),
-            wallet.clone(),
-            Some(foreign.join("data")),
-            inputs.clone(),
-        ),
-        (
-            owner,
-            owner.to_owned(),
-            wallet.clone(),
-            None,
-            inputs.clone(),
-        ),
-        (
-            owner,
-            owner.to_owned(),
-            wallet.clone(),
-            Some(indexed.clone()),
-            foreign.join("owner"),
-        ),
-        (
-            owner,
-            owner.join("../bob"),
-            wallet.clone(),
-            Some(indexed.clone()),
-            inputs.clone(),
-        ),
-    ] {
-        assert!(matches!(
-            swap_external_selection_path(
-                &configured_owner,
-                &configured_wallet,
-                configured_indexed.as_deref(),
-                Some((directory, &configured_inputs))
+    for route in cec_core::pndr_swaps_s18_binding::ROUTES {
+        let owner = Path::new(route.restored);
+        let wallet = owner.join("reconstruction/restored");
+        let indexed = wallet.join("data");
+        let inputs = owner.join("owner");
+        let selected = owner.join("swap-external-selection.json");
+        assert_eq!(
+            swap_external_selection_path(owner, &wallet, Some(&indexed), Some((owner, &inputs)))
+                .unwrap(),
+            selected
+        );
+        // No protected custody keeps the original wallet-parent rule. Naming the
+        // restored owner in launch DATA cannot select the exception.
+        assert_eq!(
+            swap_external_selection_path(owner, &wallet, Some(&indexed), None).unwrap(),
+            owner.join("reconstruction/swap-external-selection.json")
+        );
+        assert_ne!(
+            swap_external_selection_path(owner, &wallet, Some(&indexed), None).unwrap(),
+            selected
+        );
+        let source_owner = Path::new("/component/original");
+        assert_eq!(
+            swap_external_selection_path(source_owner, &source_owner.join("account"), None, None)
+                .unwrap(),
+            source_owner.join("swap-external-selection.json")
+        );
+        for crossed in cec_core::pndr_swaps_s18_binding::ROUTES
+            .into_iter()
+            .filter(|other| *other != route)
+        {
+            assert!(
+                swap_external_selection_path(
+                    owner,
+                    &wallet,
+                    Some(&indexed),
+                    Some((Path::new(crossed.restored), &inputs))
+                )
+                .is_err()
+            );
+        }
+        let foreign = Path::new("/component/foreign");
+        for (
+            directory,
+            configured_owner,
+            configured_wallet,
+            configured_indexed,
+            configured_inputs,
+        ) in [
+            (
+                foreign,
+                owner.to_owned(),
+                wallet.clone(),
+                Some(indexed.clone()),
+                inputs.clone(),
             ),
-            Err(Error::Configuration)
-        ));
+            (
+                owner,
+                foreign.to_owned(),
+                wallet.clone(),
+                Some(indexed.clone()),
+                inputs.clone(),
+            ),
+            (
+                owner,
+                owner.to_owned(),
+                foreign.join("reconstruction/restored"),
+                Some(indexed.clone()),
+                inputs.clone(),
+            ),
+            (
+                owner,
+                owner.to_owned(),
+                wallet.clone(),
+                Some(foreign.join("data")),
+                inputs.clone(),
+            ),
+            (
+                owner,
+                owner.to_owned(),
+                wallet.clone(),
+                None,
+                inputs.clone(),
+            ),
+            (
+                owner,
+                owner.to_owned(),
+                wallet.clone(),
+                Some(indexed.clone()),
+                foreign.join("owner"),
+            ),
+            (
+                owner,
+                owner.join("../bob"),
+                wallet.clone(),
+                Some(indexed.clone()),
+                inputs.clone(),
+            ),
+        ] {
+            assert!(matches!(
+                swap_external_selection_path(
+                    &configured_owner,
+                    &configured_wallet,
+                    configured_indexed.as_deref(),
+                    Some((directory, &configured_inputs))
+                ),
+                Err(Error::Configuration)
+            ));
+        }
     }
 }

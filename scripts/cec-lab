@@ -3569,6 +3569,10 @@ class Run:
                 envelope_process_tasks(Path("/proc") / str(row["pid"]), selected, start_ticks=row["start_ticks"])
 
     def start(self) -> dict:
+        # R3 is prepared offline only. Its distinct fresh authority is pending;
+        # reject before the lock, signing preflight or any native child launch.
+        require(str(self.path) != "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S18-P2/r3/native",
+                "SWAPS_S18_R3_FRESH_AUTHORITY_PENDING")
         require(getattr(self, "_context", None) is None, "RUN_CONTEXT_EXTERNAL_LIFECYCLE")
         with self.lock():
             self.require_reference_signing()
@@ -3887,8 +3891,12 @@ def swaps_s08_run_path(path):
 
 
 def swaps_s18_run_path(path):
-    # One S18-P2 original only. No predecessor roots or speculative retry roots.
-    return Path(path) == Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S18-P2/r2/native")
+    # Named public initialization layouts only; this is not live-run authority.
+    # Compare original spelling before Path can normalize slash/dot aliases.
+    return os.fspath(path) in (
+        "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S18-P2/r2/native",
+        "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S18-P2/r3/native",
+    )
 
 
 def swaps_s09_run_path(path):
@@ -4781,7 +4789,7 @@ def initialize(args) -> dict:
     require(not swaps_s06 or swaps_s06_run_path(Path(args.run_dir).absolute()), "SWAPS_S06_EXACT_FRESH_ROOT_REQUIRED")
     require(not swaps_s08 or swaps_s08_run_path(Path(args.run_dir).absolute()), "SWAPS_S08_EXACT_FRESH_ROOT_REQUIRED")
     require(not swaps_s09 or swaps_s09_run_path(Path(args.run_dir).absolute()), "SWAPS_S09_EXACT_FRESH_ROOT_REQUIRED")
-    require(not swaps_s18 or swaps_s18_run_path(Path(args.run_dir).absolute()), "SWAPS_S18_EXACT_FRESH_ROOT_REQUIRED")
+    require(not swaps_s18 or swaps_s18_run_path(args.run_dir), "SWAPS_S18_EXACT_FRESH_ROOT_REQUIRED")
     require(not swaps_s07 or swaps_s07_run_path(Path(args.run_dir).absolute()), "SWAPS_S07_EXACT_FRESH_ROOT_REQUIRED")
     require(not swaps_s05 or type(plan["local"].get("checkpoint_interval_ms")) is int and plan["local"]["checkpoint_interval_ms"] == 12000, "SWAPS_S05_CADENCE_REQUIRED")
     require(not swaps_s06 or type(plan["local"].get("checkpoint_interval_ms")) is int and plan["local"]["checkpoint_interval_ms"] == 12000, "SWAPS_S06_CADENCE_REQUIRED")

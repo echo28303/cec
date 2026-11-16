@@ -3346,7 +3346,13 @@ mod tests {
 
     #[test]
     fn swaps_s18_rebind_selects_only_original_bob_provider_inputs() {
-        let root = Path::new(l::PRIVATE_SWAPS_S18_ROOTS[0]);
+        for selected_root in l::PRIVATE_SWAPS_S18_ROOTS {
+            check_swaps_s18_rebind_selects_only_original_bob_provider_inputs(selected_root);
+        }
+    }
+
+    fn check_swaps_s18_rebind_selects_only_original_bob_provider_inputs(selected_root: &str) {
+        let root = Path::new(selected_root);
         let paths = s18_rebind_paths(root, &root.join("q/send"), &root.join("q/recv")).unwrap();
         assert_eq!(
             paths,
@@ -3363,6 +3369,14 @@ mod tests {
             (root.join("q/send"), root.join("restored/bob/recv")),
         ] {
             assert!(s18_rebind_paths(root, &sender, &recipient).is_err());
+        }
+        for other in l::PRIVATE_SWAPS_S18_ROOTS
+            .into_iter()
+            .filter(|other| *other != selected_root)
+        {
+            let other = Path::new(other);
+            assert!(s18_rebind_paths(root, &other.join("q/send"), &root.join("q/recv")).is_err());
+            assert!(s18_rebind_paths(root, &root.join("q/send"), &other.join("q/recv")).is_err());
         }
         let foreign = Path::new(l::PRIVATE_SWAPS_S09_ROOTS[0]);
         assert!(
@@ -3397,8 +3411,18 @@ mod tests {
 
     #[test]
     fn swaps_s18_rebind_staging_keeps_exact_paths_bytes_and_stable_collision() {
+        for selected_root in l::PRIVATE_SWAPS_S18_ROOTS {
+            check_swaps_s18_rebind_staging_keeps_exact_paths_bytes_and_stable_collision(
+                selected_root,
+            );
+        }
+    }
+
+    fn check_swaps_s18_rebind_staging_keeps_exact_paths_bytes_and_stable_collision(
+        selected_root: &str,
+    ) {
         use std::collections::BTreeMap;
-        let root = Path::new(l::PRIVATE_SWAPS_S18_ROOTS[0]);
+        let root = Path::new(selected_root);
         let paths = s18_rebind_paths(root, &root.join("q/send"), &root.join("q/recv")).unwrap();
         let original = [7; 160];
         let body = s18_inline_rebind_request(&original, &[8; 234], b"original kit");
@@ -3601,10 +3625,12 @@ mod tests {
             s18_retained_setup(raw, raw, inputs, &[0; 32]),
             Err(Error::Invalid)
         );
-        assert_eq!(
-            same_pair_owner(Path::new(l::PRIVATE_SWAPS_S18_ROOTS[0])),
-            Some((1, "q", "w/q", "restored/bob/original-inputs"))
-        );
+        for root in l::PRIVATE_SWAPS_S18_ROOTS {
+            assert_eq!(
+                same_pair_owner(Path::new(root)),
+                Some((1, "q", "w/q", "restored/bob/original-inputs"))
+            );
+        }
         assert_eq!(
             s18_provider_bootstrap_after_loss(Path::new(l::PRIVATE_SWAPS_S09_ROOTS[0]), &[], &[]),
             Err(Error::Invalid)
@@ -3613,7 +3639,13 @@ mod tests {
 
     #[test]
     fn swaps_s18_setup_has_distinct_magic_and_four_exact_owner_paths() {
-        let root = Path::new(l::PRIVATE_SWAPS_S18_ROOTS[0]);
+        for selected_root in l::PRIVATE_SWAPS_S18_ROOTS {
+            check_swaps_s18_setup_has_distinct_magic_and_four_exact_owner_paths(selected_root);
+        }
+    }
+
+    fn check_swaps_s18_setup_has_distinct_magic_and_four_exact_owner_paths(selected_root: &str) {
+        let root = Path::new(selected_root);
         assert_eq!(l::current_owner_names(root), ["p", "q", "r", "validator3"]);
         assert_eq!(capacity(root), w::Capacity::DposI5LocalV1);
         let encode = |tag: &[u8], selected: &Path, owners: &[&str]| {

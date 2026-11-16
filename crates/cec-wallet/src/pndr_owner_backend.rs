@@ -1864,6 +1864,40 @@ pub(crate) fn s18_start_descriptor_admitted(
         && descriptor.local_pndr_authorization().is_some()
 }
 
+#[cfg(feature = "pndr-local-network-candidate")]
+fn s18_start_keyring_matches(
+    route: cec_core::pndr_swaps_s18_binding::Route,
+    keyring: &std::path::Path,
+) -> bool {
+    keyring.as_os_str()
+        == std::path::Path::new(route.restored)
+            .join("reconstruction/restored/keyring")
+            .as_os_str()
+}
+
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+#[test]
+fn s18_start_keyring_keeps_selected_route() {
+    use cec_core::pndr_swaps_s18_binding::ROUTES;
+    for route in ROUTES {
+        let root = std::path::Path::new(route.restored);
+        assert!(s18_start_keyring_matches(
+            route,
+            &root.join("reconstruction/restored/keyring")
+        ));
+        assert!(!s18_start_keyring_matches(
+            route,
+            &root.join("reconstruction/./restored/keyring")
+        ));
+        for other in ROUTES.into_iter().filter(|other| *other != route) {
+            assert!(!s18_start_keyring_matches(
+                route,
+                &std::path::Path::new(other.restored).join("reconstruction/restored/keyring")
+            ));
+        }
+    }
+}
+
 /// Fresh owning S18 audit, with no prepared token or original-operation queue.
 /// Retained Swap/DPoS uncertainty remains DATA protected by its normal locks.
 #[cfg(feature = "pndr-local-network-candidate")]
@@ -1883,13 +1917,17 @@ fn s18_start_selection(
     {
         return Err(WalletError::Network);
     }
+    let route = cec_core::pndr_swaps_s18_binding::route_for_binding(
+        &descriptor
+            .local_pndr_authorization()
+            .ok_or(WalletError::Network)?
+            .manifest()["pndr_binding"],
+    )
+    .map_err(|_| WalletError::Network)?;
     store.check_joint_selection(view.selection_hash())?;
     let head = store.joint_head()?;
     let context = head.expected_context();
-    if head.keyring_directory().as_os_str()
-        != std::path::Path::new(cec_core::pndr_swaps_s18_binding::RESTORED_OWNER_ROOT)
-            .join("reconstruction/restored/keyring")
-            .as_os_str()
+    if !s18_start_keyring_matches(route, head.keyring_directory())
         || context.network != view.context().network
         || context.config != view.context().config
         || context.profile != view.context().profile

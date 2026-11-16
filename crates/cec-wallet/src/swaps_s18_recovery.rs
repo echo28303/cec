@@ -296,11 +296,39 @@ struct FenceProjection {
     destination: PathBuf,
     certificate_b64: String,
 }
+fn selected_fence_projection(
+    route: cec_core::pndr_swaps_s18_binding::Route,
+    projection: &FenceProjection,
+) -> bool {
+    projection.schema == "cec-swaps-s18-retained-fence-v1"
+        && projection.destination.as_os_str() == Path::new(route.restored).as_os_str()
+}
+
+#[test]
+fn s18_fence_projection_cannot_cross_restored_routes() {
+    use cec_core::pndr_swaps_s18_binding::{FRESH_R3, PRIMARY};
+    for (selected, other) in [(PRIMARY, FRESH_R3), (FRESH_R3, PRIMARY)] {
+        let mut projection = FenceProjection {
+            schema: "cec-swaps-s18-retained-fence-v1".into(),
+            destination: PathBuf::from(selected.restored),
+            certificate_b64: String::new(),
+        };
+        assert!(selected_fence_projection(selected, &projection));
+        assert!(!selected_fence_projection(other, &projection));
+        projection.destination = projection.destination.join(".");
+        assert!(!selected_fence_projection(selected, &projection));
+    }
+}
 
 pub(super) fn project_recovered_fence(
     run: &Run,
     owner: &crate::protected_recovered_owner::RecoveredOwner,
 ) -> Check {
+    let route = run.s18_route()?;
+    need(
+        owner.report().destination.as_os_str() == Path::new(route.restored).as_os_str(),
+        "S18_RECOVERED_FENCE_SELECTED_ROUTE",
+    )?;
     let certificate = ck(
         owner.recovery_fence_certificate(),
         "S18_AUTHENTICATED_RECOVERED_FENCE",
@@ -381,9 +409,7 @@ impl Run {
             let projected: FenceProjection = ck(serde_json::from_slice(&read(
                 &self.root.join("recovery-results/retained-same-pair-fence.json"),
                 pair.capacity.max_body() * 2) ?), "S18_STALE_SOURCE_FENCE_PROJECTION")?;
-            need(projected.schema == "cec-swaps-s18-retained-fence-v1"
-                && projected.destination.as_os_str() == Path::new(
-                    cec_core::pndr_swaps_s18_binding::RESTORED_OWNER_ROOT).as_os_str(),
+            need(selected_fence_projection(self.s18_route()?, &projected),
                 "S18_STALE_SOURCE_FENCE_PROJECTION_SCOPE")?;
             let fence = ck(crate::pndr_owner_restore::committed(&ck(cec_api::decode(
                 &projected.certificate_b64, pair.capacity.max_body()),

@@ -386,6 +386,7 @@ fn initialize(root: &Path) {
             &wallet_seed,
             ledger.descriptor().nam_context(),
             FieldBytes::new(ledger.root()).unwrap(),
+            cec_nam::operation::AdmissionPolicy::HistoricalNam2,
             &statement,
             &output,
             &archive_identity.to_public(),

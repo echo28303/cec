@@ -25,8 +25,7 @@ fn selected_stage<T>(
     result: Result<T>,
 ) -> Result<T> {
     if records.is_some_and(|records| {
-        records.root().as_os_str()
-            == Path::new(cec_core::pndr_swaps_s18_binding::RESTORED_OWNER_ROOT).as_os_str()
+        cec_core::pndr_swaps_s18_binding::for_restored(records.root()).is_some()
     }) {
         // Existing closed classes only; never format private DATA or paths.
         crate::indexed_store::history_stage(stage, result)
@@ -72,6 +71,14 @@ pub struct ExternalActivation {
     pub signer_path: PathBuf,
     pub directory: PathBuf,
     pub keyring: PathBuf,
+}
+fn selected_s18_external_route(
+    owner: &Path,
+    runtime: &ExternalActivation,
+) -> Option<cec_core::pndr_swaps_s18_binding::Route> {
+    let route = cec_core::pndr_swaps_s18_binding::for_restored(owner)?;
+    (runtime.selection_path.as_os_str() == owner.join("swap-external-selection.json").as_os_str())
+        .then_some(route)
 }
 pub enum ActivatedExternal {
     Bitcoin(cec_swap_btc::nam::LocalNamAdapter),
@@ -332,11 +339,9 @@ fn install_external_records(
             };
             let process = crate::pndr_owner_backend::bitcoin::s18_current_core_process(
                 &s.policy,
-                records.is_some()
-                    && runtime.selection_path.parent()
-                        == Some(Path::new(
-                            cec_core::pndr_swaps_s18_binding::RESTORED_OWNER_ROOT,
-                        )),
+                records.is_some_and(|records| {
+                    selected_s18_external_route(records.root(), runtime).is_some()
+                }),
             )?;
             let adapter = match process {
                 Some(process) => {
@@ -511,9 +516,7 @@ pub(crate) fn attach_selected_external(
                 package.inputs(),
             )?;
             require(
-                records.root()
-                    == std::path::Path::new(cec_core::pndr_swaps_s18_binding::RESTORED_OWNER_ROOT)
-                    && runtime.selection_path.parent() == Some(records.root())
+                selected_s18_external_route(records.root(), runtime).is_some()
                     && snapshot.monitor.is_none()
                     && snapshot.monitor_enrollment.is_none()
                     && snapshot.commands.is_empty(),
@@ -550,6 +553,37 @@ mod tests {
     use super::*;
     use rand_core::RngCore;
     use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn s18_external_recovery_keeps_each_selected_root_and_refuses_crossed_or_alias_paths() {
+        for route in cec_core::pndr_swaps_s18_binding::ROUTES {
+            let owner = Path::new(route.restored);
+            let mut runtime = ExternalActivation {
+                selection: Vec::new(),
+                selection_path: owner.join("swap-external-selection.json"),
+                signer_path: owner.join("swap-external-key"),
+                directory: owner.join("swap-external/trade"),
+                keyring: owner.join("swap-external/keyring"),
+            };
+            assert_eq!(selected_s18_external_route(owner, &runtime), Some(route));
+            for other in cec_core::pndr_swaps_s18_binding::ROUTES
+                .into_iter()
+                .filter(|other| *other != route)
+            {
+                assert!(selected_s18_external_route(Path::new(other.restored), &runtime).is_none());
+            }
+            runtime.selection_path = PathBuf::from(format!(
+                "{}/./swap-external-selection.json",
+                owner.display()
+            ));
+            assert!(selected_s18_external_route(owner, &runtime).is_none());
+            let unlisted = Path::new(route.root)
+                .with_file_name("r4")
+                .join("restored/bob");
+            runtime.selection_path = unlisted.join("swap-external-selection.json");
+            assert!(selected_s18_external_route(&unlisted, &runtime).is_none());
+        }
+    }
 
     #[test]
     fn protected_external_parent_uses_selected_custody_and_refuses_legacy_or_foreign() {

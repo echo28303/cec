@@ -1774,7 +1774,8 @@ class SwapsS18LauncherSelectionTests(SwapsS06LauncherSelectionTests):
         body += [node for node in tree.body if isinstance(node, ast.Assign)
                  and any(isinstance(target, ast.Name) and ("GUARD_" in target.id)
                          and target.id != "DEFAULT_GUARD_CANDIDATE" for target in node.targets)]
-        self.scope.update(DEFAULT_GUARD_CANDIDATE=Path('/must-not-open'), ROOT=DRIVER.parent.parent)
+        self.scope.update(DEFAULT_GUARD_CANDIDATE=Path('/must-not-open'), ROOT=DRIVER.parent.parent,
+                          os=os)
         exec(compile(ast.Module(body=body, type_ignores=[]), str(DRIVER), 'exec'), self.scope)
 
     def profile_fixture(self):
@@ -1789,9 +1790,14 @@ class SwapsS18LauncherSelectionTests(SwapsS06LauncherSelectionTests):
     def test_only_explicit_s05_root_and_four_validators_are_admitted(self):
         admitted = self.scope['swaps_s18_run_path']
         self.assertTrue(admitted(self.base/'S18-P2/r2/native'))
+        self.assertTrue(admitted(self.base/'S18-P2/r3/native'))
         for path in ('S18-P2/r1/native', 'S18-P1/r1/native', 'S18-P2/r2/native-copy',
-                     'S18-P2/r2/../r2/native', 'S18-P2/r3/native', 'S09-P2/r1/native', 'S08/r2/native'):
+                     'S18-P2/r2/../r2/native', 'S18-P2/r4/native', 'S09-P2/r1/native', 'S08/r2/native'):
             self.assertFalse(admitted(self.base/path), path)
+        for name in ('r2', 'r3'):
+            for tail in (f'{name}/./native', f'{name}//native', f'{name}/native/',
+                         f'{name}/../{name}/native'):
+                self.assertFalse(admitted(str(self.base) + '/S18-P2/' + tail), tail)
         topology = self.scope['_current_local_topology']
         self.assertTrue(topology(dict(validator_count=4, swaps_s18={})))
         for plan in (dict(validator_count=9, swaps_s18={}),
@@ -1799,6 +1805,53 @@ class SwapsS18LauncherSelectionTests(SwapsS06LauncherSelectionTests):
                      dict(validator_count=4, swaps_s18={}, swaps_s09={}),
                      dict(validator_count=4, swaps_s18={}, dpos_s06={})):
             self.assertFalse(topology(plan))
+
+    def test_r3_initialize_checks_raw_root_before_alias_normalization(self):
+        tree = ast.parse(DRIVER.read_text())
+        initialize = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                          and node.name == 'initialize')
+        guard = next(node for node in initialize.body if isinstance(node, ast.Expr)
+                     and any(isinstance(child, ast.Constant)
+                             and child.value == 'SWAPS_S18_EXACT_FRESH_ROOT_REQUIRED'
+                             for child in ast.walk(node)))
+        subject = compile(ast.Module(body=[guard], type_ignores=[]), str(DRIVER), 'exec')
+        self.scope['swaps_s18'] = True
+        for name in ('r2', 'r3'):
+            root = str(self.base) + f'/S18-P2/{name}'
+            self.scope['args'] = types.SimpleNamespace(run_dir=root + '/native')
+            exec(subject, self.scope)
+            for alias in ('/./native', '/native/', '/../' + name + '/native'):
+                self.scope['args'] = types.SimpleNamespace(run_dir=root + alias)
+                with self.assertRaisesRegex(self.scope['LabError'], '^SWAPS_S18_EXACT_FRESH_ROOT_REQUIRED$'):
+                    exec(subject, self.scope)
+
+    def test_r3_start_refuses_pending_authority_before_signing_or_spawn(self):
+        tree = ast.parse(DRIVER.read_text())
+        run = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'Run')
+        start = next(node for node in run.body if isinstance(node, ast.FunctionDef) and node.name == 'start')
+        body = ast.ClassDef(name='StartRun', bases=[], keywords=[], body=[start], decorator_list=[])
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[body], type_ignores=[])), str(DRIVER), 'exec'), self.scope)
+        subject = self.scope['StartRun']()
+        subject.path = self.base/'S18-P2/r3/native'
+        subject._context = None
+        subject.lock = mock.Mock(side_effect=RuntimeError('NORMAL_START_LOCK_REACHED'))
+        subject.require_reference_signing = mock.Mock()
+        subject.native_preflight = mock.Mock()
+        subject.spawn = mock.Mock()
+        with mock.patch.object(subprocess, 'Popen') as popen:
+            with self.assertRaisesRegex(self.scope['LabError'], '^SWAPS_S18_R3_FRESH_AUTHORITY_PENDING$'):
+                subject.start()
+            subject.lock.assert_not_called()
+            subject.require_reference_signing.assert_not_called()
+            subject.native_preflight.assert_not_called()
+            subject.spawn.assert_not_called()
+            popen.assert_not_called()
+            # Retained R2 still reaches its unchanged normal startup guards.
+            subject.path = self.base/'S18-P2/r2/native'
+            with self.assertRaisesRegex(RuntimeError, '^NORMAL_START_LOCK_REACHED$'):
+                subject.start()
+            subject.lock.assert_called_once_with()
+            popen.assert_not_called()
 
     def test_generated_s05_binds_its_descriptor_profile_and_capacity(self):
         identity, files = self.profile_fixture()

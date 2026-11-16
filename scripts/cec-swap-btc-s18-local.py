@@ -9,7 +9,10 @@ import os
 from pathlib import Path
 
 C = Path(__file__).resolve().parents[1]
-ROOT = C / '.local/CEC-SWAPS/S18-P2/r2'
+_roots_spec = importlib.util.spec_from_file_location('s18_core_roots', C / 'scripts/swaps_s18_roots.py')
+roots = importlib.util.module_from_spec(_roots_spec)
+_roots_spec.loader.exec_module(roots)
+ROOT = roots.selected_root()
 PORT = 19587
 WALLET = 's18-p2-fixture'
 PREFLIGHT_SCHEMA = 'cec-swaps-s18-core-preflight-v1'
@@ -25,7 +28,9 @@ sats, sha, read = _fixture.sats, _fixture.sha, _fixture.read
 
 
 class LocalCore(_fixture.LocalCore):
-    def __init__(self, root=ROOT, execution_namespace=None):
+    def __init__(self, root=None, execution_namespace=None):
+        root = ROOT if root is None else root
+        _fixture.need(ROOT != roots.R3 and Path(root) != roots.R3, 'BTC_S18_R3_FRESH_AUTHORITY_PENDING')
         super().__init__(root)
         self.execution_namespace = execution_namespace
         self.validated_setup = None
@@ -34,6 +39,7 @@ class LocalCore(_fixture.LocalCore):
             _fixture.need(self.preflight_scope(), 'BTC_S18_PREFLIGHT_SCOPE')
 
     def launch_daemon(self, argv, **options):
+        _fixture.need(ROOT != roots.R3 and self.root != roots.R3, 'BTC_S18_R3_FRESH_AUTHORITY_PENDING')
         if self.execution_namespace is not None:
             argv = self.execution_namespace.command(argv)
             options['pass_fds'] = (self.execution_namespace.descriptor,)
@@ -78,8 +84,13 @@ class LocalCore(_fixture.LocalCore):
 
 
 def main():
+    global ROOT
+    ROOT = roots.selected_root()
+    _fixture.ROOT = ROOT
+    os.environ['CEC_SWAPS_S18_ROOT'] = str(ROOT)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=('preflight', 'validate'))
+    parser.add_argument('--root', type=Path, default=ROOT)
     args = parser.parse_args()
     os.umask(0o077)
     with LocalCore() as core:

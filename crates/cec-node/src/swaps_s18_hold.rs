@@ -3,7 +3,11 @@
 //! current readiness, proof, signing-history or carried-candidate check.
 use crate::{Node, error};
 use cec_api::{Code, Result};
-use cec_core::{Id, cj, pndr_swaps_s18_binding::RUN_ROOT, wire::Phase};
+use cec_core::{
+    Id, cj,
+    pndr_swaps_s18_binding::{self, Route},
+    wire::Phase,
+};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
@@ -101,15 +105,32 @@ fn exact_hex(text: &str) -> Result<Id> {
     }
     Ok(bytes)
 }
-fn selected_database(database: &Path) -> Result<()> {
-    let base = Path::new(RUN_ROOT).join("native/validators");
+fn selected_database_geometry(route: Route, database: &Path) -> Result<()> {
+    if pndr_swaps_s18_binding::for_root(Path::new(route.root)) != Some(route) {
+        return Err(Code::WrongProfile);
+    }
+    let base = Path::new(route.root).join("native/validators");
     let relative = database
-        .strip_prefix(base)
+        .strip_prefix(&base)
         .map_err(|_| Code::WrongProfile)?;
     let parts = relative.components().collect::<Vec<_>>();
-    if !matches!(parts.as_slice(), [Component::Normal(operator), Component::Normal(data)]
-        if !operator.is_empty() && *data == "cec-data")
-        || fs::canonicalize(database).map_err(|_| Code::InvalidAuthorization)? != database
+    let [Component::Normal(operator), Component::Normal(data)] = parts.as_slice() else {
+        return Err(Code::InvalidAuthorization);
+    };
+    if operator.is_empty()
+        || *data != "cec-data"
+        || database.as_os_str() != base.join(operator).join(data).as_os_str()
+    {
+        return Err(Code::InvalidAuthorization);
+    }
+    Ok(())
+}
+fn selected_database(route: Route, database: &Path) -> Result<()> {
+    selected_database_geometry(route, database)?;
+    if fs::canonicalize(database)
+        .map_err(|_| Code::InvalidAuthorization)?
+        .as_os_str()
+        != database.as_os_str()
     {
         return Err(Code::InvalidAuthorization);
     }
@@ -209,11 +230,24 @@ fn exchange(stream: &mut UnixStream, request: &[u8], nonce: Id, deadline: Instan
     remaining(deadline)?;
     Ok(())
 }
-fn connect_and_exchange(socket: &Path, request: &[u8], nonce: Id, deadline: Instant) -> Result<()> {
-    let root = Path::new(RUN_ROOT);
-    if socket != root.join(SOCKET) {
+fn selected_socket_path(route: Route, socket: &Path) -> Result<()> {
+    let root = Path::new(route.root);
+    if pndr_swaps_s18_binding::for_root(root) != Some(route)
+        || socket.as_os_str() != root.join(SOCKET).as_os_str()
+    {
         return Err(Code::InvalidAuthorization);
     }
+    Ok(())
+}
+fn connect_and_exchange(
+    route: Route,
+    socket: &Path,
+    request: &[u8],
+    nonce: Id,
+    deadline: Instant,
+) -> Result<()> {
+    selected_socket_path(route, socket)?;
+    let root = Path::new(route.root);
     let owner = rustix::process::geteuid().as_raw();
     let root_meta = fs::symlink_metadata(root).map_err(|_| Code::InvalidAuthorization)?;
     if !root_meta.is_dir()
@@ -304,7 +338,13 @@ pub(crate) async fn before_publish(
             Ok(())
         };
     }
-    selected_database(&node.database)?;
+    let permit = node
+        .descriptor
+        .local_pndr_authorization()
+        .ok_or(Code::InvalidAuthorization)?;
+    let route = pndr_swaps_s18_binding::route_for_binding(&permit.manifest()["pndr_binding"])
+        .map_err(|_| Code::InvalidAuthorization)?;
+    selected_database(route, &node.database)?;
     let nonce_text =
         std::env::var("CEC_SWAPS_S18_HOLD_NONCE").map_err(|_| Code::InvalidAuthorization)?;
     let nonce = exact_hex(&nonce_text)?;
@@ -342,7 +382,7 @@ pub(crate) async fn before_publish(
                 .writer
                 .learn_reservation(&payment, &reserve)
                 .map_err(error::store)?;
-            connect_and_exchange(&socket, &request, nonce, deadline)
+            connect_and_exchange(route, &socket, &request, nonce, deadline)
         })
     })
     .await
@@ -361,6 +401,38 @@ mod tests {
     };
     use ed25519_dalek::{Signer, SigningKey};
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn s18_hold_routes_bind_database_without_crossing_roots_or_aliases() {
+        for route in pndr_swaps_s18_binding::ROUTES {
+            let selected = Path::new(route.root).join("native/validators/v000/cec-data");
+            selected_database_geometry(route, &selected).unwrap();
+            selected_socket_path(route, &Path::new(route.root).join(SOCKET)).unwrap();
+            for other in pndr_swaps_s18_binding::ROUTES
+                .into_iter()
+                .filter(|other| *other != route)
+            {
+                assert!(selected_database_geometry(other, &selected).is_err());
+                assert!(selected_socket_path(other, &Path::new(route.root).join(SOCKET)).is_err());
+            }
+            for socket in [
+                PathBuf::from(format!("{}/./{SOCKET}", route.root)),
+                PathBuf::from(format!("{}/{SOCKET}/", route.root)),
+                Path::new(route.root).join("another.sock"),
+            ] {
+                assert!(selected_socket_path(route, &socket).is_err());
+            }
+            for path in [
+                PathBuf::from(format!("{}/native/validators/v000/./cec-data", route.root)),
+                PathBuf::from(format!("{}/native/validators/v000/cec-data/", route.root)),
+                Path::new(route.root).join("native/validators/v000/../v000/cec-data"),
+                Path::new(route.root).join("native/validators/v000/another"),
+                Path::new(route.root).join("native/validators/cec-data"),
+            ] {
+                assert!(selected_database_geometry(route, &path).is_err());
+            }
+        }
+    }
 
     #[test]
     fn connected_release_binds_real_reserve_and_failed_original_stays_closed() {

@@ -303,13 +303,32 @@ impl PndrOwnerBackend {
             datadir: selection.policy.datadir.clone(),
             port: selection.policy.port,
         };
-        let core_process = s18_current_core_process(
-            &selection.policy,
-            self.view.network_descriptor().swaps_s18_local()
-                && self.config.owner_directory
-                    == Path::new(cec_core::pndr_swaps_s18_binding::RESTORED_OWNER_ROOT)
-                && self.services.record_key().is_some(),
-        )?;
+        let restored_scope = if self.view.network_descriptor().swaps_s18_local()
+            && self.services.record_key().is_some()
+        {
+            if let Some(route) =
+                cec_core::pndr_swaps_s18_binding::for_restored(&self.config.owner_directory)
+            {
+                let permit = self
+                    .view
+                    .network_descriptor()
+                    .local_pndr_authorization()
+                    .ok_or(WalletError::Network)?;
+                let bound = cec_core::pndr_swaps_s18_binding::route_for_binding(
+                    &permit.manifest()["pndr_binding"],
+                )
+                .map_err(|_| WalletError::Network)?;
+                if route != bound {
+                    return Err(WalletError::Network);
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let core_process = s18_current_core_process(&selection.policy, restored_scope)?;
         let retained = registered || directory.exists() || keyring.exists();
         let adapter = if let Some(process) = core_process {
             if retained {

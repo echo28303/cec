@@ -34,6 +34,36 @@ fn recovered_config(run: &Run) -> PathBuf {
     run.root
         .join("recovery-results/native-recovered-config.json")
 }
+fn checked_restored_config_route(
+    route: cec_core::pndr_swaps_s18_binding::Route,
+    value: &Value,
+) -> Check {
+    need(
+        value["owner_root"] == route.restored
+            && value["services"]["endpoint_root"] == json!(Path::new(route.root).join("q")),
+        "S18_RESTORED_CONFIG_SELECTED_ROUTE",
+    )
+}
+
+#[test]
+fn s18_restored_config_keeps_each_original_pair_and_destination_together() {
+    use cec_core::pndr_swaps_s18_binding::{FRESH_R3, PRIMARY};
+    for (selected, other) in [(PRIMARY, FRESH_R3), (FRESH_R3, PRIMARY)] {
+        let value = json!({"owner_root":selected.restored,
+            "services":{"endpoint_root":Path::new(selected.root).join("q")}});
+        checked_restored_config_route(selected, &value).unwrap();
+        assert!(checked_restored_config_route(other, &value).is_err());
+        let mut crossed = value.clone();
+        crossed["owner_root"] = json!(other.restored);
+        assert!(checked_restored_config_route(selected, &crossed).is_err());
+        crossed = value.clone();
+        crossed["services"]["endpoint_root"] = json!(Path::new(other.root).join("q"));
+        assert!(checked_restored_config_route(selected, &crossed).is_err());
+        crossed = value;
+        crossed["owner_root"] = json!(format!("{}/.", selected.restored));
+        assert!(checked_restored_config_route(selected, &crossed).is_err());
+    }
+}
 fn destination(run: &Run) -> PathBuf {
     run.root.join("restored/master")
 }
@@ -204,6 +234,7 @@ fn intended(run: &Run) -> Check<crate::wallet_recovery_package::IntendedCapture>
     ck(record.intended(), "S18_MASTER_EXPECTED_CAPTURE")
 }
 fn scope(run: &Run) -> Check {
+    run.s18_route()?;
     need(
         run.swaps_s18_journey()
             && run.genesis.ledger().descriptor().swaps_s18_local()
@@ -685,7 +716,7 @@ pub(super) fn activate(run: &Run, _target: u64) -> Check<Activated> {
             worker: worker(run, "archive")?,
             workspace: checker.workspace.clone(),
         },
-        destination: PathBuf::from(cec_core::pndr_swaps_s18_binding::RESTORED_OWNER_ROOT),
+        destination: PathBuf::from(run.s18_route()?.restored),
         coordinator: run.root.join("q/c.sock"),
         archive_verifier: worker(run, "verifier")?,
         envelope_worker: worker(run, "envelope")?,
@@ -744,8 +775,7 @@ pub(super) fn activate(run: &Run, _target: u64) -> Check<Activated> {
     super::swaps_s18_recovery::project_recovered_fence(run, &owner)?;
     config.swap_external = Some(ck(
         owner.pin(
-            &PathBuf::from(cec_core::pndr_swaps_s18_binding::RESTORED_OWNER_ROOT)
-                .join("swap-external-selection.json"),
+            &PathBuf::from(run.s18_route()?.restored).join("swap-external-selection.json"),
             32768,
         ),
         "S18_AUTHENTICATED_RESTORED_EXTERNAL_SELECTION",
@@ -864,7 +894,9 @@ impl Run {
         self.swaps_s18_journey() && self.root.join("original-owner-offline.json").exists()
     }
     pub(super) fn s18_restored_owner(&self) -> PathBuf {
-        PathBuf::from(cec_core::pndr_swaps_s18_binding::RESTORED_OWNER_ROOT)
+        // Run::load authenticated this exact root against the selected binding;
+        // source and restored paths share the same fixed per-route layout.
+        self.root.join("restored/bob")
     }
     pub(super) fn s18_restored_config(&self, target: u64, _change: bool) -> Check<Value> {
         scope(self)?;
@@ -877,6 +909,8 @@ impl Run {
             serde_json::from_slice(&read(&recovered_config(self), 262144)?),
             "S18_RESTORED_CONFIG",
         )?;
+        let route = self.s18_route()?;
+        checked_restored_config_route(route, &value)?;
         value["history_target"] = json!(target);
         Ok(value)
     }

@@ -20,6 +20,34 @@ use cec_core::{Id, pndr_catalog_authority as catalog_authority};
 use sha2::{Digest, Sha256};
 use std::{path::Path, sync::Arc, time::Instant};
 
+fn s18_restore_scope(destination: &Path, coordinator: &Path) -> bool {
+    cec_core::pndr_swaps_s18_binding::for_restored(destination).is_some_and(|route| {
+        coordinator.as_os_str() == Path::new(route.root).join("q/c.sock").as_os_str()
+    })
+}
+
+#[test]
+fn s18_restore_scope_keeps_exact_run_and_coordinator_pair() {
+    use cec_core::pndr_swaps_s18_binding::ROUTES;
+    for selected in ROUTES {
+        let root = Path::new(selected.root);
+        let destination = Path::new(selected.restored);
+        assert!(s18_restore_scope(destination, &root.join("q/c.sock")));
+        for other in ROUTES.into_iter().filter(|other| *other != selected) {
+            assert!(!s18_restore_scope(
+                destination,
+                &Path::new(other.root).join("q/c.sock")
+            ));
+        }
+        assert!(!s18_restore_scope(
+            &root.join("restored/./bob"),
+            &root.join("q/c.sock")
+        ));
+        assert!(!s18_restore_scope(destination, &root.join("q/./c.sock")));
+        assert!(!s18_restore_scope(destination, &root.join("p/c.sock")));
+    }
+}
+
 pub(crate) struct StartAdmission {
     checkpoint: Id,
     pub(crate) observation_only: bool,
@@ -217,10 +245,7 @@ impl NativeOwnerRestore {
             .any(|(destination, root)| {
                 request.destination == Path::new(destination)
                     && request.coordinator == Path::new(root).join("p/c.sock")
-            }) || (request.destination
-                == Path::new(cec_core::pndr_swaps_s18_binding::RESTORED_OWNER_ROOT)
-                && request.coordinator
-                    == Path::new(cec_core::pndr_swaps_s18_binding::RUN_ROOT).join("q/c.sock")))
+            }) || s18_restore_scope(&request.destination, &request.coordinator))
             || !matches!(
                 request.archive_codec,
                 crate::pndr_owner_runtime::ArchiveCodecSettings::DposI5LocalV1
@@ -1270,10 +1295,12 @@ impl NativeRecoveredWallet {
         deadline: Instant,
         ready: crate::pndr_owner_runtime::NativeReadyHook,
     ) -> Result<()> {
-        let expected = Path::new(cec_core::pndr_swaps_s18_binding::RESTORED_OWNER_ROOT);
+        let route = cec_core::pndr_swaps_s18_binding::for_restored(&config.owner_root)
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let expected = Path::new(route.restored);
         if !genesis.ledger().descriptor().swaps_s18_local()
-            || config.owner_root != expected
-            || self.selected(session)?.records().root() != expected
+            || config.owner_root.as_os_str() != expected.as_os_str()
+            || self.selected(session)?.records().root().as_os_str() != expected.as_os_str()
             || action.observation_only
             || Instant::now() >= deadline
         {
@@ -1528,8 +1555,7 @@ impl NativeRecoveredWallet {
         let owner = self.selected(session)?;
         if self.runtime.is_none()
             || !self.protected
-            || owner.report().destination
-                != Path::new(cec_core::pndr_swaps_s18_binding::RESTORED_OWNER_ROOT)
+            || cec_core::pndr_swaps_s18_binding::for_restored(&owner.report().destination).is_none()
             || !owner.report().disk_reopened
         {
             return Err(WalletError::RecoveryGuarded);

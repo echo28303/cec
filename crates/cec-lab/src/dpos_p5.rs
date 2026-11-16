@@ -881,7 +881,13 @@ mod tests {
     }
     #[test]
     fn swaps_s18_assembly_selects_only_exact_native_scope_before_io() {
-        let root = Path::new(cec_core::pndr_swaps_s18_binding::RUN_ROOT);
+        for selected_root in cec_core::pndr_swaps_s18_binding::ROOTS {
+            check_swaps_s18_assembly_selects_only_exact_native_scope_before_io(selected_root);
+        }
+    }
+
+    fn check_swaps_s18_assembly_selects_only_exact_native_scope_before_io(selected_root: &str) {
+        let root = Path::new(selected_root);
         let run = root.join("native");
         let blocks = root.join("history");
         let input = root.join("fee-assemble-input.json");
@@ -890,14 +896,27 @@ mod tests {
         for other_run in [
             root.join("other"),
             root.join("native/child"),
-            root.parent().unwrap().join("r3/native"),
+            root.parent()
+                .unwrap()
+                .join(if selected_root.ends_with("/r2") {
+                    "r3/native"
+                } else {
+                    "r2/native"
+                }),
             Path::new(cec_core::pndr_swaps_s04_binding::RUN_ROOT).join("native"),
         ] {
             assert!(!swaps_s18_assembly_scope(
                 &other_run, &blocks, &input, &output
             ));
         }
-        let other = root.parent().unwrap().join("r3/crossed.json");
+        let other = root
+            .parent()
+            .unwrap()
+            .join(if selected_root.ends_with("/r2") {
+                "r3/crossed.json"
+            } else {
+                "r2/crossed.json"
+            });
         for crossed in [
             &other,
             &root.join("../r3/crossed.json"),

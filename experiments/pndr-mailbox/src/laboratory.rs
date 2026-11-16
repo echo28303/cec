@@ -2342,8 +2342,21 @@ mod current_local_policy_tests {
     }
     #[test]
     fn swaps_s18_routes_four_exact_namespaces_without_new_capacity() {
-        let root = Path::new(PRIVATE_SWAPS_S18_ROOTS[0]);
+        for selected_root in PRIVATE_SWAPS_S18_ROOTS {
+            check_swaps_s18_routes_four_exact_namespaces_without_new_capacity(selected_root);
+        }
+    }
+
+    fn check_swaps_s18_routes_four_exact_namespaces_without_new_capacity(selected_root: &str) {
+        let root = Path::new(selected_root);
         assert!(is_swaps_s18_root(root));
+        for alias in [
+            format!("{selected_root}/"),
+            format!("{selected_root}/."),
+            format!("{selected_root}-other"),
+        ] {
+            assert!(!is_swaps_s18_root(Path::new(&alias)));
+        }
         assert!(uses_dpos_local_capacity(root));
         assert_eq!(current_owner_names(root), ["p", "q", "r", "validator3"]);
         assert_eq!(delivery_object_allowance(root), 8);

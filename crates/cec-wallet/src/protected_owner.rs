@@ -1562,11 +1562,7 @@ impl ProtectedSetup {
         artifacts: &cec_nam::genesis_partition::OwnerArtifacts,
         instruction: Id,
     ) -> Result<cec_nam::genesis_partition::OwnerEvidence> {
-        if self.directory
-            != std::path::Path::new(cec_core::pndr_swaps_s18_binding::RUN_ROOT).join("w/validator3")
-        {
-            return Err(WalletError::Network);
-        }
+        s18_genesis_custody_route(&self.directory)?;
         self.vault
             .authenticate_current(current.unlock())
             .map_err(vault_error)?;
@@ -3145,4 +3141,35 @@ mod portable_source_tests {
         assert_eq!(snapshot(), before);
         fs::remove_dir_all(root).unwrap();
     }
+}
+
+fn s18_genesis_custody_route(directory: &Path) -> Result<cec_core::pndr_swaps_s18_binding::Route> {
+    let root = directory
+        .parent()
+        .and_then(Path::parent)
+        .ok_or(WalletError::Network)?;
+    let route = cec_core::pndr_swaps_s18_binding::for_root(root).ok_or(WalletError::Network)?;
+    if directory.as_os_str() != Path::new(route.root).join("w/validator3").as_os_str() {
+        return Err(WalletError::Network);
+    }
+    Ok(route)
+}
+
+#[test]
+fn s18_genesis_custody_routes_keep_exact_validator3_directories() {
+    for route in cec_core::pndr_swaps_s18_binding::ROUTES {
+        let selected = Path::new(route.root).join("w/validator3");
+        assert_eq!(s18_genesis_custody_route(&selected).unwrap(), route);
+        for path in [
+            Path::new(route.root).join("w/validator3/account"),
+            Path::new(route.root).join("w/p"),
+            Path::new(route.root).join("validator3"),
+            PathBuf::from(format!("{}/w/validator3/", route.root)),
+            PathBuf::from(format!("{}/w/./validator3", route.root)),
+            Path::new(route.root).join("w/validator3/../validator3"),
+        ] {
+            assert!(s18_genesis_custody_route(&path).is_err());
+        }
+    }
+    assert!(s18_genesis_custody_route(Path::new("/component/foreign/w/validator3")).is_err());
 }
