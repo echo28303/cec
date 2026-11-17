@@ -348,7 +348,12 @@ impl NativeWallet {
     pub fn s03_retained_refusal_codes(
         &self,
         session: &Session,
-    ) -> Result<Vec<crate::runtime_ipc::ResponseCode>> {
+    ) -> Result<
+        Vec<(
+            crate::runtime_ipc::ResponseStatus,
+            Option<crate::runtime_ipc::ResponseCode>,
+        )>,
+    > {
         let selected = self.selected(session)?;
         require(selected.directory() == root().join("custody/p/account"))?;
         let directory = selected.directory().join("runtime-client");
@@ -380,14 +385,15 @@ impl NativeWallet {
             require(
                 value["schema"] == "cec-wallet-runtime-client-receipt-v1"
                     && value["local_request_id"] == id
-                    && value["phase"] == "reply_observed",
+                    && (value["phase"] == "reply_observed"
+                        || value["phase"] == "delivery_attempted_unknown"),
             )?;
-            if !value["response"]["error_code"].is_null() {
-                codes.push(
-                    serde_json::from_value(value["response"]["error_code"].clone())
-                        .map_err(|_| WalletError::Artifact)?,
-                );
-            }
+            codes.push((
+                serde_json::from_value(value["response"]["status"].clone())
+                    .map_err(|_| WalletError::Artifact)?,
+                serde_json::from_value(value["response"]["error_code"].clone())
+                    .map_err(|_| WalletError::Artifact)?,
+            ));
         }
         Ok(codes)
     }
