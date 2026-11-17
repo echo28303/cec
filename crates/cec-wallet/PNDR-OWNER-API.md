@@ -321,12 +321,16 @@ retains its observed height, and grants no spending authority. This mechanism
 does not cache incoming Available results or spending commands. Publication and
 write-time fences can still delay the first response.
 
-Status, read-only Discover/Quote/Estimate and original-ID Query/FeeEvidence allow
-up to 30 seconds for the actor's reply.
-Their client response window is 62 seconds, including one existing queued
-service turn. These reads perform fresh authenticated provider checks; the
-longer reply allowance does not change framing, queues, financial-command
-waits, validation, or the restrictions on reusing a late observation.
+Status, read-only Discover/Quote/Estimate/FeeEvidence and contact
+PreviewContact/AcceptContact/VerifyContact allow up to 30 seconds for the actor's
+reply and 62 seconds for the client, including one existing queued service turn.
+Contact review and acceptance authenticate current provider data and can publish
+protected private state synchronously. Original-ID Query/CommandStatus use their
+separate 180-second actor and 362-second client windows. These response windows
+preserve framing, queues, financial-command waits, validation, current authority,
+service expiry and the restrictions on reusing a late observation. An Unknown
+contact acceptance retains its exact attempted request; it is not a rejection or
+permission to create a replacement acceptance.
 
 An identical Contact read or Quote request can also retrieve one previously
 undelivered result while the owner remains idle. Contact matches the exact root;

@@ -124,7 +124,10 @@ fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, Duration) {
         || matches!(
             command,
             TypedRuntimeCommand::ContactPayment {
-                operation: crate::pndr_api::Command::Contact { .. }
+                operation: crate::pndr_api::Command::PreviewContact { .. }
+                    | crate::pndr_api::Command::AcceptContact { .. }
+                    | crate::pndr_api::Command::VerifyContact { .. }
+                    | crate::pndr_api::Command::Contact { .. }
                     | crate::pndr_api::Command::Discover { .. }
                     | crate::pndr_api::Command::Quote { .. }
                     | crate::pndr_api::Command::PlanSend { .. }
@@ -141,6 +144,8 @@ fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, Duration) {
                     | crate::pndr_api::Command::ExportFixedRequest { .. }
             }
         );
+    // Contact history/review and exact acceptance perform current authenticated
+    // provider checks and can synchronously publish protected private state.
     // Observations perform current authenticated provider and policy checks.
     // Portable request admission also commits its original through the actual
     // protected publisher; its reply must cover that durable operation. Neither
@@ -2632,7 +2637,7 @@ mod tests {
         }
     }
     #[test]
-    fn only_observational_commands_have_extended_reply_waits() {
+    fn protected_work_has_bounded_extended_reply_waits() {
         assert_eq!(
             command_reply_waits(&TypedRuntimeCommand::Status),
             (Duration::from_secs(30), Duration::from_secs(62))
@@ -2668,7 +2673,8 @@ mod tests {
         #[cfg(feature = "pndr-send-candidate")]
         {
             use crate::pndr_api::{
-                Command, PaymentLeg, Quote, QuoteLeg, ServiceAllowance, SupplyRequest,
+                Command, ContactReview, PaymentLeg, Quote, QuoteLeg, ServiceAllowance,
+                SupplyRequest,
             };
             for command in [
                 TypedRuntimeCommand::RecoveredOperationReview {
@@ -2699,7 +2705,46 @@ mod tests {
                 asset_hex: "aa".repeat(32),
                 amount: 1,
             };
+            let review = ContactReview {
+                accepting_owner_root_hex: "11".repeat(32),
+                root_hex: "11".repeat(32),
+                network_hex: "11".repeat(32),
+                config_hex: "11".repeat(32),
+                profile_hex: "11".repeat(32),
+                genesis_hex: "11".repeat(32),
+                destination_hex: "11".repeat(32),
+                bundle_id_hex: "11".repeat(32),
+                parent_hex: "11".repeat(32),
+                policy_commitment_hex: "11".repeat(32),
+                directory_hex: "11".repeat(32),
+                arrangement_hex: "11".repeat(32),
+                locator_hex: "11".repeat(32),
+                delivery_key_digest_hex: "11".repeat(32),
+                recovery_key_digest_hex: "11".repeat(32),
+                history_id_hex: "11".repeat(32),
+                bundle_generation: 1,
+                delivery_generation: 1,
+                recovery_generation: 1,
+                issued_at: 1,
+                valid_until: 100,
+            };
             for operation in [
+                Command::PreviewContact {
+                    root_hex: "11".repeat(32),
+                    label: String::new(),
+                    history_b64: vec![cec_api::encode(&[1])],
+                },
+                Command::AcceptContact {
+                    acceptance_id_hex: "22".repeat(32),
+                    review,
+                    label: String::new(),
+                    history_b64: vec![cec_api::encode(&[1])],
+                },
+                Command::VerifyContact {
+                    root_hex: "11".repeat(32),
+                    label: String::new(),
+                    history_b64: vec![cec_api::encode(&[1])],
+                },
                 Command::Contact {
                     root_hex: "11".repeat(32),
                 },

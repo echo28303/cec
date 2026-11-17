@@ -16,7 +16,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 pub struct ReplyLoss {
     stop: Arc<AtomicBool>,
@@ -77,6 +77,7 @@ impl ReplyLoss {
                     .unwrap();
                 let confirm = typed["command"] == "contact_payment"
                     && typed["operation"]["operation"] == "confirm";
+                let started = Instant::now();
                 actor.check_current().unwrap();
                 let mut backend = UnixStream::connect(actor.kernel_path()).unwrap();
                 actor.check_current().unwrap();
@@ -86,6 +87,25 @@ impl ReplyLoss {
                 write(&mut backend, &request);
                 let response = read(&mut backend);
                 let reply: Value = serde_json::from_slice(&response).unwrap();
+                if matches!(
+                    typed["operation"]["operation"].as_str(),
+                    Some("preview_contact" | "accept_contact" | "verify_contact")
+                ) {
+                    let path = receipt.parent().unwrap().join(format!(
+                        "contact-reply-{}.json",
+                        hex::encode(Sha256::digest(&request))
+                    ));
+                    let record = json!({"scope":"actual actor reply; no financial effect claim", "operation":typed["operation"]["operation"], "actor_status":reply["status"], "actor_error_code":reply["error_code"], "backend_elapsed_ms":started.elapsed().as_millis()});
+                    let mut file = fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(path)
+                        .unwrap();
+                    file.write_all(&serde_json::to_vec(&record).unwrap())
+                        .unwrap();
+                    file.sync_all().unwrap();
+                }
                 if confirm && reply["status"] == "accepted" && !d.swap(true, Ordering::AcqRel) {
                     let record = json!({"boundary":"real actor Confirm reply received then deliberately dropped","request_envelope_sha256":hex::encode(Sha256::digest(&request)),"command_id":typed["operation"]["command_id"],"actor_status":reply["status"]});
                     let mut file = fs::OpenOptions::new()

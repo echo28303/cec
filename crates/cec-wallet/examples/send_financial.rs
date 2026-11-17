@@ -778,7 +778,12 @@ fn import_policy(
         .unwrap();
     let grant = owner.wallet.approve(&owner.session, &preview).unwrap();
     let response = client.deliver_once_authorized(&retained, &grant).unwrap();
-    assert!(response.error_code.is_none());
+    assert!(
+        response.error_code.is_none(),
+        "contact acceptance status={:?} error_code={:?}",
+        response.status,
+        response.error_code
+    );
     assert!(matches!(
         response.status,
         cec_wallet::runtime_ipc::ResponseStatus::Observed
