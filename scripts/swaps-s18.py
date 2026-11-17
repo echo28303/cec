@@ -392,6 +392,7 @@ HOST_SOURCE = {'crates/cec-wallet/src/pndr_recovery.rs',
     'crates/cec-wallet/src/swaps_s18_recovered_resident.rs',
     'crates/cec-wallet/src/swaps_s18_dpos.rs',
     'crates/cec-wallet/src/runtime_client.rs', 'crates/cec-wallet/src/runtime_ipc.rs',
+    'crates/cec-wallet/src/wallet_store.rs',
     'crates/cec-wallet/src/swap_claim_continuation.rs', 'crates/cec-wallet/src/swap_s18_continuation.rs',
     'crates/cec-wallet/src/swaps_s18_retention.rs', 'crates/cec-wallet/src/nam_payments_native.rs'}
 DISCOVERY_SOURCE = {'crates/cec-core/src/pndr_s28_grant.rs',
@@ -407,10 +408,13 @@ PROVIDER_SOURCE = DISCOVERY_SOURCE | {
 def host_source_for(selected=None):
     # Preserve the actual compiler-input vintages of immutable earlier hosts.
     files = HOST_SOURCE
+    if selected is None or selected.get('sequence', 0) < 38:
+        files = files - {'crates/cec-wallet/src/wallet_store.rs'}
     if selected is None or selected.get('sequence', 0) < 34:
         files = files - {'crates/cec-wallet/src/swap_claim_continuation.rs',
                          'crates/cec-wallet/src/swap_s18_continuation.rs'}
-    return files if selected and selected.get('scheduling_window') else (files - {'crates/cec-wallet/src/runtime_ipc.rs'})
+    return files if selected and (selected.get('scheduling_window') or selected.get('sequence', 0) >= 38) else (
+        files - {'crates/cec-wallet/src/runtime_ipc.rs'})
 
 
 def prelaunch_binding(path, digest):
@@ -598,6 +602,10 @@ def r3_current_source(selected, original):
                                    'crates/cec-wallet/src/swap_s18_continuation.rs'))
             if selected.get('native_settlement') is not None:
                 host_delta.add('crates/cec-wallet/src/swaps_s09_resident.rs')
+            if selected.get('completed_payout') is not None:
+                host_delta.add('crates/cec-wallet/src/native_session_recovered_master.rs')
+                if selected.get('sequence', 0) >= 38:
+                    host_delta.add('crates/cec-wallet/src/wallet_store.rs')
         need(not Path(name).is_absolute() and '..' not in Path(name).parts
              and file.resolve(strict=True) == file and not file.is_symlink()
              and (name in CORRECTABLE_SOURCE or row == prior

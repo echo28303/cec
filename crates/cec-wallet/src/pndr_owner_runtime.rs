@@ -48,7 +48,7 @@ pub struct PinnedFile {
     pub sha256_hex: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContextBinding {
     pub network_hex: String,
@@ -57,7 +57,7 @@ pub struct ContextBinding {
     pub genesis_hex: String,
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OpenMode {
     Unpublished,
@@ -66,7 +66,7 @@ pub enum OpenMode {
 
 /// Explicit fixture release has no remote transport. Private release consumes
 /// the existing original-manifest selection, including its normal trust checks.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ReleaseSettings {
     OfflineFixture {
@@ -636,7 +636,7 @@ impl CheckedLocalSelection {
 }
 
 /// Archive envelope admission is an explicit local deployment selection.
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ArchiveCodecSettings {
     S28LocalV1,
@@ -652,14 +652,14 @@ impl From<ArchiveCodecSettings> for cec_abci::pndr_transport::ArchiveCodec {
     }
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecipientServiceSettings {
     pub enrollment: PinnedFile,
     pub key_cipher: PinnedFile,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceSettings {
     pub archive_codec: ArchiveCodecSettings,
@@ -694,7 +694,7 @@ pub struct ServiceSettings {
 
 /// Original public catalog coordinates, retained independently with enrollment.
 /// The request worker still authenticates the actual catalog/head/page evidence.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RequestFloor {
     pub network_hex: String,
@@ -706,7 +706,7 @@ pub struct RequestFloor {
     pub tail_hex: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RequestSettings {
     pub signer_worker: PinnedFile,
@@ -721,7 +721,7 @@ pub struct RequestSettings {
 
 /// Owner-only launch DATA. It opens enrolled software-backed state and never
 /// provisions a new identity, wallet, recovery backend, grant or route.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct OwnerRuntimeConfig {
     pub schema: String,

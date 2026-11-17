@@ -1507,3 +1507,12 @@ relaxing native observation freshness.
 Stopped-cut metadata uses its own bounded8MiB reader and32768-entry inventory.
 Authority documents keep their4MiB reader. Full stopped identities and subsequent
 locked native audits remain required; these are representation bounds only.
+
+Recovered S18 Start prepares its full owning checkpoint before minting approval
+and retains that same locked opening across fresh factor authentication. Its
+approval binding includes the entire launch configuration and selected-current
+fingerprint, so a grant cannot move between different prepared actions;
+fresh custody, context and physical-current checks still precede consumption.
+The held audit is retired before authorized policy mutation, and normal full
+runtime opening/audits remain before actor creation. The120-second grant and
+original parent deadline are unchanged.

@@ -957,6 +957,43 @@ class R3PrelaunchBinding(unittest.TestCase):
             compiled['source_files'][name]=original['corrected_source']['source_files'][name]
             with self.assertRaisesRegex(RuntimeError,'COMPATIBLE_COMPILED_HOST'):controller.r3_current_source(selected,original)
 
+    def test_current_start_checkpoint_requires_new_store_compiler_row_and_completed_scope(self):
+        session='crates/cec-wallet/src/native_session_recovered_master.rs';store='crates/cec-wallet/src/wallet_store.rs'
+        for name in (session,store):
+            file=self.source/name;file.parent.mkdir(parents=True,exist_ok=True);file.write_text('original '+name)
+            self.files[name]=dict(sha256=controller.sha(file),bytes=file.stat().st_size)
+        ready=self.source/'scripts/swaps-s06.py';ready.write_text('readiness')
+        self.files['scripts/swaps-s06.py']=dict(sha256=controller.sha(ready),bytes=ready.stat().st_size)
+        original=json.loads(json.dumps(self.selected));current=json.loads(json.dumps(original['corrected_source']))
+        for name in (session,store):
+            file=self.source/name;file.write_text('held current checkpoint correction '+name)
+            current['source_files'][name]=dict(sha256=controller.sha(file),bytes=file.stat().st_size)
+        current.update(source_head='head',source_tree='tree',support_head='support',patch_sha256=hashlib.sha256(b'diff').hexdigest())
+        selected=dict(stage=controller.R3_ACCEPTED_NATIVE_STAGE,sequence=38,parent_sha256='b'*64,
+            prelaunch_selection=dict(path=str(self.root/'prelaunch-selection-0001.json'),sha256='c'*64),
+            host_correction=dict(build_id='held-start-host',sha256='held-start-role'),corrected_source=current,
+            completed_payout={'unit_already_validated_cursor':True})
+        compiled=dict(self.expected,parent_sha256='b'*64,prelaunch_selection_sha256='c'*64,
+            original_wallet_test_build='host',cargo_locks=self.locks,
+            source_files={n:current['source_files'][n] for n in ('host.rs',session,store)})
+        self.builds['held-start-host']=dict(roles={'wallet_test':dict(sha256='held-start-role')},provenance=compiled)
+        def git(argv,**options):
+            if 'diff' in argv:return b'diff'
+            return 'tree' if argv[-1]=='HEAD^{tree}' else 'support' if options['cwd']==self.source.parent/'swaps-s01-support' else 'head'
+        with patch.object(controller,'HOST_SOURCE',{'host.rs',session,store}),patch.object(controller.subprocess,'check_output',side_effect=git):
+            self.assertNotIn(store,controller.host_source_for())
+            self.assertNotIn(store,controller.host_source_for(dict(sequence=37,scheduling_window={'path':'same'})))
+            self.assertIn(store,controller.host_source_for(selected))
+            controller.r3_current_source(selected,original)
+            saved=compiled['source_files'].pop(store)
+            with self.assertRaisesRegex(RuntimeError,'COMPATIBLE_COMPILED_HOST'):controller.r3_current_source(selected,original)
+            compiled['source_files'][store]=saved
+            selected.pop('completed_payout')
+            with self.assertRaisesRegex(RuntimeError,'CONTROLLER_ONLY_CORRECTION'):controller.r3_current_source(selected,original)
+            selected['completed_payout']={'unit_already_validated_cursor':True}
+            selected['stage']=controller.R3_CONFIRMED_CLAIM_STAGE
+            with self.assertRaisesRegex(RuntimeError,'CONTROLLER_ONLY_CORRECTION'):controller.r3_current_source(selected,original)
+
 
 class R3ResetScheduling(unittest.TestCase):
     setUp = R3PrelaunchBinding.setUp
