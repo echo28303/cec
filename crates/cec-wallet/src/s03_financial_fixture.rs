@@ -164,6 +164,9 @@ impl NativeWallet {
         role: Role,
         original: [u8; 16],
     ) -> Result<S03GuardedOriginalDisposition> {
+        fn checked<T>(stage: &str, result: Result<T>) -> Result<T> {
+            result.inspect_err(|error| eprintln!("S03 guarded read {stage}: {error:?}"))
+        }
         let selected = self.selected(session)?;
         require(selected.directory() == root().join("custody").join(role.name()).join("account"))?;
         require(original != [0; 16])?;
@@ -206,12 +209,15 @@ impl NativeWallet {
             .replay_height()
             .map_err(crate::indexed_store::joint_error)?;
         let mut store = crate::wallet_store::WalletStore::open_joint(&indexed, head)?;
-        selected.check_store(&mut store)?;
-        require(matches!(
-            store.check_native_writable(),
-            Err(WalletError::PersistenceUncertain)
-        ))?;
-        let operation = store.pndr_workflow_operation(&original)?;
+        checked("owner identity", selected.check_store(&mut store))?;
+        checked(
+            "writable refusal",
+            require(matches!(
+                store.check_native_writable(),
+                Err(WalletError::PersistenceUncertain)
+            )),
+        )?;
+        let operation = checked("operation", store.pndr_workflow_operation(&original))?;
         let Some(operation) = operation else {
             self.selected(session)?;
             return Ok(S03GuardedOriginalDisposition {
@@ -220,19 +226,25 @@ impl NativeWallet {
                 retained: None,
             });
         };
-        require(operation.command == original)?;
+        checked("operation identity", require(operation.command == original))?;
         let native = operation.native_command;
         let request = store.pndr_send_request(&native)?;
         if let Some(request) = &request {
-            require(request.command == native && request.local_command == original)?;
+            checked(
+                "request identity",
+                require(request.command == native && request.local_command == original),
+            )?;
         }
         let intent = match store.intent_state(&native)? {
             None => S03GuardedIntentState::Absent,
             Some(crate::wallet_store::IntentState::Prepared) => S03GuardedIntentState::Prepared,
             Some(crate::wallet_store::IntentState::Proved { .. }) => S03GuardedIntentState::Proved,
         };
-        let proof_dispatched = store.pndr_workflow_proof_dispatched(&native)?;
-        let outbox = store.pndr_outbox(&native)?;
+        let proof_dispatched = checked(
+            "proof dispatch",
+            store.pndr_workflow_proof_dispatched(&native),
+        )?;
+        let outbox = checked("outbox", store.pndr_outbox(&native))?;
         let receipt_present = match &outbox {
             Some(outbox) => store.receipt(&outbox.tx)?.is_some(),
             None => false,

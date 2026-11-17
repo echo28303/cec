@@ -1298,9 +1298,10 @@ fn settle_original(
     ));
     let syncing = Instant::now();
     loop {
-        let status = client.status_details().unwrap();
-        if status.verified_height == 4 && status.private_scan_height == 4 {
-            break;
+        if let Ok(status) = client.status_details() {
+            if status.verified_height == 4 && status.private_scan_height == 4 {
+                break;
+            }
         }
         assert!(
             syncing.elapsed() < Duration::from_secs(900),
