@@ -181,6 +181,21 @@ pub(super) async fn run_trace(
         },
         genesis,
     };
+    resume_owner_trace(h, owner, started).await;
+}
+
+/// Continue the existing protected owner; no seed/key provisioning or new
+/// genesis is permitted at the stopped H20 boundary.
+pub(super) async fn resume_owner_trace(
+    mut h: A1History,
+    mut owner: CurrentWallet,
+    started: Instant,
+) {
+    let root = h.inner.root.clone();
+    assert!(selected(&root));
+    assert!(matches!(h.height(), 10 | 20));
+    let deadline = lifetime_work_deadline();
+    let genesis = h.inner.genesis.clone();
     let pool = h
         .inner
         .genesis

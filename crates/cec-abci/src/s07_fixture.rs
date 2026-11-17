@@ -238,6 +238,24 @@ impl Driver {
         )
         .0
     }
+    /// Closed Wide01 committed/signed20 restoration, with a fixed zero-sign
+    /// audit at ordinal21 and the first later native decision at ordinal22.
+    pub fn with_a6_wide_h20_continuation(
+        binary: &Path,
+        root: &Path,
+        timeout: Duration,
+        genesis: [u8; 32],
+        tip: [u8; 32],
+        permit: [u8; 32],
+        source: [u8; 20],
+        work: u64,
+        expires: u64,
+    ) -> Self {
+        Self::with_a6_closed_continuation(
+            binary, root, timeout, genesis, tip, permit, source, work, expires, 20,
+        )
+        .0
+    }
     /// H18 private Guards and the already signed selector19 are different cuts.
     /// Restore every original decision through19, then return its exact cached
     /// public request/response. This method never signs or initializes.
@@ -375,7 +393,11 @@ impl Driver {
         cut: u8,
     ) -> (Self, Value) {
         use std::os::unix::fs::MetadataExt;
-        let parent = Path::new(cec_core::pndr_dpos_b10_a6_binding::OWNER_HISTORY_RUN_ROOT);
+        let parent = Path::new(if cut == 20 {
+            cec_core::pndr_dpos_b10_a6_binding::WIDE_RUN_ROOT
+        } else {
+            cec_core::pndr_dpos_b10_a6_binding::OWNER_HISTORY_RUN_ROOT
+        });
         assert_eq!(root, parent.join("public"));
         assert_eq!(root.canonicalize().unwrap(), root);
         let (base, height, first_new, operation, purpose) = match cut {
@@ -400,7 +422,14 @@ impl Driver {
                 "resume_b10_a6_v6_h19_signed20",
                 "same-target06-h19-exact-published-target20",
             ),
-            _ => panic!("unselected exact Root06 cut"),
+            20 => (
+                21,
+                20,
+                21,
+                "resume_b10_a6_wide_h20",
+                "same-wide01-h20-before-financial-work",
+            ),
+            _ => panic!("unselected exact A6 cut"),
         };
         let decisions = parent.join("driver-decisions");
         let directory = fs::symlink_metadata(&decisions).unwrap();
@@ -472,7 +501,7 @@ impl Driver {
         assert_eq!(restored["genesis_sha256"], hex::encode(genesis));
         assert_eq!(restored["block_hash_hex"], hex::encode(tip));
         assert_eq!(restored["new_signatures"], 0);
-        if cut >= 18 {
+        if matches!(cut, 18 | 19) {
             assert_eq!(restored["committed_height"], cut);
             assert_eq!(restored["first_new_native_signature"], first_new);
         }
@@ -2800,7 +2829,8 @@ impl Driver {
                     | "resume_b10_a1_exact_prefix"
                     | "resume_b10_a6_v6_h17"
                     | "resume_b10_a6_v6_h18_signed19"
-                    | "resume_b10_a6_v6_h19_signed20",
+                    | "resume_b10_a6_v6_h19_signed20"
+                    | "resume_b10_a6_wide_h20",
                 ) => expires,
                 Some("block") => work,
                 _ => panic!("unselected A1 continuation operation"),
@@ -2821,12 +2851,19 @@ impl Driver {
                     "resume_b10_a6_v6_h17"
                 }
                 21 => {
-                    assert_eq!(
-                        self.retained.as_ref().unwrap().0,
-                        Path::new(cec_core::pndr_dpos_b10_a6_binding::OWNER_HISTORY_RUN_ROOT)
+                    if self.retained.as_ref().unwrap().0
+                        == Path::new(cec_core::pndr_dpos_b10_a6_binding::WIDE_RUN_ROOT)
                             .join("driver-decisions")
-                    );
-                    "resume_b10_a6_v6_h18_signed19"
+                    {
+                        "resume_b10_a6_wide_h20"
+                    } else {
+                        assert_eq!(
+                            self.retained.as_ref().unwrap().0,
+                            Path::new(cec_core::pndr_dpos_b10_a6_binding::OWNER_HISTORY_RUN_ROOT)
+                                .join("driver-decisions")
+                        );
+                        "resume_b10_a6_v6_h18_signed19"
+                    }
                 }
                 23 => {
                     assert_eq!(
@@ -2930,6 +2967,7 @@ impl Driver {
                         (sequence, request["op"].as_str()),
                         (18, Some("resume_b10_a6_v6_h17"))
                             | (21, Some("resume_b10_a6_v6_h18_signed19"))
+                            | (21, Some("resume_b10_a6_wide_h20"))
                             | (23, Some("resume_b10_a6_v6_h19_signed20"))
                     ));
                     let mut canonical = serde_json::to_vec(&response).unwrap();

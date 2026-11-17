@@ -48,6 +48,14 @@ func b10A6WideSelectExecution(f *s03Fixture, cleanup bool) (b10A6Execution, erro
 	if f.root != filepath.Join(b10A6WideRoot, "public") {
 		return execution, nil
 	}
+	if f.a6WideH20Checked != nil {
+		p, original, err := f.a6WideH20Checked.current(f, cleanup)
+		if err != nil {
+			return execution, err
+		}
+		f.a1WorkExpires, f.a1Expires = p.Work, p.Expires
+		return original, nil
+	}
 	path := os.Getenv("CEC_B10_A6_WIDE_INVOCATION_PATH")
 	if path != filepath.Join(b10A6WideRoot, "invocations/01.json") {
 		return execution, errors.New("B10_A6_WIDE_INVOCATION_PATH")

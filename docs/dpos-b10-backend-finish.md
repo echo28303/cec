@@ -278,3 +278,51 @@ branch. It now follows the same exact branch charge as Exit and Move, while
 finalized monetary validation remains unchanged. A pure owning application
 check and same-original continuation are pending; no replacement payment,
 proof, signature20, Reserve or Publish is created by this correction.
+
+### Retained Target06 completed; Wide H20 recovery in progress
+
+Clean source `e64aac0512a7cb9d68e4a50bf7e0cb7f8315b0ec` froze managed build
+`fecc1bc95ea8b6a248d65ddd90a361e0192a3dd33f5ff3de1b4ce83f945efc5e`.
+Owner `d0329265ad188b7fc5d99f924a67c6aa5da521d3af4a09a58a2c7af1d8e5699c`
+and producer `e72ca28bf73f9c6f11fc098f17b7199273b6311d0116f435bf15e9ccb419e964`
+used the unchanged observer and private worker closure. The exact saved Target20
+passed both genuine proposal validation and authenticated native preparation in
+a41.35-second no-signing diagnostic. All four Guard sequences stayed62, with
+no H20 stage, and the owner remained17. The source correction bound the original
+record/audit bytes and unchanged operational window; it did not renew admission.
+
+The same original then completed H20/E22, Realize40, Close42 and Redeem44:
+**9,714,548 native atoms plus3,894 carry quanta**, with124,110 retained shares and
+158,514 withdrawn shares. All four Guards and owner reached F45; signed46
+authenticated next authority47. Five applied originals and the separate expired,
+locked Adopt plan remain retained. The active residual is owned, unspent and
+unlocked. A future zero-target witness was checked only, with no new plan/proof.
+The180.92-second actor completed before its unchanged work deadline and stopped
+with no owned process. No saved proof, Adopt, Target Reserve or Publish was
+reissued. All earlier failures remain historical.
+
+A separate process then passed full replay, four normal Guard/DB audits and the
+protected owner audit in55.93seconds. It checked old E after eviction, six plans,
+five originals, the expired locked original and current signed46/authority47.
+Guard sequence153 and Reserve count5 stayed unchanged for every writer. It
+created no key, signature, proof or money operation. Timings: loader1.10s,
+independent replay24.94s, four Guard audits12.90s, owner reopen1.37s and other
+checks15.61s. OS caches remained enabled; this is separate-process evidence,
+not cold-storage or power-loss assurance.
+
+The payout continuation's non-atomic sampled high-water estimate was493,658,112
+allocated bytes,13,299 inodes,1,322,188,800 aggregate RSS bytes and302 descriptors.
+Selected immutable executables separately occupied190,140,416 allocated bytes.
+The original Target06 setup interval had the higher sampled RSS of1,541,005,312.
+These are provisioned local intervals, not permanent storage or public limits.
+
+The wide selection first stopped before keys/native state because its worker
+manifest had the wrong wrapper shape. That failed receipt is retained; the
+unchanged original invocation/clock was reused after correcting preparation.
+Its actual chain then passed H1/H5/H10 and committed H20 to all four Guards,
+where a periodic reopen caught an application still holding writer0. The caller
+now drops the committed application before reopening. The42 complete private
+decision files contain init plus blocks1–20, with no signed21. The existing
+protected owner is at9 and no commission plan or monetary original has begun.
+Closed same-chain recovery is being implemented; no key/history reset or new
+wide monetary original is substituted.

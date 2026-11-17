@@ -134,3 +134,14 @@ async fn continue_retained_target_v6_h19_exact_originals() {
 fn retained_target_v6_h20_application_audit() {
     crate::dpos_b10_p4_tests::audit_retained_target_h20_application();
 }
+
+#[tokio::test]
+#[ignore = "same Wide01 private prefix through20; no signatures, plans or proofs"]
+async fn retained_wide_h20_no_signing_recovery_audit() {
+    crate::dpos_b10_p4_tests::audit_retained_wide_h20_no_signing_recovery().await;
+}
+#[tokio::test]
+#[ignore = "same Wide01 originals and protected owner; first new native signature21"]
+async fn continue_retained_wide_h20_exact_originals() {
+    crate::dpos_b10_p4_tests::continue_retained_wide_h20().await;
+}

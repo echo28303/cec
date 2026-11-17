@@ -2122,3 +2122,10 @@ pub(crate) async fn continue_retained_target_h19() {
 pub(crate) fn audit_retained_target_h20_application() {
     a1::audit_target_h20_application();
 }
+
+pub(crate) async fn audit_retained_wide_h20_no_signing_recovery() {
+    a1::audit_wide_h20_no_signing_recovery().await;
+}
+pub(crate) async fn continue_retained_wide_h20() {
+    a1::continue_wide_h20().await;
+}

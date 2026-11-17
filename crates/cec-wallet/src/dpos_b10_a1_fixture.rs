@@ -1,6 +1,8 @@
 //! One fresh A1 financial primary. Ignored unless explicitly selected by the owning controller.
 use super::*;
 use cec_core::pndr_dpos_b10_a1_binding as a1;
+#[path = "dpos_b10_a6_wide_resume.rs"]
+mod wide_resume;
 #[path = "dpos_b10_a6_admission.rs"]
 mod admission_fixture;
 #[path = "dpos_b10_a6_application_audit.rs"]
@@ -1443,6 +1445,8 @@ impl A1History {
                 .unwrap();
         } else {
             app.commit();
+            // Periodic segment reopen needs exclusive Guard ownership.
+            drop(app);
         }
         for writer in self.inner.writers.iter().skip(1) {
             writer.commit_checkpoint(height, record.input_hash).unwrap();
@@ -2318,4 +2322,11 @@ pub(super) fn audit_target_current_public_bootstrap() {
 
 pub(super) fn audit_target_history_public_full_replay() {
     current_fixture::audit_retained_public_full_replay();
+}
+
+pub(super) async fn audit_wide_h20_no_signing_recovery() {
+    wide_resume::run(true).await;
+}
+pub(super) async fn continue_wide_h20() {
+    wide_resume::run(false).await;
 }
