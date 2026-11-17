@@ -32,6 +32,10 @@ pub enum Command {
     Contact {
         root_hex: String,
     },
+    /// Explicit read-only provisional single-Send plan.
+    PlanSend {
+        request: crate::send_planning::SendPlanRequest,
+    },
     /// Advisory work/fee context for an ordinary Send with these payment legs.
     Estimate {
         legs: Vec<PaymentLeg>,
@@ -180,6 +184,7 @@ impl Command {
     }
     pub fn valid(&self) -> bool {
         match self {
+            Self::PlanSend { request } => request.valid(),
             Self::AcceptContact {
                 acceptance_id_hex,
                 review,
@@ -1273,6 +1278,9 @@ pub enum Response {
     Contact {
         contact: ContactView,
     },
+    SendPlan {
+        plan: crate::send_planning::SendPlanData,
+    },
     Estimate {
         estimate: crate::fee_estimator::FeeEstimate,
     },
@@ -1325,6 +1333,7 @@ impl Response {
     pub fn valid_for(&self, command: &Command) -> bool {
         self.valid()
             && match (self, command) {
+                (Self::SendPlan { plan }, Command::PlanSend { request }) => plan.valid_for(request),
                 (
                     Self::ContactPreview { review, .. },
                     Command::PreviewContact {
@@ -1572,6 +1581,7 @@ impl Response {
                     && c.bundle_generation > 0
                     && c.valid_until > 0
             }
+            Self::SendPlan { plan } => plan.valid(),
             Self::Quote { quote } => quote.valid(),
             Self::Estimate { estimate } => estimate.valid(),
             Self::SupplyEstimate { request, estimate } => {
@@ -2056,6 +2066,9 @@ enum CommandWire {
     Contact {
         root_hex: String,
     },
+    PlanSend {
+        request: crate::send_planning::SendPlanRequest,
+    },
     Estimate {
         legs: Vec<PaymentLeg>,
         max_age_seconds: u64,
@@ -2184,6 +2197,7 @@ impl<'de> Deserialize<'de> for Command {
                 history_b64,
             },
             CommandWire::Contact { root_hex } => Self::Contact { root_hex },
+            CommandWire::PlanSend { request } => Self::PlanSend { request },
             CommandWire::Estimate {
                 legs,
                 max_age_seconds,

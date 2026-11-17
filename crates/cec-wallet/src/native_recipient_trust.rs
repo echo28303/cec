@@ -1,5 +1,6 @@
 //! Native exact recipient review over the selected encrypted wallet index.
-//! No service, replay, financial command or spending capability is issued.
+//! Retained-cut planning restores authenticated public state without opening a
+//! service or issuing a financial command or spending capability.
 use super::*;
 use crate::{
     native_network::{NativeNetwork, ViewToken},
@@ -17,8 +18,87 @@ pub struct RecipientTrust {
     session: Session,
     id: Id,
     clock_floor: u64,
+    planner_view: Option<cec_abci::incremental::VerifiedIncremental>,
 }
 impl RecipientTrust {
+    pub(crate) fn planning_identity(&self) -> Id {
+        self.id
+    }
+
+    /// Plan at this locked owner's authenticated retained cut. This does not
+    /// observe a current chain, open services or issue spending authority.
+    pub(crate) fn plan_send_at_cut(
+        &mut self,
+        genesis: &cec_abci::genesis::ApplicationGenesis,
+        request: &crate::send_planning::SendPlanRequest,
+        time: u64,
+    ) -> Result<crate::send_planning::SendPlanData> {
+        self.authority
+            .check_session(&self.session)
+            .map_err(refused)?;
+        self.custody.check_current()?;
+        if time == 0 || time < self.clock_floor {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.clock_floor = time;
+        let expected = &self.custody.context;
+        let actual = genesis.ledger().context();
+        if actual.network != expected.network
+            || actual.config != expected.config
+            || actual.profile != expected.profile
+            || genesis.ledger().genesis_hash() != expected.genesis
+        {
+            return Err(WalletError::Network);
+        }
+        let head = self.custody.wallet.store.joint_head()?;
+        let selected = head.expected_context();
+        if head.wallet_identity().map_err(|_| WalletError::History)? != self.custody.wallet_id
+            || selected.network != expected.network
+            || selected.config != expected.config
+            || selected.profile != expected.profile
+            || selected.genesis != expected.genesis
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        if self.planner_view.is_none() {
+            let pages = head
+                .keyring_directory()
+                .parent()
+                .ok_or(WalletError::RecoveryGuarded)?
+                .join("public-pages");
+            self.planner_view = Some(
+                cec_abci::incremental::VerifiedIncremental::restore(genesis, head, &pages)
+                    .map_err(|_| WalletError::History)?,
+            );
+        }
+        let view = self.planner_view.as_mut().ok_or(WalletError::History)?;
+        // Private contact maintenance can advance this owning store. Refresh
+        // reuses the already checked public pages only when their exact public
+        // record, context and wallet remain unchanged; public drift refuses.
+        self.custody.wallet.refresh_view(view)?;
+        let plan = crate::send_planning::plan_send_with_estimator(
+            &mut self.custody.wallet,
+            view,
+            &self.runtime,
+            request,
+            time,
+            None,
+            None,
+        )?;
+        if plan.wallet_id != self.custody.wallet_id
+            || plan.cut.network != expected.network
+            || plan.cut.config != expected.config
+            || plan.cut.profile != expected.profile
+            || plan.cut.genesis != expected.genesis
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.custody.check_current()?;
+        self.authority
+            .publish_session(&self.session, || plan)
+            .map_err(refused)
+    }
+
     pub(crate) fn request_owner(&self) -> Id {
         self.custody.owner
     }
@@ -122,6 +202,7 @@ impl NativeWallet {
                 session: session.clone(),
                 id,
                 clock_floor: 0,
+                planner_view: None,
             })
             .map_err(refused)
     }

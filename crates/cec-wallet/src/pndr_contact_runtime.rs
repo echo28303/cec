@@ -466,7 +466,7 @@ impl ContactRuntime {
         )?;
         Ok(Some(contact_view(&policy, &trusted.label)))
     }
-    fn check_request(
+    pub(crate) fn check_request(
         &self,
         wallet: &mut WalletV2,
         request_id: &str,

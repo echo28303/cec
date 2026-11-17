@@ -136,6 +136,17 @@ mod owner {
         cut: OrdinaryBalanceCut,
     }
     impl WalletV2 {
+        /// Capture the same authenticated owner cut used by ordinary balances,
+        /// without enumerating display balances. This is DATA, never a lock or
+        /// permission to spend the selected notes.
+        pub(crate) fn ordinary_plan_cut(
+            &mut self,
+            view: &mut VerifiedIncremental,
+        ) -> Result<(Id, OrdinaryBalanceCut)> {
+            let capture = self.ordinary_balance_capture(view)?;
+            Ok((capture.wallet, capture.cut))
+        }
+
         fn ordinary_balance_capture(&mut self, view: &mut VerifiedIncremental) -> Result<Capture> {
             if self.store.synchronizing() {
                 return Err(WalletError::NotSynchronized);

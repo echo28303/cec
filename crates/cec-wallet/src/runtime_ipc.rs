@@ -127,6 +127,7 @@ fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, Duration) {
                 operation: crate::pndr_api::Command::Contact { .. }
                     | crate::pndr_api::Command::Discover { .. }
                     | crate::pndr_api::Command::Quote { .. }
+                    | crate::pndr_api::Command::PlanSend { .. }
                     | crate::pndr_api::Command::Estimate { .. }
                     | crate::pndr_api::Command::EstimateSupply { .. }
                     | crate::pndr_api::Command::EstimateContribution { .. }

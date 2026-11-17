@@ -77,3 +77,7 @@ required-features = ["wallet-accounts-candidate", "pndr-local-network-candidate"
 [[example]]
 name = "send_drafts"
 required-features = ["wallet-accounts-candidate", "pndr-local-network-candidate"]
+
+[[example]]
+name = "send_planning"
+required-features = ["wallet-accounts-candidate", "pndr-local-network-candidate"]

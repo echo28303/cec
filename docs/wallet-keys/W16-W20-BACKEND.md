@@ -108,3 +108,105 @@ The [S01 support report](https://github.com/echo28303/cec-support/blob/codex/w16
 owns actual normal/cold and unit results, binary bindings and failures. S02–S08,
 GUI, public activation, live payment/delivery and platform qualification are outside
 this milestone; they must not be inferred from draft persistence evidence.
+
+## S02: exact non-spending single-Send planning
+
+`native_send_planning` composes the protected S01 draft with the actual receiving,
+registry, fee and ordinary-input owners. It adds no financial engine, persistence
+format, signer or background worker. The ordinary caller is
+[`examples/send_planning.rs`](../../crates/cec-wallet/examples/send_planning.rs).
+
+### Calling the planner
+
+Use the actual selected operational `NativeWallet`, its method session and
+`AccountRoute`, and the exact S01 draft ID/revision. The draft must contain one
+positive full-identity payment leg and its original independently checked
+`SignedInput`. Use `native_amounts::Denomination` for decimal entry; CEC has
+precision zero and token precision comes from the authenticated registry.
+
+Pass deliberate `SendChoices { maximum, fee, deadline }`. These choices and the
+result are ephemeral native planning DATA bound to that protected revision;
+reopening never imports a persisted Max or fee as permission. The existing draft
+fee is unapproved editor DATA. Planning explicitly selects and displays its fee;
+S03 must retain and review those exact resulting terms before any financial use.
+A Max result does not silently edit the draft or subscribe to its balance.
+
+Two existing ownership routes share one implementation:
+
+- `NativeNetwork::plan_saved_send` takes the already locked `RecipientTrust` and
+  independently selected authenticated `ApplicationGenesis`. It restores the
+  original checked public view once, then reuses it while its public selection
+  remains identical. It requires the genuine operational source allocation and
+  authenticates actual accepted recipient policy. Its scope is an **authenticated
+  retained owner cut requiring current spending review**, not live readiness.
+  It starts no services. Without configured authenticated market observations,
+  Suggested is explicitly unavailable.
+- `NativeNetwork::plan_send` uses the selected managed `RuntimeClient` and current
+  native chain-trust join. `Command::PlanSend` runs on the existing owner and
+  acquires advice through the established estimator. It is a read, with no
+  financial command ID. This route additionally requires an already running,
+  correctly provisioned owner; planning does not start one.
+
+Both return an opaque `NativeSendPlan`, with no serialization or financial
+command/approval conversion. Publish through `publish_saved_send_plan` or
+`publish_send_plan`; these recheck the same reader/client, source, network token,
+protected revision, signed inputs, current policy, cut and clocks. Drift refuses.
+A caller must deliberately compute and show a new plan. The published
+`SendPlanView` includes source account/draft/revision, currentness, message
+**audience** and exact bounded owner DATA. The private annotation stays solely
+in the encrypted draft; Debug does not expose the native plan. The recipient
+message is projected with its audience even when a financial quote is unavailable.
+
+An authenticated input plan does not require the sender's funded receiving
+arrangement to exist. If that protected policy is absent, the planner still
+checks actual accepted recipient and ordinary inputs, returns a fixed amount
+when selection is proven, and exposes `SenderPolicyUnavailable` with no financial
+quote. It never invents a source bundle or bypasses funded completion. A present
+corrupt, expired or foreign source policy refuses. This keeps input planning
+usable while the existing source protection and S03 quote gates remain intact.
+
+### Amount, fees and expiry
+
+Max uses the same authenticated native eligibility and selection code as an
+ordinary send, excluding spent and reserved inputs. It respects the actual
+shared input capacity, change/output limits and u64 wire domain. Native Max
+subtracts the exact selected CEC fee. Token Max first requires separate eligible
+CEC fee inputs and counts those against the same input capacity. An insufficient
+or unsupported selection returns no Max, with explicit constraints. Display
+`available_at_cut` is never used to manufacture selectable funds. No splitting,
+conversion, cross-account borrowing, locks or reservation release occurs. The same
+scan supplies aggregate CEC funding to the existing W11 `holding_advice` arithmetic;
+CEC fee shortage, principal shortage and input capacity are distinct. Aggregate
+funding advice remains separate from the actual selectable Max.
+
+`FeeChoice::{Suggested,Zero,Custom { atoms }}` uses canonical CEC atom strings.
+Zero/Custom depend on actual descriptor policy, independently of advice.
+Suggested requires fresh owner-authenticated observations and matching resource,
+context and amount evidence. Absent, stale or conflicting evidence means Estimate
+unavailable. Fees never escalate or change inside a fixed plan; no offer promises
+inclusion. The existing amount-independent Transfer resource bound may be reused
+for the fixed Max at the same cut without repeating checkpoint probes.
+
+`DeadlineChoice::{Default,ThroughHeight { height },NoExpiration}` follows actual
+admission grammar. Default is unavailable until an authenticated calibrated
+network rule exists. Custom supports only future inclusive heights on profiles
+that admit that wire policy; no wall-clock deadline is invented. Historical NAM2
+NoExpiration retains `None`; enabled NAM3 uses explicit `NoExpiration`.
+All fee choices and Max also check the existing conservative Transfer resource
+bound against authenticated policy capacity. The result exposes that bound,
+policy identity and network-admission status. Disabled admission is an explicit
+constraint, even when retained-cut input/quote DATA can be calculated.
+Suggested with a finite cutoff is unavailable until the estimator's conservative
+resource mapper accounts for that body's additional bytes. No consensus rule
+changes follow. Recipient, sender and signed-request expiry, provisional quote
+expiry and network admission cutoff are separate fields. With no financial
+quote, its expiry and sender-policy expiry remain absent; `plan_valid_until` is
+bounded by the actual signed recipient/request policies, with no invented quote
+window. NoExpiration overrides
+none of them, and expiry never cancels an admitted or Unknown original.
+
+Every result retains `RequiresCurrentSpendingReview`. S02 creates no approval,
+retained financial original, proof, payment signature, reservation, PNDR delivery
+or network dispatch. S03 still owns complete final review, current eligibility,
+exact approval and original-command retention. See the paired S02 support report
+for executed versus unsupported/unrun modes and exact component provenance.

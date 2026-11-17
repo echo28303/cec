@@ -4117,6 +4117,27 @@ impl PndrOwnerBackend {
                             };
                         self.response(ResponseStatus::Observed, observed, None)
                     }
+                    Command::PlanSend { request } => {
+                        if self.frozen() {
+                            return Err(WalletError::Busy);
+                        }
+                        #[cfg(feature = "pndr-local-network-candidate")]
+                        let allow_local =
+                            matches!(self.config.release, ReleaseTarget::Local { .. });
+                        #[cfg(not(feature = "pndr-local-network-candidate"))]
+                        let allow_local = false;
+                        let plan = crate::send_planning::plan_send(
+                            &mut self.wallet,
+                            &mut self.view,
+                            &self.contact,
+                            &self.services,
+                            &request,
+                            now,
+                            allow_local,
+                            self.config.observation_deadline,
+                        )?;
+                        self.response(ResponseStatus::Observed, Response::SendPlan { plan }, None)
+                    }
                     Command::Estimate {
                         legs,
                         max_age_seconds,

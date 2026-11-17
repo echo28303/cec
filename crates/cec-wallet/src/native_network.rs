@@ -1123,7 +1123,7 @@ impl NativeNetwork {
         )?;
         self.publish(token, || result)
     }
-    fn checked_draft(
+    pub(crate) fn checked_draft(
         &self,
         token: &ViewToken,
         account: &AccountRoute,

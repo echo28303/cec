@@ -1817,3 +1817,35 @@ feature graph; ordinary Cargo example builds may unify the wallet's development
 features. S01 grants no quote, financial approval, reservation, proof, payment
 signature, dispatch or external application signing authority. Its caller is a
 native foundation, not a GUI Send acceptance; S02 and later phases remain separate.
+
+## W16–W20 S02 single-Send planning caller
+
+Use `native_send_planning::SendChoices` and `NativeNetwork::{plan_saved_send,
+plan_send}` over the exact protected draft revision. The opaque result can only
+be published through its matching `publish_*_send_plan` revalidation method.
+The saved route requires an actual selected operational account and locked
+recipient owner but starts no financial service; label it as planning at the
+retained authenticated cut requiring current spending review. The managed route
+additionally checks current native chain trust and an already provisioned owner.
+
+[`W16-W20-BACKEND.md`](W16-W20-BACKEND.md#s02-exact-non-spending-single-send-planning)
+documents the full caller, exact native/token Max, explicit fee choices,
+profile-dependent admission grammar, separate expiry facts and unavailable
+states. [`examples/send_planning.rs`](../../crates/cec-wallet/examples/send_planning.rs)
+is the normal-feature caller. Its component fixture is non-spending evidence,
+with genuine protected custody, accepted policy and native ordinary notes; it
+is not live payment or GUI qualification.
+
+A missing sender receiving policy is a distinct `SenderPolicyUnavailable`
+constraint: actual eligible-input Max can still be shown, while the financial
+quote and its expiry stay absent. Do not synthesize a source bundle or treat this
+as spending readiness.
+
+Show exact amount/precision/asset and CEC fee, source/draft revision, Max cut,
+policy generation, independent expiry facts and constraints. Keep the private
+annotation in its encrypted draft. Unsupported Default/Custom/Suggested choices
+must display their actual reason; do not substitute Zero, NoExpiration or a
+larger Max. Choices/results are ephemeral; cold reopen needs a deliberate fresh
+calculation. No planning DATA can replace S03 final financial review or native
+authorization. Existing originals and Unknown locks remain under their original
+owners.
