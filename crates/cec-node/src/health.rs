@@ -2,9 +2,17 @@
 use cec_api::{Code, Result};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{fs::File, io::Read, path::Path};
+use std::{fs::File, io::Read, path::Path, sync::OnceLock};
 
-fn executable_hash() -> Result<String> {
+pub(crate) fn executable_hash() -> Result<&'static str> {
+    static EXECUTABLE_HASH: OnceLock<Result<String>> = OnceLock::new();
+    EXECUTABLE_HASH
+        .get_or_init(hash_running_executable)
+        .as_deref()
+        .map_err(|code| *code)
+}
+
+fn hash_running_executable() -> Result<String> {
     // /proc/self/exe retains the running inode if a separate build replaces the
     // path. The lab additionally freezes each executable before launch.
     let mut executable = File::open("/proc/self/exe").map_err(|_| Code::Unavailable)?;
@@ -37,11 +45,15 @@ fn executable_hash() -> Result<String> {
 }
 
 pub fn provenance() -> Result<Value> {
+    provenance_with_observer_lock(include_bytes!("../../../artifacts/abci-observer-lock.json"))
+}
+
+pub(crate) fn provenance_with_observer_lock(observer_lock: &[u8]) -> Result<Value> {
     Ok(json!({
         "node_binary_sha256": executable_hash()?,
         "cargo_lock_sha256": hex::encode(Sha256::digest(include_bytes!("../../../Cargo.lock"))),
         "monetary_format": "cec-nam-v1",
-        "native_observer_lock_sha256": hex::encode(Sha256::digest(include_bytes!("../../../artifacts/abci-observer-lock.json"))),
+        "native_observer_lock_sha256": hex::encode(Sha256::digest(observer_lock)),
         "version": env!("CARGO_PKG_VERSION")
     }))
 }

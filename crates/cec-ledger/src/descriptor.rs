@@ -68,6 +68,7 @@ pub struct NetworkDescriptor {
     pub(crate) native_genesis_sha: Option<Id>,
     swap_settlement: bool,
     dpos_b07_local: bool,
+    dpos_b10_a7_live_local: bool,
     dpos_b08_local: bool,
     dpos_b10_integrated_local: bool,
     dpos_b10_lifetime_local: bool,
@@ -150,8 +151,11 @@ impl NetworkDescriptor {
             v["schema_version"] == cec_core::pndr_dpos_b10_p6_binding::DESCRIPTOR_SCHEMA;
         let dpos_b10_lifetime_local =
             v["schema_version"] == cec_core::pndr_dpos_b10_p7_binding::DESCRIPTOR_SCHEMA;
-        let dpos_b10_retained_frontier_local = v["schema_version"]
-            == cec_core::pndr_dpos_b10_a6_binding::OWNER_FRONTIER_DESCRIPTOR_SCHEMA;
+        let dpos_b10_a7_live_local =
+            v["schema_version"] == cec_core::pndr_dpos_b10_a7_binding::DESCRIPTOR_SCHEMA;
+        let dpos_b10_retained_frontier_local = dpos_b10_a7_live_local
+            || v["schema_version"]
+                == cec_core::pndr_dpos_b10_a6_binding::OWNER_FRONTIER_DESCRIPTOR_SCHEMA;
         let dpos_b10_retained_local = dpos_b10_retained_frontier_local
             || v["schema_version"] == cec_core::pndr_dpos_b10_a1_binding::DESCRIPTOR_SCHEMA;
         let dpos_b10_unified_local =
@@ -343,6 +347,8 @@ impl NetworkDescriptor {
                         cec_core::pndr_s28_capacity::NamS12Local::identity()
                     } else if nam_s10 {
                         cec_core::pndr_s28_capacity::NamS10Local::identity()
+                    } else if dpos_b10_a7_live_local {
+                        cec_core::pndr_dpos_b10_a7_binding::profile()
                     } else if dpos_b10_retained_frontier_local {
                         cec_core::pndr_dpos_b10_a6_binding::owner_frontier_profile()
                     } else if dpos_b10_retained_local {
@@ -655,6 +661,7 @@ impl NetworkDescriptor {
             native_genesis_sha: None,
             swap_settlement,
             dpos_b07_local,
+            dpos_b10_a7_live_local,
             dpos_b08_local,
             dpos_b10_integrated_local,
             dpos_b10_lifetime_local,
@@ -886,6 +893,10 @@ impl NetworkDescriptor {
     }
     pub fn dpos_b10_retained_local(&self) -> bool {
         self.dpos_b10_retained_local
+    }
+    /// Exact live-local V2 descriptor. A loaded local permit remains necessary.
+    pub fn dpos_b10_a7_live_local(&self) -> bool {
+        self.dpos_b10_a7_live_local
     }
     /// Fresh paged-held/claim-root codecs; never inferred from a local permit.
     pub fn dpos_b10_retained_frontier_local(&self) -> bool {

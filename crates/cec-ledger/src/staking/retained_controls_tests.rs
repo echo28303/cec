@@ -129,6 +129,15 @@ fn a6_controls_past64_exact_retry_history_refusals_and_reopen() {
     }
     assert_eq!(state.checked_control_count(), 65);
     assert_eq!(state.checked_control_summary().unwrap().0, 65);
+    let suffix = state
+        .checked_retained_control_receipts_after(Some((3, 12)))
+        .unwrap()
+        .map(|row| {
+            let (_, row) = row.unwrap();
+            (row.accepted_height, row.accepted_operation)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(suffix, [(3, 13), (3, 14)]);
     assert!(state.controls.is_empty());
     assert_eq!(state.candidate(pool).unwrap().sequence, 65);
     assert_eq!(state.candidate(pool).unwrap().metadata, "control-65");

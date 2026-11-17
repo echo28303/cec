@@ -254,7 +254,151 @@ pub struct NativeWallet {
     method: Option<StagedMethod>,
     exchange: exchange::ExchangeState,
 }
+
+/// One protected owner, with its original encrypted writer held for local staking.
+/// Each command still requires the native session and its current checked chain.
+#[cfg(feature = "pndr-local-network-candidate")]
+pub struct LocalStakingWallet<'a> {
+    native: &'a NativeWallet,
+    session: &'a Session,
+    wallet: crate::CurrentWallet,
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+impl LocalStakingWallet<'_> {
+    pub fn preview(&self, operation: &crate::dpos_owner::Command) -> Result<ActionPreview> {
+        self.native
+            .authority
+            .preview_runtime(
+                self.session,
+                &TypedRuntimeCommand::Staking {
+                    operation: operation.clone(),
+                },
+            )
+            .map_err(refused)
+    }
+
+    pub fn execute(
+        &mut self,
+        operation: crate::dpos_owner::Command,
+        approval: Option<&WireAuthorization>,
+        deadline: Instant,
+    ) -> Result<serde_json::Value> {
+        let authority = &self.native.authority;
+        authority.check_session(self.session).map_err(refused)?;
+        if Instant::now() >= deadline {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let chain = crate::pndr_owner_backend::ChainDispatch::capture_startup(
+            authority.clone(),
+            self.wallet.genesis.clone(),
+        )?;
+        let wire;
+        let approval = match approval {
+            Some(approval) => approval,
+            None => {
+                // Session-only authority is accepted only for the command's
+                // existing read class, never for a financial effect.
+                wire = authority.session_wire(self.session).map_err(refused)?;
+                &wire
+            }
+        };
+        let _deadline = cec_abci::pndr_transport::request_deadline_scope(deadline);
+        self.wallet.dpos_b10_authorized_command_with_chain(
+            operation,
+            authority,
+            approval,
+            Some(chain),
+        )
+    }
+}
+
 impl NativeWallet {
+    /// Open the checked inactive A7 staking lane using this exact selected owner.
+    /// The local claim has no external recipient or provider delivery.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn open_local_staking<'a>(
+        &'a self,
+        session: &'a Session,
+        env: &setup::SetupEnvironment<'_>,
+        api_address: std::net::SocketAddr,
+    ) -> Result<LocalStakingWallet<'a>> {
+        if !self.protected
+            || self.recovered
+            || self.recovery_only
+            || self.shared_writer.is_some()
+            || self.runtime.is_some()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let selected = self.selected(session)?;
+        let descriptor = env.genesis.ledger().descriptor();
+        let permit = descriptor
+            .local_pndr_authorization()
+            .filter(|permit| descriptor.dpos_b10_a7_live_local() && permit.b10_a7_live().is_some())
+            .ok_or(WalletError::Network)?;
+        let (key, owner) = permit.b10_owner().ok_or(WalletError::Network)?;
+        let root = cec_abci::genesis::b10_a7_configured_root(env.engine_genesis)
+            .map_err(|_| WalletError::Network)?;
+        let engine_config = env.engine_genesis.with_file_name("config.toml");
+        let api = api_address.to_string();
+        let exact_member = permit.manifest()["nodes"].as_array().is_some_and(|nodes| {
+            nodes.iter().any(|node| {
+                node["api_address"].as_str() == Some(api.as_str())
+                    && node["engine_config_path"].as_str().map(Path::new)
+                        == Some(engine_config.as_path())
+            })
+        });
+        if !exact_member
+            || !api_address.ip().is_loopback()
+            || api_address.port() == 0
+            || env.history_blocks != root.join("history")
+            || selected.directory() != Path::new(owner)
+            || selected.public_owner()? != key
+        {
+            return Err(WalletError::Network);
+        }
+        let chain = crate::pndr_owner_backend::ChainDispatch::capture_startup(
+            self.authority.clone(),
+            env.genesis.clone(),
+        )?;
+        let _lease = selected.setup_lease()?;
+        let owner = selected.directory();
+        let wallet_dir = owner.join("wallet");
+        let pages = owner.join("public-pages");
+        let (mut wallet, view) = crate::pndr_import_history::reopen_with_identity(
+            &wallet_dir,
+            &owner.join("keyring"),
+            &env.genesis,
+            &pages,
+            selected.identity(),
+        )?;
+        selected.check_store(&mut wallet.store)?;
+        wallet.store.check_dpos_owner_format(&env.genesis)?;
+        wallet.store.audit_dpos_owner()?;
+        if view.height() > chain.height() {
+            return Err(WalletError::History);
+        }
+        chain.check()?;
+        Ok(LocalStakingWallet {
+            native: self,
+            session,
+            wallet: crate::CurrentWallet {
+                wallet,
+                view,
+                genesis: env.genesis.clone(),
+                config: crate::cli::Config {
+                    wallet_dir,
+                    api_address,
+                    native_observer: env.history_helper.into(),
+                    engine_genesis_file: env.engine_genesis.into(),
+                    history_cache: env.history_blocks.into(),
+                    public_pages_v2: Some(pages),
+                },
+            },
+        })
+    }
+
     /// Native-owned independent expectation and current signed replay. A backup,
     /// report, renderer flag or custody unlock cannot call this by serialization.
     pub fn provision_chain_trust(

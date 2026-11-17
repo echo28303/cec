@@ -510,7 +510,7 @@ fn response(path: impl AsRef<Path>) -> Value {
     }
 }
 
-fn b64(value: &Value, maximum: usize) -> Vec<u8> {
+pub(super) fn b64(value: &Value, maximum: usize) -> Vec<u8> {
     let encoded = value.as_str().unwrap().as_bytes();
     assert_eq!(encoded.len() % 4, 0);
     assert!(encoded.len() <= maximum.div_ceil(3) * 4);

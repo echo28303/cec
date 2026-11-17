@@ -50,7 +50,7 @@ func (g *guard) terminalRequest(height int64, block []byte) error {
 		if a.state == nil || a.blocks == nil {
 			return errors.New("operational pre-RPC FinalizeBlock replay refused")
 		}
-		if height < 1 || height > operationalMaxHeight || len(block) != 32 {
+		if height < 1 || height > a.maxHeight() || len(block) != 32 {
 			return errors.New("operational finalization context refused")
 		}
 		if height > a.closedThrough {

@@ -10,6 +10,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"sort"
+
 	"github.com/cometbft/cometbft/types"
 )
 
@@ -30,14 +32,12 @@ type continuityKeyHistory struct{ pools map[string]*continuityPool }
 
 func (h *continuityKeyHistory) eligible(key string, height int64) bool {
 	for _, p := range h.pools {
-		var selected *continuityEvent
-		for i := range p.events {
-			if p.events[i].height <= height {
-				selected = &p.events[i]
+		index := sort.Search(len(p.events), func(i int) bool { return p.events[i].height > height })
+		if index != 0 {
+			selected := p.events[index-1]
+			if selected.key == key && !selected.paused && !selected.retired {
+				return true
 			}
-		}
-		if selected != nil && selected.key == key && !selected.paused && !selected.retired {
-			return true
 		}
 	}
 	return false
@@ -93,19 +93,25 @@ func continuityCandidate(raw []byte) (statement, message, signature []byte, err 
 	}
 	return statement, continuityDigest("NAM/authorization", body, raw[offset:offset+proofLen]), raw[offset+proofLen:], nil
 }
-func (p operationalProjection) continuityKeys() (operationalKeys, error) {
+
+var errContinuityHistory = errors.New("authenticated authority history refused")
+
+type continuityFold struct {
+	keys              operationalKeys
+	used, roles       map[string]bool
+	mapping           []continuityFinancial
+	enrolled          map[string]bool
+	previousHeight    int64
+	previousOperation uint32
+}
+
+func newContinuityFold(p operationalProjection) (*continuityFold, error) {
 	k := operationalKeys{original: map[string]bool{}, continuity: &continuityKeyHistory{pools: map[string]*continuityPool{}}}
-	fail := func() (operationalKeys, error) { return k, errors.New("B03 authenticated authority history refused") }
-	if (p.ProfileHex != continuityProfile && p.ProfileHex != b08Profile) || len(p.LiveControls) > 64 || len(p.LiveCandidates) < 4 || len(p.LiveCandidates) > 128 || len(p.FinancialMapping) < 4 || len(p.FinancialMapping) > 32 {
-		return fail()
-	}
-	used := map[string]bool{}
-	roles := map[string]bool{}
-	mapping := []continuityFinancial{}
-	enrolled := map[string]bool{}
+	used, roles, enrolled := map[string]bool{}, map[string]bool{}, map[string]bool{}
+	var mapping []continuityFinancial
 	for _, m := range p.Roster {
 		if !nonzeroRotationID(m.PoolHex) || !nonzeroRotationID(m.OperatorHex) || !nonzeroRotationID(m.ConsensusHex) || !nonzeroRotationID(m.FinancialHex) || m.OperatorHex == m.FinancialHex || m.OperatorHex == m.ConsensusHex || m.FinancialHex == m.ConsensusHex || used[m.ConsensusHex] || roles[m.OperatorHex] || roles[m.FinancialHex] {
-			return fail()
+			return nil, errContinuityHistory
 		}
 		pool := m.PoolHex
 		k.continuity.pools[pool] = &continuityPool{operator: m.OperatorHex, key: m.ConsensusHex, originKey: m.ConsensusHex, events: []continuityEvent{{height: 1, key: m.ConsensusHex}}}
@@ -117,162 +123,193 @@ func (p operationalProjection) continuityKeys() (operationalKeys, error) {
 	}
 	for key := range roles {
 		if used[key] {
-			return fail()
+			return nil, errContinuityHistory
 		}
 	}
-	previousHeight := int64(0)
-	previousOperation := uint32(0)
-	for _, c := range p.LiveControls {
-		if c.AcceptedHeight < 1 || c.AcceptedHeight > p.Height || c.AcceptedHeight < previousHeight || (c.AcceptedHeight == previousHeight && c.AcceptedOperation <= previousOperation) {
-			return fail()
+	return &continuityFold{keys: k, used: used, roles: roles, mapping: mapping, enrolled: enrolled}, nil
+}
+
+func (f *continuityFold) apply(p operationalProjection, c continuityControl, raw []byte, live bool) error {
+	if c.AcceptedHeight < 1 || c.AcceptedHeight > p.Height || c.AcceptedHeight > (1<<63)-8 ||
+		c.AcceptedHeight < f.previousHeight || (c.AcceptedHeight == f.previousHeight && c.AcceptedOperation <= f.previousOperation) {
+		return errContinuityHistory
+	}
+	decode, verify := continuityCandidate, verifyRotationSignature
+	if live {
+		decode, verify = decodeNAM3AdministrativeCandidate, verifyNAM3AdministrativeSignature
+	}
+	r, msg, sig, e := decode(raw)
+	if e != nil {
+		return errContinuityHistory
+	}
+	k, used, roles, mapping, enrolled := f.keys, f.used, f.roles, f.mapping, f.enrolled
+	if string(r[:8]) != "CECLIVE2" && string(r[:8]) != "CECLIVE3" {
+		return errContinuityHistory
+	}
+	for i, want := range []string{p.NetworkHex, p.GenesisHex, p.ConfigHex, p.ProofHex, p.StateBindingHex} {
+		if hex.EncodeToString(r[8+i*32:40+i*32]) != want {
+			return errContinuityHistory
 		}
-		previousHeight, previousOperation = c.AcceptedHeight, c.AcceptedOperation
-		raw, e := hex.DecodeString(c.CandidateHex)
-		if e != nil || hex.EncodeToString(raw) != c.CandidateHex {
-			return fail()
+	}
+	pool := hex.EncodeToString(r[200:232])
+	sequence := binary.LittleEndian.Uint64(r[264:272])
+	action := r[272]
+	row := k.continuity.pools[pool]
+	if action == 1 {
+		if row != nil || sequence != 1 || string(r[:8]) != "CECLIVE2" || len(r) < 273+190+64 {
+			return errContinuityHistory
 		}
-		r, msg, sig, e := continuityCandidate(raw)
-		if e != nil {
-			return fail()
+		reg := r[273 : len(r)-64]
+		metadata := int(binary.LittleEndian.Uint32(reg[184:188]))
+		if metadata > 256 || len(reg) != 190+metadata || !bytes.Equal(reg[:32], r[200:232]) || !bytes.Equal(reg[len(reg)-2:], []byte{0, 0}) {
+			return errContinuityHistory
 		}
-		if string(r[:8]) != "CECLIVE2" && string(r[:8]) != "CECLIVE3" {
-			return fail()
+		op, key := hex.EncodeToString(reg[32:64]), hex.EncodeToString(reg[64:96])
+		network, _ := hex.DecodeString(p.NetworkHex)
+		if pool != hex.EncodeToString(continuityDigest("NAM/DPoS/stable-pool/v1", network, reg[32:64])) || used[key] || roles[key] || roles[op] || used[op] || op == key {
+			return errContinuityHistory
 		}
-		for i, want := range []string{p.NetworkHex, p.GenesisHex, p.ConfigHex, p.ProofHex, p.StateBindingHex} {
-			if hex.EncodeToString(r[8+i*32:40+i*32]) != want {
-				return fail()
-			}
+		if !verify(reg[64:96], continuityDigest("CEC/DPoS/live-registration-possession/NOT-A-VOTE/v1", r[:len(r)-64]), r[len(r)-64:]) {
+			return errContinuityHistory
 		}
-		pool := hex.EncodeToString(r[200:232])
-		sequence := binary.LittleEndian.Uint64(r[264:272])
-		action := r[272]
-		row := k.continuity.pools[pool]
-		if action == 1 {
-			if row != nil || sequence != 1 || string(r[:8]) != "CECLIVE2" || len(r) < 273+190+64 {
-				return fail()
-			}
-			reg := r[273 : len(r)-64]
-			metadata := int(binary.LittleEndian.Uint32(reg[184:188]))
-			if metadata > 256 || len(reg) != 190+metadata || !bytes.Equal(reg[:32], r[200:232]) || !bytes.Equal(reg[len(reg)-2:], []byte{0, 0}) {
-				return fail()
-			}
-			op, key := hex.EncodeToString(reg[32:64]), hex.EncodeToString(reg[64:96])
-			network, _ := hex.DecodeString(p.NetworkHex)
-			if pool != hex.EncodeToString(continuityDigest("NAM/DPoS/stable-pool/v1", network, reg[32:64])) || used[key] || roles[key] || roles[op] || used[op] || op == key {
-				return fail()
-			}
-			if !verifyRotationSignature(reg[64:96], continuityDigest("CEC/DPoS/live-registration-possession/NOT-A-VOTE/v1", r[:len(r)-64]), r[len(r)-64:]) {
-				return fail()
-			}
-			row = &continuityPool{operator: op, key: key, originKey: key, origin: append([]byte{}, reg...)}
-			k.continuity.pools[pool] = row
-			used[key] = true
-			roles[op] = true
-		} else if row == nil || sequence != row.sequence+1 {
-			return fail()
+		row = &continuityPool{operator: op, key: key, originKey: key, origin: append([]byte{}, reg...)}
+
+	} else if row == nil || row.sequence == ^uint64(0) || sequence != row.sequence+1 {
+		return errContinuityHistory
+	}
+	op, _ := hex.DecodeString(row.operator)
+	if !verify(op, msg, sig) {
+		return errContinuityHistory
+	}
+	expectedTag := "CECLIVE2"
+	if action >= 7 {
+		expectedTag = "CECLIVE3"
+	}
+	if string(r[:8]) != expectedTag {
+		return errContinuityHistory
+	}
+	event := continuityEvent{height: ((c.AcceptedHeight+4)/5)*5 + 2, key: row.key}
+	if len(row.events) > 0 {
+		last := row.events[len(row.events)-1]
+		event.paused = last.paused
+		event.retired = last.retired
+	}
+	switch action {
+	case 1:
+		k.continuity.pools[pool] = row
+		used[row.key] = true
+		roles[row.operator] = true
+	case 2:
+		if len(r) < 277 || int(binary.LittleEndian.Uint32(r[273:])) != len(r)-277 {
+			return errContinuityHistory
 		}
-		op, _ := hex.DecodeString(row.operator)
-		if !verifyRotationSignature(op, msg, sig) {
-			return fail()
+	case 3:
+		if len(r) != 273 {
+			return errContinuityHistory
 		}
-		expectedTag := "CECLIVE2"
-		if action >= 7 {
-			expectedTag = "CECLIVE3"
+		event.paused = true
+	case 4:
+		if len(r) != 273 {
+			return errContinuityHistory
 		}
-		if string(r[:8]) != expectedTag {
-			return fail()
+		event.paused = false
+	case 5:
+		if len(r) != 281 || binary.LittleEndian.Uint64(r[273:]) == 0 {
+			return errContinuityHistory
 		}
-		event := continuityEvent{height: ((c.AcceptedHeight+4)/5)*5 + 2, key: row.key}
-		if len(row.events) > 0 {
-			last := row.events[len(row.events)-1]
-			event.paused = last.paused
-			event.retired = last.retired
+	case 6:
+		if len(r) != 281 {
+			return errContinuityHistory
 		}
-		switch action {
-		case 1:
-		case 2:
-			if len(r) < 277 || int(binary.LittleEndian.Uint32(r[273:])) != len(r)-277 {
-				return fail()
-			}
-		case 3:
-			if len(r) != 273 {
-				return fail()
-			}
-			event.paused = true
-		case 4:
-			if len(r) != 273 {
-				return fail()
-			}
-			event.paused = false
-		case 5:
-			if len(r) != 281 || binary.LittleEndian.Uint64(r[273:]) == 0 {
-				return fail()
-			}
-		case 6:
-			if len(r) != 281 {
-				return fail()
-			}
-		case 7:
-			if len(r) != 369 {
-				return fail()
-			}
-			key := hex.EncodeToString(r[273:305])
-			if used[key] || roles[key] || enrolled[pool] || row.retired || len(mapping) >= 32 {
-				return fail()
-			}
-			if !verifyRotationSignature(r[273:305], continuityDigest("CEC/DPoS/financial-enrollment-possession/NOT-A-VOTE/v1", r[:305]), r[305:]) {
-				return fail()
-			}
-			roles[key] = true
-			mapping = append(mapping, continuityFinancial{pool, key})
-			enrolled[pool] = true
-		case 8:
-			if len(r) != 401 || row.retired || hex.EncodeToString(r[273:305]) != row.key {
-				return fail()
-			}
-			key := hex.EncodeToString(r[305:337])
-			if used[key] || roles[key] {
-				return fail()
-			}
-			if !verifyRotationSignature(r[305:337], continuityDigest("CEC/DPoS/continuity-consensus-possession/NOT-A-VOTE/v1", r[:337]), r[337:]) {
-				return fail()
-			}
-			used[key] = true
-			row.key = key
-			event.key = key
-		case 9:
-			if len(r) != 273 || row.retired {
-				return fail()
-			}
-			row.retired = true
-			event.retired = true
-		default:
-			return fail()
+	case 7:
+		if len(r) != 369 {
+			return errContinuityHistory
 		}
-		row.sequence = sequence
+		key := hex.EncodeToString(r[273:305])
+		if used[key] || roles[key] || enrolled[pool] || row.retired || len(mapping) >= 32 {
+			return errContinuityHistory
+		}
+		if !verify(r[273:305], continuityDigest("CEC/DPoS/financial-enrollment-possession/NOT-A-VOTE/v1", r[:305]), r[305:]) {
+			return errContinuityHistory
+		}
+		roles[key] = true
+		f.mapping = append(f.mapping, continuityFinancial{pool, key})
+		enrolled[pool] = true
+	case 8:
+		if len(r) != 401 || row.retired || hex.EncodeToString(r[273:305]) != row.key {
+			return errContinuityHistory
+		}
+		key := hex.EncodeToString(r[305:337])
+		if used[key] || roles[key] {
+			return errContinuityHistory
+		}
+		if !verify(r[305:337], continuityDigest("CEC/DPoS/continuity-consensus-possession/NOT-A-VOTE/v1", r[:337]), r[337:]) {
+			return errContinuityHistory
+		}
+		used[key] = true
+		row.key = key
+		event.key = key
+	case 9:
+		if len(r) != 273 || row.retired {
+			return errContinuityHistory
+		}
+		row.retired = true
+		event.retired = true
+	default:
+		return errContinuityHistory
+	}
+	row.sequence = sequence
+	if action == 1 || action == 3 || action == 4 || action == 8 || action == 9 {
 		row.events = append(row.events, event)
 	}
+	f.previousHeight, f.previousOperation = c.AcceptedHeight, c.AcceptedOperation
+	return nil
+}
+
+func (f *continuityFold) matchProjection(p operationalProjection) error {
+	k, mapping := f.keys, f.mapping
 	if len(mapping) != len(p.FinancialMapping) {
-		return fail()
+		return errContinuityHistory
 	}
 	for i, want := range mapping {
 		if p.FinancialMapping[i] != want {
-			return fail()
+			return errContinuityHistory
 		}
 	}
-	if len(used) > 192 || len(k.continuity.pools) != len(p.LiveCandidates) {
-		return fail()
+	if len(k.continuity.pools) != len(p.LiveCandidates) {
+		return errContinuityHistory
 	}
 	seenCandidates := map[string]bool{}
 	for _, m := range p.LiveCandidates {
 		row := k.continuity.pools[m.PoolHex]
 		r, e := hex.DecodeString(m.RegistrationHex)
 		if e != nil || len(r) < 190 || row == nil || seenCandidates[m.PoolHex] || hex.EncodeToString(r) != m.RegistrationHex || hex.EncodeToString(r[:32]) != m.PoolHex || hex.EncodeToString(r[32:64]) != row.operator || hex.EncodeToString(r[64:96]) != row.originKey || (row.origin != nil && !bytes.Equal(row.origin, r)) {
-			return fail()
+			return errContinuityHistory
 		}
 		seenCandidates[m.PoolHex] = true
 	}
-	return k, nil
+	return nil
+}
+
+func (p operationalProjection) continuityKeys() (operationalKeys, error) {
+	if (p.ProfileHex != continuityProfile && p.ProfileHex != b08Profile) || len(p.LiveControls) > 64 ||
+		len(p.LiveCandidates) < 4 || len(p.LiveCandidates) > 128 || len(p.FinancialMapping) < 4 || len(p.FinancialMapping) > 32 {
+		return operationalKeys{}, errContinuityHistory
+	}
+	fold, err := newContinuityFold(p)
+	if err != nil {
+		return operationalKeys{}, err
+	}
+	for _, control := range p.LiveControls {
+		raw, err := hex.DecodeString(control.CandidateHex)
+		if err != nil || hex.EncodeToString(raw) != control.CandidateHex || fold.apply(p, control, raw, false) != nil {
+			return operationalKeys{}, errContinuityHistory
+		}
+	}
+	if len(fold.used) > 192 || fold.matchProjection(p) != nil {
+		return operationalKeys{}, errContinuityHistory
+	}
+	return fold.keys, nil
 }
 
 const continuityLivePopSchema = "cec-dpos-b03-live-key-possession-v1"

@@ -22,10 +22,12 @@ import (
 )
 
 const s12Usage = "cec-dpos-export-native-history --home ABS_HOME --guard-dir ABS_GUARD --output ABS_NEW_DIRECTORY --height F --run-id HEX16 --genesis-sha256 HEX32 --config-hash HEX32 --profile-hash HEX32 --native-config-sha256 HEX32 --provision-receipt ABS_RECEIPT --provision-receipt-sha256 HEX32 [--effective-rotation-id NONZERO_HEX32]\n"
+const a7ExportUsage = "cec-dpos-export-native-history --a7-live-local [S12 pins with A7 profile] --a7-authorization-sha256 HEX32 --a7-source-commit HEX40\n"
 const s12Scope = "native closure only; tip header does not authenticate its post-state"
 
 type s12Options struct {
 	EffectiveRotationID                                        string
+	A7AuthorizationSHA256, A7SourceCommit                      string
 	Home, Guard, Output, Receipt                               string
 	Height                                                     int64
 	RunID, Genesis, Config, Profile, NativeConfig, ReceiptHash string
@@ -33,14 +35,26 @@ type s12Options struct {
 
 func s12Parse(args []string) (s12Options, error) {
 	var o s12Options
+	a7 := len(args) > 0 && args[0] == "--a7-live-local"
+	if a7 {
+		args = args[1:]
+	}
 	fields := map[string]*string{"--home": &o.Home, "--guard-dir": &o.Guard, "--output": &o.Output, "--provision-receipt": &o.Receipt, "--run-id": &o.RunID, "--genesis-sha256": &o.Genesis, "--config-hash": &o.Config, "--profile-hash": &o.Profile, "--native-config-sha256": &o.NativeConfig, "--provision-receipt-sha256": &o.ReceiptHash}
 	var height string
 	fields["--height"] = &height
-	if len(args) != 22 && len(args) != 24 {
-		return o, errors.New("S12_OPTIONS")
-	}
-	if len(args) == 24 {
-		fields["--effective-rotation-id"] = &o.EffectiveRotationID
+	if a7 {
+		if len(args) != 26 {
+			return o, errors.New("A7_EXPORT_OPTIONS")
+		}
+		fields["--a7-authorization-sha256"] = &o.A7AuthorizationSHA256
+		fields["--a7-source-commit"] = &o.A7SourceCommit
+	} else {
+		if len(args) != 22 && len(args) != 24 {
+			return o, errors.New("S12_OPTIONS")
+		}
+		if len(args) == 24 {
+			fields["--effective-rotation-id"] = &o.EffectiveRotationID
+		}
 	}
 	seen := map[string]bool{}
 	for i := 0; i < len(args); i += 2 {
@@ -62,7 +76,14 @@ func s12Parse(args []string) (s12Options, error) {
 		return o, errors.New("S12_HEIGHT")
 	}
 	o.Height = h
-	if !lowerHex(o.RunID, 16) || !lowerHex(o.Genesis, 32) || !lowerHex(o.Config, 32) || o.Profile != operationalProfile || !lowerHex(o.NativeConfig, 32) || !lowerHex(o.ReceiptHash, 32) {
+	profile := operationalProfile
+	if a7 {
+		profile = a7Profile
+		if !nonzeroRotationID(o.A7AuthorizationSHA256) || !lowerHex(o.A7SourceCommit, 20) {
+			return o, errors.New("A7_EXPORT_PINS")
+		}
+	}
+	if !lowerHex(o.RunID, 16) || !lowerHex(o.Genesis, 32) || !lowerHex(o.Config, 32) || o.Profile != profile || !lowerHex(o.NativeConfig, 32) || !lowerHex(o.ReceiptHash, 32) {
 		return o, errors.New("S12_PINS")
 	}
 	for _, p := range []string{o.Home, o.Guard, o.Output, o.Receipt} {
@@ -239,19 +260,32 @@ type s12Context struct {
 	stamps     []s12Stamp
 }
 
-func s12Snapshot(o s12Options, deadline time.Time) (s12Context, error) {
-	var c s12Context
-	paths := []struct {
-		path    string
-		limit   int64
-		receipt bool
-	}{
+type s12ContextPath struct {
+	path    string
+	limit   int64
+	receipt bool
+}
+
+func s12ContextPaths(o s12Options) []s12ContextPath {
+	return []s12ContextPath{
 		{filepath.Join(o.Home, "config", "genesis.json"), 64 * 1024 * 1024, false},
 		{filepath.Join(o.Home, "config", "config.toml"), 1024 * 1024, false},
 		{filepath.Join(o.Home, "config", "cec-native-authority.json"), 32 * 1024, false},
 		{o.Receipt, 64 * 1024, true},
 	}
-	for i, p := range paths {
+}
+
+func s12ContextInputs(o s12Options, deadline time.Time) (s12Context, error) {
+	var c s12Context
+	for i, p := range s12ContextPaths(o) {
+		if i == 2 && o.a7() {
+			stamp, err := a7CaptureNamed(p.path)
+			if err != nil {
+				return c, err
+			}
+			c.stamps = append(c.stamps, stamp)
+			continue
+		}
 		raw, stamp, e := s12ReadContextFile(p.path, p.limit, p.receipt, deadline)
 		if e != nil {
 			return c, e
@@ -282,6 +316,14 @@ func s12Snapshot(o s12Options, deadline time.Time) (s12Context, error) {
 			c.id.PublicKey = receipt.PublicKey
 			c.id.NodeID = receipt.NodeID
 		}
+	}
+	return c, nil
+}
+
+func s12Snapshot(o s12Options, deadline time.Time) (s12Context, error) {
+	c, err := s12ContextInputs(o, deadline)
+	if err != nil {
+		return c, err
 	}
 	id, b, stamp, e := s12Prefix(o.Home, o.Guard, deadline, &c.possession, &c.result)
 	if e != nil {
@@ -508,8 +550,15 @@ func s12Export(o s12Options, out io.Writer, start time.Time) (err error) {
 		return e
 	}
 	var ctx s12Context
+	var custody a7StoppedCustody
+	defer func() { err = errors.Join(err, custody.close()) }()
+	var sets []*types.ValidatorSet
 	c, e := s12CaptureOpen(o.Home, o.Guard, o.Height, work, final, func(c *s12CaptureStore) (func() error, error) {
 		var e error
+		if o.a7() {
+			ctx, e = custody.open(c, o, work)
+			return custody.check, e
+		}
 		ctx, e = s12Snapshot(o, work)
 		// Each check uses fresh bounded reads, even when the initial snapshot failed.
 		baseline := ctx
@@ -539,7 +588,13 @@ func s12Export(o s12Options, out io.Writer, start time.Time) (err error) {
 			err = errors.Join(err, c.Close(nil))
 		}
 	}()
-	gen, p, e := s12Validate(c, o, ctx)
+	var gen *types.GenesisDoc
+	var p operationalProjection
+	if o.a7() {
+		gen, p, sets, e = custody.validate(c, o, ctx)
+	} else {
+		gen, p, e = s12Validate(c, o, ctx)
+	}
 	if e != nil {
 		return e
 	}
@@ -572,7 +627,12 @@ func s12Export(o s12Options, out io.Writer, start time.Time) (err error) {
 		if e = s12CheckTime(work); e != nil {
 			return e
 		}
-		block, commit, e := s12CapturePair(c, gen, h)
+		var block, commit []byte
+		if o.a7() {
+			block, commit, e = captureVerifiedPairWithSets(c, gen, h, c.height, sets)
+		} else {
+			block, commit, e = s12CapturePair(c, gen, h)
+		}
 		if e != nil {
 			return e
 		}
@@ -584,7 +644,12 @@ func s12Export(o s12Options, out io.Writer, start time.Time) (err error) {
 		}
 	}
 	for h := int64(1); h <= o.Height+1; h++ {
-		vals, e := c.state.LoadValidators(h)
+		var vals *types.ValidatorSet
+		if o.a7() {
+			vals = sets[h]
+		} else {
+			vals, e = c.state.LoadValidators(h)
+		}
 		if e != nil || vals == nil {
 			return errors.New("S12_VALIDATORS_EXPORT")
 		}
@@ -610,6 +675,10 @@ func s12Export(o s12Options, out io.Writer, start time.Time) (err error) {
 		return e
 	}
 	report := s12Report{"cec-dpos-stopped-native-history-export-v1", "DATA", s12Scope, o.RunID, o.Profile, o.Config, o.Genesis, o.NativeConfig, o.ReceiptHash, gen.ChainID, ctx.id.PublicKey, ctx.id.NodeID, o.Height, p.BlockHashHex, false, len(files), total, digest, true, image}
+	if o.a7() {
+		report.Schema = "cec-dpos-b10-a7-stopped-native-history-export-v1"
+		return s12Finish(o.Output, a7StoppedReport{report, o.A7AuthorizationSHA256, o.A7SourceCommit}, out, final)
+	}
 	if o.EffectiveRotationID != "" {
 		r := p.Rotation // validated above, under the same unchanged-source lease
 		raw, _ := hex.DecodeString(r.RequestHex)
@@ -633,6 +702,13 @@ func s12Run(args []string, out, stderr io.Writer) int {
 		}
 		return 2
 	}
+	if len(args) == 2 && args[0] == "--a7-live-local" && args[1] == "--help" {
+		n, err := io.WriteString(out, a7ExportUsage)
+		if err == nil && n == len(a7ExportUsage) {
+			return 0
+		}
+		return 2
+	}
 	o, e := s12Parse(args)
 	if e == nil {
 		e = s12Export(o, out, start)
@@ -641,6 +717,9 @@ func s12Run(args []string, out, stderr io.Writer) int {
 		// Do not echo source paths, decoder details, private records or CLI values.
 		code := 2
 		message := "S12_EXPORT_REFUSED\n"
+		if len(args) > 0 && args[0] == "--a7-live-local" {
+			message = a7StoppedDiagnostic(e)
+		}
 		if errors.Is(e, s12ErrTimeout) {
 			code = 124
 			message = "S12_EXPORT_TIMEOUT\n"

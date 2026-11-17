@@ -5882,6 +5882,13 @@ mod descriptor_tests {
 /// account and provider endpoint. Its enclosing master/root is not authority.
 #[cfg(feature = "pndr-send-candidate")]
 fn s09_protected_authority_scope(path: &Path) -> bool {
+    #[cfg(feature = "pndr-local-network-candidate")]
+    if path.parent().and_then(Path::parent).is_some_and(|root| {
+        cec_core::pndr_dpos_b10_a7_binding::checked_run_root(root)
+            && path == root.join("owner/account")
+    }) {
+        return true;
+    }
     let s03 = Path::new(cec_core::pndr_s28_grant::WALLET_W16_W20_S03_ROOT);
     if ["p", "q", "r"].into_iter().any(|role| {
         path == s03.join(role) || path == s03.join("custody").join(role).join("account")

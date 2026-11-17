@@ -201,7 +201,9 @@ impl NativeChainTrust {
     ) -> Result<Arc<Self>> {
         let pin = input.pin()?; // independent digest comparison precedes history access
         let mut clock = NativeClock::new();
-        let profile = if genesis.ledger().descriptor().dpos_b10_retained_local() {
+        let profile = if genesis.ledger().descriptor().dpos_b10_a7_live_local() {
+            ClientTrustProfile::B10A7LiveLocal
+        } else if genesis.ledger().descriptor().dpos_b10_retained_local() {
             ClientTrustProfile::B10RetainedLocal
         } else if genesis.ledger().descriptor().dpos_b08_local() {
             ClientTrustProfile::B08Local

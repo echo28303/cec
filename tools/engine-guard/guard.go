@@ -208,6 +208,12 @@ func (g *guard) acceptRecord(r record) error {
 				(g.genesisPopIntent != nil && operationalPossession(g.genesisPopIntent.Schema)))) {
 			return errors.New("invalid operational original binding")
 		}
+		// A7 uses a distinct genesis PoP and a durable independently selected permit pin.
+		a7Genesis := g.genesisPopIntent != nil && g.genesisPopIntent.Schema == a7GenesisPopSchema
+		if (b.A7AuthorizationSHA256 != "") != a7Genesis ||
+			(a7Genesis && (!b.Operational || !nonzeroRotationID(b.A7AuthorizationSHA256))) {
+			return errors.New("invalid A7 native binding")
+		}
 		g.bound = &b
 	case "ROTATION_POP_INTENT", "ROTATION_POP_RESULT", "SUCCESSOR_BIND":
 		return g.acceptRotationCustodyRecord(r)
@@ -343,7 +349,7 @@ func (g *guard) validVoteIndex(index int32) bool {
 		// Decoding only bounds shape. Fresh signing and replay of PREPARE
 		// each check the exact index from their own height's authority.
 		maximum := int32(4)
-		if g.genesisPopIntent != nil && (g.genesisPopIntent.Schema == continuityLivePopSchema || g.genesisPopIntent.Schema == continuityGenesisPopSchema) {
+		if g.genesisPopIntent != nil && (g.genesisPopIntent.Schema == continuityLivePopSchema || g.genesisPopIntent.Schema == continuityGenesisPopSchema || g.genesisPopIntent.Schema == a7GenesisPopSchema) {
 			maximum = 32
 		}
 		return index >= 0 && index < maximum

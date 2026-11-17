@@ -168,6 +168,18 @@ impl State {
             None => Box::new(self.controls.iter().map(|(id, r)| Ok((*id, r.clone())))),
         }
     }
+    /// Select a bounded-memory stream from the checked immutable V2 history.
+    /// The caller binds the selection to its committed head and checks the
+    /// final count after consuming the exclusive suffix.
+    pub fn checked_retained_control_receipts_after(
+        &self,
+        after: Option<(u64, u32)>,
+    ) -> Result<impl Iterator<Item = Result<(Id, ControlReceipt)>> + use<>> {
+        let rows = self.retained_controls.as_ref().ok_or(Reject::Context)?;
+        rows.checked_summary(self.height)?;
+        Ok(rows.rows_after(None, after))
+    }
+
     pub(super) fn controls_at(
         &self,
         height: u64,

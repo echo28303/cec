@@ -2,14 +2,19 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	cfg "github.com/cometbft/cometbft/config"
 	"github.com/cometbft/cometbft/crypto/ed25519"
+	"github.com/cometbft/cometbft/libs/log"
 	"github.com/cometbft/cometbft/types"
 )
 
@@ -785,4 +790,176 @@ func TestB07ExactDescriptorProfileSelection(t *testing.T) {
 
 func TestSwapsS18FrozenDescriptorRequiresEveryKeyAndOriginalPossession(t *testing.T) {
 	testDposLaterFrozenDescriptor(t, "swaps-s18", swapsS18Profile)
+}
+
+// Dispatch checks stop at bind/provider entry against disposable identities.
+// A refused path cannot append BIND or enter the native signing loop.
+func TestNativeDescriptorDispatch(t *testing.T) {
+	for _, name := range []string{"static NAM", "unsupported V2", "missing A7 permission", "unknown CEC", "crossed NAM", "wrong config", "wrong genesis", "bare CEC chain"} {
+		t.Run(name, func(t *testing.T) {
+			opts, pop := genesisPopFixture(t)
+			opts.RunID, opts.CECConfigHash = strings.Repeat("01", 16), strings.Repeat("02", 32)
+			configuration := cfg.DefaultConfig().SetRoot(opts.Home)
+			configuration.P2P.ListenAddress = "tcp://127.0.0.1:28656"
+			configuration.P2P.PexReactor = false
+			configuration.RPC.ListenAddress = "tcp://127.0.0.1:28657"
+			configuration.ProxyApp = "tcp://127.0.0.1:28658"
+			cfg.WriteConfigFile(filepath.Join(opts.Home, "config", "config.toml"), configuration)
+			public, _ := hex.DecodeString(pop.Registration.Consensus)
+			genesis := types.GenesisDoc{
+				GenesisTime:     time.Now().UTC(),
+				ChainID:         "cec0-" + opts.CECConfigHash[:40],
+				InitialHeight:   1,
+				ConsensusParams: types.DefaultConsensusParams(),
+				Validators:      []types.GenesisValidator{{PubKey: ed25519.PubKey(public), Power: 1}},
+			}
+			descriptor := map[string]interface{}{
+				"schema_version":   namDescriptorSchema,
+				"genesis_artifact": strings.Repeat("03", 32),
+				"profile_id":       strings.Repeat("04", 32),
+				"consensus_limits": map[string]interface{}{},
+				"resource_policy":  map[string]interface{}{},
+				"roster": []map[string]string{{
+					"cec_public_key_hex":   strings.Repeat("05", 32),
+					"comet_public_key_hex": pop.Registration.Consensus,
+					"transport_peer_id":    "component-only",
+				}},
+			}
+			wrapper := map[string]string{"schema_version": "cec-engine-app-state-nam-v1",
+				"nam_genesis_hex": "00", "config_hash_hex": opts.CECConfigHash}
+			switch name {
+			case "unsupported V2":
+				descriptor["schema_version"] = "cec-network-dpos-b10-retained-frontier-inactive-v2"
+			case "missing A7 permission":
+				descriptor["schema_version"] = a7DescriptorSchema
+				descriptor["staking"] = map[string]interface{}{"local_profile_hex": a7Profile,
+					"initial_height": 1, "protocol_minimum": 1, "trust_seconds": 432000,
+					"evidence_seconds": 518400, "unbonding_seconds": 604800}
+				roster := descriptor["roster"].([]map[string]string)
+				for j := byte(0); j < 3; j++ {
+					key := ed25519.GenPrivKey().PubKey()
+					genesis.Validators = append(genesis.Validators, types.GenesisValidator{PubKey: key, Power: 1})
+					roster = append(roster, map[string]string{"cec_public_key_hex": strings.Repeat(string('a'+j), 64),
+						"comet_public_key_hex": hex.EncodeToString(key.Bytes()), "transport_peer_id": fmt.Sprintf("a7-test-%d", j)})
+				}
+				descriptor["roster"] = roster
+				appendField := func(out, field []byte) []byte {
+					return append(binary.LittleEndian.AppendUint32(out, uint32(len(field))), field...)
+				}
+				plan := appendField([]byte("NAMPD1"), []byte{1})
+				plan = binary.LittleEndian.AppendUint32(plan, 4)
+				for _, row := range roster {
+					key, _ := hex.DecodeString(row["comet_public_key_hex"])
+					reg := b03Registration(bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32), key)
+					plan = appendField(plan, reg)
+					plan = append(plan, make([]byte, 128)...)
+				}
+				artifact := append([]byte("NAMI2"), make([]byte, 12)...)
+				proof, _ := hex.DecodeString(descriptor["profile_id"].(string))
+				artifact = append(artifact, proof...)
+				artifact = append(artifact, make([]byte, 32)...)
+				artifact = appendField(artifact, plan)
+				wrapper["nam_genesis_hex"] = hex.EncodeToString(artifact)
+				descriptor["genesis_artifact"] = hex.EncodeToString(continuityDigest("NAM/genesis-artifact", artifact))
+			case "unknown CEC":
+				descriptor["schema_version"] = "cec-network-unknown-v1"
+			case "crossed NAM":
+				descriptor["staking"] = map[string]string{"local_profile_hex": continuityProfile}
+			case "wrong config":
+				wrapper["config_hash_hex"] = strings.Repeat("07", 32)
+			}
+			wrapper["network_descriptor_hex"] = hex.EncodeToString(syncEncodeTest(t, descriptor))
+			genesis.AppState = syncEncodeTest(t, wrapper)
+			if name == "bare CEC chain" {
+				genesis.AppState = []byte("{}")
+			}
+			opts = dispatchGenesis(t, opts, &genesis)
+			if name == "wrong genesis" {
+				opts.GenesisSHA256 = strings.Repeat("08", 32)
+			}
+			err := bindFresh(opts)
+			if name == "static NAM" {
+				if err != nil {
+					t.Fatal("explicit static NAM refused", err)
+				}
+				g := openTest(t, opts)
+				if g.bound.Operational || g.journal.sequence != 2 {
+					t.Fatal("explicit static NAM changed route")
+				}
+				return
+			}
+			if name == "missing A7 permission" && (err == nil || err.Error() != "A7 exact live-local selection refused") {
+				t.Fatalf("bind did not reach the A7 live selection gate: %v", err)
+			}
+			if err == nil {
+				t.Fatal("invalid native descriptor bound")
+			}
+			g, err := openGuard(opts.Home, opts.GuardDirectory, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer g.Close()
+			if g.bound != nil || g.journal.sequence != 1 || g.pv.LastSignState.Height != 0 {
+				t.Fatal("refusal changed the native binding or signing state")
+			}
+		})
+	}
+}
+
+func dispatchGenesis(t *testing.T, opts launchOptions, genesis *types.GenesisDoc) launchOptions {
+	t.Helper()
+	path := filepath.Join(opts.Home, "config", "genesis.json")
+	if err := genesis.SaveAs(path); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := readFile(path, false, 1024*1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts.GenesisSHA256 = sha(raw)
+	return opts
+}
+
+func TestNativeProviderDispatchRefusesUnsupportedCEC(t *testing.T) {
+	opts := fixture(t) // An explicitly non-CEC static route remains supported.
+	g := openTest(t, opts)
+	genesis, _, err := validatedGenesis(opts.Home, g.id, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Close()
+
+	wrapper := map[string]string{"schema_version": "cec-engine-app-state-nam-v1",
+		"nam_genesis_hex": "00", "config_hash_hex": opts.CECConfigHash,
+		"network_descriptor_hex": hex.EncodeToString([]byte(`{"schema_version":"cec-network-dpos-b10-retained-frontier-inactive-v2"}`))}
+	genesis.ChainID = "cec0-" + opts.CECConfigHash[:40]
+	genesis.AppState = syncEncodeTest(t, wrapper)
+	opts = dispatchGenesis(t, opts, genesis)
+	configuration, err := loadConfiguration(opts.Home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := guardedProvider{options: opts}
+	if native, err := provider.provide(configuration, log.NewNopLogger()); err == nil || native != nil || provider.signer != nil {
+		t.Fatal("unsupported CEC context started native provider")
+	}
+	retained := openTest(t, opts)
+	if retained.journal.sequence != 2 || retained.pv.LastSignState.Height != 0 {
+		t.Fatal("provider refusal changed native history")
+	}
+}
+
+func TestA7ObservationProjectionGrantsNoSigningAuthority(t *testing.T) {
+	home := testDirectory(t)
+	config := filepath.Join(home, "config")
+	if err := os.Mkdir(config, 0700); err != nil {
+		t.Fatal(err)
+	}
+	raw := []byte(`{"schema":"cec-native-authority-b10-a6-observation-v1","signer_authorization":false,"control_count":0,"control_root_hex":"` + zeroHash + `"}`)
+	if err := os.WriteFile(filepath.Join(config, "cec-native-authority.json"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readOperationalProjection(home); err == nil {
+		t.Fatal("observation entered the native signing projection")
+	}
 }

@@ -2,22 +2,32 @@
 //! projection. The native provider joins it with its own stores before signing.
 use super::ApplicationGenesis;
 use cec_core::wire::Reader;
-use cec_ledger::staking::Power;
+use cec_ledger::staking::{ControlReceipt, Power};
 use cec_nam::dpos::admin::{EmergencyRemove, ROTATION_BYTES, RemoveAfterRotation, Retire, Rotate};
 use cec_store::{NativeAuthorityProjection, StoreError};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
+    ffi::CString,
     fs::{self, File, Metadata, OpenOptions},
-    io::Write,
+    io::{Read, Write},
     os::{
         fd::AsRawFd,
-        unix::fs::{MetadataExt, OpenOptionsExt},
+        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 const NAME: &str = "cec-native-authority.json";
+const A7_CONTROL_DIRECTORY: &str = "cec-native-controls-a7";
+const A7_CONTROL_ROWS: usize = 32;
+const A7_CHUNK_HEADER_BYTES: usize = 8 + 32 + 32 + 8 + 4;
+const A7_CHUNK_BYTES: usize =
+    A7_CHUNK_HEADER_BYTES + A7_CONTROL_ROWS * (8 + 4 + 4 + cec_nam::operation::MAX_CANDIDATE);
 const LEGACY_MAX_BYTES: u64 = 32 * 1024;
 // 64 canonical candidates (67,000 bytes each) hex-encoded once, plus
 // 128 origin registrations/mappings and 32-key native sets, with JSON framing.
@@ -69,6 +79,7 @@ fn powers(rows: &[Power]) -> Vec<Value> {
 fn encode_projection(
     genesis: &ApplicationGenesis,
     p: &NativeAuthorityProjection,
+    control_tip: Option<[u8; 32]>,
 ) -> Result<Vec<u8>, StoreError> {
     let staking = genesis
         .ledger()
@@ -165,10 +176,16 @@ fn encode_projection(
         .dpos_b10_retained_frontier_local()
     {
         let (count, root) = p.control_summary.ok_or(StoreError::Integrity)?;
-        // An explicitly separate observation contract. Legacy Go signers must
-        // refuse it; a current root is not the complete old signer controls proof.
-        projection["schema"] = json!("cec-native-authority-b10-a6-observation-v1");
-        projection["signer_authorization"] = json!(false);
+        // The selected live reader joins the stream with authenticated native
+        // blocks. Earlier V2 capabilities publish observation alone.
+        if genesis.ledger().descriptor().dpos_b10_a7_live_local() {
+            projection["schema"] = json!("cec-native-authority-b10-a7-live-v1");
+            projection["control_tip_hex"] =
+                json!(hex::encode(control_tip.ok_or(StoreError::Integrity)?));
+        } else {
+            projection["schema"] = json!("cec-native-authority-b10-a6-observation-v1");
+            projection["signer_authorization"] = json!(false);
+        }
         projection["control_count"] = json!(count);
         projection["control_root_hex"] = json!(hex::encode(root));
         projection
@@ -215,9 +232,25 @@ fn checked_file(metadata: &Metadata, maximum: u64) -> Result<(), StoreError> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct PublishedControls {
+    height: u64,
+    app_hash: [u8; 32],
+    root: [u8; 32],
+    count: u64,
+    tip: [u8; 32],
+    last: Option<(u64, u32)>,
+}
+
+struct ControlFiles {
+    directory: File,
+    through: Mutex<Option<PublishedControls>>,
+}
+
 pub(super) struct ProjectionFile {
     directory: File,
     parent: PathBuf,
+    controls: Option<ControlFiles>,
 }
 impl ProjectionFile {
     pub(super) fn open(engine_genesis: &Path) -> Result<Self, StoreError> {
@@ -238,7 +271,37 @@ impl ProjectionFile {
         Ok(Self {
             directory,
             parent: parent.to_path_buf(),
+            controls: None,
         })
+    }
+
+    pub(super) fn open_a7(engine_genesis: &Path) -> Result<Self, StoreError> {
+        let mut projection = Self::open(engine_genesis)?;
+        let path = projection.directory_path().join(A7_CONTROL_DIRECTORY);
+        match fs::DirBuilder::new().mode(0o700).create(&path) {
+            Ok(()) => projection.directory.sync_all()?,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+        let directory = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)?;
+        if !same_inode(
+            &checked_directory(&projection.parent.join(A7_CONTROL_DIRECTORY))?,
+            &directory.metadata()?,
+        ) {
+            return Err(StoreError::Permissions);
+        }
+        projection.controls = Some(ControlFiles {
+            directory,
+            through: Mutex::new(None),
+        });
+        Ok(projection)
+    }
+
+    fn directory_path(&self) -> PathBuf {
+        PathBuf::from(format!("/proc/self/fd/{}", self.directory.as_raw_fd()))
     }
 
     pub(super) fn publish(
@@ -246,13 +309,102 @@ impl ProjectionFile {
         genesis: &ApplicationGenesis,
         projection: &NativeAuthorityProjection,
     ) -> Result<(), StoreError> {
-        let bytes = encode_projection(genesis, projection)?;
+        let bytes = encode_projection(genesis, projection, None)?;
         let maximum = if genesis.ledger().descriptor().dpos_authority_continuity() {
             MAX_BYTES
         } else {
             LEGACY_MAX_BYTES
         };
         self.replace_with_limit(&bytes, maximum)
+    }
+
+    pub(super) fn publish_a7<I>(
+        &self,
+        genesis: &ApplicationGenesis,
+        projection: &NativeAuthorityProjection,
+        suffix: impl FnOnce(Option<(u64, u32)>) -> Result<I, StoreError>,
+    ) -> Result<(), StoreError>
+    where
+        I: Iterator<Item = Result<ControlReceipt, StoreError>>,
+    {
+        let files = self.controls.as_ref().ok_or(StoreError::Configuration)?;
+        let published_path = self.parent.join(A7_CONTROL_DIRECTORY);
+        if !same_inode(
+            &checked_directory(&published_path)?,
+            &files.directory.metadata()?,
+        ) {
+            return Err(StoreError::Permissions);
+        }
+        let (count, root) = projection.control_summary.ok_or(StoreError::Integrity)?;
+        let mut through = files.through.lock().map_err(|_| StoreError::Integrity)?;
+        let previous = *through;
+        if previous.is_some_and(|old| {
+            old.height > projection.height
+                || (old.height == projection.height && old.app_hash != projection.app_hash)
+                || old.count > count
+                || ((old.count == count) != (old.root == root))
+        }) {
+            return Err(StoreError::Integrity);
+        }
+        let mut ordinal = previous.map_or(0, |old| old.count);
+        let mut tip = previous.map_or([0; 32], |old| old.tip);
+        let mut last = previous.and_then(|old| old.last);
+        if ordinal < count {
+            let mut chunk = Vec::with_capacity(A7_CONTROL_ROWS);
+            let mut start = ordinal;
+            for receipt in suffix(last)? {
+                let receipt = receipt?;
+                let position = (receipt.accepted_height, receipt.accepted_operation);
+                if ordinal >= count
+                    || position.0 == 0
+                    || position.0 > projection.height
+                    || last.is_some_and(|previous| previous >= position)
+                    || previous.is_some_and(|old| old.height >= position.0)
+                {
+                    return Err(StoreError::Integrity);
+                }
+                if chunk.len() == A7_CONTROL_ROWS
+                    || (!chunk.is_empty() && last.is_some_and(|previous| previous.0 != position.0))
+                {
+                    tip = files.publish_chunk(
+                        projection.context.configuration,
+                        tip,
+                        start,
+                        &chunk,
+                    )?;
+                    chunk.clear();
+                    start = ordinal;
+                }
+                chunk.push(receipt);
+                ordinal = ordinal.checked_add(1).ok_or(StoreError::Limit)?;
+                last = Some(position);
+            }
+            if ordinal != count || chunk.is_empty() {
+                return Err(StoreError::Integrity);
+            }
+            tip = files.publish_chunk(projection.context.configuration, tip, start, &chunk)?;
+            // Seal all immutable chunks before changing the selected head.
+            files.directory.sync_all()?;
+        }
+        if !same_inode(
+            &checked_directory(&published_path)?,
+            &files.directory.metadata()?,
+        ) {
+            return Err(StoreError::Permissions);
+        }
+        self.replace_with_limit(
+            &encode_projection(genesis, projection, Some(tip))?,
+            MAX_BYTES,
+        )?;
+        *through = Some(PublishedControls {
+            height: projection.height,
+            app_hash: projection.app_hash,
+            root,
+            count,
+            tip,
+            last,
+        });
+        Ok(())
     }
 
     #[cfg(test)]
@@ -271,7 +423,7 @@ impl ProjectionFile {
         }
         // Resolve the write and rename under the held directory inode. A
         // replaced path cannot redirect a publication into a different slot.
-        let dir = PathBuf::from(format!("/proc/self/fd/{}", self.directory.as_raw_fd()));
+        let dir = self.directory_path();
         let target = dir.join(NAME);
         match fs::symlink_metadata(&target) {
             Ok(metadata) => checked_file(&metadata, maximum)?,
@@ -309,6 +461,106 @@ impl ProjectionFile {
     }
 }
 
+impl ControlFiles {
+    fn publish_chunk(
+        &self,
+        config: [u8; 32],
+        predecessor: [u8; 32],
+        start: u64,
+        rows: &[ControlReceipt],
+    ) -> Result<[u8; 32], StoreError> {
+        if rows.is_empty() || rows.len() > A7_CONTROL_ROWS {
+            return Err(StoreError::Limit);
+        }
+        let mut bytes = b"CECA7CT1".to_vec();
+        bytes.extend(config);
+        bytes.extend(predecessor);
+        bytes.extend(start.to_le_bytes());
+        bytes.extend(
+            u32::try_from(rows.len())
+                .map_err(|_| StoreError::Limit)?
+                .to_le_bytes(),
+        );
+        for receipt in rows {
+            if receipt.candidate.is_empty()
+                || receipt.candidate.len() > cec_nam::operation::MAX_CANDIDATE
+            {
+                return Err(StoreError::Integrity);
+            }
+            bytes.extend(receipt.accepted_height.to_le_bytes());
+            bytes.extend(receipt.accepted_operation.to_le_bytes());
+            bytes.extend(
+                u32::try_from(receipt.candidate.len())
+                    .map_err(|_| StoreError::Limit)?
+                    .to_le_bytes(),
+            );
+            bytes.extend(&receipt.candidate);
+        }
+        let digest = Sha256::digest(&bytes).into();
+        let dir = PathBuf::from(format!("/proc/self/fd/{}", self.directory.as_raw_fd()));
+        let name = format!("{start:016x}.bin");
+        let target = dir.join(&name);
+        match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&target)
+        {
+            Ok(file) => {
+                let metadata = file.metadata()?;
+                checked_file(&metadata, A7_CHUNK_BYTES as u64)?;
+                if metadata.len() != bytes.len() as u64 {
+                    return Err(StoreError::Integrity);
+                }
+                let mut existing = Vec::with_capacity(bytes.len());
+                file.take(A7_CHUNK_BYTES as u64 + 1)
+                    .read_to_end(&mut existing)?;
+                if existing != bytes {
+                    return Err(StoreError::Integrity);
+                }
+                return Ok(digest);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let temporary_name = format!(".{name}-{}-{sequence}", std::process::id());
+        let pending = dir.join(&temporary_name);
+        let temporary_name = CString::new(temporary_name).map_err(|_| StoreError::Integrity)?;
+        let final_name = CString::new(name).map_err(|_| StoreError::Integrity)?;
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&pending)?;
+        let result = (|| {
+            checked_file(&file.metadata()?, A7_CHUNK_BYTES as u64)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            let fd = self.directory.as_raw_fd();
+            // SAFETY: the held directory descriptor and both NUL-terminated
+            // single-component names live through the atomic no-replace call.
+            let renamed = unsafe {
+                libc::renameat2(
+                    fd,
+                    temporary_name.as_ptr(),
+                    fd,
+                    final_name.as_ptr(),
+                    libc::RENAME_NOREPLACE,
+                )
+            };
+            if renamed != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            Ok(digest)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&pending);
+        }
+        result
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,6 +579,55 @@ mod tests {
         tx.pop();
         tx[4] ^= 1;
         assert!(!framed_rotation(&tx));
+    }
+
+    #[test]
+    fn a7_control_chunk_is_exact_and_idempotent() {
+        let root = std::env::temp_dir().join(format!(
+            "cec-a7-control-chunk-{}-{}",
+            std::process::id(),
+            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let dir = root.join("config");
+        fs::create_dir(&root).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let projection = ProjectionFile::open_a7(&dir.join("genesis.json")).unwrap();
+        let files = projection.controls.as_ref().unwrap();
+        let mut row = ControlReceipt {
+            accepted_height: 17,
+            accepted_operation: 8,
+            candidate: vec![9, 10],
+        };
+        let first_tip = files
+            .publish_chunk([1; 32], [0; 32], 0, std::slice::from_ref(&row))
+            .unwrap();
+        let path = dir.join(A7_CONTROL_DIRECTORY).join("0000000000000000.bin");
+        let first = fs::metadata(&path).unwrap();
+        let mut exact = b"CECA7CT1".to_vec();
+        exact.extend([1; 32]);
+        exact.extend([0; 32]);
+        exact.extend(0u64.to_le_bytes());
+        exact.extend(1u32.to_le_bytes());
+        exact.extend(17u64.to_le_bytes());
+        exact.extend(8u32.to_le_bytes());
+        exact.extend(2u32.to_le_bytes());
+        exact.extend([9, 10]);
+        assert_eq!(fs::read(&path).unwrap(), exact);
+        assert_eq!(first_tip, <[u8; 32]>::from(Sha256::digest(&exact)));
+        assert_eq!(
+            files
+                .publish_chunk([1; 32], [0; 32], 0, std::slice::from_ref(&row))
+                .unwrap(),
+            first_tip
+        );
+        assert!(same_inode(&first, &fs::metadata(&path).unwrap()));
+        row.candidate[0] = 13;
+        assert!(matches!(
+            files.publish_chunk([1; 32], [0; 32], 0, &[row]),
+            Err(StoreError::Integrity)
+        ));
+        assert_eq!(fs::read(&path).unwrap(), exact);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

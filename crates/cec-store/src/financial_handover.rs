@@ -1855,6 +1855,34 @@ impl State {
             handover_capacity(&self.ledger),
         )?)
     }
+
+    pub(super) fn checked_pending_financial_transition(
+        &self,
+    ) -> Result<Option<&Transition>, StoreError> {
+        let sealed = self.financial.pending_transition()?;
+        let local = self.local.pending_handover_transition();
+        if sealed == local {
+            return Ok(sealed);
+        }
+        if let Some(local) = local
+            && sealed.is_none()
+            && self.ledger.descriptor().dpos_b10_a7_live_local()
+            && !local.old.contains_signer(self.signer)
+            && local.target.contains_signer(self.signer)
+        {
+            // A returning target has no old seal. Its authenticated durable
+            // installation records the same pending transition until release.
+            let id = local.id_with_capacity(handover_capacity(&self.ledger))?;
+            if let Some(manifest) = self.financial.installs.get(&id)
+                && manifest.transition()? == local
+                && !self.financial.releases.contains_key(&id)
+            {
+                return Ok(Some(local));
+            }
+        }
+        Err(StoreError::Integrity)
+    }
+
     fn financial_reference(&self, target: AuthorityTag) -> Result<Id, StoreError> {
         let height = target
             .effective_height
@@ -2852,7 +2880,28 @@ impl State {
                 } else if !capacity.stable_slots()
                     || self.local.pending_handover_transition() != Some(transition)
                 {
-                    return Err(StoreError::HistoryUnavailable);
+                    // A7 can return an original excluded operator. Authenticate
+                    // the complete all-old manifest above, then join and
+                    // install in this same durable batch. The retained
+                    // predecessor and current native target still own admission.
+                    if !self.ledger.descriptor().dpos_b10_a7_live_local()
+                        || !capacity.stable_slots()
+                        || self.enrollment_financial.is_some()
+                        || self.local.pending_handover_transition().is_some()
+                        || self.financial_transition()? != *transition
+                    {
+                        return Err(StoreError::HistoryUnavailable);
+                    }
+                    self.local.admit_handover_target_with_capacity(
+                        transition,
+                        self.signer,
+                        capacity,
+                    )?;
+                    records.push(Record::new(
+                        "meta",
+                        financial_key(b"join", id),
+                        transition.encode_with_capacity(capacity)?,
+                    ));
                 }
                 for report in &manifest.reports {
                     for (tx, dependency) in self.check_report_dependencies(crypto, report)? {

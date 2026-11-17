@@ -6,6 +6,9 @@ operator-provisioned growth. Rights, original locks and private signing
 exclusions survive resource or availability failures; progress requires the
 required data, owners, quorum, clocks and resources. Public activation is disabled.
 
+The distinct [A7 live-local operator integration](#a7-live-local-operator-integration)
+and its execution results follow the retained A6 record below.
+
 ## Current evidence
 
 | Live obligation | Evidence and scope |
@@ -22,7 +25,7 @@ required data, owners, quorum, clocks and resources. Public activation is disabl
 | Separate-process recovery | **PASS**, completed Target06: a new process opens all four original Guards/DBs and protected owner, replays F45/signed46 and validates six plans, including the locked expired original.55.93seconds with normal OS caches; no new signatures, proofs or money. This is not cold-storage/power-loss/T03 evidence. |
 | Physical provisioning | Completed Target continuation sampled493,658,112 allocated bytes/13,299 inodes/RSS1,322,188,800/fd302. Wide completion sampled502,792,192 allocated bytes/25,618 inodes/RSS1,266,479,104/fd258 over233.24seconds. A controlled low-space quote refused before effects. These non-atomic0.5second scans can miss transients or overcount; category maxima are not additive and no exclusive reservation or permanent capacity is promised. |
 | Enrolled writer/prebirth recovery | **PASS:** original Register12/FinancialEnroll14/Deposit18; native cut21/signed22, three financial intervals E7/E12/E17, old committee4 → target5. The same joining identity completes bootstrap, financial handover and reopen. Missing native/financial/own-Guard data and absent/expired current authority refuse; Deposit18 retrieval exercises genuine native-source fallback. No new native signatures or payout. |
-| Inactive callers | Protected owner, normal node/wallet loader, Guard, store and native observer are exercised at selected synthetic scope. Normal node/wallet build without fault-test features passes. Go V2 operator signing is explicitly unsupported; observation does not grant signing authority. |
+| Inactive callers | Protected owner, normal node/wallet loader, Guard, store and native observer are exercised at selected synthetic scope. Normal node/wallet build without fault-test features passes. The A6 V2 capability serves observation only. |
 
 All new chains authenticate12,000ms blocks and five-block epochs and establish
 H1/H5/H10 before advanced work. Maturity jumps use signed-offline scripted time,
@@ -501,3 +504,162 @@ paths or change canonical retained bytes. Public activation is disabled.
 D04, final D05 and D07 remain OPEN, B09 Choice1 remains observation-only, and
 T01–T04 are NOT_RUN at their qualification scopes. No main synchronization,
 public operator/provider/distribution acceptance, release or activation follows.
+
+## A7 live-local operator integration
+
+A7 selects a distinct inactive developer profile over the existing V2 retained
+economics and codecs. The profile authenticates 12,000 ms blocks and five-block
+epochs. The exact A7 authorization binds the selected configuration, genesis,
+original native and financial custody, loopback endpoints and executing roles.
+The selected writer and native Guard enforce the live clock, height and
+available-space bounds at their effect boundaries. The A6 observation schema
+retains its original meaning.
+
+The ordinary ABCI writer publishes an A7 head after activation using the same
+checked retained-control owner. Immutable bounded chunks carry the ordered
+canonical signed NAM3 receipts and their accepted coordinates. The Guard
+independently joins the stream to native committed block bodies and results,
+verifies administrative authorization and possession, and checks the scheduled
+native sets. Cold open starts from the pinned genesis registration and verifies
+intervening commits. An advancing healthy process checks the new suffix, and
+a failed changed view invalidates its memo. The Rust checked reader owns the
+PageStore root. The Go join independently authenticates the signed-native receipt
+contents. Chunk buffering and the current roster are bounded. Exact historical
+key exclusions, cold audit work and retained storage grow with the selected
+history.
+
+At a retained interval boundary the normal proposer selects the existing
+same-context singleton and the writer completes the existing private interval
+at its authenticated anchor. Normal finalization verifies the actual native
+input. If every proposal for the selection height carries evidence, the
+existing empty-evidence singleton requirement can hold progress at that
+height. Original evidence and private decisions remain retained.
+
+The selected local composition uses Pause and Return of one original validator
+to exercise both directions of the native membership transition and the
+all-old/all-target financial handover. The protected local staking caller uses
+an independently pinned signed successor and SystemClock to select its checked
+retained history. It retains the exact original Deposit, proof and confirmation
+through normal approval and writer interfaces. The B07 drain, native signing
+barrier and application join ordering govern stopped reads and same-custody
+reopen. The launcher reuses the existing managed artifact and process ownership
+helpers. Historical signing and observation profiles retain their distinct
+dispatch and bindings.
+
+### 2026-11-17 live-local execution
+
+The first A7 selection retained four genuine native possession signatures across
+a fixture descriptor refusal. The corrected fixture used the existing integrated
+frame and checkpoint limits and admitted the same custody. The normal node,
+guarded CometBFT and checked observer reached H1, H5 and H10 after 79.28, 128.53
+and 190.29 seconds of the recorded controller interval. All four reached H11.
+The sample at H10 counted 325,996,544 allocated bytes and 1,662 inodes, excluding
+the shared executable objects.
+
+The first H11 financial report was refused as `FAST_PATH_DISABLED` within a
+few milliseconds of the new commit. The four original writers stopped with
+zero reserves at sequence 23. A separate-process reopen of the same custody
+then committed H12–H14 with normal OS caches. The continuation stopped before
+its financial dispatch when the controller compared the header's prior app
+hash with ABCI's current app hash. The original refusal and each stopped
+history remain retained.
+
+The stopped public-store reader authenticated the exact H12–H14 suffix and
+the original native successor roster. The original stores and private histories
+were preserved. The same custody reopened and reached H16 at 92.49 seconds,
+completed the all-four financial handover, and included the signed Pause at
+H17. At H22 the engine roster moved from four validators with total power
+60,000,040 to three with total power 60,000,030. All four old financial writers
+and all three target writers completed the exact H22 handover.
+
+The caller submitted the original signed Return at H22. It remained
+`PENDING_UNKNOWN`. The three-member Reserve quorum required all three signers,
+and the third recorded no reservation. The separately authorized stopped
+exporter authenticated the public H36 cut without changing the original stores.
+The next reopen reached H38 and stopped after an API connection refusal before
+any Return redispatch. A bounded lookup on the following reopen reached H40.
+The original caller retained the exact candidate and `PENDING_UNKNOWN`. No
+writer returned a Reserve certificate or receipt. The excluded native Guard
+authenticated H40 and retained H21 as its highest private signature. All four
+original histories and their private duties remained intact at the stop.
+
+The ordinary Reserve route now continues a writer's exact historical intent
+through the existing guarded path after a completed financial handover. The
+controller selected the corrected node under the original Guard binding and
+lease. A role record with a trailing newline refused before writer open. The
+canonical record passed preflight and the same custody reopened. The first
+exact continuation obtained two Reserve votes at H42 but lacked weighted quorum.
+The A7 fixture's two-slot shared transport budget allowed retained-artifact
+lookups to occupy both connections, including the connection to the paused peer.
+The fixture now budgets two slots per selected identity while keeping two per
+peer. Existing application and protocol limits govern admissible effects.
+
+At H56 the same original obtained weighted Reserve and Publish certificates
+when submitted to another original node. That node retained the exact receipt
+and CometBFT accepted it before the ordered stop. On reopen the exact receipt
+was visible at three writers. The normal service included the same Return at
+H60. At H62 all four writers completed the three-to-four financial handover.
+The restored key resumed private signing at H62 after its last pre-Pause
+signature at H21. All four Guard floors agreed at H62 and all services stopped
+cleanly before the original lease expired. The original chain prepared no
+Deposit. The separate full-committee selection is for the protected owner and
+surviving-quorum restart evidence.
+
+The full-committee selection repeated the normal startup through H1, H5 and
+H10 and completed Pause H12/E17 and Return H18/E22. The first protected owner
+process stopped at initialization because its replay scanner refused an exact
+historically authorized zero-effect staking control. The shared scanner now
+admits those rows for the original authorized A7 descriptor. It checks their
+identity and inclusion and requires zero fee, no proof, no outputs and no
+nullifiers. The same encrypted wallet setup reopened with the original account
+and retained history. The normal protected caller prepared and proved the
+original Deposit. Its first Submit returned `DEFERRED/NOT_READY` during a
+financial epoch change. All four writers reported that transaction `UNKNOWN`
+and returned no receipt. The prepared candidate, proof, submission intent and
+refusal remain retained for the bounded exact continuation.
+
+An adopted supervisor verified the original live process identities after the
+first supervisor exited. It completed the due handovers while the same
+protected wallet process waited for financial readiness. The wallet looked up
+the original on all four writers and used the existing one-shot approved
+continuation at the H62 financial window. The first reply, candidate, proof
+and owner intent remained immutable. The continued original reached weighted
+Reserve and Publish quorums, and its exact receipt was retained and relayed.
+The 25-atom, zero-fee Deposit committed at H64.
+
+**A7_LIVE_V2_OPERATOR_PASS.** The protected owner authenticated one owned
+delegation claim, refused a duplicate Submit and retrieved the retained exact
+confirmation. Independent replay verified source consumption, 102,400 funded
+staking units, activation at H65, and zero collected fees. No withdrawal or
+redemption was exercised.
+
+Slot 0 stopped at H68 with its original native and financial histories. The
+three survivors signed H69 with 210,012,627 of 260,000,040 voting power. The
+reopened slot retained both private prefixes and signed H75 with its original
+key, 90.61 seconds after the stop. All four writers returned exact checkpoint
+locations for Pause H12, Return H18 and Deposit H64, with no pending payments.
+The normal drain and signing barriers completed. For adopted processes the
+supervisor verified identity, barriers and process exit. The old supervisor's
+exit codes were unavailable.
+
+All four Guard F74 records, the engine, the application-derived hash, and
+independent SystemClock-based replay matched signed H75 and the H75/H76 native
+sets. F74 state hash is
+`9009d4287b89734e1a138a773cca772d31a19601eee14ba14cf7d1b239e26b1a`.
+Signed H75 block hash is
+`45aa970381195f464462f7cc902918d9691c4caebebad0ba65908fac03b25fe8`.
+Each final native floor was H75. The last installed financial authority was
+E62 and the next unsealed handover to the effective E72 authority was due
+before further financial effects. The three selected originals were checkpointed.
+
+At H10 the full-committee selection used 326,385,664 allocated bytes and 1,716
+inodes. After Deposit confirmation it used 389,988,352 bytes and 11,202 inodes.
+Both samples exclude executable aliases. Actual proof generation took 27.063
+seconds, and final independent current-trust replay took 24.089 seconds. The
+process restart used normal OS caches. Full historical authentication and
+storage remain conditional on provisioned resources.
+
+See the [A7 support summary](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B10/P7/A7-SUMMARY.md)
+for exact role provenance and scoped component results. P7/B10 remains PARTIAL.
+D04, final D05 and D07 remain OPEN. T01–T04 remain `NOT_RUN` at qualification
+scope. Public activation remains disabled.

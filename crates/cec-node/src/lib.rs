@@ -18,6 +18,7 @@ pub mod engine;
 mod error;
 mod fee_market;
 mod health;
+mod live_a7;
 #[cfg(feature = "pndr-local-network-candidate")]
 pub mod local_authorization;
 mod metrics;
@@ -84,6 +85,15 @@ pub struct Node {
 }
 impl Node {
     pub(crate) fn require_operational_clock(&self) -> Result<()> {
+        #[cfg(feature = "pndr-local-network-candidate")]
+        if self.descriptor.dpos_b10_a7_live_local() {
+            self.descriptor
+                .local_pndr_authorization()
+                .and_then(|permit| permit.b10_a7_live())
+                .ok_or(Code::WrongProfile)?
+                .check_clock()
+                .map_err(error::ledger)?;
+        }
         if let Some(selected) = &self.b06_financial {
             selected.check(&self.writer)?;
         }
@@ -689,7 +699,6 @@ impl Node {
         }
     }
     /// Historical validator exports are DATA for the later native verifier.
-    /// Only independently admitted I5/P3 genesis selects this fixed-member source.
     #[cfg(feature = "pndr-local-network-candidate")]
     async fn native_validators(self: &Arc<Self>, height: u64) -> Result<Value> {
         let original = self.genesis.ledger();
@@ -700,7 +709,8 @@ impl Node {
         // B10 current admission has no fixed-member native-history source.
         // Its normal node remains constructible; history must use the selected
         // independently authenticated offline observer path.
-        if descriptor.dpos_b10_unified_local() {
+        let a7_live = descriptor.dpos_b10_a7_live_local();
+        if descriptor.dpos_b10_unified_local() && !a7_live {
             return Err(Code::WrongProfile);
         }
         let p3 = descriptor.dpos_reward_only();
@@ -710,7 +720,9 @@ impl Node {
         let p7 = descriptor.dpos_commission_share() && !p11;
         let p10 = descriptor.dpos_reserve_recovery();
         let p9 = descriptor.dpos_reserve_capture() && !p10;
-        let expected_profile = if descriptor.dpos_b10_swap_local() {
+        let expected_profile = if a7_live {
+            cec_core::pndr_dpos_b10_a7_binding::profile()
+        } else if descriptor.dpos_b10_swap_local() {
             cec_core::pndr_dpos_b10_p5_binding::profile()
         } else if descriptor.dpos_b10_conditional_local() {
             cec_core::pndr_dpos_b10_p4_binding::profile()
@@ -787,7 +799,8 @@ impl Node {
         let permit = descriptor
             .local_pndr_authorization()
             .ok_or(Code::WrongProfile)?;
-        if descriptor.dpos_b08_local()
+        if a7_live
+            || descriptor.dpos_b08_local()
             || descriptor.dpos_b07_local()
             || descriptor.dpos_b06_local()
             || descriptor.dpos_b04_local()
@@ -796,7 +809,9 @@ impl Node {
                 permit.manifest(),
                 &self.engine,
                 &keys,
-                if descriptor.dpos_b08_local() {
+                if a7_live {
+                    cec_core::pndr_dpos_b10_a7_binding::AUTHORIZATION_SCHEMA
+                } else if descriptor.dpos_b08_local() {
                     cec_core::pndr_dpos_b08_binding::AUTHORIZATION_SCHEMA
                 } else if descriptor.dpos_b07_local() {
                     cec_core::pndr_dpos_b07_binding::AUTHORIZATION_SCHEMA
@@ -887,14 +902,18 @@ impl Node {
                     .into_iter()
                     .map(|power| power.consensus)
                     .collect::<Vec<_>>();
+                // For A7 the checked historical authority owns these keys.
+                // Genesis identifies the RPC source, and the engine decoder
+                // independently checks the exact returned set and its bounds.
                 if node.descriptor.dpos_s06_local() {
                     if !matches!(selected.len(), 3 | 4)
                         || selected.iter().any(|key| !keys.contains(key))
                     {
                         return Err(Code::WrongProfile);
                     }
-                } else if selected.len() != keys.len()
-                    || selected.iter().any(|key| !keys.contains(key))
+                } else if !a7_live
+                    && (selected.len() != keys.len()
+                        || selected.iter().any(|key| !keys.contains(key)))
                 {
                     return Err(Code::WrongProfile);
                 }
@@ -938,7 +957,10 @@ impl Node {
         }
         match request {
             Request::DposP5Control { action } => {
-                if self.descriptor.dpos_b08_local() || self.descriptor.dpos_b07_local() {
+                if self.descriptor.dpos_b08_local()
+                    || self.descriptor.dpos_b07_local()
+                    || self.descriptor.dpos_b10_a7_live_local()
+                {
                     dpos_p5::control_b07(self.clone(), action, authorization.as_deref()).await
                 } else if self.descriptor.dpos_b06_local() || self.descriptor.dpos_b04_local() {
                     dpos_p5::control_b06(self.clone(), action, authorization.as_deref()).await
