@@ -1497,6 +1497,15 @@ fn readback(selected: &Value, workers: &Workers, helper: &Path) {
         pndr_api::{FinancialState, Response},
         runtime_ipc::ResponseStatus,
     };
+    let version = selected["selection_version"].as_str().unwrap();
+    assert!(!version.is_empty() && version.len() <= 64);
+    assert!(
+        version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    );
+    let observations = root().join(format!("readback-{version}"));
+    mkdir(&observations);
     let approved: Value =
         serde_json::from_slice(&fs::read(root().join("approved-original.json")).unwrap()).unwrap();
     let authorization = fs::read(root().join("local-authorization.json")).unwrap();
@@ -1557,7 +1566,7 @@ fn readback(selected: &Value, workers: &Workers, helper: &Path) {
         .s03_guarded_original_disposition(&owner.session, Role::Payer, local_id)
         .unwrap();
     put(
-        &root().join("cold-guarded-before-readback.json"),
+        &observations.join("cold-guarded-before-readback.json"),
         &serde_json::to_vec(&disposition).unwrap(),
     );
     let checkpoints = (1..=4)
@@ -1605,7 +1614,7 @@ fn readback(selected: &Value, workers: &Workers, helper: &Path) {
     let loss = reply_loss::ReplyLoss::start(
         &proxy,
         &owner.request.directory.join("actor.sock"),
-        &root().join("readback-unexpected-confirm.json"),
+        &observations.join("readback-unexpected-confirm.json"),
     );
     let client = Arc::new(
         owner
@@ -1642,7 +1651,7 @@ fn readback(selected: &Value, workers: &Workers, helper: &Path) {
     let grant = owner.wallet.approve(&owner.session, &preview).unwrap();
     let reply = client.deliver_once_authorized(&sync, &grant).unwrap();
     put(
-        &root().join("cold-history-sync-reply.json"),
+        &observations.join("cold-history-sync-reply.json"),
         &serde_json::to_vec(&reply).unwrap(),
     );
     let started = Instant::now();
@@ -1698,7 +1707,7 @@ fn readback(selected: &Value, workers: &Workers, helper: &Path) {
     };
     assert_eq!(submits, 0);
     assert_eq!(blocked, 0);
-    put(&root().join("cold-original-readback.json"),&serde_json::to_vec(&json!({"source_process":std::process::id(),"original_id":original.local_request_id(),"request_sha256":original.request_sha256_hex(),"response":response,"historical_transport":historical,"balances":balances,"financial_dispatches":0,"source_head":selected["source_head"],"retained_packet_count":packets,"actual_collected_cec_fee":fees.to_string(),"current_http_submits":submits,"blocked_submissions":blocked,"original_required_until":required_until,"actual_read_wall_time":now()})).unwrap());
+    put(&observations.join("cold-original-readback.json"),&serde_json::to_vec(&json!({"source_process":std::process::id(),"original_id":original.local_request_id(),"request_sha256":original.request_sha256_hex(),"response":response,"historical_transport":historical,"balances":balances,"financial_dispatches":0,"source_head":selected["source_head"],"retained_packet_count":packets,"actual_collected_cec_fee":fees.to_string(),"current_http_submits":submits,"blocked_submissions":blocked,"original_required_until":required_until,"actual_read_wall_time":now()})).unwrap());
     drop(original);
     drop(client);
     drop(loss);
@@ -1706,7 +1715,7 @@ fn readback(selected: &Value, workers: &Workers, helper: &Path) {
     assert_eq!(report.proof_jobs_started, 0);
     assert_eq!(report.unfinished_workers, 0);
     put(
-        &root().join("cold-actor-report.json"),
+        &observations.join("cold-actor-report.json"),
         &serde_json::to_vec(&report).unwrap(),
     );
     drop(server);
