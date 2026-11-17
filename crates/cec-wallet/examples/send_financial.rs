@@ -518,9 +518,11 @@ fn main() {
         setup
             .enroll(&mut custody, credential(), &binding, &request, &env)
             .unwrap();
-        let account = AccountRoute::authenticate(&custody, &binding).unwrap();
         let mut network =
             NativeNetwork::open(&mut custody, credential(), configuration(context)).unwrap();
+        // Initial network-view persistence advances custody. Authenticate the
+        // account only after that save so its CURRENT guard is fresh.
+        let account = AccountRoute::authenticate(&custody, &binding).unwrap();
         drop(custody);
         let (wallet, session) = NativeWallet::begin_open(&directory, vaults[index])
             .unwrap()
