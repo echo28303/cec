@@ -16,7 +16,7 @@ import (
 	"github.com/cometbft/cometbft/p2p"
 )
 
-const w16w20s03Root = "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s03/fixture-work/run-01"
+const w16w20s03Root = "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s03/fixture-work/run-02"
 
 func TestW16W20S03NativeConfigs(t *testing.T) {
 	root := os.Getenv("CEC_W16_W20_S03_CONFIG_ROOT")

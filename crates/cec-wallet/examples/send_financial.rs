@@ -441,7 +441,6 @@ fn main() {
     let mut vaults = Vec::new();
     for index in 0..3 {
         let directory = root().join("custody").join(role(index).name());
-        mkdir(&directory);
         let vault = random();
         let intent = SetupIntent::create(
             random(),
