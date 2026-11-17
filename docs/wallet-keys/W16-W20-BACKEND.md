@@ -294,16 +294,33 @@ The fixture keeps its explicit 1,800-second requested coverage separate from
 the original authenticated seven-day funded storage horizon. Sender and recipient
 resource/drain projections use their actual funding policies authenticated by
 signed enrollment and the same storage horizon used by retained objects; the
-response and receiving-policy checks
-keep the requested coverage. Projection already charges protection through that
+response and receiving-policy checks keep the requested coverage. Projection
+already charges protection through that
 funded storage horizon. This separation neither renews funding nor extends signed
 receiving, request or quote terms. Quote expiry cannot cancel an admitted original.
 
 The dedicated cold readback API serves retained packets and signed history in
-observe-only mode and rejects submissions. Its caller retains the historical
-Unknown transport receipt, queries the same original, imports verified signed
-history and checks balances for the owning outcome. It issues no Confirm or
-Continue and performs no new payment signing or proof. This describes the
+observe-only mode and rejects submissions. The local proxy forwards exact normal
+and `.control` request/reply bytes. The earlier accepted Sync then encountered a
+guarded provider Discovery refusal and stopped at
+`capacity_funding_or_protection`; retain that refusal as evidence of its actual
+scope, without treating it as delivery or finality.
+
+The bounded `s03_reconcile_original_history` adapter instead uses the existing
+owning primitives: a fresh locked `selected.open_current` authenticates the
+protected owner and matches its actual H2 or H4 state to existing native CURRENT
+trust. `advance_recovered_original_history` joins the selected original's native
+intent to its retained outbox, verifies the signed H+1/suffix through target H4,
+and reconciles exact inclusion, change and reservations. The original
+`required_until` must still equal retained funding origin plus 1,800 seconds; it
+is never renewed. Old-cut grants are retired even if history advancement fails.
+The caller then renews trust against retained signed H5 and starts the normal
+actor for original Query and balance reads only.
+
+This path performs no provider Discovery, Confirm, Continue, payment proof,
+signing or submission. It changes no generic policy or allowlist and establishes
+no delivery claim. Retain the historical Unknown transport receipt separately
+from the queried owning outcome, signed history and balances. This describes the
 readback contract; successful cold execution must be established separately.
 
 `s03_guarded_original_disposition` is a diagnostic read of authenticated retained

@@ -1885,10 +1885,21 @@ resource/drain projection and object retention. Neither horizon is renewed by
 review, retry or readback; signed receiving/request/quote bounds remain separate,
 and quote expiry cannot cancel an admitted original.
 
-Its cold readback API is observe-only: retain the historical Unknown transport
-receipt, query the same original, verify signed history and inspect owning
-balances. The readback caller issues no Confirm or Continue and starts no new
-payment signing or proof. This is the caller contract, not a claim that cold
-readback has passed. The guarded S03 diagnostic joins the workflow original via
-its native intent ID; a send request's distinct random `local_command` release ID
-must not be substituted for that original or used to infer financial completion.
+Its cold readback API is observe-only, and the proxy forwards exact normal and
+`.control` request/reply bytes. Preserve the earlier accepted Sync's guarded
+provider Discovery refusal and `capacity_funding_or_protection` stop. The bounded
+`s03_reconcile_original_history` adapter uses fresh locked protected-owner opening,
+matches actual H2/H4 to existing native CURRENT trust, and invokes the existing
+history owner for signed H+1/suffix verification, the exact original's outbox
+inclusion, change and reservation reconciliation through H4. It checks the
+original funding origin plus 1,800 seconds without renewal and retires old-cut
+grants even when advancement fails. Renew trust with retained signed H5 before
+starting the normal actor for original Query and balances only.
+
+This readback path performs no provider Discovery, Confirm, Continue, payment
+proof, signing or submission and changes no generic policy or allowlist. Keep the
+historical Unknown transport receipt separate from the queried original, signed
+history and owning balances. This is the caller contract, not a claim of passed
+cold readback or delivery. The guarded S03 diagnostic joins the workflow original
+via its native intent ID; a send request's distinct random `local_command` release
+ID must not be substituted for that original or used to infer financial completion.
