@@ -1653,6 +1653,10 @@ fn readback(selected: &Value, workers: &Workers, helper: &Path) {
             }
         }
         assert!(
+            !owner.wallet.runtime_is_finished(),
+            "original observer stopped; retain its terminal error and original"
+        );
+        assert!(
             started.elapsed() < Duration::from_secs(480),
             "preserve original; history observation did not complete"
         );
