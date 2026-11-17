@@ -2,35 +2,35 @@
 //! admission and durable writer effects pass through maintained implementations.
 #![allow(dead_code, unused_imports)]
 use crate::{
-    CurrentWallet, WalletAdmissionPolicy, dpos_owner::Command, runtime_ipc::TypedRuntimeCommand,
+    dpos_owner::Command, runtime_ipc::TypedRuntimeCommand, CurrentWallet, WalletAdmissionPolicy,
 };
 use cec_abci::{
-    NativeApplication,
     application::CecApplication,
     genesis::{ApplicationGenesis, EngineAppState},
     native_messages::*,
     observer::VerifiedReplay,
+    NativeApplication,
 };
 use cec_core::{
     certificate::{Certificate, Receipt, ReceiptProfile, Vote},
     pndr_dpos_b10_p4_binding as selected,
-    wire::{Phase, put_bytes},
+    wire::{put_bytes, Phase},
 };
 use cec_crypto::NativeCrypto;
 use cec_ledger::{Ledger, LedgerError, NativePower};
 use cec_nam::{
-    note::{self, FieldBytes, NATIVE, Opening},
+    note::{self, FieldBytes, Opening, NATIVE},
     operation::{AdmissionPolicy, Candidate, Kind},
     proof::Artifacts,
 };
 use cec_node::{
-    Node,
     component_fixture::{self, ComponentNode},
+    Node,
 };
 use cec_store::{DurableWriter, ProvisionedIdentity, WriterConfig, WriterResourceLimits};
 use ed25519_dalek::{Signer, SigningKey};
 use rand_core::RngCore;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, OpenOptions},
@@ -39,8 +39,8 @@ use std::{
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -87,6 +87,24 @@ mod integrated;
 mod lifetime;
 pub(crate) fn diagnose_retained_reserve() {
     a1::diagnose_reserve();
+}
+pub(crate) fn completed_retained_partial_owner_payout_reopen() {
+    a1::completed_partial_owner_payout_reopen();
+}
+pub(crate) async fn audit_retained_target_cold_process() {
+    a1::audit_target_cold_process().await;
+}
+pub(crate) async fn run_retained_target_owner_frontier_primary() {
+    a1::run_target_owner_frontier_primary().await;
+}
+pub(crate) async fn run_retained_target_primary() {
+    a1::run_target_primary().await;
+}
+pub(crate) async fn run_retained_move_descendants_primary() {
+    a1::run_move_descendants_primary().await;
+}
+pub(crate) async fn run_retained_move_primary() {
+    a1::run_move_primary().await;
 }
 pub(crate) async fn run_retained_partial_primary() {
     a1::run_partial_primary().await;
@@ -157,12 +175,10 @@ fn finish_handover(history: &History) {
             w.release_financial(&completion).unwrap();
         }
     }
-    assert!(
-        history
-            .writers
-            .iter()
-            .all(|w| w.financial_handover_status().unwrap().ready)
-    );
+    assert!(history
+        .writers
+        .iter()
+        .all(|w| w.financial_handover_status().unwrap().ready));
 }
 fn advance(history: &mut History, entries: Vec<Vec<u8>>, reopen: bool) {
     work_budget();
@@ -510,18 +526,14 @@ async fn run_primary(integrated: bool, lifetime: bool) {
     }
     let mut crossed: Value = serde_json::from_slice(&authorization).unwrap();
     crossed["schema_version"] = json!(cec_core::pndr_dpos_b10_p2_binding::AUTHORIZATION_SCHEMA);
-    assert!(
-        initial
-            .clone()
-            .authorize_dpos_b10_conditional_local(&cec_core::cj::encode(&crossed).unwrap())
-            .is_err()
-    );
-    assert!(
-        initial
-            .clone()
-            .authorize_dpos_b10_conditional_local(b"{}")
-            .is_err()
-    );
+    assert!(initial
+        .clone()
+        .authorize_dpos_b10_conditional_local(&cec_core::cj::encode(&crossed).unwrap())
+        .is_err());
+    assert!(initial
+        .clone()
+        .authorize_dpos_b10_conditional_local(b"{}")
+        .is_err());
     for (field, value) in [
         (
             "schema_version",
@@ -546,12 +558,10 @@ async fn run_primary(integrated: bool, lifetime: bool) {
     ] {
         let mut wrong: Value = serde_json::from_slice(&authorization).unwrap();
         wrong[field] = json!(value);
-        assert!(
-            initial
-                .clone()
-                .authorize_dpos_b10_conditional_local(&cec_core::cj::encode(&wrong).unwrap())
-                .is_err()
-        );
+        assert!(initial
+            .clone()
+            .authorize_dpos_b10_conditional_local(&cec_core::cj::encode(&wrong).unwrap())
+            .is_err());
     }
 
     let mut driver = if lifetime {
@@ -652,12 +662,10 @@ async fn run_primary(integrated: bool, lifetime: bool) {
         driver,
         writers,
     };
-    assert!(
-        history
-            .writers
-            .iter()
-            .all(|writer| writer.financial_handover_status().unwrap().ready)
-    );
+    assert!(history
+        .writers
+        .iter()
+        .all(|writer| writer.financial_handover_status().unwrap().ready));
     for (i, writer) in history.writers.iter().enumerate() {
         let status = writer.financial_handover_status().unwrap();
         assert!(
@@ -820,11 +828,9 @@ fn frame(group: &FeeGroup) -> Vec<u8> {
 }
 fn dry_refuses(ledger: &Ledger, entry: &[u8]) {
     let before = ledger.state_hash();
-    assert!(
-        ledger
-            .validate_checkpoint_entry(&NativeCrypto::new(), entry)
-            .is_err()
-    );
+    assert!(ledger
+        .validate_checkpoint_entry(&NativeCrypto::new(), entry)
+        .is_err());
     assert_eq!(ledger.state_hash(), before);
 }
 async fn run_trace(
@@ -891,23 +897,21 @@ async fn run_trace(
             .build_with_admission(
                 initial.descriptor().nam_context(),
                 cec_nam::proof::TransferKind::Payment,
-                vec![
-                    cec_nam::proof::SpendWitness::new(
-                        input.clone(),
-                        target_secret.field(),
-                        cec_nam::proof::NoteTree::new(
-                            &initial
-                                .commitments()
-                                .iter()
-                                .map(|c| FieldBytes::new(*c).unwrap())
-                                .collect::<Vec<_>>(),
-                        )
-                        .unwrap()
-                        .membership(position as u32)
-                        .unwrap(),
+                vec![cec_nam::proof::SpendWitness::new(
+                    input.clone(),
+                    target_secret.field(),
+                    cec_nam::proof::NoteTree::new(
+                        &initial
+                            .commitments()
+                            .iter()
+                            .map(|c| FieldBytes::new(*c).unwrap())
+                            .collect::<Vec<_>>(),
                     )
+                    .unwrap()
+                    .membership(position as u32)
                     .unwrap(),
-                ],
+                )
+                .unwrap()],
                 &[output.clone()],
                 1,
                 AdmissionPolicy::ThroughHeight(11),
@@ -1056,11 +1060,9 @@ async fn run_trace(
     let marker =
         cec_ledger::admission::encode_conditional(&finite.bytes, &target, &reserve).unwrap();
     assert!(marker.len() <= before.descriptor().limits().max_frame_bytes);
-    assert!(
-        !history.writers[0]
-            .reservation_admitted(&finite.bytes)
-            .unwrap()
-    );
+    assert!(!history.writers[0]
+        .reservation_admitted(&finite.bytes)
+        .unwrap());
     let status = history.writers[0].status().unwrap();
     assert!(matches!(
         history.writers[0].conditional_publish(&target, &finite.bytes, &reserve, finite_binding),
@@ -1097,23 +1099,21 @@ async fn run_trace(
                 target: target_id,
                 exclusion,
             },
-            vec![
-                cec_nam::proof::SpendWitness::new(
-                    input.clone(),
-                    target_secret.field(),
-                    cec_nam::proof::NoteTree::new(
-                        &initial
-                            .commitments()
-                            .iter()
-                            .map(|c| FieldBytes::new(*c).unwrap())
-                            .collect::<Vec<_>>(),
-                    )
-                    .unwrap()
-                    .membership(position as u32)
-                    .unwrap(),
+            vec![cec_nam::proof::SpendWitness::new(
+                input.clone(),
+                target_secret.field(),
+                cec_nam::proof::NoteTree::new(
+                    &initial
+                        .commitments()
+                        .iter()
+                        .map(|c| FieldBytes::new(*c).unwrap())
+                        .collect::<Vec<_>>(),
                 )
+                .unwrap()
+                .membership(position as u32)
                 .unwrap(),
-            ],
+            )
+            .unwrap()],
             &[conflicting_output],
             5,
             AdmissionPolicy::ThroughHeight(14),
@@ -1153,14 +1153,12 @@ async fn run_trace(
                 target: target_id,
                 exclusion,
             },
-            vec![
-                cec_nam::proof::SpendWitness::new(
-                    output.clone(),
-                    target_secret.field(),
-                    hypothetical.membership(initial.tree_size() as u32).unwrap(),
-                )
-                .unwrap(),
-            ],
+            vec![cec_nam::proof::SpendWitness::new(
+                output.clone(),
+                target_secret.field(),
+                hypothetical.membership(initial.tree_size() as u32).unwrap(),
+            )
+            .unwrap()],
             &[future_output],
             1,
             AdmissionPolicy::ThroughHeight(14),
@@ -1208,11 +1206,9 @@ async fn run_trace(
         queued
     );
     assert_eq!(queue.entries.lock().unwrap().as_slice(), &[marker.clone()]);
-    assert!(
-        !history.writers[0]
-            .reservation_admitted(&finite.bytes)
-            .unwrap()
-    );
+    assert!(!history.writers[0]
+        .reservation_admitted(&finite.bytes)
+        .unwrap());
     connected.shutdown().await.unwrap();
     drop(queue);
     let before = history.writers[0].snapshot().unwrap();
@@ -1286,11 +1282,9 @@ async fn run_trace(
         &partial.encode(),
     );
     let status = history.writers[0].status().unwrap();
-    assert!(
-        history.writers[0]
-            .conditional_publish(&target, &noexp.bytes, &reserve, binding(&noexp.bytes, 0))
-            .is_err()
-    );
+    assert!(history.writers[0]
+        .conditional_publish(&target, &noexp.bytes, &reserve, binding(&noexp.bytes, 0))
+        .is_err());
     assert_eq!(history.writers[0].status().unwrap(), status);
     let noexp_response = api(
         connected.nodes[0].clone(),
@@ -1316,17 +1310,13 @@ async fn run_trace(
         &root.join("requests/noexp.group"),
         &noexp_group.encode().unwrap(),
     );
-    assert!(
-        history.writers[0]
-            .reservation_admitted(&noexp.bytes)
-            .unwrap()
-    );
-    assert!(
-        !owner
-            .wallet
-            .pndr_reconcile_contribution(&mut owner.view, noexp.native)
-            .unwrap()
-    );
+    assert!(history.writers[0]
+        .reservation_admitted(&noexp.bytes)
+        .unwrap());
+    assert!(!owner
+        .wallet
+        .pndr_reconcile_contribution(&mut owner.view, noexp.native)
+        .unwrap());
     assert!(owner.wallet.store.lock_data(&funds[1]).unwrap().is_some());
     connected.shutdown().await.unwrap();
     drop(queue);
@@ -1359,18 +1349,14 @@ async fn run_trace(
         blocks: &blocks,
     };
     owner.advance(&genesis, &late_paths, 16);
-    assert!(
-        !owner
-            .wallet
-            .pndr_reconcile_contribution(&mut owner.view, noexp.native)
-            .unwrap()
-    );
-    assert!(
-        !owner
-            .wallet
-            .pndr_reconcile_contribution(&mut owner.view, finite.native)
-            .unwrap()
-    );
+    assert!(!owner
+        .wallet
+        .pndr_reconcile_contribution(&mut owner.view, noexp.native)
+        .unwrap());
+    assert!(!owner
+        .wallet
+        .pndr_reconcile_contribution(&mut owner.view, finite.native)
+        .unwrap());
     assert!(owner.wallet.store.lock_data(&funds[0]).unwrap().is_some());
     assert!(owner.wallet.store.lock_data(&funds[1]).unwrap().is_some());
     finish_trace(
@@ -1424,12 +1410,10 @@ async fn finish_trace(
     let deadline = started + Duration::from_secs(780);
     let target_id = Candidate::decode(&target).unwrap().identity().unwrap();
     let after_cut = history.writers[0].snapshot().unwrap();
-    assert!(
-        history
-            .writers
-            .iter()
-            .all(|w| w.financial_handover_status().unwrap().ready)
-    );
+    assert!(history
+        .writers
+        .iter()
+        .all(|w| w.financial_handover_status().unwrap().ready));
     let queue = SubmissionQueue::new();
     let connected = cluster(&history, &queue).await;
     let api_address = api_listener.local_addr().unwrap();
@@ -1554,11 +1538,9 @@ async fn finish_trace(
     assert_eq!(settled.staking().unwrap().funded_fee_atoms(), 3);
     assert!(!settled.spends().contains_key(&funds[1]));
     for o in noexp.openings() {
-        assert!(
-            !settled
-                .commitments()
-                .contains(&o.commitment().unwrap().bytes())
-        );
+        assert!(!settled
+            .commitments()
+            .contains(&o.commitment().unwrap().bytes()));
     }
     dry_refuses(&settled, &frame(&noexp_group));
     dry_refuses(&settled, &marker);
@@ -1591,14 +1573,12 @@ async fn finish_trace(
         owner.wallet.store.lock_data(&funds[2]).unwrap().is_none(),
         "expired unused offer also retired only by target terminality"
     );
-    assert!(
-        owner
-            .wallet
-            .store
-            .pndr_outbox(&noexp.native)
-            .unwrap()
-            .is_some()
-    );
+    assert!(owner
+        .wallet
+        .store
+        .pndr_outbox(&noexp.native)
+        .unwrap()
+        .is_some());
     // Consume the original uncharged NoExpiration input through normal funding
     // selection after separate explicit ordinary approval.
     let reuse = owner.prepare_transfer(
@@ -1612,14 +1592,12 @@ async fn finish_trace(
         WalletAdmissionPolicy::NoExpiration,
         deadline,
     );
-    assert!(
-        reuse
-            .candidate()
-            .body
-            .nullifiers
-            .iter()
-            .any(|nf| nf.bytes() == funds[1])
-    );
+    assert!(reuse
+        .candidate()
+        .body
+        .nullifiers
+        .iter()
+        .any(|nf| nf.bytes() == funds[1]));
     let queue = SubmissionQueue::new();
     let connected = cluster(&history, &queue).await;
     let (receipt, entry) = certify(
@@ -1732,20 +1710,16 @@ async fn finish_trace(
     owner.complete_p4_self_outputs([1; 16]);
     owner.complete_p4_self_outputs([4; 16]);
     for opening in finite.openings().into_iter().chain(reuse.openings()) {
-        assert!(
-            final_state
-                .commitments()
-                .contains(&opening.commitment().unwrap().bytes())
-        );
+        assert!(final_state
+            .commitments()
+            .contains(&opening.commitment().unwrap().bytes()));
     }
     assert_eq!(final_state.spends().len(), 3);
     assert_eq!(final_state.tree_size(), initial.tree_size() + 4);
     for opening in noexp.openings().into_iter().chain(expired.openings()) {
-        assert!(
-            !final_state
-                .commitments()
-                .contains(&opening.commitment().unwrap().bytes())
-        );
+        assert!(!final_state
+            .commitments()
+            .contains(&opening.commitment().unwrap().bytes()));
     }
 
     let cleanup = Instant::now();
@@ -2070,4 +2044,121 @@ fn retained_public_ordered_guard_and_accounting() {
         &json!({"status":"PASS_STOPPED_PUBLIC_COLLECTOR","ordered_H13_target_before_marker":"Spent, zero activation","F":20,"signed_F_plus_1":21,"final_state":hex::encode(ledger.state_hash()),"paid_fee_atoms":paid,"omitted_fee_atoms":0,"preterminal_collectible_contribution_atoms":5,"subsidy_atoms":subsidy.to_string(),"pool_reward_units_added":pool_reward_units.to_string(),"pool_reward_atoms_added":(subsidy+paid).to_string(),"pool_allocations":pools,"members":members,"spent_inputs":3,"new_outputs":4,"noexp_original_input_reused":true,"expired_input_unspent":true,"no_omitted_change_or_refund":true,"seconds":started.elapsed().as_secs_f64(),"scope":"stopped public evidence only; distinct ordered-prestate and complete accounting checks, no financial writer, owner, signing or new history"}),
     );
     assert!(started.elapsed() < Duration::from_secs(300));
+}
+
+pub(crate) async fn run_retained_wide_primary() {
+    a1::run_wide_primary().await;
+}
+
+pub(crate) async fn run_retained_enrollment_primary() {
+    a1::run_enrollment_primary().await;
+}
+
+pub(crate) async fn run_retained_target_current_primary() {
+    a1::run_target_current_primary().await;
+}
+pub(crate) async fn audit_retained_target_current_cold_process() {
+    a1::audit_target_current_cold_process().await;
+}
+
+pub(crate) fn audit_retained_target_current_public_bootstrap() {
+    a1::audit_target_current_public_bootstrap();
+}
+
+pub(crate) async fn run_retained_target_history_primary() {
+    a1::run_target_history_primary().await;
+}
+pub(crate) async fn audit_retained_target_history_cold_process() {
+    a1::audit_target_history_cold_process().await;
+}
+
+pub(crate) fn audit_retained_target_history_public_full_replay() {
+    a1::audit_target_history_public_full_replay();
+}
+
+pub(crate) async fn run_retained_target_replay_primary() {
+    a1::run_target_replay_primary().await;
+}
+pub(crate) async fn audit_retained_target_replay_cold_process() {
+    a1::audit_target_replay_cold_process().await;
+}
+
+pub(crate) fn audit_retained_target_replay_public_owner_gate() {
+    a1::audit_target_replay_public_owner_gate();
+}
+
+pub(crate) async fn run_retained_target_owner_history_primary() {
+    a1::run_target_owner_history_primary().await;
+}
+pub(crate) async fn audit_retained_target_owner_history_cold_process() {
+    a1::audit_target_owner_history_cold_process().await;
+}
+
+pub(crate) async fn audit_retained_target_h17_no_signing_recovery() {
+    a1::audit_target_h17_no_signing_recovery().await;
+}
+pub(crate) async fn continue_retained_target_h17() {
+    a1::continue_target_h17().await;
+}
+
+pub(crate) fn audit_retained_target_h18_quote() {
+    a1::audit_target_h18_quote();
+}
+
+pub(crate) async fn audit_retained_target_h18_no_signing_recovery() {
+    a1::audit_target_h18_no_signing_recovery().await;
+}
+pub(crate) async fn continue_retained_target_h18() {
+    a1::continue_target_h18().await;
+}
+
+pub(crate) async fn audit_retained_target_h19_no_signing_recovery() {
+    a1::audit_target_h19_no_signing_recovery().await;
+}
+pub(crate) async fn continue_retained_target_h19() {
+    a1::continue_target_h19().await;
+}
+
+pub(crate) fn audit_retained_target_h20_application() {
+    a1::audit_target_h20_application();
+}
+
+pub(crate) async fn audit_retained_wide_h20_no_signing_recovery() {
+    a1::audit_wide_h20_no_signing_recovery().await;
+}
+pub(crate) async fn continue_retained_wide_h20() {
+    a1::continue_wide_h20().await;
+}
+
+pub(crate) async fn audit_retained_wide_h65_no_signing_recovery() {
+    a1::audit_wide_h65_no_signing_recovery().await;
+}
+pub(crate) async fn continue_retained_wide_h65() {
+    a1::continue_wide_h65().await;
+}
+
+pub(crate) async fn audit_retained_wide_published_h65_no_signing_recovery() {
+    a1::audit_wide_published_h65_no_signing_recovery().await;
+}
+pub(crate) async fn continue_retained_wide_published_h65() {
+    a1::continue_wide_published_h65().await;
+}
+
+pub(crate) async fn audit_retained_wide_h72_no_signing_recovery() {
+    a1::audit_wide_h72_no_signing_recovery().await;
+}
+pub(crate) async fn continue_retained_wide_h72() {
+    a1::continue_wide_h72().await;
+}
+
+pub(crate) async fn audit_retained_enrollment_h20_pending21_no_signing_recovery() {a1::audit_enrollment_h20_pending21_no_signing_recovery().await;}
+pub(crate) async fn continue_retained_enrollment_h20_pending21() {a1::continue_enrollment_h20_pending21().await;}
+
+pub(crate) fn audit_retained_enrollment_public_current() {a1::audit_enrollment_public_current();}
+
+pub(crate) async fn audit_retained_enrollment_h21_signed22_no_signing_recovery() {
+    a1::audit_enrollment_h21_signed22_no_signing_recovery().await;
+}
+pub(crate) async fn continue_retained_enrollment_h21_signed22() {
+    a1::continue_enrollment_h21_signed22().await;
 }

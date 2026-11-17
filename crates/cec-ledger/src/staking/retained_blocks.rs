@@ -7,6 +7,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+static READER_SCOPE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 const NAMESPACE: &str = "staking-blocks-a1";
 const MAX_ROW_BYTES: usize = 128 + 32 * 140;
 pub const HISTORY_PAGE_ROWS: usize = 64;
@@ -17,6 +19,8 @@ pub(super) struct RetainedBlockHistory {
     root: Root,
     first: u64,
     directory: std::path::PathBuf,
+    reader_scope: u64,
+    mints: Arc<Mutex<retained_mints::MintIndex>>,
 }
 impl PartialEq for RetainedBlockHistory {
     fn eq(&self, other: &Self) -> bool {
@@ -53,12 +57,28 @@ impl RetainedBlockHistory {
         // Even an empty decoded selection must match the exact store/context/
         // namespace. Nonempty selection also authenticates its visited root.
         storage(store.page(&root, &[], None, 1))?;
+        let mints = retained_mints::MintIndex::open(directory, store_id, context, first)?;
         Ok(Self {
             store: Arc::new(Mutex::new(store)),
+            mints: Arc::new(Mutex::new(mints)),
             root,
             first,
             directory: directory.to_path_buf(),
+            reader_scope: READER_SCOPE
+                .fetch_update(
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                    |n| n.checked_add(1),
+                )
+                .map_err(|_| Reject::Bounds)?,
         })
+    }
+    pub(super) fn publication_budget(&self) -> Result<Option<page_store::PublicationBudget>> {
+        Ok(self
+            .store
+            .lock()
+            .map_err(|_| Reject::State)?
+            .publication_budget())
     }
     pub(super) fn set_publication_budget(
         &self,
@@ -67,8 +87,15 @@ impl RetainedBlockHistory {
         self.store
             .lock()
             .map_err(|_| Reject::State)?
-            .set_publication_budget(budget);
+            .set_publication_budget(budget.clone());
+        self.mints
+            .lock()
+            .map_err(|_| Reject::State)?
+            .set_publication_budget(budget)?;
         Ok(())
+    }
+    pub(super) fn reader_scope(&self) -> u64 {
+        self.reader_scope
     }
     pub(super) fn directory(&self) -> &Path {
         &self.directory
@@ -91,6 +118,47 @@ impl RetainedBlockHistory {
             .map(|raw| decode_record(&raw))
             .transpose()
     }
+    // The index derives only from these exact authenticated source rows. A
+    // nonconsecutive query does not create a trusted skipped prefix.
+    fn observe(&self, height: u64, record: &scheduler::BlockRecord, resident: bool) -> Result<()> {
+        let mut mints = self.mints.lock().map_err(|_| Reject::State)?;
+        if mints.through.checked_add(1) != Some(height) {
+            return Ok(());
+        }
+        let end = self.first.checked_add(self.count()).ok_or(Reject::Bounds)?;
+        if height >= end {
+            return Ok(());
+        }
+        if resident && self.get(height)?.as_ref() != Some(record) {
+            return Err(Reject::State);
+        }
+        mints.append(height, record)
+    }
+    pub(super) fn minted_through(&self, pool: Id, through: u64) -> Result<Option<Shares>> {
+        self.mints
+            .lock()
+            .map_err(|_| Reject::State)?
+            .total(pool, through)
+    }
+    pub(super) fn mint_count(&self, pool: Id, from: u64, through: u64) -> Result<Option<u64>> {
+        self.mints
+            .lock()
+            .map_err(|_| Reject::State)?
+            .count(pool, from, through)
+    }
+    pub(super) fn mint_page(
+        &self,
+        pool: Id,
+        from: u64,
+        through: u64,
+        after: Option<u64>,
+        limit: usize,
+    ) -> Result<Option<Vec<retained_mints::MintRow>>> {
+        self.mints
+            .lock()
+            .map_err(|_| Reject::State)?
+            .page(pool, from, through, after, limit)
+    }
     /// One publication changes exactly one bounded record. The predecessor root
     /// and objects remain retained on success, refusal and ambiguous I/O.
     pub(super) fn put(&mut self, height: u64, record: &scheduler::BlockRecord) -> Result<()> {
@@ -99,6 +167,23 @@ impl RetainedBlockHistory {
             return Err(Reject::Context);
         }
         let raw = encode_record(record)?;
+        let reader_scope = READER_SCOPE
+            .fetch_update(
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+                |n| n.checked_add(1),
+            )
+            .map_err(|_| Reject::Bounds)?;
+        let mut mints = self.mints.lock().map_err(|_| Reject::State)?.clone();
+        if height == end {
+            // A reopened source's independent full replay must have completed
+            // its index before current mutation. Never fill an unbounded gap
+            // synchronously at an ordinary live append.
+            mints.append(height, record)?;
+        } else {
+            // Source rewrites invalidate every derived cumulative value.
+            mints = mints.reset(self.first)?;
+        }
         let mut store = self.store.lock().map_err(|_| Reject::State)?;
         let next = storage(store.apply(
             &self.root,
@@ -111,6 +196,8 @@ impl RetainedBlockHistory {
             },
         ))?;
         self.root = next;
+        self.mints = Arc::new(Mutex::new(mints));
+        self.reader_scope = reader_scope;
         Ok(())
     }
     /// Bounded exclusive-seek page. The root, context and generation stay fixed
@@ -142,7 +229,7 @@ impl RetainedBlockHistory {
 
 // Same complete original block/allocation records as the owning legacy codec;
 // this format is separately tagged by its new-context namespace/root.
-fn encode_record(record: &scheduler::BlockRecord) -> Result<Vec<u8>> {
+pub(super) fn encode_record(record: &scheduler::BlockRecord) -> Result<Vec<u8>> {
     if record.allocations.len() > 32 || record.nanos >= 1_000_000_000 {
         return Err(Reject::Bounds);
     }
@@ -276,6 +363,85 @@ mod tests {
         }
     }
     #[test]
+    fn sparse_index_rebuilds_in_existing_source_pass_and_invalidates_rewrites() {
+        let directory = std::env::temp_dir().join(format!(
+            "cec-sparse-source-{}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let context = page_store::Context {
+            network: [1; 32],
+            config: [2; 32],
+            genesis: [3; 32],
+            profile: [4; 32],
+        };
+        let mut history =
+            RetainedBlockHistory::open(&directory, [5; 32], context, 1, None).unwrap();
+        for height in 1..=130 {
+            let mut record = row(height);
+            record.allocations.get_mut(&[7; 32]).unwrap().minted = Units::new(if height == 2 {
+                3
+            } else if height == 129 {
+                5
+            } else {
+                0
+            })
+            .unwrap();
+            history.put(height, &record).unwrap();
+        }
+        let predecessor = history.clone();
+        let root = history.encoded_root();
+        let reopened =
+            RetainedBlockHistory::open(&directory, [5; 32], context, 1, Some(&root)).unwrap();
+        assert_eq!(reopened.minted_through([7; 32], 130).unwrap(), None);
+        let tail = BTreeMap::new();
+        assert_eq!(
+            HistoryRecords::new(Some(&reopened), &tail, 1, 130)
+                .try_fold(0, |n, row| row.map(|_| n + 1))
+                .unwrap(),
+            130
+        );
+        let before = reopened.store.lock().unwrap().work().object_reads;
+        assert_eq!(
+            reopened.minted_through([7; 32], 130).unwrap(),
+            Some(Shares::new(8))
+        );
+        assert_eq!(reopened.mint_count([7; 32], 1, 130).unwrap(), Some(2));
+        assert_eq!(
+            reopened
+                .mint_page([7; 32], 1, 130, None, 64)
+                .unwrap()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(reopened.store.lock().unwrap().work().object_reads, before);
+        let old_lineage = history.reader_scope();
+        let mut changed = history.get(2).unwrap().unwrap();
+        changed.allocations.get_mut(&[7; 32]).unwrap().minted = Units::ZERO;
+        history.put(2, &changed).unwrap();
+        assert_ne!(history.reader_scope(), old_lineage);
+        assert_eq!(history.minted_through([7; 32], 130).unwrap(), None);
+        assert_eq!(
+            HistoryRecords::new(Some(&history), &tail, 1, 130)
+                .try_fold(0, |n, row| row.map(|_| n + 1))
+                .unwrap(),
+            130
+        );
+        assert_eq!(
+            history.minted_through([7; 32], 130).unwrap(),
+            Some(Shares::new(5))
+        );
+        assert_eq!(
+            predecessor.minted_through([7; 32], 130).unwrap(),
+            Some(Shares::new(8))
+        );
+        drop(reopened);
+        drop(predecessor);
+        drop(history);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+    #[test]
     fn retained_blocks_publish_bounded_pages_and_keep_original_roots() {
         let directory = std::env::temp_dir().join(format!(
             "cec-a1-block-pages-{}-{}",
@@ -370,8 +536,16 @@ impl Iterator for HistoryRecords<'_> {
         if self.failed {
             return None;
         }
-        if let Some(row) = self.page.pop_front() {
-            return Some(Ok(row));
+        if let Some((height, record)) = self.page.pop_front() {
+            if let Err(error) = self
+                .retained
+                .expect("retained source")
+                .observe(height, &record, false)
+            {
+                self.failed = true;
+                return Some(Err(error));
+            }
+            return Some(Ok((height, record)));
         }
         if !self.exhausted {
             match self.retained.expect("retained source").page(
@@ -383,7 +557,16 @@ impl Iterator for HistoryRecords<'_> {
                 Ok(rows) => {
                     self.after = rows.last().map(|(height, _)| *height);
                     self.page = rows.into();
-                    return self.page.pop_front().map(Ok);
+                    let (height, record) = self.page.pop_front().expect("nonempty page");
+                    if let Err(error) = self
+                        .retained
+                        .expect("retained source")
+                        .observe(height, &record, false)
+                    {
+                        self.failed = true;
+                        return Some(Err(error));
+                    }
+                    return Some(Ok((height, record)));
                 }
                 Err(error) => {
                     self.failed = true;
@@ -391,8 +574,13 @@ impl Iterator for HistoryRecords<'_> {
                 }
             }
         }
-        self.tail
-            .next()
-            .map(|(height, row)| Ok((*height, row.clone())))
+        let (height, row) = self.tail.next()?;
+        if let Some(history) = self.retained {
+            if let Err(error) = history.observe(*height, row, true) {
+                self.failed = true;
+                return Some(Err(error));
+            }
+        }
+        Some(Ok((*height, row.clone())))
     }
 }

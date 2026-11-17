@@ -3,7 +3,7 @@
 //! never supplies live consensus or accepts a report as authority.
 use crate::runtime::{Config, private};
 use cec_abci::{
-    client_trust::{ClientTrust, IndependentHeaderPin, SystemClock},
+    client_trust::{ClientClock, ClientTrust, IndependentHeaderPin, SystemClock},
     genesis::ApplicationGenesis,
 };
 use cec_api::{Code, Result};
@@ -33,18 +33,34 @@ impl FinancialHistory {
     pub(crate) fn check_selection(&self, root: &str, schema: &str) -> Result<()> {
         let lifetime = schema == "cec-dpos-b10-lifetime-financial-history-v1";
         let integrated = schema == "cec-dpos-b10-integrated-financial-history-v1";
-        let unified = lifetime || integrated;
-        let native = if unified {
-            PathBuf::from(root)
-        } else {
-            Path::new(root).join("native")
-        };
         let max_anchor = if lifetime {
             cec_core::pndr_dpos_b10_p7_binding::MAX_NATIVE_HEIGHT
         } else if integrated {
             cec_core::pndr_dpos_b10_p6_binding::MAX_NATIVE_HEIGHT
         } else {
             64
+        };
+        self.check_selection_bound(root, schema, max_anchor)
+    }
+    pub(crate) fn check_retained_selection(&self, root: &Path, maximum: u64) -> Result<()> {
+        if maximum == 0 || maximum > cec_core::pndr_dpos_b10_a6_binding::WIDE_MAX_HEIGHT {
+            return Err(Code::WrongProfile);
+        }
+        self.check_selection_bound(
+            root.to_str().ok_or(Code::WrongProfile)?,
+            cec_core::pndr_dpos_b10_a6_binding::OWNER_FRONTIER_FINANCIAL_HISTORY_SCHEMA,
+            maximum,
+        )
+    }
+    fn check_selection_bound(&self, root: &str, schema: &str, max_anchor: u64) -> Result<()> {
+        let unified = schema == "cec-dpos-b10-lifetime-financial-history-v1"
+            || schema == "cec-dpos-b10-integrated-financial-history-v1"
+            || schema
+                == cec_core::pndr_dpos_b10_a6_binding::OWNER_FRONTIER_FINANCIAL_HISTORY_SCHEMA;
+        let native = if unified {
+            PathBuf::from(root)
+        } else {
+            Path::new(root).join("native")
         };
         if self.schema != schema
             || self.acquisition_source != "native-selected-independent-header-pin"
@@ -62,6 +78,43 @@ impl FinancialHistory {
             return Err(Code::WrongProfile);
         }
         Ok(())
+    }
+}
+
+/// Exact V2 route derived from independently configured engine bytes and the
+/// already fully verified local capability. Raw manifest schema is insufficient.
+pub(crate) fn checked_retained_selection(
+    config: &Config,
+    genesis: &ApplicationGenesis,
+) -> Result<(PathBuf, u64)> {
+    #[cfg(feature = "pndr-local-network-candidate")]
+    {
+        let descriptor = genesis.ledger().descriptor();
+        let permit = descriptor
+            .local_pndr_authorization()
+            .ok_or(Code::WrongProfile)?;
+        if !descriptor.dpos_b10_retained_frontier_local()
+            || permit.retained_owner_frontier_authorization().is_none()
+            || !descriptor.network_admission_allowed()
+        {
+            return Err(Code::WrongProfile);
+        }
+        let root = cec_abci::genesis::retained_configured_root(&config.engine_genesis)
+            .map_err(|_| Code::WrongProfile)?;
+        if permit.manifest()["run_root"].as_str() != root.to_str() {
+            return Err(Code::WrongProfile);
+        }
+        Ok((
+            root.to_path_buf(),
+            permit
+                .retained_execution_limit()
+                .ok_or(Code::WrongProfile)?,
+        ))
+    }
+    #[cfg(not(feature = "pndr-local-network-candidate"))]
+    {
+        let _ = (config, genesis);
+        Err(Code::FastPathDisabled)
     }
 }
 
@@ -96,40 +149,75 @@ impl Selection {
         writer: &DurableWriter,
         deadline: Instant,
     ) -> Result<Self> {
+        Self::open_with_clock(config, genesis, writer, deadline, &mut SystemClock)
+    }
+    fn open_with_clock(
+        config: &Config,
+        genesis: &ApplicationGenesis,
+        writer: &DurableWriter,
+        deadline: Instant,
+        clock: &mut impl ClientClock,
+    ) -> Result<Self> {
+        let selection = Self::bootstrap_with_clock(config, genesis, deadline, clock)?;
+        selection.check_with_clock(writer, clock)?;
+        Ok(selection)
+    }
+    fn bootstrap_with_clock(
+        config: &Config,
+        genesis: &ApplicationGenesis,
+        deadline: Instant,
+        clock: &mut impl ClientClock,
+    ) -> Result<Self> {
         let selected = config
             .selected_financial_history()?
             .ok_or(Code::WrongProfile)?;
         let descriptor = genesis.ledger().descriptor();
-        let (root, schema) =
-            if config.current_financial_history.is_some() && descriptor.dpos_b10_lifetime_local() {
-                (
-                    cec_core::pndr_dpos_b10_p7_binding::RUN_ROOT,
-                    "cec-dpos-b10-lifetime-financial-history-v1",
-                )
-            } else if config.current_financial_history.is_some()
-                && descriptor.dpos_b10_integrated_local()
-            {
-                (
-                    cec_core::pndr_dpos_b10_p6_binding::RUN_ROOT,
-                    "cec-dpos-b10-integrated-financial-history-v1",
-                )
-            } else if config.dpos_b04_financial_history.is_some() && descriptor.dpos_b04_local() {
-                (
-                    cec_core::pndr_dpos_b04_binding::RUN_ROOT,
-                    "cec-dpos-b04-financial-history-v1",
-                )
-            } else if config.dpos_b06_financial_history.is_some() && descriptor.dpos_b06_local() {
-                (
-                    cec_core::pndr_dpos_b06_binding::RUN_ROOT,
-                    "cec-dpos-b06-f1-financial-history-v1",
-                )
-            } else {
-                return Err(Code::WrongProfile);
-            };
+        let retained = if config.current_financial_history.is_some()
+            && descriptor.dpos_b10_retained_frontier_local()
+        {
+            Some(checked_retained_selection(config, genesis)?)
+        } else {
+            None
+        };
+        let (root, schema) = if let Some((root, _)) = &retained {
+            (
+                root.to_str().ok_or(Code::WrongProfile)?,
+                cec_core::pndr_dpos_b10_a6_binding::OWNER_FRONTIER_FINANCIAL_HISTORY_SCHEMA,
+            )
+        } else if config.current_financial_history.is_some() && descriptor.dpos_b10_lifetime_local()
+        {
+            (
+                cec_core::pndr_dpos_b10_p7_binding::RUN_ROOT,
+                "cec-dpos-b10-lifetime-financial-history-v1",
+            )
+        } else if config.current_financial_history.is_some()
+            && descriptor.dpos_b10_integrated_local()
+        {
+            (
+                cec_core::pndr_dpos_b10_p6_binding::RUN_ROOT,
+                "cec-dpos-b10-integrated-financial-history-v1",
+            )
+        } else if config.dpos_b04_financial_history.is_some() && descriptor.dpos_b04_local() {
+            (
+                cec_core::pndr_dpos_b04_binding::RUN_ROOT,
+                "cec-dpos-b04-financial-history-v1",
+            )
+        } else if config.dpos_b06_financial_history.is_some() && descriptor.dpos_b06_local() {
+            (
+                cec_core::pndr_dpos_b06_binding::RUN_ROOT,
+                "cec-dpos-b06-f1-financial-history-v1",
+            )
+        } else {
+            return Err(Code::WrongProfile);
+        };
         if !descriptor.network_admission_allowed() {
             return Err(Code::WrongProfile);
         }
-        selected.check_selection(root, schema)?;
+        if let Some((root, maximum)) = &retained {
+            selected.check_retained_selection(root, *maximum)?;
+        } else {
+            selected.check_selection(root, schema)?;
+        }
         let raw = private(&selected.independent_pin, 4096)?;
         if cec_api::id(&selected.independent_pin_sha256_hex)?
             != <[u8; 32]>::from(Sha256::digest(&raw))
@@ -143,14 +231,24 @@ impl Selection {
         // Each selected descriptor reaches its own closed trust constructor.
         // Generic clock constructors have distinct function-item types, so call
         // them explicitly after the unchanged config/descriptor/path checks.
-        let trust = if descriptor.dpos_b10_lifetime_local() {
+        let trust = if retained.is_some() {
+            ClientTrust::bootstrap_b10_retained_local(
+                genesis,
+                &config.native_observer,
+                &config.engine_genesis,
+                &selected.blocks,
+                pin,
+                clock,
+                deadline,
+            )
+        } else if descriptor.dpos_b10_lifetime_local() {
             ClientTrust::bootstrap_b10_lifetime_local(
                 genesis,
                 &config.native_observer,
                 &config.engine_genesis,
                 &selected.blocks,
                 pin,
-                &mut SystemClock,
+                clock,
                 deadline,
             )
         } else if descriptor.dpos_b10_integrated_local() {
@@ -160,7 +258,7 @@ impl Selection {
                 &config.engine_genesis,
                 &selected.blocks,
                 pin,
-                &mut SystemClock,
+                clock,
                 deadline,
             )
         } else if descriptor.dpos_b04_local() {
@@ -170,7 +268,7 @@ impl Selection {
                 &config.engine_genesis,
                 &selected.blocks,
                 pin,
-                &mut SystemClock,
+                clock,
                 deadline,
             )
         } else {
@@ -180,7 +278,7 @@ impl Selection {
                 &config.engine_genesis,
                 &selected.blocks,
                 pin,
-                &mut SystemClock,
+                clock,
                 deadline,
             )
         }
@@ -188,15 +286,14 @@ impl Selection {
         let selection = Self {
             trust: Mutex::new(trust),
         };
-        selection.check(writer)?;
         Ok(selection)
     }
 
-    fn current_cut(&self) -> Result<TrustedCut> {
+    fn current_cut_with_clock(&self, clock: &mut impl ClientClock) -> Result<TrustedCut> {
         self.trust
             .lock()
             .map_err(|_| Code::SafetyHalt)?
-            .with_current(&mut SystemClock, |ledger| TrustedCut {
+            .with_current(clock, |ledger| TrustedCut {
                 height: ledger.height(),
                 state_hash: ledger.state_hash(),
                 context: ledger.context(),
@@ -206,11 +303,21 @@ impl Selection {
             .map_err(|_| Code::NotReady)
     }
 
+    fn check_ledger_with_clock(
+        &self,
+        ledger: &cec_ledger::Ledger,
+        clock: &mut impl ClientClock,
+    ) -> Result<()> {
+        self.current_cut_with_clock(clock)?.matches(ledger)
+    }
     /// Never retain the trust mutex while acquiring the original writer lock.
     /// The store invokes the same check in the opposite direction immediately
     /// before intent persistence, signing and current vote emission.
     pub fn check(&self, writer: &DurableWriter) -> Result<()> {
-        let cut = self.current_cut()?;
+        self.check_with_clock(writer, &mut SystemClock)
+    }
+    fn check_with_clock(&self, writer: &DurableWriter, clock: &mut impl ClientClock) -> Result<()> {
+        let cut = self.current_cut_with_clock(clock)?;
         let current = writer.snapshot().map_err(crate::error::store)?;
         cut.matches(&current)?;
         if writer
@@ -221,15 +328,185 @@ impl Selection {
         {
             return Err(Code::NotReady);
         }
-        self.current_cut()?.matches(&current)
+        self.current_cut_with_clock(clock)?.matches(&current)
     }
+}
+/// Exercise the actual normal selector over signed-offline component time.
+/// This returns no authority object and cannot bind or sign for a writer.
+#[cfg(feature = "local-fault-tests")]
+pub fn test_current_financial_selection(
+    config: &Config,
+    genesis: &ApplicationGenesis,
+    writer: &DurableWriter,
+    deadline: Instant,
+    clock: &mut impl ClientClock,
+) -> Result<()> {
+    let selection = Selection::open_with_clock(config, genesis, writer, deadline, clock)?;
+    selection.check_with_clock(writer, clock)
+}
+/// Public cut comparison for the same full normal selector. Test DATA only:
+/// no Selection, writer authority, credential or ready flag is returned.
+#[cfg(feature = "local-fault-tests")]
+pub fn test_current_financial_cut(
+    config: &Config,
+    genesis: &ApplicationGenesis,
+    ledger: &cec_ledger::Ledger,
+    deadline: Instant,
+    clock: &mut impl ClientClock,
+) -> Result<()> {
+    let selection = Selection::bootstrap_with_clock(config, genesis, deadline, clock)?;
+    selection.current_cut_with_clock(clock)?.matches(ledger)
 }
 impl B06FinancialAuthority for Selection {
     fn check(&self, ledger: &cec_ledger::Ledger) -> std::result::Result<(), StoreError> {
-        self.current_cut()
-            .and_then(|cut| cut.matches(ledger))
+        self.check_ledger_with_clock(ledger, &mut SystemClock)
             .map_err(|_| StoreError::FastPathDisabled)
     }
+}
+
+/// Test-only clock adapter around the genuine normal Selection. Every writer
+/// effect invokes the SAME current-cut/state checks as production, using the
+/// explicitly signed-offline clock; no ready flag or cached DATA grants access.
+#[cfg(feature = "local-fault-tests")]
+struct SignedOfflineSelection<C> {
+    selected: Selection,
+    clock: std::sync::Arc<Mutex<C>>,
+    helper: PathBuf,
+    engine: PathBuf,
+    blocks: PathBuf,
+    maximum: u64,
+}
+/// Closed signed-offline fixture handle. It can renew only its genuine checked
+/// native prefix; it has no setter for a cut, ready flag, ledger or trust DATA.
+#[cfg(feature = "local-fault-tests")]
+pub struct TestCurrentFinancialSelection<C> {
+    inner: std::sync::Arc<SignedOfflineSelection<C>>,
+}
+#[cfg(feature = "local-fault-tests")]
+impl<C> Clone for TestCurrentFinancialSelection<C> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+}
+#[cfg(feature = "local-fault-tests")]
+impl<C: ClientClock + Send + 'static> TestCurrentFinancialSelection<C> {
+    /// Reuse the existing authenticated suffix renewal. No writer lock is
+    /// acquired while holding the clock/trust locks: effect checks run in the
+    /// opposite order under each independently guarded writer.
+    pub fn renew_to_header(
+        &self,
+        genesis: &ApplicationGenesis,
+        header_height: u64,
+        deadline: Instant,
+    ) -> Result<()> {
+        if !(2..=self.inner.maximum).contains(&header_height) {
+            return Err(Code::WrongProfile);
+        }
+        let mut clock = self.inner.clock.lock().map_err(|_| Code::SafetyHalt)?;
+        let mut trust = self
+            .inner
+            .selected
+            .trust
+            .lock()
+            .map_err(|_| Code::SafetyHalt)?;
+        if header_height == trust.selected_header_height() {
+            return trust
+                .with_current(&mut *clock, |_| ())
+                .map_err(|_| Code::NotReady);
+        }
+        trust
+            .renew(
+                genesis,
+                &self.inner.helper,
+                &self.inner.engine,
+                &self.inner.blocks,
+                header_height,
+                &mut *clock,
+                deadline,
+            )
+            .map_err(|_| Code::NotReady)
+    }
+    /// Expired current trust requires a NEW independent pin and the existing
+    /// full genesis verification. Preserve its monotonic clock and old fork
+    /// facts; resupplying an old pin cannot make its anchor fresh again.
+    pub fn rebootstrap_to_pin(
+        &self,
+        genesis: &ApplicationGenesis,
+        pin: IndependentHeaderPin,
+        deadline: Instant,
+    ) -> Result<()> {
+        if !(2..=self.inner.maximum).contains(&pin.header_height()) {
+            return Err(Code::WrongProfile);
+        }
+        let mut clock = self.inner.clock.lock().map_err(|_| Code::SafetyHalt)?;
+        self.inner
+            .selected
+            .trust
+            .lock()
+            .map_err(|_| Code::SafetyHalt)?
+            .rebootstrap(
+                genesis,
+                &self.inner.helper,
+                &self.inner.engine,
+                &self.inner.blocks,
+                pin,
+                &mut *clock,
+                deadline,
+            )
+            .map_err(|_| Code::NotReady)
+    }
+    // Called only once by the constructor for its actual destination Guard.
+    // Reopening or another private signer must reacquire its own Selection.
+    fn bind(&self, writer: &DurableWriter) -> Result<()> {
+        writer
+            .bind_b06_financial_authority(self.inner.clone())
+            .map_err(crate::error::store)
+    }
+}
+#[cfg(feature = "local-fault-tests")]
+impl<C: ClientClock + Send> B06FinancialAuthority for SignedOfflineSelection<C> {
+    fn check(&self, ledger: &cec_ledger::Ledger) -> std::result::Result<(), StoreError> {
+        let mut clock = self
+            .clock
+            .lock()
+            .map_err(|_| StoreError::FastPathDisabled)?;
+        self.selected
+            .check_ledger_with_clock(ledger, &mut *clock)
+            .map_err(|_| StoreError::FastPathDisabled)
+    }
+}
+#[cfg(feature = "local-fault-tests")]
+pub fn test_bind_current_financial_selection<C: ClientClock + Send + 'static>(
+    config: &Config,
+    genesis: &ApplicationGenesis,
+    writer: &DurableWriter,
+    deadline: Instant,
+    clock: std::sync::Arc<Mutex<C>>,
+) -> Result<TestCurrentFinancialSelection<C>> {
+    let (_, maximum) = checked_retained_selection(config, genesis)?;
+    let selected = {
+        let mut sample = clock.lock().map_err(|_| Code::SafetyHalt)?;
+        Selection::open_with_clock(config, genesis, writer, deadline, &mut *sample)?
+    };
+    let blocks = config
+        .selected_financial_history()?
+        .ok_or(Code::WrongProfile)?
+        .blocks
+        .clone();
+    let handle = TestCurrentFinancialSelection {
+        inner: std::sync::Arc::new(SignedOfflineSelection {
+            selected,
+            clock,
+            helper: config.native_observer.clone(),
+            engine: config.engine_genesis.clone(),
+            blocks,
+            maximum,
+        }),
+    };
+    handle.bind(writer)?;
+    Ok(handle)
 }
 
 #[cfg(test)]
@@ -246,6 +523,27 @@ mod tests {
             expected_anchor_height: 12,
             verification_budget_ms: 60_000,
         }
+    }
+    #[test]
+    fn retained_current_history_uses_configured_root_exact_schema_and_checked_height() {
+        use cec_core::pndr_dpos_b10_a6_binding as a6;
+        let root = Path::new("/independently/configured/fresh-v2");
+        let mut selected = history(
+            root.to_str().unwrap(),
+            a6::OWNER_FRONTIER_FINANCIAL_HISTORY_SCHEMA,
+        );
+        selected.blocks = root.join("public/blocks");
+        selected.independent_pin = root.join("independent-pin-12.json");
+        selected.check_retained_selection(root, 64).unwrap();
+        assert!(
+            selected
+                .check_retained_selection(Path::new("/manifest-appointed/other"), 64)
+                .is_err()
+        );
+        assert!(selected.check_retained_selection(root, 11).is_err());
+        assert!(selected.check_retained_selection(root, 97).is_err());
+        selected.schema = "cec-dpos-b10-lifetime-financial-history-v1".into();
+        assert!(selected.check_retained_selection(root, 64).is_err());
     }
     #[test]
     fn b04_history_requires_its_exact_paths_and_keeps_b06_selection() {

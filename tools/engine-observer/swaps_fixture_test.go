@@ -67,15 +67,25 @@ type s03Fixture struct {
 
 	// Test-only construction parameters. Zero values preserve the historical
 	// S03 one-second/16-block fixture exactly.
-	genesisTime      time.Time
-	blockInterval    time.Duration
-	maximumHeight    int64
-	dynamicPowers    bool
-	previousRoster   *types.ValidatorSet
-	lifetimeSelected bool
-	retainedBoundary int64
-	a1WorkExpires    int64
-	a1Expires        int64
+	genesisTime               time.Time
+	blockInterval             time.Duration
+	maximumHeight             int64
+	dynamicPowers             bool
+	previousRoster            *types.ValidatorSet
+	lifetimeSelected          bool
+	retainedBoundary          int64
+	a1WorkExpires             int64
+	a1Expires                 int64
+	a6H17Continuation         bool
+	a6H17Checked              *b10A6H17Checked
+	a6H18Checked              *b10A6H18Checked
+	a6H19Checked              *b10A6H19Checked
+	a6WideH20Checked          *b10A6WideH20Checked
+	a6WideH65Checked          *b10A6WideH65Checked
+	a6WidePublishedH65Checked *b10A6WidePublishedH65Checked
+	a6WideH72Checked          *b10A6WideH72Checked
+	a6EnrollmentH20Checked    *b10A6EnrollmentH20Checked
+	a6EnrollmentH21Checked    *b10A6EnrollmentH21Checked
 }
 
 func (f *s03Fixture) clearKeys() {

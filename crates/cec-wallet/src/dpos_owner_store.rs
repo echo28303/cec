@@ -9,7 +9,12 @@ const STATUS: &[u8] = b"dpos-status/";
 const LOCK: &[u8] = b"dpos-lock/";
 const ADOPT: &[u8] = b"dpos-adopt/";
 pub(crate) const MAX_PLANS: usize = 32;
+const _: () = assert!(MAX_PLANS == cec_core::pndr_dpos_b10_a6_binding::OWNER_ACTIVE_FRONTIER);
 pub(crate) const MAX_RESERVE_CAPTURES: usize = 3;
+
+#[path = "dpos_owner_frontier.rs"]
+mod frontier;
+pub(crate) use frontier::OwnerHistoryPage;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -1111,6 +1116,9 @@ impl WalletStore {
     pub(crate) fn dpos_reserve(&mut self, plan: &PlanData) -> Result<()> {
         self.ensure_committed()?;
         self.check_native_writable()?;
+        if self.dpos_frontier_format()?.is_some() {
+            return self.dpos_frontier_reserve(plan);
+        }
         if let Some(retained) = self.optional::<PlanData>(&key(PLAN, &plan.id))? {
             return if retained == *plan {
                 Ok(())
@@ -1400,7 +1408,7 @@ impl WalletStore {
         if let Some(source) = source {
             batch.current(current_key(ADOPT, &source)?, &plan.id)?;
         }
-        self.commit(batch)
+        self.commit_dpos_checked(batch)
     }
     /// Once a worker may have produced authorization bytes, absence of its
     /// reply is not permission to produce a different randomized proof.
@@ -1421,7 +1429,7 @@ impl WalletStore {
                 confirmed: None,
             },
         )?;
-        self.commit(batch)
+        self.commit_dpos_checked(batch)
     }
     /// Every archived operation barrier must belong to an inventoried original.
     /// An orphan cannot disappear behind a missing plan during B04 restoration.
@@ -1496,6 +1504,13 @@ impl WalletStore {
         let bytes = candidate.encode().map_err(|_| WalletError::Artifact)?;
         let tx = candidate.identity().map_err(|_| WalletError::Artifact)?;
         if let Some(old) = self.dpos_candidate(&plan.id)? {
+            if self.dpos_owner_frontier_enabled()?
+                && self
+                    .dpos_transaction_plan(tx)?
+                    .is_none_or(|indexed| indexed.id != plan.id)
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
             if let Some((id, bytes)) = marker {
                 if self
                     .b06_submission_record(id)?
@@ -1524,6 +1539,7 @@ impl WalletStore {
                 bytes: cec_api::encode(&bytes),
             },
         )?;
+        self.dpos_retain_transaction_index(&mut batch, plan.id, tx)?;
         batch.current(
             current_key(STATUS, &plan.id)?,
             &StatusData {
@@ -1538,7 +1554,7 @@ impl WalletStore {
             }
             batch.current(current_key(b"b06-submit/", &id)?, &cec_api::encode(bytes))?;
         }
-        self.commit(batch)
+        self.commit_dpos_checked(batch)
     }
     pub(crate) fn dpos_confirm_rows(
         &mut self,
@@ -1744,9 +1760,13 @@ impl WalletStore {
                 confirmed: Some(inclusion),
             },
         )?;
-        self.commit(batch)
+        self.dpos_frontier_confirm(&mut batch, plan, result)?;
+        self.commit_dpos_checked(batch)
     }
     pub(crate) fn audit_dpos_owner(&mut self) -> Result<()> {
+        if self.dpos_frontier_format()?.is_some() {
+            return self.audit_dpos_frontier();
+        }
         let secret = crate::nam_spending_secret(&*self.seed_copy()?)?;
         let plans = self.dpos_plans()?;
         let mut inventory: std::collections::BTreeMap<
@@ -2101,7 +2121,7 @@ mod target_capacity_tests {
         )
         .unwrap()
     }
-    fn plan(w: &Witness) -> PlanData {
+    pub(super) fn plan(w: &Witness) -> PlanData {
         PlanData::from_witness(w, native_root().bytes()).unwrap()
     }
     fn realization(request: &Witness, no_excess: bool) -> Witness {
@@ -2486,7 +2506,7 @@ mod target_capacity_tests {
         future + 2 * exits.len() + groups.values().map(|n| n.saturating_sub(1)).sum::<usize>()
     }
 
-    fn move_capacity_store(path: &std::path::Path) -> WalletStore {
+    pub(super) fn move_capacity_store(path: &std::path::Path) -> WalletStore {
         use cec_abci::joint_head::Context;
         let context = Context {
             network: [1; 32],
@@ -2531,6 +2551,8 @@ mod target_capacity_tests {
             engine,
             metadata,
             committed_metadata: None,
+            #[cfg(feature = "pndr-send-candidate")]
+            dpos_owner_checked_generation: None,
             committed_generation: generation,
             final_operation_failure: None,
             intent_reservation_failure: None,
@@ -2627,7 +2649,7 @@ mod target_capacity_tests {
         assert_eq!(store.engine.generation(), generation);
     }
 
-    fn move_capacity_adoption(source: u8) -> Witness {
+    pub(super) fn move_capacity_adoption(source: u8) -> Witness {
         let secret = crate::nam_spending_secret(&[7; 32]).unwrap();
         Witness::adoption(
             [3; 32],
@@ -2675,7 +2697,7 @@ mod target_capacity_tests {
         vec![settlement, redemption]
     }
 
-    fn move_capacity_share_tail(input: Claim, assets: u64) -> Vec<Witness> {
+    pub(super) fn move_capacity_share_tail(input: Claim, assets: u64) -> Vec<Witness> {
         let request = exit(input.clone(), input.metadata.units.units().unwrap().get());
         let mut asset = request.output_claims()[0].metadata.clone();
         asset.class = Class::Exit;
@@ -2922,7 +2944,7 @@ mod funded_entry_capacity_tests {
         )
         .unwrap()
     }
-    fn plan(witness: &Witness) -> PlanData {
+    pub(super) fn plan(witness: &Witness) -> PlanData {
         PlanData::from_witness(witness, root().bytes()).unwrap()
     }
     #[test]

@@ -175,6 +175,36 @@ impl NamProfileFiles {
                     deadline,
                 )?);
             }
+            #[cfg(feature = "pndr-local-network-candidate")]
+            if matches!(
+                permit.get("schema_version").and_then(|v| v.as_str()),
+                Some(
+                    cec_core::pndr_dpos_b10_a1_binding::AUTHORIZATION_SCHEMA
+                        | cec_core::pndr_dpos_b10_a6_binding::AUTHORIZATION_SCHEMA
+                        | cec_core::pndr_dpos_b10_a6_binding::OWNER_FRONTIER_AUTHORIZATION_SCHEMA
+                )
+            ) {
+                let root = crate::genesis::retained_configured_root(engine_genesis)?;
+                let load = if permit["schema_version"]
+                    == cec_core::pndr_dpos_b10_a6_binding::OWNER_FRONTIER_AUTHORIZATION_SCHEMA
+                {
+                    ApplicationGenesis::load_b10_owner_frontier_local_with_cancel
+                } else {
+                    ApplicationGenesis::load_b10_retained_local_with_cancel
+                };
+                return Ok(load(
+                    helper,
+                    engine_genesis,
+                    expected_engine_sha256,
+                    expected_config_hash,
+                    self.artifacts.clone(),
+                    &self.trust,
+                    authorization,
+                    root,
+                    cancel,
+                    deadline,
+                )?);
+            }
             #[cfg(not(feature = "pndr-local-network-candidate"))]
             {
                 let _ = authorization;
@@ -1025,7 +1055,7 @@ impl NodeOptions {
             println!(
                 "{}",
                 serde_json::json!({"status":"VERIFIED_SIGNED_FULL_REPLAY","height":ledger.height(),"state_hash":hex::encode(ledger.state_hash()),
-                "root":hex::encode(ledger.root()),"tree_size":ledger.tree_size(),"spent_count":ledger.spends().len(),"issued_atomic":ledger.issued().to_string(),
+                "root":hex::encode(ledger.root()),"tree_size":ledger.tree_size(),"spent_count":ledger.spent_count(),"issued_atomic":ledger.issued().to_string(),
                 "collected_fees_atomic":ledger.collected_fees().to_string(),"native_tip":hex::encode(replay.native_tip()),"verified_blocks":replay.blocks().len()})
             );
         } else if self.inspect {

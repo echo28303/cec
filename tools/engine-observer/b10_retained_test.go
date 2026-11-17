@@ -26,7 +26,7 @@ func b10A1CheckRetainedSelection(f *s03Fixture, boundary int64) error {
 		return errors.New("B10_A1_SELECTION_NOT_ANCHORED")
 	}
 	descriptor, err := readNativeDescriptorSelection(f.genesis)
-	if err != nil || descriptor.Schema != b10RetainedSchema || descriptor.Staking.Profile != b10RetainedProfile {
+	if err != nil || !descriptor.retainedNative() {
 		return errors.New("B10_A1_SELECTION_CONTEXT")
 	}
 	cut, _, err := s07ReadBlock(f, boundary-2)

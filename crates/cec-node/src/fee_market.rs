@@ -313,8 +313,14 @@ pub(crate) async fn contribute(
         }
         let certificate = addition.certificate.clone();
         let snapshot = node.writer.snapshot().map_err(error::store)?;
-        let terminal = snapshot.applied().contains_key(&target_id);
-        let collected = snapshot.applied().contains_key(&id);
+        let terminal = snapshot
+            .applied_checked(&target_id)
+            .map_err(error::ledger)?
+            .is_some();
+        let collected = snapshot
+            .applied_checked(&id)
+            .map_err(error::ledger)?
+            .is_some();
         if submit && !terminal {
             retain_submit(node.clone(), old, true).await?;
         }

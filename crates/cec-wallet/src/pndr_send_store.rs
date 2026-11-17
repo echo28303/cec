@@ -1878,6 +1878,8 @@ mod asset_issuer_presence_tests {
             engine,
             metadata,
             committed_metadata: None,
+            #[cfg(feature = "pndr-send-candidate")]
+            dpos_owner_checked_generation: None,
             final_operation_failure: None,
             intent_reservation_failure: None,
         };

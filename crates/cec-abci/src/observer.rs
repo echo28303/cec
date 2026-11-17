@@ -893,7 +893,7 @@ pub(crate) fn supported_native_staking(staking: &cec_ledger::staking::State) -> 
         || profile == cec_core::pndr_dpos_b10_p3_f1_binding::profile()
         || profile == cec_core::pndr_dpos_b10_p6_binding::profile()
         || profile == cec_core::pndr_dpos_b10_p7_binding::profile()
-        || profile == cec_core::pndr_dpos_b10_a1_binding::profile()
+        || staking.config().retained_history()
         || profile == cec_core::pndr_dpos_b10_p5_binding::profile()
         || profile == cec_core::pndr_dpos_b10_p4_binding::profile()
         || profile == cec_ledger::staking::authority_continuity_profile()
@@ -1709,7 +1709,23 @@ fn replay_batch_participation_controlled(
     })
 }
 
+fn retain_replay_headers(rows: &mut Vec<BlockEvidence>, batch: Vec<BlockEvidence>, bounded: bool) {
+    if bounded {
+        for row in batch {
+            if rows.len() == 2 {
+                rows.remove(0);
+            }
+            rows.push(row);
+        }
+    } else {
+        rows.extend(batch);
+    }
+}
+
 pub struct VerifiedReplay {
+    // Current V2 authority retains two header DATA rows; older exact facts are
+    // point-read from its genesis-rederived native selection.
+    bounded_current: bool,
     canonical_participation: Option<Vec<CanonicalParticipation>>,
     ledger: Ledger,
     native_tip: Id,
@@ -1718,6 +1734,37 @@ pub struct VerifiedReplay {
     genesis_state_hash: Id,
     prefix: NativePrefix,
     work: ReplayWork,
+}
+
+/// A live ABCI genesis may supply the same independently pinned signed history
+/// to every retained V2 replay mode without replacing its RPC evidence source. An
+/// already selected, different offline source is never a fallback candidate.
+fn retained_history_genesis(
+    genesis: &ApplicationGenesis,
+    engine: &Path,
+    blocks: &Path,
+) -> Result<Option<ApplicationGenesis>, ReplayError> {
+    let root =
+        crate::genesis::retained_configured_root(engine).map_err(|_| ReplayError::Evidence)?;
+    if !genesis
+        .ledger()
+        .descriptor()
+        .dpos_b10_retained_frontier_local()
+        || blocks != root.join("public/blocks")
+    {
+        return Err(ReplayError::Evidence);
+    }
+    if genesis.ledger().evidence_history_matches(blocks) {
+        return Ok(None);
+    }
+    // This opaque derivation requires this exact ledger's authenticated live
+    // verifier. In particular it refuses a crossed offline history binding.
+    let replay = genesis.ledger().replay_history_verifier(blocks)?;
+    genesis.ledger().check_replay_history_verifier(&replay)?;
+    let (history, _) = genesis
+        .for_component_history(engine, blocks)
+        .map_err(|_| ReplayError::Evidence)?;
+    Ok(Some(history))
 }
 
 /// A signed terminal block and the application result derived by complete
@@ -1752,7 +1799,7 @@ impl VerifiedTerminalReplay<'_> {
         &self.replay.ledger
     }
     pub fn blocks(&self) -> &[BlockEvidence] {
-        &self.replay.blocks
+        self.replay.blocks()
     }
     pub fn engine_genesis_sha256(&self) -> Id {
         self.replay.engine_genesis_sha256
@@ -1799,6 +1846,7 @@ impl VerifiedReplay {
             end_height,
             deadline,
             false,
+            false,
         )
     }
     /// A read-only full replay carrying opt-in canonical LastCommit facts from
@@ -1822,6 +1870,28 @@ impl VerifiedReplay {
             end_height,
             deadline,
             true,
+            false,
+        )
+    }
+    /// Full genuine genesis verification with bounded current V2 resident DATA.
+    /// No selected root is loaded from disk; immutable objects may be reused.
+    pub(crate) fn replay_current_until(
+        genesis: &ApplicationGenesis,
+        helper: &Path,
+        engine: &Path,
+        blocks: &Path,
+        end_height: u64,
+        deadline: Instant,
+    ) -> Result<Self, ReplayError> {
+        if !genesis
+            .ledger()
+            .descriptor()
+            .dpos_b10_retained_frontier_local()
+        {
+            return Err(ReplayError::Evidence);
+        }
+        Self::replay_until_mode(
+            genesis, helper, engine, blocks, end_height, deadline, false, true,
         )
     }
     fn replay_until_mode(
@@ -1832,14 +1902,45 @@ impl VerifiedReplay {
         end_height: u64,
         deadline: Instant,
         participation: bool,
+        bounded_current: bool,
     ) -> Result<Self, ReplayError> {
         if end_height == 0 || end_height > i64::MAX as u64 {
             return Err(ReplayError::Evidence);
         }
+        let history = if genesis
+            .ledger()
+            .descriptor()
+            .dpos_b10_retained_frontier_local()
+        {
+            retained_history_genesis(genesis, engine_genesis_file, blocks_directory)?
+        } else {
+            None
+        };
+        let genesis = history.as_ref().unwrap_or(genesis);
         let crypto = genesis.crypto();
         let before = crypto.verification_stats();
         let cancel = Arc::new(AtomicBool::new(false));
         let mut ledger = genesis.ledger().clone();
+        if bounded_current {
+            if participation || !ledger.descriptor().dpos_b10_retained_frontier_local() {
+                return Err(ReplayError::Evidence);
+            }
+            let root = crate::genesis::retained_configured_root(engine_genesis_file)
+                .map_err(|_| ReplayError::Evidence)?;
+            if blocks_directory != root.join("public/blocks")
+                || !ledger.evidence_history_matches(blocks_directory)
+            {
+                return Err(ReplayError::Evidence);
+            }
+            let directory = root.join("public/staking/native-current-reader-v2");
+            let budget = cec_store::native_history_reconstruction_budget(
+                &ledger,
+                &directory,
+                crate::cli::operational_entry_writer_limits(),
+            )
+            .map_err(|_| ReplayError::ProtectedState)?;
+            ledger.enable_native_history(&directory, Some(budget))?;
+        }
         let mut blocks = Vec::new();
         let mut observations = participation.then(Vec::new);
         let mut prefix: Option<NativePrefix> = None;
@@ -1906,7 +2007,7 @@ impl VerifiedReplay {
             if let Some(rows) = &mut observations {
                 rows.extend(batch.canonical_participation.ok_or(ReplayError::Evidence)?);
             }
-            blocks.extend(batch.evidence);
+            retain_replay_headers(&mut blocks, batch.evidence, bounded_current);
             prefix = Some(batch.prefix);
         }
         let after = crypto.verification_stats();
@@ -1920,6 +2021,7 @@ impl VerifiedReplay {
             .ok_or(ReplayError::Evidence)?;
         let prefix = prefix.ok_or(ReplayError::Evidence)?;
         Ok(Self {
+            bounded_current,
             canonical_participation: observations,
             native_tip: prefix.block_hash()?,
             ledger,
@@ -1929,6 +2031,23 @@ impl VerifiedReplay {
             prefix,
             work,
         })
+    }
+    pub(crate) fn checkpoint(
+        &self,
+        height: u64,
+    ) -> Result<(Id, Option<ConsensusTime>, Id), ReplayError> {
+        if self.bounded_current {
+            return Ok(self.ledger.native_checkpoint_checked(height)?);
+        }
+        let block = self
+            .blocks
+            .iter()
+            .find(|b| b.height == height)
+            .ok_or(ReplayError::Evidence)?;
+        Ok((block.block_hash, block.consensus_time, block.state_hash))
+    }
+    pub(crate) fn current_header_rows(&self) -> usize {
+        self.blocks.len()
     }
     pub fn ledger(&self) -> &Ledger {
         &self.ledger
@@ -2064,6 +2183,12 @@ impl VerifiedReplay {
         {
             return Err(ReplayError::Evidence);
         }
+        let history = if self.ledger.descriptor().dpos_b10_retained_frontier_local() {
+            retained_history_genesis(genesis, engine_genesis_file, blocks_directory)?
+        } else {
+            None
+        };
+        let genesis = history.as_ref().unwrap_or(genesis);
         let crypto = genesis.crypto();
         let before = crypto.verification_stats();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -2152,7 +2277,7 @@ impl VerifiedReplay {
             if let Some(rows) = &mut observations {
                 rows.extend(batch.canonical_participation.ok_or(ReplayError::Evidence)?);
             }
-            blocks.extend(batch.evidence);
+            retain_replay_headers(&mut blocks, batch.evidence, self.bounded_current);
             prefix = batch.prefix;
         }
         let after = crypto.verification_stats();
@@ -2165,6 +2290,7 @@ impl VerifiedReplay {
             .checked_sub(before.authorization_checks)
             .ok_or(ReplayError::Evidence)?;
         Ok(Self {
+            bounded_current: self.bounded_current,
             canonical_participation: observations,
             native_tip: prefix.block_hash()?,
             ledger,
@@ -2192,6 +2318,10 @@ impl VerifiedReplay {
         self.engine_genesis_sha256
     }
     pub fn blocks(&self) -> &[BlockEvidence] {
+        assert!(
+            !self.bounded_current,
+            "current authority uses checked checkpoint points; full history requires explicit full replay"
+        );
         &self.blocks
     }
     pub fn genesis_state_hash(&self) -> Id {
@@ -2211,6 +2341,34 @@ impl VerifiedReplay {
 #[cfg(test)]
 mod accounting_tests {
     use super::*;
+    #[test]
+    fn bounded_current_headers_keep_two_and_full_oracle_keeps_complete_order() {
+        let row = |height| BlockEvidence {
+            height,
+            consensus_time: None,
+            block_hash: [0; 32],
+            block_file_sha256: [0; 32],
+            commit_file_sha256: [0; 32],
+            data_hash: [0; 32],
+            validator_hash: [0; 32],
+            result_hash: [0; 32],
+            state_hash: [0; 32],
+            resource_usage: [0; 7],
+            fee_rates: vec![],
+        };
+        let mut current = Vec::new();
+        let mut full = Vec::new();
+        for chunk in 0..6 {
+            let first = chunk * MAX_REPLAY_BATCH + 1;
+            let last = (chunk + 1) * MAX_REPLAY_BATCH;
+            retain_replay_headers(&mut current, (first..=last).map(row).collect(), true);
+            retain_replay_headers(&mut full, (first..=last).map(row).collect(), false);
+            assert_eq!(current.len(), 2);
+            assert_eq!((current[0].height, current[1].height), (last - 1, last));
+            assert_eq!(full.len() as u64, last);
+        }
+        assert_eq!(full.first().unwrap().height, 1);
+    }
     #[test]
     fn candidate_unknown_io_stays_separate_from_known_work() {
         let mut summary = TreeWorkSummary::default();

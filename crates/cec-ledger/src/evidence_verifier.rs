@@ -22,6 +22,7 @@ const VERIFY_BUDGET: Duration = Duration::from_secs(120);
 
 /// One inspected executable inode and independently selected public-history root.
 /// Opening this object does not verify history; every request does that afresh.
+#[derive(Clone)]
 pub struct EvidenceVerifier {
     executable: Arc<NativeExecutable>,
     genesis: PathBuf,
@@ -30,6 +31,7 @@ pub struct EvidenceVerifier {
 }
 /// A per-opening signed-history source derived from one existing live verifier.
 /// This owns no authority verdict and cannot replace the live ledger's source.
+#[derive(Clone)]
 pub struct ReplayHistoryVerifier {
     live: Arc<EvidenceVerifier>,
     pub(crate) history: EvidenceVerifier,
@@ -39,6 +41,7 @@ impl ReplayHistoryVerifier {
         Arc::ptr_eq(live, &self.live)
     }
 }
+#[derive(Clone)]
 enum EvidenceSource {
     History(PathBuf),
     Rpc(String),

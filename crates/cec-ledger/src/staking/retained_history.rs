@@ -60,6 +60,7 @@ pub(super) struct PrefixCursor<'a> {
     complete: bool,
     tail_remaining: u64,
     hash: Sha256,
+    scheduled: bool,
 }
 impl<'a> PrefixCursor<'a> {
     pub(super) fn new(
@@ -89,7 +90,12 @@ impl<'a> PrefixCursor<'a> {
             complete: false,
             tail_remaining: tail_bytes,
             hash,
+            scheduled: false,
         }
+    }
+    pub(super) fn scheduled(mut self, scheduled: bool) -> Self {
+        self.scheduled = scheduled;
+        self
     }
     /// At most `budget` source rows are visited. `true` means rows are hashed;
     /// any declared tail must still be supplied before taking the final digest.
@@ -99,6 +105,9 @@ impl<'a> PrefixCursor<'a> {
         }
         if self.complete {
             return Ok(true);
+        }
+        if self.scheduled {
+            crate::history_work::checkpoint()?;
         }
         let mut exhausted = false;
         for _ in 0..budget {

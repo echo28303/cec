@@ -60,6 +60,8 @@ fn from_engine(mut engine: IndexedStore) -> WalletStore {
         engine,
         metadata,
         committed_metadata: None,
+        #[cfg(feature = "pndr-send-candidate")]
+        dpos_owner_checked_generation: None,
         committed_generation: generation,
         final_operation_failure: None,
         intent_reservation_failure: None,
@@ -122,7 +124,7 @@ fn settle(core: &mut Core, store: &mut WalletStore, witness: Witness) -> (PlanDa
                     .identity,
             )
             .unwrap();
-        ResultData::authenticated(&plan, tx, inclusion, result).unwrap()
+        ResultData::authenticated(&plan, tx, inclusion, &result).unwrap()
     });
     store
         .dpos_confirm_rows(&plan, tx, inclusion, None, result.as_ref())

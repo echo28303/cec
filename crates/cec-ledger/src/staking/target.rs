@@ -185,13 +185,36 @@ impl State {
                     .ok_or(Reject::Bounds)?
             }
         };
-        // E=H+2, then realization, Settle, Redeem and ordinary spend.
-        if snapshot.checked_add(6).ok_or(Reject::Bounds)? > terminal {
+        // E=H+2, then realization, Settle, Redeem and ordinary spend. A
+        // retained segment is a provisioning boundary, not a terminal economic
+        // height. Its owning block/writer gates still require authenticated
+        // successor selection and current completion/storage headroom.
+        let completion = snapshot.checked_add(6).ok_or(Reject::Bounds)?;
+        if !self.config.retained_history() && completion > terminal {
             return Err(Reject::Bounds);
         }
         Ok(())
     }
+    pub fn target_selection_checked(&self, id: Id) -> Result<Option<TargetSelection>> {
+        Ok(self.request_record(id)?.and_then(|r| match r.mode {
+            RequestMode::Target(s) => Some(s),
+            _ => None,
+        }))
+    }
+    pub fn target_request_statement_checked(&self, id: Id) -> Result<Option<Id>> {
+        Ok(self.request_record(id)?.and_then(|r| {
+            if matches!(r.mode, RequestMode::Target(_)) {
+                Some(r.statement)
+            } else {
+                None
+            }
+        }))
+    }
     pub fn target_selection(&self, request: Id) -> Option<&TargetSelection> {
+        assert!(
+            !self.config.retained_frontier(),
+            "use checked target selection"
+        );
         match &self.requests.get(&request)?.mode {
             RequestMode::Target(s) => Some(s),
             RequestMode::Fixed | RequestMode::Reserve { .. } | RequestMode::Move(_) => None,
@@ -202,9 +225,8 @@ impl State {
         Some(self.requests.get(&request)?.statement)
     }
     pub fn historical_target_selection(&self, request: Id) -> Result<TargetSelection> {
-        self.validate_durable()?;
-        self.target_selection(request)
-            .cloned()
+        self.validate_durable_for_read()?;
+        self.target_selection_checked(request)?
             .ok_or(Reject::Context)
     }
     pub fn realized_target_metadata(&self, input: &Metadata) -> Result<Vec<Metadata>> {
@@ -212,26 +234,25 @@ impl State {
         if r.realized {
             return Err(Reject::Conflict);
         }
-        self.target_outputs(r, self.height)
+        self.target_outputs(&r, self.height)
     }
     pub fn historical_realized_target_metadata(
         &self,
         input: &Metadata,
         height: u64,
     ) -> Result<Vec<Metadata>> {
-        self.validate_durable()?;
+        self.validate_durable_for_read()?;
         if !self.history_record(height)?.is_some() {
             return Err(Reject::Context);
         }
-        self.target_outputs(self.target_record(input)?, height)
+        self.target_outputs(&self.target_record(input)?, height)
     }
-    fn target_record(&self, input: &Metadata) -> Result<&Request> {
+    fn target_record(&self, input: &Metadata) -> Result<Request> {
         if input.class != Class::TargetReserved {
             return Err(Reject::Authorization);
         }
         let r = self
-            .requests
-            .get(&input.reservation)
+            .request_record(input.reservation)?
             .ok_or(Reject::Context)?;
         let RequestMode::Target(s) = &r.mode else {
             return Err(Reject::Context);

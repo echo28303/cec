@@ -159,6 +159,23 @@ fn encode_projection(
                 .collect::<Vec<_>>()
         );
     }
+    if genesis
+        .ledger()
+        .descriptor()
+        .dpos_b10_retained_frontier_local()
+    {
+        let (count, root) = p.control_summary.ok_or(StoreError::Integrity)?;
+        // An explicitly separate observation contract. Legacy Go signers must
+        // refuse it; a current root is not the complete old signer controls proof.
+        projection["schema"] = json!("cec-native-authority-b10-a6-observation-v1");
+        projection["signer_authorization"] = json!(false);
+        projection["control_count"] = json!(count);
+        projection["control_root_hex"] = json!(hex::encode(root));
+        projection
+            .as_object_mut()
+            .ok_or(StoreError::Integrity)?
+            .remove("live_controls");
+    }
     serde_json::to_vec(&projection).map_err(|_| StoreError::Integrity)
 }
 

@@ -1,18 +1,53 @@
 //! One fresh A1 financial primary. Ignored unless explicitly selected by the owning controller.
 use super::*;
 use cec_core::pndr_dpos_b10_a1_binding as a1;
+#[path="dpos_b10_a6_enrollment_public_audit.rs"]
+mod enrollment_public_audit;
+#[path = "dpos_b10_a6_enrollment_resume.rs"]
+mod enrollment_resume;
+#[path = "dpos_b10_a6_wide_resume.rs"]
+mod wide_resume;
+#[path = "dpos_b10_a6_admission.rs"]
+mod admission_fixture;
+#[path = "dpos_b10_a6_application_audit.rs"]
+mod application_audit;
+#[path = "dpos_b10_a6_cold_audit.rs"]
+mod cold_audit;
+#[path = "dpos_b10_a6_current_fixture.rs"]
+mod current_fixture;
+#[path = "dpos_b10_a5_fixture.rs"]
+mod descendants_fixture;
+#[path = "dpos_b10_a6_enrollment_fixture.rs"]
+mod enrollment_fixture;
+#[path = "dpos_b10_a6_h17_resume.rs"]
+mod h17_resume;
 #[path = "dpos_b10_a1_materialized_resume.rs"]
 mod materialized_resume;
+#[path = "dpos_b10_a4_fixture.rs"]
+mod move_fixture;
+#[path = "dpos_native_projection_check.rs"]
+mod native_projection_check;
+#[path = "dpos_b10_a6_owner_resume.rs"]
+mod owner_resume;
 #[path = "dpos_b10_a3_fixture.rs"]
 mod partial_fixture;
+#[path = "dpos_b10_a6_quote_audit.rs"]
+mod quote_audit;
 #[path = "dpos_b10_a2_fixture.rs"]
 mod reserve_fixture;
 #[path = "dpos_b10_a1_resume.rs"]
 mod resume;
 #[path = "dpos_b10_a1_tail_resume.rs"]
 mod tail_resume;
+#[path = "dpos_b10_a6_fixture.rs"]
+mod target_fixture;
+#[path = "dpos_b10_a6_wide_fixture.rs"]
+mod wide_fixture;
 pub(super) fn diagnose_reserve() {
     reserve_fixture::diagnose();
+}
+pub(super) fn completed_partial_owner_payout_reopen() {
+    partial_fixture::completed_owner_payout_reopen();
 }
 pub(super) async fn run_reserve_primary() {
     if reserve_fixture::retained_h26() || reserve_fixture::retained_h22() {
@@ -56,7 +91,8 @@ fn preflight(h: &A1History) {
         assert!(status.ready && status.lifetime_known_originals == 0);
         assert!(
             status.remaining_handovers
-                >= usize::try_from(cuts).unwrap() - usize::from(status.completed_handovers)
+                >= usize::try_from(cuts).unwrap()
+                    - usize::try_from(status.completed_handovers).unwrap()
         );
         assert!(status.reserved_journal_bytes < status.max_journal_bytes);
     }
@@ -303,7 +339,6 @@ fn audit_native_payout_with_count(
     expected_transactions: usize,
 ) {
     let finalized_height = realize_height + 5;
-    let follow_height = finalized_height + 1;
     let candidate = Candidate::decode(&bytes).unwrap();
     let tx = candidate.identity().unwrap();
     let notes = owner.wallet.store.nam_notes(None, 128).unwrap();
@@ -324,7 +359,7 @@ fn audit_native_payout_with_count(
     assert!(Some(opening.commitment().unwrap()) == redeem.payout_commitment);
     let final_state = h.inner.writers[0].snapshot().unwrap();
     assert_eq!(
-        final_state.commitments()[payout.position as usize],
+        final_state.commitment_checked(payout.position).unwrap(),
         payout.commitment
     );
     let initial = h.inner.genesis.ledger();
@@ -332,25 +367,33 @@ fn audit_native_payout_with_count(
         final_state.registry().native().future_issued - initial.registry().native().future_issued;
     // fees() is the current unallocated holding. Native finalization funds
     // that holding into staking in the same block; it is not lifetime volume.
-    let fees = final_state
-        .committed_payments()
-        .iter()
-        .skip(initial.committed_payments().len())
-        .try_fold(0u128, |sum, committed| {
-            sum.checked_add(u128::from(committed.payment().fee()))
+    // Only this finite trace's new checked public payment rows are retained
+    // for the accounting pass; no lifetime resident history container is used.
+    let payments = (initial.payment_count()..final_state.payment_count())
+        .map(|index| {
+            let row = final_state.public_payment(index).unwrap();
+            let candidate = Candidate::decode(&row.payment).unwrap();
+            assert_eq!(candidate.identity().unwrap(), row.tx);
+            assert_eq!(
+                final_state.applied_checked(&row.tx).unwrap(),
+                Some((row.height, row.index))
+            );
+            (row, candidate)
         })
-        .unwrap();
-    for committed in final_state
-        .committed_payments()
+        .collect::<Vec<_>>();
+    let fees = payments
         .iter()
-        .skip(initial.committed_payments().len())
-    {
-        let expected_fee = if transfer_fee && committed.height() == 21 {
-            1
-        } else {
-            0
-        };
-        assert_eq!(committed.payment().fee(), expected_fee);
+        .try_fold(0u128, |sum, (_, c)| sum.checked_add(u128::from(c.body.fee)))
+        .unwrap();
+    for (row, c) in &payments {
+        assert_eq!(
+            c.body.fee,
+            if transfer_fee && row.height == 21 {
+                1
+            } else {
+                0
+            }
+        );
     }
     let funded_fees = final_state
         .staking()
@@ -392,24 +435,22 @@ fn audit_native_payout_with_count(
         subsidy,
         "fees do not issue subsidy"
     );
-    assert!(
-        final_state
-            .fee_holdings()
-            .values()
-            .all(|holding| holding.amount == 0)
-    );
+    for height in initial.height() + 1..=final_state.height() {
+        let record = h.inner.writers[0]
+            .checkpoint_record(height)
+            .unwrap()
+            .unwrap();
+        let holding = final_state
+            .fee_holding_checked(&record.engine_block_hash)
+            .unwrap()
+            .unwrap();
+        assert_eq!(holding.height, height);
+        assert_eq!(holding.amount, 0);
+    }
+    assert_eq!(fees, u128::from(transfer_fee));
     assert_eq!(
-        fees,
-        u128::from(transfer_fee),
-        "only the selected original Transfer pays one atom; claim lineage pays zero"
-    );
-    assert_eq!(
-        final_state.applied().len() - initial.applied().len(),
-        expected_transactions
-    );
-    assert_eq!(
-        final_state.committed_payments().len() - initial.committed_payments().len(),
-        expected_transactions
+        final_state.payment_count() - initial.payment_count(),
+        u64::try_from(expected_transactions).unwrap()
     );
     let mut received = 0u128;
     let mut paid = 0u128;
@@ -455,19 +496,18 @@ fn audit_native_payout_with_count(
     assert_eq!(final_state.staking().unwrap().funded_fee_atoms(), fees);
     let mut public_inputs = std::collections::BTreeSet::new();
     let mut public_outputs = std::collections::BTreeSet::new();
-    for committed in final_state.committed_payments() {
-        let payment = committed.payment();
-        for nf in payment.nullifiers() {
+    for (row, c) in &payments {
+        for nf in &row.nullifiers {
             assert!(public_inputs.insert(*nf));
-            assert_eq!(final_state.spends().get(nf), Some(payment.tx_id()));
+            assert_eq!(final_state.spend_checked(nf).unwrap(), Some(row.tx));
         }
-        for cm in payment.commitments() {
-            assert!(public_outputs.insert(*cm));
+        for cm in &c.body.outputs {
+            assert!(public_outputs.insert(cm.bytes()));
         }
     }
     assert_eq!(
-        final_state.spends().len() - initial.spends().len(),
-        public_inputs.len()
+        final_state.spent_count() - initial.spent_count(),
+        u64::try_from(public_inputs.len()).unwrap()
     );
     assert_eq!(
         final_state.tree_size() - initial.tree_size(),
@@ -482,12 +522,11 @@ fn audit_native_payout_with_count(
     );
     assert!(owner.view.spend(&payout.nullifier).unwrap().is_none());
     for nullifier in &redeem.nullifiers {
-        assert!(
-            final_state
-                .staking()
-                .unwrap()
-                .claim_spent(nullifier.bytes())
-        );
+        assert!(final_state
+            .staking()
+            .unwrap()
+            .claim_spent_checked(nullifier.bytes())
+            .unwrap());
     }
     let record = h.inner.writers[0]
         .checkpoint_record(realize_height + 4)
@@ -506,6 +545,12 @@ fn audit_native_payout_with_count(
         "amount":opening.amount,"position":payout.position,"output_index":payout.output_index,
         "verified_owning_intake":true,"exact_commit_replay_no_sequence":true}),
     );
+    audit_replay(h, finalized_height, age_offset, deadline);
+}
+
+fn audit_replay(h: &mut A1History, finalized_height: u64, age_offset: u64, deadline: Instant) {
+    let final_state = h.inner.writers[0].snapshot().unwrap();
+    let follow_height = finalized_height + 1;
     assert_eq!(h.height(), finalized_height);
     let previous = powers(&final_state, finalized_height);
     let current = powers(&final_state, follow_height);
@@ -515,7 +560,12 @@ fn audit_native_payout_with_count(
     follow.current_validators = Some(&current);
     follow.next_validators = Some(&next);
     follow.time = Some((seconds(follow_height, age_offset), 123));
-    let signed = h.inner.driver.block(follow);
+    let signed = if current_fixture::selected(&h.inner.root) {
+        h.lookahead(vec![], Some(seconds(follow_height, age_offset)));
+        current_fixture::response(h, &[], seconds(follow_height, age_offset))
+    } else {
+        h.inner.driver.block(follow)
+    };
     retain_json(
         &h.inner
             .root
@@ -550,7 +600,7 @@ fn audit_native_payout_with_count(
         "chain_id":h.inner.genesis.ledger().chain_id(),"engine_genesis_sha256":hex::encode(h.inner.genesis.engine_sha256()),
         "cec_genesis_hash":hex::encode(h.inner.genesis.ledger().genesis_hash()),
         "descriptor":hex::encode(cec_ledger::descriptor_digest(descriptor.bytes())),
-        "config_hash":hex::encode(h.inner.genesis.ledger().context().config),"local_profile":hex::encode(a1::profile()),
+        "config_hash":hex::encode(h.inner.genesis.ledger().context().config),"local_profile":hex::encode(h.inner.genesis.ledger().staking().unwrap().config().local_profile),
         "header_height":follow_height,"header_hash":signed["block_hash_hex"]})).unwrap();
     retain(
         &h.inner
@@ -622,6 +672,9 @@ async fn execute(
     inclusion: u64,
     age_offset: u64,
 ) -> (cec_nam::dpos::Statement, Value, Vec<u8>) {
+    if current_fixture::selected(&h.inner.root) {
+        return current_fixture::execute(owner, h, operation, inclusion, age_offset).await;
+    }
     assert_eq!(h.height() + 1, inclusion);
     let prepared = command(owner, operation);
     let plan = prepared["plan"].as_str().unwrap().to_owned();
@@ -636,6 +689,9 @@ async fn execute_plan(
     inclusion: u64,
     age_offset: u64,
 ) -> (cec_nam::dpos::Statement, Value, Vec<u8>) {
+    if current_fixture::selected(&h.inner.root) {
+        return current_fixture::execute_plan(owner, h, plan, inclusion, age_offset).await;
+    }
     assert_eq!(h.height() + 1, inclusion);
     let bytes = candidate(owner, &plan);
     assert!(
@@ -651,6 +707,33 @@ async fn execute_plan(
         panic!("claim operation")
     };
     let statement = cec_nam::dpos::Statement::decode(statement).unwrap();
+    if wide_fixture::selected(&h.inner.root) {
+        let generation = owner.wallet.store.generation();
+        wide_fixture::check_capacity(h, &bytes, statement.action);
+        assert_eq!(owner.wallet.store.generation(), generation);
+        assert_eq!(candidate(owner, plan), bytes);
+    }
+    if target_fixture::selected(&h.inner.root) {
+        target_fixture::check_capacity(h, &bytes, statement.action);
+    }
+    if descendants_fixture::selected(&h.inner.root) {
+        descendants_fixture::check_capacity(h, &bytes, statement.action);
+    }
+    let receipt_path = h.inner.root.join(format!("requests/{plan}.receipt"));
+    let a4_request = (h.inner.root == Path::new(cec_core::pndr_dpos_b10_a4_binding::RUN_ROOT)
+        || h.inner.root == Path::new(cec_core::pndr_dpos_b10_a5_binding::RUN_ROOT))
+        && statement.action == cec_nam::dpos::Action::RequestMove;
+    let a3_request = h.inner.root == Path::new(cec_core::pndr_dpos_b10_a3_binding::RUN_ROOT)
+        && statement.action == cec_nam::dpos::Action::RequestExit;
+    if a3_request {
+        assert_eq!(inclusion, 20);
+        if partial_fixture::retained_h18() {
+            assert!(
+                receipt_path.is_file(),
+                "original H18 Request receipt is mandatory; no recertification"
+            );
+        }
+    }
     if h.inner.root == Path::new(cec_core::pndr_dpos_b10_a2_binding::RUN_ROOT)
         && statement.action == cec_nam::dpos::Action::CaptureReserve
     {
@@ -659,17 +742,18 @@ async fn execute_plan(
         assert_eq!(owner.wallet.store.generation(), generation);
         assert_eq!(candidate(owner, plan), bytes);
     }
-    if h.inner.root == Path::new(cec_core::pndr_dpos_b10_a3_binding::RUN_ROOT)
-        && statement.action == cec_nam::dpos::Action::RequestExit
-    {
+    if a3_request && !receipt_path.exists() {
         let generation = owner.wallet.store.generation();
         partial_fixture::low_space_refuses(&h.inner, &bytes);
         assert_eq!(owner.wallet.store.generation(), generation);
         assert_eq!(candidate(owner, plan), bytes);
     }
-    let receipt_path = h.inner.root.join(format!("requests/{plan}.receipt"));
-    let entry = if h.inner.root == Path::new(cec_core::pndr_dpos_b10_a2_binding::RUN_ROOT)
-        && statement.action == cec_nam::dpos::Action::CaptureReserve
+    let entry = if ((h.inner.root == Path::new(cec_core::pndr_dpos_b10_a2_binding::RUN_ROOT)
+        && statement.action == cec_nam::dpos::Action::CaptureReserve)
+        || a3_request
+        || a4_request
+        || target_fixture::selected(&h.inner.root)
+        || wide_fixture::selected(&h.inner.root))
         && receipt_path.exists()
     {
         // A stopped proposal already owns this exact certificate. Authenticate
@@ -692,43 +776,53 @@ async fn execute_plan(
         let queue = SubmissionQueue::new();
         let connected = cluster(&h.inner, &queue).await;
         let ledger = h.inner.writers[0].snapshot().unwrap();
-        let (receipt, entry) =
-            if h.inner.root == Path::new(cec_core::pndr_dpos_b10_a3_binding::RUN_ROOT) {
-                partial_fixture::certify_all(&connected.nodes, &ledger, &bytes).await
-            } else {
-                certify(&connected.nodes, &ledger, &bytes, None).await
-            };
+        let (receipt, entry) = if h.inner.root
+            == Path::new(cec_core::pndr_dpos_b10_a3_binding::RUN_ROOT)
+            || h.inner.root == Path::new(cec_core::pndr_dpos_b10_a4_binding::RUN_ROOT)
+            || h.inner.root == Path::new(cec_core::pndr_dpos_b10_a5_binding::RUN_ROOT)
+            || target_fixture::selected(&h.inner.root)
+            || wide_fixture::selected(&h.inner.root)
+        {
+            partial_fixture::certify_all(&connected.nodes, &ledger, &bytes).await
+        } else {
+            certify(&connected.nodes, &ledger, &bytes, None).await
+        };
         retain(&receipt_path, &receipt);
         connected.shutdown().await.unwrap();
         drop(queue);
         entry
     };
-    let mut offered = vec![entry];
-    if h.inner.root == Path::new(cec_core::pndr_dpos_b10_a3_binding::RUN_ROOT) && inclusion == 19 {
-        let cut = h.inner.writers[0].snapshot().unwrap();
-        assert_eq!(cut.height(), 18);
-        let prior = h.inner.writers[0].checkpoint_record(18).unwrap().unwrap();
-        let native = cec_ledger::NativeBlockInput {
-            current: powers(&cut, 19),
-            next: powers(&cut, 20),
-            evidence_hash: prior.native_input.as_ref().unwrap().evidence_hash,
-            evidence: vec![],
-        };
-        let entry = cec_ledger::retained_lifetime::Transition::prepare(&cut, &native)
-            .unwrap()
-            .encode()
-            .unwrap();
-        retain(
-            &h.inner.root.join("requests/segment-selection.entry"),
-            &entry,
-        );
-        offered.push(entry);
-    }
+    let offered = vec![entry];
     h.advance(
         offered,
         h.inner.root == Path::new(a1::RUN_ROOT),
         Some(seconds(inclusion, age_offset)),
     );
+    if a4_request {
+        move_fixture::observe_h_and_h_plus_one(&h.inner, &statement);
+    }
+    if target_fixture::selected(&h.inner.root) && inclusion == 40 {
+        assert_eq!(h.height(), 40);
+        for writer in &h.inner.writers {
+            writer.select_retained_segment().unwrap();
+        }
+        for index in 0..4 {
+            h.inner.reopen(index);
+        }
+    }
+    if a3_request
+        || a4_request
+        || (target_fixture::selected(&h.inner.root)
+            && statement.action == cec_nam::dpos::Action::RequestTarget)
+    {
+        assert_eq!(h.height(), 20);
+        for writer in &h.inner.writers {
+            writer.select_retained_segment().unwrap();
+        }
+        for index in 0..4 {
+            h.inner.reopen(index);
+        }
+    }
     h.advance(vec![], false, Some(seconds(inclusion + 1, age_offset)));
     owner
         .advance_to_until(
@@ -953,12 +1047,10 @@ async fn run_trace(
     let queue = SubmissionQueue::new();
     let connected = cluster(&h.inner, &queue).await;
     // Original partial bytes remain excluded after the actual ambiguous write.
-    assert!(
-        h.inner.writers[0]
-            .historical_payment_duties(target.tx)
-            .unwrap()
-            .has_duty()
-    );
+    assert!(h.inner.writers[0]
+        .historical_payment_duties(target.tx)
+        .unwrap()
+        .has_duty());
     let current = h.inner.writers[0].snapshot().unwrap();
     let reserve_votes = h
         .inner
@@ -1053,11 +1145,22 @@ fn retained_worker_roles_use_artifact_selection_digest() {
 
 fn workers(root: &Path) -> caller::Workers {
     static VERIFIED: std::sync::OnceLock<(PathBuf, caller::Workers)> = std::sync::OnceLock::new();
+    let role_path = if root == Path::new(cec_core::pndr_dpos_b10_a3_binding::RUN_ROOT)
+        && partial_fixture::retained_h18()
+    {
+        assert!(!partial_fixture::retained_h10());
+        assert_eq!(
+            PathBuf::from(std::env::var_os("CEC_B10_A3_INVOCATION_PATH").unwrap()),
+            root.join("invocations/04.json")
+        );
+        root.join("worker-roles-04.json")
+    } else {
+        root.join("worker-roles.json")
+    };
     let (selected, workers) = VERIFIED.get_or_init(|| {
-        let roles: Value =
-            serde_json::from_slice(&fs::read(root.join("worker-roles.json")).unwrap()).unwrap();
+        let roles: Value = serde_json::from_slice(&fs::read(&role_path).unwrap()).unwrap();
         (
-            root.to_path_buf(),
+            role_path.clone(),
             caller::Workers {
                 fixture: worker_role(&roles["pndr-nd1-fixture"]),
                 contact: worker_role(&roles["pndr-contact-history-worker"]),
@@ -1068,7 +1171,7 @@ fn workers(root: &Path) -> caller::Workers {
     });
     // One immutable artifact selection per invocation; private owner contexts
     // and their current authority/signing checks remain independent.
-    assert_eq!(selected, root);
+    assert_eq!(selected, &role_path);
     workers.clone()
 }
 fn command(owner: &mut CurrentWallet, operation: Command) -> Value {
@@ -1102,21 +1205,98 @@ fn candidate(owner: &mut CurrentWallet, plan: &str) -> Vec<u8> {
 
 struct A1History {
     inner: History,
+    current: current_fixture::State,
 }
 impl A1History {
     fn height(&self) -> u64 {
         self.inner.writers[0].snapshot().unwrap().height()
     }
+    fn audit_native_history(&self) {
+        let ledger = self.inner.writers[0].snapshot().unwrap();
+        if ledger.staking().unwrap().config().local_profile
+            != cec_core::pndr_dpos_b10_a6_binding::owner_frontier_profile()
+        {
+            return;
+        }
+        assert!(ledger.native_history_directory().is_some());
+        assert_eq!(ledger.resident_history_entries(), 0);
+        assert_eq!(ledger.root_count(), ledger.height() + 1);
+        assert!(ledger.accepted_root_checked(&ledger.root()).unwrap());
+        let initial = self.inner.genesis.ledger();
+        assert!(ledger.accepted_root_checked(&initial.root()).unwrap());
+        let cm = initial.commitment_checked(0).unwrap();
+        assert_eq!(ledger.commitment_checked(0).unwrap(), cm);
+        let witness = ledger.nam_witness_checked(0).unwrap();
+        assert_eq!(
+            witness.root(FieldBytes::new(cm).unwrap()).bytes(),
+            ledger.root()
+        );
+        if ledger.height() > 0 {
+            let record = self.inner.writers[0]
+                .checkpoint_record(ledger.height())
+                .unwrap()
+                .unwrap();
+            let holding = ledger
+                .fee_holding_checked(&record.engine_block_hash)
+                .unwrap()
+                .unwrap();
+            assert_eq!(holding.height, ledger.height());
+            assert_eq!(holding.amount, 0);
+        }
+    }
+    fn normalize_offered(&self, height: u64, offered: &mut Vec<Vec<u8>>) {
+        if current_fixture::selected(&self.inner.root)
+            && target_fixture::selected(&self.inner.root)
+            && offered.is_empty()
+            && matches!(height, 19 | 39)
+        {
+            offered.push(target_fixture::segment_entry(self));
+        }
+        if target_fixture::selected(&self.inner.root) {
+            target_fixture::check_offered_shape_for(&self.inner.root, height, offered);
+        }
+        if enrollment_fixture::selected(&self.inner.root) {
+            enrollment_fixture::prepare_offered(self, height, offered);
+        }
+        if wide_fixture::selected(&self.inner.root) {
+            wide_fixture::prepare_offered(self, height, offered);
+        }
+    }
+    fn lookahead(&mut self, mut offered: Vec<Vec<u8>>, selected_seconds: Option<u64>) {
+        assert!(current_fixture::selected(&self.inner.root));
+        let height = self.height() + 1;
+        assert!(
+            height
+                <= if wide_fixture::selected(&self.inner.root) {
+                    cec_core::pndr_dpos_b10_a6_binding::WIDE_MAX_HEIGHT
+                } else {
+                    a1::PRIMARY_MAX_HEIGHT
+                }
+        );
+        self.normalize_offered(height, &mut offered);
+        let seconds = selected_seconds.unwrap_or(100 + 12 * (height - 1));
+        // This is a known exact empty/selector/proposer-held body, checked by
+        // the normal proposal boundary again before its eventual commit.
+        current_fixture::sign(self, &offered, seconds);
+    }
     fn advance(
         &mut self,
-        offered: Vec<Vec<u8>>,
+        mut offered: Vec<Vec<u8>>,
         reopen_stage: bool,
         selected_seconds: Option<u64>,
     ) {
         work_budget();
         let before = self.inner.writers[0].snapshot().unwrap();
         let height = before.height() + 1;
-        assert!(height <= a1::PRIMARY_MAX_HEIGHT);
+        self.normalize_offered(height, &mut offered);
+        assert!(
+            height
+                <= if wide_fixture::selected(&self.inner.root) {
+                    cec_core::pndr_dpos_b10_a6_binding::WIDE_MAX_HEIGHT
+                } else {
+                    a1::PRIMARY_MAX_HEIGHT
+                }
+        );
         println!("B10_CHECKPOINT_BEGIN H{height}");
         if before.descriptor().conditional_admission() && !offered.is_empty() {
             // Explicit bounded local proposal opportunity; restart stays closed.
@@ -1171,8 +1351,19 @@ impl A1History {
         block.current_validators = Some(&current);
         block.next_validators = Some(&next);
         block.time = Some((seconds, 123));
-        let signed = self.inner.driver.block(block);
+        let signed = if current_fixture::selected(&self.inner.root) {
+            current_fixture::sign(self, &entries, seconds);
+            current_fixture::response(self, &entries, seconds)
+        } else {
+            self.inner.driver.block(block)
+        };
         let hash = id(&signed["block_hash_hex"]);
+        if height == 12
+            && self.inner.root
+                == Path::new(cec_core::pndr_dpos_b10_a6_binding::OWNER_FRONTIER_RUN_ROOT)
+        {
+            admission_fixture::normal_live_selection(self, height, hash);
+        }
 
         assert_eq!(
             app.process_proposal(RequestProcessProposal {
@@ -1258,6 +1449,8 @@ impl A1History {
                 .unwrap();
         } else {
             app.commit();
+            // Periodic segment reopen needs exclusive Guard ownership.
+            drop(app);
         }
         for writer in self.inner.writers.iter().skip(1) {
             writer.commit_checkpoint(height, record.input_hash).unwrap();
@@ -1276,7 +1469,24 @@ impl A1History {
             &observation,
         );
 
-        finish_handover(&self.inner);
+        if current_fixture::selected(&self.inner.root) {
+            current_fixture::consumed(self, height);
+        } else if enrollment_fixture::selected(&self.inner.root) {
+            enrollment_fixture::finish_existing(self);
+        } else {
+            finish_handover(&self.inner);
+        }
+        if wide_fixture::selected(&self.inner.root) && height % 20 == 0 {
+            for writer in &self.inner.writers {
+                writer.select_retained_segment().unwrap();
+            }
+            for i in 0..4 {
+                self.inner.reopen(i);
+            }
+        }
+        if height == 10 || height % 20 == 0 || height == 45 || height == 79 {
+            self.audit_native_history();
+        }
     }
 }
 pub(super) async fn run_primary() {
@@ -1337,8 +1547,94 @@ enum Primary {
     Shares,
     Reserve,
     PartialDelegation,
+    Move,
+    MoveDescendants,
+    Target,
+    TargetOwnerFrontier,
+    TargetCurrentAuthority,
+    TargetCurrentHistory,
+    TargetCurrentReplay,
+    TargetOwnerHistory,
+    WideCommission,
+    Enrollment,
+}
+pub(super) fn audit_target_replay_public_owner_gate() {
+    current_fixture::audit_retained_public_owner_gate();
+}
+pub(super) fn audit_target_h20_application() {
+    application_audit::run();
+}
+pub(super) async fn audit_target_h19_no_signing_recovery() {
+    h17_resume::run_h19(true).await;
+}
+pub(super) async fn continue_target_h19() {
+    h17_resume::run_h19(false).await;
+}
+pub(super) async fn audit_target_h18_no_signing_recovery() {
+    h17_resume::run_h18(true).await;
+}
+pub(super) async fn continue_target_h18() {
+    h17_resume::run_h18(false).await;
+}
+pub(super) fn audit_target_h18_quote() {
+    quote_audit::run();
+}
+pub(super) async fn audit_target_h17_no_signing_recovery() {
+    h17_resume::run(true).await;
+}
+pub(super) async fn continue_target_h17() {
+    h17_resume::run(false).await;
+}
+pub(super) async fn run_target_owner_history_primary() {
+    run_fresh_primary(Primary::TargetOwnerHistory).await;
+}
+pub(super) async fn audit_target_owner_history_cold_process() {
+    cold_audit::run_owner_history().await;
+}
+pub(super) async fn run_target_replay_primary() {
+    run_fresh_primary(Primary::TargetCurrentReplay).await;
+}
+pub(super) async fn audit_target_replay_cold_process() {
+    cold_audit::run_replay().await;
+}
+pub(super) async fn run_target_history_primary() {
+    run_fresh_primary(Primary::TargetCurrentHistory).await;
+}
+pub(super) async fn audit_target_history_cold_process() {
+    cold_audit::run_history().await;
+}
+pub(super) async fn run_target_current_primary() {
+    run_fresh_primary(Primary::TargetCurrentAuthority).await;
+}
+pub(super) async fn audit_target_current_cold_process() {
+    cold_audit::run(true).await;
+}
+pub(super) async fn run_enrollment_primary() {
+    run_fresh_primary(Primary::Enrollment).await;
+}
+pub(super) async fn run_wide_primary() {
+    run_fresh_primary(Primary::WideCommission).await;
+}
+pub(super) async fn audit_target_cold_process() {
+    cold_audit::run(false).await;
+}
+pub(super) async fn run_target_owner_frontier_primary() {
+    run_fresh_primary(Primary::TargetOwnerFrontier).await;
+}
+pub(super) async fn run_target_primary() {
+    run_fresh_primary(Primary::Target).await;
+}
+pub(super) async fn run_move_descendants_primary() {
+    run_fresh_primary(Primary::MoveDescendants).await;
+}
+pub(super) async fn run_move_primary() {
+    run_fresh_primary(Primary::Move).await;
 }
 pub(super) async fn run_partial_primary() {
+    if partial_fixture::retained_h18() {
+        partial_fixture::run_retained_h18().await;
+        return;
+    }
     if partial_fixture::retained_h10() {
         partial_fixture::run_retained_h10().await;
         return;
@@ -1346,8 +1642,27 @@ pub(super) async fn run_partial_primary() {
     run_fresh_primary(Primary::PartialDelegation).await;
 }
 async fn run_fresh_primary(kind: Primary) {
+    let current_selection = match kind {
+        Primary::TargetCurrentAuthority => Some(target_fixture::V3),
+        Primary::TargetCurrentHistory => Some(target_fixture::V4),
+        Primary::TargetCurrentReplay => Some(target_fixture::V5),
+        Primary::TargetOwnerHistory => Some(target_fixture::V6),
+        _ => None,
+    };
+    let current_target_fixture = current_selection.is_some();
+    let enrollment_fixture = kind == Primary::Enrollment;
+    let wide_fixture = kind == Primary::WideCommission;
+    let owner_frontier_fixture = kind == Primary::TargetOwnerFrontier
+        || current_target_fixture
+        || wide_fixture
+        || enrollment_fixture;
+    let target_fixture =
+        kind == Primary::Target || kind == Primary::TargetOwnerFrontier || current_target_fixture;
     let reserve_fixture = kind == Primary::Reserve;
     let partial_fixture = kind == Primary::PartialDelegation;
+    let descendants_fixture = kind == Primary::MoveDescendants;
+    let move_fixture = kind == Primary::Move || descendants_fixture;
+    let delegation_fixture = partial_fixture || move_fixture || target_fixture;
     assert_eq!(
         a1::SEGMENT_BLOCKS,
         20,
@@ -1361,7 +1676,19 @@ async fn run_fresh_primary(kind: Primary) {
     assert!(kind == Primary::Shares || !zero_init);
     let a2_h0 = reserve_fixture && reserve_fixture::retained_h0();
     let retained = zero_init || a2_h0;
-    let remaining = if partial_fixture {
+    let remaining = if let Some(selected) = current_selection {
+        target_fixture::remaining_selected_work(selected)
+    } else if enrollment_fixture {
+        enrollment_fixture::remaining_work()
+    } else if wide_fixture {
+        wide_fixture::remaining_work()
+    } else if target_fixture {
+        target_fixture::remaining_work(owner_frontier_fixture)
+    } else if descendants_fixture {
+        descendants_fixture::remaining_work()
+    } else if move_fixture {
+        move_fixture::remaining_work()
+    } else if partial_fixture {
         partial_fixture::remaining_work()
     } else if reserve_fixture {
         reserve_fixture::remaining_work()
@@ -1380,7 +1707,21 @@ async fn run_fresh_primary(kind: Primary) {
     WORK_END
         .set(started + Duration::from_secs(remaining))
         .unwrap();
-    let prefix = if partial_fixture {
+    let prefix = if let Some(selected) = current_selection {
+        selected.prefix
+    } else if enrollment_fixture {
+        "CEC_B10_A6_ENROLLMENT"
+    } else if wide_fixture {
+        "CEC_B10_A6_WIDE"
+    } else if owner_frontier_fixture {
+        "CEC_B10_A6_V2"
+    } else if target_fixture {
+        "CEC_B10_A6"
+    } else if descendants_fixture {
+        "CEC_B10_A5"
+    } else if move_fixture {
+        "CEC_B10_A4"
+    } else if partial_fixture {
         "CEC_B10_A3"
     } else if reserve_fixture {
         "CEC_B10_A2"
@@ -1388,16 +1729,44 @@ async fn run_fresh_primary(kind: Primary) {
         "CEC_B10_A1"
     };
     let root = PathBuf::from(std::env::var_os(format!("{prefix}_AREA")).expect("selected primary"));
-    let run_root = if partial_fixture {
+    let run_root = if let Some(selected) = current_selection {
+        selected.root
+    } else if enrollment_fixture {
+        cec_core::pndr_dpos_b10_a6_binding::ENROLLMENT_RUN_ROOT
+    } else if wide_fixture {
+        cec_core::pndr_dpos_b10_a6_binding::WIDE_RUN_ROOT
+    } else if owner_frontier_fixture {
+        cec_core::pndr_dpos_b10_a6_binding::OWNER_FRONTIER_RUN_ROOT
+    } else if target_fixture {
+        cec_core::pndr_dpos_b10_a6_binding::RUN_ROOT
+    } else if descendants_fixture {
+        cec_core::pndr_dpos_b10_a5_binding::RUN_ROOT
+    } else if move_fixture {
+        cec_core::pndr_dpos_b10_a4_binding::RUN_ROOT
+    } else if partial_fixture {
         cec_core::pndr_dpos_b10_a3_binding::RUN_ROOT
     } else if reserve_fixture {
         cec_core::pndr_dpos_b10_a2_binding::RUN_ROOT
     } else {
         a1::RUN_ROOT
     };
-    let schema = a1::DESCRIPTOR_SCHEMA;
-    let permit_schema = a1::AUTHORIZATION_SCHEMA;
-    let profile = a1::profile();
+    let schema = if owner_frontier_fixture {
+        cec_core::pndr_dpos_b10_a6_binding::OWNER_FRONTIER_DESCRIPTOR_SCHEMA
+    } else {
+        a1::DESCRIPTOR_SCHEMA
+    };
+    let permit_schema = if owner_frontier_fixture {
+        cec_core::pndr_dpos_b10_a6_binding::OWNER_FRONTIER_AUTHORIZATION_SCHEMA
+    } else if target_fixture {
+        cec_core::pndr_dpos_b10_a6_binding::AUTHORIZATION_SCHEMA
+    } else {
+        a1::AUTHORIZATION_SCHEMA
+    };
+    let profile = if owner_frontier_fixture {
+        cec_core::pndr_dpos_b10_a6_binding::owner_frontier_profile()
+    } else {
+        a1::profile()
+    };
     assert_eq!(root, Path::new(run_root));
     assert_eq!(root.canonicalize().unwrap(), root);
     let metadata = fs::symlink_metadata(&root).unwrap();
@@ -1405,7 +1774,9 @@ async fn run_fresh_primary(kind: Primary) {
     assert_eq!(metadata.mode() & 0o777, 0o700);
     // Reject a malformed role selection before custody provisioning, native
     // initialization, or any block/signature work consumes this invocation.
-    let _ = workers(&root);
+    if !enrollment_fixture {
+        let _ = workers(&root);
+    }
     let helper = PathBuf::from(std::env::var_os(format!("{prefix}_HELPER")).unwrap());
     let producer = PathBuf::from(std::env::var_os(format!("{prefix}_FIXTURE_BIN")).unwrap());
 
@@ -1451,7 +1822,7 @@ async fn run_fresh_primary(kind: Primary) {
         assert!(root.join("EXECUTION-STARTED.json").is_file());
         let bounds: Value =
             serde_json::from_slice(&fs::read(root.join("EXECUTION-BOUNDS.json")).unwrap()).unwrap();
-        assert_eq!(bounds["profile"], hex::encode(a1::profile()));
+        assert_eq!(bounds["profile"], hex::encode(profile));
         assert_eq!(bounds["work_seconds"], 1500);
         assert_eq!(bounds["cleanup_seconds"], 300);
     } else {
@@ -1461,7 +1832,7 @@ async fn run_fresh_primary(kind: Primary) {
         );
         retain_json(
             &root.join("EXECUTION-BOUNDS.json"),
-            &json!({"profile":hex::encode(a1::profile()),"work_seconds":1500,"cleanup_seconds":300,"scope":"signed scripted component; no live elapsed maturity"}),
+            &json!({"profile":hex::encode(profile),"work_seconds":1500,"cleanup_seconds":300,"scope":"signed scripted component; no live elapsed maturity"}),
         );
         for name in [
             "custody",
@@ -1508,7 +1879,7 @@ async fn run_fresh_primary(kind: Primary) {
     let seed = zeroize::Zeroizing::new(retained_seed("owner.seed"));
     let spend = crate::nam_spending_secret(&seed).unwrap();
     let bond_seed =
-        partial_fixture.then(|| zeroize::Zeroizing::new(retained_seed("bond-owner.seed")));
+        delegation_fixture.then(|| zeroize::Zeroizing::new(retained_seed("bond-owner.seed")));
     let bond = crate::nam_spending_secret(bond_seed.as_deref().unwrap_or(&seed)).unwrap();
     retain(&custody.join("bond.secret"), &bond.bytes());
     let owner = FieldBytes::from_field(note::owner(spend.field()).unwrap());
@@ -1583,7 +1954,7 @@ async fn run_fresh_primary(kind: Primary) {
             },
             plan,
         )
-    } else if partial_fixture {
+    } else if delegation_fixture {
         financial::fixture_with_retained_delegation_funding(
             &public,
             artifacts.clone(),
@@ -1592,6 +1963,17 @@ async fn run_fresh_primary(kind: Primary) {
             owner,
             target_owner,
             spend,
+            &mut sink,
+        )
+    } else if wide_fixture {
+        financial::fixture_with_retained_commission_rates(
+            &public,
+            artifacts.clone(),
+            &native,
+            &keys,
+            owner,
+            target_owner,
+            1_000_000,
             &mut sink,
         )
     } else {
@@ -1607,9 +1989,10 @@ async fn run_fresh_primary(kind: Primary) {
     };
     assert_eq!(fixture.genesis.partition().pools().len(), 4);
     for pool in fixture.genesis.partition().pools() {
-        assert_eq!(pool.registration.initial_commission, 250_000);
-        assert_eq!(pool.registration.commission, 250_000);
-        assert_eq!(pool.registration.maximum_commission, 250_000);
+        let rate = if wide_fixture { 1_000_000 } else { 250_000 };
+        assert_eq!(pool.registration.initial_commission, rate);
+        assert_eq!(pool.registration.commission, rate);
+        assert_eq!(pool.registration.maximum_commission, rate);
     }
     if retained {
         let descriptor: Value = serde_json::from_slice(&fixture.descriptor).unwrap();
@@ -1684,7 +2067,7 @@ async fn run_fresh_primary(kind: Primary) {
     let entitlement_count = fixture.genesis.partition().entitlements().len();
     let pool_count = fixture.genesis.partition().pools().len();
     let prepaid_claim_slots = 8 * entitlement_count + 16 * pool_count;
-    assert_eq!(entitlement_count, if partial_fixture { 7 } else { 4 });
+    assert_eq!(entitlement_count, if delegation_fixture { 7 } else { 4 });
     assert_eq!(pool_count, 4);
     assert_eq!(
         initial.staking().unwrap().native_completion_reserve(),
@@ -1703,6 +2086,9 @@ async fn run_fresh_primary(kind: Primary) {
         "proof_profile_id_hex":hex::encode(initial.descriptor().profile_id()),"genesis_artifact_hex":hex::encode(fixture.genesis.artifact_identity()),
         "resource_policy_id_hex":hex::encode(initial.descriptor().nam_context().policy),"descriptor_id_hex":hex::encode(fixture.trust.descriptor),"owner_root":root.join("owner").to_str().unwrap(),"owner_key_hex":hex::encode(owner.bytes()),"nodes":[{"api_address":api_address.to_string()},{"api_address":proxy_address.to_string()}]});
 
+    if target_fixture || wide_fixture || enrollment_fixture {
+        permit["capability"] = json!("inactive-synthetic-local-only");
+    }
     permit["claimant_root"] = json!(root.join("claimant").to_str().unwrap());
     permit["claimant_key_hex"] = json!(hex::encode(target_owner.bytes()));
 
@@ -1715,6 +2101,17 @@ async fn run_fresh_primary(kind: Primary) {
     };
     let init_request = json!({"op":"init","chain_id":initial.chain_id(),"app_state_hex":hex::encode(app_state.encode().unwrap()),"app_hash_hex":hex::encode(initial.state_hash()),
         "validators":validators,"successor_seed_hex":hex::encode(successor.to_bytes())});
+    if enrollment_fixture {
+        enrollment_fixture::retain_execution(&root, &init_request, &app_state.encode().unwrap());
+    } else if wide_fixture {
+        wide_fixture::retain_execution(&root, &init_request, &app_state.encode().unwrap());
+    } else if target_fixture {
+        target_fixture::retain_execution(&root, &init_request, &app_state.encode().unwrap());
+    } else if descendants_fixture {
+        descendants_fixture::retain_execution(&root, &init_request, &app_state.encode().unwrap());
+    } else if move_fixture {
+        move_fixture::retain_execution(&root, &init_request, &app_state.encode().unwrap());
+    }
     if partial_fixture {
         partial_fixture::retain_execution(&root, &init_request, &app_state.encode().unwrap());
     }
@@ -1779,7 +2176,7 @@ async fn run_fresh_primary(kind: Primary) {
         &fs::read(root.join("public/engine-genesis.json")).unwrap(),
     );
     permit["engine_genesis_sha256"] = init["genesis_sha256"].clone();
-    permit["execution"] = json!({"max_native_height":64,"max_fresh_work":2,"max_originals":12,"max_admission_markers":8,"work_seconds":1500,"cleanup_seconds":300});
+    permit["execution"] = json!({"max_native_height":if wide_fixture { cec_core::pndr_dpos_b10_a6_binding::WIDE_MAX_HEIGHT } else { 64 },"max_fresh_work":if enrollment_fixture { 3 } else { 2 },"max_originals":12,"max_admission_markers":8,"work_seconds":1500,"cleanup_seconds":300});
     let authorization = cec_core::cj::encode(&permit).unwrap();
     retain(&root.join("authorization.json"), &authorization);
     let rpc = signed::PublicRpc::new(root.join("public/blocks"));
@@ -1825,12 +2222,10 @@ async fn run_fresh_primary(kind: Primary) {
         driver,
         writers,
     };
-    assert!(
-        history
-            .writers
-            .iter()
-            .all(|writer| writer.financial_handover_status().unwrap().ready)
-    );
+    assert!(history
+        .writers
+        .iter()
+        .all(|writer| writer.financial_handover_status().unwrap().ready));
     for (i, writer) in history.writers.iter().enumerate() {
         let status = writer.financial_handover_status().unwrap();
         assert!(
@@ -1849,7 +2244,11 @@ async fn run_fresh_primary(kind: Primary) {
         );
     }
 
-    let mut h = A1History { inner: history };
+    let mut h = A1History {
+        inner: history,
+        current: Default::default(),
+    };
+    h.audit_native_history();
     // Observe actual canonical mint increments while executing the cheap basic
     // gates. This is readiness inspection, not an owner cutoff/pin selection.
     let mut previous_minted = std::collections::BTreeMap::new();
@@ -1884,6 +2283,22 @@ async fn run_fresh_primary(kind: Primary) {
             &json!({"height":gate,"elapsed_seconds":observed.elapsed().as_secs_f64()}),
         );
     }
+    if enrollment_fixture {
+        enrollment_fixture::run_trace(h, fixture, *seed, started).await;
+        return;
+    }
+    if wide_fixture {
+        wide_fixture::run_trace(h, *seed, finalizer, issuer, started, api_listener).await;
+        return;
+    }
+    if target_fixture {
+        target_fixture::run_trace(h, *seed, finalizer, issuer, started, api_listener).await;
+        return;
+    }
+    if move_fixture {
+        move_fixture::run_trace(h, *seed, finalizer, issuer, started, api_listener).await;
+        return;
+    }
     if partial_fixture {
         partial_fixture::run_trace(h, *seed, finalizer, issuer, started, api_listener).await;
         return;
@@ -1903,4 +2318,52 @@ async fn run_fresh_primary(kind: Primary) {
         api_listener,
     )
     .await;
+}
+
+pub(super) fn audit_target_current_public_bootstrap() {
+    current_fixture::audit_retained_public_bootstrap();
+}
+
+pub(super) fn audit_target_history_public_full_replay() {
+    current_fixture::audit_retained_public_full_replay();
+}
+
+pub(super) async fn audit_wide_h20_no_signing_recovery() {
+    wide_resume::run(true).await;
+}
+pub(super) async fn continue_wide_h20() {
+    wide_resume::run(false).await;
+}
+
+pub(super) async fn audit_wide_h65_no_signing_recovery() {
+    wide_resume::run_h65(true).await;
+}
+pub(super) async fn continue_wide_h65() {
+    wide_resume::run_h65(false).await;
+}
+
+pub(super) async fn audit_wide_published_h65_no_signing_recovery() {
+    wide_resume::run_published_h65(true).await;
+}
+pub(super) async fn continue_wide_published_h65() {
+    wide_resume::run_published_h65(false).await;
+}
+
+pub(super) async fn audit_wide_h72_no_signing_recovery() {
+    wide_resume::run_h72(true).await;
+}
+pub(super) async fn continue_wide_h72() {
+    wide_resume::run_h72(false).await;
+}
+
+pub(super) async fn audit_enrollment_h20_pending21_no_signing_recovery() {enrollment_resume::run(true).await;}
+pub(super) async fn continue_enrollment_h20_pending21() {enrollment_resume::run(false).await;}
+
+pub(super) fn audit_enrollment_public_current() {enrollment_public_audit::run();}
+
+pub(super) async fn audit_enrollment_h21_signed22_no_signing_recovery() {
+    enrollment_resume::run_h21(true).await;
+}
+pub(super) async fn continue_enrollment_h21_signed22() {
+    enrollment_resume::run_h21(false).await;
 }

@@ -927,6 +927,15 @@ fn move_relation_constrains_five_bit_actions_and_destination_limbs() {
             .verify()
             .is_ok()
     );
+    // A Move cannot consume the same authenticated input with another owner.
+    let mut wrong_owner = circuit.clone();
+    wrong_owner.witness.secret = Fp::from(8);
+    assert!(
+        MockProver::run(14, &wrong_owner, vec![wrong_owner.public.clone()])
+            .unwrap()
+            .verify()
+            .is_err()
+    );
     for tag in [0u64, 21, 31, 32] {
         let mut invalid = circuit.clone();
         invalid.public[6] = Fp::from(tag);

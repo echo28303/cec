@@ -163,3 +163,32 @@ Stop before P7 or a D07 policy decision.
 Prospective finite continuation is described in [B10-P7](dpos-b10-lifetime-continuation.md).
 P7 demonstrates one authenticated boundary but remains PARTIAL at whole-lifetime
 terminal-right and total retained-disk scope; this does not extend the used P6 context.
+
+## A6 current inactive execution selection
+
+A6 retains the same authenticated retained-history semantic profile and uses a
+separate `cec-dpos-b10-a6-inactive-local-authorization-v1` capability bound to the
+independently configured canonical root, context, genesis, owners and loopback
+nodes. Historical A1–A5 permits retain their exact readers and roots.
+
+Only `max_native_height` and `max_fresh_work` may select smaller limits at their
+owning runtime admission checks. `max_originals=12` and
+`max_admission_markers=8` are exact selected-trace shape assertions, not lower
+runtime admission quotas. `work_seconds=1500` and `cleanup_seconds=300` likewise
+match the selected launcher/invocation shape; this manifest does not create
+independent shorter actor clocks. Smaller values for these four fields refuse.
+The actual writer still enforces its distinct sixteen-known-original bound,
+completion debt, dependency bytes, journal headroom and current authority. The
+launcher owns the original absolute work and cleanup deadlines. These local
+fields select no public D05 limits, fee policy, provider/GUI capability or
+activation authority.
+
+The current normal `ApplicationGenesis` retained loader resolves public storage
+from the independently configured canonical `engine/config/genesis.json` path,
+then requires the complete owning authorization before returning a genesis.
+A raw schema name or path calculation grants no network admission. Historical
+permit schemas still require their exact original roots. The A6 fixture includes
+a second fresh DATA root through this normal loader and the actual runtime
+selector, with crossed-root refusal; it copies no private custody and creates no
+signing duty. This check establishes configured-loader coherence only, not a
+second financial campaign or provider/GUI/public activation evidence.

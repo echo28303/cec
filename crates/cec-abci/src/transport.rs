@@ -30,6 +30,10 @@ mod genuine_dispatch_tests;
 #[path = "transport_fifo_tests.rs"]
 mod fifo_tests;
 
+#[cfg(test)]
+#[path = "transport_history_tests.rs"]
+mod history_tests;
+
 #[derive(Clone, Copy, Debug)]
 pub struct TransportLimits {
     pub max_frame_bytes: usize,
@@ -141,11 +145,55 @@ fn handle_client_controlled<App: Application>(
     stop: &AtomicBool,
 ) -> io::Result<()> {
     stream.set_write_timeout(Some(limits.write_timeout))?;
+    // One task per already-admitted connection, and one request at a time.
+    // Together with the existing connection limit this bounds owned workers;
+    // there is no separate unbounded job queue or thread per offered request.
+    let executor = cec_ledger::history_work::Executor::new(1)?;
     while let Some(request) = read_socket_request(&mut stream, limits)? {
         if stop.load(Ordering::Acquire) {
             break;
         }
-        let response = dispatch(&app, request)?;
+        let response = if matches!(
+            &request.value,
+            Some(
+                request::Value::CheckTx(_)
+                    | request::Value::PrepareProposal(_)
+                    | request::Value::ProcessProposal(_)
+                    | request::Value::FinalizeBlock(_)
+            )
+        ) {
+            let worker_app = app.clone();
+            let mut pending = executor.start(move || dispatch(&worker_app, request))?;
+            loop {
+                if stop.load(Ordering::Acquire) {
+                    // A true return proves cancellation preceded canonical
+                    // effects. Otherwise Drop joins the same original work;
+                    // a disappeared reply never releases inputs or authority.
+                    pending.cancel();
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "ABCI pending callback stopped",
+                    ));
+                }
+                match pending.poll() {
+                    cec_ledger::history_work::Poll::Pending => {
+                        pending.wait_for_progress(Duration::from_millis(20))
+                    }
+                    cec_ledger::history_work::Poll::Ready(result) => break result?,
+                    cec_ledger::history_work::Poll::CancelledBeforeEffects => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "ABCI pending callback cancelled before effects",
+                        ));
+                    }
+                    cec_ledger::history_work::Poll::Failed => {
+                        return Err(invalid("ABCI pending callback failed"));
+                    }
+                }
+            }
+        } else {
+            dispatch(&app, request)?
+        };
         if stop.load(Ordering::Acquire) {
             break;
         }

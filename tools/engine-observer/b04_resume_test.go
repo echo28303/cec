@@ -63,7 +63,10 @@ func b10P6FixtureInitRoot(root string, raw []byte) error {
 		return nil
 	} // The ordinary init decoder owns malformed input.
 	descriptor, err := readNativeDescriptorSelection(&types.GenesisDoc{AppState: app})
-	if (root == filepath.Join(b10A2Root, "public") || root == filepath.Join(b10A3Root, "public")) && (err != nil || descriptor.Schema != b10RetainedSchema || descriptor.Staking.Profile != b10RetainedProfile) {
+	if (root == filepath.Join(b10A6V2Root, "public") || root == filepath.Join(b10A6WideRoot, "public") || root == filepath.Join(b10A6EnrollmentRoot, "public") || root == filepath.Join(b10A6V3Root, "public") || root == filepath.Join(b10A6V4Root, "public") || root == filepath.Join(b10A6V5Root, "public") || root == filepath.Join(b10A6V6Root, "public")) && (err != nil || descriptor.Schema != b10A6V2Schema || descriptor.Staking.Profile != b10A6V2Profile) {
+		return errors.New("B10_A6_V2_EXACT_INIT_SELECTION")
+	}
+	if (root == filepath.Join(b10A2Root, "public") || root == filepath.Join(b10A3Root, "public") || root == filepath.Join(b10A4Root, "public") || root == filepath.Join(b10A5Root, "public") || root == filepath.Join(b10A6Root, "public")) && (err != nil || descriptor.Schema != b10RetainedSchema || descriptor.Staking.Profile != b10RetainedProfile) {
 		return errors.New("B10_A2_EXACT_INIT_SELECTION")
 	}
 	if err != nil {
@@ -74,8 +77,13 @@ func b10P6FixtureInitRoot(root string, raw []byte) error {
 			return errors.New("B10_P6_EXACT_INIT_SELECTION")
 		}
 	}
+	if descriptor.Schema == b10A6V2Schema || descriptor.Staking.Profile == b10A6V2Profile {
+		if descriptor.Schema != b10A6V2Schema || descriptor.Staking.Profile != b10A6V2Profile || (root != filepath.Join(b10A6V2Root, "public") && root != filepath.Join(b10A6WideRoot, "public") && root != filepath.Join(b10A6EnrollmentRoot, "public") && root != filepath.Join(b10A6V3Root, "public") && root != filepath.Join(b10A6V4Root, "public") && root != filepath.Join(b10A6V5Root, "public") && root != filepath.Join(b10A6V6Root, "public")) {
+			return errors.New("B10_A6_V2_EXACT_INIT_SELECTION")
+		}
+	}
 	if descriptor.Schema == b10RetainedSchema || descriptor.Staking.Profile == b10RetainedProfile {
-		if descriptor.Schema != b10RetainedSchema || descriptor.Staking.Profile != b10RetainedProfile || (root != filepath.Join(b10A1Root, "public") && root != filepath.Join(b10A2Root, "public") && root != filepath.Join(b10A3Root, "public")) {
+		if descriptor.Schema != b10RetainedSchema || descriptor.Staking.Profile != b10RetainedProfile || (root != filepath.Join(b10A1Root, "public") && root != filepath.Join(b10A2Root, "public") && root != filepath.Join(b10A3Root, "public") && root != filepath.Join(b10A4Root, "public") && root != filepath.Join(b10A5Root, "public") && root != filepath.Join(b10A6Root, "public")) {
 			return errors.New("B10_A1_EXACT_INIT_SELECTION")
 		}
 	}
@@ -171,11 +179,21 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 	a1 := selection != nil && selection.operation == b10A1H10Prefix.operation
 	a1Tail := selection != nil && selection.operation == b10A1H22Prefix.operation
 	a1Exact := selection != nil && selection.operation == b10A1ExactPrefix.operation
+	a6H17 := selection != nil && selection.operation == b10A6H17Prefix.operation
+	a6H18 := selection != nil && selection.operation == b10A6H18Prefix.operation
+	a6H19 := selection != nil && selection.operation == b10A6H19Prefix.operation
+	a6WideH20 := selection != nil && selection.operation == b10A6WideH20Prefix.operation
+	a6WideH65 := selection != nil && selection.operation == b10A6WideH65Prefix.operation
+	a6WidePublishedH65 := selection != nil && selection.operation == b10A6WidePublishedH65Prefix.operation
+	a6WideH72 := selection != nil && selection.operation == b10A6WideH72Prefix.operation
+	a6EnrollmentH20 := selection != nil && selection.operation == b10A6EnrollmentH20Prefix.operation
+	a6EnrollmentH21 := selection != nil && selection.operation == b10A6EnrollmentH21Prefix.operation
 	a2H22 := selection != nil && selection.operation == b10A2H22Prefix.operation
 	a2H26 := selection != nil && selection.operation == b10A2H26Prefix.operation
 	a2 := a2H22 || a2H26
-	a3 := selection != nil && (selection.operation == b10A3H10Prefix.operation || selection.operation == b10A3H10ReconcilePrefix.operation)
-	a3Reconcile := selection != nil && selection.operation == b10A3H10ReconcilePrefix.operation
+	a3 := selection != nil && (selection.operation == b10A3H10Prefix.operation || selection.operation == b10A3H10ReconcilePrefix.operation || selection.operation == b10A3H18Prefix.operation)
+	a3Reconcile := selection != nil && selection.operation == b10A3H10ReconcilePrefix.operation || selection != nil && selection.operation == b10A3H18Prefix.operation
+	a3H18 := selection != nil && selection.operation == b10A3H18Prefix.operation
 	operation, purpose, minimumHeight := "resume_b04_exact_prefix", b04ResumePurpose, int64(1)
 	maximumHeight := int64(64)
 	if p3 {
@@ -186,6 +204,27 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 	}
 	if a1 || a3 {
 		minimumHeight, maximumHeight = 10, 10
+	}
+	if a6H17 {
+		minimumHeight, maximumHeight = 17, 17
+	}
+	if a6H18 {
+		minimumHeight, maximumHeight = 19, 19
+	}
+	if a6H19 || a6WideH20 || a6EnrollmentH20 {
+		minimumHeight, maximumHeight = 20, 20
+	}
+	if a6WideH65 || a6WidePublishedH65 {
+		minimumHeight, maximumHeight = 66, 66
+	}
+	if a6WideH72 {
+		minimumHeight, maximumHeight = 73, 73
+	}
+	if a6EnrollmentH21 {
+		minimumHeight, maximumHeight = 22, 22
+	}
+	if a3H18 {
+		minimumHeight, maximumHeight = 18, 18
 	}
 	if a1Tail {
 		minimumHeight, maximumHeight = 22, 22
@@ -206,7 +245,7 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 	if f.genesis != nil || f.keys != nil || f.height != 0 || llwrDecode(raw, &request) != nil || request.Op != operation || request.Purpose != purpose || request.Height < minimumHeight || request.Height > maximumHeight {
 		return nil, errors.New("B04_RESUME_SHAPE")
 	}
-	if !a1 && !a1Tail && !a1Exact && !a2 && !a3 {
+	if !a1 && !a1Tail && !a1Exact && !a2 && !a3 && !a6H17 && !a6H18 && !a6H19 && !a6WideH20 && !a6WideH65 && !a6WidePublishedH65 && !a6WideH72 && !a6EnrollmentH20 && !a6EnrollmentH21 {
 		var fields map[string]json.RawMessage
 		if json.Unmarshal(raw, &fields) != nil {
 			return nil, errors.New("B04_UNSELECTED_SUPPLEMENT")
@@ -249,14 +288,15 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 	if err != nil || !matched || s07FixtureKeyedCapability(genesis) != b03AuthorityContinuityCapability {
 		return nil, errors.New("B04_MATCHED_PROFILE")
 	}
-	// Every entry is one complete request/response pair, except this one durable
-	// resume intent. Missing responses, extra duties and unrecognized ops refuse.
+	// Every entry is one complete request/response pair, except the current
+	// durable resume intent and A3's exactly pinned failed decision11. Its
+	// original missing response stays absent; extra/unrecognized duties refuse.
 	names, err := os.ReadDir(decisions)
 	minimumDecisions := 5
 	if p3 {
 		minimumDecisions = 3
 	}
-	if err != nil || len(names) < minimumDecisions || (len(names)%2 != 1 && !a3Reconcile) || (a3Reconcile && len(names) != 24) || len(names) > 1025 {
+	if err != nil || len(names) < minimumDecisions || (len(names)%2 != 1 && !a3Reconcile && !a6H17 && !a6H18 && !a6H19 && !a6WideH20 && !a6WideH65 && !a6WidePublishedH65 && !a6WideH72 && !a6EnrollmentH20 && !a6EnrollmentH21) || (a3Reconcile && ((!a3H18 && len(names) != 24) || (a3H18 && len(names) != 42))) || len(names) > 1025 {
 		return nil, errors.New("B04_DECISION_COUNT")
 	}
 	if a1Exact {
@@ -280,6 +320,96 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 		}
 	}
 	sequence := len(names) / 2
+	if a6H17 {
+		fixedNames := make([]string, 0, len(names))
+		for _, name := range names {
+			fixedNames = append(fixedNames, name.Name())
+		}
+		sequence, err = b10A6H17DecisionSequence(fixedNames)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if a6H18 {
+		fixedNames := make([]string, 0, len(names))
+		for _, name := range names {
+			fixedNames = append(fixedNames, name.Name())
+		}
+		sequence, err = b10A6H18DecisionSequence(fixedNames)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if a6H19 {
+		fixedNames := make([]string, 0, len(names))
+		for _, name := range names {
+			fixedNames = append(fixedNames, name.Name())
+		}
+		sequence, err = b10A6H19DecisionSequence(fixedNames)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if a6WideH20 {
+		fixedNames := make([]string, 0, len(names))
+		for _, name := range names {
+			fixedNames = append(fixedNames, name.Name())
+		}
+		sequence, err = b10A6WideH20DecisionSequence(fixedNames)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if a6WideH65 {
+		fixed := make([]string, 0, len(names))
+		for _, name := range names {
+			fixed = append(fixed, name.Name())
+		}
+		sequence, err = b10A6WideH65DecisionSequence(fixed)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if a6WidePublishedH65 {
+		fixed := make([]string, 0, len(names))
+		for _, name := range names {
+			fixed = append(fixed, name.Name())
+		}
+		sequence, err = b10A6WidePublishedH65DecisionSequence(fixed)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if a6WideH72 {
+		fixed := make([]string, 0, len(names))
+		for _, name := range names {
+			fixed = append(fixed, name.Name())
+		}
+		sequence, err = b10A6WideH72DecisionSequence(fixed)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if a6EnrollmentH20 {
+		fixed := make([]string, 0, len(names))
+		for _, name := range names {
+			fixed = append(fixed, name.Name())
+		}
+		sequence, err = b10A6EnrollmentH20DecisionSequence(fixed)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if a6EnrollmentH21 {
+		fixed := make([]string, 0, len(names))
+		for _, name := range names {
+			fixed = append(fixed, name.Name())
+		}
+		sequence, err = b10A6EnrollmentH21DecisionSequence(fixed)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if a1Tail && sequence != 24 {
 		return nil, errors.New("A1_H22_EXACT_DECISION_COUNT")
 	}
@@ -292,10 +422,13 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 	if a2H26 && (sequence != 30 || os.Getenv("CEC_B10_A2_INVOCATION_PATH") != filepath.Join(b10A2Root, "invocations/05.json")) {
 		return nil, errors.New("B10_A2_H26_EXACT_DECISION_COUNT")
 	}
-	if ((a1 || a3) && !a3Reconcile && sequence != 11) || (a3Reconcile && sequence != 12) {
+	if ((a1 || a3) && !a3Reconcile && sequence != 11) || (a3Reconcile && ((!a3H18 && sequence != 12) || (a3H18 && sequence != 21))) {
 		return nil, errors.New("A1_H10_EXACT_DECISION_COUNT")
 	}
 	expected := map[string]bool{fmt.Sprintf("%04d-request.json", sequence): true}
+	if a6EnrollmentH21 {
+		delete(expected, fmt.Sprintf("%04d-request.json", sequence))
+	}
 	for i := 0; i < sequence; i++ {
 		for _, kind := range []string{"request", "response"} {
 			expected[fmt.Sprintf("%04d-%s.json", i, kind)] = true
@@ -304,14 +437,56 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 	if a3Reconcile {
 		delete(expected, "0011-response.json")
 	}
+	if a6H17 && len(names) == 38 {
+		expected["0018-response.json"] = true
+	}
+	if a6H18 && len(names) == 44 {
+		expected["0021-response.json"] = true
+	}
+	if a6WideH72 && len(names) == 156 {
+		expected["0077-response.json"] = true
+	}
+	if a6WidePublishedH65 && len(names) == 140 {
+		expected["0069-response.json"] = true
+	}
+	if a6WideH65 && len(names) == 138 {
+		expected["0068-response.json"] = true
+	}
+	if a6WideH20 && len(names) == 44 {
+		expected["0021-response.json"] = true
+	}
+	if a6H19 && len(names) == 48 {
+		expected["0023-response.json"] = true
+	}
+
 	for _, name := range names {
 		if !expected[name.Name()] || b05F1Private(filepath.Join(decisions, name.Name()), false) != nil {
 			return nil, errors.New("B04_DECISION_FILE")
 		}
 	}
-	intent, err := b05F1Read(filepath.Join(decisions, fmt.Sprintf("%04d-request.json", sequence)))
+	intentPath := filepath.Join(decisions, fmt.Sprintf("%04d-request.json", sequence))
+	var intent []byte
+	if a6EnrollmentH21 {
+		// This complete prefix has no current ordinal intent. The private
+		// reader deliberately masks path errors, so test absence directly.
+		_, err = os.Lstat(intentPath)
+	} else {
+		intent, err = b05F1Read(intentPath)
+	}
 	var selected b04ResumeRequest
-	if err != nil || llwrDecode(intent, &selected) != nil || selected != request {
+	if a6EnrollmentH21 {
+		if !os.IsNotExist(err) {
+			return nil, errors.New("A6_ENROLLMENT_H21_UNEXPECTED_NEXT_INTENT")
+		}
+	} else if a6EnrollmentH20 {
+		if err != nil {
+			return nil, err
+		}
+		var pending s07BlockRequest
+		if llwrDecode(intent, &pending) != nil || pending.Op != "block" || pending.Height != 21 {
+			return nil, errors.New("A6_ENROLLMENT_H20_PENDING_INTENT")
+		}
+	} else if err != nil || llwrDecode(intent, &selected) != nil || selected != request {
 		return nil, errors.New("B04_RESUME_INTENT")
 	}
 	resumed := s03Fixture{root: f.root, genesis: genesis, genesisSHA: request.GenesisSHA, roster: roster, keys: make(map[string]ed25519.PrivKey, 5), previousRoster: roster, previousCommit: &types.Commit{}, previousResults: types.NewResults(nil).Hash()}
@@ -389,11 +564,73 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 			return nil, errors.New("B04_PRIOR_REQUEST")
 		}
 		switch operation.Op {
+		case "resume_b10_a6_wide_h20":
+			if !(a6WideH65 || a6WidePublishedH65 || a6WideH72) || seq != 21 {
+				return nil, errors.New("A6_WIDE_H65_PRIOR_AUDIT_POSITION")
+			}
+			var priorErr error
+			if a6WideH72 {
+				priorErr = b10A6WideH72PriorAudit(original, response, &resumed)
+			} else if a6WidePublishedH65 {
+				priorErr = b10A6WidePublishedH65PriorH20Audit(original, response, &resumed)
+			} else {
+				priorErr = b10A6WideH65PriorAudit(original, response, &resumed)
+			}
+			if priorErr != nil {
+				return nil, priorErr
+			}
+		case "resume_b10_a6_wide_h65_signed66":
+			if !(a6WidePublishedH65 || a6WideH72) || seq != 68 {
+				return nil, errors.New("A6_WIDE_PUBLISHED_H65_PRIOR_AUDIT_POSITION")
+			}
+			var priorErr error
+			if a6WideH72 {
+				priorErr = b10A6WideH72PriorAudit(original, response, &resumed)
+			} else {
+				priorErr = b10A6WidePublishedH65PriorAudit(original, response, &resumed)
+			}
+			if priorErr != nil {
+				return nil, priorErr
+			}
+		case "resume_b10_a6_wide_h65_published_adopt":
+			if !a6WideH72 || seq != 69 {
+				return nil, errors.New("A6_WIDE_H72_PRIOR_AUDIT_POSITION")
+			}
+			if err := b10A6WideH72PriorAudit(original, response, &resumed); err != nil {
+				return nil, err
+			}
+		case "resume_b10_a6_v6_h17":
+			if seq != 18 || !(a6H18 || a6H19) {
+				return nil, errors.New("A6_TYPED_H17_AUDIT_POSITION")
+			}
+			var err error
+			if a6H19 {
+				err = b10A6H19PriorH17Audit(original, response, &resumed)
+			} else {
+				err = b10A6H18PriorAudit(original, response, &resumed)
+			}
+			if err != nil {
+				return nil, err
+			}
+		case "resume_b10_a6_v6_h18_signed19":
+			if !a6H19 || seq != 21 {
+				return nil, errors.New("A6_H19_TYPED_H18_AUDIT_POSITION")
+			}
+			if err := b10A6H19PriorH18Audit(original, response, &resumed); err != nil {
+				return nil, err
+			}
+		case "resume_b10_a3_h10_reconcile":
+			if !a3H18 || seq != 12 || resumed.height != 10 {
+				return nil, errors.New("B10_A3_PRIOR_RESTORE_POSITION")
+			}
+			if err := b10A3CheckH10Restored(original, response, &resumed); err != nil {
+				return nil, err
+			}
 		case "block":
 			if a2 && !b10A2BlockPosition(seq, resumed.height, a2H26) {
 				return nil, errors.New("B10_A2_H22_BLOCK_POSITION")
 			}
-			if a1 || a3 {
+			if a1 || a3 && (!a3H18 || seq <= 10) {
 				var block struct {
 					Entries []string `json:"entries_hex"`
 				}
@@ -471,7 +708,7 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 			return nil, err
 		}
 	} else {
-		if a1 || a1Tail || a1Exact || a2 || a3 {
+		if a1 || a1Tail || a1Exact || a2 || a3 || a6H17 || a6H18 || a6H19 || a6WideH20 || a6WideH65 || a6WidePublishedH65 || a6WideH72 || a6EnrollmentH20 || a6EnrollmentH21 {
 			if err := b10A1HistoryInventory(f.root, request.Height); err != nil {
 				return nil, err
 			}
@@ -706,9 +943,18 @@ func b10OriginalInitSelectedMode(f *s03Fixture, component string, raw []byte, se
 	a1 := selection != nil && selection.operation == b10A1H10Prefix.operation
 	a1Tail := selection != nil && selection.operation == b10A1H22Prefix.operation
 	a1Exact := selection != nil && selection.operation == b10A1ExactPrefix.operation
+	a6H17 := selection != nil && selection.operation == b10A6H17Prefix.operation
+	a6H18 := selection != nil && selection.operation == b10A6H18Prefix.operation
+	a6H19 := selection != nil && selection.operation == b10A6H19Prefix.operation
+	a6WideH20 := selection != nil && selection.operation == b10A6WideH20Prefix.operation
+	a6WideH65 := selection != nil && selection.operation == b10A6WideH65Prefix.operation
+	a6WidePublishedH65 := selection != nil && selection.operation == b10A6WidePublishedH65Prefix.operation
+	a6WideH72 := selection != nil && selection.operation == b10A6WideH72Prefix.operation
+	a6EnrollmentH20 := selection != nil && selection.operation == b10A6EnrollmentH20Prefix.operation
+	a6EnrollmentH21 := selection != nil && selection.operation == b10A6EnrollmentH21Prefix.operation
 	a2 := selection != nil && (selection.operation == b10A2H22Prefix.operation || selection.operation == b10A2H26Prefix.operation)
-	a3 := selection != nil && (selection.operation == b10A3H10Prefix.operation || selection.operation == b10A3H10ReconcilePrefix.operation)
-	conditional := selection != nil && (selection.operation == b10P4Prefix.operation || (selection.operation == b10P6Prefix.operation || selection.operation == b10P7Prefix.operation)) || a1 || a1Tail || a1Exact || a2 || a3
+	a3 := selection != nil && (selection.operation == b10A3H10Prefix.operation || selection.operation == b10A3H10ReconcilePrefix.operation || selection.operation == b10A3H18Prefix.operation)
+	conditional := selection != nil && (selection.operation == b10P4Prefix.operation || (selection.operation == b10P6Prefix.operation || selection.operation == b10P7Prefix.operation)) || a1 || a1Tail || a1Exact || a2 || a3 || a6H17 || a6H18 || a6H19 || a6WideH20 || a6WideH65 || a6WidePublishedH65 || a6WideH72 || a6EnrollmentH20 || a6EnrollmentH21
 	nativeSwap := selection != nil && selection.operation == b10P5Prefix.operation
 	var fields map[string]json.RawMessage
 	if llwrDecode(raw, &fields) != nil {
@@ -746,13 +992,17 @@ func b10OriginalInitSelectedMode(f *s03Fixture, component string, raw []byte, se
 	if conditional {
 		expected = map[string]bool{"finalizer.seed": true, "issuer.seed": true, "target-owner.seed": true, "bond.secret": true, "target-output.opening": true, "unused-successor.seed": true, "owner.seed": true, "network.id": true}
 	}
+	if a6EnrollmentH20 || a6EnrollmentH21 {
+		expected["enrollment-operator.seed"] = true
+		expected["enrollment-deposit.claim"] = true
+	}
 	if nativeSwap {
 		expected = map[string]bool{"finalizer.seed": true, "issuer.seed": true, "target-owner.seed": true, "bond.secret": true, "unused-successor.seed": true, "owner.seed": true, "network.id": true, "swap-claim.preimage": true, "swap-refund.preimage": true}
 	}
-	if a3 {
+	if a3 || a6H17 || a6H18 || a6H19 {
 		expected["bond-owner.seed"] = true
 	}
-	if a1Exact || a2 || a3 {
+	if a1Exact || a2 || a3 || a6H17 || a6H18 || a6H19 || a6WideH20 || a6WideH65 || a6WidePublishedH65 || a6WideH72 || a6EnrollmentH20 || a6EnrollmentH21 {
 		delete(expected, "target-output.opening")
 	}
 	if a1Tail {
@@ -793,6 +1043,12 @@ func b10OriginalInitSelectedMode(f *s03Fixture, component string, raw []byte, se
 			// Exact current NAM opening codec; this is retained owner custody,
 			// never an additional native signer or reconstructed output.
 			wantSize = 104
+		}
+		if (a6EnrollmentH20 || a6EnrollmentH21) && name.Name() == "enrollment-deposit.claim" && err == nil {
+			wantSize = info.Size()
+			if wantSize < 1 || wantSize > 65536 {
+				return errors.New("A6_ENROLLMENT_H20_CLAIM_SIZE")
+			}
 		}
 		if !expected[name.Name()] || err != nil || b05F1Private(path, false) != nil || info.Size() != wantSize {
 			return errors.New("B10_P3_CUSTODY_RECORD")
@@ -846,7 +1102,7 @@ func b10P3GenesisDuties(component string, f *s03Fixture) error {
 			expected[purpose+"."+phase] = true
 		}
 	}
-	if component == b10A3Root {
+	if component == b10A3Root || component == b10A6V6Root {
 		expected["owner-proof-1.request"] = true
 		expected["owner-proof-1.response"] = true
 	}
@@ -1005,7 +1261,7 @@ func b04OriginalBlock(f *s03Fixture, raw, responseRaw []byte) error {
 }
 func b04OriginalBlockSelected(f *s03Fixture, raw, responseRaw []byte, requireKeys bool) error {
 	var request s07BlockRequest
-	if llwrDecode(raw, &request) != nil || request.Op != "block" || request.Height != f.height+1 || request.Height > 64 || request.Seconds == nil || request.Nanos < 0 || request.Nanos >= 1000000000 || request.Evidence != "none" || request.RetainedEvidence != "" || request.Reference != 0 || request.Conflicting != 0 || request.DuplicateConsensus != "" || request.Current != nil || request.Next != nil || len(request.Entries) > 16 {
+	if llwrDecode(raw, &request) != nil || request.Op != "block" || request.Height != f.height+1 || request.Height > b10A6WideHeightBound(f) || request.Seconds == nil || request.Nanos < 0 || request.Nanos >= 1000000000 || request.Evidence != "none" || request.RetainedEvidence != "" || request.Reference != 0 || request.Conflicting != 0 || request.DuplicateConsensus != "" || request.Current != nil || request.Next != nil || len(request.Entries) > 16 {
 		return errors.New("B04_ORIGINAL_BLOCK")
 	}
 	for _, kind := range []string{"block", "commit"} {

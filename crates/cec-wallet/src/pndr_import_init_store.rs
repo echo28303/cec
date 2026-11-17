@@ -53,6 +53,8 @@ impl WalletStore {
             engine,
             metadata,
             committed_metadata: None,
+            #[cfg(feature = "pndr-send-candidate")]
+            dpos_owner_checked_generation: None,
             committed_generation: 0,
             #[cfg(test)]
             final_operation_failure: None,
@@ -60,6 +62,8 @@ impl WalletStore {
             intent_reservation_failure: None,
         };
         store.commit(store.batch())?;
+        #[cfg(feature = "pndr-send-candidate")]
+        store.initialize_dpos_owner_frontier(genesis)?;
         Ok(store)
     }
 }

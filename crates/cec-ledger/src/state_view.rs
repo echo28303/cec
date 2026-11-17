@@ -128,6 +128,9 @@ impl StateView for MemoryView<'_> {
     }
     fn summary(&self) -> StateSummary {
         let l = self.ledger;
+        if let Some(summary) = l.native_summary() {
+            return summary;
+        }
         StateSummary {
             height: l.height(),
             tree_size: l.tree_size(),
@@ -150,19 +153,19 @@ impl StateView for MemoryView<'_> {
         }
     }
     fn fee_holding(&mut self, block: &Id) -> Result<Option<crate::FeeHolding>> {
-        Ok(self.ledger.fee_holdings().get(block).copied())
+        self.ledger.fee_holding_checked(block)
     }
     fn commitment_exists(&mut self, cm: &Id) -> Result<bool> {
-        Ok(self.ledger.state.commitment_membership.contains(cm))
+        self.ledger.commitment_exists_checked(cm)
     }
     fn spend(&mut self, nf: &Id) -> Result<Option<Id>> {
-        Ok(self.ledger.spends().get(nf).copied())
+        self.ledger.spend_checked(nf)
     }
     fn applied(&mut self, id: &Id) -> Result<Option<(u64, u32)>> {
-        Ok(self.ledger.applied().get(id).copied())
+        self.ledger.applied_checked(id)
     }
     fn accepted_root(&mut self, root: &Id) -> Result<bool> {
-        Ok(self.ledger.accepted_roots().contains(root))
+        self.ledger.accepted_root_checked(root)
     }
 }
 /// This boolean interface is reached only after the fallible lookup of the
@@ -239,6 +242,12 @@ pub struct Evaluator<'a, V: StateView> {
     checked_evidence: Option<crate::evidence_verifier::CheckedEvidenceBatch>,
     // Set only inside the non-returning B03 advisory evaluator below.
     continuity_proposal: bool,
+    history_scheduler: Box<
+        dyn for<'s> FnMut(
+                crate::staking::HistoricalPreparation<'s>,
+            ) -> Result<crate::staking::CheckedHistoricalRead>
+            + 'a,
+    >,
 }
 impl<'a, V: StateView> Evaluator<'a, V> {
     pub fn new(view: &'a mut V, descriptor: &'a NetworkDescriptor, context: Context) -> Self {
@@ -250,7 +259,49 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             native: None,
             checked_evidence: None,
             continuity_proposal: false,
+            history_scheduler: Box::new(|mut preparation| {
+                while !preparation
+                    .step(crate::staking::HISTORY_WORK_ROWS)
+                    .map_err(LedgerError::Staking)?
+                {
+                    std::thread::yield_now();
+                }
+                preparation.finish().map_err(LedgerError::Staking)
+            }),
         }
+    }
+    /// Schedule exact historical reads before the ordered financial predicate.
+    /// A worker may execute bounded steps under its own watchdog. The default
+    /// synchronous driver yields between steps; total historical work is still
+    /// linear and this API does not assert a constant total block-time bound.
+    pub fn with_history_scheduler<F>(mut self, scheduler: F) -> Self
+    where
+        F: for<'s> FnMut(
+                crate::staking::HistoricalPreparation<'s>,
+            ) -> Result<crate::staking::CheckedHistoricalRead>
+            + 'a,
+    {
+        self.history_scheduler = Box::new(scheduler);
+        self
+    }
+    fn prepare_claim_history(
+        &mut self,
+        staking: &mut crate::staking::State,
+        statement: &cec_nam::dpos::Statement,
+    ) -> Result<()> {
+        let receipt = match staking
+            .prepare_statement_history(statement)
+            .map_err(LedgerError::Staking)?
+        {
+            Some(preparation) => Some((self.history_scheduler)(preparation)?),
+            None => None,
+        };
+        if let Some(receipt) = receipt {
+            staking
+                .accept_history_receipt(receipt)
+                .map_err(LedgerError::Staking)?;
+        }
+        Ok(())
     }
     /// Run the common complete ordered fold, discarding all hypothetical
     /// effects. Neither a checkpoint nor an evaluation token can escape.
@@ -1050,7 +1101,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 }
                 let staking = effects
                     .staking
-                    .as_ref()
+                    .as_mut()
                     .ok_or(LedgerError::UnsupportedKind)?;
                 if let cec_nam::operation::Kind::Vesting { statement } = &candidate.body.kind {
                     let statement =
@@ -1073,9 +1124,11 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 // above, and earlier marker rows cannot provide protected backing.
                 check_swap_eligibility(self.view, self.descriptor, payment)?;
                 if let Some(claim) = payment.nam().and_then(|p| p.dpos_claim()) {
-                    staking
-                        .check(claim.statement())
-                        .map_err(LedgerError::Staking)?;
+                    self.prepare_claim_history(staking, claim.statement())?;
+                    staking.require_history_receipts(true);
+                    let result = staking.check(claim.statement());
+                    staking.require_history_receipts(false);
+                    result.map_err(LedgerError::Staking)?;
                 }
                 admission_count = admission_count
                     .checked_add(1)
@@ -1233,17 +1286,19 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                                 .begin_commission_proposal(height)
                                 .map_err(LedgerError::Staking)?;
                         }
-                        staking
-                            .apply_checked_at_operation(
-                                claim,
-                                operation_position
-                                    .checked_add(
-                                        u32::try_from(component_index)
-                                            .map_err(|_| LedgerError::Arithmetic)?,
-                                    )
-                                    .ok_or(LedgerError::Arithmetic)?,
-                            )
-                            .map_err(LedgerError::Staking)?;
+                        self.prepare_claim_history(staking, claim.statement())?;
+                        staking.require_history_receipts(true);
+                        let applied = staking.apply_checked_at_operation(
+                            claim,
+                            operation_position
+                                .checked_add(
+                                    u32::try_from(component_index)
+                                        .map_err(|_| LedgerError::Arithmetic)?,
+                                )
+                                .ok_or(LedgerError::Arithmetic)?,
+                        );
+                        staking.require_history_receipts(false);
+                        applied.map_err(LedgerError::Staking)?;
                     }
                 }
 
@@ -1374,9 +1429,11 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                     .ok_or(LedgerError::UnsupportedKind)?
                     .checkpoint();
                 for claim in &deferred_commission {
-                    staking
-                        .apply_commission_after_reward(claim, anchor)
-                        .map_err(LedgerError::Staking)?;
+                    self.prepare_claim_history(staking, claim.statement())?;
+                    staking.require_history_receipts(true);
+                    let applied = staking.apply_commission_after_reward(claim, anchor);
+                    staking.require_history_receipts(false);
+                    applied.map_err(LedgerError::Staking)?;
                 }
             }
             // Debit THIS block's exact real holding in the same common prepared state.

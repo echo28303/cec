@@ -1,7 +1,8 @@
-//! Inactive bounded pages for complete PUBLIC committed-chain state only.
-//! Roots and decoded objects are data, never ledger/replay authority. The future
-//! observer repository must pin their exact root under its independent anchor.
-//! Do not put wallet ownership, private pending transactions or keys here.
+//! Bounded authenticated DATA pages. Public native history and writer-private
+//! derived safety indexes use distinct context-bound namespaces and owning paths.
+//! Private indexes require owner-only directories and OwnerReadOnly objects;
+//! they are never public exports. Roots/decoded objects alone grant no ledger,
+//! replay or signing authority. Do not store keys, notes or witnesses here.
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -356,6 +357,16 @@ pub struct Cursor {
     prefix: Vec<u8>,
     after: Vec<u8>,
 }
+/// Conservative additional retained allocation and publication peak for a
+/// finite sequence of point puts. This is encoder arithmetic, not a measured
+/// filesystem or DB amplification claim. Old roots/objects remain retained.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PointUpdateResources {
+    pub new_bytes: u64,
+    pub peak_bytes: u64,
+    pub new_objects: u64,
+    pub peak_names: u64,
+}
 pub struct Page {
     pub rows: Vec<(Vec<u8>, Vec<u8>)>,
     pub next: Option<Cursor>,
@@ -571,6 +582,90 @@ impl PageStore {
             }
         }
         Ok(())
+    }
+    /// Price point puts from this authenticated root without traversing history.
+    /// New record bounds are caller-owned; existing leaf/branch references use
+    /// the full codec MAX_KEY, so narrower new keys cannot underprice old rows.
+    /// edit() emits at most two leaves, two branches per old level and one new
+    /// root, plus one record. A split root has exactly two children and each
+    /// subsequent point put adds at most one root child. Another depth increase
+    /// needs FANOUT-1 further puts. Values are out-of-line records, so large
+    /// replacements cannot cause byte-triggered index splits. Publication aliases
+    /// are additional names; the checked MAX_DEPTH remains unchanged.
+    pub fn point_update_resources(
+        &self,
+        root: &Root,
+        updates: u64,
+        key_bytes: usize,
+        value_bytes: usize,
+        allocation_unit: u64,
+    ) -> Result<PointUpdateResources> {
+        self.check_root(root)?;
+        if key_bytes == 0 || key_bytes > MAX_KEY || value_bytes > MAX_VALUE || allocation_unit == 0
+        {
+            return Err(Error::Bounds);
+        }
+        let round = |bytes: usize| -> Result<u64> {
+            u64::try_from(bytes)
+                .map_err(|_| Error::Bounds)?
+                .checked_add(allocation_unit - 1)
+                .and_then(|n| n.checked_div(allocation_unit))
+                .and_then(|n| n.checked_mul(allocation_unit))
+                .ok_or(Error::Bounds)
+        };
+        let record = Object::Record {
+            key: vec![255; key_bytes],
+            value: vec![255; value_bytes],
+        };
+        let leaf = Object::Leaf(
+            (0..FANOUT)
+                .map(|_| Row {
+                    key: vec![255; MAX_KEY],
+                    record: [255; 32],
+                })
+                .collect(),
+        );
+        let branch = Object::Branch(
+            (0..FANOUT)
+                .map(|_| Reference {
+                    hash: [255; 32],
+                    min: vec![255; MAX_KEY],
+                    max: vec![255; MAX_KEY],
+                    count: u64::MAX,
+                    depth: MAX_DEPTH,
+                })
+                .collect(),
+        );
+        let encoded = |object: &Object| {
+            round(encode_object(object, self.store, self.context, &self.namespace).len())
+        };
+        let depth = root
+            .index
+            .as_ref()
+            .map_or(0, |r| r.depth)
+            .saturating_add(updates.div_ceil((FANOUT - 1) as u64))
+            .min(MAX_DEPTH);
+        let branches = depth
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(1))
+            .ok_or(Error::Bounds)?;
+        let objects = branches.checked_add(3).ok_or(Error::Bounds)?;
+        let per = encoded(&record)?
+            .checked_add(encoded(&leaf)?.checked_mul(2).ok_or(Error::Bounds)?)
+            .and_then(|n| n.checked_add(encoded(&branch).ok()?.checked_mul(branches)?))
+            .ok_or(Error::Bounds)?;
+        let new_bytes = per.checked_mul(updates).ok_or(Error::Bounds)?;
+        let new_objects = objects.checked_mul(updates).ok_or(Error::Bounds)?;
+        Ok(PointUpdateResources {
+            new_bytes,
+            new_objects,
+            peak_bytes: new_bytes
+                .checked_add(if updates == 0 { 0 } else { per })
+                .ok_or(Error::Bounds)?,
+            peak_names: new_objects
+                .checked_add(if updates == 0 { 0 } else { objects })
+                .ok_or(Error::Bounds)?,
+        })
     }
     /// Return a new root after bounded COW updates. The old root stays usable.
     /// No latest-root pointer, pruning, wallet authority or replay token exists.
@@ -1952,6 +2047,135 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+    #[test]
+    fn point_update_resource_estimate_covers_maximum_keys_splits_and_cow() {
+        use std::os::unix::fs::MetadataExt;
+        let fixture = Fixture::new();
+        let mut store = fixture.store(1, Coverage::Sparse);
+        let mut root = store.empty_root();
+        let quote = store
+            .point_update_resources(&root, 80, MAX_KEY, 32, 4096)
+            .unwrap();
+        let old = root.clone();
+        for ordinal in 0..80u64 {
+            let mut key = vec![255; MAX_KEY];
+            key[..8].copy_from_slice(&ordinal.to_be_bytes());
+            root = store
+                .apply(&root, &[Change::Put(key, vec![255; 32])], Budget::default())
+                .unwrap();
+        }
+        let metadata = fs::read_dir(&store.directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().metadata().unwrap())
+            .collect::<Vec<_>>();
+        let allocated = metadata.iter().map(|m| m.blocks() * 512).sum::<u64>();
+        assert!(allocated <= quote.new_bytes);
+        assert!(metadata.len() as u64 <= quote.new_objects);
+        assert!(root.count() == 80 && old.count() == 0);
+        let before = fs::read_dir(&store.directory).unwrap().count();
+        assert!(
+            store
+                .point_update_resources(&root, u64::MAX, MAX_KEY, 32, 4096)
+                .is_err()
+        );
+        assert!(
+            store
+                .point_update_resources(&root, 1, MAX_KEY + 1, 32, 4096)
+                .is_err()
+        );
+        assert_eq!(fs::read_dir(&store.directory).unwrap().count(), before);
+    }
+    #[test]
+    fn point_update_quote_covers_full_root_split_and_large_value_replacement() {
+        let fixture = Fixture::new();
+        let mut store = fixture.store(1, Coverage::Sparse);
+        let make_key = |n: u64| {
+            let mut k = vec![255; MAX_KEY];
+            k[..8].copy_from_slice(&n.to_be_bytes());
+            k
+        };
+        let mut leaves = Vec::new();
+        let mut ordinal = 0u64;
+        for leaf in 0..FANOUT {
+            let mut rows = Vec::new();
+            for _ in 0..if leaf + 1 == FANOUT { FANOUT } else { 1 } {
+                let key = make_key(ordinal);
+                ordinal += 1;
+                let record = store
+                    .write(Object::Record {
+                        key: key.clone(),
+                        value: vec![7; 32],
+                    })
+                    .unwrap();
+                rows.push(Row { key, record });
+            }
+            leaves.push(store.write_leaf(rows).unwrap());
+        }
+        let mut root = Root {
+            index: Some(store.write_branch(leaves).unwrap()),
+            ..store.empty_root()
+        };
+        assert_eq!(root.index.as_ref().unwrap().depth, 1);
+        let replacement = Change::Put(make_key(ordinal - 1), vec![8; MAX_VALUE]);
+        let quote = store
+            .point_update_resources(&root, 1, MAX_KEY, MAX_VALUE, 4096)
+            .unwrap();
+        let before = store.work();
+        root = store
+            .apply(
+                &root,
+                &[replacement],
+                Budget {
+                    changes: 1,
+                    new_bytes: quote.new_bytes,
+                    object_reads: 8192,
+                    object_writes: quote.new_objects,
+                },
+            )
+            .unwrap();
+        let after = store.work();
+        assert_eq!(root.index.as_ref().unwrap().depth, 1);
+        assert!(after.serialized_bytes - before.serialized_bytes <= quote.new_bytes);
+        assert!(after.object_writes - before.object_writes <= quote.new_objects);
+        for count in [1usize, 6, 31, 32] {
+            let changes = (0..count)
+                .map(|_| {
+                    let key = make_key(ordinal);
+                    ordinal += 1;
+                    Change::Put(key, vec![9; 32])
+                })
+                .collect::<Vec<_>>();
+            let quote = store
+                .point_update_resources(&root, count as u64, MAX_KEY, 32, 4096)
+                .unwrap();
+            let before = store.work();
+            let old_depth = root.index.as_ref().unwrap().depth;
+            root = store
+                .apply(
+                    &root,
+                    &changes,
+                    Budget {
+                        changes: count,
+                        new_bytes: quote.new_bytes,
+                        object_reads: 8192,
+                        object_writes: quote.new_objects,
+                    },
+                )
+                .unwrap();
+            let after = store.work();
+            assert!(
+                root.index.as_ref().unwrap().depth
+                    <= old_depth + (count as u64).div_ceil((FANOUT - 1) as u64)
+            );
+            assert!(after.serialized_bytes - before.serialized_bytes <= quote.new_bytes);
+            assert!(after.object_writes - before.object_writes <= quote.new_objects);
+        }
+        assert_eq!(root.index.as_ref().unwrap().depth, 2);
+        assert_eq!(
+            store.get(&root, &make_key(62)).unwrap().unwrap().len(),
+            MAX_VALUE
+        );
     }
     #[test]
     fn explicit_owner_readonly_preserves_canonical_bytes_and_readers() {

@@ -46,7 +46,7 @@ impl<'a> BlockRequest<'a> {
             retained_evidence_hash: None,
         }
     }
-    fn encode(self) -> Value {
+    pub fn encode(self) -> Value {
         let mut request = json!({
             "op": "block", "height": self.height,
             "header_app_hash_hex": hex::encode(self.app_hash),
@@ -214,11 +214,657 @@ pub struct Driver {
     retained: Option<(std::path::PathBuf, u64)>,
     reconciled_a1_zero_sign_request: bool,
     reconciled_a1_restore_request: Option<(u64, Vec<u8>)>,
+    reconciled_a6_restore_response: Option<Vec<u8>>,
+    reconciled_a6_enrollment_block_request: Option<Vec<u8>>,
     a1_continuation_deadlines: Option<(u64, u64)>,
     reconciled_b06_zero_sign_request: bool,
     reconciled_b06_h11_zero_sign_request: bool,
 }
 impl Driver {
+    /// Closed target06/H17 restoration. Its fixed zero-sign ordinal18 may be
+    /// replayed only with the identical request and exact retained response.
+    pub fn with_a6_h17_continuation(
+        binary: &Path,
+        root: &Path,
+        timeout: Duration,
+        genesis: [u8; 32],
+        tip: [u8; 32],
+        permit: [u8; 32],
+        source: [u8; 20],
+        work: u64,
+        expires: u64,
+    ) -> Self {
+        Self::with_a6_closed_continuation(
+            binary, root, timeout, genesis, tip, permit, source, work, expires, 17,
+        )
+        .0
+    }
+    /// Closed Wide01 committed/signed20 restoration, with a fixed zero-sign
+    /// audit at ordinal21 and the first later native decision at ordinal22.
+    pub fn with_a6_wide_h20_continuation(
+        binary: &Path,
+        root: &Path,
+        timeout: Duration,
+        genesis: [u8; 32],
+        tip: [u8; 32],
+        permit: [u8; 32],
+        source: [u8; 20],
+        work: u64,
+        expires: u64,
+    ) -> Self {
+        Self::with_a6_closed_continuation(
+            binary, root, timeout, genesis, tip, permit, source, work, expires, 20,
+        )
+        .0
+    }
+    /// H18 private Guards and the already signed selector19 are different cuts.
+    /// Restore every original decision through19, then return its exact cached
+    /// public request/response. This method never signs or initializes.
+    pub fn with_a6_h18_signed19_continuation(
+        binary: &Path,
+        root: &Path,
+        timeout: Duration,
+        genesis: [u8; 32],
+        signed_tip: [u8; 32],
+        permit: [u8; 32],
+        source: [u8; 20],
+        work: u64,
+        expires: u64,
+    ) -> (Self, Value, Value) {
+        Self::with_a6_signed_cut(
+            binary, root, timeout, genesis, signed_tip, permit, source, work, expires, 18,
+        )
+    }
+    pub fn with_a6_h19_signed20_continuation(
+        binary: &Path,
+        root: &Path,
+        timeout: Duration,
+        genesis: [u8; 32],
+        signed_tip: [u8; 32],
+        permit: [u8; 32],
+        source: [u8; 20],
+        work: u64,
+        expires: u64,
+    ) -> (Self, Value, Value) {
+        Self::with_a6_signed_cut(
+            binary, root, timeout, genesis, signed_tip, permit, source, work, expires, 19,
+        )
+    }
+    pub fn with_a6_wide_h65_signed66_continuation(
+        binary: &Path,
+        root: &Path,
+        timeout: Duration,
+        genesis: [u8; 32],
+        signed_tip: [u8; 32],
+        permit: [u8; 32],
+        source: [u8; 20],
+        work: u64,
+        expires: u64,
+    ) -> (Self, Value, Value) {
+        Self::with_a6_signed_cut(
+            binary, root, timeout, genesis, signed_tip, permit, source, work, expires, 65,
+        )
+    }
+    pub fn with_a6_wide_h65_published_continuation(
+        binary: &Path,
+        root: &Path,
+        timeout: Duration,
+        genesis: [u8; 32],
+        signed_tip: [u8; 32],
+        permit: [u8; 32],
+        source: [u8; 20],
+        work: u64,
+        expires: u64,
+    ) -> (Self, Value, Value) {
+        Self::with_a6_signed_cut(
+            binary, root, timeout, genesis, signed_tip, permit, source, work, expires, 66,
+        )
+    }
+    pub fn with_a6_wide_h72_signed73_continuation(
+        binary: &Path,
+        root: &Path,
+        timeout: Duration,
+        genesis: [u8; 32],
+        signed_tip: [u8; 32],
+        permit: [u8; 32],
+        source: [u8; 20],
+        work: u64,
+        expires: u64,
+    ) -> (Self, Value, Value) {
+        Self::with_a6_signed_cut(
+            binary, root, timeout, genesis, signed_tip, permit, source, work, expires, 72,
+        )
+    }
+    /// Out-of-ordinal no-sign control for the one pre-sign rejected H21.
+    /// Original decision21 remains occupied by its unchanged block request.
+    pub fn with_a6_enrollment_h20_pending21_continuation(
+        binary: &Path,
+        root: &Path,
+        timeout: Duration,
+        genesis: [u8; 32],
+        tip: [u8; 32],
+        permit: [u8; 32],
+        source: [u8; 20],
+        work: u64,
+        expires: u64,
+    ) -> (Self, Value) {
+        use sha2::{Digest, Sha256};
+        use std::{
+            io::Read,
+            os::unix::fs::{MetadataExt, OpenOptionsExt},
+        };
+        let parent = Path::new(cec_core::pndr_dpos_b10_a6_binding::ENROLLMENT_RUN_ROOT);
+        assert_eq!(root, parent.join("public"));
+        assert_eq!(root.canonicalize().unwrap(), root);
+        let decisions = parent.join("driver-decisions");
+        let mut names = fs::read_dir(&decisions)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect::<Vec<_>>();
+        names.sort();
+        let mut expected = (0..21)
+            .flat_map(|n| {
+                [
+                    std::ffi::OsString::from(format!("{n:04}-request.json")),
+                    std::ffi::OsString::from(format!("{n:04}-response.json")),
+                ]
+            })
+            .collect::<Vec<_>>();
+        expected.push(std::ffi::OsString::from("0021-request.json"));
+        expected.sort();
+        assert_eq!(names, expected);
+        for name in ["block-21.json", "commit-21.json", "validators-22.json"] {
+            assert!(!root.join("blocks").join(name).exists());
+        }
+        assert!(
+            !parent
+                .join("controls/enrollment-h20-pending21-signing-attempt.json")
+                .exists()
+        );
+        let path = decisions.join("0021-request.json");
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&path)
+            .unwrap();
+        let before = file.metadata().unwrap();
+        assert!(
+            before.is_file()
+                && before.mode() & 0o777 == 0o600
+                && before.uid() == unsafe { libc::geteuid() }
+                && before.nlink() == 1
+                && before.len() > 0
+                && before.len() <= 2 * 1024 * 1024
+        );
+        let mut pending = Vec::new();
+        (&mut file)
+            .take(2 * 1024 * 1024 + 1)
+            .read_to_end(&mut pending)
+            .unwrap();
+        assert_eq!(pending.len() as u64, before.len());
+        for current in [
+            file.metadata().unwrap(),
+            fs::symlink_metadata(&path).unwrap(),
+        ] {
+            assert!(current.is_file() && !current.file_type().is_symlink());
+            assert_eq!(
+                (
+                    current.dev(),
+                    current.ino(),
+                    current.len(),
+                    current.mode(),
+                    current.uid(),
+                    current.nlink(),
+                    current.mtime(),
+                    current.mtime_nsec(),
+                    current.ctime(),
+                    current.ctime_nsec()
+                ),
+                (
+                    before.dev(),
+                    before.ino(),
+                    before.len(),
+                    before.mode(),
+                    before.uid(),
+                    before.nlink(),
+                    before.mtime(),
+                    before.mtime_nsec(),
+                    before.ctime(),
+                    before.ctime_nsec()
+                )
+            );
+        }
+        let request: Value = serde_json::from_slice(&pending).unwrap();
+        assert_eq!(request["op"], "block");
+        assert_eq!(request["height"], 21);
+        let mut driver = Self::spawn(binary, root, &format!("{}s", timeout.as_secs()));
+        driver.a1_continuation_deadlines = Some((work, expires));
+        let control = json!({"op":"resume_b10_a6_enrollment_h20_pending21","purpose":"same-enrollment01-h20-exact-pending21","height":20,"genesis_sha256":hex::encode(genesis),"tip_block_hash_hex":hex::encode(tip),"permit_sha256":hex::encode(permit),"source_commit":hex::encode(source)});
+        let response = driver.call(control.clone());
+        assert_eq!(response["op"], control["op"]);
+        assert_eq!(response["height"], 20);
+        assert_eq!(response["new_signatures"], 0);
+        assert_eq!(response["genesis_sha256"], hex::encode(genesis));
+        assert_eq!(response["block_hash_hex"], hex::encode(tip));
+        assert_eq!(
+            response["pending_request_sha256"],
+            hex::encode(Sha256::digest(&pending))
+        );
+        let audit = json!({"request":control,"response":response});
+        let bytes = cec_core::cj::encode(&audit).unwrap();
+        let audit_path = parent.join("enrollment-h20-pending21-producer-audit.json");
+        if audit_path.exists() {
+            assert_eq!(fs::read(&audit_path).unwrap(), bytes);
+        } else {
+            let mut out = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&audit_path)
+                .unwrap();
+            out.write_all(&bytes).unwrap();
+            out.sync_all().unwrap();
+            fs::File::open(parent).unwrap().sync_all().unwrap();
+        }
+        driver.retained = Some((decisions, 21));
+        driver.reconciled_a6_enrollment_block_request = Some(pending);
+        (driver, request)
+    }
+    pub fn with_a6_enrollment_h21_signed22_continuation(
+        binary: &Path,
+        root: &Path,
+        timeout: Duration,
+        genesis: [u8; 32],
+        tip: [u8; 32],
+        permit: [u8; 32],
+        source: [u8; 20],
+        work: u64,
+        expires: u64,
+    ) -> (Self, Value, Value) {
+        use sha2::{Digest, Sha256};
+        use std::{
+            io::Read,
+            os::unix::fs::{MetadataExt, OpenOptionsExt},
+        };
+        let parent = Path::new(cec_core::pndr_dpos_b10_a6_binding::ENROLLMENT_RUN_ROOT);
+        assert_eq!(root, parent.join("public"));
+        assert_eq!(root.canonicalize().unwrap(), root);
+        let decisions = parent.join("driver-decisions");
+        let mut names = fs::read_dir(&decisions)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect::<Vec<_>>();
+        names.sort();
+        let mut expected = (0..23)
+            .flat_map(|n| {
+                [
+                    std::ffi::OsString::from(format!("{n:04}-request.json")),
+                    std::ffi::OsString::from(format!("{n:04}-response.json")),
+                ]
+            })
+            .collect::<Vec<_>>();
+        expected.sort();
+        assert_eq!(names, expected);
+        for name in ["block-23.json", "commit-23.json", "validators-24.json"] {
+            assert!(!root.join("blocks").join(name).exists());
+        }
+        assert!(
+            parent
+                .join("controls/enrollment-h20-pending21-signing-attempt.json")
+                .is_file()
+        );
+        let path = decisions.join("0022-request.json");
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&path)
+            .unwrap();
+        let before = file.metadata().unwrap();
+        assert!(
+            before.is_file()
+                && before.mode() & 0o777 == 0o600
+                && before.uid() == unsafe { libc::geteuid() }
+                && before.nlink() == 1
+                && before.len() > 0
+                && before.len() <= 2 * 1024 * 1024
+        );
+        let mut pending = Vec::new();
+        (&mut file)
+            .take(2 * 1024 * 1024 + 1)
+            .read_to_end(&mut pending)
+            .unwrap();
+        assert_eq!(pending.len() as u64, before.len());
+        for current in [
+            file.metadata().unwrap(),
+            fs::symlink_metadata(&path).unwrap(),
+        ] {
+            assert!(current.is_file() && !current.file_type().is_symlink());
+            assert_eq!(
+                (
+                    current.dev(),
+                    current.ino(),
+                    current.len(),
+                    current.mode(),
+                    current.uid(),
+                    current.nlink(),
+                    current.mtime(),
+                    current.mtime_nsec(),
+                    current.ctime(),
+                    current.ctime_nsec()
+                ),
+                (
+                    before.dev(),
+                    before.ino(),
+                    before.len(),
+                    before.mode(),
+                    before.uid(),
+                    before.nlink(),
+                    before.mtime(),
+                    before.mtime_nsec(),
+                    before.ctime(),
+                    before.ctime_nsec()
+                )
+            );
+        }
+        let request: Value = serde_json::from_slice(&pending).unwrap();
+        assert_eq!(request["op"], "block");
+        assert_eq!(request["height"], 22);
+        let mut driver = Self::spawn(binary, root, &format!("{}s", timeout.as_secs()));
+        driver.a1_continuation_deadlines = Some((work, expires));
+        let control = json!({"op":"resume_b10_a6_enrollment_h21_signed22","purpose":"same-enrollment01-h21-completed21-exact-signed22","height":22,"genesis_sha256":hex::encode(genesis),"tip_block_hash_hex":hex::encode(tip),"permit_sha256":hex::encode(permit),"source_commit":hex::encode(source)});
+        let response = driver.call(control.clone());
+        assert_eq!(response["op"], control["op"]);
+        assert_eq!(response["height"], 22);
+        assert_eq!(response["new_signatures"], 0);
+        assert_eq!(response["genesis_sha256"], hex::encode(genesis));
+        assert_eq!(response["block_hash_hex"], hex::encode(tip));
+        assert_eq!(
+            response["cached_request_sha256"],
+            hex::encode(Sha256::digest(&pending))
+        );
+        let cached_response_path = decisions.join("0022-response.json");
+        let cached_response_meta = fs::symlink_metadata(&cached_response_path).unwrap();
+        assert!(
+            cached_response_meta.is_file()
+                && !cached_response_meta.file_type().is_symlink()
+                && cached_response_meta.mode() & 0o777 == 0o600
+                && cached_response_meta.nlink() == 1
+                && cached_response_meta.uid() == unsafe { libc::geteuid() }
+                && cached_response_meta.len() <= 2 * 1024 * 1024
+        );
+        let cached_response = fs::read(&cached_response_path).unwrap();
+        assert_eq!(cached_response.len() as u64, cached_response_meta.len());
+        assert_eq!(
+            response["cached_response_sha256"],
+            hex::encode(Sha256::digest(&cached_response))
+        );
+        let signed: Value = serde_json::from_slice(&cached_response).unwrap();
+        assert_eq!(signed["op"], "block");
+        assert_eq!(signed["height"], 22);
+        assert_eq!(signed["block_hash_hex"], hex::encode(tip));
+        let audit = json!({"request":control,"response":response});
+        let bytes = cec_core::cj::encode(&audit).unwrap();
+        let audit_path = parent.join("enrollment-h21-signed22-producer-audit-03.json");
+        if audit_path.exists() {
+            assert_eq!(fs::read(&audit_path).unwrap(), bytes);
+        } else {
+            let mut out = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&audit_path)
+                .unwrap();
+            out.write_all(&bytes).unwrap();
+            out.sync_all().unwrap();
+            fs::File::open(parent).unwrap().sync_all().unwrap();
+        }
+        driver.retained = Some((decisions, 23));
+        (driver, request, signed)
+    }
+    fn with_a6_signed_cut(
+        binary: &Path,
+        root: &Path,
+        timeout: Duration,
+        genesis: [u8; 32],
+        signed_tip: [u8; 32],
+        permit: [u8; 32],
+        source: [u8; 20],
+        work: u64,
+        expires: u64,
+        cut: u8,
+    ) -> (Self, Value, Value) {
+        let ordinal = match cut {
+            18 => 20,
+            19 => 22,
+            65 | 66 => 67,
+            72 => 76,
+            _ => panic!("unselected signed cut"),
+        };
+        let (driver, restored) = Self::with_a6_closed_continuation(
+            binary, root, timeout, genesis, signed_tip, permit, source, work, expires, cut,
+        );
+        let read = |kind: &str| {
+            use std::{
+                io::Read,
+                os::unix::fs::{MetadataExt, OpenOptionsExt},
+            };
+            let path = root
+                .parent()
+                .unwrap()
+                .join(format!("driver-decisions/{ordinal:04}-{kind}.json"));
+            let mut file = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&path)
+                .unwrap();
+            let before = file.metadata().unwrap();
+            assert!(
+                before.is_file()
+                    && before.mode() & 0o777 == 0o600
+                    && before.uid() == unsafe { libc::geteuid() }
+                    && before.nlink() == 1
+                    && before.len() > 0
+                    && before.len() <= 2 * 1024 * 1024
+            );
+            let mut bytes = Vec::new();
+            (&mut file)
+                .take(2 * 1024 * 1024 + 1)
+                .read_to_end(&mut bytes)
+                .unwrap();
+            let after = file.metadata().unwrap();
+            let named = fs::symlink_metadata(path).unwrap();
+            assert_eq!(u64::try_from(bytes.len()).unwrap(), before.len());
+            for current in [after, named] {
+                assert!(current.is_file() && !current.file_type().is_symlink());
+                assert_eq!(
+                    (
+                        current.dev(),
+                        current.ino(),
+                        current.len(),
+                        current.mode(),
+                        current.uid(),
+                        current.nlink(),
+                        current.mtime(),
+                        current.mtime_nsec(),
+                        current.ctime(),
+                        current.ctime_nsec()
+                    ),
+                    (
+                        before.dev(),
+                        before.ino(),
+                        before.len(),
+                        before.mode(),
+                        before.uid(),
+                        before.nlink(),
+                        before.mtime(),
+                        before.mtime_nsec(),
+                        before.ctime(),
+                        before.ctime_nsec()
+                    )
+                );
+            }
+            use sha2::{Digest, Sha256};
+            assert_eq!(
+                restored[format!("cached_{kind}_sha256")],
+                hex::encode(Sha256::digest(&bytes))
+            );
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        let request = read("request");
+        let response = read("response");
+        (driver, request, response)
+    }
+    fn with_a6_closed_continuation(
+        binary: &Path,
+        root: &Path,
+        timeout: Duration,
+        genesis: [u8; 32],
+        tip: [u8; 32],
+        permit: [u8; 32],
+        source: [u8; 20],
+        work: u64,
+        expires: u64,
+        cut: u8,
+    ) -> (Self, Value) {
+        use std::os::unix::fs::MetadataExt;
+        let parent = Path::new(if matches!(cut, 20 | 65 | 66 | 72) {
+            cec_core::pndr_dpos_b10_a6_binding::WIDE_RUN_ROOT
+        } else {
+            cec_core::pndr_dpos_b10_a6_binding::OWNER_HISTORY_RUN_ROOT
+        });
+        assert_eq!(root, parent.join("public"));
+        assert_eq!(root.canonicalize().unwrap(), root);
+        let (base, height, first_new, operation, purpose) = match cut {
+            17 => (
+                18,
+                17,
+                18,
+                "resume_b10_a6_v6_h17",
+                "same-target06-h17-three-original-plans",
+            ),
+            18 => (
+                21,
+                19,
+                20,
+                "resume_b10_a6_v6_h18_signed19",
+                "same-target06-h18-exact-signed-selector19",
+            ),
+            19 => (
+                23,
+                20,
+                21,
+                "resume_b10_a6_v6_h19_signed20",
+                "same-target06-h19-exact-published-target20",
+            ),
+            20 => (
+                21,
+                20,
+                21,
+                "resume_b10_a6_wide_h20",
+                "same-wide01-h20-before-financial-work",
+            ),
+            65 => (
+                68,
+                66,
+                67,
+                "resume_b10_a6_wide_h65_signed66",
+                "same-wide01-h65-exact-signed-empty66",
+            ),
+            66 => (
+                69,
+                66,
+                67,
+                "resume_b10_a6_wide_h65_published_adopt",
+                "same-wide01-h65-published-adopt-exact-empty66",
+            ),
+            72 => (
+                77,
+                73,
+                74,
+                "resume_b10_a6_wide_h72_signed73",
+                "same-wide01-h72-two-applied-originals-exact-empty73",
+            ),
+            _ => panic!("unselected exact A6 cut"),
+        };
+        let decisions = parent.join("driver-decisions");
+        let directory = fs::symlink_metadata(&decisions).unwrap();
+        assert!(directory.is_dir() && !directory.file_type().is_symlink());
+        assert_eq!(directory.mode() & 0o777, 0o700);
+        assert_eq!(directory.uid(), unsafe { libc::geteuid() });
+        let mut names = fs::read_dir(&decisions)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect::<Vec<_>>();
+        names.sort();
+        assert!(
+            (base * 2..=base * 2 + 2).contains(&names.len()),
+            "only the exact private prefix and fixed no-sign audit may exist"
+        );
+        let retained_audit = names.len() > base * 2;
+        let retained_response = names.len() == base * 2 + 2;
+        let mut expected = (0..base)
+            .flat_map(|n| {
+                [
+                    std::ffi::OsString::from(format!("{n:04}-request.json")),
+                    std::ffi::OsString::from(format!("{n:04}-response.json")),
+                ]
+            })
+            .collect::<Vec<_>>();
+        if retained_audit {
+            expected.push(std::ffi::OsString::from(format!("{base:04}-request.json")));
+        }
+        if retained_response {
+            expected.push(std::ffi::OsString::from(format!("{base:04}-response.json")));
+        }
+        expected.sort();
+        assert_eq!(names, expected);
+        for name in names {
+            let m = fs::symlink_metadata(decisions.join(name)).unwrap();
+            assert!(m.is_file() && !m.file_type().is_symlink());
+            assert_eq!(m.mode() & 0o777, 0o600);
+            assert_eq!(m.uid(), unsafe { libc::geteuid() });
+            assert_eq!(m.nlink(), 1);
+            assert!(m.len() > 0 && m.len() <= 64 * 1024 * 1024);
+        }
+        assert!(!root.join(format!("blocks/block-{first_new}.json")).exists());
+        assert!(
+            !root
+                .join(format!("blocks/commit-{first_new}.json"))
+                .exists()
+        );
+        assert!(
+            !root
+                .join(format!("blocks/validators-{}.json", first_new + 1))
+                .exists()
+        );
+        let mut driver = Self::spawn(binary, root, &format!("{}s", timeout.as_secs()));
+        if retained_audit {
+            driver.reconciled_a1_restore_request = Some((
+                u64::try_from(base).unwrap(),
+                fs::read(decisions.join(format!("{base:04}-request.json"))).unwrap(),
+            ));
+        }
+        if retained_response {
+            driver.reconciled_a6_restore_response =
+                Some(fs::read(decisions.join(format!("{base:04}-response.json"))).unwrap());
+        }
+        driver.retained = Some((decisions, u64::try_from(base).unwrap()));
+        driver.a1_continuation_deadlines = Some((work, expires));
+        let restored=driver.call(json!({"op":operation,"purpose":purpose,"height":height,"genesis_sha256":hex::encode(genesis),"tip_block_hash_hex":hex::encode(tip),"permit_sha256":hex::encode(permit),"source_commit":hex::encode(source)}));
+        assert_eq!(restored["op"], operation);
+        assert_eq!(restored["height"], height);
+        assert_eq!(restored["genesis_sha256"], hex::encode(genesis));
+        assert_eq!(restored["block_hash_hex"], hex::encode(tip));
+        assert_eq!(restored["new_signatures"], 0);
+        if matches!(cut, 18 | 19 | 65 | 66 | 72) {
+            assert_eq!(
+                restored["committed_height"],
+                if cut == 66 { 65 } else { cut }
+            );
+            assert_eq!(restored["first_new_native_signature"], first_new);
+        }
+        (driver, restored)
+    }
     pub fn new(binary: &Path, root: &Path) -> Self {
         Self::with_timeout(binary, root, Duration::from_secs(180))
     }
@@ -359,6 +1005,70 @@ impl Driver {
             "height":10,"genesis_sha256":hex::encode(genesis),"tip_block_hash_hex":hex::encode(tip),
             "permit_sha256":permit,"source_commit":std::env::var("CEC_B10_A3_SOURCE_COMMIT").unwrap()}));
         assert_eq!(response["height"], 10);
+        assert_eq!(response["new_signatures"], 0);
+        assert_eq!(response["genesis_sha256"], hex::encode(genesis));
+        assert_eq!(response["block_hash_hex"], hex::encode(tip));
+        assert_eq!(response["permit_sha256"], permit);
+        driver
+    }
+    /// Exact A3 H18 continuation after all four original Guard/DB opens and
+    /// the original owner's two-plan reopen. No public replay replaces custody.
+    pub fn with_a3_h18_continuation(
+        binary: &Path,
+        root: &Path,
+        timeout: Duration,
+        genesis: [u8; 32],
+        tip: [u8; 32],
+        writers: &[std::sync::Arc<cec_store::DurableWriter>],
+    ) -> Self {
+        let parent = Path::new(cec_core::pndr_dpos_b10_a3_binding::RUN_ROOT);
+        assert_eq!(root, parent.join("public"));
+        assert_eq!(root.canonicalize().unwrap(), root);
+        assert_eq!(
+            Path::new(&std::env::var("CEC_B10_A3_INVOCATION_PATH").unwrap()),
+            parent.join("invocations/04.json")
+        );
+        assert_eq!(writers.len(), 4);
+        let state = writers[0].snapshot().unwrap().state_hash();
+        for writer in writers {
+            assert_eq!(writer.snapshot().unwrap().height(), 18);
+            assert_eq!(writer.snapshot().unwrap().state_hash(), state);
+            assert!(writer.financial_handover_status().unwrap().ready);
+            assert_eq!(
+                writer
+                    .financial_handover_status()
+                    .unwrap()
+                    .lifetime_known_originals,
+                2
+            );
+        }
+        let decisions = parent.join("driver-decisions");
+        let mut names = fs::read_dir(&decisions)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect::<Vec<_>>();
+        names.sort();
+        let mut expected = (0..21)
+            .flat_map(|i| {
+                [
+                    format!("{i:04}-request.json"),
+                    format!("{i:04}-response.json"),
+                ]
+            })
+            .filter(|name| name != "0011-response.json")
+            .map(std::ffi::OsString::from)
+            .collect::<Vec<_>>();
+        expected.sort();
+        assert_eq!(names, expected); // 41 original files; no current H19 duty.
+        let mut driver = Self::spawn(binary, root, &format!("{}s", timeout.as_secs()));
+        driver.retained = Some((decisions, 21));
+        let permit = std::env::var("CEC_B10_A3_INVOCATION_SHA256").unwrap();
+        let response = driver.call(json!({"op":"resume_b10_a3_h18",
+            "purpose":"same-a3-partial-exit-01-h18-original-partial-request", "height":18,
+            "genesis_sha256":hex::encode(genesis),"tip_block_hash_hex":hex::encode(tip),
+            "permit_sha256":permit,"source_commit":std::env::var("CEC_B10_A3_SOURCE_COMMIT").unwrap()}));
+        assert_eq!(response["op"], "resume_b10_a3_h18");
+        assert_eq!(response["height"], 18);
         assert_eq!(response["new_signatures"], 0);
         assert_eq!(response["genesis_sha256"], hex::encode(genesis));
         assert_eq!(response["block_hash_hex"], hex::encode(tip));
@@ -2457,6 +3167,8 @@ impl Driver {
             retained: None,
             reconciled_a1_zero_sign_request: false,
             reconciled_a1_restore_request: None,
+            reconciled_a6_restore_response: None,
+            reconciled_a6_enrollment_block_request: None,
             a1_continuation_deadlines: None,
             reconciled_b06_zero_sign_request: false,
             reconciled_b06_h11_zero_sign_request: false,
@@ -2473,7 +3185,16 @@ impl Driver {
                     "finish"
                     | "resume_b10_a1_h10_pre_financial"
                     | "resume_b10_a1_h22_tail"
-                    | "resume_b10_a1_exact_prefix",
+                    | "resume_b10_a1_exact_prefix"
+                    | "resume_b10_a6_v6_h17"
+                    | "resume_b10_a6_v6_h18_signed19"
+                    | "resume_b10_a6_v6_h19_signed20"
+                    | "resume_b10_a6_wide_h20"
+                    | "resume_b10_a6_wide_h65_signed66"
+                    | "resume_b10_a6_wide_h65_published_adopt"
+                    | "resume_b10_a6_wide_h72_signed73"
+                    | "resume_b10_a6_enrollment_h20_pending21"
+                    | "resume_b10_a6_enrollment_h21_signed22",
                 ) => expires,
                 Some("block") => work,
                 _ => panic!("unselected A1 continuation operation"),
@@ -2481,10 +3202,77 @@ impl Driver {
             assert!(now < deadline, "A1 continuation absolute deadline expired");
         }
         let sequence = self.retained.as_ref().map_or(0, |(_, sequence)| *sequence);
-        if let Some((pending_sequence, pending)) = &self.reconciled_a1_restore_request {
+        if let Some(pending) = &self.reconciled_a6_enrollment_block_request {
+            assert_eq!(
+                self.retained.as_ref().unwrap().0,
+                Path::new(cec_core::pndr_dpos_b10_a6_binding::ENROLLMENT_RUN_ROOT)
+                    .join("driver-decisions")
+            );
+            assert_eq!(sequence, 21);
+            assert_eq!(request["op"], "block");
+            assert_eq!(request["height"], 21);
+            let mut canonical = serde_json::to_vec(&request).unwrap();
+            canonical.push(b'\n');
+            assert_eq!(&canonical, pending, "changed original pending enrollment21");
+        } else if let Some((pending_sequence, pending)) = &self.reconciled_a1_restore_request {
             assert_eq!(sequence, *pending_sequence);
             let operation = match pending_sequence {
                 11 => "resume_b10_a1_h10_pre_financial",
+                18 => {
+                    assert_eq!(
+                        self.retained.as_ref().unwrap().0,
+                        Path::new(cec_core::pndr_dpos_b10_a6_binding::OWNER_HISTORY_RUN_ROOT)
+                            .join("driver-decisions")
+                    );
+                    "resume_b10_a6_v6_h17"
+                }
+                21 => {
+                    if self.retained.as_ref().unwrap().0
+                        == Path::new(cec_core::pndr_dpos_b10_a6_binding::WIDE_RUN_ROOT)
+                            .join("driver-decisions")
+                    {
+                        "resume_b10_a6_wide_h20"
+                    } else {
+                        assert_eq!(
+                            self.retained.as_ref().unwrap().0,
+                            Path::new(cec_core::pndr_dpos_b10_a6_binding::OWNER_HISTORY_RUN_ROOT)
+                                .join("driver-decisions")
+                        );
+                        "resume_b10_a6_v6_h18_signed19"
+                    }
+                }
+                23 => {
+                    assert_eq!(
+                        self.retained.as_ref().unwrap().0,
+                        Path::new(cec_core::pndr_dpos_b10_a6_binding::OWNER_HISTORY_RUN_ROOT)
+                            .join("driver-decisions")
+                    );
+                    "resume_b10_a6_v6_h19_signed20"
+                }
+                68 => {
+                    assert_eq!(
+                        self.retained.as_ref().unwrap().0,
+                        Path::new(cec_core::pndr_dpos_b10_a6_binding::WIDE_RUN_ROOT)
+                            .join("driver-decisions")
+                    );
+                    "resume_b10_a6_wide_h65_signed66"
+                }
+                69 => {
+                    assert_eq!(
+                        self.retained.as_ref().unwrap().0,
+                        Path::new(cec_core::pndr_dpos_b10_a6_binding::WIDE_RUN_ROOT)
+                            .join("driver-decisions")
+                    );
+                    "resume_b10_a6_wide_h65_published_adopt"
+                }
+                77 => {
+                    assert_eq!(
+                        self.retained.as_ref().unwrap().0,
+                        Path::new(cec_core::pndr_dpos_b10_a6_binding::WIDE_RUN_ROOT)
+                            .join("driver-decisions")
+                    );
+                    "resume_b10_a6_wide_h72_signed73"
+                }
                 24 => "resume_b10_a1_h22_tail",
                 _ => panic!("unselected A1 pending phase"),
             };
@@ -2574,7 +3362,28 @@ impl Driver {
             assert!(line.len() < 128 * 1024);
             if let Some(raw) = line.strip_prefix("S07:") {
                 let response = serde_json::from_str(raw).unwrap();
-                self.retain(sequence, "response", &response);
+                if let Some(original) = &self.reconciled_a6_restore_response {
+                    assert!(matches!(
+                        (sequence, request["op"].as_str()),
+                        (18, Some("resume_b10_a6_v6_h17"))
+                            | (21, Some("resume_b10_a6_v6_h18_signed19"))
+                            | (21, Some("resume_b10_a6_wide_h20"))
+                            | (68, Some("resume_b10_a6_wide_h65_signed66"))
+                            | (69, Some("resume_b10_a6_wide_h65_published_adopt"))
+                            | (77, Some("resume_b10_a6_wide_h72_signed73"))
+                            | (23, Some("resume_b10_a6_v6_h19_signed20"))
+                    ));
+                    let mut canonical = serde_json::to_vec(&response).unwrap();
+                    canonical.push(b'\n');
+                    assert_eq!(
+                        original, &canonical,
+                        "different retained no-sign audit response"
+                    );
+                } else {
+                    self.retain(sequence, "response", &response);
+                }
+                self.reconciled_a6_restore_response = None;
+                self.reconciled_a6_enrollment_block_request = None;
                 self.reconciled_a1_zero_sign_request = false;
                 self.reconciled_a1_restore_request = None;
                 self.reconciled_b06_zero_sign_request = false;
@@ -2637,26 +3446,54 @@ impl PublicRpc {
                     }
                     Err(e) => panic!("fixture HTTP accept: {e}"),
                 };
-                socket
-                    .set_read_timeout(Some(Duration::from_secs(2)))
-                    .unwrap();
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
                 let mut request = [0; 8192];
-                let n = socket.read(&mut request).unwrap();
-                let line = std::str::from_utf8(&request[..n])
+                let mut received = 0;
+                let header_end = loop {
+                    // TCP can split any part of the request, including the
+                    // height. Parse only a complete bounded HTTP header.
+                    if let Some(end) = request[..received]
+                        .windows(4)
+                        .position(|w| w == b"\r\n\r\n")
+                    {
+                        break end + 4;
+                    }
+                    assert!(received < request.len(), "fixture HTTP header exceeds 8KiB");
+                    let remaining = deadline
+                        .checked_duration_since(std::time::Instant::now())
+                        .expect("fixture HTTP header timed out");
+                    socket.set_read_timeout(Some(remaining)).unwrap();
+                    let n = match socket.read(&mut request[received..]) {
+                        Ok(n) => n,
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(error) => panic!("fixture HTTP header read: {error}"),
+                    };
+                    assert!(n > 0, "fixture HTTP header ended before terminator");
+                    received += n;
+                };
+                let line = std::str::from_utf8(&request[..header_end])
                     .unwrap()
                     .lines()
                     .next()
                     .unwrap();
-                let path = line.split_whitespace().nth(1).unwrap();
-                let (kind, query) = path.trim_start_matches('/').split_once('?').unwrap();
+                let mut fields = line.split_whitespace();
+                assert_eq!(fields.next(), Some("GET"));
+                let path = fields.next().unwrap();
+                assert!(matches!(fields.next(), Some("HTTP/1.0" | "HTTP/1.1")));
+                assert!(fields.next().is_none());
+                let selected = path.strip_prefix('/').unwrap();
+                assert!(!selected.starts_with('/'));
+                let (kind, query) = selected.split_once('?').unwrap();
                 assert!(matches!(kind, "block" | "commit" | "validators"));
-                let height: u64 = query
+                let height_text = query
                     .split('&')
                     .find_map(|p| p.strip_prefix("height="))
-                    .unwrap()
-                    .parse()
                     .unwrap();
-                assert!((1..=65).contains(&height));
+                let height: u64 = height_text.parse().unwrap();
+                // This transport only exposes selected immutable files. The
+                // native verifier and checked permit own protocol/run bounds.
+                assert!(height > 0);
+                assert_eq!(height.to_string(), height_text);
                 let raw: Value = match fs::read(history.join(format!("{kind}-{height}.json"))) {
                     Ok(bytes) => serde_json::from_slice(&bytes).unwrap(),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -2690,4 +3527,56 @@ impl Drop for PublicRpc {
         self.stop.store(true, std::sync::atomic::Ordering::Release);
         self.thread.take().unwrap().join().unwrap();
     }
+}
+
+#[test]
+fn public_rpc_reads_height66_without_protocol_authority() {
+    use std::{
+        io::{Read, Write},
+        net::TcpStream,
+        os::unix::fs::DirBuilderExt,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+    let directory = std::env::temp_dir().join(format!(
+        "cec-public-rpc-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&directory)
+        .unwrap();
+    fs::write(directory.join("block-66.json"), br#"{"transport_only":66}"#).unwrap();
+    let rpc = PublicRpc::new(directory.clone());
+    let get = |height: u64, fragmented: bool| {
+        let mut socket = TcpStream::connect(rpc.address).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        if fragmented {
+            socket.write_all(b"GET /block?height=").unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+            socket
+                .write_all(format!("{height} HTTP/1.1\r\nHost: loc").as_bytes())
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+            socket
+                .write_all(b"alhost\r\nConnection: close\r\n\r\n")
+                .unwrap();
+        } else {
+            socket.write_all(format!("GET /block?height={height} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+        }
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    assert_eq!(get(66, true)["result"]["transport_only"], 66);
+    assert!(get(97, false).get("error").is_some());
+    assert_eq!(get(66, true)["result"]["transport_only"], 66);
+    drop(rpc);
+    fs::remove_file(directory.join("block-66.json")).unwrap();
+    fs::remove_dir(directory).unwrap();
 }

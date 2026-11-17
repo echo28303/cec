@@ -144,6 +144,8 @@ fn from_engine(mut engine: IndexedStore) -> WalletStore {
         engine,
         metadata,
         committed_metadata: None,
+        #[cfg(feature = "pndr-send-candidate")]
+        dpos_owner_checked_generation: None,
         committed_generation: generation,
         final_operation_failure: None,
         intent_reservation_failure: None,

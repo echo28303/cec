@@ -80,7 +80,7 @@ impl ClientTrustProfile {
             Self::B10RetainedLocal => {
                 ledger.descriptor().dpos_b10_retained_local()
                     && ledger.descriptor().dpos_authority_continuity()
-                    && config.local_profile == cec_core::pndr_dpos_b10_a1_binding::profile()
+                    && config.retained_history()
                     && config.epoch_blocks() == 5
             }
             Self::B04Local => {
@@ -367,6 +367,11 @@ pub struct ClientTrust {
     last_now: ConsensusTime,
 }
 impl ClientTrust {
+    /// Selected header DATA only. A caller must still cross the live clock and
+    /// exact-state checks before any use; this number grants no authority.
+    pub fn selected_header_height(&self) -> u64 {
+        self.anchor.height
+    }
     pub fn bootstrap(
         genesis: &ApplicationGenesis,
         helper: &Path,
@@ -559,6 +564,16 @@ impl ClientTrust {
         before: ConsensusTime,
         clock: &mut impl ClientClock,
     ) -> Result<Self> {
+        if replay
+            .ledger()
+            .descriptor()
+            .dpos_b10_retained_frontier_local()
+            && (replay.current_header_rows() > 2
+                || replay.ledger().resident_history_entries() != 0
+                || replay.ledger().native_history_directory().is_none())
+        {
+            return Err(ClientTrustError::Context);
+        }
         let mut trust = Self {
             profile,
             identity,
@@ -579,14 +594,29 @@ impl ClientTrust {
         pin: &IndependentHeaderPin,
         deadline: Instant,
     ) -> Result<(VerifiedReplay, Anchor)> {
-        let replay = VerifiedReplay::replay_until(
-            genesis,
-            helper,
-            engine,
-            blocks,
-            pin.header_height - 1,
-            deadline,
-        )?;
+        let replay = if genesis
+            .ledger()
+            .descriptor()
+            .dpos_b10_retained_frontier_local()
+        {
+            VerifiedReplay::replay_current_until(
+                genesis,
+                helper,
+                engine,
+                blocks,
+                pin.header_height - 1,
+                deadline,
+            )?
+        } else {
+            VerifiedReplay::replay_until(
+                genesis,
+                helper,
+                engine,
+                blocks,
+                pin.header_height - 1,
+                deadline,
+            )?
+        };
         let header = replay.verify_follow_on_until(genesis, helper, engine, blocks, deadline)?;
         if header.height != pin.header_height || header.block_hash != pin.header_hash {
             return Err(ClientTrustError::Pin);
@@ -698,12 +728,7 @@ impl ClientTrust {
             )?;
             // The previously verified F+1 header is part of this extension,
             // even though the exposed application snapshot stayed at F.
-            if replay
-                .blocks()
-                .iter()
-                .find(|b| b.height == self.anchor.height)
-                .is_none_or(|b| b.block_hash != self.anchor.hash)
-            {
+            if replay.checkpoint(self.anchor.height)?.0 != self.anchor.hash {
                 return Err(ClientTrustError::Pin);
             }
             let header =
@@ -746,11 +771,7 @@ impl ClientTrust {
         anchor.usable(before)?;
         anchor.usable(after)?;
         if anchor.height > self.anchor.height
-            && replay
-                .blocks()
-                .iter()
-                .find(|b| b.height == self.anchor.height)
-                .is_none_or(|b| b.block_hash != self.anchor.hash)
+            && replay.checkpoint(self.anchor.height)?.0 != self.anchor.hash
         {
             return Err(ClientTrustError::Pin);
         }

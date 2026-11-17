@@ -80,8 +80,8 @@ func s07RosterAt(f *s03Fixture, height int64) (*types.ValidatorSet, error) {
 	if at != height {
 		hash = block.Block.NextValidatorsHash
 	}
-	if s07FixtureKeyedCapability(f.genesis) != 0 {
-		set, _, err := loadRotationValidators(filepath.Join(f.root, "blocks"), height, hash, nil)
+	if keyed := s07FixtureKeyedCapability(f.genesis); keyed != 0 {
+		set, _, err := loadRotationValidatorsSelected(filepath.Join(f.root, "blocks"), height, hash, nil, keyed)
 		return set, err
 	}
 	set, _, err := loadNextValidatorsMode(filepath.Join(f.root, "blocks"), height, f.genesis, hash, checkKnownSubsetGenesis(f.genesis) == nil)
@@ -388,6 +388,12 @@ func s07WriteValidators(f *s03Fixture, height int64, vals *types.ValidatorSet) e
 }
 
 func s07Block(f *s03Fixture, raw []byte) (interface{}, error) {
+	if f.a6EnrollmentH21Checked != nil {
+		return nil, errors.New("A6_ENROLLMENT_H21_NO_NEW_NATIVE_SIGNATURES")
+	}
+	if err := b10A6EnrollmentCheckPendingBlock(f, raw); err != nil {
+		return nil, err
+	}
 	var request s07BlockRequest
 	if err := b10NativeCheckInvocation(f, false); err != nil {
 		return nil, err
@@ -395,7 +401,7 @@ func s07Block(f *s03Fixture, raw []byte) (interface{}, error) {
 	if f.a1WorkExpires != 0 && time.Now().Unix() >= f.a1WorkExpires {
 		return nil, errors.New("A1_SUPPLEMENT_WORK_EXPIRED")
 	}
-	if f.genesis == nil || llwrDecode(raw, &request) != nil || request.Height != f.height+1 || request.Height > 64 || len(request.Entries) > 16 || request.Nanos < 0 || request.Nanos >= 1000000000 || request.Seconds == nil && request.Nanos != 0 {
+	if f.genesis == nil || llwrDecode(raw, &request) != nil || request.Height != f.height+1 || request.Height > b10A6WideHeightBound(f) || len(request.Entries) > 16 || request.Nanos < 0 || request.Nanos >= 1000000000 || request.Seconds == nil && request.Nanos != 0 {
 		return nil, errors.New("S07_BLOCK_SHAPE")
 	}
 	if descriptor, err := readNativeDescriptorSelection(f.genesis); err == nil && ((descriptor.Schema == b10IntegratedSchema && descriptor.Staking.Profile == b10IntegratedProfile) || (descriptor.Schema == b10SupplyVestingLocalSchema && descriptor.Staking.Profile == b10SupplyVestingLocalProfile) || (descriptor.Schema == b10SupplyVestingF1LocalSchema && descriptor.Staking.Profile == b10SupplyVestingF1LocalProfile)) && request.Height > b10P3ResumeMaximumHeight {
@@ -411,9 +417,9 @@ func s07Block(f *s03Fixture, raw []byte) (interface{}, error) {
 			}
 		}
 	}
-	if descriptor, err := readNativeDescriptorSelection(f.genesis); err == nil && descriptor.Schema == b10RetainedSchema && descriptor.Staking.Profile == b10RetainedProfile {
+	if descriptor, err := readNativeDescriptorSelection(f.genesis); err == nil && descriptor.retainedNative() {
 		// This is the finite A1/A2 producer invocation, not a protocol horizon.
-		if request.Height > 64 {
+		if request.Height > b10A6WideHeightBound(f) {
 			return nil, errors.New("B10_A1_EXECUTION_HEIGHT_BOUND")
 		}
 		boundary := ((request.Height - 1) / b10A1SegmentBlocks) * b10A1SegmentBlocks
@@ -437,7 +443,7 @@ func s07Block(f *s03Fixture, raw []byte) (interface{}, error) {
 		if request.Current != nil || request.Next != nil || request.CurrentKeyed == nil || request.NextKeyed == nil || request.PreviousKeyed == nil {
 			return nil, errors.New("S08_KEYED_AUTHORITY_REQUIRED")
 		}
-		current, err = setForKeyed(request.CurrentKeyed)
+		current, err = setForKeyedSelected(request.CurrentKeyed, keyed)
 		if err != nil || !bytes.Equal(current.Hash(), f.roster.Hash()) {
 			return nil, errors.New("S08_CURRENT_AUTHORITY")
 		}
@@ -458,7 +464,7 @@ func s07Block(f *s03Fixture, raw []byte) (interface{}, error) {
 		}
 	}
 	if rotation {
-		next, err = setForKeyed(request.NextKeyed)
+		next, err = setForKeyedSelected(request.NextKeyed, keyed)
 		if err != nil {
 			return nil, err
 		}
@@ -492,7 +498,7 @@ func s07Block(f *s03Fixture, raw []byte) (interface{}, error) {
 		results[i] = &abci.ExecTxResult{}
 	}
 	if rotation && request.Height == 1 {
-		previous, err := setForKeyed(request.PreviousKeyed)
+		previous, err := setForKeyedSelected(request.PreviousKeyed, keyed)
 		if err != nil || !bytes.Equal(previous.Hash(), current.Hash()) {
 			return nil, errors.New("S08_INITIAL_PREVIOUS_AUTHORITY")
 		}
@@ -509,7 +515,7 @@ func s07Block(f *s03Fixture, raw []byte) (interface{}, error) {
 			return nil, err
 		}
 		if rotation {
-			expected, err := setForKeyed(request.PreviousKeyed)
+			expected, err := setForKeyedSelected(request.PreviousKeyed, keyed)
 			if err != nil || !bytes.Equal(expected.Hash(), previousVals.Hash()) {
 				return nil, errors.New("S08_PREVIOUS_AUTHORITY")
 			}
@@ -669,6 +675,46 @@ func s07RunFixture(t *testing.T, root string, input io.Reader, output io.Writer)
 		}
 		switch op.Op {
 		case "init":
+			if err := b10A6V6CheckInit(&f, raw); err != nil {
+				clear(raw)
+				return err
+			}
+			if err := b10A6V5CheckInit(&f, raw); err != nil {
+				clear(raw)
+				return err
+			}
+			if err := b10A6V4CheckInit(&f, raw); err != nil {
+				clear(raw)
+				return err
+			}
+			if err := b10A6V3CheckInit(&f, raw); err != nil {
+				clear(raw)
+				return err
+			}
+			if err := b10A6EnrollmentCheckInit(&f, raw); err != nil {
+				clear(raw)
+				return err
+			}
+			if err := b10A6WideCheckInit(&f, raw); err != nil {
+				clear(raw)
+				return err
+			}
+			if err := b10A6V2CheckInit(&f, raw); err != nil {
+				clear(raw)
+				return err
+			}
+			if err := b10A6CheckInit(&f, raw); err != nil {
+				clear(raw)
+				return err
+			}
+			if err := b10A5CheckInit(&f, raw); err != nil {
+				clear(raw)
+				return err
+			}
+			if err := b10A4CheckInit(&f, raw); err != nil {
+				clear(raw)
+				return err
+			}
 			if err := b10A2CheckInvocation(&f, false); err != nil {
 				clear(raw)
 				return err
@@ -693,8 +739,28 @@ func s07RunFixture(t *testing.T, root string, input io.Reader, output io.Writer)
 			response, err = b05F1ResumeH2(&f, raw)
 		case "resume_b08_original_first_block":
 			response, err = b08ResumeOriginalFirstBlock(&f, raw)
+		case "resume_b10_a6_enrollment_h21_signed22":
+			response, err = b10A6ResumeEnrollmentH21(&f, raw)
+		case "resume_b10_a6_enrollment_h20_pending21":
+			response, err = b10A6ResumeEnrollmentH20(&f, raw)
+		case "resume_b10_a6_wide_h72_signed73":
+			response, err = b10A6ResumeWideH72(&f, raw)
+		case "resume_b10_a6_wide_h65_published_adopt":
+			response, err = b10A6ResumeWidePublishedH65(&f, raw)
+		case "resume_b10_a6_wide_h65_signed66":
+			response, err = b10A6ResumeWideH65(&f, raw)
+		case "resume_b10_a6_wide_h20":
+			response, err = b10A6ResumeWideH20(&f, raw)
+		case "resume_b10_a6_v6_h19_signed20":
+			response, err = b10A6ResumeH19(&f, raw)
+		case "resume_b10_a6_v6_h18_signed19":
+			response, err = b10A6ResumeH18(&f, raw)
+		case "resume_b10_a6_v6_h17":
+			response, err = b10A6ResumeH17(&f, raw)
 		case "resume_b10_a1_exact_prefix":
 			response, err = b10A1ResumeExactPrefix(&f, raw)
+		case "resume_b10_a3_h18":
+			response, err = b10A3ResumeH18(&f, raw)
 		case "resume_b10_a3_h10_reconcile":
 			response, err = b10A3ResumeH10Reconcile(&f, raw)
 		case "resume_b10_a3_h10":
@@ -2408,4 +2474,43 @@ func s08ResumeEmergencyRemoval(f *s03Fixture, raw []byte) (interface{}, error) {
 	*f = resumed
 	accepted = true
 	return map[string]interface{}{"op": "resume_emergency_removal", "height": int64(5), "genesis_sha256": f.genesisSHA, "block_hash_hex": request.TipHash}, nil
+}
+
+func TestB10A6EnrollmentFiveNativeValidatorsUseSelectedCapability(t *testing.T) {
+	f := s07FreshFixture(t)
+	f.genesis = s08RemovalProfile(t, f, b10A6V2Schema, b10A6V2Profile)
+	genesis, err := cmtjson.Marshal(f.genesis)
+	if err != nil || os.WriteFile(filepath.Join(f.root, "engine-genesis.json"), genesis, 0600) != nil {
+		t.Fatal("selected fixture genesis", err)
+	}
+	f.genesisSHA = digest(genesis)
+	key := ed25519.GenPrivKey()
+	f.keys[string(key.PubKey().Address())] = key
+	vals := append([]*types.Validator{}, f.roster.Validators...)
+	vals = append(vals, types.NewValidator(key.PubKey(), 10))
+	five := types.NewValidatorSet(vals)
+	rows := evidenceSetWire(five)
+	if _, err := setForKeyed(rows); err == nil {
+		t.Fatal("historical default four-native limit widened")
+	}
+	if s07FixtureKeyedCapability(f.genesis) != b03AuthorityContinuityCapability {
+		t.Fatal("genesis did not select continuity capability")
+	}
+	previous := f.roster
+	current := f.roster
+	for height := int64(2); height <= 4; height++ {
+		seconds := int64(100 + 12*(height-1))
+		request := s07BlockRequest{Op: "block", Height: height, Header: hex.EncodeToString(f.genesis.AppHash), Seconds: &seconds, Nanos: 123, Evidence: "none", CurrentKeyed: evidenceSetWire(current), NextKeyed: rows, PreviousKeyed: evidenceSetWire(previous)}
+		raw, err := json.Marshal(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s07Block(f, raw); err != nil {
+			t.Fatal("actual selected native caller", height, err)
+		}
+		previous, current = current, five
+	}
+	if f.roster.Size() != 5 {
+		t.Fatal("selected five-native inventory not retained")
+	}
 }

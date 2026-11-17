@@ -1,5 +1,11 @@
 # DPoS completion audit A01
 
+**2026-11-17 A6 conditional inactive backend PASS:** [completed retained backend](dpos-b10-backend-finish.md)
+records native Target/Wide payouts, exact paged history/current work, enrollment,
+separate-process recovery and measured provisioning intervals. P7/B10 remains
+PARTIAL; D04/final D05/D07 and T01–T04 retain their separate open scope. This does
+not decrement the remaining B10 or T01–T04 outcomes.
+
 **Current initial synthetic-testnet applicability:** see the
 [B09-P2 Choice 1 override](#2026-11-14-utc--current-scope-override-b09-p2-choice-1)
 and [active observation contract](dpos-b09-observation-only.md). It supersedes the
@@ -1699,3 +1705,98 @@ and separate support A2-SUMMARY. Signed-offline component time does not qualify
 elapsed live maturity. P7/B10 remains incomplete, 1 backend + 4 testnet outcomes;
 D04/final D05/D07 remain open, B09 Choice 1 and all public-activation/later-slice holds
 remain. Stop after the authorized separate topic publication.
+
+### 2026-11-16 UTC — A3 scoped partial delegation native payout PASS
+
+**B10-P7-A3 PASS — scoped partial-delegation retained-history, E/maturity and
+native-payout continuity.** The distinct noncommission delegator split 282,624
+shares into a 141,312-share exit and usable Active residual. Exact original
+Request20 and both branches crossed genuine retained H20; actual E22 led through
+Realize25/Close27/Redeem29 to an unspent 8,660,322-atom native note with 1,546-quanta
+owned carry. Independent F30/F31/authority32 replay, exact accounting, refusals,
+normal owner durable F30/payout reopen and all four original Guard/DB reopens pass.
+Four of five bounded native invocations were used; earlier failures/proofs/duties
+remain, no successful payment/proof/certificate was repeated, all actors stopped.
+See the [maintained partial-delegation result](dpos-b10-retained-partial-exit.md)
+and separate support A3-SUMMARY. Signed-offline component time is not elapsed live
+maturity. P7/B10 remains incomplete: **1 backend + 4 testnet outcomes**, D04/final
+D05/D07 open, B09 Choice1 observation-only. No A4/P8/T01/public activation is
+selected. The earlier owner-directed main synchronization was one-time only;
+this closeout publishes source/support topics and preserves both mains.
+
+
+### 2026-11-16 UTC — A4 scoped retained Move H/H+1/E and owner PASS
+
+**B10-P7-A4 PASS at scoped retained-history cross-pool Move/H/H+1/E and owner continuity.**
+One genuine noncommission delegator moved its complete 282,624-share original:
+Adopt11, singleton selector19, Request/H20, H21 source/destination attribution,
+actual E22 and RealizeMove25. Positive destination 282,620 shares and legitimate
+80,395-quanta source residual conserve the fixed 68,381,069,165-quanta lot and
+real E clock. No new payout is required or performed. The pending original crosses
+actual retained H20; exact owner/certificate/lock continuity, actual low-space
+refusal, F26/signed27/authority28 replay/trust, once-only accounting and normal
+owner/four-Guard reopens pass. One of five independently clocked native invocations
+used; no actors remain. All initial component/build failures remain retained.
+
+See the [maintained Move result and scope](dpos-b10-retained-move.md) and separate
+support A4-SUMMARY. This is signed-offline local evidence, not elapsed live maturity
+or public qualification. P7/B10 remains incomplete: **1 backend + 4 testnet outcomes**;
+D04/final D05/D07 OPEN and B09 Choice1 observation-only. No A5/P8/T01–T04, main
+synchronization, release, deployment or activation follows this topic-only closeout.
+
+
+### 2026-11-16 UTC — A5 scoped Move descendant dual payout PASS
+
+**B10-P7-A5 PASS at scoped retained Move-descendant dual-closure and native-payout scope.**
+One fresh inactive Path A original Move completed both owner descendants: source
+Close29/Redeem31 paid19 native atoms plus2,571 owned carry quanta; destination
+RequestExit27/E32/Realize34/Close36/Redeem38 paid22,734,796 atoms plus2,646 carry.
+The production correction reads exact authenticated retained E authority after
+resident eviction, preserving vector checks, clocks and unchanged economics.
+
+Independent genesis→F39 replay, signed40/authority41, latest component trust and
+expiry refusal, duplicate Commit and normal owner/four Guard/DB reopens pass.
+Nine originals, seven handovers, two outputs and exact funding/transfer/fee/carry
+accounting reconcile. Invocation01's schema refused before custody or signatures;
+its diagnosed same-unused-root invocation02 passed, with all failed clocks kept.
+Two of five invocations consumed, actors stopped; no successful money was rerun.
+
+See the [maintained A5 result](dpos-b10-retained-move-descendants.md) and sole
+support A5-SUMMARY. P7/B10 remains incomplete: **1 backend + 4 testnet outcomes**;
+D04/final D05/D07 OPEN, B09 Choice1 observation-only. Signed-offline age is not live
+maturity or public qualification. Physical peak/callers/X01/provider/public and
+T01–T04 remain NOT_RUN. No A6/P8, main sync, release or activation follows.
+
+
+### 2026-11-17 UTC — A6 conditional retained backend scope PASS
+
+**B10-P7-A6 PASS at the selected inactive Path A engineering scope; P7/B10
+remains PARTIAL.** Exact paged all-family history, bounded current projections,
+checked history scheduling, retained recovery and current owner/Guard/node/
+observer joins now have focused component and representative native evidence.
+The final accounting correction includes completed archived entries without
+changing canonical encoding or substituting a cache for durable authentication.
+
+Target06 paid9,714,548 native atoms plus3,894 carry quanta, with F45/signed46/
+authority47 and a separate-process owner/four-Guard/replay audit. Wide01 paid
+65,000,000 atoms and zero carry across65 economic origins, F79/signed80/authority81.
+Original delayed-reply/deadline duties and all failed histories remain retained.
+The enrolled writer imports native cut21/signed22 and three completed financial
+intervals, passes missing-data/own-Guard/current-authority refusals, completes
+old4→target5 handover and reopens. Enrollment adds no new native signature or
+payout. A1–A5 successful money is reused, not rerun.
+
+Actual local provisioning intervals include allocated bytes/inodes, WAL/SST,
+private owners/Guard journals and process counters. Low-space admission uses a
+controlled quote, not a full host. Non-atomic samples and ordinary OS caches do
+not establish permanent capacity, worst-case latency, cold-storage or public
+availability. Exact full cold audit/replay and retained storage still grow.
+
+See [current results, execution identities and retained failures](dpos-b10-backend-finish.md)
+and the separate support A6-SUMMARY. The final executing Enrollment source is
+`2941e193d5387c7c5afe122f567a726f3080698e`; later source changes are documentation.
+All owned actors are stopped; private originals and frozen artifacts remain.
+**1 backend + 4 testnet outcomes remain.** D04/final D05/D07 stay OPEN, B09 Choice1
+is observation-only, and T01–T04 remain unqualified. Topic-only publication does
+not merge main, qualify real operator/provider/GUI/distribution operation, freeze
+a release, or activate a public network.

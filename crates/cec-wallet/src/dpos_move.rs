@@ -5,21 +5,18 @@ use cec_ledger::staking::State;
 use cec_nam::{
     dpos::{Action, Artifacts, Claim, Units, Witness},
     note::FieldBytes,
-    proof::NoteTree,
 };
 
 fn membership(state: &State, input: &Claim) -> Result<cec_nam::proof::Membership> {
-    let commitments = state.commitments();
     let cm = input
         .commitment(state.binding(), Artifacts::profile())
         .map_err(|_| WalletError::History)?;
-    let position = commitments
-        .iter()
-        .position(|candidate| *candidate == cm)
-        .ok_or(WalletError::History)?;
-    NoteTree::new(commitments)
+    let position = state
+        .claim_position(cm)
         .map_err(|_| WalletError::History)?
-        .membership(u32::try_from(position).map_err(|_| WalletError::Limit)?)
+        .ok_or(WalletError::History)?;
+    state
+        .claim_membership(position)
         .map_err(|_| WalletError::History)
 }
 

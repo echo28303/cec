@@ -296,6 +296,7 @@ enum ObserverExecution {
     B10IntegratedAdmission,
     B10LifetimeAdmission,
     B10RetainedAdmission,
+    B10RetainedFrontierAdmission,
     B09Participation,
 }
 pub struct NativeExecutable {
@@ -603,6 +604,27 @@ impl NativeExecutable {
         }
         Ok(executable)
     }
+    /// Fresh V2 state codecs use a separate immutable observer closure. The
+    /// historical A1 binary/lock retain their original execution meaning.
+    pub fn pin_b10_retained_frontier_local_controlled(
+        binary: &Path,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, NativeError> {
+        let executable = Self::pin_evidence_controlled(
+            binary,
+            cancel,
+            deadline,
+            include_bytes!("../../../artifacts/abci-observer-b10-a6-v2-lock.json"),
+        )?;
+        if !matches!(
+            executable.execution,
+            ObserverExecution::B10RetainedFrontierAdmission
+        ) {
+            return Err(NativeError::BinaryPin);
+        }
+        Ok(executable)
+    }
     /// Fresh B08 helper pin; the historical B03 executable/lock remain unchanged.
     pub fn pin_b08_local_controlled(
         binary: &Path,
@@ -701,6 +723,9 @@ impl NativeExecutable {
             "cec-dpos-b10-integrated-admission-v1" => ObserverExecution::B10IntegratedAdmission,
             "cec-dpos-b10-lifetime-admission-v1" => ObserverExecution::B10LifetimeAdmission,
             "cec-dpos-b10-retained-admission-v1" => ObserverExecution::B10RetainedAdmission,
+            "cec-dpos-b10-retained-frontier-admission-v2" => {
+                ObserverExecution::B10RetainedFrontierAdmission
+            }
             "cec-dpos-b09-participation-v1" => ObserverExecution::B09Participation,
             _ => return Err(NativeError::BinaryPin),
         };
@@ -949,6 +974,7 @@ impl NativeExecutable {
                 | ObserverExecution::B10IntegratedAdmission
                 | ObserverExecution::B10LifetimeAdmission
                 | ObserverExecution::B10RetainedAdmission
+                | ObserverExecution::B10RetainedFrontierAdmission
                 | ObserverExecution::B09Participation
         )
     }

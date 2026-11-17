@@ -113,7 +113,7 @@ fn a2_checked_capture_preview_preserves_assets_without_a_finalized_result() {
     )
     .unwrap();
     assert!(reopened == state);
-    assert_eq!(reopened.reserve_result(pool, source).unwrap(), &result);
+    assert_eq!(reopened.reserve_result(pool, source).unwrap(), result);
     assert!(reopened.reserve_realization_metadata(source).is_err());
     drop(reopened);
     drop(unchanged);

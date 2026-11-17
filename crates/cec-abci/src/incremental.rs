@@ -156,6 +156,80 @@ pub struct FeeObservation {
     pub work_capacity: u128,
     pub rates: Vec<[u128; 2]>,
 }
+/// Immutable DATA describing a complete checked public scope for owner inventory.
+/// Only the two owning protected replay handles can mint it, under fresh lease
+/// checks. It is not serialized and grants no signing, mutation or readiness.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckedDposInventory {
+    context: Context,
+    genesis: Id,
+    genesis_state: Id,
+    descriptor: Id,
+    staking_binding: Id,
+    selection: Id,
+    source_public_record: Option<Id>,
+    public_descriptor: Id,
+    height: u64,
+    state_hash: Id,
+    root: Id,
+    tree_size: u64,
+    payment_count: u64,
+}
+impl CheckedDposInventory {
+    pub fn matches_genesis(&self, genesis: &cec_ledger::Ledger) -> bool {
+        self.context == genesis.context()
+            && self.genesis == genesis.genesis_hash()
+            && self.genesis_state == genesis.state_hash()
+            && self.descriptor == cec_ledger::descriptor_digest(genesis.descriptor().bytes())
+            && genesis.descriptor().dpos_b10_retained_frontier_local()
+            && genesis
+                .staking()
+                .is_some_and(|s| s.binding() == self.staking_binding)
+    }
+    pub fn height(&self) -> u64 {
+        self.height
+    }
+    pub fn state_hash(&self) -> Id {
+        self.state_hash
+    }
+    pub fn note_tree(&self) -> (Id, u64) {
+        (self.root, self.tree_size)
+    }
+    pub fn payment_count(&self) -> u64 {
+        self.payment_count
+    }
+}
+fn checked_dpos_inventory(
+    ledger: &PagedLedger,
+    genesis_state: Id,
+    selection: Id,
+    source_public_record: Option<Id>,
+) -> Result<Option<CheckedDposInventory>, ReplayError> {
+    if !ledger
+        .network_descriptor()
+        .dpos_b10_retained_frontier_local()
+    {
+        return Ok(None);
+    }
+    let staking = ledger.staking().ok_or(ReplayError::ProtectedState)?;
+    let descriptor = ledger.descriptor();
+    Ok(Some(CheckedDposInventory {
+        context: ledger.context(),
+        genesis: descriptor.genesis(),
+        genesis_state,
+        descriptor: cec_ledger::descriptor_digest(ledger.network_descriptor().bytes()),
+        staking_binding: staking.binding(),
+        selection,
+        source_public_record,
+        public_descriptor: Sha256::digest(descriptor.encode()?).into(),
+        height: ledger.height(),
+        state_hash: ledger.state_hash(),
+        root: ledger.root(),
+        tree_size: ledger.tree_size(),
+        payment_count: descriptor.index_roots()[5].count(),
+    }))
+}
+
 pub struct VerifiedIncremental {
     crypto: Arc<cec_crypto::NativeCrypto>,
     lease: ProtectedReadLease,
@@ -212,6 +286,19 @@ impl VerifiedIncremental {
             genesis_state_hash: genesis.ledger().state_hash(),
             header_previous_app_hash: data.header_previous_app_hash,
         })
+    }
+    /// Reuse this handle's already authenticated public scope. Each call still
+    /// validates both live lease edges; callers compare a fresh ending fact.
+    pub fn checked_dpos_inventory(&self) -> Result<Option<CheckedDposInventory>, ReplayError> {
+        self.check_current()?;
+        let fact = checked_dpos_inventory(
+            &self.ledger,
+            self.genesis_state_hash,
+            self.source_selection_hash,
+            Some(self.source_public_record_hash),
+        )?;
+        self.check_current()?;
+        Ok(fact)
     }
     fn check_current(&self) -> Result<(), ReplayError> {
         self.lease
@@ -2048,6 +2135,23 @@ pub struct GuardedRecoveryReplay {
     lease: ProtectedReadLease,
 }
 impl GuardedRecoveryReplay {
+    /// Complete EOF/replay facts under the original unchanged recovery lease.
+    /// The returned DATA never substitutes for a current writer or signer gate.
+    pub fn checked_dpos_inventory(&self) -> Result<Option<CheckedDposInventory>, ReplayError> {
+        self.lease
+            .check_current()
+            .map_err(|_| ReplayError::ProtectedState)?;
+        let fact = checked_dpos_inventory(
+            &self.completed.ledger,
+            self.completed.genesis_state_hash,
+            self.lease.selection_hash(),
+            self.completed.source_public_record_hash(),
+        )?;
+        self.lease
+            .check_current()
+            .map_err(|_| ReplayError::ProtectedState)?;
+        Ok(fact)
+    }
     pub fn verify_fee_group_evidence(&mut self, group: &[u8]) -> Result<Id, ReplayError> {
         self.lease
             .check_current()

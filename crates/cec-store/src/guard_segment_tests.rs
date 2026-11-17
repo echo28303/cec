@@ -115,37 +115,76 @@ fn streamed_guard_authenticates_full_history_with_two_resident_batches() {
     let path = root.join("cec-continuity.bin");
     let mut g = Guard::create(&path, [8; 32], [9; 32]).unwrap();
     append(&mut g, Event::Initialize(vec![1]));
-    for i in 0..129 {
-        append(&mut g, Event::Delivered(i));
+    for generation in 0..3 {
+        for i in 0..86 {
+            append(&mut g, Event::Delivered(generation * 86 + i));
+        }
+        let selected = selection(&g);
+        append(&mut g, Event::RetainedSegment(selected.clone()));
+        g.select_segment(&selected).unwrap();
     }
-    let selected = selection(&g);
-    append(&mut g, Event::RetainedSegment(selected.clone()));
-    g.select_segment(&selected).unwrap();
-    for i in 129..258 {
-        append(&mut g, Event::Delivered(i));
-    }
+    append(&mut g, Event::Delivered(258));
     let expected = (g.committed_seq, g.committed_hash, g.len().unwrap());
+    let middle = g.segment_path(2);
+    let active = g.segment_path(3);
     drop(g);
-    let (g, count) = Guard::open_fold_checked(
-        &path,
-        |_| Ok(0u64),
-        |count, batch| {
-            assert_eq!(batch.seq, *count + 1);
-            *count += 1;
-            Ok(())
-        },
-        |g, count| {
-            assert_eq!(*count, g.committed_seq);
-            assert!(g.batches.len() <= 2);
-            Ok(())
-        },
-    )
-    .unwrap();
+    let audit = || {
+        Guard::open_fold_checked(
+            &path,
+            |_| Ok(0u64),
+            |count, batch| {
+                assert_eq!(batch.seq, *count + 1);
+                *count += 1;
+                Ok(())
+            },
+            |g, count| {
+                assert_eq!(*count, g.committed_seq);
+                assert!(g.batches.len() <= 2);
+                // The owning writer also binds its database marker/current
+                // state after the complete fold. A valid historical prefix
+                // alone is not the expected current private signing history.
+                if (g.committed_seq, g.committed_hash, g.len()?) != expected {
+                    return Err(StoreError::HistoryUnavailable);
+                }
+                Ok(())
+            },
+        )
+    };
+    let (g, count) = audit().unwrap();
     assert_eq!(count, expected.0);
     assert_eq!(
         (g.committed_seq, g.committed_hash, g.len().unwrap()),
         expected
     );
     assert_eq!(g.batches.len(), 2);
-    assert_eq!(g.segment_generation, 1);
+    assert_eq!(g.segment_generation, 3);
+    drop(g);
+
+    let saved = fs::read(&middle).unwrap();
+    let missing = middle.with_extension("missing");
+    fs::rename(&middle, &missing).unwrap();
+    assert!(audit().is_err());
+    fs::rename(&missing, &middle).unwrap();
+    let mut corrupt = saved.clone();
+    *corrupt.last_mut().unwrap() ^= 1;
+    fs::write(&middle, &corrupt).unwrap();
+    assert!(audit().is_err());
+    assert_eq!(fs::read(&middle).unwrap(), corrupt);
+    fs::write(&middle, saved).unwrap();
+
+    let saved = fs::read(&active).unwrap();
+    let header_len = 16 + 32 + 32 + SegmentSelection::SIZE + 8 + 32;
+    let historical_prefix = &saved[..header_len];
+    fs::write(&active, historical_prefix).unwrap();
+    assert!(matches!(audit(), Err(StoreError::HistoryUnavailable)));
+    assert_eq!(fs::read(&active).unwrap(), historical_prefix);
+    fs::write(&active, saved).unwrap();
+
+    let (mut g, _) = audit().unwrap();
+    append(&mut g, Event::Delivered(259));
+    assert_eq!(g.committed_seq, expected.0 + 1);
+    assert_eq!(g.segment_generation, 3);
+    assert_eq!(g.batches.len(), 2);
+    drop(g);
+    fs::remove_dir_all(root).unwrap();
 }

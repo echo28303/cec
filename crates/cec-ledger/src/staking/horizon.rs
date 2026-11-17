@@ -19,6 +19,125 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a6_target_completion_work_reads_live_and_archived_selection() {
+        // RESOURCE DATA: genuine fixture metadata, with a synthetic NO_EXCESS
+        // request isolating lookup/counter behavior. No native inclusion or
+        // proof/signing authority is claimed by these rows.
+        let mut state = crate::staking::redelegation_fixture();
+        let entitlement = state
+            .genesis
+            .partition()
+            .entitlements()
+            .iter()
+            .find(|row| row.role == Role::Delegation)
+            .unwrap()
+            .identity;
+        let original = state.initial_metadata(entitlement).unwrap();
+        let pool = state.account(original.pool).unwrap().pool;
+        let request_id = [217; 32];
+        let target_atoms = cec_nam::supply::TOTAL_CEC as u64;
+        let (retained_units, withdrawn_units) = target::select_private_target(
+            pool.backing,
+            pool.supply.into(),
+            original.units,
+            target_atoms,
+        )
+        .unwrap();
+        assert_eq!(retained_units, original.units);
+        assert_eq!(withdrawn_units, Shares::ZERO);
+        let selection = TargetSelection {
+            height: 1,
+            operation_index: 0,
+            quote_backing: pool.backing,
+            quote_supply: pool.supply.into(),
+            original_units: original.units,
+            target_atoms,
+            retained_units,
+            withdrawn_units,
+            source: request_id,
+            original,
+        };
+        let lock = selection.owner_lock();
+        let mut request = Request {
+            pending: selection.pending().unwrap(),
+            mode: RequestMode::Target(selection),
+            statement: [218; 32],
+            requested_height: 1,
+            requested_seconds: 12,
+            effective_height: None,
+            result: None,
+            realized: false,
+        };
+        state.config.local_profile = cec_core::pndr_dpos_b10_a6_binding::owner_frontier_profile();
+        state.requests.insert(request_id, request.clone());
+        let check = |state: &State| {
+            let work = state.completion_work(&lock).unwrap();
+            assert_eq!(
+                (work.steps, work.active, work.carries, work.unrequested),
+                (5, 1, 1, 0)
+            );
+            assert_eq!(work.destination_carry, None);
+        };
+        check(&state); // Pending native request is still in the live scheduler.
+        let mut crossed = lock.clone();
+        crossed.target_lineage[0] ^= 1;
+        assert!(matches!(
+            state.completion_work(&crossed),
+            Err(Reject::Context)
+        ));
+        state.requests.remove(&request_id);
+        assert!(matches!(state.completion_work(&lock), Err(Reject::Context)));
+
+        let directory =
+            std::env::temp_dir().join(format!("cec-target-completion-v2-{}", std::process::id()));
+        assert!(!directory.exists());
+        let context = crate::page_store::Context {
+            network: [219; 32],
+            config: [220; 32],
+            genesis: [221; 32],
+            profile: state.config.local_profile,
+        };
+        let mut archive = retained_operations::RetainedOperations::open(
+            &directory,
+            [222; 32],
+            context,
+            state.config,
+        )
+        .unwrap();
+        request.realized = true;
+        let mut limits = retained_work::Limits::selected();
+        archive
+            .put_request(
+                request_id,
+                &request,
+                3,
+                None,
+                None,
+                &mut limits.candidate,
+                &mut limits.candidate_rows,
+            )
+            .unwrap();
+        let cold = retained_operations::RetainedOperations::open(
+            &directory,
+            [222; 32],
+            context,
+            state.config,
+        )
+        .unwrap()
+        .select(&archive.encode())
+        .unwrap();
+        state.retained_operations = Some(cold);
+        check(&state); // Private realization may occur after the row is paged.
+        assert!(matches!(
+            state.completion_work(&crossed),
+            Err(Reject::Context)
+        ));
+        drop(state);
+        drop(archive);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn h_settled_move_keeps_wait_and_clock_until_authenticated_e() {
         // RESOURCE DATA only: synthetic lot/clock rows isolate admission debt.
         // Genuine common-state settlement/replay is checked by the joined path.
@@ -182,11 +301,12 @@ impl State {
             Class::BondedReserve => {
                 // Existing direct legacy credits remain outside the captured
                 // withdrawal lane. Public class labels cannot create its debt.
-                let captured = metadata
-                    .exposures
-                    .first()
-                    .and_then(|e| self.reserve_result_by_identity(e.history).ok())
-                    .is_some_and(|r| r.metadata().is_ok_and(|m| m == *metadata));
+                let captured = match metadata.exposures.first() {
+                    Some(e) => self
+                        .find_reserve_result(e.history)?
+                        .is_some_and(|r| r.metadata().is_ok_and(|m| m == *metadata)),
+                    None => false,
+                };
                 if captured { (4, 0, 1) } else { (0, 0, 0) }
             }
             Class::Reserved | Class::ReserveReserved => (3, 0, 1),
@@ -206,7 +326,7 @@ impl State {
             }
             Class::TargetReserved => {
                 let selection = self
-                    .target_selection(metadata.reservation)
+                    .target_selection_checked(metadata.reservation)?
                     .ok_or(Reject::Context)?;
                 if selection.owner_lock() != *metadata {
                     return Err(Reject::Context);

@@ -48,7 +48,7 @@ pub struct MonetaryAudit {
     pub native_tip_hex: String,
     pub engine_genesis_sha256: String,
     pub checkpoint_tree_size: u64,
-    pub checkpoint_spent_nullifiers: usize,
+    pub checkpoint_spent_nullifiers: u64,
     pub issued_atomic: String,
     pub collected_fees_atomic: String,
     pub supplied_receipt_artifacts: usize,
@@ -103,14 +103,12 @@ pub fn audit_known_final_receipts(
             previous.supplied_artifacts += 1;
             continue;
         }
-        let height = ledger.applied().get(&id).map(|position| position.0);
+        let height = ledger.applied_checked(&id)?.map(|position| position.0);
         if height.is_some() {
-            if payment
-                .nullifiers()
-                .iter()
-                .any(|nf| ledger.spends().get(nf) != Some(&id))
-            {
-                return Err(AuditError::Accounting);
+            for nf in payment.nullifiers() {
+                if ledger.spend_checked(nf)? != Some(id) {
+                    return Err(AuditError::Accounting);
+                }
             }
             checkpointed += 1;
         } else {
@@ -120,7 +118,7 @@ pub fn audit_known_final_receipts(
                 return Err(AuditError::Conflict);
             }
             for nf in payment.nullifiers() {
-                if ledger.spends().contains_key(nf) || !pending_nullifiers.insert(*nf) {
+                if ledger.spend_checked(nf)?.is_some() || !pending_nullifiers.insert(*nf) {
                     return Err(AuditError::Conflict);
                 }
             }
@@ -162,7 +160,7 @@ pub fn audit_known_final_receipts(
         native_tip_hex: hex::encode(replay.native_tip()),
         engine_genesis_sha256: hex::encode(replay.engine_genesis_sha256()),
         checkpoint_tree_size: ledger.tree_size(),
-        checkpoint_spent_nullifiers: ledger.spends().len(),
+        checkpoint_spent_nullifiers: ledger.spent_count(),
         issued_atomic: ledger.issued().to_string(),
         collected_fees_atomic: ledger.collected_fees().to_string(),
         supplied_receipt_artifacts: receipts.len(),

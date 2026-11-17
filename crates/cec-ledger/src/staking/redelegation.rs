@@ -49,6 +49,28 @@ pub struct MoveActivation {
     pub liability_deadline: u64,
     pub maturity_seconds: u128,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct MoveClearance {
+    pub activated: bool,
+    pub height: u64,
+    pub maturity: u128,
+    pub deadline: u64,
+}
+impl MoveClearance {
+    fn allows(self, height: u64, seconds: u64, no_evidence: bool) -> bool {
+        !self.activated
+            || (height >= self.height
+                && u128::from(seconds) >= self.maturity
+                && seconds > self.deadline
+                && no_evidence)
+    }
+    fn include(&mut self, activation: MoveActivation) {
+        self.activated = true;
+        self.height = self.height.max(activation.effective_height);
+        self.maturity = self.maturity.max(activation.maturity_seconds);
+        self.deadline = self.deadline.max(activation.liability_deadline);
+    }
+}
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct MoveRecord {
     pub accepted_operation: u32,
@@ -211,14 +233,21 @@ pub(super) fn convert(
     ))
 }
 impl State {
+    pub fn move_result_checked(&self, id: Id) -> Result<Option<MoveResult>> {
+        Ok(self.request_record(id)?.and_then(|r| match r.mode {
+            RequestMode::Move(m) => m.result,
+            _ => None,
+        }))
+    }
     pub fn move_result(&self, request: Id) -> Option<&MoveResult> {
+        assert!(!self.config.retained_frontier(), "use checked Move result");
         match &self.requests.get(&request)?.mode {
             RequestMode::Move(m) => m.result.as_ref(),
             _ => None,
         }
     }
     pub fn move_activation(&self, request: Id) -> Result<Option<MoveActivation>> {
-        let Some(lot) = self.move_result(request) else {
+        let Some(lot) = self.move_result_checked(request)? else {
             return Ok(None);
         };
         if lot.quote.is_none() {
@@ -227,11 +256,12 @@ impl State {
         let Some(block) = self.history_record(lot.effective_height)? else {
             return Ok(None);
         };
-        let powers = self
-            .history
-            .get(&lot.effective_height)
-            .ok_or(Reject::Context)?;
-        if lot.vector != vector_digest(powers) {
+        // E authority may have left the small resident projection. Authenticate
+        // its exact retained row; a floor from an earlier E cannot substitute.
+        let authority = self.authority_snapshot(lot.effective_height)?;
+        if authority.effective_height != lot.effective_height
+            || lot.vector != vector_digest(&authority.powers)
+        {
             return Err(Reject::Context);
         }
         Ok(Some(MoveActivation {
@@ -252,19 +282,30 @@ impl State {
             ),
         }))
     }
-    pub(super) fn move_by_identity(&self, identity: Id) -> Result<&MoveResult> {
+    pub(super) fn move_by_identity(&self, identity: Id) -> Result<MoveResult> {
+        if let Some(rows) = &self.retained_operations {
+            if let Some(r) = rows.request_by_result(identity)? {
+                if let RequestMode::Move(m) = r.mode {
+                    return m.result.ok_or(Reject::State);
+                }
+                return Err(Reject::Context);
+            }
+        }
         self.requests
             .values()
-            .filter_map(|r| match &r.mode {
-                RequestMode::Move(m) => m.result.as_ref(),
+            .find_map(|r| match &r.mode {
+                RequestMode::Move(m) => m
+                    .result
+                    .as_ref()
+                    .filter(|m| m.identity() == Ok(identity))
+                    .cloned(),
                 _ => None,
             })
-            .find(|m| m.identity().is_ok_and(|i| i == identity))
             .ok_or(Reject::Context)
     }
     pub fn historical_move_request(&self, request: Id) -> Result<(Id, u64, Metadata, Id)> {
-        self.validate_durable()?;
-        let r = self.requests.get(&request).ok_or(Reject::Context)?;
+        self.validate_durable_for_read()?;
+        let r = self.request_record(request)?.ok_or(Reject::Context)?;
         let RequestMode::Move(m) = &r.mode else {
             return Err(Reject::Context);
         };
@@ -297,7 +338,7 @@ impl State {
             || self.is_disabled(destination)
             || self.is_retired(destination)
             || self.is_tombstoned(destination)
-            || self.consensus_key_tombstoned(self.account(destination)?.consensus)
+            || self.checked_consensus_key_tombstoned(self.account(destination)?.consensus)?
         {
             return Err(Reject::Authorization);
         }
@@ -343,7 +384,7 @@ impl State {
         input: &Metadata,
         height: u64,
     ) -> Result<Vec<Metadata>> {
-        self.validate_durable()?;
+        self.validate_durable_for_read()?;
         let r = self.move_request(input)?;
         let RequestMode::Move(m) = &r.mode else {
             return Err(Reject::State);
@@ -357,13 +398,12 @@ impl State {
         }
         result.outputs(self.move_activation(result.request)?)
     }
-    fn move_request(&self, input: &Metadata) -> Result<&Request> {
+    fn move_request(&self, input: &Metadata) -> Result<Request> {
         if input.class != Class::MoveReserved {
             return Err(Reject::Authorization);
         }
         let r = self
-            .requests
-            .get(&input.reservation)
+            .request_record(input.reservation)?
             .ok_or(Reject::Context)?;
         if r.pending != *input || !matches!(r.mode, RequestMode::Move(_)) {
             return Err(Reject::Context);
@@ -390,6 +430,11 @@ impl State {
                 || e.debt != Units::ZERO
             {
                 return Err(Reject::Context);
+            }
+            if self.config.retained_frontier() {
+                self.archived_move_source_portion(lot.identity()?)?
+                    .ok_or(Reject::Context)?;
+                return Ok(());
             }
             return self.check_cohort(expected);
         }
@@ -425,22 +470,47 @@ impl State {
         {
             return Err(Reject::Context);
         }
+        if self.config.retained_frontier() {
+            self.archived_move_source_portion(lot.identity()?)?
+                .ok_or(Reject::Context)?;
+            return Ok(());
+        }
         // Prior source lots must remain present and strictly older. No cycle or
         // arbitrary imported history can turn a descendant into a genesis claim.
-        let mut prior = &lot.source;
+        let mut prior = lot.source.clone();
         let mut before = lot.effective_height;
-        for _ in 0..=self.requests.len() {
+        for _ in 0..=usize::try_from(self.request_count()?).map_err(|_| Reject::Bounds)? {
             if prior.move_lineage == [0; 32] {
-                return self.check_cohort(prior);
+                return self.check_cohort(&prior);
             }
             let parent = self.move_by_identity(prior.move_lineage)?;
             if parent.effective_height >= before {
                 return Err(Reject::Context);
             }
             before = parent.effective_height;
-            prior = &parent.source;
+            prior = parent.source;
         }
         Err(Reject::Context)
+    }
+    pub(super) fn move_source_clearance(&self, lot: &MoveResult) -> Result<MoveClearance> {
+        let lineage = lot.source.move_lineage;
+        if lineage == [0; 32] {
+            return Ok(MoveClearance::default());
+        }
+        let parent = self.move_by_identity(lineage)?;
+        if parent.effective_height >= lot.effective_height {
+            return Err(Reject::Context);
+        }
+        let mut summary = self
+            .archived_move_source_clearance(lineage)?
+            .ok_or(Reject::Context)?;
+        if parent.quote.is_some() {
+            summary.include(
+                self.move_activation(parent.request)?
+                    .ok_or(Reject::Authorization)?,
+            );
+        }
+        Ok(summary)
     }
     pub(super) fn check_move_clearance(
         &self,
@@ -449,8 +519,28 @@ impl State {
         seconds: u64,
         no_evidence: bool,
     ) -> Result<()> {
+        if self.config.retained_frontier() {
+            if m.move_lineage == [0; 32] {
+                return Ok(());
+            }
+            let lot = self.move_by_identity(m.move_lineage)?;
+            let mut summary = self
+                .archived_move_source_clearance(m.move_lineage)?
+                .ok_or(Reject::Context)?;
+            if lot.quote.is_some() {
+                summary.include(
+                    self.move_activation(lot.request)?
+                        .ok_or(Reject::Authorization)?,
+                );
+            }
+            return if summary.allows(height, seconds, no_evidence) {
+                Ok(())
+            } else {
+                Err(Reject::Authorization)
+            };
+        }
         let mut lineage = m.move_lineage;
-        for _ in 0..=self.requests.len() {
+        for _ in 0..=usize::try_from(self.request_count()?).map_err(|_| Reject::Bounds)? {
             if lineage == [0; 32] {
                 return Ok(());
             }
@@ -540,7 +630,7 @@ pub(super) fn projection(
             && (current.iter().any(|p| p.pool == r.pending.pool)
                 || state.excluded_at(r.pending.pool, height))
             && !state.excluded_at(m.destination, height)
-            && !state.key_excluded_at(destination.consensus, height)
+            && !state.key_excluded_at(destination.consensus, height)?
             && current.iter().any(|p| p.pool == m.destination)
             && power_sum != 0
             && source.pool.backing >= source.pool.supply
@@ -607,7 +697,7 @@ pub(super) fn projection(
         &current.iter().map(|p| p.pool).collect(),
         &state.live,
     )?;
-    state.exclude_tombstones(&mut out.powers, height);
+    state.exclude_tombstones(&mut out.powers, height)?;
     if !out.powers.is_empty() || !state.security_transition_at(height) {
         registry::validate(&out.powers)?;
     }
@@ -677,9 +767,9 @@ impl State {
                         o + if *s == pool { u128::from(c.get()) } else { 0 },
                     )
                 });
-        self.requests
-            .values()
-            .try_fold(initial, |(incoming, outgoing), r| {
+        self.request_records()
+            .try_fold(initial, |(incoming, outgoing), row| {
+                let (_, r) = row?;
                 let RequestMode::Move(m) = &r.mode else {
                     return Ok((incoming, outgoing));
                 };
@@ -764,3 +854,50 @@ impl State {
 #[cfg(test)]
 #[path = "redelegation_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod retained_clearance_tests {
+    use super::*;
+    #[test]
+    fn retained_move_clearance_summary_matches_exact_ancestor_boundaries() {
+        let ancestors = [
+            MoveActivation {
+                effective_height: 7,
+                effective_seconds: 12,
+                effective_nanos: 0,
+                block: [1; 32],
+                liability_deadline: 110,
+                maturity_seconds: 120,
+            },
+            MoveActivation {
+                effective_height: 9,
+                effective_seconds: 24,
+                effective_nanos: 0,
+                block: [2; 32],
+                liability_deadline: 105,
+                maturity_seconds: 130,
+            },
+        ];
+        let mut summary = MoveClearance::default();
+        for a in ancestors {
+            summary.include(a);
+        }
+        for (height, seconds, clear) in [
+            (8, 200, true),
+            (9, 129, true),
+            (9, 130, true),
+            (9, 130, false),
+            (10, 110, true),
+            (10, 200, true),
+        ] {
+            let exact = ancestors.iter().all(|a| {
+                height >= a.effective_height
+                    && u128::from(seconds) >= a.maturity_seconds
+                    && seconds > a.liability_deadline
+                    && clear
+            });
+            assert_eq!(summary.allows(height, seconds, clear), exact);
+        }
+        assert!(MoveClearance::default().allows(0, 0, false));
+    }
+}

@@ -82,6 +82,63 @@ fn s06_p6_target_checked_selector_minimum_rounding_and_bounds() {
     assert_eq!(k, u(Q));
     assert_eq!(k.checked_add(x).unwrap(), max);
 }
+
+#[cfg(feature = "local-fault-tests")]
+#[test]
+fn a6_target_completion_crosses_provisioning_boundary_without_expiring_rights() {
+    let f = retained_partial_exit_tests::genesis_fixture();
+    let config = Config {
+        local_profile: cec_core::pndr_dpos_b10_a1_binding::profile(),
+        trust_seconds: TRUST_SECONDS,
+        evidence_seconds: EVIDENCE_SECONDS,
+        unbonding_seconds: UNBONDING_SECONDS,
+        ..f.state.config
+    };
+    let directory =
+        std::env::temp_dir().join(format!("cec-a6-target-horizon-{}", std::process::id()));
+    assert!(!directory.exists());
+    let context = State::retained_page_context(&f.state.genesis, config);
+    let mut state =
+        State::initialize_retained(&f.state.genesis, &f.trust, config, &directory, context)
+            .unwrap();
+    for height in 1..=17 {
+        retained_partial_exit_tests::begin(&mut state, height, 0);
+        retained_partial_exit_tests::finish(&mut state);
+    }
+    retained_partial_exit_tests::begin(&mut state, 18, 0);
+    assert_eq!(state.retained_selected_end(), Some(20));
+    let original = state.initial_metadata(f.delegator).unwrap();
+    let selected = state.select_target(&original, 1, [211; 32], 0).unwrap();
+    assert!(selected.retained_units > Shares::ZERO);
+    assert!(selected.withdrawn_units > Shares::ZERO);
+    // Full withdrawal and no-excess ownership return also retain a continuation.
+    assert!(state.select_target(&original, 0, [212; 32], 0).is_ok());
+    assert!(
+        state
+            .select_target(&original, 100_000_000, [213; 32], 0)
+            .is_ok()
+    );
+    // Removing an economic terminal does not permit coordinate wraparound.
+    for (kept, withdrawn) in [(u(1), u(1)), (u(0), u(1)), (u(1), u(0))] {
+        assert!(
+            state
+                .check_target_horizon_at(u64::MAX, kept, withdrawn)
+                .is_err()
+        );
+    }
+    let mut historical = state.clone();
+    historical.config.local_profile = commission_core_profile();
+    assert!(
+        historical
+            .check_target_horizon_at(MAX_BLOCKS as u64 - 1, u(1), u(1))
+            .is_err()
+    );
+    // This check never selects a successor or grants the next block authority.
+    assert_eq!(state.retained_selected_end(), Some(20));
+    drop(state);
+    drop(historical);
+    std::fs::remove_dir_all(directory).unwrap();
+}
 #[test]
 fn s06_p6_target_offline_retained_branch_and_archived_selection() {
     let f = target_fixture();

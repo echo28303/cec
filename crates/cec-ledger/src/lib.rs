@@ -17,9 +17,13 @@ pub mod genesis_import_observation;
 pub mod genesis_publication;
 #[cfg(feature = "pndr-local-network-candidate")]
 pub mod local_authorization;
+mod native_history;
+mod native_history_index;
+pub use native_history::PublicHistoryRecord;
 pub mod page_store;
 pub mod paged_state;
 pub use cec_core::block_context::{BlockContext, ConsensusTime};
+pub mod history_work;
 pub mod staking;
 pub mod state_view;
 use cec_core::{
@@ -759,6 +763,10 @@ struct State {
     commitment_membership: OrdSet<Id>,
     payments: Vector<CommittedPayment>,
     block_context: BlockContext,
+    native_history: Option<Arc<std::sync::Mutex<paged_state::PagedLedger>>>,
+    native_summary: Option<state_view::StateSummary>,
+    native_index: Option<native_history_index::NativeHistoryIndex>,
+    native_directory: Option<Arc<std::path::PathBuf>>,
 }
 #[derive(Clone)]
 pub struct Ledger {
@@ -1085,13 +1093,33 @@ impl PreparedCheckpoint {
         self.next.hash
     }
     pub fn root(&self) -> Id {
-        self.next.tree.root().to_bytes()
+        self.next
+            .native_summary
+            .map_or_else(|| self.next.tree.root().to_bytes(), |s| s.root)
     }
     pub fn tree_size(&self) -> u64 {
-        self.next.tree.len()
+        self.next
+            .native_summary
+            .map_or_else(|| self.next.tree.len(), |s| s.tree_size)
     }
     pub fn payments(&self) -> &[VerifiedPayment] {
         &self.payments
+    }
+    /// Exact prepared scope: the checked new-block overlay precedes its
+    /// immutable public-history base. Raw proposed entries are never receipts.
+    pub fn applied_checked(&self, id: &Id) -> Result<Option<(u64, u32)>> {
+        if let Some((_, position)) = self.delta.applied().iter().find(|(tx, _)| tx == id) {
+            return Ok(Some(*position));
+        }
+        match &self.next.native_history {
+            Some(history) => state_view::StateView::applied(
+                &mut *history
+                    .lock()
+                    .map_err(|_| LedgerError::PublicStateCorrupt)?,
+                id,
+            ),
+            None => Ok(self.next.applied.get(id).copied()),
+        }
     }
     pub fn entries(&self) -> &[Vec<u8>] {
         &self.entries
@@ -1109,7 +1137,9 @@ impl PreparedCheckpoint {
         self.next.fees
     }
     pub fn spent_count(&self) -> u64 {
-        self.next.spends.len() as u64
+        self.next
+            .native_summary
+            .map_or(self.next.spends.len() as u64, |s| s.spent_count)
     }
 }
 
@@ -1331,6 +1361,10 @@ impl Ledger {
             fee_digest: empty_fee_digest(),
             fee_holdings: OrdMap::new(),
             payments: Vector::new(),
+            native_history: None,
+            native_summary: None,
+            native_index: None,
+            native_directory: None,
             block_context: BlockContext::legacy(0),
         };
         let summary = state_view::StateSummary {
@@ -1446,6 +1480,12 @@ impl Ledger {
         verifier: Arc<evidence_verifier::EvidenceVerifier>,
     ) -> Result<()> {
         check_evidence_verifier_binding(self.descriptor(), &verifier)?;
+        if let Some(pages) = &self.state.native_history {
+            pages
+                .lock()
+                .map_err(|_| LedgerError::PublicStateCorrupt)?
+                .bind_evidence_verifier(verifier.clone())?;
+        }
         self.evidence_verifier = Some(verifier);
         Ok(())
     }
@@ -1462,6 +1502,10 @@ impl Ledger {
         &self.genesis_artifacts
     }
     pub fn committed_payments(&self) -> &Vector<CommittedPayment> {
+        assert!(
+            self.state.native_history.is_none(),
+            "use checked native history point or streaming API"
+        );
         &self.state.payments
     }
     pub fn height(&self) -> u64 {
@@ -1474,21 +1518,41 @@ impl Ledger {
         self.state.history
     }
     pub fn root(&self) -> Id {
-        self.state.tree.root().to_bytes()
+        self.state
+            .native_summary
+            .map_or_else(|| self.state.tree.root().to_bytes(), |s| s.root)
     }
     pub fn tree(&self) -> &CommitmentTree {
+        assert!(
+            self.state.native_history.is_none(),
+            "use checked native history point or streaming API"
+        );
         &self.state.tree
     }
     pub fn tree_size(&self) -> u64 {
-        self.state.tree.len()
+        self.state
+            .native_summary
+            .map_or_else(|| self.state.tree.len(), |s| s.tree_size)
     }
     pub fn commitments(&self) -> &Vector<Id> {
+        assert!(
+            self.state.native_history.is_none(),
+            "use checked native history point or streaming API"
+        );
         &self.state.commitments
     }
     pub fn spends(&self) -> &SpendMap {
+        assert!(
+            self.state.native_history.is_none(),
+            "use checked native history point or streaming API"
+        );
         &self.state.spends
     }
     pub fn accepted_roots(&self) -> &RootHistory {
+        assert!(
+            self.state.native_history.is_none(),
+            "use checked native history point or streaming API"
+        );
         &self.state.roots
     }
     pub fn issued(&self) -> u128 {
@@ -1509,12 +1573,20 @@ impl Ledger {
         self.state.fees
     }
     pub fn fee_holding(&self, block: &Id) -> Option<&FeeHolding> {
+        assert!(
+            self.state.native_history.is_none(),
+            "use fee_holding_checked"
+        );
         self.state.fee_holdings.get(block)
     }
     pub fn fee_digest(&self) -> Id {
         self.state.fee_digest
     }
     pub fn fee_holdings(&self) -> &OrdMap<Id, FeeHolding> {
+        assert!(
+            self.state.native_history.is_none(),
+            "use checked native history point or streaming API"
+        );
         &self.state.fee_holdings
     }
     pub fn staking(&self) -> Option<&staking::State> {
@@ -1546,6 +1618,10 @@ impl Ledger {
         &self.state.registry
     }
     pub fn applied(&self) -> &OrdMap<Id, (u64, u32)> {
+        assert!(
+            self.state.native_history.is_none(),
+            "use checked native history point or streaming API"
+        );
         &self.state.applied
     }
     pub fn chain_id(&self) -> String {
@@ -1663,7 +1739,7 @@ impl Ledger {
                 bytes,
                 self.descriptor.nam_context(),
                 self.descriptor.nam_artifacts(),
-                self.accepted_roots(),
+                &self.proof_root(&candidate)?,
                 self.registry(),
                 self.descriptor.swap_native_bindings()?,
                 false,
@@ -1673,7 +1749,7 @@ impl Ledger {
             bytes,
             self.descriptor.nam_context(),
             self.descriptor.nam_artifacts(),
-            self.accepted_roots(),
+            &self.proof_root(&candidate)?,
             self.registry(),
         )?)
     }
@@ -1688,8 +1764,8 @@ impl Ledger {
             // An already-applied exact retry may return its retained result;
             // every fresh promise must own an unconsumed eligible original.
             if !self
-                .applied()
-                .contains_key(&candidate.identity().map_err(LedgerError::Nam)?)
+                .applied_checked(&candidate.identity().map_err(LedgerError::Nam)?)?
+                .is_some()
             {
                 self.staking()
                     .ok_or(LedgerError::UnsupportedKind)?
@@ -1731,7 +1807,7 @@ impl Ledger {
                 bytes,
                 self.descriptor.nam_context(),
                 self.descriptor.nam_artifacts(),
-                self.accepted_roots(),
+                &self.proof_root(&candidate)?,
                 self.registry(),
                 self.descriptor.swap_native_bindings()?,
                 true,
@@ -1743,7 +1819,7 @@ impl Ledger {
             bytes,
             self.descriptor.nam_context(),
             self.descriptor.nam_artifacts(),
-            self.accepted_roots(),
+            &self.proof_root(&candidate)?,
             self.registry(),
         )?)
     }
@@ -1755,16 +1831,15 @@ impl Ledger {
             // Fresh promises must still be executable under committed state.
             // Exact applied retries return their terminal result before this
             // check. The common fold independently owns final application.
-            if payment
-                .nullifiers()
-                .iter()
-                .any(|n| self.state.spends.contains_key(n))
-                || payment
-                    .commitments()
-                    .iter()
-                    .any(|c| self.state.commitment_membership.contains(c))
-            {
-                return Err(LedgerError::Spent);
+            for nf in payment.nullifiers() {
+                if self.spend_checked(nf)?.is_some() {
+                    return Err(LedgerError::Spent);
+                }
+            }
+            for cm in payment.commitments() {
+                if self.commitment_exists_checked(cm)? {
+                    return Err(LedgerError::Spent);
+                }
             }
         }
         state_view::check_swap_eligibility(
@@ -1797,7 +1872,7 @@ impl Ledger {
             bytes,
             self.descriptor.nam_context(),
             self.descriptor.nam_artifacts(),
-            self.accepted_roots(),
+            &self.proof_root(&candidate)?,
             self.registry(),
         )?)
     }
@@ -1812,7 +1887,7 @@ impl Ledger {
             bytes,
             self.descriptor.nam_context(),
             self.descriptor.nam_artifacts(),
-            self.accepted_roots(),
+            &self.proof_root(&candidate)?,
             self.registry(),
         )?)
     }
@@ -1979,6 +2054,30 @@ impl Ledger {
             self.evidence_verifier.as_deref(),
         )
     }
+    /// Prepare against this immutable ledger while the owning writer schedules
+    /// bounded exact-history steps outside its mutable signing/store lock.
+    pub fn prepare_with_native_context_with_history_scheduler<F>(
+        &self,
+        crypto: &NativeCrypto,
+        block: BlockContext,
+        entries: &[Vec<u8>],
+        native: &NativeBlockInput,
+        scheduler: F,
+    ) -> Result<PreparedCheckpoint>
+    where
+        F: for<'s> FnMut(
+            staking::HistoricalPreparation<'s>,
+        ) -> Result<staking::CheckedHistoricalRead>,
+    {
+        self.prepare_with_native_verifier_and_history(
+            crypto,
+            block,
+            entries,
+            native,
+            self.evidence_verifier.as_deref(),
+            scheduler,
+        )
+    }
     /// Authenticate one retained Stage using explicit signed history. The
     /// ordinary native callback continues to use the original live RPC source.
     pub fn prepare_replay_with_native_context(
@@ -2000,6 +2099,37 @@ impl Ledger {
         native: &NativeBlockInput,
         verifier: Option<&evidence_verifier::EvidenceVerifier>,
     ) -> Result<PreparedCheckpoint> {
+        self.prepare_with_native_verifier_and_history(
+            crypto,
+            block,
+            entries,
+            native,
+            verifier,
+            |mut preparation| {
+                while !preparation
+                    .step(staking::HISTORY_WORK_ROWS)
+                    .map_err(LedgerError::Staking)?
+                {
+                    std::thread::yield_now();
+                }
+                preparation.finish().map_err(LedgerError::Staking)
+            },
+        )
+    }
+    fn prepare_with_native_verifier_and_history<F>(
+        &self,
+        crypto: &NativeCrypto,
+        block: BlockContext,
+        entries: &[Vec<u8>],
+        native: &NativeBlockInput,
+        verifier: Option<&evidence_verifier::EvidenceVerifier>,
+        scheduler: F,
+    ) -> Result<PreparedCheckpoint>
+    where
+        F: for<'s> FnMut(
+            staking::HistoricalPreparation<'s>,
+        ) -> Result<staking::CheckedHistoricalRead>,
+    {
         let checked = verify_native_evidence(
             self.descriptor(),
             verifier,
@@ -2014,6 +2144,7 @@ impl Ledger {
             .with_block_context(block)
             .with_native_context(native)
             .with_checked_evidence(checked)
+            .with_history_scheduler(scheduler)
             .evaluate(crypto, block.height, entries)?;
         self.materialize_checkpoint(entries.to_vec(), evaluation)
     }
@@ -2023,6 +2154,12 @@ impl Ledger {
         entries: Vec<Vec<u8>>,
         evaluation: state_view::Evaluation,
     ) -> Result<PreparedCheckpoint> {
+        if let Some(history) = &self.state.native_history {
+            return history
+                .lock()
+                .map_err(|_| LedgerError::PublicStateCorrupt)?
+                .materialize_native(self, entries, evaluation);
+        }
         let height = evaluation.height;
         let view = state_view::MemoryView { ledger: self };
         let mut effects = evaluation.effects;

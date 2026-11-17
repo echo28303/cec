@@ -11,6 +11,15 @@ use cec_ledger::{Ledger, PreparedCheckpoint, evidence_verifier::ReplayHistoryVer
 #[cfg(test)]
 use std::sync::{Condvar, Mutex};
 
+fn any_spent(ledger: &Ledger, nullifiers: &[cec_core::Id]) -> Result<bool, StoreError> {
+    for nf in nullifiers {
+        if ledger.spend_checked(nf)?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(crate) struct Validated {
     pub event: Event,
     pub context: Context,
@@ -20,6 +29,7 @@ pub(crate) struct Validated {
     pub reserve: Option<VerifiedCertificate>,
     pub final_certificate: Option<VerifiedCertificate>,
     pub prepared: Option<PreparedCheckpoint>,
+    pub history_receipt: Option<cec_ledger::staking::CheckedHistoricalRead>,
 }
 impl Validated {
     pub fn new(ledger: &Ledger, crypto: &NativeCrypto, event: &Event) -> Result<Self, StoreError> {
@@ -83,6 +93,7 @@ impl Validated {
             reserve: None,
             final_certificate: None,
             prepared: None,
+            history_receipt: None,
         };
         let native = |raw: &[u8]| {
             if raw.len() > ledger.descriptor().limits().max_transaction_bytes {
@@ -265,6 +276,7 @@ impl Validated {
             reserve: None,
             final_certificate: None,
             prepared: Some(prepared),
+            history_receipt: None,
         }
     }
     pub fn check_current(&self, ledger: &Ledger, event: &Event) -> Result<(), StoreError> {
@@ -277,21 +289,31 @@ impl Validated {
         {
             return Err(StoreError::Integrity);
         }
-        if self.payment.as_ref().is_some_and(|p| {
-            p.nam_candidate().is_some_and(|c| c.body.needs_proof())
-                && !ledger.accepted_roots().contains(p.anchor())
-        }) {
-            return Err(StoreError::Configuration);
+        if let Some(receipt) = &self.history_receipt {
+            ledger
+                .staking()
+                .ok_or(StoreError::Configuration)?
+                .accept_history_receipt(receipt.clone())
+                .map_err(|error| {
+                    if error == cec_nam::dpos::Reject::Context {
+                        StoreError::Busy
+                    } else {
+                        StoreError::from(cec_ledger::LedgerError::Staking(error))
+                    }
+                })?;
         }
-        if matches!(event, Event::LearnReservation { .. })
-            && self.payment.as_ref().is_some_and(|p| {
-                !ledger.applied().contains_key(p.tx_id())
-                    && p.nullifiers()
-                        .iter()
-                        .any(|nf| ledger.spends().contains_key(nf))
-            })
-        {
-            return Err(StoreError::Core(cec_core::Error::AlreadyCheckpointed));
+        if let Some(p) = &self.payment {
+            if p.nam_candidate().is_some_and(|c| c.body.needs_proof())
+                && !ledger.accepted_root_checked(p.anchor())?
+            {
+                return Err(StoreError::Configuration);
+            }
+            if matches!(event, Event::LearnReservation { .. })
+                && ledger.applied_checked(p.tx_id())?.is_none()
+                && any_spent(ledger, p.nullifiers())?
+            {
+                return Err(StoreError::Core(cec_core::Error::AlreadyCheckpointed));
+            }
         }
         if matches!(event, Event::LearnReservation { .. }) {
             // A verified historical certificate is public exclusion knowledge,
@@ -303,12 +325,9 @@ impl Validated {
             return Ok(());
         }
         if let Some(target) = &self.target {
-            if ledger.applied().contains_key(target.tx_id())
-                || !ledger.accepted_roots().contains(target.anchor())
-                || target
-                    .nullifiers()
-                    .iter()
-                    .any(|nf| ledger.spends().contains_key(nf))
+            if ledger.applied_checked(target.tx_id())?.is_some()
+                || !ledger.accepted_root_checked(target.anchor())?
+                || any_spent(ledger, target.nullifiers())?
             {
                 return Err(StoreError::Core(cec_core::Error::AlreadyCheckpointed));
             }
@@ -318,9 +337,9 @@ impl Validated {
             )?;
         }
         if let Some(candidate) = self.payment.as_ref().and_then(|p| p.nam_candidate()) {
-            if !ledger
-                .applied()
-                .contains_key(self.payment.as_ref().unwrap().tx_id())
+            if ledger
+                .applied_checked(self.payment.as_ref().ok_or(StoreError::Integrity)?.tx_id())?
+                .is_none()
             {
                 ledger
                     .check_swap_eligibility(self.payment.as_ref().ok_or(StoreError::Integrity)?)?;

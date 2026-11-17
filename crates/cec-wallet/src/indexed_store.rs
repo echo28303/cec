@@ -760,7 +760,8 @@ pub struct Work {
 
 /// A page's cursor binds the selected wallet/context/manifest/index generation
 /// and is exclusive of the last emitted key.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Cursor {
     wallet: Hash,
     context: Hash,

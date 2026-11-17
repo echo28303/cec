@@ -15,6 +15,34 @@ pub(super) struct SealedHandover {
     installed: Option<Id>,
     released: Option<Id>,
 }
+/// Trusted application assertion, NOT a cryptographic proof or an unforgeable
+/// capability. The pure protocol cannot inspect the owning writer's disk index.
+/// The caller must verify exact retained membership under its private writer lock
+/// before constructing this process-local input. No wire decoder creates it;
+/// client/cache rows must never be used to construct it. The protocol additionally
+/// binds the assertion to its current context and completed-history root.
+#[derive(Clone, Debug)]
+pub struct OwnerAssertedIntentMembership {
+    context: Context,
+    completed_root: Id,
+    records: Vec<IntentRecord>,
+}
+impl OwnerAssertedIntentMembership {
+    pub fn from_trusted_owner_index(
+        context: Context,
+        completed_root: Id,
+        records: Vec<IntentRecord>,
+    ) -> Result<Self> {
+        if records.len() > 2 {
+            return Err(Error::LimitExceeded);
+        }
+        Ok(Self {
+            context,
+            completed_root,
+            records,
+        })
+    }
+}
 impl LocalState {
     /// Selected once from the authenticated P4 core-only descriptor, before
     /// any local financial intent. Earlier admitted profiles retain their limits.
@@ -53,8 +81,172 @@ impl LocalState {
             |e| e.max_handovers(),
         )
     }
-    pub fn completed_handovers(&self) -> u8 {
+    pub fn completed_handovers(&self) -> u64 {
         self.handover_count
+    }
+    /// Selected only by the trusted owner of a fresh retained-history profile,
+    /// before private intent. Historical finite capacities keep their semantics.
+    pub fn enable_retained_handover_intervals(&mut self) -> Result<()> {
+        if self.retained_handover_provision.is_some() {
+            return Ok(());
+        }
+        if self.handover_capacity != Some(Capacity::DposB03Local)
+            || self.handover_count != 0
+            || self.handover.as_ref().is_some_and(|h| {
+                !h.joined || h.cut != 0 || h.installed.is_some() || h.released.is_some()
+            })
+            || !self.handover_originated.is_empty()
+            || !self.signing_authorities.is_empty()
+            || self.operational_extension.is_some()
+            || self.b04_local_capacity.is_some()
+        {
+            return Err(Error::InvalidState);
+        }
+        self.retained_handover_provision = Some((0, self.installed_transition_allowance() as u64));
+        Ok(())
+    }
+    /// The owning durable segment-selection record authenticates the next
+    /// interval and checks its real future byte credit before it is committed.
+    /// This changes no original allocation, history row, clock or reservation.
+    pub fn select_retained_handover_interval(
+        &mut self,
+        generation: u64,
+        predecessor: Id,
+    ) -> Result<()> {
+        let (prior, _) = self
+            .retained_handover_provision
+            .ok_or(Error::InvalidState)?;
+        if prior.checked_add(1) != Some(generation) || predecessor != self.handover_completed_root {
+            return Err(Error::InvalidState);
+        }
+        let end = self
+            .handover_count
+            .checked_add(self.installed_transition_allowance() as u64)
+            .ok_or(Error::CapacityExhausted)?;
+        self.retained_handover_provision = Some((generation, end));
+        Ok(())
+    }
+    /// Trusted owning-ledger assertion, not wire proof. The writer supplies
+    /// this exact roster only after authenticating its retained native snapshot.
+    /// It is a bounded working entry, never reconstructed private signer data.
+    pub fn owner_assert_historical_roster(&mut self, roster: &Roster) -> Result<()> {
+        if self.retained_handover_provision.is_none() {
+            return Err(Error::InvalidState);
+        }
+        let snapshot = handover::Snapshot::new(roster)?;
+        snapshot.check_with_capacity(self.handover_capacity.ok_or(Error::InvalidState)?)?;
+        if self
+            .authority
+            .is_none_or(|current| snapshot.tag.effective_height > current.effective_height)
+            || snapshot.members.len() > self.roster_keys.len()
+            || !self.roster_keys.starts_with(
+                &snapshot
+                    .members
+                    .iter()
+                    .map(|(key, _)| *key)
+                    .collect::<Vec<_>>(),
+            )
+            || self
+                .authority_snapshots
+                .get(&snapshot.tag)
+                .is_some_and(|old| *old != snapshot)
+        {
+            return Err(Error::InvalidRoster);
+        }
+        self.authority_history.insert(snapshot.tag);
+        self.authority_snapshots.insert(snapshot.tag, snapshot);
+        Ok(())
+    }
+    /// V2 keeps current, financial and pinned cut snapshots, plus the finite
+    /// original signing tags. Every other old roster remains with the retained
+    /// native owner and is supplied only for the request that actually needs it.
+    pub fn retain_working_authority_snapshots(&mut self) {
+        if self.retained_handover_provision.is_none() {
+            return;
+        }
+        let mut needed = BTreeSet::new();
+        needed.extend(self.authority);
+        needed.extend(self.financial_authority);
+        needed.extend(self.signing_authorities.values().filter_map(|tag| *tag));
+        if let Some(h) = &self.handover {
+            needed.insert(h.transition.old.tag);
+            needed.insert(h.transition.target.tag);
+        }
+        needed.extend(self.learned.intents.iter().map(|intent| intent.authority));
+        self.authority_history = self
+            .authority_history
+            .iter()
+            .filter(|tag| needed.contains(tag))
+            .copied()
+            .collect();
+        self.authority_snapshots = self
+            .authority_snapshots
+            .iter()
+            .filter(|(tag, _)| needed.contains(tag))
+            .map(|(tag, snapshot)| (*tag, snapshot.clone()))
+            .collect();
+    }
+    pub fn working_authority_snapshot_count(&self) -> usize {
+        self.authority_snapshots.len()
+    }
+    pub fn handover_completed_root(&self) -> Id {
+        self.handover_completed_root
+    }
+    pub fn remaining_handover_allowance(&self) -> Result<usize> {
+        let end = self
+            .retained_handover_provision
+            .map_or(self.installed_transition_allowance() as u64, |(_, end)| end);
+        usize::try_from(
+            end.checked_sub(self.handover_count)
+                .ok_or(Error::InvalidState)?,
+        )
+        .map_err(|_| Error::CapacityExhausted)
+    }
+    fn record_completed_handover(&mut self, completion: Id) -> Result<()> {
+        let count = self
+            .handover_count
+            .checked_add(1)
+            .ok_or(Error::CapacityExhausted)?;
+        if self.remaining_handover_allowance()? == 0 {
+            return Err(Error::CapacityExhausted);
+        }
+        let mut bytes = Vec::new();
+        bytes.extend(self.context.network);
+        bytes.extend(self.context.config);
+        bytes.extend(self.context.profile);
+        bytes.extend(self.handover_completed_root);
+        bytes.extend(count.to_le_bytes());
+        bytes.extend(completion);
+        self.handover_completed_root =
+            handover::digest(b"CEC-RETAINED-FINANCIAL-COMPLETIONS-v1\0", &bytes);
+        self.handover_count = count;
+        if self.retained_handover_provision.is_some() {
+            self.retained_originated_intents
+                .extend(self.signing_authorities.keys().copied());
+            self.continuations.clear();
+            self.learned.intents.clear();
+        }
+        Ok(())
+    }
+    pub(super) fn imported_intent(
+        &self,
+        phase: Phase,
+        tx: Id,
+        authority: AuthorityTag,
+        checked: Option<&OwnerAssertedIntentMembership>,
+    ) -> bool {
+        let intent = IntentRecord {
+            phase,
+            tx,
+            authority,
+        };
+        self.learned.intents.binary_search(&intent).is_ok()
+            || (self.retained_handover_provision.is_some()
+                && checked.is_some_and(|proof| {
+                    proof.context == self.context
+                        && proof.completed_root == self.handover_completed_root
+                        && proof.records.contains(&intent)
+                }))
     }
     pub fn operational_extension(
         &self,
@@ -86,7 +278,7 @@ impl LocalState {
             };
         }
         if self.handover_capacity != Some(Capacity::Legacy)
-            || self.handover_count != crate::pndr_swaps_s08_extension::PRIOR_HANDOVERS
+            || self.handover_count != crate::pndr_swaps_s08_extension::PRIOR_HANDOVERS as u64
             || self.halted
             || self.pending_handover_transition().is_some()
             || !extension.matches_context(
@@ -206,8 +398,7 @@ impl LocalState {
             if !carried
                 && !self.handover_originated.contains(&payment.tx)
                 && (self.handover_originated.len() >= self.installed_local_payment_limit()
-                    || (!prepaid_completion
-                        && self.handover_count >= self.installed_transition_allowance()))
+                    || (!prepaid_completion && self.remaining_handover_allowance()? == 0))
             {
                 return Err(Error::CapacityExhausted);
             }
@@ -372,6 +563,11 @@ impl LocalState {
             .cloned()
             .collect::<BTreeSet<_>>();
         for ((phase, tx), tag) in &self.signing_authorities {
+            if self.retained_handover_provision.is_some()
+                && self.retained_originated_intents.contains(&(*phase, *tx))
+            {
+                continue;
+            }
             if let Some(authority) = tag {
                 intents.insert(IntentRecord {
                     phase: *phase,
@@ -441,7 +637,7 @@ impl LocalState {
             || t.target.tag.effective_height <= t.old.tag.effective_height
             || !t.old.contains_signer(signer)
             || cut == 0
-            || self.handover_count >= self.installed_transition_allowance()
+            || self.remaining_handover_allowance()? == 0
         {
             return Err(Error::InvalidState);
         }
@@ -473,7 +669,7 @@ impl LocalState {
         self.check_transition(t)?;
         if t.old.contains_signer(own_signer)
             || !t.target.contains_signer(own_signer)
-            || self.handover_count >= self.installed_transition_allowance()
+            || self.remaining_handover_allowance()? == 0
         {
             return Err(Error::InvalidState);
         }
@@ -488,6 +684,12 @@ impl LocalState {
         // Only an unused signer may adopt the checked public old authority.
         // Existing private history may never be erased or reconstructed here.
         if self.financial_authority != Some(t.old.tag) {
+            // Finite legacy reports carry their complete safety union. V2 wire
+            // deltas require the exact checked predecessor prefix even for an
+            // unused key; no empty store may adopt an unverified old tip.
+            if self.retained_handover_provision.is_some() {
+                return Err(Error::RecoveryGuarded);
+            }
             if !self.signing_authorities.is_empty()
                 || !self.continuations.is_empty()
                 || !self.handover_originated.is_empty()
@@ -592,6 +794,42 @@ impl LocalState {
         self.learned = merged;
         Ok(())
     }
+    /// Learn one checked public completed interval in intact unused custody.
+    /// The signer must be absent from BOTH active rosters: a report or ACK by
+    /// this key requires its original private seal/install history instead.
+    /// This is not a replacement for a missing private Guard prefix.
+    pub fn import_retained_handover_history(
+        &mut self,
+        completion: &Completion,
+        own_signer: u32,
+    ) -> Result<()> {
+        let (generation, end) = self
+            .retained_handover_provision
+            .ok_or(Error::InvalidState)?;
+        let capacity = self.handover_capacity.ok_or(Error::InvalidState)?;
+        completion.verify_bound_with_capacity(capacity)?;
+        let transition = completion.manifest.transition()?;
+        self.check_transition(transition)?;
+        if self.handover.is_some()
+            || !self.signing_authorities.is_empty()
+            || !self.continuations.is_empty()
+            || !self.handover_originated.is_empty()
+            || transition.old.contains_signer(own_signer)
+            || transition.target.contains_signer(own_signer)
+            || self.financial_authority != Some(transition.old.tag)
+        {
+            return Err(Error::RecoveryGuarded);
+        }
+        let next_end = end.checked_add(1).ok_or(Error::CapacityExhausted)?;
+        let root = completion.root_with_capacity(capacity)?;
+        self.import_handover_projection(&completion.manifest, capacity)?;
+        // Importing a past public cut preserves exactly the already provisioned
+        // future allowance; it creates no additional live transition allowance.
+        self.retained_handover_provision = Some((generation, next_end));
+        self.record_completed_handover(root)?;
+        self.financial_authority = Some(transition.target.tag);
+        Ok(())
+    }
     /// Non-signing catch-up for a retained signer excluded from the target.
     /// Every target ACK remains mandatory. Old active membership requires the
     /// exact own seal; dormant catch-up requires its prior completed excluded cut.
@@ -657,17 +895,13 @@ impl LocalState {
         if self.financial_authority != Some(t.old.tag) {
             return Err(Error::InvalidState);
         }
-        if self.handover_count >= self.installed_transition_allowance() {
+        if self.remaining_handover_allowance()? == 0 {
             return Err(Error::CapacityExhausted);
         }
-        let count = self
-            .handover_count
-            .checked_add(1)
-            .ok_or(Error::CapacityExhausted)?;
         let projection = self.handover_projection()?;
         self.import_handover_projection(&completion.manifest, capacity)?;
         self.financial_authority = Some(t.target.tag);
-        self.handover_count = count;
+        self.record_completed_handover(done)?;
         if old_member {
             let h = self.handover.as_mut().unwrap();
             h.installed = Some(root);
@@ -715,11 +949,11 @@ impl LocalState {
         if Some(h.transition.old.tag) != self.financial_authority {
             return Err(Error::InvalidState);
         }
+        if self.remaining_handover_allowance()? == 0 {
+            return Err(Error::CapacityExhausted);
+        }
         self.financial_authority = Some(h.transition.target.tag);
-        self.handover_count = self
-            .handover_count
-            .checked_add(1)
-            .ok_or(Error::CapacityExhausted)?;
+        self.record_completed_handover(done)?;
         self.handover.as_mut().unwrap().released = Some(done);
         Ok(())
     }
@@ -825,13 +1059,35 @@ impl LocalState {
         binding: crate::conditional::ConditionalBinding,
         reserve: &VerifiedCertificate,
     ) -> Result<Outcome> {
+        self.continue_conditional_publish_with_retained_history(
+            target,
+            contribution,
+            binding,
+            reserve,
+            None,
+        )
+    }
+    pub fn continue_conditional_publish_with_retained_history(
+        &mut self,
+        target: &PaymentFacts,
+        contribution: &PaymentFacts,
+        binding: crate::conditional::ConditionalBinding,
+        reserve: &VerifiedCertificate,
+        checked: Option<&OwnerAssertedIntentMembership>,
+    ) -> Result<Outcome> {
         self.continue_check(contribution)?;
         if !self.learned.conditional.contains(&binding) {
             return Err(Error::RecoveryGuarded);
         }
         let tag = self.authority.ok_or(Error::InvalidRoster)?;
         let statement = binding.statement_id()?;
-        let outcome = self.conditional_publish(target, contribution, binding, reserve)?;
+        let outcome = self.conditional_publish_with_retained_history(
+            target,
+            contribution,
+            binding,
+            reserve,
+            checked,
+        )?;
         if matches!(outcome, Outcome::NewIntent | Outcome::ExistingIntent) {
             self.continuations
                 .insert((Phase::ConditionalPublish, statement, tag));
@@ -1098,9 +1354,9 @@ mod completion_capacity_tests {
             late.enable_handover_with_capacity(Capacity::DposS06Local),
             Err(Error::InvalidState)
         );
-        selected.handover_count = handover::MAX_TRANSITIONS;
+        selected.handover_count = handover::MAX_TRANSITIONS as u64;
         assert_eq!(selected.reserve(&facts(901)), Ok(Outcome::NewIntent));
-        selected.handover_count = Capacity::DposS06Local.max_transitions();
+        selected.handover_count = Capacity::DposS06Local.max_transitions() as u64;
         assert_eq!(selected.reserve(&facts(902)), Err(Error::CapacityExhausted));
         assert_eq!(selected.reserve(&facts(901)), Ok(Outcome::ExistingIntent));
         // Prepaid completion rules and their existing refusal tests are unchanged.
@@ -1113,7 +1369,7 @@ mod completion_capacity_tests {
     #[test]
     fn s06_p3_prepaid_claim_nullifier_keeps_certificate_exclusion_and_leaf_budget() {
         let (mut state, context, keys, roster) = fixture();
-        state.handover_count = handover::MAX_TRANSITIONS;
+        state.handover_count = handover::MAX_TRANSITIONS as u64;
         let mut payment = facts(800);
         payment.authority = None;
         payment.nullifiers = vec![[80; 32]];
@@ -1160,7 +1416,7 @@ mod completion_capacity_tests {
     #[test]
     fn s06_p4_prepaid_merge_excludes_both_inputs_and_keeps_one_native_obligation() {
         let (mut state, context, keys, roster) = fixture();
-        state.handover_count = handover::MAX_TRANSITIONS;
+        state.handover_count = handover::MAX_TRANSITIONS as u64;
         let mut merge = facts(810);
         merge.authority = None;
         merge.nullifiers = vec![[90; 32], [91; 32]];
@@ -1209,7 +1465,7 @@ mod completion_capacity_tests {
         let (mut state, context, keys, roster) = fixture();
         // Constructed transition-boundary counter. This is a protocol component,
         // not eight newly executed store handovers or genuine ledger operations.
-        state.handover_count = handover::MAX_TRANSITIONS;
+        state.handover_count = handover::MAX_TRANSITIONS as u64;
         let payment = facts(1);
         assert_eq!(state.reserve(&payment), Err(Error::CapacityExhausted));
         assert_eq!(state.reserve_completion(&payment), Ok(Outcome::NewIntent));
@@ -1235,7 +1491,7 @@ mod completion_capacity_tests {
             Err(Error::CertifiedConflict)
         );
         let mut uncertified = fixture().0;
-        uncertified.handover_count = handover::MAX_TRANSITIONS;
+        uncertified.handover_count = handover::MAX_TRANSITIONS as u64;
         uncertified.reserve_completion(&payment).unwrap();
         assert_eq!(
             uncertified.reserve_completion(&conflict),
@@ -1316,7 +1572,7 @@ mod completion_capacity_tests {
     #[test]
     fn prepaid_completion_preserves_global_carried_fact_cap() {
         let (mut state, _, _, _) = fixture();
-        state.handover_count = handover::MAX_TRANSITIONS;
+        state.handover_count = handover::MAX_TRANSITIONS as u64;
         // Constructed authenticated-import projection boundary; no handover
         // signature or ledger-authorization claim is made for these facts.
         state.learned.facts = (1000..1255).map(facts).collect();
@@ -1350,5 +1606,118 @@ mod completion_capacity_tests {
         println!(
             "P8_CORE_PREPAID_HEADROOM constructed_imported_facts=255 completion_admitted_at256=true cap257_refused=true local_global_headroom_independent=true"
         );
+    }
+    #[test]
+    fn retained_point_membership_is_exact_and_expires_with_completed_root() {
+        let (_, context, _keys, roster) = fixture();
+        let mut state = LocalState::new(context, 0, &roster).unwrap();
+        state
+            .enable_handover_with_capacity(Capacity::DposB03Local)
+            .unwrap();
+        state.enable_retained_handover_intervals().unwrap();
+        let tag = roster.authority_tag().unwrap();
+        let record = IntentRecord {
+            phase: Phase::Reserve,
+            tx: [60; 32],
+            authority: tag,
+        };
+        let proof = OwnerAssertedIntentMembership::from_trusted_owner_index(
+            context,
+            state.handover_completed_root(),
+            vec![record.clone()],
+        )
+        .unwrap();
+        assert!(state.imported_intent(record.phase, record.tx, tag, Some(&proof)));
+        assert!(!state.imported_intent(Phase::Publish, record.tx, tag, Some(&proof)));
+        assert!(!state.imported_intent(record.phase, [61; 32], tag, Some(&proof)));
+        state.record_completed_handover([62; 32]).unwrap();
+        assert!(!state.imported_intent(record.phase, record.tx, tag, Some(&proof)));
+    }
+    #[test]
+    fn retained_native_checkpoint_projection_keeps_private_facts_and_exact_owner_points() {
+        let (_, context, _, roster) = fixture();
+        let mut state = LocalState::new(context, 0, &roster).unwrap();
+        state
+            .enable_handover_with_capacity(Capacity::DposB03Local)
+            .unwrap();
+        state.enable_retained_handover_intervals().unwrap();
+        let native = |index| {
+            let mut payment = facts(index);
+            payment.nullifiers = vec![payment.tx];
+            payment.authority = None;
+            payment.output_count = 1;
+            payment
+        };
+        let original = native(4100);
+        state.reserve(&original).unwrap();
+        for index in 4200..4400 {
+            let public = native(index);
+            state
+                .owner_assert_checkpoint_scope(&[
+                    (
+                        original.clone(),
+                        false,
+                        vec![None; original.nullifiers.len()],
+                        None,
+                    ),
+                    (
+                        public.clone(),
+                        false,
+                        vec![None; public.nullifiers.len()],
+                        None,
+                    ),
+                ])
+                .unwrap();
+            state.checkpoint(&[public]).unwrap();
+            assert_eq!(state.facts.len(), 1);
+            assert_eq!(state.reserve_count(), 1);
+            assert!(state.finalized_owner.is_empty());
+        }
+        let before = state.clone();
+        assert_eq!(
+            state.owner_assert_checkpoint_scope(&[]),
+            Err(Error::RecoveryGuarded)
+        );
+        assert_eq!(state, before);
+        // The native owner supplies an old exact applied result on demand.
+        let public = native(4200);
+        state
+            .owner_assert_checkpoint_scope(&[
+                (
+                    original.clone(),
+                    false,
+                    vec![None; original.nullifiers.len()],
+                    None,
+                ),
+                (
+                    public.clone(),
+                    true,
+                    vec![Some(public.tx); public.nullifiers.len()],
+                    None,
+                ),
+            ])
+            .unwrap();
+        assert_eq!(state.reserve(&public), Ok(Outcome::AlreadyCheckpointed));
+        let mut conflict = public.clone();
+        conflict.tx = [99; 32];
+        state
+            .owner_assert_checkpoint_scope(&[
+                (
+                    original.clone(),
+                    false,
+                    vec![None; original.nullifiers.len()],
+                    None,
+                ),
+                (
+                    conflict.clone(),
+                    false,
+                    vec![Some(public.tx); conflict.nullifiers.len()],
+                    None,
+                ),
+            ])
+            .unwrap();
+        assert_eq!(state.reserve(&conflict), Err(Error::AlreadyCheckpointed));
+        assert_eq!(state.reserve(&original), Ok(Outcome::ExistingIntent));
+        assert_eq!(state.facts.len(), 1);
     }
 }

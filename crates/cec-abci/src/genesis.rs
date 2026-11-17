@@ -112,6 +112,7 @@ enum ObserverProfile {
     B10IntegratedLocal,
     B10LifetimeLocal,
     B10RetainedLocal,
+    B10RetainedFrontierLocal,
     B04Local,
     SwapsS04,
     SwapsS08,
@@ -120,18 +121,28 @@ enum ObserverProfile {
     SwapsS07,
 }
 
-fn retained_staking_directory(engine_genesis: &Path) -> Result<std::path::PathBuf, BootstrapError> {
-    for root in [
-        cec_core::pndr_dpos_b10_a1_binding::RUN_ROOT,
-        cec_core::pndr_dpos_b10_a2_binding::RUN_ROOT,
-        cec_core::pndr_dpos_b10_a3_binding::RUN_ROOT,
-    ] {
-        let root = Path::new(root);
-        if engine_genesis == root.join("engine/config/genesis.json") {
-            return Ok(root.join("public/staking"));
-        }
+/// Resolve public DATA storage from the independently configured canonical
+/// engine file. This path calculation grants no admission: the retained loader
+/// must authenticate the complete permit before returning a usable genesis.
+/// Resolve only the independently configured canonical engine location. A
+/// manifest cannot appoint this root; the owning loader still checks its full
+/// authorization, genesis and native observer bindings.
+pub fn retained_configured_root(engine_genesis: &Path) -> Result<&Path, BootstrapError> {
+    let root = engine_genesis
+        .ancestors()
+        .nth(3)
+        .ok_or(BootstrapError::Contract)?;
+    if !root.is_absolute()
+        || engine_genesis != root.join("engine/config/genesis.json")
+        || root.canonicalize().ok().as_deref() != Some(root)
+        || engine_genesis.canonicalize().ok().as_deref() != Some(engine_genesis)
+    {
+        return Err(BootstrapError::Contract);
     }
-    Err(BootstrapError::Contract)
+    Ok(root)
+}
+fn retained_staking_directory(engine_genesis: &Path) -> Result<std::path::PathBuf, BootstrapError> {
+    Ok(retained_configured_root(engine_genesis)?.join("public/staking"))
 }
 
 fn native_validators(request: &RequestInitChain) -> Result<BTreeMap<Id, i64>, BootstrapError> {
@@ -989,22 +1000,22 @@ impl ApplicationGenesis {
         cancel: Arc<AtomicBool>,
         deadline: Instant,
     ) -> Result<Self, BootstrapError> {
-        if ![
-            cec_core::pndr_dpos_b10_a1_binding::RUN_ROOT,
-            cec_core::pndr_dpos_b10_a2_binding::RUN_ROOT,
-            cec_core::pndr_dpos_b10_a3_binding::RUN_ROOT,
-        ]
-        .iter()
-        .any(|root| expected_root == Path::new(root))
-        {
-            return Err(BootstrapError::Contract);
-        }
         let selected_genesis = expected_root.join("engine/config/genesis.json");
         if !expected_root.is_absolute()
             || expected_root.canonicalize().ok().as_deref() != Some(expected_root)
             || engine_genesis != selected_genesis
             || engine_genesis.canonicalize().ok().as_deref() != Some(engine_genesis)
         {
+            return Err(BootstrapError::Contract);
+        }
+        // Early crossed-root refusal is not authorization. The full owning
+        // verifier below binds schema/capability, every context/genesis pin,
+        // actors, loopback endpoints and finite execution limits. It also keeps
+        // historical schemas confined to their original exact root allowlist.
+        let manifest =
+            cec_core::cj::parse(authorization, cec_ledger::descriptor::MAX_DESCRIPTOR_BYTES)
+                .map_err(|_| BootstrapError::Contract)?;
+        if manifest["run_root"].as_str() != expected_root.to_str() {
             return Err(BootstrapError::Contract);
         }
         let mut genesis = Self::load_nam_with_observer(
@@ -1016,7 +1027,13 @@ impl ApplicationGenesis {
             trusted,
             cancel.clone(),
             deadline,
-            ObserverProfile::B10RetainedLocal,
+            if manifest["schema_version"]
+                == cec_core::pndr_dpos_b10_a6_binding::OWNER_FRONTIER_AUTHORIZATION_SCHEMA
+            {
+                ObserverProfile::B10RetainedFrontierLocal
+            } else {
+                ObserverProfile::B10RetainedLocal
+            },
         )?;
         check_control(&cancel, deadline)?;
         genesis
@@ -1039,6 +1056,46 @@ impl ApplicationGenesis {
         )?;
         genesis.ledger.bind_evidence_verifier(Arc::new(verifier))?;
         check_control(&cancel, deadline)?;
+        Ok(genesis)
+    }
+
+    /// Explicit owner-frontier startup. Reuse the full retained bootstrap and
+    /// permit verifier, then require its immutable v2 enrollment pin. A v1
+    /// permit cannot select this owner format, even when otherwise valid.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_b10_owner_frontier_local_with_cancel(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+        expected_root: &Path,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, BootstrapError> {
+        let genesis = Self::load_b10_retained_local_with_cancel(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            authorization,
+            expected_root,
+            cancel,
+            deadline,
+        )?;
+        if genesis
+            .ledger()
+            .descriptor()
+            .local_pndr_authorization()
+            .and_then(|permit| permit.retained_owner_frontier_authorization())
+            .is_none()
+        {
+            return Err(BootstrapError::Contract);
+        }
         Ok(genesis)
     }
 
@@ -2905,6 +2962,13 @@ impl ApplicationGenesis {
                     deadline,
                 )?
             }
+            ObserverProfile::B10RetainedFrontierLocal => {
+                NativeExecutable::pin_b10_retained_frontier_local_controlled(
+                    helper,
+                    cancel.clone(),
+                    deadline,
+                )?
+            }
             ObserverProfile::B10LifetimeLocal => {
                 NativeExecutable::pin_b10_lifetime_local_controlled(
                     helper,
@@ -2990,7 +3054,10 @@ impl ApplicationGenesis {
         let limits = Self::wrapper_limits();
         let app_state = EngineAppState::decode(&expected.app_state_bytes, limits)?;
         check_control(&cancel, deadline)?;
-        let mut ledger = if matches!(observer, ObserverProfile::B10RetainedLocal) {
+        let mut ledger = if matches!(
+            observer,
+            ObserverProfile::B10RetainedLocal | ObserverProfile::B10RetainedFrontierLocal
+        ) {
             Ledger::initialize_nam_retained(
                 &crypto,
                 artifacts,
@@ -3044,6 +3111,7 @@ impl ApplicationGenesis {
                     | ObserverProfile::B10IntegratedLocal
                     | ObserverProfile::B10LifetimeLocal
                     | ObserverProfile::B10RetainedLocal
+                    | ObserverProfile::B10RetainedFrontierLocal
                     | ObserverProfile::B10Local
                     | ObserverProfile::B08Local
                     | ObserverProfile::B07Local
@@ -3104,6 +3172,7 @@ impl ApplicationGenesis {
                 | ObserverProfile::B10IntegratedLocal
                 | ObserverProfile::B10LifetimeLocal
                 | ObserverProfile::B10RetainedLocal
+                | ObserverProfile::B10RetainedFrontierLocal
                 | ObserverProfile::B10Local
                 | ObserverProfile::B08Local
                 | ObserverProfile::B07Local
@@ -3122,8 +3191,12 @@ impl ApplicationGenesis {
                     != ledger.descriptor().dpos_b10_integrated_local()
                 || matches!(observer, ObserverProfile::B10LifetimeLocal)
                     != ledger.descriptor().dpos_b10_lifetime_local()
-                || matches!(observer, ObserverProfile::B10RetainedLocal)
-                    != ledger.descriptor().dpos_b10_retained_local()
+                || matches!(
+                    observer,
+                    ObserverProfile::B10RetainedLocal | ObserverProfile::B10RetainedFrontierLocal
+                ) != ledger.descriptor().dpos_b10_retained_local()
+                || matches!(observer, ObserverProfile::B10RetainedFrontierLocal)
+                    != ledger.descriptor().dpos_b10_retained_frontier_local()
                 || matches!(
                     observer,
                     ObserverProfile::B10SupplyVestingLocal
@@ -3418,21 +3491,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a2_retained_loader_uses_only_the_selected_roots_public_storage() {
-        for root in [
-            cec_core::pndr_dpos_b10_a1_binding::RUN_ROOT,
-            cec_core::pndr_dpos_b10_a2_binding::RUN_ROOT,
-            cec_core::pndr_dpos_b10_a3_binding::RUN_ROOT,
-        ] {
-            let root = Path::new(root);
-            assert_eq!(
-                retained_staking_directory(&root.join("engine/config/genesis.json")).unwrap(),
-                root.join("public/staking")
-            );
-        }
-        assert!(
-            retained_staking_directory(Path::new("/tmp/other/engine/config/genesis.json")).is_err()
+    fn retained_storage_uses_canonical_configured_engine_without_granting_authority() {
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        let root = parent.join(format!(
+            "cec-retained-loader-data-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("engine/config")).unwrap();
+        let engine = root.join("engine/config/genesis.json");
+        std::fs::write(&engine, b"public DATA path fixture only").unwrap();
+        assert_eq!(
+            retained_staking_directory(&engine).unwrap(),
+            root.join("public/staking")
         );
+        assert!(retained_staking_directory(&root.join("elsewhere/genesis.json")).is_err());
+        assert!(
+            retained_staking_directory(Path::new("relative/engine/config/genesis.json")).is_err()
+        );
+        let alias = root.join("engine/config/alias.json");
+        std::os::unix::fs::symlink(&engine, &alias).unwrap();
+        assert!(retained_staking_directory(&alias).is_err());
+        // Only disposable DATA created in this test is removed; no signer or
+        // retained historical primary is opened by path-resolution evidence.
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

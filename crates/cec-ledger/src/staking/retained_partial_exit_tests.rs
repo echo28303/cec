@@ -5,7 +5,7 @@ use super::*;
 use cec_nam::dpos::{Class, Metadata, Statement};
 use monetary_state::{EconomicDebit, EconomicDebitKind};
 
-fn genesis_fixture() -> Fixture {
+pub(super) fn genesis_fixture() -> Fixture {
     let count = 4usize;
     let protocol_minimum = 2;
     let schedule = gp::Schedule {
@@ -185,10 +185,10 @@ fn genesis_fixture() -> Fixture {
     }
 }
 
-fn seconds(height: u64) -> u64 {
+pub(super) fn seconds(height: u64) -> u64 {
     100 + 12 * (height - 1)
 }
-fn begin(state: &mut State, height: u64, age: u64) {
+pub(super) fn begin(state: &mut State, height: u64, age: u64) {
     state
         .begin_finalized(
             height,
@@ -200,10 +200,10 @@ fn begin(state: &mut State, height: u64, age: u64) {
         )
         .unwrap();
 }
-fn finish(state: &mut State) {
+pub(super) fn finish(state: &mut State) {
     state.finish_finalized(4_000_000, 0).unwrap();
 }
-fn statement(
+pub(super) fn statement(
     state: &State,
     action: Action,
     tag: u8,
@@ -242,7 +242,7 @@ fn statement(
 
 /// The same public component-data seam as monetary_state_tests: genuine owning
 /// metadata/checks, completion and monetary reducers; no manufactured CheckedClaim.
-fn apply_data(state: &mut State, s: &Statement) {
+pub(super) fn apply_data(state: &mut State, s: &Statement) {
     state.check(s).unwrap_or_else(|error| {
         panic!(
             "A3 component H{} action{} check: {error:?}",
@@ -269,11 +269,19 @@ fn apply_data(state: &mut State, s: &Statement) {
         state.spent.extend(s.nullifiers.iter().map(|nf| nf.bytes()));
     }
     let kind = match s.action {
-        Action::RequestExit => {
+        Action::RequestExit | Action::RequestMove => {
             state.requests.insert(
                 s.nullifiers[0].bytes(),
                 scheduler::Request {
-                    mode: scheduler::RequestMode::Fixed,
+                    mode: if s.action == Action::RequestMove {
+                        scheduler::RequestMode::Move(redelegation::MoveRecord {
+                            accepted_operation: 0,
+                            destination: s.move_destination.unwrap(),
+                            result: None,
+                        })
+                    } else {
+                        scheduler::RequestMode::Fixed
+                    },
                     statement: digest(b"CEC/DPoS/owner-request/v1", &[&s.encode().unwrap()]),
                     pending: s.outputs.last().unwrap().1.clone(),
                     requested_height: state.height,
@@ -287,7 +295,7 @@ fn apply_data(state: &mut State, s: &Statement) {
                 count: before.economic_reservation_count(s).unwrap() as u32,
             })
         }
-        Action::RealizeExit => {
+        Action::RealizeExit | Action::RealizeMove => {
             state
                 .requests
                 .get_mut(&s.inputs[0].reservation)
@@ -341,7 +349,7 @@ fn apply_data(state: &mut State, s: &Statement) {
     }
     state.validate().unwrap();
 }
-fn unchanged_refusal(state: &State, s: &Statement) {
+pub(super) fn unchanged_refusal(state: &State, s: &Statement) {
     let before = state.clone();
     let root = state.retained_history_root();
     let generation = state.retained_page_generation();
@@ -438,6 +446,8 @@ fn a3_genuine_genesis_partial_exit_prices_origin_branches_and_retained_crossing(
             selecting_block: [19; 32],
         })
         .unwrap();
+    finish(&mut state);
+    begin(&mut state, 20, 0);
     let request_id = scalar(2).bytes();
     let original_assets = state.owned_assets(&active).unwrap();
     let outputs = state
@@ -512,8 +522,7 @@ fn a3_genuine_genesis_partial_exit_prices_origin_branches_and_retained_crossing(
     unchanged_refusal(&state, &request);
     assert_eq!(state.monetary.as_ref().unwrap().reserved_branches, 2);
     assert!(state.realized_metadata(&pending).is_err());
-    finish(&mut state);
-    begin(&mut state, 20, 0);
+    assert!(state.redeemed_metadata(&pending).is_err());
     finish(&mut state);
     assert_eq!(state.retained_selected_end(), Some(40));
     assert!(state.result(request_id).is_none());
@@ -586,6 +595,7 @@ fn a3_genuine_genesis_partial_exit_prices_origin_branches_and_retained_crossing(
         .saturating_sub(seconds(25));
     let before_age = state.clone();
     assert!(before_age.closure_metadata(&effective.metadata).is_err());
+    assert!(before_age.redeemed_metadata(&effective.metadata).is_err());
     begin(&mut state, 25, age);
     let exit = state.realized_metadata(&pending).unwrap();
     let realization = statement(
@@ -659,7 +669,7 @@ fn a3_genuine_genesis_partial_exit_prices_origin_branches_and_retained_crossing(
     assert!(reopened == state);
     assert_eq!(reopened.encode().unwrap(), encoded);
     println!(
-        "A3_COMPONENT_QUOTE requested_shares={} original_assets_H19={} E={} exit_units={} payout_atoms={} carry_units={} residual_assets_E={} residual_assets_F={} claims={} reserved_claim_slots={} native_completion_reserve={} completion_block_reserve={}",
+        "A3_COMPONENT_QUOTE requested_shares={} original_assets_H20={} E={} exit_units={} payout_atoms={} carry_units={} residual_assets_E={} residual_assets_F={} claims={} reserved_claim_slots={} native_completion_reserve={} completion_block_reserve={}",
         units.get(),
         original_assets.get(),
         effective.effective_height,
