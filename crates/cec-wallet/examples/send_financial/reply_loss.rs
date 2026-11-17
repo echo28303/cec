@@ -23,6 +23,7 @@ pub struct ReplyLoss {
     thread: Option<JoinHandle<()>>,
     pub dropped: Arc<AtomicBool>,
     path: PathBuf,
+    address: cec_core::local_socket::PinnedSocketPath,
 }
 fn read(stream: &mut UnixStream) -> Vec<u8> {
     let mut len = [0; 4];
@@ -43,14 +44,17 @@ fn write(stream: &mut UnixStream, raw: &[u8]) {
 impl ReplyLoss {
     pub fn start(path: &Path, actor: &Path, receipt: &Path) -> Self {
         assert!(!path.exists());
-        let listener = UnixListener::bind(path).unwrap();
+        let address = cec_core::local_socket::PinnedSocketPath::new(path).unwrap();
+        address.check_current().unwrap();
+        let listener = UnixListener::bind(address.kernel_path()).unwrap();
+        address.check_current().unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
         listener.set_nonblocking(true).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let dropped = Arc::new(AtomicBool::new(false));
         let s = stop.clone();
         let d = dropped.clone();
-        let actor = actor.to_owned();
+        let actor = cec_core::local_socket::PinnedSocketPath::new(actor).unwrap();
         let receipt = receipt.to_owned();
         let thread = thread::spawn(move || {
             while !s.load(Ordering::Acquire) {
@@ -73,7 +77,9 @@ impl ReplyLoss {
                     .unwrap();
                 let confirm = typed["command"] == "contact_payment"
                     && typed["operation"]["operation"] == "confirm";
-                let mut backend = UnixStream::connect(&actor).unwrap();
+                actor.check_current().unwrap();
+                let mut backend = UnixStream::connect(actor.kernel_path()).unwrap();
+                actor.check_current().unwrap();
                 backend
                     .set_read_timeout(Some(Duration::from_secs(120)))
                     .unwrap();
@@ -102,6 +108,7 @@ impl ReplyLoss {
             thread: Some(thread),
             dropped,
             path: path.to_owned(),
+            address,
         }
     }
 }
@@ -111,6 +118,8 @@ impl Drop for ReplyLoss {
         if let Some(t) = self.thread.take() {
             t.join().unwrap()
         }
-        let _ = fs::remove_file(&self.path);
+        if self.address.check_current().is_ok() {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
