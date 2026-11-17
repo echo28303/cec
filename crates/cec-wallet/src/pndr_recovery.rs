@@ -3999,6 +3999,17 @@ impl PinnedArchiveWorker {
         Ok(worker)
     }
     fn protected_namespace(&self) -> Result<&Path> {
+        if self.authority_root.as_deref().is_some_and(|authority| {
+            let root = Path::new(cec_core::pndr_s28_grant::WALLET_W16_W20_S03_ROOT);
+            ["p", "q", "r"].into_iter().any(|role| {
+                authority == root.join(role)
+                    || authority == root.join("custody").join(role).join("account")
+            })
+        }) {
+            return Ok(Path::new(
+                cec_core::pndr_s28_grant::WALLET_W16_W20_S03_PROTECTED_WORKER_ROOT,
+            ));
+        }
         if let Some(scope) = self.component.as_ref().filter(|_| self.protected) {
             return cec_core::pndr_in_process::ORDINARY_BALANCE_ROUTES
                 .into_iter()
@@ -5871,6 +5882,12 @@ mod descriptor_tests {
 /// account and provider endpoint. Its enclosing master/root is not authority.
 #[cfg(feature = "pndr-send-candidate")]
 fn s09_protected_authority_scope(path: &Path) -> bool {
+    let s03 = Path::new(cec_core::pndr_s28_grant::WALLET_W16_W20_S03_ROOT);
+    if ["p", "q", "r"].into_iter().any(|role| {
+        path == s03.join(role) || path == s03.join("custody").join(role).join("account")
+    }) {
+        return true;
+    }
     use cec_core::pndr_dpos_b04_binding as b04;
     use cec_core::pndr_dpos_b06_binding as b06;
     use cec_core::pndr_wallet_s05b_binding as s05b;
@@ -5985,6 +6002,7 @@ fn s28_archive_run(path: &Path) -> Result<std::path::PathBuf> {
         ));
     }
     [
+        cec_core::pndr_s28_grant::WALLET_W16_W20_S03_ROOT,
         cec_core::pndr_wallet_s09_binding::RUN_ROOT,
         cec_core::pndr_wallet_s10_binding::RUN_ROOT,
         cec_core::pndr_wallet_s05b_binding::RUN_ROOT,

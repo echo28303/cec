@@ -73,3 +73,15 @@ required-features = ["wallet-accounts-candidate", "pndr-local-network-candidate"
 [[example]]
 name = "installation_privacy"
 required-features = ["wallet-accounts-candidate", "pndr-local-network-candidate"]
+
+[[example]]
+name = "send_drafts"
+required-features = ["wallet-accounts-candidate", "pndr-local-network-candidate"]
+
+[[example]]
+name = "send_planning"
+required-features = ["wallet-accounts-candidate", "pndr-local-network-candidate"]
+
+[[example]]
+name = "send_financial"
+required-features = ["wallet-accounts-candidate", "pndr-local-network-candidate"]

@@ -141,14 +141,26 @@ pub fn transfer_fee_advice(
         .iter()
         .find(|(asset, _)| asset == &native)
         .map_or(0, |(_, n)| *n);
-    let required = principal
-        .checked_add(u128::from(fee))
-        .ok_or(AdviceError::Arithmetic)?;
     let eligible = balances
         .assets
         .iter()
         .find(|row| row.asset == cec_nam::note::NATIVE)
         .map_or(0, |row| row.available_at_cut.atomic().0);
+    cec_funding_advice(principal, fee, eligible, zero)
+}
+
+/// Checked arithmetic shared by native same-cut input planning and the existing
+/// holdings projection. The caller owns eligible-input authentication and fee
+/// policy provenance. Passing this arithmetic never proves selectable capacity.
+pub fn cec_funding_advice(
+    principal: u128,
+    fee: u64,
+    eligible: u128,
+    zero_offer_allowed: Option<bool>,
+) -> Result<CecFeeAdvice, AdviceError> {
+    let required = principal
+        .checked_add(u128::from(fee))
+        .ok_or(AdviceError::Arithmetic)?;
     let shortfall = if required > eligible {
         required - eligible
     } else {
@@ -165,6 +177,6 @@ pub fn transfer_fee_advice(
         required_cec: Some(Atomic(required).into()),
         eligible_cec: Some(Atomic(eligible).into()),
         shortfall: Some(Atomic(shortfall).into()),
-        zero_offer_allowed: zero,
+        zero_offer_allowed,
     })
 }

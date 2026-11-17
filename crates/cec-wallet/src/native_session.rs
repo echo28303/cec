@@ -72,7 +72,11 @@ pub use exchange::{
 };
 #[path = "native_session_repair.rs"]
 mod repair;
-#[cfg(all(test, feature = "pndr-local-network-candidate", feature = "local-fault-tests"))]
+#[cfg(all(
+    test,
+    feature = "pndr-local-network-candidate",
+    feature = "local-fault-tests"
+))]
 pub(crate) use repair::verify_native_selected_public_repair;
 #[path = "native_secret_output.rs"]
 mod secret_output;
@@ -119,7 +123,11 @@ pub(crate) use personal_records::{
     record_view as personal_record_view, view as restored_personal_view,
 };
 use views::NativeViews;
-#[cfg(all(test, feature = "pndr-local-network-candidate", feature = "local-fault-tests"))]
+#[cfg(all(
+    test,
+    feature = "pndr-local-network-candidate",
+    feature = "local-fault-tests"
+))]
 pub(crate) use views::verify_native_selected_views;
 pub use views::{AccountViewAction, AnnotationHandle, ObserverHandle, ObserverSummary};
 
@@ -529,6 +537,12 @@ impl NativeWallet {
             cleanup_pending: !self.authority.active() && retained,
         }
     }
+    /// Nonblocking liveness DATA. A finished actor grants no outcome or retry.
+    pub fn runtime_is_finished(&self) -> bool {
+        self.runtime
+            .as_ref()
+            .is_none_or(OwnerRuntimeHandle::is_finished)
+    }
     pub(crate) fn selected(&self, session: &Session) -> Result<&SelectedOwner> {
         self.authority.check_session(session).map_err(refused)?;
         self.selected.as_ref().ok_or(WalletError::RecoveryGuarded)
@@ -757,6 +771,14 @@ impl NativeWallet {
             Ok(report) => {
                 self.cleanup_failed = report.as_ref().is_some_and(|r| r.terminal_error.is_some());
                 if self.cleanup_failed {
+                    if let Some(report) = &report {
+                        eprintln!(
+                            "NATIVE_OWNER_STOP error={} stage={} class={}",
+                            report.terminal_error.unwrap_or("none"),
+                            report.terminal_stage.unwrap_or("none"),
+                            report.terminal_wallet_error.unwrap_or("none")
+                        );
+                    }
                     Err(WalletError::RecoveryGuarded)
                 } else {
                     Ok(report)

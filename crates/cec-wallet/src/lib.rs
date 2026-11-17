@@ -109,6 +109,22 @@ mod nam_payments_checks;
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
 mod nam_payments_native;
 pub mod native_amounts;
+#[cfg(feature = "pndr-send-candidate")]
+pub mod send_input_plan;
+#[cfg(feature = "pndr-send-candidate")]
+pub mod send_plan_policy;
+#[cfg(feature = "pndr-send-candidate")]
+pub mod send_planning;
+#[cfg(feature = "pndr-send-candidate")]
+pub mod send_review;
+#[cfg(all(target_os = "linux", feature = "wallet-accounts-candidate"))]
+pub mod native_send_planning;
+#[cfg(all(
+    target_os = "linux",
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate"
+))]
+pub mod s03_financial_fixture;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod native_assets;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]

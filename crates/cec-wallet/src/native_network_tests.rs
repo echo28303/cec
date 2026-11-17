@@ -174,6 +174,7 @@ fn draft(text: &str) -> DraftFields {
     DraftFields {
         rows: vec![],
         memo: text.into(),
+        private_note: String::new(),
         request_id: None,
         fee: 1,
     }
@@ -519,4 +520,634 @@ fn asset_follow_candidate_cut_reconciles_exact_original_without_reset() {
         .unwrap();
     assert_eq!(fs::read(&selected).unwrap(), selected_bytes);
     wallet.lock().unwrap();
+}
+
+#[test]
+fn s01_old_fields_keep_canonical_bytes_and_edit_intent() {
+    #[derive(Serialize)]
+    struct OldFields {
+        rows: Vec<DraftRow>,
+        memo: String,
+        request_id: Option<String>,
+        fee: u64,
+    }
+    let old = OldFields {
+        rows: vec![],
+        memo: "recipient-visible message".into(),
+        request_id: None,
+        fee: 1,
+    };
+    let bytes = encode(&old).unwrap();
+    let mut decoded: DraftFields = serde_json::from_slice(&bytes).unwrap();
+    assert!(decoded.private_note.is_empty());
+    assert_eq!(encode(&decoded).unwrap(), bytes);
+    let ids = ([1; 32], [2; 32], [3; 32]);
+    assert_eq!(
+        hash(&encode(&("draft-edit-v1", ids.0, ids.1, ids.2, &old)).unwrap()),
+        hash(&encode(&("draft-edit-v1", ids.0, ids.1, ids.2, &decoded)).unwrap())
+    );
+    decoded.private_note = "S01_LOCAL_PRIVATE_ANNOTATION".into();
+    assert_ne!(encode(&decoded).unwrap(), bytes);
+    assert!(!format!("{decoded:?}").contains(&decoded.private_note));
+}
+
+#[test]
+fn s01_duplicate_source_backend_alias_and_old_protected_duplicates_refuse() {
+    let (fixture, mut custody) = Fixture::new();
+    let mut network = NativeNetwork::open(&mut custody, current(), configuration()).unwrap();
+    let account = AccountRoute::authenticate(&custody, &binding(10)).unwrap();
+    let mut alias_binding = binding(10);
+    alias_binding.backend.opaque_id = [99; 32];
+    let alias = AccountRoute::authenticate(&custody, &alias_binding).unwrap();
+    drop(custody);
+    let (mut wallet, session) = NativeWallet::begin_open(&fixture.directory, fixture.vault)
+        .unwrap()
+        .open_methods(current())
+        .unwrap();
+    network.attach_native(&wallet, &session).unwrap();
+    network
+        .edit_draft(
+            &network.token().unwrap(),
+            &account,
+            [31; 32],
+            None,
+            [32; 32],
+            draft("first"),
+        )
+        .unwrap();
+    let selected = fixture.directory.join("network-view-v1");
+    let before = fs::read(&selected).unwrap();
+    for route in [&account, &alias] {
+        assert!(
+            network
+                .edit_draft(
+                    &network.token().unwrap(),
+                    route,
+                    [41; 32],
+                    None,
+                    random(),
+                    draft("second")
+                )
+                .is_err()
+        );
+        assert_eq!(fs::read(&selected).unwrap(), before);
+    }
+    assert!(
+        network
+            .working_draft(&network.token().unwrap(), &alias)
+            .is_err()
+    );
+    assert_eq!(
+        network
+            .working_draft(&network.token().unwrap(), &account)
+            .unwrap()
+            .unwrap()
+            .id,
+        [31; 32]
+    );
+
+    // Model an authenticated saved body admitted by the former multi-draft
+    // validator. The encrypted store accepts opaque DATA; the owning decoder
+    // must refuse it without selecting one draft and dropping the other.
+    let mut legacy = network.state.clone();
+    let mut duplicate = legacy.drafts[0].clone();
+    duplicate.id = [41; 32];
+    duplicate.revision = [42; 32];
+    duplicate.account = alias.identity.clone();
+    legacy.drafts.push(duplicate);
+    assert!(legacy.validate().is_err());
+    // Distinct account identities are a separate occupancy scope. This is a
+    // schema check only, not an account-authentication fixture.
+    let mut distinct = legacy.clone();
+    distinct.drafts[1].account.owner = [81; 32];
+    distinct.drafts[1].account.allocation = [82; 32];
+    distinct.validate().unwrap();
+    let bytes = encode(&legacy).unwrap();
+    network
+        .store
+        .as_ref()
+        .unwrap()
+        .update_intent(
+            random(),
+            network.snapshot.as_ref().unwrap().digest(),
+            hash(b"S01 authenticated legacy duplicate body"),
+            &bytes,
+        )
+        .unwrap();
+    let legacy_ciphertext = fs::read(&selected).unwrap();
+    assert_ne!(legacy_ciphertext, before);
+    wallet.lock().unwrap();
+    drop(wallet);
+    drop(network);
+    drop(account);
+    drop(alias);
+    assert!(
+        NativeNetwork::open_saved(
+            &fixture.directory,
+            fixture.vault,
+            current(),
+            configuration(),
+            None
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read(&selected).unwrap(), legacy_ciphertext);
+}
+
+#[test]
+fn s01_discard_candidate_reconciles_exact_original_and_replay_preserves_successor() {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/w16-w20/s01");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&base)
+        .unwrap();
+    let (fixture, mut custody) = Fixture::at(
+        base.canonicalize()
+            .unwrap()
+            .join(format!("discard-candidate-{}", hex::encode(random()))),
+    );
+    let mut network = NativeNetwork::open(&mut custody, current(), configuration()).unwrap();
+    let account = AccountRoute::authenticate(&custody, &binding(10)).unwrap();
+    drop(custody);
+    let (mut wallet, session) = NativeWallet::begin_open(&fixture.directory, fixture.vault)
+        .unwrap()
+        .open_methods(current())
+        .unwrap();
+    network.attach_native(&wallet, &session).unwrap();
+    let mut fields = draft("recipient message");
+    fields.private_note = "S01 protected annotation before discard".into();
+    network
+        .edit_draft(
+            &network.token().unwrap(),
+            &account,
+            [31; 32],
+            None,
+            [32; 32],
+            fields,
+        )
+        .unwrap();
+    let selected = fixture.directory.join("network-view-v1");
+    let before = fs::read(&selected).unwrap();
+    assert!(
+        network
+            .discard_draft(
+                &network.token().unwrap(),
+                &account,
+                [31; 32],
+                [99; 32],
+                random()
+            )
+            .is_err()
+    );
+    assert_eq!(fs::read(&selected).unwrap(), before);
+    let operation = random();
+    let before_discard_token = network.token().unwrap();
+    crate::protected_setup::network_store::fail_after_next_candidate();
+    assert!(matches!(
+        network.discard_draft(
+            &network.token().unwrap(),
+            &account,
+            [31; 32],
+            [32; 32],
+            operation
+        ),
+        Err(WalletError::PersistenceUncertain)
+    ));
+    assert_eq!(fs::read(&selected).unwrap(), before);
+    assert!(
+        network
+            .working_draft(&before_discard_token, &account)
+            .is_err()
+    );
+    let candidate_path = fixture.directory.join("network-view-v1-candidate");
+    let candidate = fs::read(&candidate_path).unwrap();
+    wallet.lock().unwrap();
+    drop(wallet);
+    drop(network);
+    drop(account);
+    for original in [None, Some(random())] {
+        assert!(
+            NativeNetwork::open_saved(
+                &fixture.directory,
+                fixture.vault,
+                current(),
+                configuration(),
+                original
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&selected).unwrap(), before);
+        assert_eq!(fs::read(&candidate_path).unwrap(), candidate);
+    }
+    let mut network = NativeNetwork::open_saved(
+        &fixture.directory,
+        fixture.vault,
+        current(),
+        configuration(),
+        Some(operation),
+    )
+    .unwrap();
+    let custody = ProtectedSetup::open(&fixture.directory, fixture.vault, current()).unwrap();
+    let account = AccountRoute::authenticate(&custody, &binding(10)).unwrap();
+    drop(custody);
+    let (mut wallet, session) = NativeWallet::begin_open(&fixture.directory, fixture.vault)
+        .unwrap()
+        .open_methods(current())
+        .unwrap();
+    network.attach_native(&wallet, &session).unwrap();
+    assert!(!candidate_path.exists());
+    assert!(
+        network
+            .working_draft(&network.token().unwrap(), &account)
+            .unwrap()
+            .is_none()
+    );
+    network
+        .edit_draft(
+            &network.token().unwrap(),
+            &account,
+            [41; 32],
+            None,
+            [42; 32],
+            draft("newer draft"),
+        )
+        .unwrap();
+    let later = fs::read(&selected).unwrap();
+    network
+        .discard_draft(
+            &network.token().unwrap(),
+            &account,
+            [31; 32],
+            [32; 32],
+            operation,
+        )
+        .unwrap();
+    assert_eq!(fs::read(&selected).unwrap(), later);
+    assert_eq!(
+        network
+            .working_draft(&network.token().unwrap(), &account)
+            .unwrap()
+            .unwrap()
+            .revision,
+        [42; 32]
+    );
+    // Reusing the operation with different intent or supplying a distinct stale
+    // discard operation cannot remove the newer original.
+    assert!(
+        network
+            .discard_draft(
+                &network.token().unwrap(),
+                &account,
+                [41; 32],
+                [42; 32],
+                operation
+            )
+            .is_err()
+    );
+    // An intent mismatch conceals the uncertain selector; reopen the SAME source.
+    wallet.lock().unwrap();
+    drop(wallet);
+    drop(network);
+    let mut network = NativeNetwork::open_saved(
+        &fixture.directory,
+        fixture.vault,
+        current(),
+        configuration(),
+        None,
+    )
+    .unwrap();
+    let (mut wallet, session) = NativeWallet::begin_open(&fixture.directory, fixture.vault)
+        .unwrap()
+        .open_methods(current())
+        .unwrap();
+    network.attach_native(&wallet, &session).unwrap();
+    assert!(
+        network
+            .discard_draft(
+                &network.token().unwrap(),
+                &account,
+                [31; 32],
+                [32; 32],
+                random()
+            )
+            .is_err()
+    );
+    assert_eq!(fs::read(&selected).unwrap(), later);
+    let token = network.token().unwrap();
+    wallet.lock().unwrap();
+    assert!(
+        network
+            .discard_draft(&token, &account, [41; 32], [42; 32], random())
+            .is_err()
+    );
+    assert!(
+        network
+            .edit_draft(
+                &token,
+                &account,
+                [41; 32],
+                Some([42; 32]),
+                random(),
+                draft("late private edit")
+            )
+            .is_err()
+    );
+    assert_eq!(fs::read(&selected).unwrap(), later);
+    // Retain the owned original interrupted and reconciled encrypted source.
+    std::mem::forget(fixture);
+}
+
+#[test]
+fn s01_private_annotation_never_enters_checked_quote_projection() {
+    use cec_crypto::{
+        pndr_contacts::{BUNDLE_BODY_LEN, ContactIssuer},
+        pndr_nd1::{Context as DeliveryContext, Purpose},
+    };
+    let (fixture, mut custody) = Fixture::new();
+    let mut network = NativeNetwork::open(&mut custody, current(), configuration()).unwrap();
+    let account = AccountRoute::authenticate(&custody, &binding(10)).unwrap();
+    drop(custody);
+    let (mut wallet, session) = NativeWallet::begin_open(&fixture.directory, fixture.vault)
+        .unwrap()
+        .open_methods(current())
+        .unwrap();
+    network.attach_native(&wallet, &session).unwrap();
+    let c = binding(10).context;
+    let delivery = DeliveryContext::new(
+        c.network,
+        c.configuration,
+        c.profile,
+        c.genesis,
+        Purpose::Delivery,
+        1,
+        1,
+    )
+    .unwrap();
+    let issuer = ContactIssuer::generate().unwrap();
+    let mut body = b"PNDRS08B\x02".to_vec();
+    body.extend(1u16.to_be_bytes());
+    body.extend(issuer.public_key().contact_exchange_bytes());
+    for id in [c.network, c.configuration, c.profile, c.genesis] {
+        body.extend(id);
+    }
+    body.extend(1u64.to_be_bytes());
+    body.extend([0; 32]);
+    body.extend(100u64.to_be_bytes());
+    body.extend(200u64.to_be_bytes());
+    body.push(4);
+    body.extend(crate::nam_owner_from_seed(&[7; 32]).unwrap());
+    body.extend(1u64.to_be_bytes());
+    // Genuine disposable contact signature over public codec DATA only; this
+    // does not claim protected receiving keys or delivery service readiness.
+    body.extend([5; 1216]);
+    body.extend(1u64.to_be_bytes());
+    body.extend([6; 1216]);
+    body.push(0);
+    for value in [0x647au16, 1, 3] {
+        body.extend(value.to_be_bytes());
+    }
+    for id in [[7; 32], [8; 32], [9; 32], [10; 32]] {
+        body.extend(id);
+    }
+    body.push(1);
+    assert_eq!(body.len(), BUNDLE_BODY_LEN);
+    body.extend(issuer.sign_bundle(&body).unwrap());
+    let mut fields = draft("S01 recipient-visible payment-wide message");
+    fields.rows.push(DraftRow {
+        input: body.clone(),
+        payment: PaymentLeg {
+            root_hex: hex::encode(issuer.public_key().contact_exchange_bytes()),
+            asset_hex: hex::encode(cec_nam::note::NATIVE),
+            amount: 17,
+        },
+    });
+    fields.private_note = "S01_INDEPENDENT_LOCAL_ANNOTATION_SENTINEL".into();
+    network
+        .edit_draft(
+            &network.token().unwrap(),
+            &account,
+            [31; 32],
+            None,
+            [32; 32],
+            fields.clone(),
+        )
+        .unwrap();
+    let quote = network
+        .checked_draft(
+            &network.token().unwrap(),
+            &account,
+            [31; 32],
+            [32; 32],
+            &[SignedInput::Receiving {
+                bytes: &body,
+                intended_contact: issuer.public_key(),
+                expected_delivery: &delivery,
+            }],
+            150,
+        )
+        .unwrap();
+    assert!(quote.valid());
+    match &quote {
+        Command::Quote {
+            legs,
+            memo,
+            request_id,
+            fee,
+        } => {
+            assert!(
+                legs == &fields
+                    .rows
+                    .iter()
+                    .map(|row| row.payment.clone())
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(memo, &fields.memo);
+            assert_eq!(request_id, &fields.request_id);
+            assert_eq!(*fee, fields.fee);
+        }
+        _ => panic!("checked draft returned a non-Quote projection"),
+    }
+    let encoded = String::from_utf8(encode(&quote).unwrap()).unwrap();
+    assert!(!encoded.contains(&fields.private_note));
+    assert!(!encoded.contains("private_note"));
+    assert!(
+        !format!(
+            "{:?}",
+            network
+                .working_draft(&network.token().unwrap(), &account)
+                .unwrap()
+        )
+        .contains(&fields.private_note)
+    );
+    wallet.lock().unwrap();
+}
+
+#[test]
+fn s01_discard_preserves_real_protected_attempted_original_and_uncertainty() {
+    use crate::pndr_api::{Quote, QuoteLeg, ServiceAllowance};
+    use crate::runtime_client::{ClientError, RuntimeClient};
+    use crate::runtime_ipc::{ResponseStatus, TypedRuntimeCommand};
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/w16-w20/s01");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&base)
+        .unwrap();
+    let (fixture, mut custody) = Fixture::at(
+        base.canonicalize()
+            .unwrap()
+            .join(format!("attempted-original-{}", hex::encode(random()))),
+    );
+    let mut network = NativeNetwork::open(&mut custody, current(), configuration()).unwrap();
+    let account = AccountRoute::authenticate(&custody, &binding(10)).unwrap();
+    drop(custody);
+    let (mut wallet, session) = NativeWallet::begin_open(&fixture.directory, fixture.vault)
+        .unwrap()
+        .open_methods(current())
+        .unwrap();
+    network.attach_native(&wallet, &session).unwrap();
+    network
+        .edit_draft(
+            &network.token().unwrap(),
+            &account,
+            [31; 32],
+            None,
+            [32; 32],
+            draft("unapproved local draft"),
+        )
+        .unwrap();
+    let state = fixture.directory.join("original-A");
+    mkdir(&state);
+    let socket = fixture.directory.join("unserved-A.sock");
+    assert!(!socket.exists());
+    let client =
+        Arc::new(RuntimeClient::open_protected(&socket, &state, account.key.clone()).unwrap());
+    let context = binding(10).context;
+    // Separate original-owner fixture: actual validated Confirm DATA and durable
+    // attempted/Unknown receipt, with no financial daemon behind the socket.
+    // No quote RPC, approval, financial signature, proof or money is created.
+    let quote = Quote {
+        admission: None,
+        quote_id: "22".repeat(32),
+        legs: vec![QuoteLeg {
+            payment: PaymentLeg {
+                root_hex: "11".repeat(32),
+                asset_hex: "aa".repeat(32),
+                amount: 7,
+            },
+            bundle_id_hex: "33".repeat(32),
+            policy_commitment_hex: "44".repeat(32),
+            bundle_generation: 1,
+        }],
+        sender_bundle_id_hex: "33".repeat(32),
+        sender_policy_commitment_hex: "44".repeat(32),
+        sender_bundle_generation: 1,
+        network_hex: hex::encode(context.network),
+        config_hex: hex::encode(context.configuration),
+        profile_hex: hex::encode(context.profile),
+        genesis_hex: hex::encode(context.genesis),
+        fee: 1,
+        memo: "S01 retained attempted original remains private".into(),
+        request_id: None,
+        valid_until: 100,
+        service_allowance: ServiceAllowance::Covered,
+    };
+    assert!(quote.valid());
+    let command = TypedRuntimeCommand::ContactPayment {
+        operation: Command::Confirm {
+            command_id: "55".repeat(16),
+            quote,
+        },
+    };
+    let route = client
+        .retain_bound(&account.binding(), account.digest().unwrap(), command)
+        .unwrap();
+    let retained = route.load_original().unwrap();
+    let original_id = retained.local_request_id().to_owned();
+    let original_hash = retained.request_sha256_hex().to_owned();
+    assert!(client.deliver_once(&retained).unwrap().status == ResponseStatus::Unknown);
+    assert!(client.test_original_receipt_is_unknown(&retained).unwrap());
+    assert!(state.join(format!("{original_id}.delivery.lock")).exists());
+    let mut before: Vec<_> = fs::read_dir(&state)
+        .unwrap()
+        .map(|entry| {
+            let path = entry.unwrap().path();
+            let bytes = fs::read(&path).unwrap();
+            (path, bytes)
+        })
+        .collect();
+    before.sort_by(|a, b| a.0.cmp(&b.0));
+    assert!(before.iter().any(
+        |(path, _)| path.file_name().unwrap() == format!("{original_id}.receipt.json").as_str()
+    ));
+    network
+        .discard_draft(
+            &network.token().unwrap(),
+            &account,
+            [31; 32],
+            [32; 32],
+            random(),
+        )
+        .unwrap();
+    assert!(
+        network
+            .working_draft(&network.token().unwrap(), &account)
+            .unwrap()
+            .is_none()
+    );
+    for (path, bytes) in &before {
+        assert_eq!(fs::read(path).unwrap(), *bytes);
+    }
+    assert_eq!(fs::read_dir(&state).unwrap().count(), before.len());
+    drop(retained);
+    drop(route);
+    drop(client);
+    wallet.lock().unwrap();
+    drop(wallet);
+    drop(network);
+    drop(account);
+    // Reauthenticate the exact protected source and original client after all
+    // original handles were dropped. This is an owning reopen, not the separate
+    // independent-process normal-host cold acceptance.
+    let mut network = NativeNetwork::open_saved(
+        &fixture.directory,
+        fixture.vault,
+        current(),
+        configuration(),
+        None,
+    )
+    .unwrap();
+    let custody = ProtectedSetup::open(&fixture.directory, fixture.vault, current()).unwrap();
+    let account = AccountRoute::authenticate(&custody, &binding(10)).unwrap();
+    drop(custody);
+    let (mut wallet, session) = NativeWallet::begin_open(&fixture.directory, fixture.vault)
+        .unwrap()
+        .open_methods(current())
+        .unwrap();
+    network.attach_native(&wallet, &session).unwrap();
+    assert!(
+        network
+            .working_draft(&network.token().unwrap(), &account)
+            .unwrap()
+            .is_none()
+    );
+    let client =
+        Arc::new(RuntimeClient::open_protected(&socket, &state, account.key.clone()).unwrap());
+    let route = client
+        .load_original_route(&account.binding(), account.digest().unwrap(), &original_id)
+        .unwrap();
+    let original = route.load_original().unwrap();
+    assert_eq!(original.request_sha256_hex(), original_hash);
+    assert!(client.test_original_receipt_is_unknown(&original).unwrap());
+    assert!(matches!(
+        client.deliver_once(&original),
+        Err(ClientError::AlreadyAttempted)
+    ));
+    for (path, bytes) in &before {
+        assert_eq!(fs::read(path).unwrap(), *bytes);
+    }
+    assert!(!socket.exists());
+    wallet.lock().unwrap();
+    std::mem::forget(fixture);
 }

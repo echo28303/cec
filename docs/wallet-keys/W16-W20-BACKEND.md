@@ -1,0 +1,345 @@
+# W16–W20 native Send foundation
+
+## S01: protected unapproved working drafts
+
+The Linux normal native API is `native_network::NativeNetwork`, using
+`wallet-accounts-candidate,pndr-local-network-candidate`. It extends the existing
+[network/draft owner](W06-W10-BACKEND.md#w06w10-s11-local-network-routing) and
+[deliberate authenticated intake](W11-W15-BACKEND.md#s10-compact-sharing-and-deliberate-intake).
+The ordinary executable caller is
+[`examples/send_drafts.rs`](../../crates/cec-wallet/examples/send_drafts.rs).
+This milestone delivers local DATA, without a Tauri interface or financial Send.
+
+Authority is the read-only wallet-design revision
+`4a673c87f0e84fb5ffa4fa323fb8faefa9110cbf`, L-W16.04 A, L-W16.06 A,
+L-W19.05 A and L-W20.04 A. Original recipient-entry UX O-W16.02 remains
+SOURCE_NEEDED; live W16.02 concerns later Send Max and supplies no missing vote.
+
+### Native caller
+
+1. Open the installation's existing authenticated `ProtectedSetup` and
+   `NativeNetwork`, then attach a fresh `NativeWallet` method session. Select
+   independently configured full network/configuration/profile/genesis descriptors.
+   Authenticate source accounts with `AccountRoute::authenticate`. A source may
+   have separately authenticated custody, as in the existing network caller;
+   the selected `NetworkStore` owns installation-local persistence. Imported
+   account routes remain unsupported by that existing allocator contract.
+2. Capture a fresh `ViewToken`; call `working_draft(token, account)`. `None` is
+   genuine absence. A present view carries exact `id`, `revision`, `parent` and
+   fields. Navigation, account changes and cold reopen discover that same current
+   draft; they do not create an empty replacement. Reads check account CURRENT,
+   method session, selected context and external store revision.
+3. When the native caller deliberately submits edited fields, call
+   `edit_draft(token, account, id, parent, revision, fields)`. For creation use a
+   nonzero ID, `parent=None` and fresh nonzero revision/operation ID. For updates
+   retain the exact draft ID and set `parent=Some(current_revision)`, with a fresh
+   revision. This is the autosave boundary; there is no background input watcher.
+   A second active draft for the same source account and full context refuses,
+   including alternate backend descriptors for the same original allocation.
+4. `DraftFields` preserves ordered exact `DraftRow` input bytes and `PaymentLeg`
+   full recipient/asset identities and integer amounts. `memo` is the optional
+   payment-wide **recipient-visible message**. `private_note` is the independent
+   **private installation-local annotation**. `request_id` and existing `fee`
+   DATA remain unapproved; S01 supplies no fee advice or authorized quote.
+   Incomplete direct editor fields can be saved; future financial use must pass
+   the existing fresh input, policy, funding, authority and exact-review gates.
+5. Before reading complete/supplied-resolved signed request bytes, explicitly
+   `begin_share_intake`; verify with independently selected `ShareExpectations`
+   through `verify_complete` or `resolve_supplied`. There is no network resolver.
+   `begin_share_intake_with_trust` is required for actual protected restricted
+   payer binding. A source name/link supplies no identity trust or signing grant.
+6. `save_share_draft(..., ShareDraftChoice::Create { revision })` creates only an
+   unapproved draft, or returns `Duplicate`/`Existing` with the current ID/revision.
+   A local annotation does not turn the same incoming terms into a new request;
+   duplicate opening leaves that annotation untouched. Resume through
+   `working_draft`, or explicitly choose `Replace { id, parent, revision }` bound
+   to the exact current revision. Replacement substitutes all draft fields and
+   starts with an empty private annotation; the host must present that choice.
+   No merging, recipient acceptance, contact save or silent network switch occurs.
+7. `discard_draft(token, account, id, current_revision, operation)` removes only
+   that exact eligible local unapproved draft. Use a fresh nonzero operation ID
+   and retain it across a missing acknowledgement. A new operation with a stale
+   parent refuses. The same original operation acknowledges its retained intent
+   without deleting a later draft. After discard a new deliberate draft may be
+   created. Draft IDs may recur; exact revision and mutation history distinguish
+   successive drafts. There is no Cancel/Refund/Release API for financial originals.
+8. After uncertain local persistence, close handles and call `open_saved` with
+   fresh credentials and the **same original mutation ID**, then attach a fresh
+   session. Exact committed replay acknowledges the original while observing the
+   latest selected state. Reusing an operation ID for different fields/action
+   refuses and conceals the uncertain selector until reauthentication. Never
+   reset, silently choose another saved source or retry as a new mutation.
+
+### Protection, compatibility and non-effects
+
+The existing encrypted authenticated `NetworkStore` remains the only draft
+store. Exact aggregate CAS, retained intent history, exclusive lease and candidate
+reconciliation remain authoritative. New writes and replay durability use the
+same native lifecycle lock as publication; Lock prevents late edit/intake/discard.
+A→B→A invalidates old tokens; another writer's changed selected history is not a
+fresh parent. Returned private fields are host-owned and must be concealed on Lock.
+
+An empty `private_note` is omitted from canonical serialization and defaults on
+old input. Existing valid v1 saved bytes and empty-note edit intent hashes remain
+unchanged. Authenticated historical bodies containing multiple drafts for one
+source/context now refuse without deleting or selecting one of them. There is no
+lossy migration or reset. Existing finite limits, including the store's 256 retained
+operations, are unchanged; limit exhaustion refuses and requires separate owner
+work rather than erasing history.
+
+`DraftFields` serialization is private persistence DATA. Do not export or log it.
+Its Debug and `DraftView` Debug are redacted. The existing explicit Quote projection
+includes recipient legs, memo, request ID and fee only; private annotations have
+no request, delivery, contact-export or synchronization projection. Drafts remain
+outside portable backup and personal synchronization, so local reopen is not a
+whole-wallet recovery claim.
+
+Draft mutations address only the network-view record. They do not reserve inputs,
+create financial originals, approve quotes, prove/sign payments, charge fees or
+submit money. Independently retained approved/attempted/Unknown originals remain
+with the [financial owner](../../crates/cec-wallet/PNDR-OWNER-API.md). Resuming an
+unapproved draft confers no authority over those originals. CECSHARE envelopes
+still cannot be consumed by the existing batch preparation path; a later selected
+Send adapter must join exact recipient acceptance and fresh financial checks.
+
+Simplification: share and direct edits now use one draft CAS/commit path. No second
+journal, resolver, signer, migration framework or draft manager was introduced.
+The [S01 support report](https://github.com/echo28303/cec-support/blob/codex/w16-w20/reports/CEC-W16-W20/S01/SUMMARY.md)
+owns actual normal/cold and unit results, binary bindings and failures. S02–S08,
+GUI, public activation, live payment/delivery and platform qualification are outside
+this milestone; they must not be inferred from draft persistence evidence.
+
+## S02: exact non-spending single-Send planning
+
+`native_send_planning` composes the protected S01 draft with the actual receiving,
+registry, fee and ordinary-input owners. It adds no financial engine, persistence
+format, signer or background worker. The ordinary caller is
+[`examples/send_planning.rs`](../../crates/cec-wallet/examples/send_planning.rs).
+
+### Calling the planner
+
+Use the actual selected operational `NativeWallet`, its method session and
+`AccountRoute`, and the exact S01 draft ID/revision. The draft must contain one
+positive full-identity payment leg and its original independently checked
+`SignedInput`. Use `native_amounts::Denomination` for decimal entry; CEC has
+precision zero and token precision comes from the authenticated registry.
+
+Pass deliberate `SendChoices { maximum, fee, deadline }`. These choices and the
+result are ephemeral native planning DATA bound to that protected revision;
+reopening never imports a persisted Max or fee as permission. The existing draft
+fee is unapproved editor DATA. Planning explicitly selects and displays its fee;
+S03 must retain and review those exact resulting terms before any financial use.
+A Max result does not silently edit the draft or subscribe to its balance.
+
+Two existing ownership routes share one implementation:
+
+- `NativeNetwork::plan_saved_send` takes the already locked `RecipientTrust` and
+  independently selected authenticated `ApplicationGenesis`. It restores the
+  original checked public view once, then reuses it while its public selection
+  remains identical. It requires the genuine operational source allocation and
+  authenticates actual accepted recipient policy. Its scope is an **authenticated
+  retained owner cut requiring current spending review**, not live readiness.
+  It starts no services. Without configured authenticated market observations,
+  Suggested is explicitly unavailable.
+- `NativeNetwork::plan_send` uses the selected managed `RuntimeClient` and current
+  native chain-trust join. `Command::PlanSend` runs on the existing owner and
+  acquires advice through the established estimator. It is a read, with no
+  financial command ID. This route additionally requires an already running,
+  correctly provisioned owner; planning does not start one.
+
+Both return an opaque `NativeSendPlan`, with no serialization or financial
+command/approval conversion. Publish through `publish_saved_send_plan` or
+`publish_send_plan`; these recheck the same reader/client, source, network token,
+protected revision, signed inputs, current policy, cut and clocks. Drift refuses.
+A caller must deliberately compute and show a new plan. The published
+`SendPlanView` includes source account/draft/revision, currentness, message
+**audience** and exact bounded owner DATA. The private annotation stays solely
+in the encrypted draft; Debug does not expose the native plan. The recipient
+message is projected with its audience even when a financial quote is unavailable.
+
+An authenticated input plan does not require the sender's funded receiving
+arrangement to exist. If that protected policy is absent, the planner still
+checks actual accepted recipient and ordinary inputs, returns a fixed amount
+when selection is proven, and exposes `SenderPolicyUnavailable` with no financial
+quote. It never invents a source bundle or bypasses funded completion. A present
+corrupt, expired or foreign source policy refuses. This keeps input planning
+usable while the existing source protection and S03 quote gates remain intact.
+
+### Amount, fees and expiry
+
+Max uses the same authenticated native eligibility and selection code as an
+ordinary send, excluding spent and reserved inputs. It respects the actual
+shared input capacity, change/output limits and u64 wire domain. Native Max
+subtracts the exact selected CEC fee. Token Max first requires separate eligible
+CEC fee inputs and counts those against the same input capacity. An insufficient
+or unsupported selection returns no Max, with explicit constraints. Display
+`available_at_cut` is never used to manufacture selectable funds. No splitting,
+conversion, cross-account borrowing, locks or reservation release occurs. The same
+scan supplies aggregate CEC funding to the existing W11 `holding_advice` arithmetic;
+CEC fee shortage, principal shortage and input capacity are distinct. Aggregate
+funding advice remains separate from the actual selectable Max.
+
+`FeeChoice::{Suggested,Zero,Custom { atoms }}` uses canonical CEC atom strings.
+Zero/Custom depend on actual descriptor policy, independently of advice.
+Suggested requires fresh owner-authenticated observations and matching resource,
+context and amount evidence. Absent, stale or conflicting evidence means Estimate
+unavailable. Fees never escalate or change inside a fixed plan; no offer promises
+inclusion. The existing amount-independent Transfer resource bound may be reused
+for the fixed Max at the same cut without repeating checkpoint probes.
+
+`DeadlineChoice::{Default,ThroughHeight { height },NoExpiration}` follows actual
+admission grammar. Default is unavailable until an authenticated calibrated
+network rule exists. Custom supports only future inclusive heights on profiles
+that admit that wire policy; no wall-clock deadline is invented. Historical NAM2
+NoExpiration retains `None`; enabled NAM3 uses explicit `NoExpiration`.
+All fee choices and Max also check the existing conservative Transfer resource
+bound against authenticated policy capacity. The result exposes that bound,
+policy identity and network-admission status. Disabled admission is an explicit
+constraint, even when retained-cut input/quote DATA can be calculated.
+Suggested with a finite cutoff is unavailable until the estimator's conservative
+resource mapper accounts for that body's additional bytes. No consensus rule
+changes follow. Recipient, sender and signed-request expiry, provisional quote
+expiry and network admission cutoff are separate fields. With no financial
+quote, its expiry and sender-policy expiry remain absent; `plan_valid_until` is
+bounded by the actual signed recipient/request policies, with no invented quote
+window. NoExpiration overrides
+none of them, and expiry never cancels an admitted or Unknown original.
+
+Every result retains `RequiresCurrentSpendingReview`. S02 creates no approval,
+retained financial original, proof, payment signature, reservation, PNDR delivery
+or network dispatch. S03 still owns complete final review, current eligibility,
+exact approval and original-command retention. See the paired S02 support report
+for executed versus unsupported/unrun modes and exact component provenance.
+
+## S03: exact financial review and original Send
+
+The financial caller composes the same protected draft, managed `plan_send`,
+native consent and runtime original owners. A saved-cut plan cannot enter
+`review_send`. The actual current owner must return a canonical financial quote,
+eligible inputs, funded sender policy and supported network admission; every
+unresolved constraint other than the planning-only
+`RequiresCurrentSpendingReview` marker refuses. Fresh native chain trust and
+same-cut owner revalidation satisfy that marker before exact consent. No DATA
+projection can establish these facts or acknowledge a hard refusal away.
+
+1. Acquire a managed `NativeSendPlan`, then call `review_send` with the same
+   wallet/session/account, `Arc<RuntimeClient>` and independently selected signed
+   recipient input. `NativeSendReview` has no serialization or public constructor.
+2. Use `publish_send_review` to display its complete `FinancialReviewView` or
+   `render_text()`. The callback only renders/copies DATA; do not reenter wallet
+   or client methods while its publication lock is held. The view includes full
+   source/context/cut, recipient destination and policy, exact asset and decimal/
+   atomic amounts, per-asset debit, independent CEC fee/funding, supported signed
+   admission and resource basis, recipient message/audience, all available policy/
+   request/quote bounds, coverage and unavailable facts. There is no private-note
+   input or Hide Amounts variant.
+3. One explicit `approve_send` consumes the displayed review, rechecks the same
+   managed fixed plan and protected draft, and uses `NativeWallet::approve` for
+   the entire typed original Confirm. No recurring credential prompt is added.
+   Drift requires a new display and explicit consent; no silent re-quote occurs.
+4. The original ID is fixed by the full source account and protected draft ID/
+   revision. Two acquisitions of that revision cannot mint two payments. The
+   existing protected runtime codec durably retains the full exact Confirm and
+   owning route before returning `NativeApprovedSend`. Changed quote bytes under
+   that ID refuse. No second financial journal is introduced.
+5. `deliver_once` consumes the approved local handle and returns `SendDispatch`,
+   including the original route on every transport outcome. The existing client
+   attempt receipt/lock and actor consent/reservation/proof rules remain in force.
+   Query that route; do not build a replacement from the draft. A cold managed
+   client uses `open_original_with_client`, which loads an existing full-context
+   route and never backfills one or derives it from visible network selection.
+
+`SendApprovalFailure` always identifies the chosen original. If
+`retention_may_have_completed` is true, preserve it and reopen/query that ID after
+reauthentication; a failure may have followed a durable local write. Its optional
+retained route carries no dispatch grant. Neither an error nor Lock, quote expiry,
+draft replacement/discard, missing reply or restart cancels an original or releases
+its inputs. Retained/approved, attempted/Unknown, actor accepted, checkpoint final,
+protected and recipient-available remain distinct owner evidence domains.
+
+Protected native NAM owners now use the same current-chain dispatch checks as
+protected current DPoS owners. The NAM profile requires a genuinely checked
+generic local authorization, fixed genesis validator keys and equal powers,
+independent full-context header pin, complete native replay and signed H+1
+finality, live clock bounds and the existing durable continuity guard. Missing
+trust refuses rather than selecting a historical component fallback. Native
+header time establishes freshness without adding an economic clock or staking
+state to NAM; its observation omits unavailable staking facts. The selected
+ordinary Fixed-NAM verifier remains its
+[existing immutable pin](../../artifacts/abci-observer-lock.json); a newly built
+observer is not automatically accepted as that verifier.
+
+The isolated S03 fixture uses actual protected setup/provider enrollment, durable
+CEC writers and genuine signed fixed-validator NAM checkpoints. It has no staking
+epochs or running consensus daemon. The initial two signed headers are twelve
+seconds apart; subsequent checkpoints are signed on demand with actual wall
+time. This component supplies monetary and H+1 evidence without a daemon cadence
+qualification, and does not change global timing or claim five-block epochs.
+Its native caller must demonstrate the financial effect and cold original; setup
+or component quote success alone is insufficient. After protection publishes
+an enrolled store, contact preview and exact acceptance use its managed runtime
+and current PNDR authority. The local retained-cut recipient opener cannot reopen
+that published store without its service authority; its refusal must be preserved.
+The dedicated fixture adapter
+selects only its exact owned paths and S28 capacity. It stages original service
+inputs on checked tmpfs; original authority, proof/signature, provider protection,
+wallet custody, current dispatch and private publication checks stay with the
+existing owners. Protected wallet and signer state remain retained.
+An enclosing Bubblewrap namespace must supply `--dev /dev`: a root bind alone
+leaves inherited device nodes unusable, and the native verifier correctly refuses
+when its required `/dev/null` cannot be opened. Diagnose that namespace boundary
+against retained public genesis without changing the verifier pin.
+
+The fixture keeps its explicit 1,800-second requested coverage separate from
+the original authenticated seven-day funded storage horizon. Sender and recipient
+resource/drain projections use their actual funding policies authenticated by
+signed enrollment and the same storage horizon used by retained objects; the
+response and receiving-policy checks keep the requested coverage. Projection
+already charges protection through that
+funded storage horizon. This separation neither renews funding nor extends signed
+receiving, request or quote terms. Quote expiry cannot cancel an admitted original.
+
+The dedicated cold readback API serves retained packets and signed history in
+observe-only mode and rejects submissions. The local proxy forwards exact normal
+and `.control` request/reply bytes. The earlier accepted Sync then encountered a
+guarded provider Discovery refusal and stopped at
+`capacity_funding_or_protection`; retain that refusal as evidence of its actual
+scope, without treating it as delivery or finality.
+
+The bounded `s03_reconcile_original_history` adapter instead uses the existing
+owning primitives: a fresh locked `selected.open_current` authenticates the
+protected owner and matches its actual H2 or H4 state to existing native CURRENT
+trust. `advance_recovered_original_history` joins the selected original's native
+intent to its retained outbox, verifies the signed H+1/suffix through target H4,
+and reconciles exact inclusion, change and reservations. The original
+`required_until` must still equal retained funding origin plus 1,800 seconds; it
+is never renewed. Old-cut grants are retired even if history advancement fails.
+The caller then renews trust against retained signed H5 and starts the normal
+actor for original Query and balance reads only.
+
+This path performs no provider Discovery, Confirm, Continue, payment proof,
+signing or submission. It changes no generic policy or allowlist and establishes
+no delivery claim. Retain the historical Unknown transport receipt separately
+from the queried owning outcome, signed history and balances. This describes the
+readback contract; successful cold execution must be established separately.
+
+`s03_guarded_original_disposition` is a diagnostic read of authenticated retained
+state, with writable opening explicitly refused. It joins the 16-byte workflow
+original through `operation.native_command` to the 32-byte owning intent and send
+request, then checks `request.matches_intent`. The request's `local_command` is a
+separate durable random release ID selected by ordinary Send; it is not the
+workflow original and must not be compared to it. These diagnostic facts alone
+establish neither finality nor current service authority.
+
+Simplification: reuse the existing fixed-plan, full-command consent and protected
+original codecs. The only new persistent DATA is the existing original request/
+route representation; review handles remain RAM-only. S03 execution and cold
+qualification are recorded separately from the historical S01/S02 results in the
+new S03 support report. Complete Activity, GUI, S04–S08 and public activation are
+outside this caller contract.
+
+`RuntimeClient::recorded_response` reads the authenticated historical transport
+reply for an exact retained request, without contacting the actor. No receipt
+before an attempt returns `None`; a retained attempt with a missing receipt stays
+Unknown/guarded. This DATA never establishes current financial finality, renews
+terms or permits redelivery. Query the same original for its owning outcome.

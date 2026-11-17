@@ -171,6 +171,18 @@ struct AccountIdentity {
     backend: cec_wallet_catalog::BackendReference,
     context: Context,
 }
+impl AccountIdentity {
+    // A host-selected backend descriptor is not another source account. An
+    // allocation without an enrolled backend may authenticate several descriptors.
+    fn same_source(&self, other: &Self) -> bool {
+        self.custody == other.custody
+            && self.wallet == other.wallet
+            && self.origin == other.origin
+            && self.owner == other.owner
+            && self.allocation == other.allocation
+            && self.context == other.context
+    }
+}
 /// Authenticated local allocation plus independently configured operating tuple.
 /// Not financial readiness or a selected operational account capability.
 pub struct AccountRoute {
@@ -227,7 +239,12 @@ pub struct DraftRow {
 #[serde(deny_unknown_fields)]
 pub struct DraftFields {
     pub rows: Vec<DraftRow>,
+    /// Optional payment-wide recipient-visible message.
     pub memo: String,
+    /// Installation-local annotation. Never projected into a financial command,
+    /// signed request, delivery or personal-record synchronization.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub private_note: String,
     pub request_id: Option<String>,
     pub fee: u64,
 }
@@ -301,7 +318,9 @@ impl State {
                 d.id != [0; 32]
                     && d.revision != [0; 32]
                     && d.parent != Some(d.revision)
-                    && self.drafts[..i].iter().all(|p| p.id != d.id)
+                    && self.drafts[..i]
+                        .iter()
+                        .all(|p| p.id != d.id && !p.account.same_source(&d.account))
                     && context_valid(d.account.context.into())
                     && encode(&d.fields)?.len() <= MAX_DRAFT_BYTES
                     && d.fields.rows.len() <= input::MAX_INPUT_ROWS,
@@ -705,11 +724,15 @@ impl NativeNetwork {
         self.sample_current()?;
         self.revoke_public_receiving();
         self.uncertain = true;
-        let replay = self
-            .store
-            .as_ref()
-            .ok_or(WalletError::RecoveryGuarded)?
-            .retry_intent(operation, intent)?;
+        let (authority, session) = self.native()?.clone();
+        let replay = authority
+            .publish_session(&session, || {
+                self.store
+                    .as_ref()
+                    .ok_or(WalletError::RecoveryGuarded)?
+                    .retry_intent(operation, intent)
+            })
+            .map_err(refused)??;
         if let Some(snapshot) = replay {
             self.state = serde_json::from_slice(snapshot.bytes()).map_err(refused)?;
             self.state.validate()?;
@@ -729,6 +752,11 @@ impl NativeNetwork {
         if self.replay(operation, intent)? {
             return Ok(());
         }
+        self.commit(operation, intent, state)
+    }
+    // Caller already checked exact replay and command-specific CAS. The same
+    // lifecycle lock owns publication and the durable local write.
+    fn commit(&mut self, operation: Id, intent: Id, state: State) -> Result<()> {
         state.validate()?;
         let next_generation = self.generation.checked_add(1).ok_or(WalletError::Limit)?;
         // Invalidate outstanding publications even if the local commit becomes
@@ -738,19 +766,23 @@ impl NativeNetwork {
         // A failed publication may already be durable. Conceal cached DATA
         // until fresh authentication reconciles the same original operation.
         self.uncertain = true;
-        let snapshot = self
-            .store
-            .as_ref()
-            .ok_or(WalletError::RecoveryGuarded)?
-            .update_intent(
-                operation,
-                self.snapshot
+        let (authority, session) = self.native()?.clone();
+        let snapshot = authority
+            .publish_session(&session, || {
+                self.store
                     .as_ref()
                     .ok_or(WalletError::RecoveryGuarded)?
-                    .digest(),
-                intent,
-                &bytes,
-            )?;
+                    .update_intent(
+                        operation,
+                        self.snapshot
+                            .as_ref()
+                            .ok_or(WalletError::RecoveryGuarded)?
+                            .digest(),
+                        intent,
+                        &bytes,
+                    )
+            })
+            .map_err(refused)??;
         self.state = serde_json::from_slice(snapshot.bytes()).map_err(refused)?;
         self.snapshot = Some(snapshot);
         self.state.validate()?;
@@ -930,6 +962,18 @@ impl NativeNetwork {
         self.configuration = configuration;
         Ok(())
     }
+    fn draft_scope(&self, token: &ViewToken, account: &AccountRoute) -> Result<()> {
+        self.require_writable()?;
+        self.sample_current()?;
+        self.token_matches(token)?;
+        account.check()?;
+        // The protected selector owns installation scope. A deliberately
+        // selected source account may have separate independently authenticated
+        // custody, as with the existing account financial preparation path.
+        require(account.identity.context == self.state.selected.context)
+    }
+    /// Deliberate edited fields autosave only the exact selected unapproved
+    /// revision. A second ID for the same source account refuses.
     pub fn edit_draft(
         &mut self,
         token: &ViewToken,
@@ -939,15 +983,20 @@ impl NativeNetwork {
         revision: Id,
         fields: DraftFields,
     ) -> Result<()> {
-        self.require_writable()?;
-        self.sample_current()?;
-        self.token_matches(token)?;
-        account.check()?;
-        require(
-            account.identity.context == self.state.selected.context
-                && id != [0; 32]
-                && revision != [0; 32],
-        )?;
+        self.edit_draft_inner(token, account, id, parent, revision, fields)
+            .map(|_| ())
+    }
+    fn edit_draft_inner(
+        &mut self,
+        token: &ViewToken,
+        account: &AccountRoute,
+        id: Id,
+        parent: Option<Id>,
+        revision: Id,
+        fields: DraftFields,
+    ) -> Result<bool> {
+        self.draft_scope(token, account)?;
+        require(id != [0; 32] && revision != [0; 32] && parent != Some(revision))?;
         let intent = hash(&encode(&(
             "draft-edit-v1",
             &account.identity,
@@ -957,52 +1006,95 @@ impl NativeNetwork {
             &fields,
         ))?);
         if self.replay(revision, intent)? {
-            return Ok(());
+            return Ok(true);
         }
         let mut state = self.state.clone();
+        let next = Draft {
+            id,
+            revision,
+            parent,
+            account: account.identity.clone(),
+            fields,
+        };
         if let Some(old) = state.drafts.iter_mut().find(|d| d.id == id) {
-            require(old.account == account.identity)?;
-            if old.revision == revision {
-                return require(old.parent == parent && old.fields == fields);
-            }
-            require(parent == Some(old.revision))?;
-            *old = Draft {
-                id,
-                revision,
-                parent,
-                account: account.identity.clone(),
-                fields,
-            };
+            require(old.account == account.identity && parent == Some(old.revision))?;
+            *old = next;
         } else {
             require(parent.is_none())?;
-            state.drafts.push(Draft {
-                id,
-                revision,
-                parent,
-                account: account.identity.clone(),
-                fields,
-            });
+            state.drafts.push(next);
         }
-        self.update(revision, intent, state)
+        // State validation also owns one-per-source-account occupancy, including
+        // alternate backend descriptors and authenticated old-format records.
+        self.commit(revision, intent, state)?;
+        Ok(false)
     }
-    pub fn draft(&self, token: &ViewToken, account: &AccountRoute, id: Id) -> Result<DraftView> {
-        self.require_writable()?;
+    /// Discover the selected account's current draft after navigation or cold
+    /// reopen. Absence is explicit and never manufactures a fresh draft.
+    pub fn working_draft(
+        &self,
+        token: &ViewToken,
+        account: &AccountRoute,
+    ) -> Result<Option<DraftView>> {
+        self.draft_scope(token, account)?;
         self.publish(token, || ())?;
-        require(account.identity.context == self.state.selected.context)?;
-        let d = self
+        let draft = self
             .state
             .drafts
             .iter()
-            .find(|d| d.id == id && d.account == account.identity)
+            .find(|d| d.account.same_source(&account.identity));
+        if let Some(draft) = draft {
+            require(draft.account == account.identity)?;
+        }
+        let (authority, session) = self.native()?;
+        authority
+            .publish_session_cached(session, || {
+                draft.map(|d| DraftView {
+                    id: d.id,
+                    revision: d.revision,
+                    parent: d.parent,
+                    fields: d.fields.clone(),
+                })
+            })
+            .map_err(refused)
+    }
+    pub fn draft(&self, token: &ViewToken, account: &AccountRoute, id: Id) -> Result<DraftView> {
+        let draft = self
+            .working_draft(token, account)?
             .ok_or(WalletError::RecoveryGuarded)?;
-        let (a, s) = self.native()?;
-        a.publish_session_cached(s, || DraftView {
-            id: d.id,
-            revision: d.revision,
-            parent: d.parent,
-            fields: d.fields.clone(),
-        })
-        .map_err(refused)
+        require(draft.id == id)?;
+        Ok(draft)
+    }
+    /// Remove only an exact current unapproved local draft. The operation ID
+    /// permits same-original lost-ack reconciliation without deleting a successor.
+    /// Financial originals are owned by separate stores and are never addressed.
+    pub fn discard_draft(
+        &mut self,
+        token: &ViewToken,
+        account: &AccountRoute,
+        id: Id,
+        parent: Id,
+        operation: Id,
+    ) -> Result<()> {
+        self.draft_scope(token, account)?;
+        require(id != [0; 32] && parent != [0; 32] && operation != [0; 32])?;
+        let intent = hash(&encode(&(
+            "draft-discard-v1",
+            &account.identity,
+            id,
+            parent,
+        ))?);
+        if self.replay(operation, intent)? {
+            return Ok(());
+        }
+        let mut state = self.state.clone();
+        let index = state
+            .drafts
+            .iter()
+            .position(|d| d.id == id && d.account == account.identity)
+            .ok_or(WalletError::RecoveryGuarded)?;
+        require(state.drafts[index].revision == parent)?;
+        state.drafts.remove(index);
+        self.commit(operation, intent, state)
     }
     fn input_routes(&self) -> Vec<InputRoute> {
         self.configuration
@@ -1031,7 +1123,7 @@ impl NativeNetwork {
         )?;
         self.publish(token, || result)
     }
-    fn checked_draft(
+    pub(crate) fn checked_draft(
         &self,
         token: &ViewToken,
         account: &AccountRoute,
@@ -1191,6 +1283,52 @@ impl NativeNetwork {
             .load_original_route(&account.binding(), account.digest()?, id)
             .map_err(refused)?
             .guard_observation(a.clone(), s.clone())
+            .map_err(refused)
+    }
+    /// Reopen an existing original through this authenticated native owner.
+    /// Discovery follows the captured account/context, not the visible network.
+    /// This cannot create or backfill a missing original route.
+    pub fn open_original_with_client(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+        client: &Arc<RuntimeClient>,
+        id: &str,
+    ) -> Result<OriginalCommandRoute> {
+        self.require_writable()?;
+        account.check_wallet(wallet, session)?;
+        client
+            .check_managed_session(&wallet.authority, session)
+            .map_err(refused)?;
+        client
+            .load_original_route(&account.binding(), account.digest()?, id)
+            .map_err(refused)?
+            .guard_observation(wallet.authority.clone(), session.clone())
+            .map_err(refused)
+    }
+    /// The exact financial caller has already checked the current quote and
+    /// native consent. Persist through the existing protected original codec.
+    /// Do not hold a publication mutex while entering the managed client.
+    pub(crate) fn retain_managed_original(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+        token: &ViewToken,
+        account: &AccountRoute,
+        client: &Arc<RuntimeClient>,
+        command: TypedRuntimeCommand,
+    ) -> Result<OriginalCommandRoute> {
+        self.require_writable()?;
+        self.ordinary_balance_cached(token)?;
+        self.ordinary_balance_binding(wallet, session, account)?;
+        client
+            .check_managed_session(&wallet.authority, session)
+            .map_err(refused)?;
+        client
+            .retain_bound(&account.binding(), account.digest()?, command)
+            .map_err(refused)?
+            .guard_observation(wallet.authority.clone(), session.clone())
             .map_err(refused)
     }
 }

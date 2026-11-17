@@ -378,6 +378,7 @@ pub fn run(root: &Path, cold: bool) {
             fields: DraftFields {
                 rows: vec![],
                 memo: "S12 later private edit".into(),
+                private_note: String::new(),
                 request_id: None,
                 fee: 0,
             },

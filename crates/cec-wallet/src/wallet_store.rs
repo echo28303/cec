@@ -1560,6 +1560,14 @@ impl WalletStore {
         Ok(intent)
     }
 
+    /// Disposable owning fixture setup only; this issues no Send command,
+    /// approval, proof, signature or dispatch. The actual reservation path owns
+    /// the lock, completion credit and durable Prepared intent together.
+    #[cfg(test)]
+    pub(crate) fn test_reserve_planning_input(&mut self, intent: IntentData) -> Result<IntentData> {
+        self.reserve_intent_with_extra(intent, 32768, None)
+    }
+
     fn reserve_intent_with_extra(
         &mut self,
         mut intent: IntentData,

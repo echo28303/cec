@@ -2741,6 +2741,46 @@ impl RuntimeClient {
         )
     }
 
+    /// Historical transport DATA only. This does not contact the actor, renew
+    /// a quote, authorize continuation or establish the current money outcome.
+    pub fn recorded_response(&self, retained: &RetainedCommand) -> Result<Option<RuntimeResponse>> {
+        let current = self.load(retained.local_request_id())?;
+        if current.request_sha256_hex() != retained.request_sha256_hex() {
+            return Err(ClientError::Context);
+        }
+        let path = self.receipt_path(retained.local_request_id())?;
+        match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if fs::symlink_metadata(
+                    self.state
+                        .join(format!("{}.delivery.lock", retained.local_request_id())),
+                )
+                .is_ok()
+                {
+                    return Err(ClientError::UnknownQueryOriginal);
+                }
+                self.check_live()?;
+                return Ok(None);
+            }
+            Err(_) => return Err(ClientError::Io),
+            Ok(_) => (),
+        }
+        let receipt: ReceiptRecord =
+            serde_json::from_slice(&self.read_record(&path, RECORD_BYTES)?)
+                .map_err(|_| ClientError::Invalid)?;
+        if receipt.schema != RECEIPT_SCHEMA
+            || receipt.local_request_id != retained.local_request_id()
+            || receipt.request_sha256_hex != retained.request_sha256_hex()
+            || matches!(receipt.phase, ReceiptPhase::DeliveryAttemptedUnknown)
+                != matches!(receipt.response.status, ResponseStatus::Unknown)
+            || !receipt.response.valid_for(current.command())
+        {
+            return Err(ClientError::Context);
+        }
+        self.check_live()?;
+        Ok(Some(receipt.response))
+    }
+
     pub fn query_original(&self, retained: &RetainedCommand) -> Result<RuntimeResponse> {
         let current = self.load(retained.local_request_id())?;
         if current.request_sha256_hex() != retained.request_sha256_hex() {
@@ -4776,6 +4816,7 @@ mod tests {
         let retained = client.retain(action).unwrap();
         let raw = fs::read(client.request_file(&retained).unwrap()).unwrap();
         assert!(serde_json::from_slice::<serde_json::Value>(&raw).is_err());
+        assert!(client.recorded_response(&retained).unwrap().is_none());
         let response = client.deliver_once(&retained).unwrap();
         assert!(matches!(response.status, ResponseStatus::Unknown));
         let receipt_path = client.receipt_file(&retained).unwrap();
@@ -4783,6 +4824,14 @@ mod tests {
         let reopened = RuntimeClient::open_protected(&fixture.socket(), &state, key).unwrap();
         let original = reopened.load(retained.local_request_id()).unwrap();
         assert_eq!(original.request_sha256_hex(), retained.request_sha256_hex());
+        assert!(matches!(
+            reopened
+                .recorded_response(&original)
+                .unwrap()
+                .unwrap()
+                .status,
+            ResponseStatus::Unknown
+        ));
         assert!(matches!(
             reopened.deliver_once(&original),
             Err(ClientError::AlreadyAttempted)
@@ -4805,6 +4854,10 @@ mod tests {
         peer.join().unwrap();
         assert_eq!(fs::read(&receipt_path).unwrap(), receipt_bytes);
         fs::remove_file(&receipt_path).unwrap();
+        assert!(matches!(
+            reopened.recorded_response(&original),
+            Err(ClientError::UnknownQueryOriginal)
+        ));
         assert!(matches!(
             reopened.deliver_once(&original),
             Err(ClientError::AlreadyAttempted)

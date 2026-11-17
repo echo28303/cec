@@ -20,7 +20,14 @@ pub struct OrdinaryBalanceRoute {
     pub component: &'static str,
     pub worker: &'static str,
 }
-pub const ORDINARY_BALANCE_ROUTES: [OrdinaryBalanceRoute; 8] = [
+pub const ORDINARY_BALANCE_ROUTES: [OrdinaryBalanceRoute; 9] = [
+    // S02's fresh nonspending native planner component. This selects filesystem
+    // scope only; real original/custody authentication remains mandatory.
+    OrdinaryBalanceRoute {
+        authority: "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s02/component/case-01/custody/account",
+        component: "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s02/component/case-01/component-scope",
+        worker: "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s02/component/case-01/component-scope/protected-worker",
+    },
     OrdinaryBalanceRoute {
         authority: "/media/echo/WD4TB1/privacy_coin/cec_subagents/w11-w15/cec/.local/w11-w15/s02-r1/case-01/custody/account",
         component: "/media/echo/WD4TB1/privacy_coin/cec_subagents/w11-w15/cec/.local/w11-w15/s02-r1/case-01/component-scope",

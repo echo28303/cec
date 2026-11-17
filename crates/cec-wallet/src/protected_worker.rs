@@ -73,6 +73,14 @@ impl OriginalBackendCandidate {
 }
 
 fn selected_endpoint_scope(endpoint: &Path) -> bool {
+    if ["p", "q", "r"].into_iter().any(|role| {
+        endpoint.as_os_str()
+            == Path::new(cec_core::pndr_s28_grant::WALLET_W16_W20_S03_ROOT)
+                .join(role)
+                .as_os_str()
+    }) {
+        return true;
+    }
     if cec_core::pndr_swaps_s18_binding::ROUTES
         .into_iter()
         .any(|route| {
@@ -408,6 +416,23 @@ mod tests {
 #[cfg(test)]
 mod workspace_tests {
     use super::*;
+    #[test]
+    fn s03_workspace_selects_exact_original_endpoints() {
+        let run = Path::new(cec_core::pndr_s28_grant::WALLET_W16_W20_S03_ROOT);
+        for role in ["p", "q", "r"] {
+            assert!(selected_endpoint_scope(&run.join(role)));
+        }
+        for denied in [
+            run.to_owned(),
+            run.join("validator3"),
+            run.join("q/child"),
+            run.join("custody/q/account"),
+            PathBuf::from(format!("{}/q/.", run.display())),
+            PathBuf::from(format!("{}-other/q", run.display())),
+        ] {
+            assert!(!selected_endpoint_scope(&denied));
+        }
+    }
     #[test]
     fn w06_r4_endpoint_workspace_selection_is_closed() {
         for route in cec_core::pndr_wallet_w06_s06_r2_binding::R4_ROUTES
