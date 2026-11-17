@@ -492,16 +492,82 @@ async fn run_owner_trace(mut h: A1History, mut owner: CurrentWallet, started: In
         },
     );
     let raw = candidate(&mut owner, &plan);
-    check_capacity(&h, &raw, Action::RequestTarget);
+    run_prepared_tail(
+        h,
+        owner,
+        started,
+        original,
+        plan,
+        expired_plan,
+        target_atoms,
+        raw,
+    )
+    .await;
+}
+
+pub(super) async fn resume_owner_trace(
+    mut h: A1History,
+    mut retained: owner_resume::Continuation,
+    started: Instant,
+) {
+    assert_eq!(h.height(), 17);
+    assert_eq!(h.inner.root, Path::new(a6::OWNER_HISTORY_RUN_ROOT));
+    let marker = cec_ledger::admission::encode(&retained.raw).unwrap();
+    // Every original key, private decision, Guard and owner was audited before
+    // this first new signature. The marker bytes were already proved at H17.
+    h.lookahead(vec![marker], None);
+    retained
+        .advance_to_head(&h, lifetime_work_deadline())
+        .unwrap();
+    run_prepared_tail(
+        h,
+        retained.owner,
+        started,
+        retained.original,
+        retained.plan,
+        retained.expired_plan,
+        retained.target_atoms,
+        retained.raw,
+    )
+    .await;
+}
+
+async fn run_prepared_tail(
+    mut h: A1History,
+    mut owner: CurrentWallet,
+    started: Instant,
+    original: (FieldBytes, cec_nam::dpos::Metadata),
+    plan: String,
+    expired_plan: String,
+    target_atoms: u64,
+    raw: Vec<u8>,
+) {
+    let root = h.inner.root.clone();
+    let current = current_fixture::selected(&root);
+    let deadline = lifetime_work_deadline();
+    assert_eq!(h.height(), 17);
+    assert_eq!(candidate(&mut owner, &plan), raw);
     if current {
         let marker = cec_ledger::admission::encode(&raw).unwrap();
         h.lookahead(vec![marker], None);
+    }
+    for writer in &h.inner.writers {
+        let before = writer.status().unwrap();
+        assert!(matches!(
+            writer.test_retained_claim_capacity_quote(&raw),
+            Err(cec_store::StoreError::Ledger(
+                LedgerError::AdmissionRequired
+            ))
+        ));
+        assert_eq!(writer.status().unwrap(), before);
     }
     let marker = admission_fixture::before_marker(&h, &mut owner, &plan);
     h.advance(vec![marker], false, None); // D18 inclusive permission, sole H18 entry.
     if current {
         h.lookahead(vec![], None);
     }
+    // The owning headroom quote requires committed admission, just like Reserve.
+    check_capacity(&h, &raw, Action::RequestTarget);
     let generation = owner.wallet.store.generation();
     partial_fixture::low_space_refuses(&h.inner, &raw);
     assert_eq!(owner.wallet.store.generation(), generation);

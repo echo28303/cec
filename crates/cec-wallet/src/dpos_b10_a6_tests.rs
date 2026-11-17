@@ -89,3 +89,14 @@ async fn genuine_retained_target_native_payout_owner_history() {
 async fn completed_target_v6_cold_process_owner_guard_audit() {
     crate::dpos_b10_p4_tests::audit_retained_target_owner_history_cold_process().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "same Root06/H17 authenticated private signer/Guard/owner recovery audit; zero new signatures, plans or proofs"]
+async fn retained_target_v6_h17_no_signing_recovery_audit() {
+    crate::dpos_b10_p4_tests::audit_retained_target_h17_no_signing_recovery().await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "same Root06 applied Adopt12 and two exact proved pending plans; continue only after complete authenticated recovery"]
+async fn continue_retained_target_v6_h17_exact_originals() {
+    crate::dpos_b10_p4_tests::continue_retained_target_h17().await;
+}

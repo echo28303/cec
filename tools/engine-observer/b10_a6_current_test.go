@@ -63,6 +63,14 @@ func b10A6CurrentSelectExecution(selected b10A6CurrentSelection, f *s03Fixture, 
 	if f.root != filepath.Join(selected.root, "public") {
 		return execution, nil
 	}
+	if selected == b10A6V6Selection() && f.a6H17Continuation {
+		p, original, err := f.a6H17Checked.current(f, cleanup)
+		if err != nil {
+			return execution, err
+		}
+		f.a1WorkExpires, f.a1Expires = p.Work, p.Expires
+		return original, nil
+	}
 	path := os.Getenv(selected.prefix + "_INVOCATION_PATH")
 	if !selected.closed() || path != filepath.Join(selected.root, "invocations/01.json") {
 		return execution, errors.New(selected.tag + "_INVOCATION_PATH")

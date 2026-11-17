@@ -197,3 +197,26 @@ current-cut behavior without opening private state or creating effects. The
 selected command trace found no further stale schema gate in preparation,
 proving, confirmation, lookup or history. A separate fresh selection will
 exercise those paths through native completion.
+
+The owner-gate checkpoint
+`7835d5d2dc66514a6b9b20ee65dc3d597a2f2041` committed the genuine Adopt
+at H12 to all four Guards. It retained a proved ThroughHeight18 Target and a
+distinct proved ThroughHeight17 expired-Adopt plan. At H17 an early test
+headroom probe correctly returned `AdmissionRequired` because marker18 was not
+yet committed. The99.94-second actor stopped with no owned process remaining.
+This is a partially executed monetary original: the same wallet, three plans,
+proofs, input locks, signing keys and H1–H17 history are retained. Recovery must
+continue that exact original; the Adopt and proofs must not be repeated. The
+probe success check belongs after marker18; the pre-marker refusal stays.
+
+The closed Root06/H17 recovery reuses the original init, private producer
+requests/responses/signatures, four guarded journals and exact three protected
+owner plans. Its no-sign phase creates no plan, proof or signature; a fixed
+audit request can be re-queried after interruption, while any incomplete signing
+request still refuses. Complete FD and named-file EOF checks preserve private
+history identity. Only the authenticated restored context may use the separately
+pinned finite operational record; original records, fees, admission heights,
+maturity, duties and total limits stay unchanged. The first new signature must
+be H18, before owner16 can advance to17. Later Realize/Close/Redeem remain normal
+continuations under those same limits. Source review and pure reader checks
+pass; the actual no-sign recovery audit is pending.

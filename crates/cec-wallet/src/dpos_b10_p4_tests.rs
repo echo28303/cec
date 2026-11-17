@@ -2137,3 +2137,10 @@ pub(crate) async fn run_retained_target_owner_history_primary() {
 pub(crate) async fn audit_retained_target_owner_history_cold_process() {
     a1::audit_target_owner_history_cold_process().await;
 }
+
+pub(crate) async fn audit_retained_target_h17_no_signing_recovery() {
+    a1::audit_target_h17_no_signing_recovery().await;
+}
+pub(crate) async fn continue_retained_target_h17() {
+    a1::continue_target_h17().await;
+}

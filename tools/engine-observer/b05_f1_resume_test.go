@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	abci "github.com/cometbft/cometbft/abci/types"
@@ -39,7 +40,41 @@ func b05F1Read(path string) ([]byte, error) {
 	if err := b05F1Private(path, false); err != nil {
 		return nil, err
 	}
-	return readBounded(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	before, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	a, ok := before.Sys().(*syscall.Stat_t)
+	if !ok || !before.Mode().IsRegular() || before.Mode().Perm() != 0600 || a.Uid != uint32(os.Geteuid()) || a.Nlink != 1 || before.Size() <= 0 || before.Size() > maxFileBytes {
+		return nil, errors.New("PRIVATE_BOUNDED_FILE")
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxFileBytes+1))
+	after, statErr := f.Stat()
+	if err != nil || statErr != nil {
+		clear(raw)
+		return nil, errors.New("PRIVATE_EOF_READ")
+	}
+	b, ok := after.Sys().(*syscall.Stat_t)
+	if !ok || int64(len(raw)) != before.Size() || int64(len(raw)) > maxFileBytes || a.Dev != b.Dev || a.Ino != b.Ino || a.Size != b.Size || a.Mtim != b.Mtim || a.Ctim != b.Ctim || a.Nlink != b.Nlink || a.Mode != b.Mode || a.Uid != b.Uid {
+		clear(raw)
+		return nil, errors.New("PRIVATE_EOF_CHANGED")
+	}
+	named, err := os.Lstat(path)
+	if err != nil || !named.Mode().IsRegular() || !os.SameFile(before, named) {
+		clear(raw)
+		return nil, errors.New("PRIVATE_EOF_REPLACED")
+	}
+	n, ok := named.Sys().(*syscall.Stat_t)
+	if !ok || a.Dev != n.Dev || a.Ino != n.Ino || a.Size != n.Size || a.Mtim != n.Mtim || a.Ctim != n.Ctim || a.Nlink != n.Nlink || a.Mode != n.Mode || a.Uid != n.Uid {
+		clear(raw)
+		return nil, errors.New("PRIVATE_EOF_REPLACED")
+	}
+	return raw, nil
 }
 
 const b06F1ResumeRoot = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b06-f1/financial-01/native"

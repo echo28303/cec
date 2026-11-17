@@ -179,6 +179,7 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 	a1 := selection != nil && selection.operation == b10A1H10Prefix.operation
 	a1Tail := selection != nil && selection.operation == b10A1H22Prefix.operation
 	a1Exact := selection != nil && selection.operation == b10A1ExactPrefix.operation
+	a6H17 := selection != nil && selection.operation == b10A6H17Prefix.operation
 	a2H22 := selection != nil && selection.operation == b10A2H22Prefix.operation
 	a2H26 := selection != nil && selection.operation == b10A2H26Prefix.operation
 	a2 := a2H22 || a2H26
@@ -195,6 +196,9 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 	}
 	if a1 || a3 {
 		minimumHeight, maximumHeight = 10, 10
+	}
+	if a6H17 {
+		minimumHeight, maximumHeight = 17, 17
 	}
 	if a3H18 {
 		minimumHeight, maximumHeight = 18, 18
@@ -218,7 +222,7 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 	if f.genesis != nil || f.keys != nil || f.height != 0 || llwrDecode(raw, &request) != nil || request.Op != operation || request.Purpose != purpose || request.Height < minimumHeight || request.Height > maximumHeight {
 		return nil, errors.New("B04_RESUME_SHAPE")
 	}
-	if !a1 && !a1Tail && !a1Exact && !a2 && !a3 {
+	if !a1 && !a1Tail && !a1Exact && !a2 && !a3 && !a6H17 {
 		var fields map[string]json.RawMessage
 		if json.Unmarshal(raw, &fields) != nil {
 			return nil, errors.New("B04_UNSELECTED_SUPPLEMENT")
@@ -269,7 +273,7 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 	if p3 {
 		minimumDecisions = 3
 	}
-	if err != nil || len(names) < minimumDecisions || (len(names)%2 != 1 && !a3Reconcile) || (a3Reconcile && ((!a3H18 && len(names) != 24) || (a3H18 && len(names) != 42))) || len(names) > 1025 {
+	if err != nil || len(names) < minimumDecisions || (len(names)%2 != 1 && !a3Reconcile && !a6H17) || (a3Reconcile && ((!a3H18 && len(names) != 24) || (a3H18 && len(names) != 42))) || len(names) > 1025 {
 		return nil, errors.New("B04_DECISION_COUNT")
 	}
 	if a1Exact {
@@ -293,6 +297,16 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 		}
 	}
 	sequence := len(names) / 2
+	if a6H17 {
+		fixedNames := make([]string, 0, len(names))
+		for _, name := range names {
+			fixedNames = append(fixedNames, name.Name())
+		}
+		sequence, err = b10A6H17DecisionSequence(fixedNames)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if a1Tail && sequence != 24 {
 		return nil, errors.New("A1_H22_EXACT_DECISION_COUNT")
 	}
@@ -317,6 +331,10 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 	if a3Reconcile {
 		delete(expected, "0011-response.json")
 	}
+	if a6H17 && len(names) == 38 {
+		expected["0018-response.json"] = true
+	}
+
 	for _, name := range names {
 		if !expected[name.Name()] || b05F1Private(filepath.Join(decisions, name.Name()), false) != nil {
 			return nil, errors.New("B04_DECISION_FILE")
@@ -491,7 +509,7 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 			return nil, err
 		}
 	} else {
-		if a1 || a1Tail || a1Exact || a2 || a3 {
+		if a1 || a1Tail || a1Exact || a2 || a3 || a6H17 {
 			if err := b10A1HistoryInventory(f.root, request.Height); err != nil {
 				return nil, err
 			}
@@ -726,9 +744,10 @@ func b10OriginalInitSelectedMode(f *s03Fixture, component string, raw []byte, se
 	a1 := selection != nil && selection.operation == b10A1H10Prefix.operation
 	a1Tail := selection != nil && selection.operation == b10A1H22Prefix.operation
 	a1Exact := selection != nil && selection.operation == b10A1ExactPrefix.operation
+	a6H17 := selection != nil && selection.operation == b10A6H17Prefix.operation
 	a2 := selection != nil && (selection.operation == b10A2H22Prefix.operation || selection.operation == b10A2H26Prefix.operation)
 	a3 := selection != nil && (selection.operation == b10A3H10Prefix.operation || selection.operation == b10A3H10ReconcilePrefix.operation || selection.operation == b10A3H18Prefix.operation)
-	conditional := selection != nil && (selection.operation == b10P4Prefix.operation || (selection.operation == b10P6Prefix.operation || selection.operation == b10P7Prefix.operation)) || a1 || a1Tail || a1Exact || a2 || a3
+	conditional := selection != nil && (selection.operation == b10P4Prefix.operation || (selection.operation == b10P6Prefix.operation || selection.operation == b10P7Prefix.operation)) || a1 || a1Tail || a1Exact || a2 || a3 || a6H17
 	nativeSwap := selection != nil && selection.operation == b10P5Prefix.operation
 	var fields map[string]json.RawMessage
 	if llwrDecode(raw, &fields) != nil {
@@ -769,10 +788,10 @@ func b10OriginalInitSelectedMode(f *s03Fixture, component string, raw []byte, se
 	if nativeSwap {
 		expected = map[string]bool{"finalizer.seed": true, "issuer.seed": true, "target-owner.seed": true, "bond.secret": true, "unused-successor.seed": true, "owner.seed": true, "network.id": true, "swap-claim.preimage": true, "swap-refund.preimage": true}
 	}
-	if a3 {
+	if a3 || a6H17 {
 		expected["bond-owner.seed"] = true
 	}
-	if a1Exact || a2 || a3 {
+	if a1Exact || a2 || a3 || a6H17 {
 		delete(expected, "target-output.opening")
 	}
 	if a1Tail {
@@ -866,7 +885,7 @@ func b10P3GenesisDuties(component string, f *s03Fixture) error {
 			expected[purpose+"."+phase] = true
 		}
 	}
-	if component == b10A3Root {
+	if component == b10A3Root || component == b10A6V6Root {
 		expected["owner-proof-1.request"] = true
 		expected["owner-proof-1.response"] = true
 	}

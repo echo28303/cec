@@ -11,12 +11,16 @@ mod current_fixture;
 mod descendants_fixture;
 #[path = "dpos_b10_a6_enrollment_fixture.rs"]
 mod enrollment_fixture;
+#[path = "dpos_b10_a6_h17_resume.rs"]
+mod h17_resume;
 #[path = "dpos_b10_a1_materialized_resume.rs"]
 mod materialized_resume;
 #[path = "dpos_b10_a4_fixture.rs"]
 mod move_fixture;
 #[path = "dpos_native_projection_check.rs"]
 mod native_projection_check;
+#[path = "dpos_b10_a6_owner_resume.rs"]
+mod owner_resume;
 #[path = "dpos_b10_a3_fixture.rs"]
 mod partial_fixture;
 #[path = "dpos_b10_a2_fixture.rs"]
@@ -1548,6 +1552,12 @@ enum Primary {
 }
 pub(super) fn audit_target_replay_public_owner_gate() {
     current_fixture::audit_retained_public_owner_gate();
+}
+pub(super) async fn audit_target_h17_no_signing_recovery() {
+    h17_resume::run(true).await;
+}
+pub(super) async fn continue_target_h17() {
+    h17_resume::run(false).await;
 }
 pub(super) async fn run_target_owner_history_primary() {
     run_fresh_primary(Primary::TargetOwnerHistory).await;

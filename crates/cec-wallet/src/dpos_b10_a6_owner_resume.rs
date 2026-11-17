@@ -1,0 +1,309 @@
+//! Exact Root06 owner continuation. The protected owner opener authenticates
+//! existing custody; this module neither prepares an original nor runs a prover.
+use super::*;
+use crate::wallet_store::dpos_owner_store::{CandidateData, PlanData, StatusData};
+use cec_core::pndr_dpos_b10_a6_binding as a6;
+use cec_nam::dpos::{Action, Class, Metadata};
+
+struct Saved {
+    plan: PlanData,
+    status: StatusData,
+    candidate: CandidateData,
+}
+
+pub(super) struct Continuation {
+    pub(super) owner: CurrentWallet,
+    pub(super) original: (FieldBytes, Metadata),
+    pub(super) plan: String,
+    pub(super) expired_plan: String,
+    pub(super) target_atoms: u64,
+    pub(super) raw: Vec<u8>,
+    saved: Vec<Saved>,
+}
+
+fn ensure(value: bool) -> crate::Result<()> {
+    if value {
+        Ok(())
+    } else {
+        Err(crate::WalletError::RecoveryGuarded)
+    }
+}
+
+/// The normal protected selector/EOF opener is the only private-data reader.
+/// Missing custody or a crossed context is an error, never a fresh enrollment.
+pub(super) fn open(h: &A1History, api_address: SocketAddr) -> crate::Result<Continuation> {
+    let root = &h.inner.root;
+    ensure(root == Path::new(a6::OWNER_HISTORY_RUN_ROOT))?;
+    ensure(
+        root.canonicalize()
+            .map_err(|_| crate::WalletError::History)?
+            == *root,
+    )?;
+    ensure(h.height() == 17 && api_address.ip().is_loopback())?;
+    let descriptor = h.inner.genesis.ledger().descriptor();
+    ensure(
+        descriptor.dpos_b10_retained_frontier_local() && descriptor.network_admission_allowed(),
+    )?;
+    let permit = descriptor
+        .local_pndr_authorization()
+        .ok_or(crate::WalletError::Network)?;
+    let (owner_key, owner_root) = permit.b10_owner().ok_or(crate::WalletError::Network)?;
+    ensure(Path::new(owner_root) == root.join("owner"))?;
+    let selected_api: SocketAddr = permit.manifest()["nodes"][0]["api_address"]
+        .as_str()
+        .ok_or(crate::WalletError::Network)?
+        .parse()
+        .map_err(|_| crate::WalletError::Network)?;
+    ensure(selected_api == api_address)?;
+    let (wallet, view) = crate::pndr_import_history::reopen(
+        &root.join("owner/wallet"),
+        &root.join("owner/keyring"),
+        &h.inner.genesis,
+        &root.join("owner/public-pages"),
+    )?;
+    let mut owner = CurrentWallet {
+        wallet,
+        view,
+        config: crate::cli::Config {
+            wallet_dir: root.join("owner/wallet"),
+            api_address,
+            native_observer: h.inner.helper.clone(),
+            engine_genesis_file: h.inner.engine.clone(),
+            history_cache: root.join("public/blocks"),
+            public_pages_v2: Some(root.join("owner/public-pages")),
+        },
+        genesis: h.inner.genesis.clone(),
+    };
+    // The saved owner cut is F16. Native F17 cannot appoint a protected owner
+    // F17 without its genuine signed successor18. Do not invent that successor.
+    ensure(owner.view.height() == 16 && owner.wallet.nam_owner()?.bytes() == owner_key)?;
+    owner
+        .wallet
+        .store
+        .check_joint_selection(owner.view.selection_hash())?;
+    owner.wallet.store.check_native_writable()?;
+    owner.wallet.store.check_dpos_owner_format(&owner.genesis)?;
+    let generation = owner.wallet.store.generation();
+    owner.wallet.store.audit_dpos_owner()?;
+    let page = owner.wallet.store.dpos_history_page(None, 4)?;
+    ensure(page.next.is_none() && page.plans.len() == 3)?;
+    let mut saved = Vec::new();
+    let mut adopted = None;
+    let mut target = None;
+    let mut expired = None;
+    for plan in page.plans {
+        let status = owner.wallet.store.dpos_status(&plan.id)?;
+        let candidate = owner
+            .wallet
+            .store
+            .dpos_candidate(&plan.id)?
+            .ok_or(crate::WalletError::RecoveryGuarded)?;
+        let raw = cec_api::decode(&candidate.bytes, cec_nam::operation::MAX_CANDIDATE)
+            .map_err(|_| crate::WalletError::Artifact)?;
+        let parsed = Candidate::decode(&raw).map_err(|_| crate::WalletError::Artifact)?;
+        plan.check_candidate(&parsed)?;
+        ensure(parsed.body.context == *descriptor.nam_context())?;
+        ensure(
+            status.proof_started
+                && status.tx == Some(candidate.id)
+                && parsed
+                    .identity()
+                    .map_err(|_| crate::WalletError::Artifact)?
+                    == candidate.id
+                && plan.fee == 0
+                && plan.funding.is_empty(),
+        )?;
+        let statement = plan.public()?;
+        let operation: Command =
+            serde_json::from_str(&plan.owner_command).map_err(|_| crate::WalletError::Artifact)?;
+        let included = owner
+            .view
+            .applied(&candidate.id)
+            .map_err(|_| crate::WalletError::History)?;
+        match (&operation, statement.action, plan.admission) {
+            (
+                Command::Adopt {
+                    admission: WalletAdmissionPolicy::NoExpiration,
+                    fee: 0,
+                    entitlement,
+                },
+                Action::Adopt,
+                WalletAdmissionPolicy::NoExpiration,
+            ) => {
+                ensure(
+                    adopted.is_none()
+                        && status.confirmed == Some((12, 0))
+                        && included == status.confirmed
+                        && *entitlement == hex::encode(statement.entitlement)
+                        && statement.outputs.len() == 1,
+                )?;
+                adopted = Some((plan.id, statement.clone()));
+            }
+            (
+                Command::WithdrawAboveTarget {
+                    admission: WalletAdmissionPolicy::ThroughHeight(18),
+                    fee: 0,
+                    target_atoms,
+                    ..
+                },
+                Action::RequestTarget,
+                WalletAdmissionPolicy::ThroughHeight(18),
+            ) => {
+                ensure(
+                    target.is_none()
+                        && status.confirmed.is_none()
+                        && included.is_none()
+                        && statement.target_atoms == Some(*target_atoms)
+                        && statement.inputs.len() == 1,
+                )?;
+                target = Some((plan.id, *target_atoms, raw));
+            }
+            (
+                Command::Adopt {
+                    admission: WalletAdmissionPolicy::ThroughHeight(17),
+                    fee: 0,
+                    entitlement,
+                },
+                Action::Adopt,
+                WalletAdmissionPolicy::ThroughHeight(17),
+            ) => {
+                ensure(
+                    expired.is_none()
+                        && status.confirmed.is_none()
+                        && included.is_none()
+                        && *entitlement == hex::encode(statement.entitlement),
+                )?;
+                expired = Some((plan.id, statement.entitlement));
+            }
+            _ => return Err(crate::WalletError::RecoveryGuarded),
+        }
+        saved.push(Saved {
+            plan,
+            status,
+            candidate,
+        });
+    }
+    let (adopt_id, adopted) = adopted.ok_or(crate::WalletError::RecoveryGuarded)?;
+    let (target_id, target_atoms, raw) = target.ok_or(crate::WalletError::RecoveryGuarded)?;
+    let (expired_id, expired_source) = expired.ok_or(crate::WalletError::RecoveryGuarded)?;
+    let original = adopted.outputs[0].clone();
+    ensure(original.1.class == Class::Active && expired_source != adopted.entitlement)?;
+    let adopted_claim = owner.wallet.store.dpos_claim(&original.0.bytes())?;
+    ensure(adopted_claim.plan == adopt_id)?;
+    let target_plan = saved
+        .iter()
+        .find(|row| row.plan.id == target_id)
+        .ok_or(crate::WalletError::RecoveryGuarded)?;
+    ensure(
+        target_plan.plan.inputs == vec![adopted_claim.claim]
+            && target_plan.plan.public()?.inputs == vec![original.1.clone()],
+    )?;
+    ensure(owner.wallet.store.generation() == generation)?;
+    let mut result = Continuation {
+        owner,
+        original,
+        plan: hex::encode(target_id),
+        expired_plan: hex::encode(expired_id),
+        target_atoms,
+        raw,
+        saved,
+    };
+    result.check_unchanged()?;
+    // All four original private histories are already opened by the caller.
+    // Confirm that neither proved/unsubmitted original acquired a duty.
+    for writer in &h.inner.writers {
+        ensure(
+            writer
+                .snapshot()
+                .map_err(|_| crate::WalletError::History)?
+                .height()
+                == 17,
+        )?;
+        for row in result
+            .saved
+            .iter()
+            .filter(|row| row.status.confirmed.is_none())
+        {
+            ensure(
+                !writer
+                    .historical_payment_duties(row.candidate.id)
+                    .map_err(|_| crate::WalletError::History)?
+                    .has_duty(),
+            )?;
+        }
+    }
+    Ok(result)
+}
+
+impl Continuation {
+    /// Owning readers establish exact retained objects and locks. No raw
+    /// encrypted rows, key files or journal bytes are inspected or emitted.
+    pub(super) fn check_unchanged(&mut self) -> crate::Result<()> {
+        let generation = self.owner.wallet.store.generation();
+        let page = self.owner.wallet.store.dpos_history_page(None, 4)?;
+        ensure(page.next.is_none() && page.plans.len() == self.saved.len())?;
+        for row in &self.saved {
+            ensure(
+                self.owner.wallet.store.dpos_plan(&row.plan.id)? == row.plan
+                    && self.owner.wallet.store.dpos_status(&row.plan.id)? == row.status
+                    && self.owner.wallet.store.dpos_candidate(&row.plan.id)?
+                        == Some(row.candidate.clone()),
+            )?;
+            let statement = row.plan.public()?;
+            ensure(
+                self.owner
+                    .wallet
+                    .store
+                    .dpos_original_plans(&row.plan.owner_command)?
+                    == vec![row.plan.clone()],
+            )?;
+            if statement.action == Action::Adopt {
+                ensure(
+                    self.owner
+                        .wallet
+                        .store
+                        .dpos_source_plans(statement.entitlement)?
+                        == vec![row.plan.clone()],
+                )?;
+            }
+            for nf in &statement.nullifiers {
+                ensure(
+                    self.owner.wallet.store.dpos_claim_successor(nf.bytes())?
+                        == Some(row.plan.clone()),
+                )?;
+            }
+            for nf in &row.plan.funding {
+                ensure(
+                    self.owner
+                        .wallet
+                        .store
+                        .lock_data(nf)?
+                        .is_some_and(|lock| lock.original == row.plan.id),
+                )?;
+            }
+        }
+        ensure(self.owner.wallet.store.generation() == generation)
+    }
+    /// Call only after the original driver has retained the exact marker18
+    /// signed successor. The normal native verifier, not this assertion, owns
+    /// authentication of18 before selecting protected owner F17.
+    pub(super) fn advance_to_head(
+        &mut self,
+        h: &A1History,
+        deadline: Instant,
+    ) -> crate::Result<()> {
+        ensure(h.height() == 17 && self.owner.view.height() == 16)?;
+        self.owner
+            .advance_to_until(&NativeCrypto::new(), 17, None, deadline)?;
+        ensure(self.owner.view.height() == 17)?;
+        self.check_unchanged()
+    }
+    pub(super) fn audit_record(&self) -> Value {
+        json!({"schema":"cec-dpos-b10-a6-root06-owner-continuation-v1","native_height":17,"protected_owner_height":self.owner.view.height(),
+            "retained_plans":3,"adopt_confirmed_height":12,"target_inclusive_deadline":18,"expired_adopt_inclusive_deadline":17,
+            "all_proof_started":true,"original_candidate_sha256":self.saved.iter().map(|row|{
+                let raw=cec_api::decode(&row.candidate.bytes,cec_nam::operation::MAX_CANDIDATE).expect("checked retained candidate");
+                hex::encode(Sha256::digest(raw))
+            }).collect::<Vec<_>>(),"private_input_and_source_locks_preserved":true,"new_plans":0,"proofs_generated":0,"original_terms_unchanged":true})
+    }
+}
