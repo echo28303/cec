@@ -143,6 +143,13 @@ impl NativeWallet {
         require(selected.directory() == root().join("custody").join(role.name()).join("account"))?;
         selected.protection_status(enrollment)
     }
+    /// Diagnose the same retained saved recovery through its owning checks.
+    /// This does not bootstrap services, renew terms or publish readiness.
+    pub fn s03_check_saved_recovery(&self, session: &Session, role: Role) -> Result<()> {
+        let selected = self.selected(session)?;
+        require(selected.directory() == root().join("custody").join(role.name()).join("account"))?;
+        selected.check_saved_recovery()
+    }
     /// Materialize this one original into its exact service-only tmpfs slot.
     /// No spending key, callback, arbitrary output directory or grant escapes.
     pub fn s03_prepare_services(

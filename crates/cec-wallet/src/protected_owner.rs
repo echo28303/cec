@@ -2847,7 +2847,7 @@ impl SelectedOwner {
             transport: crate::pndr_recovery_kit::TransportMode::Off,
         })
     }
-    fn check_saved_recovery(&self) -> Result<()> {
+    pub(crate) fn check_saved_recovery(&self) -> Result<()> {
         let selection: SavedSelection = serde_json::from_slice(
             &self.read(&self.directory.join("saved-recovery-selection"), 8192)?,
         )
@@ -2870,13 +2870,17 @@ impl SelectedOwner {
                 &selection.card,
             )
             .map(|_| ())
-        })?;
+        })
+        .inspect_err(|error| eprintln!("PNDR_SAVED_RECOVERY stage=KIT_READBACK class={error}"))?;
         for name in [
             "protection-context",
             "saved-kit-exported",
             "saved-kit-checked",
         ] {
             if self.read(&self.directory.join(name), 32)?.as_slice() != selection.context {
+                eprintln!(
+                    "PNDR_SAVED_RECOVERY stage=MARKER_EQUAL marker={name} class=RECOVERY_GUARDED"
+                );
                 return Err(WalletError::RecoveryGuarded);
             }
         }
@@ -3379,7 +3383,16 @@ impl SelectedOwner {
             canonical_max,
             &self.records,
         )
-        .map_err(|_| WalletError::RecoveryGuarded)?
+        .map_err(|error| {
+            eprintln!(
+                "PNDR_SELECTED_RECORD_READ record={} kind={:?}",
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("UNKNOWN"),
+                error.kind()
+            );
+            WalletError::RecoveryGuarded
+        })?
         .map(Zeroizing::new)
         .ok_or(WalletError::RecoveryGuarded)?;
         if bytes.len() > max {
