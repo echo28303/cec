@@ -3214,7 +3214,12 @@ impl Driver {
     }
     fn handle(&mut self, op: u8, body: &[u8]) -> Result<Vec<u8>> {
         let capacity_diagnostic = (self.sender.pair.capacity == w::Capacity::DposI5LocalV1
-            || s30::is_nam_replacement(self))
+            || s30::is_nam_replacement(self)
+            || (self.sender.pair.capacity == w::Capacity::S28LocalV1
+                && l::current_local_root(&self.sender.work).as_deref()
+                    == Some(Path::new(
+                        pndr_mailbox::pndr_s28_grant::WALLET_W16_W20_S03_ROOT,
+                    ))))
             && (op == 35 || (op == 45 && body.get(32) == Some(&35)));
         let _capacity_scope = capacity_diagnostic.then(preflight::Scope::enter);
         let timed = self.replacement.is_none()

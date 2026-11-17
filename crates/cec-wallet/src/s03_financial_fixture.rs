@@ -580,6 +580,16 @@ impl Services {
     /// Reopen only this retained original service selection. Missing retained
     /// authority refuses before the coordinator can initialize any namespace.
     pub fn resume(workers: &Workers, deadline: Instant) -> Result<Self> {
+        Self::resume_with_server(workers, &workers.coordinator, deadline)
+    }
+    /// Corrected compatible server code can serve the same retained signed
+    /// domains; all original RPC/crypto worker pins and grant bytes stay selected.
+    pub fn resume_with_server(
+        workers: &Workers,
+        server: &PinnedFile,
+        deadline: Instant,
+    ) -> Result<Self> {
+        executable(server)?;
         for pin in [&workers.archive, &workers.coordinator] {
             executable(pin)?;
         }
@@ -652,7 +662,7 @@ impl Services {
                 .open(captures.join(format!("coordinator-resume-{serial}.{suffix}")))
                 .map_err(|_| WalletError::Io)
         };
-        let mut command = Command::new(&workers.coordinator.path);
+        let mut command = Command::new(&server.path);
         command
             .args([std::ffi::OsStr::new("--local-current"), plan.as_os_str()])
             .env_clear()

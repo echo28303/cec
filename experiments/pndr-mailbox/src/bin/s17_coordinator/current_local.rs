@@ -1493,6 +1493,40 @@ fn recipient_funding_root<'a>(
     Ok(root)
 }
 
+/// The S03 original S28 upload path retains new objects through the original
+/// funded endpoint (see retention_until), independently of the shorter signed
+/// contact admission window. Project and charge that actual storage obligation;
+/// the request's minimum coverage remains unchanged in its response and checks.
+fn workflow_projection_until(
+    work: &Path,
+    policy: &a::Policy,
+    original_origin: Option<u64>,
+    now: u64,
+    required_until: u64,
+) -> Result<u64> {
+    if l::current_local_root(work).as_deref()
+        != Some(Path::new(
+            pndr_mailbox::pndr_s28_grant::WALLET_W16_W20_S03_ROOT,
+        ))
+    {
+        return Ok(required_until);
+    }
+    let origin = original_origin.ok_or(Error::Denied)?;
+    let funded_until = origin
+        .checked_add(w::S28Local::FUNDED_SECONDS)
+        .ok_or(Error::Invalid)?;
+    l::need(
+        policy.capacity == w::Capacity::S28LocalV1
+            && l::is_s28_capacity_path(work)
+            && policy.origin()? == origin
+            && policy.max_funded_until == funded_until
+            && now >= origin
+            && now < required_until
+            && required_until <= funded_until,
+    )?;
+    Ok(funded_until)
+}
+
 pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
     use preflight::Stage;
     preflight::at(Stage::WorkflowHeader, || {
@@ -1831,6 +1865,9 @@ pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
                 l::need(policy.origin()? == origin)
             })?;
         }
+        let sender_storage_until = preflight::at(Stage::WorkflowSenderPolicy(domain), || {
+            workflow_projection_until(&driver.sender.work, &policy, selected_origin, now, until)
+        })?;
         let report = preflight::at(Stage::WorkflowProjectSender(domain), || {
             preflight::project_current(
                 &service.catalog,
@@ -1839,7 +1876,7 @@ pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
                 &sender,
                 &policy,
                 now,
-                until,
+                sender_storage_until,
                 reserve,
                 remaining,
                 sender_key,
@@ -1878,6 +1915,18 @@ pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
                 l::need(policy.origin()? == origin)
             })?;
         }
+        let recipient_storage_until =
+            preflight::at(Stage::WorkflowRecipientPolicy(domain), || {
+                let storage = workflow_projection_until(
+                    &driver.recipient.work,
+                    &policy,
+                    selected_origin,
+                    now,
+                    until,
+                )?;
+                l::need(storage == sender_storage_until)?;
+                Ok(storage)
+            })?;
         let report = preflight::at(Stage::WorkflowProjectRecipient(domain), || {
             preflight::project_current(
                 &service.catalog,
@@ -1886,7 +1935,7 @@ pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
                 &recipient,
                 &policy,
                 now,
-                until,
+                recipient_storage_until,
                 reserve,
                 remaining,
                 recipient_key,
@@ -2922,6 +2971,65 @@ fn run_at(raw: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn s03_capacity_projects_original_storage_without_renewing_contact_window() {
+        let root = Path::new(pndr_mailbox::pndr_s28_grant::WALLET_W16_W20_S03_ROOT);
+        let origin = 100;
+        let now = origin + 10;
+        let required = origin + 1800;
+        let policy = a::Policy::s28_local([1; 32], [2; 32], origin).unwrap();
+        // The original short contact validity cannot serve as the storage
+        // projection: its remaining time is below the real funded drain.
+        assert!(required - now < policy.drain);
+        let sender = root.join("p/send");
+        let recipient = root.join("p/routes").join("01".repeat(32)).join("recv");
+        for work in [&sender, &recipient] {
+            let storage =
+                workflow_projection_until(work, &policy, Some(origin), now, required).unwrap();
+            assert_eq!(storage, origin + w::S28Local::FUNDED_SECONDS);
+            assert!(storage - now >= policy.drain);
+            assert!(
+                workflow_projection_until(work, &policy, Some(origin + 1), now, required).is_err()
+            );
+            assert!(workflow_projection_until(work, &policy, None, now, required).is_err());
+            assert!(
+                workflow_projection_until(work, &policy, Some(origin), required, required).is_err()
+            );
+            assert!(
+                workflow_projection_until(work, &policy, Some(origin), now, storage + 1).is_err()
+            );
+            let mut changed = policy.clone();
+            changed.max_funded_until += 1;
+            assert!(
+                workflow_projection_until(work, &changed, Some(origin), now, required).is_err()
+            );
+        }
+        // Existing non-S03/DPos projection terms retain their selected input.
+        let dpos = a::Policy::dpos_i5_local([3; 32], [4; 32], origin).unwrap();
+        assert_eq!(
+            workflow_projection_until(
+                &Path::new(l::PRIVATE_DPOS_S06).join("p/send"),
+                &dpos,
+                Some(origin),
+                now,
+                required
+            )
+            .unwrap(),
+            required
+        );
+        assert_eq!(
+            workflow_projection_until(
+                &Path::new(l::PRIVATE_NAM_S07).join("p/send"),
+                &policy,
+                Some(origin),
+                now,
+                required
+            )
+            .unwrap(),
+            required
+        );
+    }
+
     #[test]
     fn s06_setup_plan_refuses_retired_and_crossed_namespaces_before_private_reads() {
         let encode = |root: &Path, changed: Option<(usize, &Path)>| {
