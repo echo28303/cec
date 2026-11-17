@@ -176,3 +176,14 @@ async fn retained_wide_h65_published_adopt_no_signing_recovery_audit() {
 async fn continue_retained_wide_h65_published_adopt_exact_originals() {
     crate::dpos_b10_p4_tests::continue_retained_wide_published_h65().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "same Wide01 Guard72/owner72 twoappliedoriginals andexactunaged73; zero signing/proofs"]
+async fn retained_wide_h72_no_signing_recovery_audit() {
+    crate::dpos_b10_p4_tests::audit_retained_wide_h72_no_signing_recovery().await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "same Adopt67/Request69 andunaged73; newRealize74 continuation only"]
+async fn continue_retained_wide_h72_exact_originals() {
+    crate::dpos_b10_p4_tests::continue_retained_wide_h72().await;
+}

@@ -190,26 +190,32 @@ pub(super) fn restore_signed20(h: &mut A1History, saved: Value, response: Value,
 /// Restore its full empty request and genuine B06F65; no producer call or
 /// financial handover occurs in this no-signing audit path.
 pub(super) fn restore_wide_signed66(h: &mut A1History, saved: Value, response: Value) {
+    restore_wide_empty_successor(h, saved, response, 66);
+}
+pub(super) fn restore_wide_signed73(h: &mut A1History, saved: Value, response: Value) {
+    restore_wide_empty_successor(h, saved, response, 73);
+}
+fn restore_wide_empty_successor(h: &mut A1History, saved: Value, response: Value, height: u64) {
     assert_eq!(h.inner.root, Path::new(a6::WIDE_RUN_ROOT));
-    assert_eq!(h.height(), 65);
+    assert!(matches!((h.height(), height), (65, 66) | (72, 73)));
     assert!(h.current.pending.is_none() && h.current.bindings.is_empty());
-    let seconds = 100 + 12 * 65;
+    let seconds = 100 + 12 * (height - 1);
     let mut offered = Vec::new();
-    h.normalize_offered(66, &mut offered);
+    h.normalize_offered(height, &mut offered);
     assert!(offered.is_empty());
     assert_eq!(
         saved,
         request(h, &offered, seconds),
-        "retained native66 full request differs"
+        "retained wide empty successor full request differs"
     );
     assert_eq!(response["op"], "block");
-    assert_eq!(response["height"], 66);
+    assert_eq!(response["height"], height);
     assert_eq!(response["time_seconds"], seconds);
     assert_eq!(response["time_nanos"], 123);
     h.current.pending = Some(SignedNext {
         canonical: serde_json::to_vec(&saved).unwrap(),
         response,
-        height: 66,
+        height,
         seconds,
     });
     let before = h

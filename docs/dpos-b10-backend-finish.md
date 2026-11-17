@@ -369,3 +369,16 @@ transport now waits for a complete header within its existing8KiB bound and one
 absolute two-second deadline. A deliberately fragmented66/missing97/66 case
 checks that correction before the same-original actor is resumed. These checks
 create no monetary original or authority.
+
+The certified-Adopt audit passed in58.45seconds and preserved all saved data.
+Its actual continuation committed the same Adopt67 and prepaid Request69, then
+E72 to all four Guards. Request capacity was fresh=false/future3/known1. The
+signer correctly refused an attempted aged replacement of its already signed
+unaged73; no Realize plan had been prepared. All154 private decision files0–76
+are complete, with two applied originals and no signed74. Closed H72 recovery
+checks those original plans/proofs/certificates and the exact Reserved E72 result,
+restores unaged73, and keeps the original74/76/78/F79 completion shape. The
+minimal timing correction prepares Realize against E72 before maturity, consumes
+73 exactly, then ages the first unsigned body74. Close and Redeem still enforce
+the original maturity and liability deadlines. No original is replaced or
+reproved, and no signed timestamp or protocol/run bound changes.

@@ -48,6 +48,14 @@ func b10A6WideSelectExecution(f *s03Fixture, cleanup bool) (b10A6Execution, erro
 	if f.root != filepath.Join(b10A6WideRoot, "public") {
 		return execution, nil
 	}
+	if f.a6WideH72Checked != nil {
+		p, original, err := f.a6WideH72Checked.current(f, cleanup)
+		if err != nil {
+			return execution, err
+		}
+		f.a1WorkExpires, f.a1Expires = p.Work, p.Expires
+		return original, nil
+	}
 	if f.a6WidePublishedH65Checked != nil {
 		p, original, err := f.a6WidePublishedH65Checked.current(f, cleanup)
 		if err != nil {

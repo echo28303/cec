@@ -2344,3 +2344,10 @@ pub(super) async fn audit_wide_published_h65_no_signing_recovery() {
 pub(super) async fn continue_wide_published_h65() {
     wide_resume::run_published_h65(false).await;
 }
+
+pub(super) async fn audit_wide_h72_no_signing_recovery() {
+    wide_resume::run_h72(true).await;
+}
+pub(super) async fn continue_wide_h72() {
+    wide_resume::run_h72(false).await;
+}

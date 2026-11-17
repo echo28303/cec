@@ -310,6 +310,26 @@ async fn resume_trace(
     while h.height() < 72 {
         h.advance(vec![], false, None);
     }
+    h.lookahead(vec![], None);
+    owner
+        .advance_to_until(&NativeCrypto::new(), 72, None, deadline)
+        .unwrap();
+    resume_applied_owner_trace(h, owner, pending, started).await;
+}
+
+/// The two original claims are already applied; only the selected exit tail
+/// remains. Preserve the existing unaged73 and age the first unsigned body74.
+pub(super) async fn resume_applied_owner_trace(
+    mut h: A1History,
+    mut owner: CurrentWallet,
+    pending: (FieldBytes, cec_nam::dpos::Metadata),
+    started: Instant,
+) {
+    let root = h.inner.root.clone();
+    assert!(selected(&root));
+    assert_eq!(h.height(), 72);
+    assert_eq!(owner.view.height(), 72);
+    let deadline = lifetime_work_deadline();
     let at_e = h.inner.writers[0].snapshot().unwrap();
     let result = at_e
         .staking()
@@ -318,10 +338,14 @@ async fn resume_trace(
         .unwrap()
         .unwrap();
     assert_eq!(result.effective_height, 72);
-    h.lookahead(vec![], None);
-    owner
-        .advance_to_until(&NativeCrypto::new(), 72, None, deadline)
-        .unwrap();
+    assert!(
+        at_e.staking()
+            .unwrap()
+            .realized_metadata(&pending.1)
+            .unwrap()
+            == result.metadata
+    );
+    h.lookahead(vec![], None); // Exact cached unaged73, never an aged replacement.
     let clearance = u64::try_from(result.metadata.maturity_seconds)
         .unwrap()
         .max(result.liability_deadline.checked_add(1).unwrap());
@@ -330,18 +354,21 @@ async fn resume_trace(
         &root.join("effective-and-component-aging.json"),
         &json!({"E":72,"age_offset":age,"first_aged_height":74,"scope":"signed-offline maturity coordinates; not elapsed live time","historical_origins":65}),
     );
-    let (exit, _, _) = execute(
+    // Realize carries the original future maturity. Its owning reducer only
+    // requires the existing E72 result; Close/Redeem enforce maturity later.
+    let prepared = command(
         &mut owner,
-        &mut h,
         Command::Realize {
             admission: WalletAdmissionPolicy::NoExpiration,
             fee: 0,
             claim: hex::encode(pending.0.bytes()),
         },
-        74,
-        age,
-    )
-    .await;
+    );
+    let plan = prepared["plan"].as_str().unwrap().to_owned();
+    command(&mut owner, Command::Prove { plan: plan.clone() });
+    current_fixture::certify_plan(&mut owner, &mut h, &plan).await;
+    h.advance(vec![], false, None); // Consume original unaged73 exactly.
+    let (exit, _, _) = current_fixture::execute_plan(&mut owner, &mut h, &plan, 74, age).await;
     assert_eq!(exit.action, Action::RealizeExit);
     assert!(exit.outputs[0].1 == result.metadata);
     let (closed, _, _) = execute(
