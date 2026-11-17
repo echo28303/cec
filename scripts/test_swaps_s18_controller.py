@@ -738,7 +738,8 @@ class FundedPrimaryResume(unittest.TestCase):
                 journey.shutdown.assert_called_once_with(False)
 
     def test_shared_collection_uses_current_owning_captures_and_cold_snapshots(self):
-        journey=MagicMock(spec=controller.Journey);journey.residents={}
+        journey=MagicMock(spec=controller.Journey);journey.residents={};journey.continuation_selection=None
+        journey.height.return_value=1400;journey.history_captured=1401
         journey.command_id.side_effect=lambda label:'retained-'+label
         journey.recovery_view=SimpleNamespace(wrapper='current-view')
         journey.final_selection_sha256='current-final-selection'
@@ -749,7 +750,10 @@ class FundedPrimaryResume(unittest.TestCase):
             controller.Journey.collect_financial_tail(journey,{},[], 'trade','fund','claim',{}, {'bob':{},'carol':{}})
         self.assertEqual([c.args for c in journey.capture_financial.call_args_list],
             [(2,'native-fund','retained-native-fund','fund'),(1,'native-claim','retained-native-claim','claim')])
-        journey.snapshot.assert_called_once_with('final');journey.history.assert_called_once_with(1501)
+        journey.snapshot.assert_called_once_with('final')
+        self.assertEqual([call.args[0] for call in journey.history.call_args_list],[1401,1501])
+        journey.step.assert_any_call('dpos-capture',1400,release=True)
+        journey.start_recovery_history.assert_called_once_with(1401)
         self.assertEqual([c.args[0] for c in journey.step.call_args_list],['dpos-capture','onward-inputs'])
         journey.step.assert_any_call('onward-inputs',1500,wrapper='current-view',
             CEC_SWAPS_S18_FINAL_SELECTION_SHA256='current-final-selection')
@@ -758,6 +762,25 @@ class FundedPrimaryResume(unittest.TestCase):
         journey.residents={1:object()}
         with self.assertRaisesRegex(RuntimeError,'COLLECTION_OWNERS_STOPPED'):
             controller.Journey.collect_financial_tail(journey,{},[],'trade','fund','claim',{}, {})
+
+    def test_retained_captures_skip_only_repeated_capture_and_publish_before_owning_dpos_sync(self):
+        journey=MagicMock(spec=controller.Journey);journey.residents={}
+        journey.continuation_selection=dict(captured_financial=dict(fund='results/native-fund-financial.json',
+            claim='recovery-results/native-claim-financial.json'))
+        events=[];journey.height.return_value=1400;journey.history_captured=1401
+        journey.until.side_effect=lambda getter,predicate,code,**fields:(self.assertFalse(predicate(1401)),
+            self.assertTrue(predicate(1402)),events.append('signed-successor'))
+        journey.history.side_effect=lambda target:events.append(('history',target))
+        journey.start_recovery_history.side_effect=lambda target:events.append(('publish',target))
+        journey.step.side_effect=lambda phase,*args,**fields:events.append((phase,args))
+        journey.timed.side_effect=lambda label,action:action()
+        journey.snapshot.return_value=[dict(height=1500,balances={'00'*32:value}) for value in (1039,29,29)]
+        journey.recovery_view=SimpleNamespace(wrapper='current-view');journey.final_selection_sha256='final'
+        with tempfile.TemporaryDirectory() as directory,patch.object(controller,'ROOT',Path(directory)):
+            controller.Journey.collect_financial_tail(journey,{},[],'trade','fund','claim',{}, {})
+        journey.capture_financial.assert_not_called();journey.open_resident.assert_not_called()
+        self.assertEqual(events[:4],['signed-successor',('history',1401),('publish',1401),('dpos-capture',(1400,))])
+        journey.snapshot.assert_called_once_with('final');journey.final_adapter.return_value.collect.assert_called_once()
 
     def test_new_forecast_preserves_original_and_previous_invocation(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -971,6 +994,36 @@ class R3PrelaunchBinding(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'COMPATIBLE_COMPILED_HOST'):controller.r3_current_source(selected,original)
             compiled['source_files'][name]=current['source_files'][name]
             selected['stage']=controller.R3_CONFIRMED_CLAIM_STAGE
+            with self.assertRaisesRegex(RuntimeError,'CONTROLLER_ONLY_CORRECTION'):controller.r3_current_source(selected,original)
+
+    def test_exact_original_confirm_correction_requires_captured_scope_and_current_compiler_rows(self):
+        additions={'crates/cec-wallet/src/runtime_client.rs','crates/cec-wallet/src/swaps_s18_dpos.rs'}
+        for name in additions:
+            file=self.source/name;file.parent.mkdir(parents=True,exist_ok=True);file.write_text('original Confirm path')
+            self.files[name]=dict(sha256=controller.sha(file),bytes=file.stat().st_size)
+        ready=self.source/'scripts/swaps-s06.py';ready.write_text('maintained readiness')
+        self.files['scripts/swaps-s06.py']=dict(sha256=controller.sha(ready),bytes=ready.stat().st_size)
+        original=json.loads(json.dumps(self.selected));current=json.loads(json.dumps(original['corrected_source']))
+        current.update(source_head='head',source_tree='tree',support_head='support',patch_sha256=hashlib.sha256(b'diff').hexdigest())
+        for name in additions:
+            file=self.source/name;file.write_text('authorized same-original Confirm after owning Sync')
+            current['source_files'][name]=dict(sha256=controller.sha(file),bytes=file.stat().st_size)
+        selected=dict(stage=controller.R3_ACCEPTED_NATIVE_STAGE,sequence=42,parent_sha256='b'*64,
+            prelaunch_selection=dict(path=str(self.root/'prelaunch-selection-0001.json'),sha256='c'*64),
+            captured_financial=dict(fund='retained-fund',claim='retained-claim'),
+            host_correction=dict(build_id='confirm-host',sha256='confirm-role'),corrected_source=current)
+        compiled=dict(self.expected,parent_sha256='b'*64,prelaunch_selection_sha256='c'*64,
+            original_wallet_test_build='host',cargo_locks=self.locks,
+            source_files={n:current['source_files'][n] for n in {'host.rs'}|additions})
+        self.builds['confirm-host']=dict(roles={'wallet_test':dict(sha256='confirm-role',bytes=1)},provenance=compiled)
+        def git(argv,**options):
+            if 'diff' in argv:return b'diff'
+            return 'tree' if argv[-1]=='HEAD^{tree}' else 'support' if options['cwd']==self.source.parent/'swaps-s01-support' else 'head'
+        with patch.object(controller,'HOST_SOURCE',{'host.rs'}|additions),patch.object(controller.subprocess,'check_output',side_effect=git):
+            controller.r3_current_source(selected,original)
+            name=next(iter(additions));compiled['source_files'][name]=original['corrected_source']['source_files'][name]
+            with self.assertRaisesRegex(RuntimeError,'COMPATIBLE_COMPILED_HOST'):controller.r3_current_source(selected,original)
+            compiled['source_files'][name]=current['source_files'][name];selected.pop('captured_financial')
             with self.assertRaisesRegex(RuntimeError,'CONTROLLER_ONLY_CORRECTION'):controller.r3_current_source(selected,original)
 
     def test_original_release_requires_both_new_compiled_inputs_with_historical_vintages_preserved(self):
@@ -2172,7 +2225,7 @@ class R3FundedContinuation(unittest.TestCase):
         def external(label,owner,trade,operation):
             events.append(('abort',owner,label));return dict(abort_observation=dict(decision='native_resolved',native_funding_transaction_id_hex='1'*64,native_consumed_by_transaction_id_hex='9'*64))
         journey.external=external;journey.residents={};journey.capture_financial=MagicMock();journey.step=MagicMock()
-        journey.require_tail=MagicMock(side_effect=LookupError('stop before final replay'))
+        journey.collect_financial_tail=MagicMock(side_effect=LookupError('stop before final replay'))
         with self.assertRaisesRegex(LookupError,'stop before final replay'):journey.finish({},[],'3'*64,'1'*64,'9'*64,{})
         self.assertEqual(events,[('mine',2),('witness',1,'primary-37-terminal-bob','9'*64),('capture',8),('publish',8),('abort',1,'primary-37-terminal-external-bob'),
                                  ('witness',2,'primary-37-terminal-carol','1'*64),('capture',8),('publish',8),('abort',2,'primary-37-terminal-external-carol')])
@@ -2535,6 +2588,66 @@ class TerminalObservationCursor(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError,expected):controller.r3_terminal_observations(self.selected,self.cut)
                 self.selected=original
                 self.save('cleanup-primary-40.json',dict(native_stop_complete=True,owner_stop_errors=[],owned_children=[dict(actual_exit=0)]))
+
+
+
+class CapturedFinancialCursor(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup);self.root=Path(self.temp.name)
+        patcher=patch.object(controller,'ROOT',self.root);patcher.start();self.addCleanup(patcher.stop)
+        self.selected=dict(sequence=42,stage=controller.R3_ACCEPTED_NATIVE_STAGE,completed_payout={},
+            terminal_observations={},retained={},trade_id_hex='a'*64,native_fund_transaction='b'*64,
+            native_settlement=dict(transaction_id_hex='c'*64),
+            native_claim=dict(command_id_hex=hashlib.sha256(b'CEC-SWAPS-S18-P2\0native-claim').digest()[:16].hex()),
+            captured_financial=dict(fund='results/native-fund-financial.json',claim='recovery-results/native-claim-financial.json'))
+        self.cut=dict(captured_financial=self.selected['captured_financial'])
+        self.save('genesis-inputs.json',dict(carol=[dict(amount=30,nullifier='d'*64),dict(amount=40,nullifier='e'*64)],
+            bob=[dict(amount=30,nullifier='f'*64)]))
+        self.save('held-fund-identities.json',dict(candidate_sha256='1'*64))
+        for kind,owner,branch,suffix,inputs in (('fund',2,1,'02',['d'*64,'e'*64]),('claim',1,2,'03',['f'*64])):
+            label='native-'+kind;command=hashlib.sha256(b'CEC-SWAPS-S18-P2\0'+label.encode()).digest()[:16].hex()
+            tx='b'*64 if kind=='fund' else 'c'*64
+            observation=dict(transaction=tx,status='CHECKPOINTED',last_error=None)
+            self.save(self.selected['captured_financial'][kind],dict(command_id=command,native_command='2'*64,
+                trade_id='a'*64,transaction=tx,branch=branch,fee=1,inputs=inputs,
+                candidate_sha256='1'*64,proof_sha256='3'*64,proof_dispatched=True,
+                collector_error_grants_no_retry_or_release=True,possibly_exposed=kind=='claim',native_observation=observation,
+                locks=[dict(nullifier=value,locked=False) for value in inputs],
+                frames=[dict(index=index,purpose='delivery',sha256='4'*64) for index in (0,1)]))
+            self.save(('requests' if kind=='fund' else 'recovery-inputs/requests')+'/'+label+'.json',
+                dict(schema='cec-swaps-s18-capture-v1',owner=owner,label=label,command=command,native_observation=observation))
+            self.save(f'captures/s18-capture-command-{suffix}/process.json',dict(argv=['actual-compiled-sdk',
+                'nam_payments_native::swaps_s18::native_swaps_s18_phase']))
+            self.save(f'captures/s18-capture-command-{suffix}/wait.json',dict(actual_exit=0,timed_out=False))
+
+    def save(self,name,value):
+        path=self.root/name;path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(controller.base.encoded(value))
+        self.selected['retained'][name]=controller.sha(path)
+
+    def test_completed_owning_captures_reuse_exact_originals(self):
+        controller.r3_captured_financial(self.selected,self.cut)
+        self.selected['sequence']=43;controller.r3_captured_financial(self.selected,self.cut)
+
+    def test_foreign_transaction_inputs_proof_and_owning_failure_refuse(self):
+        name=self.selected['captured_financial']['claim'];original=controller.read(self.root/name)
+        for changed in (dict(transaction='0'*64),dict(command_id='0'*32),dict(fee=2),dict(inputs=['d'*64]),
+                        dict(proof_dispatched=False),dict(proof_sha256='invalid')):
+            with self.subTest(changed=changed):
+                self.save(name,{**original,**changed})
+                with self.assertRaisesRegex(RuntimeError,'ORIGINAL_CAPTURED_FINANCIAL'):
+                    controller.r3_captured_financial(self.selected,self.cut)
+        self.save(name,original)
+        self.save('captures/s18-capture-command-03/wait.json',dict(actual_exit=101,timed_out=False))
+        with self.assertRaisesRegex(RuntimeError,'SUCCESSFUL_ORIGINAL_CAPTURE'):
+            controller.r3_captured_financial(self.selected,self.cut)
+
+    def test_missing_pin_or_noncollection_stage_cannot_reuse_capture(self):
+        name='genesis-inputs.json';digest=self.selected['retained'].pop(name)
+        with self.assertRaisesRegex(RuntimeError,'CAPTURED_FINANCIAL_PINS'):
+            controller.r3_captured_financial(self.selected,self.cut)
+        self.selected['retained'][name]=digest;self.selected['stage']=controller.R3_PRECLAIM_STAGE
+        with self.assertRaisesRegex(RuntimeError,'CAPTURED_FINANCIAL_SCOPE'):
+            controller.r3_captured_financial(self.selected,self.cut)
 
 
 if __name__ == '__main__':

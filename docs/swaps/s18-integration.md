@@ -1543,3 +1543,17 @@ The financial capture request path follows its selected owner. Only restored Bob
 uses `recovery-inputs/requests`; original Alice and Carol use `requests`. The
 journey-wide recovery marker does not relocate their custody. Exact path/schema/
 label/owner checks and the normal recovered-current/source-denial audits remain.
+
+Completed native financial captures can likewise be carried as exact pinned
+originals, including their requests, inputs, proof/candidate associations and
+successful execution records. Skip only those two repeated capture calls;
+current node checks, cold wallet snapshots and independent accounting remain.
+Before DPoS capture, publish a genuine current signed history successor and pass
+that current target to the owning Sync. A history-target configuration alone
+does not advance the owner's view.
+If the original DPoS confirmation was refused before that history intake,
+preserve its request/reference and receipt. The managed exact-original
+continuation validates those originals and performs read-only confirmation
+lookup first. Only an incomplete result reaches fresh normal approval, followed
+by another parent check at IPC writes. No new retained identity, proof, Submit,
+payment or later Exit action is introduced.

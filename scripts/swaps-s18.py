@@ -602,6 +602,9 @@ def r3_current_source(selected, original):
                                    'crates/cec-wallet/src/swap_s18_continuation.rs'))
             if selected.get('native_settlement') is not None:
                 host_delta.add('crates/cec-wallet/src/swaps_s09_resident.rs')
+            if selected.get('captured_financial') is not None:
+                host_delta.update(('crates/cec-wallet/src/runtime_client.rs',
+                                   'crates/cec-wallet/src/swaps_s18_dpos.rs'))
             if selected.get('completed_payout') is not None:
                 host_delta.add('crates/cec-wallet/src/native_session_recovered_master.rs')
                 if selected.get('sequence', 0) >= 38:
@@ -1053,6 +1056,58 @@ def r3_terminal_observations(selected, cut):
     need(required <= set(selected['retained']), 'S18_R3_TERMINAL_ANCHOR_PINS')
 
 
+
+def r3_captured_financial(selected, cut):
+    captures = selected.get('captured_financial')
+    need(captures == cut.get('captured_financial'), 'S18_R3_SAME_CAPTURED_FINANCIAL')
+    if captures is None:
+        return
+    expected = dict(fund='results/native-fund-financial.json', claim='recovery-results/native-claim-financial.json')
+    need(selected['stage'] == R3_ACCEPTED_NATIVE_STAGE and type(selected['sequence']) is int
+         and selected['sequence'] >= 42 and selected.get('terminal_observations') is not None
+         and selected.get('completed_payout') is not None and captures == expected,
+         'S18_R3_CAPTURED_FINANCIAL_SCOPE')
+    required = {*expected.values(), 'genesis-inputs.json', 'held-fund-identities.json'}
+    for suffix in ('02', '03'):
+        required.update(f'captures/s18-capture-command-{suffix}/{leaf}' for leaf in ('process.json', 'wait.json'))
+    required.update(('requests/native-fund.json', 'recovery-inputs/requests/native-claim.json'))
+    need(required <= set(selected['retained']), 'S18_R3_CAPTURED_FINANCIAL_PINS')
+    genesis = read(ROOT / 'genesis-inputs.json')
+    def digest(value):
+        return type(value) is str and len(value) == 64 and all(c in '0123456789abcdef' for c in value)
+    for kind, owner, branch, suffix in (('fund', 2, 1, '02'), ('claim', 1, 2, '03')):
+        label = 'native-' + kind
+        command = hashlib.sha256(b'CEC-SWAPS-S18-P2\0' + label.encode()).digest()[:16].hex()
+        transaction = selected['native_fund_transaction'] if kind == 'fund' else selected['native_settlement']['transaction_id_hex']
+        capture = read(ROOT / expected[kind])
+        inputs = ([row['nullifier'] for row in genesis['carol'] if row['amount'] in (30, 40)]
+                  if kind == 'fund' else [row['nullifier'] for row in genesis['bob'] if row['amount'] == 30])
+        need(capture['command_id'] == command and (kind != 'claim' or command == selected['native_claim']['command_id_hex'])
+             and capture['trade_id'] == selected['trade_id_hex'] and capture['transaction'] == transaction
+             and type(capture['branch']) is int and capture['branch'] == branch
+             and type(capture['fee']) is int and capture['fee'] == 1
+             and capture['proof_dispatched'] is True and capture['collector_error_grants_no_retry_or_release'] is True
+             and capture['possibly_exposed'] is (kind == 'claim')
+             and capture['native_observation'] == dict(transaction=transaction, status='CHECKPOINTED', last_error=None)
+             and len(inputs) == (2 if kind == 'fund' else 1) and len(set(inputs)) == len(inputs)
+             and len(capture['inputs']) == len(inputs) and set(capture['inputs']) == set(inputs)
+             and all(digest(value) for value in (*inputs, capture['native_command'], capture['candidate_sha256'], capture['proof_sha256']))
+             and capture['locks'] == [dict(nullifier=value, locked=False) for value in capture['inputs']]
+             and [(row['index'], row['purpose']) for row in capture['frames']] == [(0, 'delivery'), (1, 'delivery')]
+             and all(set(row) == {'index', 'purpose', 'sha256'} and digest(row['sha256']) for row in capture['frames']),
+             'S18_R3_ORIGINAL_CAPTURED_FINANCIAL')
+        if kind == 'fund':
+            need(capture['candidate_sha256'] == read(ROOT / 'held-fund-identities.json')['candidate_sha256'],
+                 'S18_R3_CAPTURED_HELD_CANDIDATE')
+        request = ('requests' if kind == 'fund' else 'recovery-inputs/requests') + '/' + label + '.json'
+        need(read(ROOT / request) == dict(schema='cec-swaps-s18-capture-v1', owner=owner, label=label,
+             command=command, native_observation=capture['native_observation']), 'S18_R3_ORIGINAL_CAPTURE_REQUEST')
+        process = read(ROOT / f'captures/s18-capture-command-{suffix}/process.json')
+        wait = read(ROOT / f'captures/s18-capture-command-{suffix}/wait.json')
+        need('nam_payments_native::swaps_s18::native_swaps_s18_phase' in process['argv']
+             and wait['actual_exit'] == 0 and wait['timed_out'] is False, 'S18_R3_SUCCESSFUL_ORIGINAL_CAPTURE')
+
+
 def r3_pending_owner_read(selected, cut, admission):
     pending = selected.get('pending_owner_read')
     need(pending == cut.get('pending_owner_read'), 'S18_R3_SAME_PENDING_OWNER_READ')
@@ -1219,6 +1274,8 @@ def r3_funded_binding(path, digest, admission=True):
              or selected.get('completed_payout') == prior_selected['completed_payout'], 'S18_R3_SAME_PRIOR_COMPLETED_PAYOUT')
         need(prior_selected.get('terminal_observations') is None
              or selected.get('terminal_observations') == prior_selected['terminal_observations'], 'S18_R3_SAME_PRIOR_TERMINAL_OBSERVATIONS')
+        need(prior_selected.get('captured_financial') is None
+             or selected.get('captured_financial') == prior_selected['captured_financial'], 'S18_R3_SAME_PRIOR_CAPTURED_FINANCIAL')
         need(all(pins.get(name) == expected for name, expected in prior_selected['retained'].items()),
              'S18_R3_ORIGINAL_RETAINED_PREFIX')
         if prior_selected['stage'] in R3_POST_BITCOIN_STAGES:
@@ -1246,13 +1303,15 @@ def r3_funded_binding(path, digest, admission=True):
         r3_native_settlement(selected, cut)
         r3_completed_payout(selected, cut)
         r3_terminal_observations(selected, cut)
+        r3_captured_financial(selected, cut)
         pending_read = r3_pending_owner_read(selected, cut, admission)
     else:
         need('native_candidate' not in selected and 'native_candidate' not in cut
              and 'pending_owner_read' not in selected and 'pending_owner_read' not in cut
              and 'native_settlement' not in selected and 'native_settlement' not in cut
              and 'completed_payout' not in selected and 'completed_payout' not in cut
-             and 'terminal_observations' not in selected and 'terminal_observations' not in cut, 'S18_R3_NATIVE_CANDIDATE_SCOPE')
+             and 'terminal_observations' not in selected and 'terminal_observations' not in cut
+             and 'captured_financial' not in selected and 'captured_financial' not in cut, 'S18_R3_NATIVE_CANDIDATE_SCOPE')
     cleanup = read(ROOT / cleanup_name)
     paused_audit = (selected['stage'] == R3_ACCEPTED_NATIVE_STAGE
                     and selected['cleanup_reconciliation']['required_mode'] == 'paused-owning-original-query'
@@ -1401,6 +1460,8 @@ def select_r3_funded(args):
             selected['completed_payout'] = cut['completed_payout']
         if 'terminal_observations' in cut:
             selected['terminal_observations'] = cut['terminal_observations']
+        if 'captured_financial' in cut:
+            selected['captured_financial'] = cut['captured_financial']
         provider_build = getattr(args, 'provider_build', None)
         need(provider_build is not None, 'S18_R3_ACCEPTED_NATIVE_PROVIDER_SELECTION')
         artifacts = module('s18_claim_provider_selection', C / 'scripts/cec_artifacts.py')
@@ -4008,9 +4069,16 @@ class Journey(native.Journey):
 
     def collect_financial_tail(self, setup, initial, trade, fund_tx, claim_tx, onward, observations):
         need(not self.residents, 'S18_FINANCIAL_COLLECTION_OWNERS_STOPPED')
-        self.capture_financial(2, 'native-fund', self.command_id('native-fund'), fund_tx)
-        self.capture_financial(1, 'native-claim', self.command_id('native-claim'), claim_tx)
-        self.step('dpos-capture', release=True)
+        if not (self.continuation_selection or {}).get('captured_financial'):
+            self.capture_financial(2, 'native-fund', self.command_id('native-fund'), fund_tx)
+            self.capture_financial(1, 'native-claim', self.command_id('native-claim'), claim_tx)
+        # The retained Exit must be visible to the owning staking Sync. Select
+        # a genuine current target and publish its signed successor first.
+        target = self.height()
+        self.until(self.height, lambda height: height > target + 1, 'S18_DPOS_CAPTURE_SIGNED_SUCCESSOR', seconds=240)
+        self.history(target + 1)
+        self.start_recovery_history(self.history_captured)
+        self.step('dpos-capture', target, release=True)
         self.require_tail('final_replay_accounting')
         final = self.timed('final_same_cut_cold_wallets', lambda: self.snapshot('final'))
         cut = final[0]['height']

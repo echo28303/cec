@@ -818,6 +818,7 @@ fn submit(run: &Run, target: u64) -> Check {
 }
 
 fn capture(run: &Run, target: u64) -> Check {
+    need(target > 1, "S18_DPOS_CAPTURE_CURRENT_HISTORY_TARGET")?;
     let prepared: Value = ck(
         serde_json::from_slice(&read(&run.root.join("dpos-prepared.json"), 65536)?),
         "S18_DPOS_PREPARED",
@@ -827,14 +828,80 @@ fn capture(run: &Run, target: u64) -> Check {
         .ok_or("S18_DPOS_EXIT_PLAN")?
         .to_owned();
     run.s09_with_managed(3, target, |wallet, session, client| {
-        action(
-            run,
-            wallet,
-            session,
-            client,
-            "dpos-exit-confirm",
-            Staking::Confirm { plan },
-        )?;
+        // Opening with history_target does not advance the authenticated view.
+        // Finish that owning work before inspecting or approving confirmation.
+        sync_owner(run, wallet, session, client, target)?;
+        if run.root.as_os_str()
+            == Path::new(cec_core::pndr_swaps_s18_binding::FRESH_R3.root).as_os_str()
+        {
+            let label = "dpos-exit-confirm";
+            let retained = super::swaps_s09_resident::original(
+                client,
+                &run.root.join("dpos-originals"),
+                label,
+            )?;
+            need(
+                retained.local_request_id() == "3e53fd3f5c28f87dc28d73c359192d80"
+                    && retained.request_sha256_hex()
+                        == "ee582e0a5f38a9abca4a48e84ace5ff085aa0ccaa374b663796476b888c8154d"
+                    && same_command(
+                        retained.command(),
+                        &TypedRuntimeCommand::Staking {
+                            operation: Staking::Confirm { plan: plan.clone() },
+                        },
+                    )?,
+                "S18_DPOS_EXACT_REFUSED_CONFIRM_ORIGINAL",
+            )?;
+            let deadline = fees::phase_deadline()?;
+            let response = ck(
+                client.continue_original_staking_confirmation_authorized(
+                    &retained,
+                    || Instant::now() < deadline,
+                    |command| {
+                        let preview = wallet
+                            .preview_command(session, command)
+                            .map_err(|_| crate::runtime_client::ClientError::Authorization)?;
+                        wallet
+                            .approve(session, &preview)
+                            .map_err(|_| crate::runtime_client::ClientError::Authorization)
+                    },
+                ),
+                "S18_DPOS_ORIGINAL_CONFIRM_CONTINUATION",
+            )?;
+            closed_observation(run, label, "continuation", &retained, &response)?;
+            need(
+                response.status == ResponseStatus::Observed && response.error_code.is_none(),
+                "S18_DPOS_ORIGINAL_CONFIRM_UNRESOLVED",
+            )?;
+            let value = response.staking.ok_or("S18_DPOS_TYPED_RESULT")?;
+            let submitted: Value = ck(
+                serde_json::from_slice(&read(&run.root.join("dpos-submitted.json"), 262144)?),
+                "S18_DPOS_ORIGINAL_SUBMITTED",
+            )?;
+            need(
+                value["plan"] == plan
+                    && value["transaction"] == submitted["result"]["transaction"]
+                    && value["height"].as_u64().is_some_and(|height| height > 0),
+                "S18_DPOS_ORIGINAL_CONFIRM_RESULT",
+            )?;
+            retain_result(
+                run,
+                label,
+                &json!({
+                    "local_request_id":retained.local_request_id(),
+                    "request_sha256":retained.request_sha256_hex(), "staking":value,
+                }),
+            )?;
+        } else {
+            action(
+                run,
+                wallet,
+                session,
+                client,
+                "dpos-exit-confirm",
+                Staking::Confirm { plan },
+            )?;
+        }
         Ok(())
     })?;
     let mut owner = run.published(3, &run.config(3, target, false)?)?;

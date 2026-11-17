@@ -2985,6 +2985,49 @@ impl RuntimeClient {
         retained: &RetainedCommand,
         continuation_allowed: impl Fn() -> bool,
     ) -> Result<RuntimeResponse> {
+        self.continue_original_staking_confirmation_with(
+            retained,
+            &continuation_allowed,
+            |command| self.call_runtime(command),
+        )
+    }
+
+    /// The owning managed caller approves only after the original's current
+    /// lookup proves incomplete. This neither retains a new request nor changes
+    /// the original receipt, plan, parent or confirmation effect.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) fn continue_original_staking_confirmation_authorized(
+        &self,
+        retained: &RetainedCommand,
+        continuation_allowed: impl Fn() -> bool,
+        authorize: impl FnOnce(&TypedRuntimeCommand) -> Result<WireAuthorization>,
+    ) -> Result<RuntimeResponse> {
+        if self.managed.is_none() {
+            return Err(ClientError::Authorization);
+        }
+        self.continue_original_staking_confirmation_with(
+            retained,
+            &continuation_allowed,
+            |command| {
+                let approval = authorize(&command)?;
+                self.managed_call_guarded(command, Some(&approval), || {
+                    if continuation_allowed() {
+                        Ok(())
+                    } else {
+                        Err(runtime_ipc::IpcError::Permissions)
+                    }
+                })
+            },
+        )
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    fn continue_original_staking_confirmation_with(
+        &self,
+        retained: &RetainedCommand,
+        continuation_allowed: &impl Fn() -> bool,
+        dispatch: impl FnOnce(TypedRuntimeCommand) -> Result<RuntimeResponse>,
+    ) -> Result<RuntimeResponse> {
         let plan = self.validate_original_staking_confirmation(retained)?;
         if !continuation_allowed() {
             return Err(ClientError::UnknownQueryOriginal);
@@ -3005,11 +3048,10 @@ impl RuntimeClient {
         if !continuation_allowed() {
             return Err(ClientError::UnknownQueryOriginal);
         }
-        let response = self
-            .call_runtime(TypedRuntimeCommand::Staking {
-                operation: crate::dpos_owner::Command::Confirm { plan: plan.clone() },
-            })
-            .map_err(|_| ClientError::UnknownQueryOriginal)?;
+        let response = dispatch(TypedRuntimeCommand::Staking {
+            operation: crate::dpos_owner::Command::Confirm { plan: plan.clone() },
+        })
+        .map_err(|_| ClientError::UnknownQueryOriginal)?;
         if response
             .staking
             .as_ref()
@@ -7471,6 +7513,210 @@ mod tests {
                 serde_json::from_slice(&fs::read(client.receipt_file(&retained).unwrap()).unwrap())
                     .unwrap();
             assert!(receipt.response.status == ResponseStatus::Unknown);
+        }
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    fn managed_staking_confirmation_continuation_approves_after_lookup_and_preserves_original() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for case in [
+            "valid",
+            "completed",
+            "lookup-parent",
+            "approval-parent",
+            "wrong-grant",
+        ] {
+            let fixture = Fixture::new();
+            let authority = InteractiveAuthority::new([81; 32], true, [82; 32]).unwrap();
+            let session = authority
+                .open_session_if(&authority.authentication_stamp().unwrap())
+                .unwrap();
+            let client = RuntimeClient::open_protected_managed(
+                &fixture.socket(),
+                &fixture.directory.join("state"),
+                protected_key(&fixture),
+                authority.clone(),
+                session.clone(),
+            )
+            .unwrap();
+            let plan = "a1".repeat(32);
+            let retained = client
+                .retain(TypedRuntimeCommand::Staking {
+                    operation: crate::dpos_owner::Command::Confirm { plan: plan.clone() },
+                })
+                .unwrap();
+            let original_grant = authority
+                .approve_ordinary(
+                    &session,
+                    &authority
+                        .preview_runtime(&session, retained.command())
+                        .unwrap(),
+                )
+                .unwrap();
+            let allowed = Arc::new(AtomicBool::new(true));
+            let looked_up = Arc::new(AtomicBool::new(false));
+            let actor_allowed = allowed.clone();
+            let actor_lookup = looked_up.clone();
+            let actor_authority = authority.clone();
+            let expected = plan.clone();
+            let (channels, inbox) = runtime_ipc::bounded_actor_channels();
+            let _server = UnixServer::bind(&fixture.socket(), channels).unwrap();
+            let actor = std::thread::spawn(move || {
+                let original = inbox.normal.recv_timeout(Duration::from_secs(2)).unwrap();
+                assert!(matches!(&original.command, TypedRuntimeCommand::Staking {
+                    operation: crate::dpos_owner::Command::Confirm { plan }
+                } if plan == &expected));
+                actor_authority
+                    .admit_runtime(original.authorization.as_ref(), &original.command)
+                    .unwrap();
+                original
+                    .reply
+                    .send(RuntimeResponse::refused(ResponseCode::HistoryNotReady))
+                    .unwrap();
+                let lookup = inbox.normal.recv_timeout(Duration::from_secs(2)).unwrap();
+                assert!(matches!(&lookup.command, TypedRuntimeCommand::Staking {
+                    operation: crate::dpos_owner::Command::LookupConfirmation { plan }
+                } if plan == &expected));
+                actor_authority
+                    .admit_runtime(lookup.authorization.as_ref(), &lookup.command)
+                    .unwrap();
+                actor_lookup.store(true, Ordering::SeqCst);
+                if case == "lookup-parent" {
+                    actor_allowed.store(false, Ordering::SeqCst);
+                }
+                let mut observation = RuntimeResponse::new(ResponseStatus::Observed);
+                observation.staking = Some(serde_json::json!({
+                    "schema":"cec-dpos-confirmation-observation-v1", "freshness":"current",
+                    "plan":expected, "completed":false
+                }));
+                let effect = serde_json::json!({"plan":expected,"transaction":"b2".repeat(32),
+                    "height":717,"action":18,"outputs":1,"payout_atoms":0,
+                    "payout_nullifier":null,"reserve_result":null});
+                if case == "completed" {
+                    let value = observation.staking.as_mut().unwrap();
+                    value["completed"] = serde_json::json!(true);
+                    value
+                        .as_object_mut()
+                        .unwrap()
+                        .extend(effect.as_object().unwrap().clone());
+                }
+                lookup.reply.send(observation).unwrap();
+                if case == "valid" {
+                    let confirm = inbox.normal.recv_timeout(Duration::from_secs(2)).unwrap();
+                    assert!(matches!(&confirm.command, TypedRuntimeCommand::Staking {
+                        operation: crate::dpos_owner::Command::Confirm { plan }
+                    } if plan == &expected));
+                    actor_authority
+                        .admit_runtime(confirm.authorization.as_ref(), &confirm.command)
+                        .unwrap();
+                    // Real owning admission consumed the exact new one-use grant.
+                    assert!(
+                        actor_authority
+                            .admit_runtime(confirm.authorization.as_ref(), &confirm.command)
+                            .is_err()
+                    );
+                    let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+                    response.staking = Some(effect);
+                    confirm.reply.send(response).unwrap();
+                }
+                assert!(
+                    inbox
+                        .normal
+                        .recv_timeout(Duration::from_millis(100))
+                        .is_err(),
+                    "{case} dispatched extra effect"
+                );
+            });
+            assert!(
+                client
+                    .deliver_once_authorized(&retained, &original_grant)
+                    .unwrap()
+                    .status
+                    == ResponseStatus::Refused
+            );
+            let request_before = fs::read(client.request_file(&retained).unwrap()).unwrap();
+            let receipt_path = client.receipt_file(&retained).unwrap();
+            let receipt_before = fs::read(&receipt_path).unwrap();
+            // Authenticated lineage must exist before lookup or approval.
+            let held = receipt_path.with_extension("held");
+            fs::rename(&receipt_path, &held).unwrap();
+            assert!(
+                client
+                    .continue_original_staking_confirmation_authorized(
+                        &retained,
+                        || true,
+                        |_| panic!("missing receipt approved")
+                    )
+                    .is_err()
+            );
+            fs::rename(&held, &receipt_path).unwrap();
+            let mut crossed = client.load(retained.local_request_id()).unwrap();
+            crossed.record.request_sha256_hex = "ff".repeat(32);
+            assert!(matches!(
+                client.continue_original_staking_confirmation_authorized(
+                    &crossed,
+                    || true,
+                    |_| panic!("crossed original approved")
+                ),
+                Err(ClientError::Context)
+            ));
+            let approved = AtomicBool::new(false);
+            let result = client.continue_original_staking_confirmation_authorized(
+                &retained,
+                || allowed.load(Ordering::SeqCst),
+                |command| {
+                    assert!(looked_up.load(Ordering::SeqCst));
+                    assert!(!matches!(case, "completed" | "lookup-parent"));
+                    approved.store(true, Ordering::SeqCst);
+                    let command = if case == "wrong-grant" {
+                        &TypedRuntimeCommand::Pause
+                    } else {
+                        command
+                    };
+                    let wire = authority
+                        .approve_ordinary(
+                            &session,
+                            &authority.preview_runtime(&session, command).unwrap(),
+                        )
+                        .unwrap();
+                    if case == "approval-parent" {
+                        allowed.store(false, Ordering::SeqCst);
+                    }
+                    Ok(wire)
+                },
+            );
+            if matches!(case, "valid" | "completed") {
+                assert!(result.unwrap().status == ResponseStatus::Observed);
+            } else {
+                assert!(result.is_err());
+            }
+            assert_eq!(
+                approved.load(Ordering::SeqCst),
+                !matches!(case, "completed" | "lookup-parent")
+            );
+            actor.join().unwrap();
+            assert_eq!(
+                fs::read(client.request_file(&retained).unwrap()).unwrap(),
+                request_before
+            );
+            assert_eq!(fs::read(&receipt_path).unwrap(), receipt_before);
+            assert!(matches!(
+                client.deliver_once_authorized(&retained, &original_grant),
+                Err(ClientError::Authorization)
+            ));
+            let retry_grant = authority
+                .approve_ordinary(
+                    &session,
+                    &authority
+                        .preview_runtime(&session, retained.command())
+                        .unwrap(),
+                )
+                .unwrap();
+            assert!(matches!(
+                client.deliver_once_authorized(&retained, &retry_grant),
+                Err(ClientError::AlreadyAttempted)
+            ));
         }
     }
 
