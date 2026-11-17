@@ -977,13 +977,16 @@ impl State {
                 let reservation = matches!(kind, EconomicDebitKind::ReserveBranches { .. });
                 // The B03 ordered advisory fold has an incomplete proposal,
                 // never a fabricated finalized block, timestamp, evidence or E.
-                // RequestExit and RequestMove must still charge their exact
+                // Exit, Move and Target requests must still charge their exact
                 // branch capacity in that ephemeral book. This creates no E,
                 // timestamp, finalized EconomicDebit/history, payout or native
                 // authorization; the incomplete-state encoding fence remains.
                 if next.config.authority_continuity()
                     && !next.history_record(next.height)?.is_some()
-                    && matches!(s.action, Action::RequestExit | Action::RequestMove)
+                    && matches!(
+                        s.action,
+                        Action::RequestExit | Action::RequestMove | Action::RequestTarget
+                    )
                     && reservation
                 {
                     next.update_economic(|state, book| {

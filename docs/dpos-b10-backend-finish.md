@@ -265,3 +265,16 @@ original RC/publish votes through guarded GetArtifact reads and requires the
 original receipt bytes. No Reserve/Publish request is reissued. The first new
 native signature is21; all three saved plans/proofs remain unchanged. Pure
 reader tests and source reviews pass; runtime completion remains pending.
+
+The H19/signed20 no-signing recovery audit passed in44.65seconds: all four
+Guards remained at19 with two known originals, and the protected owner remained
+at17 with its three original plans and locks. The continuation then recovered
+the exact Target certificate through read-only artifact queries and consumed
+the cached H20 proposal. Proposal validation rejected with staking `Context`
+before a reported H20 stage; the48.64-second actor stopped with no owned process.
+The failure and all original signing decisions are retained. Source diagnosis
+found RequestTarget missing from the existing incomplete-proposal reservation
+branch. It now follows the same exact branch charge as Exit and Move, while
+finalized monetary validation remains unchanged. A pure owning application
+check and same-original continuation are pending; no replacement payment,
+proof, signature20, Reserve or Publish is created by this correction.

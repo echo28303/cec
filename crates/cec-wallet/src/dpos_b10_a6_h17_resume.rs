@@ -95,6 +95,44 @@ async fn run_cut(audit_only: bool, selected: u8) {
             .try_into()
             .unwrap();
     assert_eq!(permit["source_commit"], hex::encode(source));
+    if selected == 19 {
+        if let Ok(pin) = std::env::var("CEC_B10_A6_V6_H19_CORRECTION_SHA256") {
+            let bytes = resume::private_file(
+                &root.join("continuation-h19-signed20-03-correction-01.json"),
+                8192,
+            );
+            assert_eq!(hex::encode(Sha256::digest(&bytes)), pin);
+            let correction: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(cec_core::cj::encode(&correction).unwrap(), bytes);
+            assert_eq!(correction.as_object().unwrap().len(), 8);
+            assert_eq!(
+                correction["schema"],
+                "cec-dpos-b10-a6-h19-source-correction-v1"
+            );
+            assert_eq!(correction["run_root"], a6::OWNER_HISTORY_RUN_ROOT);
+            assert_eq!(correction["permit_sha256"], hex::encode(permit_sha));
+            assert_eq!(correction["authority_source_commit"], hex::encode(source));
+            let executed = std::env::var("CEC_B10_A6_V6_H19_EXECUTED_SOURCE_COMMIT").unwrap();
+            assert_eq!(hex::decode(&executed).unwrap().len(), 20);
+            assert_ne!(executed, hex::encode(source));
+            assert_eq!(correction["executed_source_commit"], executed);
+            for field in ["work_expires_unix", "expires_unix"] {
+                assert_eq!(correction[field], permit[field]);
+            }
+            let audit =
+                resume::private_file(&root.join("driver-decisions/0023-request.json"), 8192);
+            let expected = json!({"op":"resume_b10_a6_v6_h19_signed20","purpose":"same-target06-h19-exact-published-target20","height":20,"genesis_sha256":permit["engine_genesis_sha256"],"tip_block_hash_hex":permit["signed_tip_block_hash_hex"],"permit_sha256":hex::encode(permit_sha),"source_commit":hex::encode(source)});
+            let mut expected_bytes = serde_json::to_vec(&expected).unwrap();
+            expected_bytes.push(b'\n');
+            assert_eq!(audit, expected_bytes);
+            assert_eq!(
+                correction["original_audit_request_sha256"],
+                hex::encode(Sha256::digest(&audit))
+            );
+        } else if let Ok(executed) = std::env::var("CEC_B10_A6_V6_H19_EXECUTED_SOURCE_COMMIT") {
+            assert_eq!(executed, hex::encode(source));
+        }
+    }
     for (name, field) in [
         ("execution.json", "original_execution_sha256"),
         ("invocations/01.json", "original_invocation_sha256"),

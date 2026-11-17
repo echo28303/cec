@@ -3,6 +3,8 @@ use super::*;
 use cec_core::pndr_dpos_b10_a1_binding as a1;
 #[path = "dpos_b10_a6_admission.rs"]
 mod admission_fixture;
+#[path = "dpos_b10_a6_application_audit.rs"]
+mod application_audit;
 #[path = "dpos_b10_a6_cold_audit.rs"]
 mod cold_audit;
 #[path = "dpos_b10_a6_current_fixture.rs"]
@@ -514,13 +516,11 @@ fn audit_native_payout_with_count(
     );
     assert!(owner.view.spend(&payout.nullifier).unwrap().is_none());
     for nullifier in &redeem.nullifiers {
-        assert!(
-            final_state
-                .staking()
-                .unwrap()
-                .claim_spent_checked(nullifier.bytes())
-                .unwrap()
-        );
+        assert!(final_state
+            .staking()
+            .unwrap()
+            .claim_spent_checked(nullifier.bytes())
+            .unwrap());
     }
     let record = h.inner.writers[0]
         .checkpoint_record(realize_height + 4)
@@ -1041,12 +1041,10 @@ async fn run_trace(
     let queue = SubmissionQueue::new();
     let connected = cluster(&h.inner, &queue).await;
     // Original partial bytes remain excluded after the actual ambiguous write.
-    assert!(
-        h.inner.writers[0]
-            .historical_payment_duties(target.tx)
-            .unwrap()
-            .has_duty()
-    );
+    assert!(h.inner.writers[0]
+        .historical_payment_duties(target.tx)
+        .unwrap()
+        .has_duty());
     let current = h.inner.writers[0].snapshot().unwrap();
     let reserve_votes = h
         .inner
@@ -1554,6 +1552,9 @@ enum Primary {
 }
 pub(super) fn audit_target_replay_public_owner_gate() {
     current_fixture::audit_retained_public_owner_gate();
+}
+pub(super) fn audit_target_h20_application() {
+    application_audit::run();
 }
 pub(super) async fn audit_target_h19_no_signing_recovery() {
     h17_resume::run_h19(true).await;
@@ -2213,12 +2214,10 @@ async fn run_fresh_primary(kind: Primary) {
         driver,
         writers,
     };
-    assert!(
-        history
-            .writers
-            .iter()
-            .all(|writer| writer.financial_handover_status().unwrap().ready)
-    );
+    assert!(history
+        .writers
+        .iter()
+        .all(|writer| writer.financial_handover_status().unwrap().ready));
     for (i, writer) in history.writers.iter().enumerate() {
         let status = writer.financial_handover_status().unwrap();
         assert!(

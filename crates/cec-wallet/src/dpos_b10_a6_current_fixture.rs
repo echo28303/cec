@@ -150,24 +150,20 @@ fn authorize(h: &History, bindings: &mut Vec<Option<Bound>>, next: &SignedNext) 
             let mut other = id(&crossed["header_hash"]);
             other[0] ^= 1;
             crossed["header_hash"] = json!(hex::encode(other));
-            assert!(
-                bound
-                    .selected
-                    .rebootstrap_to_pin(
-                        &h.genesis,
-                        IndependentHeaderPin::from_json(&serde_json::to_vec(&crossed).unwrap())
-                            .unwrap(),
-                        lifetime_work_deadline()
-                    )
-                    .is_err()
-            );
+            assert!(bound
+                .selected
+                .rebootstrap_to_pin(
+                    &h.genesis,
+                    IndependentHeaderPin::from_json(&serde_json::to_vec(&crossed).unwrap())
+                        .unwrap(),
+                    lifetime_work_deadline()
+                )
+                .is_err());
             bound.clock.lock().unwrap().0.seconds -= 1;
-            assert!(
-                bound
-                    .selected
-                    .renew_to_header(&h.genesis, next.height, lifetime_work_deadline())
-                    .is_err()
-            );
+            assert!(bound
+                .selected
+                .renew_to_header(&h.genesis, next.height, lifetime_work_deadline())
+                .is_err());
             bound.clock.lock().unwrap().0 = time;
             bound
                 .selected
@@ -379,12 +375,11 @@ pub(super) async fn suppress_target_reply(
     let (receipt, entry) = partial_fixture::certify_all(&connected.nodes, &ledger, &raw).await;
     connected.shutdown().await.unwrap();
     drop(queue);
-    assert!(
-        !h.inner
-            .root
-            .join(format!("requests/{plan}.receipt"))
-            .exists()
-    );
+    assert!(!h
+        .inner
+        .root
+        .join(format!("requests/{plan}.receipt"))
+        .exists());
     // The independent proposer keeps the completed publish result; the owner
     // reply is deliberately lost and is recovered through peer handlers later.
     retain(
@@ -407,6 +402,41 @@ pub(super) async fn recover_target_reply(owner: &mut CurrentWallet, h: &mut A1Hi
     assert_eq!(h.height(), 19);
     assert_eq!(h.current.pending.as_ref().unwrap().height, 20);
     let raw = candidate(owner, plan);
+    if h.inner
+        .root
+        .join(format!("requests/{plan}.receipt"))
+        .exists()
+    {
+        let receipt = resume::private_file(
+            &h.inner.root.join(format!("requests/{plan}.receipt")),
+            2 * 1024 * 1024,
+        );
+        assert_eq!(
+            receipt,
+            resume::private_file(
+                &h.inner
+                    .root
+                    .join("controls/held-target-publication.receipt"),
+                2 * 1024 * 1024
+            )
+        );
+        assert_eq!(
+            saved_entry(h, plan, &raw),
+            resume::private_file(
+                &h.inner.root.join("controls/held-target-publication.entry"),
+                2 * 1024 * 1024
+            )
+        );
+        let recovered: Value = serde_json::from_slice(&resume::private_file(
+            &h.inner.root.join("publication-reply-recovered-F19.json"),
+            8192,
+        ))
+        .unwrap();
+        assert_eq!(recovered["same_certificate"], true);
+        assert_eq!(recovered["new_certificate_creation"], false);
+        assert_eq!(recovered["recovery_height"], 19);
+        return;
+    }
     let before = h
         .inner
         .writers

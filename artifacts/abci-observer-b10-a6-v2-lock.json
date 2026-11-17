@@ -32,7 +32,7 @@
     "tools/engine-observer/b10_a6_enrollment_test.go": "c4af92053ecf8ac8e46f12df8957de5f2c39cba95444baaf46910d61343ab142",
     "tools/engine-observer/b10_a6_h17_resume_test.go": "89cc96a0c076d470b824924d0948ab2bdea0dfb1b20bb2483d0283b70f3caef3",
     "tools/engine-observer/b10_a6_h18_resume_test.go": "3b157f03a27450b0c84b1753db5087b843ab5ed84cd5713b33e6bf15655e8ccb",
-    "tools/engine-observer/b10_a6_h19_resume_test.go": "93d5cf7c46d06252b6661fa286125cb67a96a197ded6a94b41f553c6b93367ca",
+    "tools/engine-observer/b10_a6_h19_resume_test.go": "504b56cb2c0f8a8330d77b3c12fde96e48cc4ad9b995da84a5dde72d3b749f62",
     "tools/engine-observer/b10_a6_test.go": "f75538af890fb85332357025c53589ca15435c224aeb64b57c811bf7abb38e06",
     "tools/engine-observer/b10_a6_v2_test.go": "096e1d2d46552c02ba5fbc06bfa8152f29aea485efaeb5be380996bbcda2f731",
     "tools/engine-observer/b10_a6_v3_test.go": "099dbce407049981a93a83abac08c5e57105ecf7a45c0ecc7a8fd99339f9593c",

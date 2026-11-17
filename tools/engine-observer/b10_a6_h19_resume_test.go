@@ -57,6 +57,55 @@ func b10A6H19PriorPermit(expected string) (b10A6H18Permit, error) {
 	}
 	return b10A6ParseH18(raw, p.NotBefore, false)
 }
+
+type b10A6H19Correction struct {
+	Schema    string `json:"schema"`
+	Root      string `json:"run_root"`
+	Permit    string `json:"permit_sha256"`
+	Authority string `json:"authority_source_commit"`
+	Executed  string `json:"executed_source_commit"`
+	Work      int64  `json:"work_expires_unix"`
+	Expires   int64  `json:"expires_unix"`
+	Audit     string `json:"original_audit_request_sha256"`
+}
+
+func b10A6CheckH19Correction(raw []byte, p b10A6H19Permit, expected, executed, auditSHA string) error {
+	var c b10A6H19Correction
+	if !b10A2Hex(expected, 64) || digest(raw) != expected || llwrDecode(raw, &c) != nil || !b10A3Canonical(raw, 8) || c.Schema != "cec-dpos-b10-a6-h19-source-correction-v1" || c.Root != b10A6V6Root || c.Permit != os.Getenv("CEC_B10_A6_V6_H19_PERMIT_SHA256") || c.Authority != p.Source || !b10A2Hex(executed, 40) || executed == p.Source || c.Executed != executed || c.Work != p.Work || c.Expires != p.Expires || !b10A2Hex(c.Audit, 64) || c.Audit != auditSHA {
+		return errors.New("A6_H19_SOURCE_CORRECTION")
+	}
+	return nil
+}
+func b10A6H19CorrectionSelected(p b10A6H19Permit) error {
+	pin := os.Getenv("CEC_B10_A6_V6_H19_CORRECTION_SHA256")
+	executed := os.Getenv("CEC_B10_A6_V6_H19_EXECUTED_SOURCE_COMMIT")
+	if pin == "" {
+		if executed != "" && executed != p.Source {
+			return errors.New("A6_H19_UNAUTHORIZED_EXECUTED_SOURCE")
+		}
+		return nil
+	}
+	raw, err := a1ReadSupplement(filepath.Join(p.Root, "continuation-h19-signed20-03-correction-01.json"))
+	if err != nil {
+		return err
+	}
+	audit, err := b05F1Read(filepath.Join(p.Root, "driver-decisions/0023-request.json"))
+	if err != nil {
+		return err
+	}
+	expected, err := json.Marshal(map[string]interface{}{"op": b10A6H19Prefix.operation, "purpose": b10A6H19Prefix.purpose, "height": 20, "genesis_sha256": p.Genesis, "tip_block_hash_hex": p.SignedTip, "permit_sha256": os.Getenv("CEC_B10_A6_V6_H19_PERMIT_SHA256"), "source_commit": p.Source})
+	if err != nil {
+		return err
+	}
+	expected = append(expected, '\n')
+	same := bytes.Equal(audit, expected)
+	auditSHA := digest(audit)
+	clear(audit)
+	if !same {
+		return errors.New("A6_H19_ORIGINAL_AUDIT_CHANGED")
+	}
+	return b10A6CheckH19Correction(raw, p, pin, executed, auditSHA)
+}
 func b10A6H19Selected(now int64, cleanup bool) (b10A6H19Permit, b10A6Execution, error) {
 	var empty b10A6H19Permit
 	var execution b10A6Execution
@@ -80,6 +129,9 @@ func b10A6H19Selected(now int64, cleanup bool) (b10A6H19Permit, b10A6Execution, 
 	}
 	if prior.Original != p.Original || prior.Invocation != p.Invocation || prior.Authorization != p.Authorization || prior.Genesis != p.Genesis || prior.Profile != p.Profile || prior.SignedTip != p.Tip || prior.Known != 1 || prior.Used != 1 {
 		return p, execution, errors.New("A6_H19_ORIGINAL_CHAIN")
+	}
+	if err := b10A6H19CorrectionSelected(p); err != nil {
+		return p, execution, err
 	}
 	execution, err = b10A6OriginalExecution(p.b10A6H17Permit)
 	return p, execution, err
@@ -152,16 +204,21 @@ func b10A6H19DecisionSequence(names []string) (int, error) {
 }
 
 type b10A6H19Checked struct {
-	permit    b10A6H19Permit
-	execution b10A6Execution
-	permitSHA string
-	genesis   *types.GenesisDoc
-	files     []b10A6H17Identity
+	permit         b10A6H19Permit
+	execution      b10A6Execution
+	permitSHA      string
+	genesis        *types.GenesisDoc
+	files          []b10A6H17Identity
+	executedSource string
+	correctionSHA  string
 }
 
 func (c *b10A6H19Checked) current(f *s03Fixture, cleanup bool) (b10A6H19Permit, b10A6Execution, error) {
 	if c == nil || f.genesis != c.genesis || c.permitSHA != os.Getenv("CEC_B10_A6_V6_H19_PERMIT_SHA256") || c.permit.Source != os.Getenv("CEC_B10_A6_V6_H19_SOURCE_COMMIT") {
 		return b10A6H19Permit{}, b10A6Execution{}, errors.New("A6_H19_CHECKED_SELECTION")
+	}
+	if c.executedSource != os.Getenv("CEC_B10_A6_V6_H19_EXECUTED_SOURCE_COMMIT") || c.correctionSHA != os.Getenv("CEC_B10_A6_V6_H19_CORRECTION_SHA256") {
+		return c.permit, c.execution, errors.New("A6_H19_CORRECTION_SELECTION_CHANGED")
 	}
 	for _, file := range c.files {
 		if !b10A6H17SameIdentity(file) {
@@ -197,6 +254,19 @@ func b10A6ResumeH19(f *s03Fixture, raw []byte) (interface{}, error) {
 		}
 		files = append(files, b10A6H17Identity{path, info})
 	}
+	if os.Getenv("CEC_B10_A6_V6_H19_CORRECTION_SHA256") != "" {
+		for _, name := range []string{"continuation-h19-signed20-03-correction-01.json", "driver-decisions/0023-request.json"} {
+			path := filepath.Join(b10A6V6Root, name)
+			if err := b05F1Private(path, false); err != nil {
+				return nil, err
+			}
+			info, err := os.Lstat(path)
+			if err != nil {
+				return nil, err
+			}
+			files = append(files, b10A6H17Identity{path, info})
+		}
+	}
 	p, execution, err := b10A6H19Selected(time.Now().Unix(), false)
 	if err != nil {
 		return nil, err
@@ -205,7 +275,7 @@ func b10A6ResumeH19(f *s03Fixture, raw []byte) (interface{}, error) {
 	if err != nil {
 		return nil, err
 	}
-	candidate.a6H19Checked = &b10A6H19Checked{p, execution, os.Getenv("CEC_B10_A6_V6_H19_PERMIT_SHA256"), candidate.genesis, files}
+	candidate.a6H19Checked = &b10A6H19Checked{p, execution, os.Getenv("CEC_B10_A6_V6_H19_PERMIT_SHA256"), candidate.genesis, files, os.Getenv("CEC_B10_A6_V6_H19_EXECUTED_SOURCE_COMMIT"), os.Getenv("CEC_B10_A6_V6_H19_CORRECTION_SHA256")}
 	if _, _, err := candidate.a6H19Checked.current(&candidate, false); err != nil {
 		candidate.clearKeys()
 		return nil, err
@@ -256,5 +326,33 @@ func TestB10A6H19FiniteContinuationBinding(t *testing.T) {
 	}
 	if _, err := b10A6ParseH19(canonical(p), 2500, false); err == nil {
 		t.Fatal("expired signing")
+	}
+}
+
+func TestB10A6H19SourceCorrectionPreservesOriginalWindowAndAudit(t *testing.T) {
+	t.Setenv("CEC_B10_A6_V6_H19_PERMIT_SHA256", strings.Repeat("2", 64))
+	p := b10A6H19Permit{b10A6H17Permit: b10A6H17Permit{Source: strings.Repeat("1", 40), Work: 2500, Expires: 2800}}
+	c := b10A6H19Correction{"cec-dpos-b10-a6-h19-source-correction-v1", b10A6V6Root, strings.Repeat("2", 64), p.Source, strings.Repeat("3", 40), p.Work, p.Expires, strings.Repeat("4", 64)}
+	canonical := func(c b10A6H19Correction) []byte {
+		b, _ := json.Marshal(c)
+		var v map[string]interface{}
+		_ = json.Unmarshal(b, &v)
+		b, _ = json.Marshal(v)
+		return b
+	}
+	raw := canonical(c)
+	if err := b10A6CheckH19Correction(raw, p, digest(raw), c.Executed, c.Audit); err != nil {
+		t.Fatal(err)
+	}
+	for _, mutate := range []func(*b10A6H19Correction){func(c *b10A6H19Correction) { c.Work++ }, func(c *b10A6H19Correction) { c.Expires++ }, func(c *b10A6H19Correction) { c.Authority = c.Executed }, func(c *b10A6H19Correction) { c.Audit = strings.Repeat("5", 64) }, func(c *b10A6H19Correction) { c.Permit = strings.Repeat("6", 64) }} {
+		bad := c
+		mutate(&bad)
+		raw = canonical(bad)
+		if b10A6CheckH19Correction(raw, p, digest(raw), c.Executed, c.Audit) == nil {
+			t.Fatal("changed original authority/window/audit admitted")
+		}
+	}
+	if b10A6CheckH19Correction(canonical(c), p, strings.Repeat("0", 64), c.Executed, c.Audit) == nil {
+		t.Fatal("wrong correction pin")
 	}
 }
