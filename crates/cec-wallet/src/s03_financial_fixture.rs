@@ -154,6 +154,72 @@ pub enum S03GuardedIntentState {
     Proved,
 }
 impl NativeWallet {
+    /// Reconcile only the retained S03 original against existing signed history.
+    /// This runs no recipient discovery, proof, signing or payment submission.
+    /// Current publication custody, native replay and inclusion owners still
+    /// authenticate and commit every public/private transition.
+    pub fn s03_reconcile_original_history(
+        &self,
+        session: &Session,
+        request: &crate::pndr_owner_setup::CreateWallet,
+        env: &SetupEnvironment<'_>,
+        settings: &ServiceSettings,
+        original: [u8; 16],
+        deadline: Instant,
+    ) -> Result<u64> {
+        let selected = self.selected(session)?;
+        require(selected.directory() == root().join("custody/p/account"))?;
+        require(original != [0; 16] && Instant::now() < deadline)?;
+        let origin = u64::from_be_bytes(
+            crate::secret_store::read_private(&root().join("funding-origin"), 8)?
+                .try_into()
+                .map_err(|_| WalletError::Artifact)?,
+        );
+        require(settings.required_until == origin.checked_add(1800).ok_or(WalletError::Limit)?)?;
+        let mut current = selected.open_current(request, env, settings, deadline)?;
+        require(matches!(current.view.height(), 2 | 4))?;
+        self.authority
+            .check_chain_snapshot(
+                &env.genesis,
+                current.view.height(),
+                current.view.state_hash(),
+                current.view.root(),
+            )
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        let operation = current
+            .wallet
+            .store
+            .pndr_workflow_operation(&original)?
+            .ok_or(WalletError::UnknownOperation)?;
+        require(matches!(
+            operation.intent,
+            crate::wallet_store::pndr_workflow_store::WorkflowIntent::Payment(_)
+        ))?;
+        require(
+            current
+                .wallet
+                .store
+                .pndr_outbox(&operation.native_command)?
+                .is_some(),
+        )?;
+        let services = crate::pndr_owner_setup::selected_services(selected, env, settings)?;
+        let result = services.advance_recovered_original_history(
+            &mut current.wallet,
+            &mut current.view,
+            4,
+            deadline,
+            operation.native_command,
+        );
+        // Old cut grants cannot survive a partially or fully committed import.
+        self.authority
+            .retire_chain_grants()
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        result?;
+        require(current.view.height() == 4)?;
+        selected.check_store(&mut current.wallet.store)?;
+        self.selected(session)?;
+        Ok(current.view.height())
+    }
     /// Authenticate the selected original's retained DATA after service expiry.
     /// This opens an explicitly guarded head, verifies independent native custody
     /// and anti-rewind state, and refuses any writable financial capability.

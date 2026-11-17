@@ -1602,13 +1602,29 @@ fn readback(selected: &Value, workers: &Workers, helper: &Path) {
         initial_anchor,
         cec_abci::client_trust::GuardMode::Open,
     );
-    owner
+    let config = runtime_config(&owner, &env, workers, required_until, 4);
+    let reconciled = owner
         .wallet
-        .start(
+        .s03_reconcile_original_history(
             &owner.session,
-            runtime_config(&owner, &env, workers, required_until, 4),
+            &owner.request,
+            &env,
+            &config.services,
+            local_id,
             deadline,
         )
+        .unwrap();
+    put(&observations.join("cold-history-reconciliation.json"),
+        &serde_json::to_vec(&json!({"verified_height":reconciled,"original_id":approved["original_id"],"scope":"existing signed history and exact retained outbox only; no provider discovery or new payment"})).unwrap());
+    if initial_anchor == 3 {
+        owner
+            .wallet
+            .renew_chain_trust(&owner.session, &engine, &blocks, 5, deadline)
+            .unwrap();
+    }
+    owner
+        .wallet
+        .start(&owner.session, config, deadline)
         .unwrap();
     let proxy = owner.request.directory.join("client.sock");
     let loss = reply_loss::ReplyLoss::start(
@@ -1643,40 +1659,6 @@ fn readback(selected: &Value, workers: &Workers, helper: &Path) {
     let retained = original.load_original().unwrap();
     let historical = client.recorded_response(&retained).unwrap().unwrap();
     assert!(matches!(historical.status, ResponseStatus::Unknown));
-    let sync = client.sync().unwrap();
-    let preview = owner
-        .wallet
-        .preview_command(&owner.session, sync.command())
-        .unwrap();
-    let grant = owner.wallet.approve(&owner.session, &preview).unwrap();
-    let reply = client.deliver_once_authorized(&sync, &grant).unwrap();
-    put(
-        &observations.join("cold-history-sync-reply.json"),
-        &serde_json::to_vec(&reply).unwrap(),
-    );
-    let started = Instant::now();
-    loop {
-        if let Ok(status) = client.status_details() {
-            if status.verified_height == 4 && status.private_scan_height == 4 {
-                break;
-            }
-        }
-        assert!(
-            !owner.wallet.runtime_is_finished(),
-            "original observer stopped; retain its terminal error and original"
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(480),
-            "preserve original; history observation did not complete"
-        );
-        std::thread::sleep(Duration::from_millis(250));
-    }
-    if initial_anchor == 3 {
-        owner
-            .wallet
-            .renew_chain_trust(&owner.session, &engine, &blocks, 5, deadline)
-            .unwrap();
-    }
     let started = Instant::now();
     let response = loop {
         if let Ok(response) = original.query_original() {
