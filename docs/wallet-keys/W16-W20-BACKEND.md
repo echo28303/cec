@@ -276,7 +276,11 @@ seconds apart; subsequent checkpoints are signed on demand with actual wall
 time. This component supplies monetary and H+1 evidence without a daemon cadence
 qualification, and does not change global timing or claim five-block epochs.
 Its native caller must demonstrate the financial effect and cold original; setup
-or component quote success alone is insufficient. The dedicated fixture adapter
+or component quote success alone is insufficient. After protection publishes
+an enrolled store, contact preview and exact acceptance use its managed runtime
+and current PNDR authority. The local retained-cut recipient opener cannot reopen
+that published store without its service authority; its refusal must be preserved.
+ The dedicated fixture adapter
 selects only its exact owned paths and S28 capacity. It stages original service
 inputs on checked tmpfs; original authority, proof/signature, provider protection,
 wallet custody, current dispatch and private publication checks stay with the

@@ -736,36 +736,54 @@ fn sign_block(chain: &mut Chain, application: Id, entries: &[Vec<u8>]) -> Value 
     chain.height = height;
     response
 }
-fn import_policy(owner: &Owner, workers: &Workers, policy: &[u8], label: &str) {
-    let digest: Id = hex::decode(&workers.contact.sha256_hex)
-        .unwrap()
-        .try_into()
+fn import_policy(
+    owner: &Owner,
+    client: &cec_wallet::runtime_client::RuntimeClient,
+    policy: &[u8],
+    label: &str,
+) {
+    use cec_wallet::{
+        pndr_api::{Command, Response},
+        runtime_ipc::TypedRuntimeCommand,
+    };
+    let root_hex = hex::encode(&policy[11..43]);
+    let history_b64 = vec![cec_api::encode(policy)];
+    let preview = client
+        .contact_payment(Command::PreviewContact {
+            root_hex: root_hex.clone(),
+            label: label.into(),
+            history_b64: history_b64.clone(),
+        })
         .unwrap();
-    let mut reader = owner
+    let Response::ContactPreview { review, .. } = preview else {
+        panic!("actual owner did not return a contact review");
+    };
+    assert_eq!(review.root_hex, root_hex);
+    let acceptance_id_hex = hex::encode(random());
+    let retained = client
+        .retain(TypedRuntimeCommand::ContactPayment {
+            operation: Command::AcceptContact {
+                acceptance_id_hex: acceptance_id_hex.clone(),
+                review: review.clone(),
+                label: label.into(),
+                history_b64,
+            },
+        })
+        .unwrap();
+    let preview = owner
         .wallet
-        .open_recipient_trust(&owner.session, credential(), &workers.contact.path, digest)
+        .preview_command(&owner.session, retained.command())
         .unwrap();
-    let action = owner
-        .wallet
-        .recipient_contact_preview(
-            &owner.session,
-            &mut reader,
-            &owner.network,
-            &owner.network.token().unwrap(),
-            random(),
-            &hex::encode(&policy[11..43]),
-            label,
-            &[cec_api::encode(policy)],
-        )
-        .unwrap();
-    let grant = owner
-        .wallet
-        .approve(&owner.session, action.authorization_preview())
-        .unwrap();
-    owner
-        .wallet
-        .accept_recipient_contact(&owner.session, &mut reader, &owner.network, &action, &grant)
-        .unwrap();
+    let grant = owner.wallet.approve(&owner.session, &preview).unwrap();
+    let response = client.deliver_once_authorized(&retained, &grant).unwrap();
+    assert!(response.error_code.is_none());
+    assert!(matches!(
+        response.status,
+        cec_wallet::runtime_ipc::ResponseStatus::Observed
+    ));
+    assert!(
+        matches!(response.contact_payment, Some(Response::ContactAccepted { acceptance_id_hex: accepted, review: actual }) if accepted == acceptance_id_hex && actual == review)
+    );
 }
 fn native_financial(
     chain: &mut Chain,
@@ -816,13 +834,6 @@ fn native_financial(
     let server = api::ApiServer::start("127.0.0.1:29402".parse().unwrap(), api.clone());
     let receiving = fs::read(root().join("q-receive.public")).unwrap();
     let sender = fs::read(root().join("p-change.public")).unwrap();
-    import_policy(owner, workers, &sender, "S03 own enrolled change policy");
-    import_policy(
-        owner,
-        workers,
-        &receiving,
-        "S03 independent protected recipient",
-    );
     let root_hex = hex::encode(&receiving[11..43]);
     let draft = random();
     let revision = random();
@@ -879,6 +890,15 @@ fn native_financial(
             .wallet
             .runtime_client(&owner.session, &proxy, &state)
             .unwrap(),
+    );
+    // The published protected store is owned by the managed runtime. Exact
+    // recipient acceptance must use that same current PNDR authority.
+    import_policy(owner, &client, &sender, "S03 own enrolled change policy");
+    import_policy(
+        owner,
+        &client,
+        &receiving,
+        "S03 independent protected recipient",
     );
     let before = client.ordinary_balances().unwrap();
     let before_asset = before
