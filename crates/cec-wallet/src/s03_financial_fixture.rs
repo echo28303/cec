@@ -230,9 +230,16 @@ impl NativeWallet {
         let native = operation.native_command;
         let request = store.pndr_send_request(&native)?;
         if let Some(request) = &request {
+            // Ordinary Send creates its own durable release ID. It is not the
+            // workflow command ID; join the request through the native intent.
+            let intent = store.intent_data(&native)?;
             checked(
                 "request identity",
-                require(request.command == native && request.local_command == original),
+                require(
+                    request.command == native
+                        && request.local_command != [0; 16]
+                        && request.matches_intent(&intent)?,
+                ),
             )?;
         }
         let intent = match store.intent_state(&native)? {
