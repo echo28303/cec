@@ -1790,3 +1790,30 @@ inherits no session, approval, private capability or public snapshot. S09-R2's
 internal native receiver proof/import correlation is reused at its offline scope;
 a public GUI Paid/fulfillment writer remains absent. No GUI or next-roadmap work
 is authorized by this foundation handoff.
+
+## W16–W20 S01 protected Send draft caller
+
+Use the existing normal `NativeNetwork` owner and the
+[S01 contract](W16-W20-BACKEND.md#s01-protected-unapproved-working-drafts).
+`working_draft(token, account)` discovers the current unapproved draft or `None`.
+Deliberate edited-field submissions autosave through `edit_draft` with exact
+ID/parent/revision. One draft occupies each source-account/full-context slot in
+this installation; separately authenticated account custody remains supported.
+
+Label `memo` as the payment-wide recipient-visible message and `private_note` as
+private to this installation. Keep returned fields inside the trusted native host
+and conceal them on Lock. Signed intake Create yields Saved, Duplicate or Existing;
+a note-only edit still permits Duplicate without losing the note. Offer resume,
+or explicit replacement/discard bound to the displayed current revision.
+Replacement starts an empty private annotation. `discard_draft(token, account,
+id, current_revision, operation)` removes only unapproved local DATA. Retain its
+operation ID across uncertainty, and reauthenticate the same saved source to
+reconcile. Exact replay never deletes a newer draft.
+
+The callable normal [`send_drafts` example](../../crates/cec-wallet/examples/send_drafts.rs)
+executes protected save/edit/intake/discard and independent cold children. Build
+it as a standalone consumer of the production library when proving a no-fault
+feature graph; ordinary Cargo example builds may unify the wallet's development
+features. S01 grants no quote, financial approval, reservation, proof, payment
+signature, dispatch or external application signing authority. Its caller is a
+native foundation, not a GUI Send acceptance; S02 and later phases remain separate.

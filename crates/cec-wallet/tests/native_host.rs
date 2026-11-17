@@ -230,6 +230,7 @@ mod composed {
         DraftFields {
             rows: vec![],
             memo: MEMO.into(),
+            private_note: String::new(),
             request_id: None,
             fee: 0,
         }

@@ -202,6 +202,7 @@ fn fields(rows: Vec<DraftRow>, memo: &str) -> DraftFields {
     DraftFields {
         rows,
         memo: memo.into(),
+        private_note: String::new(),
         request_id: None,
         fee: 0,
     }
@@ -588,6 +589,7 @@ fn ordinary_network_selection_drafts_signed_inputs_and_cold_reopen() {
     let request_fields = DraftFields {
         rows: vec![row(&request, &bi, 8)],
         memo: B_CANARY.into(),
+        private_note: String::new(),
         request_id: Some(hex::encode([89; 32])),
         fee: 0,
     };

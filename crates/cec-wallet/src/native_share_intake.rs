@@ -196,6 +196,7 @@ impl NativeNetwork {
                 payment: request.payment_proposal(),
             }],
             memo: String::from_utf8(body.memo.clone()).map_err(refused)?,
+            private_note: String::new(),
             request_id: Some(hex::encode(body.request_id)),
             // Fee selection belongs to a later ordinary Send review.
             fee: 0,
@@ -236,6 +237,7 @@ impl NativeNetwork {
                     payment,
                 }],
                 memo,
+                private_note: String::new(),
                 request_id: None,
                 fee,
             },
@@ -259,11 +261,17 @@ impl NativeNetwork {
             .state
             .drafts
             .iter()
-            .find(|d| d.account == account.identity);
+            .find(|d| d.account.same_source(&account.identity));
         let (id, parent, revision) = match choice {
             ShareDraftChoice::Create { revision } => {
                 if let Some(old) = existing {
-                    let outcome = if old.fields == fields {
+                    // The incoming request cannot carry our local annotation.
+                    // Reopening it is a duplicate even after a note-only edit.
+                    let same_terms = old.fields.rows == fields.rows
+                        && old.fields.memo == fields.memo
+                        && old.fields.request_id == fields.request_id
+                        && old.fields.fee == fields.fee;
+                    let outcome = if same_terms {
                         ShareDraftOutcome::Duplicate {
                             id: old.id,
                             revision: old.revision,
@@ -285,77 +293,12 @@ impl NativeNetwork {
                 revision,
             } => (id, Some(parent), revision),
         };
-        require(revision != [0; 32] && parent != Some(revision))?;
-        let intent = hash(&encode(&(
-            "draft-edit-v1",
-            &account.identity,
-            id,
-            parent,
-            revision,
-            &fields,
-        ))?);
-        // Reconcile the exact retained operation before applying a new CAS.
-        // A lost reply must neither create another revision nor roll back a
-        // later draft. This returns acknowledgement of the original operation;
-        // `draft` still owns observation of the current selected revision.
-        if self.replay(revision, intent)? {
-            return self.publish(&self.token()?, || ShareDraftOutcome::Duplicate {
-                id,
-                revision,
-            });
-        }
-        if let Some(parent) = parent {
-            let old = self
-                .state
-                .drafts
-                .iter()
-                .find(|d| d.id == id && d.account == account.identity)
-                .ok_or(WalletError::RecoveryGuarded)?;
-            require(old.revision == parent)?;
-        }
-        let mut state = self.state.clone();
-        let next = Draft {
-            id,
-            revision,
-            parent,
-            account: account.identity.clone(),
-            fields,
-        };
-        if let Some(old) = state.drafts.iter_mut().find(|d| d.id == id) {
-            require(old.account == account.identity)?;
-            *old = next;
+        let replayed =
+            self.edit_draft_inner(&intake.token, account, id, parent, revision, fields)?;
+        if replayed {
+            Ok(ShareDraftOutcome::Duplicate { id, revision })
         } else {
-            state.drafts.push(next);
+            Ok(ShareDraftOutcome::Saved { id, revision })
         }
-        state.validate()?;
-        let bytes = encode(&state)?;
-        let generation = self.generation.checked_add(1).ok_or(WalletError::Limit)?;
-        let (authority, session) = self.native()?.clone();
-        // The same native lifecycle lock owns commit as publication. Nested
-        // native checks are deliberately outside this closure to avoid reentry.
-        self.generation = generation;
-        self.uncertain = true;
-        let snapshot = authority
-            .publish_session(&session, || {
-                self.store
-                    .as_ref()
-                    .ok_or(WalletError::RecoveryGuarded)?
-                    .update_intent(
-                        revision,
-                        self.snapshot
-                            .as_ref()
-                            .ok_or(WalletError::RecoveryGuarded)?
-                            .digest(),
-                        intent,
-                        &bytes,
-                    )
-            })
-            .map_err(refused)??;
-        self.state = serde_json::from_slice(snapshot.bytes()).map_err(refused)?;
-        self.snapshot = Some(snapshot);
-        self.state.validate()?;
-        self.uncertain = false;
-        self.sample_current()?;
-        Ok(ShareDraftOutcome::Saved { id, revision })
     }
 }

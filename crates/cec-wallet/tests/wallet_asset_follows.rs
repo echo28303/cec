@@ -84,6 +84,7 @@ fn draft(text: &str) -> DraftFields {
             },
         }],
         memo: text.into(),
+        private_note: String::new(),
         request_id: Some("S04 local draft".into()),
         fee: 1,
     }
