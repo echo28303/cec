@@ -93,6 +93,7 @@ impl ControlPreview {
         self.request == *request
             && request.valid()
             && self.selection.valid()
+            && self.selection.origin == cec_disclosure::ReceiptOrigin::Transfer
             && self.selection.matches_selector(&request.selector)
             && self.cut.committed_height > 0
             && self.cut.committed_height <= self.cut.cut_height
@@ -136,6 +137,10 @@ impl ControlPlan {
         record: SelectedOutputDisclosureV1,
         binding: ControlBinding,
     ) -> Result<Self> {
+        selection
+            .origin
+            .require_transfer()
+            .map_err(|_| WalletError::Request)?;
         let statement_digest = control::statement_digest(
             &record,
             &binding,
@@ -578,6 +583,9 @@ mod tests {
             transaction_id: [9; 32],
             output_index,
             role,
+            origin: cec_disclosure::ReceiptOrigin::Transfer,
+            cut_height: None,
+            anchor_height: None,
             asset_id: record.opening.asset,
             atomic_amount: "17".into(),
             commitment: record.opening.commitment().unwrap().bytes(),

@@ -869,6 +869,7 @@ pub(super) fn successor_fence_work(work: &Path, capacity: w::Capacity) -> bool {
             .chain(l::PRIVATE_SWAPS_S05_ROOTS)
             .chain(l::PRIVATE_SWAPS_S06_ROOTS)
             .chain(l::PRIVATE_SWAPS_S08_ROOTS)
+            .chain(l::PRIVATE_SWAPS_S18_ROOTS)
             .chain(l::PRIVATE_SWAPS_S07_ROOTS)
             .any(|root| work.as_os_str() == Path::new(root).join("q/send").as_os_str())
             || pndr_mailbox::pndr_s28_grant::WALLET_W03_S07_ROOTS
@@ -1164,6 +1165,27 @@ mod successor_tests {
                 .join("r17/q/send"),
             w::Capacity::DposI5LocalV1,
         ));
+    }
+    #[test]
+    fn authenticated_swaps_s18_bob_successor_requires_exact_pair_epoch_grants_and_head() {
+        for root in l::PRIVATE_SWAPS_S18_ROOTS {
+            // Reuse genuine five-record FENCE authentication and its stale/
+            // foreign writer, grant, parent, capacity and signature refusals.
+            check_original_pair_successor(root);
+            let run = Path::new(root);
+            assert!(successor_fence_work(
+                &run.join("q/send"),
+                w::Capacity::DposI5LocalV1,
+            ));
+            for work in [
+                run.join("validator3/send"),
+                run.join("restored/bob/send"),
+                run.join("q/send/other"),
+                PathBuf::from(format!("{root}-other/q/send")),
+            ] {
+                assert!(!successor_fence_work(&work, w::Capacity::DposI5LocalV1));
+            }
+        }
     }
     fn check_original_pair_successor(selected_root: &str) {
         // Genuine publication authentication: all five original-pair records

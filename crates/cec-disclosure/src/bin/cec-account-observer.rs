@@ -550,7 +550,9 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cec_disclosure::{control::Mode, observe_later_spent, verify_control, verify_receipt};
+    use cec_disclosure::{
+        control::Mode, observe_later_spent, verify_control, verify_transfer_receipt,
+    };
 
     #[test]
     #[ignore = "explicit frozen S05 public inputs and private observer cache COPY only"]
@@ -700,7 +702,7 @@ mod tests {
                         return None;
                     }
                     let encoded = candidate.encode().unwrap();
-                    verify_receipt(&encoded, original_history, &genesis)
+                    verify_transfer_receipt(&encoded, original_history, &genesis)
                         .ok()
                         .map(|_| encoded)
                 })

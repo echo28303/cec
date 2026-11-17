@@ -145,7 +145,9 @@ including S12's healthy-pair NAM binding and S04's separately authenticated
 healthy-original-pair swap binding. The codec name alone grants no DPoS
 command or replacement authority. The authenticated
 pair, capacity, profile and selected workers must agree. J3–J6 and the old
-Legacy/S18 monetary archive readers are unsupported.
+Legacy and historical PNDR S18 monetary archive readers are unsupported.
+Swaps S18-P2 selects `dpos_i5_local_v1` through its separate current binding;
+its slice name does not select the retired archive reader.
 
 The complete-workflow preflight accounts for current archive chunks, sets,
 retained ancestry and completion margins under the selected finite
@@ -510,8 +512,9 @@ two-copy protection still covers C, participant data, ordinary outputs and owner
 recovery dependencies before release. The original opening/rho is reused on
 reopen. See the [native swap contract](../../docs/swaps/nam-swap-contract.md)
 and [original-kit recovery](PNDR-OWNER-SETUP.md#s04-original-kit-swap-recovery).
-VIEW's ordinary-Transfer disclosure remains separate; swap disclosure is a
-future integration seam, not an authorization granted by this owner API.
+Selected finalized Claim/Refund payout receipts use the same disclosure API
+below. VIEW's control, spent-status, snapshots/grants and reusable account views
+retain their Transfer-only origin boundary.
 
 ### Selected local current-NAM external connection
 
@@ -633,6 +636,55 @@ amounts match. Delivery identifies exact txid:vout and wtxid with checked block
 evidence. `possibly_exposed` and observed preimages never rewind. Every actual
 secret-bearing write still checks the signed reveal cutoff; read-only query and
 protective native Claim remain separate. Abort is diagnostic and never refunds.
+
+### S18-P2 current protected owner
+
+The distinct `SwapsS18Local` descriptor and exact S18-P2 permit compose the
+existing protected owner with real native financial handover and local Bitcoin
+Core. Alice, Bob and Carol retain independent protected p/q/r accounts;
+validator3 has the separately protected fourth account/service binding needed
+for its own approved Adopt/RequestExit. It is an operator, not another swap
+participant, and no swap actor supplies validator signing or reward custody.
+The exact profile, paths, capacity and single-run limits are maintained in the
+[S18 integration contract](../../docs/swaps/s18-integration.md#s18-p2-exact-local-profile-and-custody).
+
+S18 preserves `HistoricalNam2` Swap semantics and normal current authorization,
+proof, reservation and original-operation rules. Its original Fund may be held
+at the actual Reserve-before-Publish boundary while the independently approved
+power change and all-old/all-target handover complete. The hold and financial
+status interfaces cannot create a candidate, report, ACK or readiness grant.
+New Fund, external Claim and native ProtectiveClaim still require their own
+normal explicit approvals. In particular, restored Start and public-secret
+observation do not approve the first native ProtectiveClaim. S18 enrolls no
+automatic monitor; the historical S08 monitor API below retains its own scope.
+
+Source-denied return composes the existing FullWallet-v3/Current Catalog,
+original-kit restore, successor FENCE and protected recovered capability. The
+managed destination calls `NativeRecoveredWallet::recovered_start_preview`,
+current-factor `approve_recovered_start` and
+`start_recovered_with_native_ready`. The native-ready handoff checks the exact
+original controller selection, boot and work parent. Neither the handoff socket
+nor status grants Start, spending or a later Claim. Fresh native/financial
+readiness, original signing history and current writer checks remain at use.
+The [setup contract](PNDR-OWNER-SETUP.md#s18-p2-saved-material-return) describes
+saved-material and isolated Core inputs.
+
+Selected receipt export uses the same sensitive native approval for original
+and recovered sessions. Managed transport accepts an exact **Sensitive** grant
+only after session/client/configuration, command digest, generation, original
+deadline and one-use checks; it never mints or downgrades the grant. Missing,
+ordinary, stale, changed-command or replayed grants refuse. The current factor
+ceremony reads the original pending allowance without renewing it.
+
+`CompiledDisclosureCli` pins the normal wallet CLI executable. After native
+approval and guarded source reselection, it sends one canonical approved record
+over a private inherited socket to `disclosure-export --coordinator-fd 0`.
+The child receives DATA, not the session, grant, wallet or an alternative export
+authority. Selector/digest/destination and pinned destination-parent identity
+must match; the normal private no-clobber/durable file writer owns publication.
+A declined export releases no record to that child. The normal independent
+verifier uses the explicit S18 local reader and exact permit, as described in
+[selected payment disclosure](#selected-payment-disclosure).
 
 ### Bounded current-owner monitor
 
@@ -954,6 +1006,26 @@ implicitly exports siblings or change. Native CEC and admitted NAM assets use
 the actual 32-byte asset ID and integer atomic amount. Unsupported origins,
 missing openings or mismatched authenticated associations refuse. Historical
 export does not require the note to remain currently spendable.
+
+S18-P1 additionally supports the native Swap Claim or Refund's ordinary payout
+at output index **0**, with `--include-change false`. Outgoing selection resolves
+the exact retained resolution workflow and its audited outbox; incoming selection
+resolves the exact imported payout association. Both preview and export require
+inclusion through an authenticated cut **F = R - 1** with its signed successor
+**R**. Pending proofs, prepared workflows and acknowledgements cannot export.
+Swap Fund (including ordinary change), protected escrow C, other Swap indexes
+and unsupported origins refuse. Ordinary Transfer selection keeps its existing
+behavior, including explicitly selected change.
+
+The private preview adds `origin` (`transfer`, `swap_claim`, `swap_refund`) and
+Swap `cut_height`/`anchor_height`. Its CLI labels Swap support as a selected
+historical payout receipt with current spendability unestablished. The 274-byte
+receipt grammar is unchanged: its transaction ID binds the exact candidate;
+independent verification derives the origin again. Control/nullifier proofs,
+snapshots/grants and reusable account scanning remain Transfer-only. No escrow
+opening, private trade, preimage, key or sibling output is exported. A Claim's
+preimage may already be in its public transaction; receipt privacy does not hide
+that public linkage. See the [S18 integration map](../../docs/swaps/s18-integration.md).
 
 ```sh
 cec-wallet disclosure-preview --socket /ABS/PRIVATE/owner.sock \

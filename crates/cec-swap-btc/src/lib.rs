@@ -543,4 +543,6 @@ pub fn transaction_hex(tx: &Transaction) -> String {
 pub mod rpc;
 
 #[cfg(feature = "engine-boundary")]
+pub mod core_process;
+#[cfg(feature = "engine-boundary")]
 pub mod nam;

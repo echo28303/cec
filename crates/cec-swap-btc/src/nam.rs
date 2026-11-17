@@ -301,6 +301,7 @@ struct RuntimeAssociation {
 }
 pub struct LocalNamAdapter {
     rpc: CoreRpc,
+    core_process: Option<crate::core_process::CurrentCoreProcess>,
     approval: ApprovedNativeIntent,
     terms: terms::Terms,
     signer: Option<SoftwareSigner>,
@@ -351,6 +352,54 @@ impl LocalNamAdapter {
         directory: &FsPath,
         keyring: &FsPath,
     ) -> EngineResult<Self> {
+        Self::create_inner(
+            rpc,
+            signed,
+            expected,
+            actual_native,
+            selected,
+            signer,
+            directory,
+            keyring,
+            None,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_with_core_process(
+        rpc: CoreRpc,
+        signed: &SignedTerms,
+        expected: &ExpectedTerms,
+        actual_native: &NativeContext,
+        selected: SelectedLocalPolicy,
+        signer: Option<SoftwareSigner>,
+        directory: &FsPath,
+        keyring: &FsPath,
+        core_process: crate::core_process::CurrentCoreProcess,
+    ) -> EngineResult<Self> {
+        Self::create_inner(
+            rpc,
+            signed,
+            expected,
+            actual_native,
+            selected,
+            signer,
+            directory,
+            keyring,
+            Some(core_process),
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn create_inner(
+        rpc: CoreRpc,
+        signed: &SignedTerms,
+        expected: &ExpectedTerms,
+        actual_native: &NativeContext,
+        selected: SelectedLocalPolicy,
+        signer: Option<SoftwareSigner>,
+        directory: &FsPath,
+        keyring: &FsPath,
+        core_process: Option<crate::core_process::CurrentCoreProcess>,
+    ) -> EngineResult<Self> {
         let intent = native_intent(&signed.offer.terms)?;
         let approval = ApprovedNativeIntent::restore(signed, expected, actual_native, &intent)?;
         selected.check(&signed.offer.terms)?;
@@ -358,7 +407,7 @@ impl LocalNamAdapter {
         if signer.as_ref().is_none_or(|s| s.public_key() != key) {
             return Err(cec_swap_core::Error::Signer);
         }
-        Self::check_identity(&rpc, &selected)?;
+        Self::check_identity_with_process(&rpc, &selected, core_process.as_ref())?;
         let recovery = Recovery {
             version: 1,
             terms: intent.terms,
@@ -382,6 +431,7 @@ impl LocalNamAdapter {
         )?;
         Ok(Self {
             rpc,
+            core_process,
             approval,
             terms: signed.offer.terms.clone(),
             signer,
@@ -404,6 +454,54 @@ impl LocalNamAdapter {
         signer: Option<SoftwareSigner>,
         directory: &FsPath,
         keyring: &FsPath,
+    ) -> EngineResult<Self> {
+        Self::open_retained_inner(
+            rpc,
+            signed,
+            expected,
+            actual_native,
+            selected,
+            signer,
+            directory,
+            keyring,
+            None,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_retained_with_core_process(
+        rpc: CoreRpc,
+        signed: &SignedTerms,
+        expected: &ExpectedTerms,
+        actual_native: &NativeContext,
+        selected: SelectedLocalPolicy,
+        signer: Option<SoftwareSigner>,
+        directory: &FsPath,
+        keyring: &FsPath,
+        core_process: crate::core_process::CurrentCoreProcess,
+    ) -> EngineResult<Self> {
+        Self::open_retained_inner(
+            rpc,
+            signed,
+            expected,
+            actual_native,
+            selected,
+            signer,
+            directory,
+            keyring,
+            Some(core_process),
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn open_retained_inner(
+        rpc: CoreRpc,
+        signed: &SignedTerms,
+        expected: &ExpectedTerms,
+        actual_native: &NativeContext,
+        selected: SelectedLocalPolicy,
+        signer: Option<SoftwareSigner>,
+        directory: &FsPath,
+        keyring: &FsPath,
+        core_process: Option<crate::core_process::CurrentCoreProcess>,
     ) -> EngineResult<Self> {
         let intent = native_intent(&signed.offer.terms)?;
         let approval = ApprovedNativeIntent::restore(signed, expected, actual_native, &intent)?;
@@ -432,8 +530,12 @@ impl LocalNamAdapter {
         }
         // Validate transport selection even while offline; observations may resume later.
         Self::check_transport(&rpc, &selected)?;
+        if let Some(process) = &core_process {
+            process.check(&selected)?;
+        }
         Ok(Self {
             rpc,
+            core_process,
             approval,
             terms: signed.offer.terms.clone(),
             signer,
@@ -510,6 +612,54 @@ impl LocalNamAdapter {
         directory: &FsPath,
         keyring: &FsPath,
     ) -> EngineResult<Self> {
+        Self::open_relocated_inner(
+            rpc,
+            signed,
+            expected,
+            actual_native,
+            selected,
+            signer,
+            directory,
+            keyring,
+            None,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_relocated_with_core_process(
+        rpc: CoreRpc,
+        signed: &SignedTerms,
+        expected: &ExpectedTerms,
+        actual_native: &NativeContext,
+        selected: SelectedLocalPolicy,
+        signer: Option<SoftwareSigner>,
+        directory: &FsPath,
+        keyring: &FsPath,
+        core_process: crate::core_process::CurrentCoreProcess,
+    ) -> EngineResult<Self> {
+        Self::open_relocated_inner(
+            rpc,
+            signed,
+            expected,
+            actual_native,
+            selected,
+            signer,
+            directory,
+            keyring,
+            Some(core_process),
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn open_relocated_inner(
+        rpc: CoreRpc,
+        signed: &SignedTerms,
+        expected: &ExpectedTerms,
+        actual_native: &NativeContext,
+        selected: SelectedLocalPolicy,
+        signer: Option<SoftwareSigner>,
+        directory: &FsPath,
+        keyring: &FsPath,
+        core_process: Option<crate::core_process::CurrentCoreProcess>,
+    ) -> EngineResult<Self> {
         let intent = native_intent(&signed.offer.terms)?;
         let approval = ApprovedNativeIntent::restore(signed, expected, actual_native, &intent)?;
         selected.check(&signed.offer.terms)?;
@@ -531,7 +681,7 @@ impl LocalNamAdapter {
         {
             return Err(cec_swap_core::Error::Terms);
         }
-        Self::check_identity(&rpc, &selected)?;
+        Self::check_identity_with_process(&rpc, &selected, core_process.as_ref())?;
         recovery.runtime = Some(RuntimeAssociation {
             original_checkpoint,
             selected,
@@ -539,6 +689,7 @@ impl LocalNamAdapter {
         recovery.possibly_exposed = true;
         let mut adapter = Self {
             rpc,
+            core_process,
             approval,
             terms: signed.offer.terms.clone(),
             signer,
@@ -614,7 +765,21 @@ impl LocalNamAdapter {
     ) -> EngineResult<()> {
         Self::check_identity(rpc, selected)
     }
+    pub fn verify_selected_service_with_core_process(
+        rpc: &CoreRpc,
+        selected: &SelectedLocalPolicy,
+        process: &crate::core_process::CurrentCoreProcess,
+    ) -> EngineResult<()> {
+        Self::check_identity_with_process(rpc, selected, Some(process))
+    }
     fn check_identity(rpc: &CoreRpc, p: &SelectedLocalPolicy) -> EngineResult<()> {
+        Self::check_identity_with_process(rpc, p, None)
+    }
+    fn check_identity_with_process(
+        rpc: &CoreRpc,
+        p: &SelectedLocalPolicy,
+        process: Option<&crate::core_process::CurrentCoreProcess>,
+    ) -> EngineResult<()> {
         Self::check_transport(rpc, p)?;
         rpc.verify_network().map_err(error)?;
         let network = rpc.call("getnetworkinfo", &[], None).map_err(error)?;
@@ -638,6 +803,52 @@ impl LocalNamAdapter {
         {
             return Err(state());
         }
+        if let Some(process) = process {
+            process.check(p)?;
+        } else {
+            Self::check_visible_process(p)?;
+        }
+        let server = rpc.call("getrpcinfo", &[], None).map_err(error)?;
+        if server["logpath"].as_str().map(PathBuf::from)
+            != Some(p.datadir.join("regtest/debug.log"))
+        {
+            return Err(state());
+        }
+        let wallet = rpc
+            .call("getwalletinfo", &[], Some(&p.wallet))
+            .map_err(error)?;
+        if wallet["walletname"].as_str() != Some(&p.wallet) {
+            return Err(state());
+        }
+        let descriptors = rpc
+            .call("listdescriptors", &[], Some(&p.wallet))
+            .map_err(error)?;
+        if wallet_descriptor_digest(&descriptors)? != p.wallet_descriptor_sha256 {
+            return Err(state());
+        }
+        // Core dust relay is startup configuration, not exposed by an RPC in v28.
+        // An explicit unique value is required; launcher pins the owned config.
+        let config =
+            std::fs::read_to_string(p.datadir.join("bitcoin.conf")).map_err(|_| state())?;
+        let wanted = format!(
+            "dustrelayfee={}.{:08}",
+            p.dust_relay_sat_kvb / 100_000_000,
+            p.dust_relay_sat_kvb % 100_000_000
+        );
+        if config
+            .lines()
+            .filter(|l| l.trim_start().starts_with("dustrelayfee="))
+            .collect::<Vec<_>>()
+            != vec![wanted.as_str()]
+            || config
+                .lines()
+                .any(|l| l.trim_start().starts_with("includeconf="))
+        {
+            return Err(cec_swap_core::Error::Terms);
+        }
+        Ok(())
+    }
+    fn check_visible_process(p: &SelectedLocalPolicy) -> EngineResult<()> {
         // Authenticate the owned daemon executable and startup dust policy, not merely its CLI.
         let mut owned = 0usize;
         let selected_arg = format!("-datadir={}", p.datadir.display());
@@ -683,44 +894,6 @@ impl LocalNamAdapter {
         if owned != 1 {
             return Err(state());
         }
-        let server = rpc.call("getrpcinfo", &[], None).map_err(error)?;
-        if server["logpath"].as_str().map(PathBuf::from)
-            != Some(p.datadir.join("regtest/debug.log"))
-        {
-            return Err(state());
-        }
-        let wallet = rpc
-            .call("getwalletinfo", &[], Some(&p.wallet))
-            .map_err(error)?;
-        if wallet["walletname"].as_str() != Some(&p.wallet) {
-            return Err(state());
-        }
-        let descriptors = rpc
-            .call("listdescriptors", &[], Some(&p.wallet))
-            .map_err(error)?;
-        if wallet_descriptor_digest(&descriptors)? != p.wallet_descriptor_sha256 {
-            return Err(state());
-        }
-        // Core dust relay is startup configuration, not exposed by an RPC in v28.
-        // An explicit unique value is required; launcher pins the owned config.
-        let config =
-            std::fs::read_to_string(p.datadir.join("bitcoin.conf")).map_err(|_| state())?;
-        let wanted = format!(
-            "dustrelayfee={}.{:08}",
-            p.dust_relay_sat_kvb / 100_000_000,
-            p.dust_relay_sat_kvb % 100_000_000
-        );
-        if config
-            .lines()
-            .filter(|l| l.trim_start().starts_with("dustrelayfee="))
-            .collect::<Vec<_>>()
-            != vec![wanted.as_str()]
-            || config
-                .lines()
-                .any(|l| l.trim_start().starts_with("includeconf="))
-        {
-            return Err(cec_swap_core::Error::Terms);
-        }
         Ok(())
     }
     fn checked_tip(&self) -> EngineResult<(Cursor, u64, u64)> {
@@ -728,12 +901,13 @@ impl LocalNamAdapter {
             .map(|(tip, mtp, current, _)| (tip, mtp, current))
     }
     fn checked_tip_with_time(&self) -> EngineResult<(Cursor, u64, u64, u64)> {
-        Self::check_identity(
+        Self::check_identity_with_process(
             &self.rpc,
             self.recovery
                 .runtime
                 .as_ref()
                 .map_or(&self.recovery.selected, |r| &r.selected),
+            self.core_process.as_ref(),
         )?;
         let info = self.call("getblockchaininfo", &[])?;
         let tip = Cursor {

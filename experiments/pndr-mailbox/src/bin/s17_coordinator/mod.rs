@@ -3592,6 +3592,9 @@ fn run() -> Result<()> {
     if args.len() == 3 && args[1] == "--local-renewal-audit" {
         return current_local::renewal_audit(Path::new(&args[2]));
     }
+    if args.len() == 3 && args[1] == "--swaps-s18-current" {
+        return current_local::run_swaps_s18(&l::read(Path::new(&args[2]), 16384)?);
+    }
     if args.len() == 3 && args[1] == "--local-current" {
         return current_local::run(&l::read(Path::new(&args[2]), 16384)?);
     }

@@ -48,7 +48,7 @@ pub struct PinnedFile {
     pub sha256_hex: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContextBinding {
     pub network_hex: String,
@@ -57,7 +57,7 @@ pub struct ContextBinding {
     pub genesis_hex: String,
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OpenMode {
     Unpublished,
@@ -66,7 +66,7 @@ pub enum OpenMode {
 
 /// Explicit fixture release has no remote transport. Private release consumes
 /// the existing original-manifest selection, including its normal trust checks.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ReleaseSettings {
     OfflineFixture {
@@ -140,6 +140,7 @@ fn local_api_endpoint(
                 "cec-swaps-s04-local-network-authorization-v1"
                     | "cec-swaps-s05-local-network-authorization-v1"
                     | "cec-swaps-s09-local-network-authorization-v1"
+                    | "cec-swaps-s18-local-network-authorization-v1"
                     | "cec-dpos-s06-local-network-authorization-v3"
                     | cec_core::pndr_dpos_b04_binding::AUTHORIZATION_SCHEMA
                     | cec_core::pndr_dpos_b06_binding::AUTHORIZATION_SCHEMA
@@ -250,6 +251,16 @@ impl CheckedLocalSelection {
                 return Err(Error::Configuration);
             }
             cec_core::pndr_dpos_b10_p5_binding::AUTHORIZATION_SCHEMA
+        } else if descriptor.swaps_s18_local() {
+            if !descriptor.dpos_enabled()
+                || !descriptor.nam_genesis().partition().is_dpos()
+                || !descriptor.network_admission_allowed()
+            {
+                return Err(Error::Configuration);
+            }
+            cec_core::pndr_swaps_s18_binding::verify(&permit.manifest()["pndr_binding"])
+                .map_err(|_| Error::Configuration)?;
+            "cec-swaps-s18-local-network-authorization-v1"
         } else if descriptor.swaps_s09_local() {
             if !descriptor.dpos_enabled()
                 || !descriptor.nam_genesis().partition().is_dpos()
@@ -667,7 +678,7 @@ impl CheckedLocalSelection {
 }
 
 /// Archive envelope admission is an explicit local deployment selection.
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ArchiveCodecSettings {
     S28LocalV1,
@@ -683,14 +694,14 @@ impl From<ArchiveCodecSettings> for cec_abci::pndr_transport::ArchiveCodec {
     }
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecipientServiceSettings {
     pub enrollment: PinnedFile,
     pub key_cipher: PinnedFile,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceSettings {
     pub archive_codec: ArchiveCodecSettings,
@@ -725,7 +736,7 @@ pub struct ServiceSettings {
 
 /// Original public catalog coordinates, retained independently with enrollment.
 /// The request worker still authenticates the actual catalog/head/page evidence.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RequestFloor {
     pub network_hex: String,
@@ -737,7 +748,7 @@ pub struct RequestFloor {
     pub tail_hex: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RequestSettings {
     pub signer_worker: PinnedFile,
@@ -758,7 +769,7 @@ pub struct RequestSettings {
 
 /// Owner-only launch DATA. It opens enrolled software-backed state and never
 /// provisions a new identity, wallet, recovery backend, grant or route.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct OwnerRuntimeConfig {
     pub schema: String,
@@ -941,6 +952,7 @@ fn check_selected_runtime_workers_with_custody(
     let swaps_s04 = value["schema_version"] == "cec-network-swaps-s04-local-v1";
     let swaps_s05 = value["schema_version"] == "cec-network-swaps-s05-local-v1";
     let swaps_s08 = value["schema_version"] == "cec-network-swaps-s08-local-v1";
+    let swaps_s18 = value["schema_version"] == "cec-network-swaps-s18-local-v1";
     let swaps_s07 = value["schema_version"] == "cec-network-swaps-s07-local-v1";
     let swaps_s06 = value["schema_version"] == "cec-network-swaps-s06-local-v1";
     let p7 = value["schema_version"] == "cec-network-dpos-s05-p7-local-v1";
@@ -957,6 +969,7 @@ fn check_selected_runtime_workers_with_custody(
         || swaps_s05
         || swaps_s06
         || swaps_s08
+        || swaps_s18
         || swaps_s07;
     if !s10
         && !p7
@@ -969,7 +982,9 @@ fn check_selected_runtime_workers_with_custody(
     let permit = descriptor
         .local_pndr_authorization()
         .ok_or(Error::Configuration)?;
-    let binding = if swaps_s08 {
+    let binding = if swaps_s18 {
+        cec_core::pndr_swaps_s18_binding::verify(&permit.manifest()["pndr_binding"])
+    } else if swaps_s08 {
         cec_core::pndr_swaps_s08_binding::verify(&permit.manifest()["pndr_binding"])
     } else if swaps_s07 {
         cec_core::pndr_swaps_s07_binding::verify(&permit.manifest()["pndr_binding"])
@@ -1001,7 +1016,7 @@ fn check_selected_runtime_workers_with_custody(
         cec_core::pndr_p6_binding::verify(&permit.manifest()["pndr_binding"])
     }
     .map_err(|_| Error::Configuration)?;
-    if swaps_s04 || swaps_s05 || swaps_s06 || swaps_s08 || swaps_s07 {
+    if swaps_s04 || swaps_s05 || swaps_s06 || swaps_s08 || swaps_s07 || swaps_s18 {
         let selected = config.escrow_worker.as_ref().ok_or(Error::Configuration)?;
         let expected = binding.workers.get("escrow").ok_or(Error::Configuration)?;
         if selected.path != expected.path || selected.sha256_hex != hex::encode(expected.sha256) {
@@ -1086,6 +1101,9 @@ fn protected_wallet_binding(
             | cec_core::pndr_wallet_w06_s09_binding::R2_PRIMARY_AUTHORIZATION_SCHEMA
             | cec_core::pndr_wallet_w06_s09_binding::R2_REPLACEMENT_AUTHORIZATION_SCHEMA,
         ) => cec_core::pndr_wallet_w06_s09_binding::verify_manifest(manifest),
+        Some(cec_core::pndr_swaps_s18_binding::AUTHORIZATION_SCHEMA) => {
+            cec_core::pndr_swaps_s18_binding::verify(&manifest["pndr_binding"])
+        }
         Some(cec_core::pndr_dpos_b04_binding::AUTHORIZATION_SCHEMA) => {
             cec_core::pndr_dpos_b04_binding::verify(&manifest["pndr_binding"])
         }
@@ -1145,12 +1163,26 @@ fn check_protected_wallet_restored_runtime(
     let permit = descriptor
         .local_pndr_authorization()
         .ok_or(Error::Configuration)?;
-    if !(descriptor.dpos_s06_local() || descriptor.dpos_b06_local() || descriptor.dpos_b04_local())
+    if !(descriptor.dpos_s06_local()
+        || descriptor.dpos_b06_local()
+        || descriptor.dpos_b04_local()
+        || descriptor.swaps_s18_local())
     {
         return Err(Error::Configuration);
     }
     let binding = protected_wallet_binding(permit.manifest())?;
-    let dest = if descriptor.dpos_b04_local() {
+    let dest = if descriptor.swaps_s18_local() {
+        let root = binding
+            .owners
+            .first()
+            .and_then(|owner| owner.endpoint_root.parent())
+            .ok_or(Error::Configuration)?;
+        Path::new(
+            cec_core::pndr_swaps_s18_binding::for_root(root)
+                .ok_or(Error::Configuration)?
+                .restored,
+        )
+    } else if descriptor.dpos_b04_local() {
         Path::new(cec_core::pndr_dpos_b04_binding::RESTORED_OWNER_ROOT)
     } else if descriptor.dpos_b06_local() {
         Path::new(cec_core::pndr_dpos_b06_binding::RESTORED_OWNER_ROOT)
@@ -1209,7 +1241,11 @@ fn check_protected_wallet_restored_runtime(
         || config.public_pages.parent() != Some(dest)
         || config.services.original.path != inputs.join("original")
         || config.services.writer_context.path != dest.join("writer-context")
-        || if descriptor.dpos_b04_local() {
+        || if descriptor.swaps_s18_local() {
+            !binding.owners.iter().any(|owner| {
+                owner.owner == "bob" && config.services.endpoint_root == owner.endpoint_root
+            })
+        } else if descriptor.dpos_b04_local() {
             !binding.owners.iter().any(|owner| {
                 owner.owner == "alice" && config.services.endpoint_root == owner.endpoint_root
             })
@@ -1564,12 +1600,13 @@ fn check_runtime_writer_context(
             .local_pndr_authorization()
             .ok_or(Error::Configuration)?;
         if selected.directory() != config.owner_root
-            || !(descriptor.dpos_s06_local() || descriptor.dpos_b06_local() || descriptor.dpos_b04_local() || descriptor.swaps_s09_local())
+            || !(descriptor.dpos_s06_local() || descriptor.dpos_b06_local() || descriptor.dpos_b04_local() || descriptor.swaps_s09_local() || descriptor.swaps_s18_local())
             || !matches!(
                 permit.manifest()["schema_version"].as_str(),
                 Some(
                     "cec-wallet-w04-w05-s01b-local-network-authorization-v1"
                         | cec_core::pndr_swaps_s09_binding::AUTHORIZATION_SCHEMA
+                        | cec_core::pndr_swaps_s18_binding::AUTHORIZATION_SCHEMA
                         | cec_core::pndr_dpos_b04_binding::AUTHORIZATION_SCHEMA
                     | cec_core::pndr_dpos_b06_binding::AUTHORIZATION_SCHEMA
                         | "cec-wallet-w04-w05-s02-local-network-authorization-v1"
@@ -1596,7 +1633,14 @@ fn check_runtime_writer_context(
         {
             return Err(Error::Configuration);
         }
-        let binding = if descriptor.swaps_s09_local() {
+        let binding = if descriptor.swaps_s18_local() {
+            if permit.manifest()["schema_version"]
+                != cec_core::pndr_swaps_s18_binding::AUTHORIZATION_SCHEMA
+            {
+                return Err(Error::Configuration);
+            }
+            cec_core::pndr_swaps_s18_binding::verify(&permit.manifest()["pndr_binding"])
+        } else if descriptor.swaps_s09_local() {
             if permit.manifest()["schema_version"]
                 != cec_core::pndr_swaps_s09_binding::AUTHORIZATION_SCHEMA
             {
@@ -1718,6 +1762,44 @@ fn check_runtime_configuration_modes(
     Ok(())
 }
 
+/// Path DATA only. The optional restored geometry is projected exclusively from
+/// exact-S18 typed protected custody by compose_after_genesis, never launch DATA.
+fn swap_external_selection_path(
+    owner: &Path,
+    wallet: &Path,
+    indexed: Option<&Path>,
+    protected_s18: Option<(&Path, &Path)>,
+) -> Result<PathBuf> {
+    Ok(
+        swap_backend_owner_directory(owner, wallet, indexed, protected_s18)?
+            .join("swap-external-selection.json"),
+    )
+}
+
+fn swap_backend_owner_directory(
+    owner: &Path,
+    wallet: &Path,
+    indexed: Option<&Path>,
+    protected_s18: Option<(&Path, &Path)>,
+) -> Result<PathBuf> {
+    if let Some((directory, inputs)) = protected_s18 {
+        let route = cec_core::pndr_swaps_s18_binding::for_restored(directory)
+            .ok_or(Error::Configuration)?;
+        let expected = Path::new(route.restored);
+        if directory.as_os_str() != expected.as_os_str()
+            || owner.as_os_str() != expected.as_os_str()
+            || inputs.as_os_str() != expected.join("owner").as_os_str()
+            || wallet.as_os_str() != expected.join("reconstruction/restored").as_os_str()
+            || indexed.map(Path::as_os_str)
+                != Some(expected.join("reconstruction/restored/data").as_os_str())
+        {
+            return Err(Error::Configuration);
+        }
+        return Ok(expected.to_path_buf());
+    }
+    Ok(wallet.parent().ok_or(Error::Configuration)?.to_path_buf())
+}
+
 fn compose_after_genesis(
     config: &OwnerRuntimeConfig,
     genesis: Arc<ApplicationGenesis>,
@@ -1787,13 +1869,23 @@ fn compose_after_genesis(
             || genesis.ledger().descriptor().swaps_s06_local()
             || genesis.ledger().descriptor().swaps_s08_local()
             || genesis.ledger().descriptor().swaps_s09_local()
+            || genesis.ledger().descriptor().swaps_s18_local()
             || genesis.ledger().descriptor().swaps_s07_local())
-            || Some(selected.path.as_path())
-                != config
-                    .wallet_directory
-                    .parent()
-                    .map(|p| p.join("swap-external-selection.json"))
-                    .as_deref()
+            || selected.path
+                != swap_external_selection_path(
+                    &config.owner_root,
+                    &config.wallet_directory,
+                    config.restored_indexed_directory.as_deref(),
+                    if genesis.ledger().descriptor().swaps_s18_local() {
+                        protected.and_then(|custody| {
+                            custody
+                                .restored_inputs()
+                                .map(|inputs| (custody.directory(), inputs))
+                        })
+                    } else {
+                        None
+                    },
+                )?
         {
             return Err(Error::Configuration);
         }
@@ -1826,25 +1918,22 @@ fn compose_after_genesis(
             .map_err(|_| Error::ArtifactPin)?,
     };
     #[cfg(feature = "pndr-local-network-candidate")]
-    let staking_config = if genesis.ledger().descriptor().dpos_s06_local()
-        || genesis.ledger().descriptor().dpos_b06_local()
-        || genesis.ledger().descriptor().dpos_b04_local()
-        || genesis.ledger().descriptor().dpos_b10_unified_local()
-    {
-        let ReleaseSettings::Local { api_address, .. } = &config.release else {
-            return Err(Error::Configuration);
+    let staking_config =
+        if crate::pndr_owner_backend::requires_staking_config(genesis.ledger().descriptor()) {
+            let ReleaseSettings::Local { api_address, .. } = &config.release else {
+                return Err(Error::Configuration);
+            };
+            Some(crate::cli::Config {
+                wallet_dir: config.wallet_directory.clone(),
+                api_address: api_address.parse().map_err(|_| Error::Configuration)?,
+                native_observer: helper.path.clone(),
+                engine_genesis_file: config.engine_genesis.path.clone(),
+                history_cache: config.history_blocks.clone(),
+                public_pages_v2: Some(config.public_pages.clone()),
+            })
+        } else {
+            None
         };
-        Some(crate::cli::Config {
-            wallet_dir: config.wallet_directory.clone(),
-            api_address: api_address.parse().map_err(|_| Error::Configuration)?,
-            native_observer: helper.path.clone(),
-            engine_genesis_file: config.engine_genesis.path.clone(),
-            history_cache: config.history_blocks.clone(),
-            public_pages_v2: Some(config.public_pages.clone()),
-        })
-    } else {
-        None
-    };
     #[cfg(not(feature = "pndr-local-network-candidate"))]
     let staking_config = None;
     check_runtime_writer_context(&genesis, &config, protected).inspect_err(|_error| {
@@ -2682,6 +2771,10 @@ impl OwnerRuntimeHandle {
                     )
                 } else {
                     let load = if manifest["schema_version"]
+                        == "cec-swaps-s18-local-network-authorization-v1"
+                    {
+                        ApplicationGenesis::load_swaps_s18_local_with_cancel
+                    } else if manifest["schema_version"]
                         == "cec-swaps-s09-local-network-authorization-v1"
                     {
                         ApplicationGenesis::load_swaps_s09_local_with_cancel
@@ -2836,6 +2929,20 @@ impl OwnerRuntimeHandle {
             native_response,
             supplemental_auditor,
             protected,
+        )?;
+        let backend_owner_directory = swap_backend_owner_directory(
+            &config.owner_root,
+            &config.wallet_directory,
+            config.restored_indexed_directory.as_deref(),
+            if genesis.ledger().descriptor().swaps_s18_local() {
+                protected.and_then(|custody| {
+                    custody
+                        .restored_inputs()
+                        .map(|inputs| (custody.directory(), inputs))
+                })
+            } else {
+                None
+            },
         )?;
         let context = genesis.ledger().context();
         #[allow(unused_mut)]
@@ -2997,11 +3104,7 @@ impl OwnerRuntimeHandle {
                 escrow_worker,
                 swap_external: config.swap_external.clone(),
                 swap_original_continuation,
-                owner_directory: config
-                    .wallet_directory
-                    .parent()
-                    .ok_or(Error::Configuration)?
-                    .to_path_buf(),
+                owner_directory: backend_owner_directory,
             },
             protected,
         )
@@ -4054,5 +4157,151 @@ mod s08_request_settings_tests {
         let mut invented = portable;
         invented["public_mailbox"] = json!(true);
         assert!(serde_json::from_value::<RequestSettings>(invented).is_err());
+    }
+}
+
+#[test]
+fn s18_protected_external_selection_keeps_exact_owner_geometry() {
+    for route in cec_core::pndr_swaps_s18_binding::ROUTES {
+        let owner = Path::new(route.restored);
+        let wallet = owner.join("reconstruction/restored");
+        let indexed = wallet.join("data");
+        let inputs = owner.join("owner");
+        let selected = owner.join("swap-external-selection.json");
+        assert_eq!(
+            swap_backend_owner_directory(owner, &wallet, Some(&indexed), Some((owner, &inputs)))
+                .unwrap(),
+            owner
+        );
+        assert_eq!(
+            swap_external_selection_path(owner, &wallet, Some(&indexed), Some((owner, &inputs)))
+                .unwrap(),
+            selected
+        );
+        // No protected custody keeps the original wallet-parent rule. Naming the
+        // restored owner in launch DATA cannot select the exception.
+        assert_eq!(
+            swap_backend_owner_directory(owner, &wallet, Some(&indexed), None).unwrap(),
+            owner.join("reconstruction")
+        );
+        assert_eq!(
+            swap_external_selection_path(owner, &wallet, Some(&indexed), None).unwrap(),
+            owner.join("reconstruction/swap-external-selection.json")
+        );
+        assert_ne!(
+            swap_external_selection_path(owner, &wallet, Some(&indexed), None).unwrap(),
+            selected
+        );
+        let source_owner = Path::new("/component/original");
+        assert_eq!(
+            swap_backend_owner_directory(source_owner, &source_owner.join("account"), None, None,)
+                .unwrap(),
+            source_owner
+        );
+        assert_eq!(
+            swap_external_selection_path(source_owner, &source_owner.join("account"), None, None)
+                .unwrap(),
+            source_owner.join("swap-external-selection.json")
+        );
+        for crossed in cec_core::pndr_swaps_s18_binding::ROUTES
+            .into_iter()
+            .filter(|other| *other != route)
+        {
+            assert!(
+                swap_backend_owner_directory(
+                    owner,
+                    &wallet,
+                    Some(&indexed),
+                    Some((Path::new(crossed.restored), &inputs))
+                )
+                .is_err()
+            );
+            assert!(
+                swap_external_selection_path(
+                    owner,
+                    &wallet,
+                    Some(&indexed),
+                    Some((Path::new(crossed.restored), &inputs))
+                )
+                .is_err()
+            );
+        }
+        let foreign = Path::new("/component/foreign");
+        for (
+            directory,
+            configured_owner,
+            configured_wallet,
+            configured_indexed,
+            configured_inputs,
+        ) in [
+            (
+                foreign,
+                owner.to_owned(),
+                wallet.clone(),
+                Some(indexed.clone()),
+                inputs.clone(),
+            ),
+            (
+                owner,
+                foreign.to_owned(),
+                wallet.clone(),
+                Some(indexed.clone()),
+                inputs.clone(),
+            ),
+            (
+                owner,
+                owner.to_owned(),
+                foreign.join("reconstruction/restored"),
+                Some(indexed.clone()),
+                inputs.clone(),
+            ),
+            (
+                owner,
+                owner.to_owned(),
+                wallet.clone(),
+                Some(foreign.join("data")),
+                inputs.clone(),
+            ),
+            (
+                owner,
+                owner.to_owned(),
+                wallet.clone(),
+                None,
+                inputs.clone(),
+            ),
+            (
+                owner,
+                owner.to_owned(),
+                wallet.clone(),
+                Some(indexed.clone()),
+                foreign.join("owner"),
+            ),
+            (
+                owner,
+                owner.join("../bob"),
+                wallet.clone(),
+                Some(indexed.clone()),
+                inputs.clone(),
+            ),
+        ] {
+            assert!(matches!(
+                swap_backend_owner_directory(
+                    &configured_owner,
+                    &configured_wallet,
+                    configured_indexed.as_deref(),
+                    Some((directory, &configured_inputs))
+                ),
+                Err(Error::Configuration)
+            ));
+            assert!(matches!(
+                swap_external_selection_path(
+                    &configured_owner,
+                    &configured_wallet,
+                    configured_indexed.as_deref(),
+                    Some((directory, &configured_inputs))
+                ),
+                Err(Error::Configuration)
+            ));
+        }
     }
 }

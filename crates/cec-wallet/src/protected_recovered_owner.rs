@@ -92,6 +92,58 @@ fn check_b04_recipient_routes(
     check_self_recipient_routes(&own, enrollment, key_cipher)
 }
 
+/// The one selected S18 onward recipient is Alice. This path is public
+/// encrypted receiving DATA; normal contact verification and provider admission
+/// still authenticate its fresh hashes and namespace before any payment effect.
+fn s18_alice_recipient(
+    directory: &Path,
+    route: &str,
+    recipient: &RecipientServiceSettings,
+) -> bool {
+    let Some(selected) = cec_core::pndr_swaps_s18_binding::for_restored(directory) else {
+        return false;
+    };
+    let root = Path::new(selected.root);
+    route.len() == 64
+        && route
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        && route == recipient.key_cipher.sha256_hex
+        && recipient.enrollment.path.as_os_str()
+            == root
+                .join("q/routes")
+                .join(route)
+                .join("enrollment")
+                .as_os_str()
+        && recipient.key_cipher.path.as_os_str()
+            == root
+                .join("public-contacts/p/receive-key.cipher")
+                .as_os_str()
+}
+fn check_s18_recipient_routes(
+    directory: &Path,
+    recipients: &BTreeMap<String, RecipientServiceSettings>,
+    enrollment: &PinnedFile,
+    key_cipher: &PinnedFile,
+) -> Result<()> {
+    if cec_core::pndr_swaps_s18_binding::for_restored(directory).is_none() {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let mut own = BTreeMap::new();
+    let mut foreign = 0;
+    for (route, recipient) in recipients {
+        if s18_alice_recipient(directory, route, recipient) {
+            foreign += 1;
+        } else {
+            own.insert(route.clone(), recipient.clone());
+        }
+    }
+    if foreign > 1 {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    check_self_recipient_routes(&own, enrollment, key_cipher)
+}
+
 /// Apply only the fetch target to launch DATA. The owning wrapper authenticates
 /// the restore floor before calling this and checks the returned configuration;
 /// neither this target nor this helper establishes verified history.
@@ -108,6 +160,16 @@ fn configure_history_target(
     config
 }
 
+pub(crate) fn recovered_socket(directory: &Path) -> Result<PathBuf> {
+    let profile = recovery_profile(directory)?;
+    Ok(if profile.is_swaps_s18() {
+        // Shared private tmpfs keeps the live endpoint visible both inside
+        // the source-denied view and to the stopped-owner supervisor.
+        profile.run_root().join("ipc/bob.sock")
+    } else {
+        profile.run_root().join("r")
+    })
+}
 fn recovery_profile(directory: &Path) -> Result<crate::pndr_owner_restore::RecoveryProfile> {
     use crate::pndr_owner_restore::RecoveryProfile;
     let profile = RecoveryProfile::from_destination(directory)?;
@@ -118,6 +180,8 @@ fn recovery_profile(directory: &Path) -> Result<crate::pndr_owner_restore::Recov
             | RecoveryProfile::WalletW06W10S09Final
             | RecoveryProfile::WalletW06W10S09R2Primary
             | RecoveryProfile::WalletW06W10S09R2Replacement
+            | RecoveryProfile::SwapsS18
+            | RecoveryProfile::SwapsS18R3
             | RecoveryProfile::DposB04
             | RecoveryProfile::DposB06
             | RecoveryProfile::WalletW04W05S09
@@ -896,6 +960,34 @@ impl RecoveredOwner {
     pub(super) fn revoke_recovered_start(&mut self) {
         self.start_admitted = None;
     }
+    /// Complete a separately checked external checkpoint only after this
+    /// capability's genuine original-rooted FENCE and native disk reopen.
+    pub(crate) fn attach_swap_recovery(
+        &self,
+        package: &crate::swap_recovery::InactivePackage,
+        runtime: &crate::swap_recovery_activation::ExternalActivation,
+        config: &OwnerRuntimeConfig,
+        genesis: std::sync::Arc<cec_abci::genesis::ApplicationGenesis>,
+        deadline: Instant,
+    ) -> Result<()> {
+        if !genesis.ledger().descriptor().swaps_s18_local()
+            || cec_core::pndr_swaps_s18_binding::for_restored(self.directory()).is_none()
+            || !self.report.disk_reopened
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let mut current = self
+            .open_current(config, genesis, deadline)
+            .inspect_err(|error| {
+                crate::indexed_store::history_failure("S18_EXTERNAL_OPEN_CURRENT", error)
+            })?;
+        crate::swap_recovery_activation::attach_selected_external(
+            package,
+            runtime,
+            &mut current.wallet.store,
+            &self.records,
+        )
+    }
     pub(crate) fn records(&self) -> &SelectedRecordKey {
         &self.records
     }
@@ -1121,7 +1213,7 @@ impl RecoveredOwner {
         c.keyring_directory = r.keyring.clone();
         c.public_pages = r.public_pages.clone();
         c.history_blocks = r.history_cache.clone();
-        c.socket = recovery_profile(self.directory())?.run_root().join("r");
+        c.socket = recovered_socket(self.directory())?;
         c.open_mode = crate::pndr_owner_runtime::OpenMode::Published;
         c.services.original = pin(r.original_inputs.join("original"), 160)?;
         c.services.receive_enrollment = pin(r.original_inputs.join("enrollment"), 16384)?;
@@ -1135,6 +1227,11 @@ impl RecoveredOwner {
         c.services.discovery_key_cipher = pin(r.original_inputs.join("receive-key-cipher"), 65536)?;
         c.services.current_local_plan = None;
         c.services.replacement_bootstrap = None;
+        if recovery_profile(self.directory())?.is_swaps_s18() {
+            // The current-discovery override owns source-account execution.
+            // Restored Bob uses the normal provider with its imported factors.
+            c.services.current_discovery_worker = None;
+        }
         let b04_recipients = if recovery_profile(self.directory())?
             == crate::pndr_owner_restore::RecoveryProfile::DposB04
         {
@@ -1142,6 +1239,15 @@ impl RecoveredOwner {
                 .recipients
                 .iter()
                 .filter(|(route, recipient)| b04_peer_recipient(route, recipient))
+                .map(|(route, recipient)| (route.clone(), recipient.clone()))
+                .collect::<BTreeMap<_, _>>()
+        } else if recovery_profile(self.directory())?.is_swaps_s18() {
+            c.services
+                .recipients
+                .iter()
+                .filter(|(route, recipient)| {
+                    s18_alice_recipient(self.directory(), route, recipient)
+                })
                 .map(|(route, recipient)| (route.clone(), recipient.clone()))
                 .collect::<BTreeMap<_, _>>()
         } else {
@@ -1169,6 +1275,16 @@ impl RecoveredOwner {
         Ok(c)
     }
     fn check_ready(&self) -> Result<()> {
+        self.checked_fence_certificate().map(|_| ())
+    }
+
+    /// Public signed recovery DATA from this authenticated completed owner.
+    /// This grants neither a current writer nor authority to repeat FENCE.
+    pub(crate) fn recovery_fence_certificate(&self) -> Result<Vec<u8>> {
+        self.checked_fence_certificate()
+    }
+
+    fn checked_fence_certificate(&self) -> Result<Vec<u8>> {
         let report = &self.report;
         let directory = self.directory();
         require_marker(directory, self.records.vault_id())?;
@@ -1226,12 +1342,15 @@ impl RecoveredOwner {
         {
             return Err(WalletError::RecoveryGuarded);
         }
-        Ok(())
+        Ok(fence)
     }
 
     fn check_services(&self, settings: &ServiceSettings) -> Result<()> {
         let report = &self.report;
-        if settings.endpoint_root != recovery_profile(self.directory())?.run_root().join("p")
+        if settings.endpoint_root
+            != recovery_profile(self.directory())?
+                .run_root()
+                .join(recovery_profile(self.directory())?.coordinator_role())
             || settings.enrollment.path
                 != if crate::receiver_endpoint::selected(self.records.root()) {
                     report.original_inputs.join("enrollment")
@@ -1251,6 +1370,8 @@ impl RecoveredOwner {
             || !matches!(settings.archive_codec, ArchiveCodecSettings::DposI5LocalV1)
             || settings.replacement_bootstrap.is_some()
             || settings.current_local_plan.is_some()
+            || (recovery_profile(self.directory())?.is_swaps_s18()
+                && settings.current_discovery_worker.is_some())
         {
             return Err(WalletError::RecoveryGuarded);
         }
@@ -1261,6 +1382,13 @@ impl RecoveredOwner {
                 == crate::pndr_owner_restore::RecoveryProfile::DposB04
             {
                 check_b04_recipient_routes(&settings.recipients, &enrollment, &key_cipher)?;
+            } else if recovery_profile(self.directory())?.is_swaps_s18() {
+                check_s18_recipient_routes(
+                    self.directory(),
+                    &settings.recipients,
+                    &enrollment,
+                    &key_cipher,
+                )?;
             } else {
                 check_self_recipient_routes(&settings.recipients, &enrollment, &key_cipher)?;
             }
@@ -1279,7 +1407,7 @@ impl ProtectedRuntimeCustody for RecoveredOwner {
         let report = &self.report;
         let original = self.summary.trust.original;
         if config.schema != crate::pndr_owner_runtime::SCHEMA
-            || config.socket != recovery_profile(self.directory())?.run_root().join("r")
+            || config.socket != recovered_socket(self.directory())?
             || config.owner_root != self.directory()
             || config.wallet_directory
                 != report
@@ -1425,13 +1553,22 @@ impl ProtectedRuntimeCustody for RecoveredOwner {
         contact: Id,
         genesis: &cec_abci::genesis::ApplicationGenesis,
     ) -> Result<()> {
-        if !view.network_descriptor().dpos_b04_local() || self.recovered_observation_only() {
+        let descriptor = view.network_descriptor();
+        if !(descriptor.dpos_b04_local() || descriptor.swaps_s18_local())
+            || self.recovered_observation_only()
+        {
             return self.check_effect_capable_start(store, view, contact);
         }
+        let restored = if descriptor.swaps_s18_local() {
+            cec_core::pndr_swaps_s18_binding::for_restored(self.directory())
+                .ok_or(WalletError::RecoveryGuarded)?
+                .restored
+        } else {
+            cec_core::pndr_dpos_b04_binding::RESTORED_OWNER_ROOT
+        };
         if self.start_admitted.is_none()
             || contact != self.contact_root()
-            || self.directory().as_os_str()
-                != Path::new(cec_core::pndr_dpos_b04_binding::RESTORED_OWNER_ROOT).as_os_str()
+            || self.directory().as_os_str() != Path::new(restored).as_os_str()
         {
             return Err(WalletError::RecoveryGuarded);
         }
@@ -1594,6 +1731,111 @@ mod history_config_tests {
 #[cfg(test)]
 mod self_recipient_tests {
     use super::*;
+    #[test]
+    fn s18_recovered_socket_keeps_exact_shared_ipc_and_legacy_routes() {
+        for route in cec_core::pndr_swaps_s18_binding::ROUTES {
+            let run = Path::new(route.root);
+            let selected = Path::new(route.restored);
+            assert_eq!(
+                recovered_socket(selected).unwrap(),
+                run.join("ipc/bob.sock")
+            );
+            assert!(
+                recovered_socket(selected)
+                    .unwrap()
+                    .as_os_str()
+                    .as_encoded_bytes()
+                    .len()
+                    < 108
+            );
+            for foreign in [
+                run.with_file_name("r1").join("restored/bob"),
+                run.with_file_name("r4").join("restored/bob"),
+                run.join("restored/alice"),
+                selected.join("child"),
+                run.join("restored/./bob"),
+                run.join("w/q/account"),
+            ] {
+                assert!(recovered_socket(&foreign).is_err());
+            }
+        }
+        for profile in [
+            crate::pndr_owner_restore::RecoveryProfile::DposB04,
+            crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S09,
+        ] {
+            assert_eq!(
+                recovered_socket(profile.restored_root()).unwrap(),
+                profile.run_root().join("r")
+            );
+        }
+    }
+    #[test]
+    fn s18_recovered_onward_route_selects_only_exact_alice_public_data() {
+        for selected in cec_core::pndr_swaps_s18_binding::ROUTES {
+            let directory = Path::new(selected.restored);
+            let root = Path::new(selected.root);
+            let pin = |path: PathBuf, id: u8| PinnedFile {
+                path,
+                sha256_hex: hex::encode([id; 32]),
+            };
+            let own_enrollment = pin("/selected/enrollment".into(), 1);
+            let own_cipher = pin("/selected/receive-key-cipher".into(), 2);
+            let locator = hex::encode([3; 32]);
+            let alice = RecipientServiceSettings {
+                enrollment: pin(root.join("q/routes").join(&locator).join("enrollment"), 4),
+                key_cipher: pin(root.join("public-contacts/p/receive-key.cipher"), 3),
+            };
+            let recipients = BTreeMap::from([(locator.clone(), alice.clone())]);
+            assert!(
+                check_s18_recipient_routes(directory, &recipients, &own_enrollment, &own_cipher)
+                    .is_ok()
+            );
+            assert!(
+                check_self_recipient_routes(&recipients, &own_enrollment, &own_cipher).is_err()
+            );
+            for crossed in cec_core::pndr_swaps_s18_binding::ROUTES
+                .into_iter()
+                .filter(|other| *other != selected)
+            {
+                assert!(
+                    check_s18_recipient_routes(
+                        Path::new(crossed.restored),
+                        &recipients,
+                        &own_enrollment,
+                        &own_cipher
+                    )
+                    .is_err()
+                );
+            }
+            for altered in 0..5 {
+                let mut bad = alice.clone();
+                match altered {
+                    0 => bad.key_cipher.path = root.join("public-contacts/r/receive-key.cipher"),
+                    1 => {
+                        bad.enrollment.path =
+                            root.join("p/routes").join(&locator).join("enrollment")
+                    }
+                    2 => bad.key_cipher.sha256_hex = hex::encode([5; 32]),
+                    3 => {
+                        bad.key_cipher.path = PathBuf::from(format!(
+                            "{}/public-contacts/p/./receive-key.cipher",
+                            root.display()
+                        ))
+                    }
+                    _ => bad.enrollment.path = root.join("q/own-receive-enrollment"),
+                }
+                assert!(
+                    check_s18_recipient_routes(
+                        directory,
+                        &BTreeMap::from([(locator.clone(), bad)]),
+                        &own_enrollment,
+                        &own_cipher
+                    )
+                    .is_err()
+                );
+            }
+        }
+    }
     #[test]
     fn b04_recovered_recipient_requires_exact_public_route_and_cipher_locator() {
         let root = Path::new(cec_core::pndr_dpos_b04_binding::RUN_ROOT);

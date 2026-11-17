@@ -7,6 +7,33 @@ use std::collections::{BTreeMap, BTreeSet};
 type Association = [u8; 140];
 type CatalogObjects = [(Association, Vec<u8>)];
 
+fn original_protected_archive_destination(destination: &Path) -> bool {
+    // Each S18 context admits its exact bound restored owner, with no aliases.
+    if cec_core::pndr_swaps_s18_binding::for_restored(destination).is_some() {
+        return true;
+    }
+    [
+        cec_core::pndr_dpos_b04_binding::RESTORED_OWNER_ROOT,
+        cec_core::pndr_dpos_b06_binding::RESTORED_OWNER_ROOT,
+        cec_core::pndr_wallet_s09_binding::RESTORED_OWNER_ROOT,
+        cec_core::pndr_wallet_s10_binding::RESTORED_OWNER_ROOT,
+        cec_core::pndr_wallet_s05b_binding::RESTORED_OWNER_ROOT,
+        cec_core::pndr_wallet_w06_s06_binding::RESTORED_OWNER_ROOT,
+        cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY.restored,
+        cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT.restored,
+        cec_core::pndr_wallet_w06_s06_r2_binding::R3.restored,
+        cec_core::pndr_wallet_w06_s06_r2_binding::R5_PRIMARY.restored,
+        cec_core::pndr_wallet_w06_s06_r2_binding::R4_PRIMARY.restored,
+        cec_core::pndr_wallet_w06_s06_r2_binding::R5_REPLACEMENT.restored,
+        cec_core::pndr_wallet_w06_s06_r2_binding::R4_REPLACEMENT.restored,
+        cec_core::pndr_wallet_w06_s06_r2_binding::R5_FINAL.restored,
+        cec_core::pndr_wallet_w06_s06_r2_binding::R4_FINAL.restored,
+    ]
+    .into_iter()
+    .chain(cec_core::pndr_wallet_w06_s09_binding::ROUTES.map(|route| route.restored))
+    .any(|root| destination == Path::new(root))
+}
+
 fn imported_guarded_archive_context(
     original: &Original,
     pair: &Pair,
@@ -269,7 +296,7 @@ impl PinnedArchiveWorker {
         )
     }
 
-    /// Independent original-factor recovery into exact S09 destination custody.
+    /// Independent original-factor recovery into admitted destination custody.
     /// The original opening comes only from the authenticated recovered archive
     /// descriptor, checked against the selected signed native publication below.
     pub(crate) fn recover_original_protected_sender_archive(
@@ -286,26 +313,7 @@ impl PinnedArchiveWorker {
         archive_codec: cec_abci::pndr_transport::ArchiveCodec,
     ) -> Result<GuardedJointRecovery> {
         let destination = self.archive_authority_root(private_root);
-        if ![
-            cec_core::pndr_dpos_b04_binding::RESTORED_OWNER_ROOT,
-            cec_core::pndr_dpos_b06_binding::RESTORED_OWNER_ROOT,
-            cec_core::pndr_wallet_s09_binding::RESTORED_OWNER_ROOT,
-            cec_core::pndr_wallet_s10_binding::RESTORED_OWNER_ROOT,
-            cec_core::pndr_wallet_s05b_binding::RESTORED_OWNER_ROOT,
-            cec_core::pndr_wallet_w06_s06_binding::RESTORED_OWNER_ROOT,
-            cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY.restored,
-            cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT.restored,
-            cec_core::pndr_wallet_w06_s06_r2_binding::R3.restored,
-            cec_core::pndr_wallet_w06_s06_r2_binding::R5_PRIMARY.restored,
-            cec_core::pndr_wallet_w06_s06_r2_binding::R4_PRIMARY.restored,
-            cec_core::pndr_wallet_w06_s06_r2_binding::R5_REPLACEMENT.restored,
-            cec_core::pndr_wallet_w06_s06_r2_binding::R4_REPLACEMENT.restored,
-            cec_core::pndr_wallet_w06_s06_r2_binding::R5_FINAL.restored,
-            cec_core::pndr_wallet_w06_s06_r2_binding::R4_FINAL.restored,
-        ]
-        .into_iter()
-        .chain(cec_core::pndr_wallet_w06_s09_binding::ROUTES.map(|route| route.restored))
-        .any(|root| destination == Path::new(root))
+        if !original_protected_archive_destination(destination)
             || quarantine != destination.join("reconstruction/restored")
             || self.archive_authority_root(private_root) != destination
             || !self.protected
@@ -556,6 +564,8 @@ impl PinnedArchiveWorker {
                     // The fresh protected profile is admitted only by the
                     // selected-custody branch above, never the file route.
                     crate::pndr_owner_restore::RecoveryProfile::DposB04
+                    | crate::pndr_owner_restore::RecoveryProfile::SwapsS18
+                    | crate::pndr_owner_restore::RecoveryProfile::SwapsS18R3
                     | crate::pndr_owner_restore::RecoveryProfile::DposB06
                     | crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S01b
                     | crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S09
@@ -870,6 +880,27 @@ mod tests {
     #[test]
     fn imported_guarded_archive_refuses_other_profile_owner_pair_or_fence() {
         use cec_abci::pndr_transport::ArchiveCodec;
+        for route in cec_core::pndr_swaps_s18_binding::ROUTES {
+            let s18 = Path::new(route.restored);
+            assert!(original_protected_archive_destination(s18));
+            assert!(original_protected_archive_destination(Path::new(
+                cec_core::pndr_wallet_s09_binding::RESTORED_OWNER_ROOT
+            )));
+            for foreign in [
+                s18.parent().unwrap().join("alice"),
+                s18.join("child"),
+                s18.parent().unwrap().join("./bob"),
+                Path::new(route.root)
+                    .with_file_name("r1")
+                    .join("restored/bob"),
+                Path::new(route.root)
+                    .with_file_name("r4")
+                    .join("restored/bob"),
+                Path::new(route.root).join("w/bob"),
+            ] {
+                assert!(!original_protected_archive_destination(&foreign));
+            }
+        }
         let (mut pair, mut current, _) = fixture_for_capsule(0x28);
         pair.capacity = Capacity::DposI5LocalV1;
         current.capacity = pair.capacity;

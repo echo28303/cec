@@ -2,7 +2,7 @@
 use crate::{
     AuthenticatedControl, AuthenticatedReceipt, ControlVerificationError, ReceiptError,
     SELECTED_OUTPUT_DISCLOSURE_V1_LEN, SelectedOutputDisclosureV1, SpentStatus, control,
-    verify_control, verify_receipt,
+    verify_control, verify_transfer_receipt,
 };
 use cec_abci::{genesis::ApplicationGenesis, observer::VerifiedReplay};
 use cec_core::wire::Context;
@@ -492,7 +492,7 @@ pub fn verify(
         let record = row.disclosure.encode().map_err(|_| Error::Record)?;
         let evidence = match required_mode.control_mode() {
             None => Evidence::Receipt(
-                verify_receipt(&record, replay, expected).map_err(Error::Receipt)?,
+                verify_transfer_receipt(&record, replay, expected).map_err(Error::Receipt)?,
             ),
             Some(mode) => Evidence::Control(
                 verify_control(

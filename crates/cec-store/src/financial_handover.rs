@@ -17,7 +17,7 @@ pub(super) fn handover_capacity(ledger: &Ledger) -> Capacity {
         Capacity::DposB08Local
     } else if ledger.descriptor().dpos_authority_continuity() {
         Capacity::DposB03Local
-    } else if ledger.descriptor().dpos_s06_local() {
+    } else if ledger.descriptor().dpos_s06_local() || ledger.descriptor().swaps_s18_local() {
         Capacity::DposS06Local
     } else {
         Capacity::Legacy

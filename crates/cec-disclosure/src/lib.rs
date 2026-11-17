@@ -1,4 +1,4 @@
-//! Selected private note fields bound to one NAM Transfer output.
+//! Selected private note fields bound to one ordinary NAM output.
 //!
 //! [`check_candidate`] provides only syntactic association. [`verify_receipt`]
 //! additionally requires independently selected initialization and authenticated
@@ -34,6 +34,7 @@ use cec_nam::{
     Id,
     note::{OPENING_LEN, Opening},
     operation::{Candidate, Context, Kind},
+    swap::{Branch, Statement as SwapStatement},
 };
 use zeroize::Zeroizing;
 
@@ -123,6 +124,71 @@ impl std::fmt::Display for DisclosureError {
 
 impl std::error::Error for DisclosureError {}
 
+/// Descriptive origin derived from canonical candidate bytes, never serialized
+/// as verification authority. Serde encodes metadata DATA only: verifiers always
+/// derive origin again from candidate bytes. Swap origins support selected receipts only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiptOrigin {
+    Transfer,
+    SwapClaim,
+    SwapRefund,
+}
+impl ReceiptOrigin {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Transfer => "transfer",
+            Self::SwapClaim => "swap_claim",
+            Self::SwapRefund => "swap_refund",
+        }
+    }
+    /// Stronger disclosure modes retain their original Transfer-only contract.
+    pub fn require_transfer(self) -> Result<(), DisclosureError> {
+        if self == Self::Transfer {
+            Ok(())
+        } else {
+            Err(DisclosureError::UnsupportedKind)
+        }
+    }
+}
+
+/// Classify the selected ordinary output of a canonical candidate. This does
+/// not verify opaque monetary proof bytes or independently bind native context.
+/// Body validation uses the maintained Swap decoder and exact body projection,
+/// including statement version, NAM context, nullifiers and output order.
+pub fn receipt_origin(
+    candidate: &Candidate,
+    output_index: u16,
+) -> Result<ReceiptOrigin, DisclosureError> {
+    candidate
+        .body
+        .validate()
+        .map_err(|_| DisclosureError::InvalidCandidate)?;
+    let origin = match &candidate.body.kind {
+        Kind::Transfer => ReceiptOrigin::Transfer,
+        Kind::Swap { statement } => {
+            let statement =
+                SwapStatement::decode(statement).map_err(|_| DisclosureError::InvalidCandidate)?;
+            let origin = match statement.branch {
+                Branch::Claim => ReceiptOrigin::SwapClaim,
+                Branch::Refund => ReceiptOrigin::SwapRefund,
+                Branch::Funding => return Err(DisclosureError::UnsupportedKind),
+            };
+            if output_index != 0 {
+                return Err(DisclosureError::OutputIndex);
+            }
+            origin
+        }
+        _ => return Err(DisclosureError::UnsupportedKind),
+    };
+    candidate
+        .body
+        .outputs
+        .get(usize::from(output_index))
+        .ok_or(DisclosureError::OutputIndex)?;
+    Ok(origin)
+}
+
 /// The selected opening matches an exact candidate output under the caller's
 /// expected context. The owned record is immutable through this result and its
 /// transaction ID binds the canonical candidate bytes used by the check.
@@ -140,9 +206,13 @@ impl std::error::Error for DisclosureError {}
 /// ```
 pub struct OpeningMatchesCandidate {
     disclosure: SelectedOutputDisclosureV1,
+    origin: ReceiptOrigin,
 }
 
 impl OpeningMatchesCandidate {
+    pub fn origin(&self) -> ReceiptOrigin {
+        self.origin
+    }
     /// The exact checked binding, including its private opening. No mutable
     /// access is provided; mutating a cloned record cannot change this result.
     /// ```compile_fail
@@ -157,8 +227,8 @@ impl OpeningMatchesCandidate {
 }
 
 /// Bind one disclosed opening to the actual indexed output of a syntactically
-/// valid Transfer candidate. `expected_context` must be supplied independently
-/// by the caller, never inferred from the disclosure being checked.
+/// valid Transfer or native Swap Claim/Refund payout candidate. The caller must
+/// independently supply `expected_context`, never infer it from this disclosure.
 ///
 /// Candidate proof bytes are opaque here. Success establishes only association,
 /// even for a coherent candidate that has never had a valid monetary proof.
@@ -170,9 +240,7 @@ pub fn check_candidate(
     let disclosure = SelectedOutputDisclosureV1::decode(disclosure_bytes)?;
     let candidate =
         Candidate::decode(candidate_bytes).map_err(|_| DisclosureError::InvalidCandidate)?;
-    if candidate.body.kind != Kind::Transfer {
-        return Err(DisclosureError::UnsupportedKind);
-    }
+    let origin = receipt_origin(&candidate, disclosure.output_index)?;
     if disclosure.context != *expected_context || candidate.body.context != *expected_context {
         return Err(DisclosureError::ContextMismatch);
     }
@@ -196,7 +264,7 @@ pub fn check_candidate(
     {
         return Err(DisclosureError::CommitmentMismatch);
     }
-    Ok(OpeningMatchesCandidate { disclosure })
+    Ok(OpeningMatchesCandidate { disclosure, origin })
 }
 
 /// Bounded receipt refusals. No variant carries private fields or input bytes.
@@ -261,6 +329,9 @@ pub struct AuthenticatedReceipt {
 }
 
 impl AuthenticatedReceipt {
+    pub fn origin(&self) -> ReceiptOrigin {
+        self.checked.origin()
+    }
     /// The exact checked opening and NAM binding, containing private note data.
     /// ```compile_fail
     /// use cec_disclosure::AuthenticatedReceipt;
@@ -384,6 +455,23 @@ pub fn verify_receipt(
     if monetary.identity() != disclosed.transaction || monetary.bytes() != payment.bytes() {
         return Err(ReceiptError::InconsistentLocation);
     }
+    // The NAM context and canonical statement projection were checked above.
+    // Bind Swap's separate complete native context to independent initialization;
+    // association alone deliberately cannot establish this external trust.
+    if checked.origin() != ReceiptOrigin::Transfer {
+        let Kind::Swap { statement } = &monetary.body().kind else {
+            return Err(ReceiptError::InconsistentLocation);
+        };
+        let statement = SwapStatement::decode(statement)
+            .map_err(|_| ReceiptError::Association(DisclosureError::InvalidCandidate))?;
+        let native = expected_ledger
+            .descriptor()
+            .swap_native_bindings()
+            .map_err(|_| ReceiptError::HistoryMismatch)?;
+        if statement.native_bindings != native {
+            return Err(ReceiptError::HistoryMismatch);
+        }
+    }
     let committed_height = committed.height();
     if committed_height == 0
         || ledger.applied().get(&disclosed.transaction)
@@ -430,4 +518,20 @@ pub fn verify_receipt(
         engine_genesis_sha256: replay.engine_genesis_sha256(),
         context: ledger.context(),
     })
+}
+
+/// Receipt verification for consumers whose qualified origin contract remains
+/// Transfer-only (control, fixed snapshots/grants and reusable account views).
+/// The same production replay owns validity; this adds only the mode boundary.
+pub fn verify_transfer_receipt(
+    disclosure_bytes: &[u8],
+    replay: &VerifiedReplay,
+    expected: &ApplicationGenesis,
+) -> Result<AuthenticatedReceipt, ReceiptError> {
+    let receipt = verify_receipt(disclosure_bytes, replay, expected)?;
+    receipt
+        .origin()
+        .require_transfer()
+        .map_err(ReceiptError::Association)?;
+    Ok(receipt)
 }

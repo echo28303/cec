@@ -45,6 +45,8 @@ def main():
                         help='place the fresh build directory below this canonical checkout .local directory')
     parser.add_argument('--shared-build-root', type=Path,
                         help="reuse this reviewed checkout root's pinned Go toolchain and compatible caches")
+    parser.add_argument('--swaps-s18', action='store_true',
+                        help='build the closed S18 fixed-four power-transition live and retained verifier')
     parser.add_argument('--s06-known-subset', action='store_true',
                         help='build the separately reviewed S06 known-subset execution capability')
     parser.add_argument('--swaps-s04-fixed-four', action='store_true',
@@ -75,9 +77,10 @@ def main():
                         help='write a new private candidate lock; never replace the original public lock')
     args = parser.parse_args()
     authority_continuity = args.b03_authority_continuity or args.b09_participation or args.b10_admission or args.b10_owner_admission or args.b10_supply_vesting_admission or args.b10_supply_vesting_admission_f1 or args.b10_conditional_admission or args.b10_swap_admission or args.b10_integrated_admission or args.b10_lifetime_admission or args.b10_retained_admission
+    fixture_support = authority_continuity or args.swaps_s18
     candidate_lock = None
     capabilities = (
-        args.s06_known_subset, args.swaps_s04_fixed_four, args.s07_evidence,
+        args.swaps_s18, args.s06_known_subset, args.swaps_s04_fixed_four, args.s07_evidence,
         args.s08_rotation, args.s08_emergency_removal, args.s08_rotation_removal,
         args.s08_operational_entry, args.b01_native_lifecycle, args.b03_authority_continuity, args.b09_participation, args.b10_admission, args.b10_owner_admission, args.b10_supply_vesting_admission, args.b10_supply_vesting_admission_f1, args.b10_conditional_admission, args.b10_swap_admission, args.b10_integrated_admission, args.b10_lifetime_admission, args.b10_retained_admission,
     )
@@ -127,7 +130,7 @@ def main():
         'main.go', 'main_test.go', 'llwr_suffix_test.go', 'llwr_history_fixture_test.go', 'llwr_competing_prefix_test.go', 'consensus_time_test.go']]
     if (args.s07_evidence or args.s08_rotation or args.s08_emergency_removal
             or args.s08_rotation_removal or args.s08_operational_entry
-            or args.b01_native_lifecycle or authority_continuity):
+            or args.b01_native_lifecycle or fixture_support):
         # The shared fixture dispatches to handlers across this Go package.
         # Build its real package closure; a hand-maintained subset silently
         # goes stale when a handler gains a reference to another test helper.
@@ -188,7 +191,7 @@ def main():
     run('native-tests', [str(go), 'test', '-v', '-p', '2', '-mod=readonly', '-count=1', '-timeout=60s', '-run', args.test_filter,
                          *map(str, source_files)])
     run('native-build', [str(go), 'build', '-p', '2', '-trimpath', '-mod=readonly', '-o', str(output), str(source_files[0])])
-    if args.s07_evidence or args.s08_rotation or args.s08_emergency_removal or args.s08_rotation_removal or args.b01_native_lifecycle or authority_continuity:
+    if args.s07_evidence or args.s08_rotation or args.s08_emergency_removal or args.s08_rotation_removal or args.b01_native_lifecycle or fixture_support:
         run('fixture-build', [str(go), 'test', '-c', '-p', '2', '-trimpath', '-mod=readonly',
                               '-o', str(evidence / 's07-fixture'), *map(str, source_files)])
     if source_hashes != {str(path.relative_to(ROOT)): sha(path) for path in source_files}:
@@ -204,7 +207,8 @@ def main():
     lock_path = original_lock_path
     if candidate_lock is not None:
         lock.update(original_observer_binary_sha256=original_lock['binary_sha256'],
-                    capability=('cec-dpos-b10-retained-admission-v1' if args.b10_retained_admission else
+                    capability=('cec-swaps-s18-local-v1' if args.swaps_s18 else
+                                'cec-dpos-b10-retained-admission-v1' if args.b10_retained_admission else
                                 'cec-dpos-b10-lifetime-admission-v1' if args.b10_lifetime_admission else
                                 'cec-dpos-b10-integrated-admission-v1' if args.b10_integrated_admission else
                                 'cec-dpos-b10-swap-admission-v1' if args.b10_swap_admission else

@@ -18,11 +18,15 @@ use zeroize::Zeroizing;
 
 const HELP: &str = "cec-disclosure verify --disclosure FILE --profile DIR --native-helper FILE \
 --genesis FILE --genesis-sha256 HEX --config-hash HEX --blocks DIR --height R \
-[--local-authorization FILE] \
+[--local-authorization FILE [--swaps-s18-local] | --swaps-freshness-component] \
 [--control-proof FILE --challenge HEX --control-mode control-only|nullifier]\n\n\
 Uses independently selected public initialization and signed history. R >= 2; \
-the selected Transfer must be included by F = R - 1. No wallet or owner service \
+the selected Transfer or native Swap payout0 must be included by F = R - 1. No wallet or owner service \
 is required. The 274-byte file alone is not a consensus proof.\n\n\
+S18 local verification requires --swaps-s18-local plus its exact independently \
+selected --local-authorization permit and the matching compiled S18 observer. \
+Its signed-history height is bounded by the authenticated S18 local profile. \
+This selects normal live-run history verification; it grants no wallet or service effects.\n\n\
 Receipt-only verifies the monetary-checked output through F. The optional group \
 requires a separate owner-knowledge proof and an independently expected 32-byte \
 challenge. Nullifier mode additionally checks selected-note spent status through \
@@ -94,6 +98,8 @@ const FLAGS: &[&str] = &[
     "--control-proof",
     "--challenge",
     "--control-mode",
+    "--swaps-freshness-component",
+    "--swaps-s18-local",
 ];
 
 fn options(
@@ -107,16 +113,30 @@ fn options(
         if !FLAGS.contains(&key.as_str()) {
             return Err("ARGUMENTS");
         }
-        let value = args
-            .next()
-            .filter(|v| !v.is_empty() && v.len() <= 4096)
-            .ok_or("ARGUMENTS")?;
+        let value = if matches!(
+            key.as_str(),
+            "--swaps-freshness-component" | "--swaps-s18-local"
+        ) {
+            "true".to_owned()
+        } else {
+            args.next()
+                .filter(|v| !v.is_empty() && v.len() <= 4096)
+                .ok_or("ARGUMENTS")?
+        };
         if values.insert(key, value).is_some() {
             return Err("ARGUMENTS");
         }
     }
     if FLAGS[..8].iter().any(|k| !values.contains_key(*k)) {
         return Err("ARGUMENTS");
+    }
+    if (values.contains_key("--swaps-freshness-component")
+        && (values.contains_key("--local-authorization")
+            || values.contains_key("--swaps-s18-local")))
+        || (values.contains_key("--swaps-s18-local")
+            && !values.contains_key("--local-authorization"))
+    {
+        return Err("TRUST_SELECTION");
     }
     let control_count = ["--control-proof", "--challenge", "--control-mode"]
         .iter()
@@ -168,13 +188,22 @@ fn read_bounded(path: &Path, limit: usize) -> Result<Zeroizing<Vec<u8>>, &'stati
     }
     Ok(bytes)
 }
+fn replay_height(values: &BTreeMap<String, String>) -> Result<u64, &'static str> {
+    let height = values["--height"].parse::<u64>().map_err(|_| "HEIGHT")?;
+    if height == 0 || height > i64::MAX as u64 || height.to_string() != values["--height"] {
+        return Err("HEIGHT");
+    }
+    if values.contains_key("--swaps-s18-local")
+        && !(2..=cec_core::pndr_s28_capacity::SwapsS18Local::MAX_NATIVE_HEIGHT).contains(&height)
+    {
+        return Err("HEIGHT");
+    }
+    Ok(height)
+}
 fn load_history(
     values: &BTreeMap<String, String>,
 ) -> Result<(ApplicationGenesis, VerifiedReplay), String> {
-    let height = values["--height"].parse::<u64>().map_err(|_| "HEIGHT")?;
-    if height == 0 || height > i64::MAX as u64 || height.to_string() != values["--height"] {
-        return Err("HEIGHT".into());
-    }
+    let height = replay_height(values)?;
     let engine_sha = id(&values["--genesis-sha256"])?;
     let config = id(&values["--config-hash"])?;
     let authorization = values
@@ -185,16 +214,59 @@ fn load_history(
     let deadline = Instant::now() + Duration::from_secs(120);
     let helper = Path::new(&values["--native-helper"]);
     let engine = Path::new(&values["--genesis"]);
-    let genesis = profile
-        .load_application(
+    let genesis = if values.contains_key("--swaps-freshness-component") {
+        if authorization.is_some() {
+            return Err("TRUST_SELECTION".into());
+        }
+        // Explicit closed read-only fixture selection; the exact descriptor,
+        // compiled profile material and helper/genesis pins remain independently
+        // checked. This factory creates no local effect or admission grant.
+        ApplicationGenesis::load_swaps_freshness_component(
             helper,
             engine,
             engine_sha,
             config,
-            authorization.as_ref().map(|v| v.as_slice()),
+            profile.artifacts(),
+            profile.trust(),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             deadline,
         )
-        .map_err(|_| "TRUST")?;
+        .map_err(|_| "TRUST")?
+    } else if values.contains_key("--swaps-s18-local") {
+        #[cfg(feature = "pndr-local-network-candidate")]
+        {
+            // All trust inputs come from the verifier's own explicit selection.
+            // The normal loader checks the exact S18 descriptor, permit, genesis,
+            // proof material and distinct native observer before signed replay.
+            ApplicationGenesis::load_swaps_s18_local_with_cancel(
+                helper,
+                engine,
+                engine_sha,
+                config,
+                profile.artifacts(),
+                profile.trust(),
+                authorization.as_ref().ok_or("TRUST_SELECTION")?.as_slice(),
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                deadline,
+            )
+            .map_err(|_| "TRUST")?
+        }
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        {
+            return Err("S18_LOCAL_FEATURE_REQUIRED".into());
+        }
+    } else {
+        profile
+            .load_application(
+                helper,
+                engine,
+                engine_sha,
+                config,
+                authorization.as_ref().map(|v| v.as_slice()),
+                deadline,
+            )
+            .map_err(|_| "TRUST")?
+    };
     let replay = VerifiedReplay::replay_until(
         &genesis,
         helper,
@@ -323,6 +395,7 @@ fn verify(values: BTreeMap<String, String>) -> Result<serde_json::Value, String>
         "schema":"cec-authenticated-receipt-report-v1", "status":"AUTHENTICATED_RECEIPT",
         "asset_id":hex::encode(record.opening.asset), "atomic_amount":record.opening.amount.to_string(),
         "transaction_id":hex::encode(record.transaction), "output_index":record.output_index,
+        "origin":receipt.origin().as_str(), "origin_scope":"selected-historical-receipt",
         "commitment":hex::encode(receipt.commitment()),
         "inclusion_height":receipt.committed_height().to_string(), "transaction_index":receipt.transaction_index(),
         "append_position":receipt.position().to_string(),
@@ -332,7 +405,7 @@ fn verify(values: BTreeMap<String, String>) -> Result<serde_json::Value, String>
         "engine_genesis_sha256":hex::encode(receipt.engine_genesis_sha256()),
         "nam_context":{"bootstrap":hex::encode(record.context.bootstrap), "genesis":hex::encode(record.context.genesis),
             "proof":hex::encode(record.context.proof), "policy":hex::encode(record.context.policy)},
-        "claim":"selected monetary-checked ordinary Transfer output accepted through cut F, covered by authenticated native successor R",
+        "claim":"selected monetary-checked ordinary output accepted through cut F, covered by authenticated native successor R; origin identifies Transfer or receipt-only native Swap payout; no current spendability or external delivery claim",
         "unchecked":["identity","owner_control","unspent_status","spendability","balance","completeness","provenance","freshness_after_cut"]
     });
     if let Some(checked) = controlled {
@@ -539,6 +612,64 @@ mod tests {
         assert_eq!(id(&"01".repeat(32)).unwrap(), [1; 32]);
     }
     #[test]
+    fn swaps_s18_normal_selection_requires_exact_permit_and_bounded_signed_history() {
+        let base = [
+            "verify",
+            "--disclosure",
+            "r",
+            "--profile",
+            "p",
+            "--native-helper",
+            "h",
+            "--genesis",
+            "g",
+            "--genesis-sha256",
+            "00",
+            "--config-hash",
+            "00",
+            "--blocks",
+            "b",
+            "--height",
+            "2",
+            "--swaps-s18-local",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        assert_eq!(
+            options(base.clone().into_iter()).err(),
+            Some("TRUST_SELECTION")
+        );
+        let mut selected = base.clone();
+        selected.extend(["--local-authorization".into(), "permit".into()]);
+        let mut values = options(selected.clone().into_iter()).unwrap();
+        assert_eq!(replay_height(&values), Ok(2));
+        for height in ["0", "1", "02", "-1"] {
+            values.insert("--height".into(), height.into());
+            assert_eq!(replay_height(&values), Err("HEIGHT"));
+        }
+        values.insert(
+            "--height".into(),
+            (cec_core::pndr_s28_capacity::SwapsS18Local::MAX_NATIVE_HEIGHT + 1).to_string(),
+        );
+        assert_eq!(replay_height(&values), Err("HEIGHT"));
+        values.insert(
+            "--height".into(),
+            cec_core::pndr_s28_capacity::SwapsS18Local::MAX_NATIVE_HEIGHT.to_string(),
+        );
+        assert!(replay_height(&values).is_ok());
+        selected.push("--swaps-freshness-component".into());
+        assert_eq!(options(selected.into_iter()).err(), Some("TRUST_SELECTION"));
+        let mut duplicate = base;
+        duplicate.extend([
+            "--local-authorization".into(),
+            "permit".into(),
+            "--swaps-s18-local".into(),
+        ]);
+        assert_eq!(options(duplicate.into_iter()).err(), Some("ARGUMENTS"));
+        // Snapshots/grants receive no S18 expansion from the receipt-only selector.
+        assert!(!SNAPSHOT_FLAGS.contains(&"--swaps-s18-local"));
+    }
+    #[test]
     fn control_input_group_requires_independent_challenge_and_exact_mode() {
         let base = [
             "verify",
@@ -562,6 +693,17 @@ mod tests {
         .map(str::to_owned)
         .to_vec();
         assert!(options(base.clone().into_iter()).is_ok());
+        let mut component = base.clone();
+        component.push("--swaps-freshness-component".into());
+        assert!(options(component.clone().into_iter()).is_ok());
+        let mut duplicate = component.clone();
+        duplicate.push("--swaps-freshness-component".into());
+        assert!(options(duplicate.into_iter()).is_err());
+        component.extend(["--local-authorization".into(), "permit".into()]);
+        assert_eq!(
+            options(component.into_iter()).err(),
+            Some("TRUST_SELECTION")
+        );
         for suffix in [
             vec!["--control-proof", "c"],
             vec!["--challenge", "00"],

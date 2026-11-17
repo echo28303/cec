@@ -1,4 +1,4 @@
-# Selected-output disclosure — CEC-VIEW S01–S08
+# Selected-output disclosure — CEC-VIEW and Swap payout receipts
 
 `cec-disclosure` distinguishes candidate association, authenticated receipt,
 owner-secret knowledge and optional nullifier-bound spent status through an
@@ -19,10 +19,21 @@ changed cut still refuses. Fixed exports and their fresh audit keys are unchange
 
 ## Current usage and handoff
 
-Supported origins are original ordinary Transfer outputs, selected as an outgoing
-workflow output or an authenticated incoming transaction output. CEC and admitted
-tokens use full 32-byte asset IDs and integer atomic quantities. No other origin,
-automatic future-note scan or whole-wallet enumeration is supported.
+Supported single-receipt origins are original ordinary Transfer outputs and
+canonical native Swap Claim/Refund **output index 0**, the ordinary full-principal
+payout. Selection is an existing outgoing workflow output or the exact authenticated
+incoming output. Swap Fund is refused, including its ordinary change; other Swap
+indexes and protected escrow C are refused. The maintained canonical statement
+parser rejects unknown branches/versions, malformed/trailing bytes and crossed
+statement/body context or output order. CEC and admitted tokens use full 32-byte
+asset IDs and integer atomic quantities.
+
+The Swap extension is receipt-only. Control/nullifier proofs, later spent-status
+composition, fixed snapshots/grants (even receipt-only mode), reusable account-view
+scanning and whole-wallet views remain **Transfer-only**. Those consumers call
+`verify_transfer_receipt`, which applies the origin guard after the same production
+receipt verification. Low-level knowledge-proof arithmetic over an untrusted
+opening alone does not establish a supported authenticated origin.
 
 | Operation / mode | Verified claim |
 | --- | --- |
@@ -48,6 +59,16 @@ cec-disclosure verify --disclosure /private/received/NEW.cecvsp \
   --config-hash EXPECTED_CONFIG --blocks /public/exact-prefix --height R \
   --local-authorization /public/path-bound-permit.json
 ```
+
+For a fresh closed signed-offline Swaps fixture, `verify` may instead explicitly
+select `--swaps-freshness-component` (without `--local-authorization`). This loads
+the maintained exact freshness descriptor with network admission disabled and the
+independently pinned Swaps observer, genesis, compiled NAM material and trust file.
+The read-only loader creates no local effect grant and opens no wallet or service.
+It does not permit arbitrary staking profiles or alter normal local-authorization
+gates. The verifier still reconstructs the signed corpus itself; neither a receipt
+nor an exporter report can select these independent pins. This option demonstrates
+signed-offline component receipts, never live consensus or crosschain completion.
 
 For a fixed inventory use `snapshot-preview`, approve its **consent digest** for
 generation, and independently convey its distinct manifest digest **M** to the
@@ -142,22 +163,43 @@ noncanonical opening fields. There is no legacy conversion or fallback. A decode
 record is untrusted; its u16 index is checked against the actual candidate output
 vector by the checker, not by a global-capacity check in the record codec.
 
+The transaction ID binds the complete canonical candidate, including its public
+Swap statement and proof. Keeping the same ordinary opening and explicit output
+index therefore introduces no origin ambiguity and needs no new record fields.
+No escrow opening/intent, private terms, participant package, preimage, keys,
+witnesses or unrelated output is included. A finalized Claim's preimage remains
+public in its transaction; this receipt does not conceal public-chain linkage.
+
+A Swap payout preview/export requires the exact resolution committed through an
+authenticated cut F and signed successor R; a prepared proof, outbox or network ACK
+is insufficient. Export rechecks the selector and explicit consent. Preview omits
+rho/opening bytes. The new owned mode0600 file intentionally reveals the selected
+ordinary asset, amount, owner and rho under the existing complete-opening notice,
+no-follow/no-clobber and file/directory durability protections. A historical payout
+already spent onward remains a valid receipt, not an available balance or proof of
+whole-trade external delivery, provider health, sender identity or lawful provenance.
+
 ## S01 association check and claim
 
 `check_candidate(disclosure_bytes, candidate_bytes, &expected_context)`:
 
 1. Decodes the exact record through the current Opening decoder.
 2. Uses `Candidate::decode`, including its current grammar and size bounds.
-3. Requires `Kind::Transfer`; all control, supply, conditional contribution,
-   DPoS claim and unknown operation kinds are refused.
+3. Applies the shared `receipt_origin(&Candidate, output_index)` decision:
+   unchanged ordinary Transfer outputs, or canonical native Swap Claim/Refund
+   payout at index 0 only. Fund/change/protected origins, other Swap indexes,
+   control, supply, conditional contribution, DPoS claim and unknown kinds refuse.
+   The maintained body validator checks the complete canonical statement/body
+   projection; opaque proof validity remains unchecked.
 4. Compares both contexts with the explicitly supplied expected context.
 5. Compares `Candidate::identity()` with the disclosed transaction ID.
 6. Selects the actual indexed output and compares `Opening::commitment()`.
 
 Success returns only `OpeningMatchesCandidate`. Its private owned record retains
 the exact checked context, transaction ID, output index and opening. Only immutable
-access is exposed. There is no public unchecked constructor, deserialization of
-success, caller-supplied success flag or mutable binding. Clones of the untrusted
+access and a descriptive derived `ReceiptOrigin` are exposed. Origin metadata may
+be serialized as DATA but never appoints verification authority. There is no public
+unchecked constructor, deserialization of success, caller-supplied success flag or mutable binding. Clones of the untrusted
 record and changes to input buffers do not change the result.
 
 The precise claim is: **the disclosed note fields match this output in these
@@ -197,11 +239,16 @@ state hash, core ledger context and genesis hash against the independent
 expectation, and requires the replay descriptor's NAM context to match the expected
 descriptor's NAM context. The latter supplies the expectation to S01. The NAM
 bootstrap/genesis/proof/policy context and the core network/configuration/profile
-context are distinct and are both retained in the result.
+context are distinct and are both retained in the result. For Swap payout receipts,
+the statement's separate complete native binding must also equal
+`expected.ledger().descriptor().swap_native_bindings()`, covering network,
+configuration, native suite/profile and complete engine genesis. The production
+monetary replay owns proof/statement/candidate equality and committed backing;
+association alone cannot supply this external trust.
 
 Let R be the replay ledger's authenticated native height, F = R - 1, and h the
-selected Transfer's committed height. Require **R >= 2 and 1 <= h <= F**. In
-particular, a Transfer in the last replayed block h = R requires a signed successor
+selected operation's committed height. Require **R >= 2 and 1 <= h <= F**. In
+particular, an operation in the last replayed block h = R requires a signed successor
 before it can receive this stronger claim. Header R carries the previous
 application hash; production replay compared it with the computed application
 state at F before applying block R.
@@ -226,13 +273,16 @@ monetary validity, admission and application of these exact bytes.
 The result owns the checked S01 disclosure/opening and retains the commitment,
 committed height/index, absolute position, included native block hash, cut F and
 its computed state hash, anchor R and its block hash, engine-genesis hash and core
-context. Fields are private with immutable getters; there is no unchecked public
+context and the derived origin. The private standalone JSON report identifies the
+origin and historical receipt claim; it is descriptive output, never a serialized
+trusted verdict. Fields are private with immutable getters; there is no unchecked public
 constructor, deserializer, mutable getter, general receipt serialization or
 free-standing success flag.
 
 The precise stronger claim is: **under the verifier's independently selected CEC
 initialization, these disclosed note fields match this output of the monetary-checked
-ordinary Transfer at transaction location h/index and append position p. That
+ordinary Transfer or explicitly labeled native Swap Claim/Refund payout0 at
+transaction location h/index and append position p. That
 operation was accepted in the verified history through cut F, whose application
 state is covered by authenticated native successor R.**
 
@@ -283,8 +333,9 @@ Select `--test selected_output` for the S01 codec/association checks and the
 explicit S04 targets below. Do not automatically run the historical non-staking
 fixture. Tests cover the fixed wire format,
 real commitment binding, every context component, exact candidate identity,
-opening fields, actual output slots, malformed inputs, all current non-Transfer
-kinds, the unproved-candidate boundary and immutable success construction/access.
+opening fields, actual output slots, malformed inputs, unsupported operation
+kinds, canonical Claim/Refund payout0 and Fund/change refusals, the unproved-
+candidate boundary and immutable success construction/access.
 All test data are synthetic. S01's placeholder-proof fixtures establish only its
 limited claim. S02's focused integration additionally loads production genesis,
 authenticates signed native history containing a current real NAM Transfer proof
@@ -307,9 +358,13 @@ The sole-owner actor accepts direct authenticated private reads. The client neve
 opens the wallet database. Outgoing selection resolves a workflow ID to the actual
 native outbox and its retained original output; incoming selection joins the
 monetary-checked payment locator/append position to the durable imported note and
-private association. Ordinary Transfer outputs support native CEC and admitted NAM
-asset IDs with integer atomic amounts. Genesis, supply/control/conditional outputs,
-unconfirmed transfers, missing openings and contradictory associations refuse.
+private association. Native CEC and admitted NAM asset IDs use integer atomic
+amounts. The added receipt-only outgoing Swap selection resolves the retained
+Claim/Refund workflow's exact payout, never an arbitrary candidate/opening; incoming
+selection requires the exact authenticated imported payout. Both Swap paths require
+committed resolution through cut F with signed successor R. Genesis,
+supply/control/conditional outputs, Fund/change/protected Swap outputs, pending
+resolutions, missing openings and contradictory associations refuse.
 Historical receipts remain eligible after spend or reservation; this read does
 not require spend eligibility or derive a witness.
 
@@ -328,8 +383,9 @@ cec-wallet disclosure-preview --socket /private/recipient/owner.sock \
 
 Workflow IDs are 16 bytes (32 lowercase hex characters); transaction IDs and
 preview digests are 32 bytes (64 lowercase hex). Preview identifies the source,
-role, transaction/output, asset, atomic amount, commitment and cryptographic
-owner/network context. It announces all mandatory opening fields, including owner
+role, derived origin, transaction/output, asset, atomic amount, commitment and
+cryptographic owner/network context. Swap previews additionally identify their
+authenticated cut/successor and receipt-only limitation. It announces all mandatory opening fields, including owner
 and rho, without returning raw rho or record bytes. The owner field is not an
 authenticated contact name or recipient-control proof.
 
@@ -337,7 +393,7 @@ Pass the same selector and returned digest to export. The actor resolves and
 checks the retained data again; changed selectors, roles, openings or context
 refuse. The domain-separated digest binds canonical record bytes and owner
 context. Unrelated history advance alone does not expire an immutable selection.
-Change is selected only with `--include-change true` at its exact output index;
+Ordinary Transfer change is selected only with `--include-change true` at its exact output index;
 it is never included automatically with another output. There is no field
 redaction: the selected file reveals asset, amount, owner and rho.
 

@@ -818,6 +818,16 @@ impl InteractiveAuthority {
         preview: &ActionPreview,
         wire: &WireAuthorization,
     ) -> Result<()> {
+        self.approved_preview_deadline(session, preview, wire)
+            .map(|_| ())
+    }
+    /// Inspect the original approved allowance without renewing or consuming it.
+    pub(crate) fn approved_preview_deadline(
+        &self,
+        session: &Session,
+        preview: &ActionPreview,
+        wire: &WireAuthorization,
+    ) -> Result<Instant> {
         let s = self.checked_state()?;
         if !self.session_valid(&s, session)
             || !self.session_valid(&s, &preview.session)
@@ -834,7 +844,7 @@ impl InteractiveAuthority {
         {
             return Err(AuthorityError::Refused);
         }
-        Ok(())
+        Ok(p.deadline)
     }
     fn wire_valid(&self, s: &State, wire: &WireAuthorization) -> bool {
         wire.instance == self.instance
@@ -1319,6 +1329,42 @@ mod tests {
         let stamp = gate.authentication_stamp().unwrap();
         let session = gate.open_session_if(&stamp).unwrap();
         (gate, session)
+    }
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn disclosure_cli_requires_sensitive_exact_one_use_approval_and_original_deadline() {
+        let (gate, session) = opened(true);
+        let command = TypedRuntimeCommand::DisclosureExport {
+            selector: crate::pndr_disclosure::DisclosureSelector::Incoming {
+                transaction_id: [5; 32],
+                output_index: 0,
+                include_change: false,
+            },
+            preview_digest: [9; 32],
+        };
+        let preview = gate.preview_runtime(&session, &command).unwrap();
+        let original = gate.pending_sensitive_deadline(&session, &preview).unwrap();
+        let read = gate.session_wire(&session).unwrap();
+        assert!(
+            gate.approved_preview_deadline(&session, &preview, &read)
+                .is_err()
+        );
+        assert!(gate.approve_ordinary(&session, &preview).is_err());
+        assert!(gate.admit_runtime(Some(&read), &command).is_err());
+        let grant = gate
+            .approve_sensitive_authenticated(&session, &preview)
+            .unwrap();
+        assert_eq!(
+            gate.approved_preview_deadline(&session, &preview, &grant)
+                .unwrap(),
+            original
+        );
+        gate.admit_runtime(Some(&grant), &command).unwrap();
+        assert!(
+            gate.approved_preview_deadline(&session, &preview, &grant)
+                .is_err()
+        );
+        assert!(gate.admit_runtime(Some(&grant), &command).is_err());
     }
     #[test]
     fn exact_recipient_approval_is_scoped_one_use_and_revoked_before_commit() {

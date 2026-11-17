@@ -2,7 +2,9 @@
 
 [S09 offers](s09-offers.md) defines signed public discovery, private current-NAM
 negotiation and durable whole-fill selection through the existing owner/CLI.
-Its P1 evidence stops before a funded journey and does not complete whole S09.
+S09 is complete at its selected local CLI/IPC scope. The
+[S18 integration map](s18-integration.md) records the joined baseline, selected
+payout receipts and the remaining handover/liveness/recovery gate.
 
 [DPoS B10-P5](../dpos-b10-native-swap-admission.md) separately binds explicit NAM3
 admission policy to native Swap proofs and a checked native-only owner route.

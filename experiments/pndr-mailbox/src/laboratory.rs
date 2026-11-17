@@ -28,6 +28,7 @@ pub use crate::pndr_s28_grant::SWAPS_S06_ROOTS as PRIVATE_SWAPS_S06_ROOTS;
 pub use crate::pndr_s28_grant::SWAPS_S07_ROOTS as PRIVATE_SWAPS_S07_ROOTS;
 pub use crate::pndr_s28_grant::SWAPS_S08_ROOTS as PRIVATE_SWAPS_S08_ROOTS;
 pub use crate::pndr_s28_grant::SWAPS_S09_ROOTS as PRIVATE_SWAPS_S09_ROOTS;
+pub use crate::pndr_s28_grant::SWAPS_S18_ROOTS as PRIVATE_SWAPS_S18_ROOTS;
 pub const PRIVATE_SWAPS_S04: &str = crate::pndr_s28_grant::SWAPS_S04_ROOTS[0];
 pub const PRIVATE_SWAPS_S04_PREFLIGHT: &str = crate::pndr_s28_grant::SWAPS_S04_ROOTS[1];
 pub const PRIVATE_SWAPS_S04_R2: &str = crate::pndr_s28_grant::SWAPS_S04_ROOTS[2];
@@ -310,6 +311,19 @@ pub fn is_swaps_s09_root(path: &Path) -> bool {
         .into_iter()
         .any(|root| path.as_os_str() == Path::new(root).as_os_str())
 }
+pub fn is_swaps_s18_root(path: &Path) -> bool {
+    PRIVATE_SWAPS_S18_ROOTS
+        .into_iter()
+        .any(|root| path.as_os_str() == Path::new(root).as_os_str())
+}
+/// Fixed owner namespaces; the fourth belongs only to the exact S18 fixture.
+pub fn current_owner_names(root: &Path) -> &'static [&'static str] {
+    if is_swaps_s18_root(root) {
+        &["p", "q", "r", "validator3"]
+    } else {
+        &["p", "q", "r"]
+    }
+}
 fn is_swaps_s09_path(path: &Path, root: &Path) -> bool {
     !path.starts_with(root.join("restored"))
         && path.to_str().is_some_and(|text| {
@@ -339,6 +353,7 @@ pub fn is_swaps_local_root(path: &Path) -> bool {
         || is_swaps_s06_root(path)
         || is_swaps_s08_root(path)
         || is_swaps_s07_root(path)
+        || is_swaps_s18_root(path)
 }
 pub fn is_bob_same_pair_recovery_root(path: &Path) -> bool {
     is_nam_s12_root(path) || is_dpos_s06_root(path) || is_swaps_local_root(path)
@@ -561,6 +576,7 @@ pub fn current_local_root(path: &Path) -> Option<PathBuf> {
     .chain(PRIVATE_SWAPS_S06_ROOTS.into_iter().map(PathBuf::from))
     .chain(PRIVATE_SWAPS_S08_ROOTS.into_iter().map(PathBuf::from))
     .chain(PRIVATE_SWAPS_S09_ROOTS.into_iter().map(PathBuf::from))
+    .chain(PRIVATE_SWAPS_S18_ROOTS.into_iter().map(PathBuf::from))
     .chain(PRIVATE_SWAPS_S07_ROOTS.into_iter().map(PathBuf::from))
     .find(|root| {
         path.starts_with(root)
@@ -628,6 +644,7 @@ pub fn is_s28_capacity_path(path: &Path) -> bool {
         .chain(PRIVATE_SWAPS_S06_ROOTS.into_iter().map(PathBuf::from))
         .chain(PRIVATE_SWAPS_S08_ROOTS.into_iter().map(PathBuf::from))
         .chain(PRIVATE_SWAPS_S09_ROOTS.into_iter().map(PathBuf::from))
+        .chain(PRIVATE_SWAPS_S18_ROOTS.into_iter().map(PathBuf::from))
         .chain(PRIVATE_SWAPS_S07_ROOTS.into_iter().map(PathBuf::from))
         .any(|root| {
             path.starts_with(&root)
@@ -2322,6 +2339,53 @@ mod current_local_policy_tests {
             assert!(!is_s28_capacity_path(&path));
         }
         assert!(!is_swaps_s09_root(Path::new(PRIVATE_SWAPS_S04)));
+    }
+    #[test]
+    fn swaps_s18_routes_four_exact_namespaces_without_new_capacity() {
+        for selected_root in PRIVATE_SWAPS_S18_ROOTS {
+            check_swaps_s18_routes_four_exact_namespaces_without_new_capacity(selected_root);
+        }
+    }
+
+    fn check_swaps_s18_routes_four_exact_namespaces_without_new_capacity(selected_root: &str) {
+        let root = Path::new(selected_root);
+        assert!(is_swaps_s18_root(root));
+        for alias in [
+            format!("{selected_root}/"),
+            format!("{selected_root}/."),
+            format!("{selected_root}-other"),
+        ] {
+            assert!(!is_swaps_s18_root(Path::new(&alias)));
+        }
+        assert!(uses_dpos_local_capacity(root));
+        assert_eq!(current_owner_names(root), ["p", "q", "r", "validator3"]);
+        assert_eq!(delivery_object_allowance(root), 8);
+        for owner in current_owner_names(root) {
+            for suffix in ["send", "sa", "sb", "ra", "rb"] {
+                let path = root.join(owner).join(suffix);
+                assert_eq!(current_local_root(&path).as_deref(), Some(root));
+                assert!(is_s28_capacity_path(&path));
+            }
+        }
+        assert_eq!(
+            current_local_root(&root.join("restored/bob/original")).as_deref(),
+            Some(root)
+        );
+        for suffix in [
+            "validator3/../p/send",
+            "validator3/./send",
+            "restored/alice/original",
+        ] {
+            assert!(current_local_root(&root.join(suffix)).is_none());
+            assert!(!is_s28_capacity_path(&root.join(suffix)));
+        }
+        let wrong = root.parent().unwrap().join("r1/validator3/send");
+        assert!(current_local_root(&wrong).is_none());
+        assert!(!is_s28_capacity_path(&wrong));
+        assert_eq!(
+            current_owner_names(Path::new(PRIVATE_SWAPS_S09_ROOTS[0])),
+            ["p", "q", "r"]
+        );
     }
     #[test]
     fn swaps_s07_routes_only_the_selected_fresh_root() {

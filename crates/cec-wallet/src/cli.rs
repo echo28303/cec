@@ -286,6 +286,13 @@ fn disclosure_preview_value(preview: crate::pndr_disclosure::DisclosurePreview) 
         value[field] = json!(hex::encode(bytes));
     }
     value["status"] = json!("SELECTED_DISCLOSURE_PREVIEW");
+    if preview.origin != cec_disclosure::ReceiptOrigin::Transfer {
+        value["claim"] = json!("selected_finalized_native_payout_receipt_only");
+        value["current_spendability"] = json!("NOT_ESTABLISHED");
+        value["notice"] = json!(
+            "Export reveals this payout's complete ordinary opening. It establishes no current balance, owner control, external settlement or whole-trade recovery; stronger viewing modes do not support this Swap origin."
+        );
+    }
     Ok(value)
 }
 
@@ -465,7 +472,11 @@ pub fn run(args: &[String]) -> Result<Outcome> {
         }
         #[cfg(feature = "pndr-send-candidate")]
         "disclosure-export" => {
-            let socket = Path::new(take(&mut options, "--socket")?);
+            let socket = options.remove("--socket");
+            let coordinator = options.remove("--coordinator-fd");
+            if !matches!((socket, coordinator), (Some(_), None) | (None, Some("0"))) {
+                return Err(CliError::Command);
+            }
             let selector = disclosure_selector(&mut options)?;
             let digest = take(&mut options, "--preview-digest")?;
             if digest.len() != 64 || digest != digest.to_ascii_lowercase() {
@@ -480,12 +491,16 @@ pub fn run(args: &[String]) -> Result<Outcome> {
                 return Err(CliError::Command);
             }
             done(&options)?;
-            crate::runtime_client::disclosure_export(
-                socket,
-                selector,
-                digest,
-                Path::new(destination),
-            )?;
+            if let Some(socket) = socket {
+                crate::runtime_client::disclosure_export(
+                    Path::new(socket),
+                    selector,
+                    digest,
+                    Path::new(destination),
+                )?;
+            } else {
+                crate::disclosure_cli::consume_stdin(selector, digest, Path::new(destination))?;
+            }
             Ok(success(
                 json!({"status":"SELECTED_DISCLOSURE_EXPORTED","path":destination}),
             ))
@@ -570,7 +585,7 @@ pub fn main_entry() -> ExitCode {
         );
         #[cfg(feature = "pndr-send-candidate")]
         println!(
-            "cec-wallet disclosure-preview --socket ABS --source outgoing|incoming --id LOWERCASE_HEX --output-index N [--include-change true|false]\ncec-wallet disclosure-export --socket ABS --source outgoing|incoming --id LOWERCASE_HEX --output-index N [--include-change true|false] --preview-digest HEX --out NEW_PRIVATE_BINARY\nOutgoing IDs are 16-byte workflow IDs; incoming IDs are 32-byte transaction IDs. Change requires explicit true. Export reveals asset, amount, owner and rho; preview contains no rho. Destination parent must be owner-owned 0700; existing files/symlinks refuse."
+            "cec-wallet disclosure-preview --socket ABS --source outgoing|incoming --id LOWERCASE_HEX --output-index N [--include-change true|false]\ncec-wallet disclosure-export (--socket ABS | --coordinator-fd 0) --source outgoing|incoming --id LOWERCASE_HEX --output-index N [--include-change true|false] --preview-digest HEX --out NEW_PRIVATE_BINARY\nThe coordinator FD mode consumes one native-approved canonical record on an inherited private socket; it carries no session or grant. Outgoing IDs are 16-byte workflow IDs; incoming IDs are 32-byte transaction IDs. Change requires explicit true. Export reveals asset, amount, owner and rho; preview contains no rho. Destination parent must be owner-owned 0700; existing files/symlinks refuse."
         );
         #[cfg(feature = "pndr-send-candidate")]
         println!(
@@ -597,6 +612,25 @@ pub fn main_entry() -> ExitCode {
 mod disclosure_cli_tests {
     use super::*;
     use crate::pndr_disclosure::DisclosureSelector;
+    #[test]
+    fn disclosure_cli_rejects_missing_or_crossed_inherited_transport() {
+        for args in [
+            vec!["disclosure-export"],
+            vec!["disclosure-export", "--coordinator-fd", "1"],
+            vec![
+                "disclosure-export",
+                "--coordinator-fd",
+                "0",
+                "--socket",
+                "/tmp/unused",
+            ],
+        ] {
+            assert!(matches!(
+                run(&args.into_iter().map(str::to_owned).collect::<Vec<_>>()),
+                Err(CliError::Command)
+            ));
+        }
+    }
     #[test]
     fn disclosure_cli_requires_exact_source_ids_and_explicit_change() {
         fn options<'a>(source: &'a str, id: &'a str) -> BTreeMap<&'static str, &'a str> {

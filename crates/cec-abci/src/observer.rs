@@ -900,6 +900,7 @@ pub(crate) fn supported_native_staking(staking: &cec_ledger::staking::State) -> 
         || cec_ledger::staking::pr01_h_profile(profile)
         || profile == cec_ledger::native_context::swap_core_profile()
         || profile == cec_core::pndr_s28_capacity::SwapsS05Local::identity()
+        || profile == cec_core::pndr_s28_capacity::SwapsS18Local::identity()
         || profile == cec_core::pndr_s28_capacity::SwapsS09Local::identity()
         || profile == cec_core::pndr_s28_capacity::SwapsS08Local::identity()
         || profile == cec_core::pndr_s28_capacity::SwapsS07Local::identity()
@@ -996,14 +997,70 @@ fn initial_s09_handshake_blocks(
     engine_genesis: &Path,
     height: u64,
 ) -> Result<Option<std::path::PathBuf>, ReplayError> {
-    if !selected || height != 1 {
-        return Ok(None);
+    initial_handshake_blocks(
+        selected,
+        engine_genesis,
+        height,
+        cec_core::pndr_swaps_s09_binding::RUN_ROOT,
+        "s09-initial-handshake-blocks",
+    )
+}
+fn s18_initial_native_path(
+    route: cec_core::pndr_swaps_s18_binding::Route,
+    engine_genesis: &Path,
+) -> Result<std::path::PathBuf, ReplayError> {
+    if cec_core::pndr_swaps_s18_binding::for_root(Path::new(route.root)) != Some(route) {
+        return Err(ReplayError::Evidence);
     }
-    let native = Path::new(cec_core::pndr_swaps_s09_binding::RUN_ROOT).join("native");
+    let native = Path::new(route.root).join("native");
     if engine_genesis.as_os_str() != native.join("engine-genesis.json").as_os_str() {
         return Err(ReplayError::Evidence);
     }
-    let blocks = native.join("s09-initial-handshake-blocks");
+    Ok(native)
+}
+fn s18_initial_route_for_engine(
+    engine_genesis: &Path,
+) -> Result<cec_core::pndr_swaps_s18_binding::Route, ReplayError> {
+    let root = engine_genesis
+        .parent()
+        .and_then(Path::parent)
+        .ok_or(ReplayError::Evidence)?;
+    let route = cec_core::pndr_swaps_s18_binding::for_root(root).ok_or(ReplayError::Evidence)?;
+    s18_initial_native_path(route, engine_genesis)?;
+    Ok(route)
+}
+fn initial_s18_handshake_blocks(
+    route: Option<cec_core::pndr_swaps_s18_binding::Route>,
+    engine_genesis: &Path,
+    height: u64,
+) -> Result<Option<std::path::PathBuf>, ReplayError> {
+    let Some(route) = route else {
+        return Ok(None);
+    };
+    s18_initial_native_path(route, engine_genesis)?;
+    initial_handshake_blocks(
+        true,
+        engine_genesis,
+        height,
+        route.root,
+        "s18-initial-handshake-blocks",
+    )
+}
+fn initial_handshake_blocks(
+    selected: bool,
+    engine_genesis: &Path,
+    height: u64,
+    run_root: &str,
+    directory: &str,
+) -> Result<Option<std::path::PathBuf>, ReplayError> {
+    if !selected || height != 1 {
+        return Ok(None);
+    }
+    let native = Path::new(run_root).join("native");
+    if engine_genesis.as_os_str() != native.join("engine-genesis.json").as_os_str() {
+        return Err(ReplayError::Evidence);
+    }
+    let blocks = native.join(directory);
     match std::fs::symlink_metadata(&blocks) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Ok(metadata)
@@ -1101,7 +1158,11 @@ pub(crate) fn inspect_finalized_native(
     entries: &[Vec<u8>],
     staking: &cec_ledger::staking::State,
 ) -> Result<NativeBlockInput, ReplayError> {
-    if !supported_native_staking(staking) {
+    if !supported_native_staking(staking)
+        || helper.swaps_s18()
+            != (staking.config().local_profile
+                == cec_core::pndr_s28_capacity::SwapsS18Local::identity())
+    {
         return Err(ReplayError::Evidence);
     }
     let time = context.time.ok_or(ReplayError::Evidence)?;
@@ -1185,8 +1246,31 @@ pub(crate) fn inspect_finalized_native(
         engine_genesis,
         context.height,
     )?;
+    let s18_route = if genesis.ledger().descriptor().swaps_s18_local() && context.height == 1 {
+        // Public observer genesis has no network permit. Its independently
+        // pinned engine file must still select one exact known route. A live
+        // permit, when installed, must fully validate and name the SAME route.
+        let route = s18_initial_route_for_engine(engine_genesis)?;
+        #[cfg(feature = "pndr-local-network-candidate")]
+        if let Some(permit) = genesis.ledger().descriptor().local_pndr_authorization() {
+            if cec_core::pndr_swaps_s18_binding::route_for_binding(
+                &permit.manifest()["pndr_binding"],
+            )
+            .map_err(|_| ReplayError::Evidence)?
+                != route
+            {
+                return Err(ReplayError::Evidence);
+            }
+        }
+        Some(route)
+    } else {
+        None
+    };
+    let initial_s18_blocks =
+        initial_s18_handshake_blocks(s18_route, engine_genesis, context.height)?;
     let use_initial_s09_helper = initial_s09_blocks.is_some();
-    let blocks = match initial_s09_blocks {
+    let use_initial_s18_helper = initial_s18_blocks.is_some();
+    let blocks = match initial_s09_blocks.or(initial_s18_blocks) {
         Some(blocks) => Some(blocks),
         None => finalized_tail_blocks(
             genesis.operational_extension(),
@@ -1201,6 +1285,15 @@ pub(crate) fn inspect_finalized_native(
             crate::native::NativeExecutable::pin_swaps_s09_initial_handshake_controlled(
                 &Path::new(cec_core::pndr_swaps_s09_binding::RUN_ROOT)
                     .join("native/s09-initial-handshake-helper"),
+                cancel.clone(),
+                deadline,
+            )?,
+        )
+    } else if use_initial_s18_helper {
+        Some(
+            crate::native::NativeExecutable::pin_swaps_s18_initial_handshake_controlled(
+                &s18_initial_native_path(s18_route.ok_or(ReplayError::Evidence)?, engine_genesis)?
+                    .join("s18-initial-handshake-helper"),
                 cancel.clone(),
                 deadline,
             )?,
@@ -2421,5 +2514,31 @@ mod dpos_native_input_tests {
                 )
                 .is_err()
         );
+    }
+}
+
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+#[test]
+fn s18_initial_handshake_routes_keep_public_transport_in_one_authenticated_root() {
+    use cec_core::pndr_swaps_s18_binding::ROUTES;
+    for route in ROUTES {
+        let engine = Path::new(route.root).join("native/engine-genesis.json");
+        assert_eq!(
+            s18_initial_native_path(route, &engine).unwrap(),
+            Path::new(route.root).join("native")
+        );
+        assert_eq!(s18_initial_route_for_engine(&engine).unwrap(), route);
+        for other in ROUTES.into_iter().filter(|other| *other != route) {
+            assert!(s18_initial_native_path(other, &engine).is_err());
+        }
+        for engine in [
+            std::path::PathBuf::from(format!("{}/native/./engine-genesis.json", route.root)),
+            std::path::PathBuf::from(format!("{}/native/engine-genesis.json/", route.root)),
+            Path::new(route.root).join("native/../native/engine-genesis.json"),
+            Path::new(route.root).join("engine-genesis.json"),
+        ] {
+            assert!(s18_initial_native_path(route, &engine).is_err());
+            assert!(s18_initial_route_for_engine(&engine).is_err());
+        }
     }
 }

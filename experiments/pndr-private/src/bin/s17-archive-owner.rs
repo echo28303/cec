@@ -171,6 +171,7 @@ fn s28_scope(paths: &[&Path]) -> Result<()> {
         .chain(pndr_private::s28_grant::SWAPS_S06_ROOTS)
         .chain(pndr_private::s28_grant::SWAPS_S08_ROOTS)
         .chain(pndr_private::s28_grant::SWAPS_S09_ROOTS)
+        .chain(pndr_private::s28_grant::SWAPS_S18_ROOTS)
         .chain(pndr_private::s28_grant::SWAPS_S07_ROOTS)
         .find(|root| paths.first().is_some_and(|path| path.starts_with(root)))
         .ok_or(Error::Permission)?;
@@ -268,6 +269,7 @@ fn inside(path: &Path) -> Result<()> {
         .chain(pndr_private::s28_grant::SWAPS_S06_ROOTS)
         .chain(pndr_private::s28_grant::SWAPS_S08_ROOTS)
         .chain(pndr_private::s28_grant::SWAPS_S09_ROOTS)
+        .chain(pndr_private::s28_grant::SWAPS_S18_ROOTS)
         .chain(pndr_private::s28_grant::SWAPS_S07_ROOTS)
     {
         let root = Path::new(root);
@@ -283,6 +285,7 @@ fn inside(path: &Path) -> Result<()> {
                 .chain(pndr_private::s28_grant::SWAPS_S06_ROOTS)
                 .chain(pndr_private::s28_grant::SWAPS_S08_ROOTS)
                 .chain(pndr_private::s28_grant::SWAPS_S09_ROOTS)
+                .chain(pndr_private::s28_grant::SWAPS_S18_ROOTS)
                 .chain(pndr_private::s28_grant::SWAPS_S07_ROOTS)
                 .any(|root| path.starts_with(root))
             && text.len() <= 1000
@@ -312,6 +315,7 @@ fn parent(path: &Path) -> Result<()> {
                 .chain(pndr_private::s28_grant::SWAPS_S06_ROOTS)
                 .chain(pndr_private::s28_grant::SWAPS_S08_ROOTS)
                 .chain(pndr_private::s28_grant::SWAPS_S09_ROOTS)
+                .chain(pndr_private::s28_grant::SWAPS_S18_ROOTS)
                 .chain(pndr_private::s28_grant::SWAPS_S07_ROOTS)
                 .any(|root| part.starts_with(root))
         {
@@ -542,6 +546,7 @@ fn run(raw: &[u8]) -> Result<u8> {
                     .chain(pndr_private::s28_grant::SWAPS_S06_ROOTS.iter())
                     .chain(pndr_private::s28_grant::SWAPS_S08_ROOTS.iter())
                     .chain(pndr_private::s28_grant::SWAPS_S09_ROOTS.iter())
+                    .chain(pndr_private::s28_grant::SWAPS_S18_ROOTS.iter())
                     .chain(pndr_private::s28_grant::SWAPS_S07_ROOTS.iter())
                     .chain(pndr_private::s28_grant::WALLET_W03_S03_ROOTS.iter())
                     .chain(pndr_private::s28_grant::WALLET_W03_S05_ROOTS.iter())
@@ -1528,6 +1533,37 @@ mod tests {
         frozen_archive_namespaces(&root, &worker, &expected);
     }
 
+    /// Genuine original-kit enrollment and seal/open in a disposable mount
+    /// overlay. The only restored path is the selected Bob destination; this
+    /// neither opens the live fixture nor starts any provider/native service.
+    #[test]
+    #[ignore = "requires CEC_SWAPS_S18_ARCHIVE_WORKER, CEC_SWAPS_S18_ARCHIVE_WORKER_SHA256 and bubblewrap"]
+    fn swaps_s18_frozen_binary_keeps_original_factors_and_exact_bob_restore() {
+        let worker =
+            PathBuf::from(std::env::var_os("CEC_SWAPS_S18_ARCHIVE_WORKER").expect("FROZEN_WORKER"));
+        let expected =
+            std::env::var("CEC_SWAPS_S18_ARCHIVE_WORKER_SHA256").expect("FROZEN_WORKER_HASH");
+        frozen_archive_namespaces(
+            Path::new(pndr_private::s28_grant::SWAPS_S18_ROOTS[0]),
+            &worker,
+            &expected,
+        );
+    }
+
+    #[test]
+    #[ignore = "requires CEC_SWAPS_S18_ARCHIVE_WORKER, CEC_SWAPS_S18_ARCHIVE_WORKER_SHA256 and bubblewrap"]
+    fn swaps_s18_r3_frozen_binary_keeps_original_factors_and_exact_bob_restore() {
+        let worker =
+            PathBuf::from(std::env::var_os("CEC_SWAPS_S18_ARCHIVE_WORKER").expect("FROZEN_WORKER"));
+        let expected =
+            std::env::var("CEC_SWAPS_S18_ARCHIVE_WORKER_SHA256").expect("FROZEN_WORKER_HASH");
+        frozen_archive_namespaces(
+            Path::new(pndr_private::s28_grant::SWAPS_S18_ROOTS[1]),
+            &worker,
+            &expected,
+        );
+    }
+
     fn frozen_archive_namespaces(root: &Path, worker: &Path, expected: &str) {
         use sha2::{Digest, Sha256};
         use std::{os::unix::fs::DirBuilderExt, process::Command, time::SystemTime};
@@ -1553,6 +1589,37 @@ mod tests {
             )
         };
         check_worker();
+        let swaps_s18 = pndr_private::s28_grant::SWAPS_S18_ROOTS
+            .into_iter()
+            .any(|selected| root == Path::new(selected));
+        // This fresh component shares one immutable executable. Its complete
+        // identity was checked above; metadata closes each child incarnation
+        // without hashing that same object twice per invocation.
+        let worker_metadata = |m: &fs::Metadata| {
+            (
+                m.dev(),
+                m.ino(),
+                m.mode(),
+                m.uid(),
+                m.len(),
+                m.mtime(),
+                m.mtime_nsec(),
+                m.ctime(),
+                m.ctime_nsec(),
+                m.nlink(),
+            )
+        };
+        let checked_worker_metadata = worker_metadata(&metadata);
+        let check_selected_worker = || {
+            if swaps_s18 {
+                assert_eq!(
+                    worker_metadata(&fs::symlink_metadata(worker).unwrap()),
+                    checked_worker_metadata
+                );
+            } else {
+                check_worker();
+            }
+        };
         let owned = std::env::temp_dir().join(format!(
             "cec-frozen-archive-{}-{}",
             std::process::id(),
@@ -1582,7 +1649,15 @@ mod tests {
         let swaps_s04 = pndr_private::s28_grant::SWAPS_S04_ROOTS
             .into_iter()
             .any(|selected| root == Path::new(selected));
-        let namespaces: &[(&str, &str)] = if pndr_private::s28_grant::WALLET_W03_S07_ROOTS
+        let namespaces: &[(&str, &str)] = if swaps_s18 {
+            &[
+                ("original-p", "service-inputs/w/p"),
+                ("original-q", "service-inputs/w/q"),
+                ("original-r", "service-inputs/w/r"),
+                ("original-validator3", "service-inputs/w/validator3"),
+                ("imported", "restored/bob/original-inputs"),
+            ]
+        } else if pndr_private::s28_grant::WALLET_W03_S07_ROOTS
             .iter()
             .any(|r| root == Path::new(r))
         {
@@ -1631,7 +1706,10 @@ mod tests {
         };
         let invoke = |name: &str, raw: &[u8]| {
             write_private(&shadow.join(name), raw);
-            check_worker();
+            check_selected_worker();
+            // Hide the retained family before making either selected run path.
+            // In particular, an absent R3 is created only in this child tmpfs;
+            // neither its host path nor any retained sibling is opened here.
             let output = Command::new("bwrap")
                 .args([
                     "--ro-bind",
@@ -1657,22 +1735,40 @@ mod tests {
                 .arg(root.join(name))
                 .output()
                 .expect("ISOLATED_FROZEN_WORKER");
-            check_worker();
+            check_selected_worker();
             output
         };
         let context = [1u8; 160];
+        let mut saved_s18_bob_backend: Option<Zeroizing<Vec<u8>>> = None;
         for &(name, relative) in namespaces {
             let source = root.join(relative).join("original");
             let backend = root.join(relative).join("software-backend");
             let host_source = shadow.join(relative).join("original");
             write_private(&host_source, &context);
-            let enrolled = invoke(
-                &format!("{name}-enroll.request"),
-                &encode(TAG, 1, &[&source, &backend]),
-            );
-            assert!(enrolled.status.success(), "ACTUAL_NAMESPACE_ENROLL_REFUSED");
-            assert_eq!(enrolled.stdout, b"S17_ARCHIVE_OWNER_COMPLETE=1\n");
             let host_backend = shadow.join(relative).join("software-backend");
+            if swaps_s18 && name == "imported" {
+                // The destination receives the saved exact original factor;
+                // there is no new enrollment or original-source fallback.
+                write_private(
+                    &host_backend,
+                    saved_s18_bob_backend
+                        .as_ref()
+                        .expect("S18_ORIGINAL_BOB_FACTOR"),
+                );
+                fs::rename(
+                    shadow.join("service-inputs/w/q"),
+                    owned.join("source-bob-denied"),
+                )
+                .unwrap();
+                assert!(!shadow.join("service-inputs/w/q").exists());
+            } else {
+                let enrolled = invoke(
+                    &format!("{name}-enroll.request"),
+                    &encode(TAG, 1, &[&source, &backend]),
+                );
+                assert!(enrolled.status.success(), "ACTUAL_NAMESPACE_ENROLL_REFUSED");
+                assert_eq!(enrolled.stdout, b"S17_ARCHIVE_OWNER_COMPLETE=1\n");
+            }
             // The host inspects synthetic bytes; no lost-device authority exists.
             let expected_enrollment = enrollment(&context).unwrap();
             SoftwareBackend::read_owner_private(
@@ -1682,6 +1778,16 @@ mod tests {
             )
             .expect("GENUINE_BACKEND");
             let before = fs::read(&host_backend).unwrap();
+            if swaps_s18 && name == "original-q" {
+                saved_s18_bob_backend = Some(Zeroizing::new(before.clone()));
+            }
+            if swaps_s18 && name == "imported" {
+                assert_eq!(
+                    before.as_slice(),
+                    saved_s18_bob_backend.as_ref().unwrap().as_slice(),
+                    "S18_EXACT_SAVED_FACTOR"
+                );
+            }
             let public = root.join(relative).join("recovery-public");
             let opened = invoke(
                 &format!("{name}-open.request"),
@@ -1752,9 +1858,10 @@ mod tests {
                     );
                 }
             }
-            if pndr_private::s28_grant::WALLET_W03_S07_ROOTS
-                .iter()
-                .any(|r| root == Path::new(r))
+            if swaps_s18
+                || pndr_private::s28_grant::WALLET_W03_S07_ROOTS
+                    .iter()
+                    .any(|r| root == Path::new(r))
             {
                 let plain = root.join(relative).join("plain");
                 let cipher = root.join(relative).join("cipher");
@@ -1778,6 +1885,19 @@ mod tests {
                     b"disposable exact namespace seal/open"
                 );
             }
+            if swaps_s18 {
+                for denied in ["restored/alice", "restored/validator3"] {
+                    let original = root.join(denied).join("original");
+                    let output = root.join(relative).join("denied-output");
+                    let refused = invoke(
+                        &format!("{name}-{}.request", denied.replace('/', "-")),
+                        &encode(TAG, 6, &[&original, &backend, &output]),
+                    );
+                    assert_eq!(refused.status.code(), Some(10));
+                    assert_eq!(refused.stdout, b"S17_ARCHIVE_OWNER_REFUSED_CLASS=1\n");
+                    assert!(!shadow.join(relative).join("denied-output").exists());
+                }
+            }
             let wrong_source = root.join(relative).join("wrong-original");
             let mut wrong = context;
             wrong[0] ^= 1;
@@ -1800,7 +1920,9 @@ mod tests {
             );
             assert_eq!(codec.status.code(), Some(10));
             assert_eq!(codec.stdout, b"S17_ARCHIVE_OWNER_REFUSED_CLASS=4\n");
-            let foreign_runs = if swaps_s04 {
+            let foreign_runs = if swaps_s18 {
+                vec![("r1", ""), ("r1", "-other")]
+            } else if swaps_s04 {
                 vec![("r17", ""), ("r10", "-other")]
             } else if root == Path::new(DPOS_P11_ROOT) {
                 vec![("run-02", ""), ("run-03", ""), ("run-01", "-other")]
@@ -1946,6 +2068,102 @@ mod tests {
         assert!(
             read(&backend, 234).unwrap().as_slice() == before.as_slice(),
             "BACKEND_BYTES_CHANGED"
+        );
+    }
+
+    #[test]
+    fn swaps_s18_archive_scope_keeps_four_originals_and_selected_bob_restore() {
+        for selected in pndr_private::s28_grant::SWAPS_S18_ROOTS {
+            check_swaps_s18_archive_scope(Path::new(selected));
+        }
+    }
+
+    fn check_swaps_s18_archive_scope(root: &Path) {
+        let restored = root.join("restored/bob/original-inputs/original");
+        for role in ["p", "q", "r", "validator3"] {
+            let original = root.join(format!("service-inputs/w/{role}/original"));
+            let enrollment = root.join(format!("{role}/enrollment"));
+            assert!(s28_scope(&[&original, &enrollment]).is_ok());
+            assert!(
+                s28_scope(&[
+                    &root.join(format!("w/{role}/account/original")),
+                    &enrollment
+                ])
+                .is_ok()
+            );
+            assert!(s28_scope(&[&restored, &enrollment]).is_ok());
+            for bad in [
+                root.join("restored/alice/original"),
+                root.join("restored/validator3/original"),
+                root.join("restored/bob-neighbor/original"),
+                root.join("w/validator3/../p/original"),
+                root.parent().unwrap().join("r1/q/enrollment"),
+                PathBuf::from(format!("{}-other/q/enrollment", root.display())),
+                PathBuf::from(format!("{}/./q/enrollment", root.display())),
+                PathBuf::from(format!("{}//q/enrollment", root.display())),
+                PathBuf::from(format!("{}/q/enrollment/", root.display())),
+                Path::new(pndr_private::s28_grant::SWAPS_S09_ROOTS[0]).join("q/enrollment"),
+            ] {
+                assert!(s28_scope(&[&original, &bad]).is_err());
+                assert!(s28_scope(&[&restored, &bad]).is_err());
+            }
+            for other in pndr_private::s28_grant::SWAPS_S18_ROOTS
+                .into_iter()
+                .map(Path::new)
+                .filter(|other| *other != root)
+            {
+                assert!(s28_scope(&[&original, &other.join("q/enrollment")]).is_err());
+                assert!(s28_scope(&[&restored, &other.join("q/enrollment")]).is_err());
+                assert!(
+                    s28_scope(&[
+                        &other.join("restored/bob/original-inputs/original"),
+                        &enrollment
+                    ])
+                    .is_err()
+                );
+            }
+            let backend = root.join(format!("service-inputs/w/{role}/recovery-backend"));
+            let request = |tag: &[u8], action: u8| {
+                let mut raw = tag.to_vec();
+                raw.push(action);
+                for path in [&original, &backend] {
+                    let value = path.as_os_str().as_encoded_bytes();
+                    raw.extend((value.len() as u32).to_be_bytes());
+                    raw.extend(value);
+                }
+                raw
+            };
+            // The correct capacity reaches its missing-authority byte check,
+            // while the S28-family alias refuses before reading any factors.
+            assert!(matches!(
+                run(&request(DPOS_I5_TAG, 4)),
+                Err(Error::Encoding)
+            ));
+            assert!(matches!(
+                run(&request(S28_LOCAL_TAG, 4)),
+                Err(Error::Context)
+            ));
+            assert!(matches!(
+                run(&request(DPOS_I5_TAG, 1)),
+                Err(Error::Permission)
+            ));
+        }
+        let mut current = b"PNDRPUBI\x04".to_vec();
+        current.extend(pndr_private::s28_capacity::DposI5Local::identity());
+        assert!(
+            selected_local_intent_profile(
+                &current,
+                pndr_private::s28_capacity::DposI5Local::identity()
+            )
+            .is_ok()
+        );
+        current[9] ^= 1;
+        assert!(
+            selected_local_intent_profile(
+                &current,
+                pndr_private::s28_capacity::DposI5Local::identity()
+            )
+            .is_err()
         );
     }
 

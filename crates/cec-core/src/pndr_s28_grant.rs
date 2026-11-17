@@ -303,7 +303,11 @@ pub const SWAPS_S05_ROOTS: [&str; 1] =
 /// One fresh S06 ETH pair; no old retry or supplement is admitted.
 pub const SWAPS_S06_ROOTS: [&str; 1] =
     ["/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S06/r3"];
-/// One fresh S07 Bitcoin pair; no retry or preflight ladder.
+/// Two named S18 routes; adding a route conveys no run or financial authority.
+pub const SWAPS_S18_ROOTS: [&str; 2] = [
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S18-P2/r2",
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S18-P2/r3",
+];
 pub const SWAPS_S09_ROOTS: [&str; 1] =
     ["/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S09-P2/r1"];
 pub const SWAPS_S07_ROOTS: [&str; 1] =
@@ -1538,6 +1542,7 @@ pub fn verify_local_endpoint_files(
             .chain(SWAPS_S06_ROOTS.iter())
             .chain(SWAPS_S08_ROOTS.iter())
             .chain(SWAPS_S09_ROOTS.iter())
+            .chain(SWAPS_S18_ROOTS.iter())
             .chain(SWAPS_S07_ROOTS.iter())
             .any(|run| parent == std::path::Path::new(run))
     });
@@ -1674,6 +1679,12 @@ fn s28_endpoint_root(endpoint: &std::path::Path) -> Result<std::path::PathBuf> {
     }
     // These exact names select DATA routing only. The caller still verifies
     // original enrollment, recovery material and both signed configurations.
+    for run in SWAPS_S18_ROOTS {
+        let root = std::path::Path::new(run).join("validator3");
+        if endpoint.as_os_str() == root.join("c.sock").as_os_str() {
+            return Ok(root);
+        }
+    }
     for run in NAM_S10_ROOTS
         .into_iter()
         .chain(NAM_S12_ROOTS)
@@ -1685,6 +1696,7 @@ fn s28_endpoint_root(endpoint: &std::path::Path) -> Result<std::path::PathBuf> {
         .chain(SWAPS_S06_ROOTS)
         .chain(SWAPS_S08_ROOTS)
         .chain(SWAPS_S09_ROOTS)
+        .chain(SWAPS_S18_ROOTS)
         .chain(SWAPS_S07_ROOTS)
         .chain(WALLET_W03_S03_ROOTS)
         .chain(WALLET_W03_S05_ROOTS)
@@ -2077,6 +2089,7 @@ mod tests {
             .chain(SWAPS_S06_ROOTS)
             .chain(SWAPS_S08_ROOTS)
             .chain(SWAPS_S09_ROOTS)
+            .chain(SWAPS_S18_ROOTS)
             .chain(SWAPS_S07_ROOTS)
             .chain(WALLET_W03_S03_ROOTS)
             .chain(WALLET_W03_S05_ROOTS)
@@ -2128,6 +2141,40 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn swaps_s18_transport_keeps_four_original_endpoints_and_exact_spelling() {
+        for selected in SWAPS_S18_ROOTS {
+            let run = std::path::Path::new(selected);
+            for role in ["p", "q", "r", "validator3"] {
+                let root = run.join(role);
+                assert_eq!(s28_endpoint_root(&root.join("c.sock")).unwrap(), root);
+            }
+            for tail in [
+                "validator3/./c.sock",
+                "validator3/../validator3/c.sock",
+                "validator3/c.sock/extra",
+                "validator2/c.sock",
+                "w/validator3/account/c.sock",
+                "restored/validator3/c.sock",
+                "recovery/validator3/c.sock",
+            ] {
+                assert!(s28_endpoint_root(&run.join(tail)).is_err(), "{tail}");
+            }
+            for unselected in ["r1", "r4"] {
+                assert!(
+                    s28_endpoint_root(&run.with_file_name(unselected).join("validator3/c.sock"))
+                        .is_err()
+                );
+            }
+        }
+        for predecessor in SWAPS_S09_ROOTS {
+            assert!(
+                s28_endpoint_root(&std::path::Path::new(predecessor).join("validator3/c.sock"))
+                    .is_err()
+            );
+        }
+    }
+
     #[test]
     fn nam_s12_transport_endpoint_scope_is_exact_original_pair_and_i5_only() {
         for selected in NAM_S12_ROOTS {

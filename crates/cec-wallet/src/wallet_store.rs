@@ -1989,6 +1989,12 @@ impl WalletStore {
     /// this does not replace its prior monetary/proof audit or scan ancestry.
     #[cfg(feature = "pndr-local-network-candidate")]
     pub(crate) fn audit_b04_current_records(&mut self) -> Result<()> {
+        self.audit_recovered_start_current_records()
+    }
+    /// Physical integrity of the same held recovered Start selection. Semantic
+    /// audit reuse requires a private, nonserializable action owning its writer.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) fn audit_recovered_start_current_records(&mut self) -> Result<()> {
         self.ensure_committed()?;
         self.engine.audit()?;
         Ok(())
@@ -2862,3 +2868,11 @@ mod ordinary_balances_tests;
 ))]
 #[path = "assets_owning_tests.rs"]
 mod assets_owning_tests;
+
+#[cfg(all(
+    test,
+    feature = "local-fault-tests",
+    feature = "pndr-local-network-candidate"
+))]
+#[path = "swaps_s18_receipts_tests.rs"]
+mod s18_receipts_tests;

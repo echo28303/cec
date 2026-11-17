@@ -227,6 +227,8 @@ impl Config {
             5
         } else if self.local_profile == cec_core::pndr_s28_capacity::SwapsS08Local::identity() {
             cec_core::pndr_s28_capacity::SwapsS08Local::EPOCH_BLOCKS
+        } else if self.local_profile == cec_core::pndr_s28_capacity::SwapsS18Local::identity() {
+            cec_core::pndr_s28_capacity::SwapsS18Local::EPOCH_BLOCKS
         } else if self.local_profile == cec_core::pndr_s28_capacity::SwapsS09Local::identity() {
             cec_core::pndr_s28_capacity::SwapsS09Local::EPOCH_BLOCKS
         } else if self.local_profile == cec_core::pndr_s28_capacity::SwapsS07Local::identity() {
@@ -242,6 +244,7 @@ impl Config {
     pub fn funded_entry(self) -> bool {
         self.pr01_h()
             || self.local_profile == funded_entry_core_profile()
+            || self.local_profile == cec_core::pndr_s28_capacity::SwapsS18Local::identity()
             || self.local_profile == cec_core::pndr_s28_capacity::DposS06Local::identity()
     }
     pub fn financial_handover(self) -> bool {
@@ -264,6 +267,7 @@ impl Config {
             || self.local_profile == cec_core::pndr_s28_capacity::SwapsS06Local::identity()
             || self.local_profile == cec_core::pndr_s28_capacity::SwapsS05Local::identity()
             || self.local_profile == cec_core::pndr_s28_capacity::SwapsS04Local::identity()
+            || self.local_profile == cec_core::pndr_s28_capacity::SwapsS18Local::identity()
             || self.local_profile == cec_core::pndr_s28_capacity::DposS06Local::identity()
             || self.local_profile == cec_core::pndr_s28_capacity::NamS12Local::identity()
             || self.local_profile == cec_core::pndr_s28_capacity::NamS10Local::identity()

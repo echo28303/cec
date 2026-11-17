@@ -14,6 +14,9 @@ use std::{
 
 #[path = "swap_operational_continuation.rs"]
 mod operational;
+#[path = "swap_s18_continuation.rs"]
+#[cfg(feature = "pndr-local-network-candidate")]
+mod s18;
 pub(crate) use operational::{
     SelectedOperationalRuntime, completion_operational_interval_matches,
     load_selected_operational_runtime, stamp_operational_inner_clock,
@@ -341,10 +344,19 @@ pub(crate) enum OriginalContinuation {
     Legacy(LegacyContinuation),
     ProtectedS08(ProtectedS08),
     OperationalS08(operational::OperationalS08),
+    #[cfg(feature = "pndr-local-network-candidate")]
+    S18(s18::S18Continuation),
 }
 
 impl OriginalContinuation {
     pub(crate) fn load(config: &OwnerRuntimeConfig) -> Result<Option<Self>> {
+        #[cfg(feature = "pndr-local-network-candidate")]
+        if config.owner_root.as_os_str()
+            == Path::new(cec_core::pndr_swaps_s18_binding::FRESH_R3.restored).as_os_str()
+            && config.swap_claim_continuation.is_some()
+        {
+            return s18::S18Continuation::load(config).map(|selected| Some(Self::S18(selected)));
+        }
         let owner = Path::new(cec_core::pndr_swaps_s08_binding::RESTORED_OWNER_ROOT);
         if let Some(pin) = config.swap_claim_continuation.as_ref().filter(|pin| {
             pin.path == owner.join(operational::PIN) || operational::is_lease_pin(&pin.path)
@@ -370,12 +382,25 @@ impl OriginalContinuation {
             Self::Legacy(selected) => selected.deadline(),
             Self::ProtectedS08(selected) => selected.deadline,
             Self::OperationalS08(selected) => selected.deadline,
+            #[cfg(feature = "pndr-local-network-candidate")]
+            Self::S18(selected) => selected.deadline(),
+        }
+    }
+
+    /// Only a consumed S18 manual release narrows its subsequent worker turns.
+    pub(crate) fn s18_effect_deadline(&self) -> Option<Instant> {
+        match self {
+            #[cfg(feature = "pndr-local-network-candidate")]
+            Self::S18(selected) => selected.effect_deadline(),
+            _ => None,
         }
     }
 
     pub(crate) fn allows(&self, command: &TypedRuntimeCommand) -> bool {
         match self {
             Self::Legacy(selected) => selected.allows(command),
+            #[cfg(feature = "pndr-local-network-candidate")]
+            Self::S18(selected) => selected.allows(command),
             Self::ProtectedS08(_) | Self::OperationalS08(_) => match command {
                 TypedRuntimeCommand::Status => true,
                 TypedRuntimeCommand::CommandStatus { command_id }
@@ -401,6 +426,8 @@ impl OriginalContinuation {
             Self::Legacy(selected) => selected.consume(wallet, view, operation, now),
             Self::ProtectedS08(selected) => selected.consume(wallet, view, operation, now),
             Self::OperationalS08(selected) => selected.consume(wallet, view, operation, now),
+            #[cfg(feature = "pndr-local-network-candidate")]
+            Self::S18(selected) => selected.consume(wallet, view, operation, now),
         }
     }
 

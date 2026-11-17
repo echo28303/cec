@@ -62,6 +62,9 @@ use std::{
 };
 use zeroize::Zeroize;
 
+#[path = "pndr_disclosure_selection.rs"]
+pub(crate) mod disclosure_selection;
+
 #[path = "swap_owner_bitcoin.rs"]
 pub(crate) mod bitcoin;
 #[path = "swap_claim_continuation.rs"]
@@ -274,6 +277,26 @@ pub(crate) enum ReleaseTarget {
         timeout: Duration,
     },
 }
+pub(crate) fn requires_staking_config(
+    descriptor: &cec_ledger::descriptor::NetworkDescriptor,
+) -> bool {
+    descriptor.swaps_s18_local()
+        || descriptor.dpos_s06_local()
+        || descriptor.dpos_b06_local()
+        || descriptor.dpos_b04_local()
+        || descriptor.dpos_b10_unified_local()
+}
+
+pub(crate) fn check_staking_configuration(
+    descriptor: &cec_ledger::descriptor::NetworkDescriptor,
+    present: bool,
+) -> Result<()> {
+    if present != requires_staking_config(descriptor) {
+        return Err(WalletError::Network);
+    }
+    Ok(())
+}
+
 pub(crate) struct PndrOwnerBackendConfig {
     pub(crate) receive_only: bool,
     pub(crate) receive_only_external_abort_trade: Option<Id>,
@@ -398,11 +421,12 @@ fn protection_query_deferral(
     phase: Phase,
     inflight: Option<(JobTicket, Pool)>,
 ) -> Option<RuntimeResponse> {
-    let TypedRuntimeCommand::ContactPayment {
-        operation: Command::Query { command_id },
-    } = request
-    else {
-        return None;
+    let command_id = match request {
+        TypedRuntimeCommand::CommandStatus { command_id }
+        | TypedRuntimeCommand::ContactPayment {
+            operation: Command::Query { command_id },
+        } => command_id,
+        _ => return None,
     };
     if local(command_id).ok() != Some(command)
         || !protection_inflight(phase, native_command, inflight)
@@ -667,6 +691,10 @@ impl Drop for SealPart {
     }
 }
 pub(crate) enum OwnerNetworkJob {
+    SelectedS18Deadline {
+        deadline: Instant,
+        job: Box<OwnerNetworkJob>,
+    },
     Guarded {
         chain: ChainDispatch,
         job: Box<OwnerNetworkJob>,
@@ -699,6 +727,55 @@ pub(crate) enum OwnerNetworkResult {
     },
     Sealed(Vec<(usize, Purpose, Vec<u8>)>),
     Discovered(DiscoveredDeliveries),
+}
+
+fn selected_s18_network_deadline<T>(
+    deadline: Instant,
+    execute: impl FnOnce() -> std::result::Result<T, WorkerError>,
+) -> std::result::Result<T, WorkerError> {
+    let _parent = cec_abci::pndr_transport::request_deadline_scope(deadline);
+    if Instant::now() >= deadline {
+        return Err(WorkerError::Failed);
+    }
+    let result = execute();
+    if Instant::now() >= deadline {
+        return Err(WorkerError::Failed);
+    }
+    result
+}
+
+#[test]
+fn selected_s18_network_deadline_keeps_original_cut_and_refuses_expired_work() {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let before = cec_abci::pndr_transport::current_request_deadline();
+    assert_eq!(
+        selected_s18_network_deadline(deadline, || {
+            assert_eq!(
+                cec_abci::pndr_transport::current_request_deadline(),
+                Some(before.map_or(deadline, |old| old.min(deadline)))
+            );
+            Ok(7)
+        })
+        .unwrap(),
+        7
+    );
+    assert_eq!(cec_abci::pndr_transport::current_request_deadline(), before);
+    let mut executed = false;
+    assert!(
+        selected_s18_network_deadline(Instant::now(), || {
+            executed = true;
+            Ok(())
+        })
+        .is_err()
+    );
+    assert!(!executed);
+    assert!(
+        selected_s18_network_deadline(Instant::now() + Duration::from_millis(1), || {
+            std::thread::sleep(Duration::from_millis(5));
+            Ok(())
+        })
+        .is_err()
+    );
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RequestWork {
@@ -1318,31 +1395,38 @@ mod protection_responsiveness_tests {
     fn protection_query_defers_only_the_matching_inflight_operation() {
         let command = [17; 16];
         let native_command = [18; 32];
-        let query = TypedRuntimeCommand::ContactPayment {
-            operation: Command::Query {
+        let queries = [
+            TypedRuntimeCommand::ContactPayment {
+                operation: Command::Query {
+                    command_id: hex::encode(command),
+                },
+            },
+            TypedRuntimeCommand::CommandStatus {
                 command_id: hex::encode(command),
             },
-        };
+        ];
         let ticket = JobTicket {
             scope: TicketScope::Durable,
             id: native_command,
             generation: 9,
         };
         for phase in [Phase::ProtectionFlight, Phase::ReleaseFlight] {
-            let response = protection_query_deferral(
-                &query,
-                command,
-                native_command,
-                phase,
-                Some((ticket, Pool::Network)),
-            )
-            .unwrap();
-            assert!(response.status == ResponseStatus::Deferred);
-            assert!(response.error_code == Some(ResponseCode::TransportBusy));
-            assert_eq!(response.command_id, Some(hex::encode(command)));
-            assert!(response.contact_payment.is_none());
-            assert!(response.payload.is_none());
-            assert!(response.received_spendability.is_none());
+            for query in &queries {
+                let response = protection_query_deferral(
+                    query,
+                    command,
+                    native_command,
+                    phase,
+                    Some((ticket, Pool::Network)),
+                )
+                .unwrap();
+                assert!(response.status == ResponseStatus::Deferred);
+                assert!(response.error_code == Some(ResponseCode::TransportBusy));
+                assert_eq!(response.command_id, Some(hex::encode(command)));
+                assert!(response.contact_payment.is_none());
+                assert!(response.payload.is_none());
+                assert!(response.received_spendability.is_none());
+            }
         }
         for (phase, inflight) in [
             (Phase::ProtectionReady, Some((ticket, Pool::Network))),
@@ -1382,10 +1466,12 @@ mod protection_responsiveness_tests {
                 )),
             ),
         ] {
-            assert!(
-                protection_query_deferral(&query, command, native_command, phase, inflight)
-                    .is_none()
-            );
+            for query in &queries {
+                assert!(
+                    protection_query_deferral(query, command, native_command, phase, inflight)
+                        .is_none()
+                );
+            }
         }
     }
 
@@ -1405,7 +1491,10 @@ mod protection_responsiveness_tests {
             TypedRuntimeCommand::Status,
             TypedRuntimeCommand::Sync,
             TypedRuntimeCommand::CommandStatus {
-                command_id: hex::encode(command),
+                command_id: hex::encode([19; 16]),
+            },
+            TypedRuntimeCommand::CommandStatus {
+                command_id: "invalid".into(),
             },
             TypedRuntimeCommand::ContactPayment {
                 operation: Command::Continue {
@@ -1814,6 +1903,16 @@ pub(crate) fn recovered_native_start_checkpoint(
     contact: Id,
     genesis: &cec_abci::genesis::ApplicationGenesis,
 ) -> Result<Id> {
+    if view.network_descriptor().swaps_s18_local() {
+        #[cfg(feature = "pndr-local-network-candidate")]
+        {
+            return recovered_s18_start_checkpoint(store, view, contact, genesis);
+        }
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        {
+            return Err(WalletError::Network);
+        }
+    }
     if !view.network_descriptor().dpos_b04_local() {
         return recovered_start_checkpoint(store, view, contact);
     }
@@ -1826,6 +1925,152 @@ pub(crate) fn recovered_native_start_checkpoint(
         let _ = genesis;
         Err(WalletError::Network)
     }
+}
+
+/// An exact local permit is required. Recognizing the public descriptor alone
+/// grants no owning Start admission; the normal genesis loader authenticates it.
+#[cfg(feature = "pndr-local-network-candidate")]
+pub(crate) fn s18_start_descriptor_admitted(
+    descriptor: &cec_ledger::descriptor::NetworkDescriptor,
+) -> bool {
+    descriptor.swaps_s18_local()
+        && descriptor.network_admission_allowed()
+        && descriptor.local_pndr_authorization().is_some()
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+fn s18_start_keyring_matches(
+    route: cec_core::pndr_swaps_s18_binding::Route,
+    keyring: &std::path::Path,
+) -> bool {
+    keyring.as_os_str()
+        == std::path::Path::new(route.restored)
+            .join("reconstruction/restored/keyring")
+            .as_os_str()
+}
+
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+#[test]
+fn s18_start_keyring_keeps_selected_route() {
+    use cec_core::pndr_swaps_s18_binding::ROUTES;
+    for route in ROUTES {
+        let root = std::path::Path::new(route.restored);
+        assert!(s18_start_keyring_matches(
+            route,
+            &root.join("reconstruction/restored/keyring")
+        ));
+        assert!(!s18_start_keyring_matches(
+            route,
+            &root.join("reconstruction/./restored/keyring")
+        ));
+        for other in ROUTES.into_iter().filter(|other| *other != route) {
+            assert!(!s18_start_keyring_matches(
+                route,
+                &std::path::Path::new(other.restored).join("reconstruction/restored/keyring")
+            ));
+        }
+    }
+}
+
+/// Fresh owning S18 audit, with no prepared token or original-operation queue.
+/// Retained Swap/DPoS uncertainty remains DATA protected by its normal locks.
+#[cfg(feature = "pndr-local-network-candidate")]
+fn s18_start_selection(
+    store: &mut crate::wallet_store::WalletStore,
+    view: &VerifiedIncremental,
+    contact: Id,
+    genesis: &cec_abci::genesis::ApplicationGenesis,
+) -> Result<Id> {
+    let ledger = genesis.ledger();
+    let descriptor = ledger.descriptor();
+    if !s18_start_descriptor_admitted(descriptor)
+        || descriptor.bytes() != view.network_descriptor().bytes()
+        || ledger.context() != view.context()
+        || ledger.genesis_hash() != view.genesis_hash()
+        || contact == [0; 32]
+    {
+        return Err(WalletError::Network);
+    }
+    let route = cec_core::pndr_swaps_s18_binding::route_for_binding(
+        &descriptor
+            .local_pndr_authorization()
+            .ok_or(WalletError::Network)?
+            .manifest()["pndr_binding"],
+    )
+    .map_err(|_| WalletError::Network)?;
+    store.check_joint_selection(view.selection_hash())?;
+    let head = store.joint_head()?;
+    let context = head.expected_context();
+    if !s18_start_keyring_matches(route, head.keyring_directory())
+        || context.network != view.context().network
+        || context.config != view.context().config
+        || context.profile != view.context().profile
+        || context.genesis != view.genesis_hash()
+        || head.replay_height().map_err(|_| WalletError::History)? != view.height()
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let mut digest = Sha256::new();
+    digest.update(b"CEC-S18-RECOVERED-START-SELECTION-v1\0");
+    digest.update(view.selection_hash());
+    digest.update(
+        head.private_manifest_hash()
+            .map_err(|_| WalletError::History)?,
+    );
+    digest.update(
+        head.generation()
+            .map_err(|_| WalletError::History)?
+            .to_le_bytes(),
+    );
+    digest.update(view.height().to_le_bytes());
+    digest.update(view.state_hash());
+    digest.update(view.root());
+    for id in [
+        context.network,
+        context.config,
+        context.profile,
+        context.genesis,
+    ] {
+        digest.update(id);
+    }
+    digest.update(cec_ledger::descriptor_digest(descriptor.bytes()));
+    digest.update(genesis.engine_sha256());
+    digest.update(contact);
+    digest.update(owner_policy_id(context.network, context.genesis, contact));
+    read_owner_policy(store, view.context().network, view.genesis_hash(), contact)?;
+    Ok(digest.finalize().into())
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+fn recovered_s18_start_checkpoint(
+    store: &mut crate::wallet_store::WalletStore,
+    view: &mut VerifiedIncremental,
+    contact: Id,
+    genesis: &cec_abci::genesis::ApplicationGenesis,
+) -> Result<Id> {
+    use crate::wallet_store::pndr_recovery::{InventoryCompletion, audit_commission_inventory};
+    let selected = s18_start_selection(store, view, contact, genesis)?;
+    let policy = owner_policy_id(view.context().network, view.genesis_hash(), contact);
+    let census = store.recovered_s18_native_census()?;
+    let runtime = store.recovered_start_runtime_inventory(policy)?;
+    audit_commission_inventory(
+        store,
+        view,
+        genesis.ledger(),
+        InventoryCompletion::PreserveOriginals,
+    )?;
+    if s18_start_selection(store, view, contact, genesis)? != selected
+        || store.recovered_s18_native_census()? != census
+        || store.recovered_start_runtime_inventory(policy)? != runtime
+    {
+        return Err(WalletError::JournalRollback);
+    }
+    let mut digest = Sha256::new();
+    digest.update(b"CEC-S18-RECOVERED-START-CHECKPOINT-v1\0");
+    digest.update(selected);
+    digest.update(census);
+    digest.update(runtime);
+    Ok(digest.finalize().into())
 }
 
 #[cfg(feature = "pndr-local-network-candidate")]
@@ -2123,6 +2368,10 @@ impl PndrOwnerBackend {
                 services.genesis().ledger().descriptor(),
             )?;
         }
+        check_staking_configuration(
+            services.genesis().ledger().descriptor(),
+            config.staking_config.is_some(),
+        )?;
         if config.seal_timeout.is_zero()
             || config.seal_timeout > Duration::from_secs(120)
             || config.escrow_worker.is_some()
@@ -2139,15 +2388,6 @@ impl PndrOwnerBackend {
             || config.staking_genesis.ledger().genesis_hash() != view.genesis_hash()
             || config.staking_genesis.ledger().descriptor().bytes()
                 != services.genesis().ledger().descriptor().bytes()
-            || config.staking_config.is_some()
-                != (services.genesis().ledger().descriptor().dpos_s06_local()
-                    || services.genesis().ledger().descriptor().dpos_b06_local()
-                    || services.genesis().ledger().descriptor().dpos_b04_local()
-                    || services
-                        .genesis()
-                        .ledger()
-                        .descriptor()
-                        .dpos_b10_unified_local())
             || config.requests.as_ref().is_some_and(|requests| {
                 requests.config.mailbox.as_ref().is_some_and(|mailbox| {
                     mailbox.incoming_floor.network != contact.context.network
@@ -3046,272 +3286,17 @@ impl PndrOwnerBackend {
         }
         Ok(ResponseStatus::Accepted)
     }
-    /// Historical disclosure reads deliberately never call spending eligibility,
-    /// reconciliation, import, witnesses or financial response persistence.
+    /// Historical owner reads share one guarded resolver with no financial jobs.
     fn selected_disclosure(
         &mut self,
         selector: &DisclosureSelector,
     ) -> Result<(DisclosurePreview, zeroize::Zeroizing<Vec<u8>>)> {
-        if !selector.valid() {
-            return Err(WalletError::Request);
-        }
-        self.disclosure_read_guard()?;
-        let generation = self.wallet.store.generation();
-        let context = self.view.context();
-        let genesis = self.view.genesis_hash();
-        let nam_context = self.view.network_descriptor().nam_context().clone();
-        let (tx, retained) = match selector {
-            DisclosureSelector::Outgoing {
-                workflow_id,
-                output_index,
-                include_change,
-            } => {
-                let operation = self
-                    .wallet
-                    .store
-                    .pndr_workflow_operation(workflow_id)?
-                    .ok_or(WalletError::UnknownOperation)?;
-                // Supply, conditional/control and genesis origins have no S03 receipt.
-                operation.payment_quote()?;
-                let outbox = self
-                    .wallet
-                    .store
-                    .pndr_outbox(&operation.native_command)?
-                    .ok_or(WalletError::UnknownOperation)?;
-                let selected = outbox
-                    .outputs
-                    .get(usize::from(*output_index))
-                    .ok_or(WalletError::Note)?;
-                if selected.role != if *include_change { 2 } else { 1 }
-                    || selected.role == 1 && selected.leg.is_none()
-                    || selected.role == 2 && selected.leg.is_some()
-                {
-                    return Err(WalletError::Request);
-                }
-                let payload = cec_nam::private::Payload::decode(&selected.payload)
-                    .map_err(|_| WalletError::Note)?;
-                if payload.transaction != outbox.tx
-                    || payload.output_index != *output_index
-                    || payload.context != nam_context.identity()
-                    || payload.association.purpose != cec_nam::private::KeyPurpose::Delivery
-                {
-                    return Err(WalletError::Note);
-                }
-                (
-                    outbox.tx,
-                    Some((payload.opening.clone(), outbox.bytes.clone())),
-                )
-            }
-            DisclosureSelector::Incoming { transaction_id, .. } => (*transaction_id, None),
-        };
-        let (height, index) = self
-            .view
-            .applied(&tx)
-            .map_err(|_| WalletError::History)?
-            .ok_or(WalletError::NotSynchronized)?;
-        let location = self
-            .wallet
-            .store
-            .payment_position(&tx)?
-            .ok_or(WalletError::NotSynchronized)?;
-        if location.global_index >= self.view.payment_count() {
-            return Err(WalletError::History);
-        }
-        let row = self
-            .view
-            .payment(location.global_index)
-            .map_err(|_| WalletError::History)?;
-        if row.tx != tx
-            || row.height != height
-            || row.index != index
-            || location.height != height
-            || location.index != index
-            || location.first_position != row.first_position
-        {
-            return Err(WalletError::History);
-        }
-        // A cached row is DATA, not an unchecked monetary authority.
-        let candidate = cec_nam::operation::Candidate::decode(&row.payment)
-            .map_err(|_| WalletError::Artifact)?;
-        if candidate.body.kind != cec_nam::operation::Kind::Transfer {
-            return Err(WalletError::Request);
-        }
-        let payment = cec_nam::proof::Verifier::new(
-            nam_context.clone(),
-            self.view.network_descriptor().nam_artifacts(),
-        )
-        .map_err(|_| WalletError::Artifact)?
-        .verify(&row.payment)
-        .map_err(|_| WalletError::Crypto)?;
-        if payment.identity() != tx
-            || payment.body().context != nam_context
-            || !self
-                .view
-                .accepted_root(&payment.body().root.bytes())
-                .map_err(|_| WalletError::History)?
-        {
-            return Err(WalletError::History);
-        }
-        let output_index = selector.output_index();
-        let commitment = payment
-            .body()
-            .outputs
-            .get(usize::from(output_index))
-            .ok_or(WalletError::Note)?
-            .bytes();
-        let position = row
-            .first_position
-            .checked_add(u64::from(output_index))
-            .ok_or(WalletError::Arithmetic)?;
-        if self
-            .view
-            .commitment(position)
-            .map_err(|_| WalletError::History)?
-            != commitment
-        {
-            return Err(WalletError::History);
-        }
-        let (opening, role) = if let Some((opening, bytes)) = retained {
-            if bytes != row.payment {
-                return Err(WalletError::History);
-            }
-            (
-                opening,
-                if selector.include_change() {
-                    DisclosureRole::Change
-                } else {
-                    DisclosureRole::OutgoingRecipient
-                },
-            )
-        } else {
-            let nf = self
-                .wallet
-                .store
-                .pndr_imported_nullifier_at_position(position)?
-                .ok_or(WalletError::Note)?;
-            let mut note = self.wallet.store.nam_note(&nf)?.ok_or(WalletError::Note)?;
-            // Do not leave a second raw opening alive during subsequent checks.
-            let opening_result = note.opening();
-            note.opening.zeroize();
-            let opening = opening_result?;
-            let association = self.wallet.store.pndr_association(&nf)?;
-            DisclosureLocation {
-                context,
-                genesis,
-                tx,
-                output_index,
-                position,
-                commitment,
-                height,
-                state: self
-                    .view
-                    .state_hash_at(height)
-                    .map_err(|_| WalletError::History)?,
-            }
-            .check_import(
-                nf,
-                &note,
-                association.as_ref(),
-                selector.include_change(),
-            )?;
-            if opening.owner != self.wallet.nam_owner()?
-                || opening
-                    .nullifier(self.wallet.nam_secret()?.field())
-                    .map_err(|_| WalletError::Note)?
-                    .bytes()
-                    != nf
-            {
-                return Err(WalletError::Note);
-            }
-            (
-                opening,
-                if note.internal {
-                    DisclosureRole::Change
-                } else {
-                    DisclosureRole::IncomingOutput
-                },
-            )
-        };
-        if opening.commitment().map_err(|_| WalletError::Note)?.bytes() != commitment {
-            return Err(WalletError::Note);
-        }
-        let record = cec_disclosure::SelectedOutputDisclosureV1 {
-            context: nam_context,
-            transaction: tx,
-            output_index,
-            opening,
-        };
-        let bytes = record.encode().map_err(|_| WalletError::Note)?;
-        // Bind the canonical record, exact source/role and stable owner context;
-        // an unrelated authenticated history advance need not invalidate it.
-        let preview_digest = selection_digest(
+        disclosure_selection::select(
+            &mut self.wallet,
+            &mut self.view,
             selector,
-            role,
-            &bytes,
-            context,
-            genesis,
             self.contact.own_root,
-        );
-        let preview = DisclosurePreview {
-            selector: selector.clone(),
-            transaction_id: tx,
-            output_index,
-            role,
-            asset_id: record.opening.asset,
-            atomic_amount: record.opening.amount.to_string(),
-            commitment,
-            owner_field: record.opening.owner.bytes(),
-            network: context.network,
-            config: context.config,
-            profile: context.profile,
-            genesis,
-            disclosed_fields: DISCLOSED_FIELDS.iter().map(|s| (*s).to_owned()).collect(),
-            complete_opening_disclosed: true,
-            preview_digest,
-        };
-        self.wallet
-            .store
-            .check_joint_selection(self.view.selection_hash())?;
-        if generation != self.wallet.store.generation() {
-            return Err(WalletError::History);
-        }
-        Ok((preview, bytes))
-    }
-    fn disclosure_read_guard(&mut self) -> Result<()> {
-        self.wallet
-            .store
-            .check_joint_selection(self.view.selection_hash())?;
-        let context = self.view.context();
-        let genesis = self.view.genesis_hash();
-        let meta = self.wallet.store.metadata()?;
-        let binding = meta.binding.as_ref().ok_or(WalletError::NotSynchronized)?;
-        if context.profile != self.view.network_descriptor().nam_context().proof
-            || meta.network != context.network
-            || meta.profile != context.profile
-            || binding.config != context.config
-            || binding.genesis != genesis
-        {
-            return Err(WalletError::Network);
-        }
-        if meta.seed_only_guard || meta.contradiction_guard {
-            return Err(WalletError::RecoveryGuarded);
-        }
-        if meta.public_scan_count != self.view.payment_count()
-            || [&meta.observed_floor, &meta.private_floor]
-                .into_iter()
-                .any(|floor| {
-                    floor.as_ref().is_none_or(|floor| {
-                        floor.height != self.view.height()
-                            || floor.state_hash != self.view.state_hash()
-                    })
-                })
-        {
-            return Err(WalletError::NotSynchronized);
-        }
-        self.view
-            .state_hash_at(self.view.height())
-            .map_err(|_| WalletError::History)?;
-        Ok(())
+        )
     }
     fn prepare_control(&mut self, request: ControlRequest) -> Result<ControlPlan> {
         let (r, _) = self
@@ -3327,6 +3312,10 @@ impl PndrOwnerBackend {
         require_owner: bool,
     ) -> Result<ControlPlan> {
         let (selection, bytes) = self.selected_disclosure(&request.selector)?;
+        selection
+            .origin
+            .require_transfer()
+            .map_err(|_| WalletError::Request)?;
         let record = cec_disclosure::SelectedOutputDisclosureV1::decode(&bytes)
             .map_err(|_| WalletError::Note)?;
         // Role labels and knowledge of a recipient opening grant no control.
@@ -3739,16 +3728,15 @@ impl PndrOwnerBackend {
                 selector,
                 preview_digest,
             } => {
-                let (preview, record) = self.selected_disclosure(&selector)?;
-                if preview.preview_digest != preview_digest {
-                    return Err(WalletError::Request);
-                }
-                let mut response = RuntimeResponse::new(ResponseStatus::Observed);
-                response.disclosure_export = Some(DisclosureExport {
-                    selector,
+                let export = disclosure_selection::export(
+                    &mut self.wallet,
+                    &mut self.view,
+                    &selector,
+                    self.contact.own_root,
                     preview_digest,
-                    record: record.to_vec(),
-                });
+                )?;
+                let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+                response.disclosure_export = Some(export);
                 Ok(response)
             }
             TypedRuntimeCommand::Pause | TypedRuntimeCommand::Resume => {
@@ -3843,12 +3831,7 @@ impl PndrOwnerBackend {
             #[cfg(feature = "pndr-local-network-candidate")]
             TypedRuntimeCommand::Staking { operation } => {
                 let descriptor = self.services.genesis().ledger().descriptor();
-                if !operation.valid()
-                    || !(descriptor.dpos_s06_local()
-                        || descriptor.dpos_b06_local()
-                        || descriptor.dpos_b04_local()
-                        || descriptor.dpos_b10_unified_local())
-                {
+                if !operation.valid() || !requires_staking_config(descriptor) {
                     return Err(WalletError::Network);
                 }
                 let same_queued = match &operation {
@@ -4474,10 +4457,11 @@ impl PndrOwnerBackend {
                         let raw = cec_api::decode(
                             &signed_request_b64,
                             cec_crypto::pndr_contacts::FIXED_REQUEST_LEN,
-                        ).map_err(|_| WalletError::Request)?;
-                        let (request_id, command) = self.contact.import_fixed_request(
-                            &mut self.wallet, &raw, now,
-                        )?;
+                        )
+                        .map_err(|_| WalletError::Request)?;
+                        let (request_id, command) =
+                            self.contact
+                                .import_fixed_request(&mut self.wallet, &raw, now)?;
                         self.response(
                             ResponseStatus::Observed,
                             Response::RequestOriginal {
@@ -4488,7 +4472,9 @@ impl PndrOwnerBackend {
                         )
                     }
                     Command::RequestOriginal { request_id } => {
-                        let original = self.wallet.store
+                        let original = self
+                            .wallet
+                            .store
                             .pndr_workflow_request_original(&full_id(&request_id)?)?;
                         self.response(
                             ResponseStatus::Observed,
@@ -6115,6 +6101,21 @@ impl PndrOwnerBackend {
         &mut self,
         operation: &WorkflowOperation,
     ) -> Result<Option<Instant>> {
+        if let Some(deadline) = self
+            .config
+            .swap_original_continuation
+            .as_ref()
+            .and_then(|selected| selected.s18_effect_deadline())
+        {
+            if Instant::now() >= deadline {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            return Ok(Some(
+                self.config
+                    .observation_deadline
+                    .map_or(deadline, |old| old.min(deadline)),
+            ));
+        }
         let Some(plan) = operation.swap().filter(|plan| plan.branch == 2) else {
             return Ok(None);
         };
@@ -6702,6 +6703,21 @@ impl PndrOwnerBackend {
         {
             return Err(WalletError::Network);
         }
+        if self.view.network_descriptor().swaps_s18_local()
+            && matches!(
+                &operation,
+                Swap::MonitorEnroll { .. }
+                    | Swap::MonitorSucceed { .. }
+                    | Swap::MonitorPublicKnowledge { .. }
+                    | Swap::MonitorComplete { .. }
+                    | Swap::MonitorRecoveryCheck { .. }
+                    | Swap::MonitorSet { .. }
+                    | Swap::MonitorTick { .. }
+                    | Swap::MonitorStatus { .. }
+            )
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
         match operation {
             Swap::Offer { operation } => {
                 let actual = crate::swap_owner::native_context(&self.view)?;
@@ -6919,6 +6935,7 @@ impl PndrOwnerBackend {
                     || self.view.network_descriptor().swaps_s07_local()
                     || self.view.network_descriptor().swaps_s08_local()
                     || self.view.network_descriptor().swaps_s09_local()
+                    || self.view.network_descriptor().swaps_s18_local()
                 {
                     if native_only_test {
                         return Err(WalletError::Request);
@@ -6950,7 +6967,8 @@ impl PndrOwnerBackend {
                     || self.view.network_descriptor().swaps_s06_local()
                     || self.view.network_descriptor().swaps_s07_local()
                     || self.view.network_descriptor().swaps_s08_local()
-                    || self.view.network_descriptor().swaps_s09_local())
+                    || self.view.network_descriptor().swaps_s09_local()
+                    || self.view.network_descriptor().swaps_s18_local())
                 {
                     return Err(WalletError::Network);
                 }
@@ -7051,6 +7069,13 @@ impl PndrOwnerBackend {
                             &operation,
                             self.services.trusted_now()?,
                         )?;
+                        if let Some(deadline) = selected.s18_effect_deadline() {
+                            self.config.observation_deadline = Some(
+                                self.config
+                                    .observation_deadline
+                                    .map_or(deadline, |old| old.min(deadline)),
+                            );
+                        }
                     } else if self
                         .wallet
                         .store
@@ -7280,6 +7305,12 @@ impl PndrOwnerBackend {
         Ok(Phase::ProtectionReady)
     }
     fn finish_release(&mut self, refreshed: ProtectionResult) -> Result<()> {
+        let _s18_parent = self
+            .config
+            .swap_original_continuation
+            .as_ref()
+            .and_then(|selected| selected.s18_effect_deadline())
+            .map(cec_abci::pndr_transport::request_deadline_scope);
         // Only a completed release-refresh job reaches this point. It cannot
         // carry a wallet or replace the native current-writer/ESCAPE fences.
         self.services
@@ -7488,6 +7519,25 @@ impl PndrOwnerBackend {
         job: WorkJob<OwnerProofJob, OwnerNetworkJob>,
         chain: Option<ChainDispatch>,
     ) -> std::result::Result<Option<WorkJob<OwnerProofJob, OwnerNetworkJob>>, ActorError> {
+        let job = if let Some(deadline) = self
+            .config
+            .swap_original_continuation
+            .as_ref()
+            .and_then(|selected| selected.s18_effect_deadline())
+        {
+            match job {
+                WorkJob::Network { ticket, job } => WorkJob::Network {
+                    ticket,
+                    job: OwnerNetworkJob::SelectedS18Deadline {
+                        deadline,
+                        job: Box::new(job),
+                    },
+                },
+                WorkJob::Proof { .. } => return Err(ActorError::Backend),
+            }
+        } else {
+            job
+        };
         let Some(chain) = chain else {
             return Ok(Some(job));
         };
@@ -8388,6 +8438,12 @@ impl Backend for PndrOwnerBackend {
         &mut self,
         pool: Pool,
     ) -> std::result::Result<Option<WorkJob<Self::ProofJob, Self::NetworkJob>>, ActorError> {
+        let _s18_parent = self
+            .config
+            .swap_original_continuation
+            .as_ref()
+            .and_then(|selected| selected.s18_effect_deadline())
+            .map(cec_abci::pndr_transport::request_deadline_scope);
         // No current permission survives an expiry or selected trust change.
         // Refusal leaves original operations and their input locks intact.
         let chain = match self.chain_dispatch() {
@@ -9125,6 +9181,9 @@ impl Backend for PndrOwnerBackend {
     }
     fn network(job: Self::NetworkJob) -> std::result::Result<Self::NetworkResult, WorkerError> {
         match job {
+            OwnerNetworkJob::SelectedS18Deadline { deadline, job } => {
+                selected_s18_network_deadline(deadline, || Self::network(*job))
+            }
             OwnerNetworkJob::Guarded { chain, job } => {
                 chain.check().map_err(|_| WorkerError::Failed)?;
                 Self::network(*job)
@@ -9672,15 +9731,11 @@ impl Backend for PndrOwnerBackend {
                                 deadline,
                             )?;
                         }
-                    } else if self.config.history_target.is_none()
-                        && self
-                            .services
-                            .genesis()
-                            .ledger()
-                            .descriptor()
-                            .swaps_s09_local()
-                    {
-                        // Resident S09 owners have no fixed final cut. Resolve
+                    } else if self.config.history_target.is_none() && {
+                        let descriptor = self.services.genesis().ledger().descriptor();
+                        descriptor.swaps_s09_local() || descriptor.swaps_s18_local()
+                    } {
+                        // Resident S09/S18 owners have no fixed final cut. Resolve
                         // this discovery against their authenticated original
                         // source before importing its protected monetary notes.
                         // Finite observations retain the explicit target below.

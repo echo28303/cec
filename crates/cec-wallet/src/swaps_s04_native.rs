@@ -418,7 +418,9 @@ impl Run {
         )
     }
     fn swaps_slice(&self) -> &'static str {
-        if self.swaps_s09_journey() {
+        if self.swaps_s18_journey() {
+            "s18"
+        } else if self.swaps_s09_journey() {
             "s09"
         } else if self.swaps_s08_journey() {
             "s08"
@@ -858,8 +860,7 @@ impl Run {
         let locks = intent.inputs.iter().map(|nf| Ok(json!({"nullifier":hex::encode(nf),"locked":ck(state.wallet.store.lock_data(nf),"S04_CAPTURE_LOCK")?.is_some()}))).collect::<Check<Vec<_>>>()?;
         save(
             &self
-                .root
-                .join("results")
+                .swap_result_directory(owner)
                 .join(format!("{name}-financial.json")),
             &json!({
             "command_id":id,"native_command":hex::encode(operation.native_command),"trade_id":hex::encode(approval.trade),
@@ -1215,7 +1216,14 @@ impl Run {
         let actor_label = format!("{}-{name}-owner-{selected}", self.swaps_slice());
         let snapshot_label = format!("{}-{name}-reopened-owner-{selected}", self.swaps_slice());
         let retained_path = self.root.join(format!("{snapshot_label}-snapshot.json"));
-        let mut state = if self.swaps_s08_journey() && retained_path.exists() {
+        let mut state = if self.s18_restored_selected() && selected == 1 {
+            // The managed recovered resident completed intake before stopping.
+            // Reuse its authenticated destination store; no original source
+            // owner or second discovery path is opened after device loss.
+            let mut state = self.published(selected, &self.config(selected, target, false)?)?;
+            self.snapshot_with_owner(selected, target, &snapshot_label, &mut state)?;
+            state
+        } else if self.swaps_s08_journey() && retained_path.exists() {
             let retained: Value = ck(
                 serde_json::from_slice(&read(&retained_path, 1 << 20)?),
                 "S08_PARTIAL_SNAPSHOT_DATA",
@@ -1236,6 +1244,7 @@ impl Run {
             || self.swaps_s08_journey()
             || self.swaps_s07_journey()
             || self.swaps_s09_journey()
+            || self.swaps_s18_journey()
         {
             // Stop the intake actor, then reuse one freshly reopened owner for
             // both the exact-height snapshot and the closure/history audits.
@@ -1273,8 +1282,7 @@ impl Run {
         )?;
         save(
             &self
-                .root
-                .join("results")
+                .swap_result_directory(selected)
                 .join(format!("state-{name}-{selected}.json")),
             &json!({"height":state.view.height(),"consensus_time":state.view.consensus_time(),
                 "native_context":actual,"disk_reopened":true,

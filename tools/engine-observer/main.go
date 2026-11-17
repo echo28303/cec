@@ -43,6 +43,8 @@ const maxPrefixBytes int64 = 65536
 const maxValidators = 1024
 const s08EmergencyRemovalProfile = "5e743d29f53ea1cb7e805221db1cd6ea27c555faefeed9811511b629c74a34ec"
 const s08RotationRemovalProfile = "f9fccc8600a9d6c7cf08527e833b385c4eaaca3e4fcdc178265473cd4ff9c4db"
+const swapsS18Schema = "cec-network-swaps-s18-local-v1"
+const swapsS18Profile = "d1b58f1df4d45fd4967b7395e7c0889c58e214aac68b75152603285a41a9498c"
 const s08OperationalEntrySchema = "cec-network-dpos-s08-operational-entry-local-v1"
 const b03AuthorityContinuitySchema = "cec-network-dpos-b03-authority-continuity-local-v1"
 const b10RetainedSchema = "cec-network-dpos-b10-retained-inactive-v1"
@@ -93,6 +95,7 @@ const (
 	s08OperationalEntryCapability
 	b01NativeLifecycleCapability
 	b03AuthorityContinuityCapability
+	swapsS18Capability
 )
 
 // The caller can select the closed subset lane, but only the authenticated
@@ -142,7 +145,7 @@ func (d nativeDescriptorSelection) claimsOperationalEntry() bool {
 }
 
 func (d nativeDescriptorSelection) claimsOperationalNative() bool {
-	return d.Schema == b10RetainedSchema || d.Staking.Profile == b10RetainedProfile || d.Schema == b10LifetimeSchema || d.Staking.Profile == b10LifetimeProfile || d.Schema == b10IntegratedSchema || d.Staking.Profile == b10IntegratedProfile || d.Schema == b10SwapLocalSchema || d.Staking.Profile == b10SwapLocalProfile || d.Schema == b10ConditionalLocalSchema || d.Staking.Profile == b10ConditionalLocalProfile || d.Schema == b10SupplyVestingF1LocalSchema || d.Staking.Profile == b10SupplyVestingF1LocalProfile || d.Schema == b10SupplyVestingLocalSchema || d.Staking.Profile == b10SupplyVestingLocalProfile || d.Schema == b10OwnerLocalSchema || d.Staking.Profile == b10OwnerLocalProfile || d.Schema == b10LocalSchema || d.Staking.Profile == b10LocalProfile || d.Schema == b08LocalSchema || d.Staking.Profile == b08LocalProfile || d.Schema == b07LocalSchema || d.Schema == b03AuthorityContinuitySchema || d.Schema == b06LocalSchema || d.Schema == b04LocalSchema || d.Staking.Profile == b03AuthorityContinuityProfile || d.claimsOperationalEntry() || d.Schema == b01NativeLifecycleSchema || d.Staking.Profile == b01NativeLifecycleProfile
+	return d.Schema == swapsS18Schema || d.Staking.Profile == swapsS18Profile || d.Schema == b10RetainedSchema || d.Staking.Profile == b10RetainedProfile || d.Schema == b10LifetimeSchema || d.Staking.Profile == b10LifetimeProfile || d.Schema == b10IntegratedSchema || d.Staking.Profile == b10IntegratedProfile || d.Schema == b10SwapLocalSchema || d.Staking.Profile == b10SwapLocalProfile || d.Schema == b10ConditionalLocalSchema || d.Staking.Profile == b10ConditionalLocalProfile || d.Schema == b10SupplyVestingF1LocalSchema || d.Staking.Profile == b10SupplyVestingF1LocalProfile || d.Schema == b10SupplyVestingLocalSchema || d.Staking.Profile == b10SupplyVestingLocalProfile || d.Schema == b10OwnerLocalSchema || d.Staking.Profile == b10OwnerLocalProfile || d.Schema == b10LocalSchema || d.Staking.Profile == b10LocalProfile || d.Schema == b08LocalSchema || d.Staking.Profile == b08LocalProfile || d.Schema == b07LocalSchema || d.Schema == b03AuthorityContinuitySchema || d.Schema == b06LocalSchema || d.Schema == b04LocalSchema || d.Staking.Profile == b03AuthorityContinuityProfile || d.claimsOperationalEntry() || d.Schema == b01NativeLifecycleSchema || d.Staking.Profile == b01NativeLifecycleProfile
 }
 
 func selectNativeCapability(genesis *types.GenesisDoc, keyed knownSubsetCapability) (knownSubsetCapability, error) {
@@ -155,6 +158,8 @@ func selectNativeCapability(genesis *types.GenesisDoc, keyed knownSubsetCapabili
 	}
 	var capability knownSubsetCapability
 	switch {
+	case keyed == swapsS18Capability && descriptor.Schema == swapsS18Schema && descriptor.Staking.Profile == swapsS18Profile:
+		capability = swapsS18Capability
 	case keyed == b03AuthorityContinuityCapability && descriptor.Schema == b10RetainedSchema && descriptor.Staking.Profile == b10RetainedProfile:
 		capability = b03AuthorityContinuityCapability
 	case keyed == b03AuthorityContinuityCapability && descriptor.Schema == b10LifetimeSchema && descriptor.Staking.Profile == b10LifetimeProfile:
@@ -966,7 +971,7 @@ func runFromSelectedHistory(genesisFile, expectedGenesisSHA, blockDirectory stri
 }
 
 func runFromSelectedHistoryParticipation(genesisFile, expectedGenesisSHA, blockDirectory string, endHeight int64, prefix *nativePrefix, out io.Writer, subset bool, keyed knownSubsetCapability, history *evidenceHistory, participation bool) error {
-	rotation := keyed != 0
+	rotation := keyed != 0 && keyed != swapsS18Capability
 	startHeight := int64(0)
 	if prefix != nil {
 		startHeight = prefix.Height
@@ -990,7 +995,7 @@ func runFromSelectedHistoryParticipation(genesisFile, expectedGenesisSHA, blockD
 	if err := history.accountClosureBytes(int64(len(rawGenesis))); err != nil {
 		return err
 	}
-	if rotation {
+	if keyed != 0 {
 		if subset {
 			return errors.New("crossed native capabilities")
 		}
@@ -1468,6 +1473,9 @@ func writeBlockFrame(out io.Writer, metadata interface{}, entries types.Txs) err
 // Complete native height-zero continuation from the pinned genesis, never a
 // caller-supplied JSON snapshot. The Rust parent additionally verifies CEC genesis.
 func inspectPrefix(genesisFile, expectedSHA string, out io.Writer) error {
+	return inspectPrefixCapability(genesisFile, expectedSHA, out, 0)
+}
+func inspectPrefixCapability(genesisFile, expectedSHA string, out io.Writer, capability knownSubsetCapability) error {
 	raw, err := readBounded(genesisFile)
 	if err != nil || len(expectedSHA) != 64 || digest(raw) != expectedSHA {
 		return errors.New("engine genesis file digest mismatch")
@@ -1476,7 +1484,11 @@ func inspectPrefix(genesisFile, expectedSHA string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if descriptor, err := readNativeDescriptorSelection(genesis); err == nil && descriptor.claimsOperationalNative() {
+	if capability == swapsS18Capability {
+		if _, err := selectNativeCapability(genesis, capability); err != nil {
+			return err
+		}
+	} else if descriptor, err := readNativeDescriptorSelection(genesis); err == nil && descriptor.claimsOperationalNative() {
 		return errors.New("operational entry requires explicit keyed capability")
 	}
 	return json.NewEncoder(out).Encode(struct {
@@ -1519,7 +1531,7 @@ func inspectFinalizedSelected(genesisFile, sha, rpc, expectedHash string, height
 // descriptor/profile selectors. Offline lifecycle descriptors never enter here.
 func inspectFinalizedCapability(genesisFile, sha, rpc, blocks, expectedHash string, height, seconds int64, nanos int, input io.Reader, out io.Writer, subset, evidenceOnly bool, keyed knownSubsetCapability) error {
 	operational := keyed == s08OperationalEntryCapability || keyed == b01NativeLifecycleCapability || keyed == b03AuthorityContinuityCapability
-	if keyed != 0 && !operational {
+	if keyed != 0 && !operational && keyed != swapsS18Capability {
 		return errors.New("unsupported live keyed capability")
 	}
 	raw, err := readBounded(genesisFile)
@@ -1536,7 +1548,7 @@ func inspectFinalizedCapability(genesisFile, sha, rpc, blocks, expectedHash stri
 		return errors.New("emergency removal is an offline-only capability")
 	}
 	descriptor, descriptorErr := readNativeDescriptorSelection(genesis)
-	if operational {
+	if operational || keyed == swapsS18Capability {
 		if subset {
 			return errors.New("crossed live authority modes")
 		}
@@ -1876,6 +1888,7 @@ func observerCommand(arguments []string, input io.Reader, output io.Writer) erro
 	seconds := flags.Int64("time-seconds", 0, "ABCI finalized seconds")
 	nanos := flags.Int("time-nanos", 0, "ABCI finalized nanos")
 	inspect := flags.Bool("inspect-genesis", false, "emit hash-checked native InitChain protobuf only")
+	swapsS18 := flags.Bool("cec-swaps-s18", false, "closed S18 fixed-four reweighting live and retained verifier")
 	rotation := flags.Bool("cec-dpos-s08-rotation", false, "reviewed finite offline S08 key-rotation capability")
 	continuity := flags.Bool("cec-dpos-b03-authority-continuity", false, "closed B03 authenticated dynamic membership and retained replay capability")
 	lifecycle := flags.Bool("cec-dpos-b01-native-lifecycle", false, "reviewed closed B01 native lifecycle live and retained replay capability")
@@ -1896,7 +1909,12 @@ func observerCommand(arguments []string, input io.Reader, output io.Writer) erro
 		return errors.New("participation-v1 requires stream-v2 replay")
 	}
 	var keyed knownSubsetCapability
-	if *continuity {
+	if *swapsS18 {
+		if *continuity || *lifecycle || *operational || *rotation || *subset {
+			return errors.New("crossed native capabilities")
+		}
+		keyed = swapsS18Capability
+	} else if *continuity {
 		if *lifecycle || *operational || *rotation || *subset {
 			return errors.New("crossed native capabilities")
 		}
@@ -1995,7 +2013,9 @@ func observerCommand(arguments []string, input io.Reader, output io.Writer) erro
 		if *inspect || *height != 0 || *blocks != "" || *suffix || *streamV2 {
 			err = errors.New("prefix inspection does not accept replay arguments")
 		} else {
-			if keyed != 0 {
+			if keyed == swapsS18Capability {
+				err = inspectPrefixCapability(*genesis, *genesisSHA, output, keyed)
+			} else if keyed != 0 {
 				err = inspectRotationPrefix(*genesis, *genesisSHA, output, keyed)
 			} else {
 				err = inspectPrefix(*genesis, *genesisSHA, output)

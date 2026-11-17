@@ -94,6 +94,14 @@ impl NamProfileFiles {
         };
         let artifacts = Arc::new(cec_nam::proof::Artifacts::derive()?);
         if artifacts.identity() != trust.genesis.proof {
+            // These are public proving-material identities. Keep provenance
+            // failures useful without exporting parameters or private state.
+            eprintln!(
+                "NAM_PUBLIC_PROFILE_IDENTITY compiled={} source={} retained={}",
+                hex::encode(artifacts.identity()),
+                hex::encode(artifacts.source_identity()),
+                hex::encode(trust.genesis.proof),
+            );
             return Err("NAM compiled proof material differs from launch pin".into());
         }
         for file in ["nam-parameters.bin", "nam-verifier.bin", "Cargo.lock"] {
@@ -189,6 +197,9 @@ impl NamProfileFiles {
                     }
                     Some("cec-swaps-s08-local-network-authorization-v1") => {
                         ApplicationGenesis::load_swaps_s08_local_with_cancel
+                    }
+                    Some("cec-swaps-s18-local-network-authorization-v1") => {
+                        ApplicationGenesis::load_swaps_s18_local_with_cancel
                     }
                     Some("cec-swaps-s09-local-network-authorization-v1") => {
                         ApplicationGenesis::load_swaps_s09_local_with_cancel

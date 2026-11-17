@@ -635,6 +635,7 @@ where
     // proof and authenticated-context checks still run.
     if genesis.ledger().descriptor().swaps_s06_local()
         || genesis.ledger().descriptor().swaps_s08_local()
+        || genesis.ledger().descriptor().swaps_s18_local()
         || genesis.ledger().descriptor().swaps_s09_local()
         || genesis.ledger().descriptor().swaps_s07_local()
     {

@@ -281,6 +281,7 @@ enum ObserverExecution {
     Original,
     S06KnownSubset,
     SwapsS04FixedFour,
+    SwapsS18,
     S07Evidence,
     S08Rotation,
     S08OperationalEntry,
@@ -681,6 +682,7 @@ impl NativeExecutable {
         let lock: EvidenceLock = serde_json::from_slice(bytes)?;
         lock.build.validate()?;
         let execution = match lock.capability.as_str() {
+            "cec-swaps-s18-local-v1" => ObserverExecution::SwapsS18,
             "cec-dpos-s07-evidence-v1" => ObserverExecution::S07Evidence,
             "cec-dpos-s08-rotation-v1" => ObserverExecution::S08Rotation,
             "cec-dpos-s08-operational-entry-v1" => ObserverExecution::S08OperationalEntry,
@@ -785,6 +787,36 @@ impl NativeExecutable {
             file,
             execution: ObserverExecution::SwapsS04FixedFour,
         })
+    }
+    /// Distinct S18 fixed-four verifier, including authenticated same-key power
+    /// transitions. Historical S08 helpers and their locks remain untouched.
+    pub fn pin_swaps_s18_controlled(
+        binary: &Path,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, NativeError> {
+        let executable = Self::pin_evidence_controlled(
+            binary,
+            cancel,
+            deadline,
+            include_bytes!("../../../artifacts/abci-observer-swaps-s18-lock.json"),
+        )?;
+        if !executable.swaps_s18() {
+            return Err(NativeError::BinaryPin);
+        }
+        Ok(executable)
+    }
+    /// The same S18 verifier supports the exact initial public-file transport;
+    /// the ABCI callback independently owns its height/root/context selection.
+    pub fn pin_swaps_s18_initial_handshake_controlled(
+        binary: &Path,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, NativeError> {
+        Self::pin_swaps_s18_controlled(binary, cancel, deadline)
+    }
+    pub fn swaps_s18(&self) -> bool {
+        matches!(self.execution, ObserverExecution::SwapsS18)
     }
     /// S08 selects a separate record for the unchanged fixed-four observer
     /// executable. Native admission still verifies its distinct S08 permit.
@@ -928,7 +960,11 @@ impl NativeExecutable {
             && (self.operational_entry() || self.native_lifecycle() || self.authority_continuity())
     }
     pub fn evidence_history(&self) -> bool {
-        self.s07_evidence() || self.rotation() || self.operational_native() || self.participation()
+        self.s07_evidence()
+            || self.rotation()
+            || self.operational_native()
+            || self.participation()
+            || self.swaps_s18()
     }
     pub fn s07_evidence(&self) -> bool {
         matches!(self.execution, ObserverExecution::S07Evidence)
@@ -1050,14 +1086,19 @@ impl NativeProcess {
         {
             return Err(NativeError::Protocol);
         }
-        if matches!(executable.execution, ObserverExecution::SwapsS04FixedFour)
-            && arguments
-                .iter()
-                .any(|argument| *argument == std::ffi::OsStr::new("--s06-known-subset"))
+        if matches!(
+            executable.execution,
+            ObserverExecution::SwapsS04FixedFour | ObserverExecution::SwapsS18
+        ) && arguments
+            .iter()
+            .any(|argument| *argument == std::ffi::OsStr::new("--s06-known-subset"))
         {
             return Err(NativeError::Protocol);
         }
         let mut selected_arguments = arguments.to_vec();
+        if executable.swaps_s18() {
+            selected_arguments.push(std::ffi::OsStr::new("--cec-swaps-s18"));
+        }
         if executable.authority_continuity() {
             selected_arguments.push(std::ffi::OsStr::new("--cec-dpos-b03-authority-continuity"));
         }
@@ -1368,6 +1409,52 @@ impl Drop for NativeProcess {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn swaps_s18_observer_keeps_historical_pins_and_fixed_cohort_mode() {
+        let raw = include_bytes!("../../../artifacts/abci-observer-swaps-s18-lock.json");
+        let lock: BuildLock = serde_json::from_slice(raw).unwrap();
+        lock.validate().unwrap();
+        let fields: serde_json::Value = serde_json::from_slice(raw).unwrap();
+        assert_eq!(fields["capability"], "cec-swaps-s18-local-v1");
+        for historical in [
+            include_bytes!("../../../artifacts/abci-observer-swaps-s08-lock.json").as_slice(),
+            include_bytes!("../../../artifacts/abci-observer-swaps-s08-tail-lock.json").as_slice(),
+        ] {
+            let old: BuildLock = serde_json::from_slice(historical).unwrap();
+            assert_ne!(lock.binary_sha256, old.binary_sha256);
+            assert!(
+                serde_json::from_slice::<SwapsS04FixedFourLock>(raw)
+                    .unwrap()
+                    .validate()
+                    .is_err()
+            );
+        }
+        assert!(matches!(
+            NativeExecutable::pin_swaps_s18_controlled(
+                Path::new("/bin/true"),
+                Arc::new(AtomicBool::new(false)),
+                Instant::now() + Duration::from_secs(1)
+            ),
+            Err(NativeError::BinaryPin)
+        ));
+        let selected = NativeExecutable {
+            file: File::open("/bin/true").unwrap(),
+            execution: ObserverExecution::SwapsS18,
+        };
+        assert!(selected.swaps_s18());
+        assert!(!selected.operational_native());
+        assert!(!selected.s06_subset());
+        assert!(matches!(
+            NativeProcess::spawn_pinned(
+                &selected,
+                &[std::ffi::OsStr::new("--s06-known-subset")],
+                None,
+                Arc::new(AtomicBool::new(false)),
+                Instant::now() + Duration::from_secs(1)
+            ),
+            Err(NativeError::Protocol)
+        ));
+    }
     #[test]
     fn swaps_s09_initial_handshake_requires_supplemental_file_transport_pin() {
         let raw = include_bytes!("../../../artifacts/abci-observer-swaps-s08-tail-lock.json");

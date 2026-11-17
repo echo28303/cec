@@ -137,9 +137,11 @@ impl NetworkDescriptor {
         let core_commission = v["schema_version"] == "cec-network-dpos-s05-p2-core-v1";
         let swaps_s05 = v["schema_version"] == "cec-network-swaps-s05-local-v1";
         let swaps_s06 = v["schema_version"] == "cec-network-swaps-s06-local-v1";
+        // Public signed-history readers may recognize the closed fixture. It
+        // remains categorically ineligible for network admission below.
         let swaps_s08 = v["schema_version"] == "cec-network-swaps-s08-local-v1"
-            || (cfg!(feature = "local-fault-tests")
-                && v["schema_version"] == "cec-network-swaps-freshness-component-v1");
+            || v["schema_version"] == "cec-network-swaps-freshness-component-v1";
+        let swaps_s18 = v["schema_version"] == "cec-network-swaps-s18-local-v1";
         let swaps_s09 = v["schema_version"] == "cec-network-swaps-s09-local-v1";
         let swaps_s07 = v["schema_version"] == "cec-network-swaps-s07-local-v1";
         let swaps_s04 = v["schema_version"] == "cec-network-swaps-s04-local-v1";
@@ -161,6 +163,7 @@ impl NetworkDescriptor {
             || swaps_s05
             || swaps_s06
             || swaps_s08
+            || swaps_s18
             || swaps_s09
             || swaps_s07;
         let core_handover = swap_core || v["schema_version"] == "cec-network-dpos-s05-p4-core-v1";
@@ -235,6 +238,7 @@ impl NetworkDescriptor {
             || swaps_s05
             || swaps_s06
             || swaps_s08
+            || swaps_s18
             || swaps_s09
             || swaps_s07;
         let native_financial = dpos_b10_swap_local
@@ -319,6 +323,8 @@ impl NetworkDescriptor {
                 || config.local_profile
                     != if swaps_s08 {
                         cec_core::pndr_s28_capacity::SwapsS08Local::identity()
+                    } else if swaps_s18 {
+                        cec_core::pndr_s28_capacity::SwapsS18Local::identity()
                     } else if swaps_s09 {
                         cec_core::pndr_s28_capacity::SwapsS09Local::identity()
                     } else if swaps_s07 {
@@ -815,9 +821,9 @@ impl NetworkDescriptor {
     pub fn dpos_native_financial(&self) -> bool {
         self.staking.is_some_and(|c| c.native_financial())
     }
-    /// Exact disposable signed fixture namespace, unavailable to normal builds.
+    /// Exact disposable signed-history fixture namespace. Recognition grants no
+    /// effects; network admission is always disabled, including normal builds.
     /// Its schema participates in the authenticated descriptor/config digest.
-    #[cfg(feature = "local-fault-tests")]
     pub fn swaps_freshness_component(&self) -> bool {
         cj::parse(&self.raw, MAX_DESCRIPTOR_BYTES).is_ok_and(|value| {
             value["schema_version"] == "cec-network-swaps-freshness-component-v1"
@@ -826,6 +832,11 @@ impl NetworkDescriptor {
     pub fn swaps_s08_local(&self) -> bool {
         self.staking.is_some_and(|c| {
             c.local_profile == cec_core::pndr_s28_capacity::SwapsS08Local::identity()
+        })
+    }
+    pub fn swaps_s18_local(&self) -> bool {
+        self.staking.is_some_and(|c| {
+            c.local_profile == cec_core::pndr_s28_capacity::SwapsS18Local::identity()
         })
     }
     pub fn swaps_s09_local(&self) -> bool {
@@ -853,6 +864,7 @@ impl NetworkDescriptor {
             || self.swaps_s05_local()
             || self.swaps_s06_local()
             || self.swaps_s08_local()
+            || self.swaps_s18_local()
             || self.swaps_s09_local()
             || self.swaps_s07_local()
     }
@@ -1008,6 +1020,7 @@ impl NetworkDescriptor {
             || self.swaps_s05_local()
             || self.swaps_s06_local()
             || self.swaps_s08_local()
+            || self.swaps_s18_local()
             || self.swaps_s09_local()
             || self.swaps_s07_local()
             || self.swaps_s04_local()
@@ -1202,6 +1215,19 @@ impl NetworkDescriptor {
             let allowed = if self.dpos_b10_unified_local() {
                 self.admission_kind_supported(&candidate.body.kind)
                     || matches!(candidate.body.kind, Kind::NativeReward { .. })
+            } else if self.swaps_s18_local() {
+                match &candidate.body.kind {
+                    Kind::Transfer | Kind::FeeContribution { .. } | Kind::Swap { .. } => true,
+                    Kind::DposClaim { statement } => {
+                        let claim = cec_nam::dpos::Statement::decode(statement)
+                            .map_err(LedgerError::Staking)?;
+                        matches!(
+                            claim.action,
+                            cec_nam::dpos::Action::Adopt | cec_nam::dpos::Action::RequestExit
+                        )
+                    }
+                    _ => false,
+                }
             } else if self.swaps_local() {
                 matches!(
                     &candidate.body.kind,
@@ -1421,7 +1447,6 @@ impl NetworkDescriptor {
         self.policy
     }
     pub fn network_admission_allowed(&self) -> bool {
-        #[cfg(feature = "local-fault-tests")]
         if self.swaps_freshness_component() {
             return false;
         }

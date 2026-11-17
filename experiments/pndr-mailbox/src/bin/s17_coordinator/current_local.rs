@@ -6,6 +6,7 @@ use super::*;
 mod w03_staged;
 
 const TAG: &[u8] = b"PNDRCURRENTD\x01";
+const SWAPS_S18_TAG: &[u8] = b"PNDRSWAPS18D\x01";
 const EXACT_COMPLETION_TAG: &[u8] = b"PNDRCURRENTLATE\x01";
 
 // This owner-local command opens one already configured provider. The plan
@@ -208,9 +209,9 @@ pub(super) fn chunk_bytes(_cap: w::Capacity) -> usize {
 pub(super) fn j5(work: &Path) -> bool {
     l::current_local_root(work).is_some_and(|root| {
         if l::is_current_local_owner_root(&root) {
-            return ["p/send", "q/send", "r/send"]
+            return l::current_owner_names(&root)
                 .iter()
-                .any(|name| work == root.join(name))
+                .any(|name| work == root.join(name).join("send"))
                 || (root == Path::new(l::PRIVATE_NAM_S09) && work == root.join("recovery/q/send"));
         }
         ["p/send", "q/send"].iter().any(|name| {
@@ -284,7 +285,7 @@ pub(super) fn upload_only(sender: &Path, recipient: &Path) -> bool {
         {
             return true;
         }
-        ["p", "q", "r"].iter().any(|name| {
+        l::current_owner_names(&root).iter().any(|name| {
             (sender == root.join(name).join("send") && recipient == root.join(name).join("recv"))
                 || (s30::is_root(&root)
                     && sender == root.join("recovery").join(name).join("send")
@@ -668,6 +669,141 @@ fn setup_inputs(raw: &[u8], owners: &[Owner]) -> Result<Zeroizing<Vec<u8>>> {
     Ok(inputs)
 }
 
+fn s18_bootstrap_bind(mounted: &File, exported: &File) -> Result<()> {
+    use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+    let a = mounted.metadata().map_err(|_| Error::Denied)?;
+    let b = exported.metadata().map_err(|_| Error::Denied)?;
+    l::need(a.is_dir() && b.is_dir() && a.dev() == b.dev() && a.ino() == b.ino())?;
+    for file in [mounted, exported] {
+        let metadata = file.metadata().map_err(|_| Error::Denied)?;
+        l::need(metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o7777 == 0o700)?;
+        let mut filesystem: libc::statfs = unsafe { std::mem::zeroed() };
+        l::need(
+            unsafe { libc::fstatfs(file.as_raw_fd(), &mut filesystem) } == 0
+                && filesystem.f_type == libc::TMPFS_MAGIC,
+        )?;
+    }
+    Ok(())
+}
+
+fn s18_existing_file(path: &Path, maximum: u64, exact: Option<u64>) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    pndr_mailbox::private_root(path.parent().ok_or(Error::Denied)?)?;
+    let metadata = std::fs::symlink_metadata(path).map_err(|_| Error::Denied)?;
+    l::need(
+        metadata.is_file()
+            && metadata.uid() == unsafe { libc::geteuid() }
+            && metadata.mode() & 0o7777 == 0o600
+            && metadata.nlink() == 1
+            && metadata.len() <= maximum
+            && exact.is_none_or(|size| metadata.len() == size),
+    )
+}
+
+fn s18_existing_provider_layout(root: &Path, locators: &[p::Id; 4]) -> Result<()> {
+    for seed in [
+        "service-a",
+        "service-b",
+        "domain-a",
+        "domain-b",
+        "session-a",
+        "session-b",
+        "session-c",
+        "session-validator3",
+    ] {
+        s18_existing_file(&root.join(seed), 32, Some(32))?;
+    }
+    s18_existing_file(&root.join("funding-origin"), 8, Some(8))?;
+    for name in ["p", "q", "r", "validator3"] {
+        let endpoint = root.join(name);
+        pndr_mailbox::private_root(&endpoint)?;
+        for name in ["send", "recv", "own-recv", "routes"] {
+            pndr_mailbox::private_root(&endpoint.join(name))?;
+        }
+        for name in [
+            "archive-worker-pin",
+            "enrollment",
+            "own-receive-enrollment",
+            "writer-context",
+            "sender-original",
+            "recipient-original",
+            "own-receive-original",
+            "original-recovery-kit",
+            "original-kit-binding",
+            "bootstrap-ready",
+        ] {
+            s18_existing_file(&endpoint.join(name), 16384, None)?;
+        }
+        for role in ["sa", "sb", "ra", "rb"] {
+            let domain = endpoint.join(role);
+            pndr_mailbox::private_root(&domain)?;
+            s18_existing_file(&domain.join("config"), 16384, None)?;
+            s18_existing_file(&domain.join("seed"), 32, Some(32))?;
+            pndr_mailbox::private_root(&domain.join("db"))?;
+        }
+        for locator in locators {
+            let route = endpoint.join("routes").join(hex_id(locator));
+            pndr_mailbox::private_root(&route.join("recv"))?;
+            s18_existing_file(&route.join("enrollment"), 16384, None)?;
+        }
+    }
+    Ok(())
+}
+
+fn s18_retained_setup(raw: &[u8], retained: &[u8], inputs: &[u8], digest: &[u8]) -> Result<()> {
+    l::need(raw == retained && digest == p::hash(inputs, &Metrics::default()))
+}
+
+fn s18_provider_bootstrap_after_loss(root: &Path, raw: &[u8], owners: &[Owner]) -> Result<bool> {
+    l::need(l::is_swaps_s18_root(root) && owners.len() == 4)?;
+    match std::fs::symlink_metadata(root.join("original-owner-offline.json")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err(Error::Denied),
+        Ok(_) => s18_existing_file(&root.join("original-owner-offline.json"), 65536, None)?,
+    }
+    s18_retained_provider_exports(root, raw, owners)?;
+    Ok(true)
+}
+
+fn s18_retained_provider_exports(root: &Path, raw: &[u8], owners: &[Owner]) -> Result<()> {
+    l::need(l::is_swaps_s18_root(root) && owners.len() == 4)?;
+    // Provider provisioning has its own pre-loss export. The original plan's
+    // /w paths must name that SAME private tmpfs bind, never source financial
+    // custody or not-yet-created destination original-inputs. This is startup
+    // DATA only; takeover/rebind retain their existing recovered-owner route.
+    let exported = pndr_mailbox::private_root(&root.join("service-inputs/w"))?;
+    let mounted = pndr_mailbox::private_root(&root.join("w"))?;
+    s18_bootstrap_bind(&mounted, &exported)?;
+    for name in ["p", "q", "r", "validator3"] {
+        let owner = root.join("w").join(name);
+        pndr_mailbox::private_root(&owner)?;
+        match std::fs::symlink_metadata(owner.join("account")) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            _ => return Err(Error::Denied),
+        }
+    }
+    s18_retained_setup(
+        raw,
+        &l::read(&root.join("provider-setup-plan"), 16384)?,
+        &setup_inputs(raw, owners)?,
+        &l::read(&root.join("provider-setup-inputs"), 32)?,
+    )?;
+    let mut locators = [[0; 32]; 4];
+    for (locator, owner) in locators.iter_mut().zip(owners) {
+        *locator = p::hash(&l::read(&owner.receive, 65536)?, &Metrics::default());
+    }
+    // The generic producer may create a fresh seed/domain/work directory when
+    // absent. A stopped after-loss restart may only reopen its complete cut.
+    s18_existing_provider_layout(root, &locators)?;
+    Ok(())
+}
+
+enum PlanContext<'a> {
+    Selected,
+    ProviderStartup,
+    ProtectedFinancial(&'a Driver),
+}
+
 struct Plan {
     root: PathBuf,
     clock: PathBuf,
@@ -677,15 +813,47 @@ struct Plan {
 }
 impl Plan {
     fn parse(raw: &[u8]) -> Result<Self> {
+        Self::parse_selected(raw, false)
+    }
+    fn parse_selected(raw: &[u8], swaps_s18: bool) -> Result<Self> {
+        Self::parse_selected_context(raw, swaps_s18, PlanContext::Selected)
+    }
+    fn parse_provider_selected(raw: &[u8], swaps_s18: bool) -> Result<Self> {
+        Self::parse_selected_context(raw, swaps_s18, PlanContext::ProviderStartup)
+    }
+    fn parse_workflow(raw: &[u8], driver: &Driver) -> Result<Self> {
+        let root = l::current_local_root(&driver.sender.work).ok_or(Error::Denied)?;
+        let swaps_s18 = l::is_swaps_s18_root(&root);
+        let context = if swaps_s18
+            && driver.sender.work.as_os_str() == root.join("q/send").as_os_str()
+            && root
+                .join("original-owner-offline.json")
+                .try_exists()
+                .map_err(|_| Error::Denied)?
+        {
+            PlanContext::ProtectedFinancial(driver)
+        } else {
+            PlanContext::Selected
+        };
+        Self::parse_selected_context(raw, swaps_s18, context)
+    }
+    fn parse_selected_context(
+        raw: &[u8],
+        swaps_s18: bool,
+        context: PlanContext<'_>,
+    ) -> Result<Self> {
         let mut r = l::Cursor::new(raw);
-        r.tag(TAG)?;
+        r.tag(if swaps_s18 { SWAPS_S18_TAG } else { TAG })?;
         l::need(r.byte()? == 1)?;
         let root = r.path()?;
+        l::need(l::is_swaps_s18_root(&root) == swaps_s18)?;
         let clock = r.path()?;
         let worker = PathBuf::from(std::str::from_utf8(r.blob(1000)?).map_err(|_| Error::Invalid)?);
         let worker_hash = r.array()?;
         let mut owners = Vec::new();
-        let owner_count = if l::is_dpos_original_operator_root(&root) {
+        let owner_count = if swaps_s18 {
+            4
+        } else if l::is_dpos_original_operator_root(&root) {
             1
         } else {
             3
@@ -699,8 +867,8 @@ impl Plan {
             });
         }
         r.end()?;
-        if l::is_dpos_s06_root(&root) {
-            for (owner, name) in owners.iter().zip(["p", "q", "r"]) {
+        if l::is_dpos_s06_root(&root) || swaps_s18 {
+            for (owner, name) in owners.iter().zip(l::current_owner_names(&root)) {
                 let base = root.join("w").join(name);
                 l::need(
                     owner.original == base.join("original")
@@ -757,7 +925,19 @@ impl Plan {
             let actual = p::hash(&setup_inputs(raw, &owners)?, &Metrics::default());
             l::need(l::read(&root.join("provider-setup-inputs"), 32)?.as_slice() == actual)?;
         }
-        if let Some((index, _, _, _)) = same_pair_owner(&root)
+        let retained_s18 = match context {
+            PlanContext::Selected => false,
+            PlanContext::ProviderStartup => {
+                swaps_s18 && s18_provider_bootstrap_after_loss(&root, raw, &owners)?
+            }
+            PlanContext::ProtectedFinancial(driver) => {
+                l::need(swaps_s18)?;
+                s18_protected_financial_plan(&root, raw, &owners, driver)?;
+                true
+            }
+        };
+        if !retained_s18
+            && let Some((index, _, _, _)) = same_pair_owner(&root)
             && let Some(imported) = recovery_imported_owner(&root, &owners[index])?
         {
             owners[index] = imported;
@@ -801,9 +981,229 @@ pub(super) fn nam_replacement_key_digests(root: &Path) -> Result<[p::Id; 2]> {
         ),
     ])
 }
+fn s18_rebind_paths(root: &Path, sender: &Path, recipient: &Path) -> Result<[PathBuf; 3]> {
+    l::need(
+        l::is_swaps_s18_root(root)
+            && sender == root.join("q/send")
+            && recipient == root.join("q/recv"),
+    )?;
+    let inputs = root.join("q/restore-inputs");
+    Ok([
+        inputs.join("original"),
+        inputs.join("software-backend"),
+        inputs.join("service-recovery"),
+    ])
+}
+
+fn i5_recovery_enrollment(driver: &Driver, recipient: &RecipientDelivery) -> Result<Vec<u8>> {
+    let mut out = b"PNDRS17EN\x01".to_vec();
+    l::blob(&mut out, &checked(driver.sender.pair.encode())?)?;
+    l::blob(&mut out, &checked(recipient.pair.encode())?)?;
+    for domain in 0..2 {
+        enrollment(
+            &mut out,
+            &recipient.services[domain].catalog,
+            driver.domains[domain],
+        )?;
+        enrollment(
+            &mut out,
+            &driver.sender.services[domain].catalog,
+            driver.domains[domain],
+        )?;
+    }
+    Ok(out)
+}
+
+fn s18_rebind_owner_context(driver: &Driver) -> Result<[PathBuf; 3]> {
+    let root = l::current_local_root(&driver.sender.work).ok_or(Error::Denied)?;
+    let own = driver.own_receive.as_ref().ok_or(Error::Denied)?;
+    let paths = s18_financial_owner_paths(&root, &driver.sender.work, &own.work)?;
+    l::need(
+        driver.replacement.is_none()
+            && driver.sender.pair.capacity == w::Capacity::DposI5LocalV1
+            && own.pair.capacity == w::Capacity::DposI5LocalV1
+            && own.pair.original == driver.sender.pair.original,
+    )?;
+    s18_existing_file(&root.join("original-owner-offline.json"), 65536, None)?;
+    let provider = pndr_mailbox::private_root(&root.join("q"))?;
+    s18_bootstrap_bind(&provider, &provider)?;
+    let mounted = pndr_mailbox::private_root(&root.join("w"))?;
+    let exported = pndr_mailbox::private_root(&root.join("service-inputs/w"))?;
+    s18_bootstrap_bind(&mounted, &exported)?;
+    match std::fs::symlink_metadata(root.join("w/q/account")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        _ => return Err(Error::Denied),
+    }
+    l::need(
+        i5_recovery_enrollment(driver, own)?.as_slice()
+            == l::read(&root.join("q/own-receive-enrollment"), 16384)?.as_slice(),
+    )?;
+    Ok(paths)
+}
+
+fn s18_financial_owner_paths(
+    root: &Path,
+    sender: &Path,
+    own_receive: &Path,
+) -> Result<[PathBuf; 3]> {
+    let paths = s18_rebind_paths(root, sender, &root.join("q/recv"))?;
+    l::need(own_receive.as_os_str() == root.join("q/own-recv").as_os_str())?;
+    Ok(paths)
+}
+
+fn s18_rebind_context(driver: &Driver) -> Result<[PathBuf; 3]> {
+    let paths = s18_rebind_owner_context(driver)?;
+    let root = l::current_local_root(&driver.sender.work).ok_or(Error::Denied)?;
+    s18_rebind_paths(&root, &driver.sender.work, &driver.recipient.work)?;
+    l::need(
+        driver.recipient.pair.capacity == w::Capacity::DposI5LocalV1
+            && i5_recovery_enrollment(driver, &driver.recipient)?.as_slice()
+                == l::read(&root.join("q/enrollment"), 16384)?.as_slice(),
+    )?;
+    Ok(paths)
+}
+
+/// Financial use of the retained exports additionally requires the original
+/// recovered factors and the authenticated current successor of the saved FENCE.
+/// A provider-startup plan alone never grants this route.
+fn s18_protected_financial_plan(
+    root: &Path,
+    raw: &[u8],
+    owners: &[Owner],
+    driver: &Driver,
+) -> Result<()> {
+    l::need(l::current_local_root(&driver.sender.work).as_deref() == Some(root))?;
+    let paths = s18_rebind_owner_context(driver)?;
+    s18_retained_provider_exports(root, raw, owners)?;
+    let inputs = pndr_mailbox::private_root(paths[0].parent().ok_or(Error::Denied)?)?;
+    s18_bootstrap_bind(&inputs, &inputs)?;
+    let original = l::read(&paths[0], 160)?;
+    let backend = l::read(&paths[1], 234)?;
+    let kit = l::read(&paths[2], 16384)?;
+    s18_financial_factor_binding(
+        [&original, &backend, &kit],
+        [
+            &l::read(&owners[1].original, 160)?,
+            &l::read(&owners[1].backend, 234)?,
+        ],
+        &driver.sender.pair.original,
+        &l::read(&root.join("q/original-recovery-kit"), 16384)?,
+        &l::read(&root.join("q/original-kit-binding"), 32)?,
+    )?;
+    let outgoing = l::read(&root.join("q/enrollment"), 16384)?;
+    let configs = [
+        l::read(&root.join("q/sa/config"), 16384)?,
+        l::read(&root.join("q/sb/config"), 16384)?,
+    ];
+    pndr_mailbox::pndr_s28_grant::verify_local_archive_authority(
+        &driver.sender.pair.original,
+        &outgoing,
+        &kit,
+        [&configs[0], &configs[1]],
+        w::Capacity::DposI5LocalV1.identity(),
+    )
+    .map_err(|_| Error::Denied)?;
+    let fence = v::Transaction::parse(
+        &l::read(
+            &driver.sender.work.join("fence/committed"),
+            driver.sender.pair.capacity.max_body(),
+        )?,
+        &driver.sender.pair,
+    )?;
+    let proof = certificate(&driver.sender.pair, &fence)?;
+    let writers = s19::saved_fence_writers(&driver.sender, &proof)?;
+    let current = driver.sender.current()?;
+    certificate(&driver.sender.pair, &current)?;
+    l::need(
+        current.statement == fence.statement
+            || (current.statement.kind == w::PUBLISH
+                && current.statement.pair == fence.statement.pair
+                && writers.iter().all(|writer| {
+                    current.statement.generation == writer.fields().generation
+                        && current.statement.session == writer.fields().session
+                })),
+    )
+}
+
+fn s18_financial_factor_binding(
+    factors: [&[u8]; 3],
+    exported: [&[u8]; 2],
+    original: &[u8; 160],
+    kit: &[u8],
+    kit_digest: &[u8],
+) -> Result<()> {
+    l::need(
+        factors[0] == original
+            && factors[0] == exported[0]
+            && factors[1].len() == 234
+            && factors[1] == exported[1]
+            && !factors[2].is_empty()
+            && factors[2] == kit
+            && kit_digest == p::hash(kit, &Metrics::default()),
+    )
+}
+
+fn s18_inline_rebind_factors(body: &[u8], original: &[u8; 160]) -> Result<[Zeroizing<Vec<u8>>; 3]> {
+    let mut request = l::Cursor::new(body);
+    request.tag(b"PNDRW09REBIND\x01")?;
+    let factors = [
+        Zeroizing::new(request.blob(160)?.to_vec()),
+        Zeroizing::new(request.blob(234)?.to_vec()),
+        Zeroizing::new(request.blob(16384)?.to_vec()),
+    ];
+    request.end()?;
+    l::need(
+        factors[0].as_slice() == original && factors[1].len() == 234 && !factors[2].is_empty(),
+    )?;
+    Ok(factors)
+}
+
+fn s18_rebind_stage_with(
+    paths: &[PathBuf; 3],
+    factors: &[Zeroizing<Vec<u8>>; 3],
+    mut stable: impl FnMut(&Path, &[u8]) -> Result<()>,
+) -> Result<Vec<u8>> {
+    let mut normalized = Vec::new();
+    for (path, bytes) in paths.iter().zip(factors) {
+        stable(path, bytes)?;
+        path_blob(&mut normalized, path)?;
+    }
+    Ok(normalized)
+}
+
+/// Carry only recovered original factors into the already retained provider's
+/// private tmpfs. This does not expose the destination wallet or select a new
+/// kit, pair, enrollment, writer generation, term or service grant.
+pub(super) fn s18_rebind_inputs(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
+    let paths = s18_rebind_context(driver)?;
+    let factors = s18_inline_rebind_factors(body, &driver.sender.pair.original)?;
+    let root = driver.sender.work.parent().ok_or(Error::Denied)?;
+    l::need(
+        factors[2].as_slice() == l::read(&root.join("original-recovery-kit"), 16384)?.as_slice()
+            && l::read(&root.join("original-kit-binding"), 32)?.as_slice()
+                == p::hash(&factors[2], &Metrics::default()),
+    )?;
+    let inputs = paths[0].parent().ok_or(Error::Denied)?;
+    s26::directory(inputs)?;
+    let directory = pndr_mailbox::private_root(inputs)?;
+    s18_bootstrap_bind(&directory, &directory)?;
+    s18_rebind_stage_with(&paths, &factors, s26::stable)
+}
+
 pub(super) fn i5_recovery_inputs(driver: &Driver) -> Result<Option<[PathBuf; 3]>> {
     if driver.sender.pair.capacity != w::Capacity::DposI5LocalV1 {
         return Ok(None);
+    }
+    if l::current_local_root(&driver.sender.work).is_some_and(|root| l::is_swaps_s18_root(&root)) {
+        let paths = s18_rebind_context(driver)?;
+        let root = driver.sender.work.parent().ok_or(Error::Denied)?;
+        l::need(
+            l::read(&paths[0], 160)?.as_slice() == driver.sender.pair.original
+                && l::read(&paths[1], 234)?.len() == 234
+                && l::read(&paths[2], 16384)?.as_slice()
+                    == l::read(&root.join("original-recovery-kit"), 16384)?.as_slice(),
+        )?;
+        return Ok(Some(paths));
     }
     if let Some(root) = l::current_local_root(&driver.sender.work).filter(|root| {
         l::is_wallet_s01b_root(root)
@@ -844,7 +1244,7 @@ pub(super) fn i5_recovery_inputs(driver: &Driver) -> Result<Option<[PathBuf; 3]>
             && driver.recipient.pair.capacity == w::Capacity::DposI5LocalV1,
     )?;
     let raw = l::read(&root.join("provider-setup-plan"), 16384)?;
-    let plan = Plan::parse(&raw)?;
+    let plan = Plan::parse_selected(&raw, l::is_swaps_s18_root(root))?;
     let owner = &plan.owners[selected.map_or(2, |(index, _, _, _)| index)];
     let inputs =
         root.join(selected.map_or("recovery/r/original-inputs", |(_, _, _, inputs)| inputs));
@@ -858,27 +1258,10 @@ pub(super) fn i5_recovery_inputs(driver: &Driver) -> Result<Option<[PathBuf; 3]>
         own.pair.original == driver.sender.pair.original
             && own.pair.capacity == w::Capacity::DposI5LocalV1,
     )?;
-    let encode = |recipient: &RecipientDelivery| -> Result<Vec<u8>> {
-        let mut out = b"PNDRS17EN\x01".to_vec();
-        l::blob(&mut out, &checked(driver.sender.pair.encode())?)?;
-        l::blob(&mut out, &checked(recipient.pair.encode())?)?;
-        for domain in 0..2 {
-            enrollment(
-                &mut out,
-                &recipient.services[domain].catalog,
-                driver.domains[domain],
-            )?;
-            enrollment(
-                &mut out,
-                &driver.sender.services[domain].catalog,
-                driver.domains[domain],
-            )?;
-        }
-        Ok(out)
-    };
     l::need(
-        encode(own)?.as_slice() == l::read(&inputs.join("enrollment"), 16384)?.as_slice()
-            && encode(&driver.recipient)?.as_slice()
+        i5_recovery_enrollment(driver, own)?.as_slice()
+            == l::read(&inputs.join("enrollment"), 16384)?.as_slice()
+            && i5_recovery_enrollment(driver, &driver.recipient)?.as_slice()
                 == l::read(&root.join(label).join("enrollment"), 16384)?.as_slice(),
     )?;
     Ok(Some([
@@ -982,7 +1365,8 @@ impl Providers {
         };
         let executable = std::env::current_exe().map_err(|_| Error::StorageUnavailable)?;
         for domain in 0..2 {
-            let mut request = TAG.to_vec();
+            let swaps_s18 = l::is_swaps_s18_root(root);
+            let mut request = if swaps_s18 { SWAPS_S18_TAG } else { TAG }.to_vec();
             request.push(2);
             path_blob(&mut request, root)?;
             path_blob(&mut request, clock)?;
@@ -1005,7 +1389,11 @@ impl Providers {
                     .map_err(|_| Error::StorageUnavailable)
             };
             let child = Command::new(&executable)
-                .arg("--local-current")
+                .arg(if swaps_s18 {
+                    "--swaps-s18-current"
+                } else {
+                    "--local-current"
+                })
                 .arg(&plan)
                 .env_clear()
                 .stdin(Stdio::null())
@@ -1086,8 +1474,9 @@ impl Drop for Providers {
     }
 }
 fn provider(raw: &[u8]) -> Result<()> {
+    let swaps_s18 = raw.starts_with(SWAPS_S18_TAG);
     let mut r = l::Cursor::new(raw);
-    r.tag(TAG)?;
+    r.tag(if swaps_s18 { SWAPS_S18_TAG } else { TAG })?;
     l::need(r.byte()? == 2)?;
     let root = r.path()?;
     let clock = r.path()?;
@@ -1095,7 +1484,8 @@ fn provider(raw: &[u8]) -> Result<()> {
     l::need(
         l::current_local_root(&root).as_ref() == Some(&root)
             && clock == root.join("clock")
-            && domain < 2,
+            && domain < 2
+            && l::is_swaps_s18_root(&root) == swaps_s18,
     )?;
     let mut names: Vec<&str> = if w03_staged::is_root(&root) {
         let mut names = if domain == 0 {
@@ -1128,6 +1518,13 @@ fn provider(raw: &[u8]) -> Result<()> {
     } else {
         vec!["p/sb", "p/rb", "q/sb", "q/rb", "r/sb"]
     };
+    if swaps_s18 {
+        names.extend(if domain == 0 {
+            ["validator3/sa", "validator3/ra"]
+        } else {
+            ["validator3/sb", "validator3/rb"]
+        });
+    }
     if root == Path::new(l::PRIVATE_NAM_S09)
         && root.join("q/original-replacement-bootstrap").exists()
     {
@@ -1615,8 +2012,11 @@ pub(super) fn workflow(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
                 );
                 (receive, change, Some(origin))
             } else {
-                let plan = Plan::parse(&l::read(&run.join("provider-setup-plan"), 16384)?)?;
-                let owner = ["p", "q", "r"]
+                let plan = Plan::parse_workflow(
+                    &l::read(&run.join("provider-setup-plan"), 16384)?,
+                    driver,
+                )?;
+                let owner = l::current_owner_names(&run)
                     .iter()
                     .position(|name| driver.sender.work == run.join(name).join("send"))
                     .ok_or(Error::Denied)?;
@@ -1982,7 +2382,7 @@ pub(super) fn renewal_audit(root: &Path) -> Result<()> {
     let mut grants = 0u64;
     let mut sets = 0u64;
     let mut matching = 0u64;
-    for role in ["p", "q", "r"] {
+    for role in l::current_owner_names(root) {
         let endpoint = root.join(role);
         let raw = l::read(&endpoint.join("original-recovery-kit"), 16384)?;
         let mut cursor = l::Cursor::new(&raw);
@@ -2097,6 +2497,10 @@ fn startup<T>(stage: &'static str, action: impl FnOnce() -> Result<T>) -> Result
 }
 pub(super) fn run(raw: &[u8]) -> Result<()> {
     startup("SETUP_OR_SERVE", || run_at(raw))
+}
+pub(super) fn run_swaps_s18(raw: &[u8]) -> Result<()> {
+    l::need(raw.starts_with(SWAPS_S18_TAG))?;
+    startup("SWAPS_S18_SETUP_OR_SERVE", || run_at_selected(raw, true))
 }
 fn run_offline_sender(plan: &Plan) -> Result<()> {
     l::need(
@@ -2465,17 +2869,58 @@ fn protect_third_own_keys(
     Ok(())
 }
 
+/// The S18 master Catalog uses Bob's actual original archive services. These
+/// are the already signed right-1 capabilities selected by normal namespace
+/// provisioning, not a new grant or a replacement policy. NativeCatalog enroll
+/// reauthenticates them through each provider's normal Catalog authority API.
+fn export_swaps_s18_catalog_providers(root: &Path, bob: &Driver) -> Result<()> {
+    l::need(
+        l::is_swaps_s18_root(root)
+            && bob.sender.work == root.join("q/send")
+            && bob.sender.pair.capacity == w::Capacity::DposI5LocalV1,
+    )?;
+    let mut providers = Zeroizing::new(b"PNDRW09CATS\x01".to_vec());
+    for (service, role) in bob.sender.services.iter().zip(["sa", "sb"]) {
+        let pin = service.catalog.pin();
+        let capability = service
+            .puts
+            .iter()
+            .find(|capability| capability.grant().right == 1)
+            .ok_or(Error::Denied)?;
+        let grant = capability.grant();
+        l::need(
+            service.endpoint == root.join("q").join(role).join("m.sock")
+                && pin.network().as_slice() == &bob.sender.pair.original[..32]
+                && grant.capacity == bob.sender.pair.capacity
+                && grant.namespace == *service.catalog.namespace()
+                && capability.bytes().len() <= 492,
+        )?;
+        providers.extend(pin.service());
+        providers.extend(pin.public_key());
+        providers.extend(pin.network());
+        providers.extend((capability.bytes().len() as u16).to_be_bytes());
+        providers.extend(capability.bytes());
+    }
+    let inputs = root.join("recovery-inputs");
+    s26::directory(&inputs)?;
+    s26::stable(&inputs.join("catalog-provider-enrollment"), &providers)
+}
+
 fn run_at(raw: &[u8]) -> Result<()> {
-    if raw.starts_with(w03_staged::TAG) || raw.starts_with(w03_staged::S08_TAG) {
+    run_at_selected(raw, false)
+}
+fn run_at_selected(raw: &[u8], swaps_s18: bool) -> Result<()> {
+    l::need(raw.starts_with(SWAPS_S18_TAG) == swaps_s18)?;
+    if !swaps_s18 && (raw.starts_with(w03_staged::TAG) || raw.starts_with(w03_staged::S08_TAG)) {
         return w03_staged::run(raw);
     }
-    if raw.get(TAG.len()) == Some(&3) {
+    if !swaps_s18 && raw.get(TAG.len()) == Some(&3) {
         return startup("HEALTHY_OWNER", || run_healthy_nam_owner(raw));
     }
     if raw.get(TAG.len()) == Some(&2) {
         return startup("PROVIDER_CHILD", || provider(raw));
     }
-    let plan = startup("PLAN", || Plan::parse(raw))?;
+    let plan = startup("PLAN", || Plan::parse_provider_selected(raw, swaps_s18))?;
     if l::is_dpos_original_operator_root(&plan.root) {
         return run_original_operator(raw, &plan);
     }
@@ -2524,7 +2969,11 @@ fn run_at(raw: &[u8]) -> Result<()> {
     let p_root = plan.root.join("p");
     let q_root = plan.root.join("q");
     let r_root = plan.root.join("r");
-    for root in [&p_root, &q_root, &r_root] {
+    let validator_root = plan.root.join("validator3");
+    for root in [&p_root, &q_root, &r_root]
+        .into_iter()
+        .chain(swaps_s18.then_some(&validator_root))
+    {
         s26::directory(root)?;
         let mut pin = Vec::new();
         path_blob(&mut pin, &plan.worker)?;
@@ -2547,11 +2996,24 @@ fn run_at(raw: &[u8]) -> Result<()> {
     if nam {
         roots.extend([r_root.join("ra"), r_root.join("rb")]);
     }
-    let sessions = [
+    if swaps_s18 {
+        roots.extend([
+            validator_root.join("sa"),
+            validator_root.join("sb"),
+            validator_root.join("ra"),
+            validator_root.join("rb"),
+        ]);
+    }
+    let mut sessions = vec![
         *s26::retained_random(&plan.root.join("session-a"))?,
         *s26::retained_random(&plan.root.join("session-b"))?,
         *s26::retained_random(&plan.root.join("session-c"))?,
     ];
+    if swaps_s18 {
+        sessions.push(*s26::retained_random(
+            &plan.root.join("session-validator3"),
+        )?);
+    }
     let domain = |index: usize, session: usize, delivery: bool| {
         let stage = [
             "DOMAIN_P_SA",
@@ -2566,6 +3028,10 @@ fn run_at(raw: &[u8]) -> Result<()> {
             "DOMAIN_R_SB",
             "DOMAIN_R_RA",
             "DOMAIN_R_RB",
+            "DOMAIN_VALIDATOR3_SA",
+            "DOMAIN_VALIDATOR3_SB",
+            "DOMAIN_VALIDATOR3_RA",
+            "DOMAIN_VALIDATOR3_RB",
         ][index];
         startup(stage, || {
             s26::domain(
@@ -2585,6 +3051,10 @@ fn run_at(raw: &[u8]) -> Result<()> {
         domain(7, 1, true)?;
         domain(10, 2, true)?;
         domain(11, 2, true)?;
+        if swaps_s18 {
+            domain(14, 3, true)?;
+            domain(15, 3, true)?;
+        }
     }
     // Each sender's archive pair is fixed for its entire wallet lifetime.
     let mut a = startup("ASSEMBLE_P", || {
@@ -2683,8 +3153,32 @@ fn run_at(raw: &[u8]) -> Result<()> {
             domains,
         )
     })?;
+    let mut d = if swaps_s18 {
+        Some(startup("ASSEMBLE_VALIDATOR3", || {
+            assemble_driver(
+                &validator_root,
+                plan.owners[3].original.clone(),
+                plan.clock.clone(),
+                plan.owners[3].backend.clone(),
+                plan.worker.clone(),
+                plan.worker_hash,
+                [originals[3].clone(), originals[3].clone()],
+                domain(12, 3, false)?,
+                domain(14, 3, true)?,
+                domain(13, 3, false)?,
+                domain(15, 3, true)?,
+                domains,
+            )
+        })?)
+    } else {
+        None
+    };
     if nam {
-        for (index, driver) in [&mut a, &mut b, &mut c].into_iter().enumerate() {
+        for (index, driver) in [&mut a, &mut b, &mut c]
+            .into_iter()
+            .chain(d.iter_mut())
+            .enumerate()
+        {
             let own = own_recipient(driver)?;
             let root = driver.sender.work.parent().ok_or(Error::Invalid)?;
             let mut enrolled = b"PNDRS17EN\x01".to_vec();
@@ -2715,21 +3209,35 @@ fn run_at(raw: &[u8]) -> Result<()> {
         }
     }
     if l::is_current_local_owner_root(&plan.root) {
-        l::need([&a, &b, &c].into_iter().all(|driver| {
+        l::need([&a, &b, &c].into_iter().chain(d.iter()).all(|driver| {
             driver.sender.pair.capacity == capacity(&plan.root)
                 && driver.recipient.pair.capacity == capacity(&plan.root)
         }))?;
-        multi_routes::initialize(
-            &plan.root,
-            &std::array::from_fn(|index| plan.owners[index].receive.clone()),
-            &std::array::from_fn(|index| plan.owners[index].change.clone()),
-            [&mut a, &mut b, &mut c],
-        )?;
+        if let Some(d) = d.as_mut() {
+            multi_routes::initialize(
+                &plan.root,
+                &std::array::from_fn::<_, 4, _>(|index| plan.owners[index].receive.clone()),
+                &std::array::from_fn::<_, 4, _>(|index| plan.owners[index].change.clone()),
+                [&mut a, &mut b, &mut c, d],
+            )?;
+        } else {
+            multi_routes::initialize(
+                &plan.root,
+                &std::array::from_fn(|index| plan.owners[index].receive.clone()),
+                &std::array::from_fn(|index| plan.owners[index].change.clone()),
+                [&mut a, &mut b, &mut c],
+            )?;
+        }
     }
-    for (index, driver) in [&a, &b, &c].into_iter().enumerate() {
+    for (index, driver) in [&a, &b, &c].into_iter().chain(d.iter()).enumerate() {
         let root = driver.sender.work.parent().ok_or(Error::Invalid)?;
         let kit = startup(
-            ["KIT_ENCODE_P", "KIT_ENCODE_Q", "KIT_ENCODE_R"][index],
+            [
+                "KIT_ENCODE_P",
+                "KIT_ENCODE_Q",
+                "KIT_ENCODE_R",
+                "KIT_ENCODE_VALIDATOR3",
+            ][index],
             || s19::encode_original(driver),
         )?;
         s26::stable(&root.join("original-recovery-kit"), &kit)?;
@@ -2738,7 +3246,12 @@ fn run_at(raw: &[u8]) -> Result<()> {
             &p::hash(&kit, &driver.sender.m),
         )?;
         let checked = startup(
-            ["KIT_VERIFY_P", "KIT_VERIFY_Q", "KIT_VERIFY_R"][index],
+            [
+                "KIT_VERIFY_P",
+                "KIT_VERIFY_Q",
+                "KIT_VERIFY_R",
+                "KIT_VERIFY_VALIDATOR3",
+            ][index],
             || {
                 s19::load_original_bytes(
                     &kit,
@@ -2757,7 +3270,7 @@ fn run_at(raw: &[u8]) -> Result<()> {
         )?;
     }
     let mut scopes = Vec::new();
-    for driver in [&a, &b, &c] {
+    for driver in [&a, &b, &c].into_iter().chain(d.iter()) {
         if let Some(own) = &driver.own_receive {
             for service in &own.services {
                 scopes.push((service.endpoint.clone(), service.catalog.clone()));
@@ -2784,32 +3297,60 @@ fn run_at(raw: &[u8]) -> Result<()> {
             roots.push(path);
         }
     }
+    if swaps_s18 {
+        startup("SWAPS_S18_CATALOG_PROVIDER_EXPORT", || {
+            export_swaps_s18_catalog_providers(&plan.root, &b)
+        })?;
+    }
     let mut providers = startup("PROVIDER_START", || {
         Providers::start(&plan.root, &plan.clock, &roots, &scopes)
     })?;
-    for (index, driver) in [&mut a, &mut b, &mut c].into_iter().enumerate() {
-        startup(["ADMISSION_P", "ADMISSION_Q", "ADMISSION_R"][index], || {
-            s30::install_original_admission(driver)
-        })?;
-        startup(["INVENTORY_P", "INVENTORY_Q", "INVENTORY_R"][index], || {
-            { s26::restore_current_startup_inventory(driver) }
-        })?;
+    for (index, driver) in [&mut a, &mut b, &mut c]
+        .into_iter()
+        .chain(d.iter_mut())
+        .enumerate()
+    {
+        startup(
+            [
+                "ADMISSION_P",
+                "ADMISSION_Q",
+                "ADMISSION_R",
+                "ADMISSION_VALIDATOR3",
+            ][index],
+            || s30::install_original_admission(driver),
+        )?;
+        startup(
+            [
+                "INVENTORY_P",
+                "INVENTORY_Q",
+                "INVENTORY_R",
+                "INVENTORY_VALIDATOR3",
+            ][index],
+            || s26::restore_current_startup_inventory(driver),
+        )?;
     }
     l::need(
         [&a, &b, &c]
             .into_iter()
+            .chain(d.iter())
             .filter(|driver| driver.startup_pending.is_some())
             .count()
             <= 1,
     )?;
     if nam {
-        for (index, driver) in [&mut a, &mut b, &mut c].into_iter().enumerate() {
+        for (index, driver) in [&mut a, &mut b, &mut c]
+            .into_iter()
+            .chain(d.iter_mut())
+            .enumerate()
+        {
             let target = if plan.root == Path::new(l::PRIVATE_NAM_S09) && index == 1 {
                 0
+            } else if index == 3 {
+                3 // The operator has its own receive namespace and no swap route.
             } else {
                 (index + 1) % 3
             };
-            startup(["KEY_P", "KEY_Q", "KEY_R"][index], || {
+            startup(["KEY_P", "KEY_Q", "KEY_R", "KEY_VALIDATOR3"][index], || {
                 if plan.root == Path::new(l::PRIVATE_NAM_S09) && index == 2 {
                     protect_third_own_keys(
                         driver,
@@ -2882,12 +3423,20 @@ fn run_at(raw: &[u8]) -> Result<()> {
             })?;
         }
     }
-    let listeners = [
+    let mut listeners = vec![
         startup("LISTENER_P", || s26::listener(&p_root))?,
         startup("LISTENER_Q", || s26::listener(&q_root))?,
         startup("LISTENER_R", || s26::listener(&r_root))?,
     ];
-    for root in [&p_root, &q_root, &r_root] {
+    if swaps_s18 {
+        listeners.push(startup("LISTENER_VALIDATOR3", || {
+            s26::listener(&validator_root)
+        })?);
+    }
+    for root in [&p_root, &q_root, &r_root]
+        .into_iter()
+        .chain(swaps_s18.then_some(&validator_root))
+    {
         s26::stable(
             &root.join("bootstrap-ready"),
             b"CURRENT_LOCAL_REAL_KEY_PROTECTION_READY_NOT_NATIVE_AUTHORITY\n",
@@ -2900,7 +3449,10 @@ fn run_at(raw: &[u8]) -> Result<()> {
     let outcome = (|| {
         while !STOP.load(Ordering::SeqCst) {
             providers.check()?;
-            for (listener, driver) in listeners.iter().zip([&mut a, &mut b, &mut c]) {
+            for (listener, driver) in listeners
+                .iter()
+                .zip([&mut a, &mut b, &mut c].into_iter().chain(d.iter_mut()))
+            {
                 s18::serve_request(
                     listener.listener.as_ref().ok_or(Error::IntegrityFailure)?,
                     driver,
@@ -2922,6 +3474,430 @@ fn run_at(raw: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swaps_s18_financial_plan_requires_exact_recovered_provider_and_original_factors() {
+        for selected in l::PRIVATE_SWAPS_S18_ROOTS {
+            let root = Path::new(selected);
+            assert_eq!(
+                s18_financial_owner_paths(root, &root.join("q/send"), &root.join("q/own-recv"))
+                    .unwrap(),
+                s18_rebind_paths(root, &root.join("q/send"), &root.join("q/recv")).unwrap(),
+            );
+            for (sender, own) in [
+                (root.join("p/send"), root.join("p/own-recv")),
+                (root.join("q/send"), root.join("q/recv")),
+                (root.join("q/send"), root.join("restored/bob/own-recv")),
+                (root.join("q/send"), root.join("q/own-recv/child")),
+            ] {
+                assert!(s18_financial_owner_paths(root, &sender, &own).is_err());
+            }
+            for foreign in l::PRIVATE_SWAPS_S18_ROOTS
+                .into_iter()
+                .filter(|other| *other != selected)
+            {
+                let other = Path::new(foreign);
+                assert!(
+                    s18_financial_owner_paths(
+                        root,
+                        &other.join("q/send"),
+                        &root.join("q/own-recv")
+                    )
+                    .is_err()
+                );
+                assert!(
+                    s18_financial_owner_paths(
+                        root,
+                        &root.join("q/send"),
+                        &other.join("q/own-recv")
+                    )
+                    .is_err()
+                );
+            }
+        }
+        let original = [7; 160];
+        let backend = [8; 234];
+        let kit = b"exact original provider-authenticated kit";
+        let digest = p::hash(kit, &Metrics::default());
+        let check = |factors: [&[u8]; 3], exported: [&[u8]; 2], digest: &[u8]| {
+            s18_financial_factor_binding(factors, exported, &original, kit, digest)
+        };
+        assert!(check([&original, &backend, kit], [&original, &backend], &digest).is_ok());
+        assert!(check([&[], &backend, kit], [&original, &backend], &digest).is_err());
+        assert!(check([&original, &[], kit], [&original, &backend], &digest).is_err());
+        assert!(check([&original, &backend, &[]], [&original, &backend], &digest).is_err());
+        assert!(check([&original, &backend, kit], [&[9; 160], &backend], &digest).is_err());
+        assert!(check([&original, &backend, kit], [&original, &[9; 234]], &digest).is_err());
+        assert!(check([&original, &backend, kit], [&original, &backend], &[]).is_err());
+        assert!(check([&original, &backend, kit], [&original, &backend], &[0; 32]).is_err());
+    }
+
+    fn s18_inline_rebind_request(original: &[u8], backend: &[u8], recovery: &[u8]) -> Vec<u8> {
+        let mut body = b"PNDRW09REBIND\x01".to_vec();
+        for bytes in [original, backend, recovery] {
+            l::blob(&mut body, bytes).unwrap();
+        }
+        body
+    }
+
+    #[test]
+    fn swaps_s18_rebind_selects_only_original_bob_provider_inputs() {
+        for selected_root in l::PRIVATE_SWAPS_S18_ROOTS {
+            check_swaps_s18_rebind_selects_only_original_bob_provider_inputs(selected_root);
+        }
+    }
+
+    fn check_swaps_s18_rebind_selects_only_original_bob_provider_inputs(selected_root: &str) {
+        let root = Path::new(selected_root);
+        let paths = s18_rebind_paths(root, &root.join("q/send"), &root.join("q/recv")).unwrap();
+        assert_eq!(
+            paths,
+            [
+                root.join("q/restore-inputs/original"),
+                root.join("q/restore-inputs/software-backend"),
+                root.join("q/restore-inputs/service-recovery"),
+            ]
+        );
+        for (sender, recipient) in [
+            (root.join("p/send"), root.join("p/recv")),
+            (root.join("r/send"), root.join("r/recv")),
+            (root.join("q/send"), root.join("p/recv")),
+            (root.join("q/send"), root.join("restored/bob/recv")),
+        ] {
+            assert!(s18_rebind_paths(root, &sender, &recipient).is_err());
+        }
+        for other in l::PRIVATE_SWAPS_S18_ROOTS
+            .into_iter()
+            .filter(|other| *other != selected_root)
+        {
+            let other = Path::new(other);
+            assert!(s18_rebind_paths(root, &other.join("q/send"), &root.join("q/recv")).is_err());
+            assert!(s18_rebind_paths(root, &root.join("q/send"), &other.join("q/recv")).is_err());
+        }
+        let foreign = Path::new(l::PRIVATE_SWAPS_S09_ROOTS[0]);
+        assert!(
+            s18_rebind_paths(foreign, &foreign.join("q/send"), &foreign.join("q/recv")).is_err()
+        );
+        assert!(s18_rebind_paths(root, &foreign.join("q/send"), &root.join("q/recv")).is_err());
+    }
+
+    #[test]
+    fn swaps_s18_rebind_decodes_only_three_bounded_inline_original_factors() {
+        let original = [7; 160];
+        let backend = [8; 234];
+        let recovery = b"inert original kit DATA; normal rebind authenticates it";
+        let body = s18_inline_rebind_request(&original, &backend, recovery);
+        let factors = s18_inline_rebind_factors(&body, &original).unwrap();
+        assert_eq!(factors[0].as_slice(), original);
+        assert_eq!(factors[1].as_slice(), backend);
+        assert_eq!(factors[2].as_slice(), recovery);
+        for malformed in [
+            s18_inline_rebind_request(&[6; 160], &backend, recovery),
+            s18_inline_rebind_request(&original[..159], &backend, recovery),
+            s18_inline_rebind_request(&original, &backend[..233], recovery),
+            s18_inline_rebind_request(&original, &backend, &[]),
+            s18_inline_rebind_request(&original, &backend, &vec![9; 16385]),
+            [body.clone(), vec![0]].concat(),
+            body[..body.len() - 1].to_vec(),
+            body[b"PNDRW09REBIND\x01".len()..].to_vec(),
+        ] {
+            assert!(s18_inline_rebind_factors(&malformed, &original).is_err());
+        }
+    }
+
+    #[test]
+    fn swaps_s18_rebind_staging_keeps_exact_paths_bytes_and_stable_collision() {
+        for selected_root in l::PRIVATE_SWAPS_S18_ROOTS {
+            check_swaps_s18_rebind_staging_keeps_exact_paths_bytes_and_stable_collision(
+                selected_root,
+            );
+        }
+    }
+
+    fn check_swaps_s18_rebind_staging_keeps_exact_paths_bytes_and_stable_collision(
+        selected_root: &str,
+    ) {
+        use std::collections::BTreeMap;
+        let root = Path::new(selected_root);
+        let paths = s18_rebind_paths(root, &root.join("q/send"), &root.join("q/recv")).unwrap();
+        let original = [7; 160];
+        let body = s18_inline_rebind_request(&original, &[8; 234], b"original kit");
+        let factors = s18_inline_rebind_factors(&body, &original).unwrap();
+        // Exercise the adapter's existing stable-file boundary without naming
+        // a retained run on disk. The production callback is s26::stable.
+        let mut retained = BTreeMap::<PathBuf, Vec<u8>>::new();
+        let mut stage = |factors: &[Zeroizing<Vec<u8>>; 3]| {
+            s18_rebind_stage_with(&paths, factors, |path, bytes| {
+                let prior = retained
+                    .entry(path.to_owned())
+                    .or_insert_with(|| bytes.to_vec());
+                l::need(prior.as_slice() == bytes)
+            })
+        };
+        let normalized = stage(&factors).unwrap();
+        assert_eq!(stage(&factors).unwrap(), normalized);
+        let mut request = l::Cursor::new(&normalized);
+        for path in &paths {
+            assert_eq!(request.path().unwrap(), *path);
+        }
+        request.end().unwrap();
+        let changed_body = s18_inline_rebind_request(&original, &[9; 234], b"original kit");
+        let changed = s18_inline_rebind_factors(&changed_body, &original).unwrap();
+        assert!(stage(&changed).is_err());
+        drop(stage);
+        assert_eq!(retained.len(), 3);
+        for (path, bytes) in paths.iter().zip(&factors) {
+            assert_eq!(retained[path].as_slice(), bytes.as_slice());
+        }
+    }
+
+    struct S18BootstrapScratch(PathBuf);
+    impl S18BootstrapScratch {
+        fn new(parent: &Path) -> Self {
+            use std::os::unix::fs::DirBuilderExt;
+            let path = parent.join(format!(
+                ".cec-s18-provider-bootstrap-{}",
+                hex_id(&l::random().unwrap())
+            ));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&path)
+                .unwrap();
+            Self(path)
+        }
+        fn directory(&self, relative: &str) {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(self.0.join(relative))
+                .unwrap();
+        }
+        fn file(&self, relative: &str, bytes: &[u8]) {
+            use std::io::Write;
+            let path = self.0.join(relative);
+            self.directory(
+                path.parent()
+                    .unwrap()
+                    .strip_prefix(&self.0)
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+            );
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .unwrap();
+            file.write_all(bytes).unwrap();
+        }
+    }
+    impl Drop for S18BootstrapScratch {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn swaps_s18_after_loss_bootstrap_requires_same_private_tmpfs_bind() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let tmpfs = S18BootstrapScratch::new(Path::new("/dev/shm"));
+        tmpfs.directory("exported");
+        tmpfs.directory("crossed");
+        let exported = pndr_mailbox::private_root(&tmpfs.0.join("exported")).unwrap();
+        let same = pndr_mailbox::private_root(&tmpfs.0.join("exported")).unwrap();
+        let crossed = pndr_mailbox::private_root(&tmpfs.0.join("crossed")).unwrap();
+        assert!(s18_bootstrap_bind(&same, &exported).is_ok());
+        assert_eq!(s18_bootstrap_bind(&crossed, &exported), Err(Error::Invalid));
+        std::fs::set_permissions(
+            tmpfs.0.join("exported"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        assert_eq!(s18_bootstrap_bind(&same, &exported), Err(Error::Invalid));
+        std::fs::set_permissions(
+            tmpfs.0.join("exported"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        symlink(tmpfs.0.join("exported"), tmpfs.0.join("alias")).unwrap();
+        assert!(pndr_mailbox::private_root(&tmpfs.0.join("alias")).is_err());
+        // This checkout's ordinary filesystem cannot substitute for tmpfs.
+        // Neither scratch directory names a retained run or provider namespace.
+        let disk = S18BootstrapScratch::new(Path::new(env!("CARGO_MANIFEST_DIR")));
+        let file = pndr_mailbox::private_root(&disk.0).unwrap();
+        assert_eq!(s18_bootstrap_bind(&file, &file), Err(Error::Invalid));
+    }
+
+    #[test]
+    fn swaps_s18_after_loss_layout_refuses_missing_seed_domain_or_history() {
+        let scratch = S18BootstrapScratch::new(Path::new("/dev/shm"));
+        for seed in [
+            "service-a",
+            "service-b",
+            "domain-a",
+            "domain-b",
+            "session-a",
+            "session-b",
+            "session-c",
+            "session-validator3",
+        ] {
+            scratch.file(seed, &[1; 32]);
+        }
+        scratch.file("funding-origin", &[1; 8]);
+        let locators = [[1; 32], [2; 32], [3; 32], [4; 32]];
+        // These inert bytes demonstrate only stopped-file completeness. The
+        // normal config/credential/WAL readers still authenticate real state.
+        for owner in ["p", "q", "r", "validator3"] {
+            for work in ["send", "recv", "own-recv", "routes"] {
+                scratch.directory(&format!("{owner}/{work}"));
+            }
+            for name in [
+                "archive-worker-pin",
+                "enrollment",
+                "own-receive-enrollment",
+                "writer-context",
+                "sender-original",
+                "recipient-original",
+                "own-receive-original",
+                "original-recovery-kit",
+                "original-kit-binding",
+                "bootstrap-ready",
+            ] {
+                scratch.file(&format!("{owner}/{name}"), b"inert retained DATA");
+            }
+            for domain in ["sa", "sb", "ra", "rb"] {
+                scratch.file(&format!("{owner}/{domain}/config"), b"inert retained DATA");
+                scratch.file(&format!("{owner}/{domain}/seed"), &[1; 32]);
+                scratch.directory(&format!("{owner}/{domain}/db"));
+            }
+            for locator in locators {
+                let route = format!("{owner}/routes/{}", hex_id(&locator));
+                scratch.directory(&format!("{route}/recv"));
+                scratch.file(&format!("{route}/enrollment"), b"inert retained DATA");
+            }
+        }
+        assert!(s18_existing_provider_layout(&scratch.0, &locators).is_ok());
+        for (name, bytes) in [
+            ("session-validator3".to_owned(), vec![1; 32]),
+            ("q/sb/seed".to_owned(), vec![1; 32]),
+            (
+                format!("r/routes/{}/enrollment", hex_id(&locators[0])),
+                b"inert retained DATA".to_vec(),
+            ),
+        ] {
+            std::fs::remove_file(scratch.0.join(&name)).unwrap();
+            assert_eq!(
+                s18_existing_provider_layout(&scratch.0, &locators),
+                Err(Error::Denied)
+            );
+            assert!(!scratch.0.join(&name).exists());
+            scratch.file(&name, &bytes);
+        }
+        std::fs::remove_dir(scratch.0.join("q/recv")).unwrap();
+        assert_eq!(
+            s18_existing_provider_layout(&scratch.0, &locators),
+            Err(Error::Denied)
+        );
+        assert!(!scratch.0.join("q/recv").exists());
+    }
+
+    #[test]
+    fn swaps_s18_after_loss_bootstrap_requires_original_setup_bytes_and_digest() {
+        let raw = b"original four-owner provider plan";
+        let inputs = b"original plan plus exact protected service export bytes";
+        let digest = p::hash(inputs, &Metrics::default());
+        assert!(s18_retained_setup(raw, raw, inputs, &digest).is_ok());
+        assert_eq!(
+            s18_retained_setup(raw, b"replacement", inputs, &digest),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            s18_retained_setup(raw, raw, b"different bootstrap", &digest),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            s18_retained_setup(raw, raw, inputs, &[0; 32]),
+            Err(Error::Invalid)
+        );
+        for root in l::PRIVATE_SWAPS_S18_ROOTS {
+            assert_eq!(
+                same_pair_owner(Path::new(root)),
+                Some((1, "q", "w/q", "restored/bob/original-inputs"))
+            );
+        }
+        assert_eq!(
+            s18_provider_bootstrap_after_loss(Path::new(l::PRIVATE_SWAPS_S09_ROOTS[0]), &[], &[]),
+            Err(Error::Invalid)
+        );
+    }
+
+    #[test]
+    fn swaps_s18_setup_has_distinct_magic_and_four_exact_owner_paths() {
+        for selected_root in l::PRIVATE_SWAPS_S18_ROOTS {
+            check_swaps_s18_setup_has_distinct_magic_and_four_exact_owner_paths(selected_root);
+        }
+    }
+
+    fn check_swaps_s18_setup_has_distinct_magic_and_four_exact_owner_paths(selected_root: &str) {
+        let root = Path::new(selected_root);
+        assert_eq!(l::current_owner_names(root), ["p", "q", "r", "validator3"]);
+        assert_eq!(capacity(root), w::Capacity::DposI5LocalV1);
+        let encode = |tag: &[u8], selected: &Path, owners: &[&str]| {
+            let mut raw = tag.to_vec();
+            raw.push(1);
+            for path in [
+                selected.to_owned(),
+                selected.join("clock"),
+                PathBuf::from("/immutable/archive"),
+            ] {
+                path_blob(&mut raw, &path).unwrap();
+            }
+            raw.extend([7; 32]);
+            for owner in owners {
+                for leaf in [
+                    "original",
+                    "recovery-backend",
+                    "receive-key.cipher",
+                    "change-key.cipher",
+                ] {
+                    path_blob(&mut raw, &selected.join("w").join(owner).join(leaf)).unwrap();
+                }
+            }
+            raw
+        };
+        // These reject in framing/path admission, before retained-owner reads.
+        for (tag, selected, owners) in [
+            (TAG, root.to_owned(), vec!["p", "q", "r", "validator3"]),
+            (SWAPS_S18_TAG, root.to_owned(), vec!["p", "q", "r"]),
+            (SWAPS_S18_TAG, root.to_owned(), vec!["p", "q", "r", "q"]),
+            (
+                SWAPS_S18_TAG,
+                root.join("../r2"),
+                vec!["p", "q", "r", "validator3"],
+            ),
+            (
+                SWAPS_S18_TAG,
+                PathBuf::from(l::PRIVATE_SWAPS_S09_ROOTS[0]),
+                vec!["p", "q", "r", "validator3"],
+            ),
+        ] {
+            assert!(Plan::parse_selected(&encode(tag, &selected, &owners), true).is_err());
+        }
+        assert!(Plan::parse(&encode(SWAPS_S18_TAG, root, &["p", "q", "r", "validator3"])).is_err());
+        assert!(j5(&root.join("validator3/send")));
+        assert!(upload_only(
+            &root.join("validator3/send"),
+            &root.join("validator3/recv")
+        ));
+        assert!(!j5(&root.join("validator4/send")));
+        assert_eq!(
+            l::current_owner_names(Path::new(l::PRIVATE_SWAPS_S09_ROOTS[0])),
+            ["p", "q", "r"]
+        );
+    }
+
     #[test]
     fn s06_setup_plan_refuses_retired_and_crossed_namespaces_before_private_reads() {
         let encode = |root: &Path, changed: Option<(usize, &Path)>| {
