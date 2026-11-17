@@ -892,6 +892,81 @@ def r3_native_settlement(selected, cut):
          'S18_R3_OWNING_SETTLED_NATIVE_ORIGINAL')
 
 
+def r3_completed_payout(selected, cut):
+    completed = selected.get('completed_payout')
+    need(completed == cut.get('completed_payout'), 'S18_R3_SAME_COMPLETED_PAYOUT')
+    if completed is None:
+        return
+    expected = dict(receipt_verification='receipt-verification.json', onward_result='recovery-results/onward.json',
+        onward_query='resident-1/results/000213.json', alice_spendability='resident-0/results/000006.json',
+        onward_command_id='8b4b406c3fcd757485b6e2226119be60',
+        onward_transaction_id='cc444189a8f71c6e46df21b659b10df941ebfd83200cae304f0e504d38530ed2')
+    need(selected['stage'] == R3_ACCEPTED_NATIVE_STAGE and selected.get('native_settlement') is not None
+         and completed == expected, 'S18_R3_COMPLETED_PAYOUT_SCOPE')
+    required = {expected[k] for k in ('receipt_verification', 'onward_result', 'onward_query', 'alice_spendability')}
+    required.update(('receipt-exports/selected-payout-receipt.bin', 'resident-1/results/000141.json',
+        'resident-1/inbox/000141.json', 'resident-1/results/000143.json', 'resident-1/inbox/000143.json',
+        'resident-1/results/000214.json', 'resident-1/inbox/000214.json',
+        'resident-1/inbox/000213.json', 'resident-0/inbox/000006.json'))
+    need(required <= set(selected['retained']), 'S18_R3_COMPLETED_PAYOUT_PINS')
+    receipt = read(ROOT / expected['receipt_verification']);verified = receipt['verifier_result']
+    claim = selected['native_settlement']['transaction_id_hex']
+    need(receipt['status'] == 'PASS' and receipt['historical_selected_output'] is True
+         and receipt['selected_receipt_sha256'] == selected['retained']['receipt-exports/selected-payout-receipt.bin']
+         and verified['status'] == 'AUTHENTICATED_RECEIPT' and verified['transaction_id'] == claim
+         and verified['output_index'] == 0 and verified['atomic_amount'] == '40'
+         and verified['origin'] == 'swap_claim', 'S18_R3_COMPLETED_ORIGINAL_RECEIPT')
+    exported = read(ROOT / 'resident-1/results/000141.json');export_request = read(ROOT / 'resident-1/inbox/000141.json')
+    export = exported['outcome']['result']
+    need(exported['schema'] == 'cec-swaps-s18-resident-result-v1' and exported['owner'] == 1
+         and exported['sequence'] == export_request['sequence'] == 141
+         and exported['label'] == export_request['label'] == 'selected-payout-receipt'
+         and exported['request_sha256'] == selected['retained']['resident-1/inbox/000141.json']
+         and exported['outcome']['ok'] is True and export['exported'] is True
+         and export['explicit_private_export'] == str(ROOT / 'receipt-exports/selected-payout-receipt.bin')
+         and export['compiled_wallet_cli'] == receipt['compiled_wallet_cli']['sha256_hex']
+         and export_request['action'] == 'receipt_export' and export_request['approve'] is True
+         and export_request['selector'] == receipt['selector']
+         and export_request['preview_digest_hex'] == receipt['explicit_preview_digest_hex'],
+         'S18_R3_COMPLETED_EXPLICIT_RECEIPT_EXPORT')
+    onward = read(ROOT / expected['onward_result'])
+    need(onward['schema'] == 'cec-swaps-s09-transfer-result-v1'
+         and onward['transaction'] == expected['onward_transaction_id']
+         and onward['command'] == expected['onward_command_id'] and onward['asset_hex'] == '00' * 32
+         and type(onward['amount']) is int and onward['amount'] == 39
+         and type(onward['fee']) is int and onward['fee'] == 1, 'S18_R3_COMPLETED_ORIGINAL_ONWARD')
+    for owner, number, label in ((1, 213, 'onward-query-70'), (1, 214, 'onward'), (0, 6, 'onward-alice-spendability-4')):
+        row = read(ROOT / f'resident-{owner}/results/{number:06}.json')
+        request = f'resident-{owner}/inbox/{number:06}.json';inbox = read(ROOT / request)
+        need(row['schema'] == 'cec-swaps-s18-resident-result-v1' and row['owner'] == owner
+             and row['sequence'] == inbox['sequence'] == number and row['label'] == inbox['label'] == label
+             and row['request_sha256'] == selected['retained'][request] and row['outcome']['ok'] is True,
+             'S18_R3_COMPLETED_OWNING_RECEIPT')
+        result = row['outcome']['result']
+        if number == 214:
+            need(inbox['action'] == 'transfer_result' and inbox['original_label'] == 'onward-confirm'
+                 and result == onward, 'S18_R3_COMPLETED_ONWARD_EXPORT')
+        elif owner == 1:
+            response = result['response'];operation = (response.get('contact_payment') or {}).get('operation') or {}
+            need(inbox['action'] == 'query' and inbox['original_label'] == 'onward-confirm'
+                 and result['local_request_id'] == expected['onward_command_id']
+                 and type(result['command_request_sha256']) is str and len(result['command_request_sha256']) == 64
+                 and all(c in '0123456789abcdef' for c in result['command_request_sha256'])
+                 and response['status'] == 'observed' and response['error_code'] is None
+                 and response['command_id'] == expected['onward_command_id']
+                 and operation.get('transaction_id_hex') == expected['onward_transaction_id'],
+                 'S18_R3_COMPLETED_ONWARD_ORIGINAL_QUERY')
+        else:
+            response = result['response'];owned = response['received_spendability']
+            need(inbox['action'] == 'spendability' and inbox['transaction'] == expected['onward_transaction_id']
+                 and response['status'] == 'observed' and response['error_code'] is None
+                 and owned['included'] is True and type(owned['owned_output_count']) is int
+                 and type(owned['witness_verified_output_count']) is int
+                 and owned['owned_output_count'] == owned['witness_verified_output_count'] == 1
+                 and type(owned['verified_height']) is int and owned['private_scan_height'] == owned['verified_height']
+                 and owned['verified_height'] > 0, 'S18_R3_COMPLETED_ALICE_ELIGIBILITY')
+
+
 def r3_pending_owner_read(selected, cut, admission):
     pending = selected.get('pending_owner_read')
     need(pending == cut.get('pending_owner_read'), 'S18_R3_SAME_PENDING_OWNER_READ')
@@ -913,6 +988,26 @@ def r3_pending_owner_read(selected, cut, admission):
     need(not admission or not (ROOT / 'resident-1/results/000073.json').exists(),
          'S18_R3_PENDING_QUERY_NOT_REPLACED')
     return pending
+
+
+S18_STOPPED_CUT_MAX_BYTES = 8 * 1024 * 1024
+S18_STOPPED_METADATA_MAX_ENTRIES = 32768
+
+
+def read_stopped_cut(path, expected):
+    """Bound only the stopped metadata representation, never live authority."""
+    raw_path = str(path);path = Path(path)
+    prefix, suffix = 'stopped-cut-', '.json'
+    number = path.name[len(prefix):-len(suffix)] if path.name.startswith(prefix) and path.name.endswith(suffix) else ''
+    need(ROOT == roots.R3 and str(path) == raw_path and path.parent == ROOT / 'live-continuations'
+         and number.isascii() and number.isdigit() and int(number) >= 21
+         and path.name == f'stopped-cut-{int(number):04}.json', 'S18_R3_EXACT_STOPPED_CUT_READER')
+    raw = authority._raw(path, maximum=S18_STOPPED_CUT_MAX_BYTES, strict=True)
+    digest = hashlib.sha256(raw).hexdigest()
+    need(type(expected) is str and digest == expected, 'S18_R3_STOPPED_CUT_HASH')
+    value = json.loads(raw, object_pairs_hook=authority._pairs)
+    need(type(value) is dict, 'S18_R3_STOPPED_CUT_OBJECT')
+    return value, digest
 
 
 def retained_data_sha256(name, expected):
@@ -966,7 +1061,7 @@ def r3_funded_binding(path, digest, admission=True):
     previous = sequence - 1
     cut_path = ROOT / 'live-continuations' / f'stopped-cut-{previous:04}.json'
     need(selected['stopped_cut']['path'] == str(cut_path), 'S18_R3_STOPPED_CUT_PATH')
-    cut, _ = authority.read(cut_path, selected['stopped_cut']['sha256'], strict=True)
+    cut, _ = read_stopped_cut(cut_path, selected['stopped_cut']['sha256'])
     confirmed = selected['stage'] in R3_POST_BITCOIN_STAGES
     need(not confirmed or sequence >= 25, 'S18_R3_CONFIRMED_CLAIM_STAGE_ORDER')
     need(selected['stage'] != R3_MANUAL_DENIAL_STAGE or sequence >= 26, 'S18_R3_MANUAL_DENIAL_STAGE_ORDER')
@@ -1030,6 +1125,8 @@ def r3_funded_binding(path, digest, admission=True):
              or selected.get('native_candidate') == prior_selected['native_candidate'], 'S18_R3_SAME_PRIOR_NATIVE_CANDIDATE')
         need(prior_selected.get('native_settlement') is None
              or selected.get('native_settlement') == prior_selected['native_settlement'], 'S18_R3_SAME_PRIOR_NATIVE_SETTLEMENT')
+        need(prior_selected.get('completed_payout') is None
+             or selected.get('completed_payout') == prior_selected['completed_payout'], 'S18_R3_SAME_PRIOR_COMPLETED_PAYOUT')
         need(all(pins.get(name) == expected for name, expected in prior_selected['retained'].items()),
              'S18_R3_ORIGINAL_RETAINED_PREFIX')
         if prior_selected['stage'] in R3_POST_BITCOIN_STAGES:
@@ -1055,11 +1152,13 @@ def r3_funded_binding(path, digest, admission=True):
         r3_accepted_native_claim(selected, cut)
         r3_native_candidate(selected, cut)
         r3_native_settlement(selected, cut)
+        r3_completed_payout(selected, cut)
         pending_read = r3_pending_owner_read(selected, cut, admission)
     else:
         need('native_candidate' not in selected and 'native_candidate' not in cut
              and 'pending_owner_read' not in selected and 'pending_owner_read' not in cut
-             and 'native_settlement' not in selected and 'native_settlement' not in cut, 'S18_R3_NATIVE_CANDIDATE_SCOPE')
+             and 'native_settlement' not in selected and 'native_settlement' not in cut
+             and 'completed_payout' not in selected and 'completed_payout' not in cut, 'S18_R3_NATIVE_CANDIDATE_SCOPE')
     cleanup = read(ROOT / cleanup_name)
     paused_audit = (selected['stage'] == R3_ACCEPTED_NATIVE_STAGE
                     and selected['cleanup_reconciliation']['required_mode'] == 'paused-owning-original-query'
@@ -1121,7 +1220,7 @@ def r3_funded_binding(path, digest, admission=True):
                   not (ROOT / 'requests/native-claim-review.json').exists()), 'S18_R3_NO_PRIOR_CLAIM_OR_ADMISSION')
         inventory = cut['restored_metadata']
         need(type(inventory) is dict and {'restored/master', 'restored/bob'} <= set(inventory)
-             and len(inventory) <= 20000, 'S18_R3_STOPPED_DESTINATION_INVENTORY')
+             and len(inventory) <= S18_STOPPED_METADATA_MAX_ENTRIES, 'S18_R3_STOPPED_DESTINATION_INVENTORY')
         for name, expected in inventory.items():
             need(Path(name).is_relative_to('restored/master') or Path(name).is_relative_to('restored/bob'),
                  'S18_R3_DESTINATION_METADATA_SCOPE')
@@ -1151,7 +1250,7 @@ def select_r3_funded(args):
         context = authority.validate(ROOT, require_parent=True, scheduling_window=prior_use.get('scheduling_window'))
 
     cut_path = ROOT / 'live-continuations' / f'stopped-cut-{sequence-1:04}.json'
-    cut, _ = authority.read(cut_path, args.stopped_cut_sha256, strict=True)
+    cut, _ = read_stopped_cut(cut_path, args.stopped_cut_sha256)
     report = 'retained-services.json' if sequence == 22 else f'retained-services-{sequence-1}.json'
     selected = dict(schema=R3_FUNDED_SCHEMA, root=str(ROOT), sequence=sequence,
         stage=cut.get('stage', R3_PRECLAIM_STAGE), authorization_sha256=authority.AUTHORITY_SHA256,
@@ -1204,6 +1303,8 @@ def select_r3_funded(args):
             selected['pending_owner_read'] = cut['pending_owner_read']
         if 'native_settlement' in cut:
             selected['native_settlement'] = cut['native_settlement']
+        if 'completed_payout' in cut:
+            selected['completed_payout'] = cut['completed_payout']
         provider_build = getattr(args, 'provider_build', None)
         need(provider_build is not None, 'S18_R3_ACCEPTED_NATIVE_PROVIDER_SELECTION')
         artifacts = module('s18_claim_provider_selection', C / 'scripts/cec_artifacts.py')
@@ -2572,7 +2673,7 @@ class Journey(native.Journey):
         result = self.resident(n, label + '-discover', 'discover')['response']
         need(result['status'] in ('accepted', 'observed'), 'S18_INTAKE_REFUSED')
         if transaction is None:
-            return
+            return result
         serial = 0
         def observed():
             nonlocal serial
@@ -3249,7 +3350,11 @@ class Journey(native.Journey):
                 if restored:
                     if self.continuation_selection['stage'] == R3_ACCEPTED_NATIVE_STAGE:
                         claim_tx = self.timed('same_original_native_claim_reconciliation', self.resume_accepted_native_claim)
-                        self.finish_settled_native_claim(setup, initial, trade, fund_tx, claim_tx)
+                        if self.continuation_selection.get('completed_payout') is not None:
+                            onward = self.reconcile_completed_payout()
+                            self.finish(setup, initial, trade, fund_tx, claim_tx, onward)
+                        else:
+                            self.finish_settled_native_claim(setup, initial, trade, fund_tx, claim_tx)
                     else:
                         self.timed('reopen_original_restored_owner', self.resume_restored_primary)
                         self.finish_recovered(setup, initial, trade, fund_tx)
@@ -3487,6 +3592,88 @@ class Journey(native.Journey):
             original_parent_sha256=sha(ROOT / 'controller-parent.json')))
         return settled['transaction_id_hex']
 
+    def reconcile_completed_payout(self):
+        selected = self.continuation_selection;completed = selected['completed_payout']
+        original = read(ROOT / completed['onward_query'])['outcome']['result']
+        serial = 0
+        def observed():
+            nonlocal serial
+            serial += 1
+            result = self.resident(1, f"primary-{selected['sequence']:02}-completed-onward-query-{serial}",
+                'query', original_label='onward-confirm')
+            response = result['response']
+            need(result['local_request_id'] == completed['onward_command_id']
+                 and result['command_request_sha256'] == original['command_request_sha256']
+                 and response.get('command_id') == completed['onward_command_id'], 'S18_R3_FRESH_ORIGINAL_ONWARD')
+            if response.get('status') == 'deferred' and response.get('error_code') == 'TRANSPORT_BUSY':
+                return None
+            operation = (response.get('contact_payment') or {}).get('operation') or {}
+            need(response.get('status') == 'observed' and response.get('error_code') is None
+                 and operation.get('transaction_id_hex') == completed['onward_transaction_id'],
+                 'S18_R3_FRESH_SETTLED_ONWARD_REQUIRED')
+            node = self.api(1, 'get_payment_status', tx_id_hex=completed['onward_transaction_id'])
+            if node.get('status') != 'CHECKPOINTED':
+                return None
+            need(node.get('tx_id_hex') == completed['onward_transaction_id'] and 'last_error' in node
+                 and node['last_error'] is None and type(node.get('checkpoint_height')) is int
+                 and node['checkpoint_height'] > 0, 'S18_R3_FRESH_ONWARD_NODE_CHECKPOINT')
+            return node
+        self.until(observed, lambda row: row is not None, 'S18_R3_QUERY_COMPLETED_ONWARD',
+            seconds=self.plan['proof_timeout_seconds'])
+        self.included(completed['onward_transaction_id'])
+        return read(ROOT / completed['onward_result'])
+
+    def terminal_intake(self, n, label, transaction):
+        # Both original senders retain their independently checked change. Bob's
+        # forty-atom payout is now spent, so only its other owned output is free.
+        initial = self.intake(n, label)
+        need(initial.get('status') in ('accepted', 'observed') and initial.get('error_code') is None,
+             'S18_TERMINAL_INITIAL_DISCOVERY')
+        target = self.history_through
+        discovery_serial = 0
+        discovery_end = min(self.capture.deadline_ns, time.monotonic_ns() + 1800 * 10**9)
+        def remaining_discovery():
+            left = (discovery_end - time.monotonic_ns()) / 1e9
+            need(left > 0, 'S18_TERMINAL_DISCOVERY_PARENT')
+            return left
+        def complete_discovery():
+            nonlocal discovery_serial
+            discovery_serial += 1
+            barrier_serial = 0
+            def barrier():
+                nonlocal barrier_serial
+                barrier_serial += 1
+                return self.resident(n, f'{label}-discovery-barrier-{discovery_serial}-{barrier_serial}', 'status')['response']
+            # Status is Read. Wait behind inline work before minting another
+            # ordinary Discover approval; its existing lifetime stays unchanged.
+            self.until(barrier, lambda row: row.get('status') == 'observed' and row.get('error_code') is None,
+                'S18_TERMINAL_DISCOVERY_READ_BARRIER', seconds=remaining_discovery())
+            remaining_discovery()  # A late read cannot authorize a new ordinary dispatch.
+            reply = self.resident(n, f'{label}-discovery-completion-{discovery_serial}', 'discover')['response']
+            need(time.monotonic_ns() < discovery_end, 'S18_TERMINAL_DISCOVERY_PARENT')
+            need(reply.get('status') in ('accepted', 'observed') and reply.get('error_code') is None,
+                 'S18_TERMINAL_DISCOVERY_COMPLETION_REPLY')
+            return reply
+        # Sync may have queued new work while an older last_discovery was still
+        # available. Consume at most that old reply, then observe the queued pass.
+        completion = complete_discovery() if initial['status'] == 'observed' else initial
+        if completion['status'] != 'observed':
+            self.until(complete_discovery, lambda row: row['status'] == 'observed',
+                'S18_TERMINAL_DISCOVERY_COMPLETED', seconds=remaining_discovery())
+        serial = 0
+        def observed():
+            nonlocal serial
+            serial += 1
+            response = self.resident(n, f'{label}-remaining-change-{serial}', 'spendability', transaction=transaction)['response']
+            return response.get('received_spendability') if response.get('status') == 'observed' else None
+        def eligible(row):
+            return (type(row) is dict and row.get('included') is True
+                and type(row.get('owned_output_count')) is int and row['owned_output_count'] == (2 if n == 1 else 1)
+                and type(row.get('witness_verified_output_count')) is int and row['witness_verified_output_count'] == 1
+                and type(row.get('verified_height')) is int and row['verified_height'] >= target
+                and row.get('private_scan_height') == row['verified_height'])
+        self.until(observed, eligible, 'S18_TERMINAL_CURRENT_CHANGE_WITNESS', seconds=1800)
+
     def finish_recovered(self, setup, initial, trade, fund_tx):
         selected = self.continuation_selection
         prefix = f"primary-{selected['sequence']:02}-" if selected else ''
@@ -3641,6 +3828,8 @@ class Journey(native.Journey):
         self.finish_settled_native_claim(setup, initial, trade, fund_tx, claim_tx)
 
     def finish_settled_native_claim(self, setup, initial, trade, fund_tx, claim_tx):
+        need(self.continuation_selection is None or self.continuation_selection.get('completed_payout') is None,
+             'S18_R3_COMPLETED_PAYOUT_NO_NEW_MONEY')
         self.included(claim_tx)
         selected = self.continuation_selection
         intake_label = (f"primary-{selected['sequence']:02}-claim-payout-bob"
@@ -3663,9 +3852,13 @@ class Journey(native.Journey):
 
     def finish(self, setup, initial, trade, fund_tx, claim_tx, onward):
         observations = {}
+        selected = self.continuation_selection
+        prefix = (f"primary-{selected['sequence']:02}-" if selected is not None
+                  and selected['schema'] == R3_FUNDED_SCHEMA else '')
+        self.core.mine(2)  # Fresh genuine blocks on the same original Core chain.
         for n, actor in ((1, 'bob'), (2, 'carol')):
-            self.intake(n, 'terminal-' + actor)
-            observed = self.external('terminal-external-' + actor, n, trade, dict(operation='abort'))
+            self.terminal_intake(n, prefix + 'terminal-' + actor, claim_tx if n == 1 else fund_tx)
+            observed = self.external(prefix + 'terminal-external-' + actor, n, trade, dict(operation='abort'))
             backing = observed.get('abort_observation') or {}
             need(backing.get('decision') == 'native_resolved'
                  and backing.get('native_funding_transaction_id_hex') == fund_tx

@@ -1485,3 +1485,25 @@ Use35's retained `captures/s18-resident-bob-20/stderr` is genuinely empty.
 Authenticate that exact historical capture's empty bytes and private file
 identity without fabricating log output. Authority, request and state documents
 retain their nonempty decoding rules; this is no general empty-file waiver.
+
+After receipt verification and onward settlement, a completed-payout cursor
+pins those original results and Alice's receiving evidence. Reconfirm the exact
+Claim and onward originals; do not export another receipt, Quote or Confirm.
+The remaining path collects terminal observations and final accounting only.
+
+Before fresh terminal Abort consent, wait for normal Discover's Observed
+completion, then history completion at the published cut. Its Accepted reply is
+insufficient. An initially Observed reply can belong to the previous scan: allow
+one additional Discover cycle in that case, without another Sync. Use a normal
+read-only Status barrier before each fresh Discover approval, and stop polling
+as soon as that cycle returns Observed.
+Use the normal receiving view with exact remaining-change counts (Bob's Claim:
+two owned/one unspent witness; Carol's Fund: one/one) and matching private/verified
+scan heights.
+The original full-payout receiving predicate remains unchanged. This prevents
+the ordinary120-second grant expiring behind discovery without extending it or
+relaxing native observation freshness.
+
+Stopped-cut metadata uses its own bounded8MiB reader and32768-entry inventory.
+Authority documents keep their4MiB reader. Full stopped identities and subsequent
+locked native audits remain required; these are representation bounds only.

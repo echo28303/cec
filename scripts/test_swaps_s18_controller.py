@@ -93,6 +93,40 @@ class EmptyRetainedActorLogs(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'EMPTY_ACTOR_STDERR_ONLY'):controller.retained_data_sha256(self.name,self.empty)
 
 
+class StoppedCutRepresentation(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory(prefix='s18-stopped-cut-size-');self.addCleanup(self.temp.cleanup)
+        self.root=Path(self.temp.name)/'r3';self.folder=self.root/'live-continuations';self.folder.mkdir(parents=True)
+        for item in (patch.object(controller,'ROOT',self.root),patch.object(controller.roots,'R3',self.root)):
+            item.start();self.addCleanup(item.stop)
+        self.path=self.folder/'stopped-cut-0036.json'
+
+    def put(self,raw):
+        self.path.write_bytes(raw);self.path.chmod(0o600)
+        return hashlib.sha256(raw).hexdigest()
+
+    def test_actual_observed_size_uses_only_stopped_cut_reader_and_original_authority_bound_stays(self):
+        size=5689926
+        raw=b'{"metadata_representation":"'+b'x'*(size-len(b'{"metadata_representation":""}'))+b'"}'
+        pin=self.put(raw)
+        self.assertEqual(self.path.stat().st_size,size)
+        value,digest=controller.read_stopped_cut(self.path,pin)
+        self.assertEqual(digest,pin);self.assertEqual(len(value['metadata_representation']),size-len(b'{"metadata_representation":""}'))
+        with self.assertRaisesRegex(RuntimeError,'PRIVATE_FILE'):controller.authority.read(self.path,pin,strict=True)
+        self.assertLess(21087,controller.S18_STOPPED_METADATA_MAX_ENTRIES)
+        self.assertEqual(controller.S18_STOPPED_METADATA_MAX_ENTRIES,32768)
+
+    def test_hash_scope_duplicate_and_byte_bounds_still_refuse(self):
+        pin=self.put(b'{"schema":"public stopped metadata"}')
+        with self.assertRaisesRegex(RuntimeError,'STOPPED_CUT_HASH'):controller.read_stopped_cut(self.path,'0'*64)
+        control=self.root/'controller-parent.json';control.write_bytes(self.path.read_bytes());control.chmod(0o600)
+        with self.assertRaisesRegex(RuntimeError,'EXACT_STOPPED_CUT_READER'):controller.read_stopped_cut(control,pin)
+        pin=self.put(b'{"repeated":1,"repeated":2}')
+        with self.assertRaisesRegex(RuntimeError,'DUPLICATE_FIELD'):controller.read_stopped_cut(self.path,pin)
+        pin=self.put(b'{}'+b' '*(controller.S18_STOPPED_CUT_MAX_BYTES-1))
+        with self.assertRaisesRegex(RuntimeError,'PRIVATE_FILE'):controller.read_stopped_cut(self.path,pin)
+
+
 class FreshAttempts(unittest.TestCase):
     def fixture(self, directory):
         root = directory / 'r2'; authority = directory / 'fresh-attempts'
@@ -1859,6 +1893,134 @@ class R3FundedContinuation(unittest.TestCase):
         file.write_bytes(b'changed genuine stderr')
         with self.assertRaisesRegex(RuntimeError,'PRIVATE_EMPTY_STDERR'):self.binding()
         self.assertFalse((self.root/'live-uses/use-0022.json').exists())
+
+    def completed_payout_fixture(self):
+        self.settled_native_cut()
+        for _ in range(2):self.next_stopped_cut()
+        self.assertEqual(self.selected['sequence'],37)
+        command='8b4b406c3fcd757485b6e2226119be60';transaction='cc444189a8f71c6e46df21b659b10df941ebfd83200cae304f0e504d38530ed2'
+        completed=dict(receipt_verification='receipt-verification.json',onward_result='recovery-results/onward.json',
+            onward_query='resident-1/results/000213.json',alice_spendability='resident-0/results/000006.json',
+            onward_command_id=command,onward_transaction_id=transaction)
+        binary='receipt-exports/selected-payout-receipt.bin';file=self.root/binary;file.parent.mkdir();file.write_bytes(b'retained receipt DATA fixture');file.chmod(0o600)
+        selector=dict(source='incoming',transaction_id=list(bytes.fromhex('9'*64)),output_index=0,include_change=False)
+        receipt=dict(status='PASS',historical_selected_output=True,selected_receipt_sha256=controller.sha(file),selector=selector,
+            explicit_preview_digest_hex='e'*64,compiled_wallet_cli=dict(sha256_hex='c'*64),
+            verifier_result=dict(status='AUTHENTICATED_RECEIPT',transaction_id='9'*64,output_index=0,atomic_amount='40',origin='swap_claim'))
+        self.write('receipt-verification.json',receipt)
+        onward=dict(schema='cec-swaps-s09-transfer-result-v1',transaction=transaction,command=command,asset_hex='00'*32,amount=39,fee=1)
+        self.write('recovery-results/onward.json',onward)
+        for owner,number,label,action,extra,result in (
+            (1,141,'selected-payout-receipt','receipt_export',dict(selector=selector,preview_digest_hex='e'*64,approve=True),
+                dict(exported=True,explicit_private_export=str(file),compiled_wallet_cli='c'*64)),
+            (1,143,'onward-confirm','transfer_confirm',dict(original_label='onward-quote',approve=True),dict(local_request_id=command)),
+            (1,213,'onward-query-70','query',dict(original_label='onward-confirm'),dict(local_request_id=command,command_request_sha256='d'*64,
+                response=dict(status='observed',error_code=None,command_id=command,contact_payment=dict(operation=dict(transaction_id_hex=transaction))))),
+            (1,214,'onward','transfer_result',dict(original_label='onward-confirm'),onward),
+            (0,6,'onward-alice-spendability-4','spendability',dict(transaction=transaction),dict(response=dict(status='observed',error_code=None,
+                received_spendability=dict(included=True,owned_output_count=1,witness_verified_output_count=1,verified_height=981,private_scan_height=981))))):
+            request=f'resident-{owner}/inbox/{number:06}.json';row=f'resident-{owner}/results/{number:06}.json'
+            self.write(request,dict(schema='cec-swaps-s18-resident-request-v1',sequence=number,label=label,action=action,**extra))
+            self.write(row,dict(schema='cec-swaps-s18-resident-result-v1',owner=owner,sequence=number,label=label,
+                request_sha256=controller.sha(self.root/request),outcome=dict(ok=True,result=result)))
+            for name in (request,row):self.cut['retained_files_sha256'][name]=controller.sha(self.root/name)
+        for name in (binary,'receipt-verification.json','recovery-results/onward.json'):
+            self.cut['retained_files_sha256'][name]=controller.sha(self.root/name)
+        self.cut['completed_payout']=completed;self.selected['completed_payout']=completed
+        self.repin_latest_cleanup('cleanup-primary-36.json',controller.read(self.root/'cleanup-primary-36.json'))
+        return completed,onward
+
+    def test_completed_payout_binds_exact_receipt_onward_and_alice_eligibility(self):
+        completed,onward=self.completed_payout_fixture();self.assertEqual(self.binding(),self.selected)
+        onward['amount']=38;self.write('recovery-results/onward.json',onward)
+        self.cut['retained_files_sha256']['recovery-results/onward.json']=controller.sha(self.root/'recovery-results/onward.json')
+        self.repin_latest_cleanup('cleanup-primary-36.json',controller.read(self.root/'cleanup-primary-36.json'))
+        with self.assertRaisesRegex(RuntimeError,'COMPLETED_ORIGINAL_ONWARD'):self.binding()
+        self.assertFalse((self.root/'live-uses/use-0037.json').exists())
+
+    def test_completed_onward_only_queries_original_and_node_never_quotes_confirms_or_continues(self):
+        completed,onward=self.completed_payout_fixture()
+        journey=controller.Journey.__new__(controller.Journey);journey.continuation_selection=self.selected
+        journey.plan=dict(proof_timeout_seconds=1800);journey.resident=MagicMock(return_value=controller.read(self.root/completed['onward_query'])['outcome']['result'])
+        journey.api=MagicMock(return_value=dict(status='CHECKPOINTED',checkpoint_height=949,tx_id_hex=completed['onward_transaction_id'],last_error=None))
+        journey.included=MagicMock();journey.until=lambda getter,predicate,*args,**fields:getter() if predicate(getter()) else None
+        self.assertEqual(journey.reconcile_completed_payout(),onward)
+        self.assertTrue(all(call.args[2]=='query' and call.kwargs==dict(original_label='onward-confirm') for call in journey.resident.call_args_list))
+        journey.api.return_value['tx_id_hex']='0'*64
+        with self.assertRaisesRegex(RuntimeError,'FRESH_ONWARD_NODE_CHECKPOINT'):journey.reconcile_completed_payout()
+        journey.intake=MagicMock();journey.export_payout_receipt=MagicMock();journey.transfer_payout=MagicMock()
+        with self.assertRaisesRegex(RuntimeError,'COMPLETED_PAYOUT_NO_NEW_MONEY'):
+            journey.finish_settled_native_claim({},[],'3'*64,'1'*64,'9'*64)
+        journey.intake.assert_not_called();journey.export_payout_receipt.assert_not_called();journey.transfer_payout.assert_not_called()
+
+    def test_terminal_change_witness_waits_for_fresh_scan_and_exact_remaining_outputs(self):
+        for owner,expected_owned in ((1,2),(2,1)):
+            with self.subTest(owner=owner):
+                journey=controller.Journey.__new__(controller.Journey);journey.history_through=1000
+                journey.capture=SimpleNamespace(deadline_ns=time.monotonic_ns()+1800*10**9)
+                journey.intake=MagicMock(return_value=dict(status='accepted',error_code=None))
+                replies=iter([dict(included=True,owned_output_count=expected_owned,witness_verified_output_count=0,verified_height=1000,private_scan_height=1000),
+                              dict(included=True,owned_output_count=expected_owned,witness_verified_output_count=1,verified_height=1000,private_scan_height=1000)])
+                def resident(n,label,action,**fields):
+                    return dict(response=dict(status='observed',error_code=None,**(
+                        dict(received_spendability=next(replies)) if action=='spendability' else {})))
+                journey.resident=MagicMock(side_effect=resident)
+                def until(getter,predicate,code,**fields):
+                    if code=='S18_TERMINAL_CURRENT_CHANGE_WITNESS':self.assertFalse(predicate(getter()))
+                    self.assertTrue(predicate(getter()))
+                journey.until=until
+                journey.terminal_intake(owner,f'primary-37-terminal-{owner}','9'*64)
+                journey.intake.assert_called_once_with(owner,f'primary-37-terminal-{owner}')
+                self.assertEqual([call.args[2] for call in journey.resident.call_args_list],['status','discover','spendability','spendability'])
+
+    def test_terminal_stale_discovery_completion_is_drained_once_and_guarded_reply_never_qualifies(self):
+        for initial_status in ('accepted','observed'):
+            with self.subTest(initial_status=initial_status):
+                journey=controller.Journey.__new__(controller.Journey);journey.history_through=1000;events=[]
+                journey.capture=SimpleNamespace(deadline_ns=time.monotonic_ns()+1800*10**9)
+                journey.intake=MagicMock(return_value=dict(status=initial_status,error_code=None))
+                replies=iter(['accepted','observed'])
+                def resident(n,label,action,**fields):
+                    events.append(action)
+                    if action=='discover':return dict(response=dict(status=next(replies),error_code=None))
+                    if action=='status':return dict(response=dict(status='observed',error_code=None))
+                    return dict(response=dict(status='observed',error_code=None,received_spendability=dict(
+                        included=True,owned_output_count=2,witness_verified_output_count=1,verified_height=1000,private_scan_height=1000)))
+                journey.resident=resident
+                def until(getter,predicate,*args,**fields):
+                    for _ in range(3):
+                        value=getter()
+                        if predicate(value):return value
+                    self.fail('test did not observe ordinary Discovery completion')
+                journey.until=until
+                journey.terminal_intake(1,'primary-37-terminal-bob','9'*64)
+                self.assertEqual(events,['status','discover','status','discover','spendability'])
+        journey.intake.return_value=dict(status='observed',error_code=None)
+        journey.resident=MagicMock(side_effect=[dict(response=dict(status='observed',error_code=None)),
+            dict(response=dict(status='refused',error_code='AUTHORITY_GUARDED'))])
+        with self.assertRaisesRegex(RuntimeError,'DISCOVERY_COMPLETION_REPLY'):journey.terminal_intake(1,'guarded','9'*64)
+        self.assertEqual(journey.resident.call_count,2)
+
+    def test_late_read_barrier_cannot_dispatch_discovery_after_completion_deadline(self):
+        journey=controller.Journey.__new__(controller.Journey);journey.history_through=10
+        journey.capture=SimpleNamespace(deadline_ns=999);journey.intake=MagicMock(return_value=dict(status='accepted',error_code=None))
+        journey.resident=MagicMock(return_value=dict(response=dict(status='observed',error_code=None)))
+        journey.until=lambda getter,predicate,*args,**fields:getter()
+        with patch.object(controller.time,'monotonic_ns',side_effect=[100,101,102,1000]):
+            with self.assertRaisesRegex(RuntimeError,'TERMINAL_DISCOVERY_PARENT'):journey.terminal_intake(1,'late','9'*64)
+        self.assertEqual([call.args[2] for call in journey.resident.call_args_list],['status'])
+
+    def test_terminal_labels_are_unique_and_observation_approval_follows_current_witness(self):
+        journey=controller.Journey.__new__(controller.Journey);journey.continuation_selection=dict(schema=controller.R3_FUNDED_SCHEMA,sequence=37)
+        events=[];journey.core=SimpleNamespace(mine=lambda count:events.append(('mine',count)))
+        journey.terminal_intake=lambda owner,label,tx:events.append(('witness',owner,label,tx))
+        def external(label,owner,trade,operation):
+            events.append(('abort',owner,label));return dict(abort_observation=dict(decision='native_resolved',native_funding_transaction_id_hex='1'*64,native_consumed_by_transaction_id_hex='9'*64))
+        journey.external=external;journey.residents={};journey.capture_financial=MagicMock();journey.step=MagicMock()
+        journey.require_tail=MagicMock(side_effect=LookupError('stop before final replay'))
+        with self.assertRaisesRegex(LookupError,'stop before final replay'):journey.finish({},[],'3'*64,'1'*64,'9'*64,{})
+        self.assertEqual(events,[('mine',2),('witness',1,'primary-37-terminal-bob','9'*64),('abort',1,'primary-37-terminal-external-bob'),
+                                 ('witness',2,'primary-37-terminal-carol','1'*64),('abort',2,'primary-37-terminal-external-carol')])
 
     def accepted_native_runner(self, settled_first=False, unknown=False, resume_status='observed', unpause_lag=0, initial_busy=0, pending_busy=0):
         self.accepted_native_cut();selected=self.selected;command=selected['native_claim']['command_id_hex']
