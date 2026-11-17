@@ -462,10 +462,7 @@ fn check_published_adopt(
     let raw = cec_api::decode(&candidate.bytes, cec_nam::operation::MAX_CANDIDATE).unwrap();
     let parsed = Candidate::decode(&raw).unwrap();
     plan.check_candidate(&parsed).unwrap();
-    assert_eq!(
-        parsed.body.context,
-        *owner.genesis.ledger().descriptor().nam_context()
-    );
+    assert!(parsed.body.context == *owner.genesis.ledger().descriptor().nam_context());
     assert_eq!(parsed.identity().unwrap(), candidate.id);
     assert!(status.proof_started && status.tx == Some(candidate.id) && status.confirmed.is_none());
     assert!(owner.view.applied(&candidate.id).unwrap().is_none());
@@ -514,7 +511,7 @@ fn check_published_adopt(
         owner
             .wallet
             .store
-            .dpos_source_locked(statement.entitlement)
+            .dpos_source_locked(&statement.entitlement)
             .unwrap()
     );
     assert!(
