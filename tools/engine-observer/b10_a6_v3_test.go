@@ -5,8 +5,6 @@ package main
 import (
 	"encoding/hex"
 	"encoding/json"
-	"errors"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -20,79 +18,19 @@ const b10A6V3InvocationSchema = "cec-dpos-b10-a6-current-authority-invocation-v3
 const b10A6V3ExecutionSchema = "cec-dpos-b10-a6-current-authority-execution-v3"
 
 func b10A6V3ParseInvocation(raw []byte, path, expected, source string, now int64, cleanup bool) (b10A6Invocation, error) {
-	var p b10A6Invocation
-	if path != filepath.Join(b10A6V3Root, "invocations/01.json") {
-		return p, errors.New("B10_A6_V3_INVOCATION_PATH")
-	}
-	if !b10A2Hex(expected, 64) || digest(raw) != expected || !b10A2Hex(source, 40) || llwrDecode(raw, &p) != nil || !b10A3Canonical(raw, 12) {
-		return p, errors.New("B10_A6_V3_INVOCATION_ENCODING")
-	}
-	if p.Schema != b10A6V3InvocationSchema || p.Root != b10A6V3Root || p.Source != source || p.Sequence != 1 || p.Maximum != 64 || p.Fresh != 2 || p.Originals != 12 || p.Markers != 8 || p.Handovers != 8 || p.NotBefore <= 0 || p.Work <= p.NotBefore || p.Expires <= p.Work || p.Work-p.NotBefore != 1500 || p.Expires-p.Work != 300 {
-		return p, errors.New("B10_A6_V3_INVOCATION_BINDING")
-	}
-	deadline := p.Work
-	if cleanup {
-		deadline = p.Expires
-	}
-	if now < p.NotBefore || now >= deadline {
-		return p, errors.New("B10_A6_V3_INVOCATION_EXPIRED")
-	}
-	return p, nil
+	return b10A6CurrentParseInvocation(b10A6V3Selection(), raw, path, expected, source, now, cleanup)
 }
-
 func b10A6V3ParseExecution(raw []byte, source string) (b10A6Execution, error) {
-	var p b10A6Execution
-	if !b10A2Hex(source, 40) || llwrDecode(raw, &p) != nil || !b10A3Canonical(raw, 11) || p.Schema != b10A6V3ExecutionSchema || p.Root != b10A6V3Root || p.Source != source || p.Profile != b10A6V2Profile || !b10A2Hex(p.Init, 64) || !b10A2Hex(p.AppState, 64) || p.Maximum != 64 || p.Fresh != 2 || p.Originals != 12 || p.Markers != 8 || p.Handovers != 8 {
-		return p, errors.New("B10_A6_V3_ORIGINAL_EXECUTION")
-	}
-	return p, nil
+	return b10A6CurrentParseExecution(b10A6V3Selection(), raw, source)
 }
-
 func b10A6V3SelectExecution(f *s03Fixture, cleanup bool) (b10A6Execution, error) {
-	var execution b10A6Execution
-	if f.root != filepath.Join(b10A6V3Root, "public") {
-		return execution, nil
-	}
-	path := os.Getenv("CEC_B10_A6_V3_INVOCATION_PATH")
-	if path != filepath.Join(b10A6V3Root, "invocations/01.json") {
-		return execution, errors.New("B10_A6_V3_INVOCATION_PATH")
-	}
-	raw, err := b10A2ReadInvocation(path)
-	if err != nil {
-		return execution, err
-	}
-	source := os.Getenv("CEC_B10_A6_V3_SOURCE_COMMIT")
-	p, err := b10A6V3ParseInvocation(raw, path, os.Getenv("CEC_B10_A6_V3_INVOCATION_SHA256"), source, time.Now().Unix(), cleanup)
-	if err != nil {
-		return execution, err
-	}
-	permit, err := b10A2ReadInvocation(filepath.Join(b10A6V3Root, "execution.json"))
-	if err != nil {
-		return execution, err
-	}
-	execution, err = b10A6V3ParseExecution(permit, source)
-	if err != nil {
-		return execution, err
-	}
-	if f.genesis != nil && digest(f.genesis.AppState) != execution.AppState {
-		return execution, errors.New("B10_A6_V3_ORIGINAL_APP_STATE")
-	}
-	f.a1WorkExpires, f.a1Expires = p.Work, p.Expires
-	return execution, nil
+	return b10A6CurrentSelectExecution(b10A6V3Selection(), f, cleanup)
 }
 func b10A6V3CheckInvocation(f *s03Fixture, cleanup bool) error {
-	_, err := b10A6V3SelectExecution(f, cleanup)
-	return err
+	return b10A6CurrentCheckInvocation(b10A6V3Selection(), f, cleanup)
 }
 func b10A6V3CheckInit(f *s03Fixture, raw []byte) error {
-	if f.root != filepath.Join(b10A6V3Root, "public") {
-		return nil
-	}
-	p, err := b10A6V3SelectExecution(f, false)
-	if err != nil {
-		return err
-	}
-	return b10A6ValidateInit(p, raw)
+	return b10A6CurrentCheckInit(b10A6V3Selection(), f, raw)
 }
 
 func TestB10A6V3FreshSelectionRejectsV1AndExpiredClocks(t *testing.T) {

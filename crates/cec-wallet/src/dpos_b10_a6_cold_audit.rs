@@ -4,21 +4,19 @@ use super::*;
 use cec_core::pndr_dpos_b10_a6_binding as a6;
 
 pub(super) async fn run(current: bool) {
-    let prefix = if current {
-        "CEC_B10_A6_V3"
+    if current {
+        run_selected(target_fixture::V3.root, target_fixture::V3.prefix).await;
     } else {
-        "CEC_B10_A6_V2"
-    };
+        run_selected(a6::OWNER_FRONTIER_RUN_ROOT, "CEC_B10_A6_V2").await;
+    }
+}
+pub(super) async fn run_history() {
+    run_selected(target_fixture::V4.root, target_fixture::V4.prefix).await;
+}
+async fn run_selected(expected_root: &str, prefix: &str) {
     assert_eq!(std::env::var(format!("{prefix}_COLD_AUDIT")).unwrap(), "1");
     let root = PathBuf::from(std::env::var_os(format!("{prefix}_AREA")).unwrap());
-    assert_eq!(
-        root,
-        Path::new(if current {
-            a6::CURRENT_AUTHORITY_RUN_ROOT
-        } else {
-            a6::OWNER_FRONTIER_RUN_ROOT
-        })
-    );
+    assert_eq!(root, Path::new(expected_root));
     assert_eq!(root.canonicalize().unwrap(), root);
     let native_pid = std::env::var(format!("{prefix}_NATIVE_PID"))
         .unwrap()

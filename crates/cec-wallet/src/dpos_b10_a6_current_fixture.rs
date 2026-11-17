@@ -6,7 +6,7 @@ use cec_core::pndr_dpos_b10_a6_binding as a6;
 use std::sync::Weak;
 
 pub(super) fn selected(root: &Path) -> bool {
-    root == Path::new(a6::CURRENT_AUTHORITY_RUN_ROOT)
+    target_fixture::current_spec(root).is_some()
         || wide_fixture::selected(root)
         || enrollment_fixture::selected(root)
 }
@@ -206,7 +206,7 @@ pub(super) fn sign(h: &mut A1History, entries: &[Vec<u8>], seconds: u64) {
     let next = state.pending.as_ref().unwrap();
     authorize(&h.inner, &mut state.bindings, next);
     let height = next.height;
-    if newly_signed && height == 13 && h.inner.root == Path::new(a6::CURRENT_AUTHORITY_RUN_ROOT) {
+    if newly_signed && height == 13 && target_fixture::current_spec(&h.inner.root).is_some() {
         admission_fixture::normal_live_selection(
             h,
             height,
@@ -501,4 +501,127 @@ fn a6_current_native_cadence_requires_signed_successor_and_exact_cache() {
     assert_eq!(stages[1].1 + 1, 19);
     assert!(stages[4].1 > 18);
     assert_eq!(stages[5].1, 20);
+}
+
+/// Diagnose current trust against the retained FAILED target03 public prefix.
+/// No key, wallet, Guard, writer, signer, proof or producer is opened here.
+pub(super) fn audit_retained_public_bootstrap() {
+    use cec_abci::client_trust::ClientTrust;
+    assert_eq!(
+        std::env::var("CEC_B10_A6_V3_PUBLIC_BOOTSTRAP_AUDIT").unwrap(),
+        "1"
+    );
+    let root = PathBuf::from(std::env::var_os("CEC_B10_A6_V3_AREA").unwrap());
+    assert_eq!(root, Path::new(a6::CURRENT_AUTHORITY_RUN_ROOT));
+    assert_eq!(root.canonicalize().unwrap(), root);
+    let helper = PathBuf::from(std::env::var_os("CEC_B10_A6_V3_HELPER").unwrap());
+    let authorization = fs::read(root.join("authorization.json")).unwrap();
+    let permit: Value = serde_json::from_slice(&authorization).unwrap();
+    let engine = root.join("engine/config/genesis.json");
+    let blocks = root.join("public/blocks");
+    let original_paths = [
+        engine.clone(),
+        blocks.join("block-1.json"),
+        blocks.join("commit-1.json"),
+        blocks.join("validators-1.json"),
+        blocks.join("block-2.json"),
+        blocks.join("commit-2.json"),
+        blocks.join("validators-2.json"),
+        blocks.join("validators-3.json"),
+        root.join("independent-pin-2.json"),
+    ];
+    let identity = |path: &Path| {
+        let m = fs::symlink_metadata(path).unwrap();
+        assert!(m.is_file() && !m.file_type().is_symlink());
+        (
+            m.dev(),
+            m.ino(),
+            m.len(),
+            m.mode(),
+            m.uid(),
+            m.nlink(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec(),
+        )
+    };
+    let before = original_paths
+        .iter()
+        .map(|p| identity(p))
+        .collect::<Vec<_>>();
+    let profile = cec_abci::cli::NamProfileFiles::load(&root.join("proof-profile")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let mut genesis = profile
+        .load_application(
+            &helper,
+            &engine,
+            id(&permit["engine_genesis_sha256"]),
+            id(&permit["config_hash_hex"]),
+            Some(&authorization),
+            deadline,
+        )
+        .unwrap();
+    assert!(genesis.ledger().evidence_history_matches(&blocks));
+    assert!(
+        genesis.ledger().replay_history_verifier(&blocks).is_err(),
+        "an already offline source cannot appoint a live-to-history bridge"
+    );
+    let raw = fs::read(root.join("independent-pin-2.json")).unwrap();
+    let mut negative_clock = Clock(cec_core::block_context::ConsensusTime {
+        seconds: 112,
+        nanos: 124,
+    });
+    assert!(
+        ClientTrust::bootstrap_b10_retained_local(
+            &genesis,
+            &helper,
+            &engine,
+            &root.join("public"),
+            IndependentHeaderPin::from_json(&raw).unwrap(),
+            &mut negative_clock,
+            deadline
+        )
+        .is_err(),
+        "a crossed configured history source must refuse"
+    );
+    // Deliberately unreachable: an independent-history bootstrap must derive
+    // its own pinned source, preserving rather than reading this live binding.
+    let unreachable = "http://127.0.0.1:1";
+    genesis
+        .bind_b10_local_rpc(&engine, id(&permit["engine_genesis_sha256"]), unreachable)
+        .unwrap();
+    assert!(genesis.ledger().evidence_rpc_matches(unreachable));
+    assert!(!genesis.ledger().evidence_history_matches(&blocks));
+    let pin = IndependentHeaderPin::from_json(&raw).unwrap();
+    assert_eq!(pin.header_height(), 2);
+    let mut clock = Clock(cec_core::block_context::ConsensusTime {
+        seconds: 112,
+        nanos: 124,
+    });
+    let mut trust = ClientTrust::bootstrap_b10_retained_local(
+        &genesis, &helper, &engine, &blocks, pin, &mut clock, deadline,
+    )
+    .unwrap();
+    let observed: Value =
+        serde_json::from_slice(&fs::read(root.join("observed-H1.json")).unwrap()).unwrap();
+    trust
+        .with_current(&mut clock, |ledger| {
+            assert_eq!(ledger.height(), 1);
+            assert_eq!(ledger.state_hash(), id(&observed["state"]));
+            assert_eq!(ledger.resident_history_entries(), 0);
+            assert!(ledger.native_history_directory().is_some());
+            assert_eq!(ledger.root_count(), 2);
+        })
+        .unwrap();
+    assert!(genesis.ledger().evidence_rpc_matches(unreachable));
+    assert!(!genesis.ledger().evidence_history_matches(&blocks));
+    for (path, expected) in original_paths.iter().zip(before) {
+        assert_eq!(
+            identity(path),
+            expected,
+            "original signed public file metadata changed"
+        );
+    }
+    println!("A6_PUBLIC_CURRENT_BOOTSTRAP_PASS {}",serde_json::to_string(&json!({"root":root,"signed_header":2,"public_cut":1,"state":observed["state"],"rpc_bound_original_preserved":true,"unreachable_rpc_not_used":true,"independent_history_verified":true,"crossed_configured_history_refused":true,"offline_source_cannot_derive_rpc_bridge":true,"original_signed_file_metadata_unchanged":true,"derived_native_current_cache_write":true,"private_writer_key_or_guard_opens":0,"native_signatures":0,"new_proofs":0,"scope":"retained failed target03 public history with signed-offline 112s+124ns clock; no run restart or effect-clock renewal"})).unwrap());
 }

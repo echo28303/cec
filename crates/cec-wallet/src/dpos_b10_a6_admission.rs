@@ -210,8 +210,7 @@ pub(super) fn permit_refusals(h: &A1History) {
     }
     let data_root = second_configured_data_root(h, &original);
     if (h.inner.root == Path::new(cec_core::pndr_dpos_b10_a6_binding::OWNER_FRONTIER_RUN_ROOT)
-        || h.inner.root
-            == Path::new(cec_core::pndr_dpos_b10_a6_binding::CURRENT_AUTHORITY_RUN_ROOT))
+        || target_fixture::current_spec(&h.inner.root).is_some())
     {
         normal_node_preflight(h, &original, &data_root);
     }

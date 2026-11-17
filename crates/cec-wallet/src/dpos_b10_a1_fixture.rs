@@ -1540,8 +1540,15 @@ enum Primary {
     Target,
     TargetOwnerFrontier,
     TargetCurrentAuthority,
+    TargetCurrentHistory,
     WideCommission,
     Enrollment,
+}
+pub(super) async fn run_target_history_primary() {
+    run_fresh_primary(Primary::TargetCurrentHistory).await;
+}
+pub(super) async fn audit_target_history_cold_process() {
+    cold_audit::run_history().await;
 }
 pub(super) async fn run_target_current_primary() {
     run_fresh_primary(Primary::TargetCurrentAuthority).await;
@@ -1582,7 +1589,12 @@ pub(super) async fn run_partial_primary() {
     run_fresh_primary(Primary::PartialDelegation).await;
 }
 async fn run_fresh_primary(kind: Primary) {
-    let current_target_fixture = kind == Primary::TargetCurrentAuthority;
+    let current_selection = match kind {
+        Primary::TargetCurrentAuthority => Some(target_fixture::V3),
+        Primary::TargetCurrentHistory => Some(target_fixture::V4),
+        _ => None,
+    };
+    let current_target_fixture = current_selection.is_some();
     let enrollment_fixture = kind == Primary::Enrollment;
     let wide_fixture = kind == Primary::WideCommission;
     let owner_frontier_fixture = kind == Primary::TargetOwnerFrontier
@@ -1609,8 +1621,8 @@ async fn run_fresh_primary(kind: Primary) {
     assert!(kind == Primary::Shares || !zero_init);
     let a2_h0 = reserve_fixture && reserve_fixture::retained_h0();
     let retained = zero_init || a2_h0;
-    let remaining = if current_target_fixture {
-        target_fixture::remaining_current_work()
+    let remaining = if let Some(selected) = current_selection {
+        target_fixture::remaining_selected_work(selected)
     } else if enrollment_fixture {
         enrollment_fixture::remaining_work()
     } else if wide_fixture {
@@ -1640,8 +1652,8 @@ async fn run_fresh_primary(kind: Primary) {
     WORK_END
         .set(started + Duration::from_secs(remaining))
         .unwrap();
-    let prefix = if current_target_fixture {
-        "CEC_B10_A6_V3"
+    let prefix = if let Some(selected) = current_selection {
+        selected.prefix
     } else if enrollment_fixture {
         "CEC_B10_A6_ENROLLMENT"
     } else if wide_fixture {
@@ -1662,8 +1674,8 @@ async fn run_fresh_primary(kind: Primary) {
         "CEC_B10_A1"
     };
     let root = PathBuf::from(std::env::var_os(format!("{prefix}_AREA")).expect("selected primary"));
-    let run_root = if current_target_fixture {
-        cec_core::pndr_dpos_b10_a6_binding::CURRENT_AUTHORITY_RUN_ROOT
+    let run_root = if let Some(selected) = current_selection {
+        selected.root
     } else if enrollment_fixture {
         cec_core::pndr_dpos_b10_a6_binding::ENROLLMENT_RUN_ROOT
     } else if wide_fixture {
@@ -2253,4 +2265,8 @@ async fn run_fresh_primary(kind: Primary) {
         api_listener,
     )
     .await;
+}
+
+pub(super) fn audit_target_current_public_bootstrap() {
+    current_fixture::audit_retained_public_bootstrap();
 }

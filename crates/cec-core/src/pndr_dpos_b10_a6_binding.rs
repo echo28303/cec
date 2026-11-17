@@ -97,6 +97,9 @@ pub const OWNER_FRONTIER_RUN_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_s
 /// Fresh current-authority composition. The used target-02 namespace and its
 /// original reader remain unchanged; this new actor selection has no migration.
 pub const CURRENT_AUTHORITY_RUN_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b10-p7-a6/target-03";
+/// Fresh selection after the current-history source correction. The used
+/// target-03 signed prefix and its original reader remain unchanged.
+pub const CURRENT_HISTORY_RUN_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b10-p7-a6/target-04";
 /// Independent finite wide-family execution; does not enter semantic parameters.
 pub const WIDE_RUN_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b10-p7-a6/wide-01";
 pub const WIDE_MAX_HEIGHT: u64 = 96;
@@ -147,6 +150,8 @@ mod tests {
         let text = std::str::from_utf8(super::owner_frontier_parameters()).unwrap();
         assert!(!text.contains(super::RUN_ROOT));
         assert!(!text.contains(super::OWNER_FRONTIER_RUN_ROOT));
+        assert!(!text.contains(super::CURRENT_AUTHORITY_RUN_ROOT));
+        assert!(!text.contains(super::CURRENT_HISTORY_RUN_ROOT));
         println!(
             "A6_V2_PROFILE={}",
             hex::encode(super::owner_frontier_profile())

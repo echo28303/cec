@@ -102,16 +102,43 @@ pub(super) fn checked_remaining_work(
     remaining
 }
 
-pub(super) fn remaining_current_work() -> u64 {
+#[derive(Clone, Copy)]
+pub(super) struct CurrentSelection {
+    pub(super) root: &'static str,
+    pub(super) prefix: &'static str,
+    invocation: &'static str,
+    execution: &'static str,
+}
+pub(super) const V3: CurrentSelection = CurrentSelection {
+    root: a6::CURRENT_AUTHORITY_RUN_ROOT,
+    prefix: "CEC_B10_A6_V3",
+    invocation: "cec-dpos-b10-a6-current-authority-invocation-v3",
+    execution: "cec-dpos-b10-a6-current-authority-execution-v3",
+};
+pub(super) const V4: CurrentSelection = CurrentSelection {
+    root: a6::CURRENT_HISTORY_RUN_ROOT,
+    prefix: "CEC_B10_A6_V4",
+    invocation: "cec-dpos-b10-a6-current-history-invocation-v4",
+    execution: "cec-dpos-b10-a6-current-history-execution-v4",
+};
+pub(super) fn current_spec(root: &Path) -> Option<CurrentSelection> {
+    [V3, V4]
+        .into_iter()
+        .find(|selected| root == Path::new(selected.root))
+}
+pub(super) fn remaining_selected_work(selected: CurrentSelection) -> u64 {
     preflight_shape();
     checked_remaining_work(
-        "CEC_B10_A6_V3",
-        Path::new(a6::CURRENT_AUTHORITY_RUN_ROOT),
-        "cec-dpos-b10-a6-current-authority-invocation-v3",
+        selected.prefix,
+        Path::new(selected.root),
+        selected.invocation,
         64,
         8,
         2,
     )
+}
+pub(super) fn remaining_current_work() -> u64 {
+    remaining_selected_work(V3)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,17 +201,42 @@ pub(super) fn check_offered_shape_for(root: &Path, height: u64, entries: &[Vec<u
         })
         .collect::<Vec<_>>();
     assert!(
-        if root == Path::new(a6::CURRENT_AUTHORITY_RUN_ROOT) && matches!(height, 11 | 12) {
-            if height == 12 {
-                actual == [Offer::Claim]
-            } else {
-                actual.is_empty()
-            }
-        } else {
-            offer_shape(height, &actual)
-        },
+        selected_offer_shape(root, height, &actual),
         "unselected A6 native offer shape H{height}: {actual:?}"
     );
+}
+
+fn selected_offer_shape(root: &Path, height: u64, actual: &[Offer]) -> bool {
+    if current_spec(root).is_some() && matches!(height, 11 | 12) {
+        if height == 12 {
+            actual == [Offer::Claim]
+        } else {
+            actual.is_empty()
+        }
+    } else {
+        offer_shape(height, actual)
+    }
+}
+#[test]
+fn a6_current_offer_sequence_respects_successor_gaps() {
+    for selected in [V3, V4] {
+        let root = Path::new(selected.root);
+        for height in 1..=46 {
+            let actual = match height {
+                12 | 20 | 40 | 42 | 44 => vec![Offer::Claim],
+                18 => vec![Offer::Admission],
+                19 | 39 => vec![Offer::Segment],
+                _ => vec![],
+            };
+            assert!(selected_offer_shape(root, height, &actual));
+        }
+        assert!(!selected_offer_shape(root, 11, &[Offer::Claim]));
+        assert!(!selected_offer_shape(
+            root,
+            19,
+            &[Offer::Segment, Offer::Claim]
+        ));
+    }
 }
 
 #[test]
@@ -220,13 +272,14 @@ fn a6_target_shape_fits_unchanged_limits() {
 pub(super) fn selected(root: &Path) -> bool {
     root == Path::new(a6::RUN_ROOT)
         || root == Path::new(a6::OWNER_FRONTIER_RUN_ROOT)
-        || root == Path::new(a6::CURRENT_AUTHORITY_RUN_ROOT)
+        || current_spec(root).is_some()
 }
 pub(super) fn retain_execution(root: &Path, init: &Value, app: &[u8]) {
-    let current = root == Path::new(a6::CURRENT_AUTHORITY_RUN_ROOT);
+    let selected = current_spec(root);
+    let current = selected.is_some();
     let owner_frontier = root == Path::new(a6::OWNER_FRONTIER_RUN_ROOT) || current;
-    let prefix = if current {
-        "CEC_B10_A6_V3"
+    let prefix = if let Some(selected) = selected {
+        selected.prefix
     } else if owner_frontier {
         "CEC_B10_A6_V2"
     } else {
@@ -235,7 +288,7 @@ pub(super) fn retain_execution(root: &Path, init: &Value, app: &[u8]) {
     retain(
         &root.join("execution.json"),
         &cec_core::cj::encode(&json!({
-            "schema":if current {"cec-dpos-b10-a6-current-authority-execution-v3"} else if owner_frontier { "cec-dpos-b10-a6-owner-frontier-execution-v2" } else { "cec-dpos-b10-a6-execution-v1" },
+            "schema":if let Some(selected)=selected {selected.execution} else if owner_frontier { "cec-dpos-b10-a6-owner-frontier-execution-v2" } else { "cec-dpos-b10-a6-execution-v1" },
             "run_root":root.to_str().unwrap(),
             "source_commit":std::env::var(format!("{prefix}_SOURCE_COMMIT")).unwrap(),
             "local_profile_hex":hex::encode(if owner_frontier { a6::owner_frontier_profile() } else { a1::profile() }),
@@ -728,7 +781,7 @@ async fn run_owner_trace(mut h: A1History, mut owner: CurrentWallet, started: In
         "target_atoms":target_atoms,"retained_shares":selected.retained_units.get().to_string(),
         "withdrawn_shares":selected.withdrawn_units.get().to_string(),"payout_atoms":redeem.payout_atoms,
         "carry_quanta":carry.to_string(),"component_age_offset":age,"component_time_only":true,
-        "owner_plans":6,"writer_original_counts":writer_counts,"writers_cold_baseline":writer_baselines,"selected_owner_frontier_v2":root==Path::new(a6::OWNER_FRONTIER_RUN_ROOT)||root==Path::new(a6::CURRENT_AUTHORITY_RUN_ROOT),"protected_reopen_seconds":reopen_seconds,
+        "owner_plans":6,"writer_original_counts":writer_counts,"writers_cold_baseline":writer_baselines,"selected_owner_frontier_v2":root==Path::new(a6::OWNER_FRONTIER_RUN_ROOT)||current_spec(&root).is_some(),"protected_reopen_seconds":reopen_seconds,
         "active_residual_owned_unspent_unlocked":true,"zero_target_future_witness_checked_only":true,
         "seconds":started.elapsed().as_secs_f64()}),
     );

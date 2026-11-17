@@ -1643,6 +1643,37 @@ pub struct VerifiedReplay {
     work: ReplayWork,
 }
 
+/// A live ABCI genesis may supply the same independently pinned signed history
+/// to current-client replay without replacing its RPC evidence source. An
+/// already selected, different offline source is never a fallback candidate.
+fn current_history_genesis(
+    genesis: &ApplicationGenesis,
+    engine: &Path,
+    blocks: &Path,
+) -> Result<Option<ApplicationGenesis>, ReplayError> {
+    let root =
+        crate::genesis::retained_configured_root(engine).map_err(|_| ReplayError::Evidence)?;
+    if !genesis
+        .ledger()
+        .descriptor()
+        .dpos_b10_retained_frontier_local()
+        || blocks != root.join("public/blocks")
+    {
+        return Err(ReplayError::Evidence);
+    }
+    if genesis.ledger().evidence_history_matches(blocks) {
+        return Ok(None);
+    }
+    // This opaque derivation requires this exact ledger's authenticated live
+    // verifier. In particular it refuses a crossed offline history binding.
+    let replay = genesis.ledger().replay_history_verifier(blocks)?;
+    genesis.ledger().check_replay_history_verifier(&replay)?;
+    let (history, _) = genesis
+        .for_component_history(engine, blocks)
+        .map_err(|_| ReplayError::Evidence)?;
+    Ok(Some(history))
+}
+
 /// A signed terminal block and the application result derived by complete
 /// verified execution. H's header authenticates the ordinary H-1 application
 /// state. The terminal H result has no H+1 header and is never described as an
@@ -1766,8 +1797,16 @@ impl VerifiedReplay {
         {
             return Err(ReplayError::Evidence);
         }
+        let history = current_history_genesis(genesis, engine, blocks)?;
         Self::replay_until_mode(
-            genesis, helper, engine, blocks, end_height, deadline, false, true,
+            history.as_ref().unwrap_or(genesis),
+            helper,
+            engine,
+            blocks,
+            end_height,
+            deadline,
+            false,
+            true,
         )
     }
     fn replay_until_mode(
@@ -2049,6 +2088,12 @@ impl VerifiedReplay {
         {
             return Err(ReplayError::Evidence);
         }
+        let history = if self.bounded_current {
+            current_history_genesis(genesis, engine_genesis_file, blocks_directory)?
+        } else {
+            None
+        };
+        let genesis = history.as_ref().unwrap_or(genesis);
         let crypto = genesis.crypto();
         let before = crypto.verification_stats();
         let cancel = Arc::new(AtomicBool::new(false));

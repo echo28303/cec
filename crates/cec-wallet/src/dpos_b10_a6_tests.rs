@@ -38,3 +38,20 @@ async fn genuine_retained_target_native_payout_current_authority() {
 async fn completed_target_v3_cold_process_owner_guard_audit() {
     crate::dpos_b10_p4_tests::audit_retained_target_current_cold_process().await;
 }
+
+#[test]
+#[ignore = "retained target03 H1/H2 public-only current-bootstrap diagnosis; no signing/proofs/writer or key opens"]
+fn retained_target_v3_public_current_bootstrap_audit() {
+    crate::dpos_b10_p4_tests::audit_retained_target_current_public_bootstrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "fresh target-04, currentB06 independent-history bridge; separate V4 finite invocation"]
+async fn genuine_retained_target_native_payout_current_history() {
+    crate::dpos_b10_p4_tests::run_retained_target_history_primary().await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "completed target-04 separate cold process; no keys/proofs/money/signatures"]
+async fn completed_target_v4_cold_process_owner_guard_audit() {
+    crate::dpos_b10_p4_tests::audit_retained_target_history_cold_process().await;
+}

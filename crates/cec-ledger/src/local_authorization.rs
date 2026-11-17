@@ -125,6 +125,7 @@ fn retained_root_matches_owner_format(root: &str, owner_frontier: bool) -> bool 
     } else {
         root != cec_core::pndr_dpos_b10_a6_binding::OWNER_FRONTIER_RUN_ROOT
             && root != cec_core::pndr_dpos_b10_a6_binding::CURRENT_AUTHORITY_RUN_ROOT
+            && root != cec_core::pndr_dpos_b10_a6_binding::CURRENT_HISTORY_RUN_ROOT
             && root != cec_core::pndr_dpos_b10_a6_binding::WIDE_RUN_ROOT
             && root != cec_core::pndr_dpos_b10_a6_binding::ENROLLMENT_RUN_ROOT
     }
@@ -1637,43 +1638,25 @@ mod tests {
     #[test]
     fn current_authority_root_preserves_used_frontier_and_has_no_extra_allowance() {
         use cec_core::pndr_dpos_b10_a6_binding as selected;
+        assert!(selected::FIRST_RUN_ROOT.ends_with("/target-01"));
         assert!(selected::OWNER_FRONTIER_RUN_ROOT.ends_with("/target-02"));
         assert!(selected::CURRENT_AUTHORITY_RUN_ROOT.ends_with("/target-03"));
-        assert!(!super::retained_root_matches_owner_format(
+        assert!(selected::CURRENT_HISTORY_RUN_ROOT.ends_with("/target-04"));
+        for root in [
             selected::CURRENT_AUTHORITY_RUN_ROOT,
-            false
-        ));
-        assert!(super::retained_root_matches_owner_format(
-            selected::CURRENT_AUTHORITY_RUN_ROOT,
-            true
-        ));
-        let mut value = serde_json::json!({"max_native_height":64,"max_fresh_work":2,
+            selected::CURRENT_HISTORY_RUN_ROOT,
+        ] {
+            assert!(!super::retained_root_matches_owner_format(root, false));
+            assert!(super::retained_root_matches_owner_format(root, true));
+            let mut value = serde_json::json!({"max_native_height":64,"max_fresh_work":2,
             "max_originals":12,"max_admission_markers":8,"work_seconds":1500,"cleanup_seconds":300});
-        super::validate_synthetic_execution(
-            &value,
-            Path::new(selected::CURRENT_AUTHORITY_RUN_ROOT),
-            true,
-        )
-        .unwrap();
-        value["max_fresh_work"] = serde_json::json!(3);
-        assert!(
-            super::validate_synthetic_execution(
-                &value,
-                Path::new(selected::CURRENT_AUTHORITY_RUN_ROOT),
-                true
-            )
-            .is_err()
-        );
-        value["max_fresh_work"] = serde_json::json!(2);
-        value["max_native_height"] = serde_json::json!(65);
-        assert!(
-            super::validate_synthetic_execution(
-                &value,
-                Path::new(selected::CURRENT_AUTHORITY_RUN_ROOT),
-                true
-            )
-            .is_err()
-        );
+            super::validate_synthetic_execution(&value, Path::new(root), true).unwrap();
+            value["max_fresh_work"] = serde_json::json!(3);
+            assert!(super::validate_synthetic_execution(&value, Path::new(root), true).is_err());
+            value["max_fresh_work"] = serde_json::json!(2);
+            value["max_native_height"] = serde_json::json!(65);
+            assert!(super::validate_synthetic_execution(&value, Path::new(root), true).is_err());
+        }
     }
     #[test]
     fn owner_frontier_cannot_relabel_used_v1_or_fall_back_at_fresh_v2_root() {

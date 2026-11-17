@@ -135,3 +135,25 @@ expiry. It consumes the exact cached successor bytes. This is fixture work; the 
 The unsupported H6 private-signer resume is not replaced by a reset: a distinct
 fresh context is selected for the corrected run. Native results will be added
 after execution.
+
+The corrected caller checkpoint
+`098be4f5ce1cca3590b8b053fe46feba55ca62b4` passed the four frozen
+cadence/shape cases and eight focused Go checks. Managed build
+`98bdcc8809a65732ca03c9fb846a5f7843144b468d3566972015bc7af422b158`
+then committed H1 to all four Guards and signed its H2 successor. Its first
+current-authority bootstrap returned `NotReady`, before H2 commit or owner
+plans/proofs/financial originals. That used context and its failure remain
+retained. Source diagnosis identified the combined caller's RPC-bound genesis as the
+input to the history-bound current replay. The normal node loads an offline
+genesis correctly. The owning replay now derives a separate pinned history view
+from an authenticated live binding without replacing the caller's RPC source;
+crossed offline sources still refuse. The retained-public-prefix diagnostic passes with the actual H1/H2 signatures,
+an unreachable RPC endpoint, exact source refusals and unchanged signed-file
+metadata. It creates only derived current-reader pages, with no private writer,
+Guard, key, signature or proof creation. Native Target completion remains
+pending; the used H1/H2 root has no supported signer-resume route.
+
+A separate fresh Target selection retains the previous used contexts. Its V3/V4
+callers share one closed invocation parser and the same protected-owner path,
+rather than duplicating a financial engine. The semantic profile and the
+64-height/two-fresh-work operational allowance remain unchanged.
