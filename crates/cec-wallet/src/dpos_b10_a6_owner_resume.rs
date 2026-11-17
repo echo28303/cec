@@ -19,6 +19,7 @@ pub(super) struct Continuation {
     pub(super) target_atoms: u64,
     pub(super) raw: Vec<u8>,
     saved: Vec<Saved>,
+    native_height: u64,
 }
 
 fn ensure(value: bool) -> crate::Result<()> {
@@ -32,15 +33,41 @@ fn ensure(value: bool) -> crate::Result<()> {
 /// The normal protected selector/EOF opener is the only private-data reader.
 /// Missing custody or a crossed context is an error, never a fresh enrollment.
 pub(super) fn open(h: &A1History, api_address: SocketAddr) -> crate::Result<Continuation> {
-    let root = &h.inner.root;
+    open_stopped(
+        &h.inner.root,
+        h.inner.genesis.clone(),
+        &h.inner.helper,
+        &h.inner.engine,
+        &h.inner.writers,
+        api_address,
+        17,
+        16,
+    )
+}
+
+/// Two exact retained boundaries of the same Root06 originals. This opener
+/// requires no producer or successor creation and does not advance either cut.
+pub(super) fn open_stopped(
+    root: &Path,
+    genesis: Arc<ApplicationGenesis>,
+    helper: &Path,
+    engine: &Path,
+    writers: &[Arc<DurableWriter>],
+    api_address: SocketAddr,
+    native_height: u64,
+    owner_height: u64,
+) -> crate::Result<Continuation> {
+    ensure(matches!((native_height, owner_height), (17, 16) | (18, 17)))?;
+    ensure(writers.len() == 4)?;
     ensure(root == Path::new(a6::OWNER_HISTORY_RUN_ROOT))?;
     ensure(
         root.canonicalize()
             .map_err(|_| crate::WalletError::History)?
-            == *root,
+            .as_path()
+            == root,
     )?;
-    ensure(h.height() == 17 && api_address.ip().is_loopback())?;
-    let descriptor = h.inner.genesis.ledger().descriptor();
+    ensure(api_address.ip().is_loopback())?;
+    let descriptor = genesis.ledger().descriptor();
     ensure(
         descriptor.dpos_b10_retained_frontier_local() && descriptor.network_admission_allowed(),
     )?;
@@ -58,7 +85,7 @@ pub(super) fn open(h: &A1History, api_address: SocketAddr) -> crate::Result<Cont
     let (wallet, view) = crate::pndr_import_history::reopen(
         &root.join("owner/wallet"),
         &root.join("owner/keyring"),
-        &h.inner.genesis,
+        &genesis,
         &root.join("owner/public-pages"),
     )?;
     let mut owner = CurrentWallet {
@@ -67,16 +94,16 @@ pub(super) fn open(h: &A1History, api_address: SocketAddr) -> crate::Result<Cont
         config: crate::cli::Config {
             wallet_dir: root.join("owner/wallet"),
             api_address,
-            native_observer: h.inner.helper.clone(),
-            engine_genesis_file: h.inner.engine.clone(),
+            native_observer: helper.to_path_buf(),
+            engine_genesis_file: engine.to_path_buf(),
             history_cache: root.join("public/blocks"),
             public_pages_v2: Some(root.join("owner/public-pages")),
         },
-        genesis: h.inner.genesis.clone(),
+        genesis: genesis.clone(),
     };
-    // The saved owner cut is F16. Native F17 cannot appoint a protected owner
-    // F17 without its genuine signed successor18. Do not invent that successor.
-    ensure(owner.view.height() == 16 && owner.wallet.nam_owner()?.bytes() == owner_key)?;
+    // The saved owner cut remains exact. A stopped native head cannot appoint
+    // a newer protected owner cut without that cut's genuine signed successor.
+    ensure(owner.view.height() == owner_height && owner.wallet.nam_owner()?.bytes() == owner_key)?;
     owner
         .wallet
         .store
@@ -207,18 +234,21 @@ pub(super) fn open(h: &A1History, api_address: SocketAddr) -> crate::Result<Cont
         target_atoms,
         raw,
         saved,
+        native_height,
     };
     result.check_unchanged()?;
     // All four original private histories are already opened by the caller.
     // Confirm that neither proved/unsubmitted original acquired a duty.
-    for writer in &h.inner.writers {
-        ensure(
-            writer
-                .snapshot()
-                .map_err(|_| crate::WalletError::History)?
-                .height()
-                == 17,
-        )?;
+    let mut native_state = None;
+    for writer in writers {
+        let snapshot = writer.snapshot().map_err(|_| crate::WalletError::History)?;
+        ensure(snapshot.height() == native_height)?;
+        let state = snapshot.state_hash();
+        if let Some(prior) = native_state {
+            ensure(prior == state)?;
+        } else {
+            native_state = Some(state);
+        }
         for row in result
             .saved
             .iter()
@@ -292,14 +322,14 @@ impl Continuation {
         h: &A1History,
         deadline: Instant,
     ) -> crate::Result<()> {
-        ensure(h.height() == 17 && self.owner.view.height() == 16)?;
+        ensure(self.native_height == 17 && h.height() == 17 && self.owner.view.height() == 16)?;
         self.owner
             .advance_to_until(&NativeCrypto::new(), 17, None, deadline)?;
         ensure(self.owner.view.height() == 17)?;
         self.check_unchanged()
     }
     pub(super) fn audit_record(&self) -> Value {
-        json!({"schema":"cec-dpos-b10-a6-root06-owner-continuation-v1","native_height":17,"protected_owner_height":self.owner.view.height(),
+        json!({"schema":"cec-dpos-b10-a6-root06-owner-continuation-v1","native_height":self.native_height,"protected_owner_height":self.owner.view.height(),
             "retained_plans":3,"adopt_confirmed_height":12,"target_inclusive_deadline":18,"expired_adopt_inclusive_deadline":17,
             "all_proof_started":true,"original_candidate_sha256":self.saved.iter().map(|row|{
                 let raw=cec_api::decode(&row.candidate.bytes,cec_nam::operation::MAX_CANDIDATE).expect("checked retained candidate");

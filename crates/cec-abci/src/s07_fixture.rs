@@ -220,10 +220,8 @@ pub struct Driver {
     reconciled_b06_h11_zero_sign_request: bool,
 }
 impl Driver {
-    /// Closed target06/H17 restoration. The Go reader authenticates every
-    /// original key and private signing decision before accepting a successor.
-    /// The identical zero-sign audit reuses ordinal18, including a pending
-    /// intent or its exact retained response; block18 then uses ordinal19.
+    /// Closed target06/H17 restoration. Its fixed zero-sign ordinal18 may be
+    /// replayed only with the identical request and exact retained response.
     pub fn with_a6_h17_continuation(
         binary: &Path,
         root: &Path,
@@ -235,10 +233,132 @@ impl Driver {
         work: u64,
         expires: u64,
     ) -> Self {
+        Self::with_a6_closed_continuation(
+            binary, root, timeout, genesis, tip, permit, source, work, expires, false,
+        )
+        .0
+    }
+    /// H18 private Guards and the already signed selector19 are different cuts.
+    /// Restore every original decision through19, then return its exact cached
+    /// public request/response. This method never signs or initializes.
+    pub fn with_a6_h18_signed19_continuation(
+        binary: &Path,
+        root: &Path,
+        timeout: Duration,
+        genesis: [u8; 32],
+        signed_tip: [u8; 32],
+        permit: [u8; 32],
+        source: [u8; 20],
+        work: u64,
+        expires: u64,
+    ) -> (Self, Value, Value) {
+        let (driver, restored) = Self::with_a6_closed_continuation(
+            binary, root, timeout, genesis, signed_tip, permit, source, work, expires, true,
+        );
+        let read = |kind: &str| {
+            use std::{
+                io::Read,
+                os::unix::fs::{MetadataExt, OpenOptionsExt},
+            };
+            let path = root
+                .parent()
+                .unwrap()
+                .join(format!("driver-decisions/0020-{kind}.json"));
+            let mut file = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&path)
+                .unwrap();
+            let before = file.metadata().unwrap();
+            assert!(
+                before.is_file()
+                    && before.mode() & 0o777 == 0o600
+                    && before.uid() == unsafe { libc::geteuid() }
+                    && before.nlink() == 1
+                    && before.len() > 0
+                    && before.len() <= 2 * 1024 * 1024
+            );
+            let mut bytes = Vec::new();
+            (&mut file)
+                .take(2 * 1024 * 1024 + 1)
+                .read_to_end(&mut bytes)
+                .unwrap();
+            let after = file.metadata().unwrap();
+            let named = fs::symlink_metadata(path).unwrap();
+            assert_eq!(u64::try_from(bytes.len()).unwrap(), before.len());
+            for current in [after, named] {
+                assert!(current.is_file() && !current.file_type().is_symlink());
+                assert_eq!(
+                    (
+                        current.dev(),
+                        current.ino(),
+                        current.len(),
+                        current.mode(),
+                        current.uid(),
+                        current.nlink(),
+                        current.mtime(),
+                        current.mtime_nsec(),
+                        current.ctime(),
+                        current.ctime_nsec()
+                    ),
+                    (
+                        before.dev(),
+                        before.ino(),
+                        before.len(),
+                        before.mode(),
+                        before.uid(),
+                        before.nlink(),
+                        before.mtime(),
+                        before.mtime_nsec(),
+                        before.ctime(),
+                        before.ctime_nsec()
+                    )
+                );
+            }
+            use sha2::{Digest, Sha256};
+            assert_eq!(
+                restored[format!("cached_{kind}_sha256")],
+                hex::encode(Sha256::digest(&bytes))
+            );
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        let request = read("request");
+        let response = read("response");
+        (driver, request, response)
+    }
+    fn with_a6_closed_continuation(
+        binary: &Path,
+        root: &Path,
+        timeout: Duration,
+        genesis: [u8; 32],
+        tip: [u8; 32],
+        permit: [u8; 32],
+        source: [u8; 20],
+        work: u64,
+        expires: u64,
+        h18: bool,
+    ) -> (Self, Value) {
         use std::os::unix::fs::MetadataExt;
         let parent = Path::new(cec_core::pndr_dpos_b10_a6_binding::OWNER_HISTORY_RUN_ROOT);
         assert_eq!(root, parent.join("public"));
         assert_eq!(root.canonicalize().unwrap(), root);
+        let (base, height, first_new, operation, purpose) = if h18 {
+            (
+                21,
+                19,
+                20,
+                "resume_b10_a6_v6_h18_signed19",
+                "same-target06-h18-exact-signed-selector19",
+            )
+        } else {
+            (
+                18,
+                17,
+                18,
+                "resume_b10_a6_v6_h17",
+                "same-target06-h17-three-original-plans",
+            )
+        };
         let decisions = parent.join("driver-decisions");
         let directory = fs::symlink_metadata(&decisions).unwrap();
         assert!(directory.is_dir() && !directory.file_type().is_symlink());
@@ -250,12 +370,12 @@ impl Driver {
             .collect::<Vec<_>>();
         names.sort();
         assert!(
-            (36..=38).contains(&names.len()),
-            "only complete original H17 and fixed zero-sign audit may exist"
+            (base * 2..=base * 2 + 2).contains(&names.len()),
+            "only the exact private prefix and fixed no-sign audit may exist"
         );
-        let retained_audit = names.len() >= 37;
-        let retained_response = names.len() == 38;
-        let mut expected = (0..18)
+        let retained_audit = names.len() > base * 2;
+        let retained_response = names.len() == base * 2 + 2;
+        let mut expected = (0..base)
             .flat_map(|n| {
                 [
                     std::ffi::OsString::from(format!("{n:04}-request.json")),
@@ -264,10 +384,10 @@ impl Driver {
             })
             .collect::<Vec<_>>();
         if retained_audit {
-            expected.push(std::ffi::OsString::from("0018-request.json"));
+            expected.push(std::ffi::OsString::from(format!("{base:04}-request.json")));
         }
         if retained_response {
-            expected.push(std::ffi::OsString::from("0018-response.json"));
+            expected.push(std::ffi::OsString::from(format!("{base:04}-response.json")));
         }
         expected.sort();
         assert_eq!(names, expected);
@@ -279,33 +399,41 @@ impl Driver {
             assert_eq!(m.nlink(), 1);
             assert!(m.len() > 0 && m.len() <= 64 * 1024 * 1024);
         }
-        assert!(!root.join("blocks/block-18.json").exists());
-        assert!(!root.join("blocks/commit-18.json").exists());
-        assert!(!root.join("blocks/validators-19.json").exists());
+        assert!(!root.join(format!("blocks/block-{first_new}.json")).exists());
+        assert!(
+            !root
+                .join(format!("blocks/commit-{first_new}.json"))
+                .exists()
+        );
+        assert!(
+            !root
+                .join(format!("blocks/validators-{}.json", first_new + 1))
+                .exists()
+        );
         let mut driver = Self::spawn(binary, root, &format!("{}s", timeout.as_secs()));
         if retained_audit {
-            driver.reconciled_a1_restore_request =
-                Some((18, fs::read(decisions.join("0018-request.json")).unwrap()));
+            driver.reconciled_a1_restore_request = Some((
+                u64::try_from(base).unwrap(),
+                fs::read(decisions.join(format!("{base:04}-request.json"))).unwrap(),
+            ));
         }
         if retained_response {
             driver.reconciled_a6_restore_response =
-                Some(fs::read(decisions.join("0018-response.json")).unwrap());
+                Some(fs::read(decisions.join(format!("{base:04}-response.json"))).unwrap());
         }
-        driver.retained = Some((decisions, 18));
+        driver.retained = Some((decisions, u64::try_from(base).unwrap()));
         driver.a1_continuation_deadlines = Some((work, expires));
-        let restored = driver.call(json!({
-            "op":"resume_b10_a6_v6_h17",
-            "purpose":"same-target06-h17-three-original-plans",
-            "height":17,"genesis_sha256":hex::encode(genesis),
-            "tip_block_hash_hex":hex::encode(tip),
-            "permit_sha256":hex::encode(permit),"source_commit":hex::encode(source)
-        }));
-        assert_eq!(restored["op"], "resume_b10_a6_v6_h17");
-        assert_eq!(restored["height"], 17);
+        let restored=driver.call(json!({"op":operation,"purpose":purpose,"height":height,"genesis_sha256":hex::encode(genesis),"tip_block_hash_hex":hex::encode(tip),"permit_sha256":hex::encode(permit),"source_commit":hex::encode(source)}));
+        assert_eq!(restored["op"], operation);
+        assert_eq!(restored["height"], height);
         assert_eq!(restored["genesis_sha256"], hex::encode(genesis));
         assert_eq!(restored["block_hash_hex"], hex::encode(tip));
         assert_eq!(restored["new_signatures"], 0);
-        driver
+        if h18 {
+            assert_eq!(restored["committed_height"], 18);
+            assert_eq!(restored["first_new_native_signature"], 20);
+        }
+        (driver, restored)
     }
     pub fn new(binary: &Path, root: &Path) -> Self {
         Self::with_timeout(binary, root, Duration::from_secs(180))
@@ -2627,7 +2755,8 @@ impl Driver {
                     | "resume_b10_a1_h10_pre_financial"
                     | "resume_b10_a1_h22_tail"
                     | "resume_b10_a1_exact_prefix"
-                    | "resume_b10_a6_v6_h17",
+                    | "resume_b10_a6_v6_h17"
+                    | "resume_b10_a6_v6_h18_signed19",
                 ) => expires,
                 Some("block") => work,
                 _ => panic!("unselected A1 continuation operation"),
@@ -2646,6 +2775,14 @@ impl Driver {
                             .join("driver-decisions")
                     );
                     "resume_b10_a6_v6_h17"
+                }
+                21 => {
+                    assert_eq!(
+                        self.retained.as_ref().unwrap().0,
+                        Path::new(cec_core::pndr_dpos_b10_a6_binding::OWNER_HISTORY_RUN_ROOT)
+                            .join("driver-decisions")
+                    );
+                    "resume_b10_a6_v6_h18_signed19"
                 }
                 24 => "resume_b10_a1_h22_tail",
                 _ => panic!("unselected A1 pending phase"),
@@ -2737,8 +2874,11 @@ impl Driver {
             if let Some(raw) = line.strip_prefix("S07:") {
                 let response = serde_json::from_str(raw).unwrap();
                 if let Some(original) = &self.reconciled_a6_restore_response {
-                    assert_eq!(sequence, 18);
-                    assert_eq!(request["op"], "resume_b10_a6_v6_h17");
+                    assert!(matches!(
+                        (sequence, request["op"].as_str()),
+                        (18, Some("resume_b10_a6_v6_h17"))
+                            | (21, Some("resume_b10_a6_v6_h18_signed19"))
+                    ));
                     let mut canonical = serde_json::to_vec(&response).unwrap();
                     canonical.push(b'\n');
                     assert_eq!(

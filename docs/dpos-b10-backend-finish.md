@@ -220,3 +220,27 @@ maturity, duties and total limits stay unchanged. The first new signature must
 be H18, before owner16 can advance to17. Later Realize/Close/Redeem remain normal
 continuations under those same limits. Source review and pure reader checks
 pass; the actual no-sign recovery audit is pending.
+
+The frozen recovery at `20d84170eee6f9bd2f480864ecd75be4659dc63c`
+passed its actual no-sign audit: complete private producer history, all four
+Guards at H17 and owner F16 with exactly three original plans and locks. It
+created zero signatures/plans/proofs. The exact continuation then committed
+marker18 and produced the original cached selector19, without replaying Adopt12
+or its saved proofs. A subsequent quote exposed a genuine capacity double
+charge: every writer reported future8, paddingtrue, cap16, freshtrue and
+`CAPACITY_EXHAUSTED`. A no-producer stopped-H18 audit reproduced that result
+with unchanged Guard, ledger, financial and owner state. The capacity correction
+removes only the duplicate blanket padding after canonical economic eligibility,
+preserving freshness, all eight future facts and every other capacity/resource
+check. Recovery must retain and consume the already signed selector19 exactly.
+
+The H18/signed19 recovery is closed to that exact original boundary. It
+authenticates the full private prefix, including the earlier zero-sign audit,
+and installs the original cached selector request/response only after exact
+digest and full normalized-request checks. Genuine current authority binds
+F18 to signed19 without signing again. Its no-sign audit must establish the
+corrected quote (future8/paddingfalse/cap16/freshtrue/no refusal) on all four
+unchanged Guards before continuing. The first new native signature is20; the
+already committed marker18, Adopt12 and three saved plans/proofs are reused.
+The original before-fix quote receipt remains retained. Pure reader tests and
+source review pass; actual corrected audit and completion remain pending.

@@ -3202,6 +3202,17 @@ fn selected_completion_padding(
                     // exit/carry facts. Keep this a fresh optional original.
                     return Ok(false);
                 }
+                if statement.action == cec_nam::dpos::Action::RequestTarget {
+                    if let Some(staking) = ledger.staking() {
+                        if checked_economic_eligibility(staking, &statement)? {
+                            // The canonical Target already owns its full typed
+                            // return, Active exit, Exit and carry/Merge future.
+                            // Remove only duplicate blanket padding; it remains
+                            // fresh optional work under every ordinary guard.
+                            return Ok(false);
+                        }
+                    }
+                }
             }
         }
     }

@@ -100,3 +100,20 @@ async fn retained_target_v6_h17_no_signing_recovery_audit() {
 async fn continue_retained_target_v6_h17_exact_originals() {
     crate::dpos_b10_p4_tests::continue_retained_target_h17().await;
 }
+
+#[test]
+#[ignore = "stopped Root06 committed18/signed19 capacity tuple; normal Guard/owner readers, no producer or effects"]
+fn retained_target_v6_h18_capacity_quote_audit() {
+    crate::dpos_b10_p4_tests::audit_retained_target_h18_quote();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "same Root06 committed18/signed19 full private recovery and corrected quote; no new signing, plans or proofs"]
+async fn retained_target_v6_h18_no_signing_recovery_audit() {
+    crate::dpos_b10_p4_tests::audit_retained_target_h18_no_signing_recovery().await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "same Root06 committed marker18 and exact cached selector19; first new signature20, saved3plans retained"]
+async fn continue_retained_target_v6_h18_exact_originals() {
+    crate::dpos_b10_p4_tests::continue_retained_target_h18().await;
+}

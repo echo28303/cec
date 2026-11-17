@@ -532,6 +532,28 @@ pub(super) async fn resume_owner_trace(
     .await;
 }
 
+pub(super) async fn resume_admitted_owner_trace(
+    h: A1History,
+    mut retained: owner_resume::Continuation,
+    started: Instant,
+) {
+    assert_eq!(h.height(), 18);
+    assert_eq!(h.inner.root, Path::new(a6::OWNER_HISTORY_RUN_ROOT));
+    assert_eq!(retained.owner.view.height(), 17);
+    retained.check_unchanged().unwrap();
+    run_admitted_tail(
+        h,
+        retained.owner,
+        started,
+        retained.original,
+        retained.plan,
+        retained.expired_plan,
+        retained.target_atoms,
+        retained.raw,
+    )
+    .await;
+}
+
 async fn run_prepared_tail(
     mut h: A1History,
     mut owner: CurrentWallet,
@@ -542,9 +564,7 @@ async fn run_prepared_tail(
     target_atoms: u64,
     raw: Vec<u8>,
 ) {
-    let root = h.inner.root.clone();
-    let current = current_fixture::selected(&root);
-    let deadline = lifetime_work_deadline();
+    let current = current_fixture::selected(&h.inner.root);
     assert_eq!(h.height(), 17);
     assert_eq!(candidate(&mut owner, &plan), raw);
     if current {
@@ -563,6 +583,33 @@ async fn run_prepared_tail(
     }
     let marker = admission_fixture::before_marker(&h, &mut owner, &plan);
     h.advance(vec![marker], false, None); // D18 inclusive permission, sole H18 entry.
+    run_admitted_tail(
+        h,
+        owner,
+        started,
+        original,
+        plan,
+        expired_plan,
+        target_atoms,
+        raw,
+    )
+    .await;
+}
+async fn run_admitted_tail(
+    mut h: A1History,
+    mut owner: CurrentWallet,
+    started: Instant,
+    original: (FieldBytes, cec_nam::dpos::Metadata),
+    plan: String,
+    expired_plan: String,
+    target_atoms: u64,
+    raw: Vec<u8>,
+) {
+    let root = h.inner.root.clone();
+    let current = current_fixture::selected(&root);
+    let deadline = lifetime_work_deadline();
+    assert_eq!(h.height(), 18);
+    assert_eq!(candidate(&mut owner, &plan), raw);
     if current {
         h.lookahead(vec![], None);
     }

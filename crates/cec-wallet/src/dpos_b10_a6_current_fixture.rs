@@ -181,6 +181,52 @@ fn authorize(h: &History, bindings: &mut Vec<Option<Bound>>, next: &SignedNext) 
         }
     }
 }
+/// Restore the one already signed selector19 after complete private producer
+/// authentication. Matching covers every actual BlockRequest input; neither
+/// this join nor the real B06 binding calls the native producer again.
+pub(super) fn restore_signed19(h: &mut A1History, saved: Value, response: Value) {
+    assert_eq!(h.inner.root, Path::new(a6::OWNER_HISTORY_RUN_ROOT));
+    assert_eq!(h.height(), 18);
+    assert!(h.current.pending.is_none() && h.current.bindings.is_empty());
+    let mut offered = Vec::new();
+    h.normalize_offered(19, &mut offered);
+    let seconds = 100 + 12 * 18;
+    let expected = request(h, &offered, seconds);
+    assert_eq!(
+        saved, expected,
+        "retained signed19 request differs from actual full proposal"
+    );
+    assert_eq!(response["op"], "block");
+    assert_eq!(response["height"], 19);
+    assert_eq!(response["time_seconds"], seconds);
+    assert_eq!(response["time_nanos"], 123);
+    h.current.pending = Some(SignedNext {
+        canonical: serde_json::to_vec(&saved).unwrap(),
+        response,
+        height: 19,
+        seconds,
+    });
+    let before = h
+        .inner
+        .writers
+        .iter()
+        .map(|w| {
+            (
+                w.status().unwrap(),
+                w.financial_handover_status().unwrap(),
+                w.snapshot().unwrap().state_hash(),
+            )
+        })
+        .collect::<Vec<_>>();
+    // sign() sees the exact existing cache and only binds normal current trust.
+    sign(h, &offered, seconds);
+    for (writer, (status, financial, state)) in h.inner.writers.iter().zip(before) {
+        assert_eq!(writer.status().unwrap(), status);
+        assert_eq!(writer.financial_handover_status().unwrap(), financial);
+        assert_eq!(writer.snapshot().unwrap().state_hash(), state);
+    }
+}
+
 /// Called at most once for one exact complete native request. All subsequent
 /// consumers compare every serialized BlockRequest field before using it.
 pub(super) fn sign(h: &mut A1History, entries: &[Vec<u8>], seconds: u64) {
