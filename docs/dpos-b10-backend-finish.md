@@ -1,6 +1,6 @@
 # B10/P7 A6 retained backend
 
-Started 2026-11-16 UTC; continued 2026-11-17 UTC. **A6 IN_PROGRESS;
+Started 2026-11-16 UTC; continued 2026-11-17 UTC. **A6 PASS at the conditional inactive backend scope;
 P7/B10 remains PARTIAL.** Path A retains exact authenticated history with
 operator-provisioned growth. Rights, original locks and private signing
 exclusions survive resource or availability failures; progress requires the
@@ -22,6 +22,7 @@ required data, owners, quorum, clocks and resources. Public activation is disabl
 | Optional first reservation | Native Target proves inclusive ThroughHeight18 and expired fresh-Adopt refusal, original delayed-reply reconciliation and retained input locks; existing NAM3 NoExpiration is reused. Protocol origin16 /524288-byte envelope is unchanged. |
 | Separate-process recovery | **PASS**, completed Target06: a new process opens all four original Guards/DBs and protected owner, replays F45/signed46 and validates six plans, including the locked expired original.55.93seconds with normal OS caches; no new signatures, proofs or money. This is not cold-storage/power-loss/T03 evidence. |
 | Physical provisioning | Completed Target continuation sampled493,658,112 allocated bytes/13,299 inodes/RSS1,322,188,800/fd302. Wide completion sampled502,792,192 allocated bytes/25,618 inodes/RSS1,266,479,104/fd258 over233.24seconds. Owning low-space admission refused before effects. These non-atomic0.5second scans can miss transients or overcount; category maxima are not additive and no exclusive reservation or permanent capacity is promised. |
+| Enrolled writer | **PASS:** original Register12/FinancialEnroll14/Deposit18; native cut21/signed22, three financial intervals E7/E12/E17, old committee4 → target5. The same joining identity completes bootstrap, financial handover and reopen. Missing native/financial/own-Guard data and absent/expired current authority refuse; Deposit18 retrieval exercises genuine native-source fallback. No new native signatures or payout. |
 | Inactive callers | Protected owner, normal node/wallet loader, Guard, store and native observer are exercised at selected synthetic scope. Normal node/wallet build without fault-test features passes. Go V2 operator signing is explicitly unsupported; observation does not grant signing authority. |
 
 All new chains authenticate12,000ms blocks and five-block epochs and establish
@@ -101,7 +102,7 @@ is claimed.
 Joined builds through18 compile all eight affected library test targets. Normal
 node/wallet consumer builds pass without fault-test features. Native Target and
 Wide, the separate-process Target recovery and measured provisioning intervals
-now pass; Enrollment remains in progress. In-process handle reopens alone are
+and Enrollment now pass. In-process handle reopens alone are
 not cold-process or cold-storage evidence. Component results
 were executed from development builds; later immutable native roles are recorded
 separately before signing.
@@ -462,3 +463,42 @@ writer. All46 decision files remain complete, no new native signature exists,
 and the corrected selection uses a separate03 record/control-audit file while
 retaining02 and the applicable no-signing audit. Its actual actor still owns
 fresh private authentication before any financial bootstrap effect.
+
+
+## Completed selected A6 result — 2026-11-17 UTC
+
+**PASS for the conditional inactive Path A backend scope. P7/B10 remains
+PARTIAL.** Target06 and Wide01 complete their genuine native payouts; the new
+writer now completes same-original enrollment and durable financial handover.
+The final Enrollment actor ran in70.07seconds from clean source
+`2941e193d5387c7c5afe122f567a726f3080698e`, managed build
+`1e1c296076224fcdc50f67a5751e26afc3a72a8eed53da25d839797ef26037ae`,
+owner `5966bf88215bbc76883aca2aa0978600b3dcf7ee5d1bd6a2f1555d325e943ea8`
+and producer `3ec0930ededc49b6b472a32ba512dc830d75fdf1013d27b291f9174b453f651e`.
+The unchanged helper is
+`3bba38ddda793e865f126dac44453e102a78c09be79033f388824b413acdd406`.
+Normal node/wallet builds without fault-test features pass at that source.
+
+The public cut is21, independently authenticated by22; actual signed E22
+transition evaluation passes. The native22 body is not committed as a substitute
+for private enrollment. The original three native transactions/proofs/certificates
+remain unchanged. Native history21 and financial intervals7/12/17 feed the normal
+enrolled writer; old4→target5 financial completion, owning Guard presence/current
+trust/expiry checks, native Deposit18 artifact fallback and durable reopen pass.
+No new native signature or payout occurs. The final48 decision files include
+original native decisions0–22 and a finish control23, not another block.
+
+The final Enrollment interval sampled444,448,768 allocated bytes,5,933 inodes,
+795,897,856 RSS bytes and163 descriptors. The selected executable set separately
+occupied191,070,208 allocated bytes. The observed70.06second interval does not
+establish a permanent operating envelope. All owned processes are stopped;
+private roots, frozen roles, originals and failed receipts remain retained.
+
+The separate [support A6 report](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B10/P7/A6-SUMMARY.md)
+records tested levels, implementation, provenance, provisioning observations and
+failures. A1–A5 are reused at unchanged boundaries without rerunning successful
+money; the final entry accounting correction does not affect those no-new-entry
+paths or change canonical retained bytes. Public activation is disabled.
+D04, final D05 and D07 remain OPEN, B09 Choice1 remains observation-only, and
+T01–T04 are NOT_RUN at their qualification scopes. No main synchronization,
+public operator/provider/distribution acceptance, release or activation follows.

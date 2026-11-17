@@ -1,10 +1,10 @@
 # DPoS completion audit A01
 
-**2026-11-16 A6 in progress:** [current retained backend work](dpos-b10-backend-finish.md)
-records the new Target horizon/no-excess repairs, exact checked historical reads,
-sparse monetary index and inactive configured-root integration. Focused component
-checks pass; the new native case and broader growing-retention engineering remain
-unfinished. This does not decrement the remaining B10 or T01–T04 outcomes.
+**2026-11-17 A6 conditional inactive backend PASS:** [completed retained backend](dpos-b10-backend-finish.md)
+records native Target/Wide payouts, exact paged history/current work, enrollment,
+separate-process recovery and measured provisioning intervals. P7/B10 remains
+PARTIAL; D04/final D05/D07 and T01–T04 retain their separate open scope. This does
+not decrement the remaining B10 or T01–T04 outcomes.
 
 **Current initial synthetic-testnet applicability:** see the
 [B09-P2 Choice 1 override](#2026-11-14-utc--current-scope-override-b09-p2-choice-1)
@@ -1766,3 +1766,37 @@ support A5-SUMMARY. P7/B10 remains incomplete: **1 backend + 4 testnet outcomes*
 D04/final D05/D07 OPEN, B09 Choice1 observation-only. Signed-offline age is not live
 maturity or public qualification. Physical peak/callers/X01/provider/public and
 T01–T04 remain NOT_RUN. No A6/P8, main sync, release or activation follows.
+
+
+### 2026-11-17 UTC — A6 conditional retained backend scope PASS
+
+**B10-P7-A6 PASS at the selected inactive Path A engineering scope; P7/B10
+remains PARTIAL.** Exact paged all-family history, bounded current projections,
+checked history scheduling, retained recovery and current owner/Guard/node/
+observer joins now have focused component and representative native evidence.
+The final accounting correction includes completed archived entries without
+changing canonical encoding or substituting a cache for durable authentication.
+
+Target06 paid9,714,548 native atoms plus3,894 carry quanta, with F45/signed46/
+authority47 and a separate-process owner/four-Guard/replay audit. Wide01 paid
+65,000,000 atoms and zero carry across65 economic origins, F79/signed80/authority81.
+Original delayed-reply/deadline duties and all failed histories remain retained.
+The enrolled writer imports native cut21/signed22 and three completed financial
+intervals, passes missing-data/own-Guard/current-authority refusals, completes
+old4→target5 handover and reopens. Enrollment adds no new native signature or
+payout. A1–A5 successful money is reused, not rerun.
+
+Actual local provisioning intervals include allocated bytes/inodes, WAL/SST,
+private owners/Guard journals and process counters. Low-space admission uses a
+controlled quote, not a full host. Non-atomic samples and ordinary OS caches do
+not establish permanent capacity, worst-case latency, cold-storage or public
+availability. Exact full cold audit/replay and retained storage still grow.
+
+See [current results, execution identities and retained failures](dpos-b10-backend-finish.md)
+and the separate support A6-SUMMARY. The final executing Enrollment source is
+`2941e193d5387c7c5afe122f567a726f3080698e`; later source changes are documentation.
+All owned actors are stopped; private originals and frozen artifacts remain.
+**1 backend + 4 testnet outcomes remain.** D04/final D05/D07 stay OPEN, B09 Choice1
+is observation-only, and T01–T04 remain unqualified. Topic-only publication does
+not merge main, qualify real operator/provider/GUI/distribution operation, freeze
+a release, or activate a public network.
