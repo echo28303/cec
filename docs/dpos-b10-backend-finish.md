@@ -360,3 +360,12 @@ credit lock, exact certificate and all four Guards' duties, reuses cached66 and
 executes that same plan at67. It skips all new Commission/Prove/Reserve/Publish
 work for this original. Its new finite operational record preserves original
 terms, bytes and total caps. Executable verification is pending.
+
+Before another actor, compilation caught two recovery-helper type errors,
+corrected without changing checks. Source review also corrected the Commission
+lock/index audit to use the owning `financial_source`, distinct from the quoted
+credit identity. The cheap loopback test exposed fragmented TCP headers; the
+transport now waits for a complete header within its existing8KiB bound and one
+absolute two-second deadline. A deliberately fragmented66/missing97/66 case
+checks that correction before the same-original actor is resumed. These checks
+create no monetary original or authority.

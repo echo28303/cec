@@ -507,21 +507,11 @@ fn check_published_adopt(
     assert!(statement.outputs[0].1 == preview.metadata);
     let selection = statement.commission_selection.unwrap();
     assert_eq!(selection.through_height, 65);
-    assert!(
-        owner
-            .wallet
-            .store
-            .dpos_source_locked(&statement.entitlement)
-            .unwrap()
-    );
-    assert!(
-        owner
-            .wallet
-            .store
-            .dpos_source_plans(statement.entitlement)
-            .unwrap()
-            == vec![plan.clone()]
-    );
+    let source = crate::wallet_store::dpos_owner_store::financial_source(&statement)
+        .unwrap()
+        .unwrap();
+    assert!(owner.wallet.store.dpos_source_locked(&source).unwrap());
+    assert!(owner.wallet.store.dpos_source_plans(source).unwrap() == vec![plan.clone()]);
     assert!(
         owner
             .wallet

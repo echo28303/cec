@@ -3110,18 +3110,44 @@ impl PublicRpc {
                     }
                     Err(e) => panic!("fixture HTTP accept: {e}"),
                 };
-                socket
-                    .set_read_timeout(Some(Duration::from_secs(2)))
-                    .unwrap();
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
                 let mut request = [0; 8192];
-                let n = socket.read(&mut request).unwrap();
-                let line = std::str::from_utf8(&request[..n])
+                let mut received = 0;
+                let header_end = loop {
+                    // TCP can split any part of the request, including the
+                    // height. Parse only a complete bounded HTTP header.
+                    if let Some(end) = request[..received]
+                        .windows(4)
+                        .position(|w| w == b"\r\n\r\n")
+                    {
+                        break end + 4;
+                    }
+                    assert!(received < request.len(), "fixture HTTP header exceeds 8KiB");
+                    let remaining = deadline
+                        .checked_duration_since(std::time::Instant::now())
+                        .expect("fixture HTTP header timed out");
+                    socket.set_read_timeout(Some(remaining)).unwrap();
+                    let n = match socket.read(&mut request[received..]) {
+                        Ok(n) => n,
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(error) => panic!("fixture HTTP header read: {error}"),
+                    };
+                    assert!(n > 0, "fixture HTTP header ended before terminator");
+                    received += n;
+                };
+                let line = std::str::from_utf8(&request[..header_end])
                     .unwrap()
                     .lines()
                     .next()
                     .unwrap();
-                let path = line.split_whitespace().nth(1).unwrap();
-                let (kind, query) = path.trim_start_matches('/').split_once('?').unwrap();
+                let mut fields = line.split_whitespace();
+                assert_eq!(fields.next(), Some("GET"));
+                let path = fields.next().unwrap();
+                assert!(matches!(fields.next(), Some("HTTP/1.0" | "HTTP/1.1")));
+                assert!(fields.next().is_none());
+                let selected = path.strip_prefix('/').unwrap();
+                assert!(!selected.starts_with('/'));
+                let (kind, query) = selected.split_once('?').unwrap();
                 assert!(matches!(kind, "block" | "commit" | "validators"));
                 let height_text = query
                     .split('&')
@@ -3189,23 +3215,31 @@ fn public_rpc_reads_height66_without_protocol_authority() {
         .unwrap();
     fs::write(directory.join("block-66.json"), br#"{"transport_only":66}"#).unwrap();
     let rpc = PublicRpc::new(directory.clone());
-    let get = |height: u64| {
+    let get = |height: u64, fragmented: bool| {
         let mut socket = TcpStream::connect(rpc.address).unwrap();
         socket
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
-        write!(
-            socket,
-            "GET /block?height={height} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-        )
-        .unwrap();
+        if fragmented {
+            socket.write_all(b"GET /block?height=").unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+            socket
+                .write_all(format!("{height} HTTP/1.1\r\nHost: loc").as_bytes())
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+            socket
+                .write_all(b"alhost\r\nConnection: close\r\n\r\n")
+                .unwrap();
+        } else {
+            socket.write_all(format!("GET /block?height={height} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+        }
         let mut response = String::new();
         socket.read_to_string(&mut response).unwrap();
         serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
     };
-    assert_eq!(get(66)["result"]["transport_only"], 66);
-    assert!(get(97).get("error").is_some());
-    assert_eq!(get(66)["result"]["transport_only"], 66);
+    assert_eq!(get(66, true)["result"]["transport_only"], 66);
+    assert!(get(97, false).get("error").is_some());
+    assert_eq!(get(66, true)["result"]["transport_only"], 66);
     drop(rpc);
     fs::remove_file(directory.join("block-66.json")).unwrap();
     fs::remove_dir(directory).unwrap();
