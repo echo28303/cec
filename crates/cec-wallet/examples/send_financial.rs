@@ -475,6 +475,10 @@ fn main() {
         selected["signed_fixture"]["sha256_hex"]
     );
     let phase = std::env::args().skip(2).collect::<Vec<_>>();
+    if phase == ["--phase", "readback"] {
+        readback(&selected, &workers, &helper);
+        return;
+    }
     if phase == ["--phase", "inspect-original"] {
         inspect_original(&selected, &workers, &helper);
         return;
@@ -1486,6 +1490,223 @@ fn inspect_original(selected: &Value, workers: &Workers, helper: &Path) {
     );
     println!("{}", result);
     owner.wallet.close().unwrap();
+}
+fn readback(selected: &Value, workers: &Workers, helper: &Path) {
+    use cec_wallet::{
+        pndr_api::{FinancialState, Response},
+        runtime_ipc::ResponseStatus,
+    };
+    let approved: Value =
+        serde_json::from_slice(&fs::read(root().join("approved-original.json")).unwrap()).unwrap();
+    let authorization = fs::read(root().join("local-authorization.json")).unwrap();
+    let manifest: Value = serde_json::from_slice(&authorization).unwrap();
+    let id = |key: &str| -> Id {
+        hex::decode(manifest[key].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap()
+    };
+    let profile = cec_abci::cli::NamProfileFiles::load(&root().join("profile")).unwrap();
+    let engine = root().join("native/engine-genesis.json");
+    let blocks = root().join("native/blocks");
+    let genesis = Arc::new(
+        ApplicationGenesis::load_nam_local(
+            helper,
+            &engine,
+            id("engine_genesis_sha256_hex"),
+            id("config_hash_hex"),
+            profile.artifacts(),
+            profile.trust(),
+            &authorization,
+        )
+        .unwrap(),
+    );
+    let env = SetupEnvironment {
+        genesis: genesis.clone(),
+        history_helper: helper,
+        engine_genesis: &engine,
+        history_blocks: &blocks,
+        original_height: 2,
+        archive_worker: ArchiveWorkerPin {
+            path: workers.archive.path.clone(),
+            sha256: hex::decode(&workers.archive.sha256_hex)
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        },
+    };
+    let origin = u64::from_be_bytes(
+        fs::read(root().join("funding-origin"))
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    );
+    let required_until = origin + 1800;
+    let deadline = Instant::now() + Duration::from_secs(600); // New observation budget, no financial continuation.
+    let server_pin = serde_json::from_value(selected["coordinator_server"].clone()).unwrap();
+    let services = Services::resume_with_server(workers, &server_pin, deadline).unwrap();
+    let clock = WallClock::start();
+    let mut owner = open_retained_owner(&env);
+    let local_id = hex::decode(approved["original_id"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let disposition = owner
+        .wallet
+        .s03_guarded_original_disposition(&owner.session, Role::Payer, local_id)
+        .unwrap();
+    put(
+        &root().join("cold-guarded-before-readback.json"),
+        &serde_json::to_vec(&disposition).unwrap(),
+    );
+    let checkpoints = (1..=4)
+        .map(|height| {
+            let replay =
+                VerifiedReplay::replay(&genesis, helper, &engine, &blocks, height).unwrap();
+            api::SignedCheckpoint::verify(
+                &genesis,
+                replay,
+                helper,
+                &engine,
+                &blocks,
+                fs::read(blocks.join(format!("block-{height}.json"))).unwrap(),
+                fs::read(blocks.join(format!("commit-{height}.json"))).unwrap(),
+            )
+        })
+        .collect();
+    let mut state = api::FinancialApi::open(&root().join("api"), genesis.clone(), checkpoints);
+    assert_eq!(state.ledger().height(), 4);
+    assert_eq!(state.ledger().collected_fees(), 1);
+    assert_eq!(state.retained_packet_count(), 1);
+    state.observe_only();
+    let api = Arc::new(Mutex::new(state));
+    let server = api::ApiServer::start("127.0.0.1:29402".parse().unwrap(), api.clone());
+    let initial_anchor = match disposition.retained_public_height {
+        2 => 3,
+        4 => 5,
+        _ => panic!("unexpected authenticated retained cut"),
+    };
+    trust(
+        &owner,
+        &env,
+        initial_anchor,
+        cec_abci::client_trust::GuardMode::Open,
+    );
+    owner
+        .wallet
+        .start(
+            &owner.session,
+            runtime_config(&owner, &env, workers, required_until, 4),
+            deadline,
+        )
+        .unwrap();
+    let proxy = owner.request.directory.join("client.sock");
+    let loss = reply_loss::ReplyLoss::start(
+        &proxy,
+        &owner.request.directory.join("actor.sock"),
+        &root().join("readback-unexpected-confirm.json"),
+    );
+    let client = Arc::new(
+        owner
+            .wallet
+            .runtime_client(
+                &owner.session,
+                &proxy,
+                &owner.request.directory.join("runtime-client"),
+            )
+            .unwrap(),
+    );
+    let original = owner
+        .network
+        .open_original_with_client(
+            &owner.wallet,
+            &owner.session,
+            &owner.account,
+            &client,
+            approved["original_id"].as_str().unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        original.request_sha256_hex(),
+        approved["request_sha256"].as_str().unwrap()
+    );
+    let retained = original.load_original().unwrap();
+    let historical = client.recorded_response(&retained).unwrap().unwrap();
+    assert!(matches!(historical.status, ResponseStatus::Unknown));
+    let sync = client.sync().unwrap();
+    let preview = owner
+        .wallet
+        .preview_command(&owner.session, sync.command())
+        .unwrap();
+    let grant = owner.wallet.approve(&owner.session, &preview).unwrap();
+    let reply = client.deliver_once_authorized(&sync, &grant).unwrap();
+    put(
+        &root().join("cold-history-sync-reply.json"),
+        &serde_json::to_vec(&reply).unwrap(),
+    );
+    let started = Instant::now();
+    loop {
+        if let Ok(status) = client.status_details() {
+            if status.verified_height == 4 && status.private_scan_height == 4 {
+                break;
+            }
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(480),
+            "preserve original; history observation did not complete"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    if initial_anchor == 3 {
+        owner
+            .wallet
+            .renew_chain_trust(&owner.session, &engine, &blocks, 5, deadline)
+            .unwrap();
+    }
+    let started = Instant::now();
+    let response = loop {
+        if let Ok(response) = original.query_original() {
+            if matches!(&response.contact_payment,Some(Response::Operation{operation}) if operation.financial==FinancialState::VerifiedFinal)
+            {
+                break response;
+            }
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(120),
+            "original final query stalled"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    };
+    let balances = client.ordinary_balances().unwrap();
+    let native = balances.assets.iter().find(|a| a.asset == NATIVE).unwrap();
+    assert_eq!(native.ordinary_held.to_string(), "982");
+    assert_eq!(native.reserved_inputs.to_string(), "0");
+    assert!(!loss.dropped.load(std::sync::atomic::Ordering::Acquire));
+    let (fees, packets, submits, blocked) = {
+        let state = api.lock().unwrap();
+        (
+            state.ledger().collected_fees(),
+            state.retained_packet_count(),
+            state.submit_requests,
+            state.blocked_submissions,
+        )
+    };
+    assert_eq!(submits, 0);
+    assert_eq!(blocked, 0);
+    put(&root().join("cold-original-readback.json"),&serde_json::to_vec(&json!({"source_process":std::process::id(),"original_id":original.local_request_id(),"request_sha256":original.request_sha256_hex(),"response":response,"historical_transport":historical,"balances":balances,"financial_dispatches":0,"source_head":selected["source_head"],"retained_packet_count":packets,"actual_collected_cec_fee":fees.to_string(),"current_http_submits":submits,"blocked_submissions":blocked,"original_required_until":required_until,"actual_read_wall_time":now()})).unwrap());
+    drop(original);
+    drop(client);
+    drop(loss);
+    let report = owner.wallet.close().unwrap().unwrap();
+    assert_eq!(report.proof_jobs_started, 0);
+    assert_eq!(report.unfinished_workers, 0);
+    put(
+        &root().join("cold-actor-report.json"),
+        &serde_json::to_vec(&report).unwrap(),
+    );
+    drop(server);
+    services.stop().unwrap();
+    drop(clock);
 }
 fn resume(config: &Path, selected: &Value, workers: &Workers, helper: &Path, signed: &Path) {
     use cec_wallet::{

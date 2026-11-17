@@ -88,6 +88,8 @@ pub struct FinancialApi {
     /// HTTP attempts observed in this process only. Reopening cannot infer
     /// historical attempts from monetary receipts or signing journals.
     pub submit_requests: u64,
+    observe_only: bool,
+    pub blocked_submissions: u64,
 }
 
 impl FinancialApi {
@@ -190,6 +192,8 @@ impl FinancialApi {
             writers,
             checkpoints: restored,
             submit_requests: 0,
+            observe_only: false,
+            blocked_submissions: 0,
         };
         // Authenticate agreement about the original retained receipt set too.
         let _ = api.pending_entries();
@@ -228,7 +232,13 @@ impl FinancialApi {
             writers,
             checkpoints: BTreeMap::new(),
             submit_requests: 0,
+            observe_only: false,
+            blocked_submissions: 0,
         }
+    }
+
+    pub fn observe_only(&mut self) {
+        self.observe_only = true;
     }
 
     pub fn ledger(&self) -> Ledger {
@@ -319,6 +329,11 @@ impl FinancialApi {
     }
 
     fn submit(&mut self, payment_b64: &str) -> cec_api::Result<Value> {
+        if self.observe_only {
+            self.blocked_submissions += 1;
+            return Err(Code::WrongProfile);
+        }
+
         self.submit_requests = self
             .submit_requests
             .checked_add(1)

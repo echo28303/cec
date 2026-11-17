@@ -133,6 +133,7 @@ fn blob(out: &mut Vec<u8>, path: &Path) -> Result<()> {
 /// original and selected financial head, never a cancellation or release.
 #[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct S03GuardedOriginalDisposition {
+    pub retained_public_height: u64,
     pub workflow_present: bool,
     pub retained: Option<S03GuardedNativeDisposition>,
 }
@@ -201,6 +202,9 @@ impl NativeWallet {
             },
         )
         .map_err(crate::indexed_store::joint_error)?;
+        let retained_public_height = head
+            .replay_height()
+            .map_err(crate::indexed_store::joint_error)?;
         let mut store = crate::wallet_store::WalletStore::open_joint(&indexed, head)?;
         selected.check_store(&mut store)?;
         require(matches!(
@@ -211,6 +215,7 @@ impl NativeWallet {
         let Some(operation) = operation else {
             self.selected(session)?;
             return Ok(S03GuardedOriginalDisposition {
+                retained_public_height,
                 workflow_present: false,
                 retained: None,
             });
@@ -238,6 +243,7 @@ impl NativeWallet {
         ))?;
         self.selected(session)?;
         Ok(S03GuardedOriginalDisposition {
+            retained_public_height,
             workflow_present: true,
             retained: Some(S03GuardedNativeDisposition {
                 send_request_present: request.is_some(),
