@@ -281,6 +281,10 @@ selects only its exact owned paths and S28 capacity. It stages original service
 inputs on checked tmpfs; original authority, proof/signature, provider protection,
 wallet custody, current dispatch and private publication checks stay with the
 existing owners. Protected wallet and signer state remain retained.
+An enclosing Bubblewrap namespace must supply `--dev /dev`: a root bind alone
+leaves inherited device nodes unusable, and the native verifier correctly refuses
+when its required `/dev/null` cannot be opened. Diagnose that namespace boundary
+against retained public genesis without changing the verifier pin.
 
 Simplification: reuse the existing fixed-plan, full-command consent and protected
 original codecs. The only new persistent DATA is the existing original request/
