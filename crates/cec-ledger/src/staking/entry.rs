@@ -316,10 +316,19 @@ impl State {
             .try_fold(0u128, |s, (_, _, u)| {
                 s.checked_add(u128::from(u.get())).ok_or(Reject::Bounds)
             })?;
+        // Activated entries leave the resident scheduler projection. Their
+        // exact archived issuance still contributes to the operator invariant.
+        let archived = self
+            .retained_operations
+            .as_ref()
+            .map(|rows| rows.effective_entry_units(pool, role))
+            .transpose()?
+            .unwrap_or(0);
+        let entered = transient.checked_add(archived).ok_or(Reject::Bounds)?;
         self.entries
             .values()
             .filter(|r| r.pending.pool == pool && r.pending.role == role)
-            .try_fold(transient, |s, r| {
+            .try_fold(entered, |s, r| {
                 s.checked_add(
                     r.result
                         .as_ref()

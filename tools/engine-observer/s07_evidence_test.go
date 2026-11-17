@@ -388,6 +388,9 @@ func s07WriteValidators(f *s03Fixture, height int64, vals *types.ValidatorSet) e
 }
 
 func s07Block(f *s03Fixture, raw []byte) (interface{}, error) {
+	if f.a6EnrollmentH21Checked != nil {
+		return nil, errors.New("A6_ENROLLMENT_H21_NO_NEW_NATIVE_SIGNATURES")
+	}
 	if err := b10A6EnrollmentCheckPendingBlock(f, raw); err != nil {
 		return nil, err
 	}
@@ -736,6 +739,8 @@ func s07RunFixture(t *testing.T, root string, input io.Reader, output io.Writer)
 			response, err = b05F1ResumeH2(&f, raw)
 		case "resume_b08_original_first_block":
 			response, err = b08ResumeOriginalFirstBlock(&f, raw)
+		case "resume_b10_a6_enrollment_h21_signed22":
+			response, err = b10A6ResumeEnrollmentH21(&f, raw)
 		case "resume_b10_a6_enrollment_h20_pending21":
 			response, err = b10A6ResumeEnrollmentH20(&f, raw)
 		case "resume_b10_a6_wide_h72_signed73":

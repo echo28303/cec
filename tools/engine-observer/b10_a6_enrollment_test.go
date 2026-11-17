@@ -48,6 +48,14 @@ func b10A6EnrollmentSelectExecution(f *s03Fixture, cleanup bool) (b10A6Execution
 	if f.root != filepath.Join(b10A6EnrollmentRoot, "public") {
 		return execution, nil
 	}
+	if f.a6EnrollmentH21Checked != nil {
+		p, original, err := f.a6EnrollmentH21Checked.current(f, cleanup)
+		if err != nil {
+			return execution, err
+		}
+		f.a1WorkExpires, f.a1Expires = p.Work, p.Expires
+		return original, nil
+	}
 	if f.a6EnrollmentH20Checked != nil {
 		p, original, err := f.a6EnrollmentH20Checked.current(f, cleanup)
 		if err != nil {

@@ -9,7 +9,13 @@ use std::{
     path::Path,
     sync::{Arc, Mutex},
 };
+// Derived DATA only, never encoded or used instead of the full durable audit.
+// One entry per live pool/role; immutable source roots prevent fork reuse.
 #[derive(Clone)]
+struct EntryUnits {
+    root: Root,
+    units: BTreeMap<(Id, u8), u128>,
+}
 pub(super) struct RetainedOperations {
     store: Arc<Mutex<PageStore>>,
     root: Root,
@@ -19,6 +25,23 @@ pub(super) struct RetainedOperations {
     refunded_entries: u64,
     no_excess: u64,
     moves: u64,
+    entry_units: Mutex<Option<EntryUnits>>,
+}
+impl Clone for RetainedOperations {
+    fn clone(&self) -> Self {
+        Self {
+            store: self.store.clone(),
+            root: self.root.clone(),
+            config: self.config,
+            requests: self.requests,
+            entries: self.entries,
+            refunded_entries: self.refunded_entries,
+            no_excess: self.no_excess,
+            moves: self.moves,
+            // Forks share immutable pages, not mutable derived cache state.
+            entry_units: Mutex::new(self.entry_units.lock().ok().and_then(|v| v.clone())),
+        }
+    }
 }
 impl PartialEq for RetainedOperations {
     fn eq(&self, other: &Self) -> bool {
@@ -49,6 +72,10 @@ impl RetainedOperations {
         let root = store.empty_root();
         Ok(Self {
             store: Arc::new(Mutex::new(store)),
+            entry_units: Mutex::new(Some(EntryUnits {
+                root: root.clone(),
+                units: BTreeMap::new(),
+            })),
             root,
             config,
             requests: 0,
@@ -104,6 +131,8 @@ impl RetainedOperations {
             refunded_entries,
             no_excess,
             moves,
+            // Selecting even the same descriptor is a fresh read boundary.
+            entry_units: Mutex::new(None),
         })
     }
     pub(super) fn set_publication_budget(
@@ -121,6 +150,61 @@ impl RetainedOperations {
     }
     pub(super) fn entries(&self) -> u64 {
         self.entries
+    }
+    fn cached_entry_units(&self) -> Result<Option<EntryUnits>> {
+        Ok(self
+            .entry_units
+            .lock()
+            .map_err(|_| Reject::State)?
+            .as_ref()
+            .filter(|memo| memo.root == self.root)
+            .cloned())
+    }
+    fn add_entry_units(units: &mut BTreeMap<(Id, u8), u128>, r: &entry::EntryRecord) -> Result<()> {
+        let Some(quote) = r.result.as_ref().ok_or(Reject::State)?.quote.as_ref() else {
+            return Ok(());
+        };
+        let key = (r.pending.pool, u8::from(r.pending.role == Role::Delegation));
+        if !units.contains_key(&key) && units.len() >= MAX_LIVE_POOLS * 2 {
+            return Err(Reject::Bounds);
+        }
+        let total = units.entry(key).or_default();
+        *total = total
+            .checked_add(u128::from(quote.units.get()))
+            .ok_or(Reject::Bounds)?;
+        Ok(())
+    }
+    pub(super) fn effective_entry_units(&self, pool: Id, role: Role) -> Result<u128> {
+        let key = (pool, u8::from(role == Role::Delegation));
+        if let Some(memo) = self
+            .entry_units
+            .lock()
+            .map_err(|_| Reject::State)?
+            .as_ref()
+            .filter(|memo| memo.root == self.root)
+        {
+            return Ok(memo.units.get(&key).copied().unwrap_or(0));
+        }
+        // Cold/reselected sources read every exact completed entry once.
+        // The page cursor is scheduled; a private critical section cannot
+        // silently perform this preparation. Full durable audit remains
+        // unconditional and independently checks all indexes/history.
+        let mut units = BTreeMap::new();
+        let mut count = 0u64;
+        for row in self.entry_records() {
+            let (_, r) = row?;
+            Self::add_entry_units(&mut units, &r)?;
+            count = count.checked_add(1).ok_or(Reject::Bounds)?;
+        }
+        if count != self.entries {
+            return Err(Reject::State);
+        }
+        let total = units.get(&key).copied().unwrap_or(0);
+        *self.entry_units.lock().map_err(|_| Reject::State)? = Some(EntryUnits {
+            root: self.root.clone(),
+            units,
+        });
+        Ok(total)
     }
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         storage(
@@ -243,6 +327,7 @@ impl RetainedOperations {
             .transpose()
     }
     fn apply(&mut self, changes: &[Change], work: &mut Work) -> Result<()> {
+        let memo = self.cached_entry_units()?;
         let n = changes.len() as u64;
         work.reads = work.reads.checked_sub(136 * n).ok_or(Reject::Bounds)?;
         work.writes = work.writes.checked_sub(68 * n).ok_or(Reject::Bounds)?;
@@ -256,6 +341,10 @@ impl RetainedOperations {
         self.root = logical_publication(&mut store, work, |store| {
             store.apply(&self.root, changes, budget)
         })?;
+        *self.entry_units.lock().map_err(|_| Reject::State)? = memo.map(|mut memo| {
+            memo.root = self.root.clone();
+            memo
+        });
         Ok(())
     }
     pub(super) fn put_request(
@@ -433,7 +522,17 @@ impl RetainedOperations {
                     && r.refunded_height.is_some(),
             ))
             .ok_or(Reject::Bounds)?;
+        let mut memo = self.cached_entry_units()?;
+        if old.is_none() {
+            if let Some(memo) = &mut memo {
+                Self::add_entry_units(&mut memo.units, r)?;
+            }
+        }
         self.apply(&changes, work)?;
+        *self.entry_units.lock().map_err(|_| Reject::State)? = memo.map(|mut memo| {
+            memo.root = self.root.clone();
+            memo
+        });
         self.entries = count;
         self.refunded_entries = refunded;
         Ok(())
@@ -612,8 +711,10 @@ impl RetainedOperations {
         }
         let mut entries = 0u64;
         let mut refunded = 0u64;
+        let mut entry_units = BTreeMap::new();
         for row in self.entry_records() {
             let (id, r) = row?;
+            Self::add_entry_units(&mut entry_units, &r)?;
             let result = r.result.as_ref().ok_or(Reject::State)?.identity()?;
             if self.get(&key(b'e', result))?.as_deref() != Some(id.as_slice())
                 || self
@@ -659,6 +760,10 @@ impl RetainedOperations {
                 return Err(Reject::State);
             }
         }
+        *self.entry_units.lock().map_err(|_| Reject::State)? = Some(EntryUnits {
+            root: self.root.clone(),
+            units: entry_units,
+        });
         Ok(())
     }
 }
@@ -925,6 +1030,190 @@ mod tests {
                 .is_err()
         );
         assert_eq!(cold.encode(), before);
+    }
+    fn entered(n: u64, role: Role, units: u64) -> entry::EntryRecord {
+        let source = id(n);
+        let pending = Metadata {
+            pool: [7; 32],
+            role,
+            class: Class::PendingEntry,
+            units: Units::new(units).unwrap().into(),
+            effective_height: 1,
+            maturity_seconds: 0,
+            reservation: source,
+            target_lineage: [0; 32],
+            move_lineage: [0; 32],
+            exposures: vec![cec_nam::dpos::Exposure::new(
+                source,
+                Units::new(units).unwrap(),
+            )],
+        };
+        let mut record = entry::EntryRecord {
+            statement: id(n + 10000),
+            pending,
+            accepted_height: 1,
+            accepted_operation: 0,
+            effective_height: Some(7),
+            result: None,
+            realized_height: None,
+            refunded_height: None,
+        };
+        record.result = Some(entry::make_result(
+            source,
+            &record,
+            7,
+            84,
+            0,
+            [6; 32],
+            Some(entry::EntryQuote {
+                backing: Units::ZERO,
+                supply: Units::ZERO,
+                units: Units::new(units).unwrap(),
+                cost: Units::new(units).unwrap(),
+                residual: Units::ZERO,
+            }),
+        ));
+        record
+    }
+    #[test]
+    fn archived_entry_units_exact_forks_reopen_invalidation_and_refusals() {
+        // Exact-row storage DATA; the owning State activation is covered by the
+        // retained-family regression. No native funding/proof claim is made here.
+        let directory = Directory::new();
+        let mut pages = archive(&directory);
+        let mut work = Work {
+            reads: u64::MAX,
+            writes: u64::MAX,
+            new_bytes: u64::MAX,
+        };
+        let mut rows = u64::MAX;
+        let empty = pages.encode();
+        let r = entered(1, Role::SelfBond, 4096);
+        pages.put_entry(id(1), &r, &mut work, &mut rows).unwrap();
+        assert_eq!(
+            pages.effective_entry_units([7; 32], Role::SelfBond),
+            Ok(4096)
+        );
+        assert_eq!(
+            pages.effective_entry_units([7; 32], Role::Delegation),
+            Ok(0)
+        );
+        assert_eq!(pages.effective_entry_units([8; 32], Role::SelfBond), Ok(0));
+        let original = pages.encode();
+        let mut fork = pages.clone();
+        let other = entered(2, Role::SelfBond, 8192);
+        fork.put_entry(id(2), &other, &mut work, &mut rows).unwrap();
+        assert_eq!(
+            fork.effective_entry_units([7; 32], Role::SelfBond),
+            Ok(12288)
+        );
+        assert_eq!(
+            pages.effective_entry_units([7; 32], Role::SelfBond),
+            Ok(4096)
+        );
+        // Even deliberately crossed in-memory DATA must fail the exact-root
+        // match and independently rebuild B, never borrow A's aggregate.
+        *fork.entry_units.lock().unwrap() = pages.entry_units.lock().unwrap().clone();
+        assert_eq!(
+            fork.effective_entry_units([7; 32], Role::SelfBond),
+            Ok(12288)
+        );
+        let request = row(20);
+        pages
+            .put_request(id(20), &request, 2, None, None, &mut work, &mut rows)
+            .unwrap();
+        let realized = {
+            let mut r = r.clone();
+            r.realized_height = Some(8);
+            r
+        };
+        pages
+            .put_entry(id(1), &realized, &mut work, &mut rows)
+            .unwrap();
+        {
+            let _critical = crate::history_work::critical_section();
+            assert_eq!(
+                pages.effective_entry_units([7; 32], Role::SelfBond),
+                Ok(4096)
+            );
+            // A memo never substitutes for the separate full durable audit.
+            assert_eq!(pages.audit(), Err(Reject::State));
+        }
+        pages.audit().unwrap();
+        let cold = archive(&directory).select(&original).unwrap();
+        assert!(cold.entry_units.lock().unwrap().is_none());
+        {
+            let _critical = crate::history_work::critical_section();
+            assert_eq!(
+                cold.effective_entry_units([7; 32], Role::SelfBond),
+                Err(Reject::State)
+            );
+        }
+        cold.audit().unwrap();
+        assert_eq!(
+            cold.effective_entry_units([7; 32], Role::SelfBond),
+            Ok(4096)
+        );
+        assert_eq!(cold.encode(), original);
+        assert_eq!(
+            cold.select(&empty)
+                .unwrap()
+                .effective_entry_units([7; 32], Role::SelfBond),
+            Ok(0)
+        );
+        let reselection = cold.select(&original).unwrap();
+        assert!(reselection.entry_units.lock().unwrap().is_none());
+        assert!(cold.entry_units.lock().unwrap().is_some());
+        // An owning failed update preserves both exact archive bytes and fold.
+        let before = pages.encode();
+        let mut wrong = realized.clone();
+        wrong.result.as_mut().unwrap().quote.as_mut().unwrap().units = Units::new(8192).unwrap();
+        assert_eq!(
+            pages.put_entry(id(1), &wrong, &mut work, &mut rows),
+            Err(Reject::Conflict)
+        );
+        let mut none = Work {
+            reads: 0,
+            writes: 0,
+            new_bytes: 0,
+        };
+        assert_eq!(
+            pages.put_entry(id(2), &other, &mut none, &mut rows),
+            Err(Reject::Bounds)
+        );
+        assert_eq!(pages.encode(), before);
+        assert_eq!(
+            pages.effective_entry_units([7; 32], Role::SelfBond),
+            Ok(4096)
+        );
+        // A complete-looking descriptor with a missing source row cannot
+        // install an aggregate, even if injected with an old cache beforehand.
+        let mut broken = cold.clone();
+        let changes = [
+            Change::Delete(key(b'D', id(1))),
+            Change::Put(vec![b'?'], vec![0]),
+        ];
+        let mut store = broken.store.lock().unwrap();
+        broken.root = store
+            .apply(
+                &broken.root,
+                &changes,
+                Budget {
+                    changes: 2,
+                    new_bytes: u64::MAX,
+                    object_reads: u64::MAX,
+                    object_writes: u64::MAX,
+                },
+            )
+            .unwrap();
+        drop(store);
+        let broken = broken.select(&broken.encode()).unwrap();
+        assert_eq!(
+            broken.effective_entry_units([7; 32], Role::SelfBond),
+            Err(Reject::State)
+        );
+        assert!(broken.entry_units.lock().unwrap().is_none());
+        assert_eq!(broken.audit(), Err(Reject::State));
     }
     #[test]
     fn completed_operation_shared_work_refuses_before_publication() {

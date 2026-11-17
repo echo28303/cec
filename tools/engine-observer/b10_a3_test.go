@@ -193,6 +193,9 @@ func b10NativeCheckInvocation(f *s03Fixture, cleanup bool) error {
 }
 
 func b10NativeGuardedCommit(f *s03Fixture, height int64, id types.BlockID, roster *types.ValidatorSet, timestamp time.Time) (*types.Commit, error) {
+	if f.a6EnrollmentH21Checked != nil {
+		return nil, errors.New("A6_ENROLLMENT_H21_NO_NEW_NATIVE_SIGNATURES")
+	}
 	if err := b10A6EnrollmentBeforeGuardedCommit(f); err != nil {
 		return nil, err
 	}

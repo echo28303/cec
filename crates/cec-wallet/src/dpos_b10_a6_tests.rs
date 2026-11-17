@@ -198,3 +198,20 @@ async fn retained_enrollment_h20_pending21_no_signing_recovery_audit() {
 async fn continue_retained_enrollment_h20_pending21_exact_originals() {
     crate::dpos_b10_p4_tests::continue_retained_enrollment_h20_pending21().await;
 }
+
+#[test]
+#[ignore = "retained public Enrollment21/signed22 normal ClientTrust/fullreplay; no Guard/key/signing"]
+fn retained_enrollment_public_current21_signed22_diagnostic() {
+    crate::dpos_b10_p4_tests::audit_retained_enrollment_public_current();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "same Enrollment01 completed21/signed22, 3originals and oldsigningmarker; zero new signatures"]
+async fn retained_enrollment_h21_signed22_no_signing_recovery_audit() {
+    crate::dpos_b10_p4_tests::audit_retained_enrollment_h21_signed22_no_signing_recovery().await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "same threeappliedenrollmentoriginals; bootstrap existingwriter4 atF21 withcached22, no native signing"]
+async fn continue_retained_enrollment_h21_signed22_exact_originals() {
+    crate::dpos_b10_p4_tests::continue_retained_enrollment_h21_signed22().await;
+}

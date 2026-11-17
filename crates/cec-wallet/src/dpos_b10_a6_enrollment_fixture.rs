@@ -435,7 +435,7 @@ pub(super) async fn resume_after_deposit(
 ) {
     let root = h.inner.root.clone();
     assert!(selected(&root));
-    assert!(matches!(h.height(), 18 | 20));
+    assert!(matches!(h.height(), 18 | 20 | 21));
     let joining = identity.public_key();
     // Stop at the actual promised target boundary, not an invented E. The four
     // original Guards retain every earlier completed cut under their own keys.

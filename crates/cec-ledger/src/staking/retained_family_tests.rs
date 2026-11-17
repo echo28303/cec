@@ -332,3 +332,113 @@ fn a6_retained_fee_only_latent_vesting_and_repeated_no_excess_target() {
         "A6 COMPONENT retained two intervals: subsidy0/fees21; repeated no-excess ownership5 facts/no payout; independent latent tranche45 consumed once, tranche1 retained; exact reopen PASS"
     );
 }
+
+#[test]
+fn a6_retained_activated_entry_keeps_archived_operator_units_and_reopens() {
+    // Genuine existing genesis plus scheduler/accounting DATA, not a native
+    // deposit proof. The exact retained F21->F22 replay covers native admission.
+    let f = genesis_fixture();
+    let config = Config {
+        local_profile: cec_core::pndr_dpos_b10_a6_binding::owner_frontier_profile(),
+        trust_seconds: 5 * 86400,
+        evidence_seconds: 6 * 86400,
+        unbonding_seconds: 7 * 86400,
+        ..f.state.config
+    };
+    assert_eq!(config.epoch_blocks(), 5);
+    let directory =
+        std::env::temp_dir().join(format!("cec-a6-entry-aggregate-{}", std::process::id()));
+    assert!(!directory.exists());
+    let context = State::retained_page_context(&f.state.genesis, config);
+    let mut state =
+        State::initialize_retained(&f.state.genesis, &f.trust, config, &directory, context)
+            .unwrap();
+    let pool = state.current()[0].pool;
+    let initial_operator = state.account(pool).unwrap().operator;
+    let source = scalar(241).bytes();
+    // Tiny genesis pools must cover the existing worst-H+1 issuance guard.
+    // Ten atoms is lawfully refused; this available synthetic principal passes.
+    let principal = Units::from_atoms(gp::TRILLION).unwrap();
+    for height in 1..=7 {
+        begin(&mut state, height, 0);
+        if height == 1 {
+            let pending = state
+                .pending_entry_metadata(pool, Role::SelfBond, principal, source)
+                .unwrap();
+            let mut deposit = statement(&state, Action::Deposit, 5, None, vec![pending.clone()]);
+            deposit.entitlement = source;
+            deposit.genesis_owner = state.financial_owner(pool).unwrap();
+            let before = state.clone();
+            state.reserved_slots += pending.reserved_slots();
+            state
+                .append_claims(
+                    &deposit
+                        .outputs
+                        .iter()
+                        .map(|(cm, _)| *cm)
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap();
+            state
+                .accept_entry(
+                    source,
+                    digest(b"CEC/DPoS/owner-request/v1", &[&deposit.encode().unwrap()]),
+                    pending,
+                )
+                .unwrap();
+            state
+                .apply_completion_transition(&before, &deposit, false)
+                .unwrap();
+            state.validate().unwrap();
+        }
+        if height == 7 {
+            // This owning begin_finalized failed before the repair: the newly
+            // effective record was archived before the operator equation ran.
+            assert!(!state.entries.contains_key(&source));
+            assert_eq!(state.entry_count().unwrap(), 1);
+            assert_eq!(
+                state
+                    .entry_record_checked(source)
+                    .unwrap()
+                    .unwrap()
+                    .effective_height,
+                Some(7)
+            );
+            assert_eq!(
+                state.effective_entry_units(pool, Role::SelfBond),
+                Ok(u128::from(principal.get()))
+            );
+            assert_eq!(
+                state.account(pool).unwrap().operator,
+                initial_operator.checked_add(principal).unwrap()
+            );
+        }
+        state.finish_finalized(0, 0).unwrap();
+    }
+    let bytes = state.encode().unwrap();
+    let reopened = State::decode_retained(
+        &state.genesis,
+        &f.trust,
+        config,
+        &bytes,
+        &directory,
+        context,
+    )
+    .unwrap();
+    assert!(reopened == state);
+    assert_eq!(reopened.encode().unwrap(), bytes);
+    assert_eq!(
+        reopened.effective_entry_units(pool, Role::SelfBond),
+        Ok(u128::from(principal.get()))
+    );
+    let mut wrong = reopened.clone();
+    wrong.account_mut(pool).unwrap().operator = wrong
+        .account(pool)
+        .unwrap()
+        .operator
+        .checked_add(Units::new(1).unwrap())
+        .unwrap();
+    assert_eq!(wrong.validate(), Err(Reject::State));
+    assert_eq!(state.encode().unwrap(), bytes);
+    std::fs::remove_dir_all(directory).unwrap();
+}

@@ -187,6 +187,7 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 	a6WidePublishedH65 := selection != nil && selection.operation == b10A6WidePublishedH65Prefix.operation
 	a6WideH72 := selection != nil && selection.operation == b10A6WideH72Prefix.operation
 	a6EnrollmentH20 := selection != nil && selection.operation == b10A6EnrollmentH20Prefix.operation
+	a6EnrollmentH21 := selection != nil && selection.operation == b10A6EnrollmentH21Prefix.operation
 	a2H22 := selection != nil && selection.operation == b10A2H22Prefix.operation
 	a2H26 := selection != nil && selection.operation == b10A2H26Prefix.operation
 	a2 := a2H22 || a2H26
@@ -219,6 +220,9 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 	if a6WideH72 {
 		minimumHeight, maximumHeight = 73, 73
 	}
+	if a6EnrollmentH21 {
+		minimumHeight, maximumHeight = 22, 22
+	}
 	if a3H18 {
 		minimumHeight, maximumHeight = 18, 18
 	}
@@ -241,7 +245,7 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 	if f.genesis != nil || f.keys != nil || f.height != 0 || llwrDecode(raw, &request) != nil || request.Op != operation || request.Purpose != purpose || request.Height < minimumHeight || request.Height > maximumHeight {
 		return nil, errors.New("B04_RESUME_SHAPE")
 	}
-	if !a1 && !a1Tail && !a1Exact && !a2 && !a3 && !a6H17 && !a6H18 && !a6H19 && !a6WideH20 && !a6WideH65 && !a6WidePublishedH65 && !a6WideH72 && !a6EnrollmentH20 {
+	if !a1 && !a1Tail && !a1Exact && !a2 && !a3 && !a6H17 && !a6H18 && !a6H19 && !a6WideH20 && !a6WideH65 && !a6WidePublishedH65 && !a6WideH72 && !a6EnrollmentH20 && !a6EnrollmentH21 {
 		var fields map[string]json.RawMessage
 		if json.Unmarshal(raw, &fields) != nil {
 			return nil, errors.New("B04_UNSELECTED_SUPPLEMENT")
@@ -292,7 +296,7 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 	if p3 {
 		minimumDecisions = 3
 	}
-	if err != nil || len(names) < minimumDecisions || (len(names)%2 != 1 && !a3Reconcile && !a6H17 && !a6H18 && !a6H19 && !a6WideH20 && !a6WideH65 && !a6WidePublishedH65 && !a6WideH72 && !a6EnrollmentH20) || (a3Reconcile && ((!a3H18 && len(names) != 24) || (a3H18 && len(names) != 42))) || len(names) > 1025 {
+	if err != nil || len(names) < minimumDecisions || (len(names)%2 != 1 && !a3Reconcile && !a6H17 && !a6H18 && !a6H19 && !a6WideH20 && !a6WideH65 && !a6WidePublishedH65 && !a6WideH72 && !a6EnrollmentH20 && !a6EnrollmentH21) || (a3Reconcile && ((!a3H18 && len(names) != 24) || (a3H18 && len(names) != 42))) || len(names) > 1025 {
 		return nil, errors.New("B04_DECISION_COUNT")
 	}
 	if a1Exact {
@@ -396,6 +400,16 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 			return nil, err
 		}
 	}
+	if a6EnrollmentH21 {
+		fixed := make([]string, 0, len(names))
+		for _, name := range names {
+			fixed = append(fixed, name.Name())
+		}
+		sequence, err = b10A6EnrollmentH21DecisionSequence(fixed)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if a1Tail && sequence != 24 {
 		return nil, errors.New("A1_H22_EXACT_DECISION_COUNT")
 	}
@@ -412,6 +426,9 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 		return nil, errors.New("A1_H10_EXACT_DECISION_COUNT")
 	}
 	expected := map[string]bool{fmt.Sprintf("%04d-request.json", sequence): true}
+	if a6EnrollmentH21 {
+		delete(expected, fmt.Sprintf("%04d-request.json", sequence))
+	}
 	for i := 0; i < sequence; i++ {
 		for _, kind := range []string{"request", "response"} {
 			expected[fmt.Sprintf("%04d-%s.json", i, kind)] = true
@@ -447,9 +464,21 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 			return nil, errors.New("B04_DECISION_FILE")
 		}
 	}
-	intent, err := b05F1Read(filepath.Join(decisions, fmt.Sprintf("%04d-request.json", sequence)))
+	intentPath := filepath.Join(decisions, fmt.Sprintf("%04d-request.json", sequence))
+	var intent []byte
+	if a6EnrollmentH21 {
+		// This complete prefix has no current ordinal intent. The private
+		// reader deliberately masks path errors, so test absence directly.
+		_, err = os.Lstat(intentPath)
+	} else {
+		intent, err = b05F1Read(intentPath)
+	}
 	var selected b04ResumeRequest
-	if a6EnrollmentH20 {
+	if a6EnrollmentH21 {
+		if !os.IsNotExist(err) {
+			return nil, errors.New("A6_ENROLLMENT_H21_UNEXPECTED_NEXT_INTENT")
+		}
+	} else if a6EnrollmentH20 {
 		if err != nil {
 			return nil, err
 		}
@@ -679,7 +708,7 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 			return nil, err
 		}
 	} else {
-		if a1 || a1Tail || a1Exact || a2 || a3 || a6H17 || a6H18 || a6H19 || a6WideH20 || a6WideH65 || a6WidePublishedH65 || a6WideH72 || a6EnrollmentH20 {
+		if a1 || a1Tail || a1Exact || a2 || a3 || a6H17 || a6H18 || a6H19 || a6WideH20 || a6WideH65 || a6WidePublishedH65 || a6WideH72 || a6EnrollmentH20 || a6EnrollmentH21 {
 			if err := b10A1HistoryInventory(f.root, request.Height); err != nil {
 				return nil, err
 			}
@@ -922,9 +951,10 @@ func b10OriginalInitSelectedMode(f *s03Fixture, component string, raw []byte, se
 	a6WidePublishedH65 := selection != nil && selection.operation == b10A6WidePublishedH65Prefix.operation
 	a6WideH72 := selection != nil && selection.operation == b10A6WideH72Prefix.operation
 	a6EnrollmentH20 := selection != nil && selection.operation == b10A6EnrollmentH20Prefix.operation
+	a6EnrollmentH21 := selection != nil && selection.operation == b10A6EnrollmentH21Prefix.operation
 	a2 := selection != nil && (selection.operation == b10A2H22Prefix.operation || selection.operation == b10A2H26Prefix.operation)
 	a3 := selection != nil && (selection.operation == b10A3H10Prefix.operation || selection.operation == b10A3H10ReconcilePrefix.operation || selection.operation == b10A3H18Prefix.operation)
-	conditional := selection != nil && (selection.operation == b10P4Prefix.operation || (selection.operation == b10P6Prefix.operation || selection.operation == b10P7Prefix.operation)) || a1 || a1Tail || a1Exact || a2 || a3 || a6H17 || a6H18 || a6H19 || a6WideH20 || a6WideH65 || a6WidePublishedH65 || a6WideH72 || a6EnrollmentH20
+	conditional := selection != nil && (selection.operation == b10P4Prefix.operation || (selection.operation == b10P6Prefix.operation || selection.operation == b10P7Prefix.operation)) || a1 || a1Tail || a1Exact || a2 || a3 || a6H17 || a6H18 || a6H19 || a6WideH20 || a6WideH65 || a6WidePublishedH65 || a6WideH72 || a6EnrollmentH20 || a6EnrollmentH21
 	nativeSwap := selection != nil && selection.operation == b10P5Prefix.operation
 	var fields map[string]json.RawMessage
 	if llwrDecode(raw, &fields) != nil {
@@ -962,7 +992,7 @@ func b10OriginalInitSelectedMode(f *s03Fixture, component string, raw []byte, se
 	if conditional {
 		expected = map[string]bool{"finalizer.seed": true, "issuer.seed": true, "target-owner.seed": true, "bond.secret": true, "target-output.opening": true, "unused-successor.seed": true, "owner.seed": true, "network.id": true}
 	}
-	if a6EnrollmentH20 {
+	if a6EnrollmentH20 || a6EnrollmentH21 {
 		expected["enrollment-operator.seed"] = true
 		expected["enrollment-deposit.claim"] = true
 	}
@@ -972,7 +1002,7 @@ func b10OriginalInitSelectedMode(f *s03Fixture, component string, raw []byte, se
 	if a3 || a6H17 || a6H18 || a6H19 {
 		expected["bond-owner.seed"] = true
 	}
-	if a1Exact || a2 || a3 || a6H17 || a6H18 || a6H19 || a6WideH20 || a6WideH65 || a6WidePublishedH65 || a6WideH72 || a6EnrollmentH20 {
+	if a1Exact || a2 || a3 || a6H17 || a6H18 || a6H19 || a6WideH20 || a6WideH65 || a6WidePublishedH65 || a6WideH72 || a6EnrollmentH20 || a6EnrollmentH21 {
 		delete(expected, "target-output.opening")
 	}
 	if a1Tail {
@@ -1014,7 +1044,7 @@ func b10OriginalInitSelectedMode(f *s03Fixture, component string, raw []byte, se
 			// never an additional native signer or reconstructed output.
 			wantSize = 104
 		}
-		if a6EnrollmentH20 && name.Name() == "enrollment-deposit.claim" && err == nil {
+		if (a6EnrollmentH20 || a6EnrollmentH21) && name.Name() == "enrollment-deposit.claim" && err == nil {
 			wantSize = info.Size()
 			if wantSize < 1 || wantSize > 65536 {
 				return errors.New("A6_ENROLLMENT_H20_CLAIM_SIZE")

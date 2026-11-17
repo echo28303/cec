@@ -470,6 +470,157 @@ impl Driver {
         driver.reconciled_a6_enrollment_block_request = Some(pending);
         (driver, request)
     }
+    pub fn with_a6_enrollment_h21_signed22_continuation(
+        binary: &Path,
+        root: &Path,
+        timeout: Duration,
+        genesis: [u8; 32],
+        tip: [u8; 32],
+        permit: [u8; 32],
+        source: [u8; 20],
+        work: u64,
+        expires: u64,
+    ) -> (Self, Value, Value) {
+        use sha2::{Digest, Sha256};
+        use std::{
+            io::Read,
+            os::unix::fs::{MetadataExt, OpenOptionsExt},
+        };
+        let parent = Path::new(cec_core::pndr_dpos_b10_a6_binding::ENROLLMENT_RUN_ROOT);
+        assert_eq!(root, parent.join("public"));
+        assert_eq!(root.canonicalize().unwrap(), root);
+        let decisions = parent.join("driver-decisions");
+        let mut names = fs::read_dir(&decisions)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect::<Vec<_>>();
+        names.sort();
+        let mut expected = (0..23)
+            .flat_map(|n| {
+                [
+                    std::ffi::OsString::from(format!("{n:04}-request.json")),
+                    std::ffi::OsString::from(format!("{n:04}-response.json")),
+                ]
+            })
+            .collect::<Vec<_>>();
+        expected.sort();
+        assert_eq!(names, expected);
+        for name in ["block-23.json", "commit-23.json", "validators-24.json"] {
+            assert!(!root.join("blocks").join(name).exists());
+        }
+        assert!(
+            parent
+                .join("controls/enrollment-h20-pending21-signing-attempt.json")
+                .is_file()
+        );
+        let path = decisions.join("0022-request.json");
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&path)
+            .unwrap();
+        let before = file.metadata().unwrap();
+        assert!(
+            before.is_file()
+                && before.mode() & 0o777 == 0o600
+                && before.uid() == unsafe { libc::geteuid() }
+                && before.nlink() == 1
+                && before.len() > 0
+                && before.len() <= 2 * 1024 * 1024
+        );
+        let mut pending = Vec::new();
+        (&mut file)
+            .take(2 * 1024 * 1024 + 1)
+            .read_to_end(&mut pending)
+            .unwrap();
+        assert_eq!(pending.len() as u64, before.len());
+        for current in [
+            file.metadata().unwrap(),
+            fs::symlink_metadata(&path).unwrap(),
+        ] {
+            assert!(current.is_file() && !current.file_type().is_symlink());
+            assert_eq!(
+                (
+                    current.dev(),
+                    current.ino(),
+                    current.len(),
+                    current.mode(),
+                    current.uid(),
+                    current.nlink(),
+                    current.mtime(),
+                    current.mtime_nsec(),
+                    current.ctime(),
+                    current.ctime_nsec()
+                ),
+                (
+                    before.dev(),
+                    before.ino(),
+                    before.len(),
+                    before.mode(),
+                    before.uid(),
+                    before.nlink(),
+                    before.mtime(),
+                    before.mtime_nsec(),
+                    before.ctime(),
+                    before.ctime_nsec()
+                )
+            );
+        }
+        let request: Value = serde_json::from_slice(&pending).unwrap();
+        assert_eq!(request["op"], "block");
+        assert_eq!(request["height"], 22);
+        let mut driver = Self::spawn(binary, root, &format!("{}s", timeout.as_secs()));
+        driver.a1_continuation_deadlines = Some((work, expires));
+        let control = json!({"op":"resume_b10_a6_enrollment_h21_signed22","purpose":"same-enrollment01-h21-completed21-exact-signed22","height":22,"genesis_sha256":hex::encode(genesis),"tip_block_hash_hex":hex::encode(tip),"permit_sha256":hex::encode(permit),"source_commit":hex::encode(source)});
+        let response = driver.call(control.clone());
+        assert_eq!(response["op"], control["op"]);
+        assert_eq!(response["height"], 22);
+        assert_eq!(response["new_signatures"], 0);
+        assert_eq!(response["genesis_sha256"], hex::encode(genesis));
+        assert_eq!(response["block_hash_hex"], hex::encode(tip));
+        assert_eq!(
+            response["cached_request_sha256"],
+            hex::encode(Sha256::digest(&pending))
+        );
+        let cached_response_path = decisions.join("0022-response.json");
+        let cached_response_meta = fs::symlink_metadata(&cached_response_path).unwrap();
+        assert!(
+            cached_response_meta.is_file()
+                && !cached_response_meta.file_type().is_symlink()
+                && cached_response_meta.mode() & 0o777 == 0o600
+                && cached_response_meta.nlink() == 1
+                && cached_response_meta.uid() == unsafe { libc::geteuid() }
+                && cached_response_meta.len() <= 2 * 1024 * 1024
+        );
+        let cached_response = fs::read(&cached_response_path).unwrap();
+        assert_eq!(cached_response.len() as u64, cached_response_meta.len());
+        assert_eq!(
+            response["cached_response_sha256"],
+            hex::encode(Sha256::digest(&cached_response))
+        );
+        let signed: Value = serde_json::from_slice(&cached_response).unwrap();
+        assert_eq!(signed["op"], "block");
+        assert_eq!(signed["height"], 22);
+        assert_eq!(signed["block_hash_hex"], hex::encode(tip));
+        let audit = json!({"request":control,"response":response});
+        let bytes = cec_core::cj::encode(&audit).unwrap();
+        let audit_path = parent.join("enrollment-h21-signed22-producer-audit.json");
+        if audit_path.exists() {
+            assert_eq!(fs::read(&audit_path).unwrap(), bytes);
+        } else {
+            let mut out = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&audit_path)
+                .unwrap();
+            out.write_all(&bytes).unwrap();
+            out.sync_all().unwrap();
+            fs::File::open(parent).unwrap().sync_all().unwrap();
+        }
+        driver.retained = Some((decisions, 23));
+        (driver, request, signed)
+    }
     fn with_a6_signed_cut(
         binary: &Path,
         root: &Path,
@@ -3042,7 +3193,8 @@ impl Driver {
                     | "resume_b10_a6_wide_h65_signed66"
                     | "resume_b10_a6_wide_h65_published_adopt"
                     | "resume_b10_a6_wide_h72_signed73"
-                    | "resume_b10_a6_enrollment_h20_pending21",
+                    | "resume_b10_a6_enrollment_h20_pending21"
+                    | "resume_b10_a6_enrollment_h21_signed22",
                 ) => expires,
                 Some("block") => work,
                 _ => panic!("unselected A1 continuation operation"),

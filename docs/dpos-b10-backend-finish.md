@@ -1,34 +1,34 @@
 # B10/P7 A6 retained backend
 
-Started 2026-11-16 UTC; continued 2026-11-17 UTC. **A6 IN_PROGRESS; P7/B10 remains PARTIAL.** The selected
-construction is the owner's adopted Path A: exact authenticated history with
-operator-provisioned growth. It preserves rights and private signing exclusions
-when resources or availability fail; it does not promise constant lifetime
-storage, eventual payout, or continued progress without the required data,
-owners, quorum, clocks and resources. Public activation remains disabled.
+Started 2026-11-16 UTC; continued 2026-11-17 UTC. **A6 IN_PROGRESS;
+P7/B10 remains PARTIAL.** Path A retains exact authenticated history with
+operator-provisioned growth. Rights, original locks and private signing
+exclusions survive resource or availability failures; progress requires the
+required data, owners, quorum, clocks and resources. Public activation is disabled.
 
-## Demand and evidence
+## Current evidence
 
-This is a compact inventory of live paths, not a rerun of the historical A01
-matrix. Existing results retain their original contexts and limitations.
-
-| Live obligation | Current evidence / remaining A6 work |
+| Live obligation | Evidence and scope |
 | --- | --- |
-| Dormant Shares and commission full exit | [A1](dpos-b10-retained-history-segment.md): real native payout and same-original interrupted selection. New historical-read implementation requires focused current evidence. |
-| Positive Reserve and generation continuity | [A2](dpos-b10-retained-reserve.md): actual capture/realize/withdraw/81-atom payout. Zero/latent and current reader checks remain separately identified. |
-| Partial Active and exact remaining ownership | [A3](dpos-b10-retained-partial-exit.md): real partial payout and independently owned residual. |
-| Move, source/destination, commission and carries | [A4](dpos-b10-retained-move.md)/[A5](dpos-b10-retained-move-descendants.md): H/H+1/E, retained E after eviction, two positive payouts and separate pool carries. No A5 payout rerun. |
-| Target withdrawal and descendants | The first native attempt reached H1/H5/H10, then failed in negative-permit encoding before owner plans/proofs. The corrected V2 run committed H1–H6 and refused its first financial handover because the fixture had not bound the mandatory current-authority checker. Both signed histories and custody remain retained. A fresh current-authority selection is being prepared; native Target completion remains pending. The owning Target horizon and no-excess origin fixes have focused component evidence. |
-| Repeated Target/Move and several epochs | A6 retained component PASS: no-excess ownership returns at H11/12 and H41/42, two selections and exact reopen. Distinct repeated native Move cycles are not established by A5's one Move and destination exit. |
-| Tiny/zero/final outcomes | A5's real 19-atom output and owned dust; existing Target and monetary reducer checks cover zero/no-excess and terminal arithmetic. A6 retained component coverage pending; no invented conversion of sub-atom carries. |
-| Vesting schedule and latent consumption | Existing B08 owner proof/delivery; A6 retained component PASS: tranche45 stays latent until H45, consumes once, reopens exactly and refuses duplicates; tranche1 remains independently available. |
-| Zero subsidy with fee-funded origins | Existing exact reward-counter/fee-only arithmetic; A6 retained component PASS with zero supplied subsidy, fees21 and exact funding/backing. This component does not simulate actual registry exhaustion or prove native fee-only settlement. |
-| Native epochs, blocks and authority | A6 uses authenticated 12,000 ms blocks/five-block epochs; first block/one epoch/two epochs precede expensive setup. Scripted maturity coordinates are signed-offline evidence, not elapsed live maturity. |
-| Multi-segment history/private recovery | A6 component two-interval/reopen and three-successor Guard authentication tests PASS. Missing/corrupt middle segment and stale valid prefix refuse. New native two-segment execution remains pending. |
-| Bounded current work | Three exact receipt/refusal/fork tests PASS. Cumulative and sparse monetary indexes skip zero history: selected 8/130-block histories both use three reads for two positive rows. New prefix work still grows (4/16 rows: 10/34 bounded steps); positive-origin folds and full replay remain proportional to their inputs. This is not bounded total block latency or all-family lifetime closure. |
-| Physical provisioning | The first failed native attempt was sampled through shutdown: peak scan estimate 325,558,272 allocated bytes, 1,332 inodes and 389,533,696 aggregate RSS bytes. This is an early chain bring-up interval, not a payout measurement. Scans are non-atomic estimates and can both miss transients and overcount files observed at different moments. No measured DB multiplier or exclusive physical reservation is claimed. |
-| Optional signed first reservation | Reuse NAM3 `NoExpiration`/inclusive `ThroughHeight`. A6 current owner/writer/node checks cover marker equality, expired fresh refusal, duplicate and delayed original continuation; native execution pending. |
-| Current inactive caller contract | New versioned explicit inactive local capability, exact configured root/genesis/context/owners/loopback and current runtime selection. Normal runtime selector and finite shape unit checks pass; native complete permit/refusal checks pending. |
+| Dormant Shares, Reserve and partial ownership | Reused [A1](dpos-b10-retained-history-segment.md), [A2](dpos-b10-retained-reserve.md) and [A3](dpos-b10-retained-partial-exit.md) native results. Their owning financial relations remain unchanged; A6 exercises the new shared history/recovery paths separately. |
+| Move descendants and separate pool carries | Reused [A4](dpos-b10-retained-move.md)/[A5](dpos-b10-retained-move-descendants.md): real H/H+1/E, old-E recovery, both lawful descendant payouts and separate carries. No A5 payout rerun. |
+| Target withdrawal and descendants | **Native PASS**, Target06: Adopt12, inclusive ThroughHeight18 reservation, original Request20/E22, Realize40/Close42/Redeem44; payout9,714,548 atoms and3,894 carry quanta. All four Guards, protected owner and independent replay agree at F45/signed46/authority47. Distinct expired-Adopt stays locked without a fresh duty. |
+| Wide commission | **Native PASS**, Wide01:65 positive origins, Adopt67/Request69/E72/Realize74/Close76/Redeem78; payout65,000,000 atoms, zero carry, F79/signed80/authority81. Exact old-E after eviction, all four Guards, owner pagination, replay and periodic reopens pass. The separate full-State component's260,000,000 payout is not this native result. |
+| Enrolled writer/prebirth recovery | **PARTIAL**, same enrollment01: Register12/FinancialEnroll14/Deposit18 applied, F21 and signed22 retained. Public-only replay pinpoints E22 archived-entry accounting omission; correction and same-original completion are in progress. Native inventory five and active financial committee four are distinct. |
+| Repeated Target/Move and epochs | Retained component PASS: no-excess Target at H11/12 and H41/42, two selections, exact reopen; A5 supplies one native Move plus destination exit. Repeated native Move campaigns are not claimed. |
+| Tiny/zero/final, vesting, fee-only | A5 real19-atom output and owned dust reused. A6 component PASS for zero/no-excess, exact terminal arithmetic, latent tranche45 once-only consumption and zero-subsidy/fee21 funding. No native fee-only or actual registry-exhaustion claim. |
+| All-family retained pages | Component PASS beyond4096 claim/operation/evidence rows and64 signed controls; exact old receipts, missing/corrupt/crossed pages and stale-prefix refusals. Native Target/Wide span several segments; historical authority and original financial membership remain exact. |
+| Bounded current work | Scheduled checked history chunks, bounded owner debt32 and two-header current reader have focused evidence. Cumulative sparse monetary reads skip zero history; immutable completed rows are paged. Full cold audits, exact replay and positive-origin folds still grow with their inputs; no constant lifetime latency claim. |
+| Optional first reservation | Native Target proves inclusive ThroughHeight18 and expired fresh-Adopt refusal, original delayed-reply reconciliation and retained input locks; existing NAM3 NoExpiration is reused. Protocol origin16 /524288-byte envelope is unchanged. |
+| Separate-process recovery | **PASS**, completed Target06: a new process opens all four original Guards/DBs and protected owner, replays F45/signed46 and validates six plans, including the locked expired original.55.93seconds with normal OS caches; no new signatures, proofs or money. This is not cold-storage/power-loss/T03 evidence. |
+| Physical provisioning | Completed Target continuation sampled493,658,112 allocated bytes/13,299 inodes/RSS1,322,188,800/fd302. Wide completion sampled502,792,192 allocated bytes/25,618 inodes/RSS1,266,479,104/fd258 over233.24seconds. Owning low-space admission refused before effects. These non-atomic0.5second scans can miss transients or overcount; category maxima are not additive and no exclusive reservation or permanent capacity is promised. |
+| Inactive callers | Protected owner, normal node/wallet loader, Guard, store and native observer are exercised at selected synthetic scope. Normal node/wallet build without fault-test features passes. Go V2 operator signing is explicitly unsupported; observation does not grant signing authority. |
+
+All new chains authenticate12,000ms blocks and five-block epochs and establish
+H1/H5/H10 before advanced work. Maturity jumps use signed-offline scripted time,
+not elapsed live maturity or live CometBFT. A1–A5 retain their exact original
+contexts and limitations. Full execution chronology below preserves failures
+and superseded intermediate statuses; this table records the current result.
 
 ## Current contract and simplification
 
@@ -98,11 +98,11 @@ budget remains 32; incompatible nonzero carry groups can consume it. No stranded
 accepted Request has been demonstrated, and no unlimited dormant-right progress
 is claimed.
 
-Joined builds through 18 compile all eight affected library test targets. The
-normal node/wallet consumer build also passes without fault-test features. V2
-native Target/wide/enrollment integrations, separate process recovery and physical
-interval measurement remain pending. In-process
-handle reopens are not cold-process or cold-storage evidence. Component results
+Joined builds through18 compile all eight affected library test targets. Normal
+node/wallet consumer builds pass without fault-test features. Native Target and
+Wide, the separate-process Target recovery and measured provisioning intervals
+now pass; Enrollment remains in progress. In-process handle reopens alone are
+not cold-process or cold-storage evidence. Component results
 were executed from development builds; later immutable native roles are recorded
 separately before signing.
 
@@ -117,6 +117,11 @@ The final result, actual executing source/role hashes, failures, resource
 observations and separate topic publication will be recorded in the support
 `reports/CEC-DPoS/B10/P7/A6-SUMMARY.md`. Private roots, originals and failed
 receipts remain retained; they are not inputs from A1–A5.
+
+## Retained execution chronology
+
+Intermediate statuses below are preserved as recorded. Current results are in
+the table above.
 
 The clean implementation checkpoint `2ddc23330cf9085d27d878b05a9485ba6b94f33d`
 was frozen as managed artifact build
@@ -409,3 +414,36 @@ keys, sends a no-sign control outside ordinal history, and permits only the
 exact pending21 first response. A durable pre-sign attempt marker prevents an
 unresolved retry from being mistaken for another unsigned request. Its actor
 verification is pending; Register/Enroll/Deposit are never repeated.
+
+The H20 audit passed in40.77seconds. Its actual continuation reconciled the
+exact pending21 and committed F21 to all four original Guards. The native22
+successor was signed and cached before current trust renewal rejected E22.
+The three monetary originals and all46 private decision files0–22 remain
+retained; no23 signature exists. A public-only diagnostic established that the
+native5 signature stream verifies, bootstrap21 passes, and both actual
+ClientTrust renewal22 and full replay21/follow-on22 reject the same ledger
+`validate.operator_entry_exit_units` invariant. At entry activation, completed
+deposit rows move into the archive but the effective-entry accounting fold
+omits that archive. The failure and both diagnostic records are retained.
+Closed F21/signed22 recovery authenticates the completed pending21 response,
+the original pre-sign marker and cached22, and refuses every new native
+signature. Independent review caught and corrected an absence check that had
+mistaken the private reader's masked ENOENT for a true missing next intent.
+The owning accounting correction and genuine post-fix replay precede recovery;
+no trust rebootstrap, key reset, repeated deposit or changed signed body is used.
+
+The owning correction includes exact archived entry issuance in the operator
+equation. A bounded pool/role aggregate is derived from the exact immutable
+operation root, deep-copied for forks, invalidated on fresh selection and
+incremented only after successful first publication. It changes no canonical
+encoding and does not replace the complete durable audit. Independent sensitive
+source review is clean. Exact-root/fork/reopen/critical-section/missing-row and
+failed-update checks pass; the owning activated-entry/accounting/reopen and
+altered-operator refusal case passes in18.14seconds. Its initial missing owner
+association and lawfully refused tiny-principal fixture failures remain retained;
+no production admission rule was relaxed. The original public F21/signed22
+diagnostic now passes in37.36seconds through both actual ClientTrust renewal and
+full replay/follow-on, with original signed-file metadata unchanged and zero
+private Guard/key/signature/proof effects. All focused H21 native recovery
+binding/private-prefix/no-new-signature checks pass. The same-original private
+continuation receives its own clean frozen execution identity next.

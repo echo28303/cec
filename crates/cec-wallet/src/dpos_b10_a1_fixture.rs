@@ -1,6 +1,8 @@
 //! One fresh A1 financial primary. Ignored unless explicitly selected by the owning controller.
 use super::*;
 use cec_core::pndr_dpos_b10_a1_binding as a1;
+#[path="dpos_b10_a6_enrollment_public_audit.rs"]
+mod enrollment_public_audit;
 #[path = "dpos_b10_a6_enrollment_resume.rs"]
 mod enrollment_resume;
 #[path = "dpos_b10_a6_wide_resume.rs"]
@@ -2356,3 +2358,12 @@ pub(super) async fn continue_wide_h72() {
 
 pub(super) async fn audit_enrollment_h20_pending21_no_signing_recovery() {enrollment_resume::run(true).await;}
 pub(super) async fn continue_enrollment_h20_pending21() {enrollment_resume::run(false).await;}
+
+pub(super) fn audit_enrollment_public_current() {enrollment_public_audit::run();}
+
+pub(super) async fn audit_enrollment_h21_signed22_no_signing_recovery() {
+    enrollment_resume::run_h21(true).await;
+}
+pub(super) async fn continue_enrollment_h21_signed22() {
+    enrollment_resume::run_h21(false).await;
+}

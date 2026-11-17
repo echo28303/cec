@@ -195,6 +195,49 @@ pub(super) fn restore_wide_signed66(h: &mut A1History, saved: Value, response: V
 pub(super) fn restore_wide_signed73(h: &mut A1History, saved: Value, response: Value) {
     restore_wide_empty_successor(h, saved, response, 73);
 }
+pub(super) fn restore_enrollment_signed22(h: &mut A1History, saved: Value, response: Value) {
+    assert_eq!(h.inner.root, Path::new(a6::ENROLLMENT_RUN_ROOT));
+    assert_eq!(h.height(), 21);
+    assert!(h.current.pending.is_none() && h.current.bindings.is_empty());
+    let mut offered = Vec::new();
+    h.normalize_offered(22, &mut offered);
+    assert!(offered.is_empty());
+    let seconds = 100 + 12 * 21;
+    assert_eq!(saved, request(h, &offered, seconds));
+    assert_eq!(response["op"], "block");
+    assert_eq!(response["height"], 22);
+    assert_eq!(response["time_seconds"], seconds);
+    assert_eq!(response["time_nanos"], 123);
+    h.current.pending = Some(SignedNext {
+        canonical: serde_json::to_vec(&saved).unwrap(),
+        response,
+        height: 22,
+        seconds,
+    });
+    let before = h
+        .inner
+        .writers
+        .iter()
+        .map(|w| {
+            (
+                w.status().unwrap(),
+                w.financial_handover_status().unwrap(),
+                w.snapshot().unwrap().state_hash(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let state = &mut h.current;
+    authorize(
+        &h.inner,
+        &mut state.bindings,
+        state.pending.as_ref().unwrap(),
+    );
+    for (writer, (status, financial, state)) in h.inner.writers.iter().zip(before) {
+        assert_eq!(writer.status().unwrap(), status);
+        assert_eq!(writer.financial_handover_status().unwrap(), financial);
+        assert_eq!(writer.snapshot().unwrap().state_hash(), state);
+    }
+}
 fn restore_wide_empty_successor(h: &mut A1History, saved: Value, response: Value, height: u64) {
     assert_eq!(h.inner.root, Path::new(a6::WIDE_RUN_ROOT));
     assert!(matches!((h.height(), height), (65, 66) | (72, 73)));

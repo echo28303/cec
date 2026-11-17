@@ -85,6 +85,7 @@ type s03Fixture struct {
 	a6WidePublishedH65Checked *b10A6WidePublishedH65Checked
 	a6WideH72Checked          *b10A6WideH72Checked
 	a6EnrollmentH20Checked    *b10A6EnrollmentH20Checked
+	a6EnrollmentH21Checked    *b10A6EnrollmentH21Checked
 }
 
 func (f *s03Fixture) clearKeys() {
