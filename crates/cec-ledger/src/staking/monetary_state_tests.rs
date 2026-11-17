@@ -1062,6 +1062,7 @@ fn s07_state_zero_no_move_then_later_exit_has_terminal_completion() {
     state
         .update_economic(|_, book| {
             book.assess_batch(vec![monetary::AssessmentInput {
+                paged: None,
                 order: monetary::EventOrder {
                     finalized_height: 1,
                     identity: [81; 32],
@@ -1349,6 +1350,7 @@ fn pr01_h_multiple_incoming_bridge_and_two_first_events_data() {
     ]
     .into_iter()
     .map(|(pool, cut, tag)| monetary::AssessmentInput {
+        paged: None,
         order: monetary::EventOrder {
             finalized_height: 9,
             identity: [tag; 32],

@@ -182,11 +182,12 @@ impl State {
             Class::BondedReserve => {
                 // Existing direct legacy credits remain outside the captured
                 // withdrawal lane. Public class labels cannot create its debt.
-                let captured = metadata
-                    .exposures
-                    .first()
-                    .and_then(|e| self.reserve_result_by_identity(e.history).ok())
-                    .is_some_and(|r| r.metadata().is_ok_and(|m| m == *metadata));
+                let captured = match metadata.exposures.first() {
+                    Some(e) => self
+                        .find_reserve_result(e.history)?
+                        .is_some_and(|r| r.metadata().is_ok_and(|m| m == *metadata)),
+                    None => false,
+                };
                 if captured { (4, 0, 1) } else { (0, 0, 0) }
             }
             Class::Reserved | Class::ReserveReserved => (3, 0, 1),

@@ -581,6 +581,153 @@ pub struct PagedLedger {
     publication_budget: Option<page_store::PublicationBudget>,
 }
 impl PagedLedger {
+    /// Fork an already-owning checked process-local selection. No descriptor is
+    /// decoded from a caller and no persisted checkpoint supplies authority.
+    pub(crate) fn fork_native(&self) -> Result<Self> {
+        let mut fork = Self {
+            b08_snapshot_format: self.b08_snapshot_format,
+            directory: self.directory.clone(),
+            descriptor: self.descriptor.clone(),
+            head: self.head.clone(),
+            staking: self.staking.clone(),
+            evidence_verifier: self.evidence_verifier.clone(),
+            stores: Self::stores(
+                &self.directory,
+                self.context(),
+                self.head.genesis,
+                self.read_access,
+            )?,
+            work: PagedLedgerWork::default(),
+            tree: PagedCommitmentTree::open_observed_with_access(
+                &self.directory.join("orchard"),
+                &self.head.tree,
+                8,
+                MAX_PAGED_APPEND,
+                false,
+                self.read_access,
+            )
+            .map_err(tree_error)?,
+            read_access: self.read_access,
+            previous_selected_tree_work: TreePageWork::default(),
+            selected_tree_work_unknown_attempts: 0,
+            last_candidate_tree_work: None,
+            publication_budget: self.publication_budget.clone(),
+        };
+        fork.set_publication_budget(self.publication_budget.clone());
+        Ok(fork)
+    }
+    pub(crate) fn materialize_native(
+        &self,
+        ledger: &Ledger,
+        entries: Vec<Vec<u8>>,
+        evaluation: Evaluation,
+    ) -> Result<crate::PreparedCheckpoint> {
+        let delta = crate::CheckpointDelta {
+            first_commitment_position: ledger.tree_size(),
+            commitments: evaluation.effects.commitments.clone(),
+            spends: evaluation
+                .effects
+                .spends
+                .iter()
+                .map(|(k, v)| (*k, *v))
+                .collect(),
+            applied: evaluation
+                .effects
+                .applied
+                .iter()
+                .map(|(k, v)| (*k, *v))
+                .collect(),
+            root_history_index: usize::try_from(self.head.summary.root_count)
+                .map_err(|_| LedgerError::Arithmetic)?,
+            root: [0; 32],
+        };
+        let mut index = ledger
+            .state
+            .native_index
+            .clone()
+            .ok_or(LedgerError::PublicStateCorrupt)?;
+        index.check_head(ledger.height(), ledger.state_hash())?;
+        index.apply(&evaluation.effects.payments, &evaluation.effects.spends)?;
+        let mut fork = self.fork_native()?;
+        let prepared = fork.materialize(evaluation, &entries)?;
+        if prepared.native_authenticated || fork.staking.is_none() {
+            fork.activate(&prepared)?;
+        } else {
+            // Proposal previews retain their unselected data but grant no
+            // activation. Ledger::activate still requires genuine finality.
+            let mut tree = PagedCommitmentTree::open_observed_with_access(
+                &fork.directory.join("orchard"),
+                &prepared.next.tree,
+                8,
+                MAX_PAGED_APPEND,
+                false,
+                fork.read_access,
+            )
+            .map_err(tree_error)?;
+            tree.set_publication_budget(fork.publication_budget.clone());
+            fork.tree = tree;
+            fork.head = prepared.next.clone();
+            fork.staking = prepared.staking.clone();
+        }
+        let mut next = ledger.state.clone();
+        next.height = fork.height();
+        next.staking = fork.staking.clone();
+        next.registry = fork.registry()?;
+        next.native_context = fork.head.native_context;
+        next.history = fork.head.summary.history;
+        next.hash = fork.state_hash();
+        next.issued = fork.head.summary.issued;
+        next.fees = fork.head.summary.fees;
+        next.fee_digest = fork.head.summary.fee_digest;
+        next.block_context = fork.block_context();
+        next.native_summary = Some(fork.head.summary);
+        index.select_next(fork.height(), fork.state_hash(), fork.block_context())?;
+        next.native_index = Some(index);
+        next.native_history = Some(Arc::new(std::sync::Mutex::new(fork)));
+        let mut delta = delta;
+        delta.root = prepared.root();
+        Ok(crate::PreparedCheckpoint {
+            resource_usage: prepared.resource_usage,
+            fee_rates: prepared.fee_rates,
+            context: prepared.context,
+            previous_hash: prepared.previous_hash,
+            input_hash: prepared.input_hash,
+            entries: Arc::new(entries),
+            payments: prepared.payments,
+            delta: Arc::new(delta),
+            next,
+            staking_bytes: prepared.next.staking.map(Arc::new),
+            native_authenticated: prepared.native_authenticated,
+            validator_update: prepared.validator_update,
+        })
+    }
+    pub(crate) fn visit_native_records(
+        &mut self,
+        visitor: &mut dyn FnMut(crate::PublicHistoryRecord) -> Result<()>,
+    ) -> Result<()> {
+        use crate::PublicHistoryRecord as R;
+        self.visit(FEES, &mut |_, v| visitor(R::Fee(fee_decode(v)?)))?;
+        self.visit(COMMITMENTS, &mut |k, v| {
+            visitor(R::Commitment(
+                u64::from_be_bytes(k.try_into().map_err(|_| LedgerError::PublicStateCorrupt)?),
+                decode_id(v)?,
+            ))
+        })?;
+        self.visit(SPENDS, &mut |k, v| {
+            visitor(R::Spend(decode_id(k)?, decode_id(v)?))
+        })?;
+        self.visit(APPLIED, &mut |k, v| {
+            let (h, i) = decode_position(v)?;
+            visitor(R::Applied(decode_id(k)?, h, i))
+        })?;
+        self.visit(ROOTS, &mut |k, v| {
+            visitor(R::Root(
+                u64::from_be_bytes(k.try_into().map_err(|_| LedgerError::PublicStateCorrupt)?),
+                decode_id(v)?,
+            ))
+        })?;
+        Ok(())
+    }
     /// Process-local verifier binding; persisted records carry no trust token.
     pub fn bind_evidence_verifier(
         &mut self,

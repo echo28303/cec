@@ -20,12 +20,13 @@ pub use storage_metrics::{
 pub use writer::{
     ArtifactKind, B06FinancialAuthority, B08WriterContinuity, CheckpointRecord, CommittedHead,
     DurableWriter, EnrolledWriterAdmission, FinancialCandidateStatus, FinancialHandoverStatus,
-    HistoricalPaymentDuties, NativeAuthorityMember, NativeAuthorityProjection,
-    PAYMENT_BACKLOG_LIMIT, PAYMENT_BACKLOG_SCHEMA, PAYMENT_BACKLOG_SCOPE, PaymentBacklogSnapshot,
-    PaymentBacklogState, PaymentBacklogUnavailable, PendingCheckpointPage, PendingPublicationPage,
-    PendingVote, PublicationArtifact, VoteOutcome, WRITER_ADMISSION_LIMIT,
-    WriterAdmissionCandidate, WriterAdmissionClass, WriterAdmissionEntry, WriterAdmissionView,
-    WriterConfig, WriterHealthSnapshot, WriterResourceLimits, WriterStatus,
+    HistoricalPaymentDuties, NATIVE_ADMISSION_STREAM_HEADER, NativeAuthorityMember,
+    NativeAuthorityProjection, PAYMENT_BACKLOG_LIMIT, PAYMENT_BACKLOG_SCHEMA,
+    PAYMENT_BACKLOG_SCOPE, PaymentBacklogSnapshot, PaymentBacklogState, PaymentBacklogUnavailable,
+    PendingCheckpointPage, PendingPublicationPage, PendingVote, PublicationArtifact, VoteOutcome,
+    WRITER_ADMISSION_LIMIT, WriterAdmissionCandidate, WriterAdmissionClass, WriterAdmissionEntry,
+    WriterAdmissionView, WriterConfig, WriterHealthSnapshot, WriterResourceLimits, WriterStatus,
+    native_history_reconstruction_budget,
 };
 
 type DatabaseImage = std::collections::BTreeMap<(u8, Vec<u8>), Vec<u8>>;

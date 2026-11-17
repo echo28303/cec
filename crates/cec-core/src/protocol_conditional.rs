@@ -111,6 +111,24 @@ impl LocalState {
         reserve: &VerifiedCertificate,
         conditional: &VerifiedCertificate,
     ) -> Result<Outcome> {
+        self.learn_conditional_with_retained_history(
+            target,
+            contribution,
+            binding,
+            reserve,
+            conditional,
+            None,
+        )
+    }
+    pub fn learn_conditional_with_retained_history(
+        &mut self,
+        target: &PaymentFacts,
+        contribution: &PaymentFacts,
+        binding: ConditionalBinding,
+        reserve: &VerifiedCertificate,
+        conditional: &VerifiedCertificate,
+        checked: Option<&OwnerAssertedIntentMembership>,
+    ) -> Result<Outcome> {
         if !binding.matches(conditional)
             || conditional.context() != self.context
             || conditional.roster_keys() != self.roster_keys
@@ -125,11 +143,7 @@ impl LocalState {
         if self.handover_capacity.is_some() && conditional.authority_tag() != self.authority {
             let tag = conditional.authority_tag().ok_or(Error::InvalidRoster)?;
             if !self.learned.conditional.contains(&binding)
-                || !self.learned.intents.iter().any(|intent| {
-                    intent.tx == statement
-                        && intent.phase == Phase::ConditionalPublish
-                        && intent.authority == tag
-                })
+                || !self.imported_intent(Phase::ConditionalPublish, statement, tag, checked)
             {
                 return Err(Error::RecoveryGuarded);
             }
@@ -138,7 +152,13 @@ impl LocalState {
             .signing_authorities
             .contains_key(&(Phase::ConditionalPublish, statement));
         let mut planned = self.clone();
-        let result = planned.conditional_publish(target, contribution, binding, reserve)?;
+        let result = planned.conditional_publish_with_retained_history(
+            target,
+            contribution,
+            binding,
+            reserve,
+            checked,
+        )?;
         if !already {
             planned
                 .signing_authorities
@@ -158,8 +178,19 @@ impl LocalState {
         binding: ConditionalBinding,
         reserve: &VerifiedCertificate,
     ) -> Result<Outcome> {
+        self.conditional_publish_with_retained_history(target, contribution, binding, reserve, None)
+    }
+    pub fn conditional_publish_with_retained_history(
+        &mut self,
+        target: &PaymentFacts,
+        contribution: &PaymentFacts,
+        binding: ConditionalBinding,
+        reserve: &VerifiedCertificate,
+        checked: Option<&OwnerAssertedIntentMembership>,
+    ) -> Result<Outcome> {
         let mut planned = self.clone();
-        let result = planned.conditional_publish_inner(target, contribution, binding, reserve)?;
+        let result =
+            planned.conditional_publish_inner(target, contribution, binding, reserve, checked)?;
         if planned.handover_capacity.is_some() {
             if planned.handover_originated.len() > crate::handover::MAX_LOCAL_PAYMENTS {
                 return Err(Error::CapacityExhausted);
@@ -177,6 +208,7 @@ impl LocalState {
         contribution: &PaymentFacts,
         binding: ConditionalBinding,
         reserve: &VerifiedCertificate,
+        checked: Option<&OwnerAssertedIntentMembership>,
     ) -> Result<Outcome> {
         self.financial_request(contribution, false)?;
         self.common(target)?;
@@ -198,11 +230,7 @@ impl LocalState {
         if self.handover_capacity.is_some() && reserve.authority_tag() != self.authority {
             let tag = reserve.authority_tag().ok_or(Error::InvalidRoster)?;
             if !self.learned.facts.iter().any(|old| old == target)
-                || !self.learned.intents.iter().any(|intent| {
-                    intent.tx == target.tx
-                        && intent.phase == Phase::Reserve
-                        && intent.authority == tag
-                })
+                || !self.imported_intent(Phase::Reserve, target.tx, tag, checked)
             {
                 return Err(Error::RecoveryGuarded);
             }

@@ -4,11 +4,13 @@
 use crate::{Ledger, LedgerError, Result, descriptor};
 use cec_core::{Id, cj};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, net::SocketAddr, path::Path, sync::Arc};
 
 #[derive(Clone, Debug)]
 pub struct LocalPndrAuthorization {
     manifest: Value,
+    owner_frontier_authorization: Option<Id>,
 }
 impl LocalPndrAuthorization {
     /// Immutable, public configuration pins. Contains no signing material.
@@ -21,13 +23,36 @@ impl LocalPndrAuthorization {
         (self.manifest["schema_version"]
             == cec_core::pndr_dpos_b10_a1_binding::AUTHORIZATION_SCHEMA
             || self.manifest["schema_version"]
-                == cec_core::pndr_dpos_b10_a6_binding::AUTHORIZATION_SCHEMA)
+                == cec_core::pndr_dpos_b10_a6_binding::AUTHORIZATION_SCHEMA
+            || self.manifest["schema_version"]
+                == cec_core::pndr_dpos_b10_a6_binding::OWNER_FRONTIER_AUTHORIZATION_SCHEMA)
             .then(|| self.manifest["execution"]["max_native_height"].as_u64())
             .flatten()
     }
     pub fn retained_fresh_work_limit(&self) -> Option<usize> {
         self.retained_execution_limit()?;
         usize::try_from(self.manifest["execution"]["max_fresh_work"].as_u64()?).ok()
+    }
+    /// Enrollment pin for the fresh owner-frontier format, available only from
+    /// the immutable fully checked retained v2 capability. Raw schema parsing
+    /// cannot construct this type or turn a v1 owner into a v2 owner.
+    pub fn retained_owner_frontier_authorization(&self) -> Option<Id> {
+        self.owner_frontier_authorization
+    }
+    /// Called only after the full owning verifier. Canonical immutable bytes
+    /// are hashed once here and the pin is reused by subsequent wallet gates.
+    fn checked(manifest: Value) -> Result<Self> {
+        let owner_frontier_authorization = if manifest["schema_version"]
+            == cec_core::pndr_dpos_b10_a6_binding::OWNER_FRONTIER_AUTHORIZATION_SCHEMA
+        {
+            Some(Sha256::digest(cj::encode(&manifest)?).into())
+        } else {
+            None
+        };
+        Ok(Self {
+            manifest,
+            owner_frontier_authorization,
+        })
     }
     /// Exact selected encrypted owner namespace; present only on a checked P2,
     /// P3, P4 or P5 permit. Consumers still authenticate the current writable
@@ -51,6 +76,8 @@ impl LocalPndrAuthorization {
                 != cec_core::pndr_dpos_b10_a1_binding::AUTHORIZATION_SCHEMA
             && self.manifest["schema_version"]
                 != cec_core::pndr_dpos_b10_a6_binding::AUTHORIZATION_SCHEMA
+            && self.manifest["schema_version"]
+                != cec_core::pndr_dpos_b10_a6_binding::OWNER_FRONTIER_AUTHORIZATION_SCHEMA
         {
             return None;
         }
@@ -73,6 +100,8 @@ impl LocalPndrAuthorization {
                 != cec_core::pndr_dpos_b10_a1_binding::AUTHORIZATION_SCHEMA
             && self.manifest["schema_version"]
                 != cec_core::pndr_dpos_b10_a6_binding::AUTHORIZATION_SCHEMA
+            && self.manifest["schema_version"]
+                != cec_core::pndr_dpos_b10_a6_binding::OWNER_FRONTIER_AUTHORIZATION_SCHEMA
         {
             return None;
         }
@@ -88,11 +117,27 @@ impl LocalPndrAuthorization {
     }
 }
 
+/// The used v1 primary cannot be enrolled in place. The separately selected
+/// fresh v2 fixture cannot be opened through the v1 owner-format route either.
+fn retained_root_matches_owner_format(root: &str, owner_frontier: bool) -> bool {
+    if owner_frontier {
+        root != cec_core::pndr_dpos_b10_a6_binding::FIRST_RUN_ROOT
+    } else {
+        root != cec_core::pndr_dpos_b10_a6_binding::OWNER_FRONTIER_RUN_ROOT
+            && root != cec_core::pndr_dpos_b10_a6_binding::WIDE_RUN_ROOT
+            && root != cec_core::pndr_dpos_b10_a6_binding::ENROLLMENT_RUN_ROOT
+    }
+}
+
 /// Only height and fresh-work have consumers for narrower admission limits.
 /// The other fields must match the selected trace/launcher shape: they do not
 /// install lower original/marker quotas or independently shorten actor clocks.
 /// The locked writer still prices actual completion debt and journal headroom.
-fn validate_synthetic_execution(value: &Value) -> Result<()> {
+fn validate_synthetic_execution(
+    value: &Value,
+    expected_root: &Path,
+    owner_frontier: bool,
+) -> Result<()> {
     use cec_core::pndr_dpos_b10_a1_binding as ceiling;
     let fields = cj::exact_fields(
         value,
@@ -111,9 +156,23 @@ fn validate_synthetic_execution(value: &Value) -> Result<()> {
             .filter(|v| *v > 0 && *v <= maximum)
             .ok_or(LedgerError::Descriptor)
     };
-    let height = bounded("max_native_height", ceiling::PRIMARY_MAX_HEIGHT)?;
+    let height_limit = if owner_frontier
+        && expected_root == Path::new(cec_core::pndr_dpos_b10_a6_binding::WIDE_RUN_ROOT)
+    {
+        cec_core::pndr_dpos_b10_a6_binding::WIDE_MAX_HEIGHT
+    } else {
+        ceiling::PRIMARY_MAX_HEIGHT
+    };
+    let height = bounded("max_native_height", height_limit)?;
     let originals = bounded("max_originals", ceiling::PRIMARY_MAX_ORIGINALS as u64)?;
-    let fresh = bounded("max_fresh_work", ceiling::PRIMARY_MAX_FRESH_WORK as u64)?;
+    let fresh_limit = if owner_frontier
+        && expected_root == Path::new(cec_core::pndr_dpos_b10_a6_binding::ENROLLMENT_RUN_ROOT)
+    {
+        cec_core::pndr_dpos_b10_a6_binding::ENROLLMENT_MAX_FRESH_WORK
+    } else {
+        ceiling::PRIMARY_MAX_FRESH_WORK
+    };
+    let fresh = bounded("max_fresh_work", fresh_limit as u64)?;
     let markers = bounded(
         "max_admission_markers",
         ceiling::PRIMARY_MAX_ADMISSION_MARKERS as u64,
@@ -706,17 +765,33 @@ impl LocalPndrAuthorization {
     ) -> Result<Self> {
         use cec_core::pndr_dpos_b10_p6_binding as selected;
         let manifest = cj::parse(raw, descriptor::MAX_DESCRIPTOR_BYTES)?;
+        let owner_frontier = manifest["schema_version"]
+            == cec_core::pndr_dpos_b10_a6_binding::OWNER_FRONTIER_AUTHORIZATION_SCHEMA;
+        // Private owner-format selection and authenticated ledger codecs must
+        // agree. A schema-only permit cannot reinterpret an A1/V1 context.
+        if descriptor.dpos_b10_retained_local()
+            && descriptor.dpos_b10_retained_frontier_local() != owner_frontier
+        {
+            return Err(LedgerError::Descriptor);
+        }
         let current_synthetic = descriptor.dpos_b10_retained_local()
-            && manifest["schema_version"]
-                == cec_core::pndr_dpos_b10_a6_binding::AUTHORIZATION_SCHEMA;
+            && (manifest["schema_version"]
+                == cec_core::pndr_dpos_b10_a6_binding::AUTHORIZATION_SCHEMA
+                || owner_frontier);
         let (schema, profile) = if descriptor.dpos_b10_retained_local() {
             (
-                if current_synthetic {
+                if owner_frontier {
+                    cec_core::pndr_dpos_b10_a6_binding::OWNER_FRONTIER_AUTHORIZATION_SCHEMA
+                } else if current_synthetic {
                     cec_core::pndr_dpos_b10_a6_binding::AUTHORIZATION_SCHEMA
                 } else {
                     cec_core::pndr_dpos_b10_a1_binding::AUTHORIZATION_SCHEMA
                 },
-                cec_core::pndr_dpos_b10_a1_binding::profile(),
+                if owner_frontier {
+                    cec_core::pndr_dpos_b10_a6_binding::owner_frontier_profile()
+                } else {
+                    cec_core::pndr_dpos_b10_a1_binding::profile()
+                },
             )
         } else if descriptor.dpos_b10_lifetime_local() {
             (
@@ -747,7 +822,9 @@ impl LocalPndrAuthorization {
             .contains(&root);
             // A current capability cannot relabel historical custody in place;
             // the old schema cannot acquire a fresh independently selected root.
-            if current_synthetic == historical_root {
+            if current_synthetic == historical_root
+                || (current_synthetic && !retained_root_matches_owner_format(root, owner_frontier))
+            {
                 return Err(LedgerError::Descriptor);
             }
         }
@@ -789,7 +866,7 @@ impl LocalPndrAuthorization {
                 if m["capability"] != "inactive-synthetic-local-only" {
                     return Err(LedgerError::Descriptor);
                 }
-                validate_synthetic_execution(&m["execution"])?;
+                validate_synthetic_execution(&m["execution"], expected_root, owner_frontier)?;
             } else if m["execution"] != expected {
                 return Err(LedgerError::Descriptor);
             }
@@ -844,7 +921,7 @@ impl LocalPndrAuthorization {
                 return Err(LedgerError::Descriptor);
             }
         }
-        Ok(Self { manifest })
+        Self::checked(manifest)
     }
 
     fn verify_b10(
@@ -949,7 +1026,7 @@ impl LocalPndrAuthorization {
                 }
             }
         }
-        Ok(Self { manifest })
+        Self::checked(manifest)
     }
 
     fn verify(
@@ -1393,7 +1470,7 @@ impl LocalPndrAuthorization {
                 return Err(LedgerError::Descriptor);
             }
         }
-        Ok(Self { manifest })
+        Self::checked(manifest)
     }
 }
 
@@ -1403,7 +1480,12 @@ mod tests {
     fn inactive_synthetic_execution_narrows_live_limits_and_keeps_count_shape_exact() {
         let valid = serde_json::json!({"max_native_height":48,"max_fresh_work":2,
             "max_originals":12,"max_admission_markers":8,"work_seconds":1500,"cleanup_seconds":300});
-        super::validate_synthetic_execution(&valid).unwrap();
+        super::validate_synthetic_execution(
+            &valid,
+            Path::new(cec_core::pndr_dpos_b10_a6_binding::OWNER_FRONTIER_RUN_ROOT),
+            true,
+        )
+        .unwrap();
         for field in [
             "max_native_height",
             "max_fresh_work",
@@ -1422,7 +1504,12 @@ mod tests {
                 let mut wrong = valid.clone();
                 wrong[field] = value;
                 assert!(
-                    super::validate_synthetic_execution(&wrong).is_err(),
+                    super::validate_synthetic_execution(
+                        &wrong,
+                        Path::new(cec_core::pndr_dpos_b10_a6_binding::OWNER_FRONTIER_RUN_ROOT),
+                        true
+                    )
+                    .is_err(),
                     "{field}"
                 );
             }
@@ -1430,7 +1517,12 @@ mod tests {
         let mut narrowed = valid.clone();
         narrowed["max_native_height"] = serde_json::json!(20);
         narrowed["max_fresh_work"] = serde_json::json!(1);
-        super::validate_synthetic_execution(&narrowed).unwrap();
+        super::validate_synthetic_execution(
+            &narrowed,
+            Path::new(cec_core::pndr_dpos_b10_a6_binding::OWNER_FRONTIER_RUN_ROOT),
+            true,
+        )
+        .unwrap();
         for field in [
             "max_originals",
             "max_admission_markers",
@@ -1440,13 +1532,168 @@ mod tests {
             let mut lower_shape = valid.clone();
             lower_shape[field] = serde_json::json!(valid[field].as_u64().unwrap() - 1);
             assert!(
-                super::validate_synthetic_execution(&lower_shape).is_err(),
+                super::validate_synthetic_execution(
+                    &lower_shape,
+                    Path::new(cec_core::pndr_dpos_b10_a6_binding::OWNER_FRONTIER_RUN_ROOT),
+                    true
+                )
+                .is_err(),
                 "{field} is a fixed shape assertion, not a lower runtime limit"
             );
         }
         let mut extra = valid;
         extra["public_activation"] = serde_json::json!(true);
-        assert!(super::validate_synthetic_execution(&extra).is_err());
+        assert!(
+            super::validate_synthetic_execution(
+                &extra,
+                Path::new(cec_core::pndr_dpos_b10_a6_binding::OWNER_FRONTIER_RUN_ROOT),
+                true
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn wide_execution_height_is_exact_root_and_v2_specific() {
+        use cec_core::pndr_dpos_b10_a6_binding as selected;
+        let mut value = serde_json::json!({"max_native_height":96,"max_fresh_work":2,
+            "max_originals":12,"max_admission_markers":8,"work_seconds":1500,"cleanup_seconds":300});
+        assert!(
+            super::validate_synthetic_execution(
+                &value,
+                Path::new(selected::OWNER_FRONTIER_RUN_ROOT),
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            super::validate_synthetic_execution(&value, Path::new(selected::RUN_ROOT), false)
+                .is_err()
+        );
+        assert!(
+            super::validate_synthetic_execution(&value, Path::new(selected::WIDE_RUN_ROOT), false)
+                .is_err()
+        );
+        super::validate_synthetic_execution(&value, Path::new(selected::WIDE_RUN_ROOT), true)
+            .unwrap();
+        value["max_native_height"] = serde_json::json!(97);
+        assert!(
+            super::validate_synthetic_execution(&value, Path::new(selected::WIDE_RUN_ROOT), true)
+                .is_err()
+        );
+        assert!(!super::retained_root_matches_owner_format(
+            selected::WIDE_RUN_ROOT,
+            false
+        ));
+    }
+
+    #[test]
+    fn enrollment_third_fresh_original_is_exact_root_and_v2_specific() {
+        use cec_core::pndr_dpos_b10_a6_binding as selected;
+        let mut value = serde_json::json!({"max_native_height":64,"max_fresh_work":3,
+            "max_originals":12,"max_admission_markers":8,"work_seconds":1500,"cleanup_seconds":300});
+        super::validate_synthetic_execution(&value, Path::new(selected::ENROLLMENT_RUN_ROOT), true)
+            .unwrap();
+        for root in [
+            selected::OWNER_FRONTIER_RUN_ROOT,
+            selected::WIDE_RUN_ROOT,
+            "/tmp/other-fresh-v2-root",
+        ] {
+            assert!(super::validate_synthetic_execution(&value, Path::new(root), true).is_err());
+        }
+        assert!(
+            super::validate_synthetic_execution(
+                &value,
+                Path::new(selected::ENROLLMENT_RUN_ROOT),
+                false
+            )
+            .is_err()
+        );
+        assert!(!super::retained_root_matches_owner_format(
+            selected::ENROLLMENT_RUN_ROOT,
+            false
+        ));
+        value["max_fresh_work"] = serde_json::json!(4);
+        assert!(
+            super::validate_synthetic_execution(
+                &value,
+                Path::new(selected::ENROLLMENT_RUN_ROOT),
+                true
+            )
+            .is_err()
+        );
+        value["max_fresh_work"] = serde_json::json!(3);
+        value["max_native_height"] = serde_json::json!(65);
+        assert!(
+            super::validate_synthetic_execution(
+                &value,
+                Path::new(selected::ENROLLMENT_RUN_ROOT),
+                true
+            )
+            .is_err()
+        );
+    }
+    #[test]
+    fn owner_frontier_cannot_relabel_used_v1_or_fall_back_at_fresh_v2_root() {
+        use cec_core::pndr_dpos_b10_a6_binding as selected;
+        assert!(!super::retained_root_matches_owner_format(
+            selected::FIRST_RUN_ROOT,
+            true
+        ));
+        assert!(super::retained_root_matches_owner_format(
+            selected::RUN_ROOT,
+            false
+        ));
+        assert!(super::retained_root_matches_owner_format(
+            selected::OWNER_FRONTIER_RUN_ROOT,
+            true
+        ));
+        assert!(!super::retained_root_matches_owner_format(
+            selected::OWNER_FRONTIER_RUN_ROOT,
+            false
+        ));
+        assert!(super::retained_root_matches_owner_format(
+            "/tmp/fresh-explicit-v2-data-root",
+            true
+        ));
+    }
+
+    #[test]
+    fn owner_frontier_pin_is_v2_only_and_binds_the_complete_canonical_manifest() {
+        // DATA check of the accessor; executable full permit validation remains
+        // the sole constructor outside this private unit-test module.
+        let mut manifest = serde_json::json!({
+            "schema_version":cec_core::pndr_dpos_b10_a6_binding::OWNER_FRONTIER_AUTHORIZATION_SCHEMA,
+            "execution":{"max_native_height":64}, "owner_key_hex":"owner",
+            "network_id_hex":"network", "config_hash_hex":"config", "genesis_hash_hex":"genesis",
+            "local_profile_hex":"profile", "nodes":[{"api_address":"127.0.0.1:1"}]
+        });
+        let pin = |manifest: &serde_json::Value| {
+            super::LocalPndrAuthorization::checked(manifest.clone())
+                .unwrap()
+                .retained_owner_frontier_authorization()
+        };
+        let expected: cec_core::Id =
+            sha2::Sha256::digest(cec_core::cj::encode(&manifest).unwrap()).into();
+        assert_eq!(pin(&manifest), Some(expected));
+        for field in [
+            "owner_key_hex",
+            "network_id_hex",
+            "config_hash_hex",
+            "genesis_hash_hex",
+            "local_profile_hex",
+            "nodes",
+        ] {
+            let mut changed = manifest.clone();
+            changed[field] = serde_json::json!("changed");
+            assert_ne!(pin(&changed), Some(expected), "{field}");
+        }
+        manifest["schema_version"] =
+            serde_json::json!(cec_core::pndr_dpos_b10_a6_binding::AUTHORIZATION_SCHEMA);
+        assert_eq!(pin(&manifest), None);
+        manifest["schema_version"] =
+            serde_json::json!(cec_core::pndr_dpos_b10_a1_binding::AUTHORIZATION_SCHEMA);
+        assert_eq!(pin(&manifest), None);
     }
 
     use super::*;

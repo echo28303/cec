@@ -1084,7 +1084,7 @@ fn audit_joint_nam_notes(
 }
 
 #[cfg(feature = "pndr-note-import-candidate")]
-fn validate_nam_note_inclusion(
+pub(crate) fn validate_nam_note_inclusion(
     note: &NamNoteData,
     association: &crate::wallet_store::pndr_import::ImportAssociation,
     row: &cec_ledger::paged_state::PublicPaymentRow,
@@ -1198,10 +1198,106 @@ mod nam_inclusion_tests {
     }
 }
 
+/// A borrowed actual public owner, not a caller-implemented set of point
+/// methods. Private construction prevents a DATA adapter from pairing a real
+/// checkpoint with unrelated reads. The checkpoint itself remains immutable DATA.
+#[cfg(feature = "pndr-send-candidate")]
+pub(crate) struct CheckedDposInventoryView<'a> {
+    owner: InventoryOwner<'a>,
+}
+#[cfg(feature = "pndr-send-candidate")]
+enum InventoryOwner<'a> {
+    Incremental(&'a mut cec_abci::incremental::VerifiedIncremental),
+    Recovery(&'a mut cec_abci::incremental::GuardedRecoveryReplay),
+}
+#[cfg(feature = "pndr-send-candidate")]
+impl DposRecoveryView for CheckedDposInventoryView<'_> {
+    fn checked_dpos_inventory(
+        &self,
+    ) -> Result<Option<cec_abci::incremental::CheckedDposInventory>> {
+        match &self.owner {
+            InventoryOwner::Incremental(v) => DposRecoveryView::checked_dpos_inventory(&**v),
+            InventoryOwner::Recovery(v) => DposRecoveryView::checked_dpos_inventory(&**v),
+        }
+    }
+    fn note_tree(&mut self) -> Result<(Id, u64)> {
+        match &mut self.owner {
+            InventoryOwner::Incremental(v) => DposRecoveryView::note_tree(&mut **v),
+            InventoryOwner::Recovery(v) => DposRecoveryView::note_tree(&mut **v),
+        }
+    }
+    fn commitment(&mut self, p: u64) -> Result<Id> {
+        match &mut self.owner {
+            InventoryOwner::Incremental(v) => DposRecoveryView::commitment(&mut **v, p),
+            InventoryOwner::Recovery(v) => DposRecoveryView::commitment(&mut **v, p),
+        }
+    }
+    fn spend(&mut self, n: &Id) -> Result<Option<Id>> {
+        match &mut self.owner {
+            InventoryOwner::Incremental(v) => DposRecoveryView::spend(&mut **v, n),
+            InventoryOwner::Recovery(v) => DposRecoveryView::spend(&mut **v, n),
+        }
+    }
+    fn state_hash_at(&mut self, h: u64) -> Result<Id> {
+        match &mut self.owner {
+            InventoryOwner::Incremental(v) => DposRecoveryView::state_hash_at(&mut **v, h),
+            InventoryOwner::Recovery(v) => DposRecoveryView::state_hash_at(&mut **v, h),
+        }
+    }
+    fn staking(&mut self) -> Result<Option<cec_ledger::staking::State>> {
+        match &mut self.owner {
+            InventoryOwner::Incremental(v) => DposRecoveryView::staking(&mut **v),
+            InventoryOwner::Recovery(v) => DposRecoveryView::staking(&mut **v),
+        }
+    }
+    fn accepted_root(&mut self, r: &Id) -> Result<bool> {
+        match &mut self.owner {
+            InventoryOwner::Incremental(v) => DposRecoveryView::accepted_root(&mut **v, r),
+            InventoryOwner::Recovery(v) => DposRecoveryView::accepted_root(&mut **v, r),
+        }
+    }
+    fn applied(&mut self, t: &Id) -> Result<Option<(u64, u32)>> {
+        match &mut self.owner {
+            InventoryOwner::Incremental(v) => DposRecoveryView::applied(&mut **v, t),
+            InventoryOwner::Recovery(v) => DposRecoveryView::applied(&mut **v, t),
+        }
+    }
+    fn payment_count(&self) -> Result<u64> {
+        match &self.owner {
+            InventoryOwner::Incremental(v) => DposRecoveryView::payment_count(&**v),
+            InventoryOwner::Recovery(v) => DposRecoveryView::payment_count(&**v),
+        }
+    }
+    fn payment(&mut self, i: u64) -> Result<cec_ledger::paged_state::PublicPaymentRow> {
+        match &mut self.owner {
+            InventoryOwner::Incremental(v) => DposRecoveryView::payment(&mut **v, i),
+            InventoryOwner::Recovery(v) => DposRecoveryView::payment(&mut **v, i),
+        }
+    }
+    fn verify_fee_group_evidence(&mut self, g: &[u8]) -> Result<()> {
+        match &mut self.owner {
+            InventoryOwner::Incremental(v) => {
+                DposRecoveryView::verify_fee_group_evidence(&mut **v, g)
+            }
+            InventoryOwner::Recovery(v) => DposRecoveryView::verify_fee_group_evidence(&mut **v, g),
+        }
+    }
+}
+
 // The same audit reads only two existing authenticated replay types. Neither
 // recovered DATA nor a caller readiness flag can implement this private port.
 #[cfg(feature = "pndr-send-candidate")]
 pub(crate) trait DposRecoveryView {
+    fn owning_dpos_inventory(&mut self) -> Result<Option<CheckedDposInventoryView<'_>>> {
+        Ok(None)
+    }
+    /// Only actual protected verified replay owners override this default.
+    /// An archived DATA adapter cannot assert completion via a trusted flag.
+    fn checked_dpos_inventory(
+        &self,
+    ) -> Result<Option<cec_abci::incremental::CheckedDposInventory>> {
+        Ok(None)
+    }
     fn note_tree(&mut self) -> Result<(Id, u64)>;
     fn commitment(&mut self, position: u64) -> Result<Id>;
     fn spend(&mut self, nullifier: &Id) -> Result<Option<Id>>;
@@ -1217,6 +1313,17 @@ pub(crate) trait DposRecoveryView {
 }
 #[cfg(feature = "pndr-send-candidate")]
 impl DposRecoveryView for cec_abci::incremental::GuardedRecoveryReplay {
+    fn owning_dpos_inventory(&mut self) -> Result<Option<CheckedDposInventoryView<'_>>> {
+        Ok(Some(CheckedDposInventoryView {
+            owner: InventoryOwner::Recovery(self),
+        }))
+    }
+    fn checked_dpos_inventory(
+        &self,
+    ) -> Result<Option<cec_abci::incremental::CheckedDposInventory>> {
+        cec_abci::incremental::GuardedRecoveryReplay::checked_dpos_inventory(self)
+            .map_err(|_| WalletError::History)
+    }
     fn verify_fee_group_evidence(&mut self, group: &[u8]) -> Result<()> {
         cec_abci::incremental::GuardedRecoveryReplay::verify_fee_group_evidence(self, group)
             .map(|_| ())
@@ -1254,6 +1361,17 @@ impl DposRecoveryView for cec_abci::incremental::GuardedRecoveryReplay {
 }
 #[cfg(feature = "pndr-send-candidate")]
 impl DposRecoveryView for cec_abci::incremental::VerifiedIncremental {
+    fn owning_dpos_inventory(&mut self) -> Result<Option<CheckedDposInventoryView<'_>>> {
+        Ok(Some(CheckedDposInventoryView {
+            owner: InventoryOwner::Incremental(self),
+        }))
+    }
+    fn checked_dpos_inventory(
+        &self,
+    ) -> Result<Option<cec_abci::incremental::CheckedDposInventory>> {
+        cec_abci::incremental::VerifiedIncremental::checked_dpos_inventory(self)
+            .map_err(|_| WalletError::History)
+    }
     fn verify_fee_group_evidence(&mut self, group: &[u8]) -> Result<()> {
         cec_abci::incremental::VerifiedIncremental::verify_fee_group_evidence(self, group)
             .map(|_| ())
@@ -1509,14 +1627,15 @@ fn audit_joint_dpos_history(
     replay: &mut impl DposRecoveryView,
     genesis: &cec_abci::genesis::ApplicationGenesis,
 ) -> Result<()> {
+    store.check_dpos_owner_format(genesis)?;
     store.audit_dpos_owner()?;
     #[cfg(feature = "pndr-local-network-candidate")]
     if dpos_inventory::supports(genesis.ledger().descriptor()) {
         audit_commission_inventory(store, replay, genesis.ledger(), InventoryCompletion::Retain)?;
         return Ok(());
     }
-    let plans = store.dpos_plans()?;
-    if plans.is_empty() {
+    let mut page = store.dpos_history_page(None, 32)?;
+    if page.plans.is_empty() {
         return Ok(());
     }
     let state = replay
@@ -1525,85 +1644,105 @@ fn audit_joint_dpos_history(
         .ok_or(WalletError::Network)?;
     let descriptor = genesis.ledger().descriptor();
     let verifier = crate::wallet_v2::native_verifier(descriptor)?;
-    for plan in plans {
-        let statement = plan.public()?;
-        if statement.binding != state.binding()
-            || statement.profile != cec_nam::dpos::Artifacts::profile()
-            || statement.nam_context != descriptor.nam_context().identity()
-            || !replay
-                .accepted_root(&plan.native_root)
-                .map_err(|_| WalletError::History)?
-        {
-            return Err(WalletError::History);
-        }
-        let status = store.dpos_status(&plan.id)?;
-        if let Some(candidate) = store.dpos_candidate(&plan.id)? {
-            let bytes = cec_api::decode(&candidate.bytes, cec_nam::operation::MAX_CANDIDATE)
-                .map_err(|_| WalletError::Artifact)?;
-            let checked = verifier.verify(&bytes).map_err(|_| WalletError::Crypto)?;
-            let parsed =
-                cec_nam::operation::Candidate::decode(&bytes).map_err(|_| WalletError::Artifact)?;
-            plan.check_candidate(&parsed)?;
-            for nf in &plan.funding {
-                let spent = replay.spend(nf)?;
-                if status.confirmed.is_some() {
-                    if spent != Some(candidate.id) {
-                        return Err(WalletError::History);
+    loop {
+        for plan in page.plans {
+            let statement = plan.public()?;
+            if statement.binding != state.binding()
+                || statement.profile != cec_nam::dpos::Artifacts::profile()
+                || statement.nam_context != descriptor.nam_context().identity()
+                || !replay
+                    .accepted_root(&plan.native_root)
+                    .map_err(|_| WalletError::History)?
+            {
+                return Err(WalletError::History);
+            }
+            let status = store.dpos_status(&plan.id)?;
+            if let Some(candidate) = store.dpos_candidate(&plan.id)? {
+                let bytes = cec_api::decode(&candidate.bytes, cec_nam::operation::MAX_CANDIDATE)
+                    .map_err(|_| WalletError::Artifact)?;
+                let checked = verifier.verify(&bytes).map_err(|_| WalletError::Crypto)?;
+                let parsed = cec_nam::operation::Candidate::decode(&bytes)
+                    .map_err(|_| WalletError::Artifact)?;
+                plan.check_candidate(&parsed)?;
+                for nf in &plan.funding {
+                    let spent = replay.spend(nf)?;
+                    if status.confirmed.is_some() {
+                        if spent != Some(candidate.id) {
+                            return Err(WalletError::History);
+                        }
+                    } else if spent.is_some_and(|tx| tx != candidate.id)
+                        || store.lock_data(nf)?.is_none_or(|l| l.original != plan.id)
+                    {
+                        return Err(WalletError::RecoveryGuarded);
                     }
-                } else if spent.is_some_and(|tx| tx != candidate.id)
-                    || store.lock_data(nf)?.is_none_or(|l| l.original != plan.id)
+                }
+                if checked.identity() != candidate.id
+                    || checked
+                        .dpos_claim()
+                        .is_none_or(|claim| claim.statement() != &statement)
+                    || status
+                        .confirmed
+                        .is_some_and(|at| replay.applied(&candidate.id).ok().flatten() != Some(at))
                 {
-                    return Err(WalletError::RecoveryGuarded);
+                    return Err(WalletError::History);
                 }
             }
-            if checked.identity() != candidate.id
-                || checked
-                    .dpos_claim()
-                    .is_none_or(|claim| claim.statement() != &statement)
-                || status
-                    .confirmed
-                    .is_some_and(|at| replay.applied(&candidate.id).ok().flatten() != Some(at))
+            if status.confirmed.is_some() {
+                for (commitment, _) in &statement.outputs {
+                    if state
+                        .claim_position(*commitment)
+                        .map_err(|_| WalletError::History)?
+                        .is_none()
+                    {
+                        return Err(WalletError::History);
+                    }
+                }
+                if statement.action == cec_nam::dpos::Action::RealizeReserve {
+                    let result = state
+                        .reserve_result_by_identity(statement.entitlement)
+                        .map_err(|_| WalletError::History)?;
+                    if result.realized_height != status.confirmed.map(|at| at.0)
+                        || statement
+                            .outputs
+                            .iter()
+                            .map(|(_, metadata)| metadata.clone())
+                            .collect::<Vec<_>>()
+                            != vec![result.metadata().map_err(|_| WalletError::History)?]
+                    {
+                        return Err(WalletError::History);
+                    }
+                }
+            }
+        }
+        match page.next {
+            Some(cursor) => {
+                page = store.dpos_history_page(Some(&cursor), 32)?;
+            }
+            None => break,
+        }
+    }
+    let mut cursor = None;
+    loop {
+        let (rows, next) = store.dpos_results_page(cursor.as_ref(), 32)?;
+        for row in rows {
+            let result = state
+                .reserve_result_by_identity(row.identity)
+                .map_err(|_| WalletError::History)?;
+            if !row.matches(&result)
+                || row.binding != state.binding()
+                || row.profile != cec_nam::dpos::Artifacts::profile()
+                || row.nam_context != descriptor.nam_context().identity()
+                || replay
+                    .applied(&row.transaction)
+                    .map_err(|_| WalletError::History)?
+                    != Some((row.applied_height, row.index))
             {
                 return Err(WalletError::History);
             }
         }
-        if status.confirmed.is_some() {
-            for (commitment, _) in &statement.outputs {
-                if !state.commitments().contains(commitment) {
-                    return Err(WalletError::History);
-                }
-            }
-            if statement.action == cec_nam::dpos::Action::RealizeReserve {
-                let result = state
-                    .reserve_result_by_identity(statement.entitlement)
-                    .map_err(|_| WalletError::History)?;
-                if result.realized_height != status.confirmed.map(|at| at.0)
-                    || statement
-                        .outputs
-                        .iter()
-                        .map(|(_, metadata)| metadata.clone())
-                        .collect::<Vec<_>>()
-                        != vec![result.metadata().map_err(|_| WalletError::History)?]
-                {
-                    return Err(WalletError::History);
-                }
-            }
-        }
-    }
-    for row in store.dpos_results()? {
-        let result = state
-            .reserve_result_by_identity(row.identity)
-            .map_err(|_| WalletError::History)?;
-        if !row.matches(result)
-            || row.binding != state.binding()
-            || row.profile != cec_nam::dpos::Artifacts::profile()
-            || row.nam_context != descriptor.nam_context().identity()
-            || replay
-                .applied(&row.transaction)
-                .map_err(|_| WalletError::History)?
-                != Some((row.applied_height, row.index))
-        {
-            return Err(WalletError::History);
+        cursor = next;
+        if cursor.is_none() {
+            break;
         }
     }
     Ok(())
@@ -2332,6 +2471,8 @@ pub(crate) fn retained_projection_store(mut reader: IndexedStore) -> Result<Wall
         engine: reader,
         metadata,
         committed_metadata: None,
+        #[cfg(feature = "pndr-send-candidate")]
+        dpos_owner_checked_generation: None,
         #[cfg(test)]
         final_operation_failure: None,
         #[cfg(test)]

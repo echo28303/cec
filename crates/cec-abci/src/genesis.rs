@@ -112,6 +112,7 @@ enum ObserverProfile {
     B10IntegratedLocal,
     B10LifetimeLocal,
     B10RetainedLocal,
+    B10RetainedFrontierLocal,
     B04Local,
     SwapsS04,
     SwapsS08,
@@ -122,7 +123,10 @@ enum ObserverProfile {
 /// Resolve public DATA storage from the independently configured canonical
 /// engine file. This path calculation grants no admission: the retained loader
 /// must authenticate the complete permit before returning a usable genesis.
-fn retained_staking_directory(engine_genesis: &Path) -> Result<std::path::PathBuf, BootstrapError> {
+/// Resolve only the independently configured canonical engine location. A
+/// manifest cannot appoint this root; the owning loader still checks its full
+/// authorization, genesis and native observer bindings.
+pub fn retained_configured_root(engine_genesis: &Path) -> Result<&Path, BootstrapError> {
     let root = engine_genesis
         .ancestors()
         .nth(3)
@@ -134,7 +138,10 @@ fn retained_staking_directory(engine_genesis: &Path) -> Result<std::path::PathBu
     {
         return Err(BootstrapError::Contract);
     }
-    Ok(root.join("public/staking"))
+    Ok(root)
+}
+fn retained_staking_directory(engine_genesis: &Path) -> Result<std::path::PathBuf, BootstrapError> {
+    Ok(retained_configured_root(engine_genesis)?.join("public/staking"))
 }
 
 fn native_validators(request: &RequestInitChain) -> Result<BTreeMap<Id, i64>, BootstrapError> {
@@ -972,7 +979,13 @@ impl ApplicationGenesis {
             trusted,
             cancel.clone(),
             deadline,
-            ObserverProfile::B10RetainedLocal,
+            if manifest["schema_version"]
+                == cec_core::pndr_dpos_b10_a6_binding::OWNER_FRONTIER_AUTHORIZATION_SCHEMA
+            {
+                ObserverProfile::B10RetainedFrontierLocal
+            } else {
+                ObserverProfile::B10RetainedLocal
+            },
         )?;
         check_control(&cancel, deadline)?;
         genesis
@@ -995,6 +1008,46 @@ impl ApplicationGenesis {
         )?;
         genesis.ledger.bind_evidence_verifier(Arc::new(verifier))?;
         check_control(&cancel, deadline)?;
+        Ok(genesis)
+    }
+
+    /// Explicit owner-frontier startup. Reuse the full retained bootstrap and
+    /// permit verifier, then require its immutable v2 enrollment pin. A v1
+    /// permit cannot select this owner format, even when otherwise valid.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_b10_owner_frontier_local_with_cancel(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+        expected_root: &Path,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, BootstrapError> {
+        let genesis = Self::load_b10_retained_local_with_cancel(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            authorization,
+            expected_root,
+            cancel,
+            deadline,
+        )?;
+        if genesis
+            .ledger()
+            .descriptor()
+            .local_pndr_authorization()
+            .and_then(|permit| permit.retained_owner_frontier_authorization())
+            .is_none()
+        {
+            return Err(BootstrapError::Contract);
+        }
         Ok(genesis)
     }
 
@@ -2765,6 +2818,13 @@ impl ApplicationGenesis {
                     deadline,
                 )?
             }
+            ObserverProfile::B10RetainedFrontierLocal => {
+                NativeExecutable::pin_b10_retained_frontier_local_controlled(
+                    helper,
+                    cancel.clone(),
+                    deadline,
+                )?
+            }
             ObserverProfile::B10LifetimeLocal => {
                 NativeExecutable::pin_b10_lifetime_local_controlled(
                     helper,
@@ -2850,7 +2910,10 @@ impl ApplicationGenesis {
         let limits = Self::wrapper_limits();
         let app_state = EngineAppState::decode(&expected.app_state_bytes, limits)?;
         check_control(&cancel, deadline)?;
-        let mut ledger = if matches!(observer, ObserverProfile::B10RetainedLocal) {
+        let mut ledger = if matches!(
+            observer,
+            ObserverProfile::B10RetainedLocal | ObserverProfile::B10RetainedFrontierLocal
+        ) {
             Ledger::initialize_nam_retained(
                 &crypto,
                 artifacts,
@@ -2901,6 +2964,7 @@ impl ApplicationGenesis {
                     | ObserverProfile::B10IntegratedLocal
                     | ObserverProfile::B10LifetimeLocal
                     | ObserverProfile::B10RetainedLocal
+                    | ObserverProfile::B10RetainedFrontierLocal
                     | ObserverProfile::B10Local
                     | ObserverProfile::B08Local
                     | ObserverProfile::B07Local
@@ -2961,6 +3025,7 @@ impl ApplicationGenesis {
                 | ObserverProfile::B10IntegratedLocal
                 | ObserverProfile::B10LifetimeLocal
                 | ObserverProfile::B10RetainedLocal
+                | ObserverProfile::B10RetainedFrontierLocal
                 | ObserverProfile::B10Local
                 | ObserverProfile::B08Local
                 | ObserverProfile::B07Local
@@ -2979,8 +3044,12 @@ impl ApplicationGenesis {
                     != ledger.descriptor().dpos_b10_integrated_local()
                 || matches!(observer, ObserverProfile::B10LifetimeLocal)
                     != ledger.descriptor().dpos_b10_lifetime_local()
-                || matches!(observer, ObserverProfile::B10RetainedLocal)
-                    != ledger.descriptor().dpos_b10_retained_local()
+                || matches!(
+                    observer,
+                    ObserverProfile::B10RetainedLocal | ObserverProfile::B10RetainedFrontierLocal
+                ) != ledger.descriptor().dpos_b10_retained_local()
+                || matches!(observer, ObserverProfile::B10RetainedFrontierLocal)
+                    != ledger.descriptor().dpos_b10_retained_frontier_local()
                 || matches!(
                     observer,
                     ObserverProfile::B10SupplyVestingLocal

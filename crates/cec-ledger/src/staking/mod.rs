@@ -29,8 +29,12 @@ mod registry;
 mod reserve;
 mod retained_authority;
 mod retained_blocks;
+mod retained_claims;
+mod retained_controls;
+mod retained_evidence;
 mod retained_history;
 mod retained_mints;
+mod retained_operations;
 mod retained_work;
 mod retirement;
 mod rewards;
@@ -119,6 +123,12 @@ pub struct Config {
 impl Config {
     pub fn retained_history(self) -> bool {
         self.local_profile == cec_core::pndr_dpos_b10_a1_binding::profile()
+            || self.retained_frontier()
+    }
+    /// Exact fresh v2 retained codec selection. Historical A1 pages and claims
+    /// never acquire the new paged monetary/claim-root format by this predicate.
+    pub fn retained_frontier(self) -> bool {
+        self.local_profile == cec_core::pndr_dpos_b10_a6_binding::owner_frontier_profile()
     }
 
     /// Explicit finite allowlist; never infer economics from committee size.
@@ -355,6 +365,9 @@ pub struct State {
     // B10 consensus permission rows are part of this canonical state. They are
     // neither payment applications nor private-writer reservation records.
     admission_permissions: BTreeMap<Id, u64>,
+    retained_claims: Option<retained_claims::RetainedClaims>,
+    retained_operations: Option<retained_operations::RetainedOperations>,
+    retained_controls: Option<retained_controls::RetainedControls>,
     commitments: Vec<FieldBytes>,
     spent: BTreeSet<Id>,
     consumed: BTreeSet<Id>,
@@ -382,6 +395,7 @@ pub struct State {
     current: Vec<Power>,
     schedules: BTreeMap<u64, scheduler::Scheduled>,
     history: BTreeMap<u64, Vec<Power>>,
+    retained_evidence: Option<retained_evidence::RetainedEvidence>,
     evidence: Vec<ObservedEvidence>,
     evidence_verdicts: Vec<FinalizedEvidenceVerdict>,
     serious_events: BTreeMap<Id, SeriousEventReference>,
@@ -467,12 +481,403 @@ pub struct Diagnostics {
     pub evidence: EvidenceStatus,
 }
 impl State {
-    /// Authenticated membership queries for private-owner recovery auditing.
-    pub fn claim_spent(&self, nullifier: Id) -> bool {
-        self.spent.contains(&nullifier)
+    /// These checked queries preserve storage failures at recovery boundaries.
+    pub fn claim_spent_checked(&self, id: Id) -> Result<bool> {
+        match &self.retained_claims {
+            Some(rows) => rows.contains(b'S', id),
+            None => Ok(self.spent.contains(&id)),
+        }
     }
-    pub fn source_consumed(&self, source: Id) -> bool {
-        self.consumed.contains(&source)
+    pub fn source_consumed_checked(&self, id: Id) -> Result<bool> {
+        match &self.retained_claims {
+            Some(rows) => rows.contains(b'U', id),
+            None => Ok(self.consumed.contains(&id)),
+        }
+    }
+    pub fn claim_spent(&self, id: Id) -> bool {
+        assert!(!self.config.retained_frontier(), "use checked claim query");
+        self.spent.contains(&id)
+    }
+    pub fn source_consumed(&self, id: Id) -> bool {
+        assert!(!self.config.retained_frontier(), "use checked source query");
+        self.consumed.contains(&id)
+    }
+    pub fn claim_count(&self) -> u64 {
+        self.retained_claims
+            .as_ref()
+            .map_or(self.commitments.len() as u64, |r| r.len())
+    }
+    pub fn claim_position(&self, cm: FieldBytes) -> Result<Option<u64>> {
+        match &self.retained_claims {
+            Some(rows) => rows.position(cm),
+            None => Ok(self
+                .commitments
+                .iter()
+                .position(|c| *c == cm)
+                .map(|n| n as u64)),
+        }
+    }
+    pub fn claim_commitment(&self, position: u64) -> Result<FieldBytes> {
+        match &self.retained_claims {
+            Some(rows) => rows.commitment(position),
+            None => self
+                .commitments
+                .get(usize::try_from(position).map_err(|_| Reject::Bounds)?)
+                .copied()
+                .ok_or(Reject::Bounds),
+        }
+    }
+    pub fn claim_membership(&self, position: u64) -> Result<cec_nam::proof::Membership> {
+        match &self.retained_claims {
+            Some(rows) => rows.membership(position),
+            None => cec_nam::proof::NoteTree::new(&self.commitments)
+                .map_err(|_| Reject::State)?
+                .membership(u32::try_from(position).map_err(|_| Reject::Bounds)?)
+                .map_err(|_| Reject::State),
+        }
+    }
+    pub(super) fn request_record(&self, id: Id) -> Result<Option<scheduler::Request>> {
+        if let Some(r) = self.requests.get(&id) {
+            return Ok(Some(r.clone()));
+        }
+        match &self.retained_operations {
+            Some(rows) => rows.request(id),
+            None => Ok(None),
+        }
+    }
+    pub(super) fn archived_move_source_portion(
+        &self,
+        id: Id,
+    ) -> Result<Option<monetary_state::EconomicPortion>> {
+        match &self.retained_operations {
+            Some(rows) => rows.move_source_portion(id),
+            None => Ok(None),
+        }
+    }
+    pub(super) fn archived_move_source_clearance(
+        &self,
+        id: Id,
+    ) -> Result<Option<redelegation::MoveClearance>> {
+        match &self.retained_operations {
+            Some(rows) => rows.move_source_clearance(id),
+            None => Ok(None),
+        }
+    }
+    pub(super) fn request_by_result(&self, identity: Id) -> Result<Option<scheduler::Request>> {
+        if let Some(rows) = &self.retained_operations {
+            if let Some(r) = rows.request_by_result(identity)? {
+                return Ok(Some(r));
+            }
+        }
+        for r in self.requests.values() {
+            let id = match &r.mode {
+                scheduler::RequestMode::Move(m) => {
+                    m.result.as_ref().map(|r| r.identity()).transpose()?
+                }
+                _ => r.result.as_ref().map(|r| r.identity()).transpose()?,
+            };
+            if id == Some(identity) {
+                return Ok(Some(r.clone()));
+            }
+        }
+        Ok(None)
+    }
+    pub(super) fn request_by_move_residual(
+        &self,
+        domain: Id,
+    ) -> Result<Option<scheduler::Request>> {
+        if let Some(rows) = &self.retained_operations {
+            if let Some(r) = rows.request_by_move_residual(domain)? {
+                return Ok(Some(r));
+            }
+        }
+        for r in self.requests.values() {
+            if let scheduler::RequestMode::Move(m) = &r.mode {
+                if m.result.as_ref().map(|r| r.residual_domain()).transpose()? == Some(domain) {
+                    return Ok(Some(r.clone()));
+                }
+            }
+        }
+        Ok(None)
+    }
+    pub(super) fn requests_settled_at(&self, height: u64) -> Result<Vec<(Id, scheduler::Request)>> {
+        let mut rows = if let Some(archive) = &self.retained_operations {
+            archive.requests_settled_at(height)?
+        } else {
+            Vec::new()
+        };
+        rows.extend(self.requests.iter().filter(|(_,r)|matches!(&r.mode,scheduler::RequestMode::Move(m) if m.result.as_ref().is_some_and(|r|r.settled_height==height))).map(|(id,r)|(*id,r.clone())));
+        if rows.len() > MAX_CLAIMS {
+            return Err(Reject::Bounds);
+        }
+        Ok(rows)
+    }
+    pub fn request_is_known(&self, id: Id) -> Result<bool> {
+        Ok(self.request_record(id)?.is_some())
+    }
+    pub(super) fn request_records(
+        &self,
+    ) -> Box<dyn Iterator<Item = Result<(Id, scheduler::Request)>> + '_> {
+        let live = self.requests.iter().map(|(id, r)| Ok((*id, r.clone())));
+        match &self.retained_operations {
+            Some(rows) => Box::new(rows.request_records().chain(live)),
+            None => Box::new(live),
+        }
+    }
+    pub(super) fn request_count(&self) -> Result<u64> {
+        (self.requests.len() as u64)
+            .checked_add(
+                self.retained_operations
+                    .as_ref()
+                    .map_or(0, |r| r.requests()),
+            )
+            .ok_or(Reject::Bounds)
+    }
+    pub fn entry_record_checked(&self, id: Id) -> Result<Option<entry::EntryRecord>> {
+        if let Some(r) = self.entries.get(&id) {
+            return Ok(Some(r.clone()));
+        }
+        match &self.retained_operations {
+            Some(rows) => rows.entry(id),
+            None => Ok(None),
+        }
+    }
+    pub fn entry_history_records(
+        &self,
+    ) -> Box<dyn Iterator<Item = Result<(Id, entry::EntryRecord)>> + '_> {
+        let live = self.entries.iter().map(|(id, r)| Ok((*id, r.clone())));
+        match &self.retained_operations {
+            Some(rows) => Box::new(rows.entry_records().chain(live)),
+            None => Box::new(live),
+        }
+    }
+    pub(super) fn entry_count(&self) -> Result<u64> {
+        (self.entries.len() as u64)
+            .checked_add(self.retained_operations.as_ref().map_or(0, |r| r.entries()))
+            .ok_or(Reject::Bounds)
+    }
+    pub(super) fn requests_at(&self, height: u64) -> Result<Vec<(Id, scheduler::Request)>> {
+        let mut result = if let Some(rows) = &self.retained_operations {
+            rows.requests_at(height)?
+        } else {
+            Vec::new()
+        };
+        result.extend(
+            self.requests
+                .iter()
+                .filter(|(_, r)| r.requested_height == height)
+                .map(|(id, r)| (*id, r.clone())),
+        );
+        if result.len() > MAX_CLAIMS {
+            return Err(Reject::Bounds);
+        }
+        Ok(result)
+    }
+    pub(super) fn entries_at(&self, height: u64) -> Result<Vec<(Id, entry::EntryRecord)>> {
+        let mut result = if let Some(rows) = &self.retained_operations {
+            rows.entries_at(height)?
+        } else {
+            Vec::new()
+        };
+        result.extend(
+            self.entries
+                .iter()
+                .filter(|(_, r)| r.accepted_height == height)
+                .map(|(id, r)| (*id, r.clone())),
+        );
+        if result.len() > MAX_CLAIMS {
+            return Err(Reject::Bounds);
+        }
+        Ok(result)
+    }
+    pub(super) fn entry_refunds_at(&self, height: u64) -> Result<Vec<(Id, entry::EntryRecord)>> {
+        let mut rows = if let Some(archive) = &self.retained_operations {
+            archive.entry_refunds_at(height)?
+        } else {
+            Vec::new()
+        };
+        rows.extend(
+            self.entries
+                .iter()
+                .filter(|(_, r)| r.refunded_height == Some(height))
+                .map(|(id, r)| (*id, r.clone())),
+        );
+        if rows.len() > MAX_CLAIMS {
+            return Err(Reject::Bounds);
+        }
+        Ok(rows)
+    }
+    fn update_request_record(
+        &mut self,
+        id: Id,
+        f: impl FnOnce(&mut scheduler::Request) -> Result<()>,
+    ) -> Result<()> {
+        if let Some(r) = self.requests.get_mut(&id) {
+            return f(r);
+        }
+        let mut row = self
+            .retained_operations
+            .as_ref()
+            .ok_or(Reject::Context)?
+            .request(id)?
+            .ok_or(Reject::Context)?;
+        f(&mut row)?;
+        let portion = match &row.mode {
+            scheduler::RequestMode::Move(m) => {
+                Some(self.move_source_portion(m.result.as_ref().ok_or(Reject::State)?)?)
+            }
+            _ => None,
+        };
+        let clearance = match &row.mode {
+            scheduler::RequestMode::Move(m) => {
+                Some(self.move_source_clearance(m.result.as_ref().ok_or(Reject::State)?)?)
+            }
+            _ => None,
+        };
+        let height = self.height;
+        let archive = self.retained_operations.as_mut().ok_or(Reject::State)?;
+        self.monetary
+            .as_mut()
+            .ok_or(Reject::State)?
+            .with_retained_candidate_work(|work, rows| {
+                archive.put_request(id, &row, height, portion, clearance, work, rows)
+            })
+    }
+    fn update_entry_record(
+        &mut self,
+        id: Id,
+        f: impl FnOnce(&mut entry::EntryRecord) -> Result<()>,
+    ) -> Result<()> {
+        if let Some(r) = self.entries.get_mut(&id) {
+            return f(r);
+        }
+        let mut row = self
+            .retained_operations
+            .as_ref()
+            .ok_or(Reject::Context)?
+            .entry(id)?
+            .ok_or(Reject::Context)?;
+        f(&mut row)?;
+        let archive = self.retained_operations.as_mut().ok_or(Reject::State)?;
+        self.monetary
+            .as_mut()
+            .ok_or(Reject::State)?
+            .with_retained_candidate_work(|work, rows| archive.put_entry(id, &row, work, rows))
+    }
+    fn archive_completed_operations(&mut self) -> Result<()> {
+        if self.retained_operations.is_none() {
+            return Ok(());
+        }
+        let requests = self
+            .requests
+            .iter()
+            .filter(|(_, r)| r.finished() || r.realized)
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>();
+        for id in requests {
+            let row = self.requests.get(&id).ok_or(Reject::State)?.clone();
+            let portion = match &row.mode {
+                scheduler::RequestMode::Move(m) => {
+                    Some(self.move_source_portion(m.result.as_ref().ok_or(Reject::State)?)?)
+                }
+                _ => None,
+            };
+            let clearance = match &row.mode {
+                scheduler::RequestMode::Move(m) => {
+                    Some(self.move_source_clearance(m.result.as_ref().ok_or(Reject::State)?)?)
+                }
+                _ => None,
+            };
+            let height = self.height;
+            let archive = self.retained_operations.as_mut().ok_or(Reject::State)?;
+            self.monetary
+                .as_mut()
+                .ok_or(Reject::State)?
+                .with_retained_candidate_work(|work, rows| {
+                    archive.put_request(id, &row, height, portion, clearance, work, rows)
+                })?;
+            self.requests.remove(&id);
+        }
+        let entries = self
+            .entries
+            .iter()
+            .filter(|(_, r)| r.result.is_some())
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>();
+        for id in entries {
+            let row = self.entries.get(&id).ok_or(Reject::State)?.clone();
+            let archive = self.retained_operations.as_mut().ok_or(Reject::State)?;
+            self.monetary
+                .as_mut()
+                .ok_or(Reject::State)?
+                .with_retained_candidate_work(|work, rows| {
+                    archive.put_entry(id, &row, work, rows)
+                })?;
+            self.entries.remove(&id);
+        }
+        Ok(())
+    }
+    fn consume_source(&mut self, id: Id) -> Result<()> {
+        self.charge_claim_rows(1)?;
+        match &mut self.retained_claims {
+            Some(rows) => rows.insert(b'U', id),
+            None => {
+                if !self.consumed.insert(id) {
+                    return Err(Reject::Conflict);
+                }
+                Ok(())
+            }
+        }
+    }
+    fn spend_claim(&mut self, id: Id) -> Result<()> {
+        self.charge_claim_rows(1)?;
+        match &mut self.retained_claims {
+            Some(rows) => rows.insert(b'S', id),
+            None => {
+                if !self.spent.insert(id) {
+                    return Err(Reject::Conflict);
+                }
+                Ok(())
+            }
+        }
+    }
+    fn check_claim_append(&self, cms: &[FieldBytes]) -> Result<()> {
+        if let Some(rows) = &self.retained_claims {
+            return rows.check_append(cms);
+        }
+        let mut commitments = self.commitments.clone();
+        commitments.extend(cms);
+        if !commitments.is_empty() {
+            cec_nam::proof::NoteTree::new(&commitments).map_err(|_| Reject::Conflict)?;
+        }
+        Ok(())
+    }
+    fn charge_claim_rows(&mut self, rows: u64) -> Result<()> {
+        if self.config.retained_frontier() {
+            self.monetary
+                .as_mut()
+                .ok_or(Reject::State)?
+                .charge_retained_history_index(
+                    retained_work::Charge {
+                        reads: 136,
+                        writes: 68,
+                        new_bytes: 2 * 1024 * 1024,
+                        rows: 1,
+                    }
+                    .checked_mul(rows)?,
+                )?;
+        }
+        Ok(())
+    }
+    fn append_claims(&mut self, cms: &[FieldBytes]) -> Result<()> {
+        self.charge_claim_rows(cms.len() as u64 * 2 + u64::from(!cms.is_empty()))?;
+        match &mut self.retained_claims {
+            Some(rows) => rows.append(cms),
+            None => {
+                self.commitments.extend(cms);
+                Ok(())
+            }
+        }
     }
 
     pub fn initialize(genesis: &Genesis, trust: &Trust, config: Config) -> Result<Self> {
@@ -576,6 +981,14 @@ impl State {
             .checked_add(u64::try_from(extra).map_err(|_| Reject::Bounds)?)
             .ok_or(Reject::Bounds)
     }
+    pub fn retained_publication_budget(
+        &self,
+    ) -> Result<Option<crate::page_store::PublicationBudget>> {
+        self.retained_blocks
+            .as_ref()
+            .ok_or(Reject::Context)?
+            .publication_budget()
+    }
     pub fn set_retained_publication_budget(
         &self,
         budget: Option<crate::page_store::PublicationBudget>,
@@ -588,6 +1001,19 @@ impl State {
             .as_ref()
             .ok_or(Reject::Context)?
             .set_publication_budget(budget.clone())?;
+        if let Some(rows) = &self.retained_claims {
+            rows.set_publication_budget(budget.clone())?;
+        }
+        if let Some(rows) = &self.retained_operations {
+            rows.set_publication_budget(budget.clone())?;
+        }
+        if let Some(rows) = &self.retained_evidence {
+            rows.set_publication_budget(budget.clone())?;
+        }
+        if let Some(rows) = &self.retained_controls {
+            rows.set_publication_budget(budget.clone())?;
+        }
+
         self.monetary
             .as_ref()
             .ok_or(Reject::Context)?
@@ -601,16 +1027,36 @@ impl State {
     pub fn retained_interval_resources(&self) -> Result<RetainedIntervalResources> {
         let (plan, _) =
             self.retained_monetary_quote(self.monetary.as_ref().ok_or(Reject::State)?)?;
+        // V2 claim and monetary mutations consume the same per-height envelope.
+        // Bound that interval once; summing it with the monetary allowance would
+        // double-charge work already covered by the common allocation. These
+        // are conservative provisioning allowances, never observed bytes.
+        let (bytes, objects) = if self.config.retained_frontier() {
+            (
+                plan.provisioned.new_bytes.max(
+                    plan.limits
+                        .candidate
+                        .new_bytes
+                        .checked_mul(plan.remaining_native_rows)
+                        .ok_or(Reject::Bounds)?,
+                ),
+                plan.provisioned.writes.max(
+                    plan.limits
+                        .candidate
+                        .writes
+                        .checked_mul(plan.remaining_native_rows)
+                        .ok_or(Reject::Bounds)?,
+                ),
+            )
+        } else {
+            (plan.provisioned.new_bytes, plan.provisioned.writes)
+        };
         Ok(RetainedIntervalResources {
             committed_cut: plan.committed_cut,
             selected_end: plan.selected_end,
-            page_new_bytes: plan.provisioned.new_bytes,
-            page_peak_bytes: plan
-                .provisioned
-                .new_bytes
-                .checked_mul(2)
-                .ok_or(Reject::Bounds)?,
-            page_new_objects: plan.provisioned.writes,
+            page_new_bytes: bytes,
+            page_peak_bytes: bytes.checked_mul(2).ok_or(Reject::Bounds)?,
+            page_new_objects: objects,
         })
     }
     pub fn retained_page_generation(&self) -> Option<u64> {
@@ -819,6 +1265,16 @@ impl State {
         } else {
             None
         };
+        let retained_evidence = if config.retained_frontier() {
+            let retained = retained_blocks.as_ref().ok_or(Reject::State)?;
+            Some(retained_evidence::RetainedEvidence::open(
+                retained.directory(),
+                Self::retained_store_identity(genesis, config),
+                Self::retained_page_context(genesis, config),
+            )?)
+        } else {
+            None
+        };
         let mut state = Self {
             genesis: genesis.clone(),
             config,
@@ -828,6 +1284,37 @@ impl State {
             controls: BTreeMap::new(),
             admission_permissions: BTreeMap::new(),
             lifetime_selection: None,
+            retained_claims: if config.retained_frontier() {
+                let retained = retained_blocks.as_ref().ok_or(Reject::State)?;
+                Some(retained_claims::RetainedClaims::open(
+                    retained.directory(),
+                    Self::retained_store_identity(genesis, config),
+                    Self::retained_page_context(genesis, config),
+                )?)
+            } else {
+                None
+            },
+            retained_operations: if config.retained_frontier() {
+                let retained = retained_blocks.as_ref().ok_or(Reject::State)?;
+                Some(retained_operations::RetainedOperations::open(
+                    retained.directory(),
+                    Self::retained_store_identity(genesis, config),
+                    Self::retained_page_context(genesis, config),
+                    config,
+                )?)
+            } else {
+                None
+            },
+            retained_controls: if config.retained_frontier() {
+                let retained = retained_blocks.as_ref().ok_or(Reject::State)?;
+                Some(retained_controls::RetainedControls::open(
+                    retained.directory(),
+                    Self::retained_store_identity(genesis, config),
+                    Self::retained_page_context(genesis, config),
+                )?)
+            } else {
+                None
+            },
             commitments: vec![],
             spent: BTreeSet::new(),
             consumed: BTreeSet::new(),
@@ -864,6 +1351,7 @@ impl State {
             current,
             schedules: BTreeMap::new(),
             history,
+            retained_evidence,
             evidence: vec![],
             evidence_verdicts: vec![],
             serious_events: BTreeMap::new(),
@@ -1096,18 +1584,19 @@ impl State {
             && !(self.in_progress.is_some() && r.effective_height.is_some_and(|h| h <= self.height))
     }
     fn effective_operator_exits(&self, id: Id) -> Result<u128> {
-        self.requests
-            .values()
-            .filter(|r| {
-                !matches!(r.mode, scheduler::RequestMode::Reserve { .. })
-                    && r.pending.pool == id
-                    && r.pending.role == Role::SelfBond
-                    && !self.economically_pending(r)
-            })
-            .try_fold(0u128, |sum, r| {
+        self.request_records().try_fold(0u128, |sum, row| {
+            let (_, r) = row?;
+            if !matches!(r.mode, scheduler::RequestMode::Reserve { .. })
+                && r.pending.pool == id
+                && r.pending.role == Role::SelfBond
+                && !self.economically_pending(&r)
+            {
                 sum.checked_add(u128::from(r.pending.units.get()))
                     .ok_or(Reject::Bounds)
-            })
+            } else {
+                Ok(sum)
+            }
+        })
     }
     fn account(&self, id: Id) -> Result<&PoolAccount> {
         self.pools.get(&id).ok_or(Reject::Authorization)
@@ -1116,9 +1605,16 @@ impl State {
         self.pools.get_mut(&id).ok_or(Reject::Authorization)
     }
     pub fn commitments(&self) -> &[FieldBytes] {
+        assert!(
+            !self.config.retained_frontier(),
+            "use checked claim point/page queries"
+        );
         &self.commitments
     }
     pub fn root(&self) -> Result<FieldBytes> {
+        if let Some(rows) = &self.retained_claims {
+            return rows.root();
+        }
         // The authenticated initial state has no adopted private claims. NAM's
         // membership-tree constructor requires at least one leaf. Reuse the
         // common tree's immutable empty root instead of hashing all 32 levels
@@ -1133,6 +1629,12 @@ impl State {
     }
     /// Owner proofs remain valid while finalized blocks update rewards/time.
     pub fn checkpoint(&self) -> Id {
+        if let Some(rows) = &self.retained_claims {
+            return digest(
+                b"CEC/DPoS/claim-anchor/a6-v2",
+                &[&self.binding, &rows.anchor()],
+            );
+        }
         let mut b = Vec::new();
         for c in &self.commitments {
             b.extend(c.bytes());
@@ -1193,11 +1695,9 @@ impl State {
                 .values()
                 .filter(|r| r.pending.pool == id && r.result.is_none())
                 .try_fold(Units::ZERO, |s, r| s.checked_add(r.pending.units))?,
-            effective_deposits: self
-                .entries
-                .values()
-                .filter(|r| r.pending.pool == id)
-                .try_fold(0u128, |sum, r| {
+            effective_deposits: self.entry_history_records().try_fold(0u128, |sum, row| {
+                let (_, r) = row?;
+                if r.pending.pool == id {
                     sum.checked_add(
                         r.result
                             .as_ref()
@@ -1205,7 +1705,10 @@ impl State {
                             .map_or(0, |q| u128::from(q.cost.get())),
                     )
                     .ok_or(Reject::Bounds)
-                })?,
+                } else {
+                    Ok(sum)
+                }
+            })?,
             operator_units: p.operator,
             effective_operator_exited_units: self.effective_operator_exits(id)?,
             delegator_units: p.delegation,
@@ -1218,7 +1721,7 @@ impl State {
             commission_pending_reserve: self.pending_reserve(id)?,
             reserve_predecessor: p.commission.reserve_predecessor,
             commission_rate_carry: p.commission.rate_carry,
-            claim_count: self.commitments.len(),
+            claim_count: usize::try_from(self.claim_count()).map_err(|_| Reject::Bounds)?,
             reserved_slots: self.reserved_slots,
             evidence: self.evidence_status(),
         })
@@ -1302,13 +1805,7 @@ impl State {
                     if let Some(height) = height {
                         // Validate the supplied historical vector against signed
                         // administration, never against that vector itself.
-                        for (_, successor, _, _, effective, _) in
-                            self.consensus_history(power.pool)?
-                        {
-                            if effective <= height {
-                                expected = successor;
-                            }
-                        }
+                        expected = self.control_consensus_at(power.pool, height)?;
                     } else {
                         // A prospective selection uses the accepted key; its
                         // scheduler owns the later H+2 effective coordinate.
@@ -1384,6 +1881,45 @@ impl State {
     }
     fn validate(&self) -> Result<()> {
         self.config.validate()?;
+        if self.config.retained_frontier() != self.retained_evidence.is_some() {
+            return Err(Reject::State);
+        }
+        if let Some(archive) = &self.retained_evidence {
+            if archive.last_height() > self.height
+                || self.evidence.iter().any(|row| {
+                    row.finalized_height != self.height
+                        || row.finalized_height <= archive.last_height()
+                })
+                || self.evidence_verdicts.iter().any(|row| {
+                    row.finalized_height != self.height
+                        || row.finalized_height <= archive.last_height()
+                })
+            {
+                return Err(Reject::State);
+            }
+        }
+        if self.config.retained_frontier() != self.retained_controls.is_some()
+            || (self.retained_controls.is_some() && !self.controls.is_empty())
+        {
+            return Err(Reject::State);
+        }
+
+        if self.config.retained_frontier() != self.retained_operations.is_some() {
+            return Err(Reject::State);
+        }
+        if self.config.retained_frontier() != self.retained_claims.is_some()
+            || (self.retained_claims.is_some()
+                && (!self.commitments.is_empty()
+                    || !self.spent.is_empty()
+                    || !self.consumed.is_empty()
+                    || self
+                        .pools
+                        .values()
+                        .any(|p| !p.commission.credits.is_empty())))
+        {
+            return Err(Reject::State);
+        }
+
         self.validate_admission_permissions()?;
         self.validate_lifetime_selection()?;
         self.validate_retained_selection()?;
@@ -1399,8 +1935,17 @@ impl State {
         {
             return Err(Reject::State);
         }
-        if self.commitments.len() + self.reserved_slots as usize + self.reserve_record_slots()
-            > MAX_CLAIMS
+        if self.config.retained_frontier()
+            && (self.reserved_slots as usize)
+                .checked_add(self.reserve_record_slots())
+                .ok_or(Reject::Bounds)?
+                > MAX_CLAIMS
+        {
+            return Err(Reject::Bounds);
+        }
+        if !self.config.retained_frontier()
+            && self.commitments.len() + self.reserved_slots as usize + self.reserve_record_slots()
+                > MAX_CLAIMS
             || self.requests.len() + self.entries.len() > MAX_CLAIMS
             || self.history_count()? > self.max_native_height()
             || self.evidence.len() > MAX_CLAIMS

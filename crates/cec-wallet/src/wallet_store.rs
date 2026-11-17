@@ -11,11 +11,11 @@ pub(crate) mod pndr_recovered_start;
 #[path = "pndr_recovery.rs"]
 pub(crate) mod pndr_recovery;
 #[cfg(feature = "pndr-send-candidate")]
-#[path = "swap_owner_store.rs"]
-pub(crate) mod swap_owner_store;
-#[cfg(feature = "pndr-send-candidate")]
 #[path = "swap_offer_store.rs"]
 pub(crate) mod swap_offer_store;
+#[cfg(feature = "pndr-send-candidate")]
+#[path = "swap_owner_store.rs"]
+pub(crate) mod swap_owner_store;
 use crate::{
     Result, WalletError,
     indexed_store::{self, CurrentIndexKey, Cursor, IndexedStore, Work},
@@ -459,6 +459,10 @@ pub struct WalletStore {
     engine: IndexedStore,
     metadata: Metadata,
     committed_metadata: Option<Metadata>,
+    /// Complete private DPoS audit for this immutable owning generation only.
+    /// Never serialized, restored, or reused across a different wallet handle.
+    #[cfg(feature = "pndr-send-candidate")]
+    dpos_owner_checked_generation: Option<u64>,
     committed_generation: u64,
     #[cfg(test)]
     final_operation_failure: Option<(Id, indexed_store::Failpoint, Option<std::fs::File>)>,
@@ -581,6 +585,8 @@ impl WalletStore {
             engine,
             metadata,
             committed_metadata: None,
+            #[cfg(feature = "pndr-send-candidate")]
+            dpos_owner_checked_generation: None,
             committed_generation: generation,
             #[cfg(test)]
             final_operation_failure: None,
@@ -632,6 +638,8 @@ impl WalletStore {
             engine,
             metadata,
             committed_metadata: None,
+            #[cfg(feature = "pndr-send-candidate")]
+            dpos_owner_checked_generation: None,
             committed_generation: generation,
             #[cfg(test)]
             final_operation_failure: None,
@@ -2330,6 +2338,27 @@ impl WalletStore {
         }
     }
     fn commit(&mut self, batch: Batch) -> Result<()> {
+        #[cfg(feature = "pndr-send-candidate")]
+        let preserve_dpos_audit = {
+            let prefix = CurrentIndexKey::new(b"dpos-")?;
+            self.dpos_owner_checked_generation == Some(self.engine.generation())
+                && !batch
+                    .retained
+                    .iter()
+                    .any(|(k, _)| k.starts_with(b"p/dpos-"))
+                && !batch
+                    .current
+                    .iter()
+                    .any(|(k, _)| k.as_bytes().starts_with(prefix.as_bytes()))
+                && !batch
+                    .removed
+                    .iter()
+                    .any(|k| k.as_bytes().starts_with(prefix.as_bytes()))
+        };
+        #[cfg(feature = "pndr-send-candidate")]
+        {
+            self.dpos_owner_checked_generation = None;
+        }
         batch.metadata.validate()?;
         indexed_store::history_stage("BATCH_BACKING", self.publish_batch_space(&batch.metadata))?;
         let raw = encode(&batch.metadata)?;
@@ -2372,6 +2401,10 @@ impl WalletStore {
             indexed_store::history_stage("PRIVATE_SELECTION", select_private(transaction))?;
         }
         self.metadata = batch.metadata;
+        #[cfg(feature = "pndr-send-candidate")]
+        if preserve_dpos_audit {
+            self.dpos_owner_checked_generation = Some(self.engine.generation());
+        }
         if !self.synchronizing() && !self.engine.coherent_update_pending() {
             self.publish_selected_space()?;
         }

@@ -1232,6 +1232,7 @@ pub(crate) fn classify(command: &TypedRuntimeCommand) -> ActionClass {
             use crate::dpos_owner::Command as C;
             match operation {
                 C::Status
+                | C::History { .. }
                 | C::LookupDeposit { .. }
                 | C::LookupAdopt { .. }
                 | C::LookupConfirmation { .. }
@@ -1311,6 +1312,21 @@ pub(crate) fn classify(command: &TypedRuntimeCommand) -> ActionClass {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    fn staking_history_command_uses_read_authority_without_financial_approval() {
+        let command = crate::runtime_ipc::TypedRuntimeCommand::Staking {
+            operation: crate::dpos_owner::Command::History {
+                cursor: None,
+                limit: 1,
+            },
+        };
+        assert!(matches!(
+            super::classify(&command),
+            super::ActionClass::Read
+        ));
+    }
+
     use super::*;
     fn opened(protected: bool) -> (Arc<InteractiveAuthority>, Session) {
         let gate = InteractiveAuthority::new([1; 32], protected, [2; 32]).unwrap();

@@ -48,11 +48,139 @@ pub(super) struct EconomicPortion {
 }
 
 impl State {
+    pub(super) fn economic_debit_records(
+        &self,
+    ) -> Result<Box<dyn Iterator<Item = Result<EconomicDebit>> + '_>> {
+        if self.config.retained_frontier() {
+            Ok(Box::new(
+                self.monetary
+                    .as_ref()
+                    .ok_or(Reject::State)?
+                    .economic_debit_records()?,
+            ))
+        } else {
+            Ok(Box::new(self.monetary_debits.iter().cloned().map(Ok)))
+        }
+    }
+    pub(super) fn economic_debits_at(&self, height: u64) -> Result<Vec<EconomicDebit>> {
+        if self.config.retained_frontier() {
+            self.monetary
+                .as_ref()
+                .ok_or(Reject::State)?
+                .economic_debits_at(height)
+        } else {
+            Ok(self
+                .monetary_debits
+                .iter()
+                .filter(|row| row.height == height)
+                .cloned()
+                .collect())
+        }
+    }
+    pub(super) fn economic_debit_count(&self) -> Result<u64> {
+        if self.config.retained_frontier() {
+            self.monetary
+                .as_ref()
+                .ok_or(Reject::State)?
+                .economic_debit_count()
+        } else {
+            u64::try_from(self.monetary_debits.len()).map_err(|_| Reject::Bounds)
+        }
+    }
+    pub(super) fn paid_at(&self, pool: Id, height: u64) -> Result<Option<u128>> {
+        if !self.config.retained_frontier() {
+            return Ok(self
+                .pools
+                .get(&pool)
+                .ok_or(Reject::Context)?
+                .paid_by_height
+                .get(&height)
+                .copied());
+        }
+        let paid = self
+            .economic_debits_at(height)?
+            .into_iter()
+            .filter(|r| r.pool == pool)
+            .try_fold(0u128, |sum, r| {
+                sum.checked_add(u128::from(Units::from_atoms(r.payout_atoms)?.get()))
+                    .ok_or(Reject::Bounds)
+            })?;
+        Ok((paid != 0).then_some(paid))
+    }
+    // Commission Shares may select a wide exact prefix without materializing
+    // every economic origin. Other claim families retain their typed lineage.
+    fn paged_commission_selection(&self, metadata: &Metadata) -> Result<Option<(Id, u64)>> {
+        if !self.config.retained_frontier()
+            || !matches!(metadata.class, Class::Active | Class::Reserved)
+            || metadata.role != Role::SelfBond
+            || metadata.move_lineage != [0; 32]
+            || metadata.target_lineage != [0; 32]
+            || metadata.exposures.len() != 1
+        {
+            return Ok(None);
+        }
+        let Some(credit) =
+            self.commission_credit_record(metadata.pool, metadata.exposures[0].history)?
+        else {
+            return Ok(None);
+        };
+        if credit.kind != CommissionKind::Shares
+            || metadata.units > credit.metadata.units
+            || metadata.units == Units::ZERO
+        {
+            return Ok(None);
+        }
+        let expected = if metadata.units == credit.metadata.units {
+            credit.metadata.clone()
+        } else {
+            cec_nam::dpos::split_metadata(&credit.metadata, metadata.units)
+                .map_err(|_| Reject::Context)?
+                .remove(0)
+        };
+        let mut actual = metadata.clone();
+        actual.class = expected.class;
+        actual.reservation = [0; 32];
+        if actual != expected
+            || (metadata.class == Class::Reserved) != (metadata.reservation != [0; 32])
+        {
+            return Ok(None);
+        }
+        let count = self
+            .retained_blocks
+            .as_ref()
+            .ok_or(Reject::Context)?
+            .mint_count(metadata.pool, credit.from_height, credit.through_height)?
+            .ok_or(Reject::Context)?;
+        if count == 0 {
+            return Err(Reject::State);
+        }
+        let selected = digest(
+            b"CEC/DPoS/paged-exit-selection/v2",
+            &[&self.binding, &metadata.encode()?],
+        );
+        Ok(Some((selected, count)))
+    }
     pub(super) fn economic_prepare_origins(
         &self,
         book: &mut monetary::MonetaryBook,
         metadata: &Metadata,
     ) -> Result<()> {
+        if let Some((selection, count)) = self.paged_commission_selection(metadata)? {
+            let mut seen = 0u64;
+            self.visit_economic_portions(metadata, &mut |portion| {
+                book.check_paged_origin(portion.origin, metadata.pool, portion.shares)?;
+                seen = seen.checked_add(1).ok_or(Reject::Bounds)?;
+                Ok(())
+            })?;
+            if seen != count {
+                return Err(Reject::State);
+            }
+            return if metadata.class == Class::Active {
+                Ok(())
+            } else {
+                book.reserve_paged_exit(metadata.pool, metadata.reservation, selection, count)
+            };
+        }
         if book.retained_enabled() {
             for portion in self.economic_portions(metadata)? {
                 book.promote_retained(portion.origin)?;
@@ -68,7 +196,7 @@ impl State {
         &self,
         request: Id,
     ) -> Result<(u64, redelegation::MoveQuote)> {
-        let r = self.requests.get(&request).ok_or(Reject::Context)?;
+        let r = self.request_record(request)?.ok_or(Reject::Context)?;
         let scheduler::RequestMode::Move(m) = &r.mode else {
             return Err(Reject::Context);
         };
@@ -183,7 +311,9 @@ impl State {
                     payout_atoms: 0,
                     carry: Units::ZERO,
                 };
-                forecast.monetary_debits.push(debit.clone());
+                if !forecast.config.retained_frontier() {
+                    forecast.monetary_debits.push(debit.clone());
+                }
                 forecast.update_economic(|state, book| state.economic_apply_debit(book, &debit))?;
             }
             forecast.finish_finalized(reward_atoms, 0)?;
@@ -312,7 +442,9 @@ impl State {
                     payout_atoms: 0,
                     carry: Units::ZERO,
                 };
-                forecast.monetary_debits.push(debit.clone());
+                if !forecast.config.retained_frontier() {
+                    forecast.monetary_debits.push(debit.clone());
+                }
                 forecast.update_economic(|state, book| state.economic_apply_debit(book, &debit))?;
             }
             forecast.finish_finalized(reward_atoms, 0)?;
@@ -571,6 +703,43 @@ impl State {
         domain: Id,
         kind: monetary::BranchKind,
     ) -> Result<Units> {
+        if kind == monetary::BranchKind::Held {
+            if let Some((selection, count)) = self.paged_commission_selection(metadata)? {
+                if metadata.reservation != domain {
+                    return Err(Reject::Context);
+                }
+                let required = self.request_is_known(domain)?;
+                return book.take_paged_selection(
+                    metadata.pool,
+                    domain,
+                    selection,
+                    count,
+                    required,
+                    |candidate, quote| {
+                        let mut total = Units::ZERO;
+                        let mut seen = 0u64;
+                        let mut split = false;
+                        self.visit_economic_portions(metadata, &mut |portion| {
+                            let (assets, partial) = candidate.take_paged_portion(
+                                portion.origin,
+                                metadata.pool,
+                                domain,
+                                portion.shares,
+                                quote,
+                            )?;
+                            total = total.checked_add(assets)?;
+                            split |= partial;
+                            seen = seen.checked_add(1).ok_or(Reject::Bounds)?;
+                            Ok(())
+                        })?;
+                        if seen != count {
+                            return Err(Reject::State);
+                        }
+                        Ok((total, split))
+                    },
+                );
+            }
+        }
         let portions = self.economic_portions(metadata)?;
         if book.retained_enabled() {
             // Charge/materialize the exact selected origins before changing
@@ -699,7 +868,9 @@ impl State {
             book.pool_assets(movement.destination, None)?,
             book.pool_economic_shares(movement.destination)?,
         )?;
-        let assets = self.economic_source_assets(book, &request.pending)?;
+        let assets = book.with_source_work(|current, work| {
+            self.economic_source_assets_with_work(current, &request.pending, work)
+        })?;
         let key = redelegation::lot_key(
             self.binding,
             id,
@@ -1015,7 +1186,8 @@ impl State {
                             monetary::BranchKind::Held | monetary::BranchKind::Reserve
                         )
                 })
-                .try_fold(Units::ZERO, |sum, b| sum.checked_add(b.assets))?;
+                .try_fold(Units::ZERO, |sum, b| sum.checked_add(b.assets))?
+                .checked_add(book.paged_held(*id))?;
             for ((carry_pool, _), carry) in &book.released_carries {
                 if carry_pool == id {
                     pool.held = pool.held.checked_add(*carry)?;
@@ -1053,6 +1225,7 @@ impl State {
                 reference_height: event.attribution_height,
                 basis: snapshot.basis.clone(),
                 scopes: snapshot.scopes.clone(),
+                paged: snapshot.paged.clone(),
             });
         }
         book.assess_batch_with_lag(inputs, &effective.iter().map(|p| p.pool).collect())?;
@@ -1072,7 +1245,11 @@ impl State {
         book: &mut monetary::MonetaryBook,
         debit: &EconomicDebit,
     ) -> Result<()> {
-        self.economic_apply_debit_inner(book, debit, None)
+        self.economic_apply_debit_inner(book, debit, None)?;
+        if self.config.retained_frontier() {
+            book.append_economic_debit(debit)?;
+        }
+        Ok(())
     }
 
     /// Incomplete ordered proposal DATA only. Payout readiness comes from the
@@ -1129,7 +1306,7 @@ impl State {
                     return Err(Reject::State);
                 }
                 if self.config.retained_history() {
-                    if let Some(request) = self.requests.get(&debit.nullifier) {
+                    if let Some(request) = self.request_record(debit.nullifier)? {
                         if request.statement != debit.statement
                             || request.requested_height != debit.height
                             || request.pending.pool != debit.pool
@@ -1180,6 +1357,7 @@ impl State {
                 {
                     return Err(Reject::Authorization);
                 }
+                let paged = book.pay_paged_exit(debit.pool, domain)?;
                 let branches = book
                     .branches
                     .iter()
@@ -1190,18 +1368,20 @@ impl State {
                     })
                     .map(|(id, _)| *id)
                     .collect::<Vec<_>>();
-                if branches.is_empty() {
+                if branches.is_empty() && paged.is_none() {
                     return Err(Reject::Context);
                 }
                 let total = branches
                     .into_iter()
-                    .try_fold(Units::ZERO, |sum, id| sum.checked_add(book.pay(id)?))?;
+                    .try_fold(paged.unwrap_or(Units::ZERO), |sum, id| {
+                        sum.checked_add(book.pay(id)?)
+                    })?;
                 if total != value || value > debit.input_units {
                     return Err(Reject::State);
                 }
             }
             EconomicDebitKind::RefundEntry { source } => {
-                let record = self.entries.get(&source).ok_or(Reject::Context)?;
+                let record = self.entry_record_checked(source)?.ok_or(Reject::Context)?;
                 if record.pending.pool != debit.pool
                     || record.pending.role != debit.role
                     || record.refunded_height != Some(debit.height)
@@ -1237,7 +1417,7 @@ impl State {
     }
 
     pub(super) fn economic_exit_facts(&self, domain: Id) -> Result<(Metadata, u64, u64, bool)> {
-        if let Some(request) = self.requests.get(&domain) {
+        if let Some(request) = self.request_record(domain)? {
             let result = request.result.as_ref().ok_or(Reject::Context)?;
             return Ok((
                 result.metadata.clone(),
@@ -1246,14 +1426,16 @@ impl State {
                 request.realized,
             ));
         }
-        for request in self.requests.values() {
+        if let Some(request) = self.request_by_move_residual(domain)? {
             if let scheduler::RequestMode::Move(movement) = &request.mode {
                 if let Some(result) = &movement.result {
-                    let Some(activation) = self.move_activation(result.request)? else {
-                        continue;
-                    };
-                    if let Some(residual) = result.residual_metadata(activation.maturity_seconds)? {
-                        if residual.exposures[0].history == domain {
+                    if let Some(activation) = self.move_activation(result.request)? {
+                        if let Some(residual) =
+                            result.residual_metadata(activation.maturity_seconds)?
+                        {
+                            if residual.exposures[0].history != domain {
+                                return Err(Reject::State);
+                            }
                             return Ok((
                                 residual,
                                 result.effective_height,
@@ -1326,14 +1508,28 @@ impl State {
             return Ok(!self.evidence.iter().any(|e| e.finalized_height <= height));
         }
         self.check_cohort(metadata)?;
-        let mut lineage = metadata.move_lineage;
-        let mut visited = BTreeSet::new();
-        while lineage != [0; 32] {
-            if !visited.insert(lineage) || visited.len() > self.requests.len() {
-                return Err(Reject::Context);
+        if self.config.retained_frontier() {
+            if metadata.move_lineage != [0; 32] {
+                let lot = self.move_by_identity(metadata.move_lineage)?;
+                if self
+                    .archived_move_source_portion(metadata.move_lineage)?
+                    .is_none()
+                {
+                    // A just-emitted live result has not reached the immutable
+                    // archive hook yet; derive its source from checked prior
+                    // facts. Fresh canonical replay audits every archived fact.
+                    self.move_source_portion(&lot)?;
+                }
             }
-            let lot = self.move_by_identity(lineage)?;
-            lineage = lot.source.move_lineage;
+        } else {
+            let mut lineage = metadata.move_lineage;
+            let mut visited = BTreeSet::new();
+            while lineage != [0; 32] {
+                if !visited.insert(lineage) {
+                    return Err(Reject::Context);
+                }
+                lineage = self.move_by_identity(lineage)?.source.move_lineage;
+            }
         }
         // Every accepted record has a terminal verified disposition. Missing
         // authenticated adjudication cannot establish innocence or clear a hold.
@@ -1366,7 +1562,9 @@ impl State {
         if !current.iter().any(|p| p.pool == pool && p.power != 0) {
             return Ok(snapshot);
         }
-        for request in self.requests.values() {
+        for (_, request) in
+            self.requests_settled_at(height.checked_sub(1).ok_or(Reject::Bounds)?)?
+        {
             let scheduler::RequestMode::Move(movement) = &request.mode else {
                 continue;
             };
@@ -1478,18 +1676,23 @@ impl State {
         metadata: &Metadata,
     ) -> Result<Units> {
         let domain_assets = |domain: Id, kind: monetary::BranchKind| -> Result<Units> {
-            book.branches
+            let dense = book
+                .branches
                 .values()
                 .filter(|b| b.domain == domain && b.pool == metadata.pool && b.kind == kind)
-                .try_fold(Units::ZERO, |sum, b| sum.checked_add(b.assets))
+                .try_fold(Units::ZERO, |sum, b| sum.checked_add(b.assets))?;
+            dense.checked_add(if kind == monetary::BranchKind::Held {
+                book.paged_domain_assets(metadata.pool, domain)?
+            } else {
+                Units::ZERO
+            })
         };
         if metadata.class == Class::Mature {
             return metadata.units.units();
         }
         if metadata.class == Class::PendingEntry {
             let record = self
-                .entries
-                .get(&metadata.reservation)
+                .entry_record_checked(metadata.reservation)?
                 .ok_or(Reject::Context)?;
             if record.pending != *metadata {
                 return Err(Reject::Context);
@@ -1521,8 +1724,7 @@ impl State {
             Class::Reserved | Class::ReserveReserved | Class::MoveReserved | Class::TargetReserved
         ) {
             let request = self
-                .requests
-                .get(&metadata.reservation)
+                .request_record(metadata.reservation)?
                 .ok_or(Reject::Context)?;
             match &request.mode {
                 scheduler::RequestMode::Target(target) => {
@@ -1567,15 +1769,7 @@ impl State {
         }
         if matches!(metadata.class, Class::Exit | Class::Resolved) {
             let domain = self.economic_exit_domain(metadata)?;
-            return book
-                .branches
-                .values()
-                .filter(|branch| {
-                    branch.domain == domain
-                        && branch.pool == metadata.pool
-                        && matches!(branch.kind, monetary::BranchKind::Held)
-                })
-                .try_fold(Units::ZERO, |sum, branch| sum.checked_add(branch.assets));
+            return domain_assets(domain, monetary::BranchKind::Held);
         }
         self.economic_source_assets(book, metadata)
     }
@@ -1588,9 +1782,29 @@ impl State {
         book: &monetary::MonetaryBook,
         metadata: &Metadata,
     ) -> Result<Units> {
+        self.economic_source_assets_with_work(
+            book,
+            metadata,
+            &mut retained_work::Limits::selected().candidate,
+        )
+    }
+    fn economic_source_assets_with_work(
+        &self,
+        book: &monetary::MonetaryBook,
+        metadata: &Metadata,
+        work: &mut monetary_population::Work,
+    ) -> Result<Units> {
+        let quotes = book.source_quotes(metadata.pool, work)?;
         let mut sum = Units::ZERO;
         self.visit_economic_portions(metadata, &mut |portion| {
-            let branch = self.economic_branch(book, &portion, metadata.pool, metadata.role)?;
+            let branch = self.economic_branch_with_source(
+                book,
+                &portion,
+                metadata.pool,
+                metadata.role,
+                &quotes,
+                work,
+            )?;
             if portion.shares > branch.1.shares || branch.1.shares == Units::ZERO {
                 return Err(Reject::Bounds);
             }
@@ -1620,25 +1834,42 @@ impl State {
                 && branch.pool == pool
                 && branch.kind == monetary::BranchKind::Bonded(role)
         });
-        let Some((id, branch)) = branches.next() else {
-            let branch = book
-                .retained_branch(portion.origin)?
-                .ok_or(Reject::Context)?;
-            if branch.origin != portion.origin
-                || branch.domain != portion.domain
-                || branch.pool != pool
-                || branch.kind != monetary::BranchKind::Bonded(role)
-            {
-                return Err(Reject::Context);
-            }
-            return Ok((portion.origin, branch));
-        };
+        let (id, branch) = branches.next().ok_or(Reject::Context)?;
         if branches.next().is_some() {
             return Err(Reject::State);
         }
         Ok((*id, branch.clone()))
     }
 
+    fn economic_branch_with_source(
+        &self,
+        book: &monetary::MonetaryBook,
+        portion: &EconomicPortion,
+        pool: Id,
+        role: Role,
+        quotes: &BTreeMap<Id, monetary_population::FrozenValuation>,
+        work: &mut monetary_population::Work,
+    ) -> Result<(Id, monetary::Branch)> {
+        if book.branches.values().any(|b| {
+            b.origin == portion.origin
+                && b.domain == portion.domain
+                && b.pool == pool
+                && b.kind == monetary::BranchKind::Bonded(role)
+        }) {
+            return self.economic_branch(book, portion, pool, role);
+        }
+        let (id, branch) = book
+            .retained_priced_origin(portion.origin, quotes, work)?
+            .ok_or(Reject::Context)?;
+        if branch.origin != portion.origin
+            || branch.domain != portion.domain
+            || branch.pool != pool
+            || branch.kind != monetary::BranchKind::Bonded(role)
+        {
+            return Err(Reject::Context);
+        }
+        Ok((id, branch))
+    }
     /// Match immutable accepted history while permitting a freshly reduced
     /// Resolved amount. Original commitments and maturity are never rewritten.
     pub(super) fn economic_exit_domain(&self, metadata: &Metadata) -> Result<Id> {
@@ -1650,12 +1881,32 @@ impl State {
         };
         if metadata.target_lineage != [0; 32] {
             let request = self
-                .requests
-                .get(&metadata.target_lineage)
+                .request_record(metadata.target_lineage)?
                 .ok_or(Reject::Context)?;
             let result = request.result.as_ref().ok_or(Reject::Context)?;
             return if same(&result.metadata) {
                 Ok(metadata.target_lineage)
+            } else {
+                Err(Reject::Context)
+            };
+        }
+        if self.config.retained_frontier() {
+            let domain = metadata.exposures.first().ok_or(Reject::Context)?.history;
+            let request = self
+                .request_by_move_residual(domain)?
+                .ok_or(Reject::Context)?;
+            let scheduler::RequestMode::Move(movement) = &request.mode else {
+                return Err(Reject::State);
+            };
+            let result = movement.result.as_ref().ok_or(Reject::State)?;
+            let activation = self
+                .move_activation(result.request)?
+                .ok_or(Reject::Context)?;
+            let residual = result
+                .residual_metadata(activation.maturity_seconds)?
+                .ok_or(Reject::Context)?;
+            return if same(&residual) {
+                Ok(domain)
             } else {
                 Err(Reject::Context)
             };
@@ -1817,6 +2068,13 @@ impl State {
         Ok(portions)
     }
 
+    /// Read-only component observation of already installed canonical claim
+    /// lineage. This does not adopt a preview or supply spending authority.
+    #[cfg(feature = "local-fault-tests")]
+    pub fn s07_component_economic_portion_count(&self, metadata: &Metadata) -> Result<usize> {
+        self.economic_portion_count(metadata)
+    }
+
     pub(super) fn economic_portion_count(&self, m: &Metadata) -> Result<usize> {
         let mut count = 0usize;
         self.visit_economic_portions(m, &mut |_| {
@@ -1829,14 +2087,62 @@ impl State {
     /// Read-only consumers fold exact portions without retaining all origins.
     /// The callback can run before a later validation error; callers must keep
     /// its effects local until the complete traversal succeeds.
-    fn visit_economic_portions(
+    pub(super) fn visit_economic_portions(
         &self,
         m: &Metadata,
         visitor: &mut dyn FnMut(EconomicPortion) -> Result<()>,
     ) -> Result<()> {
-        self.visit_economic_portions_inner(m, self.requests.len() + 1, visitor)
+        if self.config.retained_frontier() && m.move_lineage != [0; 32] {
+            if m.exposures.len() != 1 || m.role != Role::Delegation {
+                return Err(Reject::Context);
+            }
+            let lot = self.move_by_identity(m.move_lineage)?;
+            let mut portion = match self.archived_move_source_portion(m.move_lineage)? {
+                Some(portion) => portion,
+                None => self.move_source_portion(&lot)?,
+            };
+            let exposure = &m.exposures[0];
+            if let Some(quote) = &lot.quote {
+                let destination = lot.destination_metadata()?.ok_or(Reject::State)?;
+                if m.pool != destination.pool
+                    || exposure.history != destination.exposures[0].history
+                    || exposure.basis > quote.destination_units
+                {
+                    return Err(Reject::Context);
+                }
+                portion.domain = exposure.history;
+                portion.shares = exposure.basis.units()?;
+            } else {
+                portion.shares = Shares::from(portion.shares)
+                    .exact_split(exposure.basis, lot.source.exposures[0].basis)?
+                    .units()?;
+            }
+            return visitor(portion);
+        }
+        self.visit_economic_portions_inner(
+            m,
+            if self.config.retained_frontier() {
+                1
+            } else {
+                self.requests.len() + 1
+            },
+            visitor,
+        )
     }
 
+    /// Exact single source fact authored by the ordinary Move reducer. Prior
+    /// canonical Move facts make current work independent of lineage age;
+    /// every original source/result remains retained for fresh replay.
+    pub(super) fn move_source_portion(&self, lot: &MoveResult) -> Result<EconomicPortion> {
+        let mut portion = None;
+        self.visit_economic_portions(&lot.source, &mut |next| {
+            if portion.replace(next).is_some() {
+                return Err(Reject::Context);
+            }
+            Ok(())
+        })?;
+        portion.ok_or(Reject::Context)
+    }
     fn visit_economic_portions_inner(
         &self,
         m: &Metadata,
@@ -1914,10 +2220,7 @@ impl State {
             });
         }
         let credit = self
-            .account(m.pool)?
-            .commission
-            .credits
-            .get(&exposure.history)
+            .commission_credit_record(m.pool, exposure.history)?
             .ok_or(Reject::Context)?;
         if credit.kind != CommissionKind::Shares
             || m.role != Role::SelfBond

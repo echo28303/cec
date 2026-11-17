@@ -2204,6 +2204,13 @@ fn replay_summary(history: &VerifiedReplay) -> Result<Value> {
             let p = s.pool_for(id)?;
             let d = s.diagnostics_for(id)?;
             supply_units += u128::from(p.supply.get());
+            let mut credits = s.commission_credit_records(id)?;
+            let credit_limit = if s.config().retained_frontier() { 64 } else { usize::MAX };
+            let credit_rows = credits.by_ref().take(credit_limit).collect::<std::result::Result<Vec<_>, _>>()?;
+            let credits_complete = credits.next().transpose()?.is_none();
+            let mut reserve = s.reserve_result_records(id)?;
+            let reserve_rows = reserve.by_ref().take(credit_limit).collect::<std::result::Result<Vec<_>, _>>()?;
+            let reserve_complete = reserve.next().transpose()?.is_none();
             pools.push(json!({"pool_id_hex":hex::encode(id),"financial_owner_hex":hex::encode(s.financial_owner(id)?.bytes()),
                 "commission_rate":s.commission_rate(id)?,"backing_quanta":d.backing.get(),"supply_units":p.supply.get(),
                 "held_reserve_quanta":d.held_reserve.get(),"paid_native_quanta":d.paid_native.to_string(),
@@ -2213,7 +2220,7 @@ fn replay_summary(history: &VerifiedReplay) -> Result<Value> {
                 "commission_materialized_reserve_quanta":d.commission_materialized_reserve.get(),
                 "commission_pending_reserve_quanta":d.commission_pending_reserve.get(),
                 "reserve_source_hex":hex::encode(s.reserve_source(id)?),
-                "reserve_results":s.reserve_results(id)?.values().map(|r|json!({
+                "reserve_results":reserve_rows.iter().map(|r|json!({
                     "identity_hex":hex::encode(r.identity),"source_hex":hex::encode(r.source),
                     "statement_hex":hex::encode(r.statement),"pool_id_hex":hex::encode(r.pool),
                     "predecessor":r.predecessor,"applied_height":r.applied_height,
@@ -2222,12 +2229,14 @@ fn replay_summary(history: &VerifiedReplay) -> Result<Value> {
                     "origin_height":r.origin_height,"amount_quanta":r.amount.get(),
                     "realized_height":r.realized_height
                 })).collect::<Vec<_>>(),
-                "commission_credits":s.commission_credits(id)?.values().map(|c|json!({
+                "reserve_results_complete":reserve_complete,
+                "commission_credits":credit_rows.iter().map(|c|json!({
                     "identity_hex":hex::encode(c.identity),
                     "kind":if c.kind==cec_ledger::staking::CommissionKind::Shares {"shares"} else {"reserve"},
                     "from_height":c.from_height,"through_height":c.through_height,
                     "applied_height":c.applied_height,"after_reward":c.after_reward,"units":c.metadata.units.get()
                 })).collect::<Vec<_>>(),
+                "commission_credits_complete":credits_complete,
                 "commission_rate_carry":d.commission_rate_carry,"funded_rewards_quanta":d.funded_rewards.to_string(),
                 "cumulative_gross_atoms":gross.get(&id).copied().unwrap_or(0).to_string(),
                 "cumulative_commission_quanta":commission.get(&id).copied().unwrap_or(0).to_string()}));
@@ -2240,6 +2249,11 @@ fn replay_summary(history: &VerifiedReplay) -> Result<Value> {
                     "identity_hex":hex::encode(snapshot.identity),"powers":power_vector(snapshot.powers)}))
             })
             .collect::<Result<Vec<_>>>()?;
+        let claim_count = s.claim_count();
+        let claim_limit = if s.config().retained_frontier() { claim_count.min(64) } else { claim_count };
+        let claim_rows = (0..claim_limit).map(|position| -> Result<String> {
+            Ok(hex::encode(s.claim_commitment(position)?.bytes()))
+        }).collect::<Result<Vec<_>>>()?;
         Ok(json!({"backing_quanta":d.backing.get(),"reserve_quanta":d.held_reserve.get(),
             "paid_native_quanta":d.paid_native.to_string(),"funded_rewards_quanta":d.funded_rewards.to_string(),
             "operator_units":d.operator_units.get(),"delegator_units":d.delegator_units.get(),"supply_units":supply_units,
@@ -2250,27 +2264,73 @@ fn replay_summary(history: &VerifiedReplay) -> Result<Value> {
             "last_commit":if s.height()>s.config().initial_height {power_vector(s.historical(s.height()-1)?)} else {json!([])},
             "funded_subsidy_atoms":s.funded_subsidy_atoms().to_string(),"funded_fee_atoms":s.funded_fee_atoms().to_string(),
             "pools":pools,"funding_records":records,
-            "claim_commitments_hex":s.commitments().iter().map(|cm|hex::encode(cm.bytes())).collect::<Vec<_>>() }))
+            "claim_commitments_hex":claim_rows,
+            "claim_commitment_count":claim_count,
+            "claim_commitments_complete":claim_limit==claim_count }))
     }).transpose()?;
     let native = ledger.registry().native();
     let totals = ledger.descriptor().nam_genesis().partition().totals();
+    let history_limit = if ledger.native_history_directory().is_some() {
+        64
+    } else {
+        u64::MAX
+    };
+    let mut monetary_records = Vec::new();
+    for index in 0..ledger.payment_count().min(history_limit) {
+        let row = ledger.public_payment(index)?;
+        let candidate = cec_nam::operation::Candidate::decode(&row.payment)?;
+        monetary_records.push(json!({"transaction":hex::encode(row.tx),"height":row.height,"index":row.index,
+            "fee":candidate.body.fee,"nullifiers":row.nullifiers.iter().map(hex::encode).collect::<Vec<_>>(),
+            "outputs":candidate.body.outputs.iter().map(|cm|hex::encode(cm.bytes())).collect::<Vec<_>>()}));
+    }
+    let mut applied_transactions = Vec::new();
+    let mut commitments = Vec::new();
+    let mut nullifiers = Vec::new();
+    let mut outstanding_fees = 0u128;
+    ledger.visit_public_history(&mut |row| {
+        use cec_ledger::PublicHistoryRecord;
+        match row {
+            PublicHistoryRecord::Fee(holding) => {
+                outstanding_fees = outstanding_fees
+                    .checked_add(holding.amount)
+                    .ok_or(cec_ledger::LedgerError::PublicStateCorrupt)?;
+            }
+            PublicHistoryRecord::Commitment(_, cm)
+                if (commitments.len() as u64) < history_limit =>
+            {
+                commitments.push(hex::encode(cm))
+            }
+            PublicHistoryRecord::Spend(nf, _) if (nullifiers.len() as u64) < history_limit => {
+                nullifiers.push(hex::encode(nf))
+            }
+            PublicHistoryRecord::Applied(tx, height, index)
+                if (applied_transactions.len() as u64) < history_limit =>
+            {
+                applied_transactions
+                    .push(json!({"transaction":hex::encode(tx),"height":height,"index":index}));
+            }
+            _ => (),
+        }
+        Ok(())
+    })?;
     Ok(
         json!({"status":"VERIFIED_SIGNED_FULL_REPLAY","height":ledger.height(),"state_hash_hex":hex::encode(ledger.state_hash()),
-        "root_hex":hex::encode(ledger.root()),"tree_size":ledger.tree_size(),"spent_count":ledger.spends().len(),
+        "root_hex":hex::encode(ledger.root()),"tree_size":ledger.tree_size(),"spent_count":ledger.spent_count(),
         "issued_atomic":ledger.issued().to_string(),"collected_fees_atomic":ledger.collected_fees().to_string(),
         "native_supply":{"precision":native.precision,"genesis_issued":native.genesis_issued.to_string(),
             "future_issued":native.future_issued.to_string(),"burned":native.burned.to_string(),"eligible_rewards":native.eligible_rewards},
         "genesis_partition":{"liquid":totals.liquid.to_string(),"bonded":totals.bonded.to_string(),"locked":totals.locked.to_string(),
             "issued":totals.issued.to_string(),"future_unissued":totals.future_unissued.to_string()},
-        "operation_count":ledger.committed_payments().len(),
-        "monetary_records":ledger.committed_payments().iter().map(|r|json!({"transaction":hex::encode(r.payment().tx_id()),"height":r.height(),"index":r.index(),"fee":r.payment().fee(),"nullifiers":r.payment().nullifiers().iter().map(hex::encode).collect::<Vec<_>>(),"outputs":r.payment().commitments().iter().map(hex::encode).collect::<Vec<_>>()})).collect::<Vec<_>>(),
-        "applied_transactions":ledger.applied().iter().map(|(tx,(height,index))|json!({"transaction":hex::encode(tx),"height":height,"index":index})).collect::<Vec<_>>(),
-        "commitments_hex":ledger.commitments().iter().map(hex::encode).collect::<Vec<_>>(),
-        "nullifiers_hex":ledger.spends().keys().map(hex::encode).collect::<Vec<_>>(),"registry_records_sha256_hex":hex::encode(Sha256::digest(ledger.registry().encode_records()?)),
+        "operation_count":ledger.payment_count(),"monetary_records":monetary_records,
+        "monetary_records_complete":ledger.payment_count()<=history_limit,
+        "applied_transactions":applied_transactions,"applied_transactions_complete":ledger.payment_count()<=history_limit,
+        "commitments_hex":commitments,"commitments_complete":ledger.tree_size()<=history_limit,
+        "nullifiers_hex":nullifiers,"nullifiers_complete":ledger.spent_count()<=history_limit,
+        "registry_records_sha256_hex":hex::encode(Sha256::digest(ledger.registry().encode_records()?)),
         "registry_digest_hex":hex::encode(ledger.registry().digest()?),
         "native_tip_hex":hex::encode(history.native_tip()),"verified_blocks":history.blocks().len(),
         "engine_genesis_sha256":hex::encode(history.engine_genesis_sha256()),"staking":staking,
-        "outstanding_fee_holdings_atomic":ledger.fee_holdings().values().map(|h|h.amount).sum::<u128>().to_string()}),
+        "outstanding_fee_holdings_atomic":outstanding_fees.to_string()}),
     )
 }
 /// Verify separate extension DATA against the unchanged enrolled genesis.

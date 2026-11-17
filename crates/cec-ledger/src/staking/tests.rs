@@ -97,6 +97,27 @@ fn build_fixture_schedule_policy(
     schedule: gp::Schedule,
     selected_policy: cec_nam::fees::ResourcePolicy,
 ) -> Fixture {
+    build_fixture_schedule_policy_with_rates(
+        rate,
+        small,
+        count,
+        inactive_core,
+        protocol_minimum,
+        schedule,
+        selected_policy,
+        None,
+    )
+}
+fn build_fixture_schedule_policy_with_rates(
+    rate: u32,
+    small: bool,
+    count: usize,
+    inactive_core: bool,
+    protocol_minimum: u64,
+    schedule: gp::Schedule,
+    selected_policy: cec_nam::fees::ResourcePolicy,
+    uniform_rate: Option<u32>,
+) -> Fixture {
     let proof = nam_artifacts().identity();
     let policy = selected_policy.id().unwrap();
     let network = [43; 32];
@@ -161,13 +182,15 @@ fn build_fixture_schedule_policy(
     for i in 0..count {
         let admin = SigningKey::from_bytes(&[52 + i as u8 * 2; 32]);
         let consensus = SigningKey::from_bytes(&[53 + i as u8 * 2; 32]);
-        let local_rate = if count == 1 {
-            rate
-        } else if count == 33 && i == 0 {
-            100_000
-        } else {
-            [0, 100_000, 1_000_000][i % 3]
-        };
+        let local_rate = uniform_rate.unwrap_or_else(|| {
+            if count == 1 {
+                rate
+            } else if count == 33 && i == 0 {
+                100_000
+            } else {
+                [0, 100_000, 1_000_000][i % 3]
+            }
+        });
         let registration = gp::Registration {
             pool: gp::stable_pool_id(network, admin.verifying_key().to_bytes()),
             operator: admin.verifying_key().to_bytes(),
@@ -3093,10 +3116,10 @@ fn s06_fast_epoch_profile_capacity_horizon_and_terminal_reopen() {
 
 #[path = "monetary_state_tests.rs"]
 mod monetary_state_tests;
-#[path = "retained_partial_exit_tests.rs"]
-mod retained_partial_exit_tests;
 #[path = "retained_move_tests.rs"]
 mod retained_move_tests;
+#[path = "retained_partial_exit_tests.rs"]
+mod retained_partial_exit_tests;
 #[path = "retirement_tests.rs"]
 mod retirement_tests;
 #[path = "rotation_tests.rs"]
@@ -3271,3 +3294,15 @@ mod history_receipt_tests;
 #[cfg(feature = "local-fault-tests")]
 #[path = "retained_family_tests.rs"]
 mod retained_family_tests;
+
+#[cfg(feature = "local-fault-tests")]
+#[path = "retained_wide_tests.rs"]
+mod retained_wide_tests;
+
+#[cfg(feature = "local-fault-tests")]
+#[path = "retained_controls_tests.rs"]
+mod retained_controls_tests;
+
+#[cfg(feature = "local-fault-tests")]
+#[path = "retained_evidence_tests.rs"]
+mod retained_evidence_tests;

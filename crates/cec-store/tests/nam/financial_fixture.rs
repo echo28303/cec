@@ -388,6 +388,30 @@ pub(crate) fn fixture_with_retained_commission_funding(
     target: FieldBytes,
     sink: &mut dyn FnMut(&str, Id, &[u8], Option<&[u8]>),
 ) -> (Fixture, gp::Plan) {
+    fixture_with_retained_commission_rates(
+        public,
+        artifacts,
+        native,
+        keys,
+        contributor,
+        target,
+        250_000,
+        sink,
+    )
+}
+
+/// Fresh DATA/native selections may choose a lawful rate before every genesis
+/// proof/signature. Existing retained constructors retain their exact 25% plan.
+pub(crate) fn fixture_with_retained_commission_rates(
+    public: &[Id; 4],
+    artifacts: Arc<Artifacts>,
+    native: &[SigningKey; 4],
+    keys: &OperationalEntryFixtureKeys<'_>,
+    contributor: FieldBytes,
+    target: FieldBytes,
+    initial_rate: u32,
+    sink: &mut dyn FnMut(&str, Id, &[u8], Option<&[u8]>),
+) -> (Fixture, gp::Plan) {
     let parts = [
         (100, target),
         (300, contributor),
@@ -404,7 +428,7 @@ pub(crate) fn fixture_with_retained_commission_funding(
         Some(native),
         None,
         Some(keys),
-        Some((250_000, 250_000)),
+        Some((initial_rate, initial_rate)),
         Some(sink),
         Some(ProspectiveGenesisParameters {
             schedule: gp::Schedule {

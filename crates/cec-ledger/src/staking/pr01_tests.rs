@@ -125,6 +125,7 @@ fn exhaust(book: &mut monetary::MonetaryBook, pool: Id, tag: u8) {
         .collect();
     book.assess_batch_with_lag(
         vec![AssessmentInput {
+            paged: None,
             order: EventOrder {
                 finalized_height: 1,
                 identity: [tag; 32],

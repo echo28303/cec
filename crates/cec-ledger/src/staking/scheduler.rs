@@ -221,12 +221,7 @@ impl State {
             current: native_powers(self.authority_at(height)?),
             next: native_powers(self.authority_at(height.checked_add(1).ok_or(Reject::Bounds)?)?),
             evidence_hash: block.evidence_hash,
-            evidence: self
-                .evidence
-                .iter()
-                .filter(|e| e.finalized_height == height)
-                .cloned()
-                .collect(),
+            evidence: self.checked_observed_evidence_at(height)?,
         })
     }
     pub fn current(&self) -> Vec<Power> {
@@ -349,7 +344,11 @@ impl State {
         height >= self.config.initial_height
             && (height - self.config.initial_height + 1) % self.config.epoch_blocks() == 0
     }
+    pub fn result_checked(&self, id: Id) -> Result<Option<ExitResult>> {
+        Ok(self.request_record(id)?.and_then(|r| r.result))
+    }
     pub fn result(&self, request: Id) -> Option<&ExitResult> {
+        assert!(!self.config.retained_frontier(), "use checked exit result");
         self.requests.get(&request)?.result.as_ref()
     }
     pub fn evidence_status(&self) -> EvidenceStatus {
@@ -385,6 +384,8 @@ impl State {
             timely: (e.finalized_seconds, e.finalized_nanos) <= (deadline_seconds, e.offense_nanos),
         })
     }
+    /// V2 exposes the current inclusion batch here. Exact older batches use
+    /// checked_observed_evidence_at so callers never mistake residency for history.
     pub fn observed_evidence(&self) -> &[ObservedEvidence] {
         &self.evidence
     }
@@ -593,6 +594,7 @@ impl State {
                 .ok_or(Reject::State)?
                 .begin_retained_candidate();
         }
+        next.archive_current_evidence()?;
         for e in evidence {
             if e.identity == [0; 32]
                 || e.finalized_height != height
@@ -690,6 +692,7 @@ impl State {
         // Completion debt is enforced after owner operations, not before the
         // exact-fit continuation has a chance to discharge its reserved step.
         next.retain_authority_projection()?;
+        next.archive_completed_operations()?;
         next.validate()?;
         next.inherit_checked_reward_history(self)?;
         *self = next;
@@ -1064,7 +1067,7 @@ impl State {
                 .values()
                 .next_back()
                 .map_or_else(|| next.current.clone(), |schedule| schedule.powers.clone());
-            next.exclude_tombstones(&mut powers, height);
+            next.exclude_tombstones(&mut powers, height)?;
             if powers.is_empty() {
                 next.halted_no_eligible = true;
             } else {

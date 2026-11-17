@@ -171,7 +171,7 @@ impl Capacity {
 
 const MAX_INTENTS: usize = MAX_PAYMENTS * 3 * (MAX_TRANSITIONS as usize + 1);
 
-fn digest(domain: &[u8], raw: &[u8]) -> Id {
+pub(crate) fn digest(domain: &[u8], raw: &[u8]) -> Id {
     let mut h = Sha256::new();
     h.update(domain);
     h.update((raw.len() as u64).to_le_bytes());
@@ -1463,7 +1463,7 @@ mod capacity_tests {
                     signature: [0; 64],
                 };
                 ack.signature = keys[signer as usize]
-                    .sign(&ack.statement().unwrap())
+                    .sign(&ack.statement_with_capacity(capacity).unwrap())
                     .to_bytes();
                 ack
             })
@@ -1488,6 +1488,296 @@ mod capacity_tests {
         assert_eq!(remaining, 0);
     }
 
+    #[test]
+    fn retained_intervals_cross_eight_with_constant_current_intent_delta_and_old_exclusion() {
+        let capacity = Capacity::DposB03Local;
+        let (context, keys, mut old, _) = fixture();
+        let members = keys
+            .iter()
+            .map(|key| (key.verifying_key().to_bytes(), 1))
+            .collect::<Vec<_>>();
+        let payment = PaymentFacts {
+            tx: [51; 32],
+            nullifiers: vec![[52; 32]],
+            authority: None,
+            output_count: 1,
+        };
+        let mut states = keys
+            .iter()
+            .map(|_| {
+                let mut state = LocalState::new(context, 0, &old).unwrap();
+                state.enable_handover_with_capacity(capacity).unwrap();
+                state.enable_retained_handover_intervals().unwrap();
+                state.reserve(&payment).unwrap();
+                state
+            })
+            .collect::<Vec<_>>();
+        let mut completed_roots = BTreeSet::new();
+        for ordinal in 1..=12u64 {
+            if ordinal == 5 || ordinal == 9 {
+                let generation = (ordinal - 1) / 4;
+                for state in &mut states {
+                    let prior = state.handover_completed_root();
+                    let unchanged = state.clone();
+                    assert!(
+                        state
+                            .select_retained_handover_interval(generation, [255; 32])
+                            .is_err()
+                    );
+                    assert_eq!(*state, unchanged);
+                    state
+                        .select_retained_handover_interval(generation, prior)
+                        .unwrap();
+                    assert_eq!(state.remaining_handover_allowance().unwrap(), 8);
+                }
+            }
+            let target =
+                Roster::from_weighted_keys(&members, ordinal + 1, [ordinal as u8 + 90; 32])
+                    .unwrap();
+            let transition = Transition::new_with_capacity(
+                context,
+                &old,
+                &target,
+                digest(
+                    b"CEC-RETAINED-TEST-REFERENCE-v1",
+                    &states[0].handover_completed_root(),
+                ),
+                capacity,
+            )
+            .unwrap();
+            let mut reports = Vec::new();
+            for (signer, state) in states.iter_mut().enumerate() {
+                state.transition_authority(&target).unwrap();
+                let projection = state
+                    .seal_handover_with_capacity(&transition, signer as u32, ordinal, capacity)
+                    .unwrap();
+                assert_eq!(
+                    projection.intents.len(),
+                    1,
+                    "only the uncarried current authority intent is on the wire"
+                );
+                assert_eq!(projection.facts.len(), 1);
+                let mut report = Report {
+                    transition: transition.clone(),
+                    signer: signer as u32,
+                    cut: ordinal,
+                    projection,
+                    dependencies: vec![],
+                    signature: [0; 64],
+                };
+                report.signature = keys[signer]
+                    .sign(&report.statement_with_capacity(capacity).unwrap())
+                    .to_bytes();
+                reports.push(report);
+            }
+            let manifest = Manifest::new_with_capacity(reports, &old, &target, capacity).unwrap();
+            let completion = complete(manifest, &keys, capacity);
+            let mut incomplete = completion.clone();
+            incomplete.acks.pop();
+            for (signer, state) in states.iter_mut().enumerate() {
+                state
+                    .install_handover_with_capacity(&completion.manifest, signer as u32, capacity)
+                    .unwrap();
+                let unchanged = state.clone();
+                assert!(
+                    state
+                        .release_handover_with_capacity(&incomplete, capacity)
+                        .is_err()
+                );
+                assert_eq!(*state, unchanged);
+                state
+                    .release_handover_with_capacity(&completion, capacity)
+                    .unwrap();
+                assert_eq!(state.completed_handovers(), ordinal);
+                assert!(state.handover_projection().unwrap().intents.is_empty());
+                let mut conflict = payment.clone();
+                conflict.tx = [53; 32];
+                assert!(matches!(
+                    state.reserve_completion(&conflict),
+                    Err(crate::Error::ReservationConflict)
+                ));
+                state.continue_reserve(&payment).unwrap();
+            }
+            assert!(completed_roots.insert(states[0].handover_completed_root()));
+            assert!(
+                states
+                    .iter()
+                    .all(|s| s.handover_completed_root() == states[0].handover_completed_root())
+            );
+            old = target;
+        }
+        for ordinal in 0..15u8 {
+            let extra = PaymentFacts {
+                tx: [ordinal + 110; 32],
+                nullifiers: vec![[ordinal + 150; 32]],
+                authority: None,
+                output_count: 1,
+            };
+            states[0].reserve_completion(&extra).unwrap();
+        }
+        let seventeenth = PaymentFacts {
+            tx: [200; 32],
+            nullifiers: vec![[201; 32]],
+            authority: None,
+            output_count: 1,
+        };
+        assert_eq!(
+            states[0].reserve_completion(&seventeenth),
+            Err(crate::Error::CapacityExhausted)
+        );
+        assert_eq!(capacity.max_local_payments(), 16);
+        assert_eq!(capacity.max_origin_dependency_bytes(), 524288);
+    }
+
+    #[test]
+    fn retained_unused_target_imports_ten_cuts_and_refuses_missing_or_own_private_history() {
+        let capacity = Capacity::DposB03Local;
+        let (context, mut keys, _, _) = fixture();
+        keys.push(SigningKey::from_bytes(&[55; 32]));
+        let members = keys
+            .iter()
+            .enumerate()
+            .map(|(i, key)| (key.verifying_key().to_bytes(), if i == 4 { 0 } else { 1 }))
+            .collect::<Vec<_>>();
+        let initial = Roster::from_weighted_keys(&members, 1, [66; 32]).unwrap();
+        let fresh = || {
+            let mut state = LocalState::new(context, 0, &initial).unwrap();
+            state.enable_handover_with_capacity(capacity).unwrap();
+            state.enable_retained_handover_intervals().unwrap();
+            state
+        };
+        let mut states = (0..4).map(|_| fresh()).collect::<Vec<_>>();
+        let mut unused = fresh();
+        let mut missing = fresh();
+        let mut old = initial;
+        for ordinal in 1..=10u64 {
+            if ordinal == 5 || ordinal == 9 {
+                for state in &mut states {
+                    state
+                        .select_retained_handover_interval(
+                            (ordinal - 1) / 4,
+                            state.handover_completed_root(),
+                        )
+                        .unwrap();
+                }
+            }
+            let target =
+                Roster::from_weighted_keys(&members, ordinal + 1, [ordinal as u8 + 100; 32])
+                    .unwrap();
+            let transition = Transition::new_with_capacity(
+                context,
+                &old,
+                &target,
+                digest(
+                    b"CEC-RETAINED-TEST-REFERENCE-v1",
+                    &states[0].handover_completed_root(),
+                ),
+                capacity,
+            )
+            .unwrap();
+            let mut reports = Vec::new();
+            for (i, state) in states.iter_mut().enumerate() {
+                state.transition_authority(&target).unwrap();
+                let projection = state
+                    .seal_handover_with_capacity(&transition, i as u32, ordinal, capacity)
+                    .unwrap();
+                let mut report = Report {
+                    transition: transition.clone(),
+                    signer: i as u32,
+                    cut: ordinal,
+                    projection,
+                    dependencies: vec![],
+                    signature: [0; 64],
+                };
+                report.signature = keys[i]
+                    .sign(&report.statement_with_capacity(capacity).unwrap())
+                    .to_bytes();
+                reports.push(report);
+            }
+            let completion = complete(
+                Manifest::new_with_capacity(reports, &old, &target, capacity).unwrap(),
+                &keys,
+                capacity,
+            );
+            unused.transition_authority(&target).unwrap();
+            missing.transition_authority(&target).unwrap();
+            if ordinal == 1 {
+                let mut own = unused.clone();
+                let before = own.clone();
+                assert!(
+                    own.import_retained_handover_history(&completion, 0)
+                        .is_err()
+                );
+                assert_eq!(own, before);
+                let mut altered = completion.clone();
+                altered.acks.pop();
+                let before = unused.clone();
+                assert!(
+                    unused
+                        .import_retained_handover_history(&altered, 4)
+                        .is_err()
+                );
+                assert_eq!(unused, before);
+                let mut altered = completion.clone();
+                altered.manifest.reports[0].projection.halted = true;
+                assert!(
+                    unused
+                        .import_retained_handover_history(&altered, 4)
+                        .is_err()
+                );
+                assert_eq!(unused, before);
+            }
+            unused
+                .import_retained_handover_history(&completion, 4)
+                .unwrap();
+            if ordinal != 10 {
+                missing
+                    .import_retained_handover_history(&completion, 4)
+                    .unwrap();
+            }
+            for (i, state) in states.iter_mut().enumerate() {
+                state
+                    .install_handover_with_capacity(&completion.manifest, i as u32, capacity)
+                    .unwrap();
+                state
+                    .release_handover_with_capacity(&completion, capacity)
+                    .unwrap();
+            }
+            assert_eq!(
+                unused.handover_completed_root(),
+                states[0].handover_completed_root()
+            );
+            assert_eq!(unused.remaining_handover_allowance().unwrap(), 8);
+            old = target;
+        }
+        let mut active = members;
+        active[4].1 = 1;
+        let target = Roster::from_weighted_keys(&active, 12, [122; 32]).unwrap();
+        unused.transition_authority(&target).unwrap();
+        missing.transition_authority(&target).unwrap();
+        let transition = Transition::new_with_capacity(
+            context,
+            &old,
+            &target,
+            digest(
+                b"CEC-RETAINED-TEST-REFERENCE-v1",
+                &unused.handover_completed_root(),
+            ),
+            capacity,
+        )
+        .unwrap();
+        assert!(
+            missing
+                .admit_handover_target_with_capacity(&transition, 4, capacity)
+                .is_err()
+        );
+        unused
+            .admit_handover_target_with_capacity(&transition, 4, capacity)
+            .unwrap();
+        assert_eq!(unused.completed_handovers(), 10);
+        assert_eq!(unused.pending_handover_transition(), Some(&transition));
+        assert!(!unused.financial_ready());
+    }
     #[test]
     fn s06_pinned_cut_survives_native_advance_and_releases_before_catchup() {
         let capacity = Capacity::DposS06Local;

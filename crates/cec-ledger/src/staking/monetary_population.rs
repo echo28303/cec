@@ -269,6 +269,52 @@ impl Population {
         )?;
         Ok(Valuation { source: self, plan })
     }
+    pub(super) fn frozen_valuation(
+        &self,
+        total: Units,
+        work: &mut Work,
+    ) -> Result<FrozenValuation> {
+        let valuation = self.project(total, work)?;
+        Ok(FrozenValuation {
+            source: self.clone(),
+            plan: valuation.plan,
+        })
+    }
+    /// Owning bounded page traversal of immutable member roots. One consumable
+    /// candidate Work covers every page and the callback's mutations.
+    pub(super) fn visit_members<F>(&self, work: &mut Work, mut visit: F) -> Result<()>
+    where
+        F: FnMut(Id, Role, Units, &mut Work) -> Result<()>,
+    {
+        for (weight, members) in &self.buckets {
+            for role in [Role::SelfBond, Role::Delegation] {
+                let root = members.root(role);
+                let mut cursor = None;
+                loop {
+                    work.reads = work.reads.checked_sub(34 * 65).ok_or(Reject::Bounds)?;
+                    let page = storage(self.store.lock().map_err(|_| Reject::State)?.page(
+                        root,
+                        &[],
+                        cursor.as_ref(),
+                        64,
+                    ))?;
+                    for (key, value) in page.rows {
+                        if value != [role as u8] {
+                            return Err(Reject::State);
+                        }
+                        let id = key.try_into().map_err(|_| Reject::State)?;
+                        visit(id, role, *weight, work)?;
+                    }
+                    cursor = page.next;
+                    if cursor.is_none() {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn encode(&self) -> Result<Vec<u8>> {
         let mut bytes = MAGIC.to_vec();
         bytes.extend(self.scope);
@@ -383,6 +429,36 @@ pub(super) struct Valuation<'a> {
     source: &'a Population,
     plan: hamilton::Plan,
 }
+/// Owned immutable roots and the one exact global Hamilton plan. It is never
+/// encoded or accepted from a client; only the owning checked projection makes it.
+pub(super) struct FrozenValuation {
+    source: Population,
+    plan: hamilton::Plan,
+}
+impl FrozenValuation {
+    pub(super) fn matches(&self, source: &Population, total: Units) -> bool {
+        self.source == *source && self.plan.total == total
+    }
+    pub(super) fn assets(&self, id: Id, work: &mut Work) -> Result<Option<Units>> {
+        let Some((weight, _)) = self.source.membership(id, work)? else {
+            return Ok(None);
+        };
+        allocation(&self.plan, id, weight).map(Some)
+    }
+}
+fn allocation(plan: &hamilton::Plan, id: Id, weight: Units) -> Result<Units> {
+    let row = plan
+        .buckets
+        .iter()
+        .find(|row| row.old_weight == weight)
+        .ok_or(Reject::State)?;
+    let winner = match row.winners {
+        hamilton::Winners::None => false,
+        hamilton::Winners::All => true,
+        hamilton::Winners::ThroughId(cut) => id <= cut,
+    };
+    row.floor.checked_add(Units::new(u64::from(winner))?)
+}
 impl Valuation<'_> {
     pub(super) fn role_assets(&self, role: Role) -> Units {
         match role {
@@ -397,35 +473,51 @@ impl Valuation<'_> {
         let Some((weight, _role)) = self.source.membership(id, work)? else {
             return Ok(None);
         };
-        let row = self
-            .plan
-            .buckets
-            .iter()
-            .find(|r| r.old_weight == weight)
-            .ok_or(Reject::State)?;
-        let winner = match row.winners {
-            hamilton::Winners::None => false,
-            hamilton::Winners::All => true,
-            hamilton::Winners::ThroughId(cut) => id <= cut,
-        };
-        Ok(Some(row.floor.checked_add(Units::new(u64::from(winner))?)?))
+        allocation(&self.plan, id, weight).map(Some)
     }
     /// Canonical QN01 preserves every member and original root. Injectivity for
     /// T>=S permits bounded ID-prefix splits and rekeys, not a history scan/union.
     pub(super) fn rebase(self, work: &mut Work) -> Result<Population> {
+        let selected = self.source;
+        self.rebase_selected(selected, work, true)
+    }
+    /// Preserve the original global allocation for an owning subset formed by
+    /// checked whole-origin removals. Re-running Hamilton on the smaller pool
+    /// would redistribute innocent rounding. No membership is imported here.
+    pub(super) fn rebase_subset(
+        self,
+        selected: &Population,
+        work: &mut Work,
+    ) -> Result<Population> {
+        self.rebase_selected(selected, work, false)
+    }
+    fn rebase_selected(
+        self,
+        selected: &Population,
+        work: &mut Work,
+        full: bool,
+    ) -> Result<Population> {
+        if selected.scope != self.source.scope
+            || selected
+                .buckets
+                .keys()
+                .any(|weight| !self.source.buckets.contains_key(weight))
+        {
+            return Err(Reject::Context);
+        }
         self.plan.ensure_injective_rebase()?;
-        let generation = self
-            .source
-            .generation
-            .checked_add(1)
-            .ok_or(Reject::Bounds)?;
+        let generation = selected.generation.checked_add(1).ok_or(Reject::Bounds)?;
         let mut next = Population::empty(
             self.source.store.clone(),
             self.source.scope,
             self.source.limits,
         )?;
         let mut store = self.source.store.lock().map_err(|_| Reject::State)?;
-        for (row, old) in self.plan.buckets.iter().zip(self.source.buckets.values()) {
+        let mut expected_assets = Units::ZERO;
+        for row in &self.plan.buckets {
+            let Some(old) = selected.buckets.get(&row.old_weight) else {
+                continue;
+            };
             let empty = store.empty_root();
             let mut losers = Members {
                 self_bond: empty.clone(),
@@ -460,11 +552,15 @@ impl Valuation<'_> {
                     Role::SelfBond => row.self_winners,
                     Role::Delegation => row.delegation_winners,
                 };
-                if won.count() != expected
+                if (full && won.count() != expected)
                     || won.count().checked_add(lost.count()) != Some(root.count())
                 {
                     return Err(Reject::State);
                 }
+                expected_assets = expected_assets.checked_add(Units::new(
+                    u128::from(row.floor.get()) * u128::from(root.count())
+                        + u128::from(won.count()),
+                )?)?;
                 winners.set(role, won);
                 losers.set(role, lost);
             }
@@ -489,8 +585,13 @@ impl Valuation<'_> {
         next.generation = generation;
         // The role totals of economic units after QN01 equal the original
         // projected assets. Checking this consumes no origin traversal.
-        if next.economic_shares()? != self.plan.total
-            || next.member_count()? != self.source.member_count()?
+        if next.economic_shares()?
+            != if full {
+                self.plan.total
+            } else {
+                expected_assets
+            }
+            || next.member_count()? != selected.member_count()?
         {
             return Err(Reject::State);
         }

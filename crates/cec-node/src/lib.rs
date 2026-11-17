@@ -4,6 +4,11 @@ mod anchor_sync;
 mod b06_local;
 pub use b06_local::FinancialHistory as B06FinancialHistory;
 pub use b06_local::FinancialHistory as B04FinancialHistory;
+#[cfg(feature = "local-fault-tests")]
+pub use b06_local::{
+    test_bind_current_financial_selection, test_current_financial_cut,
+    test_current_financial_selection,
+};
 mod bench_events;
 mod collector;
 #[cfg(feature = "local-fault-tests")]
@@ -331,12 +336,10 @@ impl Node {
                         node.metrics.bench_event(event.result(&verified));
                     }
                     let verified = verified?;
-                    if verified
-                        .nullifiers()
-                        .iter()
-                        .any(|nf| ledger.spends().contains_key(nf))
-                    {
-                        return Err(Code::AlreadyCheckpointed);
+                    for nf in verified.nullifiers() {
+                        if ledger.spend_checked(nf).map_err(error::ledger)?.is_some() {
+                            return Err(Code::AlreadyCheckpointed);
+                        }
                     }
                     admission::Checked::verified(&verified, &node.descriptor, node.context)
                         .map(Arc::new)

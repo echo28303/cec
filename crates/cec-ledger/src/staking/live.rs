@@ -140,10 +140,74 @@ impl State {
         Ok(&self.live.get(&pool).ok_or(Reject::Context)?.origin)
     }
     pub fn control_receipt(&self, id: Id) -> Option<&ControlReceipt> {
+        assert!(
+            self.retained_controls.is_none(),
+            "use checked_control_receipt for retained controls"
+        );
         self.controls.get(&id)
     }
     pub fn control_receipts(&self) -> impl Iterator<Item = (&Id, &ControlReceipt)> {
+        assert!(
+            self.retained_controls.is_none(),
+            "use checked_control_receipts for retained controls"
+        );
         self.controls.iter()
+    }
+    pub fn checked_control_receipt(&self, id: Id) -> Result<Option<ControlReceipt>> {
+        match &self.retained_controls {
+            Some(rows) => rows.receipt(id),
+            None => Ok(self.controls.get(&id).cloned()),
+        }
+    }
+    /// Explicit streaming historical query; not a resident current-state map.
+    pub fn checked_control_receipts(
+        &self,
+    ) -> Box<dyn Iterator<Item = Result<(Id, ControlReceipt)>> + '_> {
+        match &self.retained_controls {
+            Some(rows) => Box::new(rows.rows(None)),
+            None => Box::new(self.controls.iter().map(|(id, r)| Ok((*id, r.clone())))),
+        }
+    }
+    pub(super) fn controls_at(
+        &self,
+        height: u64,
+    ) -> Box<dyn Iterator<Item = Result<(Id, ControlReceipt)>> + '_> {
+        match &self.retained_controls {
+            Some(rows) => Box::new(rows.rows(Some(height))),
+            None => Box::new(
+                self.controls
+                    .iter()
+                    .filter(move |(_, r)| r.accepted_height == height)
+                    .map(|(id, r)| Ok((*id, r.clone()))),
+            ),
+        }
+    }
+    pub fn checked_control_count(&self) -> u64 {
+        self.retained_controls
+            .as_ref()
+            .map_or(self.controls.len() as u64, |r| r.count())
+    }
+    /// Bounded V2 observation of the exact checked receipt count and selected
+    /// PageStore root commitment. This DATA grants no signing authority.
+    pub fn checked_control_summary(&self) -> Result<(u64, Id)> {
+        self.retained_controls
+            .as_ref()
+            .ok_or(Reject::Context)?
+            .checked_summary(self.height)
+    }
+    pub fn validate_control_context(&self, expected: Context) -> Result<()> {
+        if let Some(rows) = &self.retained_controls {
+            if rows.context().is_some_and(|c| c != expected) {
+                return Err(Reject::Context);
+            }
+        } else {
+            for r in self.controls.values() {
+                if r.request()?.context != expected {
+                    return Err(Reject::Context);
+                }
+            }
+        }
+        Ok(())
     }
     pub(super) fn new_live_account(&self, r: &Registration) -> Result<PoolAccount> {
         Ok(PoolAccount {
@@ -201,12 +265,8 @@ impl State {
                         .iter()
                         .any(|key| *key == r.operator || *key == r.consensus)
                     })
-                    || self
-                        .used_consensus_before(request)
-                        .contains_key(&r.operator)
-                    || self
-                        .used_consensus_before(request)
-                        .contains_key(&r.consensus)
+                    || self.used_consensus_before(request, r.operator)?
+                    || self.used_consensus_before(request, r.consensus)?
                     || self.rotation.as_ref().is_some_and(|old| {
                         old.request.new_key == r.operator || old.request.new_key == r.consensus
                     })
@@ -237,9 +297,7 @@ impl State {
                                 || r.origin.consensus == *financial_key
                                 || r.consensus == *financial_key
                         })
-                        || self
-                            .used_consensus_before(request)
-                            .contains_key(financial_key)
+                        || self.used_consensus_before(request, *financial_key)?
                     {
                         return Err(Reject::Authorization);
                     }
@@ -250,7 +308,7 @@ impl State {
                             || r.origin.consensus == *new_key
                             || r.consensus == *new_key
                             || r.financial_key == Some(*new_key)
-                    }) || self.used_consensus_before(request).contains_key(new_key)
+                    }) || self.used_consensus_before(request, *new_key)?
                     {
                         return Err(Reject::Authorization);
                     }
@@ -331,6 +389,14 @@ impl State {
     /// an earlier cut. Funding is checked by the common ledger's exact replay.
     pub(super) fn registry_at(&self, height: u64) -> Result<BTreeMap<Id, LiveCandidate>> {
         let mut rows = self.genesis_registry();
+        if let Some(history) = &self.retained_controls {
+            for pool in self.live.keys() {
+                if let Some(row) = history.registry_row(*pool, height)? {
+                    rows.insert(*pool, row);
+                }
+            }
+            return Ok(rows);
+        }
         if !self.config.live_registry() {
             if !self.controls.is_empty() {
                 return Err(Reject::Context);
@@ -386,6 +452,9 @@ impl State {
         if self.config.live_registry() && self.live.len() > MAX_LIVE_POOLS {
             return Err(Reject::Bounds);
         }
+        if self.retained_controls.is_some() && !self.controls.is_empty() {
+            return Err(Reject::State);
+        }
         for r in self.controls.values() {
             if r.accepted_height > self.height
                 || r.accepted_height < self.config.initial_height
@@ -411,7 +480,7 @@ impl State {
         // signatures. They never consume a fresh sequence or create another duty.
         if self.config.authority_continuity() {
             let id = candidate.identity().map_err(|_| Reject::Encoding)?;
-            if let Some(receipt) = self.controls.get(&id) {
+            if let Some(receipt) = self.checked_control_receipt(id)? {
                 if receipt.candidate != candidate.encode().map_err(|_| Reject::Encoding)? {
                     return Err(Reject::Conflict);
                 }
@@ -425,13 +494,23 @@ impl State {
                     .map_err(|_| Reject::Authorization);
             }
         }
-        if self.halted_no_eligible || self.controls.len() >= MAX_CONTROLS {
+        if self.halted_no_eligible
+            || (self.retained_controls.is_none() && self.controls.len() >= MAX_CONTROLS)
+        {
             return Err(Reject::Bounds);
         }
-        if self.controls.values().any(|r| {
-            r.request()
-                .is_ok_and(|r| r.pool == request.pool && r.request_id == request.request_id)
-        }) {
+        if self
+            .retained_controls
+            .as_ref()
+            .map(|rows| rows.request(request.pool, request.request_id))
+            .transpose()?
+            .flatten()
+            .is_some()
+            || self.controls.values().any(|r| {
+                r.request()
+                    .is_ok_and(|r| r.pool == request.pool && r.request_id == request.request_id)
+            })
+        {
             return Err(Reject::Conflict);
         }
         let original = self.live.get(&request.pool);
@@ -462,7 +541,9 @@ impl State {
         }
         let checked = self.check_live_control(candidate, checked.request().context)?;
         if self.config.authority_continuity()
-            && self.controls.contains_key(&checked.candidate_identity())
+            && self
+                .checked_control_receipt(checked.candidate_identity())?
+                .is_some()
         {
             return Ok(());
         }
@@ -480,14 +561,28 @@ impl State {
             .get_mut(&request.pool)
             .ok_or(Reject::State)?
             .minimum = next.live[&request.pool].minimum;
-        next.controls.insert(
-            checked.candidate_identity(),
-            ControlReceipt {
-                candidate: candidate.encode().map_err(|_| Reject::Encoding)?,
-                accepted_height: next.height,
-                accepted_operation: position,
-            },
-        );
+        let receipt = ControlReceipt {
+            candidate: candidate.encode().map_err(|_| Reject::Encoding)?,
+            accepted_height: next.height,
+            accepted_operation: position,
+        };
+        if next.retained_controls.is_some() {
+            let index_rows = retained_controls::RetainedControls::insertion_rows(
+                checked.candidate_identity(),
+                &receipt,
+                next.live.get(&request.pool).ok_or(Reject::State)?,
+            )?;
+            next.charge_claim_rows(index_rows)?;
+        }
+        if let Some(history) = &mut next.retained_controls {
+            history.put(
+                &checked,
+                &receipt,
+                next.live.get(&request.pool).ok_or(Reject::State)?,
+            )?;
+        } else {
+            next.controls.insert(checked.candidate_identity(), receipt);
+        }
         next.validate_live_registry()?;
         next.maximum_encoded_bytes()?;
         next.check_completion_horizon(0)?;
@@ -497,7 +592,24 @@ impl State {
 }
 
 impl State {
-    fn used_consensus_before(&self, request: &ControlRequest) -> BTreeMap<Id, Id> {
+    fn used_consensus_before(&self, request: &ControlRequest, key: Id) -> Result<bool> {
+        if self
+            .genesis
+            .partition()
+            .pools()
+            .iter()
+            .any(|p| p.registration.consensus == key)
+        {
+            return Ok(true);
+        }
+        if let Some(rows) = &self.retained_controls {
+            let position = rows
+                .request(request.pool, request.request_id)?
+                .map(|id| rows.receipt(id)?.ok_or(Reject::State))
+                .transpose()?
+                .map(|r| (r.accepted_height, r.accepted_operation));
+            return Ok(rows.used_key(key, position)?.is_some());
+        }
         let mut result = self
             .genesis
             .partition()
@@ -529,7 +641,7 @@ impl State {
                 }
             }
         }
-        result
+        Ok(result.contains_key(&key))
     }
     /// Ordered immutable financial slots at one historical authority coordinate.
     /// Genesis keys must be supplied in the authenticated descriptor order.
@@ -560,6 +672,27 @@ impl State {
             }
         }
         let mut result = genesis.to_vec();
+        if let Some(history) = &self.retained_controls {
+            let mut enrollments = Vec::new();
+            for pool in self.live.keys() {
+                if let Some((key, h, operation)) = history.enrollment(*pool)? {
+                    if h <= height {
+                        enrollments.push((h, operation, *pool, key));
+                    }
+                }
+            }
+            enrollments.sort_by_key(|r| (r.0, r.1));
+            for (_, _, pool, key) in enrollments {
+                if !pools.insert(pool) || !keys.insert(key) {
+                    return Err(Reject::Authorization);
+                }
+                result.push((pool, key));
+            }
+            if result.len() > cec_core::handover::Capacity::DposB03Local.max_slots() {
+                return Err(Reject::Bounds);
+            }
+            return Ok(result);
+        }
         let mut controls = self
             .controls
             .values()
@@ -582,6 +715,30 @@ impl State {
     }
     /// All authorized successor requests in their canonical administration order.
     pub fn consensus_history(&self, pool: Id) -> Result<Vec<(Id, Id, u64, u64, u64, Id)>> {
+        if self.retained_controls.is_some() {
+            let mut result = Vec::new();
+            for row in self.checked_control_receipts() {
+                let (_, receipt) = row?;
+                let request = receipt.request()?;
+                if request.pool == pool {
+                    if let ControlAction::RotateConsensus {
+                        old_key, new_key, ..
+                    } = request.action
+                    {
+                        let h = self.routine_snapshot_including(receipt.accepted_height)?;
+                        result.push((
+                            old_key,
+                            new_key,
+                            receipt.accepted_height,
+                            h,
+                            h.checked_add(2).ok_or(Reject::Bounds)?,
+                            request.identity().map_err(|_| Reject::Encoding)?,
+                        ));
+                    }
+                }
+            }
+            return Ok(result);
+        }
         let mut receipts = self.controls.values().collect::<Vec<_>>();
         receipts.sort_by_key(|r| (r.accepted_height, r.accepted_operation));
         let mut result = Vec::new();
@@ -606,5 +763,95 @@ impl State {
             }
         }
         Ok(result)
+    }
+    /// Historical successor lookup without materializing the administration log.
+    pub(super) fn control_consensus_at(&self, pool: Id, height: u64) -> Result<Id> {
+        let origin = self.registration(pool)?.consensus;
+        if let Some(rows) = &self.retained_controls {
+            return Ok(rows.consensus(pool, height)?.unwrap_or(origin));
+        }
+        let mut result = origin;
+        for (_, key, _, _, effective, _) in self.consensus_history(pool)? {
+            if effective <= height {
+                result = key;
+            }
+        }
+        Ok(result)
+    }
+    pub(super) fn retained_commission_at(
+        &self,
+        pool: Id,
+        height: u64,
+    ) -> Result<Option<rewards::CommissionChange>> {
+        self.retained_controls
+            .as_ref()
+            .ok_or(Reject::Context)?
+            .commission(pool, height)
+    }
+    /// Full signed rederivation belongs to cold/durable admission, never the
+    /// unchanged live callback. All derived point indexes are checked exactly;
+    /// the total selected key count also rejects orphaned extra rows.
+    pub(super) fn audit_retained_controls(&self) -> Result<()> {
+        let Some(history) = &self.retained_controls else {
+            return Ok(());
+        };
+        if !self.controls.is_empty() {
+            return Err(Reject::State);
+        }
+        if let Some(end) = history.checked_prefix()? {
+            if end.is_some_and(|(height, _)| height > self.height) {
+                return Err(Reject::State);
+            }
+            return Ok(());
+        }
+        let mut rows = self.genesis_registry();
+        let mut count = 0u64;
+        let mut indexes = 0u64;
+        let mut previous = None;
+        for record in history.rows(None).scheduled() {
+            let (id, receipt) = record?;
+            let position = (receipt.accepted_height, receipt.accepted_operation);
+            if previous.is_some_and(|p| p >= position)
+                || receipt.accepted_height > self.height
+                || receipt.accepted_height < self.config.initial_height
+                || self.history_record(receipt.accepted_height)?.is_none()
+            {
+                return Err(Reject::State);
+            }
+            previous = Some(position);
+            let candidate = Candidate::decode(&receipt.candidate).map_err(|_| Reject::Encoding)?;
+            let request = control_request(&candidate)?;
+            self.control_base_context(&request)?;
+            if history.context() != Some(request.context) {
+                return Err(Reject::Context);
+            }
+            let original = rows.get(&request.pool);
+            let sequence = original
+                .map_or(Some(1), |r| r.sequence.checked_add(1))
+                .ok_or(Reject::Bounds)?;
+            request
+                .verify_candidate(
+                    &candidate,
+                    request.context,
+                    original.map(|r| &r.origin),
+                    sequence,
+                )
+                .map_err(|_| Reject::Authorization)?;
+            self.apply_control_row(&mut rows, &request, receipt.accepted_height)?;
+            indexes = indexes
+                .checked_add(history.verify_indexes(
+                    id,
+                    &receipt,
+                    rows.get(&request.pool).ok_or(Reject::State)?,
+                )?)
+                .ok_or(Reject::Bounds)?;
+            count = count.checked_add(1).ok_or(Reject::Bounds)?;
+        }
+        history.verify_counts(count, indexes)?;
+        if rows != self.live {
+            return Err(Reject::State);
+        }
+        history.mark_checked(previous)?;
+        Ok(())
     }
 }

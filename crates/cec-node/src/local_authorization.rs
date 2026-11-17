@@ -198,8 +198,23 @@ fn validate_current_snapshot_configuration(
     manifest: &Value,
 ) -> Result<()> {
     let descriptor = genesis.ledger().descriptor();
+    let retained = if descriptor.dpos_b10_retained_frontier_local() {
+        Some(crate::b06_local::checked_retained_selection(
+            config, genesis,
+        )?)
+    } else {
+        None
+    };
     let (run_root, authorization_schema, history_schema, members) =
-        if descriptor.dpos_b10_lifetime_local() {
+        if let Some((root, _)) = &retained {
+            use cec_core::pndr_dpos_b10_a6_binding as selected;
+            (
+                root.to_str().ok_or(Code::WrongProfile)?,
+                selected::OWNER_FRONTIER_AUTHORIZATION_SCHEMA,
+                selected::OWNER_FRONTIER_FINANCIAL_HISTORY_SCHEMA,
+                cec_core::pndr_dpos_b10_p6_binding::MEMBERS,
+            )
+        } else if descriptor.dpos_b10_lifetime_local() {
             use cec_core::pndr_dpos_b10_p7_binding as selected;
             (
                 selected::RUN_ROOT,
@@ -223,7 +238,11 @@ fn validate_current_snapshot_configuration(
         .current_financial_history
         .as_ref()
         .ok_or(Code::WrongProfile)?;
-    history.check_selection(run_root, history_schema)?;
+    if let Some((root, maximum)) = &retained {
+        history.check_retained_selection(root, *maximum)?;
+    } else {
+        history.check_selection(run_root, history_schema)?;
+    }
     cec_api::id(&history.independent_pin_sha256_hex)?;
     if !descriptor.dpos_b10_unified_local()
         || !descriptor.network_admission_allowed()

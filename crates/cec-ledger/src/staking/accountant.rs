@@ -66,7 +66,7 @@ impl State {
                 &operator,
                 false,
             )?;
-            self.exclude_tombstones(&mut prospective, self.height);
+            self.exclude_tombstones(&mut prospective, self.height)?;
             self.validate_fixed_members(&prospective)?;
             return Ok(outputs);
         }
@@ -118,8 +118,8 @@ impl State {
     }
     /// Audit accepted request ownership without consulting current clearance.
     pub fn historical_reserve_request(&self, request: Id) -> Result<(Id, u64, Metadata)> {
-        self.validate_durable()?;
-        let r = self.requests.get(&request).ok_or(Reject::Context)?;
+        self.validate_durable_for_read()?;
+        let r = self.request_record(request)?.ok_or(Reject::Context)?;
         let scheduler::RequestMode::Reserve { result } = r.mode else {
             return Err(Reject::Context);
         };
@@ -152,7 +152,7 @@ impl State {
         }
         // A captured Reserve has its own typed accepted history. It cannot be
         // relabelled as a SHARE cohort or a legacy commission Reserve credit.
-        if let Ok(result) = self.reserve_result_by_identity(e.history) {
+        if let Some(result) = self.find_reserve_result(e.history)? {
             if !self.config.reserve_withdrawal()
                 || m.role != Role::SelfBond
                 || !matches!(
@@ -163,8 +163,8 @@ impl State {
                 || result.amount != m.units
                 || e.basis != result.amount
                 || result.realized_height.is_none()
-                || !self.consumed.contains(&result.identity)
-                || !self.consumed.contains(&result.source)
+                || !self.source_consumed_checked(result.identity)?
+                || !self.source_consumed_checked(result.source)?
                 || (m.target_lineage != [0; 32]
                     && !(self.config.pr01_h() && matches!(m.class, Class::Exit | Class::Resolved)))
                 || (matches!(m.class, Class::BondedReserve | Class::ReserveReserved)
@@ -205,10 +205,8 @@ impl State {
         // Only an accepted SHARE prefix can introduce another history. Proof
         // membership and the predecessor relation retain its exact private chain;
         // its finite original basis cannot be inflated or relabelled Delegation.
-        let c = p
-            .commission
-            .credits
-            .get(&e.history)
+        let c = self
+            .commission_credit_record(m.pool, e.history)?
             .ok_or(Reject::Context)?;
         if !self.config.operator_share_exits()
             || m.role != Role::SelfBond
@@ -218,7 +216,7 @@ impl State {
             || c.metadata.role != Role::SelfBond
             || c.metadata.exposures
                 != vec![cec_nam::dpos::Exposure::new(c.identity, c.metadata.units)]
-            || !self.consumed.contains(&c.identity)
+            || !self.source_consumed_checked(c.identity)?
             || e.basis > c.metadata.units
             || ((m.class.is_shares()
                 || matches!(
@@ -236,8 +234,7 @@ impl State {
             return Err(Reject::Authorization);
         }
         let r = self
-            .requests
-            .get(&input.reservation)
+            .request_record(input.reservation)?
             .ok_or(Reject::Authorization)?;
         if !matches!(
             r.mode,
@@ -288,8 +285,8 @@ impl State {
                 return Err(Reject::Authorization);
             }
             let domain = self.economic_exit_domain(input)?;
-            let debit = self.monetary_debits.iter().find(|debit| debit.height == height && matches!(debit.kind, monetary_state::EconomicDebitKind::Redeem { domain: recorded } if recorded == domain)
-                && debit.input_units == input.units).ok_or(Reject::Context)?;
+            let debits = self.economic_debits_at(height)?;
+            let debit=debits.iter().find(|debit|matches!(debit.kind,monetary_state::EconomicDebitKind::Redeem{domain:recorded}if recorded==domain) && debit.input_units==input.units).ok_or(Reject::Context)?;
             let mut output = input.clone();
             output.units = Units::from_atoms(debit.payout_atoms)?
                 .checked_add(debit.carry)?
@@ -409,8 +406,10 @@ impl State {
         if (matches!(
             s.action,
             Action::Adopt | Action::AdoptCommission | Action::Deposit
-        ) && self.consumed.contains(&s.entitlement))
-            || s.nullifiers.iter().any(|n| self.spent.contains(&n.bytes()))
+        ) && self.source_consumed_checked(s.entitlement)?)
+            || s.nullifiers.iter().try_fold(false, |spent, n| {
+                Ok::<_, Reject>(spent || self.claim_spent_checked(n.bytes())?)
+            })?
         {
             return Err(Reject::Conflict);
         }
@@ -420,17 +419,15 @@ impl State {
         if matches!(s.action, Action::CaptureReserve | Action::RealizeReserve) {
             self.check_reserve_statement(s)?;
             self.check_completion_statement(s)?;
-            let mut commitments = self.commitments.clone();
-            commitments.extend(s.outputs.iter().map(|(cm, _)| *cm));
-            if !commitments.is_empty() {
-                cec_nam::proof::NoteTree::new(&commitments).map_err(|_| Reject::Conflict)?;
-            }
+            self.check_claim_append(&s.outputs.iter().map(|(cm, _)| *cm).collect::<Vec<_>>())?;
             return Ok(());
         }
         let outputs = s.outputs.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>();
         if s.action == Action::Deposit {
             let pending = outputs.first().ok_or(Reject::Encoding)?;
-            if self.consumed.contains(&s.entitlement) || self.entries.contains_key(&s.entitlement) {
+            if self.source_consumed_checked(s.entitlement)?
+                || self.entry_record_checked(s.entitlement)?.is_some()
+            {
                 return Err(Reject::Conflict);
             }
             if outputs
@@ -446,7 +443,7 @@ impl State {
                 return Err(Reject::Context);
             }
         } else if matches!(s.action, Action::Adopt | Action::AdoptCommission) {
-            if self.consumed.contains(&s.entitlement) {
+            if self.source_consumed_checked(s.entitlement)? {
                 return Err(Reject::Conflict);
             }
             let (owner, metadata) = if s.action == Action::Adopt
@@ -469,7 +466,9 @@ impl State {
             if s.root != self.root()? {
                 return Err(Reject::Context);
             }
-            if s.nullifiers.iter().any(|n| self.spent.contains(&n.bytes())) {
+            if s.nullifiers.iter().try_fold(false, |spent, n| {
+                Ok::<_, Reject>(spent || self.claim_spent_checked(n.bytes())?)
+            })? {
                 return Err(Reject::Conflict);
             }
             let input = &s.inputs[0];
@@ -484,14 +483,14 @@ impl State {
                 Action::RequestExit => {
                     let pending = outputs.last().ok_or(Reject::Encoding)?;
                     let id = s.nullifiers[0].bytes();
-                    if self.requests.contains_key(&id) {
+                    if self.request_is_known(id)? {
                         return Err(Reject::Conflict);
                     }
                     (self.requested_metadata(input, pending.units, id)?, 0)
                 }
                 Action::RequestMove => {
                     let id = s.nullifiers[0].bytes();
-                    if self.requests.contains_key(&id) {
+                    if self.request_is_known(id)? {
                         return Err(Reject::Conflict);
                     }
                     (
@@ -512,14 +511,14 @@ impl State {
                 }
                 Action::RequestReserve => {
                     let id = s.nullifiers[0].bytes();
-                    if self.requests.contains_key(&id) {
+                    if self.request_is_known(id)? {
                         return Err(Reject::Conflict);
                     }
                     (vec![self.requested_reserve_metadata(input, id)?], 0)
                 }
                 Action::RequestTarget => {
                     let id = s.nullifiers[0].bytes();
-                    if self.requests.contains_key(&id) {
+                    if self.request_is_known(id)? {
                         return Err(Reject::Conflict);
                     }
                     (
@@ -591,24 +590,31 @@ impl State {
             .checked_sub(freed)
             .and_then(|v| v.checked_add(added))
             .ok_or(Reject::State)?;
-        if self.commitments.len()
-            + s.outputs.len()
-            + reserved as usize
-            + self.reserve_record_slots()
-            > MAX_CLAIMS
-            || self.consumed.len()
-                + usize::from(matches!(
-                    s.action,
-                    Action::Adopt | Action::AdoptCommission | Action::Deposit
-                ))
-                + reserved as usize
+        if self.config.retained_frontier()
+            && (reserved as usize)
+                .checked_add(self.reserve_record_slots())
+                .ok_or(Reject::Bounds)?
                 > MAX_CLAIMS
         {
             return Err(Reject::Bounds);
         }
-        let mut commitments = self.commitments.clone();
-        commitments.extend(s.outputs.iter().map(|(cm, _)| *cm));
-        cec_nam::proof::NoteTree::new(&commitments).map_err(|_| Reject::Conflict)?;
+        if !self.config.retained_frontier()
+            && (self.commitments.len()
+                + s.outputs.len()
+                + reserved as usize
+                + self.reserve_record_slots()
+                > MAX_CLAIMS
+                || self.consumed.len()
+                    + usize::from(matches!(
+                        s.action,
+                        Action::Adopt | Action::AdoptCommission | Action::Deposit
+                    ))
+                    + reserved as usize
+                    > MAX_CLAIMS)
+        {
+            return Err(Reject::Bounds);
+        }
+        self.check_claim_append(&s.outputs.iter().map(|(cm, _)| *cm).collect::<Vec<_>>())?;
         self.check_completion_statement(s)?;
         if self.config.pr01_h() {
             let count = self.economic_reservation_count(s)?;
@@ -721,7 +727,7 @@ impl State {
             .checked_sub(freed)
             .and_then(|v| v.checked_add(added))
             .ok_or(Reject::State)?;
-        next.commitments.extend(s.outputs.iter().map(|(cm, _)| *cm));
+        next.append_claims(&s.outputs.iter().map(|(cm, _)| *cm).collect::<Vec<_>>())?;
         if s.action == Action::Deposit {
             next.accept_entry(
                 s.entitlement,
@@ -791,9 +797,11 @@ impl State {
             if self.entitlement(s.entitlement).is_err() {
                 next.materialize_credit(self.statement_credit(s)?)?;
             }
-            next.consumed.insert(s.entitlement);
+            next.consume_source(s.entitlement)?;
         } else {
-            next.spent.extend(s.nullifiers.iter().map(|n| n.bytes()));
+            for n in &s.nullifiers {
+                next.spend_claim(n.bytes())?;
+            }
         }
         if s.action == Action::RequestExit {
             next.requests.insert(
@@ -890,24 +898,24 @@ impl State {
             s.action,
             Action::RealizeExit | Action::RealizeTarget | Action::RealizeMove
         ) {
-            next.requests
-                .get_mut(&s.inputs[0].reservation)
-                .ok_or(Reject::State)?
-                .realized = true;
+            next.update_request_record(s.inputs[0].reservation, |r| {
+                r.realized = true;
+                Ok(())
+            })?;
         }
         if s.action == Action::RealizeEntry {
-            next.entries
-                .get_mut(&s.inputs[0].reservation)
-                .ok_or(Reject::State)?
-                .realized_height = Some(self.height);
+            next.update_entry_record(s.inputs[0].reservation, |r| {
+                r.realized_height = Some(self.height);
+                Ok(())
+            })?;
         }
         if s.action == Action::RefundEntry {
             let history = s.inputs[0].exposures[0].history;
             let source = next.entry_by_identity(history)?.pending.reservation;
-            next.entries
-                .get_mut(&source)
-                .ok_or(Reject::State)?
-                .refunded_height = Some(self.height);
+            next.update_entry_record(source, |r| {
+                r.refunded_height = Some(self.height);
+                Ok(())
+            })?;
             let p = next.account_mut(s.inputs[0].pool)?;
             p.unbonded = p.unbonded.checked_sub(s.inputs[0].units)?;
             p.held = p.held.checked_add(s.outputs[0].1.units)?;
@@ -915,11 +923,14 @@ impl State {
         let paid = Units::from_atoms(s.payout_atoms)?;
         if paid != Units::ZERO {
             let height = next.height;
+            let retained = next.config.retained_frontier();
             let p = next.account_mut(s.inputs[0].pool)?;
-            let flow = p.paid_by_height.entry(height).or_default();
-            *flow = flow
-                .checked_add(u128::from(paid.get()))
-                .ok_or(Reject::Bounds)?;
+            if !retained {
+                let flow = p.paid_by_height.entry(height).or_default();
+                *flow = flow
+                    .checked_add(u128::from(paid.get()))
+                    .ok_or(Reject::Bounds)?;
+            }
             if s.action != Action::RefundEntry {
                 p.held = p.held.checked_sub(paid)?;
             }
@@ -1020,13 +1031,15 @@ impl State {
                         if !next.history_record(next.height)?.is_some() {
                             return Err(Reject::Context);
                         }
-                        if next.monetary_debits.last().is_some_and(|old| {
-                            (old.height, old.operation_index)
-                                >= (debit.height, debit.operation_index)
-                        }) {
-                            return Err(Reject::Conflict);
+                        if !next.config.retained_frontier() {
+                            if next.monetary_debits.last().is_some_and(|old| {
+                                (old.height, old.operation_index)
+                                    >= (debit.height, debit.operation_index)
+                            }) {
+                                return Err(Reject::Conflict);
+                            }
+                            next.monetary_debits.push(debit.clone());
                         }
-                        next.monetary_debits.push(debit.clone());
                         next.update_economic(|state, book| {
                             state.economic_apply_debit(book, &debit)
                         })?;
@@ -1034,6 +1047,7 @@ impl State {
                 }
             }
         }
+        next.archive_completed_operations()?;
         next.validate()?;
         next.inherit_checked_reward_history(self)?;
         let effects = ClaimEffects {

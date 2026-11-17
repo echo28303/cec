@@ -3,9 +3,41 @@
 use super::*;
 use cec_core::pndr_dpos_b10_a6_binding as a6;
 use cec_nam::dpos::{Action, Class};
-pub(super) fn remaining_work() -> u64 {
-    let path = PathBuf::from(std::env::var_os("CEC_B10_A6_INVOCATION_PATH").unwrap());
-    let root = Path::new(a6::RUN_ROOT);
+pub(super) fn remaining_work(owner_frontier: bool) -> u64 {
+    let prefix = if owner_frontier {
+        "CEC_B10_A6_V2"
+    } else {
+        "CEC_B10_A6"
+    };
+    let remaining = checked_remaining_work(
+        prefix,
+        Path::new(if owner_frontier {
+            a6::OWNER_FRONTIER_RUN_ROOT
+        } else {
+            a6::RUN_ROOT
+        }),
+        if owner_frontier {
+            "cec-dpos-b10-a6-owner-frontier-invocation-v2"
+        } else {
+            "cec-dpos-b10-a6-invocation-v1"
+        },
+        64,
+        8,
+        2,
+    );
+    preflight_shape();
+    remaining
+}
+
+pub(super) fn checked_remaining_work(
+    prefix: &str,
+    root: &Path,
+    schema: &str,
+    maximum: u64,
+    handovers: u64,
+    fresh: u64,
+) -> u64 {
+    let path = PathBuf::from(std::env::var_os(format!("{prefix}_INVOCATION_PATH")).unwrap());
     let sequence = 1; // Later invocations need a diagnosed exact-original route.
     assert_eq!(path, root.join(format!("invocations/{sequence:02}.json")));
     let meta = fs::symlink_metadata(&path).unwrap();
@@ -16,7 +48,7 @@ pub(super) fn remaining_work() -> u64 {
     let raw = fs::read(path).unwrap();
     assert_eq!(
         hex::encode(Sha256::digest(&raw)),
-        std::env::var("CEC_B10_A6_INVOCATION_SHA256").unwrap()
+        std::env::var(format!("{prefix}_INVOCATION_SHA256")).unwrap()
     );
     let value = cec_core::cj::parse(&raw, 8192).unwrap();
     assert_eq!(cec_core::cj::encode(&value).unwrap(), raw);
@@ -38,19 +70,19 @@ pub(super) fn remaining_work() -> u64 {
         ],
     )
     .unwrap();
-    assert_eq!(fields["schema"], "cec-dpos-b10-a6-invocation-v1");
-    assert_eq!(fields["run_root"], a6::RUN_ROOT);
+    assert_eq!(fields["schema"], schema);
+    assert_eq!(fields["run_root"], root.to_str().unwrap());
     assert_eq!(
         fields["source_commit"],
-        std::env::var("CEC_B10_A6_SOURCE_COMMIT").unwrap()
+        std::env::var(format!("{prefix}_SOURCE_COMMIT")).unwrap()
     );
     assert_eq!(fields["sequence"], sequence);
     for (key, expected) in [
-        ("max_native_height", 64),
-        ("max_fresh_work", 2),
+        ("max_native_height", maximum),
+        ("max_fresh_work", fresh),
         ("max_originals", 12),
         ("max_admission_markers", 8),
-        ("max_handovers", 8),
+        ("max_handovers", handovers),
     ] {
         assert_eq!(fields[key], expected);
     }
@@ -67,7 +99,6 @@ pub(super) fn remaining_work() -> u64 {
     assert!(now >= start && now < end);
     let remaining = end.checked_sub(now).unwrap().saturating_sub(1);
     assert!(remaining > 0);
-    preflight_shape();
     remaining
 }
 
@@ -164,15 +195,22 @@ fn a6_target_shape_fits_unchanged_limits() {
     preflight_shape();
 }
 pub(super) fn selected(root: &Path) -> bool {
-    root == Path::new(a6::RUN_ROOT)
+    root == Path::new(a6::RUN_ROOT) || root == Path::new(a6::OWNER_FRONTIER_RUN_ROOT)
 }
 pub(super) fn retain_execution(root: &Path, init: &Value, app: &[u8]) {
+    let owner_frontier = root == Path::new(a6::OWNER_FRONTIER_RUN_ROOT);
+    let prefix = if owner_frontier {
+        "CEC_B10_A6_V2"
+    } else {
+        "CEC_B10_A6"
+    };
     retain(
         &root.join("execution.json"),
         &cec_core::cj::encode(&json!({
-            "schema":"cec-dpos-b10-a6-execution-v1", "run_root":a6::RUN_ROOT,
-            "source_commit":std::env::var("CEC_B10_A6_SOURCE_COMMIT").unwrap(),
-            "local_profile_hex":hex::encode(a1::profile()),
+            "schema":if owner_frontier { "cec-dpos-b10-a6-owner-frontier-execution-v2" } else { "cec-dpos-b10-a6-execution-v1" },
+            "run_root":root.to_str().unwrap(),
+            "source_commit":std::env::var(format!("{prefix}_SOURCE_COMMIT")).unwrap(),
+            "local_profile_hex":hex::encode(if owner_frontier { a6::owner_frontier_profile() } else { a1::profile() }),
             "init_request_sha256":hex::encode(Sha256::digest(serde_json::to_vec(init).unwrap())),
             "app_state_sha256":hex::encode(Sha256::digest(app)),
             "max_native_height":64,"max_fresh_work":2,"max_originals":12,
@@ -217,7 +255,7 @@ pub(super) async fn run_trace(
 ) {
     let root = h.inner.root.clone();
     admission_fixture::permit_refusals(&h);
-    assert_eq!(root, Path::new(a6::RUN_ROOT));
+    assert!(selected(&root));
     let genesis = h.inner.genesis.clone();
     let blocks = root.join("public/blocks");
     let deadline = lifetime_work_deadline();
@@ -395,7 +433,7 @@ async fn run_owner_trace(mut h: A1History, mut owner: CurrentWallet, started: In
             let live = live.staking().unwrap();
             observed_e = Some((
                 live.authority_snapshot(22).unwrap(),
-                live.result(pending.1.reservation).unwrap().clone(),
+                live.result_checked(pending.1.reservation).unwrap().unwrap(),
             ));
         }
     }
@@ -421,7 +459,10 @@ async fn run_owner_trace(mut h: A1History, mut owner: CurrentWallet, started: In
             .unwrap(),
         original.1.units
     );
-    let result = staking.result(pending.1.reservation).unwrap().clone();
+    let result = staking
+        .result_checked(pending.1.reservation)
+        .unwrap()
+        .unwrap();
     assert_eq!(result.effective_height, 22);
     let authority_e = staking.authority_snapshot(22).unwrap();
     let (original_authority_e, original_result) = observed_e.unwrap();
@@ -523,7 +564,13 @@ async fn run_owner_trace(mut h: A1History, mut owner: CurrentWallet, started: In
             owner.wallet.nam_secret().unwrap().field(),
         )
         .unwrap();
-    assert!(!final_state.staking().unwrap().claim_spent(nf.bytes()));
+    assert!(
+        !final_state
+            .staking()
+            .unwrap()
+            .claim_spent_checked(nf.bytes())
+            .unwrap()
+    );
     assert!(!owner.wallet.store.dpos_claim_locked(&nf.bytes()).unwrap());
     let next = crate::dpos_owner::continuation_witness(
         final_state.staking().unwrap(),
@@ -563,6 +610,7 @@ async fn run_owner_trace(mut h: A1History, mut owner: CurrentWallet, started: In
         assert_eq!(candidate(&mut owner, id), *raw);
     }
     let mut writer_counts = Vec::new();
+    let mut writer_baselines = Vec::new();
     for i in 0..4 {
         let before = h.inner.writers[i].financial_handover_status().unwrap();
         assert_eq!(before.lifetime_known_originals, 5);
@@ -578,18 +626,20 @@ async fn run_owner_trace(mut h: A1History, mut owner: CurrentWallet, started: In
                 .lifetime_known_originals,
             5
         );
+        let durable = h.inner.writers[i].status().unwrap();
+        writer_baselines.push(json!({"writer":i,"durable_sequence":durable.durable_sequence,"reserve_count":durable.reserve_count,"handovers":before.completed_handovers}));
         writer_counts.push(before.lifetime_known_originals);
     }
     h.inner.driver.finish();
     retain_json(
         &root.join("RESULT.json"),
-        &json!({"status":"A6_RETAINED_TARGET_NATIVE_PAYOUT_PASS",
+        &json!({"status":"A6_RETAINED_TARGET_NATIVE_PAYOUT_PASS","owner_driver_process_id":std::process::id(),
         "H":20,"E":22,"RealizeTarget":40,"Close":42,"Redeem":44,"F":45,
         "signed_follow_on":46,"next_authority":47,"segment_generations":2,"selected_end":60,
         "target_atoms":target_atoms,"retained_shares":selected.retained_units.get().to_string(),
         "withdrawn_shares":selected.withdrawn_units.get().to_string(),"payout_atoms":redeem.payout_atoms,
         "carry_quanta":carry.to_string(),"component_age_offset":age,"component_time_only":true,
-        "owner_plans":6,"writer_original_counts":writer_counts,"protected_reopen_seconds":reopen_seconds,
+        "owner_plans":6,"writer_original_counts":writer_counts,"writers_cold_baseline":writer_baselines,"selected_owner_frontier_v2":root==Path::new(a6::OWNER_FRONTIER_RUN_ROOT),"protected_reopen_seconds":reopen_seconds,
         "active_residual_owned_unspent_unlocked":true,"zero_target_future_witness_checked_only":true,
         "seconds":started.elapsed().as_secs_f64()}),
     );

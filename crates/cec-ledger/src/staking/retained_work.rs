@@ -90,8 +90,10 @@ impl Limits {
         Ok(())
     }
 }
-// Records: one origin plus active root branch =5 COW point changes and3 point
-// lookups. Reserve actual path/alias verification work even on cache/reuse.
+// Base allowances from the original, unindexed Records layout: one origin
+// plus active root branch =5 COW changes and3 lookups. These are conservative
+// duty estimates, not V2 publication counts. The component-wise candidate
+// interval floor below also covers V2 ancestry, debit and evidence indexes.
 pub(super) const RECORD_ORIGIN: Charge = Charge {
     reads: 612,
     writes: 340,
@@ -111,6 +113,16 @@ pub(super) const MINT_INDEX_ROW: Charge = Charge {
     writes: 68,
     new_bytes: 2 * MIB,
     rows: 1,
+};
+// Original whole-origin completion allowance: Held publication, membership
+// removal, Paid publication and manifest phases. V2 partial/lineage work shares
+// the full candidate interval floor; this base estimate never enlarges or
+// resets the existing per-candidate execution budget.
+pub(super) const PAGED_COMPLETION_ORIGIN: Charge = Charge {
+    reads: 12_000,
+    writes: 1_020,
+    new_bytes: 30 * MIB,
+    rows: 4,
 };
 // One authenticated history append, current manifest/root and summary update.
 // These are finite upper allowances, never claims of actual retained bytes.
@@ -197,6 +209,38 @@ impl WorkPlan {
             remaining: limits.candidate,
             remaining_rows: limits.candidate_rows,
         })
+    }
+    pub(super) fn provision_paged_completion(
+        &mut self,
+        origins: u64,
+        population: Charge,
+    ) -> Result<()> {
+        self.provisioned = self.provisioned.checked_add(
+            PAGED_COMPLETION_ORIGIN
+                .checked_add(population)?
+                .checked_mul(origins)?,
+        )?;
+        Ok(())
+    }
+    /// Every accepted monetary fold shares these exact candidate counters,
+    /// including debit/lineage/evidence publications. This is a logical
+    /// interval floor; physical amplification and abandoned speculative
+    /// publications are separately provisioned by their owning stores.
+    pub(super) fn provision_candidate_interval(&mut self) -> Result<()> {
+        let envelope = Charge {
+            reads: self.limits.candidate.reads,
+            writes: self.limits.candidate.writes,
+            new_bytes: self.limits.candidate.new_bytes,
+            rows: self.limits.candidate_rows,
+        }
+        .checked_mul(self.remaining_native_rows)?;
+        self.provisioned = Charge {
+            reads: self.provisioned.reads.max(envelope.reads),
+            writes: self.provisioned.writes.max(envelope.writes),
+            new_bytes: self.provisioned.new_bytes.max(envelope.new_bytes),
+            rows: self.provisioned.rows.max(envelope.rows),
+        };
+        Ok(())
     }
     /// Bind current bounded resident counts before reserving more descendants.
     /// This checks original reservations in addition to occupied branches.
@@ -315,6 +359,32 @@ mod tests {
         assert_eq!(
             plan(large, Phase::Committed, large + b).automatic_origins,
             32 * b
+        );
+        // Zero commission/queue counts do not remove existing Genesis,
+        // Target, Entry or debit/evidence work. One shared native-candidate
+        // envelope still covers every remaining height, including current H.
+        let mut all_families = WorkPlan::new(
+            0,
+            Phase::Unfinished { height: 1 },
+            b,
+            0,
+            0,
+            0,
+            0,
+            Charge::default(),
+            Limits::selected(),
+        )
+        .unwrap();
+        all_families.provision_candidate_interval().unwrap();
+        let limits = Limits::selected();
+        assert_eq!(
+            all_families.provisioned,
+            Charge {
+                reads: limits.candidate.reads * b,
+                writes: limits.candidate.writes * b,
+                new_bytes: limits.candidate.new_bytes * b,
+                rows: limits.candidate_rows * b,
+            }
         );
         let p = plan(b, Phase::Committed, b);
         assert!(p.provisioned.new_bytes > 0);

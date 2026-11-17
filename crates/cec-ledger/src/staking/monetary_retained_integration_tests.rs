@@ -240,6 +240,7 @@ fn retained_actual_book_reward_split_payout_evidence_and_reopen_match_legacy() {
     let snapshot = legacy.snapshot(id(90)).unwrap();
     assert_eq!(actual.snapshot(id(90)).unwrap(), snapshot);
     let input = AssessmentInput {
+        paged: None,
         order: EventOrder {
             finalized_height: 100,
             identity: id(500),
@@ -371,5 +372,369 @@ fn a2_real_retained_book_matches_positive_reserve_preflight_without_keys() {
     assert_eq!(reserve.atoms_and_carry(), (81, u(2718)));
     drop(actual);
     drop(dense);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn paged_whole65_exact_departure_rounding_payment_and_refusals() {
+    // Monetary COMPONENT DATA. The plain reference uses the pre-existing exact
+    // origin/branch evaluator; only the production book has the64 resident cap.
+    let mut selected_context = context();
+    selected_context.profile = cec_core::pndr_dpos_b10_a6_binding::owner_frontier_profile();
+    let directory = std::env::temp_dir().join(format!(
+        "cec-wide-held-{}-{}",
+        std::process::id(),
+        SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let mut actual = MonetaryBook::new(limits());
+    actual
+        .enable_retained(
+            super::super::monetary_retained::RetainedBook::open(
+                &directory,
+                id(500),
+                selected_context,
+                id(501),
+                PopulationLimits {
+                    max_buckets: 64,
+                    max_count_queries: 32768,
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let mut reference = MonetaryBook::new(Limits {
+        origins: 1024,
+        branches: 2048,
+        ..limits()
+    });
+    for (n, role) in [(1, Role::SelfBond), (2, Role::Delegation)] {
+        let origin = Origin {
+            kind: OriginKind::Genesis,
+            accepted_height: 1,
+        };
+        let branch = base_branch(id(n), role, u(1000), u(1000));
+        actual
+            .add_origin(id(n), origin.clone(), id(n), branch.clone())
+            .unwrap();
+        reference.add_origin(id(n), origin, id(n), branch).unwrap();
+    }
+    // An untouched implicit origin makes role totals insufficient to prove
+    // correct rounding after the other65 depart.
+    actual.begin_retained_candidate();
+    let untouched = Origin {
+        kind: OriginKind::Commission,
+        accepted_height: 99,
+    };
+    let untouched_branch = base_branch(id(99), Role::SelfBond, u(1), u(1));
+    actual
+        .add_origin(id(99), untouched.clone(), id(99), untouched_branch.clone())
+        .unwrap();
+    reference
+        .add_origin(id(99), untouched, id(99), untouched_branch)
+        .unwrap();
+    actual.revalue(id(90)).unwrap();
+    for n in 100..165 {
+        actual.begin_retained_candidate();
+        let origin = Origin {
+            kind: OriginKind::Commission,
+            accepted_height: n,
+        };
+        let branch = base_branch(id(n), Role::SelfBond, u(1 + n % 3), u(1 + n % 3));
+        actual
+            .add_origin(id(n), origin.clone(), id(n), branch.clone())
+            .unwrap();
+        reference.add_origin(id(n), origin, id(n), branch).unwrap();
+        actual.revalue(id(90)).unwrap();
+    }
+    actual.begin_retained_candidate();
+    actual.reward(id(90), u(713)).unwrap();
+    reference.reward(id(90), u(713)).unwrap();
+    let pool = id(90);
+    let domain = id(900);
+    let selection = id(901);
+    for n in 100..165 {
+        actual
+            .check_paged_origin(id(n), pool, u(1 + n % 3))
+            .unwrap();
+    }
+    actual
+        .reserve_paged_exit(pool, domain, selection, 65)
+        .unwrap();
+    assert_eq!(actual.paged_completion_origins(), 65);
+    let source = actual.encode(super::super::MAX_STATE_BYTES).unwrap();
+    let stock = actual.stock().unwrap();
+    let mut exhausted = actual.clone();
+    exhausted.candidate_work.0.reads = 0;
+    assert!(
+        exhausted
+            .take_paged_exit(pool, domain, selection, 65, true, |_, _| Ok(Units::ZERO))
+            .is_err()
+    );
+    assert_eq!(
+        exhausted.encode(super::super::MAX_STATE_BYTES).unwrap(),
+        source
+    );
+    assert!(
+        actual
+            .take_paged_exit(pool, domain, id(902), 65, true, |_, _| panic!(
+                "wrong selection must refuse before origin work"
+            ))
+            .is_err()
+    );
+    assert_eq!(
+        actual.encode(super::super::MAX_STATE_BYTES).unwrap(),
+        source
+    );
+    actual.begin_retained_candidate();
+    let initial = actual.candidate_work.0;
+    let held = actual
+        .take_paged_exit(pool, domain, selection, 65, true, |book, quote| {
+            let mut assets = Units::ZERO;
+            for n in 100..165 {
+                assets = assets.checked_add(book.take_paged_origin(
+                    id(n),
+                    pool,
+                    domain,
+                    u(1 + n % 3),
+                    quote,
+                )?)?;
+            }
+            Ok(assets)
+        })
+        .unwrap();
+    let remaining = actual.candidate_work.0;
+    for n in 100..165 {
+        reference
+            .relocate(id(n), pool, domain, BranchKind::Held, u(1 + n % 3))
+            .unwrap();
+    }
+    assert_eq!(actual.paged_held(pool), held);
+    assert_eq!(actual.paged_domain_assets(pool, domain).unwrap(), held);
+    assert_eq!(actual.stock().unwrap(), stock);
+    assert_eq!(reference.stock().unwrap(), stock);
+    assert_eq!(actual.origins.len(), 2);
+    assert_eq!(actual.branches.len(), 2);
+    // QN01 BEFORE another global valuation must not resurrect removed origins
+    // or redistribute their old rounding bonuses to innocent remaining owners.
+    let quote = actual.issuance_quote(pool, u(1)).unwrap();
+    let expected_quote = reference.issuance_quote(pool, u(1)).unwrap();
+    assert!(quote == expected_quote);
+    assert_eq!(reference.branches[&id(1)].economic_shares, u(1335));
+    assert_eq!(reference.branches[&id(2)].economic_shares, u(1334));
+    assert_eq!(reference.branches[&id(99)].economic_shares, u(1));
+    assert_eq!(
+        actual
+            .retained_branch(id(99))
+            .unwrap()
+            .unwrap()
+            .economic_shares,
+        u(1)
+    );
+    assert_eq!(actual.branches[&id(1)].economic_shares, u(1335));
+    assert_eq!(actual.branches[&id(2)].economic_shares, u(1334));
+    actual.reward(pool, u(7)).unwrap();
+    reference.reward(pool, u(7)).unwrap();
+    for role in [None, Some(Role::SelfBond), Some(Role::Delegation)] {
+        assert_eq!(
+            actual.pool_assets(pool, role).unwrap(),
+            reference.pool_assets(pool, role).unwrap()
+        );
+        assert_eq!(
+            actual.pool_shares(pool, role).unwrap(),
+            reference.pool_shares(pool, role).unwrap()
+        );
+    }
+    assert_eq!(
+        actual.pool_economic_shares(pool).unwrap(),
+        reference.pool_economic_shares(pool).unwrap()
+    );
+    let encoded = actual.encode(super::super::MAX_STATE_BYTES).unwrap();
+    let mut reopened = MonetaryBook::decode_retained(
+        &encoded,
+        limits(),
+        &directory,
+        id(500),
+        selected_context,
+        id(501),
+    )
+    .unwrap();
+    assert!(reopened == actual);
+    let old_context = context();
+    assert!(
+        MonetaryBook::decode_retained(
+            &encoded,
+            limits(),
+            &directory,
+            id(500),
+            old_context,
+            id(501)
+        )
+        .is_err()
+    );
+    reopened.begin_retained_candidate();
+    let objects = directory.join("objects");
+    let hidden = directory.join("objects-held");
+    std::fs::rename(&objects, &hidden).unwrap();
+    let before_refusal = reopened.encode(super::super::MAX_STATE_BYTES).unwrap();
+    assert!(reopened.pay_paged_exit(pool, domain).is_err());
+    assert_eq!(
+        reopened.encode(super::super::MAX_STATE_BYTES).unwrap(),
+        before_refusal
+    );
+    std::fs::rename(&hidden, &objects).unwrap();
+    assert_eq!(reopened.pay_paged_exit(pool, domain).unwrap(), Some(held));
+    let paid = (100..165)
+        .try_fold(Units::ZERO, |sum, n| sum.checked_add(reference.pay(id(n))?))
+        .unwrap();
+    assert_eq!(paid, held);
+    assert_eq!(reopened.stock().unwrap(), reference.stock().unwrap());
+    assert_eq!(reopened.paged_held(pool), Units::ZERO);
+    assert_eq!(reopened.paged_completion_origins(), 0);
+    assert!(reopened.pay_paged_exit(pool, domain).is_err());
+    assert_eq!(reopened.origins.len(), 2);
+    assert_eq!(reopened.branches.len(), 2);
+    println!(
+        "wide65 production monetary DATA: dense_origins=2 dense_branches=2 reads={} writes={} logical_bytes={} held_quanta={}",
+        initial.reads - remaining.reads,
+        initial.writes - remaining.writes,
+        initial.new_bytes - remaining.new_bytes,
+        held.get()
+    );
+    drop(reopened);
+    drop(actual);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn paged_partial65_fractional_assets_preserve_residuals_untouched_price_and_reopen() {
+    let mut selected = context();
+    selected.profile = cec_core::pndr_dpos_b10_a6_binding::owner_frontier_profile();
+    let directory = std::env::temp_dir().join(format!(
+        "cec-wide-partial-{}-{}",
+        std::process::id(),
+        SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let scope = id(501);
+    let mut actual = MonetaryBook::new(limits());
+    actual
+        .enable_retained(
+            RetainedBook::open(
+                &directory,
+                id(500),
+                selected,
+                scope,
+                PopulationLimits {
+                    max_buckets: 64,
+                    max_count_queries: 32768,
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let mut reference = MonetaryBook::new(Limits {
+        origins: 1024,
+        branches: 2048,
+        ..limits()
+    });
+    // Every current origin owns assets5/shares3. Taking1 share must floor
+    // selected assets to1 and leave assets4/economic4 with its residual.
+    for n in 99..165 {
+        actual.begin_retained_candidate();
+        let origin = Origin {
+            kind: OriginKind::Commission,
+            accepted_height: n,
+        };
+        let branch = base_branch(id(n), Role::SelfBond, u(3), u(5));
+        actual
+            .add_origin(id(n), origin.clone(), id(n), branch.clone())
+            .unwrap();
+        reference.add_origin(id(n), origin, id(n), branch).unwrap();
+    }
+    actual.begin_retained_candidate();
+    actual.revalue(id(90)).unwrap();
+    reference.revalue(id(90)).unwrap();
+    let before = actual.stock().unwrap();
+    let domain = id(700);
+    let selection = id(701);
+    actual.reserve_branches(130).unwrap();
+    reference.reserve_branches(130).unwrap();
+    actual
+        .reserve_paged_exit(id(90), domain, selection, 65)
+        .unwrap();
+    let held = actual
+        .take_paged_selection(id(90), domain, selection, 65, true, |book, quote| {
+            let mut sum = Units::ZERO;
+            for n in 100..165 {
+                let (amount, partial) =
+                    book.take_paged_portion(id(n), id(90), domain, u(1), quote)?;
+                assert!(partial);
+                assert_eq!(amount, u(1));
+                sum = sum.checked_add(amount)?;
+            }
+            Ok((sum, true))
+        })
+        .unwrap();
+    assert_eq!(held, u(65));
+    for n in 100..165 {
+        let residual = cec_nam::digest(
+            b"CEC/DPoS/economic-retained/v1",
+            &[&scope, &domain, &id(n), &id(n)],
+        );
+        let child = cec_nam::digest(
+            b"CEC/DPoS/economic-exit/v1",
+            &[&scope, &domain, &id(n), &id(n)],
+        );
+        assert_eq!(
+            reference.split_branch(
+                id(n),
+                residual,
+                child,
+                u(1),
+                id(90),
+                domain,
+                BranchKind::Held,
+                true
+            ),
+            Ok(u(1))
+        );
+        let observed = actual.retained_branch(id(n)).unwrap().unwrap();
+        let expected = &reference.branches[&residual];
+        assert_eq!(observed, *expected);
+        assert_eq!(observed.assets, u(4));
+        assert_eq!(observed.economic_shares, u(4));
+    }
+    assert_eq!(actual.stock(), Ok(before));
+    assert_eq!(actual.reserved_branches, 0);
+    assert_eq!(actual.paged_domain_assets(id(90), domain), Ok(u(65)));
+    assert_eq!(
+        actual.retained_branch(id(99)).unwrap().unwrap().assets,
+        u(5)
+    );
+    actual.begin_retained_candidate();
+    actual.reward(id(90), u(133)).unwrap();
+    reference.reward(id(90), u(133)).unwrap();
+    for n in 99..165 {
+        let expected = reference
+            .branches
+            .values()
+            .find(|b| b.origin == id(n) && b.kind == BranchKind::Bonded(Role::SelfBond))
+            .unwrap();
+        assert_eq!(
+            actual.retained_branch(id(n)).unwrap().as_ref(),
+            Some(expected)
+        );
+    }
+    let encoded = actual.encode(super::super::MAX_STATE_BYTES).unwrap();
+    let mut reopened =
+        MonetaryBook::decode_retained(&encoded, limits(), &directory, id(500), selected, scope)
+            .unwrap();
+    assert_eq!(reopened, actual);
+    reopened.begin_retained_candidate();
+    assert_eq!(reopened.pay_paged_exit(id(90), domain), Ok(Some(u(65))));
+    assert_eq!(reopened.paged_held(id(90)), Units::ZERO);
+    assert_eq!(
+        reopened.stock().unwrap().checked_add(u(65)).unwrap(),
+        actual.stock().unwrap()
+    );
     std::fs::remove_dir_all(directory).unwrap();
 }

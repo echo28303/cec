@@ -47,6 +47,8 @@ const s08OperationalEntrySchema = "cec-network-dpos-s08-operational-entry-local-
 const b03AuthorityContinuitySchema = "cec-network-dpos-b03-authority-continuity-local-v1"
 const b10RetainedSchema = "cec-network-dpos-b10-retained-inactive-v1"
 const b10RetainedProfile = "ec4452ff22d1da4f63bfbfbc2c1ef167acf88e1e001e78515bb526e1a0503dad"
+const b10A6V2Schema = "cec-network-dpos-b10-retained-frontier-inactive-v2"
+const b10A6V2Profile = "8fbeeda83152f64ff5b0d0aa40bf593f490dfb700be0dcd3dec204cf96eb1e98"
 const b10LifetimeSchema = "cec-network-dpos-b10-lifetime-inactive-v1"
 const b10LifetimeProfile = "f28443cddd339f8673c2f2c3ecd97e93cc230e504bb9537a2f9b38685637b430"
 const b10IntegratedSchema = "cec-network-dpos-b10-integrated-inactive-v1"
@@ -141,8 +143,12 @@ func (d nativeDescriptorSelection) claimsOperationalEntry() bool {
 	return d.Schema == s08OperationalEntrySchema || d.Staking.Profile == s08OperationalEntryProfile
 }
 
+func (d nativeDescriptorSelection) retainedNative() bool {
+	return (d.Schema == b10RetainedSchema && d.Staking.Profile == b10RetainedProfile) || (d.Schema == b10A6V2Schema && d.Staking.Profile == b10A6V2Profile)
+}
+
 func (d nativeDescriptorSelection) claimsOperationalNative() bool {
-	return d.Schema == b10RetainedSchema || d.Staking.Profile == b10RetainedProfile || d.Schema == b10LifetimeSchema || d.Staking.Profile == b10LifetimeProfile || d.Schema == b10IntegratedSchema || d.Staking.Profile == b10IntegratedProfile || d.Schema == b10SwapLocalSchema || d.Staking.Profile == b10SwapLocalProfile || d.Schema == b10ConditionalLocalSchema || d.Staking.Profile == b10ConditionalLocalProfile || d.Schema == b10SupplyVestingF1LocalSchema || d.Staking.Profile == b10SupplyVestingF1LocalProfile || d.Schema == b10SupplyVestingLocalSchema || d.Staking.Profile == b10SupplyVestingLocalProfile || d.Schema == b10OwnerLocalSchema || d.Staking.Profile == b10OwnerLocalProfile || d.Schema == b10LocalSchema || d.Staking.Profile == b10LocalProfile || d.Schema == b08LocalSchema || d.Staking.Profile == b08LocalProfile || d.Schema == b07LocalSchema || d.Schema == b03AuthorityContinuitySchema || d.Schema == b06LocalSchema || d.Schema == b04LocalSchema || d.Staking.Profile == b03AuthorityContinuityProfile || d.claimsOperationalEntry() || d.Schema == b01NativeLifecycleSchema || d.Staking.Profile == b01NativeLifecycleProfile
+	return d.Schema == b10A6V2Schema || d.Staking.Profile == b10A6V2Profile || d.Schema == b10RetainedSchema || d.Staking.Profile == b10RetainedProfile || d.Schema == b10LifetimeSchema || d.Staking.Profile == b10LifetimeProfile || d.Schema == b10IntegratedSchema || d.Staking.Profile == b10IntegratedProfile || d.Schema == b10SwapLocalSchema || d.Staking.Profile == b10SwapLocalProfile || d.Schema == b10ConditionalLocalSchema || d.Staking.Profile == b10ConditionalLocalProfile || d.Schema == b10SupplyVestingF1LocalSchema || d.Staking.Profile == b10SupplyVestingF1LocalProfile || d.Schema == b10SupplyVestingLocalSchema || d.Staking.Profile == b10SupplyVestingLocalProfile || d.Schema == b10OwnerLocalSchema || d.Staking.Profile == b10OwnerLocalProfile || d.Schema == b10LocalSchema || d.Staking.Profile == b10LocalProfile || d.Schema == b08LocalSchema || d.Staking.Profile == b08LocalProfile || d.Schema == b07LocalSchema || d.Schema == b03AuthorityContinuitySchema || d.Schema == b06LocalSchema || d.Schema == b04LocalSchema || d.Staking.Profile == b03AuthorityContinuityProfile || d.claimsOperationalEntry() || d.Schema == b01NativeLifecycleSchema || d.Staking.Profile == b01NativeLifecycleProfile
 }
 
 func selectNativeCapability(genesis *types.GenesisDoc, keyed knownSubsetCapability) (knownSubsetCapability, error) {
@@ -155,7 +161,7 @@ func selectNativeCapability(genesis *types.GenesisDoc, keyed knownSubsetCapabili
 	}
 	var capability knownSubsetCapability
 	switch {
-	case keyed == b03AuthorityContinuityCapability && descriptor.Schema == b10RetainedSchema && descriptor.Staking.Profile == b10RetainedProfile:
+	case keyed == b03AuthorityContinuityCapability && descriptor.retainedNative():
 		capability = b03AuthorityContinuityCapability
 	case keyed == b03AuthorityContinuityCapability && descriptor.Schema == b10LifetimeSchema && descriptor.Staking.Profile == b10LifetimeProfile:
 		capability = b03AuthorityContinuityCapability
@@ -2099,7 +2105,7 @@ func (h *rotationKeyHistory) maxKeys() int {
 
 func newRotationKeyHistory(genesis *types.GenesisDoc) *rotationKeyHistory {
 	h := &rotationKeyHistory{used: make(map[string]bool), removed: make(map[string]bool)}
-	if d, err := readNativeDescriptorSelection(genesis); err == nil && ((d.Schema == b10RetainedSchema && d.Staking.Profile == b10RetainedProfile) || (d.Schema == b10LifetimeSchema && d.Staking.Profile == b10LifetimeProfile) || (d.Schema == b10IntegratedSchema && d.Staking.Profile == b10IntegratedProfile) || (d.Schema == b10SwapLocalSchema && d.Staking.Profile == b10SwapLocalProfile) || (d.Schema == b10ConditionalLocalSchema && d.Staking.Profile == b10ConditionalLocalProfile) || (d.Schema == b10SupplyVestingF1LocalSchema && d.Staking.Profile == b10SupplyVestingF1LocalProfile) || (d.Schema == b10SupplyVestingLocalSchema && d.Staking.Profile == b10SupplyVestingLocalProfile) || (d.Schema == b10OwnerLocalSchema && d.Staking.Profile == b10OwnerLocalProfile) || (d.Schema == b10LocalSchema && d.Staking.Profile == b10LocalProfile) || (d.Schema == b08LocalSchema && d.Staking.Profile == b08LocalProfile) || ((d.Schema == b07LocalSchema || d.Schema == b03AuthorityContinuitySchema || d.Schema == b06LocalSchema || d.Schema == b04LocalSchema) && d.Staking.Profile == b03AuthorityContinuityProfile)) {
+	if d, err := readNativeDescriptorSelection(genesis); err == nil && (d.retainedNative() || (d.Schema == b10LifetimeSchema && d.Staking.Profile == b10LifetimeProfile) || (d.Schema == b10IntegratedSchema && d.Staking.Profile == b10IntegratedProfile) || (d.Schema == b10SwapLocalSchema && d.Staking.Profile == b10SwapLocalProfile) || (d.Schema == b10ConditionalLocalSchema && d.Staking.Profile == b10ConditionalLocalProfile) || (d.Schema == b10SupplyVestingF1LocalSchema && d.Staking.Profile == b10SupplyVestingF1LocalProfile) || (d.Schema == b10SupplyVestingLocalSchema && d.Staking.Profile == b10SupplyVestingLocalProfile) || (d.Schema == b10OwnerLocalSchema && d.Staking.Profile == b10OwnerLocalProfile) || (d.Schema == b10LocalSchema && d.Staking.Profile == b10LocalProfile) || (d.Schema == b08LocalSchema && d.Staking.Profile == b08LocalProfile) || ((d.Schema == b07LocalSchema || d.Schema == b03AuthorityContinuitySchema || d.Schema == b06LocalSchema || d.Schema == b04LocalSchema) && d.Staking.Profile == b03AuthorityContinuityProfile)) {
 		h.capability = b03AuthorityContinuityCapability
 	}
 	for _, v := range genesis.Validators {

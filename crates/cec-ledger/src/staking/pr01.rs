@@ -159,7 +159,7 @@ pub(super) fn candidate(
                 || state.excluded_at(request.pending.pool, height))
             || !current.iter().any(|p| p.pool == movement.destination)
             || state.excluded_at(movement.destination, height)
-            || state.key_excluded_at(destination.consensus, height)
+            || state.key_excluded_at(destination.consensus, height)?
         {
             Some(MoveRefusal::Admission)
         } else {
@@ -257,7 +257,7 @@ pub(super) fn candidate(
         &net_operator,
         state.security_transition_at(height),
     )?;
-    state.exclude_tombstones(&mut powers, height);
+    state.exclude_tombstones(&mut powers, height)?;
     if !powers.is_empty() || !state.security_transition_at(height) {
         registry::validate(&powers)?;
     }

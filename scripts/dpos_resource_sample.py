@@ -15,18 +15,31 @@ import time
 def category(path):
     name = path.name
     parts = path.parts
+    database = any(p in ('db', 'rocksdb') or p.startswith(('db-', 'rocksdb-')) for p in parts)
     if name.endswith(('.sst', '.ldb')):
         return 'sst'
-    if name.endswith('.log') and any(p in ('db', 'rocksdb') for p in parts):
+    if name.endswith('.log') and database:
         return 'wal'
-    if 'journal' in name:
+    if 'journal' in name or any(p.startswith('cec-continuity') for p in parts):
         return 'journal'
     if name.startswith(('.publication-', '.tmp')) or name.endswith('.tmp'):
         return 'temporary'
     if any('snapshot' in p or 'export' in p for p in parts):
         return 'snapshot_export'
-    if any(p in ('db', 'rocksdb') for p in parts):
+    if database:
         return 'db_other'
+    if 'owner' in parts or 'claimant' in parts:
+        return 'private_owner'
+    if 'financial-history' in parts:
+        return 'private_financial_history'
+    if 'native-public-ledger-v2' in parts:
+        return 'public_native_pages'
+    if 'custody' in parts or any(p.startswith('identity-') for p in parts):
+        return 'private_custody'
+    if 'public' in parts:
+        return 'public_native_pages'
+    if 'proof-profile' in parts:
+        return 'proof_material'
     return 'other'
 
 

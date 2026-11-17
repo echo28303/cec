@@ -1402,7 +1402,7 @@ impl Application for CecApplication {
         let value = require(serde_json::to_vec(&serde_json::json!({
             "config_hash":hex::encode(snapshot.context().config),"height":snapshot.height(),
             "state_hash":hex::encode(snapshot.state_hash()),"root":hex::encode(snapshot.root()),
-            "tree_size":snapshot.tree_size(),"spent_count":snapshot.spends().len(),
+            "tree_size":snapshot.tree_size(),"spent_count":snapshot.spent_count(),
             "issued_atomic":snapshot.issued().to_string(),"collected_fees_atomic":snapshot.collected_fees().to_string(),
             "terminal":snapshot.staking().and_then(|s| s.terminal_halt()).map(|h| serde_json::json!({
                 "reason":"HALTED_NO_ELIGIBLE_VALIDATORS", "height":h.height,"block_hash":hex::encode(h.block)

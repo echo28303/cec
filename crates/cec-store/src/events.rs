@@ -55,6 +55,7 @@ pub(crate) enum Event {
     FinancialAck(Vec<u8>),
     FinancialRelease(Vec<u8>),
     FinancialObserveCompletion(Vec<u8>),
+    FinancialHistoryImport(Vec<u8>),
     FinancialJoin(Vec<u8>),
     Continue {
         authority: AuthorityTag,
@@ -181,6 +182,7 @@ impl Event {
             | Self::FinancialAck(raw)
             | Self::FinancialRelease(raw)
             | Self::FinancialObserveCompletion(raw)
+            | Self::FinancialHistoryImport(raw)
             | Self::FinancialJoin(raw) => {
                 b.push(match self {
                     Self::FinancialSeal(_) => 16,
@@ -189,6 +191,7 @@ impl Event {
                     Self::FinancialAck(_) => 19,
                     Self::FinancialRelease(_) => 20,
                     Self::FinancialObserveCompletion(_) => 29,
+                    Self::FinancialHistoryImport(_) => 32,
                     Self::FinancialJoin(_) => 28,
                     _ => unreachable!(),
                 });
@@ -426,6 +429,7 @@ impl Event {
             19 => Self::FinancialAck(r.bytes(MAX_RECORD_BYTES)?.to_vec()),
             20 => Self::FinancialRelease(r.bytes(MAX_RECORD_BYTES)?.to_vec()),
             29 => Self::FinancialObserveCompletion(r.bytes(MAX_RECORD_BYTES)?.to_vec()),
+            32 => Self::FinancialHistoryImport(r.bytes(MAX_RECORD_BYTES)?.to_vec()),
             28 => Self::FinancialJoin(r.bytes(MAX_RECORD_BYTES)?.to_vec()),
             21 => Self::Continue {
                 authority: AuthorityTag::decode(r.take(AuthorityTag::SIZE)?)?,
@@ -485,6 +489,9 @@ mod consensus_time_tests {
         };
         let raw = event.encode().unwrap();
         assert_eq!(&raw[..2], &[1, 30]);
+        let history = Event::FinancialHistoryImport(vec![12, 13]);
+        assert_eq!(history.encode().unwrap(), vec![1, 32, 2, 0, 0, 0, 12, 13]);
+        assert!(Event::decode(&history.encode().unwrap()).unwrap() == history);
         let join = Event::FinancialJoin(vec![7, 8, 9]);
         let observe = Event::FinancialObserveCompletion(vec![10, 11]);
         // Golden retained bytes ensure no existing journal domain is relabeled.

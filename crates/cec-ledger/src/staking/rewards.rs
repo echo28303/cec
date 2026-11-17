@@ -16,6 +16,7 @@ pub fn commission_core_profile() -> Id {
                 include_bytes!("rewards.rs"),
                 include_bytes!("retained_history.rs"),
                 include_bytes!("history_receipt.rs"),
+                include_bytes!("../history_work.rs"),
                 include_bytes!("retained_blocks.rs"),
                 include_bytes!("retained_mints.rs"),
                 include_bytes!("mod.rs"),
@@ -23,6 +24,15 @@ pub fn commission_core_profile() -> Id {
                 include_bytes!("scheduler.rs"),
                 include_bytes!("redelegation.rs"),
                 include_bytes!("accountant.rs"),
+                include_bytes!("monetary_retained_evidence.rs"),
+                include_bytes!("monetary_retained_partial.rs"),
+                include_bytes!("monetary_records_debits.rs"),
+                include_bytes!("monetary_records_lineage.rs"),
+                include_bytes!("monetary_retained_projection.rs"),
+                include_bytes!("retained_evidence.rs"),
+                include_bytes!("retained_claims.rs"),
+                include_bytes!("retained_operations.rs"),
+                include_bytes!("retained_controls.rs"),
                 include_bytes!("codec.rs"),
                 include_bytes!("horizon.rs"),
                 include_bytes!("reserve.rs"),
@@ -232,6 +242,11 @@ impl State {
             current: row.origin.commission,
             maximum: row.origin.maximum_commission,
         };
+        if self.retained_controls.is_some() {
+            return Ok(self
+                .retained_commission_at(pool, height)?
+                .map_or(terms, |c| c.terms));
+        }
         for change in self.commission_changes(pool)? {
             if change.effective_height <= height {
                 terms = change.terms;
@@ -271,6 +286,16 @@ impl State {
     /// Accepted pending commitment is distinct from E's effective pricing.
     pub fn pending_commission(&self, pool: Id) -> Result<Option<CommissionChange>> {
         self.registration(pool)?;
+        if self.retained_controls.is_some() {
+            let row = self.candidate(pool).ok_or(Reject::Context)?;
+            if row.commission_effective_height > self.height {
+                return self
+                    .retained_commission_at(pool, row.commission_effective_height)?
+                    .map(Some)
+                    .ok_or(Reject::State);
+            }
+            return Ok(None);
+        }
         let mut pending = self
             .commission_changes(pool)?
             .into_iter()
@@ -284,7 +309,86 @@ impl State {
     pub fn financial_owner(&self, pool: Id) -> Result<FieldBytes> {
         Ok(self.registration(pool)?.financial_owner)
     }
+    pub fn commission_credit_predecessor(&self, pool: Id, kind: CommissionKind) -> Result<u64> {
+        self.credit_predecessor(pool, kind)
+    }
+    pub(super) fn credit_predecessor(&self, pool: Id, kind: CommissionKind) -> Result<u64> {
+        let p = self.account(pool)?;
+        Ok(if let Some(rows) = &self.retained_claims {
+            rows.credit_predecessor(pool, kind)?
+        } else {
+            p.commission
+                .credits
+                .values()
+                .filter(|c| c.kind == kind)
+                .map(|c| c.through_height)
+                .max()
+        }
+        .unwrap_or(self.config.initial_height - 1))
+    }
+    pub fn commission_credit_record(&self, pool: Id, id: Id) -> Result<Option<CommissionCredit>> {
+        self.account(pool)?;
+        match &self.retained_claims {
+            Some(rows) => Ok(rows.credit(id)?.filter(|c| c.metadata.pool == pool)),
+            None => Ok(self.account(pool)?.commission.credits.get(&id).cloned()),
+        }
+    }
+    /// Borrow the selected immutable credit history with bounded page scratch.
+    /// Each row retains storage/decoding failures for the owning caller.
+    pub fn commission_credit_records(
+        &self,
+        pool: Id,
+    ) -> Result<Box<dyn Iterator<Item = Result<CommissionCredit>> + '_>> {
+        self.credit_rows(pool)
+    }
+    pub(super) fn credit_rows(
+        &self,
+        pool: Id,
+    ) -> Result<Box<dyn Iterator<Item = Result<CommissionCredit>> + '_>> {
+        self.account(pool)?;
+        if let Some(rows) = &self.retained_claims {
+            return Ok(Box::new(rows.credit_rows(pool)));
+        }
+        let mut credits = self
+            .account(pool)?
+            .commission
+            .credits
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        credits.sort_by_key(|c| {
+            (
+                match c.kind {
+                    CommissionKind::Shares => 1,
+                    CommissionKind::Reserve => 2,
+                },
+                c.through_height,
+            )
+        });
+        Ok(Box::new(credits.into_iter().map(Ok)))
+    }
+    pub(super) fn phase_credits(
+        &self,
+        pool: Id,
+        height: u64,
+        after: bool,
+    ) -> Result<Vec<CommissionCredit>> {
+        if let Some(rows) = &self.retained_claims {
+            return rows.phase_credits(pool, height, after);
+        }
+        Ok(self
+            .account(pool)?
+            .commission
+            .credits
+            .values()
+            .filter(|c| c.applied_height == height && c.after_reward == after)
+            .cloned()
+            .collect())
+    }
     pub fn commission_credits(&self, pool: Id) -> Result<&BTreeMap<Id, CommissionCredit>> {
+        if self.config.retained_frontier() {
+            return Err(Reject::Context);
+        }
         Ok(&self.account(pool)?.commission.credits)
     }
     pub(super) fn completed_height(&self) -> u64 {
@@ -334,7 +438,13 @@ impl State {
         }
         let mut expected = self.config.initial_height;
         let mut sum = Shares::ZERO;
-        for row in self.history_records(self.config.initial_height, through) {
+        for (index, row) in self
+            .history_records(self.config.initial_height, through)
+            .enumerate()
+        {
+            if self.config.retained_history() && index % retained_blocks::HISTORY_PAGE_ROWS == 0 {
+                crate::history_work::checkpoint()?;
+            }
             let (height, record) = row?;
             if height != expected {
                 return Err(Reject::Context);
@@ -368,14 +478,7 @@ impl State {
             return Err(Reject::Authorization);
         }
         let p = self.account(pool)?;
-        let predecessor = p
-            .commission
-            .credits
-            .values()
-            .filter(|c| c.kind == kind)
-            .map(|c| c.through_height)
-            .max()
-            .unwrap_or(self.config.initial_height - 1);
+        let predecessor = self.credit_predecessor(pool, kind)?;
         if through <= predecessor {
             return Err(Reject::Conflict);
         }
@@ -511,7 +614,7 @@ impl State {
             ],
             0,
         );
-        cursor
+        cursor.scheduled(self.config.retained_history())
     }
     pub(super) fn statement_credit(
         &self,
@@ -562,6 +665,7 @@ impl State {
         }
     }
     pub(super) fn materialize_credit(&mut self, credit: CommissionCredit) -> Result<()> {
+        self.charge_claim_rows(3 + u64::from(credit.kind == CommissionKind::Reserve))?;
         let economic_credit = credit.clone();
         let p = self.account_mut(credit.metadata.pool)?;
         match credit.kind {
@@ -588,7 +692,11 @@ impl State {
                 p.held = p.held.checked_add(credit.metadata.units)?;
             }
         }
-        if p.commission
+        if let Some(rows) = &mut self.retained_claims {
+            rows.insert_credit(&credit)?;
+        } else if self
+            .account_mut(credit.metadata.pool)?
+            .commission
             .credits
             .insert(credit.identity, credit)
             .is_some()
@@ -620,11 +728,32 @@ impl State {
         {
             return Err(Reject::State);
         }
+        if self.config.retained_frontier() && !audit_history {
+            return Ok(());
+        }
         let mut shares = Shares::ZERO;
         let mut reserve = Shares::ZERO;
-        for (id, c) in &p.commission.credits {
-            if *id != c.identity
-                || !self.consumed.contains(id)
+        let mut prior = [self.config.initial_height - 1; 2];
+        let mut prior_minted = Shares::ZERO;
+        for credit in self.credit_rows(pool)? {
+            let c = credit?;
+            let id = c.identity;
+            let index = usize::from(c.kind == CommissionKind::Reserve);
+            if c.from_height != prior[index].checked_add(1).ok_or(Reject::Bounds)?
+                || c.through_height < c.from_height
+            {
+                return Err(Reject::State);
+            }
+            if c.kind == CommissionKind::Shares && audit_history {
+                let total = self.minted_through(pool, c.through_height)?;
+                if total.checked_sub(prior_minted)? != c.metadata.units {
+                    return Err(Reject::State);
+                }
+                prior_minted = total;
+            }
+            prior[index] = c.through_height;
+            if id != c.identity
+                || !self.source_consumed_checked(id)?
                 || c.metadata.units == Units::ZERO
                 || c.from_height < self.config.initial_height
                 || c.through_height > self.height
@@ -640,13 +769,13 @@ impl State {
                         c.metadata.units,
                         c.after_reward,
                         c.reserve_predecessor,
-                    )? != *id)
+                    )? != id)
                 || c.metadata.pool != pool
                 || c.metadata.role != Role::SelfBond
                 || c.metadata.effective_height != c.from_height
                 || c.metadata.maturity_seconds != 0
                 || c.metadata.reservation != [0; 32]
-                || c.metadata.exposures != vec![Exposure::new(*id, c.metadata.units)]
+                || c.metadata.exposures != vec![Exposure::new(id, c.metadata.units)]
             {
                 return Err(Reject::State);
             }
@@ -665,36 +794,13 @@ impl State {
                 }
             }
         }
-        for kind in [CommissionKind::Shares, CommissionKind::Reserve] {
-            let mut prior = self.config.initial_height - 1;
-            let mut prior_minted = Shares::ZERO;
-            let mut ordered = p
-                .commission
-                .credits
-                .values()
-                .filter(|c| c.kind == kind)
-                .collect::<Vec<_>>();
-            ordered.sort_by_key(|c| c.through_height);
-            for c in ordered {
-                if c.from_height != prior + 1 || c.through_height < c.from_height {
-                    return Err(Reject::State);
-                }
-                if kind == CommissionKind::Shares && audit_history {
-                    let total = self.minted_through(pool, c.through_height)?;
-                    if total.checked_sub(prior_minted)? != c.metadata.units {
-                        return Err(Reject::State);
-                    }
-                    prior_minted = total;
-                }
-                prior = c.through_height;
+        let mut realized = Shares::ZERO;
+        for record in self.reserve_result_records(pool)? {
+            let r = record?;
+            if r.realized_height.is_some() {
+                realized = realized.checked_add(r.amount)?;
             }
         }
-        let realized = p
-            .commission
-            .reserve_results
-            .values()
-            .filter(|r| r.realized_height.is_some())
-            .try_fold(Shares::ZERO, |sum, r| sum.checked_add(r.amount))?;
         if shares != p.commission.claimed_units
             || reserve.checked_add(realized)? != p.commission.claimed_reserve
         {

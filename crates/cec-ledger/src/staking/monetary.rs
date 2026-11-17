@@ -5,8 +5,21 @@
 //! branch, retaining its origin; debt belongs to the origin across all branches.
 //! There is no gross asset balance alongside these net balances. The enclosing
 //! reducer supplies authenticated history and stages this book with the ledger.
-use super::{monetary_population::Work, monetary_retained::RetainedBook, retained_work};
+use super::{
+    monetary_population::Work,
+    monetary_retained::{
+        RetainedBook,
+        evidence::{EvidenceSnapshot, PagedAssessment},
+    },
+    retained_work,
+};
 
+#[path = "monetary_retained_projection.rs"]
+mod projection;
+
+#[cfg(test)]
+#[path = "monetary_retained_evidence_tests.rs"]
+mod retained_evidence_tests;
 #[cfg(test)]
 #[path = "monetary_retained_integration_tests.rs"]
 mod retained_integration_tests;
@@ -18,10 +31,13 @@ use cec_nam::{
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug)]
-struct CandidateWork(Work);
+struct CandidateWork(Work, u64);
 impl Default for CandidateWork {
     fn default() -> Self {
-        Self(retained_work::Limits::selected().candidate)
+        Self(
+            retained_work::Limits::selected().candidate,
+            retained_work::Limits::selected().candidate_rows,
+        )
     }
 }
 // A local consumable work allocation is not canonical state or decoded trust.
@@ -82,6 +98,7 @@ mod tests {
     }
     fn event(height: u64, identity: u8, validator: u8, basis: &[(u8, u64)]) -> AssessmentInput {
         AssessmentInput {
+            paged: None,
             order: EventOrder {
                 finalized_height: height,
                 identity: id(identity),
@@ -496,6 +513,7 @@ mod tests {
         let old_snapshot = b.snapshot(id(90)).unwrap();
         add(&mut b, 2, 12, 1000, BranchKind::Bonded(Role::Delegation));
         let input = AssessmentInput {
+            paged: None,
             basis: old_snapshot.basis,
             scopes: old_snapshot.scopes,
             ..event(3, 31, 41, &[])
@@ -669,6 +687,7 @@ mod tests {
         add(&mut b, 1, 11, original, BranchKind::Bonded(Role::SelfBond));
         let snapshot = b.snapshot(id(90)).unwrap();
         let input = AssessmentInput {
+            paged: None,
             order: EventOrder {
                 finalized_height: 3,
                 identity: id(31),
@@ -750,6 +769,7 @@ mod tests {
             .unwrap();
         assert_eq!(b.pay(id(14)), Ok(u(50)));
         let input = AssessmentInput {
+            paged: None,
             basis: snapshot.basis,
             scopes: snapshot.scopes,
             ..event(3, 31, 41, &[])
@@ -1294,7 +1314,7 @@ impl BranchKind {
         !matches!(self, Self::Paid | Self::Terminal)
     }
 
-    fn collateral(self) -> bool {
+    pub(in crate::staking) fn collateral(self) -> bool {
         matches!(self, Self::Bonded(_) | Self::Held | Self::Reserve)
     }
 }
@@ -1335,12 +1355,14 @@ pub(super) struct AssessmentInput {
     pub reference_height: u64,
     pub basis: BTreeMap<Id, Units>,
     pub scopes: BTreeMap<Id, BTreeSet<Id>>,
+    pub paged: Option<EvidenceSnapshot>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Snapshot {
     pub basis: BTreeMap<Id, Units>,
     pub scopes: BTreeMap<Id, BTreeSet<Id>>,
+    pub paged: Option<EvidenceSnapshot>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1375,11 +1397,13 @@ pub(super) struct EventAssessment {
     /// B mod 20 stays in beneficial holdings; it is never a treasury receivable.
     pub uncharged_twentieths: u8,
     pub groups: BTreeMap<Id, Liability>,
+    pub paged: Option<PagedAssessment>,
 }
 
 impl EventAssessment {
     pub fn collected(&self) -> Result<Units> {
-        sum(self.groups.values().map(|l| l.collected))
+        sum(self.groups.values().map(|l| l.collected))?
+            .checked_add(self.paged.as_ref().map_or(Units::ZERO, |p| p.collected))
     }
 
     pub fn shortfall(&self) -> Result<Units> {
@@ -1489,6 +1513,7 @@ pub(super) fn apportion(
 }
 
 const MAGIC: &[u8; 8] = b"CECMON\x05\x00";
+const PAGED_MAGIC: &[u8; 8] = b"CECMON\x06\x00";
 
 fn put_count(bytes: &mut Vec<u8>, count: usize) -> Result<()> {
     bytes.extend(
@@ -1591,6 +1616,268 @@ impl MonetaryBook {
             .ok_or(Reject::Context)?
             .set_publication_budget(budget)
     }
+    pub(super) fn paged_held_enabled(&self) -> bool {
+        self.retained
+            .as_ref()
+            .is_some_and(RetainedBook::paged_enabled)
+    }
+    pub(super) fn paged_completion_origins(&self) -> u64 {
+        self.retained
+            .as_ref()
+            .map_or(0, RetainedBook::paged_completion_origins)
+    }
+    pub(super) fn paged_held(&self, pool: Id) -> Units {
+        self.retained
+            .as_ref()
+            .map_or(Units::ZERO, |retained| retained.paged_held(pool))
+    }
+    pub(super) fn paged_domain_assets(&self, pool: Id, domain: Id) -> Result<Units> {
+        self.retained
+            .as_ref()
+            .map(|retained| {
+                retained.paged_domain_assets(
+                    pool,
+                    domain,
+                    &mut retained_work::Limits::selected().candidate,
+                )
+            })
+            .transpose()
+            .map(|value| value.unwrap_or(Units::ZERO))
+    }
+    pub(super) fn economic_debit_records(&self) -> Result<super::monetary_records::DebitRecords> {
+        Ok(self
+            .retained
+            .as_ref()
+            .ok_or(Reject::Context)?
+            .economic_debit_records())
+    }
+    pub(super) fn economic_debits_at(
+        &self,
+        height: u64,
+    ) -> Result<Vec<super::monetary_state::EconomicDebit>> {
+        self.retained
+            .as_ref()
+            .ok_or(Reject::Context)?
+            .economic_debits_at(height)
+    }
+    pub(super) fn economic_debit_count(&self) -> Result<u64> {
+        self.retained
+            .as_ref()
+            .ok_or(Reject::Context)?
+            .economic_debit_count()
+    }
+    pub(super) fn append_economic_debit(
+        &mut self,
+        debit: &super::monetary_state::EconomicDebit,
+    ) -> Result<()> {
+        self.transaction(|book| {
+            book.candidate_work.1 = book.candidate_work.1.checked_sub(1).ok_or(Reject::Bounds)?;
+            book.retained
+                .as_mut()
+                .ok_or(Reject::Context)?
+                .append_economic_debit(debit, &mut book.candidate_work.0)
+        })
+    }
+    pub(super) fn with_retained_candidate_work<T>(
+        &mut self,
+        f: impl FnOnce(&mut super::monetary_population::Work, &mut u64) -> Result<T>,
+    ) -> Result<T> {
+        f(&mut self.candidate_work.0, &mut self.candidate_work.1)
+    }
+    pub(super) fn check_paged_origin(&mut self, id: Id, pool: Id, shares: Units) -> Result<()> {
+        self.candidate_work.1 = self.candidate_work.1.checked_sub(1).ok_or(Reject::Bounds)?;
+        self.retained
+            .as_ref()
+            .ok_or(Reject::Context)?
+            .check_paged_origin(id, pool, shares, &mut self.candidate_work.0)
+    }
+    pub(super) fn reserve_paged_exit(
+        &mut self,
+        pool: Id,
+        domain: Id,
+        selection: Id,
+        origins: u64,
+    ) -> Result<()> {
+        self.candidate_work.1 = self.candidate_work.1.checked_sub(1).ok_or(Reject::Bounds)?;
+        self.retained
+            .as_mut()
+            .ok_or(Reject::Context)?
+            .reserve_paged_exit(pool, domain, selection, origins, &mut self.candidate_work.0)
+    }
+    pub(super) fn take_paged_exit<F>(
+        &mut self,
+        pool: Id,
+        domain: Id,
+        selection: Id,
+        origins: u64,
+        required: bool,
+        mut visit: F,
+    ) -> Result<Units>
+    where
+        F: FnMut(&mut Self, &super::monetary_population::FrozenValuation) -> Result<Units>,
+    {
+        self.take_paged_selection(pool, domain, selection, origins, required, |book, quote| {
+            visit(book, quote).map(|assets| (assets, false))
+        })
+    }
+    pub(super) fn take_paged_selection<F>(
+        &mut self,
+        pool: Id,
+        domain: Id,
+        selection: Id,
+        origins: u64,
+        required: bool,
+        mut visit: F,
+    ) -> Result<Units>
+    where
+        F: FnMut(&mut Self, &super::monetary_population::FrozenValuation) -> Result<(Units, bool)>,
+    {
+        self.transaction(|book| {
+            book.collect_inner()?;
+            book.retained
+                .as_ref()
+                .ok_or(Reject::Context)?
+                .check_paged_exit(
+                    pool,
+                    domain,
+                    selection,
+                    origins,
+                    required,
+                    &mut book.candidate_work.0,
+                )?;
+            let quote = book
+                .retained
+                .as_ref()
+                .ok_or(Reject::Context)?
+                .frozen_exit_quote(pool, &mut book.candidate_work.0)?;
+            let (assets, partial) = visit(book, &quote)?;
+            if partial {
+                book.retained
+                    .as_mut()
+                    .ok_or(Reject::Context)?
+                    .finish_paged_partial(
+                        pool,
+                        domain,
+                        &book.origins,
+                        &mut book.branches,
+                        &mut book.candidate_work.0,
+                    )?;
+            }
+            book.candidate_work.1 = book.candidate_work.1.checked_sub(1).ok_or(Reject::Bounds)?;
+            book.retained
+                .as_mut()
+                .ok_or(Reject::Context)?
+                .finish_paged_exit(
+                    pool,
+                    domain,
+                    selection,
+                    origins,
+                    assets,
+                    required,
+                    &mut book.candidate_work.0,
+                )?;
+            Ok(assets)
+        })
+    }
+    pub(super) fn take_paged_origin(
+        &mut self,
+        id: Id,
+        pool: Id,
+        domain: Id,
+        shares: Units,
+        quote: &super::monetary_population::FrozenValuation,
+    ) -> Result<Units> {
+        self.candidate_work.1 = self.candidate_work.1.checked_sub(3).ok_or(Reject::Bounds)?;
+        self.retained
+            .as_mut()
+            .ok_or(Reject::Context)?
+            .withdraw_paged_origin(id, pool, domain, shares, quote, &mut self.candidate_work.0)
+    }
+    pub(super) fn take_paged_portion(
+        &mut self,
+        id: Id,
+        pool: Id,
+        domain: Id,
+        shares: Units,
+        quote: &super::monetary_population::FrozenValuation,
+    ) -> Result<(Units, bool)> {
+        self.candidate_work.1 = self.candidate_work.1.checked_sub(6).ok_or(Reject::Bounds)?;
+        let result = self
+            .retained
+            .as_mut()
+            .ok_or(Reject::Context)?
+            .withdraw_paged_portion(id, pool, domain, shares, quote, &mut self.candidate_work.0)?;
+        if result.1 {
+            self.reserved_branches = self
+                .reserved_branches
+                .checked_sub(2)
+                .ok_or(Reject::Bounds)?;
+        }
+        Ok(result)
+    }
+    pub(super) fn source_quotes(
+        &self,
+        pool: Id,
+        work: &mut super::monetary_population::Work,
+    ) -> Result<BTreeMap<Id, super::monetary_population::FrozenValuation>> {
+        let mut quotes = BTreeMap::new();
+        if let Some(retained) = &self.retained {
+            if let Some(quote) = retained.frozen_pool_quote(pool, work)? {
+                quotes.insert(pool, quote);
+            }
+        }
+        Ok(quotes)
+    }
+    pub(super) fn retained_priced_origin(
+        &self,
+        id: Id,
+        quotes: &BTreeMap<Id, super::monetary_population::FrozenValuation>,
+        work: &mut super::monetary_population::Work,
+    ) -> Result<Option<(Id, Branch)>> {
+        self.retained
+            .as_ref()
+            .map(|r| r.priced_implicit_with_quotes(id, quotes, work))
+            .transpose()
+            .map(Option::flatten)
+    }
+    pub(super) fn with_source_work<T>(
+        &mut self,
+        f: impl FnOnce(&Self, &mut super::monetary_population::Work) -> Result<T>,
+    ) -> Result<T> {
+        let mut work = self.candidate_work.0;
+        let result = f(self, &mut work);
+        self.candidate_work.0 = work;
+        result
+    }
+    pub(super) fn pay_paged_exit(&mut self, pool: Id, domain: Id) -> Result<Option<Units>> {
+        if !self.paged_held_enabled() {
+            return Ok(None);
+        }
+        self.transaction(|book| {
+            book.collect_inner()?;
+            let origins = book
+                .retained
+                .as_ref()
+                .ok_or(Reject::Context)?
+                .paged_exit_origins(pool, domain, &mut book.candidate_work.0)?;
+            if let Some(origins) = origins {
+                book.candidate_work.1 = book
+                    .candidate_work
+                    .1
+                    .checked_sub(
+                        origins
+                            .checked_mul(2)
+                            .and_then(|n| n.checked_add(1))
+                            .ok_or(Reject::Bounds)?,
+                    )
+                    .ok_or(Reject::Bounds)?;
+            }
+            book.retained
+                .as_mut()
+                .ok_or(Reject::Context)?
+                .pay_paged_exit(pool, domain, &mut book.candidate_work.0)
+        })
+    }
     pub(super) fn promote_retained(&mut self, id: Id) -> Result<()> {
         if self.origins.contains_key(&id) {
             return Ok(());
@@ -1607,11 +1894,32 @@ impl MonetaryBook {
             &mut self.candidate_work.0,
         )
     }
+    #[cfg(test)]
+    pub(super) fn retained_anchor(&self, id: Id) -> Result<Option<Branch>> {
+        self.retained
+            .as_ref()
+            .map(|retained| {
+                retained
+                    .projection_branch(id, &mut retained_work::Limits::selected().candidate)
+                    .map(|row| row.map(|anchor| anchor.branch))
+            })
+            .transpose()
+            .map(Option::flatten)
+    }
     pub(super) fn retained_branch(&self, id: Id) -> Result<Option<Branch>> {
         match &self.retained {
-            Some(retained) => retained
-                .simple(id, &mut retained_work::Limits::selected().candidate)
-                .map(|row| row.map(|(_, branch)| branch)),
+            Some(retained) => {
+                let mut work = retained_work::Limits::selected().candidate;
+                if let Some((_, branch)) = retained.simple(id, &mut work)? {
+                    return Ok(Some(branch));
+                }
+                if retained.paged_enabled() {
+                    return retained
+                        .projection_branch(id, &mut work)
+                        .map(|row| row.map(|anchor| anchor.branch));
+                }
+                Ok(None)
+            }
             None => Ok(None),
         }
     }
@@ -1631,7 +1939,18 @@ impl MonetaryBook {
         let dense = reader
             .bytes(super::MAX_STATE_BYTES)
             .map_err(|_| Reject::Encoding)?;
-        let mut book = Self::decode(dense, limits, super::MAX_STATE_BYTES)?;
+        let paged_format =
+            context.profile == cec_core::pndr_dpos_b10_a6_binding::owner_frontier_profile();
+        if dense.get(..8)
+            != Some(if paged_format {
+                PAGED_MAGIC.as_slice()
+            } else {
+                MAGIC.as_slice()
+            })
+        {
+            return Err(Reject::Context);
+        }
+        let mut book = Self::decode_inner(dense, limits, super::MAX_STATE_BYTES, true)?;
         let descriptor = reader
             .bytes(super::MAX_STATE_BYTES)
             .map_err(|_| Reject::Encoding)?;
@@ -1651,7 +1970,18 @@ impl MonetaryBook {
             &mut book.candidate_work.0,
         )?);
         reader.finish().map_err(|_| Reject::Encoding)?;
+        for event in book.events.values() {
+            if let Some(paged) = &event.paged {
+                book.retained
+                    .as_ref()
+                    .ok_or(Reject::Context)?
+                    .authenticate_evidence_root(paged, &mut book.candidate_work.0)?;
+            }
+        }
         book.validate()?;
+        if book.encode(super::MAX_STATE_BYTES)?.as_slice() != raw {
+            return Err(Reject::Encoding);
+        }
         Ok(book)
     }
     /// Exact canonical layout: magic8, treasury8, reserved4; then eight u32-
@@ -1703,7 +2033,13 @@ impl MonetaryBook {
         }
         for event in self.events.values() {
             u32::try_from(event.groups.len()).map_err(|_| Reject::Bounds)?;
-            add(101)?;
+            add(101 + usize::from(self.paged_held_enabled()))?;
+            if let Some(paged) = &event.paged {
+                if !self.paged_held_enabled() {
+                    return Err(Reject::Context);
+                }
+                add(4 + paged.encode()?.len())?;
+            }
             for liability in event.groups.values() {
                 u32::try_from(liability.roots.len()).map_err(|_| Reject::Bounds)?;
                 add(60_usize
@@ -1751,7 +2087,8 @@ impl MonetaryBook {
             return Err(Reject::Bounds);
         }
         let mut bytes = Vec::with_capacity(length);
-        bytes.extend(MAGIC);
+        let paged_format = self.paged_held_enabled();
+        bytes.extend(if paged_format { PAGED_MAGIC } else { MAGIC });
         bytes.extend(self.treasury.encode());
         put_count(&mut bytes, self.reserved_branches)?;
         put_count(&mut bytes, self.origins.len())?;
@@ -1797,6 +2134,14 @@ impl MonetaryBook {
             bytes.extend(event.basis.encode());
             bytes.extend(event.nominal.encode());
             bytes.push(event.uncharged_twentieths);
+            if paged_format {
+                bytes.push(u8::from(event.paged.is_some()));
+                if let Some(paged) = &event.paged {
+                    let raw = paged.encode()?;
+                    put_count(&mut bytes, raw.len())?;
+                    bytes.extend(raw);
+                }
+            }
             put_count(&mut bytes, event.groups.len())?;
             for (origin, liability) in &event.groups {
                 bytes.extend(origin);
@@ -1849,13 +2194,26 @@ impl MonetaryBook {
     }
 
     pub fn decode(bytes: &[u8], limits: Limits, max_bytes: usize) -> Result<Self> {
+        Self::decode_inner(bytes, limits, max_bytes, false)
+    }
+    fn decode_inner(
+        bytes: &[u8],
+        limits: Limits,
+        max_bytes: usize,
+        retained_data: bool,
+    ) -> Result<Self> {
         if bytes.len() > max_bytes {
             return Err(Reject::Bounds);
         }
         let mut reader = Reader { bytes, position: 0 };
-        if reader.fixed::<8>()? != *MAGIC {
+        let magic = reader.fixed::<8>()?;
+        let paged_format = if magic == *MAGIC {
+            false
+        } else if magic == *PAGED_MAGIC && retained_data {
+            true
+        } else {
             return Err(Reject::Encoding);
-        }
+        };
         let mut book = Self::new(limits);
         book.treasury = reader.units()?;
         book.reserved_branches = reader.count(limits.branches)?;
@@ -1927,6 +2285,24 @@ impl MonetaryBook {
             let basis = reader.units()?;
             let nominal = reader.units()?;
             let uncharged_twentieths = reader.byte()?;
+            let paged = if paged_format {
+                match reader.byte()? {
+                    0 => None,
+                    1 => {
+                        let length = reader.count(8256)?;
+                        let end = reader.position.checked_add(length).ok_or(Reject::Bounds)?;
+                        let raw = reader
+                            .bytes
+                            .get(reader.position..end)
+                            .ok_or(Reject::Encoding)?;
+                        reader.position = end;
+                        Some(PagedAssessment::decode(raw)?)
+                    }
+                    _ => return Err(Reject::Encoding),
+                }
+            } else {
+                None
+            };
             let mut groups = BTreeMap::new();
             let count = reader.count(liabilities_left)?;
             liabilities_left = liabilities_left.checked_sub(count).ok_or(Reject::Bounds)?;
@@ -1963,6 +2339,7 @@ impl MonetaryBook {
                     nominal,
                     uncharged_twentieths,
                     groups,
+                    paged,
                 },
             );
         }
@@ -2004,8 +2381,13 @@ impl MonetaryBook {
         if reader.position != bytes.len() {
             return Err(Reject::Encoding);
         }
-        book.validate()?;
-        if book.encoded_len()? != bytes.len() {
+        if !retained_data && book.events.values().any(|event| event.paged.is_some()) {
+            return Err(Reject::Context);
+        }
+        if !retained_data {
+            book.validate()?;
+        }
+        if !retained_data && book.encoded_len()? != bytes.len() {
             return Err(Reject::Encoding);
         }
         Ok(book)
@@ -2036,12 +2418,21 @@ impl MonetaryBook {
         let mut next = self.clone();
         let result = f(&mut next)?;
         next.sync_retained()?;
-        next.validate()?;
+        if projection::retire(&mut next)? {
+            next.sync_retained()?;
+        }
+        next.validate_candidate()?;
         *self = next;
         Ok(result)
     }
 
+    fn validate_candidate(&mut self) -> Result<()> {
+        self.with_source_work(|book, work| book.validate_with_work(work))
+    }
     pub fn validate(&self) -> Result<()> {
+        self.validate_with_work(&mut retained_work::Limits::selected().candidate)
+    }
+    fn validate_with_work(&self, work: &mut Work) -> Result<()> {
         let liabilities = self.events.values().try_fold(0_usize, |n, e| {
             n.checked_add(e.groups.len()).ok_or(Reject::Bounds)
         })?;
@@ -2068,19 +2459,37 @@ impl MonetaryBook {
             if !validators.insert(event.validator)
                 || event.reference_height == 0
                 || event.reference_height > order.finalized_height
-                || event.basis != sum(event.groups.values().map(|l| l.basis))?
+                || event.basis
+                    != sum(event.groups.values().map(|l| l.basis))?
+                        .checked_add(event.paged.as_ref().map_or(Units::ZERO, |p| p.basis))?
                 || event.nominal.get() != event.basis.get() / 20
                 || event.uncharged_twentieths != (event.basis.get() % 20) as u8
-                || event.nominal != sum(event.groups.values().map(|l| l.assessed))?
+                || event.nominal
+                    != sum(event.groups.values().map(|l| l.assessed))?
+                        .checked_add(event.paged.as_ref().map_or(Units::ZERO, |p| p.assessed))?
             {
                 return Err(Reject::State);
             }
-            let expected = apportion(
-                event.nominal,
-                &event.groups.iter().map(|(id, l)| (*id, l.basis)).collect(),
-            )?;
+            let dense_basis: BTreeMap<_, _> =
+                event.groups.iter().map(|(id, l)| (*id, l.basis)).collect();
+            let expected = if let Some(paged) = &event.paged {
+                let allocated = event
+                    .groups
+                    .iter()
+                    .map(|(id, l)| (*id, l.assessed))
+                    .collect();
+                if PagedAssessment::dense_commitment(&dense_basis, &allocated)?
+                    != paged.dense_commitment
+                    || paged.collected > paged.assessed
+                {
+                    return Err(Reject::State);
+                }
+                allocated
+            } else {
+                apportion(event.nominal, &dense_basis)?
+            };
             for (origin, liability) in &event.groups {
-                if !self.origins.contains_key(origin)
+                if projection::origin(self, *origin, work)?.is_none()
                     || liability.collected > liability.assessed
                     || expected[origin] != liability.assessed
                     || liability.roots.is_empty()
@@ -2088,7 +2497,7 @@ impl MonetaryBook {
                     return Err(Reject::State);
                 }
                 for root in &liability.roots {
-                    if self.branches.get(root).is_none_or(|b| b.origin != *origin) {
+                    if projection::branch(self, *root, work)?.is_none_or(|b| b.origin != *origin) {
                         return Err(Reject::State);
                     }
                     let others = liability
@@ -2097,7 +2506,14 @@ impl MonetaryBook {
                         .filter(|id| *id != root)
                         .copied()
                         .collect();
-                    if descendant(&self.branches, *root, &others) {
+                    if projection::descendant(
+                        &self.branches,
+                        self.retained.as_ref(),
+                        *origin,
+                        *root,
+                        &others,
+                        work,
+                    )? {
                         return Err(Reject::State);
                     }
                 }
@@ -2165,6 +2581,10 @@ impl MonetaryBook {
                 let count = origin_roots.entry(branch.origin).or_insert(0_usize);
                 *count = count.checked_add(1).ok_or(Reject::Bounds)?;
             }
+            if self.paged_held_enabled() {
+                projection::check_branch(self, *id, branch, work)?;
+                continue;
+            }
             let mut visited = BTreeSet::from([*id]);
             let mut parent = branch.parent;
             while let Some(id) = parent {
@@ -2178,12 +2598,16 @@ impl MonetaryBook {
                 parent = ancestor.parent;
             }
         }
-        if self
-            .origins
-            .keys()
-            .any(|origin| origin_roots.get(origin) != Some(&1))
+        if !self.paged_held_enabled()
+            && self
+                .origins
+                .keys()
+                .any(|origin| origin_roots.get(origin) != Some(&1))
         {
             return Err(Reject::State);
+        }
+        if let Some(retained) = &self.retained {
+            retained.validate_implicit_lag_markers(&self.lag_reward_pools)?;
         }
         self.stock()?;
         for pool in self
@@ -2294,6 +2718,12 @@ impl MonetaryBook {
             {
                 return Err(Reject::Conflict);
             }
+            if book.paged_held_enabled() {
+                book.with_source_work(|current, work| {
+                    projection::fresh_origin(current, id, work)?;
+                    projection::fresh_branch(current, branch_id, work)
+                })?;
+            }
             if origin.kind == OriginKind::Commission
                 && matches!(branch.kind, BranchKind::Bonded(Role::SelfBond))
                 && let Some(retained) = book.retained.as_mut()
@@ -2360,15 +2790,12 @@ impl MonetaryBook {
 
     /// Run against the canonical beginning-of-height book, not its later state.
     pub fn snapshot(&self, pool: Id) -> Result<Snapshot> {
-        if self
+        let paged = self
             .retained
             .as_ref()
-            .is_some_and(|r| r.implicit_member_count(pool).unwrap_or(u64::MAX) != 0)
-        {
-            // This bounded increment does not silently omit archived origins
-            // from an assessment. A wider paged collection remains explicit.
-            return Err(Reject::Bounds);
-        }
+            .map(|r| r.evidence_snapshot(pool))
+            .transpose()?
+            .flatten();
         let mut basis = BTreeMap::new();
         let mut scopes: BTreeMap<Id, BTreeSet<Id>> = BTreeMap::new();
         for branch in self
@@ -2384,7 +2811,11 @@ impl MonetaryBook {
                 scopes.entry(branch.origin).or_default().insert(*id);
             }
         }
-        Ok(Snapshot { basis, scopes })
+        Ok(Snapshot {
+            basis,
+            scopes,
+            paged,
+        })
     }
 
     /// Assess a complete inclusion batch before owner closures. Retry is exact;
@@ -2401,6 +2832,18 @@ impl MonetaryBook {
         effective: &BTreeSet<Id>,
     ) -> Result<Units> {
         self.transaction(|book| {
+            let mut paged_candidates = BTreeMap::new();
+            for pool in effective {
+                if !book.lag_reward_pools.contains(pool)
+                    && book.pool_economic_shares(*pool)? != Units::ZERO
+                {
+                    if let Some(population) =
+                        book.retained.as_ref().and_then(|r| r.lag_population(*pool))
+                    {
+                        paged_candidates.insert(*pool, population);
+                    }
+                }
+            }
             let candidates: BTreeMap<_, BTreeMap<_, _>> = effective
                 .iter()
                 .filter_map(|pool| {
@@ -2428,15 +2871,30 @@ impl MonetaryBook {
                 if input.basis.keys().ne(input.scopes.keys()) {
                     return Err(Reject::Context);
                 }
-                let basis = sum(input.basis.values().copied())?;
+                let dense_basis = sum(input.basis.values().copied())?;
+                let (allocated, paged) = if let Some(snapshot) = &input.paged {
+                    let (allocation, paged) = book
+                        .retained
+                        .as_ref()
+                        .ok_or(Reject::Context)?
+                        .prepare_evidence(snapshot, &input.basis, &mut book.candidate_work.0)?;
+                    (allocation, Some(paged))
+                } else {
+                    (
+                        apportion(Units::new(dense_basis.get() / 20)?, &input.basis)?,
+                        None,
+                    )
+                };
+                let basis =
+                    dense_basis.checked_add(paged.as_ref().map_or(Units::ZERO, |p| p.basis))?;
                 let nominal = Units::new(basis.get() / 20)?;
-                let allocated = apportion(nominal, &input.basis)?;
                 let assessment = EventAssessment {
                     validator: input.validator,
                     reference_height: input.reference_height,
                     basis,
                     nominal,
                     uncharged_twentieths: (basis.get() % 20) as u8,
+                    paged,
                     groups: input
                         .basis
                         .into_iter()
@@ -2462,6 +2920,10 @@ impl MonetaryBook {
                     for liability in original.groups.values_mut() {
                         liability.collected = Units::ZERO;
                     }
+                    if let Some(paged) = original.paged.as_mut() {
+                        paged.root = paged.initial_root.clone();
+                        paged.collected = Units::ZERO;
+                    }
                     if original != assessment {
                         return Err(Reject::Conflict);
                     }
@@ -2482,6 +2944,17 @@ impl MonetaryBook {
                 book.events.insert(input.order, assessment);
             }
             let collected = book.collect_inner()?;
+            for (pool, population) in paged_candidates {
+                if book.pool_economic_shares(pool)? == Units::ZERO
+                    && book.partitioned_pools.contains(&pool)
+                {
+                    book.retained
+                        .as_mut()
+                        .ok_or(Reject::Context)?
+                        .activate_implicit_lag(pool, population)?;
+                    book.lag_reward_pools.insert(pool);
+                }
+            }
             for (pool, weights) in candidates {
                 if book.pool_economic_shares(pool)? == Units::ZERO
                     && book.partitioned_pools.contains(&pool)
@@ -2508,16 +2981,22 @@ impl MonetaryBook {
         for event in self.events.values_mut() {
             let mut rebased_pools = BTreeSet::new();
             for (origin, liability) in &mut event.groups {
-                let weights: BTreeMap<_, _> = self
-                    .branches
-                    .iter()
-                    .filter(|(id, b)| {
-                        b.origin == *origin
-                            && b.kind.collateral()
-                            && descendant(&self.branches, **id, &liability.roots)
-                    })
-                    .map(|(id, b)| (*id, b.assets))
-                    .collect();
+                let mut weights = BTreeMap::new();
+                for (id, branch) in &self.branches {
+                    if branch.origin == *origin
+                        && branch.kind.collateral()
+                        && projection::descendant(
+                            &self.branches,
+                            self.retained.as_ref(),
+                            *origin,
+                            *id,
+                            &liability.roots,
+                            &mut self.candidate_work.0,
+                        )?
+                    {
+                        weights.insert(*id, branch.assets);
+                    }
+                }
                 let debit = liability.shortfall()?.min(sum(weights.values().copied())?);
                 for (branch, amount) in apportion(debit, &weights)? {
                     let branch = self.branches.get_mut(&branch).ok_or(Reject::State)?;
@@ -2541,6 +3020,33 @@ impl MonetaryBook {
                     }
                 }
                 liability.collected = liability.collected.checked_add(debit)?;
+                self.treasury = self.treasury.checked_add(debit)?;
+                total = total.checked_add(debit)?;
+            }
+            if let Some(paged) = event.paged.as_mut() {
+                let (debit, outflows, held, bonded) = self
+                    .retained
+                    .as_mut()
+                    .ok_or(Reject::Context)?
+                    .collect_evidence(
+                        paged,
+                        &self.origins,
+                        &mut self.branches,
+                        &mut self.candidate_work.0,
+                    )?;
+                for (pool, amount) in outflows {
+                    let value = self.penalty_outflows.entry(pool).or_insert(Units::ZERO);
+                    *value = value.checked_add(amount)?;
+                }
+                for (pool, amount) in held {
+                    let value = self
+                        .held_penalty_outflows
+                        .entry(pool)
+                        .or_insert(Units::ZERO);
+                    *value = value.checked_add(amount)?;
+                }
+                self.partitioned_pools.extend(bonded.iter().copied());
+                rebased_pools.extend(bonded);
                 self.treasury = self.treasury.checked_add(debit)?;
                 total = total.checked_add(debit)?;
             }
@@ -2579,6 +3085,26 @@ impl MonetaryBook {
             if book.pool_economic_shares(pool)? == Units::ZERO {
                 if amount == Units::ZERO {
                     return Ok(Units::ZERO);
+                }
+                if book.retained.as_ref().is_some_and(|r| r.paged_enabled())
+                    && book.lag_reward_pools.contains(&pool)
+                {
+                    if book
+                        .retained
+                        .as_mut()
+                        .ok_or(Reject::Context)?
+                        .reward_implicit_lag(
+                            pool,
+                            amount,
+                            &mut book.branches,
+                            &mut book.candidate_work.0,
+                        )?
+                    {
+                        book.collect_inner()?;
+                        book.rebase_inner(pool)?;
+                        return Ok(Units::ZERO);
+                    }
+                    return Ok(amount);
                 }
                 let weights = book.lag_beneficiaries(pool)?;
                 if weights.is_empty() {
@@ -2629,6 +3155,13 @@ impl MonetaryBook {
     }
 
     pub fn has_lag_reward_beneficiaries(&self, pool: Id) -> Result<bool> {
+        if self.retained.as_ref().is_some_and(|r| r.paged_enabled()) {
+            return self
+                .retained
+                .as_ref()
+                .ok_or(Reject::Context)?
+                .has_implicit_lag(pool);
+        }
         Ok(!self.lag_beneficiaries(pool)?.is_empty())
     }
 
@@ -2776,6 +3309,12 @@ impl MonetaryBook {
             {
                 return Err(Reject::Conflict);
             }
+            if book.paged_held_enabled() {
+                book.with_source_work(|current, work| {
+                    projection::fresh_branch(current, residual, work)?;
+                    projection::fresh_branch(current, child, work)
+                })?;
+            }
             let original = book.branches.get(&source).ok_or(Reject::State)?.clone();
             if !original.kind.available() || shares > original.shares {
                 return Err(Reject::Bounds);
@@ -2907,6 +3446,7 @@ impl MonetaryBook {
     pub fn pay(&mut self, branch: Id) -> Result<Units> {
         self.transaction(|book| {
             book.collect_inner()?;
+            let paged = book.paged_held_enabled();
             let branch = book.branches.get_mut(&branch).ok_or(Reject::State)?;
             if !branch.kind.available() || matches!(branch.kind, BranchKind::Bonded(_)) {
                 return Err(Reject::State);
@@ -2915,6 +3455,9 @@ impl MonetaryBook {
             branch.assets = Units::ZERO;
             branch.shares = Units::ZERO;
             branch.economic_shares = Units::ZERO;
+            if paged {
+                branch.lag_reward_weight = Units::ZERO;
+            }
             branch.kind = if paid == Units::ZERO {
                 BranchKind::Terminal
             } else {

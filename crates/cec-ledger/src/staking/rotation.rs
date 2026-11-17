@@ -30,6 +30,10 @@ impl State {
     /// All used keys, including the accepted (not necessarily effective) reserved
     /// successor. No key's removal erases its stable identity or permits reuse.
     pub fn used_consensus_keys(&self) -> BTreeMap<Id, Id> {
+        assert!(
+            self.retained_controls.is_none(),
+            "use checked_consensus_key_owner for retained controls"
+        );
         let mut keys = self
             .genesis
             .partition()
@@ -58,6 +62,21 @@ impl State {
             keys.insert(r.request.new_key, r.request.pool);
         }
         keys
+    }
+    pub fn checked_consensus_key_owner(&self, key: Id) -> Result<Option<Id>> {
+        if let Some(pool) = self
+            .genesis
+            .partition()
+            .pools()
+            .iter()
+            .find(|p| p.registration.consensus == key)
+        {
+            return Ok(Some(pool.registration.pool));
+        }
+        if let Some(rows) = &self.retained_controls {
+            return rows.used_key(key, None);
+        }
+        Ok(self.used_consensus_keys().get(&key).copied())
     }
     pub fn consensus_at(&self, pool: Id, height: u64) -> Result<Option<Id>> {
         Ok(self

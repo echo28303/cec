@@ -46,7 +46,7 @@ impl State {
             || !self.staged.is_empty()
             || self.local.pending_handover_transition().is_some()
             || self.financial.has_original_candidate_history(tx)
-            || self.ledger.applied().contains_key(&tx)
+            || self.ledger.applied_checked(&tx)?.is_some()
             || self.intents.iter().any(|(_, id)| *id == tx)
             || self.votes.keys().any(|(_, id)| *id == tx)
             || self

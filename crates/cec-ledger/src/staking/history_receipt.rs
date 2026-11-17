@@ -28,6 +28,7 @@ struct HistoryFacts {
     scope: Option<Id>,
     minted: BTreeMap<(Id, u64), Shares>,
     prefixes: BTreeMap<PrefixQuery, Id>,
+    registrations: BTreeMap<(u64, Id), (u64, crate::history_work::Registration)>,
 }
 #[derive(Default)]
 pub(super) struct CheckedHistoryCache {
@@ -57,6 +58,7 @@ impl Eq for CheckedHistoryCache {}
 
 /// Only `HistoricalPreparation::finish` constructs this receipt. It cannot be
 /// decoded, imported from a client, or used to replace genesis/native validation.
+#[derive(Clone)]
 pub struct CheckedHistoricalRead {
     scope: Id,
     minted: BTreeMap<(Id, u64), Shares>,
@@ -73,11 +75,11 @@ enum Phase<'a> {
     Prefix(retained_history::PrefixCursor<'a>),
     Tail {
         cursor: retained_history::PrefixCursor<'a>,
-        at: usize,
+        at: u64,
     },
     Done,
 }
-enum Selection {
+enum Selection<'a> {
     Credit {
         pool: Id,
         kind: CommissionKind,
@@ -86,7 +88,7 @@ enum Selection {
         predecessor: u64,
     },
     Reserve {
-        prior: Vec<(u64, Id)>,
+        prior: super::reserve::ReservePrior<'a>,
     },
 }
 /// A borrowed frozen state prevents the source changing while work is pending.
@@ -95,7 +97,7 @@ enum Selection {
 pub struct HistoricalPreparation<'a> {
     state: &'a State,
     scope: Id,
-    selection: Selection,
+    selection: Selection<'a>,
     phase: Phase<'a>,
     minted: BTreeMap<(Id, u64), Shares>,
     query: Option<PrefixQuery>,
@@ -106,29 +108,43 @@ impl HistoricalPreparation<'_> {
         if budget == 0 || budget > HISTORY_WORK_ROWS {
             return Err(Reject::Bounds);
         }
+        if !matches!(self.phase, Phase::Done | Phase::Prefix(_)) {
+            crate::history_work::checkpoint()?;
+        }
         match &mut self.phase {
             Phase::Done => return Ok(true),
             Phase::Tail { cursor, at } => {
-                let Selection::Reserve { prior, .. } = &self.selection else {
+                let Selection::Reserve { prior, .. } = &mut self.selection else {
                     return Err(Reject::State);
                 };
-                for _ in 0..budget {
-                    let Some((generation, identity)) = prior.get(*at) else {
-                        break;
+                if *at == prior.len {
+                    // Check exhaustion in its OWN bounded poll, not as a 65th
+                    // source visit after a full 64-row tail step.
+                    if let Some(extra) = prior.rows.next() {
+                        extra?;
+                        return Err(Reject::State);
+                    }
+                    let Phase::Tail { cursor, .. } =
+                        std::mem::replace(&mut self.phase, Phase::Done)
+                    else {
+                        return Err(Reject::State);
                     };
+                    self.identity = Some(cursor.finish()?);
+                    return Ok(true);
+                }
+                for _ in 0..budget {
+                    if *at == prior.len {
+                        break;
+                    }
+                    let (generation, identity) = prior.rows.next().ok_or(Reject::Context)??;
+                    if generation != *at {
+                        return Err(Reject::State);
+                    }
                     cursor.tail(&generation.to_le_bytes())?;
-                    cursor.tail(identity)?;
-                    *at += 1;
+                    cursor.tail(&identity)?;
+                    *at = at.checked_add(1).ok_or(Reject::Bounds)?;
                 }
-                if *at < prior.len() {
-                    return Ok(false);
-                }
-                let Phase::Tail { cursor, .. } = std::mem::replace(&mut self.phase, Phase::Done)
-                else {
-                    return Err(Reject::State);
-                };
-                self.identity = Some(cursor.finish()?);
-                return Ok(true);
+                return Ok(false);
             }
             Phase::Minted {
                 rows,
@@ -237,15 +253,20 @@ impl PrefixQuery {
     }
 }
 fn prepare_cache(cache: &mut HistoryFacts, scope: Id) {
-    if cache.scope != Some(scope)
-        || cache.prefixes.len() >= MAX_CLAIMS
-        || cache.minted.len() >= MAX_CLAIMS * 2
-    {
+    if cache.scope != Some(scope) {
         *cache = HistoryFacts {
             scope: Some(scope),
             ..Default::default()
         };
+    } else if cache.prefixes.len() >= MAX_CLAIMS || cache.minted.len() >= MAX_CLAIMS * 2 {
+        // Operational eviction changes only when exact work is repeated; it
+        // cannot alter acceptance or manufacture a checked-prefix result.
+        cache.prefixes.clear();
+        cache.minted.clear();
     }
+    cache
+        .registrations
+        .retain(|_, (_, registration)| registration.live());
 }
 fn kind_tag(kind: CommissionKind) -> u8 {
     match kind {
@@ -275,6 +296,9 @@ impl State {
     // or below its old archived end. Those bytes are unchanged by this append.
     pub(super) fn advance_checked_history_append(&mut self, previous_scope: Id) -> Result<()> {
         let scope = self.historical_read_scope()?;
+        if let Some(evidence) = &self.retained_evidence {
+            evidence.advance_checked_scope(previous_scope, scope)?;
+        }
         let mut cache = self
             .checked_historical_reads
             .facts
@@ -292,6 +316,41 @@ impl State {
     }
     pub(super) fn history_append_scope(&self) -> Result<Id> {
         self.historical_read_scope()
+    }
+    /// Called only by the owning snapshot boundary while its writer lock still
+    /// selects this exact immutable source. The opaque registration is created
+    /// by a bounded local pending task, never decoded from a request or disk.
+    pub fn register_pending_history_work(&self) -> Result<()> {
+        if !self.config.retained_history() {
+            return Ok(());
+        }
+        let Some(registration) = crate::history_work::registration() else {
+            return Ok(());
+        };
+        let scope = self.historical_read_scope()?;
+        let through = self
+            .config
+            .initial_height
+            .checked_add(
+                self.retained_blocks
+                    .as_ref()
+                    .ok_or(Reject::Context)?
+                    .count(),
+            )
+            .and_then(|height| height.checked_sub(1))
+            .ok_or(Reject::Bounds)?;
+        let mut cache = self
+            .checked_historical_reads
+            .facts
+            .lock()
+            .map_err(|_| Reject::State)?;
+        prepare_cache(&mut cache, scope);
+        let key = (registration.id(), scope);
+        if !cache.registrations.contains_key(&key) && cache.registrations.len() >= MAX_CLAIMS {
+            return Err(Reject::Bounds);
+        }
+        cache.registrations.insert(key, (through, registration));
+        Ok(())
     }
     fn check_archived_prefix(&self, through: u64) -> Result<()> {
         let history = self.retained_blocks.as_ref().ok_or(Reject::Context)?;
@@ -373,14 +432,7 @@ impl State {
             return Err(Reject::Authorization);
         }
         let p = self.account(pool)?;
-        let predecessor = p
-            .commission
-            .credits
-            .values()
-            .filter(|c| c.kind == kind)
-            .map(|c| c.through_height)
-            .max()
-            .unwrap_or(self.config.initial_height - 1);
+        let predecessor = self.credit_predecessor(pool, kind)?;
         if through <= predecessor {
             return Err(Reject::Conflict);
         }
@@ -495,7 +547,7 @@ impl State {
             pool,
             predecessor,
             through,
-            prior: Self::reserve_prior_identity(&prior),
+            prior: prior.identity,
         };
         let identity = self.lookup_prefix(&query)?;
         let phase = if identity.is_some() {
@@ -515,10 +567,31 @@ impl State {
     }
     /// Freshly bind checked work to this exact selected source. This never
     /// authenticates genesis, native inclusion, authority or private history.
-    pub fn accept_history_receipt(&mut self, receipt: CheckedHistoricalRead) -> Result<()> {
+    pub fn accept_history_receipt(&self, receipt: CheckedHistoricalRead) -> Result<()> {
         let scope = self.historical_read_scope()?;
         if receipt.scope != scope {
-            return Err(Reject::Context);
+            let through = receipt
+                .minted
+                .keys()
+                .map(|(_, through)| *through)
+                .chain(receipt.prefixes.keys().map(PrefixQuery::through))
+                .max()
+                .ok_or(Reject::Context)?;
+            let cache = self
+                .checked_historical_reads
+                .facts
+                .lock()
+                .map_err(|_| Reject::State)?;
+            if cache.scope != Some(scope)
+                || !cache
+                    .registrations
+                    .iter()
+                    .any(|((_, source), (cut, registration))| {
+                        *source == receipt.scope && *cut >= through && registration.live()
+                    })
+            {
+                return Err(Reject::Context);
+            }
         }
         for (_, through) in receipt.minted.keys() {
             self.check_archived_prefix(*through)?;
@@ -619,14 +692,6 @@ impl State {
         prepare_cache(&mut cache, scope);
         cache.minted.insert((pool, through), shares);
         Ok(())
-    }
-    pub(super) fn reserve_prior_identity(prior: &[(u64, Id)]) -> Id {
-        let mut bytes = Vec::with_capacity(prior.len() * 40);
-        for (generation, id) in prior {
-            bytes.extend(generation.to_le_bytes());
-            bytes.extend(id);
-        }
-        digest(b"CEC/DPoS/checked-reserve-predecessors/v1", &[&bytes])
     }
     pub(super) fn credit_query(
         pool: Id,

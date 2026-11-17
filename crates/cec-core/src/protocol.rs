@@ -10,6 +10,7 @@ use im::{OrdMap, OrdSet};
 use std::collections::BTreeSet;
 #[path = "protocol_handover.rs"]
 mod handover_state;
+pub use handover_state::OwnerAssertedIntentMembership;
 use handover_state::SealedHandover;
 #[path = "protocol_conditional.rs"]
 mod conditional_state;
@@ -117,7 +118,10 @@ pub struct LocalState {
     handover_capacity: Option<crate::handover::Capacity>,
     handover_originated: OrdSet<Id>,
     handover: Option<SealedHandover>,
-    handover_count: u8,
+    handover_count: u64,
+    retained_handover_provision: Option<(u64, u64)>,
+    handover_completed_root: Id,
+    retained_originated_intents: OrdSet<(Phase, Id)>,
     operational_extension: Option<crate::pndr_swaps_s08_extension::VerifiedOperationalExtension>,
     b04_local_capacity: Option<crate::pndr_dpos_b04_capacity::VerifiedB04LocalCapacity>,
     learned: crate::handover::SafetyProjection,
@@ -173,6 +177,9 @@ impl LocalState {
             handover_originated: OrdSet::new(),
             handover: None,
             handover_count: 0,
+            retained_handover_provision: None,
+            handover_completed_root: [0; 32],
+            retained_originated_intents: OrdSet::new(),
             operational_extension: None,
             b04_local_capacity: None,
             learned: crate::handover::SafetyProjection::default(),
@@ -242,6 +249,7 @@ impl LocalState {
         self.authority = Some(next);
         self.roster_keys = keys;
         self.financial_suspended = false;
+        self.retain_working_authority_snapshots();
         Ok(())
     }
     /// Original signing authority never changes on retry or a power transition.
@@ -635,6 +643,70 @@ impl LocalState {
         })
     }
 
+    /// Bounded privately known facts whose current canonical exclusions the
+    /// retained native owner must resolve before a V2 state transition.
+    pub fn retained_native_scope(&self) -> impl Iterator<Item = &PaymentFacts> {
+        self.facts.values()
+    }
+    /// TRUSTED OWNER ASSERTION, not a proof or a client capability. The owning
+    /// application supplies points from its exact genesis-validated current
+    /// native state under the same private custody lock. Every privately known
+    /// fact must be covered; absence is explicit, never a failed storage read.
+    /// This type is deliberately absent from all wire decoding.
+    pub fn owner_assert_checkpoint_scope(
+        &mut self,
+        rows: &[(PaymentFacts, bool, Vec<Option<Id>>, Option<Id>)],
+    ) -> Result<()> {
+        if self.retained_handover_provision.is_none() {
+            return Err(Error::InvalidState);
+        }
+        let mut seen = BTreeSet::new();
+        let mut transactions = OrdSet::new();
+        let mut spends = OrdMap::new();
+        let mut authorities = OrdMap::new();
+        for (payment, applied, owners, authority_owner) in rows {
+            payment.check()?;
+            if !seen.insert(payment.tx)
+                || owners.len() != payment.nullifiers.len()
+                || self
+                    .facts
+                    .get(&payment.tx)
+                    .is_some_and(|old| old != payment)
+                || (payment.authority.is_none() && authority_owner.is_some())
+                || (*applied
+                    && (owners.iter().any(|owner| *owner != Some(payment.tx))
+                        || (payment.authority.is_some() && *authority_owner != Some(payment.tx))))
+            {
+                return Err(Error::InvalidState);
+            }
+            if *applied {
+                transactions.insert(payment.tx);
+            }
+            for (nf, owner) in payment.nullifiers.iter().zip(owners) {
+                if let Some(owner) = owner {
+                    if spends.insert(*nf, *owner).is_some_and(|old| old != *owner) {
+                        return Err(Error::InvalidState);
+                    }
+                }
+            }
+            if let (Some(claim), Some(owner)) = (payment.authority, authority_owner) {
+                if authorities
+                    .insert(claim, *owner)
+                    .is_some_and(|old| old != *owner)
+                {
+                    return Err(Error::InvalidState);
+                }
+            }
+        }
+        if self.facts.keys().any(|tx| !seen.contains(tx)) {
+            return Err(Error::RecoveryGuarded);
+        }
+        self.checkpoint_tx = transactions;
+        self.checkpoint_spends = spends;
+        self.authority_checkpoint_owner = authorities;
+        Ok(())
+    }
+
     /// Called only after independent deterministic checkpoint/receipt validation.
     /// Partial local reservations are irrelevant. It never rewrites old votes.
     pub fn checkpoint(&mut self, payments: &[PaymentFacts]) -> Result<CheckpointOutcome> {
@@ -679,6 +751,9 @@ impl LocalState {
             }
         }
         for payment in payments {
+            if self.retained_handover_provision.is_some() && !self.facts.contains_key(&payment.tx) {
+                continue;
+            }
             for nf in payment.nullifiers.iter().copied() {
                 self.checkpoint_spends.insert(nf, payment.tx);
                 // A contradictory old certificate remains available to the

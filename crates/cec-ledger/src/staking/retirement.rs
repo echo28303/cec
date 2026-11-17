@@ -113,7 +113,7 @@ impl State {
             || self.current.len() != 4
             || !self.current.iter().any(|p| p.pool == request.pool)
             || self.is_tombstoned(request.pool)
-            || self.consensus_key_tombstoned(request.consensus)
+            || self.checked_consensus_key_tombstoned(request.consensus)?
             || self
                 .schedules
                 .values()

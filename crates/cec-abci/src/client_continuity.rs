@@ -121,19 +121,11 @@ impl Record {
                 return Err(ClientTrustError::Pin);
             }
         } else {
-            let earlier = replay
-                .blocks()
-                .iter()
-                .find(|b| b.height == self.anchor_height)
-                .ok_or(ClientTrustError::Pin)?;
-            let state = replay
-                .blocks()
-                .iter()
-                .find(|b| b.height == self.state_height)
-                .ok_or(ClientTrustError::Pin)?;
-            if earlier.block_hash != self.anchor_hash
-                || earlier.consensus_time != Some(self.anchor_time)
-                || state.state_hash != self.state_hash
+            let earlier = replay.checkpoint(self.anchor_height)?;
+            let state = replay.checkpoint(self.state_height)?;
+            if earlier.0 != self.anchor_hash
+                || earlier.1 != Some(self.anchor_time)
+                || state.2 != self.state_hash
             {
                 return Err(ClientTrustError::Pin);
             }

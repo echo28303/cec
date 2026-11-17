@@ -3,3 +3,27 @@
 async fn genuine_retained_target_native_payout() {
     crate::dpos_b10_p4_tests::run_retained_target_primary().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "A6 fresh owner-frontier v2 Target original; independent finite invocation and custody"]
+async fn genuine_retained_target_native_payout_owner_frontier() {
+    crate::dpos_b10_p4_tests::run_retained_target_owner_frontier_primary().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "completed target-02 separate-process read-only owner/Guard/replay audit; no native signing or proof generation"]
+async fn completed_target_v2_cold_process_owner_guard_audit() {
+    crate::dpos_b10_p4_tests::audit_retained_target_cold_process().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "fresh wide-01 whole commission native family with 65 origins and finite independent custody"]
+async fn genuine_retained_wide_commission_native_payout() {
+    crate::dpos_b10_p4_tests::run_retained_wide_primary().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "fresh enrollment-01 V2 signed component; exact native+financial prefixes, actual currentB06, no payout"]
+async fn genuine_retained_enrolled_writer_bootstrap() {
+    crate::dpos_b10_p4_tests::run_retained_enrollment_primary().await;
+}

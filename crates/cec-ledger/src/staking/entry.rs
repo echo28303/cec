@@ -127,7 +127,7 @@ impl State {
         if self.is_disabled(pool)
             || self.is_retired(pool)
             || self.is_tombstoned(pool)
-            || self.consensus_key_tombstoned(p.consensus)
+            || self.checked_consensus_key_tombstoned(p.consensus)?
             || (p.pool.supply != Units::ZERO && p.pool.backing == Units::ZERO)
         {
             return Err(Reject::Authorization);
@@ -172,9 +172,14 @@ impl State {
         Ok(m)
     }
     pub fn entry_record(&self, source: Id) -> Option<&EntryRecord> {
+        assert!(!self.config.retained_frontier(), "use checked entry record");
         self.entries.get(&source)
     }
     pub fn entry_records(&self) -> impl Iterator<Item = (&Id, &EntryRecord)> {
+        assert!(
+            !self.config.retained_frontier(),
+            "use checked entry history"
+        );
         self.entries.iter()
     }
     pub fn historical_entry_metadata(
@@ -183,8 +188,7 @@ impl State {
         height: u64,
     ) -> Result<Vec<Metadata>> {
         let r = self
-            .entries
-            .get(&pending.reservation)
+            .entry_record_checked(pending.reservation)?
             .ok_or(Reject::Context)?;
         if r.pending != *pending || r.realized_height != Some(height) {
             return Err(Reject::Context);
@@ -216,13 +220,16 @@ impl State {
         }
         Self::refund_output(input)
     }
+    pub fn entry_result_checked(&self, source: Id) -> Result<Option<EntryResult>> {
+        Ok(self.entry_record_checked(source)?.and_then(|r| r.result))
+    }
     pub fn entry_result(&self, source: Id) -> Option<&EntryResult> {
+        assert!(!self.config.retained_frontier(), "use checked entry result");
         self.entries.get(&source)?.result.as_ref()
     }
     pub fn realized_entry_metadata(&self, pending: &Metadata) -> Result<Vec<Metadata>> {
         let r = self
-            .entries
-            .get(&pending.reservation)
+            .entry_record_checked(pending.reservation)?
             .ok_or(Reject::Context)?;
         if pending.class != Class::PendingEntry
             || r.pending != *pending
@@ -260,14 +267,20 @@ impl State {
         m.encode()?;
         Ok((m, atoms))
     }
-    pub(super) fn entry_by_identity(&self, identity: Id) -> Result<&EntryRecord> {
+    pub(super) fn entry_by_identity(&self, identity: Id) -> Result<EntryRecord> {
+        if let Some(rows) = &self.retained_operations {
+            if let Some(r) = rows.entry_by_result(identity)? {
+                return Ok(r);
+            }
+        }
         self.entries
             .values()
             .find(|r| {
                 r.result
                     .as_ref()
-                    .is_some_and(|v| v.identity() == Ok(identity))
+                    .is_some_and(|v| v.identity().is_ok_and(|id| id == identity))
             })
+            .cloned()
             .ok_or(Reject::Context)
     }
     pub(super) fn check_entry_cohort(&self, m: &Metadata) -> Result<bool> {
@@ -322,7 +335,7 @@ impl State {
         statement: Id,
         pending: Metadata,
     ) -> Result<()> {
-        if self.entries.contains_key(&source) || self.consumed.contains(&source) {
+        if self.entry_record_checked(source)?.is_some() || self.source_consumed_checked(source)? {
             return Err(Reject::Conflict);
         }
         if pending
@@ -349,7 +362,7 @@ impl State {
                 refunded_height: None,
             },
         );
-        self.consumed.insert(source);
+        self.consume_source(source)?;
         if self.config.pr01_h() {
             let record = self.entries.get(&source).ok_or(Reject::State)?.clone();
             self.update_economic(|state, book| state.economic_accept_entry(book, source, &record))?;
@@ -557,7 +570,7 @@ pub(super) fn projection(
         };
         let mut safe = (state.config.live_registry() || !(current.len() == 3 && power == 0))
             && !state.excluded_at(r.pending.pool, height)
-            && !state.key_excluded_at(p.consensus, height)
+            && !state.key_excluded_at(p.consensus, height)?
             && (state.config.live_registry() || !registration.paused)
             && !registration.origin.retired
             && !touched.contains(&r.pending.pool)

@@ -148,8 +148,10 @@ impl NetworkDescriptor {
             v["schema_version"] == cec_core::pndr_dpos_b10_p6_binding::DESCRIPTOR_SCHEMA;
         let dpos_b10_lifetime_local =
             v["schema_version"] == cec_core::pndr_dpos_b10_p7_binding::DESCRIPTOR_SCHEMA;
-        let dpos_b10_retained_local =
-            v["schema_version"] == cec_core::pndr_dpos_b10_a1_binding::DESCRIPTOR_SCHEMA;
+        let dpos_b10_retained_frontier_local = v["schema_version"]
+            == cec_core::pndr_dpos_b10_a6_binding::OWNER_FRONTIER_DESCRIPTOR_SCHEMA;
+        let dpos_b10_retained_local = dpos_b10_retained_frontier_local
+            || v["schema_version"] == cec_core::pndr_dpos_b10_a1_binding::DESCRIPTOR_SCHEMA;
         let dpos_b10_unified_local =
             dpos_b10_integrated_local || dpos_b10_lifetime_local || dpos_b10_retained_local;
         let dpos_b10_swap_local =
@@ -335,6 +337,8 @@ impl NetworkDescriptor {
                         cec_core::pndr_s28_capacity::NamS12Local::identity()
                     } else if nam_s10 {
                         cec_core::pndr_s28_capacity::NamS10Local::identity()
+                    } else if dpos_b10_retained_frontier_local {
+                        cec_core::pndr_dpos_b10_a6_binding::owner_frontier_profile()
                     } else if dpos_b10_retained_local {
                         cec_core::pndr_dpos_b10_a1_binding::profile()
                     } else if dpos_b10_lifetime_local {
@@ -785,13 +789,9 @@ impl NetworkDescriptor {
             .collect()
     }
     pub fn check_rotation_state(&self, state: &crate::staking::State) -> Result<()> {
-        for (_, receipt) in state.control_receipts() {
-            if receipt.request().map_err(LedgerError::Staking)?.context
-                != self.retirement_context(state)
-            {
-                return Err(LedgerError::Descriptor);
-            }
-        }
+        state
+            .validate_control_context(self.retirement_context(state))
+            .map_err(LedgerError::Staking)?;
         if let Some(r) = state.rotation_receipt() {
             if r.request.context != self.retirement_context(state)
                 || self
@@ -874,6 +874,13 @@ impl NetworkDescriptor {
     }
     pub fn dpos_b10_retained_local(&self) -> bool {
         self.dpos_b10_retained_local
+    }
+    /// Fresh paged-held/claim-root codecs; never inferred from a local permit.
+    pub fn dpos_b10_retained_frontier_local(&self) -> bool {
+        self.dpos_b10_retained_local
+            && self
+                .staking
+                .is_some_and(|config| config.retained_frontier())
     }
     pub fn dpos_b10_unified_local(&self) -> bool {
         self.dpos_b10_integrated_local

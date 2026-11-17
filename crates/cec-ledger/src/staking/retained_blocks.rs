@@ -73,6 +73,13 @@ impl RetainedBlockHistory {
                 .map_err(|_| Reject::Bounds)?,
         })
     }
+    pub(super) fn publication_budget(&self) -> Result<Option<page_store::PublicationBudget>> {
+        Ok(self
+            .store
+            .lock()
+            .map_err(|_| Reject::State)?
+            .publication_budget())
+    }
     pub(super) fn set_publication_budget(
         &self,
         budget: Option<page_store::PublicationBudget>,

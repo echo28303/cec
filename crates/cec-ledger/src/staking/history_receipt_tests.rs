@@ -269,3 +269,89 @@ fn divergent_appends_reject_other_fork_receipt_and_reuse_common_prefix() {
     drop(fork_b);
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[test]
+fn pending_registered_cutoff_survives_proven_append_without_crossing_forks() {
+    use crate::history_work::{Executor, Poll};
+    use std::{sync::mpsc, time::Duration};
+    let (directory, mut common, _) = state();
+    for height in 1..=4 {
+        append(&mut common, height);
+    }
+    let pool = common
+        .pool_ids()
+        .into_iter()
+        .find(|pool| common.account(*pool).unwrap().commission.minted != Units::ZERO)
+        .unwrap();
+    let expected = common
+        .clone()
+        .commission_credit_through(pool, 4)
+        .unwrap()
+        .identity;
+    let (selected, snapshot) = mpsc::sync_channel(1);
+    let executor = Executor::new(1).unwrap();
+    let mut pending = executor
+        .start(move || {
+            common.register_pending_history_work().unwrap();
+            // Same deep-copy boundary used by the locked owning writer snapshot.
+            selected.send(common.clone()).unwrap();
+            complete(
+                common
+                    .prepare_commission_history(pool, CommissionKind::Shares, 4, false)
+                    .unwrap(),
+                1,
+            )
+            .0
+        })
+        .unwrap();
+    let selected = snapshot.recv_timeout(Duration::from_secs(3)).unwrap();
+    let mut fork_a = selected.clone();
+    let mut fork_b = selected.clone();
+    let mut expired = selected.clone();
+    append(&mut fork_a, 5);
+    append(&mut expired, 5);
+    fork_b
+        .begin_finalized(5, 60, 0, [205; 32], [99; 32], &[])
+        .unwrap();
+    fork_b.finish_finalized(4_000_000_000_000, 0).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let receipt = loop {
+        match pending.poll() {
+            Poll::Ready(receipt) => break receipt,
+            Poll::Pending => {
+                assert!(Instant::now() < deadline);
+                pending.wait_for_progress(Duration::from_millis(10));
+            }
+            _ => panic!("registered exact work failed"),
+        }
+    };
+    // Both append transitions prove the SAME H4 bytes, regardless of H5.
+    for fork in [&mut fork_a, &mut fork_b] {
+        fork.accept_history_receipt(receipt.clone()).unwrap();
+        fork.require_history_receipts(true);
+        assert_eq!(
+            fork.commission_credit_through(pool, 4).unwrap().identity,
+            expected
+        );
+        assert!(fork.commission_credit_through(pool, 5).is_err());
+        fork.require_history_receipts(false);
+    }
+    let (a_only, _) = complete(
+        fork_a
+            .prepare_commission_history(pool, CommissionKind::Shares, 5, false)
+            .unwrap(),
+        HISTORY_WORK_ROWS,
+    );
+    assert_eq!(fork_b.accept_history_receipt(a_only), Err(Reject::Context));
+    drop(pending);
+    assert_eq!(
+        expired.accept_history_receipt(receipt),
+        Err(Reject::Context),
+        "retired local task cannot renew its registration"
+    );
+    drop(selected);
+    drop(expired);
+    drop(fork_a);
+    drop(fork_b);
+    std::fs::remove_dir_all(directory).unwrap();
+}

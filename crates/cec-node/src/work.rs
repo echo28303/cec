@@ -129,14 +129,43 @@ where
     // owned by that closure until the actual work, including fsync, ends. The
     // aggregate active charge follows exactly the same lifetime.
     let lease = crate::admission::current_lease();
-    tokio::task::spawn_blocking(move || {
-        let _lease = lease;
-        let _permit = permit;
-        let _active = active;
-        f()
+    // Existing verification admission bounds both the owned task and its
+    // blocking driver. Permits/Active/Lease stay with the ACTUAL work, including
+    // signatures/fsync, even if the async request future is cancelled.
+    let executor = cec_ledger::history_work::Executor::new(1).map_err(|_| Code::SafetyHalt)?;
+    let mut pending = executor
+        .start(move || {
+            let _lease = lease;
+            let _permit = permit;
+            let _active = active;
+            f()
+        })
+        .map_err(|_| Code::SafetyHalt)?;
+    struct CancelOnDrop(Option<cec_ledger::history_work::Cancellation>);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            if let Some(cancel) = self.0.take() {
+                cancel.cancel();
+            }
+        }
+    }
+    let mut cancellation = CancelOnDrop(Some(pending.cancellation()));
+    let result = tokio::task::spawn_blocking(move || {
+        loop {
+            match pending.poll() {
+                cec_ledger::history_work::Poll::Pending => {
+                    pending.wait_for_progress(Duration::from_millis(20))
+                }
+                cec_ledger::history_work::Poll::Ready(value) => break value,
+                cec_ledger::history_work::Poll::CancelledBeforeEffects => break Err(Code::Busy),
+                cec_ledger::history_work::Poll::Failed => break Err(Code::SafetyHalt),
+            }
+        }
     })
     .await
-    .map_err(|_| Code::SafetyHalt)?
+    .map_err(|_| Code::SafetyHalt)?;
+    cancellation.0 = None;
+    result
 }
 
 pub(crate) async fn try_run<T, F>(workers: Arc<Semaphore>, f: F) -> Result<T>
@@ -199,6 +228,46 @@ pub(crate) async fn close_and_drain(workers: &Arc<Semaphore>) -> Result<()> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn cancelled_pending_history_keeps_admission_and_refuses_durable_effect() {
+        let workers = Arc::new(Semaphore::new(1));
+        let (started, observed) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::sync_channel(1);
+        let effects = Arc::new(AtomicBool::new(false));
+        let effect = effects.clone();
+        let owned = workers.clone();
+        let request = tokio::spawn(async move {
+            try_run(owned, move || {
+                cec_ledger::history_work::checkpoint().map_err(|_| Code::Busy)?;
+                let _ = started.send(());
+                blocked
+                    .recv_timeout(Duration::from_secs(3))
+                    .map_err(|_| Code::StorageFailure)?;
+                // Ignore the interrupted history result deliberately: the
+                // final owner fence must independently refuse effects.
+                assert!(cec_ledger::history_work::checkpoint().is_err());
+                if cec_ledger::history_work::before_effect().is_ok() {
+                    effect.store(true, Ordering::Release);
+                }
+                Ok(())
+            })
+            .await
+        });
+        observed.await.unwrap();
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        assert_eq!(workers.available_permits(), 0);
+        assert_eq!(snapshot(&workers).unwrap().active, 1);
+        assert_eq!(try_run(workers.clone(), || Ok(())).await, Err(Code::Busy));
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), close_and_drain(&workers))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!effects.load(Ordering::Acquire));
+        assert_eq!(snapshot(&workers).unwrap().active, 0);
+    }
 
     #[tokio::test]
     async fn quorum_cancellation_keeps_capacity_until_worker_finishes_then_retention_runs() {

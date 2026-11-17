@@ -9,7 +9,13 @@ use super::{
 use crate::page_store::{self, Budget, Change, PageStore, Root};
 use cec_core::wire::Reader;
 use std::sync::{Arc, Mutex};
+#[path = "monetary_records_debits.rs"]
+mod debits;
+#[path = "monetary_records_lineage.rs"]
+mod lineage;
+pub(super) use debits::DebitRecords;
 const MAGIC: &[u8; 8] = b"CECMONR1";
+const PAGED_MAGIC: &[u8; 8] = b"CECMONR2";
 const POINT_READS: u64 = 34;
 const POINT_WRITES: u64 = 68;
 const POINT_BYTES: u64 = 2 * 1024 * 1024;
@@ -18,6 +24,7 @@ pub(super) type SharedStore = Arc<Mutex<PageStore>>;
 pub(super) struct BranchAnchor {
     pub branch: Branch,
     pub valuation_generation: u64,
+    pub paged: bool,
 }
 #[derive(Clone, Copy)]
 pub(super) enum Scope {
@@ -32,16 +39,22 @@ pub(super) enum Scope {
         kind: BranchKind,
     },
     Origin(Id),
+    PoolDomainKind {
+        pool: Id,
+        domain: Id,
+        kind: BranchKind,
+    },
 }
 #[derive(Clone)]
 pub(super) struct Records {
     store: SharedStore,
     scope: Id,
     root: Root,
+    paged: bool,
 }
 impl PartialEq for Records {
     fn eq(&self, other: &Self) -> bool {
-        self.scope == other.scope && self.root == other.root
+        self.scope == other.scope && self.root == other.root && self.paged == other.paged
     }
 }
 impl Eq for Records {}
@@ -131,7 +144,7 @@ fn decode_origin(b: &[u8]) -> Result<Origin> {
         accepted_height: u64::from_le_bytes(b[1..].try_into().map_err(|_| Reject::Encoding)?),
     })
 }
-fn branch_bytes(anchor: &BranchAnchor) -> Vec<u8> {
+fn branch_bytes(anchor: &BranchAnchor, paged_format: bool) -> Result<Vec<u8>> {
     let row = &anchor.branch;
     let mut b = vec![u8::from(row.parent.is_some())];
     if let Some(parent) = row.parent {
@@ -150,10 +163,15 @@ fn branch_bytes(anchor: &BranchAnchor) -> Vec<u8> {
         b.extend(n.encode());
     }
     b.extend(anchor.valuation_generation.to_le_bytes());
-    b
+    if paged_format {
+        b.push(u8::from(anchor.paged));
+    } else if anchor.paged {
+        return Err(Reject::Context);
+    }
+    Ok(b)
 }
-fn decode_branch(raw: &[u8]) -> Result<BranchAnchor> {
-    let mut r = Reader::new(raw, 170).map_err(|_| Reject::Encoding)?;
+fn decode_branch(raw: &[u8], paged_format: bool) -> Result<BranchAnchor> {
+    let mut r = Reader::new(raw, 170 + usize::from(paged_format)).map_err(|_| Reject::Encoding)?;
     let parent = match r.u8().map_err(|_| Reject::Encoding)? {
         0 => None,
         1 => Some(r.fixed().map_err(|_| Reject::Encoding)?),
@@ -168,7 +186,27 @@ fn decode_branch(raw: &[u8]) -> Result<BranchAnchor> {
     let lag_reward_weight = Units::decode(r.take(8).map_err(|_| Reject::Encoding)?)?;
     let assets = Units::decode(r.take(8).map_err(|_| Reject::Encoding)?)?;
     let valuation_generation = r.u64().map_err(|_| Reject::Encoding)?;
+    let paged = if paged_format {
+        match r.u8().map_err(|_| Reject::Encoding)? {
+            0 => false,
+            1 => true,
+            _ => return Err(Reject::Encoding),
+        }
+    } else {
+        false
+    };
     r.finish().map_err(|_| Reject::Encoding)?;
+    if paged
+        && !matches!(
+            kind,
+            BranchKind::Bonded(Role::SelfBond)
+                | BranchKind::Held
+                | BranchKind::Paid
+                | BranchKind::Terminal
+        )
+    {
+        return Err(Reject::Context);
+    }
     Ok(BranchAnchor {
         branch: Branch {
             parent,
@@ -182,12 +220,72 @@ fn decode_branch(raw: &[u8]) -> Result<BranchAnchor> {
             assets,
         },
         valuation_generation,
+        paged,
     })
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PagedExit {
+    pub pool: Id,
+    pub domain: Id,
+    pub selection: Id,
+    pub origins: u64,
+    pub held: Units,
+    /// 1 = accepted reservation, 2 = effective Held, 3 = paid.
+    pub phase: u8,
+}
+impl PagedExit {
+    fn encode(&self) -> Vec<u8> {
+        let mut raw = Vec::new();
+        for id in [self.pool, self.domain, self.selection] {
+            raw.extend(id);
+        }
+        raw.extend(self.origins.to_le_bytes());
+        raw.extend(self.held.encode());
+        raw.push(self.phase);
+        raw
+    }
+    fn decode(raw: &[u8], pool: Id, domain: Id) -> Result<Self> {
+        if raw.len() != 113 {
+            return Err(Reject::Encoding);
+        }
+        let value = Self {
+            pool: raw[..32].try_into().map_err(|_| Reject::Encoding)?,
+            domain: raw[32..64].try_into().map_err(|_| Reject::Encoding)?,
+            selection: raw[64..96].try_into().map_err(|_| Reject::Encoding)?,
+            origins: u64::from_le_bytes(raw[96..104].try_into().map_err(|_| Reject::Encoding)?),
+            held: Units::decode(&raw[104..112])?,
+            phase: raw[112],
+        };
+        if value.pool != pool
+            || value.domain != domain
+            || value.domain == [0; 32]
+            || value.selection == [0; 32]
+            || value.origins == 0
+            || !matches!(value.phase, 1..=3)
+            || (value.phase != 2 && value.held != Units::ZERO)
+        {
+            return Err(Reject::State);
+        }
+        Ok(value)
+    }
 }
 impl Records {
     pub(super) fn empty(store: SharedStore, scope: Id) -> Result<Self> {
         let root = store.lock().map_err(|_| Reject::State)?.empty_root();
-        Ok(Self { store, scope, root })
+        Ok(Self {
+            store,
+            scope,
+            root,
+            paged: false,
+        })
+    }
+    pub(super) fn empty_paged(store: SharedStore, scope: Id) -> Result<Self> {
+        let mut records = Self::empty(store, scope)?;
+        records.paged = true;
+        Ok(records)
+    }
+    pub(super) fn paged_format(&self) -> bool {
+        self.paged
     }
     pub(super) fn generation(&self) -> u64 {
         self.root.generation()
@@ -197,7 +295,7 @@ impl Records {
         if root.len() > 4096 {
             return Err(Reject::Bounds);
         }
-        let mut b = MAGIC.to_vec();
+        let mut b = if self.paged { PAGED_MAGIC } else { MAGIC }.to_vec();
         b.extend(self.scope);
         b.extend((root.len() as u32).to_le_bytes());
         b.extend(root);
@@ -205,13 +303,23 @@ impl Records {
     }
     pub(super) fn decode_data(store: SharedStore, raw: &[u8]) -> Result<Self> {
         let mut r = Reader::new(raw, 4140).map_err(|_| Reject::Encoding)?;
-        if r.take(8).map_err(|_| Reject::Encoding)? != MAGIC {
+        let magic = r.take(8).map_err(|_| Reject::Encoding)?;
+        let paged = if magic == MAGIC {
+            false
+        } else if magic == PAGED_MAGIC {
+            true
+        } else {
             return Err(Reject::Encoding);
-        }
+        };
         let scope = r.fixed().map_err(|_| Reject::Encoding)?;
         let root = storage(Root::decode(r.bytes(4096).map_err(|_| Reject::Encoding)?))?;
         r.finish().map_err(|_| Reject::Encoding)?;
-        let result = Self { store, scope, root };
+        let result = Self {
+            store,
+            scope,
+            root,
+            paged,
+        };
         // Context/namespace checks only, no trusted flag or external audit claim.
         storage(
             result
@@ -252,6 +360,16 @@ impl Records {
                 parts.push(3);
                 parts.extend(id);
             }
+            Scope::PoolDomainKind {
+                pool,
+                domain,
+                kind: k,
+            } => {
+                parts.push(4);
+                parts.extend(pool);
+                parts.extend(domain);
+                parts.push(kind(k));
+            }
         }
         let mut prefix = vec![2];
         prefix.extend(digest(
@@ -260,11 +378,12 @@ impl Records {
         ));
         prefix
     }
-    fn index_keys(&self, id: Id, b: &Branch) -> BTreeSet<Vec<u8>> {
+    fn index_keys(&self, id: Id, anchor: &BranchAnchor) -> BTreeSet<Vec<u8>> {
+        let b = &anchor.branch;
         if !active(b) {
             return BTreeSet::new();
         }
-        [
+        let mut scopes = vec![
             Scope::PoolOriginDomainKind {
                 pool: b.pool,
                 origin: b.origin,
@@ -276,14 +395,22 @@ impl Records {
                 kind: b.kind,
             },
             Scope::Origin(b.origin),
-        ]
-        .into_iter()
-        .map(|scope| {
-            let mut k = self.prefix(scope);
-            k.extend(id);
-            k
-        })
-        .collect()
+        ];
+        if anchor.paged {
+            scopes.push(Scope::PoolDomainKind {
+                pool: b.pool,
+                domain: b.domain,
+                kind: b.kind,
+            });
+        }
+        scopes
+            .into_iter()
+            .map(|scope| {
+                let mut key = self.prefix(scope);
+                key.extend(id);
+                key
+            })
+            .collect()
     }
     pub(super) fn origin(&self, id: Id, work: &mut Work) -> Result<Option<Origin>> {
         read_work(work, POINT_READS)?;
@@ -303,7 +430,9 @@ impl Records {
                 .map_err(|_| Reject::State)?
                 .get(&self.root, &self.key(1, id)),
         )?;
-        raw.as_deref().map(decode_branch).transpose()
+        raw.as_deref()
+            .map(|raw| decode_branch(raw, self.paged))
+            .transpose()
     }
     pub(super) fn put_origin(&self, id: Id, origin: Origin, work: &mut Work) -> Result<Self> {
         if let Some(old) = self.origin(id, work)? {
@@ -325,27 +454,142 @@ impl Records {
         })
     }
     pub(super) fn put_branch(&self, id: Id, anchor: BranchAnchor, work: &mut Work) -> Result<Self> {
+        if anchor.paged
+            && (!self.paged
+                || !matches!(
+                    anchor.branch.kind,
+                    BranchKind::Bonded(Role::SelfBond)
+                        | BranchKind::Held
+                        | BranchKind::Paid
+                        | BranchKind::Terminal
+                ))
+        {
+            return Err(Reject::Context);
+        }
         let old = self.branch(id, work)?;
+        if old.as_ref().is_some_and(|old| old.paged && !anchor.paged) {
+            return Err(Reject::Context);
+        }
         if old.as_ref() == Some(&anchor) {
             return Ok(self.clone());
         }
-        if self.origin(anchor.branch.origin, work)?.is_none() {
+        let origin = self
+            .origin(anchor.branch.origin, work)?
+            .ok_or(Reject::Context)?;
+        if anchor.paged
+            && matches!(anchor.branch.kind, BranchKind::Bonded(_))
+            && (origin.kind != OriginKind::Commission
+                || anchor.branch.domain != anchor.branch.origin)
+        {
             return Err(Reject::Context);
         }
         let oldkeys = old
             .as_ref()
-            .map_or_else(BTreeSet::new, |b| self.index_keys(id, &b.branch));
-        let nextkeys = self.index_keys(id, &anchor.branch);
-        let mut changes = vec![Change::Put(self.key(1, id), branch_bytes(&anchor))];
+            .map_or_else(BTreeSet::new, |b| self.index_keys(id, b));
+        let nextkeys = self.index_keys(id, &anchor);
+        let mut changes = vec![Change::Put(
+            self.key(1, id),
+            branch_bytes(&anchor, self.paged)?,
+        )];
         for key in oldkeys.difference(&nextkeys) {
             changes.push(Change::Delete(key.clone()));
         }
         for key in nextkeys.difference(&oldkeys) {
             changes.push(Change::Put(key.clone(), vec![1]));
         }
+        changes.extend(self.lineage_changes(
+            id,
+            &anchor.branch,
+            old.as_ref().map(|a| &a.branch),
+            work,
+        )?);
         let budget = edit_work(work, changes.len() as u64)?;
         let mut store = self.store.lock().map_err(|_| Reject::State)?;
         let root = logical_publication(&mut store, work, |owner| {
+            owner.apply(&self.root, &changes, budget)
+        })?;
+        Ok(Self {
+            root,
+            ..self.clone()
+        })
+    }
+    fn exit_key(&self, pool: Id, domain: Id) -> Vec<u8> {
+        self.key(3, digest(b"CEC/DPoS/paged-exit-key/v2", &[&pool, &domain]))
+    }
+    pub(super) fn paged_exit(
+        &self,
+        pool: Id,
+        domain: Id,
+        work: &mut Work,
+    ) -> Result<Option<PagedExit>> {
+        if !self.paged {
+            return Ok(None);
+        }
+        read_work(work, POINT_READS)?;
+        let raw = storage(
+            self.store
+                .lock()
+                .map_err(|_| Reject::State)?
+                .get(&self.root, &self.exit_key(pool, domain)),
+        )?;
+        raw.as_deref()
+            .map(|raw| PagedExit::decode(raw, pool, domain))
+            .transpose()
+    }
+    pub(super) fn put_paged_exit(&self, value: PagedExit, work: &mut Work) -> Result<Self> {
+        if !self.paged || value.origins == 0 {
+            return Err(Reject::Context);
+        }
+        PagedExit::decode(&value.encode(), value.pool, value.domain)?;
+        if let Some(old) = self.paged_exit(value.pool, value.domain, work)? {
+            if old.selection != value.selection
+                || old.origins != value.origins
+                || !matches!((old.phase, value.phase), (1, 1) | (1, 2) | (2, 3))
+            {
+                return Err(Reject::Conflict);
+            }
+            if old.phase == 1 && value.phase == 1 {
+                return if old == value {
+                    Ok(self.clone())
+                } else {
+                    Err(Reject::Conflict)
+                };
+            }
+        } else if value.phase == 3 {
+            return Err(Reject::Context);
+        }
+        let changes = [Change::Put(
+            self.exit_key(value.pool, value.domain),
+            value.encode(),
+        )];
+        let budget = edit_work(work, 1)?;
+        let mut owner = self.store.lock().map_err(|_| Reject::State)?;
+        let root = logical_publication(&mut owner, work, |owner| {
+            owner.apply(&self.root, &changes, budget)
+        })?;
+        Ok(Self {
+            root,
+            ..self.clone()
+        })
+    }
+    /// Only a checked evidence collateral debit may reduce an effective
+    /// manifest. Identity, selection, count and phase remain unchanged.
+    pub(super) fn debit_paged_exit(
+        &self,
+        pool: Id,
+        domain: Id,
+        amount: Units,
+        work: &mut Work,
+    ) -> Result<Self> {
+        let mut value = self.paged_exit(pool, domain, work)?.ok_or(Reject::State)?;
+        if value.phase != 2 {
+            return Err(Reject::State);
+        }
+        value.held = value.held.checked_sub(amount)?;
+        let changes = [Change::Put(self.exit_key(pool, domain), value.encode())];
+        let budget = edit_work(work, 1)?;
+        let mut owner = self.store.lock().map_err(|_| Reject::State)?;
+        let root = logical_publication(&mut owner, work, |owner| {
             owner.apply(&self.root, &changes, budget)
         })?;
         Ok(Self {
@@ -389,8 +633,8 @@ impl Records {
                     .get(&self.root, &self.key(1, id)),
             )?
             .ok_or(Reject::State)?;
-            let anchor = decode_branch(&raw)?;
-            if !self.index_keys(id, &anchor.branch).contains(&key) {
+            let anchor = decode_branch(&raw, self.paged)?;
+            if !self.index_keys(id, &anchor).contains(&key) {
                 return Err(Reject::State);
             }
             rows.push((id, anchor));
@@ -464,6 +708,7 @@ mod tests {
                 assets: Units::new(n + 1).unwrap(),
             },
             valuation_generation: 23,
+            paged: false,
         }
     }
     fn id(n: u64) -> Id {
@@ -686,9 +931,21 @@ mod tests {
         assert!(records.branch(id(1), &mut budget).unwrap().is_none());
         let mut row = anchor(1);
         row.branch.parent = Some(id(3));
-        assert_eq!(decode_branch(&branch_bytes(&row)), Ok(row.clone()));
-        for n in 0..branch_bytes(&row).len() {
-            assert!(decode_branch(&branch_bytes(&row)[..n]).is_err());
+        let raw = branch_bytes(&row, false).unwrap();
+        assert_eq!(decode_branch(&raw, false), Ok(row.clone()));
+        for n in 0..raw.len() {
+            assert!(decode_branch(&raw[..n], false).is_err());
+        }
+        let mut paged = row.clone();
+        paged.paged = true;
+        paged.branch.parent = None;
+        paged.branch.kind = BranchKind::Held;
+        let raw = branch_bytes(&paged, true).unwrap();
+        assert_eq!(decode_branch(&raw, true), Ok(paged.clone()));
+        assert!(decode_branch(&raw, false).is_err());
+        assert!(branch_bytes(&paged, false).is_err());
+        for n in 0..raw.len() {
+            assert!(decode_branch(&raw[..n], true).is_err());
         }
         let mut other_context = records.root.clone();
         // Mutated context DATA cannot be reinterpreted as this page owner.

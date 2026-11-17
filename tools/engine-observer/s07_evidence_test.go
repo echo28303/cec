@@ -395,7 +395,7 @@ func s07Block(f *s03Fixture, raw []byte) (interface{}, error) {
 	if f.a1WorkExpires != 0 && time.Now().Unix() >= f.a1WorkExpires {
 		return nil, errors.New("A1_SUPPLEMENT_WORK_EXPIRED")
 	}
-	if f.genesis == nil || llwrDecode(raw, &request) != nil || request.Height != f.height+1 || request.Height > 64 || len(request.Entries) > 16 || request.Nanos < 0 || request.Nanos >= 1000000000 || request.Seconds == nil && request.Nanos != 0 {
+	if f.genesis == nil || llwrDecode(raw, &request) != nil || request.Height != f.height+1 || request.Height > b10A6WideHeightBound(f) || len(request.Entries) > 16 || request.Nanos < 0 || request.Nanos >= 1000000000 || request.Seconds == nil && request.Nanos != 0 {
 		return nil, errors.New("S07_BLOCK_SHAPE")
 	}
 	if descriptor, err := readNativeDescriptorSelection(f.genesis); err == nil && ((descriptor.Schema == b10IntegratedSchema && descriptor.Staking.Profile == b10IntegratedProfile) || (descriptor.Schema == b10SupplyVestingLocalSchema && descriptor.Staking.Profile == b10SupplyVestingLocalProfile) || (descriptor.Schema == b10SupplyVestingF1LocalSchema && descriptor.Staking.Profile == b10SupplyVestingF1LocalProfile)) && request.Height > b10P3ResumeMaximumHeight {
@@ -411,9 +411,9 @@ func s07Block(f *s03Fixture, raw []byte) (interface{}, error) {
 			}
 		}
 	}
-	if descriptor, err := readNativeDescriptorSelection(f.genesis); err == nil && descriptor.Schema == b10RetainedSchema && descriptor.Staking.Profile == b10RetainedProfile {
+	if descriptor, err := readNativeDescriptorSelection(f.genesis); err == nil && descriptor.retainedNative() {
 		// This is the finite A1/A2 producer invocation, not a protocol horizon.
-		if request.Height > 64 {
+		if request.Height > b10A6WideHeightBound(f) {
 			return nil, errors.New("B10_A1_EXECUTION_HEIGHT_BOUND")
 		}
 		boundary := ((request.Height - 1) / b10A1SegmentBlocks) * b10A1SegmentBlocks
@@ -669,6 +669,18 @@ func s07RunFixture(t *testing.T, root string, input io.Reader, output io.Writer)
 		}
 		switch op.Op {
 		case "init":
+			if err := b10A6EnrollmentCheckInit(&f, raw); err != nil {
+				clear(raw)
+				return err
+			}
+			if err := b10A6WideCheckInit(&f, raw); err != nil {
+				clear(raw)
+				return err
+			}
+			if err := b10A6V2CheckInit(&f, raw); err != nil {
+				clear(raw)
+				return err
+			}
 			if err := b10A6CheckInit(&f, raw); err != nil {
 				clear(raw)
 				return err

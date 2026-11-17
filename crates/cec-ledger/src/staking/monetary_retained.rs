@@ -12,12 +12,18 @@ use std::{
     sync::{Arc, Mutex},
 };
 const MAGIC: &[u8; 8] = b"CECRMON1";
+const PAGED_MAGIC: &[u8; 8] = b"CECRMON2";
 const MAX_BYTES: usize = 16 * 1024 * 1024;
+#[path = "monetary_retained_evidence.rs"]
+pub(super) mod evidence;
+#[path = "monetary_retained_partial.rs"]
+mod partial;
 #[derive(Clone, PartialEq, Eq)]
 struct PoolEstate {
     population: Population,
     assets: [Units; 2],
     shares: [Shares; 2],
+    held: Units,
     valuation: Option<(Population, Units)>,
     valuation_dense: BTreeSet<Id>,
     pending_simple: BTreeMap<Id, Branch>,
@@ -36,6 +42,9 @@ pub(super) struct RetainedBook {
     dense_assets: BTreeMap<Id, [Units; 2]>,
     origins_cache: BTreeMap<Id, Origin>,
     branches_cache: BTreeMap<Id, Branch>,
+    paged: bool,
+    reserved_paged_origins: u64,
+    implicit_lag: BTreeMap<Id, Population>,
 }
 impl PartialEq for RetainedBook {
     fn eq(&self, other: &Self) -> bool {
@@ -48,6 +57,9 @@ impl PartialEq for RetainedBook {
             && self.pools == other.pools
             && self.dense_weights == other.dense_weights
             && self.dense_assets == other.dense_assets
+            && self.paged == other.paged
+            && self.reserved_paged_origins == other.reserved_paged_origins
+            && self.implicit_lag == other.implicit_lag
     }
 }
 impl Eq for RetainedBook {}
@@ -131,7 +143,12 @@ impl RetainedBook {
             )
             .map_err(|_| Reject::State)?,
         ));
-        let records = Records::empty(store.clone(), scope)?;
+        let paged = context.profile == cec_core::pndr_dpos_b10_a6_binding::owner_frontier_profile();
+        let records = if paged {
+            Records::empty_paged(store.clone(), scope)?
+        } else {
+            Records::empty(store.clone(), scope)?
+        };
         Ok(Self {
             store,
             directory: directory.to_path_buf(),
@@ -145,6 +162,9 @@ impl RetainedBook {
             dense_assets: BTreeMap::new(),
             origins_cache: BTreeMap::new(),
             branches_cache: BTreeMap::new(),
+            paged,
+            reserved_paged_origins: 0,
+            implicit_lag: BTreeMap::new(),
         })
     }
     pub(super) fn directory(&self) -> &Path {
@@ -176,6 +196,7 @@ impl RetainedBook {
                     population,
                     assets: [Units::ZERO; 2],
                     shares: [Shares::ZERO; 2],
+                    held: Units::ZERO,
                     valuation: None,
                     valuation_dense: BTreeSet::new(),
                     pending_simple: BTreeMap::new(),
@@ -202,6 +223,7 @@ impl RetainedBook {
         branches: &BTreeMap<Id, Branch>,
         work: &mut Work,
     ) -> Result<()> {
+        self.sync_dense_lag(branches, work)?;
         let weights = dense_weights(branches, work)?;
         for branch in branches.values() {
             if !origins.contains_key(&branch.origin) {
@@ -240,6 +262,7 @@ impl RetainedBook {
                     BranchAnchor {
                         branch: branch.clone(),
                         valuation_generation: 0,
+                        paged: false,
                     },
                     work,
                 )?;
@@ -248,6 +271,351 @@ impl RetainedBook {
         self.origins_cache = origins.clone();
         self.branches_cache = branches.clone();
         Ok(())
+    }
+    pub(super) fn projection_descendant(
+        &self,
+        origin: Id,
+        id: Id,
+        roots: &BTreeSet<Id>,
+        work: &mut Work,
+    ) -> Result<bool> {
+        self.records.lineage_descendant(origin, id, roots, work)
+    }
+    pub(super) fn projection_check_lineage(
+        &self,
+        id: Id,
+        branch: &Branch,
+        work: &mut Work,
+    ) -> Result<()> {
+        self.records.check_branch_lineage(id, branch, work)
+    }
+    pub(super) fn projection_origin(&self, id: Id, work: &mut Work) -> Result<Option<Origin>> {
+        self.records.origin(id, work)
+    }
+    pub(super) fn projection_branch(
+        &self,
+        id: Id,
+        work: &mut Work,
+    ) -> Result<Option<BranchAnchor>> {
+        self.records.branch(id, work)
+    }
+    pub(super) fn projection_active(&self, origin: Id, work: &mut Work) -> Result<bool> {
+        Ok(!self
+            .records
+            .page(
+                super::monetary_records::Scope::Origin(origin),
+                None,
+                1,
+                work,
+            )?
+            .rows
+            .is_empty())
+    }
+    pub(super) fn economic_debit_records(&self) -> super::monetary_records::DebitRecords {
+        self.records.economic_debit_records()
+    }
+    pub(super) fn economic_debits_at(
+        &self,
+        height: u64,
+    ) -> Result<Vec<super::monetary_state::EconomicDebit>> {
+        self.records.economic_debits_at(height)
+    }
+    pub(super) fn economic_debit_count(&self) -> Result<u64> {
+        self.records.economic_debit_count()
+    }
+    pub(super) fn append_economic_debit(
+        &mut self,
+        debit: &super::monetary_state::EconomicDebit,
+        work: &mut Work,
+    ) -> Result<()> {
+        self.records = self.records.append_economic_debit(debit, work)?;
+        Ok(())
+    }
+    pub(super) fn paged_enabled(&self) -> bool {
+        self.paged
+    }
+    pub(super) fn paged_completion_origins(&self) -> u64 {
+        self.reserved_paged_origins
+    }
+    pub(super) fn paged_held(&self, pool: Id) -> Units {
+        self.pools
+            .get(&pool)
+            .map_or(Units::ZERO, |estate| estate.held)
+    }
+    pub(super) fn paged_domain_assets(
+        &self,
+        pool: Id,
+        domain: Id,
+        work: &mut Work,
+    ) -> Result<Units> {
+        Ok(self
+            .records
+            .paged_exit(pool, domain, work)?
+            .filter(|row| row.phase == 2)
+            .map_or(Units::ZERO, |row| row.held))
+    }
+    pub(super) fn reserve_paged_exit(
+        &mut self,
+        pool: Id,
+        domain: Id,
+        selection: Id,
+        origins: u64,
+        work: &mut Work,
+    ) -> Result<()> {
+        use super::monetary_records::PagedExit;
+        if !self.paged || origins == 0 {
+            return Err(Reject::Context);
+        }
+        if let Some(old) = self.records.paged_exit(pool, domain, work)? {
+            return if old.phase == 1 && old.selection == selection && old.origins == origins {
+                Ok(())
+            } else {
+                Err(Reject::Conflict)
+            };
+        }
+        let reserved = self
+            .reserved_paged_origins
+            .checked_add(origins)
+            .ok_or(Reject::Bounds)?;
+        let records = self.records.put_paged_exit(
+            PagedExit {
+                pool,
+                domain,
+                selection,
+                origins,
+                held: Units::ZERO,
+                phase: 1,
+            },
+            work,
+        )?;
+        self.records = records;
+        self.reserved_paged_origins = reserved;
+        Ok(())
+    }
+    pub(super) fn check_paged_origin(
+        &self,
+        id: Id,
+        pool: Id,
+        shares: Units,
+        work: &mut Work,
+    ) -> Result<()> {
+        if !self.paged || self.origins_cache.contains_key(&id) {
+            return Err(Reject::Context);
+        }
+        let (_, _, branch) = self
+            .implicit_origin_branch(id, work)?
+            .ok_or(Reject::Context)?;
+        if branch.pool != pool || shares == Units::ZERO || shares > branch.shares {
+            return Err(Reject::Context);
+        }
+        if self
+            .pools
+            .get(&pool)
+            .ok_or(Reject::Context)?
+            .population
+            .member_weight(id, work)?
+            .is_none_or(|(_, role)| role != Role::SelfBond)
+        {
+            return Err(Reject::Context);
+        }
+        Ok(())
+    }
+    pub(super) fn check_paged_exit(
+        &self,
+        pool: Id,
+        domain: Id,
+        selection: Id,
+        origins: u64,
+        required: bool,
+        work: &mut Work,
+    ) -> Result<()> {
+        if !self.paged || origins == 0 || domain == [0; 32] || selection == [0; 32] {
+            return Err(Reject::Context);
+        }
+        match self.records.paged_exit(pool, domain, work)? {
+            Some(row) if row.phase == 1 && row.selection == selection && row.origins == origins => {
+                Ok(())
+            }
+            None if !required => Ok(()),
+            _ => Err(Reject::Context),
+        }
+    }
+    pub(super) fn frozen_exit_quote(
+        &self,
+        pool: Id,
+        work: &mut Work,
+    ) -> Result<super::monetary_population::FrozenValuation> {
+        let (source, total) = self
+            .pools
+            .get(&pool)
+            .and_then(|estate| estate.valuation.as_ref())
+            .ok_or(Reject::Context)?;
+        source.frozen_valuation(*total, work)
+    }
+    pub(super) fn withdraw_paged_origin(
+        &mut self,
+        id: Id,
+        pool: Id,
+        domain: Id,
+        shares: Units,
+        quote: &super::monetary_population::FrozenValuation,
+        work: &mut Work,
+    ) -> Result<Units> {
+        self.check_paged_origin(id, pool, shares, work)?;
+        let estate = self.pools.get(&pool).ok_or(Reject::Context)?;
+        let (snapshot, total) = estate.valuation.as_ref().ok_or(Reject::Context)?;
+        if !quote.matches(snapshot, *total) {
+            return Err(Reject::Context);
+        }
+        let assets = quote.assets(id, work)?.ok_or(Reject::Context)?;
+        let (branch_id, _, branch) = self
+            .implicit_origin_branch(id, work)?
+            .ok_or(Reject::State)?;
+        if branch.shares != shares {
+            return Err(Reject::Context);
+        }
+        let mut anchor = self.records.branch(branch_id, work)?.ok_or(Reject::State)?;
+        let (population, _, role) = estate.population.remove(id, work)?;
+        if role != Role::SelfBond {
+            return Err(Reject::State);
+        }
+        let old_assets = estate.assets[0].checked_sub(assets)?;
+        let old_shares = estate.shares[0].checked_sub(shares)?;
+        let held = estate.held.checked_add(assets)?;
+        anchor.paged = true;
+        anchor.branch.domain = domain;
+        anchor.branch.kind = BranchKind::Held;
+        anchor.branch.assets = assets;
+        anchor.branch.economic_shares = Units::ZERO;
+        anchor.branch.lag_reward_weight = Units::ZERO;
+        let records = self.records.put_branch(branch_id, anchor, work)?;
+        let estate = self.pools.get_mut(&pool).ok_or(Reject::State)?;
+        estate.population = population;
+        estate.assets[0] = old_assets;
+        estate.shares[0] = old_shares;
+        estate.held = held;
+        estate.pending_simple.remove(&id);
+        self.remove_implicit_lag(pool, id, work)?;
+        self.records = records;
+        Ok(assets)
+    }
+    pub(super) fn finish_paged_exit(
+        &mut self,
+        pool: Id,
+        domain: Id,
+        selection: Id,
+        origins: u64,
+        held: Units,
+        required: bool,
+        work: &mut Work,
+    ) -> Result<()> {
+        use super::monetary_records::PagedExit;
+        let old = self.records.paged_exit(pool, domain, work)?;
+        if let Some(old) = &old {
+            if old.phase != 1 || old.selection != selection || old.origins != origins {
+                return Err(Reject::Context);
+            }
+        } else if required {
+            return Err(Reject::Context);
+        }
+        let records = self.records.put_paged_exit(
+            PagedExit {
+                pool,
+                domain,
+                selection,
+                origins,
+                held,
+                phase: 2,
+            },
+            work,
+        )?;
+        if old.is_none() {
+            self.reserved_paged_origins = self
+                .reserved_paged_origins
+                .checked_add(origins)
+                .ok_or(Reject::Bounds)?;
+        }
+        self.records = records;
+        Ok(())
+    }
+    pub(super) fn paged_exit_origins(
+        &self,
+        pool: Id,
+        domain: Id,
+        work: &mut Work,
+    ) -> Result<Option<u64>> {
+        Ok(self
+            .records
+            .paged_exit(pool, domain, work)?
+            .filter(|row| row.phase == 2)
+            .map(|row| row.origins))
+    }
+    pub(super) fn pay_paged_exit(
+        &mut self,
+        pool: Id,
+        domain: Id,
+        work: &mut Work,
+    ) -> Result<Option<Units>> {
+        let Some(mut manifest) = self.records.paged_exit(pool, domain, work)? else {
+            return Ok(None);
+        };
+        if manifest.phase != 2 {
+            return Err(Reject::Context);
+        }
+        let source = self.records.clone();
+        let mut cursor = None;
+        let mut paid = Units::ZERO;
+        let mut count = 0u64;
+        loop {
+            let page = source.page(
+                super::monetary_records::Scope::PoolDomainKind {
+                    pool,
+                    domain,
+                    kind: BranchKind::Held,
+                },
+                cursor.as_ref(),
+                64,
+                work,
+            )?;
+            for (id, mut anchor) in page.rows {
+                if !anchor.paged
+                    || anchor.branch.domain != domain
+                    || anchor.branch.pool != pool
+                    || anchor.branch.kind != BranchKind::Held
+                {
+                    return Err(Reject::State);
+                }
+                let amount = anchor.branch.assets;
+                paid = paid.checked_add(amount)?;
+                count = count.checked_add(1).ok_or(Reject::Bounds)?;
+                anchor.branch.assets = Units::ZERO;
+                anchor.branch.shares = Units::ZERO;
+                anchor.branch.economic_shares = Units::ZERO;
+                anchor.branch.kind = if amount == Units::ZERO {
+                    BranchKind::Terminal
+                } else {
+                    BranchKind::Paid
+                };
+                self.records = self.records.put_branch(id, anchor, work)?;
+                let estate = self.pools.get_mut(&pool).ok_or(Reject::State)?;
+                estate.held = estate.held.checked_sub(amount)?;
+            }
+            cursor = page.next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        if count != manifest.origins || paid != manifest.held {
+            return Err(Reject::State);
+        }
+        manifest.phase = 3;
+        manifest.held = Units::ZERO;
+        self.records = self.records.put_paged_exit(manifest, work)?;
+        self.reserved_paged_origins = self
+            .reserved_paged_origins
+            .checked_sub(count)
+            .ok_or(Reject::State)?;
+        Ok(Some(paid))
     }
     pub(super) fn simple_add(
         &mut self,
@@ -282,6 +650,7 @@ impl RetainedBook {
             BranchAnchor {
                 branch: branch.clone(),
                 valuation_generation: 0,
+                paged: false,
             },
             work,
         )?;
@@ -299,7 +668,8 @@ impl RetainedBook {
     pub(super) fn implicit_stock(&self) -> Result<Units> {
         self.pools.values().try_fold(Units::ZERO, |sum, estate| {
             sum.checked_add(estate.assets[0])?
-                .checked_add(estate.assets[1])
+                .checked_add(estate.assets[1])?
+                .checked_add(estate.held)
         })
     }
     /// Exact selected indexed membership; caller syncs changed dense rows
@@ -424,23 +794,59 @@ impl RetainedBook {
         let mut branches = dense.clone();
         next.estate(pool)?;
         let estate = next.pools.get(&pool).ok_or(Reject::Context)?;
-        let mut population = if let Some((snapshot, total)) = &estate.valuation {
-            snapshot.project(*total, work)?.rebase(work)?
-        } else {
-            Population::empty(
-                next.store.clone(),
-                pool_scope(next.scope, pool),
-                next.limits,
-            )?
-        };
         let mut remove = estate.valuation_dense.clone();
         remove.extend(next.origins_cache.keys().copied());
         remove.extend(origins.keys().copied());
-        for id in remove {
-            if population.member_weight(id, work)?.is_some() {
-                population = population.remove(id, work)?.0;
+        let mut population = if next.paged {
+            let mut selected = estate.population.clone();
+            let mut exclusions = remove.clone();
+            exclusions.extend(estate.pending_simple.keys().copied());
+            for id in exclusions {
+                if selected.member_weight(id, work)?.is_some() {
+                    selected = selected.remove(id, work)?.0;
+                }
             }
-        }
+            if let Some((snapshot, total)) = &estate.valuation {
+                let result = snapshot
+                    .project(*total, work)?
+                    .rebase_subset(&selected, work)?;
+                if result.economic_shares()?
+                    != estate.assets[0]
+                        .checked_add(estate.assets[1])?
+                        .checked_sub(
+                            estate
+                                .pending_simple
+                                .values()
+                                .try_fold(Units::ZERO, |n, b| n.checked_add(b.assets))?,
+                        )?
+                {
+                    return Err(Reject::State);
+                }
+                result
+            } else {
+                Population::empty(
+                    next.store.clone(),
+                    pool_scope(next.scope, pool),
+                    next.limits,
+                )?
+            }
+        } else {
+            let mut population = if let Some((snapshot, total)) = &estate.valuation {
+                snapshot.project(*total, work)?.rebase(work)?
+            } else {
+                Population::empty(
+                    next.store.clone(),
+                    pool_scope(next.scope, pool),
+                    next.limits,
+                )?
+            };
+            for id in remove {
+                if population.member_weight(id, work)?.is_some() {
+                    population = population.remove(id, work)?.0;
+                }
+            }
+            population
+        };
         for branch in branches.values_mut() {
             charge(work)?;
             if branch.pool == pool && matches!(branch.kind, BranchKind::Bonded(_)) {
@@ -500,6 +906,7 @@ impl RetainedBook {
                     BranchAnchor {
                         branch: branch.clone(),
                         valuation_generation: 0,
+                        paged: false,
                     },
                     work,
                 )?;
@@ -591,6 +998,7 @@ impl RetainedBook {
                     BranchAnchor {
                         branch: branch.clone(),
                         valuation_generation: 0,
+                        paged: false,
                     },
                     work,
                 )?;
@@ -602,6 +1010,14 @@ impl RetainedBook {
         Ok(())
     }
     pub(super) fn simple(&self, id: Id, work: &mut Work) -> Result<Option<(Origin, Branch)>> {
+        if self.paged {
+            return self
+                .priced_implicit_origin(id, work)?
+                .map(|(_, branch)| {
+                    Ok((self.records.origin(id, work)?.ok_or(Reject::State)?, branch))
+                })
+                .transpose();
+        }
         if self.origins_cache.contains_key(&id)
             || self.dense_weights.keys().any(|(_, origin)| *origin == id)
         {
@@ -653,6 +1069,9 @@ impl RetainedBook {
             return Err(Reject::Conflict);
         }
         let (origin, branch) = self.simple(id, work)?.ok_or(Reject::Context)?;
+        if branch.parent.is_some() {
+            return Err(Reject::Context);
+        }
         let mut next = self.clone();
         let estate = next.estate(branch.pool)?;
         estate.assets[0] = estate.assets[0].checked_sub(branch.assets)?;
@@ -670,6 +1089,7 @@ impl RetainedBook {
             BranchAnchor {
                 branch: branch.clone(),
                 valuation_generation: 0,
+                paged: false,
             },
             work,
         )?;
@@ -701,7 +1121,7 @@ fn put_count(bytes: &mut Vec<u8>, value: usize) -> Result<()> {
 }
 impl RetainedBook {
     pub(super) fn encode(&self) -> Result<Vec<u8>> {
-        let mut bytes = MAGIC.to_vec();
+        let mut bytes = if self.paged { PAGED_MAGIC } else { MAGIC }.to_vec();
         for id in [
             self.store_id,
             self.context.network,
@@ -723,6 +1143,9 @@ impl RetainedBook {
                 .to_le_bytes(),
         );
         put_blob(&mut bytes, &self.records.encode()?)?;
+        if self.paged {
+            bytes.extend(self.reserved_paged_origins.to_le_bytes());
+        }
         put_count(&mut bytes, self.pools.len())?;
         for (pool, estate) in &self.pools {
             bytes.extend(pool);
@@ -732,6 +1155,9 @@ impl RetainedBook {
             }
             for shares in estate.shares {
                 bytes.extend(shares.encode());
+            }
+            if self.paged {
+                bytes.extend(estate.held.encode());
             }
             bytes.push(u8::from(estate.valuation.is_some()));
             if let Some((snapshot, total)) = &estate.valuation {
@@ -754,6 +1180,13 @@ impl RetainedBook {
             bytes.push(slot(*role) as u8);
             bytes.extend(weight.encode());
         }
+        if self.paged {
+            put_count(&mut bytes, self.implicit_lag.len())?;
+            for (pool, population) in &self.implicit_lag {
+                bytes.extend(pool);
+                put_blob(&mut bytes, &population.encode()?)?;
+            }
+        }
         if bytes.len() > MAX_BYTES {
             return Err(Reject::Bounds);
         }
@@ -774,7 +1207,9 @@ impl RetainedBook {
     ) -> Result<Self> {
         let mut reader =
             cec_core::wire::Reader::new(raw, MAX_BYTES).map_err(|_| Reject::Encoding)?;
-        if reader.take(8).map_err(|_| Reject::Encoding)? != MAGIC {
+        let paged = context.profile == cec_core::pndr_dpos_b10_a6_binding::owner_frontier_profile();
+        if reader.take(8).map_err(|_| Reject::Encoding)? != if paged { PAGED_MAGIC } else { MAGIC }
+        {
             return Err(Reject::Encoding);
         }
         for expected in [
@@ -800,6 +1235,12 @@ impl RetainedBook {
             return Err(Reject::Context);
         }
         result.records = Records::decode_data(result.store.clone(), records_raw)?;
+        if result.records.paged_format() != paged {
+            return Err(Reject::Context);
+        }
+        if paged {
+            result.reserved_paged_origins = reader.u64().map_err(|_| Reject::Encoding)?;
+        }
         let count = reader.u32().map_err(|_| Reject::Encoding)? as usize;
         if count > MAX_LIVE_POOLS {
             return Err(Reject::Bounds);
@@ -831,6 +1272,11 @@ impl RetainedBook {
             for share in &mut shares {
                 *share = Shares::decode(reader.take(16).map_err(|_| Reject::Encoding)?)?;
             }
+            let held = if paged {
+                Units::decode(reader.take(8).map_err(|_| Reject::Encoding)?)?
+            } else {
+                Units::ZERO
+            };
             let valuation = match reader.u8().map_err(|_| Reject::Encoding)? {
                 0 => None,
                 1 => Some((
@@ -892,6 +1338,7 @@ impl RetainedBook {
                     population,
                     assets,
                     shares,
+                    held,
                     valuation,
                     valuation_dense,
                     pending_simple,
@@ -924,6 +1371,28 @@ impl RetainedBook {
                     .map_err(|_| Reject::Encoding)?,
             )?;
             result.dense_weights.insert(key, (role, weight));
+        }
+        if paged {
+            let count = reader.u32().map_err(|_| Reject::Encoding)? as usize;
+            if count > MAX_LIVE_POOLS {
+                return Err(Reject::Bounds);
+            }
+            let mut previous = None;
+            for _ in 0..count {
+                let pool: Id = reader.fixed().map_err(|_| Reject::Encoding)?;
+                if previous.is_some_and(|old| old >= pool) || !result.pools.contains_key(&pool) {
+                    return Err(Reject::Encoding);
+                }
+                previous = Some(pool);
+                let population = Population::decode_data(
+                    result.store.clone(),
+                    pool_scope(scope, pool),
+                    limits,
+                    reader.bytes(1024 * 1024).map_err(|_| Reject::Encoding)?,
+                    work,
+                )?;
+                result.implicit_lag.insert(pool, population);
+            }
         }
         reader.finish().map_err(|_| Reject::Encoding)?;
         if result.dense_weights != dense_weights(dense, work)? {
@@ -1064,6 +1533,125 @@ mod tests {
         for (identity, actual) in dense {
             assert_eq!(actual, reference.branches.get(identity).unwrap());
         }
+    }
+    #[test]
+    fn wide_departure65_shared_budget_primitives_witness() {
+        // Cheap DATA eligibility witness BEFORE adding a new representation:
+        // one frozen exact Hamilton quote, existing COW branch/population edits,
+        // one unchanged candidate Work allocation; no per-origin work reset.
+        let (directory, mut book) = open();
+        let mut reference = legacy();
+        for n in 100..165 {
+            add_simple(&mut book, &mut reference, n, u(1 + n % 3), &mut work());
+        }
+        let origins = BTreeMap::new();
+        let mut dense = BTreeMap::new();
+        reference.reward(id(90), u(13)).unwrap();
+        let total = reference.pool_assets(id(90), None).unwrap();
+        book.project(id(90), total, &origins, &mut dense, &mut work())
+            .unwrap();
+        let (frozen, amount) = book.pools[&id(90)].valuation.clone().unwrap();
+        let mut remaining = retained_work::Limits::selected().candidate;
+        let initial = remaining;
+        // V2 adds one domain-index point per Held row and two manifest phases.
+        // Reserve the EXISTING point allowance; these future writes are not
+        // mislabeled as measured COW work in this primitive eligibility check.
+        let extra_points = 65u64 + 2;
+        let extra_reads = 102 * extra_points;
+        let extra_writes = 68 * extra_points;
+        let extra_bytes = 2 * 1024 * 1024 * extra_points;
+        remaining.reads = remaining.reads.checked_sub(extra_reads).unwrap();
+        remaining.writes = remaining.writes.checked_sub(extra_writes).unwrap();
+        remaining.new_bytes = remaining.new_bytes.checked_sub(extra_bytes).unwrap();
+        let measured = remaining;
+        let quote = frozen.project(amount, &mut remaining).unwrap();
+        let mut held = Units::ZERO;
+        for n in 100..165 {
+            let identity = id(n);
+            let origin = book
+                .records
+                .origin(identity, &mut remaining)
+                .unwrap()
+                .unwrap();
+            assert_eq!(origin.kind, OriginKind::Commission);
+            let mut branch = book
+                .records
+                .branch(identity, &mut remaining)
+                .unwrap()
+                .unwrap()
+                .branch;
+            let assets = quote.assets(identity, &mut remaining).unwrap().unwrap();
+            assert_eq!(assets, reference.branches[&identity].assets);
+            let estate = book.pools.get_mut(&id(90)).unwrap();
+            let (population, weight, role) =
+                estate.population.remove(identity, &mut remaining).unwrap();
+            assert!(role == Role::SelfBond);
+            assert!(weight <= assets);
+            estate.population = population;
+            estate.assets[0] = estate.assets[0].checked_sub(assets).unwrap();
+            estate.shares[0] = estate.shares[0].checked_sub(branch.shares).unwrap();
+            branch.assets = assets;
+            branch.economic_shares = Units::ZERO;
+            branch.domain = id(999);
+            branch.kind = BranchKind::Held;
+            book.records = book
+                .records
+                .put_branch(
+                    identity,
+                    BranchAnchor {
+                        branch,
+                        valuation_generation: 0,
+                        paged: false,
+                    },
+                    &mut remaining,
+                )
+                .unwrap();
+            held = held.checked_add(assets).unwrap();
+            reference
+                .relocate(
+                    identity,
+                    id(90),
+                    id(999),
+                    BranchKind::Held,
+                    reference.branches[&identity].shares,
+                )
+                .unwrap();
+            assert!(dense.len() <= retained_work::Limits::selected().complex_origins);
+        }
+        assert_eq!(book.pool_assets(id(90), None, &dense).unwrap(), Units::ZERO);
+        assert_eq!(held, total);
+        assert_eq!(reference.stock().unwrap(), held);
+        assert_eq!(
+            book.records
+                .page(
+                    super::super::monetary_records::Scope::PoolKind {
+                        pool: id(90),
+                        kind: BranchKind::Held
+                    },
+                    None,
+                    64,
+                    &mut remaining
+                )
+                .unwrap()
+                .rows
+                .len(),
+            64
+        );
+        assert!(remaining.reads > 0 && remaining.writes > 0 && remaining.new_bytes > 0);
+        println!(
+            "wide65 primitive DATA: origins=65 resident_dense={} measured_reads={} measured_writes={} measured_logical_bytes={} reserved_v2_extra_reads={extra_reads} reserved_v2_extra_writes={extra_writes} reserved_v2_extra_bytes={extra_bytes} fixed_reads={} fixed_writes={} fixed_bytes={}",
+            dense.len(),
+            measured.reads - remaining.reads,
+            measured.writes - remaining.writes,
+            measured.new_bytes - remaining.new_bytes,
+            initial.reads,
+            initial.writes,
+            initial.new_bytes
+        );
+        drop(quote);
+        drop(frozen);
+        drop(book);
+        std::fs::remove_dir_all(directory).unwrap();
     }
     #[test]
     fn retained_book_hundred_simple_rewards_rebases_promotion_and_roundtrip() {

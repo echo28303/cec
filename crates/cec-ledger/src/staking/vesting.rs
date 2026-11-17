@@ -22,7 +22,7 @@ impl State {
                 height,
             )
             .map_err(|_| Reject::Authorization)?;
-        if self.consumed.contains(&statement.source()) {
+        if self.source_consumed_checked(statement.source())? {
             return Err(Reject::Conflict);
         }
         Ok(())
@@ -34,17 +34,22 @@ impl State {
             return Err(Reject::State);
         }
         self.check_vesting(statement, self.height)?;
-        self.consumed.insert(statement.source());
+        self.consume_source(statement.source())?;
         Ok(())
     }
-    pub fn vesting_consumed_bitmap(&self) -> u64 {
-        self.locked_allocation().map_or(0, |locked| {
-            (1..=45).fold(0, |bitmap, tranche| {
-                bitmap
-                    | (u64::from(self.consumed.contains(&source(locked.identity, tranche)))
-                        << (tranche - 1))
-            })
+    pub fn vesting_consumed_bitmap_checked(&self) -> Result<u64> {
+        let Some(locked) = self.locked_allocation() else {
+            return Ok(0);
+        };
+        (1..=45).try_fold(0, |bitmap, tranche| {
+            Ok(bitmap
+                | (u64::from(self.source_consumed_checked(source(locked.identity, tranche))?)
+                    << (tranche - 1)))
         })
+    }
+    pub fn vesting_consumed_bitmap(&self) -> u64 {
+        self.vesting_consumed_bitmap_checked()
+            .expect("claim storage authentication")
     }
     pub fn vesting_delivered_atoms(&self) -> u128 {
         u128::from(self.vesting_consumed_bitmap().count_ones())

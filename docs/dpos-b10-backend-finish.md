@@ -1,6 +1,6 @@
 # B10/P7 A6 retained backend
 
-2026-11-16 UTC. **A6 IN_PROGRESS; P7/B10 remains PARTIAL.** The selected
+Started 2026-11-16 UTC; continued 2026-11-17 UTC. **A6 IN_PROGRESS; P7/B10 remains PARTIAL.** The selected
 construction is the owner's adopted Path A: exact authenticated history with
 operator-provisioned growth. It preserves rights and private signing exclusions
 when resources or availability fail; it does not promise constant lifetime
@@ -18,7 +18,7 @@ matrix. Existing results retain their original contexts and limitations.
 | Positive Reserve and generation continuity | [A2](dpos-b10-retained-reserve.md): actual capture/realize/withdraw/81-atom payout. Zero/latent and current reader checks remain separately identified. |
 | Partial Active and exact remaining ownership | [A3](dpos-b10-retained-partial-exit.md): real partial payout and independently owned residual. |
 | Move, source/destination, commission and carries | [A4](dpos-b10-retained-move.md)/[A5](dpos-b10-retained-move-descendants.md): H/H+1/E, retained E after eviction, two positive payouts and separate pool carries. No A5 payout rerun. |
-| Target withdrawal and descendants | A6 adds a fresh protected native Target case spanning two retained segments; execution pending. The current segment was incorrectly treated as an economic terminal by the Target planner; its owning check is corrected. A no-excess Target's internal zero-share placeholder also incorrectly failed economic origin preparation; the owning path now checks its authenticated original. |
+| Target withdrawal and descendants | The first A6 native attempt reached H1/H5/H10, then failed in negative-permit fixture encoding before owner plans/proofs. Its signed chain and custody remain retained. The fixture is corrected; a distinct fresh V2 Target selection is prepared but has not executed. The owning Target horizon and no-excess origin fixes have focused component evidence. |
 | Repeated Target/Move and several epochs | A6 retained component PASS: no-excess ownership returns at H11/12 and H41/42, two selections and exact reopen. Distinct repeated native Move cycles are not established by A5's one Move and destination exit. |
 | Tiny/zero/final outcomes | A5's real 19-atom output and owned dust; existing Target and monetary reducer checks cover zero/no-excess and terminal arithmetic. A6 retained component coverage pending; no invented conversion of sub-atom carries. |
 | Vesting schedule and latent consumption | Existing B08 owner proof/delivery; A6 retained component PASS: tranche45 stays latent until H45, consumes once, reopens exactly and refuses duplicates; tranche1 remains independently available. |
@@ -26,7 +26,7 @@ matrix. Existing results retain their original contexts and limitations.
 | Native epochs, blocks and authority | A6 uses authenticated 12,000 ms blocks/five-block epochs; first block/one epoch/two epochs precede expensive setup. Scripted maturity coordinates are signed-offline evidence, not elapsed live maturity. |
 | Multi-segment history/private recovery | A6 component two-interval/reopen and three-successor Guard authentication tests PASS. Missing/corrupt middle segment and stale valid prefix refuse. New native two-segment execution remains pending. |
 | Bounded current work | Three exact receipt/refusal/fork tests PASS. Cumulative and sparse monetary indexes skip zero history: selected 8/130-block histories both use three reads for two positive rows. New prefix work still grows (4/16 rows: 10/34 bounded steps); positive-origin folds and full replay remain proportional to their inputs. This is not bounded total block latency or all-family lifetime closure. |
-| Physical provisioning | Runtime collector smoke test detects a temporary allocation and deduplicates its hard link. A6 actual run observation pending. Scans are non-atomic estimates and can both miss transients and overcount files observed at different moments. No measured DB multiplier or exclusive physical reservation is claimed. |
+| Physical provisioning | The first failed native attempt was sampled through shutdown: peak scan estimate 325,558,272 allocated bytes, 1,332 inodes and 389,533,696 aggregate RSS bytes. This is an early chain bring-up interval, not a payout measurement. Scans are non-atomic estimates and can both miss transients and overcount files observed at different moments. No measured DB multiplier or exclusive physical reservation is claimed. |
 | Optional signed first reservation | Reuse NAM3 `NoExpiration`/inclusive `ThroughHeight`. A6 current owner/writer/node checks cover marker equality, expired fresh refusal, duplicate and delayed original continuation; native execution pending. |
 | Current inactive caller contract | New versioned explicit inactive local capability, exact configured root/genesis/context/owners/loopback and current runtime selection. Normal runtime selector and finite shape unit checks pass; native complete permit/refusal checks pending. |
 
@@ -53,13 +53,65 @@ There is no mandatory positive fee floor; D07 public approval/suggestion policy
 remains OPEN. D04 exceptional repair and final D05 release limits remain OPEN.
 T01–T04 remain unqualified; a small local measurement is not release acceptance.
 
-Remaining engineering includes non-provisionable historical owner-plan/claim
-counts and wide positive-origin materialization, separately from the unchanged
-per-origin financial envelope. Existing admission reserves concrete terminal
-descendants; the audit has not established that these count ceilings strand an
-already accepted Request. They do restrict continuing old Active/automatic
-rights as retained history grows. A small successful native case cannot close
-these broader obligations.
+The new, unused V2 context separates bounded current owner debt from immutable
+paged owner history, uses paged claim/conflict and credit/Reserve roots, and
+retains completed financial handshakes outside resident maps. It does not change
+the 16-original / 524,288-byte stable-origin financial envelope. Twelve successive
+financial handovers and exact old membership/stale-root refusal pass at component
+scope. Three private financial-history cases pass, including missing/corrupt
+pages, monotonic completion, and custody isolation. Two space-quote cases and the
+maximum-key/split/COW physical allocation case also pass.
+
+The 65-origin whole-exit monetary component passes with exact per-origin
+Hamilton allocation, retained Held/payment accounting and one shared work
+budget. Its rounding discriminator includes an unselected implicit origin;
+checking aggregate totals alone would miss an incorrect recomputation. The full
+State fixture now passes through actual E72, F75, five claims, exact
+260,000,000-atom component settlement, independent replay/reopen and page
+refusals. Earlier four-pool enrollment, pre-materialization and hardcoded
+origin-count fixture failures remain retained. This is not native proof,
+payout or spendability evidence.
+
+Completed requests, entries, Reserve results, evidence and controls now retain
+exact pages outside their bounded current projections. Component checks pass
+past 4,096 claim/evidence/operation rows and 64 signed controls. Native ledger
+history uses the existing paged materializer, and the current trust reader keeps
+two headers with checked historical points. Terminal monetary rows remain in the
+archive while active slots recycle: 65 sequential funding/payments and 257 old
+ancestors pass, including exact late debt and sibling refusals. Partial
+commission and historical evidence use one frozen global valuation and the same
+candidate work budget; fractional assets, lag, retries and reopen pass.
+
+Historical work now parks in bounded chunks in the normal Node/ABCI request
+owners. Core scheduling, actual socket FIFO/cancellation, Node admission/drain
+and registered-cutoff fork checks pass. Total exact SHA work and RPC latency can
+still grow with history. Direct synchronous work remains possible outside the
+private writer lock; retained historical traversal under that lock refuses.
+
+Independent review found and corrected recovery omissions in private
+Reserve-result and DPoS funding-graph validation, renewed per-origin work
+budgets, rejected paged residuals, and a reentrant native visitor deadlock. The
+recovery join/classification and four owner frontier tests pass. Full cold
+private/public audits still grow with retained history, and the ordinary
+send-command inventory retains its separate 256-command envelope. The owner debt
+budget remains 32; incompatible nonzero carry groups can consume it. No stranded
+accepted Request has been demonstrated, and no unlimited dormant-right progress
+is claimed.
+
+Joined builds through 18 compile all eight affected library test targets. The
+normal node/wallet consumer build also passes without fault-test features. V2
+native Target/wide/enrollment integrations, separate process recovery and physical
+interval measurement remain pending. In-process
+handle reopens are not cold-process or cold-storage evidence. Component results
+were executed from development builds; later immutable native roles are recorded
+separately before signing.
+
+The live Go operator signer remains unsupported for V2. The new authority query
+schema explicitly reports observation and `signer_authorization:false`; its
+control root/count cannot replace the signer's independent history. Real
+operator/signing integration and T03 remain unselected. The signed-offline normal
+caller tests exercise the production loader/current-trust logic with explicit
+component time and do not establish SystemClock freshness or live CometBFT.
 
 The final result, actual executing source/role hashes, failures, resource
 observations and separate topic publication will be recorded in the support

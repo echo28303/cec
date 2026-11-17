@@ -91,6 +91,12 @@ pub(crate) fn diagnose_retained_reserve() {
 pub(crate) fn completed_retained_partial_owner_payout_reopen() {
     a1::completed_partial_owner_payout_reopen();
 }
+pub(crate) async fn audit_retained_target_cold_process() {
+    a1::audit_target_cold_process().await;
+}
+pub(crate) async fn run_retained_target_owner_frontier_primary() {
+    a1::run_target_owner_frontier_primary().await;
+}
 pub(crate) async fn run_retained_target_primary() {
     a1::run_target_primary().await;
 }
@@ -2082,4 +2088,12 @@ fn retained_public_ordered_guard_and_accounting() {
         &json!({"status":"PASS_STOPPED_PUBLIC_COLLECTOR","ordered_H13_target_before_marker":"Spent, zero activation","F":20,"signed_F_plus_1":21,"final_state":hex::encode(ledger.state_hash()),"paid_fee_atoms":paid,"omitted_fee_atoms":0,"preterminal_collectible_contribution_atoms":5,"subsidy_atoms":subsidy.to_string(),"pool_reward_units_added":pool_reward_units.to_string(),"pool_reward_atoms_added":(subsidy+paid).to_string(),"pool_allocations":pools,"members":members,"spent_inputs":3,"new_outputs":4,"noexp_original_input_reused":true,"expired_input_unspent":true,"no_omitted_change_or_refund":true,"seconds":started.elapsed().as_secs_f64(),"scope":"stopped public evidence only; distinct ordered-prestate and complete accounting checks, no financial writer, owner, signing or new history"}),
     );
     assert!(started.elapsed() < Duration::from_secs(300));
+}
+
+pub(crate) async fn run_retained_wide_primary() {
+    a1::run_wide_primary().await;
+}
+
+pub(crate) async fn run_retained_enrollment_primary() {
+    a1::run_enrollment_primary().await;
 }

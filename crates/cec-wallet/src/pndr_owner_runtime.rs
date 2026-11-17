@@ -122,6 +122,8 @@ fn local_api_endpoint(
             == cec_core::pndr_dpos_b10_a1_binding::AUTHORIZATION_SCHEMA
             || manifest["schema_version"]
                 == cec_core::pndr_dpos_b10_a6_binding::AUTHORIZATION_SCHEMA
+            || manifest["schema_version"]
+                == cec_core::pndr_dpos_b10_a6_binding::OWNER_FRONTIER_AUTHORIZATION_SCHEMA
         {
             nodes.is_empty() || nodes.len() > cec_core::pndr_dpos_b10_p6_binding::MEMBERS
         } else if manifest["schema_version"]
@@ -198,6 +200,11 @@ fn retained_runtime_schema(
 ) -> Result<&'static str> {
     if permit.b10_owner().is_none() || permit.retained_execution_limit().is_none() {
         return Err(Error::Configuration);
+    }
+    if permit.retained_owner_frontier_authorization().is_some()
+        && permit.manifest()["capability"] == "inactive-synthetic-local-only"
+    {
+        return Ok(cec_core::pndr_dpos_b10_a6_binding::OWNER_FRONTIER_AUTHORIZATION_SCHEMA);
     }
     if permit.manifest()["schema_version"]
         == cec_core::pndr_dpos_b10_a6_binding::AUTHORIZATION_SCHEMA
@@ -2667,15 +2674,26 @@ impl OwnerRuntimeHandle {
                     == cec_core::pndr_dpos_b10_a1_binding::AUTHORIZATION_SCHEMA
                     || manifest["schema_version"]
                         == cec_core::pndr_dpos_b10_a6_binding::AUTHORIZATION_SCHEMA
+                    || manifest["schema_version"]
+                        == cec_core::pndr_dpos_b10_a6_binding::OWNER_FRONTIER_AUTHORIZATION_SCHEMA
                 {
                     let expected_root = if manifest["schema_version"]
                         == cec_core::pndr_dpos_b10_a6_binding::AUTHORIZATION_SCHEMA
+                        || manifest["schema_version"]
+                            == cec_core::pndr_dpos_b10_a6_binding::OWNER_FRONTIER_AUTHORIZATION_SCHEMA
                     {
                         retained_configured_root(&config.engine_genesis.path)?
                     } else {
                         Path::new(cec_core::pndr_dpos_b10_a1_binding::RUN_ROOT)
                     };
-                    ApplicationGenesis::load_b10_retained_local_with_cancel(
+                    let load = if manifest["schema_version"]
+                        == cec_core::pndr_dpos_b10_a6_binding::OWNER_FRONTIER_AUTHORIZATION_SCHEMA
+                    {
+                        ApplicationGenesis::load_b10_owner_frontier_local_with_cancel
+                    } else {
+                        ApplicationGenesis::load_b10_retained_local_with_cancel
+                    };
+                    load(
                         &helper.path,
                         &config.engine_genesis.path,
                         engine_sha,
@@ -3992,6 +4010,17 @@ mod dpos_i5_local_selection_tests {
         ] {
             assert!(local_api_endpoint(&manifest, address).is_err());
         }
+        manifest["nodes"] = serde_json::json!([]);
+        assert!(local_api_endpoint(&manifest, "127.0.0.1:44000").is_err());
+        manifest["nodes"] = serde_json::json!([{"api_address":"127.0.0.1:44000"},{"api_address":"127.0.0.1:44000"}]);
+        assert!(local_api_endpoint(&manifest, "127.0.0.1:44000").is_err());
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    fn owner_frontier_v2_runtime_endpoint_keeps_current_closed_topology() {
+        let mut manifest = serde_json::json!({"schema_version":cec_core::pndr_dpos_b10_a6_binding::OWNER_FRONTIER_AUTHORIZATION_SCHEMA,"nodes":[{"api_address":"127.0.0.1:44000"}]});
+        assert!(local_api_endpoint(&manifest, "127.0.0.1:44000").is_ok());
+        assert!(local_api_endpoint(&manifest, "192.0.2.1:44000").is_err());
         manifest["nodes"] = serde_json::json!([]);
         assert!(local_api_endpoint(&manifest, "127.0.0.1:44000").is_err());
         manifest["nodes"] = serde_json::json!([{"api_address":"127.0.0.1:44000"},{"api_address":"127.0.0.1:44000"}]);

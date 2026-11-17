@@ -179,6 +179,8 @@ impl State {
             population,
             limits,
         )?;
+        plan.provision_paged_completion(book.paged_completion_origins(), population)?;
+        plan.provision_candidate_interval()?;
         plan.bind_dense(
             book.origins.len(),
             book.branches.len(),
@@ -526,6 +528,7 @@ mod tests {
         let destination_cut = book.snapshot(destination).unwrap();
         book.assess_batch(vec![
             monetary::AssessmentInput {
+                paged: None,
                 order: monetary::EventOrder {
                     finalized_height: 8,
                     identity: [224; 32],
@@ -536,6 +539,7 @@ mod tests {
                 scopes: source_cut.scopes,
             },
             monetary::AssessmentInput {
+                paged: None,
                 order: monetary::EventOrder {
                     finalized_height: 8,
                     identity: [225; 32],

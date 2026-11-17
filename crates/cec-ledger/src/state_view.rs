@@ -128,6 +128,9 @@ impl StateView for MemoryView<'_> {
     }
     fn summary(&self) -> StateSummary {
         let l = self.ledger;
+        if let Some(summary) = l.native_summary() {
+            return summary;
+        }
         StateSummary {
             height: l.height(),
             tree_size: l.tree_size(),
@@ -150,19 +153,19 @@ impl StateView for MemoryView<'_> {
         }
     }
     fn fee_holding(&mut self, block: &Id) -> Result<Option<crate::FeeHolding>> {
-        Ok(self.ledger.fee_holdings().get(block).copied())
+        self.ledger.fee_holding_checked(block)
     }
     fn commitment_exists(&mut self, cm: &Id) -> Result<bool> {
-        Ok(self.ledger.state.commitment_membership.contains(cm))
+        self.ledger.commitment_exists_checked(cm)
     }
     fn spend(&mut self, nf: &Id) -> Result<Option<Id>> {
-        Ok(self.ledger.spends().get(nf).copied())
+        self.ledger.spend_checked(nf)
     }
     fn applied(&mut self, id: &Id) -> Result<Option<(u64, u32)>> {
-        Ok(self.ledger.applied().get(id).copied())
+        self.ledger.applied_checked(id)
     }
     fn accepted_root(&mut self, root: &Id) -> Result<bool> {
-        Ok(self.ledger.accepted_roots().contains(root))
+        self.ledger.accepted_root_checked(root)
     }
 }
 /// This boolean interface is reached only after the fallible lookup of the

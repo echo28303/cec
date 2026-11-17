@@ -6,11 +6,17 @@ mod b04_capacity;
 mod b08_continuity;
 #[path = "financial_handover.rs"]
 mod financial_handover;
+#[path = "financial_history.rs"]
+mod financial_history;
+#[path = "native_admission_history.rs"]
+mod native_admission_history;
 #[path = "publication_index.rs"]
 mod publication_index;
 pub use b08_continuity::B08WriterContinuity;
 pub use financial_handover::{FinancialCandidateStatus, FinancialHandoverStatus};
 use financial_handover::{FinancialState, check_journal_headroom};
+use financial_history::{BootstrapReceipt, FinancialBootstrap, FinancialHistory};
+use native_admission_history::NativeAdmissionHistory;
 use publication_index::PublicationIndex;
 
 use crate::{
@@ -35,7 +41,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use im::{OrdMap, OrdSet};
 use std::{
     collections::BTreeMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
 };
 
@@ -114,6 +120,25 @@ pub struct CheckpointRecord {
     pub entries: Vec<Vec<u8>>,
     pub committed: bool,
 }
+/// Explicit public-native framing DATA for fresh V2 enrollment sources.
+/// Quorum-restricted financial completions use their separate private stream.
+pub const NATIVE_ADMISSION_STREAM_HEADER: &[u8] = b"CEC-PRIVATE-NATIVE-ADMISSION-v1\0";
+impl CheckpointRecord {
+    /// Encode one already committed nonterminal native record as a source
+    /// frame. Decoding it still requires complete genuine genesis validation.
+    pub fn encode_native_admission_frame(&self) -> Result<Vec<u8>, StoreError> {
+        if !self.committed || self.terminal_halt.is_some() {
+            return Err(StoreError::Configuration);
+        }
+        let bytes = stage_event(self).encode()?;
+        let mut frame = u32::try_from(bytes.len())
+            .map_err(|_| StoreError::Limit)?
+            .to_le_bytes()
+            .to_vec();
+        frame.extend(bytes);
+        Ok(frame)
+    }
+}
 /// Immutable public context of an original descriptor slot. The native key
 /// remains the bootstrap key even after the pool rotates to its successor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,6 +174,9 @@ pub struct NativeAuthorityProjection {
     pub live_candidates: Vec<(Id, Vec<u8>)>,
     /// Complete accepted candidate bytes with their canonical coordinates.
     pub live_controls: Vec<(Vec<u8>, u64, u32)>,
+    /// V2 observation only: exact authenticated current controls root/count.
+    /// This does not satisfy the legacy native signer projection contract.
+    pub control_summary: Option<(u64, Id)>,
     /// Append-only financial slot order at the projected next height.
     pub financial_mapping: Vec<(Id, Id)>,
 }
@@ -398,6 +426,14 @@ struct State {
     financial: FinancialState,
     operational_clock: Option<cec_core::pndr_swaps_s08_extension::VerifiedOperationalClock>,
     retained_selection: Option<crate::guard::SegmentSelection>,
+    enrollment_financial: Option<(BootstrapReceipt, Id)>,
+    enrollment_joined: bool,
+    // Process-local exact native head + fact scope. Never serialized or used
+    // across custody; unchanged immutable points need not be read per callback.
+    native_checkpoint_projection: Option<(Id, BTreeMap<Id, PaymentFacts>)>,
+    // Complete genesis-validated external native prefix, bound in Init. The
+    // checked FD + born offset token is process local and must be rebuilt on open.
+    native_admission_source: Option<(NativeAdmissionHistory, BootstrapReceipt)>,
     // Component-only injection: no synthetic r2 activation or signing authority.
     #[cfg(test)]
     emission_clock_probe: Option<(
@@ -416,10 +452,21 @@ pub struct EnrolledWriterAdmission {
     key: Id,
     // One immutable verification result, reused only for this exact package.
     verified: Option<Arc<State>>,
+    native_verified: Option<Arc<State>>,
+    financial_bootstrap: Option<FinancialBootstrap>,
+    financial_receipt: Option<BootstrapReceipt>,
+    native_bootstrap: Option<NativeAdmissionHistory>,
+    native_validation_directory: Option<PathBuf>,
+    replay_source: Option<Arc<ReplayHistoryVerifier>>,
 }
 impl EnrolledWriterAdmission {
     /// Bounded PUBLIC proof package. No secret or private signing decision is encoded.
     pub fn encode_public(&self) -> Result<Vec<u8>, StoreError> {
+        // Quorum-restricted completion data has a separate owner-only source;
+        // the world-public native admission codec cannot silently omit it.
+        if self.financial_bootstrap.is_some() || self.native_bootstrap.is_some() {
+            return Err(StoreError::Configuration);
+        }
         let mut out = b"CEC-B03-WRITER-ADMISSION-1\0".to_vec();
         out.extend(self.key);
         codec::bytes(
@@ -507,7 +554,8 @@ impl EnrolledWriterAdmission {
             });
         }
         reader.finish()?;
-        let checked = Self::verify_selected(genesis, checkpoints, transition, key, replay)?;
+        let checked =
+            Self::verify_selected(genesis, checkpoints, transition, key, replay, None, None)?;
         if checked.encode_public()? != raw {
             return Err(StoreError::Integrity);
         }
@@ -519,7 +567,7 @@ impl EnrolledWriterAdmission {
         transition: cec_core::handover::Transition,
         key: Id,
     ) -> Result<Self, StoreError> {
-        Self::verify_selected(genesis, checkpoints, transition, key, None)
+        Self::verify_selected(genesis, checkpoints, transition, key, None, None, None)
     }
     pub fn verify_with_history_verifier(
         genesis: Ledger,
@@ -528,7 +576,43 @@ impl EnrolledWriterAdmission {
         key: Id,
         replay: &ReplayHistoryVerifier,
     ) -> Result<Self, StoreError> {
-        Self::verify_selected(genesis, checkpoints, transition, key, Some(replay))
+        Self::verify_selected(
+            genesis,
+            checkpoints,
+            transition,
+            key,
+            Some(replay),
+            None,
+            None,
+        )
+    }
+    /// V2 complete genesis admission with bounded native and financial source
+    /// cursors. Native files contain NATIVE-ADMISSION-v1 header and exact Stage
+    /// frames. No prefix is truncated and no fixed checkpoint count is raised.
+    pub fn verify_with_retained_history_files(
+        genesis: Ledger,
+        native_history_file: &Path,
+        transition: cec_core::handover::Transition,
+        key: Id,
+        financial_history_file: Option<&Path>,
+        replay: Option<&ReplayHistoryVerifier>,
+    ) -> Result<Self, StoreError> {
+        if !genesis.descriptor().dpos_b10_retained_frontier_local() {
+            return Err(StoreError::Configuration);
+        }
+        let native = NativeAdmissionHistory::open(native_history_file)?;
+        let financial = financial_history_file
+            .map(FinancialBootstrap::open_private)
+            .transpose()?;
+        Self::verify_selected(
+            genesis,
+            Vec::new(),
+            transition,
+            key,
+            replay,
+            financial,
+            Some(native),
+        )
     }
     fn verify_selected(
         genesis: Ledger,
@@ -536,46 +620,175 @@ impl EnrolledWriterAdmission {
         transition: cec_core::handover::Transition,
         key: Id,
         replay: Option<&ReplayHistoryVerifier>,
+        financial_bootstrap: Option<FinancialBootstrap>,
+        native_bootstrap: Option<NativeAdmissionHistory>,
     ) -> Result<Self, StoreError> {
+        if genesis.descriptor().dpos_b10_retained_frontier_local() && native_bootstrap.is_none() {
+            return Err(StoreError::Configuration);
+        }
         if let Some(replay) = replay {
             genesis.check_replay_history_verifier(replay)?;
         }
+        let native_validation_directory = if let Some(source) = &native_bootstrap {
+            Some(source.validation_directory()?)
+        } else if let Some(source) = &financial_bootstrap {
+            Some(source.validation_directory()?)
+        } else {
+            None
+        };
         let mut admission = Self {
             genesis,
             checkpoints,
             transition,
             key,
             verified: None,
+            native_verified: None,
+            financial_bootstrap,
+            financial_receipt: None,
+            native_validation_directory,
+            native_bootstrap,
+            replay_source: replay.map(|source| Arc::new(source.clone())),
         };
-        let verified = admission.state_with_history(&NativeCrypto::new(), [0; 32], replay)?;
+        let (verified, native_local, receipt) =
+            admission.state_with_history(&NativeCrypto::new(), [0; 32], replay)?;
+        if let Some(native_local) = native_local {
+            let mut native = verified.clone();
+            native.local = native_local;
+            native.financial = FinancialState::new(&native.ledger, None)?;
+            native.enrollment_financial =
+                receipt.map(|receipt| (receipt, verified.local.handover_completed_root()));
+            admission.native_verified = Some(Arc::new(native));
+        }
+        admission.financial_receipt = receipt;
         admission.verified = Some(Arc::new(verified));
         Ok(admission)
     }
-    fn state(&self, crypto: &NativeCrypto, nonce: Id) -> Result<State, StoreError> {
-        self.state_with_history(crypto, nonce, None)
+    fn state(
+        &self,
+        crypto: &NativeCrypto,
+        nonce: Id,
+        custody: &Path,
+        resources: WriterResourceLimits,
+    ) -> Result<State, StoreError> {
+        let cached = if self.financial_bootstrap.is_some() {
+            self.native_verified.as_ref()
+        } else {
+            self.verified.as_ref()
+        }
+        .ok_or(StoreError::Integrity)?;
+        let mut state = if self.genesis.descriptor().dpos_b10_retained_frontier_local() {
+            let origin = self
+                .genesis
+                .descriptor()
+                .roster()
+                .keys()
+                .next()
+                .ok_or(StoreError::Configuration)?;
+            let mut state = State::new(self.genesis.clone(), origin, nonce, None, resources)?;
+            let native_directory = custody.join("native-public-ledger-v2");
+            let budget = financial_handover::native_history_genesis_budget(
+                &state.ledger,
+                &native_directory,
+                resources,
+            )?;
+            Arc::make_mut(&mut state.ledger)
+                .enable_native_history(&native_directory, Some(budget))?;
+            state.financial = FinancialState::new(&state.ledger, Some((custody, self.key, nonce)))?;
+            state.local.enable_retained_handover_intervals()?;
+            let mut cursor = self
+                .native_bootstrap
+                .as_ref()
+                .map(|source| source.cursor())
+                .transpose()?;
+            let mut index = 0u64;
+            loop {
+                let record = if let Some(cursor) = &mut cursor {
+                    cursor.next()?
+                } else {
+                    self.checkpoints
+                        .get(usize::try_from(index).map_err(|_| StoreError::Limit)?)
+                        .cloned()
+                };
+                let Some(record) = record else {
+                    break;
+                };
+                if Some(record.height) != index.checked_add(1) || !record.committed {
+                    return Err(StoreError::HistoryUnavailable);
+                }
+                let sequence = index
+                    .checked_mul(2)
+                    .and_then(|n| n.checked_add(2))
+                    .ok_or(StoreError::Limit)?;
+                state.apply_replay(
+                    crypto,
+                    &stage_event(&record),
+                    sequence,
+                    None,
+                    None,
+                    self.replay_source.as_deref(),
+                )?;
+                state.apply(
+                    crypto,
+                    &Event::Activate {
+                        height: record.height,
+                        input_hash: record.input_hash,
+                    },
+                    sequence.checked_add(1).ok_or(StoreError::Limit)?,
+                    None,
+                    None,
+                )?;
+                if state.checkpoints.get(&record.height).map(AsRef::as_ref) != Some(&record) {
+                    return Err(StoreError::Integrity);
+                }
+                index = index.checked_add(1).ok_or(StoreError::Limit)?;
+            }
+            if let Some(cursor) = &cursor {
+                let receipt = cursor.receipt()?;
+                let source = self
+                    .native_bootstrap
+                    .as_ref()
+                    .ok_or(StoreError::Integrity)?
+                    .clone();
+                state.native_admission_source = Some((source, receipt));
+            }
+            if state.ledger.height() != cached.ledger.height()
+                || state.ledger.state_hash() != cached.ledger.state_hash()
+                || state.ledger.root() != cached.ledger.root()
+                || state.ledger.history() != cached.ledger.history()
+            {
+                return Err(StoreError::Integrity);
+            }
+            state.signer = cached.signer;
+            state.initialization = Arc::clone(&cached.initialization);
+            state.enrollment_financial = cached.enrollment_financial;
+            if self.financial_bootstrap.is_none() {
+                state.local.admit_handover_target_with_capacity(
+                    &self.transition,
+                    state.signer,
+                    financial_handover::handover_capacity(&state.ledger),
+                )?;
+            }
+            state
+        } else {
+            cached.as_ref().clone()
+        };
+        let initialization = Arc::make_mut(&mut state.initialization);
+        if !matches!(initialization.first(), Some(6 | 7 | 8)) || initialization.len() < 69 {
+            return Err(StoreError::Integrity);
+        }
+        initialization[37..69].copy_from_slice(&nonce);
+        Ok(state)
     }
     fn state_with_history(
         &self,
         crypto: &NativeCrypto,
         nonce: Id,
         replay: Option<&ReplayHistoryVerifier>,
-    ) -> Result<State, StoreError> {
-        if let Some(verified) = &self.verified {
-            let mut state = verified.as_ref().clone();
-            // v6 framing starts version:u8, signer:u32, key:Id, nonce:Id.
-            // Only the fresh retained guard nonce differs from the checked
-            // public package; no mutable authority or private decision is cached.
-            let initialization = Arc::make_mut(&mut state.initialization);
-            if initialization.first() != Some(&6) || initialization.len() < 69 {
-                return Err(StoreError::Integrity);
-            }
-            initialization[37..69].copy_from_slice(&nonce);
-            return Ok(state);
-        }
+    ) -> Result<(State, Option<LocalState>, Option<BootstrapReceipt>), StoreError> {
         if !self.genesis.descriptor().dpos_authority_continuity()
             || self.genesis.height() != 0
-            || self.checkpoints.is_empty()
-            || self.checkpoints.len() > 128
+            || (self.native_bootstrap.is_none()
+                && (self.checkpoints.is_empty() || self.checkpoints.len() > 128))
             || self
                 .genesis
                 .descriptor()
@@ -594,20 +807,86 @@ impl EnrolledWriterAdmission {
             .keys()
             .next()
             .ok_or(StoreError::Configuration)?;
-        let mut state = State::new(self.genesis.clone(), origin, nonce)?;
+        let mut state = State::new(
+            self.genesis.clone(),
+            origin,
+            nonce,
+            None,
+            WriterResourceLimits::default(),
+        )?;
+        if let Some(directory) = &self.native_validation_directory {
+            let budget = financial_handover::native_history_genesis_budget(
+                &state.ledger,
+                directory,
+                WriterResourceLimits::default(),
+            )?;
+            Arc::make_mut(&mut state.ledger).enable_native_history(directory, Some(budget))?;
+        }
+        if self.genesis.descriptor().dpos_b10_retained_frontier_local() {
+            state.local.enable_retained_handover_intervals()?;
+        }
+        let mut native_local = self
+            .financial_bootstrap
+            .as_ref()
+            .map(|_| state.local.clone());
+        let own_slot = self
+            .transition
+            .target
+            .members
+            .iter()
+            .position(|(key, _)| *key == self.key)
+            .ok_or(StoreError::Configuration)? as u32;
+        let mut financial_cursor = self
+            .financial_bootstrap
+            .as_ref()
+            .map(|source| source.cursor())
+            .transpose()?;
+        let mut next_completion = financial_cursor
+            .as_mut()
+            .map(|cursor| cursor.next())
+            .transpose()?
+            .flatten();
         let mut history = Vec::new();
-        for (index, record) in self.checkpoints.iter().enumerate() {
-            if !record.committed || record.height != index as u64 + 1 {
+        let mut native_cursor = self
+            .native_bootstrap
+            .as_ref()
+            .map(|source| source.cursor())
+            .transpose()?;
+        let mut index = 0u64;
+        loop {
+            let record = if let Some(cursor) = &mut native_cursor {
+                cursor.next()?
+            } else {
+                self.checkpoints
+                    .get(usize::try_from(index).map_err(|_| StoreError::Limit)?)
+                    .cloned()
+            };
+            let Some(record) = record else {
+                break;
+            };
+            if !record.committed || Some(record.height) != index.checked_add(1) {
                 return Err(StoreError::HistoryUnavailable);
             }
-            let stage = stage_event(record);
-            let raw = stage.encode()?;
-            codec::bytes(&mut history, &raw)?;
-            let sequence = (index as u64)
+            let stage = stage_event(&record);
+            if native_cursor.is_none() {
+                let raw = stage.encode()?;
+                codec::bytes(&mut history, &raw)?;
+            }
+            let sequence = index
                 .checked_mul(2)
                 .and_then(|n| n.checked_add(2))
                 .ok_or(StoreError::Limit)?;
             state.apply_replay(crypto, &stage, sequence, None, None, replay)?;
+            let checkpoint_facts = native_local
+                .as_ref()
+                .map(|_| {
+                    state
+                        .staged
+                        .get(&record.height)
+                        .ok_or(StoreError::HistoryUnavailable)
+                        .map(|p| p.payments().iter().map(facts).collect::<Vec<_>>())
+                })
+                .transpose()?;
             state.apply(
                 crypto,
                 &Event::Activate {
@@ -618,10 +897,53 @@ impl EnrolledWriterAdmission {
                 None,
                 None,
             )?;
-            if state.checkpoints.get(&record.height).map(AsRef::as_ref) != Some(record) {
+            if state.checkpoints.get(&record.height).map(AsRef::as_ref) != Some(&record) {
                 return Err(StoreError::Integrity);
             }
+            if let Some(native) = &mut native_local {
+                native.transition_authority(
+                    &state
+                        .ledger
+                        .cec_roster_at(record.height.checked_add(1).ok_or(StoreError::Limit)?)?,
+                )?;
+                native.checkpoint(checkpoint_facts.as_ref().ok_or(StoreError::Integrity)?)?;
+            }
+            if let Some(completion) = next_completion.as_ref() {
+                let boundary = completion
+                    .manifest
+                    .transition()?
+                    .target
+                    .tag
+                    .effective_height
+                    .checked_sub(1)
+                    .ok_or(StoreError::Integrity)?;
+                if boundary < record.height {
+                    return Err(StoreError::HistoryUnavailable);
+                }
+                if boundary == record.height {
+                    state.verify_financial_bootstrap_completion(crypto, completion, own_slot)?;
+                    next_completion = financial_cursor
+                        .as_mut()
+                        .ok_or(StoreError::Integrity)?
+                        .next()?;
+                }
+            }
+            index = index.checked_add(1).ok_or(StoreError::Limit)?;
         }
+        let native_receipt = native_cursor
+            .as_ref()
+            .map(|cursor| cursor.receipt())
+            .transpose()?;
+        if index == 0 {
+            return Err(StoreError::HistoryUnavailable);
+        }
+        if next_completion.is_some() {
+            return Err(StoreError::HistoryUnavailable);
+        }
+        let receipt = financial_cursor
+            .as_ref()
+            .map(|cursor| cursor.receipt())
+            .transpose()?;
         let signer = state.ledger.financial_signer_slot_at(
             self.key,
             state
@@ -648,7 +970,13 @@ impl EnrolledWriterAdmission {
             .local
             .admit_handover_target_with_capacity(&self.transition, signer, capacity)?;
         state.signer = signer;
-        let mut initialization = vec![6];
+        let mut initialization = vec![if native_receipt.is_some() {
+            8
+        } else if receipt.is_some() {
+            7
+        } else {
+            6
+        }];
         initialization.extend(signer.to_le_bytes());
         initialization.extend(self.key);
         initialization.extend(nonce);
@@ -658,9 +986,9 @@ impl EnrolledWriterAdmission {
             &mut initialization,
             state.ledger.descriptor().nam_genesis().bytes(),
         )?;
-        initialization.extend(codec::digest(
-            b"CEC-B03-PUBLIC-ADMISSION-HISTORY-1",
-            &[&history],
+        initialization.extend(native_receipt.map_or_else(
+            || codec::digest(b"CEC-B03-PUBLIC-ADMISSION-HISTORY-1", &[&history]),
+            |receipt| receipt.digest,
         ));
         initialization.extend(state.ledger.height().to_le_bytes());
         initialization.extend(state.ledger.state_hash());
@@ -670,8 +998,26 @@ impl EnrolledWriterAdmission {
             &mut initialization,
             &self.transition.encode_with_capacity(capacity)?,
         )?;
+        if let Some(native) = native_receipt {
+            initialization.extend(native.count.to_le_bytes());
+            initialization.extend(native.digest);
+        }
+        if let Some(receipt) = receipt {
+            initialization.extend(receipt.count.to_le_bytes());
+            initialization.extend(receipt.digest);
+            initialization.extend(state.local.handover_completed_root());
+        }
         state.initialization = Arc::new(initialization);
-        Ok(state)
+        if let Some(native_receipt) = native_receipt {
+            state.native_admission_source = Some((
+                self.native_bootstrap
+                    .as_ref()
+                    .ok_or(StoreError::Integrity)?
+                    .clone(),
+                native_receipt,
+            ));
+        }
+        Ok((state, native_local, receipt))
     }
 }
 /// Native-owned, process-local B06 authority checked under the original writer
@@ -700,6 +1046,20 @@ struct Inner {
     #[cfg(feature = "local-fault-tests")]
     retained_space_unavailable: bool,
 }
+/// Resource admission for genuine genesis reconstruction into an owned native
+/// DATA directory. This factory grants no history, signing or replay authority.
+/// The selected caller must still validate the complete native prefix itself.
+pub fn native_history_reconstruction_budget(
+    genesis: &Ledger,
+    directory: &Path,
+    resources: WriterResourceLimits,
+) -> Result<cec_ledger::page_store::PublicationBudget, StoreError> {
+    resources.check()?;
+    if genesis.height() != 0 || !genesis.descriptor().dpos_b10_retained_frontier_local() {
+        return Err(StoreError::Configuration);
+    }
+    financial_handover::native_history_genesis_budget(genesis, directory, resources)
+}
 /// A cloneable committed ledger is the only snapshot exposed; neither the raw
 /// database nor mutable local reservation state can escape the serialized writer.
 pub struct DurableWriter {
@@ -714,6 +1074,7 @@ pub struct DurableWriter {
 struct WriterGuard<'a> {
     // Drop the hold span while the mutex is still held.
     _hold: Span<'a>,
+    _history_critical: cec_ledger::history_work::CriticalSection,
     inner: MutexGuard<'a, Inner>,
 }
 impl std::ops::Deref for WriterGuard<'_> {
@@ -906,6 +1267,9 @@ fn ledger_records_reference_counted(
     metrics: Option<&PerformanceMetrics>,
 ) -> Result<Vec<Record>, StoreError> {
     let l = &s.ledger;
+    if l.native_history_directory().is_some() {
+        return ledger_records_reference_paged(s, previous, metrics);
+    }
     let mut out = ledger_head_records(l);
     out.push(Record::new(
         "tree_state",
@@ -990,6 +1354,104 @@ fn ledger_records_reference_counted(
     }
     Ok(out)
 }
+#[cfg(test)]
+fn ledger_records_reference_paged(
+    s: &State,
+    previous: Option<&Ledger>,
+    metrics: Option<&PerformanceMetrics>,
+) -> Result<Vec<Record>, StoreError> {
+    let ledger = &s.ledger;
+    let mut out = ledger_head_records(ledger);
+    out.push(Record::new(
+        "tree_state",
+        b"nam/live-registry",
+        ledger
+            .registry()
+            .encode()
+            .map_err(cec_ledger::LedgerError::Nam)?,
+    ));
+    if let Some(staking) = ledger.staking() {
+        out.push(Record::new(
+            "tree_state",
+            b"dpos/live-staking",
+            staking.encode().map_err(cec_ledger::LedgerError::Staking)?,
+        ));
+    }
+    out.push(Record::new(
+        "meta",
+        b"native-public-history-selection",
+        ledger
+            .native_history_binding()?
+            .ok_or(StoreError::Integrity)?,
+    ));
+    if previous.is_some() {
+        ledger.visit_public_history(&mut |record| {
+            use cec_ledger::PublicHistoryRecord as R;
+            let record = match record {
+                R::Fee(h)
+                    if previous
+                        .map(|p| p.fee_holding_checked(&h.block))
+                        .transpose()?
+                        .flatten()
+                        .is_none() =>
+                {
+                    Some(fee_holding_record(&h))
+                }
+                R::Commitment(i, cm) if previous.is_none_or(|p| i >= p.tree_size()) => {
+                    Some(Record::new("commitments", i.to_be_bytes(), cm))
+                }
+                R::Spend(nf, tx)
+                    if previous
+                        .map(|p| p.spend_checked(&nf))
+                        .transpose()?
+                        .flatten()
+                        .is_none() =>
+                {
+                    Some(Record::new("checkpoint_spends", nf, tx))
+                }
+                R::Applied(tx, height, index)
+                    if previous
+                        .map(|p| p.applied_checked(&tx))
+                        .transpose()?
+                        .flatten()
+                        .is_none() =>
+                {
+                    Some(applied_record(tx, height, index))
+                }
+                R::Root(i, root) if previous.is_none_or(|p| i >= p.root_count()) => {
+                    Some(root_record(
+                        usize::try_from(i).map_err(|_| cec_ledger::LedgerError::Arithmetic)?,
+                        root,
+                        ledger.tree_size(),
+                    ))
+                }
+                _ => None,
+            };
+            if let Some(record) = record {
+                if let Some(metrics) = metrics {
+                    metrics.increment(Counter::LedgerKeysVisited);
+                }
+                out.push(record);
+            }
+            Ok(())
+        })?;
+    }
+    for (nf, tx) in s.local.certified_owner() {
+        if ledger.spend_checked(nf)?.is_some()
+            && previous
+                .map(|p| p.spend_checked(nf))
+                .transpose()?
+                .flatten()
+                .is_none()
+        {
+            out.push(Record::new("certified_owner", *nf, *tx));
+        }
+    }
+    if let Some(metrics) = metrics {
+        metrics.add(Counter::LedgerRecordsEmitted, out.len() as u64);
+    }
+    Ok(out)
+}
 fn ledger_head_records(l: &Ledger) -> Vec<Record> {
     let mut head = vec![4];
     head.extend(l.height().to_le_bytes());
@@ -1066,11 +1528,20 @@ fn ledger_records(
         };
         out.push(Record::new("tree_state", b"dpos/live-staking", bytes));
     }
+    if l.native_history_directory().is_some() {
+        out.push(Record::new(
+            "meta",
+            b"native-public-history-selection",
+            l.native_history_binding()?.ok_or(StoreError::Integrity)?,
+        ));
+    }
     if delta.is_some() {
         let block = l.block_context().engine_hash.ok_or(StoreError::Integrity)?;
-        let holding = l.fee_holding(&block).ok_or(StoreError::Integrity)?;
-        out.push(fee_holding_record(holding));
-    } else {
+        let holding = l
+            .fee_holding_checked(&block)?
+            .ok_or(StoreError::Integrity)?;
+        out.push(fee_holding_record(&holding));
+    } else if l.native_history_directory().is_none() {
         for holding in l.fee_holdings().values() {
             out.push(fee_holding_record(holding));
         }
@@ -1118,6 +1589,16 @@ fn ledger_records(
             // payment is committed-invalidated. Original certificates, bytes
             // and votes remain retained in the authenticated event history.
             if let Some(owner) = s.local.certified_owner().get(nf) {
+                out.push(Record::new("certified_owner", *nf, *owner));
+            }
+        }
+    } else if l.native_history_directory().is_some() {
+        // V2 native pages already own the complete genesis-validated public
+        // prefix. Duplicating it into one Initialize batch grows resident memory
+        // and creates another fixed-size admission ceiling. Exact current root
+        // bindings above are rederived from full native replay at every open.
+        for (nf, owner) in s.local.certified_owner() {
+            if l.spend_checked(nf)?.is_some() {
                 out.push(Record::new("certified_owner", *nf, *owner));
             }
         }
@@ -1270,9 +1751,24 @@ impl State {
                 .values()
                 .any(|p| p.staking().is_some_and(|s| s.terminal_halt().is_some()))
     }
-    fn new(genesis: Ledger, key: Id, nonce: Id) -> Result<Self, StoreError> {
+    fn new(
+        mut genesis: Ledger,
+        key: Id,
+        nonce: Id,
+        custody: Option<&Path>,
+        resources: WriterResourceLimits,
+    ) -> Result<Self, StoreError> {
         if genesis.height() != 0 {
             return Err(StoreError::Configuration);
+        }
+        if genesis.descriptor().dpos_b10_retained_frontier_local() {
+            if let Some(custody) = custody {
+                let directory = custody.join("native-public-ledger-v2");
+                let budget = financial_handover::native_history_genesis_budget(
+                    &genesis, &directory, resources,
+                )?;
+                genesis.enable_native_history(&directory, Some(budget))?;
+            }
         }
         let signer = genesis
             .descriptor()
@@ -1285,8 +1781,12 @@ impl State {
         let mut local = LocalState::new(genesis.context(), genesis.tree_size(), &initial_roster)?;
         if genesis.descriptor().financial_handover_enabled() {
             local.enable_handover_with_capacity(financial_handover::handover_capacity(&genesis))?;
+            if genesis.descriptor().dpos_b10_retained_frontier_local() && custody.is_some() {
+                local.enable_retained_handover_intervals()?;
+            }
         }
-        let financial = FinancialState::new(&genesis)?;
+        let financial =
+            FinancialState::new(&genesis, custody.map(|directory| (directory, key, nonce)))?;
         Ok(Self {
             ledger: Arc::new(genesis),
             local,
@@ -1306,6 +1806,10 @@ impl State {
             financial,
             operational_clock: None,
             retained_selection: None,
+            enrollment_financial: None,
+            enrollment_joined: false,
+            native_checkpoint_projection: None,
+            native_admission_source: None,
             #[cfg(test)]
             emission_clock_probe: None,
         })
@@ -1453,7 +1957,7 @@ impl State {
             || checkpoint.previous_hash != anchor.header_app_hash
             || if successor {
                 previous.is_none_or(|old| !extension.is_successor_of(old))
-                    || self.local.completed_handovers() > extension.max_handovers()
+                    || self.local.completed_handovers() > extension.max_handovers() as u64
                     || self.operational_clock.as_ref().is_none_or(|old| {
                         hex::encode(old.clock_sha256())
                             != if extension.is_tail_successor() {
@@ -1464,7 +1968,7 @@ impl State {
                     })
             } else {
                 self.local.completed_handovers()
-                    != cec_core::pndr_swaps_s08_extension::PRIOR_HANDOVERS
+                    != cec_core::pndr_swaps_s08_extension::PRIOR_HANDOVERS as u64
                     || previous.is_some()
             }
             || !self.staged.is_empty()
@@ -1528,6 +2032,8 @@ impl State {
             v.check_current(&self.ledger, event)?;
         }
 
+        self.prime_certificate_authorities(event, checked)?;
+        self.prime_native_checkpoint_event(event, checked)?;
         let effect_lease = matches!(event, Event::OperationalEffectLease { .. });
         if !effect_lease {
             self.retain_financial_dependencies(event, checked)?;
@@ -1565,6 +2071,12 @@ impl State {
                     b"retained-segment-selection",
                     selection.encode(),
                 ));
+                if self.ledger.descriptor().dpos_b10_retained_frontier_local() {
+                    self.local.select_retained_handover_interval(
+                        selection.generation,
+                        self.local.handover_completed_root(),
+                    )?;
+                }
                 self.retained_selection = Some(selection.clone());
             }
             Event::B04LocalCapacity {
@@ -1666,7 +2178,7 @@ impl State {
                     return Err(StoreError::Integrity);
                 }
                 records.push(Record::new("meta", b"initialization", b.clone()));
-                if b.first() == Some(&6) {
+                if matches!(b.first(), Some(6 | 7 | 8)) {
                     // Admission retains checked PUBLIC checkpoints and one
                     // closed join. It never claims old private signing history.
                     for checkpoint in self.checkpoints.values() {
@@ -1797,7 +2309,7 @@ impl State {
                 )?;
                 // Native inclusion already owns terminal exclusion. Learning
                 // public certificate bytes cannot recreate a signing intent.
-                if !self.ledger.applied().contains_key(&tx) {
+                if !self.ledger.applied_checked(&tx)?.is_some() {
                     self.local.learn_reserve(&facts(p), cert)?;
                 }
                 records.push(Record::new("tx", tx, payment.clone()));
@@ -1818,12 +2330,35 @@ impl State {
                     let roster = certificate_roster(&self.ledger, &addition.certificate)?;
                     let certificate = Certificate::decode(&addition.certificate, &roster)?
                         .verify(&self.ledger.context(), &roster)?;
-                    self.local.learn_conditional(
+                    let statement_id = addition.binding.statement_id()?;
+                    let memberships = self.checked_retained_intents(
+                        [
+                            reserve.authority_tag().map(|authority| {
+                                cec_core::handover::IntentRecord {
+                                    phase: Phase::Reserve,
+                                    tx: *target.tx_id(),
+                                    authority,
+                                }
+                            }),
+                            certificate.authority_tag().map(|authority| {
+                                cec_core::handover::IntentRecord {
+                                    phase: Phase::ConditionalPublish,
+                                    tx: statement_id,
+                                    authority,
+                                }
+                            }),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect(),
+                    )?;
+                    self.local.learn_conditional_with_retained_history(
                         &facts(target),
                         &facts(payment),
                         addition.binding,
                         &reserve,
                         &certificate,
+                        memberships.as_ref(),
                     )?;
                 }
                 let mut key = b"nam/fee-group/".to_vec();
@@ -1931,23 +2466,51 @@ impl State {
                 self.pending_outbox.insert(seq);
             }
             Event::Delivered(id) => {
-                let v = self.outbox.get_mut(id).ok_or(StoreError::NotFound)?;
-                if !v.delivered && self.pending_outbox.contains(id) {
+                let archived = if self.ledger.descriptor().dpos_b10_retained_frontier_local() {
+                    self.financial.history.vote(*id)?
+                } else {
+                    None
+                };
+                let authority = self
+                    .financial
+                    .outbox
+                    .get(id)
+                    .copied()
+                    .or_else(|| archived.as_ref().map(|(tag, _)| *tag));
+                let mut vote = self
+                    .outbox
+                    .get(id)
+                    .cloned()
+                    .or_else(|| archived.map(|(_, vote)| vote))
+                    .ok_or(StoreError::NotFound)?;
+                if !vote.delivered && self.pending_outbox.remove(id).is_some() {
                     self.pending_intent_count = self
                         .pending_intent_count
                         .checked_sub(1)
                         .ok_or(StoreError::Integrity)?;
-                    self.pending_outbox.remove(id);
                 }
-                v.delivered = true;
-                if let Some(tag) = self.financial.outbox.get(id) {
-                    self.financial
-                        .votes
-                        .insert((v.vote.phase, v.vote.tx, *tag), v.clone());
+                let first_delivery = !vote.delivered;
+                vote.delivered = true;
+                if let Some(tag) = authority {
+                    if self.ledger.descriptor().dpos_b10_retained_frontier_local() {
+                        if first_delivery {
+                            self.financial.note_first_delivery()?;
+                        }
+                        self.financial.history.retain_vote(tag, &vote)?;
+                    }
+                    if Some(tag) == self.local.authority_tag() {
+                        self.financial
+                            .votes
+                            .insert((vote.vote.phase, vote.vote.tx, tag), vote.clone());
+                        self.financial.outbox.insert(*id, tag);
+                        self.outbox.insert(*id, vote.clone());
+                    }
                 } else {
-                    self.votes.insert((v.vote.phase, v.vote.tx), v.clone());
+                    self.votes
+                        .insert((vote.vote.phase, vote.vote.tx), vote.clone());
+                    self.outbox.insert(*id, vote.clone());
                 }
-                records.push(Record::new("outbox", id.to_be_bytes(), outbox_value(v)));
+                records.push(Record::new("outbox", id.to_be_bytes(), outbox_value(&vote)));
             }
             Event::Stage {
                 height,
@@ -2051,6 +2614,10 @@ impl State {
 
                 let checkpoint_facts = prepared.payments().iter().map(facts).collect::<Vec<_>>();
                 self.local.checkpoint(&checkpoint_facts)?;
+                // Canonical application changed the native owners. Refresh the
+                // bounded private scope before any pending-signature or duty
+                // query can observe the new head.
+                self.prime_native_checkpoint_facts(std::iter::empty())?;
                 let record = self
                     .checkpoints
                     .get_mut(height)
@@ -2262,6 +2829,7 @@ impl State {
                     records.push(evidence_record(event)?);
                 }
                 self.staged.remove(height);
+                self.retain_financial_boundary(*height, &mut records)?;
                 if self.ledger.descriptor().dpos_b10_retained_local() {
                     // Evict only resident projections. Every original Stage,
                     // Activate and checkpoint row remains in Guard/DB.
@@ -2283,6 +2851,7 @@ impl State {
             | Event::FinancialAck(_)
             | Event::FinancialRelease(_)
             | Event::FinancialObserveCompletion(_)
+            | Event::FinancialHistoryImport(_)
             | Event::FinancialJoin(_)
             | Event::Continue { .. }
             | Event::ContinuationSigned { .. } => {
@@ -2309,6 +2878,17 @@ impl State {
                 seq.to_le_bytes(),
             ));
         }
+        if self.ledger.descriptor().dpos_b10_retained_frontier_local() {
+            self.retire_retained_vote_projection();
+            if !records
+                .iter()
+                .any(|record| record.key == b"retained-financial-index")
+            {
+                if let Some(root) = self.financial.history.encoded_root() {
+                    records.push(Record::new("meta", b"retained-financial-index", root));
+                }
+            }
+        }
         records.push(Record::new("meta", codec::event_key(seq), event.encode()?));
         // Bound the complete atomic batch before touching the guard or database.
         let records = codec::CheckedRecords::new(records)?;
@@ -2316,6 +2896,7 @@ impl State {
             self.account_financial_credit(event, &records)?;
         }
 
+        self.local.retain_working_authority_snapshots();
         Ok((records, outcome))
     }
 }
@@ -2474,6 +3055,79 @@ fn recover(store: &mut Store, guard: &mut Guard) -> Result<(), StoreError> {
     compare_database(store, &guard.batches)
 }
 impl Inner {
+    fn native_payment_data(&self, tx: Id) -> Result<Option<Vec<u8>>, StoreError> {
+        let ledger = &self.state.ledger;
+        let Some(position) = ledger.applied_checked(&tx)? else {
+            return Ok(None);
+        };
+        let mut left = 0u64;
+        let mut right = ledger.payment_count();
+        // Canonical native payment coordinates are strictly chronological. The
+        // u64 indexed interval needs at most64 authenticated point reads.
+        while left < right {
+            let middle = left + (right - left) / 2;
+            let row = ledger.public_payment(middle)?;
+            match (row.height, row.index).cmp(&position) {
+                std::cmp::Ordering::Less => {
+                    left = middle.checked_add(1).ok_or(StoreError::Limit)?
+                }
+                std::cmp::Ordering::Greater => right = middle,
+                std::cmp::Ordering::Equal => {
+                    if row.tx != tx {
+                        return Err(StoreError::Integrity);
+                    }
+                    return Ok(Some(row.payment));
+                }
+            }
+        }
+        Err(StoreError::HistoryUnavailable)
+    }
+    fn payment_data(&self, tx: Id) -> Result<Option<Vec<u8>>, StoreError> {
+        if let Some(raw) = self.store.get("tx", &tx)? {
+            return Ok(Some(raw));
+        }
+        if self
+            .state
+            .ledger
+            .descriptor()
+            .dpos_b10_retained_frontier_local()
+        {
+            return self.native_payment_data(tx);
+        }
+        Ok(None)
+    }
+    fn native_artifact(&self, family: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        let ledger = &self.state.ledger;
+        match family {
+            "tx" => self.payment_data(key.try_into().map_err(|_| StoreError::Configuration)?),
+            "checkpoint_spends" => Ok(ledger
+                .spend_checked(&key.try_into().map_err(|_| StoreError::Configuration)?)?
+                .map(|id| id.to_vec())),
+            "checkpoint_tx" => Ok(ledger
+                .applied_checked(&key.try_into().map_err(|_| StoreError::Configuration)?)?
+                .map(|(h, i)| [h.to_le_bytes().as_slice(), i.to_le_bytes().as_slice()].concat())),
+            "commitments" => {
+                let position =
+                    u64::from_be_bytes(key.try_into().map_err(|_| StoreError::Configuration)?);
+                if position >= ledger.tree_size() {
+                    return Ok(None);
+                }
+                Ok(Some(ledger.commitment_checked(position)?.to_vec()))
+            }
+            "checkpoint_blocks" => {
+                let height =
+                    u64::from_be_bytes(key.try_into().map_err(|_| StoreError::Configuration)?);
+                self.checkpoint_lookup(height)?
+                    .map(|record| {
+                        let mut bytes = stage_event(&record).encode()?;
+                        bytes.push(u8::from(record.committed));
+                        Ok(bytes)
+                    })
+                    .transpose()
+            }
+            _ => self.store.get(family, key),
+        }
+    }
     /// Historical checkpoint DATA comes from the exact DB image matched during
     /// this custody's complete locked audit and its subsequent checked writes.
     fn checkpoint_lookup(&self, height: u64) -> Result<Option<CheckpointRecord>, StoreError> {
@@ -2484,6 +3138,11 @@ impl Inner {
             return Ok(None);
         }
         let Some(mut raw) = self.store.get("checkpoint_blocks", &height.to_be_bytes())? else {
+            if let Some((source, receipt)) = &self.state.native_admission_source {
+                if height > 0 && height <= receipt.count {
+                    return source.checkpoint(height, *receipt).map(Some);
+                }
+            }
             return Ok(None);
         };
         if raw.pop() != Some(1) {
@@ -2667,6 +3326,11 @@ impl Inner {
     fn check_b06_financial_authority(&self) -> Result<(), StoreError> {
         if self.state.ledger.descriptor().dpos_b06_local()
             || self.state.ledger.descriptor().dpos_b04_local()
+            || self
+                .state
+                .ledger
+                .descriptor()
+                .dpos_b10_retained_frontier_local()
             || self.b06_authority.is_some()
         {
             self.b06_authority
@@ -2732,6 +3396,7 @@ impl Inner {
         event: Event,
         validated: Option<&Validated>,
     ) -> Result<Option<Outcome>, StoreError> {
+        cec_ledger::history_work::before_effect().map_err(cec_ledger::LedgerError::Staking)?;
         if self.failed {
             return Err(StoreError::SigningHalted);
         }
@@ -2751,6 +3416,14 @@ impl Inner {
         {
             cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension::verify(permit)?
                 .check_live_clock(clock, *selection)?;
+        }
+        if self
+            .state
+            .ledger
+            .descriptor()
+            .dpos_b10_retained_frontier_local()
+        {
+            self.install_retained_publication_budget()?;
         }
         let metrics = Arc::clone(&self.metrics);
         metrics.increment(Counter::PersistStateCloneCalls);
@@ -2791,6 +3464,12 @@ impl Inner {
         // No new B06/B04 intent or B04 capacity activation may become durable
         // after validation consumed its authority. Signed/receipt/delivery records below retain completed
         // original effects even if freshness expires after the signature.
+        if matches!(&event, Event::FinancialJoin(_)) && self.state.enrollment_financial.is_some() {
+            self.b06_authority
+                .as_ref()
+                .ok_or(StoreError::FastPathDisabled)?
+                .check(&self.state.ledger)?;
+        }
         if matches!(
             &event,
             Event::B04LocalCapacity { .. }
@@ -2888,6 +3567,7 @@ impl Inner {
         phase: Phase,
         tx: Id,
     ) -> Result<VoteOutcome, StoreError> {
+        cec_ledger::history_work::before_effect().map_err(cec_ledger::LedgerError::Staking)?;
         self.check_operational_clock()?;
         if self.state.terminal_fenced() {
             return Ok(VoteOutcome::SafetyHalt);
@@ -3081,13 +3761,15 @@ impl DurableWriter {
         admission: &EnrolledWriterAdmission,
         resources: WriterResourceLimits,
     ) -> Result<Self, StoreError> {
-        Self::create_nam_selected(
+        let writer = Self::create_nam_selected(
             config,
             identity,
             admission.genesis.clone(),
             resources,
             Some(admission),
-        )
+        )?;
+        writer.import_enrollment_bootstrap(admission)?;
+        Ok(writer)
     }
     fn create_nam_selected(
         config: WriterConfig,
@@ -3119,9 +3801,15 @@ impl DurableWriter {
                     if admission.key != guard.public_key {
                         return Err(StoreError::Configuration);
                     }
-                    admission.state(&crypto, guard.nonce)
+                    admission.state(&crypto, guard.nonce, &directory, resources)
                 } else {
-                    State::new(genesis, guard.public_key, guard.nonce)
+                    State::new(
+                        genesis,
+                        guard.public_key,
+                        guard.nonce,
+                        Some(&directory),
+                        resources,
+                    )
                 }
             })?;
         if state.ledger.descriptor().dpos_b10_retained_local() {
@@ -3163,6 +3851,24 @@ impl DurableWriter {
                 guard.projected_len(&records)?,
                 initialized.financial.credit,
                 resources.max_journal_bytes,
+            )?;
+        }
+        // The final private birth allocation happened after the last native
+        // page permit. Recheck the same actual interval headroom immediately
+        // before binding Init/its initial allowance to this private key.
+        if initialized
+            .ledger
+            .descriptor()
+            .dpos_b10_retained_frontier_local()
+        {
+            let native_directory = initialized
+                .ledger
+                .native_history_directory()
+                .ok_or(StoreError::Configuration)?;
+            financial_handover::native_history_genesis_budget(
+                &initialized.ledger,
+                &native_directory,
+                resources,
             )?;
         }
         // Bind the key before creating a database. Recovery may finish only this
@@ -3337,13 +4043,15 @@ impl DurableWriter {
         admission: &EnrolledWriterAdmission,
         resources: WriterResourceLimits,
     ) -> Result<Self, StoreError> {
-        Self::open_nam_selected(
+        let writer = Self::open_nam_selected(
             config,
             admission.genesis.clone(),
             resources,
             None,
             Some(admission),
-        )
+        )?;
+        writer.import_enrollment_bootstrap(admission)?;
+        Ok(writer)
     }
     pub fn open_nam_enrolled_with_history_verifier(
         config: WriterConfig,
@@ -3352,13 +4060,15 @@ impl DurableWriter {
         replay: &ReplayHistoryVerifier,
     ) -> Result<Self, StoreError> {
         admission.genesis.check_replay_history_verifier(replay)?;
-        Self::open_nam_selected(
+        let writer = Self::open_nam_selected(
             config,
             admission.genesis.clone(),
             resources,
             Some(replay),
             Some(admission),
-        )
+        )?;
+        writer.import_enrollment_bootstrap(admission)?;
+        Ok(writer)
     }
     fn open_nam_selected(
         config: WriterConfig,
@@ -3387,9 +4097,15 @@ impl DurableWriter {
                     if admission.key != guard.public_key {
                         return Err(StoreError::Configuration);
                     }
-                    admission.state(&crypto, guard.nonce)?
+                    admission.state(&crypto, guard.nonce, &directory, resources)?
                 } else {
-                    State::new(genesis, guard.public_key, guard.nonce)?
+                    State::new(
+                        genesis,
+                        guard.public_key,
+                        guard.nonce,
+                        Some(&directory),
+                        resources,
+                    )?
                 };
                 check_initialization(guard, &state, &crypto)?;
                 Ok(state)
@@ -3514,9 +4230,15 @@ impl DurableWriter {
                     if a.key != guard.public_key {
                         return Err(StoreError::Configuration);
                     }
-                    a.state(&crypto, guard.nonce)?
+                    a.state(&crypto, guard.nonce, &directory, resources)?
                 } else {
-                    State::new(genesis, guard.public_key, guard.nonce)?
+                    State::new(
+                        genesis,
+                        guard.public_key,
+                        guard.nonce,
+                        Some(&directory),
+                        resources,
+                    )?
                 };
                 Ok((state, audit))
             },
@@ -3626,6 +4348,7 @@ impl DurableWriter {
         drop(wait);
         Ok(WriterGuard {
             _hold: self.metrics.span(Timing::LockHold),
+            _history_critical: cec_ledger::history_work::critical_section(),
             inner,
         })
     }
@@ -3658,8 +4381,11 @@ impl DurableWriter {
         Ok(())
     }
     /// Retain/select a storage successor in the same context and custody. This
-    /// changes no admission allowance, signing exclusion, original or native clock.
+    /// preserves original admission, signing exclusions and native clocks. The
+    /// fresh frontier profile also provisions its next bounded financial interval;
+    /// the same checked batch must reserve the corresponding real future credit.
     pub fn select_retained_segment(&self) -> Result<(), StoreError> {
+        self.prepare_financial_accounting_history(&[], None)?;
         let mut g = self.lock()?;
         if g.failed || !g.state.ledger.descriptor().dpos_b10_retained_local() {
             return Err(StoreError::Configuration);
@@ -3720,7 +4446,144 @@ impl DurableWriter {
     }
     pub fn snapshot(&self) -> Result<Ledger, StoreError> {
         self.metrics.increment(Counter::SnapshotCalls);
-        Ok(self.lock()?.state.ledger.as_ref().clone())
+        let guard = self.lock()?;
+        if let Some(staking) = guard.state.ledger.staking() {
+            staking
+                .register_pending_history_work()
+                .map_err(cec_ledger::LedgerError::Staking)?;
+        }
+        Ok(guard.state.ledger.as_ref().clone())
+    }
+    fn financial_accounting_snapshot(
+        &self,
+    ) -> Result<
+        (
+            Arc<Ledger>,
+            OrdMap<Id, financial_handover::Dependency>,
+            Vec<Arc<PreparedCheckpoint>>,
+        ),
+        StoreError,
+    > {
+        let guard = self.lock()?;
+        if let Some(staking) = guard.state.ledger.staking() {
+            staking
+                .register_pending_history_work()
+                .map_err(cec_ledger::LedgerError::Staking)?;
+        }
+        Ok((
+            guard.state.ledger.clone(),
+            guard.state.financial.accounting_dependencies(),
+            guard.state.staged.values().cloned().collect(),
+        ))
+    }
+    /// Capacity probes read a bounded set of retained dependencies against the
+    /// current AND staged public states. Prepare their exact historical reads
+    /// outside the private lock, including a just-prepared next-H checkpoint.
+    /// This installs only unencoded checked facts; final ownership, freshness,
+    /// eligibility, authority and resource checks remain in the guarded probe.
+    pub(super) fn prepare_financial_accounting_history(
+        &self,
+        extra_payments: &[&[u8]],
+        extra_prepared: Option<&PreparedCheckpoint>,
+    ) -> Result<(), StoreError> {
+        self.prepare_financial_accounting_history_with_receipt(extra_payments, extra_prepared, None)
+    }
+    fn prepare_financial_accounting_history_with_receipt(
+        &self,
+        extra_payments: &[&[u8]],
+        extra_prepared: Option<&PreparedCheckpoint>,
+        receipt: Option<&cec_ledger::staking::CheckedHistoricalRead>,
+    ) -> Result<(), StoreError> {
+        let (ledger, dependencies, staged) = self.financial_accounting_snapshot()?;
+        if !ledger.descriptor().dpos_b10_retained_local() {
+            return Ok(());
+        }
+        let capacity = financial_handover::handover_capacity(&ledger).max_payments();
+        if dependencies.len() > capacity || extra_payments.len() > capacity {
+            return Err(StoreError::Limit);
+        }
+        let extra = extra_payments
+            .iter()
+            .map(|raw| Ok((ledger.descriptor().payment_id(raw)?, *raw)))
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        let mut statements = BTreeMap::new();
+        for (tx, raw) in dependencies
+            .iter()
+            .map(|(tx, dependency)| (*tx, dependency.payment.as_slice()))
+            .chain(extra)
+        {
+            let candidate =
+                cec_nam::operation::Candidate::decode(raw).map_err(|_| StoreError::Integrity)?;
+            if let cec_nam::operation::Kind::DposClaim { statement } = candidate.body.kind {
+                let statement = cec_nam::dpos::Statement::decode(&statement)
+                    .map_err(|_| StoreError::Integrity)?;
+                if matches!(
+                    statement.action,
+                    cec_nam::dpos::Action::Adopt | cec_nam::dpos::Action::AdoptCommission
+                ) {
+                    if let Some(previous) = statements.insert(tx, statement.clone()) {
+                        if previous != statement {
+                            return Err(StoreError::Integrity);
+                        }
+                    }
+                }
+            }
+        }
+        let prepare = |staking: &cec_ledger::staking::State,
+                       applied: &dyn Fn(&Id) -> Result<bool, StoreError>|
+         -> Result<(), StoreError> {
+            if let Some(receipt) = receipt {
+                match staking.accept_history_receipt(receipt.clone()) {
+                    Ok(()) | Err(cec_nam::dpos::Reject::Context) => {}
+                    Err(error) => return Err(cec_ledger::LedgerError::Staking(error).into()),
+                }
+            }
+            for (tx, statement) in &statements {
+                if applied(tx)? {
+                    continue;
+                }
+                let preparation = match staking.prepare_statement_history(statement) {
+                    Ok(preparation) => preparation,
+                    // Old dependencies remain retained after their original
+                    // current selection is no longer eligible. These errors
+                    // never establish a checked prefix or eligibility fact.
+                    Err(
+                        cec_nam::dpos::Reject::Authorization
+                        | cec_nam::dpos::Reject::Conflict
+                        | cec_nam::dpos::Reject::Context,
+                    ) => continue,
+                    Err(error) => return Err(cec_ledger::LedgerError::Staking(error).into()),
+                };
+                if let Some(mut preparation) = preparation {
+                    while !preparation
+                        .step(cec_ledger::staking::HISTORY_WORK_ROWS)
+                        .map_err(cec_ledger::LedgerError::Staking)?
+                    {}
+                    staking
+                        .accept_history_receipt(
+                            preparation
+                                .finish()
+                                .map_err(cec_ledger::LedgerError::Staking)?,
+                        )
+                        .map_err(cec_ledger::LedgerError::Staking)?;
+                }
+            }
+            Ok(())
+        };
+        if let Some(staking) = ledger.staking() {
+            prepare(staking, &|tx| Ok(ledger.applied_checked(tx)?.is_some()))?;
+        }
+        for checkpoint in &staged {
+            if let Some(staking) = checkpoint.staking() {
+                prepare(staking, &|tx| Ok(checkpoint.applied_checked(tx)?.is_some()))?;
+            }
+        }
+        if let Some(checkpoint) = extra_prepared {
+            if let Some(staking) = checkpoint.staking() {
+                prepare(staking, &|tx| Ok(checkpoint.applied_checked(tx)?.is_some()))?;
+            }
+        }
+        Ok(())
     }
     pub fn nam_s10_fee_window(&self) -> Result<u64, StoreError> {
         let g = self.lock()?;
@@ -3777,7 +4640,7 @@ impl DurableWriter {
     /// Explicit full-history export. Live membership checks use the committed
     /// ledger index instead of materializing this vector.
     pub fn accepted_roots(&self) -> Result<Vec<Id>, StoreError> {
-        Ok(self.lock()?.state.ledger.accepted_roots().to_vec())
+        Ok(self.lock()?.state.ledger.accepted_roots_export()?)
     }
     /// One coherent committed-state observation for bounded operational
     /// synchronization. Copies at most32 membership bits, not the complete
@@ -3804,8 +4667,8 @@ impl DurableWriter {
             },
             roots
                 .iter()
-                .map(|root| ledger.accepted_roots().contains(root))
-                .collect(),
+                .map(|root| ledger.accepted_root_checked(root))
+                .collect::<cec_ledger::Result<Vec<_>>>()?,
         ))
     }
     pub fn committed_head(&self) -> Result<CommittedHead, StoreError> {
@@ -3878,7 +4741,9 @@ impl DurableWriter {
             } else {
                 Vec::new()
             },
-            live_controls: if descriptor.dpos_authority_continuity() {
+            live_controls: if descriptor.dpos_authority_continuity()
+                && !descriptor.dpos_b10_retained_frontier_local()
+            {
                 let mut controls = staking
                     .control_receipts()
                     .map(|(_, r)| (r.candidate.clone(), r.accepted_height, r.accepted_operation))
@@ -3887,6 +4752,15 @@ impl DurableWriter {
                 controls
             } else {
                 Vec::new()
+            },
+            control_summary: if descriptor.dpos_b10_retained_frontier_local() {
+                Some(
+                    staking
+                        .checked_control_summary()
+                        .map_err(cec_ledger::LedgerError::Staking)?,
+                )
+            } else {
+                None
             },
             financial_mapping: if descriptor.dpos_authority_continuity() {
                 ledger.financial_mapping_at(next_height)?
@@ -4043,7 +4917,7 @@ impl DurableWriter {
             {
                 return Err(StoreError::Integrity);
             }
-            let terminal = g.state.ledger.applied().contains_key(&candidate.tx)
+            let terminal = g.state.ledger.applied_checked(&candidate.tx)?.is_some()
                 || g.state.local.target_terminal(&candidate.tx);
             let conditional = g
                 .state
@@ -4177,7 +5051,56 @@ impl DurableWriter {
     }
     fn prevalidate(&self, event: &Event) -> Result<Validated, StoreError> {
         let snapshot = self.snapshot()?;
-        Validated::admission(&snapshot, &self.crypto, event)
+        let mut validated = Validated::admission(&snapshot, &self.crypto, event)?;
+        if let Some(payment) = &validated.payment {
+            // Exact already-applied originals use their retained terminal
+            // result; a second prefix selection is not a new admission gate.
+            if snapshot.applied_checked(payment.tx_id())?.is_none() {
+                if let Some(claim) = payment.nam().and_then(|payment| payment.dpos_claim()) {
+                    // Capture's origin is constructed only at its actual next
+                    // native application boundary; its Reserve check itself
+                    // performs no prefix hash. The native evaluator owns that
+                    // separate current-H preparation outside the writer lock.
+                    if claim.statement().action != cec_nam::dpos::Action::CaptureReserve {
+                        let staking = snapshot.staking().ok_or(StoreError::Configuration)?;
+                        if let Some(mut work) = staking
+                            .prepare_statement_history(claim.statement())
+                            .map_err(cec_ledger::LedgerError::Staking)?
+                        {
+                            while !work
+                                .step(cec_ledger::staking::HISTORY_WORK_ROWS)
+                                .map_err(cec_ledger::LedgerError::Staking)?
+                            {
+                            }
+                            let receipt =
+                                work.finish().map_err(cec_ledger::LedgerError::Staking)?;
+                            staking
+                                .accept_history_receipt(receipt.clone())
+                                .map_err(cec_ledger::LedgerError::Staking)?;
+                            validated.history_receipt = Some(receipt);
+                        }
+                    }
+                }
+            }
+        }
+        let extra = validated
+            .payment
+            .iter()
+            .chain(validated.target.iter())
+            .chain(
+                validated
+                    .group
+                    .iter()
+                    .flat_map(|(entry, _)| entry.payments().iter()),
+            )
+            .map(|payment| payment.bytes())
+            .collect::<Vec<_>>();
+        self.prepare_financial_accounting_history_with_receipt(
+            &extra,
+            validated.prepared.as_ref(),
+            validated.history_receipt.as_ref(),
+        )?;
+        Ok(validated)
     }
     fn check_request_size(&self, payment: usize, extra: usize) -> Result<(), StoreError> {
         let g = self.lock()?;
@@ -4219,6 +5142,8 @@ impl DurableWriter {
         g.state
             .ledger
             .require_reservation_admission(p.nam_candidate().ok_or(StoreError::Configuration)?)?;
+        g.state
+            .prime_native_checkpoint_event(&event, Some(&validated))?;
         let mut planned = g.state.local.clone();
         let outcome = if g.state.p8_completion(p)? {
             planned.reserve_completion(&facts(p))?
@@ -4250,6 +5175,8 @@ impl DurableWriter {
         let payment = validated.payment.as_ref().ok_or(StoreError::Integrity)?;
         let reserve = validated.reserve.as_ref().ok_or(StoreError::Integrity)?;
         let tx = *payment.tx_id();
+        g.state
+            .prime_native_checkpoint_event(&event, Some(&validated))?;
         let mut planned = g.state.local.clone();
         let planned_outcome = if g.state.p8_completion(payment)? {
             planned.publish_completion(&facts(payment), reserve)?
@@ -4501,13 +5428,27 @@ impl DurableWriter {
         Ok(votes)
     }
     pub fn mark_delivered(&self, id: u64) -> Result<(), StoreError> {
+        self.prepare_financial_accounting_history(&[], None)?;
         let mut g = self.lock()?;
-        if g.state
-            .outbox
-            .get(&id)
-            .ok_or(StoreError::NotFound)?
-            .delivered
-        {
+        let delivered = match g.state.outbox.get(&id) {
+            Some(vote) => vote.delivered,
+            None if g
+                .state
+                .ledger
+                .descriptor()
+                .dpos_b10_retained_frontier_local() =>
+            {
+                g.state
+                    .financial
+                    .history
+                    .vote(id)?
+                    .ok_or(StoreError::NotFound)?
+                    .1
+                    .delivered
+            }
+            None => return Err(StoreError::NotFound),
+        };
+        if delivered {
             return Ok(());
         }
         g.persist(&self.crypto, Event::Delivered(id), None)?;
@@ -4527,6 +5468,7 @@ impl DurableWriter {
         if prepared.staking().is_some() && !prepared.native_authenticated() {
             return Err(StoreError::Configuration);
         }
+        self.prepare_financial_accounting_history(&[], Some(&prepared))?;
         let proposed = record_for(&prepared, engine_block_hash)?;
         let mut g = self.lock()?;
         if let Some(old) = g.checkpoint_lookup(proposed.height)? {
@@ -4633,6 +5575,7 @@ impl DurableWriter {
             self.lock()?.replay_halt(&self.crypto, evidence)?;
             unreachable!();
         }
+        self.prepare_financial_accounting_history(&[], None)?;
         {
             let g = self.lock()?;
             if g.state.ledger.descriptor().dpos_b10_retained_local() {
@@ -4688,6 +5631,7 @@ impl DurableWriter {
         input_hash: Id,
     ) -> Result<CommittedHead, StoreError> {
         self.metrics.increment(Counter::CommitCalls);
+        self.prepare_financial_accounting_history(&[], None)?;
         let mut g = self.lock()?;
         let old = g.checkpoint_lookup(height)?.ok_or(StoreError::NotFound)?;
         if old.input_hash != input_hash {
@@ -4769,6 +5713,13 @@ impl DurableWriter {
             {
                 return Err(StoreError::SigningHalted);
             }
+        }
+        if g.state
+            .ledger
+            .descriptor()
+            .dpos_b10_retained_frontier_local()
+        {
+            return g.native_artifact(family, key);
         }
         g.store.get(family, key)
     }
@@ -4877,6 +5828,28 @@ impl DurableWriter {
                 return Err(StoreError::Integrity);
             }
         }
+        if g.state
+            .ledger
+            .descriptor()
+            .dpos_b10_retained_frontier_local()
+        {
+            let counts = g.state.financial.private_counts(tx);
+            result.financial_continuations = counts.intents;
+            result.financial_unsigned_continuations = counts.unsigned;
+            result.financial_votes = counts.votes;
+            let ordinary = g
+                .state
+                .outbox
+                .iter()
+                .filter(|(id, pending)| {
+                    pending.vote.tx == tx && !g.state.financial.outbox.contains_key(id)
+                })
+                .count();
+            result.outbox_rows = counts
+                .votes
+                .checked_add(count(ordinary)?)
+                .ok_or(StoreError::Limit)?;
+        }
         result.reservation_history_rows = count(
             g.state
                 .local
@@ -4926,7 +5899,7 @@ impl DurableWriter {
             return Err(StoreError::SigningHalted);
         }
         match kind {
-            ArtifactKind::Payment => Ok(g.store.get("tx", &tx)?.into_iter().collect()),
+            ArtifactKind::Payment => Ok(g.payment_data(tx)?.into_iter().collect()),
             ArtifactKind::ReserveVote | ArtifactKind::PublishVote => {
                 let phase = if kind == ArtifactKind::ReserveVote {
                     Phase::Reserve
@@ -4974,7 +5947,7 @@ impl DurableWriter {
             if !automatic_checkpoint_receipt(&receipt)? {
                 continue;
             }
-            if !g.state.ledger.applied().contains_key(&tx) {
+            if !g.state.ledger.applied_checked(&tx)?.is_some() {
                 let mut entry = Vec::new();
                 cec_core::wire::put_bytes(&mut entry, &receipt)?;
                 entries.push((tx, entry));
@@ -5019,7 +5992,7 @@ impl DurableWriter {
                     next: None,
                 });
             };
-            if g.state.ledger.applied().contains_key(tx)
+            if g.state.ledger.applied_checked(tx)?.is_some()
                 || !g.state.current_intent(Phase::Publish, *tx)
                 || !g.state.local.signing_permitted(Phase::Publish, *tx)
                 || !g.store.variants("receipts", tx, 1)?.is_empty()
@@ -6002,7 +6975,13 @@ mod operational_copy_tests {
                     assert_eq!(guard.public_key, expected_key);
                     assert_eq!(guard.committed_seq, expected_sequence);
                     assert_eq!(guard.committed_hash, expected_hash);
-                    let mut state = State::new(initial, guard.public_key, guard.nonce)?;
+                    let mut state = State::new(
+                        initial,
+                        guard.public_key,
+                        guard.nonce,
+                        Some(&copy.join("identity")),
+                        resources,
+                    )?;
                     check_initialization(guard, &state, &crypto)?;
 
                     let database_started = Instant::now();
