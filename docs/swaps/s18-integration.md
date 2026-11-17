@@ -1,5 +1,23 @@
 # S18 joined architecture integration
 
+**Current result (2026-11-17 UTC): selected local BTC/CEC cooperative acceptance
+is complete under the owner's explicit operational-window amendments.** Final
+native/BTC accounting passed at F1481 with signed successor1482, balances
+Alice1039/Bob29/Carol29, exact payout-only onward input and authenticated
+historical payout receipt. The one successful normal replay was reused for a
+separately pinned Python verifier correction; its earlier outer failure remains
+recorded. All owned services stopped and encrypted retention authenticated.
+
+The original single eight-hour completion fit failed; this result does not
+relabel it. Monetary clocks, fees, consent, signing and capacity stayed intact.
+All required operators must cooperate/remain available and the owner must
+respond in time. Broader public/real-value readiness, Byzantine liveness and the
+remaining DPoS Exit completion are outside this result. The
+[support closeout](https://github.com/echo28303/cec-support/blob/codex/swaps-s01/reports/CEC-SWAPS/S18-P2/SUMMARY.md)
+records the finite acceptance decision and final topic publication.
+
+## Historical implementation and continuation record
+
 S18-P1 joins the completed swaps lane with reviewed main and adds selected
 finalized native Claim/Refund payout receipts through the existing disclosure
 and sole-owner export APIs. Its evidence scope is a fresh signed-offline monetary
@@ -1557,3 +1575,18 @@ continuation validates those originals and performs read-only confirmation
 lookup first. Only an incomplete result reaches fresh normal approval, followed
 by another parent check at IPC writes. No new retained identity, proof, Submit,
 payment or later Exit action is introduced.
+
+The final carry join distinguishes staking snapshot IDs from weighted certificate
+authority tags. Reconstruct source, predecessor and target tags with the owning
+Roster domain/framing, effective height, authenticated snapshot and descriptor-
+ordered CEC keys/powers. Keep exact Reserve bytes, height, unique pool/consensus/
+key slots and power checks; a snapshot ID is not itself a certificate authority.
+
+A completed use42 with successful cleanup and its one successful normal signed
+replay can receive a separately hash-selected verifier-only Python correction.
+Bind original execution source, current correction source, unchanged compiled
+files/locks/binaries and exact retained inputs/replay before the corrected join.
+Normal effect/admission source guards stay strict. This detached mode constructs
+no Capture or Run and cannot start services or another replay. Preserve the
+failed outer event and original execution provenance; record the correction and
+reused replay separately in the resulting accounting record.

@@ -148,7 +148,36 @@ def _projection(raw, transaction, nullifiers):
     return bool(facts), restrictions
 
 
-def _source_authority(reserve, source, predecessor, replay):
+def _replay_authority(tag, replay, nodes):
+    height = tag['effective_height']
+    rows = [row for row in replay['staking']['funding_records'] if row['height'] == height]
+    need(type(height) is int and height > 0 and len(rows) == 1, 'REPLAY_AUTHORITY_HEIGHT')
+    funding = rows[0]
+    powers = funding['effective']
+    need(len(nodes) == len(powers) == 4
+         and len({row['pool_id_hex'] for row in powers}) == len(powers)
+         and len({row['consensus_hex'] for row in powers}) == len(powers)
+         and len({node['pool_id_hex'] for node in nodes}) == len(nodes)
+         and len({node['cec_public_key_hex'] for node in nodes}) == len(nodes)
+         and len({node['comet_public_key_hex'] for node in nodes}) == len(nodes), 'REPLAY_AUTHORITY_FIXED_SLOTS')
+    snapshot = bytes.fromhex(funding['authority_hex'])
+    need(len(snapshot) == 32 and snapshot != bytes(32), 'REPLAY_AUTHORITY_SNAPSHOT')
+    weighted = b'CEC-DPOS-WEIGHTED-AUTHORITY-v1\0' + height.to_bytes(8, 'little') + snapshot + len(nodes).to_bytes(8, 'little')
+    for node in nodes:
+        power = next((row for row in powers if row['pool_id_hex'] == node['pool_id_hex']), None)
+        key = bytes.fromhex(node['cec_public_key_hex'])
+        need(power is not None and power['consensus_hex'] == node['comet_public_key_hex']
+             and type(power['power']) is int and 0 < power['power'] < 2**64 and len(key) == 32,
+             'REPLAY_AUTHORITY_POOL_KEY_POWER')
+        weighted += key + power['power'].to_bytes(8, 'little')
+    # funding.authority_hex is the immutable staking snapshot identity. The
+    # certificate roster additionally binds its effective height and descriptor
+    # ordered financial keys/powers (Roster::from_weighted_keys).
+    need(_digest(weighted) == bytes(tag['identity']).hex(), 'REPLAY_WEIGHTED_CERTIFICATE_AUTHORITY')
+    return funding
+
+
+def _source_authority(reserve, source, predecessor, replay, nodes):
     # A carried certificate may predate the immediate handover predecessor.
     # Match the maintained certificate tag layout and authenticated historical
     # snapshot; native consumers still verify its signatures with that roster.
@@ -158,8 +187,7 @@ def _source_authority(reserve, source, predecessor, replay):
          and len(reserve) >= 41 and reserve[0] == 0x81
          and reserve[1:9] == height.to_bytes(8, 'little') and reserve[9:41] == identity,
          'EXACT_HISTORICAL_RESERVE_AUTHORITY')
-    funding = next((r for r in replay['staking']['funding_records'] if r['height'] == height), None)
-    need(funding is not None and funding['authority_hex'] == identity.hex(), 'REPLAY_ORIGINAL_RESERVE_AUTHORITY')
+    _replay_authority(source, replay, nodes)
 
 
 def _carry(values, replay, completion):
@@ -180,7 +208,7 @@ def _carry(values, replay, completion):
     need(len(old) == len(target) == len(nodes) == 4
          and [r['cec_key_hex'] for r in old] == [r['cec_key_hex'] for r in target]
          and {r['cec_key_hex'] for r in old} == {r['cec_public_key_hex'] for r in nodes}, 'SAME_KEYS_ACTUAL_POWER_TRANSITION')
-    _source_authority(reserve, held['source_authority'], manifest['old_authority'], replay)
+    _source_authority(reserve, held['source_authority'], manifest['old_authority'], replay, nodes)
     # Commission issuance and real subsidies may also move backing between the
     # two cuts. Authenticate the actual vector; do not subtract an exit from an
     # old power vector as though no intervening funded rewards existed.
@@ -234,9 +262,8 @@ def _carry(values, replay, completion):
                  + handover['states_after_native_progress']), 'REAL_H_PLUS_TWO_AND_CLOSED_WITHHOLD')
     mapping = {n['cec_public_key_hex']: n['comet_public_key_hex'] for n in nodes}
     for tag, members in ((manifest['old_authority'], old), (manifest['target_authority'], target)):
-        funding = next(r for r in replay['staking']['funding_records'] if r['height'] == tag['effective_height'])
-        need(funding['authority_hex'] == bytes(tag['identity']).hex()
-             and {r['consensus_hex']: r['power'] for r in funding['effective']}
+        funding = _replay_authority(tag, replay, nodes)
+        need({r['consensus_hex']: r['power'] for r in funding['effective']}
              == {mapping[r['cec_key_hex']]: r['power'] for r in members}, 'REPLAY_AUTHENTICATED_HANDOVER_ROSTER')
     return dict(candidate_sha256=pin['candidate_sha256'], old_reserve_sha256=pin['old_reserve_sha256'],
                 original_fund=fund['transaction'], exit_transaction=record['transaction'],
@@ -892,7 +919,174 @@ def collect(journey, setup, trade, fund_tx, claim_tx, onward, initial, final, *,
     return completion
 
 
-def _bindings(journey, values):
+
+VERIFIER_CORRECTION_SELECTION_SHA256 = '0bdbd2b012a6ab2b771735601b0ded3a6d68fa16fb54249fe2e1528be1acb52d'
+VERIFIER_CORRECTION_SOURCE = dict(source_head='4f3dc9e18cf83594939418a94aa1ce93099a57b7',
+    source_tree='19d620b7bfde33e9e504a139ca3981865fe5e272',
+    support_head='953305252c20a51e3ce07e0c350c2da33893fabd', design_head=DESIGN,
+    patch_sha256=hashlib.sha256(b'').hexdigest())
+VERIFIER_CORRECTION_FILES = {'scripts/swaps_s18_final.py', 'scripts/test_swaps_s18_final.py'}
+VERIFIER_SOURCE_DOCUMENT = 'docs/swaps/s18-integration.md'
+VERIFIER_SUPPORT_DOCUMENT = 'reports/CEC-SWAPS/S18-P2/SUMMARY.md'
+
+
+def _verifier_required_files(selection_path):
+    return {'controller-parent.json', 'artifact-bindings.json', 'runtime.json', 'prelaunch-selection-0001.json',
+        'native/manifest.json', 'native/engine-genesis.json', 'native/pndr-local-authorization.json',
+        'live-uses/use-0042.json', str(selection_path.relative_to(ROOT)), 'cleanup-primary-42.json',
+        'journey-completion.json', 'final-input-selection.json',
+        *(f'captures/s18-final-signed-replay/{leaf}' for leaf in ('process.json', 'wait.json', 'stdout'))}
+
+
+def _verifier_binary_refs(values, selected):
+    refs = {f'native/{role}': dict(path=str(ROOT / 'native' / row['file']), sha256=row['sha256'])
+            for role, row in values['native/manifest.json']['binaries'].items()}
+    provider = selected['provider_correction']['worker']
+    folder = Path(provider['path']).parent
+    for name in ('host', 'controller'):
+        row = selected[name + '_correction']
+        refs[name] = dict(path=str(folder / row['sha256']), sha256=row['sha256'])
+    refs['provider'] = dict(path=provider['path'], sha256=provider['sha256_hex'])
+    return refs
+
+
+
+def _verifier_file_identity(info):
+    # Reading may legitimately update atime; it cannot change these identities.
+    return (info.st_dev,info.st_ino,info.st_mode,info.st_uid,info.st_gid,info.st_nlink,
+            info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+
+
+def _verifier_binary_digest(path, expected_bytes):
+    before = path.lstat()
+    need(type(expected_bytes) is int and 0 < expected_bytes <= 512 * 1024 * 1024
+         and before.st_size == expected_bytes and path.resolve(strict=True) == path and stat.S_ISREG(before.st_mode)
+         and before.st_uid == os.geteuid() and before.st_mode & 0o222 == 0,
+         'VERIFIER_IMMUTABLE_BINARY')
+    identity = _verifier_file_identity(before)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    digest = hashlib.sha256()
+    with os.fdopen(fd, 'rb') as stream:
+        need(_verifier_file_identity(os.fstat(stream.fileno())) == identity, 'VERIFIER_BINARY_IDENTITY')
+        remaining = expected_bytes + 1
+        while remaining:
+            raw = stream.read(min(1024 * 1024,remaining))
+            if not raw:
+                break
+            digest.update(raw);remaining -= len(raw)
+        need(remaining == 1, 'VERIFIER_BINARY_LENGTH')
+        need(_verifier_file_identity(os.fstat(stream.fileno())) == identity
+             and _verifier_file_identity(path.lstat()) == identity, 'VERIFIER_BINARY_CHANGED')
+    return dict(sha256=digest.hexdigest(), bytes=before.st_size)
+
+
+def _load_verifier_correction(journey, inputs, path, expected):
+    # This exact stopped accounting repair grants no admission, actor, signing,
+    # SDK or replay permission. It never reaches the normal effect selectors.
+    need(ROOT == R3 and str(path) == str(ROOT / 'verifier-corrections/correction-0042.json')
+         and type(expected) is str and re.fullmatch('[0-9a-f]{64}', expected), 'VERIFIER_CORRECTION_PATH')
+    path = Path(path);before = path.lstat()
+    need(path.resolve(strict=True) == path and stat.S_ISREG(before.st_mode) and before.st_uid == os.geteuid()
+         and stat.S_IMODE(before.st_mode) == 0o600 and before.st_nlink == 1 and 0 < before.st_size <= 262144,
+         'VERIFIER_CORRECTION_PRIVATE_FILE')
+    identity = _verifier_file_identity(before)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, 'rb') as stream:
+        need(_verifier_file_identity(os.fstat(stream.fileno())) == identity, 'VERIFIER_CORRECTION_IDENTITY')
+        raw = stream.read(262145)
+        need(_verifier_file_identity(os.fstat(stream.fileno())) == identity
+             and _verifier_file_identity(path.lstat()) == identity, 'VERIFIER_CORRECTION_CHANGED')
+    need(_digest(raw) == expected, 'VERIFIER_CORRECTION_HASH')
+    value = json.loads(raw, object_pairs_hook=_pairs)
+    need(raw == json.dumps(value,sort_keys=True,separators=(',', ':'),allow_nan=False).encode(), 'VERIFIER_CORRECTION_CANONICAL')
+    need(set(value) == {'schema','root','sequence','selection','original_source','current_source',
+                        'correction_files','files','binaries'}
+         and value['schema'] == 'cec-swaps-s18-retained-verifier-correction-v1'
+         and value['root'] == str(ROOT) and type(value['sequence']) is int and value['sequence'] == 42,
+         'VERIFIER_CORRECTION_SCOPE')
+    need(Path(journey.cleanup_result_path) == ROOT/'cleanup-primary-42.json', 'VERIFIER_EXACT_CLEANUP')
+    selected = journey.continuation_selection;selection_path = Path(journey.continuation_path)
+    need(selected['sequence'] == 42 and selected['schema'] == 'cec-swaps-s18-r3-funded-continuation-v1'
+         and selected['terminal_observations'] and selected['captured_financial']
+         and journey.continuation_sha256 == VERIFIER_CORRECTION_SELECTION_SHA256
+         and value['selection'] == dict(path=str(selection_path),sha256=journey.continuation_sha256)
+         and value['original_source'] == VERIFIER_CORRECTION_SOURCE
+         and {key:selected['corrected_source'][key] for key in VERIFIER_CORRECTION_SOURCE} == VERIFIER_CORRECTION_SOURCE,
+         'VERIFIER_EXACT_CONSUMED_SELECTION')
+    need(set(value['files']) == _verifier_required_files(selection_path), 'VERIFIER_EXACT_INPUT_SET')
+    for name, pin in value['files'].items():
+        inputs.read(name)
+        need(inputs.files[name] == pin, 'VERIFIER_RETAINED_INPUT_CHANGED')
+    need(inputs.values[str(selection_path.relative_to(ROOT))] == selected, 'VERIFIER_CONSUMED_SELECTION_BYTES')
+    use = inputs.values['live-uses/use-0042.json'];parent = inputs.values['controller-parent.json']
+    need(use['schema'] == 'cec-swaps-s18-r3-funded-use-v1' and use['root'] == str(ROOT)
+         and use['ordinal'] == 42 and use['selection'] == value['selection']
+         and use['parent_sha256'] == selected['parent_sha256'] == inputs.files['controller-parent.json']['sha256']
+         and use['window_sha256'] == selected['window_sha256'] and parent['source'] == journey.provenance
+         and use['scheduling_window'] == selected['scheduling_window'], 'VERIFIER_ORIGINAL_ADMISSION_CONTEXT')
+    replay = inputs.values['captures/s18-final-signed-replay/process.json']
+    wait = inputs.values['captures/s18-final-signed-replay/wait.json']
+    completion = inputs.values['journey-completion.json']
+    generator = str(ROOT / 'native' / inputs.values['native/manifest.json']['binaries']['generator']['file'])
+    need(replay['argv'] == [generator,'__replay',str(ROOT/'native'),str(ROOT/'history'),str(completion['checked_height'])]
+         and type(wait['actual_exit']) is int and wait['actual_exit'] == 0 and wait['timed_out'] is False,
+         'VERIFIER_EXISTING_SUCCESSFUL_REPLAY')
+    refs = _verifier_binary_refs(inputs.values, selected)
+    need(set(value['binaries']) == set(refs), 'VERIFIER_EXACT_BINARY_SET')
+    for name, ref in refs.items():
+        pin = value['binaries'][name]
+        need(set(pin) == {'path','sha256','bytes'} and all(pin[key] == item for key,item in ref.items())
+             and _verifier_binary_digest(Path(ref['path']),pin['bytes']) == {key:pin[key] for key in ('sha256','bytes')},
+             'VERIFIER_ORIGINAL_BINARY_CHANGED')
+    return dict(path=str(path.relative_to(ROOT)),sha256=expected,manifest=value)
+
+
+def _verifier_source_binding(journey, values, correction):
+    selected = journey.continuation_selection;old = selected['corrected_source'];value = correction['manifest']
+    need(values['controller-parent.json']['source'] == journey.provenance
+         and old['cargo_locks'] == journey.provenance['cargo_locks'], 'VERIFIER_ORIGINAL_PROVENANCE')
+    def git(directory, *args):
+        return subprocess.check_output(['git', *args], cwd=directory)
+    current = value['current_source']
+    need(set(current) == {'source_head','source_tree','support_head','patch_sha256'}
+         and all(re.fullmatch('[0-9a-f]{40}', current[k]) for k in ('source_head','source_tree','support_head'))
+         and re.fullmatch('[0-9a-f]{64}',current['patch_sha256']), 'VERIFIER_CURRENT_GIT_IDENTITY')
+    for directory, expression, expected in ((C,'HEAD',current['source_head']), (C,'HEAD^{tree}',current['source_tree']),
+            (C.parent/'swaps-s01-support','HEAD',current['support_head']), (C,old['source_head']+'^{tree}',old['source_tree'])):
+        need(git(directory,'rev-parse',expression).decode().strip() == expected, 'VERIFIER_GIT_IDENTITY')
+    need(_digest(git(C,'diff','--binary','HEAD')) == current['patch_sha256'], 'VERIFIER_CURRENT_PATCH')
+    for directory, head in ((C,old['source_head']), (C.parent/'swaps-s01-support',old['support_head'])):
+        changed = git(directory,'diff','--name-only',head).decode().splitlines()
+        allowed = (VERIFIER_CORRECTION_FILES | {VERIFIER_SOURCE_DOCUMENT} if directory == C else {VERIFIER_SUPPORT_DOCUMENT})
+        need(set(changed) <= allowed,
+             'VERIFIER_ONLY_SOURCE_CHANGE')
+    need(set(value['correction_files']) == VERIFIER_CORRECTION_FILES, 'VERIFIER_EXACT_CORRECTION_FILES')
+    for name, row in old['source_files'].items():
+        need(not Path(name).is_absolute() and '..' not in Path(name).parts, 'VERIFIER_ORIGINAL_SOURCE_PATH')
+        raw = git(C,'cat-file','blob',old['source_head']+':'+name)
+        need(dict(sha256=_digest(raw),bytes=len(raw)) == row, 'VERIFIER_ORIGINAL_GIT_OBJECT')
+        if name not in VERIFIER_CORRECTION_FILES:
+            file = C/name
+            need(file.resolve(strict=True) == file and dict(sha256=_digest(file.read_bytes()),bytes=file.stat().st_size) == row,
+                 'VERIFIER_UNCHANGED_EXECUTED_SOURCE')
+    for name, pin in value['correction_files'].items():
+        file = C/name
+        need(file.resolve(strict=True) == file and set(pin) == {'sha256','bytes'} and pin['bytes'] > 0
+             and dict(sha256=_digest(file.read_bytes()),bytes=file.stat().st_size) == pin, 'VERIFIER_CORRECTION_CODE_CHANGED')
+    for name, expected in old['cargo_locks'].items():
+        need(_digest(git(C,'cat-file','blob',old['source_head']+':'+name)) == expected
+             and _digest((C/name).read_bytes()) == expected, 'VERIFIER_UNCHANGED_COMPILED_LOCK')
+    parent, manifest, permit = (values[n] for n in ('controller-parent.json','native/manifest.json','native/pndr-local-authorization.json'))
+    need(permit['schema_version'] == 'cec-swaps-s18-local-network-authorization-v1'
+         and manifest['canonical_path'] == str(ROOT/'native')
+         and permit['engine_genesis_sha256_hex'] == manifest['engine_genesis_sha256'] == parent['native_genesis_sha256']
+         and permit['config_hash_hex'] == manifest['config_hash_hex'], 'VERIFIER_ORIGINAL_PROFILE_CONTEXT')
+    return {key:journey.provenance[key] for key in ('source_head','source_tree','support_head','design_head')}
+
+
+def _bindings(journey, values, verifier_correction=None):
+    if verifier_correction is not None:
+        return _verifier_source_binding(journey, values, verifier_correction)
     parent, manifest, permit = (values[n] for n in ('controller-parent.json', 'native/manifest.json',
         'native/pndr-local-authorization.json'))
     source = parent['source']
@@ -946,7 +1140,7 @@ def _bindings(journey, values):
     return {key: source[key] for key in ('source_head', 'source_tree', 'support_head', 'design_head')}
 
 
-def verify(journey):
+def verify(journey, *, verifier_correction=None, verifier_correction_sha256=None):
     """After cleanup, perform one normal compiled F/F+1 replay and finite joins."""
     need(Path(journey.native_directory) == ROOT / 'native' and not journey.residents, 'STOPPED_EXACT_JOURNEY')
     for process in (journey.provider, journey.history_server, getattr(journey.core, 'process', None)):
@@ -955,6 +1149,10 @@ def verify(journey):
     need(clock is None or not clock.is_alive(), 'OWNED_CLOCK_STOPPED')
     cleanup_path = Path(getattr(journey, 'cleanup_result_path', ROOT / 'cleanup.json'))
     inputs = Inputs()
+    correction = None
+    if verifier_correction is not None or verifier_correction_sha256 is not None:
+        need(verifier_correction is not None and verifier_correction_sha256 is not None, 'VERIFIER_CORRECTION_PAIR')
+        correction = _load_verifier_correction(journey, inputs, verifier_correction, verifier_correction_sha256)
     cleanup = inputs.read(cleanup_path)
     need(cleanup['success'] is True and cleanup['native_stop_complete'] is True
          and not cleanup['owner_stop_errors'] and cleanup['cleanup_overrun_seconds'] == 0, 'ACTUAL_OWNED_CLEANUP')
@@ -1000,7 +1198,7 @@ def verify(journey):
          and held['genesis_hex'] == permit['genesis_hash_hex']
          and held['context'] == dict(network_hex=permit['network_id_hex'], config_hex=permit['config_hash_hex'],
                                      profile_hex=permit['proof_profile_id_hex']), 'ORIGINAL_HELD_REQUEST_CONTEXT')
-    source = _bindings(journey, values)
+    source = _bindings(journey, values, correction)
     confirmed_bitcoin_claim = _confirmed_bitcoin_claim_association(journey, inputs)
     if confirmed_bitcoin_claim is not None:
         need(completion['confirmed_bitcoin_claim'] == confirmed_bitcoin_claim, 'SAME_CONFIRMED_BITCOIN_CLAIM_ASSOCIATION')
@@ -1011,15 +1209,18 @@ def verify(journey):
     if recovery is not None:
         need(completion['recovery'] == recovery, 'SAME_RECOVERY_ASSOCIATION')
     # This finite read-only process does not create another live-service window.
-    capture = type(journey.capture)(ROOT / 'captures')
-    capture.deadline_ns = time.monotonic_ns() + 1800 * 10**9
+    capture = None if correction is not None else type(journey.capture)(ROOT / 'captures')
+    if capture is not None:
+        capture.deadline_ns = time.monotonic_ns() + 1800 * 10**9
     try:
-        argv = list(map(str, [journey.run.binary('generator'), '__replay', ROOT / 'native',
-                             ROOT / 'history', completion['checked_height']]))
+        generator = (ROOT/'native'/values['native/manifest.json']['binaries']['generator']['file']
+                     if correction is not None else journey.run.binary('generator'))
+        argv = list(map(str, [generator, '__replay', ROOT / 'native', ROOT / 'history', completion['checked_height']]))
         folder = ROOT / 'captures/s18-final-signed-replay'
         prior = list((ROOT / 'captures').glob('s18-final-signed-replay*'))
         need(not prior or prior == [folder], 'ONE_ORIGINAL_NORMAL_REPLAY')
         reused = folder.exists()
+        need(correction is None or reused, 'VERIFIER_REPLAY_MUST_ALREADY_EXIST')
         if reused:
             process, wait = inputs.read(folder / 'process.json'), inputs.read(folder / 'wait.json')
             need(process['argv'] == argv and wait['actual_exit'] == 0 and wait['timed_out'] is False,
@@ -1057,10 +1258,18 @@ def verify(journey):
             deferred='Later DPoS exit completion and broader public qualification remain outside this join')
         if scheduling is not None:
             result['scheduling_window'] = scheduling
+        if correction is not None:
+            result['replay_reused'] = True
+            result['verifier_correction'] = dict(path=correction['path'],sha256=correction['sha256'],
+                original_selection=correction['manifest']['selection'],
+                original_source=correction['manifest']['original_source'],
+                verifier_source=correction['manifest']['current_source'],
+                correction_files=correction['manifest']['correction_files'])
         if (ROOT / 'final-accounting.json').exists():
             need(inputs.read('final-accounting.json') == result, 'ORIGINAL_FINAL_RESULT_CHANGED')
         else:
             _save('final-accounting.json', result)
         return dict(result, replay_reused=reused)
     finally:
-        capture.stop()
+        if capture is not None:
+            capture.stop()

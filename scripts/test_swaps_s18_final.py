@@ -2,12 +2,13 @@
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch, MagicMock
 
 
 spec = importlib.util.spec_from_file_location('s18_final_boundary', Path(__file__).with_name('swaps_s18_final.py'))
@@ -220,6 +221,71 @@ class Journey(SimpleNamespace):
 
 
 class FinalContinuationBoundaries(unittest.TestCase):
+    def test_reserve_authority_uses_weighted_certificate_domain_and_exact_historical_slots(self):
+        # Actual public height137 snapshot/keys/powers: funding.authority_hex is
+        # deliberately not the Reserve's weighted certificate AuthorityTag.
+        keys = [
+            ('28c5edbd3a73126a93d5f749c325d7c376724eeb59d7696f1403f89151d2edd4',
+             'dcfb4a5a2831e09d4217548cebbbcf8dc8b62501588c5943444b2c4acf4dc720',
+             '44b6ce74d5f26402240d77d921cc67f640b931bd4824eb53a709296d3c036c25', 1600216000001),
+            ('ea38dd10b25d61e7d5e6f16f1768d5c8b7a7186339f8f3288fcaa08b608a5201',
+             '2c47cb70c0c083f8e3475723b586a8c8eb2f8043969dbf5290f3de94706e1733',
+             '8ee18792208e96c6707e189b88e6759b241ff7a667c3d7b88c1a3bbc7f2996bd', 1200162000000),
+            ('c1f549239befe21996eac483f51469afd540d75ddad1766db5a58c1ba3cecf6f',
+             '79e322dc6c04731b446c10daa44867c899e6078e4c779c85c6fb061c39a92c80',
+             '3c54d0aa3558cbae51ba81f0499146116b2ba2f863d2ae76d84ef2a02ee2a1a5', 800108000000),
+            ('ce2c9ff0f44cfa00ed9fe142c386139fd42ff9ef0920567792794f7d8d23371c',
+             'f71d61bcdf0e3a3431f53be43dad7de034dedcd97e00d250feeb8f3e395bea4a',
+             '33ebe643d449976996c6ac1594483c83d682c666aae17ffd34574388860b7bbd', 400054000000),
+        ]
+        nodes = [dict(cec_public_key_hex=key, comet_public_key_hex=consensus, pool_id_hex=pool)
+                 for key, consensus, pool, _ in keys]
+        funding = dict(height=137, authority_hex='51e7258e9e13865171ed8fa5e89cf51d2dbf7d056081cd3bab7adb73ec753c21',
+            effective=[dict(consensus_hex=consensus, pool_id_hex=pool, power=power)
+                       for _, consensus, pool, power in reversed(keys)])
+        source = dict(effective_height=137,
+            identity=list(bytes.fromhex('7d4d2d90ffe4aa583f86f39d6ef150b0dd237c02cccbbfd56482ea333de3f29a')))
+        reserve = b'\x81' + (137).to_bytes(8, 'little') + bytes(source['identity'])
+        predecessor = dict(effective_height=147)
+        self.assertNotEqual(funding['authority_hex'], bytes(source['identity']).hex())
+        final._source_authority(reserve, source, predecessor, dict(staking=dict(funding_records=[funding])), nodes)
+        for height, snapshot, identity, powers in (
+            (147, '2a59f9d0e68e300d82600e4a871f63c76393351253f8425f06ac494d562ba0a4',
+             '760a00f6816e303a627ef74166c2b27c121150c84d9feaf8751c1c5055118316',
+             (1600232000001, 1200174000000, 800116000000, 400058000000)),
+            (152, 'a3e72284fcf559825966e638174930723b82ccd641580cb3de9efc88b5ea5af7',
+             '988782f1399e2fa16a05d6ecd09a56329326fa5b90736093eee7742f29e36141',
+             (1600240000002, 1200180000000, 800120000000, 400059999999)),
+        ):
+            row = dict(height=height, authority_hex=snapshot, effective=[dict(pool_id_hex=key[2],
+                consensus_hex=key[1], power=power) for key, power in zip(keys, powers)])
+            self.assertEqual(final._replay_authority(dict(effective_height=height, identity=list(bytes.fromhex(identity))),
+                dict(staking=dict(funding_records=[row])), nodes), row)
+        import copy
+        for fault in ('snapshot', 'power', 'slot_order', 'pool', 'consensus', 'duplicate_pool', 'missing_height', 'tag', 'reserve'):
+            with self.subTest(fault=fault):
+                row, roster, tag, certificate = copy.deepcopy(funding), copy.deepcopy(nodes), copy.deepcopy(source), reserve
+                if fault == 'snapshot':
+                    row['authority_hex'] = 'f' * 64
+                elif fault == 'power':
+                    row['effective'][0]['power'] += 1
+                elif fault == 'slot_order':
+                    roster.reverse()
+                elif fault == 'pool':
+                    roster[0]['pool_id_hex'] = 'f' * 64
+                elif fault == 'consensus':
+                    roster[0]['comet_public_key_hex'] = 'f' * 64
+                elif fault == 'duplicate_pool':
+                    row['effective'][0]['pool_id_hex'] = row['effective'][1]['pool_id_hex']
+                elif fault == 'missing_height':
+                    row['height'] = 138
+                elif fault == 'tag':
+                    tag['identity'][0] ^= 1
+                else:
+                    certificate = b'\x80' + reserve[1:]
+                with self.assertRaisesRegex(RuntimeError, 'REPLAY_|EXACT_HISTORICAL_RESERVE_AUTHORITY'):
+                    final._source_authority(certificate, tag, predecessor, dict(staking=dict(funding_records=[row])), roster)
+
     def test_collection_only_reuses_exact_terminal_audit_and_readiness_without_new_actor(self):
         for fault in (None, 'context', 'cursor', 'use_pin', 'terminal_refused', 'stop', 'readiness', 'audit_pin'):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory(prefix='s18-terminal-collection-') as temporary:
@@ -693,6 +759,144 @@ class FinalContinuationBoundaries(unittest.TestCase):
                 current['source_files']['patch.py']['sha256'] = '0' * 64
                 with self.assertRaisesRegex(RuntimeError, 'SELECTED_SOURCE_FILE'):
                     final._bindings(journey, values)
+
+
+
+
+class DetachedVerifierCorrection(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
+        self.folder=Path(self.temp.name);self.root=self.folder/'r3';self.root.mkdir()
+        self.source=self.folder/'source';self.source.mkdir();self.support=self.folder/'swaps-s01-support';self.support.mkdir()
+        self.old_raw={'scripts/swaps_s18_final.py':b'original accounting code',
+            'scripts/test_swaps_s18_final.py':b'original accounting checks','crates/compiled.rs':b'unchanged compiled source',
+            'Cargo.lock':b'original compiled lock'}
+        for name,raw in self.old_raw.items():
+            file=self.source/name;file.parent.mkdir(parents=True,exist_ok=True);file.write_bytes(raw)
+        self.old=dict(final.VERIFIER_CORRECTION_SOURCE,source_files={name:dict(sha256=digest(raw),bytes=len(raw))
+            for name,raw in self.old_raw.items() if name!='Cargo.lock'},cargo_locks={'Cargo.lock':digest(self.old_raw['Cargo.lock'])})
+        for name in final.VERIFIER_CORRECTION_FILES:(self.source/name).write_bytes(b'corrected verifier-only '+name.encode())
+        self.original=dict(self.old)
+        self.selected=dict(schema='cec-swaps-s18-r3-funded-continuation-v1',sequence=42,
+            root=str(self.root),parent_sha256='',window_sha256='b'*64,scheduling_window=dict(path='original-window',sha256='c'*64),
+            terminal_observations=dict(bob='actual-Bob',carol='actual-Carol'),captured_financial=dict(fund='actual-Fund',claim='actual-Claim'),
+            corrected_source=self.old,host_correction=dict(sha256='d'*64),controller_correction=dict(sha256='e'*64),
+            provider_correction=dict(worker=dict(path=str(self.folder/'objects'/('f'*64)),sha256_hex='f'*64)))
+        parent=dict(source=self.original,native_genesis_sha256='1'*64)
+        self.selected['parent_sha256']=write(self.root/'controller-parent.json',parent)
+        self.selected_sha=write(self.root/'live-continuations/selection-0042-fixture.json',self.selected)
+        self.selection_path=self.root/'live-continuations'/f'selection-0042-{self.selected_sha[:16]}.json'
+        (self.root/'live-continuations/selection-0042-fixture.json').rename(self.selection_path)
+        self.journey=SimpleNamespace(continuation_selection=self.selected,continuation_path=self.selection_path,
+            continuation_sha256=self.selected_sha,provenance=self.original,cleanup_result_path=self.root/'cleanup-primary-42.json')
+        self.manifest_path=self.root/'verifier-corrections/correction-0042.json'
+        self.inputs=None
+        for patcher in (patch.object(final,'ROOT',self.root),patch.object(final,'R3',self.root),
+                patch.object(final,'C',self.source),patch.object(final,'VERIFIER_CORRECTION_SELECTION_SHA256',self.selected_sha),
+                patch.object(final.subprocess,'check_output',side_effect=self.git)):
+            patcher.start();self.addCleanup(patcher.stop)
+        files=final._verifier_required_files(self.selection_path)
+        for name in files:
+            if not (self.root/name).exists():write(self.root/name,{})
+        native=dict(canonical_path=str(self.root/'native'),engine_genesis_sha256='1'*64,config_hash_hex='2'*64,
+            binaries=dict(generator=dict(file='bin/cec-lab',sha256=digest(b'original replay generator'))))
+        write(self.root/'native/manifest.json',native)
+        write(self.root/'native/pndr-local-authorization.json',dict(schema_version='cec-swaps-s18-local-network-authorization-v1',
+            engine_genesis_sha256_hex='1'*64,config_hash_hex='2'*64))
+        write(self.root/'journey-completion.json',dict(checked_height=1481))
+        write(self.root/'live-uses/use-0042.json',dict(schema='cec-swaps-s18-r3-funded-use-v1',root=str(self.root),ordinal=42,
+            selection=dict(path=str(self.selection_path),sha256=self.selected_sha),parent_sha256=self.selected['parent_sha256'],
+            window_sha256='b'*64,scheduling_window=self.selected['scheduling_window']))
+        write(self.root/'captures/s18-final-signed-replay/process.json',dict(argv=[str(self.root/'native/bin/cec-lab'),
+            '__replay',str(self.root/'native'),str(self.root/'history'),'1481']))
+        write(self.root/'captures/s18-final-signed-replay/wait.json',dict(actual_exit=0,timed_out=False))
+        write(self.root/'captures/s18-final-signed-replay/stdout',dict(status='VERIFIED_SIGNED_FULL_REPLAY',height=1481))
+        binaries={}
+        for name,ref in final._verifier_binary_refs({'native/manifest.json':native},self.selected).items():
+            file=Path(ref['path']);file.parent.mkdir(parents=True,exist_ok=True)
+            raw=b'original replay generator' if name=='native/generator' else ('actual '+name).encode()
+            file.write_bytes(raw);file.chmod(0o444)
+            # Fixture selected object IDs match real bytes through the normal
+            # independent digest check; there is no executable or service.
+            if name!='native/generator':
+                new=file.with_name(digest(raw));file.rename(new)
+                if name in ('host','controller'):self.selected[name+'_correction']['sha256']=digest(raw)
+                else:self.selected['provider_correction']['worker']=dict(path=str(new),sha256_hex=digest(raw))
+        # Repin immutable selection/use because fixture object hashes are now known.
+        old_path=self.selection_path
+        self.selected_sha=write(old_path,self.selected)
+        self.selection_path=old_path.with_name(f'selection-0042-{self.selected_sha[:16]}.json');old_path.rename(self.selection_path)
+        self.journey.continuation_path=self.selection_path;self.journey.continuation_sha256=self.selected_sha
+        self.extra_pin=patch.object(final,'VERIFIER_CORRECTION_SELECTION_SHA256',self.selected_sha)
+        self.extra_pin.start();self.addCleanup(self.extra_pin.stop)
+        use=json.loads((self.root/'live-uses/use-0042.json').read_bytes());use['selection']=dict(path=str(self.selection_path),sha256=self.selected_sha)
+        write(self.root/'live-uses/use-0042.json',use)
+        files=final._verifier_required_files(self.selection_path)
+        for name,ref in final._verifier_binary_refs({'native/manifest.json':native},self.selected).items():
+            binaries[name]=dict(ref,bytes=Path(ref['path']).stat().st_size)
+        self.record=dict(schema='cec-swaps-s18-retained-verifier-correction-v1',root=str(self.root),sequence=42,
+            selection=dict(path=str(self.selection_path),sha256=self.selected_sha),original_source=final.VERIFIER_CORRECTION_SOURCE,
+            current_source=dict(source_head='3'*40,source_tree='4'*40,support_head='5'*40,patch_sha256=digest(b'verifier patch')),
+            correction_files={name:dict(sha256=digest((self.source/name).read_bytes()),bytes=(self.source/name).stat().st_size)
+                              for name in final.VERIFIER_CORRECTION_FILES},
+            files={name:dict(sha256=digest((self.root/name).read_bytes()),bytes=(self.root/name).stat().st_size) for name in files},binaries=binaries)
+        self.sha=write(self.manifest_path,self.record)
+        self.changed=['scripts/swaps_s18_final.py','scripts/test_swaps_s18_final.py',final.VERIFIER_SOURCE_DOCUMENT]
+
+    def git(self,argv,*,cwd,**kwargs):
+        args=argv[1:]
+        if args[0]=='rev-parse':
+            expected=('5'*40 if Path(cwd)==self.support else '3'*40 if args[1]=='HEAD' else
+                      '4'*40 if args[1]=='HEAD^{tree}' else final.VERIFIER_CORRECTION_SOURCE['source_tree'])
+            return expected.encode()+b'\n'
+        if args[:2]==['diff','--binary']:return b'verifier patch'
+        if args[:2]==['diff','--name-only']:return (final.VERIFIER_SUPPORT_DOCUMENT+'\n' if Path(cwd)==self.support else '\n'.join(self.changed)+'\n').encode()
+        if args[:2]==['cat-file','blob']:return self.old_raw[args[2].split(':',1)[1]]
+        raise AssertionError(argv)
+
+    def load(self):
+        self.inputs=final.Inputs()
+        return final._load_verifier_correction(self.journey,self.inputs,self.manifest_path,self.sha)
+
+    def test_detached_correction_preserves_executed_source_and_reuses_successful_replay(self):
+        context=self.load()
+        source=final._bindings(self.journey,self.inputs.values,context)
+        self.assertEqual(source,{key:self.original[key] for key in ('source_head','source_tree','support_head','design_head')})
+        self.assertEqual(context['manifest']['original_source'],final.VERIFIER_CORRECTION_SOURCE)
+        self.assertEqual(self.inputs.values['captures/s18-final-signed-replay/wait.json']['actual_exit'],0)
+
+    def test_legitimate_first_read_atime_is_not_a_source_or_authority_change(self):
+        info=self.manifest_path.stat();os.utime(self.manifest_path,ns=(1,info.st_mtime_ns))
+        for pin in self.record['binaries'].values():
+            file=Path(pin['path']);info=file.stat();os.utime(file,ns=(1,info.st_mtime_ns))
+        self.load()
+
+    def test_changed_sdk_replay_and_final_inputs_refuse(self):
+        for name in ('host','replay','input'):
+            with self.subTest(name=name):
+                path=(Path(self.record['binaries']['host']['path']) if name=='host' else
+                    self.root/('captures/s18-final-signed-replay/stdout' if name=='replay' else 'journey-completion.json'))
+                raw=path.read_bytes();mode=path.stat().st_mode&0o777;path.chmod(0o600)
+                path.write_bytes(b'changed');path.chmod(mode)
+                with self.assertRaises((RuntimeError,json.JSONDecodeError)):self.load()
+                path.chmod(0o600);path.write_bytes(raw);path.chmod(mode)
+
+    def test_changed_lock_compiled_source_or_extra_code_refuse(self):
+        context=self.load()
+        for name,code in (('Cargo.lock','UNCHANGED_COMPILED_LOCK'),('crates/compiled.rs','UNCHANGED_EXECUTED_SOURCE'),
+                          ('scripts/swaps_s18_final.py','CORRECTION_CODE_CHANGED')):
+            with self.subTest(name=name):
+                path=self.source/name;raw=path.read_bytes();path.write_bytes(b'changed code')
+                with self.assertRaisesRegex(RuntimeError,code):final._bindings(self.journey,self.inputs.values,context)
+                path.write_bytes(raw)
+        self.changed.append('crates/unlisted.rs')
+        with self.assertRaisesRegex(RuntimeError,'ONLY_SOURCE_CHANGE'):final._bindings(self.journey,self.inputs.values,context)
+
+    def test_wrong_correction_path_and_missing_successful_replay_cannot_spawn(self):
+        with self.assertRaisesRegex(RuntimeError,'CORRECTION_PATH'):
+            final._load_verifier_correction(self.journey,final.Inputs(),self.manifest_path.with_name('other.json'),self.sha)
+        (self.root/'captures/s18-final-signed-replay/wait.json').unlink()
+        with self.assertRaises(FileNotFoundError):self.load()
 
 
 if __name__ == '__main__':
