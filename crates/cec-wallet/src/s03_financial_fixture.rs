@@ -343,6 +343,54 @@ impl NativeWallet {
         selected.retain(&path, &bytes, 40)?;
         Ok(digest_pin(path, &bytes))
     }
+    /// Closed diagnostic DATA from this selected owner's retained replies.
+    /// No request payload, credential, mutable state or dispatch is returned.
+    pub fn s03_retained_refusal_codes(
+        &self,
+        session: &Session,
+    ) -> Result<Vec<crate::runtime_ipc::ResponseCode>> {
+        let selected = self.selected(session)?;
+        require(selected.directory() == root().join("custody/p/account"))?;
+        let directory = selected.directory().join("runtime-client");
+        let mut codes = Vec::new();
+        for entry in fs::read_dir(&directory).map_err(|_| WalletError::Io)? {
+            let path = entry.map_err(|_| WalletError::Io)?.path();
+            let Some(id) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(".receipt.json"))
+            else {
+                continue;
+            };
+            let bytes = crate::secret_store::read_private(
+                &path,
+                crate::runtime_client::RECORD_BYTES + crate::protected_records::OVERHEAD,
+            )?;
+            let plain = selected
+                .records()
+                .open(
+                    &path,
+                    crate::protected_records::RecordPurpose::RuntimeRecord,
+                    &bytes,
+                    crate::runtime_client::RECORD_BYTES,
+                )
+                .map_err(|_| WalletError::RecoveryGuarded)?;
+            let value: serde_json::Value =
+                serde_json::from_slice(&plain).map_err(|_| WalletError::Artifact)?;
+            require(
+                value["schema"] == "cec-wallet-runtime-client-receipt-v1"
+                    && value["local_request_id"] == id
+                    && value["phase"] == "reply_observed",
+            )?;
+            if !value["response"]["error_code"].is_null() {
+                codes.push(
+                    serde_json::from_value(value["response"]["error_code"].clone())
+                        .map_err(|_| WalletError::Artifact)?,
+                );
+            }
+        }
+        Ok(codes)
+    }
     /// Signed public policy DATA only, issued by actual completed protection.
     pub fn s03_signed_policies(&self, session: &Session, role: Role) -> Result<[Vec<u8>; 2]> {
         let selected = self.selected(session)?;
