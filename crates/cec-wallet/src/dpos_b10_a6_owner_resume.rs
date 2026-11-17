@@ -195,7 +195,7 @@ pub(super) fn open(h: &A1History, api_address: SocketAddr) -> crate::Result<Cont
         .find(|row| row.plan.id == target_id)
         .ok_or(crate::WalletError::RecoveryGuarded)?;
     ensure(
-        target_plan.plan.inputs == vec![adopted_claim.claim]
+        target_plan.plan.inputs.as_slice() == std::slice::from_ref(&adopted_claim.claim)
             && target_plan.plan.public()?.inputs == vec![original.1.clone()],
     )?;
     ensure(owner.wallet.store.generation() == generation)?;
