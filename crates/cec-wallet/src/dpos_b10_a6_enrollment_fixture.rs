@@ -7,8 +7,9 @@ use cec_core::{
 };
 use cec_nam::{
     dpos::{
-        self, Class, Exposure, Metadata, Units, Witness,
+        self,
         admin::{ControlAction, ControlRequest},
+        Class, Exposure, Metadata, Units, Witness,
     },
     genesis_partition::{Registration, Role},
     proof::SpendWitness,
@@ -157,12 +158,11 @@ async fn include(h: &mut A1History, name: &str, bytes: &[u8], expected: u64) {
     // Authenticate the actual current F with the known exact empty F+1.
     // Certification cannot depend on signing the candidate's own F+2 block.
     h.lookahead(vec![], None);
-    assert!(
-        h.inner
-            .writers
-            .iter()
-            .all(|w| w.financial_handover_status().unwrap().ready)
-    );
+    assert!(h
+        .inner
+        .writers
+        .iter()
+        .all(|w| w.financial_handover_status().unwrap().ready));
     retain(
         &h.inner.root.join(format!("requests/{name}.candidate")),
         bytes,
@@ -422,6 +422,21 @@ pub(super) async fn run_trace(
         .unwrap()
         .unwrap();
     assert_eq!(entry.accepted_height, ENTRY_HEIGHTS[2]);
+    resume_after_deposit(h, identity, source, started).await;
+}
+
+/// Reopen the same slot4 identity and resume after the three applied originals.
+/// No registration, enrollment, Deposit, key provisioning or proof is repeated.
+pub(super) async fn resume_after_deposit(
+    mut h: A1History,
+    identity: ProvisionedIdentity,
+    source: [u8; 32],
+    started: Instant,
+) {
+    let root = h.inner.root.clone();
+    assert!(selected(&root));
+    assert!(matches!(h.height(), 18 | 20));
+    let joining = identity.public_key();
     // Stop at the actual promised target boundary, not an invented E. The four
     // original Guards retain every earlier completed cut under their own keys.
     loop {
@@ -515,10 +530,9 @@ pub(super) async fn run_trace(
         cuts.iter().map(|(height, _)| *height).collect::<Vec<_>>(),
         vec![7, 12, 17]
     );
-    assert!(
-        cuts.iter()
-            .all(|(e, _)| *e < transition.target.tag.effective_height)
-    );
+    assert!(cuts
+        .iter()
+        .all(|(e, _)| *e < transition.target.tag.effective_height));
     let financial_file = sources.join("financial-prefix.bin");
     stream(
         &financial_file,
@@ -542,17 +556,15 @@ pub(super) async fn run_trace(
         (&native_file, Some(bad_financial.as_path())),
         (&native_file, None),
     ] {
-        assert!(
-            EnrolledWriterAdmission::verify_with_retained_history_files(
-                h.inner.genesis.ledger().clone(),
-                n,
-                transition.clone(),
-                joining,
-                f,
-                Some(&replay)
-            )
-            .is_err()
-        );
+        assert!(EnrolledWriterAdmission::verify_with_retained_history_files(
+            h.inner.genesis.ledger().clone(),
+            n,
+            transition.clone(),
+            joining,
+            f,
+            Some(&replay)
+        )
+        .is_err());
     }
     let admission = EnrolledWriterAdmission::verify_with_retained_history_files(
         h.inner.genesis.ledger().clone(),
@@ -603,30 +615,26 @@ pub(super) async fn run_trace(
     // live checker clock. The later positive check does not rewind a checker.
     let expired = clock(follow);
     expired.lock().unwrap().0.seconds += 5 * 86400 + 1;
-    assert!(
-        cec_node::test_bind_current_financial_selection(
-            &config_node,
-            &h.inner.genesis,
-            &join,
-            lifetime_work_deadline(),
-            expired
-        )
-        .is_err()
-    );
+    assert!(cec_node::test_bind_current_financial_selection(
+        &config_node,
+        &h.inner.genesis,
+        &join,
+        lifetime_work_deadline(),
+        expired
+    )
+    .is_err());
     assert_eq!(join.status().unwrap(), before);
     drop(join);
     let original_guard = config(&root, 4).identity.join("cec-continuity.bin");
     let held = config(&root, 4).identity.join("cec-continuity-held.bin");
     fs::rename(&original_guard, &held).unwrap();
-    assert!(
-        DurableWriter::open_nam_enrolled_with_history_verifier(
-            config(&root, 4),
-            &admission,
-            limits(),
-            &replay
-        )
-        .is_err()
-    );
+    assert!(DurableWriter::open_nam_enrolled_with_history_verifier(
+        config(&root, 4),
+        &admission,
+        limits(),
+        &replay
+    )
+    .is_err());
     fs::rename(&held, &original_guard).unwrap();
     let forensic = cec_store::ForensicStore::open_existing(
         &config(&root, 4).database,

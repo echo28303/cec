@@ -48,6 +48,14 @@ func b10A6EnrollmentSelectExecution(f *s03Fixture, cleanup bool) (b10A6Execution
 	if f.root != filepath.Join(b10A6EnrollmentRoot, "public") {
 		return execution, nil
 	}
+	if f.a6EnrollmentH20Checked != nil {
+		p, original, err := f.a6EnrollmentH20Checked.current(f, cleanup)
+		if err != nil {
+			return execution, err
+		}
+		f.a1WorkExpires, f.a1Expires = p.Work, p.Expires
+		return original, nil
+	}
 	path := os.Getenv("CEC_B10_A6_ENROLLMENT_INVOCATION_PATH")
 	if path != filepath.Join(b10A6EnrollmentRoot, "invocations/01.json") {
 		return execution, errors.New("B10_A6_ENROLLMENT_INVOCATION_PATH")

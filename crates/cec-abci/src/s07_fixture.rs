@@ -215,6 +215,7 @@ pub struct Driver {
     reconciled_a1_zero_sign_request: bool,
     reconciled_a1_restore_request: Option<(u64, Vec<u8>)>,
     reconciled_a6_restore_response: Option<Vec<u8>>,
+    reconciled_a6_enrollment_block_request: Option<Vec<u8>>,
     a1_continuation_deadlines: Option<(u64, u64)>,
     reconciled_b06_zero_sign_request: bool,
     reconciled_b06_h11_zero_sign_request: bool,
@@ -333,6 +334,141 @@ impl Driver {
         Self::with_a6_signed_cut(
             binary, root, timeout, genesis, signed_tip, permit, source, work, expires, 72,
         )
+    }
+    /// Out-of-ordinal no-sign control for the one pre-sign rejected H21.
+    /// Original decision21 remains occupied by its unchanged block request.
+    pub fn with_a6_enrollment_h20_pending21_continuation(
+        binary: &Path,
+        root: &Path,
+        timeout: Duration,
+        genesis: [u8; 32],
+        tip: [u8; 32],
+        permit: [u8; 32],
+        source: [u8; 20],
+        work: u64,
+        expires: u64,
+    ) -> (Self, Value) {
+        use sha2::{Digest, Sha256};
+        use std::{
+            io::Read,
+            os::unix::fs::{MetadataExt, OpenOptionsExt},
+        };
+        let parent = Path::new(cec_core::pndr_dpos_b10_a6_binding::ENROLLMENT_RUN_ROOT);
+        assert_eq!(root, parent.join("public"));
+        assert_eq!(root.canonicalize().unwrap(), root);
+        let decisions = parent.join("driver-decisions");
+        let mut names = fs::read_dir(&decisions)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect::<Vec<_>>();
+        names.sort();
+        let mut expected = (0..21)
+            .flat_map(|n| {
+                [
+                    std::ffi::OsString::from(format!("{n:04}-request.json")),
+                    std::ffi::OsString::from(format!("{n:04}-response.json")),
+                ]
+            })
+            .collect::<Vec<_>>();
+        expected.push(std::ffi::OsString::from("0021-request.json"));
+        expected.sort();
+        assert_eq!(names, expected);
+        for name in ["block-21.json", "commit-21.json", "validators-22.json"] {
+            assert!(!root.join("blocks").join(name).exists());
+        }
+        assert!(
+            !parent
+                .join("controls/enrollment-h20-pending21-signing-attempt.json")
+                .exists()
+        );
+        let path = decisions.join("0021-request.json");
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&path)
+            .unwrap();
+        let before = file.metadata().unwrap();
+        assert!(
+            before.is_file()
+                && before.mode() & 0o777 == 0o600
+                && before.uid() == unsafe { libc::geteuid() }
+                && before.nlink() == 1
+                && before.len() > 0
+                && before.len() <= 2 * 1024 * 1024
+        );
+        let mut pending = Vec::new();
+        (&mut file)
+            .take(2 * 1024 * 1024 + 1)
+            .read_to_end(&mut pending)
+            .unwrap();
+        assert_eq!(pending.len() as u64, before.len());
+        for current in [
+            file.metadata().unwrap(),
+            fs::symlink_metadata(&path).unwrap(),
+        ] {
+            assert!(current.is_file() && !current.file_type().is_symlink());
+            assert_eq!(
+                (
+                    current.dev(),
+                    current.ino(),
+                    current.len(),
+                    current.mode(),
+                    current.uid(),
+                    current.nlink(),
+                    current.mtime(),
+                    current.mtime_nsec(),
+                    current.ctime(),
+                    current.ctime_nsec()
+                ),
+                (
+                    before.dev(),
+                    before.ino(),
+                    before.len(),
+                    before.mode(),
+                    before.uid(),
+                    before.nlink(),
+                    before.mtime(),
+                    before.mtime_nsec(),
+                    before.ctime(),
+                    before.ctime_nsec()
+                )
+            );
+        }
+        let request: Value = serde_json::from_slice(&pending).unwrap();
+        assert_eq!(request["op"], "block");
+        assert_eq!(request["height"], 21);
+        let mut driver = Self::spawn(binary, root, &format!("{}s", timeout.as_secs()));
+        driver.a1_continuation_deadlines = Some((work, expires));
+        let control = json!({"op":"resume_b10_a6_enrollment_h20_pending21","purpose":"same-enrollment01-h20-exact-pending21","height":20,"genesis_sha256":hex::encode(genesis),"tip_block_hash_hex":hex::encode(tip),"permit_sha256":hex::encode(permit),"source_commit":hex::encode(source)});
+        let response = driver.call(control.clone());
+        assert_eq!(response["op"], control["op"]);
+        assert_eq!(response["height"], 20);
+        assert_eq!(response["new_signatures"], 0);
+        assert_eq!(response["genesis_sha256"], hex::encode(genesis));
+        assert_eq!(response["block_hash_hex"], hex::encode(tip));
+        assert_eq!(
+            response["pending_request_sha256"],
+            hex::encode(Sha256::digest(&pending))
+        );
+        let audit = json!({"request":control,"response":response});
+        let bytes = cec_core::cj::encode(&audit).unwrap();
+        let audit_path = parent.join("enrollment-h20-pending21-producer-audit.json");
+        if audit_path.exists() {
+            assert_eq!(fs::read(&audit_path).unwrap(), bytes);
+        } else {
+            let mut out = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&audit_path)
+                .unwrap();
+            out.write_all(&bytes).unwrap();
+            out.sync_all().unwrap();
+            fs::File::open(parent).unwrap().sync_all().unwrap();
+        }
+        driver.retained = Some((decisions, 21));
+        driver.reconciled_a6_enrollment_block_request = Some(pending);
+        (driver, request)
     }
     fn with_a6_signed_cut(
         binary: &Path,
@@ -2881,6 +3017,7 @@ impl Driver {
             reconciled_a1_zero_sign_request: false,
             reconciled_a1_restore_request: None,
             reconciled_a6_restore_response: None,
+            reconciled_a6_enrollment_block_request: None,
             a1_continuation_deadlines: None,
             reconciled_b06_zero_sign_request: false,
             reconciled_b06_h11_zero_sign_request: false,
@@ -2904,7 +3041,8 @@ impl Driver {
                     | "resume_b10_a6_wide_h20"
                     | "resume_b10_a6_wide_h65_signed66"
                     | "resume_b10_a6_wide_h65_published_adopt"
-                    | "resume_b10_a6_wide_h72_signed73",
+                    | "resume_b10_a6_wide_h72_signed73"
+                    | "resume_b10_a6_enrollment_h20_pending21",
                 ) => expires,
                 Some("block") => work,
                 _ => panic!("unselected A1 continuation operation"),
@@ -2912,7 +3050,19 @@ impl Driver {
             assert!(now < deadline, "A1 continuation absolute deadline expired");
         }
         let sequence = self.retained.as_ref().map_or(0, |(_, sequence)| *sequence);
-        if let Some((pending_sequence, pending)) = &self.reconciled_a1_restore_request {
+        if let Some(pending) = &self.reconciled_a6_enrollment_block_request {
+            assert_eq!(
+                self.retained.as_ref().unwrap().0,
+                Path::new(cec_core::pndr_dpos_b10_a6_binding::ENROLLMENT_RUN_ROOT)
+                    .join("driver-decisions")
+            );
+            assert_eq!(sequence, 21);
+            assert_eq!(request["op"], "block");
+            assert_eq!(request["height"], 21);
+            let mut canonical = serde_json::to_vec(&request).unwrap();
+            canonical.push(b'\n');
+            assert_eq!(&canonical, pending, "changed original pending enrollment21");
+        } else if let Some((pending_sequence, pending)) = &self.reconciled_a1_restore_request {
             assert_eq!(sequence, *pending_sequence);
             let operation = match pending_sequence {
                 11 => "resume_b10_a1_h10_pre_financial",
@@ -3081,6 +3231,7 @@ impl Driver {
                     self.retain(sequence, "response", &response);
                 }
                 self.reconciled_a6_restore_response = None;
+                self.reconciled_a6_enrollment_block_request = None;
                 self.reconciled_a1_zero_sign_request = false;
                 self.reconciled_a1_restore_request = None;
                 self.reconciled_b06_zero_sign_request = false;

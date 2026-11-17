@@ -187,3 +187,14 @@ async fn retained_wide_h72_no_signing_recovery_audit() {
 async fn continue_retained_wide_h72_exact_originals() {
     crate::dpos_b10_p4_tests::continue_retained_wide_h72().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "same Enrollment01 Guard20/applied3/pending21; outsideordinal zero-sign audit"]
+async fn retained_enrollment_h20_pending21_no_signing_recovery_audit() {
+    crate::dpos_b10_p4_tests::audit_retained_enrollment_h20_pending21_no_signing_recovery().await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "same three applied enrollment originals; exact pending21 once, no replacements"]
+async fn continue_retained_enrollment_h20_pending21_exact_originals() {
+    crate::dpos_b10_p4_tests::continue_retained_enrollment_h20_pending21().await;
+}

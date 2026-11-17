@@ -382,3 +382,30 @@ minimal timing correction prepares Realize against E72 before maturity, consumes
 73 exactly, then ages the first unsigned body74. Close and Redeem still enforce
 the original maturity and liability deadlines. No original is replaced or
 reproved, and no signed timestamp or protocol/run bound changes.
+
+The H72 no-signing audit passed in74.81seconds. Its same-original continuation
+then passed in233.06seconds: the65 positive commission origins paid
+**65,000,000 native atoms and zero carry**, through originalAdopt67/Request69,
+E72, Realize74/Close76/Redeem78, F79/signed80/authority81. Exact accounting,
+independent replay, owner history pagination, original plan/candidate continuity
+and four Guard reopens passed. No Adopt or Request was reproduced. The
+continuation's sampled high-water estimate was502,792,192 allocated bytes,
+25,618 inodes,1,266,479,104 aggregate RSS bytes and258 descriptors. Category
+peaks are non-simultaneous; WAL/SST, public pages, owner/private history and
+transient publication were observed without assuming a DB multiplier.
+
+The independent enrollment case passed H1/H5/H10 and applied Register12,
+FinancialEnroll14 and Deposit18. AtH20, the fixture rejected pending21 because
+its native-next set contains five validators but a caller selected the old
+four-validator decoder. The existing B03 selected decoder already supports
+that inventory; all native set and historical-set callers now use it. Default
+four-validator behavior and the four-active-writer financial committee remain
+unchanged. A genuine small five-native test caught the analogous historical
+loader omission and passed after its correction. Source review also corrected
+a recovery audit's atom/quanta comparison through the owning Units API.
+The three original proofs/certificates, joining identity and unsigned pending21
+remain retained. Closed H20 recovery audits the complete original prefix and
+keys, sends a no-sign control outside ordinal history, and permits only the
+exact pending21 first response. A durable pre-sign attempt marker prevents an
+unresolved retry from being mistaken for another unsigned request. Its actor
+verification is pending; Register/Enroll/Deposit are never repeated.

@@ -2150,3 +2150,6 @@ pub(crate) async fn audit_retained_wide_h72_no_signing_recovery() {
 pub(crate) async fn continue_retained_wide_h72() {
     a1::continue_wide_h72().await;
 }
+
+pub(crate) async fn audit_retained_enrollment_h20_pending21_no_signing_recovery() {a1::audit_enrollment_h20_pending21_no_signing_recovery().await;}
+pub(crate) async fn continue_retained_enrollment_h20_pending21() {a1::continue_enrollment_h20_pending21().await;}
