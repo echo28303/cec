@@ -292,7 +292,10 @@ fn genesis(owners: [Id; 3], helper: &Path, signed: &Path) -> Chain {
         nam_genesis: bytes,
         config_hash: ledger.context().config,
     };
-    let init = json!({"op":"init","chain_id":state.chain_id(),"app_state_hex":hex::encode(state.encode().unwrap()),"app_hash_hex":hex::encode(ledger.state_hash()),"validators":native.iter().map(|k|json!({"seed_hex":hex::encode(k.to_bytes()),"power":10})).collect::<Vec<_>>()});
+    // Select the real fixture clock once, before genesis is produced. H1 must
+    // equal that immutable genesis time; never retrofit a later timestamp.
+    let initial_time = now() - 12;
+    let init = json!({"op":"init","initial_seconds":initial_time,"initial_nanos":123,"chain_id":state.chain_id(),"app_state_hex":hex::encode(state.encode().unwrap()),"app_hash_hex":hex::encode(ledger.state_hash()),"validators":native.iter().map(|k|json!({"seed_hex":hex::encode(k.to_bytes()),"power":10})).collect::<Vec<_>>()});
     // Exact private signing duty is retained before invoking the actual signer.
     put(
         &root().join("initialization-request.json"),
@@ -345,7 +348,7 @@ fn genesis(owners: [Id; 3], helper: &Path, signed: &Path) -> Chain {
         .unwrap(),
     );
     assert!(genesis.ledger().descriptor().network_admission_allowed());
-    let time = now();
+    let time = initial_time + 12;
     driver.call(json!({"op":"block","height":1,"header_app_hash_hex":hex::encode(ledger.state_hash()),"entries_hex":[],"evidence_case":"none","time_seconds":time-12,"time_nanos":123}));
     let replay = VerifiedReplay::replay(&genesis, helper, &engine, &blocks, 1).unwrap();
     assert_eq!(replay.ledger().height(), 1);
