@@ -283,13 +283,22 @@ impl NativeWallet {
         };
         let endpoint = root().join(role.name());
         private_tmpfs(&endpoint)?;
-        let peer = root().join(role.next()).join("delivery-key-cipher");
+        let peer = root()
+            .join("w")
+            .join(role.next())
+            .join("receive-key.cipher");
         let peer_pin = tmpfs_pin(peer, 65536)?;
         let mut recipients = BTreeMap::new();
         recipients.insert(
             peer_pin.sha256_hex.clone(),
             RecipientServiceSettings {
-                enrollment: tmpfs_pin(endpoint.join("enrollment"), 16384)?,
+                enrollment: tmpfs_pin(
+                    endpoint
+                        .join("routes")
+                        .join(&peer_pin.sha256_hex)
+                        .join("enrollment"),
+                    16384,
+                )?,
                 key_cipher: peer_pin,
             },
         );
