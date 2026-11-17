@@ -593,7 +593,15 @@ fn main() {
                 &saved.join("original-card.cec"),
             )
             .unwrap();
-        assert!(enrollment.status().service_protection_verified);
+        let status = owner
+            .wallet
+            .s03_protection_status(&owner.session, role(index), &enrollment)
+            .unwrap();
+        assert!(status.service_protection_verified);
+        assert!(matches!(
+            status.state,
+            cec_wallet::pndr_owner_setup::SetupState::ReadyToReceive
+        ));
         let policies = owner
             .wallet
             .s03_signed_policies(&owner.session, role(index))

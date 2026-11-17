@@ -130,6 +130,19 @@ fn blob(out: &mut Vec<u8>, path: &Path) -> Result<()> {
     Ok(())
 }
 impl NativeWallet {
+    /// Read the existing encrypted selected-owner status, including semantic
+    /// saved-kit validation. The legacy plaintext status reader cannot inspect
+    /// this custody and must never be treated as a readiness fallback.
+    pub fn s03_protection_status(
+        &self,
+        session: &Session,
+        role: Role,
+        enrollment: &crate::pndr_owner_setup::ProtectedEnrollment,
+    ) -> Result<crate::pndr_owner_setup::SetupStatus> {
+        let selected = self.selected(session)?;
+        require(selected.directory() == root().join("custody").join(role.name()).join("account"))?;
+        selected.protection_status(enrollment)
+    }
     /// Materialize this one original into its exact service-only tmpfs slot.
     /// No spending key, callback, arbitrary output directory or grant escapes.
     pub fn s03_prepare_services(
@@ -282,7 +295,12 @@ impl NativeWallet {
         );
         Ok(ServiceSettings {
             archive_codec: ArchiveCodecSettings::S28LocalV1,
-            current_local_plan: None,
+            current_local_plan: Some({
+                crate::pndr_owner_setup::private_directory(root())?;
+                let path = root().join("provider-setup-plan");
+                let bytes = crate::secret_store::read_private(&path, 16384)?;
+                digest_pin(path, &bytes)
+            }),
             endpoint_root: endpoint.clone(),
             enrollment: tmpfs_pin(endpoint.join("enrollment"), 16384)?,
             receive_enrollment: tmpfs_pin(endpoint.join("own-receive-enrollment"), 16384)?,
@@ -369,7 +387,7 @@ impl Services {
             }
         }
         // The plan carries paths and public artifact pins, never private bytes.
-        let path = root().join("provider-plan");
+        let path = root().join("provider-setup-plan");
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
