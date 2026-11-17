@@ -157,3 +157,23 @@ A separate fresh Target selection retains the previous used contexts. Its V3/V4
 callers share one closed invocation parser and the same protected-owner path,
 rather than duplicating a financial engine. The semantic profile and the
 64-height/two-fresh-work operational allowance remain unchanged.
+
+The shared-parser/replay checkpoint
+`db9c517ea71c6c1a312209b85230da24e5e2a643` and managed build
+`e9f2ea8a86e9033026eb772bd84abe927d2a8d8210d1d08782bba1dc793059f1`
+passed seven focused Rust cases and ten Go cases. Its fresh native run
+committed H1–H10 to all four Guards with genuine current selection and
+financial handover. A subsequent ordinary full-replay probe in the admission
+fixture exposed the same source-derivation omission outside the bounded reader.
+It failed before any protected owner plan, proof or NAM original. The run ended
+after147.63seconds with no owned process remaining; that history remains
+retained. The source correction now covers all V2 replay modes and continuation.
+A retained-public-prefix check precedes further signing.
+
+The retained H10 public audit passes after the common replay correction: full
+replay9, signed follow-on10, ordinary extension10, actual normal current-cut9
+acceptance and wrong-floor refusal, all with the original RPC binding and signed
+file metadata unchanged. This no-signing audit opens no private writer or Guard.
+The fixture now runs the normal loader once and reuses its checked genesis for
+configuration refusals, removing seven repeated profile loads. A separate fresh
+selection uses the same closed parser, profile and limits.

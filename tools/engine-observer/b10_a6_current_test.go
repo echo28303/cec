@@ -17,8 +17,11 @@ func b10A6V3Selection() b10A6CurrentSelection {
 func b10A6V4Selection() b10A6CurrentSelection {
 	return b10A6CurrentSelection{b10A6V4Root, "CEC_B10_A6_V4", "B10_A6_V4", b10A6V4InvocationSchema, b10A6V4ExecutionSchema}
 }
+func b10A6V5Selection() b10A6CurrentSelection {
+	return b10A6CurrentSelection{b10A6V5Root, "CEC_B10_A6_V5", "B10_A6_V5", b10A6V5InvocationSchema, b10A6V5ExecutionSchema}
+}
 func (s b10A6CurrentSelection) closed() bool {
-	return s == b10A6V3Selection() || s == b10A6V4Selection()
+	return s == b10A6V3Selection() || s == b10A6V4Selection() || s == b10A6V5Selection()
 }
 func b10A6CurrentParseInvocation(selected b10A6CurrentSelection, raw []byte, path, expected, source string, now int64, cleanup bool) (b10A6Invocation, error) {
 	var p b10A6Invocation

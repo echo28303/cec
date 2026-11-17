@@ -1541,8 +1541,15 @@ enum Primary {
     TargetOwnerFrontier,
     TargetCurrentAuthority,
     TargetCurrentHistory,
+    TargetCurrentReplay,
     WideCommission,
     Enrollment,
+}
+pub(super) async fn run_target_replay_primary() {
+    run_fresh_primary(Primary::TargetCurrentReplay).await;
+}
+pub(super) async fn audit_target_replay_cold_process() {
+    cold_audit::run_replay().await;
 }
 pub(super) async fn run_target_history_primary() {
     run_fresh_primary(Primary::TargetCurrentHistory).await;
@@ -1592,6 +1599,7 @@ async fn run_fresh_primary(kind: Primary) {
     let current_selection = match kind {
         Primary::TargetCurrentAuthority => Some(target_fixture::V3),
         Primary::TargetCurrentHistory => Some(target_fixture::V4),
+        Primary::TargetCurrentReplay => Some(target_fixture::V5),
         _ => None,
     };
     let current_target_fixture = current_selection.is_some();
@@ -2269,4 +2277,8 @@ async fn run_fresh_primary(kind: Primary) {
 
 pub(super) fn audit_target_current_public_bootstrap() {
     current_fixture::audit_retained_public_bootstrap();
+}
+
+pub(super) fn audit_target_history_public_full_replay() {
+    current_fixture::audit_retained_public_full_replay();
 }

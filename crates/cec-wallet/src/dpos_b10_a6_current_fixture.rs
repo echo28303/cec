@@ -625,3 +625,118 @@ pub(super) fn audit_retained_public_bootstrap() {
     }
     println!("A6_PUBLIC_CURRENT_BOOTSTRAP_PASS {}",serde_json::to_string(&json!({"root":root,"signed_header":2,"public_cut":1,"state":observed["state"],"rpc_bound_original_preserved":true,"unreachable_rpc_not_used":true,"independent_history_verified":true,"crossed_configured_history_refused":true,"offline_source_cannot_derive_rpc_bridge":true,"original_signed_file_metadata_unchanged":true,"derived_native_current_cache_write":true,"private_writer_key_or_guard_opens":0,"native_signatures":0,"new_proofs":0,"scope":"retained failed target03 public history with signed-offline 112s+124ns clock; no run restart or effect-clock renewal"})).unwrap());
 }
+
+/// Reuse retained target04 signed H1..H10 to verify ordinary replay and the
+/// actual normal current-cut selector. Derived public caches may be written;
+/// original signed files and every private wallet/Guard/key remain untouched.
+pub(super) fn audit_retained_public_full_replay() {
+    assert_eq!(
+        std::env::var("CEC_B10_A6_V4_PUBLIC_FULL_REPLAY_AUDIT").unwrap(),
+        "1"
+    );
+    let root = PathBuf::from(std::env::var_os("CEC_B10_A6_V4_AREA").unwrap());
+    assert_eq!(root, Path::new(a6::CURRENT_HISTORY_RUN_ROOT));
+    assert_eq!(root.canonicalize().unwrap(), root);
+    let helper = PathBuf::from(std::env::var_os("CEC_B10_A6_V4_HELPER").unwrap());
+    let engine = root.join("engine/config/genesis.json");
+    let blocks = root.join("public/blocks");
+    let mut originals = vec![
+        engine.clone(),
+        root.join("independent-pin-10.json"),
+        root.join("normal-node-configuration.json"),
+    ];
+    for height in 1..=10 {
+        originals.push(blocks.join(format!("block-{height}.json")));
+        originals.push(blocks.join(format!("commit-{height}.json")));
+        originals.push(blocks.join(format!("validators-{height}.json")));
+    }
+    originals.push(blocks.join("validators-11.json"));
+    let identity = |path: &Path| {
+        let m = fs::symlink_metadata(path).unwrap();
+        assert!(m.is_file() && !m.file_type().is_symlink());
+        (
+            m.dev(),
+            m.ino(),
+            m.len(),
+            m.mode(),
+            m.uid(),
+            m.nlink(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec(),
+        )
+    };
+    let before = originals.iter().map(|p| identity(p)).collect::<Vec<_>>();
+    let authorization = fs::read(root.join("authorization.json")).unwrap();
+    let permit: Value = serde_json::from_slice(&authorization).unwrap();
+    let profile = cec_abci::cli::NamProfileFiles::load(&root.join("proof-profile")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let mut genesis = profile
+        .load_application(
+            &helper,
+            &engine,
+            id(&permit["engine_genesis_sha256"]),
+            id(&permit["config_hash_hex"]),
+            Some(&authorization),
+            deadline,
+        )
+        .unwrap();
+    let unreachable = "http://127.0.0.1:1";
+    genesis
+        .bind_b10_local_rpc(&engine, id(&permit["engine_genesis_sha256"]), unreachable)
+        .unwrap();
+    assert!(genesis.ledger().evidence_rpc_matches(unreachable));
+    assert!(!genesis.ledger().evidence_history_matches(&blocks));
+    let full =
+        VerifiedReplay::replay_until(&genesis, &helper, &engine, &blocks, 9, deadline).unwrap();
+    let follow = full
+        .verify_follow_on_until(&genesis, &helper, &engine, &blocks, deadline)
+        .unwrap();
+    assert_eq!(follow.height, 10);
+    let pin_raw = fs::read(root.join("independent-pin-10.json")).unwrap();
+    let pin: Value = serde_json::from_slice(&pin_raw).unwrap();
+    assert_eq!(follow.block_hash, id(&pin["header_hash"]));
+    let config: cec_node::runtime::Config =
+        serde_json::from_slice(&fs::read(root.join("normal-node-configuration.json")).unwrap())
+            .unwrap();
+    assert_eq!(config.engine_genesis, engine);
+    assert_eq!(config.native_observer, helper);
+    let mut clock = Clock(cec_core::block_context::ConsensusTime {
+        seconds: 208,
+        nanos: 124,
+    });
+    cec_node::test_current_financial_cut(&config, &genesis, full.ledger(), deadline, &mut clock)
+        .unwrap();
+    let mut negative_clock = Clock(cec_core::block_context::ConsensusTime {
+        seconds: 208,
+        nanos: 124,
+    });
+    assert!(
+        cec_node::test_current_financial_cut(
+            &config,
+            &genesis,
+            genesis.ledger(),
+            deadline,
+            &mut negative_clock
+        )
+        .is_err(),
+        "authenticated cut9 cannot authorize genesis/floor0"
+    );
+    let extended = full
+        .qualification_extend_until(&genesis, &helper, &engine, &blocks, 10, deadline)
+        .unwrap();
+    let observed: Value =
+        serde_json::from_slice(&fs::read(root.join("observed-H10.json")).unwrap()).unwrap();
+    assert_eq!(extended.ledger().height(), 10);
+    assert_eq!(extended.ledger().state_hash(), id(&observed["state"]));
+    assert!(genesis.ledger().evidence_rpc_matches(unreachable));
+    for (path, expected) in originals.iter().zip(before) {
+        assert_eq!(
+            identity(path),
+            expected,
+            "original public signed metadata changed"
+        );
+    }
+    println!("A6_PUBLIC_FULL_REPLAY_CURRENT_CUT_PASS {}",serde_json::to_string(&json!({"root":root,"full_replay_cut":9,"signed_follow_on":10,"qualified_full_extend":10,"current_normal_cut":9,"wrong_genesis_floor_refused":true,"state_at10":observed["state"],"original_signed_file_metadata_unchanged":true,"original_rpc_binding_preserved":true,"derived_public_cache_writes_permitted":true,"native_signatures":0,"new_proofs":0,"private_writer_wallet_key_or_guard_opens":0,"scope":"retained failed target04 public prefix, signed-offline clock; no chain restart, financial effects or original invocation renewal"})).unwrap());
+}

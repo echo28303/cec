@@ -359,6 +359,9 @@ fn normal_node_preflight(h: &A1History, permit: &Value, data_root: &Path) {
         "routes":routes,"verification_workers":1,"proof_threads":2,"collector_workers":1,"max_pending":4,"max_per_peer":4,"request_timeout_ms":1000});
     let config: cec_node::runtime::Config = serde_json::from_value(value.clone()).unwrap();
     cec_node::runtime::preflight(&config).unwrap();
+    // The full normal loader ran once above. Reuse this authenticated genesis
+    // for production configuration checks; these mutations do not change its
+    // bytes/context and cannot justify re-deriving the same proof profile.
     let mut refusals = 0;
     for (field, replacement) in [
         ("identity", json!(root.join("foreign-writer"))),
@@ -372,31 +375,17 @@ fn normal_node_preflight(h: &A1History, permit: &Value, data_root: &Path) {
         let mut crossed = value.clone();
         crossed[field] = replacement;
         let config: cec_node::runtime::Config = serde_json::from_value(crossed).unwrap();
-        assert!(cec_node::runtime::preflight(&config).is_err(), "{field}");
-        refusals += 1;
-    }
-    // Refusal permits are separate public DATA files; the original permit is
-    // neither rewritten nor re-labelled, and no private state is copied.
-    for (field, replacement) in [
-        ("schema_version", json!("unselected-current-schema")),
-        ("local_profile_hex", json!(hex::encode([0; 32]))),
-        ("run_root", json!(data_root.to_str().unwrap())),
-    ] {
-        let mut wrong = permit.clone();
-        wrong[field] = replacement;
-        let path = root.join(format!("normal-node-refuse-{field}.json"));
-        retain(&path, &cec_core::cj::encode(&wrong).unwrap());
-        let mut crossed = value.clone();
-        crossed["pndr_local_authorization"] = json!(path);
-        let config: cec_node::runtime::Config = serde_json::from_value(crossed).unwrap();
-        assert!(cec_node::runtime::preflight(&config).is_err(), "{field}");
+        assert!(
+            component_fixture::validate_runtime_configuration(&config, &h.inner.genesis).is_err(),
+            "{field}"
+        );
         refusals += 1;
     }
     retain_json(&root.join("normal-node-configuration.json"), &value);
     normal_current_cut(h, &value);
     retain_json(
         &root.join("a6-normal-node-preflight.json"),
-        &json!({"normal_runtime_preflight":true,"normal_profile_load_application":true,"specific_refusals":refusals,
+        &json!({"normal_runtime_preflight":true,"normal_profile_load_application":true,"full_normal_preflight_loads":1,"checked_genesis_configuration_refusals":refusals,"schema_profile_and_root_refusals":"owning permit checks plus normal DATA loader above",
         "private_keys_opened":0,"services_started":0,"native_signatures":0,"scope":"actual nonserving startup admission; current authority separately uses signed-offline authenticated coordinates"}),
     );
 }

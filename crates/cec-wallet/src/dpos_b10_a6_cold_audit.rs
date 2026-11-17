@@ -13,6 +13,9 @@ pub(super) async fn run(current: bool) {
 pub(super) async fn run_history() {
     run_selected(target_fixture::V4.root, target_fixture::V4.prefix).await;
 }
+pub(super) async fn run_replay() {
+    run_selected(target_fixture::V5.root, target_fixture::V5.prefix).await;
+}
 async fn run_selected(expected_root: &str, prefix: &str) {
     assert_eq!(std::env::var(format!("{prefix}_COLD_AUDIT")).unwrap(), "1");
     let root = PathBuf::from(std::env::var_os(format!("{prefix}_AREA")).unwrap());

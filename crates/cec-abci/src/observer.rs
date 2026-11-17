@@ -1644,9 +1644,9 @@ pub struct VerifiedReplay {
 }
 
 /// A live ABCI genesis may supply the same independently pinned signed history
-/// to current-client replay without replacing its RPC evidence source. An
+/// to every retained V2 replay mode without replacing its RPC evidence source. An
 /// already selected, different offline source is never a fallback candidate.
-fn current_history_genesis(
+fn retained_history_genesis(
     genesis: &ApplicationGenesis,
     engine: &Path,
     blocks: &Path,
@@ -1797,16 +1797,8 @@ impl VerifiedReplay {
         {
             return Err(ReplayError::Evidence);
         }
-        let history = current_history_genesis(genesis, engine, blocks)?;
         Self::replay_until_mode(
-            history.as_ref().unwrap_or(genesis),
-            helper,
-            engine,
-            blocks,
-            end_height,
-            deadline,
-            false,
-            true,
+            genesis, helper, engine, blocks, end_height, deadline, false, true,
         )
     }
     fn replay_until_mode(
@@ -1822,6 +1814,16 @@ impl VerifiedReplay {
         if end_height == 0 || end_height > i64::MAX as u64 {
             return Err(ReplayError::Evidence);
         }
+        let history = if genesis
+            .ledger()
+            .descriptor()
+            .dpos_b10_retained_frontier_local()
+        {
+            retained_history_genesis(genesis, engine_genesis_file, blocks_directory)?
+        } else {
+            None
+        };
+        let genesis = history.as_ref().unwrap_or(genesis);
         let crypto = genesis.crypto();
         let before = crypto.verification_stats();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -2088,8 +2090,8 @@ impl VerifiedReplay {
         {
             return Err(ReplayError::Evidence);
         }
-        let history = if self.bounded_current {
-            current_history_genesis(genesis, engine_genesis_file, blocks_directory)?
+        let history = if self.ledger.descriptor().dpos_b10_retained_frontier_local() {
+            retained_history_genesis(genesis, engine_genesis_file, blocks_directory)?
         } else {
             None
         };

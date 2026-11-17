@@ -2115,3 +2115,14 @@ pub(crate) async fn run_retained_target_history_primary() {
 pub(crate) async fn audit_retained_target_history_cold_process() {
     a1::audit_target_history_cold_process().await;
 }
+
+pub(crate) fn audit_retained_target_history_public_full_replay() {
+    a1::audit_target_history_public_full_replay();
+}
+
+pub(crate) async fn run_retained_target_replay_primary() {
+    a1::run_target_replay_primary().await;
+}
+pub(crate) async fn audit_retained_target_replay_cold_process() {
+    a1::audit_target_replay_cold_process().await;
+}

@@ -63,7 +63,7 @@ func b10P6FixtureInitRoot(root string, raw []byte) error {
 		return nil
 	} // The ordinary init decoder owns malformed input.
 	descriptor, err := readNativeDescriptorSelection(&types.GenesisDoc{AppState: app})
-	if (root == filepath.Join(b10A6V2Root, "public") || root == filepath.Join(b10A6WideRoot, "public") || root == filepath.Join(b10A6EnrollmentRoot, "public") || root == filepath.Join(b10A6V3Root, "public") || root == filepath.Join(b10A6V4Root, "public")) && (err != nil || descriptor.Schema != b10A6V2Schema || descriptor.Staking.Profile != b10A6V2Profile) {
+	if (root == filepath.Join(b10A6V2Root, "public") || root == filepath.Join(b10A6WideRoot, "public") || root == filepath.Join(b10A6EnrollmentRoot, "public") || root == filepath.Join(b10A6V3Root, "public") || root == filepath.Join(b10A6V4Root, "public") || root == filepath.Join(b10A6V5Root, "public")) && (err != nil || descriptor.Schema != b10A6V2Schema || descriptor.Staking.Profile != b10A6V2Profile) {
 		return errors.New("B10_A6_V2_EXACT_INIT_SELECTION")
 	}
 	if (root == filepath.Join(b10A2Root, "public") || root == filepath.Join(b10A3Root, "public") || root == filepath.Join(b10A4Root, "public") || root == filepath.Join(b10A5Root, "public") || root == filepath.Join(b10A6Root, "public")) && (err != nil || descriptor.Schema != b10RetainedSchema || descriptor.Staking.Profile != b10RetainedProfile) {
@@ -78,7 +78,7 @@ func b10P6FixtureInitRoot(root string, raw []byte) error {
 		}
 	}
 	if descriptor.Schema == b10A6V2Schema || descriptor.Staking.Profile == b10A6V2Profile {
-		if descriptor.Schema != b10A6V2Schema || descriptor.Staking.Profile != b10A6V2Profile || (root != filepath.Join(b10A6V2Root, "public") && root != filepath.Join(b10A6WideRoot, "public") && root != filepath.Join(b10A6EnrollmentRoot, "public") && root != filepath.Join(b10A6V3Root, "public") && root != filepath.Join(b10A6V4Root, "public")) {
+		if descriptor.Schema != b10A6V2Schema || descriptor.Staking.Profile != b10A6V2Profile || (root != filepath.Join(b10A6V2Root, "public") && root != filepath.Join(b10A6WideRoot, "public") && root != filepath.Join(b10A6EnrollmentRoot, "public") && root != filepath.Join(b10A6V3Root, "public") && root != filepath.Join(b10A6V4Root, "public") && root != filepath.Join(b10A6V5Root, "public")) {
 			return errors.New("B10_A6_V2_EXACT_INIT_SELECTION")
 		}
 	}

@@ -55,3 +55,20 @@ async fn genuine_retained_target_native_payout_current_history() {
 async fn completed_target_v4_cold_process_owner_guard_audit() {
     crate::dpos_b10_p4_tests::audit_retained_target_history_cold_process().await;
 }
+
+#[test]
+#[ignore = "retained target04 public full-replay/currentcut diagnosis; derived cache permitted, no signing or private opens"]
+fn retained_target_v4_public_full_replay_current_cut_audit() {
+    crate::dpos_b10_p4_tests::audit_retained_target_history_public_full_replay();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "fresh target-05 currentB06/full-replay integration; separate V5 finite invocation"]
+async fn genuine_retained_target_native_payout_current_replay() {
+    crate::dpos_b10_p4_tests::run_retained_target_replay_primary().await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "completed target-05 separate cold process; no keys/proofs/money/signatures"]
+async fn completed_target_v5_cold_process_owner_guard_audit() {
+    crate::dpos_b10_p4_tests::audit_retained_target_replay_cold_process().await;
+}
