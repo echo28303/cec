@@ -1878,3 +1878,17 @@ that recipient's own verified eligibility. Do not infer receipt by a person from
 the legacy `display` field or introduce read receipts. Attempted/Unknown keeps
 the original and reservations. Full Activity, GUI and platform qualification
 remain outside S03.
+
+The isolated S03 fixture separates its explicit 1,800-second requested coverage
+from the original authenticated seven-day funded storage horizon used for
+resource/drain projection and object retention. Neither horizon is renewed by
+review, retry or readback; signed receiving/request/quote bounds remain separate,
+and quote expiry cannot cancel an admitted original.
+
+Its cold readback API is observe-only: retain the historical Unknown transport
+receipt, query the same original, verify signed history and inspect owning
+balances. The readback caller issues no Confirm or Continue and starts no new
+payment signing or proof. This is the caller contract, not a claim that cold
+readback has passed. The guarded S03 diagnostic joins the workflow original via
+its native intent ID; a send request's distinct random `local_command` release ID
+must not be substituted for that original or used to infer financial completion.

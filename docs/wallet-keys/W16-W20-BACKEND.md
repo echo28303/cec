@@ -280,7 +280,7 @@ or component quote success alone is insufficient. After protection publishes
 an enrolled store, contact preview and exact acceptance use its managed runtime
 and current PNDR authority. The local retained-cut recipient opener cannot reopen
 that published store without its service authority; its refusal must be preserved.
- The dedicated fixture adapter
+The dedicated fixture adapter
 selects only its exact owned paths and S28 capacity. It stages original service
 inputs on checked tmpfs; original authority, proof/signature, provider protection,
 wallet custody, current dispatch and private publication checks stay with the
@@ -289,6 +289,30 @@ An enclosing Bubblewrap namespace must supply `--dev /dev`: a root bind alone
 leaves inherited device nodes unusable, and the native verifier correctly refuses
 when its required `/dev/null` cannot be opened. Diagnose that namespace boundary
 against retained public genesis without changing the verifier pin.
+
+The fixture keeps its explicit 1,800-second requested coverage separate from
+the original authenticated seven-day funded storage horizon. Sender and recipient
+resource/drain projections use their actual funding policies authenticated by
+signed enrollment and the same storage horizon used by retained objects; the
+response and receiving-policy checks
+keep the requested coverage. Projection already charges protection through that
+funded storage horizon. This separation neither renews funding nor extends signed
+receiving, request or quote terms. Quote expiry cannot cancel an admitted original.
+
+The dedicated cold readback API serves retained packets and signed history in
+observe-only mode and rejects submissions. Its caller retains the historical
+Unknown transport receipt, queries the same original, imports verified signed
+history and checks balances for the owning outcome. It issues no Confirm or
+Continue and performs no new payment signing or proof. This describes the
+readback contract; successful cold execution must be established separately.
+
+`s03_guarded_original_disposition` is a diagnostic read of authenticated retained
+state, with writable opening explicitly refused. It joins the 16-byte workflow
+original through `operation.native_command` to the 32-byte owning intent and send
+request, then checks `request.matches_intent`. The request's `local_command` is a
+separate durable random release ID selected by ordinary Send; it is not the
+workflow original and must not be compared to it. These diagnostic facts alone
+establish neither finality nor current service authority.
 
 Simplification: reuse the existing fixed-plan, full-command consent and protected
 original codecs. The only new persistent DATA is the existing original request/
