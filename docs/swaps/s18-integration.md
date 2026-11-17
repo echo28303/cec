@@ -1520,3 +1520,8 @@ fresh custody, context and physical-current checks still precede consumption.
 The held audit is retired before authorized policy mutation, and normal full
 runtime opening/audits remain before actor creation. The120-second grant and
 original parent deadline are unchanged.
+
+After terminal intake has consumed its published history, publish a real signed
+public successor strictly above the actual returned owner floor before fresh
+Abort approval. Do not refresh the wallet between publication and Abort: the
+normal observer owns incremental replay and must see a successor above its base.

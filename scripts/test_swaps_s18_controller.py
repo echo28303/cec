@@ -2004,9 +2004,11 @@ class R3FundedContinuation(unittest.TestCase):
                 journey.resident=MagicMock(side_effect=resident)
                 def until(getter,predicate,code,**fields):
                     if code=='S18_TERMINAL_CURRENT_CHANGE_WITNESS':self.assertFalse(predicate(getter()))
-                    self.assertTrue(predicate(getter()))
+                    value=getter();self.assertTrue(predicate(value));return value
                 journey.until=until
-                journey.terminal_intake(owner,f'primary-37-terminal-{owner}','9'*64)
+                eligible=journey.terminal_intake(owner,f'primary-37-terminal-{owner}','9'*64)
+                self.assertEqual(eligible['verified_height'],1000)
+                self.assertEqual(eligible['owned_output_count'],expected_owned)
                 journey.intake.assert_called_once_with(owner,f'primary-37-terminal-{owner}',terminal_discovery=True)
                 self.assertEqual([call.args[2] for call in journey.resident.call_args_list],['status','discover','spendability','spendability'])
 
@@ -2087,14 +2089,34 @@ class R3FundedContinuation(unittest.TestCase):
     def test_terminal_labels_are_unique_and_observation_approval_follows_current_witness(self):
         journey=controller.Journey.__new__(controller.Journey);journey.continuation_selection=dict(schema=controller.R3_FUNDED_SCHEMA,sequence=37)
         events=[];journey.core=SimpleNamespace(mine=lambda count:events.append(('mine',count)))
-        journey.terminal_intake=lambda owner,label,tx:events.append(('witness',owner,label,tx))
+        def witness(owner,label,tx):
+            events.append(('witness',owner,label,tx));return dict(verified_height=7)
+        journey.terminal_intake=witness
+        journey.current_cut=lambda:7;journey.height=lambda:9
+        journey.until=lambda getter,predicate,*args,**fields:getter() if predicate(getter()) else self.fail('no signed successor')
+        journey.history=lambda through:events.append(('capture',through))
+        def publish(through):events.append(('publish',through));journey.history_through=through
+        journey.start_recovery_history=publish
         def external(label,owner,trade,operation):
             events.append(('abort',owner,label));return dict(abort_observation=dict(decision='native_resolved',native_funding_transaction_id_hex='1'*64,native_consumed_by_transaction_id_hex='9'*64))
         journey.external=external;journey.residents={};journey.capture_financial=MagicMock();journey.step=MagicMock()
         journey.require_tail=MagicMock(side_effect=LookupError('stop before final replay'))
         with self.assertRaisesRegex(LookupError,'stop before final replay'):journey.finish({},[],'3'*64,'1'*64,'9'*64,{})
-        self.assertEqual(events,[('mine',2),('witness',1,'primary-37-terminal-bob','9'*64),('abort',1,'primary-37-terminal-external-bob'),
-                                 ('witness',2,'primary-37-terminal-carol','1'*64),('abort',2,'primary-37-terminal-external-carol')])
+        self.assertEqual(events,[('mine',2),('witness',1,'primary-37-terminal-bob','9'*64),('capture',8),('publish',8),('abort',1,'primary-37-terminal-external-bob'),
+                                 ('witness',2,'primary-37-terminal-carol','1'*64),('capture',8),('publish',8),('abort',2,'primary-37-terminal-external-carol')])
+
+    def test_terminal_owner_floor_without_published_successor_never_dispatches_abort(self):
+        journey=controller.Journey.__new__(controller.Journey)
+        journey.continuation_selection=dict(schema=controller.R3_FUNDED_SCHEMA,sequence=40)
+        journey.core=SimpleNamespace(mine=MagicMock());journey.terminal_intake=MagicMock(return_value=dict(verified_height=7))
+        journey.current_cut=lambda:7;journey.height=lambda:9
+        journey.until=lambda getter,predicate,*args,**fields:getter() if predicate(getter()) else self.fail('test has no signed successor')
+        journey.history=MagicMock();journey.history_through=7;journey.start_recovery_history=MagicMock()
+        journey.external=MagicMock();journey.resident=MagicMock()
+        with self.assertRaisesRegex(RuntimeError,'PUBLIC_SUCCESSOR_AVAILABLE'):
+            journey.finish({},[],'3'*64,'1'*64,'9'*64,{})
+        journey.history.assert_called_once_with(8);journey.start_recovery_history.assert_called_once_with(8)
+        journey.external.assert_not_called();journey.resident.assert_not_called()
 
     def accepted_native_runner(self, settled_first=False, unknown=False, resume_status='observed', unpause_lag=0, initial_busy=0, pending_busy=0):
         self.accepted_native_cut();selected=self.selected;command=selected['native_claim']['command_id_hex']

@@ -3694,7 +3694,7 @@ class Journey(native.Journey):
                 and type(row.get('witness_verified_output_count')) is int and row['witness_verified_output_count'] == 1
                 and type(row.get('verified_height')) is int and row['verified_height'] >= target
                 and row.get('private_scan_height') == row['verified_height'])
-        self.until(observed, eligible, 'S18_TERMINAL_CURRENT_CHANGE_WITNESS', seconds=1800)
+        return self.until(observed, eligible, 'S18_TERMINAL_CURRENT_CHANGE_WITNESS', seconds=1800)
 
     def finish_recovered(self, setup, initial, trade, fund_tx):
         selected = self.continuation_selection
@@ -3879,7 +3879,16 @@ class Journey(native.Journey):
                   and selected['schema'] == R3_FUNDED_SCHEMA else '')
         self.core.mine(2)  # Fresh genuine blocks on the same original Core chain.
         for n, actor in ((1, 'bob'), (2, 'carol')):
-            self.terminal_intake(n, prefix + 'terminal-' + actor, claim_tx if n == 1 else fund_tx)
+            owned = self.terminal_intake(n, prefix + 'terminal-' + actor, claim_tx if n == 1 else fund_tx)
+            floor = owned['verified_height']
+            need(type(floor) is int and floor > 0, 'S18_TERMINAL_ACTUAL_OWNER_FLOOR')
+            successor = max(self.current_cut() + 1, floor + 1)
+            self.until(self.height, lambda height: height > successor, 'S18_TERMINAL_PUBLIC_SIGNED_SUCCESSOR', seconds=240)
+            self.history(successor)
+            self.start_recovery_history(successor)
+            need(self.history_through > floor, 'S18_TERMINAL_PUBLIC_SUCCESSOR_AVAILABLE')
+            # No wallet refresh here: NativeAbort owns replay of the successor
+            # above its still-current owning floor under the normal history guard.
             observed = self.external(prefix + 'terminal-external-' + actor, n, trade, dict(operation='abort'))
             backing = observed.get('abort_observation') or {}
             need(backing.get('decision') == 'native_resolved'
