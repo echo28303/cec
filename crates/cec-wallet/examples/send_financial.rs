@@ -1542,7 +1542,15 @@ fn resume(config: &Path, selected: &Value, workers: &Workers, helper: &Path, sig
         .checked_sub(now())
         .expect("original coverage expired; no renewal");
     let deadline = Instant::now() + Duration::from_secs(remaining);
-    let services = Services::resume(workers, deadline).unwrap();
+    let services = match selected.get("coordinator_server") {
+        Some(pin) => Services::resume_with_server(
+            workers,
+            &serde_json::from_value(pin.clone()).unwrap(),
+            deadline,
+        )
+        .unwrap(),
+        None => Services::resume(workers, deadline).unwrap(),
+    };
     let clock = WallClock::start();
     let mut owner = open_retained_owner(&env);
     trust(&owner, &env, 3, cec_abci::client_trust::GuardMode::Open);
@@ -1709,7 +1717,11 @@ fn resume(config: &Path, selected: &Value, workers: &Workers, helper: &Path, sig
     services.stop().unwrap();
     drop(clock);
     chain.driver.finish();
-    put(&root().join("same-original-resume-complete.json"),&serde_json::to_vec(&json!({"source":selected["source_head"],"same_original":approved,"original_required_until":required_until,"current_http_submits":api.lock().unwrap().submit_requests,"retained_packet_count":api.lock().unwrap().retained_packet_count()})).unwrap());
+    let (http_submits, packet_count) = {
+        let state = api.lock().unwrap();
+        (state.submit_requests, state.retained_packet_count())
+    };
+    put(&root().join("same-original-resume-complete.json"),&serde_json::to_vec(&json!({"source":selected["source_head"],"same_original":approved,"original_required_until":required_until,"current_http_submits":http_submits,"retained_packet_count":packet_count})).unwrap());
 }
 fn cold(config: &Path, selected: &Value, workers: &Workers, helper: &Path) {
     use cec_wallet::pndr_api::{FinancialState, Response};
