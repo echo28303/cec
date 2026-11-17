@@ -780,9 +780,8 @@ fn import_policy(
     let response = client.deliver_once_authorized(&retained, &grant).unwrap();
     assert!(
         response.error_code.is_none(),
-        "contact acceptance status={:?} error_code={:?}",
-        response.status,
-        response.error_code
+        "contact acceptance {}",
+        serde_json::to_string(&(response.status, response.error_code)).unwrap()
     );
     assert!(matches!(
         response.status,
