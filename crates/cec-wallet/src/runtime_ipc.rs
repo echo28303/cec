@@ -2728,22 +2728,27 @@ mod tests {
                 issued_at: 1,
                 valid_until: 100,
             };
+            let contact_history = vec![cec_api::encode(&vec![
+                0;
+                cec_crypto::pndr_contacts::BUNDLE_BODY_LEN
+                    + 64
+            ])];
             for operation in [
                 Command::PreviewContact {
                     root_hex: "11".repeat(32),
-                    label: String::new(),
-                    history_b64: vec![cec_api::encode(&[1])],
+                    label: "contact".into(),
+                    history_b64: contact_history.clone(),
                 },
                 Command::AcceptContact {
                     acceptance_id_hex: "22".repeat(32),
                     review,
-                    label: String::new(),
-                    history_b64: vec![cec_api::encode(&[1])],
+                    label: "contact".into(),
+                    history_b64: contact_history.clone(),
                 },
                 Command::VerifyContact {
                     root_hex: "11".repeat(32),
-                    label: String::new(),
-                    history_b64: vec![cec_api::encode(&[1])],
+                    label: "contact".into(),
+                    history_b64: contact_history.clone(),
                 },
                 Command::Contact {
                     root_hex: "11".repeat(32),
