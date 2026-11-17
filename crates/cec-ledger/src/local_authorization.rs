@@ -127,6 +127,7 @@ fn retained_root_matches_owner_format(root: &str, owner_frontier: bool) -> bool 
             && root != cec_core::pndr_dpos_b10_a6_binding::CURRENT_AUTHORITY_RUN_ROOT
             && root != cec_core::pndr_dpos_b10_a6_binding::CURRENT_HISTORY_RUN_ROOT
             && root != cec_core::pndr_dpos_b10_a6_binding::CURRENT_REPLAY_RUN_ROOT
+            && root != cec_core::pndr_dpos_b10_a6_binding::OWNER_HISTORY_RUN_ROOT
             && root != cec_core::pndr_dpos_b10_a6_binding::WIDE_RUN_ROOT
             && root != cec_core::pndr_dpos_b10_a6_binding::ENROLLMENT_RUN_ROOT
     }
@@ -1644,10 +1645,12 @@ mod tests {
         assert!(selected::CURRENT_AUTHORITY_RUN_ROOT.ends_with("/target-03"));
         assert!(selected::CURRENT_HISTORY_RUN_ROOT.ends_with("/target-04"));
         assert!(selected::CURRENT_REPLAY_RUN_ROOT.ends_with("/target-05"));
+        assert!(selected::OWNER_HISTORY_RUN_ROOT.ends_with("/target-06"));
         for root in [
             selected::CURRENT_AUTHORITY_RUN_ROOT,
             selected::CURRENT_HISTORY_RUN_ROOT,
             selected::CURRENT_REPLAY_RUN_ROOT,
+            selected::OWNER_HISTORY_RUN_ROOT,
         ] {
             assert!(!super::retained_root_matches_owner_format(root, false));
             assert!(super::retained_root_matches_owner_format(root, true));

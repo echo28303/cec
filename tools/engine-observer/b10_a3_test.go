@@ -156,6 +156,9 @@ func b10A3SelectExecution(f *s03Fixture, cleanup bool) (b10A3Execution, error) {
 }
 
 func b10NativeCheckInvocation(f *s03Fixture, cleanup bool) error {
+	if err := b10A6V6CheckInvocation(f, cleanup); err != nil {
+		return err
+	}
 	if err := b10A6V5CheckInvocation(f, cleanup); err != nil {
 		return err
 	}
@@ -190,6 +193,9 @@ func b10NativeCheckInvocation(f *s03Fixture, cleanup bool) error {
 }
 
 func b10NativeGuardedCommit(f *s03Fixture, height int64, id types.BlockID, roster *types.ValidatorSet, timestamp time.Time) (*types.Commit, error) {
+	if err := b10A6V6CheckInvocation(f, false); err != nil {
+		return nil, err
+	}
 	if err := b10A6V5CheckInvocation(f, false); err != nil {
 		return nil, err
 	}

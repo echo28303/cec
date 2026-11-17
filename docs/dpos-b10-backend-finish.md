@@ -177,3 +177,23 @@ file metadata unchanged. This no-signing audit opens no private writer or Guard.
 The fixture now runs the normal loader once and reuses its checked genesis for
 configuration refusals, removing seven repeated profile loads. A separate fresh
 selection uses the same closed parser, profile and limits.
+
+Checkpoint `005c5cca4aad3d5e8d7438d438745e27c5490a2a` and build
+`629287162cb37eeec5de1ea25b2b9c08fb3c5062dd5b9a31235edc61fad743c7`
+passed seven Rust and twelve Go checks. Its native run reached H10, passed the
+normal admission probes and created a protected wallet. The first Adopt command
+then returned `Network` from a stale owner-history schema allowlist, before
+preparation, reservation, plan, lock or proof creation. This was a schema
+rejection rather than an attempted HTTP request. The59.21-second run stopped
+all owned processes, retaining its wallet, keys and signed H11 successor. The
+owner gate now uses the existing typed V1/V2 selector while preserving the
+original admission and exact descriptor/context/genesis checks. A no-effect
+genuine-history regression precedes further signing.
+
+The genuine retained-history owner-gate regression passes against that used
+context: an admitted original and exact parsed replay descriptor succeed; wrong
+context, genesis and descriptor refuse. The same audit confirms full replay and
+current-cut behavior without opening private state or creating effects. The
+selected command trace found no further stale schema gate in preparation,
+proving, confirmation, lookup or history. A separate fresh selection will
+exercise those paths through native completion.

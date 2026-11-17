@@ -630,14 +630,21 @@ pub(super) fn audit_retained_public_bootstrap() {
 /// actual normal current-cut selector. Derived public caches may be written;
 /// original signed files and every private wallet/Guard/key remain untouched.
 pub(super) fn audit_retained_public_full_replay() {
+    audit_retained_public_full_replay_selected(target_fixture::V4);
+}
+pub(super) fn audit_retained_public_owner_gate() {
+    audit_retained_public_full_replay_selected(target_fixture::V5);
+}
+fn audit_retained_public_full_replay_selected(selected: target_fixture::CurrentSelection) {
+    let prefix = selected.prefix;
     assert_eq!(
-        std::env::var("CEC_B10_A6_V4_PUBLIC_FULL_REPLAY_AUDIT").unwrap(),
+        std::env::var(format!("{prefix}_PUBLIC_FULL_REPLAY_AUDIT")).unwrap(),
         "1"
     );
-    let root = PathBuf::from(std::env::var_os("CEC_B10_A6_V4_AREA").unwrap());
-    assert_eq!(root, Path::new(a6::CURRENT_HISTORY_RUN_ROOT));
+    let root = PathBuf::from(std::env::var_os(format!("{prefix}_AREA")).unwrap());
+    assert_eq!(root, Path::new(selected.root));
     assert_eq!(root.canonicalize().unwrap(), root);
-    let helper = PathBuf::from(std::env::var_os("CEC_B10_A6_V4_HELPER").unwrap());
+    let helper = PathBuf::from(std::env::var_os(format!("{prefix}_HELPER")).unwrap());
     let engine = root.join("engine/config/genesis.json");
     let blocks = root.join("public/blocks");
     let mut originals = vec![
@@ -690,6 +697,10 @@ pub(super) fn audit_retained_public_full_replay() {
     assert!(!genesis.ledger().evidence_history_matches(&blocks));
     let full =
         VerifiedReplay::replay_until(&genesis, &helper, &engine, &blocks, 9, deadline).unwrap();
+    crate::dpos_owner::test_retained_frontier_admitted_history(
+        &genesis,
+        full.ledger().descriptor(),
+    );
     let follow = full
         .verify_follow_on_until(&genesis, &helper, &engine, &blocks, deadline)
         .unwrap();
@@ -738,5 +749,5 @@ pub(super) fn audit_retained_public_full_replay() {
             "original public signed metadata changed"
         );
     }
-    println!("A6_PUBLIC_FULL_REPLAY_CURRENT_CUT_PASS {}",serde_json::to_string(&json!({"root":root,"full_replay_cut":9,"signed_follow_on":10,"qualified_full_extend":10,"current_normal_cut":9,"wrong_genesis_floor_refused":true,"state_at10":observed["state"],"original_signed_file_metadata_unchanged":true,"original_rpc_binding_preserved":true,"derived_public_cache_writes_permitted":true,"native_signatures":0,"new_proofs":0,"private_writer_wallet_key_or_guard_opens":0,"scope":"retained failed target04 public prefix, signed-offline clock; no chain restart, financial effects or original invocation renewal"})).unwrap());
+    println!("A6_PUBLIC_FULL_REPLAY_CURRENT_CUT_PASS {}",serde_json::to_string(&json!({"root":root,"full_replay_cut":9,"signed_follow_on":10,"qualified_full_extend":10,"current_normal_cut":9,"wrong_genesis_floor_refused":true,"owning_protected_command_history_gate":true,"owner_gate_crossed_context_genesis_descriptor_refused":true,"state_at10":observed["state"],"original_signed_file_metadata_unchanged":true,"original_rpc_binding_preserved":true,"derived_public_cache_writes_permitted":true,"native_signatures":0,"new_proofs":0,"private_writer_wallet_key_or_guard_opens":0,"scope":"retained failed selected Target public prefix, signed-offline clock; no chain restart, financial effects or original invocation renewal"})).unwrap());
 }

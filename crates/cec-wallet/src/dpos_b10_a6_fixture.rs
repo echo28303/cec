@@ -127,8 +127,14 @@ pub(super) const V5: CurrentSelection = CurrentSelection {
     invocation: "cec-dpos-b10-a6-current-replay-invocation-v5",
     execution: "cec-dpos-b10-a6-current-replay-execution-v5",
 };
+pub(super) const V6: CurrentSelection = CurrentSelection {
+    root: a6::OWNER_HISTORY_RUN_ROOT,
+    prefix: "CEC_B10_A6_V6",
+    invocation: "cec-dpos-b10-a6-current-owner-history-invocation-v6",
+    execution: "cec-dpos-b10-a6-current-owner-history-execution-v6",
+};
 pub(super) fn current_spec(root: &Path) -> Option<CurrentSelection> {
-    [V3, V4, V5]
+    [V3, V4, V5, V6]
         .into_iter()
         .find(|selected| root == Path::new(selected.root))
 }
@@ -225,7 +231,7 @@ fn selected_offer_shape(root: &Path, height: u64, actual: &[Offer]) -> bool {
 }
 #[test]
 fn a6_current_offer_sequence_respects_successor_gaps() {
-    for selected in [V3, V4, V5] {
+    for selected in [V3, V4, V5, V6] {
         let root = Path::new(selected.root);
         for height in 1..=46 {
             let actual = match height {

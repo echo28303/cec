@@ -1542,8 +1542,18 @@ enum Primary {
     TargetCurrentAuthority,
     TargetCurrentHistory,
     TargetCurrentReplay,
+    TargetOwnerHistory,
     WideCommission,
     Enrollment,
+}
+pub(super) fn audit_target_replay_public_owner_gate() {
+    current_fixture::audit_retained_public_owner_gate();
+}
+pub(super) async fn run_target_owner_history_primary() {
+    run_fresh_primary(Primary::TargetOwnerHistory).await;
+}
+pub(super) async fn audit_target_owner_history_cold_process() {
+    cold_audit::run_owner_history().await;
 }
 pub(super) async fn run_target_replay_primary() {
     run_fresh_primary(Primary::TargetCurrentReplay).await;
@@ -1600,6 +1610,7 @@ async fn run_fresh_primary(kind: Primary) {
         Primary::TargetCurrentAuthority => Some(target_fixture::V3),
         Primary::TargetCurrentHistory => Some(target_fixture::V4),
         Primary::TargetCurrentReplay => Some(target_fixture::V5),
+        Primary::TargetOwnerHistory => Some(target_fixture::V6),
         _ => None,
     };
     let current_target_fixture = current_selection.is_some();

@@ -1631,27 +1631,28 @@ fn check_admitted_history(
     // genesis can authorize this owner; the replay must bind that same context.
     let admitted = genesis.ledger().descriptor();
     let raw: Value = serde_json::from_slice(admitted.bytes()).map_err(|_| WalletError::Artifact)?;
-    if !matches!(
-        raw.get("schema_version").and_then(Value::as_str),
-        Some(
-            "cec-network-dpos-i5-local-v1"
-                | cec_core::pndr_dpos_b10_p2_binding::DESCRIPTOR_SCHEMA
-                | cec_core::pndr_dpos_b10_p3_binding::DESCRIPTOR_SCHEMA
-                | cec_core::pndr_dpos_b10_p3_f1_binding::DESCRIPTOR_SCHEMA
-                | cec_core::pndr_dpos_b10_p6_binding::DESCRIPTOR_SCHEMA
-                | cec_core::pndr_dpos_b10_p7_binding::DESCRIPTOR_SCHEMA
-                | cec_core::pndr_dpos_b10_a1_binding::DESCRIPTOR_SCHEMA
-                | "cec-network-dpos-s06-local-v3"
-                | cec_core::pndr_dpos_b06_binding::DESCRIPTOR_SCHEMA
-                | cec_core::pndr_dpos_b04_binding::DESCRIPTOR_SCHEMA
-                | "cec-network-dpos-s05-p7-local-v1"
-                | "cec-network-dpos-s05-p9-local-v1"
-                | "cec-network-dpos-s05-p10-local-v1"
-                | "cec-network-dpos-s05-p11-local-v1"
-                | "cec-network-nam-s10-local-v1"
-                | "cec-network-nam-s12-local-v1"
-        )
-    ) || !admitted.dpos_enabled()
+    if !(admitted.dpos_b10_retained_local()
+        || matches!(
+            raw.get("schema_version").and_then(Value::as_str),
+            Some(
+                "cec-network-dpos-i5-local-v1"
+                    | cec_core::pndr_dpos_b10_p2_binding::DESCRIPTOR_SCHEMA
+                    | cec_core::pndr_dpos_b10_p3_binding::DESCRIPTOR_SCHEMA
+                    | cec_core::pndr_dpos_b10_p3_f1_binding::DESCRIPTOR_SCHEMA
+                    | cec_core::pndr_dpos_b10_p6_binding::DESCRIPTOR_SCHEMA
+                    | cec_core::pndr_dpos_b10_p7_binding::DESCRIPTOR_SCHEMA
+                    | "cec-network-dpos-s06-local-v3"
+                    | cec_core::pndr_dpos_b06_binding::DESCRIPTOR_SCHEMA
+                    | cec_core::pndr_dpos_b04_binding::DESCRIPTOR_SCHEMA
+                    | "cec-network-dpos-s05-p7-local-v1"
+                    | "cec-network-dpos-s05-p9-local-v1"
+                    | "cec-network-dpos-s05-p10-local-v1"
+                    | "cec-network-dpos-s05-p11-local-v1"
+                    | "cec-network-nam-s10-local-v1"
+                    | "cec-network-nam-s12-local-v1"
+            )
+        ))
+        || !admitted.dpos_enabled()
         || !admitted.network_admission_allowed()
         || replayed.bytes() != admitted.bytes()
         || context != genesis.ledger().context()
@@ -1660,6 +1661,53 @@ fn check_admitted_history(
         return Err(WalletError::Network);
     }
     Ok(())
+}
+/// Genuine public-history regression shared by the selected no-effect audit.
+/// The supplied genesis was admitted by the normal loader; replay alone carries
+/// no local permit and cannot replace that original authority.
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+pub(crate) fn test_retained_frontier_admitted_history(
+    genesis: &cec_abci::genesis::ApplicationGenesis,
+    replayed: &cec_ledger::descriptor::NetworkDescriptor,
+) {
+    let admitted = genesis.ledger().descriptor();
+    assert!(admitted.dpos_b10_retained_frontier_local());
+    assert!(admitted.network_admission_allowed());
+    let decoded = cec_ledger::descriptor::NetworkDescriptor::parse_nam(
+        replayed.bytes(),
+        replayed.nam_genesis(),
+        replayed.nam_artifacts(),
+        cec_ledger::descriptor_digest(replayed.bytes()),
+    )
+    .unwrap();
+    let replayed = &decoded;
+    assert!(!replayed.network_admission_allowed());
+    let context = genesis.ledger().context();
+    let original = genesis.ledger().genesis_hash();
+    check_admitted_history(genesis, replayed, context, original).unwrap();
+    let mut wrong_context = context;
+    wrong_context.config[0] ^= 1;
+    assert!(check_admitted_history(genesis, replayed, wrong_context, original).is_err());
+    let mut wrong_genesis = original;
+    wrong_genesis[0] ^= 1;
+    assert!(check_admitted_history(genesis, replayed, context, wrong_genesis).is_err());
+    let mut changed: Value = serde_json::from_slice(replayed.bytes()).unwrap();
+    let count = changed["consensus_limits"]["max_checkpoint_transactions"]
+        .as_u64()
+        .unwrap();
+    changed["consensus_limits"]["max_checkpoint_transactions"] =
+        json!(if count == 1 { 2 } else { 1 });
+    let bytes = cec_core::cj::encode(&changed).unwrap();
+    // The current integrated descriptor itself may reject altered resource
+    // limits before an owner binding can be formed; that is also a refusal.
+    if let Ok(crossed) = cec_ledger::descriptor::NetworkDescriptor::parse_nam(
+        &bytes,
+        replayed.nam_genesis(),
+        replayed.nam_artifacts(),
+        cec_ledger::descriptor_digest(&bytes),
+    ) {
+        assert!(check_admitted_history(genesis, &crossed, context, original).is_err());
+    }
 }
 /// Shared owner composition from authenticated state and private consumed claims.
 /// This grants no live admission, replay capability or writable archive authority.

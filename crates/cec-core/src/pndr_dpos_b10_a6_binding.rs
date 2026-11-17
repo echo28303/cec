@@ -103,6 +103,9 @@ pub const CURRENT_HISTORY_RUN_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_
 /// Fresh selection after the shared full-replay source correction. All used
 /// target namespaces retain their original readers and signed histories.
 pub const CURRENT_REPLAY_RUN_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b10-p7-a6/target-05";
+/// Fresh selection after the protected owner history gate correction. Used
+/// target namespaces retain their original readers and signed histories.
+pub const OWNER_HISTORY_RUN_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b10-p7-a6/target-06";
 /// Independent finite wide-family execution; does not enter semantic parameters.
 pub const WIDE_RUN_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b10-p7-a6/wide-01";
 pub const WIDE_MAX_HEIGHT: u64 = 96;
@@ -156,6 +159,7 @@ mod tests {
         assert!(!text.contains(super::CURRENT_AUTHORITY_RUN_ROOT));
         assert!(!text.contains(super::CURRENT_HISTORY_RUN_ROOT));
         assert!(!text.contains(super::CURRENT_REPLAY_RUN_ROOT));
+        assert!(!text.contains(super::OWNER_HISTORY_RUN_ROOT));
         println!(
             "A6_V2_PROFILE={}",
             hex::encode(super::owner_frontier_profile())

@@ -2126,3 +2126,14 @@ pub(crate) async fn run_retained_target_replay_primary() {
 pub(crate) async fn audit_retained_target_replay_cold_process() {
     a1::audit_target_replay_cold_process().await;
 }
+
+pub(crate) fn audit_retained_target_replay_public_owner_gate() {
+    a1::audit_target_replay_public_owner_gate();
+}
+
+pub(crate) async fn run_retained_target_owner_history_primary() {
+    a1::run_target_owner_history_primary().await;
+}
+pub(crate) async fn audit_retained_target_owner_history_cold_process() {
+    a1::audit_target_owner_history_cold_process().await;
+}

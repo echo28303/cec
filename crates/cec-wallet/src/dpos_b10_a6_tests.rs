@@ -72,3 +72,20 @@ async fn genuine_retained_target_native_payout_current_replay() {
 async fn completed_target_v5_cold_process_owner_guard_audit() {
     crate::dpos_b10_p4_tests::audit_retained_target_replay_cold_process().await;
 }
+
+#[test]
+#[ignore = "retained target05 owning protected-command public history gate; derived cache permitted, no wallet/key/Guard opens or effects"]
+fn retained_target_v5_public_owner_gate_audit() {
+    crate::dpos_b10_p4_tests::audit_retained_target_replay_public_owner_gate();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "fresh target-06 owning protected-command history integration; separate V6 finite invocation"]
+async fn genuine_retained_target_native_payout_owner_history() {
+    crate::dpos_b10_p4_tests::run_retained_target_owner_history_primary().await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "completed target-06 separate cold process; no keys/proofs/money/signatures"]
+async fn completed_target_v6_cold_process_owner_guard_audit() {
+    crate::dpos_b10_p4_tests::audit_retained_target_owner_history_cold_process().await;
+}
