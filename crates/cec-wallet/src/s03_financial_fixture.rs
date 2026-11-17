@@ -458,6 +458,117 @@ impl Services {
         }
         Ok(services)
     }
+    /// Reopen only this retained original service selection. Missing retained
+    /// authority refuses before the coordinator can initialize any namespace.
+    pub fn resume(workers: &Workers, deadline: Instant) -> Result<Self> {
+        for pin in [&workers.archive, &workers.coordinator] {
+            executable(pin)?;
+        }
+        crate::pndr_owner_setup::private_directory(root())?;
+        let mut expected = b"PNDRCURRENTD\x01\x01".to_vec();
+        for path in [root(), &root().join("clock"), &workers.archive.path] {
+            blob(&mut expected, path)?;
+        }
+        expected
+            .extend(hex::decode(&workers.archive.sha256_hex).map_err(|_| WalletError::Artifact)?);
+        for role in ["p", "q", "r"] {
+            private_tmpfs(&root().join("w").join(role))?;
+            private_tmpfs(&root().join(role))?;
+            for name in [
+                "original",
+                "recovery-backend",
+                "receive-key.cipher",
+                "change-key.cipher",
+            ] {
+                let path = root().join("w").join(role).join(name);
+                crate::secret_store::read_private(&path, 65536)?;
+                blob(&mut expected, &path)?;
+            }
+            for domain in ["sa", "sb", "ra", "rb"] {
+                let path = root().join(role).join(domain);
+                crate::pndr_owner_setup::private_directory(&path)?;
+                for name in ["config", "seed"] {
+                    crate::secret_store::read_private(&path.join(name), 16384)?;
+                }
+                crate::pndr_owner_setup::private_directory(&path.join("db"))?;
+            }
+            for name in [
+                "enrollment",
+                "original-recovery-kit",
+                "own-receive-enrollment",
+                "own-receive-original",
+                "writer-context",
+            ] {
+                crate::secret_store::read_private(&root().join(role).join(name), 16384)?;
+            }
+        }
+        for name in [
+            "service-a",
+            "service-b",
+            "domain-a",
+            "domain-b",
+            "session-a",
+            "session-b",
+            "session-c",
+            "provider-setup-inputs",
+        ] {
+            require(crate::secret_store::read_private(&root().join(name), 32)?.len() == 32)?;
+        }
+        // Preserve the original funded clock byte-for-byte; no write or renewal.
+        crate::secret_store::read_private(&root().join("clock"), 64)?;
+        let plan = root().join("provider-setup-plan");
+        require(crate::secret_store::read_private(&plan, 16384)? == expected)?;
+        let captures = root().join("runtime-captures");
+        private_tmpfs(&captures)?;
+        let serial = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| WalletError::Io)?
+            .as_nanos();
+        let log = |suffix| {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(captures.join(format!("coordinator-resume-{serial}.{suffix}")))
+                .map_err(|_| WalletError::Io)
+        };
+        let mut command = Command::new(&workers.coordinator.path);
+        command
+            .args([std::ffi::OsStr::new("--local-current"), plan.as_os_str()])
+            .env_clear()
+            .env("RAYON_NUM_THREADS", "1")
+            .stdin(Stdio::null())
+            .stdout(log("stdout")?)
+            .stderr(log("stderr")?);
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setpgid(0, 0) == 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            });
+        }
+        let mut services = Self {
+            child: command.spawn().map_err(|_| WalletError::Io)?,
+        };
+        while !["p", "q", "r"]
+            .iter()
+            .all(|role| root().join(role).join("c.sock").exists())
+        {
+            require(
+                Instant::now() < deadline
+                    && services
+                        .child
+                        .try_wait()
+                        .map_err(|_| WalletError::Io)?
+                        .is_none(),
+            )?;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(services)
+    }
     pub fn stop(mut self) -> Result<()> {
         self.stop_inner()
     }

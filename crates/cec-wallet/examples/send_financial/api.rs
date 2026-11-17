@@ -85,10 +85,117 @@ pub struct FinancialApi {
     genesis: Arc<ApplicationGenesis>,
     writers: Vec<DurableWriter>,
     checkpoints: BTreeMap<u64, checkpoints::Checkpoint>,
+    /// HTTP attempts observed in this process only. Reopening cannot infer
+    /// historical attempts from monetary receipts or signing journals.
     pub submit_requests: u64,
 }
 
 impl FinancialApi {
+    /// Reopen only the original four retained signing stores. Missing private
+    /// history is a hard refusal; public replay never creates an identity.
+    /// Supplied checkpoints restore response DATA from independently signed
+    /// history without another Stage, Commit, Reserve, or Publish callback.
+    pub fn open(
+        root: &Path,
+        genesis: Arc<ApplicationGenesis>,
+        checkpoints: Vec<SignedCheckpoint>,
+    ) -> Self {
+        assert!(genesis.ledger().staking().is_none());
+        assert!(genesis.ledger().descriptor().network_admission_allowed());
+        let writers: Vec<_> = (0..4)
+            .map(|index| {
+                let writer = DurableWriter::open_nam(
+                    WriterConfig {
+                        database: root.join(format!("writer-{index}/database")),
+                        identity: root.join(format!("writer-{index}/identity")),
+                    },
+                    genesis.ledger().clone(),
+                )
+                .unwrap();
+                assert_eq!(
+                    writer.public_key().unwrap(),
+                    genesis.ledger().descriptor().members()[index].cec_public_key
+                );
+                assert!(!writer.status().unwrap().signing_halted);
+                writer
+            })
+            .collect();
+        let head = writers[0].committed_head().unwrap();
+        assert_eq!(checkpoints.len() as u64, head.height);
+        for writer in &writers[1..] {
+            assert_eq!(writer.committed_head().unwrap(), head);
+        }
+        let mut restored = BTreeMap::new();
+        for (index, signed) in checkpoints.into_iter().enumerate() {
+            let checked = signed.verified.ledger();
+            let height = index as u64 + 1;
+            assert_eq!(checked.height(), height);
+            assert_eq!(checked.context(), genesis.ledger().context());
+            assert_eq!(
+                checked.descriptor().bytes(),
+                genesis.ledger().descriptor().bytes()
+            );
+            assert_eq!(
+                signed.verified.engine_genesis_sha256(),
+                genesis.engine_sha256()
+            );
+            let evidence = signed
+                .verified
+                .blocks()
+                .iter()
+                .find(|b| b.height == height)
+                .unwrap();
+            assert_eq!(
+                Id::from(Sha256::digest(&signed.block)),
+                evidence.block_file_sha256
+            );
+            assert_eq!(
+                Id::from(Sha256::digest(&signed.commit)),
+                evidence.commit_file_sha256
+            );
+            let entries = signed_entries(
+                &signed.block,
+                genesis.ledger().descriptor().limits().max_checkpoint_bytes,
+                height,
+            );
+            for writer in &writers {
+                let record = writer
+                    .checkpoint_record(height)
+                    .unwrap()
+                    .expect("retained committed checkpoint");
+                assert!(record.committed && record.native_input.is_none());
+                assert_eq!(record.entries, entries);
+                assert_eq!(record.engine_block_hash, evidence.block_hash);
+                assert_eq!(record.state_hash, checked.state_hash());
+                assert_eq!(record.root, checked.root());
+                assert_eq!(record.tree_size, checked.tree_size());
+            }
+            restored.insert(
+                height,
+                checkpoints::Checkpoint {
+                    height,
+                    block: signed.block.into(),
+                    commit: signed.commit.into(),
+                    replay: checkpoints::Replay {
+                        state_hash: checked.state_hash(),
+                        root: checked.root(),
+                        tree_size: checked.tree_size(),
+                        engine_block_hash: evidence.block_hash,
+                    },
+                },
+            );
+        }
+        let api = Self {
+            genesis,
+            writers,
+            checkpoints: restored,
+            submit_requests: 0,
+        };
+        // Authenticate agreement about the original retained receipt set too.
+        let _ = api.pending_entries();
+        api
+    }
+
     pub fn create(
         root: &Path,
         genesis: Arc<ApplicationGenesis>,
@@ -143,6 +250,12 @@ impl FinancialApi {
         first.entries.into_iter().map(|(_, entry)| entry).collect()
     }
 
+    /// Unique complete monetary packets, not a reconstructed HTTP attempt
+    /// count. Partial signing duties remain retained by each writer journal.
+    pub fn retained_packet_count(&self) -> usize {
+        self.ledger().committed_payments().len() + self.pending_entries().len()
+    }
+
     /// Persist exactly the checkpoint independently reconstructed from signed
     /// history. An H result requires the separately signed H+1 header in replay.
     pub fn commit_signed(&mut self, entries: &[Vec<u8>], signed: SignedCheckpoint) {
@@ -174,33 +287,11 @@ impl FinancialApi {
         assert_eq!(block.engine_hash, Some(evidence.block_hash));
         // The raw JSON export was joined to independently signed evidence
         // above. Compare its complete transaction vector, including empties.
-        let exported: Value = serde_json::from_slice(&signed.block).unwrap();
-        let exported = exported.get("result").unwrap_or(&exported);
-        assert_eq!(
-            exported["block"]["header"]["height"]
-                .as_str()
-                .unwrap()
-                .parse::<u64>()
-                .unwrap(),
-            height
+        let exact_entries = signed_entries(
+            &signed.block,
+            before.descriptor().limits().max_checkpoint_bytes,
+            height,
         );
-        let transactions = &exported["block"]["data"]["txs"];
-        let exact_entries: Vec<Vec<u8>> = if transactions.is_null() {
-            Vec::new()
-        } else {
-            transactions
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|tx| {
-                    cec_api::decode(
-                        tx.as_str().unwrap(),
-                        before.descriptor().limits().max_checkpoint_bytes,
-                    )
-                    .unwrap()
-                })
-                .collect()
-        };
         assert_eq!(exact_entries, entries);
         for writer in &self.writers {
             let record = writer
@@ -242,6 +333,28 @@ impl FinancialApi {
             .payment_id(&payment)
             .map_err(ledger_error)?;
         if ledger.applied().contains_key(&id) {
+            return self.status(id);
+        }
+        if let Some(receipt) = self.writers[0]
+            .artifacts(cec_store::ArtifactKind::Receipt, id, 1)
+            .map_err(store_error)?
+            .pop()
+        {
+            let roster = ledger
+                .cec_roster_at(ledger.height() + 1)
+                .map_err(ledger_error)?;
+            let original = Receipt::decode_selected(
+                &receipt,
+                &ledger.context(),
+                &roster,
+                ledger.descriptor().limits().max_transaction_bytes,
+                ledger.descriptor().receipt_profile(),
+            )
+            .map_err(core_error)?;
+            if original.payment != payment {
+                return Err(Code::SafetyHalt);
+            }
+            // Exact original observation only: no new vote or packet.
             return self.status(id);
         }
         // Admission verifies the actual candidate proof, signatures, current
@@ -482,6 +595,30 @@ impl Drop for ApiServer {
         if let Some(server) = self.server.take() {
             self.runtime.block_on(server.shutdown());
         }
+    }
+}
+
+fn signed_entries(raw: &[u8], maximum: usize, height: u64) -> Vec<Vec<u8>> {
+    let exported: Value = serde_json::from_slice(raw).unwrap();
+    let exported = exported.get("result").unwrap_or(&exported);
+    assert_eq!(
+        exported["block"]["header"]["height"]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap(),
+        height
+    );
+    let transactions = &exported["block"]["data"]["txs"];
+    if transactions.is_null() {
+        Vec::new()
+    } else {
+        transactions
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tx| cec_api::decode(tx.as_str().unwrap(), maximum).unwrap())
+            .collect()
     }
 }
 

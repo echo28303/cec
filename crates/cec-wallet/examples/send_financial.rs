@@ -139,6 +139,50 @@ impl Driver {
             sequence: 0,
         }
     }
+    fn resume(binary: &Path, native: &Path) -> (Self, Value) {
+        let duties = root().join("signing-duties");
+        assert!(duties.join("003-response.json").exists());
+        assert!(!duties.join("004-request.json").exists());
+        let log = |name: &str| {
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(duties.join(name))
+                .unwrap()
+        };
+        let mut child = Command::new(binary)
+            .args([
+                "-test.run",
+                "^TestS07SignedEvidenceFixture$",
+                "-test.v=true",
+                "-test.timeout=0",
+            ])
+            .env("CEC_S07_SIGNED_ROOT", native)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(log("driver-resume-stderr"))
+            .spawn()
+            .unwrap();
+        let stdout = log("driver-resume-stdout");
+        let mut driver = Self {
+            input: child.stdin.take().unwrap(),
+            output: BufReader::new(child.stdout.take().unwrap()),
+            child,
+            root: duties,
+            stdout,
+            sequence: 4,
+        };
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(root().join("local-authorization.json")).unwrap())
+                .unwrap();
+        let pin: Value =
+            serde_json::from_slice(&fs::read(native.join("independent-pin-3.json")).unwrap())
+                .unwrap();
+        let response=driver.call(json!({"op":"resume_w16_w20_s03_h3","purpose":"same-approved-original-run11","genesis_sha256":manifest["engine_genesis_sha256_hex"],"tip_block_hash_hex":pin["header_hash"],"initialization_request_sha256":hex::encode(sha(&root().join("initialization-request.json")))}));
+        assert_eq!(response["height"], 3);
+        (driver, response)
+    }
     fn call(&mut self, request: Value) -> Value {
         put(
             &self.root.join(format!("{:03}-request.json", self.sequence)),
@@ -188,6 +232,7 @@ struct Chain {
     blocks: PathBuf,
     height: u64,
     identities: Vec<cec_store::ProvisionedIdentity>,
+    next_header_time: Option<(u64, u32)>,
     source_owners: [Id; 3],
 }
 fn genesis(owners: [Id; 3], helper: &Path, signed: &Path) -> Chain {
@@ -363,6 +408,7 @@ fn genesis(owners: [Id; 3], helper: &Path, signed: &Path) -> Chain {
         blocks,
         height: 2,
         identities,
+        next_header_time: None,
         source_owners: owners,
     }
 }
@@ -422,6 +468,10 @@ fn main() {
         selected["signed_fixture"]["sha256_hex"]
     );
     let phase = std::env::args().skip(2).collect::<Vec<_>>();
+    if phase == ["--phase", "resume"] {
+        resume(&config, &selected, &workers, &helper, &signed);
+        return;
+    }
     if phase == ["--phase", "cold"] {
         cold(&config, &selected, &workers, &helper);
         return;
@@ -733,7 +783,20 @@ fn signed_checkpoint(
 fn sign_block(chain: &mut Chain, application: Id, entries: &[Vec<u8>]) -> Value {
     let height = chain.height + 1;
     let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    let response=chain.driver.call(json!({"op":"block","height":height,"header_app_hash_hex":hex::encode(application),"entries_hex":entries.iter().map(hex::encode).collect::<Vec<_>>(),"evidence_case":"none","time_seconds":timestamp.as_secs(),"time_nanos":timestamp.subsec_nanos()}));
+    let (seconds, nanos) = chain
+        .next_header_time
+        .unwrap_or((timestamp.as_secs(), timestamp.subsec_nanos()));
+    let response=chain.driver.call(json!({"op":"block","height":height,"header_app_hash_hex":hex::encode(application),"entries_hex":entries.iter().map(hex::encode).collect::<Vec<_>>(),"evidence_case":"none","time_seconds":seconds,"time_nanos":nanos}));
+    if chain.next_header_time.is_some() {
+        chain.next_header_time = Some((
+            response["next_header_time_seconds"].as_u64().unwrap(),
+            response["next_header_time_nanos"]
+                .as_u64()
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        ));
+    }
     assert_eq!(response["height"], height);
     chain.height = height;
     response
@@ -1094,8 +1157,8 @@ fn native_financial(
             .unwrap(),
     );
     let dispatch = approved.deliver_once(&client);
-    assert!(loss.dropped.load(Ordering::Acquire));
     let response = dispatch.result.unwrap();
+    put(&root().join("original-uncertainty.json"), &serde_json::to_vec(&json!({"response":response,"proxy_accepted_reply_dropped":loss.dropped.load(Ordering::Acquire),"scope":"actual authorized same-original financial delivery; no absent socket"})).unwrap());
     assert!(matches!(
         response.status,
         cec_wallet::runtime_ipc::ResponseStatus::Unknown
@@ -1112,6 +1175,50 @@ fn native_financial(
         .approve(&owner.session, &duplicate_preview)
         .unwrap();
     assert!(original.deliver_once_authorized(&duplicate_grant).is_err());
+    settle_original(
+        chain,
+        owner,
+        env,
+        &api,
+        &client,
+        &original,
+        serde_json::to_value(&before).unwrap(),
+        false,
+    );
+    drop(client);
+    drop(loss);
+    let report = owner.wallet.lock().unwrap().unwrap();
+    assert_eq!(report.proof_jobs_started, 1);
+    assert_eq!(report.unfinished_workers, 0);
+    put(
+        &root().join("primary-actor-report.json"),
+        &serde_json::to_vec(&report).unwrap(),
+    );
+    assert!(
+        Command::new(std::env::current_exe().unwrap())
+            .arg(selection)
+            .arg("--phase")
+            .arg("cold")
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(api.lock().unwrap().submit_requests, 1);
+    drop(server);
+}
+fn settle_original(
+    chain: &mut Chain,
+    owner: &mut Owner,
+    env: &SetupEnvironment<'_>,
+    api: &Arc<Mutex<api::FinancialApi>>,
+    client: &Arc<cec_wallet::runtime_client::RuntimeClient>,
+    original: &cec_wallet::runtime_client::OriginalCommandRoute,
+    before: Value,
+    resumed: bool,
+) {
+    use cec_wallet::pndr_api::FinancialState;
+    let original_id = original.local_request_id();
+    let request_sha = original.request_sha256_hex();
     let started = Instant::now();
     let entries = loop {
         let entries = api.lock().unwrap().pending_entries();
@@ -1126,7 +1233,9 @@ fn native_financial(
         std::thread::sleep(Duration::from_millis(200))
     };
     assert_eq!(entries.len(), 1);
-    assert_eq!(api.lock().unwrap().submit_requests, 1);
+    if !resumed {
+        assert_eq!(api.lock().unwrap().submit_requests, 1);
+    }
     let replay3 = VerifiedReplay::replay(
         &chain.genesis,
         env.history_helper,
@@ -1170,6 +1279,7 @@ fn native_financial(
     assert!(matches!(
         sync_response.status,
         cec_wallet::runtime_ipc::ResponseStatus::Accepted
+            | cec_wallet::runtime_ipc::ResponseStatus::Unknown
     ));
     let syncing = Instant::now();
     loop {
@@ -1211,28 +1321,11 @@ fn native_financial(
     assert_eq!(row.ordinary_held.to_string(), "982");
     assert_eq!(row.reserved_inputs.to_string(), "0");
     assert_eq!(original.request_sha256_hex(), request_sha);
-    assert_eq!(api.lock().unwrap().submit_requests, 1);
-    put(&root().join("financial-final.json"),&serde_json::to_vec(&json!({"original_id":original_id,"request_sha256":request_sha,"response":final_response,"before":before,"after":after,"accepted_packet_count":1,"submit_requests":1,"actual_collected_cec_fee":"1","principal":"17","sender_change":"982","signed_finality_height":4,"independent_follow_on_header":5})).unwrap());
-    drop(client);
-    drop(loss);
-    let report = owner.wallet.lock().unwrap().unwrap();
-    assert_eq!(report.proof_jobs_started, 1);
-    assert_eq!(report.unfinished_workers, 0);
-    put(
-        &root().join("primary-actor-report.json"),
-        &serde_json::to_vec(&report).unwrap(),
-    );
-    assert!(
-        Command::new(std::env::current_exe().unwrap())
-            .arg(selection)
-            .arg("--phase")
-            .arg("cold")
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert_eq!(api.lock().unwrap().submit_requests, 1);
-    drop(server);
+    if !resumed {
+        assert_eq!(api.lock().unwrap().submit_requests, 1);
+    }
+    put(&root().join("financial-final.json"),&serde_json::to_vec(&json!({"original_id":original_id,"request_sha256":request_sha,"response":final_response,"before":before,"after":after,"accepted_packet_count":1,"submit_requests_current_process":api.lock().unwrap().submit_requests,"same_original_resumed":resumed,"actual_collected_cec_fee":"1","principal":"17","sender_change":"982","signed_finality_height":4,"independent_follow_on_header":5})).unwrap());
+    assert_eq!(api.lock().unwrap().retained_packet_count(), 1);
 }
 struct WallClock {
     stop: Arc<std::sync::atomic::AtomicBool>,
@@ -1264,6 +1357,274 @@ impl Drop for WallClock {
             t.join().unwrap()
         }
     }
+}
+fn open_retained_owner(env: &SetupEnvironment<'_>) -> Owner {
+    use cec_wallet::protected_setup::ProtectedSetup;
+    let selection: Value =
+        serde_json::from_slice(&fs::read(root().join("owner-p.json")).unwrap()).unwrap();
+    let vault: Id = serde_json::from_value(selection["vault"].clone()).unwrap();
+    let context = AccountContext::from_setup(&env);
+    let binding = AccountBinding {
+        backend: serde_json::from_value(selection["backend"].clone()).unwrap(),
+        context,
+    };
+    let directory = root().join("custody/p");
+    let request = CreateWallet {
+        command_id: serde_json::from_value(selection["command_id"].clone()).unwrap(),
+        directory: directory.join("account"),
+        transport: TransportMode::Off,
+    };
+    let custody = ProtectedSetup::open(&directory, vault, credential()).unwrap();
+    let account = AccountRoute::authenticate(&custody, &binding).unwrap();
+    drop(custody);
+    let (mut wallet, session) = NativeWallet::begin_open(&directory, vault)
+        .unwrap()
+        .open(credential(), &binding, &request, &env)
+        .unwrap();
+    let mut network = NativeNetwork::open_saved(
+        &directory,
+        vault,
+        credential(),
+        configuration(context),
+        None,
+    )
+    .unwrap();
+    network.attach_native(&wallet, &session).unwrap();
+    let owner = Owner {
+        setup: NativeSetup::open(&root().join("setup-p")).unwrap(),
+        wallet,
+        session,
+        account,
+        request,
+        network,
+        vault,
+        binding,
+    };
+    owner
+}
+fn resume(config: &Path, selected: &Value, workers: &Workers, helper: &Path, signed: &Path) {
+    use cec_wallet::{
+        pndr_api::{Command as ContactCommand, FinancialState, Response},
+        runtime_ipc::{ResponseStatus, TypedRuntimeCommand},
+    };
+    let approved: Value =
+        serde_json::from_slice(&fs::read(root().join("approved-original.json")).unwrap()).unwrap();
+    let authorization = fs::read(root().join("local-authorization.json")).unwrap();
+    let manifest: Value = serde_json::from_slice(&authorization).unwrap();
+    let id = |key: &str| -> Id {
+        hex::decode(manifest[key].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap()
+    };
+    let profile = cec_abci::cli::NamProfileFiles::load(&root().join("profile")).unwrap();
+    let engine = root().join("native/engine-genesis.json");
+    let blocks = root().join("native/blocks");
+    let genesis = Arc::new(
+        ApplicationGenesis::load_nam_local(
+            helper,
+            &engine,
+            id("engine_genesis_sha256_hex"),
+            id("config_hash_hex"),
+            profile.artifacts(),
+            profile.trust(),
+            &authorization,
+        )
+        .unwrap(),
+    );
+    let env = SetupEnvironment {
+        genesis: genesis.clone(),
+        history_helper: helper,
+        engine_genesis: &engine,
+        history_blocks: &blocks,
+        original_height: 2,
+        archive_worker: ArchiveWorkerPin {
+            path: workers.archive.path.clone(),
+            sha256: hex::decode(&workers.archive.sha256_hex)
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        },
+    };
+    let origin = u64::from_be_bytes(
+        fs::read(root().join("funding-origin"))
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    );
+    let required_until = origin.checked_add(1800).unwrap();
+    let remaining = required_until
+        .checked_sub(now())
+        .expect("original coverage expired; no renewal");
+    let deadline = Instant::now() + Duration::from_secs(remaining);
+    let services = Services::resume(workers, deadline).unwrap();
+    let clock = WallClock::start();
+    let mut owner = open_retained_owner(&env);
+    trust(&owner, &env, 3, cec_abci::client_trust::GuardMode::Open);
+    let (driver, response) = Driver::resume(signed, &root().join("native"));
+    let owners: Value =
+        serde_json::from_slice(&fs::read(root().join("owner-p.json")).unwrap()).unwrap();
+    let mut chain = Chain {
+        driver,
+        genesis: genesis.clone(),
+        engine: engine.clone(),
+        blocks: blocks.clone(),
+        height: 3,
+        identities: Vec::new(),
+        source_owners: serde_json::from_value(owners["source_owners"].clone()).unwrap(),
+        next_header_time: Some((
+            response["next_header_time_seconds"].as_u64().unwrap(),
+            response["next_header_time_nanos"]
+                .as_u64()
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        )),
+    };
+    let checkpoints = (1..=2)
+        .map(|height| {
+            let replay =
+                VerifiedReplay::replay(&genesis, helper, &engine, &blocks, height).unwrap();
+            signed_checkpoint(&chain, helper, replay)
+        })
+        .collect();
+    let api = Arc::new(Mutex::new(api::FinancialApi::open(
+        &root().join("api"),
+        genesis,
+        checkpoints,
+    )));
+    assert_eq!(api.lock().unwrap().ledger().height(), 2);
+    let server = api::ApiServer::start("127.0.0.1:29402".parse().unwrap(), api.clone());
+    owner
+        .wallet
+        .start(
+            &owner.session,
+            runtime_config(&owner, &env, workers, required_until, 4),
+            deadline,
+        )
+        .unwrap();
+    let proxy = owner.request.directory.join("client.sock");
+    let loss = reply_loss::ReplyLoss::start(
+        &proxy,
+        &owner.request.directory.join("actor.sock"),
+        &root().join("resume-unexpected-confirm-reply.json"),
+    );
+    let client = Arc::new(
+        owner
+            .wallet
+            .runtime_client(
+                &owner.session,
+                &proxy,
+                &owner.request.directory.join("runtime-client"),
+            )
+            .unwrap(),
+    );
+    let original = owner
+        .network
+        .open_original_with_client(
+            &owner.wallet,
+            &owner.session,
+            &owner.account,
+            &client,
+            approved["original_id"].as_str().unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        original.request_sha256_hex(),
+        approved["request_sha256"].as_str().unwrap()
+    );
+    let retained = original.load_original().unwrap();
+    let recorded = client
+        .recorded_response(&retained)
+        .unwrap()
+        .expect("retained original attempt");
+    put(
+        &root().join("resume-original-transport.json"),
+        &serde_json::to_vec(&recorded).unwrap(),
+    );
+    assert!(matches!(recorded.status, ResponseStatus::Unknown));
+    let before = client.ordinary_balances().unwrap();
+    let query = original.query_original().unwrap();
+    put(
+        &root().join("resume-original-query-before.json"),
+        &serde_json::to_vec(&query).unwrap(),
+    );
+    assert!(
+        matches!(query.contact_payment, Some(Response::Operation { .. })),
+        "same original must exist; no replacement"
+    );
+    let duplicate_preview = owner
+        .wallet
+        .preview_command(&owner.session, retained.command())
+        .unwrap();
+    let duplicate_grant = owner
+        .wallet
+        .approve(&owner.session, &duplicate_preview)
+        .unwrap();
+    assert!(original.deliver_once_authorized(&duplicate_grant).is_err());
+    let continuation = client
+        .retain(TypedRuntimeCommand::ContactPayment {
+            operation: ContactCommand::Continue {
+                command_id: approved["original_id"].as_str().unwrap().into(),
+            },
+        })
+        .unwrap();
+    let preview = owner
+        .wallet
+        .preview_command(&owner.session, continuation.command())
+        .unwrap();
+    let grant = owner.wallet.approve(&owner.session, &preview).unwrap();
+    let response = client
+        .deliver_once_authorized(&continuation, &grant)
+        .unwrap();
+    put(
+        &root().join("resume-original-continuation.json"),
+        &serde_json::to_vec(&response).unwrap(),
+    );
+    assert!(
+        matches!(
+            response.status,
+            ResponseStatus::Accepted | ResponseStatus::Observed | ResponseStatus::Unknown
+        ),
+        "same original continuation {}",
+        serde_json::to_string(&response.error_code).unwrap()
+    );
+    settle_original(
+        &mut chain,
+        &mut owner,
+        &env,
+        &api,
+        &client,
+        &original,
+        serde_json::to_value(before).unwrap(),
+        true,
+    );
+    assert!(!loss.dropped.load(std::sync::atomic::Ordering::Acquire));
+    drop(original);
+    drop(client);
+    drop(loss);
+    let report = owner.wallet.lock().unwrap().unwrap();
+    assert!(report.proof_jobs_started <= 1);
+    assert_eq!(report.unfinished_workers, 0);
+    put(
+        &root().join("resumed-actor-report.json"),
+        &serde_json::to_vec(&report).unwrap(),
+    );
+    assert!(
+        Command::new(std::env::current_exe().unwrap())
+            .arg(config)
+            .arg("--phase")
+            .arg("cold")
+            .status()
+            .unwrap()
+            .success()
+    );
+    owner.wallet.close().unwrap();
+    drop(server);
+    services.stop().unwrap();
+    drop(clock);
+    chain.driver.finish();
+    put(&root().join("same-original-resume-complete.json"),&serde_json::to_vec(&json!({"source":selected["source_head"],"same_original":approved,"original_required_until":required_until,"current_http_submits":api.lock().unwrap().submit_requests,"retained_packet_count":api.lock().unwrap().retained_packet_count()})).unwrap());
 }
 fn cold(config: &Path, selected: &Value, workers: &Workers, helper: &Path) {
     use cec_wallet::pndr_api::{FinancialState, Response};

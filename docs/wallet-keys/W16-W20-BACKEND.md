@@ -296,3 +296,9 @@ route representation; review handles remain RAM-only. S03 execution and cold
 qualification are recorded separately from the historical S01/S02 results in the
 new S03 support report. Complete Activity, GUI, S04–S08 and public activation are
 outside this caller contract.
+
+`RuntimeClient::recorded_response` reads the authenticated historical transport
+reply for an exact retained request, without contacting the actor. No receipt
+before an attempt returns `None`; a retained attempt with a missing receipt stays
+Unknown/guarded. This DATA never establishes current financial finality, renews
+terms or permits redelivery. Query the same original for its owning outcome.

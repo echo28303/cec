@@ -693,6 +693,8 @@ func s07RunFixture(t *testing.T, root string, input io.Reader, output io.Writer)
 			response, err = b05F1ResumeH2(&f, raw)
 		case "resume_b08_original_first_block":
 			response, err = b08ResumeOriginalFirstBlock(&f, raw)
+		case "resume_w16_w20_s03_h3":
+			response, err = w16w20s03ResumeH3(&f, raw)
 		case "resume_b10_a1_exact_prefix":
 			response, err = b10A1ResumeExactPrefix(&f, raw)
 		case "resume_b10_a3_h10_reconcile":
@@ -730,9 +732,15 @@ func s07RunFixture(t *testing.T, root string, input io.Reader, output io.Writer)
 		case "materialize_evidence":
 			response, err = s07MaterializeEvidence(&f, raw)
 		case "block":
-			response, err = s07Block(&f, raw)
+			if f.root == filepath.Join(w16w20s03Root, "native") && w16w20s03Resumed {
+				response, err = w16w20s03ContinueBlock(&f, raw)
+			} else if err = w16w20s03CheckNext(&f, raw, false); err == nil {
+				response, err = s07Block(&f, raw)
+			}
 		case "finish":
-			response, err = s07Finish(t, &f, raw)
+			if err = w16w20s03CheckNext(&f, raw, true); err == nil {
+				response, err = s07Finish(t, &f, raw)
+			}
 		default:
 			err = errors.New("S07_OPERATION")
 		}
