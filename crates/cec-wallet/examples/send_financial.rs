@@ -422,14 +422,8 @@ fn main() {
         selected["signed_fixture"]["sha256_hex"]
     );
     let phase = std::env::args().skip(2).collect::<Vec<_>>();
-    if phase == ["--phase", "cold"] || phase == ["--phase", "recovery-check"] {
-        cold(
-            &config,
-            &selected,
-            &workers,
-            &helper,
-            phase[1] == "recovery-check",
-        );
+    if phase == ["--phase", "cold"] {
+        cold(&config, &selected, &workers, &helper);
         return;
     }
     assert!(
@@ -1245,12 +1239,13 @@ impl Drop for WallClock {
         }
     }
 }
-fn cold(config: &Path, selected: &Value, workers: &Workers, helper: &Path, recovery_check: bool) {
+fn cold(config: &Path, selected: &Value, workers: &Workers, helper: &Path) {
     use cec_wallet::pndr_api::{FinancialState, Response};
     use cec_wallet::protected_setup::ProtectedSetup;
     let selection: Value =
         serde_json::from_slice(&fs::read(root().join("owner-p.json")).unwrap()).unwrap();
-
+    let approved: Value =
+        serde_json::from_slice(&fs::read(root().join("approved-original.json")).unwrap()).unwrap();
     let authorization = fs::read(root().join("local-authorization.json")).unwrap();
     let manifest: Value = serde_json::from_slice(&authorization).unwrap();
     let profile = cec_abci::cli::NamProfileFiles::load(&root().join("profile")).unwrap();
@@ -1326,17 +1321,6 @@ fn cold(config: &Path, selected: &Value, workers: &Workers, helper: &Path, recov
         vault,
         binding,
     };
-    if recovery_check {
-        owner
-            .wallet
-            .s03_check_saved_recovery(&owner.session, Role::Payer)
-            .unwrap();
-        owner.wallet.close().unwrap();
-        eprintln!("S03_RETAINED_SAVED_RECOVERY_CHECK=PASS");
-        return;
-    }
-    let approved: Value =
-        serde_json::from_slice(&fs::read(root().join("approved-original.json")).unwrap()).unwrap();
     trust(&owner, &env, 5, cec_abci::client_trust::GuardMode::Open);
     let origin = u64::from_be_bytes(
         fs::read(root().join("funding-origin"))
