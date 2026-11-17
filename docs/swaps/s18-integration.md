@@ -1533,8 +1533,11 @@ and selection identities; it does not manufacture current actor evidence.
 Restart the same services, check the original native checkpoints, prepare the
 current source-denied view, and use the normal owning financial captures and
 same-cut cold-wallet audits before the single independent replay/accounting join.
-Skip warm actor openings, repeated discovery/Abort, receipt export and monetary
-commands. Both paths share the same final collection tail.
+Skip warm swap actor openings, repeated discovery/Abort, receipt export and new
+monetary operations. Both paths share the same final collection tail. Its normal
+DPoS capture still confirms the already submitted RequestExit under fresh owning
+approval, verifying the retained candidate and committed inclusion before local
+durable confirmation. This is not a new proof, submission or later Exit action.
 
 The financial capture request path follows its selected owner. Only restored Bob
 uses `recovery-inputs/requests`; original Alice and Carol use `requests`. The
