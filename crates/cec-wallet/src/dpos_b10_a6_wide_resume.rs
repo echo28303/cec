@@ -1,7 +1,9 @@
-//! Same Wide01 at committed/signed20 or committed65/signed66, before its first owner original.
+//! Same Wide01 at three exact stopped cuts, preserving any published original.
 //! Normal private openers own recovery; this file creates no seed or plan.
 use super::*;
+use crate::wallet_store::dpos_owner_store::{CandidateData, PlanData, StatusData};
 use cec_core::pndr_dpos_b10_a6_binding as a6;
+use cec_store::ArtifactKind;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(super) async fn run(audit_only: bool) {
@@ -12,15 +14,22 @@ pub(super) async fn run_h65(audit_only: bool) {
     run_cut(audit_only, Cut::H65).await;
 }
 
+pub(super) async fn run_published_h65(audit_only: bool) {
+    run_cut(audit_only, Cut::PublishedH65).await;
+}
+
 #[derive(Clone, Copy)]
 enum Cut {
     H20,
     H65,
+    PublishedH65,
 }
 
 async fn run_cut(audit_only: bool, cut: Cut) {
     let started = Instant::now();
-    let h65 = matches!(cut, Cut::H65);
+    let published = matches!(cut, Cut::PublishedH65);
+    let h65 = !matches!(cut, Cut::H20);
+    let known = u64::from(published);
     let (height, owner_height, phase, permit_name, schema, first_new) = match cut {
         Cut::H20 => (
             20,
@@ -36,6 +45,14 @@ async fn run_cut(audit_only: bool, cut: Cut) {
             "H65",
             "continuation-h65-signed66-02.json",
             "cec-dpos-b10-a6-wide-h65-signed66-continuation-v1",
+            67,
+        ),
+        Cut::PublishedH65 => (
+            65,
+            65,
+            "PUBLISHED_H65",
+            "continuation-h65-published-adopt-03.json",
+            "cec-dpos-b10-a6-wide-h65-published-adopt-continuation-v1",
             67,
         ),
     };
@@ -93,8 +110,8 @@ async fn run_cut(audit_only: bool, cut: Cut) {
     assert_eq!(permit["schema"], schema);
     assert_eq!(permit["run_root"], a6::WIDE_RUN_ROOT);
     assert_eq!(permit["height"], height);
-    assert_eq!(permit["known_originals"], 0);
-    assert_eq!(permit["original_fresh_work_used"], 0);
+    assert_eq!(permit["known_originals"], known);
+    assert_eq!(permit["original_fresh_work_used"], known);
     assert_eq!(
         permit["local_profile_hex"],
         hex::encode(a6::owner_frontier_profile())
@@ -142,7 +159,14 @@ async fn run_cut(audit_only: bool, cut: Cut) {
         std::env::var("CEC_B10_A6_WIDE_INVOCATION_SHA256").unwrap()
     );
     if h65 {
-        let prior = resume::private_file(&root.join("continuation-h20-01.json"), 8192);
+        let prior = resume::private_file(
+            &root.join(if published {
+                "continuation-h65-signed66-02.json"
+            } else {
+                "continuation-h20-01.json"
+            }),
+            8192,
+        );
         assert_eq!(
             permit["prior_continuation_sha256"],
             hex::encode(Sha256::digest(prior))
@@ -211,7 +235,7 @@ async fn run_cut(audit_only: bool, cut: Cut) {
         assert_eq!(state.payment_count(), 0);
         assert_eq!(state.root_count(), height + 1);
         let financial = writer.financial_handover_status().unwrap();
-        assert_eq!(financial.lifetime_known_originals, 0);
+        assert_eq!(financial.lifetime_known_originals as u64, known);
         let status = writer.status().unwrap();
         assert_eq!(status.active_verifications, 0);
         assert_eq!(status.queued_verifications, 0);
@@ -221,7 +245,7 @@ async fn run_cut(audit_only: bool, cut: Cut) {
             permit["tip_block_hash_hex"]
         );
         writer_audit.push(json!({"writer":index,"height":height,"state_hash":hex::encode(state.state_hash()),
-            "known_originals":0,"durable_sequence":status.durable_sequence,"reserve_count":status.reserve_count,
+            "known_originals":known,"durable_sequence":status.durable_sequence,"reserve_count":status.reserve_count,
             "ready":financial.ready,"sealed":financial.sealed,"completed_handovers":financial.completed_handovers}));
         before.push((status, financial, state.state_hash()));
         writers.push(writer);
@@ -277,8 +301,15 @@ async fn run_cut(audit_only: bool, cut: Cut) {
         .unwrap();
     let generation = owner.wallet.store.generation();
     owner.wallet.store.audit_dpos_owner().unwrap();
-    let plans = owner.wallet.store.dpos_history_page(None, 1).unwrap();
-    assert!(plans.plans.is_empty() && plans.next.is_none());
+    let plans = owner.wallet.store.dpos_history_page(None, 2).unwrap();
+    assert!(plans.next.is_none());
+    assert_eq!(plans.plans.len(), usize::from(published));
+    let retained_plan = if published {
+        let plan = plans.plans.into_iter().next().unwrap();
+        Some(check_published_adopt(&root, &mut owner, &writers, plan))
+    } else {
+        None
+    };
     let metadata = owner.wallet.store.metadata().unwrap();
     assert_eq!(
         (
@@ -291,7 +322,20 @@ async fn run_cut(audit_only: bool, cut: Cut) {
     );
     assert!(owner.wallet.store.inspection_locks().unwrap().is_empty());
     assert_eq!(owner.wallet.store.generation(), generation);
-    let (driver, cached) = if h65 {
+    let (driver, cached) = if published {
+        let (driver, request, response) = signed::Driver::with_a6_wide_h65_published_continuation(
+            &producer,
+            &root.join("public"),
+            Duration::from_secs(remaining.as_secs().max(1)),
+            id(&permit["engine_genesis_sha256"]),
+            id(&permit["signed_tip_block_hash_hex"]),
+            permit_sha,
+            source,
+            work,
+            expires,
+        );
+        (driver, Some((request, response)))
+    } else if h65 {
         let (driver, request, response) = signed::Driver::with_a6_wide_h65_signed66_continuation(
             &producer,
             &root.join("public"),
@@ -347,8 +391,25 @@ async fn run_cut(audit_only: bool, cut: Cut) {
     }
     assert_eq!(owner.wallet.store.generation(), generation);
     assert_eq!(owner.view.height(), owner_height);
+    if let Some((plan, status, candidate)) = &retained_plan {
+        assert!(owner.wallet.store.dpos_plan(&plan.id).unwrap() == *plan);
+        assert!(owner.wallet.store.dpos_status(&plan.id).unwrap() == *status);
+        assert!(
+            owner
+                .wallet
+                .store
+                .dpos_candidate(&plan.id)
+                .unwrap()
+                .as_ref()
+                == Some(candidate)
+        );
+    }
     if audit_only {
-        let path = root.join(format!("h{height}-no-signing-recovery-audit.json"));
+        let path = root.join(if published {
+            "h65-published-adopt-no-signing-recovery-audit.json".to_owned()
+        } else {
+            format!("h{height}-no-signing-recovery-audit.json")
+        });
         let mut record = json!({"status":format!("A6_WIDE_H{height}_ORIGINAL_RECOVERY_NO_SIGNING_PASS"),"root":root,
             "native_height":height,"protected_owner_height":owner_height,"first_new_signature_must_be":first_new,
             "retained_plans":0,"owner_receipts":0,"owner_locks":0,"new_signatures":0,
@@ -356,6 +417,14 @@ async fn run_cut(audit_only: bool, cut: Cut) {
             "goal_authorized_operational_continuation":true,"writers":writer_audit});
         if h65 {
             record["cached_signed_selector"] = json!(66);
+        }
+        if published {
+            record["status"] = json!("A6_WIDE_H65_PUBLISHED_ADOPT_RECOVERY_NO_SIGNING_PASS");
+            record["retained_plans"] = json!(1);
+            record["owner_locks"] = json!(1);
+            record["owner_credit_locks"] = json!(1);
+            record["owner_ordinary_funding_locks"] = json!(0);
+            record["retained_reserve_and_publish_quorums"] = json!(true);
         }
         if path.exists() {
             let original: Value =
@@ -368,5 +437,180 @@ async fn run_cut(audit_only: bool, cut: Cut) {
         drop(h);
         return;
     }
-    wide_fixture::resume_owner_trace(h, owner, started).await;
+    if let Some((plan, _, _)) = retained_plan {
+        wide_fixture::resume_published_owner_trace(h, owner, hex::encode(plan.id), started).await;
+    } else {
+        wide_fixture::resume_owner_trace(h, owner, started).await;
+    }
+}
+
+/// Existing private plan readers and Guard replay own this original. The
+/// externally retained receipt supplies historical DATA, never retry authority.
+fn check_published_adopt(
+    root: &Path,
+    owner: &mut CurrentWallet,
+    writers: &[Arc<DurableWriter>],
+    plan: PlanData,
+) -> (PlanData, StatusData, CandidateData) {
+    let status = owner.wallet.store.dpos_status(&plan.id).unwrap();
+    let candidate = owner
+        .wallet
+        .store
+        .dpos_candidate(&plan.id)
+        .unwrap()
+        .unwrap();
+    let raw = cec_api::decode(&candidate.bytes, cec_nam::operation::MAX_CANDIDATE).unwrap();
+    let parsed = Candidate::decode(&raw).unwrap();
+    plan.check_candidate(&parsed).unwrap();
+    assert_eq!(
+        parsed.body.context,
+        *owner.genesis.ledger().descriptor().nam_context()
+    );
+    assert_eq!(parsed.identity().unwrap(), candidate.id);
+    assert!(status.proof_started && status.tx == Some(candidate.id) && status.confirmed.is_none());
+    assert!(owner.view.applied(&candidate.id).unwrap().is_none());
+    assert!(plan.inputs.is_empty() && plan.funding.is_empty() && plan.fee == 0);
+    assert_eq!(plan.admission, WalletAdmissionPolicy::NoExpiration);
+    let command: Command = serde_json::from_str(&plan.owner_command).unwrap();
+    let Command::Commission {
+        admission: WalletAdmissionPolicy::NoExpiration,
+        fee: 0,
+        pool,
+        through_height: 65,
+    } = command
+    else {
+        panic!("stopped Wide original must be Commission65");
+    };
+    let pool = id(&json!(pool));
+    let owner_key = owner.wallet.nam_owner().unwrap();
+    let expected_pool = owner
+        .genesis
+        .ledger()
+        .descriptor()
+        .nam_genesis()
+        .partition()
+        .pools()
+        .iter()
+        .find(|p| p.registration.financial_owner == owner_key)
+        .unwrap()
+        .registration
+        .pool;
+    assert_eq!(pool, expected_pool);
+    let statement = plan.public().unwrap();
+    let preview = owner
+        .view
+        .staking()
+        .unwrap()
+        .unwrap()
+        .commission_credit_through(pool, 65)
+        .unwrap();
+    assert_eq!(statement.action, cec_nam::dpos::Action::Adopt);
+    assert_eq!(statement.entitlement, preview.identity);
+    assert_eq!(statement.outputs.len(), 1);
+    assert!(statement.outputs[0].1 == preview.metadata);
+    let selection = statement.commission_selection.unwrap();
+    assert_eq!(selection.through_height, 65);
+    assert!(
+        owner
+            .wallet
+            .store
+            .dpos_source_locked(statement.entitlement)
+            .unwrap()
+    );
+    assert!(
+        owner
+            .wallet
+            .store
+            .dpos_source_plans(statement.entitlement)
+            .unwrap()
+            == vec![plan.clone()]
+    );
+    assert!(
+        owner
+            .wallet
+            .store
+            .dpos_original_plans(&plan.owner_command)
+            .unwrap()
+            == vec![plan.clone()]
+    );
+    for nf in &statement.nullifiers {
+        assert!(owner.wallet.store.dpos_claim_successor(nf.bytes()).unwrap() == Some(plan.clone()));
+    }
+    let name = hex::encode(plan.id);
+    assert!(
+        resume::private_file(
+            &root.join(format!("requests/{name}.candidate")),
+            cec_nam::operation::MAX_CANDIDATE
+        ) == raw
+    );
+    let snapshot = writers[0].snapshot().unwrap();
+    let roster = snapshot.cec_roster_at(66).unwrap();
+    assert_eq!(roster.len(), 4);
+    let max_receipt = cec_nam::operation::MAX_CANDIDATE
+        .checked_add(
+            Certificate::max_size(&roster)
+                .unwrap()
+                .checked_mul(2)
+                .unwrap(),
+        )
+        .and_then(|n| n.checked_add(12))
+        .unwrap();
+    let bytes = resume::private_file(&root.join(format!("requests/{name}.receipt")), max_receipt);
+    let receipt = Receipt::decode(
+        &bytes,
+        &snapshot.context(),
+        &roster,
+        cec_nam::operation::MAX_CANDIDATE,
+    )
+    .unwrap();
+    assert!(receipt.payment == raw);
+    assert_eq!(receipt.reserve.tx_id(), candidate.id);
+    assert_eq!(receipt.publish.tx_id(), candidate.id);
+    assert_eq!(receipt.reserve.certificate().signature_count(), 4);
+    assert_eq!(receipt.publish.certificate().signature_count(), 4);
+    let reserve = receipt.reserve.certificate().encode().unwrap();
+    let mut signers = Vec::new();
+    for writer in writers {
+        let duties = writer.historical_payment_duties(candidate.id).unwrap();
+        assert_eq!(
+            (
+                duties.ordinary_intents,
+                duties.ordinary_votes,
+                duties.outbox_rows
+            ),
+            (2, 2, 2)
+        );
+        assert_eq!(
+            (
+                duties.ordinary_unsigned_intents,
+                duties.financial_continuations,
+                duties.financial_unsigned_continuations,
+                duties.financial_votes
+            ),
+            (0, 0, 0, 0)
+        );
+        assert!(duties.local_reservation && duties.financial_dependency);
+        assert!(
+            writer
+                .artifacts(ArtifactKind::Payment, candidate.id, 1)
+                .unwrap()
+                == vec![raw.clone()]
+        );
+        let certificates = writer
+            .artifacts(ArtifactKind::ReservationCertificate, candidate.id, 64)
+            .unwrap();
+        assert!(certificates.contains(&reserve));
+        for bytes in certificates {
+            let checked = Certificate::decode(&bytes, &roster)
+                .unwrap()
+                .verify(&snapshot.context(), &roster)
+                .unwrap();
+            assert_eq!(checked.phase(), Phase::Reserve);
+            assert_eq!(checked.tx_id(), candidate.id);
+        }
+        signers.push(writer.signer_index().unwrap());
+    }
+    signers.sort_unstable();
+    assert_eq!(signers, vec![0, 1, 2, 3]);
+    (plan, status, candidate)
 }

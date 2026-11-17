@@ -165,3 +165,14 @@ async fn retained_wide_continuation_runtime_supports_protected_commands() {
         )
     });
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "same Wide01 Guard65/owner65 published Adopt and exactcached66; zero signing/proofs"]
+async fn retained_wide_h65_published_adopt_no_signing_recovery_audit() {
+    crate::dpos_b10_p4_tests::audit_retained_wide_published_h65_no_signing_recovery().await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "same published Commission65 Adopt; no replacement plan/proof/Reserve/Publish"]
+async fn continue_retained_wide_h65_published_adopt_exact_originals() {
+    crate::dpos_b10_p4_tests::continue_retained_wide_published_h65().await;
+}

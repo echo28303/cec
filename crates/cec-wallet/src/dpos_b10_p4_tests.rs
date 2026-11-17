@@ -2136,3 +2136,10 @@ pub(crate) async fn audit_retained_wide_h65_no_signing_recovery() {
 pub(crate) async fn continue_retained_wide_h65() {
     a1::continue_wide_h65().await;
 }
+
+pub(crate) async fn audit_retained_wide_published_h65_no_signing_recovery() {
+    a1::audit_wide_published_h65_no_signing_recovery().await;
+}
+pub(crate) async fn continue_retained_wide_published_h65() {
+    a1::continue_wide_published_h65().await;
+}

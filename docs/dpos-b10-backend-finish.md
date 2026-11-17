@@ -345,3 +345,18 @@ pending. Normal node/wallet binaries without fault-test features passed at
 `0aa43e929871c5fb5d1be3bcdf363a04103d3c19`; later source/pin changes receive
 their own build. A private packaging-helper path typo was corrected using the
 already successful Rust builds, without repeating those checks or changing roles.
+
+The H65/cached66 no-signing audit passed in38.40seconds with Guard65/owner65
+and zero plans unchanged. The next actual continuation successfully created,
+proved and certified the Commission65 Adopt at F65, then stopped before H66
+staging when the public-only loopback transport asserted its historical
+65-height ceiling. The same original candidate and certificate are retained;
+all138 private decision files0–68 are complete, and no67 signature exists.
+The transport now accepts positive canonical numeric heights under its fixed
+public directory; native verifier and permit bounds remain unchanged. A small
+actual loopback test checks66, ordinary missing97 refusal, and a subsequent66
+read. Closed PublishedH65 recovery verifies the saved proved plan, original
+credit lock, exact certificate and all four Guards' duties, reuses cached66 and
+executes that same plan at67. It skips all new Commission/Prove/Reserve/Publish
+work for this original. Its new finite operational record preserves original
+terms, bytes and total caps. Executable verification is pending.

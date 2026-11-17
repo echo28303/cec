@@ -304,6 +304,21 @@ impl Driver {
             binary, root, timeout, genesis, signed_tip, permit, source, work, expires, 65,
         )
     }
+    pub fn with_a6_wide_h65_published_continuation(
+        binary: &Path,
+        root: &Path,
+        timeout: Duration,
+        genesis: [u8; 32],
+        signed_tip: [u8; 32],
+        permit: [u8; 32],
+        source: [u8; 20],
+        work: u64,
+        expires: u64,
+    ) -> (Self, Value, Value) {
+        Self::with_a6_signed_cut(
+            binary, root, timeout, genesis, signed_tip, permit, source, work, expires, 66,
+        )
+    }
     fn with_a6_signed_cut(
         binary: &Path,
         root: &Path,
@@ -319,7 +334,7 @@ impl Driver {
         let ordinal = match cut {
             18 => 20,
             19 => 22,
-            65 => 67,
+            65 | 66 => 67,
             _ => panic!("unselected signed cut"),
         };
         let (driver, restored) = Self::with_a6_closed_continuation(
@@ -409,7 +424,7 @@ impl Driver {
         cut: u8,
     ) -> (Self, Value) {
         use std::os::unix::fs::MetadataExt;
-        let parent = Path::new(if matches!(cut, 20 | 65) {
+        let parent = Path::new(if matches!(cut, 20 | 65 | 66) {
             cec_core::pndr_dpos_b10_a6_binding::WIDE_RUN_ROOT
         } else {
             cec_core::pndr_dpos_b10_a6_binding::OWNER_HISTORY_RUN_ROOT
@@ -451,6 +466,13 @@ impl Driver {
                 67,
                 "resume_b10_a6_wide_h65_signed66",
                 "same-wide01-h65-exact-signed-empty66",
+            ),
+            66 => (
+                69,
+                66,
+                67,
+                "resume_b10_a6_wide_h65_published_adopt",
+                "same-wide01-h65-published-adopt-exact-empty66",
             ),
             _ => panic!("unselected exact A6 cut"),
         };
@@ -524,8 +546,11 @@ impl Driver {
         assert_eq!(restored["genesis_sha256"], hex::encode(genesis));
         assert_eq!(restored["block_hash_hex"], hex::encode(tip));
         assert_eq!(restored["new_signatures"], 0);
-        if matches!(cut, 18 | 19 | 65) {
-            assert_eq!(restored["committed_height"], cut);
+        if matches!(cut, 18 | 19 | 65 | 66) {
+            assert_eq!(
+                restored["committed_height"],
+                if cut == 66 { 65 } else { cut }
+            );
             assert_eq!(restored["first_new_native_signature"], first_new);
         }
         (driver, restored)
@@ -2854,7 +2879,8 @@ impl Driver {
                     | "resume_b10_a6_v6_h18_signed19"
                     | "resume_b10_a6_v6_h19_signed20"
                     | "resume_b10_a6_wide_h20"
-                    | "resume_b10_a6_wide_h65_signed66",
+                    | "resume_b10_a6_wide_h65_signed66"
+                    | "resume_b10_a6_wide_h65_published_adopt",
                 ) => expires,
                 Some("block") => work,
                 _ => panic!("unselected A1 continuation operation"),
@@ -2904,6 +2930,14 @@ impl Driver {
                             .join("driver-decisions")
                     );
                     "resume_b10_a6_wide_h65_signed66"
+                }
+                69 => {
+                    assert_eq!(
+                        self.retained.as_ref().unwrap().0,
+                        Path::new(cec_core::pndr_dpos_b10_a6_binding::WIDE_RUN_ROOT)
+                            .join("driver-decisions")
+                    );
+                    "resume_b10_a6_wide_h65_published_adopt"
                 }
                 24 => "resume_b10_a1_h22_tail",
                 _ => panic!("unselected A1 pending phase"),
@@ -3001,6 +3035,7 @@ impl Driver {
                             | (21, Some("resume_b10_a6_v6_h18_signed19"))
                             | (21, Some("resume_b10_a6_wide_h20"))
                             | (68, Some("resume_b10_a6_wide_h65_signed66"))
+                            | (69, Some("resume_b10_a6_wide_h65_published_adopt"))
                             | (23, Some("resume_b10_a6_v6_h19_signed20"))
                     ));
                     let mut canonical = serde_json::to_vec(&response).unwrap();
@@ -3088,13 +3123,15 @@ impl PublicRpc {
                 let path = line.split_whitespace().nth(1).unwrap();
                 let (kind, query) = path.trim_start_matches('/').split_once('?').unwrap();
                 assert!(matches!(kind, "block" | "commit" | "validators"));
-                let height: u64 = query
+                let height_text = query
                     .split('&')
                     .find_map(|p| p.strip_prefix("height="))
-                    .unwrap()
-                    .parse()
                     .unwrap();
-                assert!((1..=65).contains(&height));
+                let height: u64 = height_text.parse().unwrap();
+                // This transport only exposes selected immutable files. The
+                // native verifier and checked permit own protocol/run bounds.
+                assert!(height > 0);
+                assert_eq!(height.to_string(), height_text);
                 let raw: Value = match fs::read(history.join(format!("{kind}-{height}.json"))) {
                     Ok(bytes) => serde_json::from_slice(&bytes).unwrap(),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -3128,4 +3165,48 @@ impl Drop for PublicRpc {
         self.stop.store(true, std::sync::atomic::Ordering::Release);
         self.thread.take().unwrap().join().unwrap();
     }
+}
+
+#[test]
+fn public_rpc_reads_height66_without_protocol_authority() {
+    use std::{
+        io::{Read, Write},
+        net::TcpStream,
+        os::unix::fs::DirBuilderExt,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+    let directory = std::env::temp_dir().join(format!(
+        "cec-public-rpc-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&directory)
+        .unwrap();
+    fs::write(directory.join("block-66.json"), br#"{"transport_only":66}"#).unwrap();
+    let rpc = PublicRpc::new(directory.clone());
+    let get = |height: u64| {
+        let mut socket = TcpStream::connect(rpc.address).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        write!(
+            socket,
+            "GET /block?height={height} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    assert_eq!(get(66)["result"]["transport_only"], 66);
+    assert!(get(97).get("error").is_some());
+    assert_eq!(get(66)["result"]["transport_only"], 66);
+    drop(rpc);
+    fs::remove_file(directory.join("block-66.json")).unwrap();
+    fs::remove_dir(directory).unwrap();
 }

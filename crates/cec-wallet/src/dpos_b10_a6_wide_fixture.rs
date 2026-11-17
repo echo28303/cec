@@ -186,10 +186,22 @@ pub(super) async fn run_trace(
 
 /// Continue the existing protected owner; no seed/key provisioning or new
 /// genesis is permitted at the stopped H20 boundary.
-pub(super) async fn resume_owner_trace(
+pub(super) async fn resume_owner_trace(h: A1History, owner: CurrentWallet, started: Instant) {
+    resume_trace(h, owner, started, None).await;
+}
+pub(super) async fn resume_published_owner_trace(
+    h: A1History,
+    owner: CurrentWallet,
+    plan: String,
+    started: Instant,
+) {
+    resume_trace(h, owner, started, Some(plan)).await;
+}
+async fn resume_trace(
     mut h: A1History,
     mut owner: CurrentWallet,
     started: Instant,
+    published_plan: Option<String>,
 ) {
     let root = h.inner.root.clone();
     assert!(selected(&root));
@@ -245,19 +257,28 @@ pub(super) async fn resume_owner_trace(
         .commission_credit_through(pool, 65)
         .unwrap();
     assert!(preview.metadata.units.get() > 0);
-    let (adopt, _, _) = execute(
-        &mut owner,
-        &mut h,
-        Command::Commission {
-            admission: WalletAdmissionPolicy::NoExpiration,
-            fee: 0,
-            pool: hex::encode(pool),
-            through_height: 65,
-        },
-        67,
-        0,
-    )
-    .await;
+    let (adopt, _, _) = if let Some(plan) = published_plan {
+        assert_eq!(h.height(), 65);
+        assert_eq!(owner.view.height(), 65);
+        // The same existing signed66 authenticates the already published plan.
+        // No preparation, proof, Reserve or Publish is repeated here.
+        h.advance(vec![], false, None);
+        current_fixture::execute_plan(&mut owner, &mut h, &plan, 67, 0).await
+    } else {
+        execute(
+            &mut owner,
+            &mut h,
+            Command::Commission {
+                admission: WalletAdmissionPolicy::NoExpiration,
+                fee: 0,
+                pool: hex::encode(pool),
+                through_height: 65,
+            },
+            67,
+            0,
+        )
+        .await
+    };
     assert_eq!(adopt.action, Action::Adopt);
     assert_eq!(adopt.entitlement, preview.identity);
     assert!(adopt.outputs[0].1 == preview.metadata);
