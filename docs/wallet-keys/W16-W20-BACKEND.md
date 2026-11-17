@@ -210,3 +210,81 @@ retained financial original, proof, payment signature, reservation, PNDR deliver
 or network dispatch. S03 still owns complete final review, current eligibility,
 exact approval and original-command retention. See the paired S02 support report
 for executed versus unsupported/unrun modes and exact component provenance.
+
+## S03: exact financial review and original Send
+
+The financial caller composes the same protected draft, managed `plan_send`,
+native consent and runtime original owners. A saved-cut plan cannot enter
+`review_send`. The actual current owner must return a canonical financial quote,
+eligible inputs, funded sender policy and supported network admission; every
+unresolved constraint other than the planning-only
+`RequiresCurrentSpendingReview` marker refuses. Fresh native chain trust and
+same-cut owner revalidation satisfy that marker before exact consent. No DATA
+projection can establish these facts or acknowledge a hard refusal away.
+
+1. Acquire a managed `NativeSendPlan`, then call `review_send` with the same
+   wallet/session/account, `Arc<RuntimeClient>` and independently selected signed
+   recipient input. `NativeSendReview` has no serialization or public constructor.
+2. Use `publish_send_review` to display its complete `FinancialReviewView` or
+   `render_text()`. The callback only renders/copies DATA; do not reenter wallet
+   or client methods while its publication lock is held. The view includes full
+   source/context/cut, recipient destination and policy, exact asset and decimal/
+   atomic amounts, per-asset debit, independent CEC fee/funding, supported signed
+   admission and resource basis, recipient message/audience, all available policy/
+   request/quote bounds, coverage and unavailable facts. There is no private-note
+   input or Hide Amounts variant.
+3. One explicit `approve_send` consumes the displayed review, rechecks the same
+   managed fixed plan and protected draft, and uses `NativeWallet::approve` for
+   the entire typed original Confirm. No recurring credential prompt is added.
+   Drift requires a new display and explicit consent; no silent re-quote occurs.
+4. The original ID is fixed by the full source account and protected draft ID/
+   revision. Two acquisitions of that revision cannot mint two payments. The
+   existing protected runtime codec durably retains the full exact Confirm and
+   owning route before returning `NativeApprovedSend`. Changed quote bytes under
+   that ID refuse. No second financial journal is introduced.
+5. `deliver_once` consumes the approved local handle and returns `SendDispatch`,
+   including the original route on every transport outcome. The existing client
+   attempt receipt/lock and actor consent/reservation/proof rules remain in force.
+   Query that route; do not build a replacement from the draft. A cold managed
+   client uses `open_original_with_client`, which loads an existing full-context
+   route and never backfills one or derives it from visible network selection.
+
+`SendApprovalFailure` always identifies the chosen original. If
+`retention_may_have_completed` is true, preserve it and reopen/query that ID after
+reauthentication; a failure may have followed a durable local write. Its optional
+retained route carries no dispatch grant. Neither an error nor Lock, quote expiry,
+draft replacement/discard, missing reply or restart cancels an original or releases
+its inputs. Retained/approved, attempted/Unknown, actor accepted, checkpoint final,
+protected and recipient-available remain distinct owner evidence domains.
+
+Protected native NAM owners now use the same current-chain dispatch checks as
+protected current DPoS owners. The NAM profile requires a genuinely checked
+generic local authorization, fixed genesis validator keys and equal powers,
+independent full-context header pin, complete native replay and signed H+1
+finality, live clock bounds and the existing durable continuity guard. Missing
+trust refuses rather than selecting a historical component fallback. Native
+header time establishes freshness without adding an economic clock or staking
+state to NAM; its observation omits unavailable staking facts. The selected
+ordinary Fixed-NAM verifier remains its
+[existing immutable pin](../../artifacts/abci-observer-lock.json); a newly built
+observer is not automatically accepted as that verifier.
+
+The isolated S03 fixture uses actual protected setup/provider enrollment, durable
+CEC writers and genuine signed fixed-validator NAM checkpoints. It has no staking
+epochs or running consensus daemon. The initial two signed headers are twelve
+seconds apart; subsequent checkpoints are signed on demand with actual wall
+time. This component supplies monetary and H+1 evidence without a daemon cadence
+qualification, and does not change global timing or claim five-block epochs.
+Its native caller must demonstrate the financial effect and cold original; setup
+or component quote success alone is insufficient. The dedicated fixture adapter
+selects only its exact owned paths and S28 capacity. It stages original service
+inputs on checked tmpfs; original authority, proof/signature, provider protection,
+wallet custody, current dispatch and private publication checks stay with the
+existing owners. Protected wallet and signer state remain retained.
+
+Simplification: reuse the existing fixed-plan, full-command consent and protected
+original codecs. The only new persistent DATA is the existing original request/
+route representation; review handles remain RAM-only. S03 execution and cold
+qualification are recorded separately from the historical S01/S02 results in the
+new S03 support report. Complete Activity, GUI, S04–S08 and public activation are
+outside this caller contract.

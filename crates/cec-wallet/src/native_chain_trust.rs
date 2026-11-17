@@ -212,6 +212,14 @@ impl NativeChainTrust {
         } else {
             ClientTrustProfile::CurrentDpos
         };
+        #[cfg(feature = "pndr-local-network-candidate")]
+        let profile = if genesis.ledger().staking().is_none() {
+            // The sealed profile independently requires the exact checked NAM
+            // runtime permit; absence of staking alone never grants authority.
+            ClientTrustProfile::CurrentNamLocal
+        } else {
+            profile
+        };
         let trust = GuardedClientTrust::bootstrap(
             profile,
             &genesis,

@@ -18,10 +18,15 @@ pub const TRUST_SECONDS: i64 = 432_000;
 /// Consumer dispatch is explicit. S07 and CurrentDpos keep their unadmitted
 /// component bindings. B06Local additionally requires its exact fresh descriptor
 /// and checked local runtime permit; freshness never creates that permit.
+/// CurrentNamLocal retains the same independent-pin, replay, clock and guard
+/// boundaries for the checked generic nonstaking NAM local authorization.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClientTrustProfile {
     S07,
     CurrentDpos,
+    /// Fixed-validator NAM with its separately checked generic local permit.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    CurrentNamLocal,
     /// Exact new local descriptor plus its independently checked runtime permit.
     B06Local,
     /// B04 owner/recovery/recipient descriptor and separately checked permit.
@@ -36,9 +41,31 @@ pub enum ClientTrustProfile {
 }
 impl ClientTrustProfile {
     fn check(self, ledger: &cec_ledger::Ledger) -> Result<()> {
+        #[cfg(feature = "pndr-local-network-candidate")]
+        if self == Self::CurrentNamLocal {
+            // A permit can only be installed by genesis-bound validation. Do
+            // not promote specialized NAM/DPoS permits or bare descriptor DATA.
+            return if ledger.staking().is_none()
+                && !ledger.descriptor().nam_genesis().partition().is_dpos()
+                && ledger.descriptor().network_admission_allowed()
+                && ledger
+                    .descriptor()
+                    .local_pndr_authorization()
+                    .is_some_and(|permit| {
+                        permit.manifest()["schema_version"]
+                            == "cec-nam-local-network-authorization-v1"
+                    })
+            {
+                Ok(())
+            } else {
+                Err(ClientTrustError::Context)
+            };
+        }
         let staking = ledger.staking().ok_or(ClientTrustError::Context)?;
         let config = staking.config();
         let selected = match self {
+            #[cfg(feature = "pndr-local-network-candidate")]
+            Self::CurrentNamLocal => unreachable!("NAM checked before staking projection"),
             Self::S07 => {
                 ledger.descriptor().dpos_s07_core()
                     && config.local_profile == cec_ledger::staking::s07_profile()
@@ -174,14 +201,25 @@ impl ChainIdentity {
     fn from_genesis_for(genesis: &ApplicationGenesis, profile: ClientTrustProfile) -> Result<Self> {
         let ledger = genesis.ledger();
         profile.check(ledger)?;
-        let staking = ledger.staking().ok_or(ClientTrustError::Context)?;
+        let local_profile = match ledger.staking() {
+            Some(staking) => staking.config().local_profile,
+            // NAM has no staking profile. Bind the existing identity field to
+            // its actual authenticated monetary proof profile instead.
+            #[cfg(feature = "pndr-local-network-candidate")]
+            None if profile == ClientTrustProfile::CurrentNamLocal
+                && genesis.native_power_mode() == crate::genesis::NativePowerMode::Fixed =>
+            {
+                ledger.context().profile
+            }
+            None => return Err(ClientTrustError::Context),
+        };
         Ok(Self {
             chain_id: ledger.chain_id().to_owned(),
             engine_genesis_sha256: genesis.engine_sha256(),
             cec_genesis_hash: ledger.genesis_hash(),
             descriptor: genesis.initialization_trust().descriptor,
             config_hash: ledger.context().config,
-            local_profile: staking.config().local_profile,
+            local_profile,
         })
     }
 }
@@ -350,7 +388,8 @@ pub struct CurrentObservation {
     anchor_time: ConsensusTime,
     evaluated_at: ConsensusTime,
     expires_at: ConsensusTime,
-    staking_authorities: staking_observation::StakingAuthorities,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    staking_authorities: Option<staking_observation::StakingAuthorities>,
     #[serde(skip_serializing_if = "Option::is_none")]
     continuity: Option<continuity::ContinuityReceipt>,
 }
@@ -587,11 +626,28 @@ impl ClientTrust {
             pin.header_height - 1,
             deadline,
         )?;
-        let header = replay.verify_follow_on_until(genesis, helper, engine, blocks, deadline)?;
+        let header = Self::verify_follow_on(&replay, genesis, helper, engine, blocks, deadline)?;
         if header.height != pin.header_height || header.block_hash != pin.header_hash {
             return Err(ClientTrustError::Pin);
         }
         Ok((replay, Anchor::verified(&header)?))
+    }
+    fn verify_follow_on(
+        replay: &VerifiedReplay,
+        genesis: &ApplicationGenesis,
+        helper: &Path,
+        engine: &Path,
+        blocks: &Path,
+        deadline: Instant,
+    ) -> Result<BlockEvidence> {
+        #[cfg(feature = "pndr-local-network-candidate")]
+        if genesis.ledger().staking().is_none() {
+            ClientTrustProfile::CurrentNamLocal.check(genesis.ledger())?;
+            return Ok(
+                replay.verify_nam_follow_on_until(genesis, helper, engine, blocks, deadline)?
+            );
+        }
+        Ok(replay.verify_follow_on_until(genesis, helper, engine, blocks, deadline)?)
     }
     fn read_clock(&mut self, clock: &mut impl ClientClock) -> Result<ConsensusTime> {
         let now = checked_time(clock.now()?)?;
@@ -612,12 +668,16 @@ impl ClientTrust {
         // sample. A projection failure cannot release a partial observation.
         let ledger = self.replay.ledger();
         self.profile.check(ledger)?;
-        let staking = ledger.staking().ok_or(ClientTrustError::Staking)?;
-        let staking_authorities = staking_observation::project(staking, ledger.height())?;
+        let staking_authorities = ledger
+            .staking()
+            .map(|staking| staking_observation::project(staking, ledger.height()))
+            .transpose()?;
         let now = self.read_clock(clock)?;
         self.anchor.usable(now)?;
         Ok(CurrentObservation {
             schema: match self.profile {
+                #[cfg(feature = "pndr-local-network-candidate")]
+                ClientTrustProfile::CurrentNamLocal => "cec-nam-current-client-observation-v1",
                 ClientTrustProfile::S07 => "cec-s07-current-client-observation-v2",
                 ClientTrustProfile::B04Local => "cec-b04-current-client-observation-v1",
                 ClientTrustProfile::B08Local => "cec-b08-current-client-observation-v1",
@@ -635,6 +695,8 @@ impl ClientTrust {
                 }
             },
             status: match self.profile {
+                #[cfg(feature = "pndr-local-network-candidate")]
+                ClientTrustProfile::CurrentNamLocal => "NAM_CLIENT_TRUST_VALID_AT_CHECKED_TIME",
                 ClientTrustProfile::S07 => "S07_CLIENT_TRUST_VALID_AT_CHECKED_TIME",
                 ClientTrustProfile::B04Local => "B04_CLIENT_TRUST_VALID_AT_CHECKED_TIME",
                 ClientTrustProfile::B08Local => "B08_CLIENT_TRUST_VALID_AT_CHECKED_TIME",
@@ -707,7 +769,7 @@ impl ClientTrust {
                 return Err(ClientTrustError::Pin);
             }
             let header =
-                replay.verify_follow_on_until(genesis, helper, engine, blocks, deadline)?;
+                Self::verify_follow_on(&replay, genesis, helper, engine, blocks, deadline)?;
             Ok((replay, Anchor::verified(&header)?))
         })();
         let after = self.read_clock(clock)?;
@@ -763,6 +825,10 @@ impl ClientTrust {
 #[cfg(test)]
 #[path = "client_trust_tests.rs"]
 mod tests;
+
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+#[path = "client_nam_trust_tests.rs"]
+mod nam_tests;
 
 #[path = "client_guard_store.rs"]
 mod guard_store;

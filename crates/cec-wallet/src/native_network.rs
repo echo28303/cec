@@ -1285,6 +1285,52 @@ impl NativeNetwork {
             .guard_observation(a.clone(), s.clone())
             .map_err(refused)
     }
+    /// Reopen an existing original through this authenticated native owner.
+    /// Discovery follows the captured account/context, not the visible network.
+    /// This cannot create or backfill a missing original route.
+    pub fn open_original_with_client(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+        client: &Arc<RuntimeClient>,
+        id: &str,
+    ) -> Result<OriginalCommandRoute> {
+        self.require_writable()?;
+        account.check_wallet(wallet, session)?;
+        client
+            .check_managed_session(&wallet.authority, session)
+            .map_err(refused)?;
+        client
+            .load_original_route(&account.binding(), account.digest()?, id)
+            .map_err(refused)?
+            .guard_observation(wallet.authority.clone(), session.clone())
+            .map_err(refused)
+    }
+    /// The exact financial caller has already checked the current quote and
+    /// native consent. Persist through the existing protected original codec.
+    /// Do not hold a publication mutex while entering the managed client.
+    pub(crate) fn retain_managed_original(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+        token: &ViewToken,
+        account: &AccountRoute,
+        client: &Arc<RuntimeClient>,
+        command: TypedRuntimeCommand,
+    ) -> Result<OriginalCommandRoute> {
+        self.require_writable()?;
+        self.ordinary_balance_cached(token)?;
+        self.ordinary_balance_binding(wallet, session, account)?;
+        client
+            .check_managed_session(&wallet.authority, session)
+            .map_err(refused)?;
+        client
+            .retain_bound(&account.binding(), account.digest()?, command)
+            .map_err(refused)?
+            .guard_observation(wallet.authority.clone(), session.clone())
+            .map_err(refused)
+    }
 }
 macro_rules! redact { ($($t:ty),*) => {$ (impl std::fmt::Debug for $t {fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {f.write_str(concat!(stringify!($t),"([REDACTED])"))}})*}; }
 redact!(

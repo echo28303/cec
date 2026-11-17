@@ -1942,6 +1942,46 @@ impl VerifiedReplay {
         }
         Ok(block.clone())
     }
+    /// NAM current-client trust uses the authenticated native timestamp without
+    /// injecting a consensus/economic clock into the nonstaking ledger. Existing
+    /// full/suffix replay already enforces genesis keys and equal voting power
+    /// for every nonstaking current/next authority set; reuse that verification.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) fn verify_nam_follow_on_until(
+        &self,
+        genesis: &ApplicationGenesis,
+        helper: &Path,
+        engine_genesis_file: &Path,
+        blocks_directory: &Path,
+        deadline: Instant,
+    ) -> Result<BlockEvidence, ReplayError> {
+        if genesis.ledger().staking().is_some()
+            || genesis.native_power_mode() != NativePowerMode::Fixed
+        {
+            return Err(ReplayError::Evidence);
+        }
+        let target = self
+            .ledger
+            .height()
+            .checked_add(1)
+            .ok_or(ReplayError::Evidence)?;
+        let extended = self.extend_until(
+            genesis,
+            helper,
+            engine_genesis_file,
+            blocks_directory,
+            target,
+            deadline,
+        )?;
+        let mut block = extended.blocks.last().ok_or(ReplayError::Evidence)?.clone();
+        if block.height != target {
+            return Err(ReplayError::Evidence);
+        }
+        let time = extended.prefix.consensus_time();
+        time.validate().map_err(|_| ReplayError::Evidence)?;
+        block.consensus_time = Some(time);
+        Ok(block)
+    }
     pub(crate) fn extend_until(
         &self,
         genesis: &ApplicationGenesis,

@@ -1,0 +1,459 @@
+//! Narrow host adapter for the owned W16-W20 S03 monetary fixture.
+//! It stages only authenticated original service inputs on checked tmpfs. The
+//! normal setup, provider, proof, release and checkpoint owners remain in charge.
+use crate::{
+    Result, WalletError,
+    native_session::{NativeWallet, Session},
+    pndr_owner_runtime::{
+        ArchiveCodecSettings, PinnedFile, RecipientServiceSettings, ServiceSettings,
+    },
+    pndr_owner_setup::SetupEnvironment,
+};
+use cec_core::Id;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs::{self, OpenOptions},
+    io::Write,
+    os::unix::{
+        fs::{MetadataExt, OpenOptionsExt},
+        process::CommandExt,
+    },
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+
+pub const ROOT: &str = cec_core::pndr_s28_grant::WALLET_W16_W20_S03_ROOT;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Payer,
+    Recipient,
+    Onward,
+}
+impl Role {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Payer => "p",
+            Self::Recipient => "q",
+            Self::Onward => "r",
+        }
+    }
+    fn next(self) -> &'static str {
+        match self {
+            Self::Payer => "q",
+            Self::Recipient => "r",
+            Self::Onward => "p",
+        }
+    }
+}
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Workers {
+    pub archive: PinnedFile,
+    pub verifier: PinnedFile,
+    pub envelope: PinnedFile,
+    pub provider: PinnedFile,
+    pub coordinator: PinnedFile,
+    pub contact: PinnedFile,
+    pub seal: PinnedFile,
+}
+/// No deserializer or public constructor: each slot comes from real custody.
+pub struct EnrolledServiceOwner {
+    role: Role,
+    original: [u8; 160],
+}
+fn require(ok: bool) -> Result<()> {
+    if ok {
+        Ok(())
+    } else {
+        Err(WalletError::RecoveryGuarded)
+    }
+}
+fn root() -> &'static Path {
+    Path::new(ROOT)
+}
+fn private_tmpfs(path: &Path) -> Result<()> {
+    crate::pndr_owner_setup::private_directory(path)?;
+    crate::protected_worker::require_tmpfs(path)
+}
+fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    private_tmpfs(path.parent().ok_or(WalletError::Permissions)?)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|_| WalletError::Io)?;
+    file.write_all(bytes)
+        .and_then(|_| file.sync_all())
+        .map_err(|_| WalletError::Io)
+}
+fn digest_pin(path: PathBuf, bytes: &[u8]) -> PinnedFile {
+    PinnedFile {
+        path,
+        sha256_hex: hex::encode(Sha256::digest(bytes)),
+    }
+}
+fn tmpfs_pin(path: PathBuf, max: usize) -> Result<PinnedFile> {
+    private_tmpfs(path.parent().ok_or(WalletError::Permissions)?)?;
+    let bytes = crate::secret_store::read_private(&path, max)?;
+    Ok(digest_pin(path, &bytes))
+}
+fn executable(pin: &PinnedFile) -> Result<()> {
+    require(
+        pin.path
+            .canonicalize()
+            .map_err(|_| WalletError::Permissions)?
+            == pin.path,
+    )?;
+    let m = fs::symlink_metadata(&pin.path).map_err(|_| WalletError::Io)?;
+    require(
+        m.is_file()
+            && m.uid() == unsafe { libc::geteuid() }
+            && m.mode() & 0o222 == 0
+            && m.mode() & 0o111 != 0
+            && m.mode() & 0o7000 == 0
+            && m.len() <= 2 * 1024 * 1024 * 1024,
+    )?;
+    let bytes = fs::read(&pin.path).map_err(|_| WalletError::Io)?;
+    require(hex::encode(Sha256::digest(&bytes)) == pin.sha256_hex)
+}
+fn blob(out: &mut Vec<u8>, path: &Path) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let raw = path.as_os_str().as_bytes();
+    require(raw.len() <= 1000)?;
+    out.extend((raw.len() as u32).to_be_bytes());
+    out.extend(raw);
+    Ok(())
+}
+impl NativeWallet {
+    /// Materialize this one original into its exact service-only tmpfs slot.
+    /// No spending key, callback, arbitrary output directory or grant escapes.
+    pub fn s03_prepare_services(
+        &self,
+        session: &Session,
+        role: Role,
+        env: &SetupEnvironment<'_>,
+    ) -> Result<EnrolledServiceOwner> {
+        let selected = self.selected(session)?;
+        require(selected.directory() == root().join("custody").join(role.name()).join("account"))?;
+        let descriptor = env.genesis.ledger().descriptor();
+        let permit = descriptor
+            .local_pndr_authorization()
+            .ok_or(WalletError::Network)?;
+        require(
+            !descriptor.dpos_enabled()
+                && descriptor.network_admission_allowed()
+                && permit.manifest()["schema_version"] == "cec-nam-local-network-authorization-v1",
+        )?;
+        let context = env.genesis.ledger().context();
+        let original = selected.original()?.0;
+        require(
+            original[..128]
+                == [
+                    context.network,
+                    context.config,
+                    context.profile,
+                    env.genesis.ledger().genesis_hash(),
+                ]
+                .concat(),
+        )?;
+        let destination = root().join("w").join(role.name());
+        private_tmpfs(&destination)?;
+        selected.with_service_bootstrap(|original, backend, receive, change, _| {
+            for (name, bytes) in [
+                ("original", original.as_slice()),
+                ("recovery-backend", backend.as_slice()),
+                ("receive-key.cipher", receive),
+                ("change-key.cipher", change),
+            ] {
+                let path = destination.join(name);
+                match fs::symlink_metadata(&path) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        write_new(&path, bytes)?
+                    }
+                    Ok(_) => require(
+                        crate::secret_store::read_private(&path, 65536)?.as_slice() == bytes,
+                    )?,
+                    Err(_) => return Err(WalletError::Io),
+                }
+            }
+            Ok(())
+        })?;
+        Ok(EnrolledServiceOwner { role, original })
+    }
+    /// Retain the existing NAM original-history format with this exact fresh
+    /// owner/service/worker selection before the original recovery kit is made.
+    pub fn s03_retain_history(
+        &self,
+        session: &Session,
+        role: Role,
+        env: &SetupEnvironment<'_>,
+        workers: &Workers,
+        source_owners: [Id; 3],
+    ) -> Result<PathBuf> {
+        use crate::pndr_owner_restore::{
+            CURRENT_HISTORY_SOURCE_SCHEMA, CurrentHistorySourceV2, HISTORY_SOURCE_SCHEMA,
+            NAM_HISTORY_SOURCE_SCHEMA, NamHistorySourceV1, OriginalHistorySource,
+        };
+        let selected = self.selected(session)?;
+        require(selected.directory() == root().join("custody").join(role.name()).join("account"))?;
+        require(
+            selected.public_owner()?
+                == source_owners[[Role::Payer, Role::Recipient, Role::Onward]
+                    .iter()
+                    .position(|r| *r == role)
+                    .ok_or(WalletError::Request)?],
+        )?;
+        let authorization = env
+            .genesis
+            .ledger()
+            .descriptor()
+            .local_pndr_authorization()
+            .ok_or(WalletError::Network)?;
+        let trust = env.genesis.initialization_trust();
+        let selected_workers = [("archive",&workers.archive),("verifier",&workers.verifier),("envelope",&workers.envelope),("provider",&workers.provider),("current_discovery",&workers.provider),("contact",&workers.contact),("seal",&workers.seal)].into_iter().map(|(name,pin)| (name.to_owned(),serde_json::json!({"path":pin.path,"sha256_hex":pin.sha256_hex,"abi":cec_core::pndr_nam_binding::abi(name)}))).collect::<serde_json::Map<_,_>>();
+        let owners = [("alice","p"),("bob","q"),("carol","r")].into_iter().zip(source_owners).map(|((name,role),key)| serde_json::json!({"owner":name,"owner_key_hex":hex::encode(key),"owner_root":root().join("w").join(role),"endpoint_root":root().join(role)})).collect::<Vec<_>>();
+        let history = NamHistorySourceV1 {
+            schema: NAM_HISTORY_SOURCE_SCHEMA.into(),
+            history: CurrentHistorySourceV2 {
+                schema: CURRENT_HISTORY_SOURCE_SCHEMA.into(),
+                profile: "nam-local-v1".into(),
+                source: OriginalHistorySource {
+                    schema: HISTORY_SOURCE_SCHEMA.into(),
+                    engine_genesis_sha256_hex: hex::encode(env.genesis.engine_sha256()),
+                    address: "127.0.0.1:29402"
+                        .parse()
+                        .map_err(|_| WalletError::Request)?,
+                },
+                genesis_artifact_hex: hex::encode(trust.genesis.artifact),
+                proof_hex: hex::encode(trust.genesis.proof),
+                policy_hex: hex::encode(trust.genesis.policy),
+                descriptor_hex: hex::encode(trust.descriptor),
+                local_authorization_b64: cec_api::encode(
+                    &cec_core::cj::encode(authorization.manifest())
+                        .map_err(|_| WalletError::Artifact)?,
+                ),
+            },
+            history_helper_path: env.history_helper.into(),
+            history_helper_sha256_hex: hex::encode(Sha256::digest(
+                fs::read(env.history_helper).map_err(|_| WalletError::Io)?,
+            )),
+            binding: serde_json::json!({"capacity_id_hex":hex::encode(cec_core::pndr_publication::Capacity::S28LocalV1.identity()),"owners":owners,"workers":selected_workers,"restored_owner_root":root().join("restored/bob")}),
+        };
+        let raw = serde_json::to_vec(&history).map_err(|_| WalletError::Artifact)?;
+        NamHistorySourceV1::decode(&raw, &selected.original()?.0)?;
+        let path = selected.directory().join("history-trust");
+        selected.retain(&path, &raw, 262144)?;
+        Ok(path)
+    }
+
+    /// Construct pins by reading this authenticated owner's records and the
+    /// actual coordinator's independently enrolled peer route.
+    pub fn s03_service_settings(
+        &self,
+        session: &Session,
+        role: Role,
+        workers: &Workers,
+        required_until: u64,
+    ) -> Result<ServiceSettings> {
+        let selected = self.selected(session)?;
+        let owner = root().join("custody").join(role.name()).join("account");
+        require(selected.directory() == owner && required_until > 0)?;
+        let pin_own = |name: &str, max| -> Result<PinnedFile> {
+            let path = owner.join(name);
+            let bytes = selected.read(&path, max)?;
+            Ok(digest_pin(path, &bytes))
+        };
+        let endpoint = root().join(role.name());
+        private_tmpfs(&endpoint)?;
+        let peer = root().join(role.next()).join("delivery-key-cipher");
+        let peer_pin = tmpfs_pin(peer, 65536)?;
+        let mut recipients = BTreeMap::new();
+        recipients.insert(
+            peer_pin.sha256_hex.clone(),
+            RecipientServiceSettings {
+                enrollment: tmpfs_pin(endpoint.join("enrollment"), 16384)?,
+                key_cipher: peer_pin,
+            },
+        );
+        Ok(ServiceSettings {
+            archive_codec: ArchiveCodecSettings::S28LocalV1,
+            current_local_plan: None,
+            endpoint_root: endpoint.clone(),
+            enrollment: tmpfs_pin(endpoint.join("enrollment"), 16384)?,
+            receive_enrollment: tmpfs_pin(endpoint.join("own-receive-enrollment"), 16384)?,
+            writer_context: tmpfs_pin(endpoint.join("writer-context"), 40)?,
+            original: pin_own("original", 160)?,
+            recovery_backend: pin_own("recovery-backend", 16384)?,
+            replacement_bootstrap: None,
+            clock: root().join("clock"),
+            recipients,
+            sender_key_cipher: pin_own("change-key.cipher", 65536)?,
+            discovery_original: tmpfs_pin(endpoint.join("own-receive-original"), 16384)?,
+            discovery_key_cipher: pin_own("receive-key.cipher", 65536)?,
+            archive_worker: workers.archive.clone(),
+            archive_verifier: workers.verifier.clone(),
+            envelope_worker: workers.envelope.clone(),
+            provider_worker: workers.provider.clone(),
+            current_discovery_worker: None,
+            required_until,
+        })
+    }
+    /// Retain the exact already authenticated writer bytes through normal
+    /// encrypted owner custody, for the ordinary owner-contained runtime route.
+    pub fn s03_retain_runtime_writer(&self, session: &Session, role: Role) -> Result<PinnedFile> {
+        let selected = self.selected(session)?;
+        require(selected.directory() == root().join("custody").join(role.name()).join("account"))?;
+        let source = root().join(role.name()).join("writer-context");
+        private_tmpfs(source.parent().ok_or(WalletError::Permissions)?)?;
+        let bytes = crate::secret_store::read_private(&source, 40)?;
+        require(bytes.len() == 40)?;
+        let path = selected.directory().join("writer-context");
+        selected.retain(&path, &bytes, 40)?;
+        Ok(digest_pin(path, &bytes))
+    }
+    /// Signed public policy DATA only, issued by actual completed protection.
+    pub fn s03_signed_policies(&self, session: &Session, role: Role) -> Result<[Vec<u8>; 2]> {
+        let selected = self.selected(session)?;
+        require(selected.directory() == root().join("custody").join(role.name()).join("account"))?;
+        Ok([
+            selected
+                .read(&selected.directory().join("receive-bundle"), 4096)?
+                .to_vec(),
+            selected
+                .read(&selected.directory().join("change-bundle"), 4096)?
+                .to_vec(),
+        ])
+    }
+}
+
+/// Owns the actual finite coordinator and its provider children.
+pub struct Services {
+    child: Child,
+}
+impl Services {
+    pub fn start(
+        owners: [EnrolledServiceOwner; 3],
+        workers: &Workers,
+        deadline: Instant,
+    ) -> Result<Self> {
+        for (index, owner) in owners.iter().enumerate() {
+            require(
+                owner.role == [Role::Payer, Role::Recipient, Role::Onward][index]
+                    && owner.original[..128] == owners[0].original[..128]
+                    && owners[..index]
+                        .iter()
+                        .all(|prior| prior.original != owner.original),
+            )?;
+        }
+        for pin in [&workers.archive, &workers.coordinator] {
+            executable(pin)?;
+        }
+        let mut plan = b"PNDRCURRENTD\x01\x01".to_vec();
+        for path in [root(), &root().join("clock"), &workers.archive.path] {
+            blob(&mut plan, path)?;
+        }
+        plan.extend(hex::decode(&workers.archive.sha256_hex).map_err(|_| WalletError::Artifact)?);
+        for role in ["p", "q", "r"] {
+            for name in [
+                "original",
+                "recovery-backend",
+                "receive-key.cipher",
+                "change-key.cipher",
+            ] {
+                blob(&mut plan, &root().join("w").join(role).join(name))?;
+            }
+        }
+        // The plan carries paths and public artifact pins, never private bytes.
+        let path = root().join("provider-plan");
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|_| WalletError::Io)?;
+        file.write_all(&plan)
+            .and_then(|_| file.sync_all())
+            .map_err(|_| WalletError::Io)?;
+        let captures = root().join("runtime-captures");
+        private_tmpfs(&captures)?;
+        let log = |name| {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(captures.join(name))
+                .map_err(|_| WalletError::Io)
+        };
+        let mut command = Command::new(&workers.coordinator.path);
+        command
+            .args([std::ffi::OsStr::new("--local-current"), path.as_os_str()])
+            .env_clear()
+            .env("RAYON_NUM_THREADS", "1")
+            .stdin(Stdio::null())
+            .stdout(log("coordinator.stdout")?)
+            .stderr(log("coordinator.stderr")?);
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setpgid(0, 0) == 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            });
+        }
+        let mut services = Self {
+            child: command.spawn().map_err(|_| WalletError::Io)?,
+        };
+        while !["p", "q", "r"]
+            .iter()
+            .all(|role| root().join(role).join("c.sock").exists())
+        {
+            require(
+                Instant::now() < deadline
+                    && services
+                        .child
+                        .try_wait()
+                        .map_err(|_| WalletError::Io)?
+                        .is_none(),
+            )?;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(services)
+    }
+    pub fn stop(mut self) -> Result<()> {
+        self.stop_inner()
+    }
+    fn stop_inner(&mut self) -> Result<()> {
+        if let Some(status) = self.child.try_wait().map_err(|_| WalletError::Io)? {
+            return require(status.success());
+        }
+        unsafe {
+            libc::kill(self.child.id() as i32, libc::SIGTERM);
+        }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(status) = self.child.try_wait().map_err(|_| WalletError::Io)? {
+                return require(status.success());
+            }
+            if Instant::now() >= deadline {
+                return Err(WalletError::Busy);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+impl Drop for Services {
+    fn drop(&mut self) {
+        if self.stop_inner().is_err() {
+            unsafe {
+                libc::kill(-(self.child.id() as i32), libc::SIGKILL);
+            }
+            let _ = self.child.wait();
+        }
+    }
+}

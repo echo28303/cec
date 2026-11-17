@@ -7380,11 +7380,30 @@ impl PndrOwnerBackend {
 }
 impl PndrOwnerBackend {
     fn current_chain_selected(&self) -> bool {
-        self.config
-            .staking_genesis
-            .ledger()
-            .descriptor()
-            .dpos_authority_continuity()
+        let ledger = self.config.staking_genesis.ledger();
+        let descriptor = ledger.descriptor();
+        if descriptor.dpos_authority_continuity() {
+            return true;
+        }
+        #[cfg(feature = "pndr-local-network-candidate")]
+        {
+            // Protected native NAM uses the same live snapshot, epoch and
+            // asynchronous worker boundaries as the existing current owner.
+            // Select this requirement from checked configuration, never from
+            // availability of trust: a missing/stale chain must refuse below.
+            self.authority.is_some()
+                && ledger.staking().is_none()
+                && !descriptor.nam_genesis().partition().is_dpos()
+                && descriptor.network_admission_allowed()
+                && descriptor.local_pndr_authorization().is_some_and(|permit| {
+                    permit.manifest()["schema_version"]
+                        == "cec-nam-local-network-authorization-v1"
+                })
+        }
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        {
+            false
+        }
     }
     fn chain_dispatch(&self) -> Result<Option<ChainDispatch>> {
         if !self.current_chain_selected() {

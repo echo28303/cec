@@ -74,6 +74,11 @@ impl OriginalBackendCandidate {
 
 fn selected_endpoint_scope(endpoint: &Path) -> bool {
     if ["p", "q", "r"].into_iter().any(|role| {
+        endpoint == Path::new(cec_core::pndr_s28_grant::WALLET_W16_W20_S03_ROOT).join(role)
+    }) {
+        return true;
+    }
+    if ["p", "q", "r"].into_iter().any(|role| {
         endpoint.as_os_str()
             == Path::new(cec_core::pndr_swaps_s09_binding::RUN_ROOT)
                 .join(role)

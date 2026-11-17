@@ -53,6 +53,7 @@ pub const PRIVATE_S29_SECOND: &str =
 
 pub fn is_current_nam_root(path: &Path) -> bool {
     [
+        crate::pndr_s28_grant::WALLET_W16_W20_S03_ROOT,
         PRIVATE_NAM_S07,
         PRIVATE_NAM_S08,
         PRIVATE_NAM_S08_SECOND,
@@ -523,6 +524,7 @@ pub fn current_local_root(path: &Path) -> Option<PathBuf> {
     .into_iter()
     .map(|name| parent.join(name))
     .chain([
+        PathBuf::from(crate::pndr_s28_grant::WALLET_W16_W20_S03_ROOT),
         PathBuf::from(PRIVATE_NAM_S07),
         PathBuf::from(PRIVATE_NAM_S08),
         PathBuf::from(PRIVATE_NAM_S08_SECOND),
@@ -584,6 +586,7 @@ pub fn is_s28_capacity_path(path: &Path) -> bool {
     let parent = Path::new(PRIVATE_S28).parent().expect("fixed root");
     path.is_absolute()
         && [
+            PathBuf::from(crate::pndr_s28_grant::WALLET_W16_W20_S03_ROOT),
             PathBuf::from(PRIVATE_NAM_S07),
             PathBuf::from(PRIVATE_NAM_S08),
             PathBuf::from(PRIVATE_NAM_S08_SECOND),

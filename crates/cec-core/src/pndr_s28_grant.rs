@@ -6,6 +6,10 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 
 // This source is included by standalone provider crates without core bindings.
+/// One owned S03 financial fixture. This selects DATA routing only; current
+/// native context, original enrollment and signed provider grants still verify.
+pub const WALLET_W16_W20_S03_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s03/fixture-work/run-01";
+pub const WALLET_W16_W20_S03_PROTECTED_WORKER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s03/fixture-work/run-01/protected-worker";
 pub const DPOS_B04_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b04/financial-01";
 pub const DPOS_B04_PROTECTED_WORKER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b04/financial-01/protected-worker";
 pub const DPOS_B04_RECOVERED_PROTECTED_WORKER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b04/financial-01/recovered-protected-worker";
@@ -1621,6 +1625,12 @@ pub fn verify_local_endpoint_files(
     verify_local_archive_authority(&original, &enrollment, &kit, [&a, &b], expected_capacity)
 }
 fn s28_endpoint_root(endpoint: &std::path::Path) -> Result<std::path::PathBuf> {
+    for role in ["p", "q", "r"] {
+        let root = std::path::Path::new(WALLET_W16_W20_S03_ROOT).join(role);
+        if endpoint.as_os_str() == root.join("c.sock").as_os_str() {
+            return Ok(root);
+        }
+    }
     for role in ["p", "q"] {
         let selected = std::path::Path::new(DPOS_B04_ROOT).join(role);
         if endpoint.as_os_str() == selected.join("c.sock").as_os_str() {

@@ -1849,3 +1849,32 @@ larger Max. Choices/results are ephemeral; cold reopen needs a deliberate fresh
 calculation. No planning DATA can replace S03 final financial review or native
 authorization. Existing originals and Unknown locks remain under their original
 owners.
+
+## W16–W20 S03 exact financial consent caller
+
+Use the managed plan and `NativeNetwork::{review_send,publish_send_review,
+approve_send}` in the [S03 contract](W16-W20-BACKEND.md#s03-exact-financial-review-and-original-send).
+The complete immutable view is DATA; retain the opaque native review for the
+explicit approval. Render callbacks only copy/display DATA and must not reenter
+the native owner. Required exact approval amounts and CEC costs stay visible even
+when ordinary displays use Hide Amounts. The local private note has no review or
+IPC field; the payment message explicitly identifies its recipient audience.
+
+Record `NativeSendReview::original_id()` before approval. Consume one displayed
+review once, then transition to its retained original rather than acquiring a new
+Send. Duplicate acquisitions of the same protected revision share that original
+ID; changing its retained quote refuses. `SendApprovalFailure` preserves the ID
+and any returned route, including the possibility of completed retention before
+a failure. Reauthenticate and discover that exact original with
+`open_original_with_client`; never reconstruct it from editor fields.
+
+`NativeApprovedSend::deliver_once` returns the original along with the actual
+`RuntimeResponse` or transport error. Use `query_with_client` for read-only
+reconciliation. `ResponseStatus::Accepted` means actor acceptance only. For an
+authenticated `contact_payment::Response::Operation`, inspect the separate
+`financial`, `delivery`, `protection` and `initial_protection` dimensions: label
+`VerifiedFinal` as checkpoint confirmed, and show recipient `Available` only from
+that recipient's own verified eligibility. Do not infer receipt by a person from
+the legacy `display` field or introduce read receipts. Attempted/Unknown keeps
+the original and reservations. Full Activity, GUI and platform qualification
+remain outside S03.

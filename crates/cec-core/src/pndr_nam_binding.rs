@@ -11,17 +11,22 @@ pub const RESTORED_OWNER_ROOT: &str =
 pub fn verify(value: &Value) -> Result<Binding> {
     let mut original = value.clone();
     let object = original.as_object_mut().ok_or(Error::Malformed)?;
-    if object
+    let restored = object
         .remove("restored_owner_root")
         .and_then(|v| v.as_str().map(str::to_owned))
-        .as_deref()
-        != Some(RESTORED_OWNER_ROOT)
-    {
+        .ok_or(Error::InvalidAuthorization)?;
+    let s03 = crate::pndr_s28_grant::WALLET_W16_W20_S03_ROOT;
+    let run = if restored == RESTORED_OWNER_ROOT {
+        RUN_ROOT
+    } else if restored == format!("{s03}/restored/bob") {
+        s03
+    } else {
         return Err(Error::InvalidAuthorization);
-    }
+    };
+
     pndr_p6_binding::verify_for_capacity(
         &original,
-        RUN_ROOT,
+        run,
         &[("alice", "p", "p"), ("bob", "q", "q"), ("carol", "r", "r")],
         crate::pndr_publication::Capacity::S28LocalV1.identity(),
     )
