@@ -1018,6 +1018,10 @@ def read_stopped_cut(path, expected):
     return value, digest
 
 
+def terminal_discovery_unanswered(response):
+    return response.get('status') == 'unknown' and response.get('error_code') == 'QUERY_COMMAND'
+
+
 def retained_data_sha256(name, expected):
     """Empty managed stderr is log DATA; authority documents remain nonempty."""
     relative = Path(name)
@@ -2672,14 +2676,17 @@ class Journey(native.Journey):
             time.sleep(.25)
             response = self.resident(n, f'{label}-query-{serial}', 'query', original_label=label)['response']
 
-    def intake(self, n, label, transaction=None):
+    def intake(self, n, label, transaction=None, *, terminal_discovery=False):
+        need(type(terminal_discovery) is bool and (not terminal_discovery or transaction is None),
+             'S18_TERMINAL_DISCOVERY_IS_NONFINANCIAL')
         target = self.current_cut()
         self.until(self.height, lambda h: h > target, 'S18_INTAKE_SIGNED_SUCCESSOR', seconds=240)
         self.history(target + 1)
         self.start_recovery_history(target + 1)
         self.resident(n, label + '-sync', 'sync')
         result = self.resident(n, label + '-discover', 'discover')['response']
-        need(result['status'] in ('accepted', 'observed'), 'S18_INTAKE_REFUSED')
+        need(result['status'] in ('accepted', 'observed')
+             or terminal_discovery and terminal_discovery_unanswered(result), 'S18_INTAKE_REFUSED')
         if transaction is None:
             return result
         serial = 0
@@ -3634,8 +3641,9 @@ class Journey(native.Journey):
     def terminal_intake(self, n, label, transaction):
         # Both original senders retain their independently checked change. Bob's
         # forty-atom payout is now spent, so only its other owned output is free.
-        initial = self.intake(n, label)
-        need(initial.get('status') in ('accepted', 'observed') and initial.get('error_code') is None,
+        initial = self.intake(n, label, terminal_discovery=True)
+        need((initial.get('status') in ('accepted', 'observed') and initial.get('error_code') is None)
+             or terminal_discovery_unanswered(initial),
              'S18_TERMINAL_INITIAL_DISCOVERY')
         target = self.history_through
         discovery_serial = 0
@@ -3659,11 +3667,17 @@ class Journey(native.Journey):
             remaining_discovery()  # A late read cannot authorize a new ordinary dispatch.
             reply = self.resident(n, f'{label}-discovery-completion-{discovery_serial}', 'discover')['response']
             need(time.monotonic_ns() < discovery_end, 'S18_TERMINAL_DISCOVERY_PARENT')
-            need(reply.get('status') in ('accepted', 'observed') and reply.get('error_code') is None,
+            need((reply.get('status') in ('accepted', 'observed') and reply.get('error_code') is None)
+                 or terminal_discovery_unanswered(reply),
                  'S18_TERMINAL_DISCOVERY_COMPLETION_REPLY')
             return reply
         # Sync may have queued new work while an older last_discovery was still
         # available. Consume at most that old reply, then observe the queued pass.
+        if terminal_discovery_unanswered(initial):
+            # A lost initial reply cannot tell whether an old completion was
+            # consumed. Obtain a known admission/completion before that decision.
+            initial = self.until(complete_discovery, lambda row: not terminal_discovery_unanswered(row),
+                'S18_TERMINAL_DISCOVERY_INITIAL_PENDING', seconds=remaining_discovery())
         completion = complete_discovery() if initial['status'] == 'observed' else initial
         if completion['status'] != 'observed':
             self.until(complete_discovery, lambda row: row['status'] == 'observed',

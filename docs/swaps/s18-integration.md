@@ -1497,6 +1497,10 @@ insufficient. An initially Observed reply can belong to the previous scan: allow
 one additional Discover cycle in that case, without another Sync. Use a normal
 read-only Status barrier before each fresh Discover approval, and stop polling
 as soon as that cycle returns Observed.
+An exact UNKNOWN/QUERY_COMMAND discovery reply remains unanswered and earns no
+completion credit. Terminal-only polling may retain it and wait for a later
+normal Observed completion under the same absolute bound; guarded refusals stay
+strict and monetary receiving/intents keep their existing rules.
 Use the normal receiving view with exact remaining-change counts (Bob's Claim:
 two owned/one unspent witness; Carol's Fund: one/one) and matching private/verified
 scan heights.

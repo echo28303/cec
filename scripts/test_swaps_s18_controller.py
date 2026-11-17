@@ -2007,7 +2007,7 @@ class R3FundedContinuation(unittest.TestCase):
                     self.assertTrue(predicate(getter()))
                 journey.until=until
                 journey.terminal_intake(owner,f'primary-37-terminal-{owner}','9'*64)
-                journey.intake.assert_called_once_with(owner,f'primary-37-terminal-{owner}')
+                journey.intake.assert_called_once_with(owner,f'primary-37-terminal-{owner}',terminal_discovery=True)
                 self.assertEqual([call.args[2] for call in journey.resident.call_args_list],['status','discover','spendability','spendability'])
 
     def test_terminal_stale_discovery_completion_is_drained_once_and_guarded_reply_never_qualifies(self):
@@ -2037,6 +2037,43 @@ class R3FundedContinuation(unittest.TestCase):
             dict(response=dict(status='refused',error_code='AUTHORITY_GUARDED'))])
         with self.assertRaisesRegex(RuntimeError,'DISCOVERY_COMPLETION_REPLY'):journey.terminal_intake(1,'guarded','9'*64)
         self.assertEqual(journey.resident.call_count,2)
+
+    def test_terminal_unknown_discovery_has_no_completion_credit_until_real_observed(self):
+        for initial_status in ('accepted','unknown'):
+            with self.subTest(initial=initial_status):
+                journey=controller.Journey.__new__(controller.Journey);journey.history_through=1000;events=[]
+                journey.capture=SimpleNamespace(deadline_ns=time.monotonic_ns()+1800*10**9)
+                journey.intake=MagicMock(return_value=dict(status=initial_status,error_code='QUERY_COMMAND' if initial_status=='unknown' else None))
+                replies=iter([dict(status='unknown',error_code='QUERY_COMMAND'),dict(status='observed',error_code=None),dict(status='observed',error_code=None)])
+                def resident(n,label,action,**fields):
+                    events.append(action)
+                    if action=='discover':
+                        reply=next(replies);events.append(reply['status']);return dict(response=reply)
+                    if action=='status':return dict(response=dict(status='observed',error_code=None))
+                    return dict(response=dict(status='observed',received_spendability=dict(included=True,owned_output_count=2,
+                        witness_verified_output_count=1,verified_height=1000,private_scan_height=1000)))
+                journey.resident=resident
+                def until(getter,predicate,*args,**fields):
+                    for _ in range(4):
+                        value=getter()
+                        if predicate(value):return value
+                    self.fail('test pending Discovery never completed')
+                journey.until=until
+                journey.terminal_intake(1,'primary-39-terminal-bob','9'*64)
+                self.assertEqual(events.count('unknown'),1)
+                self.assertEqual(events.count('observed'),1 if initial_status=='accepted' else 2)
+                self.assertGreater(events.index('spendability'),events.index('observed'))
+                self.assertEqual(events[-1],'spendability')
+
+    def test_generic_money_intake_still_rejects_unknown_and_terminal_flag_cannot_select_money(self):
+        journey=controller.Journey.__new__(controller.Journey);journey.current_cut=lambda:1;journey.height=lambda:3
+        journey.history=MagicMock();journey.start_recovery_history=MagicMock();journey.until=MagicMock()
+        journey.resident=MagicMock(return_value=dict(response=dict(status='unknown',error_code='QUERY_COMMAND')))
+        with self.assertRaisesRegex(RuntimeError,'S18_INTAKE_REFUSED'):journey.intake(1,'money','9'*64)
+        journey.resident.reset_mock()
+        with self.assertRaisesRegex(RuntimeError,'IS_NONFINANCIAL'):journey.intake(1,'money','9'*64,terminal_discovery=True)
+        journey.resident.assert_not_called()
+        self.assertEqual(journey.intake(1,'terminal',terminal_discovery=True),dict(status='unknown',error_code='QUERY_COMMAND'))
 
     def test_late_read_barrier_cannot_dispatch_discovery_after_completion_deadline(self):
         journey=controller.Journey.__new__(controller.Journey);journey.history_through=10
