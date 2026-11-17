@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 // This source is included by standalone provider crates without core bindings.
 /// One owned S03 financial fixture. This selects DATA routing only; current
 /// native context, original enrollment and signed provider grants still verify.
-pub const WALLET_W16_W20_S03_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s03/fixture-work/run-05";
+pub const WALLET_W16_W20_S03_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s03/fixture-work/run-06";
 pub const WALLET_W16_W20_S03_PROTECTED_WORKER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s03/fixture-work/run-01/protected-worker";
 pub const DPOS_B04_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b04/financial-01";
 pub const DPOS_B04_PROTECTED_WORKER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b04/financial-01/protected-worker";
