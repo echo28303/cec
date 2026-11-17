@@ -45,7 +45,7 @@ func b10A6ParseEnrollmentH21(raw []byte, now int64, cleanup bool) (b10A6Enrollme
 func b10A6EnrollmentH21Selected(now int64, cleanup bool) (b10A6EnrollmentH21Permit, b10A6Execution, error) {
 	var empty b10A6EnrollmentH21Permit
 	var execution b10A6Execution
-	path := filepath.Join(b10A6EnrollmentRoot, "continuation-h21-signed22-02.json")
+	path := filepath.Join(b10A6EnrollmentRoot, "continuation-h21-signed22-03.json")
 	raw, err := a1ReadSupplement(path)
 	if err != nil {
 		return empty, execution, err
@@ -119,7 +119,7 @@ type b10A6EnrollmentH21Checked struct {
 
 func b10A6EnrollmentH21Identities() ([]b10A6H17Identity, error) {
 	files := []b10A6H17Identity{}
-	for _, name := range []string{"continuation-h20-pending21-01.json", "continuation-h21-signed22-02.json", "controls/enrollment-h20-pending21-signing-attempt.json", "execution.json", "invocations/01.json", "authorization.json", "engine/config/genesis.json", "driver-decisions/0000-request.json"} {
+	for _, name := range []string{"continuation-h20-pending21-01.json", "continuation-h21-signed22-03.json", "controls/enrollment-h20-pending21-signing-attempt.json", "execution.json", "invocations/01.json", "authorization.json", "engine/config/genesis.json", "driver-decisions/0000-request.json"} {
 		path := filepath.Join(b10A6EnrollmentRoot, name)
 		info, err := os.Lstat(path)
 		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {

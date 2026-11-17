@@ -36,7 +36,7 @@ async fn run_cut(audit_only: bool, cut: Cut) {
         Cut::Signed22 => (
             21,
             "H21",
-            "continuation-h21-signed22-02.json",
+            "continuation-h21-signed22-03.json",
             "cec-dpos-b10-a6-enrollment-h21-signed22-continuation-v1",
         ),
     };

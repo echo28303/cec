@@ -604,7 +604,7 @@ impl Driver {
         assert_eq!(signed["block_hash_hex"], hex::encode(tip));
         let audit = json!({"request":control,"response":response});
         let bytes = cec_core::cj::encode(&audit).unwrap();
-        let audit_path = parent.join("enrollment-h21-signed22-producer-audit.json");
+        let audit_path = parent.join("enrollment-h21-signed22-producer-audit-03.json");
         if audit_path.exists() {
             assert_eq!(fs::read(&audit_path).unwrap(), bytes);
         } else {

@@ -473,7 +473,12 @@ pub(super) async fn resume_after_deposit(
     );
     assert_eq!(ledger.payment_count(), 3);
     assert_eq!(ledger.fees(), 0);
-    assert_eq!(transition.target.active_signers().count(), 4);
+    // The selected live registry retains every eligible candidate up to 32;
+    // four is the immutable genesis width, not a later target-roster cap.
+    assert_eq!(
+        transition.target.active_signers().collect::<Vec<_>>(),
+        vec![0, 1, 2, 3, 4]
+    );
     assert_eq!(transition.old.active_signers().count(), 4);
     assert!(!transition.old.contains_signer(4) && transition.target.contains_signer(4));
     assert_eq!(ledger.height() + 1, transition.target.tag.effective_height);
@@ -728,6 +733,6 @@ pub(super) async fn resume_after_deposit(
     h.inner.driver.finish();
     retain_json(
         &root.join("RESULT.json"),
-        &json!({"status":"A6_V2_ENROLLMENT_BOOTSTRAP_PASS","public_cut":ledger.height(),"signed_follow_on":follow,"active_old":4,"active_target":4,"slot_inventory":5,"originals":3,"register_height":ENTRY_HEIGHTS[0],"enroll_height":ENTRY_HEIGHTS[1],"deposit_height":ENTRY_HEIGHTS[2],"native_prefix_records":records.len(),"completed_financial_prefix":cuts.len(),"missing_native_and_financial_prefix_refused":true,"missing_own_guard_refused":true,"without_current_authority_and_expired_refused":true,"unjoined_until_finish":true,"completed_and_reopened":true,"old_native_artifact_fallback":true,"native_fallback_original":"deposit","native_fallback_inclusion":ENTRY_HEIGHTS[2],"completed_financial_effective_heights":[7,12,17],"current_b06":"actual Node Selection/ClientTrust with signed-offline clock","elapsed_seconds":started.elapsed().as_secs_f64(),"native_payouts":0,"real_comet_operator_or_T03":false}),
+        &json!({"status":"A6_V2_ENROLLMENT_BOOTSTRAP_PASS","public_cut":ledger.height(),"signed_follow_on":follow,"active_old":transition.old.active_signers().count(),"active_target":transition.target.active_signers().count(),"slot_inventory":transition.target.members.len(),"originals":3,"register_height":ENTRY_HEIGHTS[0],"enroll_height":ENTRY_HEIGHTS[1],"deposit_height":ENTRY_HEIGHTS[2],"native_prefix_records":records.len(),"completed_financial_prefix":cuts.len(),"missing_native_and_financial_prefix_refused":true,"missing_own_guard_refused":true,"without_current_authority_and_expired_refused":true,"unjoined_until_finish":true,"completed_and_reopened":true,"old_native_artifact_fallback":true,"native_fallback_original":"deposit","native_fallback_inclusion":ENTRY_HEIGHTS[2],"completed_financial_effective_heights":[7,12,17],"current_b06":"actual Node Selection/ClientTrust with signed-offline clock","elapsed_seconds":started.elapsed().as_secs_f64(),"native_payouts":0,"real_comet_operator_or_T03":false}),
     );
 }

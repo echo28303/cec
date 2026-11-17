@@ -447,3 +447,18 @@ full replay/follow-on, with original signed-file metadata unchanged and zero
 private Guard/key/signature/proof effects. All focused H21 native recovery
 binding/private-prefix/no-new-signature checks pass. The same-original private
 continuation receives its own clean frozen execution identity next.
+
+Clean source `e2a4c3d6916e69c905ad560e3f325ad2b67d4a73` froze managed build
+`8c4e738c18660ee27fe2400b403a1657ca28a7e9eac817b4e16132fc8eac841b`;
+normal node/wallet builds without fault-test features passed. Its private
+no-signing H21 audit passed in46.22seconds, and the actual continuation then
+stopped in46.43seconds on a fixture-only assertion expecting four target
+members. The genuine selected target has five eligible members, slots0–4;
+the old committee still has four. The owning registry selects all eligible
+pools up to32, financial mapping preserves them, and B03 capacity supports32.
+The assertion and result now reflect those existing rules. No committee rule,
+cap, key or original changes. The failure occurred before creating the joining
+writer. All46 decision files remain complete, no new native signature exists,
+and the corrected selection uses a separate03 record/control-audit file while
+retaining02 and the applicable no-signing audit. Its actual actor still owns
+fresh private authentication before any financial bootstrap effect.
