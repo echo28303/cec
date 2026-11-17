@@ -135,13 +135,33 @@ fn retained_target_v6_h20_application_audit() {
     crate::dpos_b10_p4_tests::audit_retained_target_h20_application();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "same Wide01 private prefix through20; no signatures, plans or proofs"]
 async fn retained_wide_h20_no_signing_recovery_audit() {
     crate::dpos_b10_p4_tests::audit_retained_wide_h20_no_signing_recovery().await;
 }
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "same Wide01 originals and protected owner; first new native signature21"]
 async fn continue_retained_wide_h20_exact_originals() {
     crate::dpos_b10_p4_tests::continue_retained_wide_h20().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "same Wide01 Guard65/owner65 exact cached66; no signatures, plans or proofs"]
+async fn retained_wide_h65_no_signing_recovery_audit() {
+    crate::dpos_b10_p4_tests::audit_retained_wide_h65_no_signing_recovery().await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "same Wide01 signed66 and original owner; first NEW native signature67"]
+async fn continue_retained_wide_h65_exact_originals() {
+    crate::dpos_b10_p4_tests::continue_retained_wide_h65().await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retained_wide_continuation_runtime_supports_protected_commands() {
+    tokio::task::block_in_place(|| {
+        assert!(
+            tokio::runtime::Handle::current().runtime_flavor()
+                == tokio::runtime::RuntimeFlavor::MultiThread
+        )
+    });
 }

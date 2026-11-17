@@ -183,6 +183,7 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 	a6H18 := selection != nil && selection.operation == b10A6H18Prefix.operation
 	a6H19 := selection != nil && selection.operation == b10A6H19Prefix.operation
 	a6WideH20 := selection != nil && selection.operation == b10A6WideH20Prefix.operation
+	a6WideH65 := selection != nil && selection.operation == b10A6WideH65Prefix.operation
 	a2H22 := selection != nil && selection.operation == b10A2H22Prefix.operation
 	a2H26 := selection != nil && selection.operation == b10A2H26Prefix.operation
 	a2 := a2H22 || a2H26
@@ -209,6 +210,9 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 	if a6H19 || a6WideH20 {
 		minimumHeight, maximumHeight = 20, 20
 	}
+	if a6WideH65 {
+		minimumHeight, maximumHeight = 66, 66
+	}
 	if a3H18 {
 		minimumHeight, maximumHeight = 18, 18
 	}
@@ -231,7 +235,7 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 	if f.genesis != nil || f.keys != nil || f.height != 0 || llwrDecode(raw, &request) != nil || request.Op != operation || request.Purpose != purpose || request.Height < minimumHeight || request.Height > maximumHeight {
 		return nil, errors.New("B04_RESUME_SHAPE")
 	}
-	if !a1 && !a1Tail && !a1Exact && !a2 && !a3 && !a6H17 && !a6H18 && !a6H19 && !a6WideH20 {
+	if !a1 && !a1Tail && !a1Exact && !a2 && !a3 && !a6H17 && !a6H18 && !a6H19 && !a6WideH20 && !a6WideH65 {
 		var fields map[string]json.RawMessage
 		if json.Unmarshal(raw, &fields) != nil {
 			return nil, errors.New("B04_UNSELECTED_SUPPLEMENT")
@@ -282,7 +286,7 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 	if p3 {
 		minimumDecisions = 3
 	}
-	if err != nil || len(names) < minimumDecisions || (len(names)%2 != 1 && !a3Reconcile && !a6H17 && !a6H18 && !a6H19 && !a6WideH20) || (a3Reconcile && ((!a3H18 && len(names) != 24) || (a3H18 && len(names) != 42))) || len(names) > 1025 {
+	if err != nil || len(names) < minimumDecisions || (len(names)%2 != 1 && !a3Reconcile && !a6H17 && !a6H18 && !a6H19 && !a6WideH20 && !a6WideH65) || (a3Reconcile && ((!a3H18 && len(names) != 24) || (a3H18 && len(names) != 42))) || len(names) > 1025 {
 		return nil, errors.New("B04_DECISION_COUNT")
 	}
 	if a1Exact {
@@ -346,6 +350,16 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 			return nil, err
 		}
 	}
+	if a6WideH65 {
+		fixed := make([]string, 0, len(names))
+		for _, name := range names {
+			fixed = append(fixed, name.Name())
+		}
+		sequence, err = b10A6WideH65DecisionSequence(fixed)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if a1Tail && sequence != 24 {
 		return nil, errors.New("A1_H22_EXACT_DECISION_COUNT")
 	}
@@ -375,6 +389,9 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 	}
 	if a6H18 && len(names) == 44 {
 		expected["0021-response.json"] = true
+	}
+	if a6WideH65 && len(names) == 138 {
+		expected["0068-response.json"] = true
 	}
 	if a6WideH20 && len(names) == 44 {
 		expected["0021-response.json"] = true
@@ -468,6 +485,13 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 			return nil, errors.New("B04_PRIOR_REQUEST")
 		}
 		switch operation.Op {
+		case "resume_b10_a6_wide_h20":
+			if !a6WideH65 || seq != 21 {
+				return nil, errors.New("A6_WIDE_H65_PRIOR_AUDIT_POSITION")
+			}
+			if err := b10A6WideH65PriorAudit(original, response, &resumed); err != nil {
+				return nil, err
+			}
 		case "resume_b10_a6_v6_h17":
 			if seq != 18 || !(a6H18 || a6H19) {
 				return nil, errors.New("A6_TYPED_H17_AUDIT_POSITION")
@@ -577,7 +601,7 @@ func b04ReconcilePrefixSelection(f *s03Fixture, raw []byte, surviving bool, sele
 			return nil, err
 		}
 	} else {
-		if a1 || a1Tail || a1Exact || a2 || a3 || a6H17 || a6H18 || a6H19 || a6WideH20 {
+		if a1 || a1Tail || a1Exact || a2 || a3 || a6H17 || a6H18 || a6H19 || a6WideH20 || a6WideH65 {
 			if err := b10A1HistoryInventory(f.root, request.Height); err != nil {
 				return nil, err
 			}
@@ -816,9 +840,10 @@ func b10OriginalInitSelectedMode(f *s03Fixture, component string, raw []byte, se
 	a6H18 := selection != nil && selection.operation == b10A6H18Prefix.operation
 	a6H19 := selection != nil && selection.operation == b10A6H19Prefix.operation
 	a6WideH20 := selection != nil && selection.operation == b10A6WideH20Prefix.operation
+	a6WideH65 := selection != nil && selection.operation == b10A6WideH65Prefix.operation
 	a2 := selection != nil && (selection.operation == b10A2H22Prefix.operation || selection.operation == b10A2H26Prefix.operation)
 	a3 := selection != nil && (selection.operation == b10A3H10Prefix.operation || selection.operation == b10A3H10ReconcilePrefix.operation || selection.operation == b10A3H18Prefix.operation)
-	conditional := selection != nil && (selection.operation == b10P4Prefix.operation || (selection.operation == b10P6Prefix.operation || selection.operation == b10P7Prefix.operation)) || a1 || a1Tail || a1Exact || a2 || a3 || a6H17 || a6H18 || a6H19 || a6WideH20
+	conditional := selection != nil && (selection.operation == b10P4Prefix.operation || (selection.operation == b10P6Prefix.operation || selection.operation == b10P7Prefix.operation)) || a1 || a1Tail || a1Exact || a2 || a3 || a6H17 || a6H18 || a6H19 || a6WideH20 || a6WideH65
 	nativeSwap := selection != nil && selection.operation == b10P5Prefix.operation
 	var fields map[string]json.RawMessage
 	if llwrDecode(raw, &fields) != nil {
@@ -862,7 +887,7 @@ func b10OriginalInitSelectedMode(f *s03Fixture, component string, raw []byte, se
 	if a3 || a6H17 || a6H18 || a6H19 {
 		expected["bond-owner.seed"] = true
 	}
-	if a1Exact || a2 || a3 || a6H17 || a6H18 || a6H19 || a6WideH20 {
+	if a1Exact || a2 || a3 || a6H17 || a6H18 || a6H19 || a6WideH20 || a6WideH65 {
 		delete(expected, "target-output.opening")
 	}
 	if a1Tail {
@@ -1115,7 +1140,7 @@ func b04OriginalBlock(f *s03Fixture, raw, responseRaw []byte) error {
 }
 func b04OriginalBlockSelected(f *s03Fixture, raw, responseRaw []byte, requireKeys bool) error {
 	var request s07BlockRequest
-	if llwrDecode(raw, &request) != nil || request.Op != "block" || request.Height != f.height+1 || request.Height > 64 || request.Seconds == nil || request.Nanos < 0 || request.Nanos >= 1000000000 || request.Evidence != "none" || request.RetainedEvidence != "" || request.Reference != 0 || request.Conflicting != 0 || request.DuplicateConsensus != "" || request.Current != nil || request.Next != nil || len(request.Entries) > 16 {
+	if llwrDecode(raw, &request) != nil || request.Op != "block" || request.Height != f.height+1 || request.Height > b10A6WideHeightBound(f) || request.Seconds == nil || request.Nanos < 0 || request.Nanos >= 1000000000 || request.Evidence != "none" || request.RetainedEvidence != "" || request.Reference != 0 || request.Conflicting != 0 || request.DuplicateConsensus != "" || request.Current != nil || request.Next != nil || len(request.Entries) > 16 {
 		return errors.New("B04_ORIGINAL_BLOCK")
 	}
 	for _, kind := range []string{"block", "commit"} {

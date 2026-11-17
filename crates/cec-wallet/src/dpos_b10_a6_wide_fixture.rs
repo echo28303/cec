@@ -193,7 +193,7 @@ pub(super) async fn resume_owner_trace(
 ) {
     let root = h.inner.root.clone();
     assert!(selected(&root));
-    assert!(matches!(h.height(), 10 | 20));
+    assert!(matches!(h.height(), 10 | 20 | 65));
     let deadline = lifetime_work_deadline();
     let genesis = h.inner.genesis.clone();
     let pool = h

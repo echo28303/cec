@@ -186,6 +186,56 @@ pub(super) fn restore_signed19(h: &mut A1History, saved: Value, response: Value)
 pub(super) fn restore_signed20(h: &mut A1History, saved: Value, response: Value, target: &[u8]) {
     restore_signed_successor(h, saved, response, 20, Some(target));
 }
+/// The exact native66 already signed before the stopped Commission command.
+/// Restore its full empty request and genuine B06F65; no producer call or
+/// financial handover occurs in this no-signing audit path.
+pub(super) fn restore_wide_signed66(h: &mut A1History, saved: Value, response: Value) {
+    assert_eq!(h.inner.root, Path::new(a6::WIDE_RUN_ROOT));
+    assert_eq!(h.height(), 65);
+    assert!(h.current.pending.is_none() && h.current.bindings.is_empty());
+    let seconds = 100 + 12 * 65;
+    let mut offered = Vec::new();
+    h.normalize_offered(66, &mut offered);
+    assert!(offered.is_empty());
+    assert_eq!(
+        saved,
+        request(h, &offered, seconds),
+        "retained native66 full request differs"
+    );
+    assert_eq!(response["op"], "block");
+    assert_eq!(response["height"], 66);
+    assert_eq!(response["time_seconds"], seconds);
+    assert_eq!(response["time_nanos"], 123);
+    h.current.pending = Some(SignedNext {
+        canonical: serde_json::to_vec(&saved).unwrap(),
+        response,
+        height: 66,
+        seconds,
+    });
+    let before = h
+        .inner
+        .writers
+        .iter()
+        .map(|w| {
+            (
+                w.status().unwrap(),
+                w.financial_handover_status().unwrap(),
+                w.snapshot().unwrap().state_hash(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let state = &mut h.current;
+    authorize(
+        &h.inner,
+        &mut state.bindings,
+        state.pending.as_ref().unwrap(),
+    );
+    for (writer, (status, financial, state)) in h.inner.writers.iter().zip(before) {
+        assert_eq!(writer.status().unwrap(), status);
+        assert_eq!(writer.financial_handover_status().unwrap(), financial);
+        assert_eq!(writer.snapshot().unwrap().state_hash(), state);
+    }
+}
 fn restore_signed_successor(
     h: &mut A1History,
     saved: Value,

@@ -2330,3 +2330,10 @@ pub(super) async fn audit_wide_h20_no_signing_recovery() {
 pub(super) async fn continue_wide_h20() {
     wide_resume::run(false).await;
 }
+
+pub(super) async fn audit_wide_h65_no_signing_recovery() {
+    wide_resume::run_h65(true).await;
+}
+pub(super) async fn continue_wide_h65() {
+    wide_resume::run_h65(false).await;
+}

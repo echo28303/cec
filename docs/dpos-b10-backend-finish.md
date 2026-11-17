@@ -326,3 +326,22 @@ decision files contain init plus blocks1–20, with no signed21. The existing
 protected owner is at9 and no commission plan or monetary original has begun.
 Closed same-chain recovery is being implemented; no key/history reset or new
 wide monetary original is substituted.
+
+The Wide H20 no-signing audit passed in17.36seconds: four Guard20 sequences57,
+zero known originals, and the protected owner9 with zero plans/receipts/locks
+remained unchanged. Its actual continuation authenticated the same original
+keys and committed21–65, including successful periodic H40/H60 reopens. The
+first Commission command then hit the test runtime's missing multi-thread
+configuration before any owner operation ran. Native66 was already signed and
+is retained; all136 decision files0–67 are complete. Guard and owner are65,
+with zero monetary plans/requests. The selectors now use two-worker multi-thread
+runtimes and a cheap regression exercises the required blocking-command bridge.
+A closed H65/signed66 continuation authenticates the prior H20 audit and full
+private history, reuses the cached66 request, and permits the first new signature
+only at67. No history, key, wallet or monetary original is replaced. The private
+inventory's old64 literal is extended only for the existing Wide96 selection;
+all other roots keep their prior bound. Its executable audit/continuation is
+pending. Normal node/wallet binaries without fault-test features passed at
+`0aa43e929871c5fb5d1be3bcdf363a04103d3c19`; later source/pin changes receive
+their own build. A private packaging-helper path typo was corrected using the
+already successful Rust builds, without repeating those checks or changing roles.
