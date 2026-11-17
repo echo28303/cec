@@ -371,6 +371,99 @@ impl B06FinancialAuthority for Selection {
 struct SignedOfflineSelection<C> {
     selected: Selection,
     clock: std::sync::Arc<Mutex<C>>,
+    helper: PathBuf,
+    engine: PathBuf,
+    blocks: PathBuf,
+    maximum: u64,
+}
+/// Closed signed-offline fixture handle. It can renew only its genuine checked
+/// native prefix; it has no setter for a cut, ready flag, ledger or trust DATA.
+#[cfg(feature = "local-fault-tests")]
+pub struct TestCurrentFinancialSelection<C> {
+    inner: std::sync::Arc<SignedOfflineSelection<C>>,
+}
+#[cfg(feature = "local-fault-tests")]
+impl<C> Clone for TestCurrentFinancialSelection<C> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+}
+#[cfg(feature = "local-fault-tests")]
+impl<C: ClientClock + Send + 'static> TestCurrentFinancialSelection<C> {
+    /// Reuse the existing authenticated suffix renewal. No writer lock is
+    /// acquired while holding the clock/trust locks: effect checks run in the
+    /// opposite order under each independently guarded writer.
+    pub fn renew_to_header(
+        &self,
+        genesis: &ApplicationGenesis,
+        header_height: u64,
+        deadline: Instant,
+    ) -> Result<()> {
+        if !(2..=self.inner.maximum).contains(&header_height) {
+            return Err(Code::WrongProfile);
+        }
+        let mut clock = self.inner.clock.lock().map_err(|_| Code::SafetyHalt)?;
+        let mut trust = self
+            .inner
+            .selected
+            .trust
+            .lock()
+            .map_err(|_| Code::SafetyHalt)?;
+        if header_height == trust.selected_header_height() {
+            return trust
+                .with_current(&mut *clock, |_| ())
+                .map_err(|_| Code::NotReady);
+        }
+        trust
+            .renew(
+                genesis,
+                &self.inner.helper,
+                &self.inner.engine,
+                &self.inner.blocks,
+                header_height,
+                &mut *clock,
+                deadline,
+            )
+            .map_err(|_| Code::NotReady)
+    }
+    /// Expired current trust requires a NEW independent pin and the existing
+    /// full genesis verification. Preserve its monotonic clock and old fork
+    /// facts; resupplying an old pin cannot make its anchor fresh again.
+    pub fn rebootstrap_to_pin(
+        &self,
+        genesis: &ApplicationGenesis,
+        pin: IndependentHeaderPin,
+        deadline: Instant,
+    ) -> Result<()> {
+        if !(2..=self.inner.maximum).contains(&pin.header_height()) {
+            return Err(Code::WrongProfile);
+        }
+        let mut clock = self.inner.clock.lock().map_err(|_| Code::SafetyHalt)?;
+        self.inner
+            .selected
+            .trust
+            .lock()
+            .map_err(|_| Code::SafetyHalt)?
+            .rebootstrap(
+                genesis,
+                &self.inner.helper,
+                &self.inner.engine,
+                &self.inner.blocks,
+                pin,
+                &mut *clock,
+                deadline,
+            )
+            .map_err(|_| Code::NotReady)
+    }
+    // Called only once by the constructor for its actual destination Guard.
+    // Reopening or another private signer must reacquire its own Selection.
+    fn bind(&self, writer: &DurableWriter) -> Result<()> {
+        writer
+            .bind_b06_financial_authority(self.inner.clone())
+            .map_err(crate::error::store)
+    }
 }
 #[cfg(feature = "local-fault-tests")]
 impl<C: ClientClock + Send> B06FinancialAuthority for SignedOfflineSelection<C> {
@@ -391,17 +484,29 @@ pub fn test_bind_current_financial_selection<C: ClientClock + Send + 'static>(
     writer: &DurableWriter,
     deadline: Instant,
     clock: std::sync::Arc<Mutex<C>>,
-) -> Result<()> {
+) -> Result<TestCurrentFinancialSelection<C>> {
+    let (_, maximum) = checked_retained_selection(config, genesis)?;
     let selected = {
         let mut sample = clock.lock().map_err(|_| Code::SafetyHalt)?;
         Selection::open_with_clock(config, genesis, writer, deadline, &mut *sample)?
     };
-    writer
-        .bind_b06_financial_authority(std::sync::Arc::new(SignedOfflineSelection {
+    let blocks = config
+        .selected_financial_history()?
+        .ok_or(Code::WrongProfile)?
+        .blocks
+        .clone();
+    let handle = TestCurrentFinancialSelection {
+        inner: std::sync::Arc::new(SignedOfflineSelection {
             selected,
             clock,
-        }))
-        .map_err(crate::error::store)
+            helper: config.native_observer.clone(),
+            engine: config.engine_genesis.clone(),
+            blocks,
+            maximum,
+        }),
+    };
+    handle.bind(writer)?;
+    Ok(handle)
 }
 
 #[cfg(test)]

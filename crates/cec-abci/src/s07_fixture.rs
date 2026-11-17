@@ -46,7 +46,7 @@ impl<'a> BlockRequest<'a> {
             retained_evidence_hash: None,
         }
     }
-    fn encode(self) -> Value {
+    pub fn encode(self) -> Value {
         let mut request = json!({
             "op": "block", "height": self.height,
             "header_app_hash_hex": hex::encode(self.app_hash),

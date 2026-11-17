@@ -94,6 +94,9 @@ pub const FIRST_RUN_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/
 pub const RUN_ROOT: &str = FIRST_RUN_ROOT;
 /// Fresh v2 execution selection; no v1 original was created in this namespace.
 pub const OWNER_FRONTIER_RUN_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b10-p7-a6/target-02";
+/// Fresh current-authority composition. The used target-02 namespace and its
+/// original reader remain unchanged; this new actor selection has no migration.
+pub const CURRENT_AUTHORITY_RUN_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b10-p7-a6/target-03";
 /// Independent finite wide-family execution; does not enter semantic parameters.
 pub const WIDE_RUN_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b10-p7-a6/wide-01";
 pub const WIDE_MAX_HEIGHT: u64 = 96;

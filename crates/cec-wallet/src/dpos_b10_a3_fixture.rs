@@ -1007,6 +1007,7 @@ async fn run_retained(height: u64) {
         )
     };
     let mut h = A1History {
+        current: Default::default(),
         inner: History {
             root,
             engine,

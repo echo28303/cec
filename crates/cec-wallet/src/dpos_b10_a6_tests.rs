@@ -27,3 +27,14 @@ async fn genuine_retained_wide_commission_native_payout() {
 async fn genuine_retained_enrolled_writer_bootstrap() {
     crate::dpos_b10_p4_tests::run_retained_enrollment_primary().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "fresh target-03, exact successor cache and real renewing currentB06; independent invocation"]
+async fn genuine_retained_target_native_payout_current_authority() {
+    crate::dpos_b10_p4_tests::run_retained_target_current_primary().await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "completed target-03 separate cold process, no keys/proofs/money or signatures"]
+async fn completed_target_v3_cold_process_owner_guard_audit() {
+    crate::dpos_b10_p4_tests::audit_retained_target_current_cold_process().await;
+}

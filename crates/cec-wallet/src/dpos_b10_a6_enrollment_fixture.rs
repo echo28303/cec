@@ -16,6 +16,8 @@ use cec_nam::{
 use cec_store::EnrolledWriterAdmission;
 use std::os::unix::fs::PermissionsExt;
 
+const ENTRY_HEIGHTS: [u64; 3] = [12, 14, 18];
+
 fn random() -> [u8; 32] {
     let mut bytes = [0; 32];
     rand_core::OsRng.fill_bytes(&mut bytes);
@@ -42,9 +44,14 @@ fn preflight() {
         Capacity::DposB03Local.max_origin_dependency_bytes(),
         524_288
     );
+    assert!(10 * 22_911 <= Capacity::DposB03Local.max_origin_dependency_bytes());
     assert!(10 * 22_911 <= Capacity::DposB03Local.local_dependency_bytes());
     assert!(10 * 22_911 <= Capacity::DposB03Local.global_dependency_bytes());
     assert_eq!(a6::ENROLLMENT_MAX_FRESH_WORK, 3);
+    assert_eq!(ENTRY_HEIGHTS, [12, 14, 18]);
+    // Certify against F under a known empty signed F+1, then include at F+2.
+    assert_eq!(ENTRY_HEIGHTS.map(|height| height - 2), [10, 12, 16]);
+    assert!(22 < 28);
 }
 #[test]
 fn a6_enrollment_shape_retains_origin_and_dependency_limits() {
@@ -94,7 +101,7 @@ pub(super) fn prepare_offered(h: &A1History, height: u64, offered: &mut Vec<Vec<
                 .unwrap(),
         );
     }
-    if matches!(height, 11 | 12 | 13) {
+    if ENTRY_HEIGHTS.contains(&height) {
         assert_eq!(offered.len(), 1);
     } else if height % 20 != 19 {
         assert!(offered.is_empty());
@@ -144,8 +151,18 @@ fn admin_candidate(
     );
     c.encode().unwrap()
 }
-async fn include(h: &mut A1History, name: &str, bytes: &[u8]) {
-    let expected = h.height() + 1;
+async fn include(h: &mut A1History, name: &str, bytes: &[u8], expected: u64) {
+    let certified_at = h.height();
+    assert_eq!(certified_at + 2, expected);
+    // Authenticate the actual current F with the known exact empty F+1.
+    // Certification cannot depend on signing the candidate's own F+2 block.
+    h.lookahead(vec![], None);
+    assert!(
+        h.inner
+            .writers
+            .iter()
+            .all(|w| w.financial_handover_status().unwrap().ready)
+    );
     retain(
         &h.inner.root.join(format!("requests/{name}.candidate")),
         bytes,
@@ -172,8 +189,16 @@ async fn include(h: &mut A1History, name: &str, bytes: &[u8]) {
     );
     connected.shutdown().await.unwrap();
     drop(queue);
+    h.advance(vec![], false, None);
+    assert_eq!(h.height(), certified_at + 1);
     h.advance(vec![entry], false, None);
     assert_eq!(h.height(), expected);
+    retain_json(
+        &h.inner
+            .root
+            .join(format!("requests/{name}.chronology.json")),
+        &json!({"certified_at":certified_at,"independent_signed_successor":certified_at+1,"native_inclusion":expected,"same_exact_candidate":true}),
+    );
 }
 fn stream(path: &Path, header: &[u8], frames: impl IntoIterator<Item = Vec<u8>>) {
     let mut file = OpenOptions::new()
@@ -258,7 +283,7 @@ pub(super) async fn run_trace(
     assert_eq!(cec_core::pndr_s28_capacity::DposP3Local::MEMBERS, 4);
     retain_json(
         &root.join("enrollment-preflight.json"),
-        &json!({"selected_fresh_work":3,"selected_originals":3,"active_validator_limit":4,"target_slot_inventory":5,"source_native_height":10,"known_origin_limit":16,"per_origin_bytes":524288,"native_work_seconds":1500,"cleanup_seconds":300,"target_height_watchdog":28,"scope":"normal top-four replacement, no active-roster limit increase"}),
+        &json!({"selected_fresh_work":3,"selected_originals":3,"active_validator_limit":4,"target_slot_inventory":5,"source_native_height":10,"known_origin_limit":16,"per_origin_bytes":524288,"native_work_seconds":1500,"cleanup_seconds":300,"target_height_watchdog":28,"register_height":ENTRY_HEIGHTS[0],"enroll_height":ENTRY_HEIGHTS[1],"deposit_height":ENTRY_HEIGHTS[2],"expected_public_cut":21,"expected_signed_follow_on":22,"expected_completed_financial_prefix":3,"scope":"normal top-four replacement, no active-roster limit increase"}),
     );
     let pool = cec_nam::genesis_partition::stable_pool_id(
         initial.descriptor().network_id(),
@@ -297,6 +322,7 @@ pub(super) async fn run_trace(
         &mut h,
         "register",
         &admin_candidate(&f, &initial, &register, &operator),
+        ENTRY_HEIGHTS[0],
     )
     .await;
     let ledger = h.inner.writers[0].snapshot().unwrap();
@@ -317,9 +343,16 @@ pub(super) async fn run_trace(
         &mut h,
         "enroll",
         &admin_candidate(&f, &ledger, &enroll, &operator),
+        ENTRY_HEIGHTS[1],
     )
     .await;
+    // The E17 old-only cut must close before this original is certified, so
+    // Deposit18 remains absent from the imported completed financial prefix.
+    while h.height() < ENTRY_HEIGHTS[2] - 2 {
+        h.advance(vec![], false, None);
+    }
     let ledger = h.inner.writers[0].snapshot().unwrap();
+    assert_eq!(ledger.height(), 16);
     let principal = 100_000_000;
     let (position, opening) = (0..ledger.tree_size())
         .filter_map(|p| {
@@ -380,7 +413,15 @@ pub(super) async fn run_trace(
         .unwrap()
         .encode()
         .unwrap();
-    include(&mut h, "deposit", &deposit).await;
+    include(&mut h, "deposit", &deposit, ENTRY_HEIGHTS[2]).await;
+    let entered = h.inner.writers[0].snapshot().unwrap();
+    let entry = entered
+        .staking()
+        .unwrap()
+        .entry_record_checked(source)
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.accepted_height, ENTRY_HEIGHTS[2]);
     // Stop at the actual promised target boundary, not an invented E. The four
     // original Guards retain every earlier completed cut under their own keys.
     loop {
@@ -398,8 +439,23 @@ pub(super) async fn run_trace(
         assert!(h.height() < 28, "finite selected enrollment E watchdog");
         h.advance(vec![], false, None);
     }
+    // Sign/cache the actual next empty native header once. It authenticates
+    // this still-uncommitted target boundary for all subsequent private effects.
+    h.lookahead(vec![], None);
     let ledger = h.inner.writers[0].snapshot().unwrap();
     let transition = h.inner.writers[0].handover_transition().unwrap();
+    assert_eq!(ledger.height(), 21);
+    assert_eq!(transition.target.tag.effective_height, 22);
+    assert_eq!(
+        ledger
+            .staking()
+            .unwrap()
+            .entry_record_checked(source)
+            .unwrap()
+            .unwrap()
+            .effective_height,
+        Some(22)
+    );
     assert_eq!(ledger.payment_count(), 3);
     assert_eq!(ledger.fees(), 0);
     assert_eq!(transition.target.active_signers().count(), 4);
@@ -454,7 +510,11 @@ pub(super) async fn run_trace(
         })
         .collect::<Vec<_>>();
     cuts.sort_by_key(|(e, _)| *e);
-    assert!(!cuts.is_empty());
+    assert_eq!(records.len(), 21);
+    assert_eq!(
+        cuts.iter().map(|(height, _)| *height).collect::<Vec<_>>(),
+        vec![7, 12, 17]
+    );
     assert!(
         cuts.iter()
             .all(|(e, _)| *e < transition.target.tag.effective_height)
@@ -508,15 +568,7 @@ pub(super) async fn run_trace(
     // current authority for the exact imported native cut. It is never committed
     // as a substitute for finishing this private financial bootstrap.
     let follow = ledger.height() + 1;
-    let previous = powers(&ledger, ledger.height());
-    let current = powers(&ledger, follow);
-    let next = powers(&ledger, follow + 1);
-    let mut request = signed::BlockRequest::new(follow, ledger.state_hash(), &[]);
-    request.previous_validators = Some(&previous);
-    request.current_validators = Some(&current);
-    request.next_validators = Some(&next);
-    request.time = Some((seconds(follow, 0), 123));
-    let signed = h.inner.driver.block(request);
+    let signed = current_fixture::response(&h, &[], seconds(follow, 0));
     let config_node = node_config(&h, follow, id(&signed["block_hash_hex"]));
     cec_node::runtime::preflight(&config_node).unwrap();
     let mut join =
@@ -537,16 +589,12 @@ pub(super) async fn run_trace(
             }
         }
     }
-    let (tx, original) = ["deposit", "enroll", "register"]
-        .into_iter()
-        .map(|name| {
-            let raw = fs::read(root.join(format!("requests/{name}.candidate"))).unwrap();
-            (Candidate::decode(&raw).unwrap().identity().unwrap(), raw)
-        })
-        .find(|(tx, _)| !imported.contains(tx))
-        .expect(
-            "the current target boundary must retain one post-prefix original for native fallback",
-        );
+    let original = fs::read(root.join("requests/deposit.candidate")).unwrap();
+    let tx = Candidate::decode(&original).unwrap().identity().unwrap();
+    assert!(
+        !imported.contains(&tx),
+        "Deposit18 is certified only after the E17 prefix is complete"
+    );
     assert_eq!(join.artifact("tx", &tx).unwrap().unwrap(), original);
     let before = join.status().unwrap();
     assert!(join.finish_enrollment_bootstrap(&admission).is_err());
@@ -639,8 +687,14 @@ pub(super) async fn run_trace(
     completion
         .verify_with_capacity(&old, &target, Capacity::DposB03Local)
         .unwrap();
-    for w in &h.inner.writers {
-        w.release_financial(&completion).unwrap();
+    for (slot, w) in h.inner.writers.iter().enumerate() {
+        if transition.target.contains_signer(slot as u32) {
+            w.release_financial(&completion).unwrap();
+        } else {
+            // An excluded old signer retains all-old completion without
+            // fabricating a target installation or its nonexistent ACK.
+            w.observe_financial_completion(&completion).unwrap();
+        }
     }
     join.release_financial(&completion).unwrap();
     assert!(join.financial_handover_status().unwrap().ready);
@@ -666,6 +720,6 @@ pub(super) async fn run_trace(
     h.inner.driver.finish();
     retain_json(
         &root.join("RESULT.json"),
-        &json!({"status":"A6_V2_ENROLLMENT_BOOTSTRAP_PASS","public_cut":ledger.height(),"signed_follow_on":follow,"active_old":4,"active_target":4,"slot_inventory":5,"originals":3,"native_prefix_records":records.len(),"completed_financial_prefix":cuts.len(),"missing_native_and_financial_prefix_refused":true,"missing_own_guard_refused":true,"without_current_authority_and_expired_refused":true,"unjoined_until_finish":true,"completed_and_reopened":true,"old_native_artifact_fallback":true,"current_b06":"actual Node Selection/ClientTrust with signed-offline clock","elapsed_seconds":started.elapsed().as_secs_f64(),"native_payouts":0,"real_comet_operator_or_T03":false}),
+        &json!({"status":"A6_V2_ENROLLMENT_BOOTSTRAP_PASS","public_cut":ledger.height(),"signed_follow_on":follow,"active_old":4,"active_target":4,"slot_inventory":5,"originals":3,"register_height":ENTRY_HEIGHTS[0],"enroll_height":ENTRY_HEIGHTS[1],"deposit_height":ENTRY_HEIGHTS[2],"native_prefix_records":records.len(),"completed_financial_prefix":cuts.len(),"missing_native_and_financial_prefix_refused":true,"missing_own_guard_refused":true,"without_current_authority_and_expired_refused":true,"unjoined_until_finish":true,"completed_and_reopened":true,"old_native_artifact_fallback":true,"native_fallback_original":"deposit","native_fallback_inclusion":ENTRY_HEIGHTS[2],"completed_financial_effective_heights":[7,12,17],"current_b06":"actual Node Selection/ClientTrust with signed-offline clock","elapsed_seconds":started.elapsed().as_secs_f64(),"native_payouts":0,"real_comet_operator_or_T03":false}),
     );
 }

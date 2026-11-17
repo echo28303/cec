@@ -5,6 +5,8 @@ use cec_core::pndr_dpos_b10_a1_binding as a1;
 mod admission_fixture;
 #[path = "dpos_b10_a6_cold_audit.rs"]
 mod cold_audit;
+#[path = "dpos_b10_a6_current_fixture.rs"]
+mod current_fixture;
 #[path = "dpos_b10_a5_fixture.rs"]
 mod descendants_fixture;
 #[path = "dpos_b10_a6_enrollment_fixture.rs"]
@@ -546,7 +548,12 @@ fn audit_replay(h: &mut A1History, finalized_height: u64, age_offset: u64, deadl
     follow.current_validators = Some(&current);
     follow.next_validators = Some(&next);
     follow.time = Some((seconds(follow_height, age_offset), 123));
-    let signed = h.inner.driver.block(follow);
+    let signed = if current_fixture::selected(&h.inner.root) {
+        h.lookahead(vec![], Some(seconds(follow_height, age_offset)));
+        current_fixture::response(h, &[], seconds(follow_height, age_offset))
+    } else {
+        h.inner.driver.block(follow)
+    };
     retain_json(
         &h.inner
             .root
@@ -653,6 +660,9 @@ async fn execute(
     inclusion: u64,
     age_offset: u64,
 ) -> (cec_nam::dpos::Statement, Value, Vec<u8>) {
+    if current_fixture::selected(&h.inner.root) {
+        return current_fixture::execute(owner, h, operation, inclusion, age_offset).await;
+    }
     assert_eq!(h.height() + 1, inclusion);
     let prepared = command(owner, operation);
     let plan = prepared["plan"].as_str().unwrap().to_owned();
@@ -667,6 +677,9 @@ async fn execute_plan(
     inclusion: u64,
     age_offset: u64,
 ) -> (cec_nam::dpos::Statement, Value, Vec<u8>) {
+    if current_fixture::selected(&h.inner.root) {
+        return current_fixture::execute_plan(owner, h, plan, inclusion, age_offset).await;
+    }
     assert_eq!(h.height() + 1, inclusion);
     let bytes = candidate(owner, &plan);
     assert!(
@@ -1182,6 +1195,7 @@ fn candidate(owner: &mut CurrentWallet, plan: &str) -> Vec<u8> {
 
 struct A1History {
     inner: History,
+    current: current_fixture::State,
 }
 impl A1History {
     fn height(&self) -> u64 {
@@ -1220,6 +1234,41 @@ impl A1History {
             assert_eq!(holding.amount, 0);
         }
     }
+    fn normalize_offered(&self, height: u64, offered: &mut Vec<Vec<u8>>) {
+        if current_fixture::selected(&self.inner.root)
+            && target_fixture::selected(&self.inner.root)
+            && offered.is_empty()
+            && matches!(height, 19 | 39)
+        {
+            offered.push(target_fixture::segment_entry(self));
+        }
+        if target_fixture::selected(&self.inner.root) {
+            target_fixture::check_offered_shape_for(&self.inner.root, height, offered);
+        }
+        if enrollment_fixture::selected(&self.inner.root) {
+            enrollment_fixture::prepare_offered(self, height, offered);
+        }
+        if wide_fixture::selected(&self.inner.root) {
+            wide_fixture::prepare_offered(self, height, offered);
+        }
+    }
+    fn lookahead(&mut self, mut offered: Vec<Vec<u8>>, selected_seconds: Option<u64>) {
+        assert!(current_fixture::selected(&self.inner.root));
+        let height = self.height() + 1;
+        assert!(
+            height
+                <= if wide_fixture::selected(&self.inner.root) {
+                    cec_core::pndr_dpos_b10_a6_binding::WIDE_MAX_HEIGHT
+                } else {
+                    a1::PRIMARY_MAX_HEIGHT
+                }
+        );
+        self.normalize_offered(height, &mut offered);
+        let seconds = selected_seconds.unwrap_or(100 + 12 * (height - 1));
+        // This is a known exact empty/selector/proposer-held body, checked by
+        // the normal proposal boundary again before its eventual commit.
+        current_fixture::sign(self, &offered, seconds);
+    }
     fn advance(
         &mut self,
         mut offered: Vec<Vec<u8>>,
@@ -1229,15 +1278,7 @@ impl A1History {
         work_budget();
         let before = self.inner.writers[0].snapshot().unwrap();
         let height = before.height() + 1;
-        if target_fixture::selected(&self.inner.root) {
-            target_fixture::check_offered_shape(height, &offered);
-        }
-        if enrollment_fixture::selected(&self.inner.root) {
-            enrollment_fixture::prepare_offered(self, height, &mut offered);
-        }
-        if wide_fixture::selected(&self.inner.root) {
-            wide_fixture::prepare_offered(self, height, &mut offered);
-        }
+        self.normalize_offered(height, &mut offered);
         assert!(
             height
                 <= if wide_fixture::selected(&self.inner.root) {
@@ -1300,7 +1341,12 @@ impl A1History {
         block.current_validators = Some(&current);
         block.next_validators = Some(&next);
         block.time = Some((seconds, 123));
-        let signed = self.inner.driver.block(block);
+        let signed = if current_fixture::selected(&self.inner.root) {
+            current_fixture::sign(self, &entries, seconds);
+            current_fixture::response(self, &entries, seconds)
+        } else {
+            self.inner.driver.block(block)
+        };
         let hash = id(&signed["block_hash_hex"]);
         if height == 12
             && self.inner.root
@@ -1411,7 +1457,9 @@ impl A1History {
             &observation,
         );
 
-        if enrollment_fixture::selected(&self.inner.root) {
+        if current_fixture::selected(&self.inner.root) {
+            current_fixture::consumed(self, height);
+        } else if enrollment_fixture::selected(&self.inner.root) {
             enrollment_fixture::finish_existing(self);
         } else {
             finish_handover(&self.inner);
@@ -1491,8 +1539,15 @@ enum Primary {
     MoveDescendants,
     Target,
     TargetOwnerFrontier,
+    TargetCurrentAuthority,
     WideCommission,
     Enrollment,
+}
+pub(super) async fn run_target_current_primary() {
+    run_fresh_primary(Primary::TargetCurrentAuthority).await;
+}
+pub(super) async fn audit_target_current_cold_process() {
+    cold_audit::run(true).await;
 }
 pub(super) async fn run_enrollment_primary() {
     run_fresh_primary(Primary::Enrollment).await;
@@ -1501,7 +1556,7 @@ pub(super) async fn run_wide_primary() {
     run_fresh_primary(Primary::WideCommission).await;
 }
 pub(super) async fn audit_target_cold_process() {
-    cold_audit::run().await;
+    cold_audit::run(false).await;
 }
 pub(super) async fn run_target_owner_frontier_primary() {
     run_fresh_primary(Primary::TargetOwnerFrontier).await;
@@ -1527,11 +1582,15 @@ pub(super) async fn run_partial_primary() {
     run_fresh_primary(Primary::PartialDelegation).await;
 }
 async fn run_fresh_primary(kind: Primary) {
+    let current_target_fixture = kind == Primary::TargetCurrentAuthority;
     let enrollment_fixture = kind == Primary::Enrollment;
     let wide_fixture = kind == Primary::WideCommission;
-    let owner_frontier_fixture =
-        kind == Primary::TargetOwnerFrontier || wide_fixture || enrollment_fixture;
-    let target_fixture = kind == Primary::Target || kind == Primary::TargetOwnerFrontier;
+    let owner_frontier_fixture = kind == Primary::TargetOwnerFrontier
+        || current_target_fixture
+        || wide_fixture
+        || enrollment_fixture;
+    let target_fixture =
+        kind == Primary::Target || kind == Primary::TargetOwnerFrontier || current_target_fixture;
     let reserve_fixture = kind == Primary::Reserve;
     let partial_fixture = kind == Primary::PartialDelegation;
     let descendants_fixture = kind == Primary::MoveDescendants;
@@ -1550,7 +1609,9 @@ async fn run_fresh_primary(kind: Primary) {
     assert!(kind == Primary::Shares || !zero_init);
     let a2_h0 = reserve_fixture && reserve_fixture::retained_h0();
     let retained = zero_init || a2_h0;
-    let remaining = if enrollment_fixture {
+    let remaining = if current_target_fixture {
+        target_fixture::remaining_current_work()
+    } else if enrollment_fixture {
         enrollment_fixture::remaining_work()
     } else if wide_fixture {
         wide_fixture::remaining_work()
@@ -1579,7 +1640,9 @@ async fn run_fresh_primary(kind: Primary) {
     WORK_END
         .set(started + Duration::from_secs(remaining))
         .unwrap();
-    let prefix = if enrollment_fixture {
+    let prefix = if current_target_fixture {
+        "CEC_B10_A6_V3"
+    } else if enrollment_fixture {
         "CEC_B10_A6_ENROLLMENT"
     } else if wide_fixture {
         "CEC_B10_A6_WIDE"
@@ -1599,7 +1662,9 @@ async fn run_fresh_primary(kind: Primary) {
         "CEC_B10_A1"
     };
     let root = PathBuf::from(std::env::var_os(format!("{prefix}_AREA")).expect("selected primary"));
-    let run_root = if enrollment_fixture {
+    let run_root = if current_target_fixture {
+        cec_core::pndr_dpos_b10_a6_binding::CURRENT_AUTHORITY_RUN_ROOT
+    } else if enrollment_fixture {
         cec_core::pndr_dpos_b10_a6_binding::ENROLLMENT_RUN_ROOT
     } else if wide_fixture {
         cec_core::pndr_dpos_b10_a6_binding::WIDE_RUN_ROOT
@@ -2114,7 +2179,10 @@ async fn run_fresh_primary(kind: Primary) {
         );
     }
 
-    let mut h = A1History { inner: history };
+    let mut h = A1History {
+        inner: history,
+        current: Default::default(),
+    };
     h.audit_native_history();
     // Observe actual canonical mint increments while executing the cheap basic
     // gates. This is readiness inspection, not an owner cutoff/pin selection.

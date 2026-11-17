@@ -669,6 +669,10 @@ func s07RunFixture(t *testing.T, root string, input io.Reader, output io.Writer)
 		}
 		switch op.Op {
 		case "init":
+			if err := b10A6V3CheckInit(&f, raw); err != nil {
+				clear(raw)
+				return err
+			}
 			if err := b10A6EnrollmentCheckInit(&f, raw); err != nil {
 				clear(raw)
 				return err

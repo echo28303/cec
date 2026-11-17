@@ -6,8 +6,8 @@ pub use b06_local::FinancialHistory as B06FinancialHistory;
 pub use b06_local::FinancialHistory as B04FinancialHistory;
 #[cfg(feature = "local-fault-tests")]
 pub use b06_local::{
-    test_bind_current_financial_selection, test_current_financial_cut,
-    test_current_financial_selection,
+    TestCurrentFinancialSelection, test_bind_current_financial_selection,
+    test_current_financial_cut, test_current_financial_selection,
 };
 mod bench_events;
 mod collector;

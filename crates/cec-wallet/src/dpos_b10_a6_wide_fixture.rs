@@ -218,7 +218,7 @@ pub(super) async fn run_trace(
         );
         prior = minted;
     }
-    h.advance(vec![], false, None); // H66 independently authenticates prefix65.
+    h.lookahead(vec![], None); // Signed H66 authenticates prefix65 before private work/Commit66.
     owner
         .advance_to_until(&NativeCrypto::new(), 65, None, deadline)
         .unwrap();
@@ -282,7 +282,7 @@ pub(super) async fn run_trace(
         .unwrap()
         .unwrap();
     assert_eq!(result.effective_height, 72);
-    h.advance(vec![], false, None);
+    h.lookahead(vec![], None);
     owner
         .advance_to_until(&NativeCrypto::new(), 72, None, deadline)
         .unwrap();
@@ -339,6 +339,7 @@ pub(super) async fn run_trace(
         u128::from(redeem.payout_atoms) * 4096 + carry,
         result.metadata.units.get()
     );
+    h.advance(vec![], false, Some(seconds(79, age))); // Consume the exact cached singleton H79.
     audit_native_payout_with_count(
         &mut h, &mut owner, &redeem, &raw, 74, age, deadline, false, 5,
     );
@@ -404,6 +405,7 @@ pub(super) async fn run_trace(
         assert_eq!(h.inner.writers[i].status().unwrap(), before);
     }
     h.audit_native_history();
+    h.lookahead(vec![], Some(seconds(80, age))); // Fresh actual authority after each guarded reopen.
     h.inner.driver.finish();
     retain_json(
         &root.join("RESULT.json"),

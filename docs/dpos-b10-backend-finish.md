@@ -18,7 +18,7 @@ matrix. Existing results retain their original contexts and limitations.
 | Positive Reserve and generation continuity | [A2](dpos-b10-retained-reserve.md): actual capture/realize/withdraw/81-atom payout. Zero/latent and current reader checks remain separately identified. |
 | Partial Active and exact remaining ownership | [A3](dpos-b10-retained-partial-exit.md): real partial payout and independently owned residual. |
 | Move, source/destination, commission and carries | [A4](dpos-b10-retained-move.md)/[A5](dpos-b10-retained-move-descendants.md): H/H+1/E, retained E after eviction, two positive payouts and separate pool carries. No A5 payout rerun. |
-| Target withdrawal and descendants | The first A6 native attempt reached H1/H5/H10, then failed in negative-permit fixture encoding before owner plans/proofs. Its signed chain and custody remain retained. The fixture is corrected; a distinct fresh V2 Target selection is prepared but has not executed. The owning Target horizon and no-excess origin fixes have focused component evidence. |
+| Target withdrawal and descendants | The first native attempt reached H1/H5/H10, then failed in negative-permit encoding before owner plans/proofs. The corrected V2 run committed H1–H6 and refused its first financial handover because the fixture had not bound the mandatory current-authority checker. Both signed histories and custody remain retained. A fresh current-authority selection is being prepared; native Target completion remains pending. The owning Target horizon and no-excess origin fixes have focused component evidence. |
 | Repeated Target/Move and several epochs | A6 retained component PASS: no-excess ownership returns at H11/12 and H41/42, two selections and exact reopen. Distinct repeated native Move cycles are not established by A5's one Move and destination exit. |
 | Tiny/zero/final outcomes | A5's real 19-atom output and owned dust; existing Target and monetary reducer checks cover zero/no-excess and terminal arithmetic. A6 retained component coverage pending; no invented conversion of sub-atom carries. |
 | Vesting schedule and latent consumption | Existing B08 owner proof/delivery; A6 retained component PASS: tranche45 stays latent until H45, consumes once, reopens exactly and refuses duplicates; tranche1 remains independently available. |
@@ -53,7 +53,7 @@ There is no mandatory positive fee floor; D07 public approval/suggestion policy
 remains OPEN. D04 exceptional repair and final D05 release limits remain OPEN.
 T01–T04 remain unqualified; a small local measurement is not release acceptance.
 
-The new, unused V2 context separates bounded current owner debt from immutable
+The V2 context separates bounded current owner debt from immutable
 paged owner history, uses paged claim/conflict and credit/Reserve roots, and
 retains completed financial handshakes outside resident maps. It does not change
 the 16-original / 524,288-byte stable-origin financial envelope. Twelve successive
@@ -117,3 +117,21 @@ The final result, actual executing source/role hashes, failures, resource
 observations and separate topic publication will be recorded in the support
 `reports/CEC-DPoS/B10/P7/A6-SUMMARY.md`. Private roots, originals and failed
 receipts remain retained; they are not inputs from A1–A5.
+
+The clean implementation checkpoint `2ddc23330cf9085d27d878b05a9485ba6b94f33d`
+was frozen as managed artifact build
+`5e2d6afb8dd33fa4a48d1d3512fbd172e46e0d47c40a66f3a2141da47e9d7da9`.
+Its native Target invocation committed H1–H6 to all four Guards, then the
+mandatory current-authority check refused the first financial handover. The
+fixture lacked a B06 binding; no protected owner or NAM financial original had
+been created at that point. The native signing keys and committed history are
+used and remain retained. Two earlier setup failures had no native effects;
+their invocation receipts also remain retained.
+
+The caller repair uses a genuinely verified signed successor to authenticate
+the preceding state, renews each Guard's independent current selection as the
+head advances, and reboots trust from a new independent pin after scripted
+expiry. It consumes the exact cached successor bytes. This is fixture work; the mandatory production Guard check stays intact.
+The unsupported H6 private-signer resume is not replaced by a reset: a distinct
+fresh context is selected for the corrected run. Native results will be added
+after execution.

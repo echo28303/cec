@@ -2097,3 +2097,10 @@ pub(crate) async fn run_retained_wide_primary() {
 pub(crate) async fn run_retained_enrollment_primary() {
     a1::run_enrollment_primary().await;
 }
+
+pub(crate) async fn run_retained_target_current_primary() {
+    a1::run_target_current_primary().await;
+}
+pub(crate) async fn audit_retained_target_current_cold_process() {
+    a1::audit_target_current_cold_process().await;
+}

@@ -245,6 +245,7 @@ pub(super) async fn run() {
         &writers,
     );
     let mut h = A1History {
+        current: Default::default(),
         inner: History {
             root: root.clone(),
             engine,

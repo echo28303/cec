@@ -367,6 +367,11 @@ pub struct ClientTrust {
     last_now: ConsensusTime,
 }
 impl ClientTrust {
+    /// Selected header DATA only. A caller must still cross the live clock and
+    /// exact-state checks before any use; this number grants no authority.
+    pub fn selected_header_height(&self) -> u64 {
+        self.anchor.height
+    }
     pub fn bootstrap(
         genesis: &ApplicationGenesis,
         helper: &Path,

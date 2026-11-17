@@ -864,6 +864,7 @@ pub(super) async fn run_retained() {
         &writers,
     );
     let h = A1History {
+        current: Default::default(),
         inner: History {
             root,
             engine,

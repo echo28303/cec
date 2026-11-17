@@ -209,7 +209,10 @@ pub(super) fn permit_refusals(h: &A1History) {
         );
     }
     let data_root = second_configured_data_root(h, &original);
-    if h.inner.root == Path::new(cec_core::pndr_dpos_b10_a6_binding::OWNER_FRONTIER_RUN_ROOT) {
+    if (h.inner.root == Path::new(cec_core::pndr_dpos_b10_a6_binding::OWNER_FRONTIER_RUN_ROOT)
+        || h.inner.root
+            == Path::new(cec_core::pndr_dpos_b10_a6_binding::CURRENT_AUTHORITY_RUN_ROOT))
+    {
         normal_node_preflight(h, &original, &data_root);
     }
     retain_json(
@@ -492,18 +495,18 @@ fn normal_current_cut(h: &A1History, value: &Value) {
 /// Called only once the selected existing H12 successor was signed, before
 /// Stage/Commit advances any Guard from11. No extra native work is requested.
 pub(super) fn normal_live_selection(h: &A1History, height: u64, hash: [u8; 32]) {
-    assert_eq!(height, 12);
-    assert_eq!(h.height(), 11);
+    assert!(matches!(height, 12 | 13));
+    assert_eq!(h.height() + 1, height);
     let pin = independent_pin(h, height, hash);
     let mut value: Value = serde_json::from_slice(
         &fs::read(h.inner.root.join("normal-node-configuration.json")).unwrap(),
     )
     .unwrap();
     value["current_financial_history"]["independent_pin"] =
-        json!(h.inner.root.join("independent-pin-12.json"));
+        json!(h.inner.root.join(format!("independent-pin-{height}.json")));
     value["current_financial_history"]["independent_pin_sha256_hex"] =
         json!(hex::encode(Sha256::digest(&pin)));
-    value["current_financial_history"]["expected_anchor_height"] = json!(12);
+    value["current_financial_history"]["expected_anchor_height"] = json!(height);
     let config: cec_node::runtime::Config = serde_json::from_value(value).unwrap();
     let before = h.inner.writers[0].status().unwrap();
     cec_node::test_current_financial_selection(
@@ -511,13 +514,15 @@ pub(super) fn normal_live_selection(h: &A1History, height: u64, hash: [u8; 32]) 
         &h.inner.genesis,
         &h.inner.writers[0],
         lifetime_work_deadline(),
-        &mut offline_clock(12),
+        &mut offline_clock(height),
     )
     .unwrap();
     assert_eq!(h.inner.writers[0].status().unwrap(), before);
     retain_json(
-        &h.inner.root.join("a6-normal-current-writer-H11.json"),
-        &json!({"actual_normal_selection":true,"signed_successor":12,"accepted_existing_writer":11,"native_extra_signatures":0,"proofs_generated":0,"private_duty_or_sequence_effects":0,"scope":"same full production Selection path with explicit signed-offline clock; no live SystemClock claim"}),
+        &h.inner
+            .root
+            .join(format!("a6-normal-current-writer-H{}.json", height - 1)),
+        &json!({"actual_normal_selection":true,"signed_successor":height,"accepted_existing_writer":height-1,"native_extra_signatures":0,"proofs_generated":0,"private_duty_or_sequence_effects":0,"scope":"same full production Selection path with explicit signed-offline clock; no live SystemClock claim"}),
     );
 }
 

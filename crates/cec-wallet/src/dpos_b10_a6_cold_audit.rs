@@ -1,14 +1,26 @@
-//! Separate-process, no-money audit of an already completed target-02. No
+//! Separate-process, no-money audit of an already completed selected Target run. No
 //! producer, signer service, new key, proof or payment is created by this path.
 use super::*;
 use cec_core::pndr_dpos_b10_a6_binding as a6;
 
-pub(super) async fn run() {
-    assert_eq!(std::env::var("CEC_B10_A6_V2_COLD_AUDIT").unwrap(), "1");
-    let root = PathBuf::from(std::env::var_os("CEC_B10_A6_V2_AREA").unwrap());
-    assert_eq!(root, Path::new(a6::OWNER_FRONTIER_RUN_ROOT));
+pub(super) async fn run(current: bool) {
+    let prefix = if current {
+        "CEC_B10_A6_V3"
+    } else {
+        "CEC_B10_A6_V2"
+    };
+    assert_eq!(std::env::var(format!("{prefix}_COLD_AUDIT")).unwrap(), "1");
+    let root = PathBuf::from(std::env::var_os(format!("{prefix}_AREA")).unwrap());
+    assert_eq!(
+        root,
+        Path::new(if current {
+            a6::CURRENT_AUTHORITY_RUN_ROOT
+        } else {
+            a6::OWNER_FRONTIER_RUN_ROOT
+        })
+    );
     assert_eq!(root.canonicalize().unwrap(), root);
-    let native_pid = std::env::var("CEC_B10_A6_V2_NATIVE_PID")
+    let native_pid = std::env::var(format!("{prefix}_NATIVE_PID"))
         .unwrap()
         .parse::<u32>()
         .unwrap();
@@ -38,7 +50,7 @@ pub(super) async fn run() {
     let expected_state = id(&observed["state"]);
     let authorization = fs::read(root.join("authorization.json")).unwrap();
     let fields: Value = serde_json::from_slice(&authorization).unwrap();
-    let helper = PathBuf::from(std::env::var_os("CEC_B10_A6_V2_HELPER").unwrap());
+    let helper = PathBuf::from(std::env::var_os(format!("{prefix}_HELPER")).unwrap());
     let engine = root.join("engine/config/genesis.json");
     let blocks = root.join("public/blocks");
     let profile = cec_abci::cli::NamProfileFiles::load(&root.join("proof-profile")).unwrap();

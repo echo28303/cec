@@ -102,6 +102,18 @@ pub(super) fn checked_remaining_work(
     remaining
 }
 
+pub(super) fn remaining_current_work() -> u64 {
+    preflight_shape();
+    checked_remaining_work(
+        "CEC_B10_A6_V3",
+        Path::new(a6::CURRENT_AUTHORITY_RUN_ROOT),
+        "cec-dpos-b10-a6-current-authority-invocation-v3",
+        64,
+        8,
+        2,
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Offer {
     Admission,
@@ -144,6 +156,9 @@ fn preflight_offer_sequence() {
 }
 
 pub(super) fn check_offered_shape(height: u64, entries: &[Vec<u8>]) {
+    check_offered_shape_for(Path::new(a6::OWNER_FRONTIER_RUN_ROOT), height, entries);
+}
+pub(super) fn check_offered_shape_for(root: &Path, height: u64, entries: &[Vec<u8>]) {
     let actual = entries
         .iter()
         .map(|entry| {
@@ -159,7 +174,15 @@ pub(super) fn check_offered_shape(height: u64, entries: &[Vec<u8>]) {
         })
         .collect::<Vec<_>>();
     assert!(
-        offer_shape(height, &actual),
+        if root == Path::new(a6::CURRENT_AUTHORITY_RUN_ROOT) && matches!(height, 11 | 12) {
+            if height == 12 {
+                actual == [Offer::Claim]
+            } else {
+                actual.is_empty()
+            }
+        } else {
+            offer_shape(height, &actual)
+        },
         "unselected A6 native offer shape H{height}: {actual:?}"
     );
 }
@@ -195,11 +218,16 @@ fn a6_target_shape_fits_unchanged_limits() {
     preflight_shape();
 }
 pub(super) fn selected(root: &Path) -> bool {
-    root == Path::new(a6::RUN_ROOT) || root == Path::new(a6::OWNER_FRONTIER_RUN_ROOT)
+    root == Path::new(a6::RUN_ROOT)
+        || root == Path::new(a6::OWNER_FRONTIER_RUN_ROOT)
+        || root == Path::new(a6::CURRENT_AUTHORITY_RUN_ROOT)
 }
 pub(super) fn retain_execution(root: &Path, init: &Value, app: &[u8]) {
-    let owner_frontier = root == Path::new(a6::OWNER_FRONTIER_RUN_ROOT);
-    let prefix = if owner_frontier {
+    let current = root == Path::new(a6::CURRENT_AUTHORITY_RUN_ROOT);
+    let owner_frontier = root == Path::new(a6::OWNER_FRONTIER_RUN_ROOT) || current;
+    let prefix = if current {
+        "CEC_B10_A6_V3"
+    } else if owner_frontier {
         "CEC_B10_A6_V2"
     } else {
         "CEC_B10_A6"
@@ -207,7 +235,7 @@ pub(super) fn retain_execution(root: &Path, init: &Value, app: &[u8]) {
     retain(
         &root.join("execution.json"),
         &cec_core::cj::encode(&json!({
-            "schema":if owner_frontier { "cec-dpos-b10-a6-owner-frontier-execution-v2" } else { "cec-dpos-b10-a6-execution-v1" },
+            "schema":if current {"cec-dpos-b10-a6-current-authority-execution-v3"} else if owner_frontier { "cec-dpos-b10-a6-owner-frontier-execution-v2" } else { "cec-dpos-b10-a6-execution-v1" },
             "run_root":root.to_str().unwrap(),
             "source_commit":std::env::var(format!("{prefix}_SOURCE_COMMIT")).unwrap(),
             "local_profile_hex":hex::encode(if owner_frontier { a6::owner_frontier_profile() } else { a1::profile() }),
@@ -301,7 +329,7 @@ pub(super) async fn run_trace(
     run_owner_trace(h, owner, started).await;
 }
 
-fn select_segment(h: &mut A1History) {
+pub(super) fn segment_entry(h: &A1History) -> Vec<u8> {
     let cut = h.inner.writers[0].snapshot().unwrap();
     let next = cut.height() + 1;
     let prior = h.inner.writers[0]
@@ -318,6 +346,11 @@ fn select_segment(h: &mut A1History) {
         .unwrap()
         .encode()
         .unwrap();
+    entry
+}
+fn select_segment(h: &mut A1History) {
+    let next = h.height() + 1;
+    let entry = segment_entry(h);
     retain(
         &h.inner.root.join(format!("requests/segment-{next}.entry")),
         &entry,
@@ -327,6 +360,7 @@ fn select_segment(h: &mut A1History) {
 
 async fn run_owner_trace(mut h: A1History, mut owner: CurrentWallet, started: Instant) {
     let root = h.inner.root.clone();
+    let current = current_fixture::selected(&root);
     let deadline = lifetime_work_deadline();
     let own = owner.wallet.nam_owner().unwrap();
     let initial = h.inner.genesis.ledger();
@@ -353,7 +387,7 @@ async fn run_owner_trace(mut h: A1History, mut owner: CurrentWallet, started: In
             fee: 0,
             entitlement: hex::encode(entitlement.identity),
         },
-        11,
+        if current { 12 } else { 11 },
         0,
     )
     .await;
@@ -394,13 +428,25 @@ async fn run_owner_trace(mut h: A1History, mut owner: CurrentWallet, started: In
     );
     let raw = candidate(&mut owner, &plan);
     check_capacity(&h, &raw, Action::RequestTarget);
+    if current {
+        let marker = cec_ledger::admission::encode(&raw).unwrap();
+        h.lookahead(vec![marker], None);
+    }
     let marker = admission_fixture::before_marker(&h, &mut owner, &plan);
     h.advance(vec![marker], false, None); // D18 inclusive permission, sole H18 entry.
+    if current {
+        h.lookahead(vec![], None);
+    }
     let generation = owner.wallet.store.generation();
     partial_fixture::low_space_refuses(&h.inner, &raw);
     assert_eq!(owner.wallet.store.generation(), generation);
     assert_eq!(candidate(&mut owner, &plan), raw);
     let vote = admission_fixture::equality_and_expired(&h, &mut owner, &plan, &expired_plan).await;
+    let held_entry = if current {
+        Some(current_fixture::suppress_target_reply(&mut owner, &mut h, &plan).await)
+    } else {
+        None
+    };
     // Save once before certification. A stopped actor must reconcile these
     // exact bytes and the existing plan; a replacement is never implicit.
     retain(&root.join(format!("requests/{plan}.candidate")), &raw);
@@ -414,6 +460,10 @@ async fn run_owner_trace(mut h: A1History, mut owner: CurrentWallet, started: In
     );
     assert_eq!(candidate(&mut owner, &plan), raw);
     select_segment(&mut h); // H19 transition must be the sole native entry.
+    if let Some(entry) = held_entry {
+        h.lookahead(vec![entry], None);
+        current_fixture::recover_target_reply(&mut owner, &mut h, &plan).await;
+    }
     let (requested, _, _) = execute_plan(&mut owner, &mut h, &plan, 20, 0).await;
     assert_eq!(requested.action, Action::RequestTarget);
     assert_eq!(requested.target_atoms, Some(target_atoms));
@@ -422,7 +472,7 @@ async fn run_owner_trace(mut h: A1History, mut owner: CurrentWallet, started: In
     assert!(pending.1.class == Class::TargetReserved);
     admission_fixture::late_retry(&h, &mut owner, &plan, &vote);
     let mut observed_e = None;
-    while h.height() < 39 {
+    while h.height() < if current { 38 } else { 39 } {
         if h.height() == 38 {
             select_segment(&mut h);
         } else {
@@ -437,15 +487,21 @@ async fn run_owner_trace(mut h: A1History, mut owner: CurrentWallet, started: In
             ));
         }
     }
+    if current {
+        h.lookahead(vec![], None);
+    }
     owner
         .advance_to_until(&NativeCrypto::new(), 38, None, deadline)
         .unwrap();
     let state = h.inner.writers[0].snapshot().unwrap();
     let staking = state.staking().unwrap();
-    assert_eq!(staking.retained_selected_end(), Some(60));
+    assert_eq!(
+        staking.retained_selected_end(),
+        Some(if current { 40 } else { 60 })
+    );
     assert_eq!(
         staking.retained_selection().unwrap().transition.generation,
-        2
+        if current { 1 } else { 2 }
     );
     let selected = staking
         .historical_target_selection(pending.1.reservation)
@@ -477,18 +533,45 @@ async fn run_owner_trace(mut h: A1History, mut owner: CurrentWallet, started: In
         .unwrap()
         .max(result.liability_deadline + 1);
     let age = clear.saturating_sub(seconds(40, 0));
-    let (realized, _, _) = execute(
-        &mut owner,
-        &mut h,
-        Command::RealizeTarget {
-            admission: WalletAdmissionPolicy::NoExpiration,
-            fee: 0,
-            claim: hex::encode(pending.0.bytes()),
-        },
-        40,
-        age,
-    )
-    .await;
+    let (realized, _, _) = if current {
+        let prepared = command(
+            &mut owner,
+            Command::RealizeTarget {
+                admission: WalletAdmissionPolicy::NoExpiration,
+                fee: 0,
+                claim: hex::encode(pending.0.bytes()),
+            },
+        );
+        let plan = prepared["plan"].as_str().unwrap().to_owned();
+        command(&mut owner, Command::Prove { plan: plan.clone() });
+        current_fixture::certify_plan(&mut owner, &mut h, &plan).await;
+        select_segment(&mut h);
+        let after = h.inner.writers[0].snapshot().unwrap();
+        let after = after.staking().unwrap();
+        assert_eq!(after.retained_selected_end(), Some(60));
+        assert_eq!(after.retained_selection().unwrap().transition.generation, 2);
+        assert!(
+            after
+                .result_checked(pending.1.reservation)
+                .unwrap()
+                .unwrap()
+                == result
+        );
+        execute_plan(&mut owner, &mut h, &plan, 40, age).await
+    } else {
+        execute(
+            &mut owner,
+            &mut h,
+            Command::RealizeTarget {
+                admission: WalletAdmissionPolicy::NoExpiration,
+                fee: 0,
+                claim: hex::encode(pending.0.bytes()),
+            },
+            40,
+            age,
+        )
+        .await
+    };
     assert_eq!(realized.action, Action::RealizeTarget);
     let active = realized
         .outputs
@@ -534,6 +617,9 @@ async fn run_owner_trace(mut h: A1History, mut owner: CurrentWallet, started: In
         u128::from(redeem.payout_atoms) * 4096 + carry,
         result.metadata.units.get()
     );
+    if current {
+        h.advance(vec![], false, Some(seconds(45, age)));
+    }
     audit_native_payout_with_count(
         &mut h,
         &mut owner,
@@ -630,6 +716,9 @@ async fn run_owner_trace(mut h: A1History, mut owner: CurrentWallet, started: In
         writer_baselines.push(json!({"writer":i,"durable_sequence":durable.durable_sequence,"reserve_count":durable.reserve_count,"handovers":before.completed_handovers}));
         writer_counts.push(before.lifetime_known_originals);
     }
+    if current {
+        h.lookahead(vec![], Some(seconds(46, age)));
+    }
     h.inner.driver.finish();
     retain_json(
         &root.join("RESULT.json"),
@@ -639,7 +728,7 @@ async fn run_owner_trace(mut h: A1History, mut owner: CurrentWallet, started: In
         "target_atoms":target_atoms,"retained_shares":selected.retained_units.get().to_string(),
         "withdrawn_shares":selected.withdrawn_units.get().to_string(),"payout_atoms":redeem.payout_atoms,
         "carry_quanta":carry.to_string(),"component_age_offset":age,"component_time_only":true,
-        "owner_plans":6,"writer_original_counts":writer_counts,"writers_cold_baseline":writer_baselines,"selected_owner_frontier_v2":root==Path::new(a6::OWNER_FRONTIER_RUN_ROOT),"protected_reopen_seconds":reopen_seconds,
+        "owner_plans":6,"writer_original_counts":writer_counts,"writers_cold_baseline":writer_baselines,"selected_owner_frontier_v2":root==Path::new(a6::OWNER_FRONTIER_RUN_ROOT)||root==Path::new(a6::CURRENT_AUTHORITY_RUN_ROOT),"protected_reopen_seconds":reopen_seconds,
         "active_residual_owned_unspent_unlocked":true,"zero_target_future_witness_checked_only":true,
         "seconds":started.elapsed().as_secs_f64()}),
     );
