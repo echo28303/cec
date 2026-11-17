@@ -611,7 +611,7 @@ class ContinuationBindings(unittest.TestCase):
 
 
 class FundedPrimaryResume(unittest.TestCase):
-    def run_resume(self, directory, setup, recovering=False):
+    def run_resume(self, directory, setup, recovering=False, collecting=False, checkpoint_error=None):
         root = Path(directory)
         (root / 'dpos-submitted.json').write_text(json.dumps(dict(result=dict(transaction='original-exit'))))
         for n in range(3):
@@ -623,12 +623,35 @@ class FundedPrimaryResume(unittest.TestCase):
         journey.continuation_selection = dict(trade_id_hex='original-trade', sequence=5 if recovering else 4,
             schema='cec-swaps-s18-recovery-continuation-v1' if recovering
                 else 'cec-swaps-s18-funded-continuation-v1')
+        journey.execute_funded_owner_tail.side_effect = lambda *args: controller.Journey.execute_funded_owner_tail(journey, *args)
         journey.timed.side_effect = lambda label, action: action()
         journey.until.side_effect = lambda action, predicate, *a, **k: action()
         journey.api.return_value = dict(status='CHECKPOINTED')
         journey.resident.return_value = dict(response=dict(status='observed',
             contact_payment=dict(operation=dict(transaction_id_hex='original-fund'))))
         journey.external.return_value = dict(checked_delivery={})
+        if collecting:
+            terminal = dict(bob='bob-terminal.json', carol='carol-terminal.json')
+            onward = dict(transaction='original-onward')
+            (root/'onward.json').write_text(json.dumps(onward))
+            for actor,name in terminal.items():
+                (root/name).write_text(json.dumps(dict(outcome=dict(result=dict(response=dict(swap=dict(actor=actor)))))))
+            (root/'recovery-inputs').mkdir();(root/'recovery-inputs/final-selection.json').write_text('{}')
+            journey.continuation_selection.update(schema=controller.R3_FUNDED_SCHEMA, sequence=41,
+                native_fund_transaction='original-fund', bitcoin_fund_transaction='original-btc-fund',
+                terminal_observations=terminal, native_settlement=dict(transaction_id_hex='original-claim',checkpoint_height=663),
+                completed_payout=dict(onward_result='onward.json'))
+            def api(owner, operation, **fields):
+                result=dict(status='CHECKPOINTED',tx_id_hex=fields['tx_id_hex'],checkpoint_height=663,last_error=None)
+                if fields['tx_id_hex']=='original-claim' and checkpoint_error:
+                    result.update(checkpoint_error)
+                    if checkpoint_error.get('omit_last_error'):
+                        result.pop('last_error')
+                return result
+            journey.api.side_effect=api
+            def until(getter,predicate,code,**fields):
+                result=getter();controller.need(predicate(result),code);return result
+            journey.until.side_effect=until
         core = MagicMock()
         core.validated_setup = setup
         core.__enter__.return_value = core
@@ -636,7 +659,9 @@ class FundedPrimaryResume(unittest.TestCase):
         grant = dict(native_fund_transaction='original-fund', bitcoin_fund_transaction='original-btc-fund')
         with patch.object(controller, 'ROOT', root), patch.object(controller, 'module', return_value=btc), \
                 patch.object(controller.namespaces, 'SharedNamespace'), patch.object(controller, 'phase'), \
-                patch.object(controller.renewal, 'primary_context', return_value=dict(authorization=grant)):
+                patch.object(controller.renewal, 'primary_context', return_value=dict(authorization=grant)), \
+                patch.object(controller.roots, 'R3', root if collecting else controller.roots.R3), \
+                patch.object(controller, 'execution_authority'):
             try:
                 controller.Journey.execute_funded_primary(journey)
             except RuntimeError as error:
@@ -686,6 +711,53 @@ class FundedPrimaryResume(unittest.TestCase):
             'original-trade', 'original-fund')
         journey.transact_bitcoin.assert_not_called()
         journey.swap.assert_not_called()
+
+    def test_collection_only_prepares_current_view_and_never_opens_or_repeats_money(self):
+        with tempfile.TemporaryDirectory() as directory:
+            setup=dict(original_setup=True)
+            journey,core,error=self.run_resume(directory,setup,collecting=True)
+        self.assertIsNone(error)
+        journey.prepare_recovery_view.assert_called_once_with(journey.continuation_selection)
+        self.assertEqual([c.kwargs['tx_id_hex'] for c in journey.api.call_args_list],
+            ['original-fund','original-exit','original-claim','original-onward'])
+        journey.collect_financial_tail.assert_called_once_with(setup,[dict(owner=n) for n in range(3)],
+            'original-trade','original-fund','original-claim',dict(transaction='original-onward'),
+            dict(bob=dict(actor='bob'),carol=dict(actor='carol')))
+        for name in ('execute_funded_owner_tail','open_resident','resume_accepted_native_claim','external',
+                     'finish','finish_settled_native_claim','transact_bitcoin','swap','intake','export_payout_receipt'):
+            getattr(journey,name).assert_not_called()
+        core.mine.assert_not_called()
+        journey.shutdown.assert_called_once_with(True)
+
+    def test_collection_requires_fresh_exact_claim_checkpoint_before_captures(self):
+        for changed in (dict(tx_id_hex='foreign'),dict(last_error='GUARDED'),dict(checkpoint_height=664),dict(omit_last_error=True)):
+            with self.subTest(changed=changed),tempfile.TemporaryDirectory() as directory:
+                journey,core,error=self.run_resume(directory,{},collecting=True,checkpoint_error=changed)
+                self.assertRegex(str(error),'COLLECTION_ORIGINAL_NATIVE_CHECKPOINT')
+                journey.collect_financial_tail.assert_not_called();journey.open_resident.assert_not_called()
+                journey.shutdown.assert_called_once_with(False)
+
+    def test_shared_collection_uses_current_owning_captures_and_cold_snapshots(self):
+        journey=MagicMock(spec=controller.Journey);journey.residents={}
+        journey.command_id.side_effect=lambda label:'retained-'+label
+        journey.recovery_view=SimpleNamespace(wrapper='current-view')
+        journey.final_selection_sha256='current-final-selection'
+        journey.timed.side_effect=lambda label,action:action()
+        final=[dict(height=1500,balances={'00'*32:value}) for value in (1039,29,29)]
+        journey.snapshot.return_value=final
+        with tempfile.TemporaryDirectory() as directory,patch.object(controller,'ROOT',Path(directory)):
+            controller.Journey.collect_financial_tail(journey,{},[], 'trade','fund','claim',{}, {'bob':{},'carol':{}})
+        self.assertEqual([c.args for c in journey.capture_financial.call_args_list],
+            [(2,'native-fund','retained-native-fund','fund'),(1,'native-claim','retained-native-claim','claim')])
+        journey.snapshot.assert_called_once_with('final');journey.history.assert_called_once_with(1501)
+        self.assertEqual([c.args[0] for c in journey.step.call_args_list],['dpos-capture','onward-inputs'])
+        journey.step.assert_any_call('onward-inputs',1500,wrapper='current-view',
+            CEC_SWAPS_S18_FINAL_SELECTION_SHA256='current-final-selection')
+        journey.final_adapter.return_value.collect.assert_called_once()
+        journey.open_resident.assert_not_called();journey.swap.assert_not_called()
+        journey.residents={1:object()}
+        with self.assertRaisesRegex(RuntimeError,'COLLECTION_OWNERS_STOPPED'):
+            controller.Journey.collect_financial_tail(journey,{},[],'trade','fund','claim',{}, {})
 
     def test_new_forecast_preserves_original_and_previous_invocation(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -2388,6 +2460,81 @@ class R3OfflineSelection(unittest.TestCase):
                 self.assertEqual(journey.lifecycle('cleanup-native-stop','stop')['status'],'STOPPED')
                 work.assert_not_called()
             journey.run.stop.assert_called_once_with()
+
+
+
+
+class TerminalObservationCursor(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
+        self.root=Path(self.temp.name)
+        self.patcher=patch.object(controller,'ROOT',self.root);self.patcher.start();self.addCleanup(self.patcher.stop)
+        self.selected=dict(stage=controller.R3_ACCEPTED_NATIVE_STAGE,sequence=41,root=str(self.root),
+            parent_sha256='a'*64,window_sha256='b'*64,native_fund_transaction='c'*64,trade_id_hex='d'*64,
+            native_settlement=dict(transaction_id_hex='e'*64,checkpoint_height=663),completed_payout=dict(done='retained'),
+            native_claim=dict(command_id_hex='f'*32,command_request_sha256='a'*64),retained={},
+            terminal_observations=dict(bob='resident-1/results/000262.json',carol='resident-2/results/000113.json'))
+        self.cut=dict(terminal_observations=self.selected['terminal_observations'])
+        original={**self.selected,'schema':controller.R3_FUNDED_SCHEMA,'sequence':40}
+        self.anchor=self.root/'live-continuations'/('selection-0040-'+'1'*16+'.json')
+        self.save(str(self.anchor.relative_to(self.root)),original)
+        # Actual selector paths use the content digest prefix.
+        digest=controller.sha(self.anchor);real=self.anchor.with_name(f'selection-0040-{digest[:16]}.json')
+        self.anchor.rename(real);self.selected['retained'].pop(str(self.anchor.relative_to(self.root)))
+        self.anchor=real;self.selected['retained'][str(real.relative_to(self.root))]=digest
+        self.save('live-uses/use-0040.json',dict(schema='cec-swaps-s18-r3-funded-use-v1',ordinal=40,
+            root=str(self.root),parent_sha256='a'*64,window_sha256='b'*64,selection=dict(path=str(real),sha256=digest)))
+        self.save('cleanup-primary-40.json',dict(native_stop_complete=True,owner_stop_errors=[],owned_children=[dict(actual_exit=0)]))
+        self.save('recovery-protection-ready-0040.json',dict(actual_open_resident=True))
+        self.save('resident-1/ready-000248.json',dict(paused=True))
+        audit=dict(schema='cec-swaps-s18-native-claim-reconciliation-v1',root=str(self.root),sequence=40,
+            original_command_id='f'*32,original_request_sha256='a'*64,
+            actual_current_ready=self.ref('resident-1/ready-000248.json'),
+            node_checkpointed=dict(transaction_id_hex='e'*64,observation=dict(tx_id_hex='e'*64,
+                status='CHECKPOINTED',last_error=None,checkpoint_height=663)))
+        for number,key in enumerate(('actual_paused_status','actual_same_original_query','actual_normal_resume',
+                'actual_unpaused_status','actual_settled_query'),248):
+            name=f'resident-1/results/{number:06}.json';self.save(name,{})
+            self.save(f'resident-1/inbox/{number:06}.json',{});audit[key]=self.ref(name)
+        self.save('native-claim-reconciliation-0040.json',audit)
+        for actor,owner,number in (('bob',1,262),('carol',2,113)):
+            label=f'primary-40-terminal-external-{actor}'
+            req=f'resident-{owner}/inbox/{number:06}.json'
+            self.save(req,dict(sequence=number,label=label,action='swap',approve=True,
+                operation=dict(op='external',trade_id_hex='d'*64,operation=dict(operation='abort'))))
+            swap=dict(backend='bitcoin',trade_id_hex='d'*64,abort_observation=dict(decision='native_resolved',
+                financial_effects=False,native_funding_transaction_id_hex='c'*64,native_consumed_by_transaction_id_hex='e'*64))
+            self.save(f'resident-{owner}/results/{number:06}.json',dict(schema='cec-swaps-s18-resident-result-v1',
+                owner=owner,sequence=number,label=label,request_sha256=self.selected['retained'][req],
+                outcome=dict(ok=True,result=dict(response=dict(status='observed',error_code=None,swap=swap)))))
+            req=f'resident-{owner}/inbox/{number+1:06}.json'
+            self.save(req,dict(sequence=number+1,label='normal-stop',action='stop'))
+            self.save(f'resident-{owner}/results/{number+1:06}.json',dict(schema='cec-swaps-s18-resident-result-v1',
+                owner=owner,sequence=number+1,label='normal-stop',request_sha256=self.selected['retained'][req],
+                outcome=dict(ok=True,result=dict(state='STOP_REQUESTED'))))
+
+    def save(self,name,value):
+        file=self.root/name;file.parent.mkdir(parents=True,exist_ok=True);file.write_bytes(controller.base.encoded(value))
+        self.selected['retained'][name]=controller.sha(file)
+
+    def ref(self,name):
+        return dict(path=name,sha256=self.selected['retained'][name])
+
+    def test_actual_terminal_receipts_anchor_original40_across_later_invocations(self):
+        controller.r3_terminal_observations(self.selected,self.cut)
+        self.selected['sequence']=42
+        controller.r3_terminal_observations(self.selected,self.cut)
+
+    def test_effect_foreign_context_missing_pin_and_stop_ack_cannot_establish_completion(self):
+        for change,expected in ((lambda:self.selected['retained'].pop('resident-2/inbox/000113.json'),'OBSERVATION_PINS'),
+                (lambda:self.save('cleanup-primary-40.json',dict(native_stop_complete=True,owner_stop_errors=[],
+                    owned_children=[dict(actual_exit=None,actual_signal=None)])),'ACTORS_STOPPED'),
+                (lambda:self.selected.update(trade_id_hex='0'*64),'COMPLETED_TERMINAL_OBSERVATION')):
+            with self.subTest(expected=expected):
+                original=json.loads(json.dumps(self.selected));change()
+                with self.assertRaisesRegex(RuntimeError,expected):controller.r3_terminal_observations(self.selected,self.cut)
+                self.selected=original
+                self.save('cleanup-primary-40.json',dict(native_stop_complete=True,owner_stop_errors=[],owned_children=[dict(actual_exit=0)]))
 
 
 if __name__ == '__main__':

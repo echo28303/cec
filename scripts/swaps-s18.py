@@ -975,6 +975,84 @@ def r3_completed_payout(selected, cut):
                  and owned['verified_height'] > 0, 'S18_R3_COMPLETED_ALICE_ELIGIBILITY')
 
 
+def r3_terminal_observations(selected, cut):
+    terminal = selected.get('terminal_observations')
+    need(terminal == cut.get('terminal_observations'), 'S18_R3_SAME_TERMINAL_OBSERVATIONS')
+    if terminal is None:
+        return
+    need(selected['stage'] == R3_ACCEPTED_NATIVE_STAGE and type(selected['sequence']) is int
+         and selected['sequence'] >= 41 and selected.get('completed_payout') is not None
+         and terminal == dict(bob='resident-1/results/000262.json', carol='resident-2/results/000113.json'),
+         'S18_R3_TERMINAL_COLLECTION_SCOPE')
+    required = {'live-uses/use-0040.json', 'cleanup-primary-40.json', 'native-claim-reconciliation-0040.json',
+                'recovery-protection-ready-0040.json'}
+    use = read(ROOT / 'live-uses/use-0040.json');selection = use['selection'];selection_path = Path(selection['path'])
+    need(use['schema'] == 'cec-swaps-s18-r3-funded-use-v1' and use['ordinal'] == 40 and use['root'] == str(ROOT)
+         and use['parent_sha256'] == selected['parent_sha256'] and use['window_sha256'] == selected['window_sha256']
+         and selection['path'] == str(selection_path)
+         and selection_path.parent == ROOT / 'live-continuations'
+         and selection_path.name == f"selection-0040-{selection['sha256'][:16]}.json",
+         'S18_R3_TERMINAL_ANCHOR_USE')
+    required.add(str(selection_path.relative_to(ROOT)))
+    for actor, owner, number in (('bob',1,262),('carol',2,113)):
+        name = terminal[actor];request = f'resident-{owner}/inbox/{number:06}.json'
+        stop = f'resident-{owner}/results/{number+1:06}.json';stop_request = f'resident-{owner}/inbox/{number+1:06}.json'
+        required.update((name, request, stop, stop_request))
+        need(required <= set(selected['retained']), 'S18_R3_TERMINAL_OBSERVATION_PINS')
+        row = read(ROOT / name);inbox = read(ROOT / request);response = row['outcome']['result']['response']
+        swap = response['swap'];observation = swap['abort_observation']
+        need(row['schema'] == 'cec-swaps-s18-resident-result-v1' and row['owner'] == owner
+             and row['sequence'] == inbox['sequence'] == number
+             and row['label'] == inbox['label'] == f'primary-40-terminal-external-{actor}'
+             and row['request_sha256'] == selected['retained'][request] and row['outcome']['ok'] is True
+             and inbox['action'] == 'swap' and inbox['approve'] is True
+             and inbox['operation'] == dict(op='external',trade_id_hex=selected['trade_id_hex'],operation=dict(operation='abort'))
+             and response['status'] == 'observed' and response['error_code'] is None
+             and swap['backend'] == 'bitcoin' and swap['trade_id_hex'] == selected['trade_id_hex']
+             and observation['decision'] == 'native_resolved' and observation['financial_effects'] is False
+             and observation['native_funding_transaction_id_hex'] == selected['native_fund_transaction']
+             and observation['native_consumed_by_transaction_id_hex'] == selected['native_settlement']['transaction_id_hex'],
+             'S18_R3_ACTUAL_COMPLETED_TERMINAL_OBSERVATION')
+        stopped = read(ROOT / stop);stop_input = read(ROOT / stop_request)
+        need(stopped['schema'] == 'cec-swaps-s18-resident-result-v1' and stopped['owner'] == owner
+             and stopped['sequence'] == stop_input['sequence'] == number+1
+             and stopped['label'] == stop_input['label'] and stop_input['action'] == 'stop'
+             and stopped['request_sha256'] == selected['retained'][stop_request] and stopped['outcome']['ok'] is True
+             and stopped['outcome']['result'] == dict(state='STOP_REQUESTED'), 'S18_R3_TERMINAL_NORMAL_STOP_REQUEST')
+    need(selected['retained'][str(selection_path.relative_to(ROOT))] == selection['sha256'], 'S18_R3_TERMINAL_ANCHOR_SELECTION')
+    original = read(selection_path)
+    need(original['schema'] == R3_FUNDED_SCHEMA and original['root'] == str(ROOT)
+         and original['sequence'] == 40 and original['stage'] == R3_ACCEPTED_NATIVE_STAGE
+         and all(original.get(key) == selected.get(key) for key in ('parent_sha256', 'window_sha256',
+             'native_fund_transaction', 'bitcoin_fund_transaction', 'trade_id_hex', 'native_claim',
+             'native_candidate', 'native_settlement', 'completed_payout', 'bitcoin_claim', 'manual_denial')),
+         'S18_R3_TERMINAL_SAME_ORIGINAL_CONTEXT')
+    cleanup = read(ROOT / 'cleanup-primary-40.json')
+    need(cleanup['native_stop_complete'] is True and cleanup['owner_stop_errors'] == []
+         and cleanup['owned_children'] and all(row.get('actual_exit') is not None
+             or row.get('actual_signal') is not None for row in cleanup['owned_children']),
+         'S18_R3_TERMINAL_ANCHOR_ACTORS_STOPPED')
+    audit = read(ROOT / 'native-claim-reconciliation-0040.json')
+    checkpoint = audit['node_checkpointed']; observation = checkpoint['observation']
+    settlement = selected['native_settlement']; claim = selected['native_claim']
+    need(audit['schema'] == 'cec-swaps-s18-native-claim-reconciliation-v1'
+         and audit['root'] == str(ROOT) and audit['sequence'] == 40
+         and audit['original_command_id'] == claim['command_id_hex']
+         and audit['original_request_sha256'] == claim['command_request_sha256']
+         and checkpoint['transaction_id_hex'] == observation['tx_id_hex'] == settlement['transaction_id_hex']
+         and observation['status'] == 'CHECKPOINTED' and observation['last_error'] is None
+         and observation['checkpoint_height'] == settlement['checkpoint_height'],
+         'S18_R3_TERMINAL_ANCHOR_NATIVE_SETTLEMENT')
+    need(selected['retained'].get(audit['actual_current_ready']['path']) == audit['actual_current_ready']['sha256'],
+         'S18_R3_TERMINAL_RECONCILIATION_READY_PIN')
+    required.add(audit['actual_current_ready']['path'])
+    for key in ('actual_paused_status','actual_same_original_query','actual_normal_resume','actual_unpaused_status','actual_settled_query'):
+        reference = audit[key];name = reference['path'];required.add(name)
+        need(selected['retained'].get(name) == reference['sha256'], 'S18_R3_TERMINAL_RECONCILIATION_PIN')
+        required.add(str(Path(name).parent.parent / 'inbox' / Path(name).name))
+    need(required <= set(selected['retained']), 'S18_R3_TERMINAL_ANCHOR_PINS')
+
+
 def r3_pending_owner_read(selected, cut, admission):
     pending = selected.get('pending_owner_read')
     need(pending == cut.get('pending_owner_read'), 'S18_R3_SAME_PENDING_OWNER_READ')
@@ -1139,6 +1217,8 @@ def r3_funded_binding(path, digest, admission=True):
              or selected.get('native_settlement') == prior_selected['native_settlement'], 'S18_R3_SAME_PRIOR_NATIVE_SETTLEMENT')
         need(prior_selected.get('completed_payout') is None
              or selected.get('completed_payout') == prior_selected['completed_payout'], 'S18_R3_SAME_PRIOR_COMPLETED_PAYOUT')
+        need(prior_selected.get('terminal_observations') is None
+             or selected.get('terminal_observations') == prior_selected['terminal_observations'], 'S18_R3_SAME_PRIOR_TERMINAL_OBSERVATIONS')
         need(all(pins.get(name) == expected for name, expected in prior_selected['retained'].items()),
              'S18_R3_ORIGINAL_RETAINED_PREFIX')
         if prior_selected['stage'] in R3_POST_BITCOIN_STAGES:
@@ -1165,12 +1245,14 @@ def r3_funded_binding(path, digest, admission=True):
         r3_native_candidate(selected, cut)
         r3_native_settlement(selected, cut)
         r3_completed_payout(selected, cut)
+        r3_terminal_observations(selected, cut)
         pending_read = r3_pending_owner_read(selected, cut, admission)
     else:
         need('native_candidate' not in selected and 'native_candidate' not in cut
              and 'pending_owner_read' not in selected and 'pending_owner_read' not in cut
              and 'native_settlement' not in selected and 'native_settlement' not in cut
-             and 'completed_payout' not in selected and 'completed_payout' not in cut, 'S18_R3_NATIVE_CANDIDATE_SCOPE')
+             and 'completed_payout' not in selected and 'completed_payout' not in cut
+             and 'terminal_observations' not in selected and 'terminal_observations' not in cut, 'S18_R3_NATIVE_CANDIDATE_SCOPE')
     cleanup = read(ROOT / cleanup_name)
     paused_audit = (selected['stage'] == R3_ACCEPTED_NATIVE_STAGE
                     and selected['cleanup_reconciliation']['required_mode'] == 'paused-owning-original-query'
@@ -1317,6 +1399,8 @@ def select_r3_funded(args):
             selected['native_settlement'] = cut['native_settlement']
         if 'completed_payout' in cut:
             selected['completed_payout'] = cut['completed_payout']
+        if 'terminal_observations' in cut:
+            selected['terminal_observations'] = cut['terminal_observations']
         provider_build = getattr(args, 'provider_build', None)
         need(provider_build is not None, 'S18_R3_ACCEPTED_NATIVE_PROVIDER_SELECTION')
         artifacts = module('s18_claim_provider_selection', C / 'scripts/cec_artifacts.py')
@@ -3337,53 +3421,75 @@ class Journey(native.Journey):
                     renewal.primary_context(ROOT, admission=False)['authorization'])
                 fund_tx, external_tx = context['native_fund_transaction'], context['bitcoin_fund_transaction']
                 exit_tx = read(ROOT / 'dpos-submitted.json')['result']['transaction']
+                collecting = restored and self.continuation_selection.get('terminal_observations') is not None
                 for label, tx in (('original_fund', fund_tx), ('original_exit', exit_tx)):
                     self.timed('reconcile_' + label, lambda tx=tx: self.until(
                         lambda: self.api(3, 'get_payment_status', tx_id_hex=tx),
-                        lambda row: row.get('status') == 'CHECKPOINTED',
+                        lambda row, tx=tx: row.get('status') == 'CHECKPOINTED' and (not collecting or
+                            row.get('tx_id_hex') == tx and 'last_error' in row and row['last_error'] is None
+                            and type(row.get('checkpoint_height')) is int and row['checkpoint_height'] > 0),
                         'S18_FUNDED_QUERY_EXACT_ORIGINAL', seconds=120))
                 trade = self.continuation_selection['trade_id_hex']
                 prefix = f"primary-{self.continuation_selection['sequence']:02}-"
-                self.open_resident(2, money=True)
-                if not recovering:
-                    self.open_resident(1)
-                response = self.resident(2, prefix + 'native-fund-query', 'query',
-                    original_label='native-fund')['response']
-                operation = (response.get('contact_payment') or {}).get('operation') or {}
-                need(response.get('status') == 'observed' and operation.get('transaction_id_hex') == fund_tx,
-                     'S18_FUNDED_OWNING_ORIGINAL_IDENTITY')
-                # A stopped regtest tip can exceed the unchanged 300-second
-                # freshness guard. Advance the SAME Core chain with real
-                # blocks; never adjust mocktime, Terms or confirmation rules.
-                self.timed('refresh_original_core_tip', lambda: self.core.mine(2))
-                checked = self.external(prefix + 'external-fund-delivery', 2 if recovering else 1, trade,
-                    dict(operation='verify_delivery', transaction_id_hex=external_tx, action='Fund'))
-                need(checked.get('checked_delivery') is not None, 'S18_FUNDED_EXTERNAL_ORIGINAL_DELIVERY')
-                if not recovering and not (ROOT / 'checkpoints/native-capture-selection.json').exists():
-                    self.intake(1, prefix + 'funded-bob')
                 initial = [read(ROOT / f's18-initial-reopened-owner-{n}-snapshot.json') for n in range(3)]
-                if restored:
-                    if self.continuation_selection['stage'] == R3_ACCEPTED_NATIVE_STAGE:
-                        claim_tx = self.timed('same_original_native_claim_reconciliation', self.resume_accepted_native_claim)
-                        if self.continuation_selection.get('completed_payout') is not None:
-                            onward = self.reconcile_completed_payout()
-                            self.finish(setup, initial, trade, fund_tx, claim_tx, onward)
-                        else:
-                            self.finish_settled_native_claim(setup, initial, trade, fund_tx, claim_tx)
-                    else:
-                        self.timed('reopen_original_restored_owner', self.resume_restored_primary)
-                        self.finish_recovered(setup, initial, trade, fund_tx)
-                elif recovering:
-                    self.require_tail('saved_material_recovery')
-                    self.timed('saved_material_source_denied_recovery', self.resume_captured_recovery)
-                    self.finish_recovered(setup, initial, trade, fund_tx)
+                if collecting:
+                    self.final_selection_sha256 = sha(ROOT / 'recovery-inputs/final-selection.json')
+                    self.prepare_recovery_view(self.continuation_selection)
+                    claim_tx = self.continuation_selection['native_settlement']['transaction_id_hex']
+                    onward = read(ROOT / self.continuation_selection['completed_payout']['onward_result'])
+                    for transaction in (claim_tx, onward['transaction']):
+                        self.until(lambda tx=transaction:self.api(3,'get_payment_status',tx_id_hex=tx),
+                            lambda row:row.get('status')=='CHECKPOINTED' and row.get('tx_id_hex')==transaction
+                                and 'last_error' in row and row['last_error'] is None
+                                and type(row.get('checkpoint_height')) is int and row['checkpoint_height']>0
+                                and (transaction != claim_tx or row['checkpoint_height'] ==
+                                     self.continuation_selection['native_settlement']['checkpoint_height']), 'S18_COLLECTION_ORIGINAL_NATIVE_CHECKPOINT', seconds=120)
+                    observations = {actor:read(ROOT / name)['outcome']['result']['response']['swap']
+                                    for actor,name in self.continuation_selection['terminal_observations'].items()}
+                    self.collect_financial_tail(setup, initial, trade, fund_tx, claim_tx, onward, observations)
                 else:
-                    self.finish_funded(setup, initial, trade, fund_tx)
+                    self.execute_funded_owner_tail(setup, context, fund_tx, external_tx, trade, prefix, initial, restored, recovering)
                 success = True
         finally:
             self.shutdown(success)
         if success:
             self.timed('one_independent_final_replay', lambda: self.final_adapter('s18_final_join').verify(self))
+
+    def execute_funded_owner_tail(self, setup, context, fund_tx, external_tx, trade, prefix, initial, restored, recovering):
+        self.open_resident(2, money=True)
+        if not recovering:
+            self.open_resident(1)
+        response = self.resident(2, prefix + 'native-fund-query', 'query',
+            original_label='native-fund')['response']
+        operation = (response.get('contact_payment') or {}).get('operation') or {}
+        need(response.get('status') == 'observed' and operation.get('transaction_id_hex') == fund_tx,
+             'S18_FUNDED_OWNING_ORIGINAL_IDENTITY')
+        # A stopped regtest tip can exceed the unchanged 300-second
+        # freshness guard. Advance the SAME Core chain with real
+        # blocks; never adjust mocktime, Terms or confirmation rules.
+        self.timed('refresh_original_core_tip', lambda: self.core.mine(2))
+        checked = self.external(prefix + 'external-fund-delivery', 2 if recovering else 1, trade,
+            dict(operation='verify_delivery', transaction_id_hex=external_tx, action='Fund'))
+        need(checked.get('checked_delivery') is not None, 'S18_FUNDED_EXTERNAL_ORIGINAL_DELIVERY')
+        if not recovering and not (ROOT / 'checkpoints/native-capture-selection.json').exists():
+            self.intake(1, prefix + 'funded-bob')
+        if restored:
+            if self.continuation_selection['stage'] == R3_ACCEPTED_NATIVE_STAGE:
+                claim_tx = self.timed('same_original_native_claim_reconciliation', self.resume_accepted_native_claim)
+                if self.continuation_selection.get('completed_payout') is not None:
+                    onward = self.reconcile_completed_payout()
+                    self.finish(setup, initial, trade, fund_tx, claim_tx, onward)
+                else:
+                    self.finish_settled_native_claim(setup, initial, trade, fund_tx, claim_tx)
+            else:
+                self.timed('reopen_original_restored_owner', self.resume_restored_primary)
+                self.finish_recovered(setup, initial, trade, fund_tx)
+        elif recovering:
+            self.require_tail('saved_material_recovery')
+            self.timed('saved_material_source_denied_recovery', self.resume_captured_recovery)
+            self.finish_recovered(setup, initial, trade, fund_tx)
+        else:
+            self.finish_funded(setup, initial, trade, fund_tx)
 
     def finish_funded(self, setup, initial, trade, fund_tx):
         self.require_tail('saved_material_recovery')
@@ -3898,6 +4004,10 @@ class Journey(native.Journey):
             observations[actor] = observed
         for n in list(self.residents):
             self.close_resident(n, 'final-financial-owner-stop')
+        self.collect_financial_tail(setup, initial, trade, fund_tx, claim_tx, onward, observations)
+
+    def collect_financial_tail(self, setup, initial, trade, fund_tx, claim_tx, onward, observations):
+        need(not self.residents, 'S18_FINANCIAL_COLLECTION_OWNERS_STOPPED')
         self.capture_financial(2, 'native-fund', self.command_id('native-fund'), fund_tx)
         self.capture_financial(1, 'native-claim', self.command_id('native-claim'), claim_tx)
         self.step('dpos-capture', release=True)

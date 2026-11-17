@@ -1525,3 +1525,18 @@ After terminal intake has consumed its published history, publish a real signed
 public successor strictly above the actual returned owner floor before fresh
 Abort approval. Do not refresh the wallet between publication and Abort: the
 normal observer owns incremental replay and must see a successor above its base.
+
+After both actual terminal decisions and their orderly Stops are retained, a
+final-only continuation pins those original requests/results, use/selection,
+readiness and original-command reconciliation. It retains their actual sequence
+and selection identities; it does not manufacture current actor evidence.
+Restart the same services, check the original native checkpoints, prepare the
+current source-denied view, and use the normal owning financial captures and
+same-cut cold-wallet audits before the single independent replay/accounting join.
+Skip warm actor openings, repeated discovery/Abort, receipt export and monetary
+commands. Both paths share the same final collection tail.
+
+The financial capture request path follows its selected owner. Only restored Bob
+uses `recovery-inputs/requests`; original Alice and Carol use `requests`. The
+journey-wide recovery marker does not relocate their custody. Exact path/schema/
+label/owner checks and the normal recovered-current/source-denial audits remain.

@@ -88,8 +88,8 @@ def observed_and_denied_fixture(root):
 
 
 def accepted_native_fixture(root, already_settled=False, resume_status='observed', unpaused_poll=None,
-                            initial_busy=0, settled_busy=0):
-    value = dict(selected(root), sequence=27, stage='accepted-native-claim-uncertain-before-payout')
+                            initial_busy=0, settled_busy=0, continuation_sequence=27):
+    value = dict(selected(root), sequence=continuation_sequence, stage='accepted-native-claim-uncertain-before-payout')
     command = digest(b'CEC-SWAPS-S18-P2\0native-claim')[:32]
     request_sha, transaction = 'a' * 64, 'b' * 64
     original = dict(command_id_hex=command, original_label='native-claim', local_request_id=command,
@@ -125,7 +125,7 @@ def accepted_native_fixture(root, already_settled=False, resume_status='observed
         paused_start=True, paused=True, operation_selection_sha256=selection_sha, accepted_command_id_hex=command,
         accepted_local_request_id=command, accepted_command_request_sha256=request_sha)))
     def control(number, suffix, action, result_response, same=False):
-        label = 'primary-27-accepted-native-' + suffix
+        label = f'primary-{continuation_sequence:02}-accepted-native-' + suffix
         request = dict(schema='cec-swaps-s18-resident-request-v1', sequence=number, label=label, action=action)
         if action in ('query', 'resume'):
             request['original_label'] = 'native-claim'
@@ -140,7 +140,7 @@ def accepted_native_fixture(root, already_settled=False, resume_status='observed
             owner=1, sequence=number, label=label, request_sha256=sha, outcome=dict(ok=True, result=result))))
     first_query = control(38 + initial_busy, 'first-query' if not initial_busy else f'first-query-busy-{initial_busy}', 'query', response(same=True,
         transaction_id=transaction if already_settled else None), same=True)
-    audit = dict(schema='cec-swaps-s18-native-claim-reconciliation-v1', root=str(root), sequence=27,
+    audit = dict(schema='cec-swaps-s18-native-claim-reconciliation-v1', root=str(root), sequence=continuation_sequence,
         original_command_id=command, original_request_sha256=request_sha, prior_cleanup=prior,
         actual_current_ready=ready_ref, actual_paused_status=control(37, 'paused-status', 'status', response(paused=True)),
         actual_same_original_query=first_query, actual_normal_resume=control(39 + initial_busy, 'resume', 'resume', response(resume_status)),
@@ -151,8 +151,68 @@ def accepted_native_fixture(root, already_settled=False, resume_status='observed
             response(same=True, transaction_id=transaction), same=True),
         node_checkpointed=dict(transaction_id_hex=transaction, observation=dict(status='CHECKPOINTED',
             tx_id_hex=transaction, checkpoint_height=123)))
-    write(root / 'native-claim-reconciliation-0027.json', audit)
+    write(root / f'native-claim-reconciliation-{continuation_sequence:04}.json', audit)
     return SimpleNamespace(continuation_selection=value, continuation_sha256=selection_sha), transaction, audit
+
+
+def terminal_collection_fixture(root):
+    journey, transaction, audit = accepted_native_fixture(root, already_settled=True, continuation_sequence=40)
+    old = journey.continuation_selection
+    old.update(native_fund_transaction='e' * 64, bitcoin_fund_transaction='a' * 64, trade_id_hex='c' * 64,
+        completed_payout=dict(onward_transaction_id='a' * 64), native_settlement=dict(transaction_id_hex=transaction))
+    for name, value in {
+        'recovery-view/public-root/package-import.json': dict(inactive=True, fence_or_signature_or_dispatch=False,
+            source_denial=dict(original_sources_denied=True)),
+        'recovery-view/public-root/inactive-native-import.json': dict(actors=0, financial_operations=0, fence=False),
+        'recovery-view/public-root/native-activation-complete.json': dict(disk_reopened=True, writer_generation=2, actors_started=0),
+        'recovery-inputs/final-selection.json': dict(original='financial selection'),
+    }.items():
+        old['retained'][name] = write(root / name, value)
+    sha = digest(json.dumps(old, sort_keys=True, separators=(',', ':')).encode())
+    selection_path = root / f'live-continuations/selection-0040-{sha[:16]}.json'
+    write(selection_path, old)
+    current = {**old, 'retained': dict(old['retained']), 'sequence': 41, 'terminal_observations': dict(
+        bob='resident-1/results/000262.json', carol='resident-2/results/000113.json')}
+    retained = current['retained']
+    retained[str(selection_path.relative_to(root))] = sha
+    retained['live-uses/use-0040.json'] = write(root / 'live-uses/use-0040.json', dict(
+        schema='cec-swaps-s18-r3-funded-use-v1', root=str(root), ordinal=40, parent_sha256=old['parent_sha256'],
+        selection=dict(path=str(selection_path), sha256=sha)))
+    ready_ref = audit['actual_current_ready']
+    ready = json.loads((root / ready_ref['path']).read_bytes())
+    ready['operation_selection_sha256'] = sha
+    ready_ref['sha256'] = write(root / ready_ref['path'], ready)
+    for ref in (value for value in audit.values() if isinstance(value, dict) and 'path' in value):
+        retained[ref['path']] = ref['sha256']
+        if ref['path'].startswith('resident-1/results/'):
+            name = str(Path('resident-1/inbox') / Path(ref['path']).name)
+            retained[name] = digest((root / name).read_bytes())
+    retained['native-claim-reconciliation-0040.json'] = write(root / 'native-claim-reconciliation-0040.json', audit)
+    retained['recovery-protection-ready-0040.json'] = write(root / 'recovery-protection-ready-0040.json', dict(
+        schema='cec-swaps-s18-protective-ready-v1', actual_open_resident=True,
+        activation_sha256=retained['recovery-view/public-root/native-activation-complete.json'],
+        final_selection_sha256=retained['recovery-inputs/final-selection.json'], continuation_sequence=40,
+        continuation_selection_sha256=sha, original_parent_sha256=old['parent_sha256']))
+    for owner, actor, number in ((1, 'bob', 262), (2, 'carol', 113)):
+        for offset in (0, 1):
+            label = f'primary-40-terminal-external-{actor}' if offset == 0 else 'final-financial-owner-stop'
+            request = dict(schema='cec-swaps-s18-resident-request-v1', sequence=number + offset,
+                label=label, action='swap' if offset == 0 else 'stop')
+            result = dict(state='STOP_REQUESTED')
+            if offset == 0:
+                request.update(approve=True, operation=dict(op='external', trade_id_hex=old['trade_id_hex'],
+                    operation=dict(operation='abort')))
+                result = dict(response=dict(schema='cec-wallet-runtime-ipc-v1', status='observed', error_code=None,
+                    swap=dict(backend='bitcoin', trade_id_hex=old['trade_id_hex'], abort_observation=dict(
+                        decision='native_resolved', financial_effects=False,
+                        native_funding_transaction_id_hex=old['native_fund_transaction'],
+                        native_consumed_by_transaction_id_hex=transaction))))
+            inbox, output = f'resident-{owner}/inbox/{number + offset:06}.json', f'resident-{owner}/results/{number + offset:06}.json'
+            retained[inbox] = write(root / inbox, request)
+            retained[output] = write(root / output, dict(schema='cec-swaps-s18-resident-result-v1', owner=owner,
+                sequence=number + offset, label=label, request_sha256=retained[inbox], outcome=dict(ok=True, result=result)))
+    return SimpleNamespace(continuation_selection=current, continuation_sha256='a' * 64,
+        recovery_view=SimpleNamespace(public_root=root / 'recovery-view-live-0041/public-root')), transaction
 
 
 class Journey(SimpleNamespace):
@@ -160,6 +220,51 @@ class Journey(SimpleNamespace):
 
 
 class FinalContinuationBoundaries(unittest.TestCase):
+    def test_collection_only_reuses_exact_terminal_audit_and_readiness_without_new_actor(self):
+        for fault in (None, 'context', 'cursor', 'use_pin', 'terminal_refused', 'stop', 'readiness', 'audit_pin'):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory(prefix='s18-terminal-collection-') as temporary:
+                root = Path(temporary)
+                journey, transaction = terminal_collection_fixture(root)
+                selected = journey.continuation_selection
+                if fault == 'context':
+                    selected['completed_payout'] = dict(onward_transaction_id='b' * 64)
+                elif fault == 'cursor':
+                    selected['terminal_observations']['bob'] = 'resident-1/results/000219.json'
+                elif fault == 'use_pin':
+                    selected['retained']['live-uses/use-0040.json'] = 'f' * 64
+                elif fault in ('terminal_refused', 'stop'):
+                    name = 'resident-1/results/000262.json' if fault == 'terminal_refused' else 'resident-1/results/000263.json'
+                    row = json.loads((root / name).read_bytes())
+                    if fault == 'terminal_refused':
+                        row['outcome']['result']['response'].update(status='refused', error_code='AUTHORITY_GUARDED')
+                    else:
+                        row['outcome']['result'] = dict(state='UNKNOWN')
+                    selected['retained'][name] = write(root / name, row)
+                elif fault == 'readiness':
+                    name = 'recovery-protection-ready-0040.json'
+                    row = json.loads((root / name).read_bytes())
+                    row['continuation_selection_sha256'] = journey.continuation_sha256
+                    selected['retained'][name] = write(root / name, row)
+                elif fault == 'audit_pin':
+                    selected['retained']['resident-1/ready-000037.json'] = 'f' * 64
+                with patch.multiple(final, ROOT=root, R3=root):
+                    inputs = final.Inputs()
+                    if fault:
+                        with self.assertRaisesRegex(RuntimeError, 'RETAINED_TERMINAL_|CURRENT_CONTINUATION_READINESS'):
+                            if fault == 'readiness':
+                                final._recovery_association(journey, inputs)
+                            else:
+                                final._accepted_native_claim_association(journey, inputs, transaction)
+                    else:
+                        terminal = final._terminal_evidence(journey, inputs)
+                        self.assertEqual(set(terminal['observations']), {'bob', 'carol'})
+                        accepted = final._accepted_native_claim_association(journey, inputs, transaction)
+                        recovery = final._recovery_association(journey, inputs)
+                        self.assertEqual(accepted['audit']['path'], 'native-claim-reconciliation-0040.json')
+                        self.assertEqual(recovery['readiness']['path'], 'recovery-protection-ready-0040.json')
+                        self.assertFalse((root / 'native-claim-reconciliation-0041.json').exists())
+                        self.assertFalse((root / 'recovery-protection-ready-0041.json').exists())
+
     def test_only_selected_r3_funded_uses_avoid_legacy_window(self):
         with patch.object(final, 'ROOT', final.R3):
             value = selected(final.R3)

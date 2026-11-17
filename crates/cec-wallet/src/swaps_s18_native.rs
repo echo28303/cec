@@ -34,6 +34,101 @@ fn canonical_digest(value: &Value) -> bool {
     })
 }
 
+fn checked_capture_request<'a>(
+    root: &Path,
+    restored_selected: bool,
+    path: &Path,
+    request: &'a Value,
+) -> Check<(usize, &'a str)> {
+    let label = request["label"].as_str().ok_or("S18_CAPTURE_LABEL")?;
+    need(
+        !label.is_empty()
+            && label.len() <= 80
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+        "S18_CAPTURE_LABEL",
+    )?;
+    let owner = request["owner"]
+        .as_u64()
+        .filter(|n| *n < 3)
+        .ok_or("S18_CAPTURE_OWNER")? as usize;
+    // Device loss selects Bob's destination, while the other original owners
+    // keep their own custody and source request/result directories.
+    let directory = if owner == 1 && restored_selected {
+        "recovery-inputs/requests"
+    } else {
+        "requests"
+    };
+    need(
+        cec_core::pndr_swaps_s18_binding::for_root(root).is_some()
+            && path.as_os_str()
+                == root
+                    .join(directory)
+                    .join(format!("{label}.json"))
+                    .as_os_str()
+            && request["schema"] == "cec-swaps-s18-capture-v1",
+        "S18_CAPTURE_SCOPE",
+    )?;
+    Ok((owner, label))
+}
+
+#[test]
+fn s18_financial_capture_request_scope_keeps_original_and_recovered_owners_separate() {
+    for route in cec_core::pndr_swaps_s18_binding::ROUTES {
+        let root = Path::new(route.root);
+        let source = root.join("requests/native-fund.json");
+        let restored = root.join("recovery-inputs/requests/native-fund.json");
+        let request = json!({"schema":"cec-swaps-s18-capture-v1","owner":2,"label":"native-fund",
+            "command":"88ae9f3bc4a4846e7bc687ab52148718",
+            "native_observation":{"status":"CHECKPOINTED","transaction":"de".repeat(32),"last_error":null}});
+        assert_eq!(
+            checked_capture_request(root, true, &source, &request).unwrap(),
+            (2, "native-fund")
+        );
+        assert!(checked_capture_request(root, true, &restored, &request).is_err());
+        for owner in 0..3 {
+            let mut selected = request.clone();
+            selected["owner"] = json!(owner);
+            assert!(checked_capture_request(root, false, &source, &selected).is_ok());
+            let expected = if owner == 1 { &restored } else { &source };
+            let crossed = if owner == 1 { &source } else { &restored };
+            assert!(checked_capture_request(root, true, expected, &selected).is_ok());
+            assert!(checked_capture_request(root, true, crossed, &selected).is_err());
+        }
+        for (field, value) in [
+            ("schema", json!("cec-swaps-s09-capture-v1")),
+            ("owner", json!(3)),
+            ("label", json!("../native-fund")),
+            ("label", json!("native-fund/extra")),
+        ] {
+            let mut wrong = request.clone();
+            wrong[field] = value;
+            assert!(checked_capture_request(root, true, &source, &wrong).is_err());
+        }
+        for alias in [
+            root.join("requests/./native-fund.json"),
+            root.join("requests/../requests/native-fund.json"),
+        ] {
+            assert!(checked_capture_request(root, true, &alias, &request).is_err());
+        }
+        for other in cec_core::pndr_swaps_s18_binding::ROUTES
+            .into_iter()
+            .filter(|other| *other != route)
+        {
+            assert!(
+                checked_capture_request(
+                    root,
+                    true,
+                    &Path::new(other.root).join("requests/native-fund.json"),
+                    &request
+                )
+                .is_err()
+            );
+        }
+    }
+}
+
 const PRIMARY_WINDOW_AUTHORIZATION_SHA256: &str =
     "9447e519bb3be6426d7a6125a21ad6b46b6e91e24409fbd7bce51dcdadb01a0c";
 const PRIMARY_RECOVERY_AUTHORIZATION_SHA256: &str =
@@ -2340,30 +2435,8 @@ fn native_swaps_s18_phase() {
                     serde_json::from_slice(&read(&path, 65536)?),
                     "S18_CAPTURE_REQUEST",
                 )?;
-                let label = request["label"].as_str().ok_or("S18_CAPTURE_LABEL")?;
-                need(
-                    !label.is_empty()
-                        && label.len() <= 80
-                        && label
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
-                    "S18_CAPTURE_LABEL",
-                )?;
-                let owner = request["owner"]
-                    .as_u64()
-                    .filter(|n| *n < 3)
-                    .ok_or("S18_CAPTURE_OWNER")? as usize;
-                need(
-                    path == root
-                        .join(if run.s18_restored_selected() {
-                            "recovery-inputs/requests"
-                        } else {
-                            "requests"
-                        })
-                        .join(format!("{label}.json"))
-                        && request["schema"] == "cec-swaps-s18-capture-v1",
-                    "S18_CAPTURE_SCOPE",
-                )?;
+                let (owner, label) =
+                    checked_capture_request(&root, run.s18_restored_selected(), &path, &request)?;
                 run.swaps_command_capture(
                     owner,
                     target,

@@ -259,6 +259,68 @@ def _snapshot(inputs, rows, label):
     return paths, checked
 
 
+def _terminal_evidence(journey, inputs):
+    selected = getattr(journey, 'continuation_selection', None) or {}
+    if 'terminal_observations' not in selected:
+        return None
+    paths = dict(bob='resident-1/results/000262.json', carol='resident-2/results/000113.json')
+    need(_r3_funded_continuation(selected) and selected['sequence'] >= 41
+         and selected['stage'] == 'accepted-native-claim-uncertain-before-payout'
+         and type(selected.get('completed_payout')) is dict and selected['terminal_observations'] == paths,
+         'RETAINED_TERMINAL_SELECTION')
+    def pinned(path):
+        value = inputs.read(path)
+        need(inputs.files[path]['sha256'] == selected['retained'][path], 'RETAINED_TERMINAL_PIN')
+        return value
+    use_path = 'live-uses/use-0040.json'
+    use = pinned(use_path)
+    ref = use['selection']; path = Path(ref['path'])
+    need(use['schema'] == 'cec-swaps-s18-r3-funded-use-v1' and use['root'] == str(ROOT)
+         and use['ordinal'] == 40 and use['parent_sha256'] == selected['parent_sha256']
+         and path.parent == ROOT / 'live-continuations'
+         and path.name == f"selection-0040-{ref['sha256'][:16]}.json", 'RETAINED_TERMINAL_ADMISSION')
+    relative = str(path.relative_to(ROOT))
+    original = pinned(relative)
+    need(inputs.files[relative]['sha256'] == ref['sha256'] and _r3_funded_continuation(original)
+         and original['sequence'] == 40 and 'terminal_observations' not in original
+         and all(original.get(key) == selected.get(key) for key in (
+             'stage', 'parent_sha256', 'native_fund_transaction', 'bitcoin_fund_transaction', 'trade_id_hex',
+             'native_claim', 'native_candidate', 'native_settlement', 'completed_payout',
+             'bitcoin_claim', 'bob_public_observation', 'manual_denial', 'cleanup_reconciliation')),
+         'RETAINED_TERMINAL_ORIGINAL_CONTEXT')
+    observations, files = {}, {use_path: inputs.files[use_path], relative: inputs.files[relative]}
+    for owner, actor, number in ((1, 'bob', 262), (2, 'carol', 113)):
+        for offset, action in ((0, 'swap'), (1, 'stop')):
+            result_path = f'resident-{owner}/results/{number + offset:06}.json'
+            request_path = f'resident-{owner}/inbox/{number + offset:06}.json'
+            row, request = pinned(result_path), pinned(request_path)
+            label = f'primary-40-terminal-external-{actor}' if offset == 0 else 'final-financial-owner-stop'
+            need(row['schema'] == 'cec-swaps-s18-resident-result-v1' and row['owner'] == owner
+                 and row['sequence'] == number + offset and row['label'] == request['label'] == label
+                 and row['request_sha256'] == inputs.files[request_path]['sha256']
+                 and request['schema'] == 'cec-swaps-s18-resident-request-v1'
+                 and request['sequence'] == number + offset and request['action'] == action
+                 and row['outcome']['ok'] is True, 'RETAINED_TERMINAL_OWNING_RECEIPT')
+            result = row['outcome']['result']
+            if offset:
+                need(result == dict(state='STOP_REQUESTED'), 'RETAINED_TERMINAL_NORMAL_STOP')
+            else:
+                need(request['approve'] is True and request['operation'] == dict(op='external',
+                     trade_id_hex=selected['trade_id_hex'], operation=dict(operation='abort')),
+                     'RETAINED_TERMINAL_ORIGINAL_REQUEST')
+                response = result['response']; swap = response['swap']; observation = swap['abort_observation']
+                need(response['schema'] == 'cec-wallet-runtime-ipc-v1' and response['status'] == 'observed'
+                     and response['error_code'] is None and swap['backend'] == 'bitcoin'
+                     and swap['trade_id_hex'] == selected['trade_id_hex']
+                     and observation['decision'] == 'native_resolved' and observation['financial_effects'] is False
+                     and observation['native_funding_transaction_id_hex'] == selected['native_fund_transaction']
+                     and observation['native_consumed_by_transaction_id_hex'] == selected['native_settlement']['transaction_id_hex'],
+                     'RETAINED_TERMINAL_NATIVE_RESOLUTION')
+                observations[actor] = swap
+            files[result_path], files[request_path] = inputs.files[result_path], inputs.files[request_path]
+    return dict(selection=original, selection_sha256=ref['sha256'], observations=observations, files=files)
+
+
 def _recovery_association(journey, inputs):
     selected = getattr(journey, 'continuation_selection', None) or {}
     r3 = _r3_funded_continuation(selected)
@@ -300,18 +362,23 @@ def _recovery_association(journey, inputs):
         need(inputs.files[relative]['sha256'] == selected['retained'][relative], 'ORIGINAL_ACTIVATION_PIN')
     association['activation'] = dict(path=relative, sha256=inputs.files[relative]['sha256'])
     if r3:
-        relative = ('recovery-protection-ready.json' if selected['sequence'] < 24 else
-                    f"recovery-protection-ready-{selected['sequence']:04}.json")
+        terminal = _terminal_evidence(journey, inputs)
+        evidence_sequence = 40 if terminal is not None else selected['sequence']
+        evidence_sha = terminal['selection_sha256'] if terminal is not None else journey.continuation_sha256
+        relative = ('recovery-protection-ready.json' if evidence_sequence < 24 else
+                    f'recovery-protection-ready-{evidence_sequence:04}.json')
         readiness = inputs.read(relative)
+        if terminal is not None:
+            need(inputs.files[relative]['sha256'] == selected['retained'][relative], 'RETAINED_TERMINAL_READINESS_PIN')
         need(readiness['schema'] == 'cec-swaps-s18-protective-ready-v1'
              and readiness['actual_open_resident'] is True
              and readiness['activation_sha256'] == association['activation']['sha256']
              and readiness['final_selection_sha256'] == selected['retained']['recovery-inputs/final-selection.json'],
              'SAME_CURRENT_RESTORED_READINESS')
-        if selected['sequence'] >= 24:
+        if evidence_sequence >= 24:
             need(type(readiness['continuation_sequence']) is int
-                 and readiness['continuation_sequence'] == selected['sequence']
-                 and readiness['continuation_selection_sha256'] == journey.continuation_sha256
+                 and readiness['continuation_sequence'] == evidence_sequence
+                 and readiness['continuation_selection_sha256'] == evidence_sha
                  and readiness['original_parent_sha256'] == selected['parent_sha256'],
                  'CURRENT_CONTINUATION_READINESS')
         association['readiness'] = dict(path=relative, sha256=inputs.files[relative]['sha256'])
@@ -545,16 +612,21 @@ def _accepted_native_claim_association(journey, inputs, transaction):
              and not ((response.get('contact_payment') or {}).get('operation') or {}).get('transaction_id_hex'),
              'ACCEPTED_NATIVE_ORIGINAL_NOT_SETTLEMENT')
     candidate = _native_candidate_association(selected, inputs, original, transaction)
+    terminal = _terminal_evidence(journey, inputs)
+    evidence_sequence = 40 if terminal is not None else selected['sequence']
+    evidence_sha = terminal['selection_sha256'] if terminal is not None else journey.continuation_sha256
     prior = dict(path='cleanup-primary-26.json', sha256=selected['retained']['cleanup-primary-26.json'])
     need(selected['cleanup_reconciliation'] == dict(prior_cleanup=prior, required_mode='paused-owning-original-query'),
          'ACCEPTED_NATIVE_CLEANUP_CONTEXT')
     cleanup = inputs.read(prior['path'])
     need(inputs.files[prior['path']]['sha256'] == prior['sha256'] and cleanup['success'] is False
          and cleanup['native_stop_complete'] is True and bool(cleanup['owner_stop_errors']), 'PRIOR_CLEANUP_ERROR_PRESERVED')
-    path = f"native-claim-reconciliation-{selected['sequence']:04}.json"
+    path = f'native-claim-reconciliation-{evidence_sequence:04}.json'
     audit = inputs.read(path)
+    if terminal is not None:
+        need(inputs.files[path]['sha256'] == selected['retained'][path], 'RETAINED_TERMINAL_RECONCILIATION_PIN')
     need(audit['schema'] == 'cec-swaps-s18-native-claim-reconciliation-v1' and audit['root'] == str(ROOT)
-         and type(audit['sequence']) is int and audit['sequence'] == selected['sequence']
+         and type(audit['sequence']) is int and audit['sequence'] == evidence_sequence
          and audit['original_command_id'] == command and audit['original_request_sha256'] == original['command_request_sha256']
          and audit['prior_cleanup'] == prior, 'ACCEPTED_NATIVE_RECONCILIATION_CONTEXT')
     def reference(ref, ready=False):
@@ -566,19 +638,23 @@ def _accepted_native_claim_association(journey, inputs, transaction):
              'ACCEPTED_NATIVE_AUDIT_REFERENCE_PATH')
         row = inputs.read(relative)
         need(inputs.files[relative]['sha256'] == ref['sha256'], 'ACCEPTED_NATIVE_AUDIT_REFERENCE_PIN')
+        if terminal is not None:
+            need(inputs.files[relative]['sha256'] == selected['retained'][relative], 'RETAINED_TERMINAL_AUDIT_PIN')
         return row, int(digits), relative
     ready, first, _ = reference(audit['actual_current_ready'], ready=True)
     need(ready['schema'] == 'cec-swaps-s18-resident-ready-v1' and ready['owner'] == 1
          and ready['next_sequence'] == first and ready['managed_one_use_authority'] is True
          and ready['paused_start'] is True and ready['paused'] is True
-         and ready['operation_selection_sha256'] == journey.continuation_sha256
+         and ready['operation_selection_sha256'] == evidence_sha
          and ready['accepted_command_id_hex'] == command and ready['accepted_local_request_id'] == original['local_request_id']
          and ready['accepted_command_request_sha256'] == original['command_request_sha256'], 'ACCEPTED_NATIVE_PAUSED_READY')
-    prefix = f"primary-{selected['sequence']:02}-accepted-native-"
+    prefix = f'primary-{evidence_sequence:02}-accepted-native-'
     def control(ref, suffix, action, query=False):
         row, number, _ = reference(ref)
         request_path = f'resident-1/inbox/{number:06}.json'
         request = inputs.read(request_path)
+        if terminal is not None:
+            need(inputs.files[request_path]['sha256'] == selected['retained'][request_path], 'RETAINED_TERMINAL_AUDIT_REQUEST_PIN')
         need(row['schema'] == 'cec-swaps-s18-resident-result-v1' and row['owner'] == 1
              and row['sequence'] == number and row['label'] == request['label'] == prefix + suffix
              and row['request_sha256'] == inputs.files[request_path]['sha256']
@@ -775,6 +851,9 @@ def collect(journey, setup, trade, fund_tx, claim_tx, onward, initial, final, *,
              and audit['trade_closure_audited'] is True, 'ACTUAL_FINAL_OWNER_AUDIT')
     receipts = [inputs.read(f'results/external-terminal-{label}.json') for label in ('external-fund', 'external-claim')]
     need(set(observations) == {'bob', 'carol'}, 'BOTH_ACTUAL_TERMINAL_OBSERVATIONS')
+    terminal = _terminal_evidence(journey, inputs)
+    if terminal is not None:
+        need(observations == terminal['observations'], 'SAME_RETAINED_TERMINAL_OBSERVATIONS')
     for row in observations.values():
         observed = row['abort_observation']
         need(observed['decision'] == 'native_resolved'
@@ -804,6 +883,8 @@ def collect(journey, setup, trade, fund_tx, claim_tx, onward, initial, final, *,
         completion['accepted_native_claim'] = accepted_native_claim
     if scheduling is not None:
         completion['scheduling_window'] = scheduling
+    if terminal is not None:
+        completion['retained_terminal_observations'] = terminal['files']
     selection = dict(schema='cec-swaps-s18-final-inputs-v1', root=str(ROOT), checked_height=cut,
                      files=inputs.files)
     completion['selection_sha256'] = _save('final-input-selection.json', selection)
@@ -889,6 +970,10 @@ def verify(journey):
     scheduling = _r3_scheduling_inputs(journey, inputs, cleanup)
     if scheduling is not None:
         need(completion['scheduling_window'] == scheduling, 'SAME_R3_SCHEDULING_WINDOW')
+    terminal = _terminal_evidence(journey, inputs)
+    if terminal is not None:
+        need(completion['retained_terminal_observations'] == terminal['files']
+             and completion['terminal_observations'] == terminal['observations'], 'SAME_RETAINED_TERMINAL_OBSERVATIONS')
     continuation = getattr(journey, 'continuation_selection', None) or {}
     if _uses_renewal_window(continuation):
         relative = str(Path(continuation.get('operational_window',
