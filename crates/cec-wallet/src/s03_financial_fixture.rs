@@ -129,7 +129,126 @@ fn blob(out: &mut Vec<u8>, path: &Path) -> Result<()> {
     out.extend(raw);
     Ok(())
 }
+/// Closed authenticated retained facts only; absence is scoped to this exact
+/// original and selected financial head, never a cancellation or release.
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct S03GuardedOriginalDisposition {
+    pub workflow_present: bool,
+    pub retained: Option<S03GuardedNativeDisposition>,
+}
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct S03GuardedNativeDisposition {
+    pub send_request_present: bool,
+    pub intent: S03GuardedIntentState,
+    pub proof_dispatched: bool,
+    pub outbox_present: bool,
+    pub potential_external_exposure: bool,
+    pub receipt_present: bool,
+}
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum S03GuardedIntentState {
+    Absent,
+    Prepared,
+    Proved,
+}
 impl NativeWallet {
+    /// Authenticate the selected original's retained DATA after service expiry.
+    /// This opens an explicitly guarded head, verifies independent native custody
+    /// and anti-rewind state, and refuses any writable financial capability.
+    /// Returned facts do not establish submission, finality or current services.
+    pub fn s03_guarded_original_disposition(
+        &self,
+        session: &Session,
+        role: Role,
+        original: [u8; 16],
+    ) -> Result<S03GuardedOriginalDisposition> {
+        let selected = self.selected(session)?;
+        require(selected.directory() == root().join("custody").join(role.name()).join("account"))?;
+        require(original != [0; 16])?;
+        let _lease = selected.setup_lease()?;
+        let original_context = selected.original()?.0;
+        let context = cec_abci::joint_head::Context {
+            network: original_context[..32]
+                .try_into()
+                .map_err(|_| WalletError::Artifact)?,
+            config: original_context[32..64]
+                .try_into()
+                .map_err(|_| WalletError::Artifact)?,
+            profile: original_context[64..96]
+                .try_into()
+                .map_err(|_| WalletError::Artifact)?,
+            genesis: original_context[96..128]
+                .try_into()
+                .map_err(|_| WalletError::Artifact)?,
+        };
+        let wallet = selected.directory().join("wallet");
+        let keyring = selected.financial_keyring();
+        let indexed = wallet.join("indexed-objects-v2");
+        let head = cec_abci::joint_head::OpenedJointHead::open_guarded_custodied(
+            &keyring,
+            &indexed.join("objects"),
+            context,
+            original_context[128..]
+                .try_into()
+                .map_err(|_| WalletError::Artifact)?,
+            selected.identity().clone(),
+            |opening, identity| {
+                crate::financial_custody::authenticate_selection(
+                    &wallet, &keyring, opening, identity,
+                )
+                .map_err(|_| cec_abci::joint_head::Error::Corrupt)
+            },
+        )
+        .map_err(crate::indexed_store::joint_error)?;
+        let mut store = crate::wallet_store::WalletStore::open_joint(&indexed, head)?;
+        selected.check_store(&mut store)?;
+        require(matches!(
+            store.check_native_writable(),
+            Err(WalletError::PersistenceUncertain)
+        ))?;
+        let operation = store.pndr_workflow_operation(&original)?;
+        let Some(operation) = operation else {
+            self.selected(session)?;
+            return Ok(S03GuardedOriginalDisposition {
+                workflow_present: false,
+                retained: None,
+            });
+        };
+        require(operation.command == original)?;
+        let native = operation.native_command;
+        let request = store.pndr_send_request(&native)?;
+        if let Some(request) = &request {
+            require(request.command == native && request.local_command == original)?;
+        }
+        let intent = match store.intent_state(&native)? {
+            None => S03GuardedIntentState::Absent,
+            Some(crate::wallet_store::IntentState::Prepared) => S03GuardedIntentState::Prepared,
+            Some(crate::wallet_store::IntentState::Proved { .. }) => S03GuardedIntentState::Proved,
+        };
+        let proof_dispatched = store.pndr_workflow_proof_dispatched(&native)?;
+        let outbox = store.pndr_outbox(&native)?;
+        let receipt_present = match &outbox {
+            Some(outbox) => store.receipt(&outbox.tx)?.is_some(),
+            None => false,
+        };
+        require(matches!(
+            store.check_native_writable(),
+            Err(WalletError::PersistenceUncertain)
+        ))?;
+        self.selected(session)?;
+        Ok(S03GuardedOriginalDisposition {
+            workflow_present: true,
+            retained: Some(S03GuardedNativeDisposition {
+                send_request_present: request.is_some(),
+                intent,
+                proof_dispatched,
+                outbox_present: outbox.is_some(),
+                potential_external_exposure: outbox.is_some(),
+                receipt_present,
+            }),
+        })
+    }
     /// Read the existing encrypted selected-owner status, including semantic
     /// saved-kit validation. The legacy plaintext status reader cannot inspect
     /// this custody and must never be treated as a readiness fallback.

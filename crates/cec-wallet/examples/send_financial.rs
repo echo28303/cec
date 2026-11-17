@@ -468,6 +468,10 @@ fn main() {
         selected["signed_fixture"]["sha256_hex"]
     );
     let phase = std::env::args().skip(2).collect::<Vec<_>>();
+    if phase == ["--phase", "inspect-original"] {
+        inspect_original(&selected, &workers, &helper);
+        return;
+    }
     if phase == ["--phase", "resume"] {
         resume(&config, &selected, &workers, &helper, &signed);
         return;
@@ -1401,6 +1405,80 @@ fn open_retained_owner(env: &SetupEnvironment<'_>) -> Owner {
         binding,
     };
     owner
+}
+fn inspect_original(selected: &Value, workers: &Workers, helper: &Path) {
+    let authorization = fs::read(root().join("local-authorization.json")).unwrap();
+    let manifest: Value = serde_json::from_slice(&authorization).unwrap();
+    let id = |key: &str| -> Id {
+        hex::decode(manifest[key].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap()
+    };
+    let profile = cec_abci::cli::NamProfileFiles::load(&root().join("profile")).unwrap();
+    let engine = root().join("native/engine-genesis.json");
+    let blocks = root().join("native/blocks");
+    let genesis = Arc::new(
+        ApplicationGenesis::load_nam_local(
+            helper,
+            &engine,
+            id("engine_genesis_sha256_hex"),
+            id("config_hash_hex"),
+            profile.artifacts(),
+            profile.trust(),
+            &authorization,
+        )
+        .unwrap(),
+    );
+    let env = SetupEnvironment {
+        genesis: genesis.clone(),
+        history_helper: helper,
+        engine_genesis: &engine,
+        history_blocks: &blocks,
+        original_height: 2,
+        archive_worker: ArchiveWorkerPin {
+            path: workers.archive.path.clone(),
+            sha256: hex::decode(&workers.archive.sha256_hex)
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        },
+    };
+    let owner = open_retained_owner(&env);
+    let approved: Value =
+        serde_json::from_slice(&fs::read(root().join("approved-original.json")).unwrap()).unwrap();
+    let original = hex::decode(approved["original_id"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let disposition = owner
+        .wallet
+        .s03_guarded_original_disposition(&owner.session, Role::Payer, original)
+        .unwrap();
+    let checkpoints = (1..=2)
+        .map(|height| {
+            let replay =
+                VerifiedReplay::replay(&genesis, helper, &engine, &blocks, height).unwrap();
+            api::SignedCheckpoint::verify(
+                &genesis,
+                replay,
+                helper,
+                &engine,
+                &blocks,
+                fs::read(blocks.join(format!("block-{height}.json"))).unwrap(),
+                fs::read(blocks.join(format!("commit-{height}.json"))).unwrap(),
+            )
+        })
+        .collect();
+    let api = api::FinancialApi::open(&root().join("api"), genesis, checkpoints);
+    let ledger = api.ledger();
+    let result = json!({"source_head":selected["source_head"],"scope":"authenticated guarded retained wallet and complete locked writer journals; no current service authority or monetary callbacks","guarded_original":disposition,"writer_height":ledger.height(),"writer_collected_fees":ledger.collected_fees().to_string(),"retained_packet_count":api.retained_packet_count(),"pending_complete_packet_count":api.pending_entries().len(),"original_quote_valid_until":serde_json::from_slice::<Value>(&fs::read(root().join("exact-native-review.json")).unwrap()).unwrap()["quote_valid_until"],"original_required_until":u64::from_be_bytes(fs::read(root().join("funding-origin")).unwrap().try_into().unwrap())+1800,"actual_observed_wall_seconds":now()});
+    put(
+        &root().join("guarded-original-inspection-01.json"),
+        &serde_json::to_vec(&result).unwrap(),
+    );
+    println!("{}", result);
+    owner.wallet.close().unwrap();
 }
 fn resume(config: &Path, selected: &Value, workers: &Workers, helper: &Path, signed: &Path) {
     use cec_wallet::{
