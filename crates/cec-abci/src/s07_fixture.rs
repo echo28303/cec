@@ -234,7 +234,7 @@ impl Driver {
         expires: u64,
     ) -> Self {
         Self::with_a6_closed_continuation(
-            binary, root, timeout, genesis, tip, permit, source, work, expires, false,
+            binary, root, timeout, genesis, tip, permit, source, work, expires, 17,
         )
         .0
     }
@@ -252,8 +252,44 @@ impl Driver {
         work: u64,
         expires: u64,
     ) -> (Self, Value, Value) {
+        Self::with_a6_signed_cut(
+            binary, root, timeout, genesis, signed_tip, permit, source, work, expires, 18,
+        )
+    }
+    pub fn with_a6_h19_signed20_continuation(
+        binary: &Path,
+        root: &Path,
+        timeout: Duration,
+        genesis: [u8; 32],
+        signed_tip: [u8; 32],
+        permit: [u8; 32],
+        source: [u8; 20],
+        work: u64,
+        expires: u64,
+    ) -> (Self, Value, Value) {
+        Self::with_a6_signed_cut(
+            binary, root, timeout, genesis, signed_tip, permit, source, work, expires, 19,
+        )
+    }
+    fn with_a6_signed_cut(
+        binary: &Path,
+        root: &Path,
+        timeout: Duration,
+        genesis: [u8; 32],
+        signed_tip: [u8; 32],
+        permit: [u8; 32],
+        source: [u8; 20],
+        work: u64,
+        expires: u64,
+        cut: u8,
+    ) -> (Self, Value, Value) {
+        let ordinal = match cut {
+            18 => 20,
+            19 => 22,
+            _ => panic!("unselected signed cut"),
+        };
         let (driver, restored) = Self::with_a6_closed_continuation(
-            binary, root, timeout, genesis, signed_tip, permit, source, work, expires, true,
+            binary, root, timeout, genesis, signed_tip, permit, source, work, expires, cut,
         );
         let read = |kind: &str| {
             use std::{
@@ -263,7 +299,7 @@ impl Driver {
             let path = root
                 .parent()
                 .unwrap()
-                .join(format!("driver-decisions/0020-{kind}.json"));
+                .join(format!("driver-decisions/{ordinal:04}-{kind}.json"));
             let mut file = fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -336,28 +372,35 @@ impl Driver {
         source: [u8; 20],
         work: u64,
         expires: u64,
-        h18: bool,
+        cut: u8,
     ) -> (Self, Value) {
         use std::os::unix::fs::MetadataExt;
         let parent = Path::new(cec_core::pndr_dpos_b10_a6_binding::OWNER_HISTORY_RUN_ROOT);
         assert_eq!(root, parent.join("public"));
         assert_eq!(root.canonicalize().unwrap(), root);
-        let (base, height, first_new, operation, purpose) = if h18 {
-            (
-                21,
-                19,
-                20,
-                "resume_b10_a6_v6_h18_signed19",
-                "same-target06-h18-exact-signed-selector19",
-            )
-        } else {
-            (
+        let (base, height, first_new, operation, purpose) = match cut {
+            17 => (
                 18,
                 17,
                 18,
                 "resume_b10_a6_v6_h17",
                 "same-target06-h17-three-original-plans",
-            )
+            ),
+            18 => (
+                21,
+                19,
+                20,
+                "resume_b10_a6_v6_h18_signed19",
+                "same-target06-h18-exact-signed-selector19",
+            ),
+            19 => (
+                23,
+                20,
+                21,
+                "resume_b10_a6_v6_h19_signed20",
+                "same-target06-h19-exact-published-target20",
+            ),
+            _ => panic!("unselected exact Root06 cut"),
         };
         let decisions = parent.join("driver-decisions");
         let directory = fs::symlink_metadata(&decisions).unwrap();
@@ -429,9 +472,9 @@ impl Driver {
         assert_eq!(restored["genesis_sha256"], hex::encode(genesis));
         assert_eq!(restored["block_hash_hex"], hex::encode(tip));
         assert_eq!(restored["new_signatures"], 0);
-        if h18 {
-            assert_eq!(restored["committed_height"], 18);
-            assert_eq!(restored["first_new_native_signature"], 20);
+        if cut >= 18 {
+            assert_eq!(restored["committed_height"], cut);
+            assert_eq!(restored["first_new_native_signature"], first_new);
         }
         (driver, restored)
     }
@@ -2756,7 +2799,8 @@ impl Driver {
                     | "resume_b10_a1_h22_tail"
                     | "resume_b10_a1_exact_prefix"
                     | "resume_b10_a6_v6_h17"
-                    | "resume_b10_a6_v6_h18_signed19",
+                    | "resume_b10_a6_v6_h18_signed19"
+                    | "resume_b10_a6_v6_h19_signed20",
                 ) => expires,
                 Some("block") => work,
                 _ => panic!("unselected A1 continuation operation"),
@@ -2783,6 +2827,14 @@ impl Driver {
                             .join("driver-decisions")
                     );
                     "resume_b10_a6_v6_h18_signed19"
+                }
+                23 => {
+                    assert_eq!(
+                        self.retained.as_ref().unwrap().0,
+                        Path::new(cec_core::pndr_dpos_b10_a6_binding::OWNER_HISTORY_RUN_ROOT)
+                            .join("driver-decisions")
+                    );
+                    "resume_b10_a6_v6_h19_signed20"
                 }
                 24 => "resume_b10_a1_h22_tail",
                 _ => panic!("unselected A1 pending phase"),
@@ -2878,6 +2930,7 @@ impl Driver {
                         (sequence, request["op"].as_str()),
                         (18, Some("resume_b10_a6_v6_h17"))
                             | (21, Some("resume_b10_a6_v6_h18_signed19"))
+                            | (23, Some("resume_b10_a6_v6_h19_signed20"))
                     ));
                     let mut canonical = serde_json::to_vec(&response).unwrap();
                     canonical.push(b'\n');

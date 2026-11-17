@@ -119,6 +119,27 @@ pub fn seal_archive(
         recipient,
     )
 }
+// Native payment ordinals are chronological in both retained pages and the
+// legacy owner. Locate the authenticated inclusion with bounded point reads.
+fn included_payment(
+    inclusion: (u64, u32),
+    count: u64,
+    mut read: impl FnMut(u64) -> Result<cec_ledger::paged_state::PublicPaymentRow>,
+) -> Result<cec_ledger::paged_state::PublicPaymentRow> {
+    let mut low = 0;
+    let mut high = count;
+    while low < high {
+        let mid = low + (high - low) / 2;
+        let row = read(mid)?;
+        match (row.height, row.index).cmp(&inclusion) {
+            std::cmp::Ordering::Less => low = mid + 1,
+            std::cmp::Ordering::Greater => high = mid,
+            std::cmp::Ordering::Equal => return Ok(row),
+        }
+    }
+    Err(WalletError::History)
+}
+
 pub struct RecoveredDelivery {
     candidate: Candidate,
     opening: Opening,
@@ -160,33 +181,36 @@ impl RecoveredDelivery {
             .candidate
             .identity()
             .map_err(|_| WalletError::Artifact)?;
-        let inclusion = *ledger.applied().get(&tx).ok_or(WalletError::History)?;
+        let inclusion = ledger
+            .applied_checked(&tx)
+            .map_err(|_| WalletError::History)?
+            .ok_or(WalletError::History)?;
         staking
             .committed_native_context(inclusion.0)
             .map_err(|_| WalletError::History)?;
-        let payment = ledger
-            .committed_payments()
-            .iter()
-            .find(|p| p.payment().tx_id() == &tx)
-            .ok_or(WalletError::History)?;
-        if !staking.source_consumed(s.source())
+        let payment = included_payment(inclusion, ledger.payment_count(), |index| {
+            ledger
+                .public_payment(index)
+                .map_err(|_| WalletError::History)
+        })?;
+        if !staking
+            .source_consumed_checked(s.source())
+            .map_err(|_| WalletError::History)?
             || inclusion.0 < s.eligible_height
-            || payment.height() != inclusion.0
-            || payment.index() != inclusion.1
-            || payment.payment().bytes()
-                != self.candidate.encode().map_err(|_| WalletError::Artifact)?
-            || payment.payment().commitments()
-                != [self
-                    .opening
-                    .commitment()
-                    .map_err(|_| WalletError::Note)?
-                    .bytes()]
-            || ledger.commitments().get(payment.first_position() as usize)
-                != Some(&s.output.bytes())
+            || payment.tx != tx
+            || (payment.height, payment.index) != inclusion
+            || payment.payment != self.candidate.encode().map_err(|_| WalletError::Artifact)?
+            || self.candidate.body.outputs
+                != [self.opening.commitment().map_err(|_| WalletError::Note)?]
+            || payment.output_positions != [payment.first_position]
+            || ledger
+                .commitment_checked(payment.first_position)
+                .map_err(|_| WalletError::History)?
+                != s.output.bytes()
         {
             return Err(WalletError::History);
         }
-        Ok((tx, payment.first_position(), inclusion))
+        Ok((tx, payment.first_position, inclusion))
     }
     /// Genuine owner knowledge and the native append association must both hold.
     /// The same recovered opening becomes an ordinary maintained spend witness.
@@ -196,12 +220,15 @@ impl RecoveredDelivery {
             .opening
             .nullifier(self.secret.field())
             .map_err(|_| WalletError::Note)?;
-        if ledger.spends().contains_key(&nf.bytes()) {
+        if ledger
+            .spend_checked(&nf.bytes())
+            .map_err(|_| WalletError::History)?
+            .is_some()
+        {
             return Err(WalletError::RecoveryGuarded);
         }
         let membership = ledger
-            .tree()
-            .nam_witness(position)
+            .nam_witness_checked(position)
             .map_err(|_| WalletError::History)?;
         if membership
             .root(self.opening.commitment().map_err(|_| WalletError::Note)?)
@@ -263,4 +290,48 @@ pub fn open_archive(
     let recovered = open_retained(identity, ciphertext, ledger.descriptor().nam_context())?;
     recovered.included(ledger)?;
     Ok(recovered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vesting_checked_payment_lookup_is_bounded_and_propagates_errors() {
+        // Chronological point DATA only. Existing genuine archive/spendability
+        // fixtures own proof, output and retained-delivery authentication.
+        fn row(ordinal: u64) -> cec_ledger::paged_state::PublicPaymentRow {
+            cec_ledger::paged_state::PublicPaymentRow {
+                height: ordinal / 4 + 1,
+                index: (ordinal % 4) as u32,
+                first_position: ordinal,
+                tx: [0; 32],
+                nullifiers: vec![],
+                output_positions: vec![],
+                payment: vec![],
+            }
+        }
+        for ordinal in [0, 1, 2048, 4095, 4096] {
+            let expected = row(ordinal);
+            let mut reads = 0;
+            let found = included_payment((expected.height, expected.index), 4097, |at| {
+                reads += 1;
+                Ok(row(at))
+            })
+            .unwrap();
+            assert_eq!(found.first_position, ordinal);
+            assert!(reads <= 13);
+        }
+        assert!(included_payment((1026, 0), 4097, |at| Ok(row(at))).is_err());
+        assert!(included_payment((1, 0), 0, |_| panic!("empty history read")).is_err());
+        let mut reads = 0;
+        assert!(matches!(
+            included_payment((1, 0), 4097, |_| {
+                reads += 1;
+                Err(WalletError::History)
+            }),
+            Err(WalletError::History)
+        ));
+        assert_eq!(reads, 1);
+    }
 }

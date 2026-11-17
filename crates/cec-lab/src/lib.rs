@@ -2678,17 +2678,29 @@ pub fn replay_identity(run: &Path, blocks: &Path, height: u64) -> Result<Value> 
     #[cfg(feature = "pndr-local-network-candidate")]
     let result = {
         let mut result = result;
-        result["accepted_ordinary_tx_ids"] =
-            json!(ledger.applied().keys().map(hex::encode).collect::<Vec<_>>());
+        // Stream the exact checked selected rows once. Preserve the prior
+        // transaction-key ordering in both presentation arrays.
+        let mut applied = Vec::new();
+        ledger.visit_public_history(&mut |row| {
+            if let cec_ledger::PublicHistoryRecord::Applied(tx, height, index) = row {
+                applied.push((tx, height, index));
+            }
+            Ok(())
+        })?;
+        applied.sort_unstable_by_key(|row| row.0);
+        result["accepted_ordinary_tx_ids"] = json!(
+            applied
+                .iter()
+                .map(|(tx, _, _)| hex::encode(tx))
+                .collect::<Vec<_>>()
+        );
         // Positions come from the same authenticated deterministic replay as
         // the accepted IDs. Consumers must still distinguish a finalized H
         // from an effect present only in its consumed follow-on block H+1.
         result["accepted_ordinary_effects"] =
-            json!(
-            ledger.applied().iter().map(|(transaction, (height, index))| {
-                json!({"transaction":hex::encode(transaction),"height":height,"index":index})
-            }).collect::<Vec<_>>()
-        );
+            json!(applied.iter().map(|(transaction, height, index)| {
+            json!({"transaction":hex::encode(transaction),"height":height,"index":index})
+        }).collect::<Vec<_>>());
         result
     };
     Ok(result)

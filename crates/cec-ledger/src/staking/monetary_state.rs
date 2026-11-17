@@ -320,7 +320,7 @@ impl State {
         }
         Ok((
             forecast
-                .result(request)
+                .result_checked(request)?
                 .ok_or(Reject::Context)?
                 .metadata
                 .units
@@ -450,8 +450,7 @@ impl State {
             forecast.finish_finalized(reward_atoms, 0)?;
         }
         forecast
-            .move_result(request)
-            .cloned()
+            .move_result_checked(request)?
             .ok_or(Reject::Context)
     }
 
@@ -466,7 +465,7 @@ impl State {
         request: Id,
     ) -> Result<(Units, Units, usize)> {
         use cec_core::pndr_dpos_b10_a1_binding as a1;
-        let lot = self.move_result(request).ok_or(Reject::Context)?;
+        let lot = self.move_result_checked(request)?.ok_or(Reject::Context)?;
         if !self.config.retained_history()
             || self.in_progress.is_some()
             || self.height != lot.settled_height

@@ -1555,6 +1555,12 @@ enum Primary {
 pub(super) fn audit_target_replay_public_owner_gate() {
     current_fixture::audit_retained_public_owner_gate();
 }
+pub(super) async fn audit_target_h19_no_signing_recovery() {
+    h17_resume::run_h19(true).await;
+}
+pub(super) async fn continue_target_h19() {
+    h17_resume::run_h19(false).await;
+}
 pub(super) async fn audit_target_h18_no_signing_recovery() {
     h17_resume::run_h18(true).await;
 }

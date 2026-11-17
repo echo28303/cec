@@ -554,6 +554,52 @@ pub(super) async fn resume_admitted_owner_trace(
     .await;
 }
 
+pub(super) async fn resume_published_owner_trace(
+    mut h: A1History,
+    mut retained: owner_resume::Continuation,
+    started: Instant,
+    reopen_seconds: f64,
+) {
+    assert_eq!(h.height(), 19);
+    assert_eq!(h.inner.root, Path::new(a6::OWNER_HISTORY_RUN_ROOT));
+    assert_eq!(retained.owner.view.height(), 17);
+    retained.check_unchanged().unwrap();
+    // The real cached20 current checker was bound during the owning recovery.
+    // Complete only the same authenticated pending handover, if one remains.
+    finish_handover(&h.inner);
+    current_fixture::recover_target_reply(&mut retained.owner, &mut h, &retained.plan).await;
+    let vote = Vote::decode(&resume::private_file(
+        &h.inner.root.join("requests/a6-target-partial.vote"),
+        Vote::SIZE,
+    ))
+    .unwrap();
+    let ledger = h.inner.writers[0].snapshot().unwrap();
+    assert_eq!(
+        vote.tx,
+        Candidate::decode(&retained.raw)
+            .unwrap()
+            .identity()
+            .unwrap()
+    );
+    assert_eq!(vote.phase, Phase::Reserve);
+    ledger
+        .cec_roster_at(18)
+        .unwrap()
+        .verify_vote(&ledger.context(), &vote)
+        .unwrap();
+    run_published_tail(
+        h,
+        retained.owner,
+        started,
+        retained.original,
+        retained.plan,
+        retained.target_atoms,
+        vote,
+        reopen_seconds,
+    )
+    .await;
+}
+
 async fn run_prepared_tail(
     mut h: A1History,
     mut owner: CurrentWallet,
@@ -607,7 +653,6 @@ async fn run_admitted_tail(
 ) {
     let root = h.inner.root.clone();
     let current = current_fixture::selected(&root);
-    let deadline = lifetime_work_deadline();
     assert_eq!(h.height(), 18);
     assert_eq!(candidate(&mut owner, &plan), raw);
     if current {
@@ -642,6 +687,32 @@ async fn run_admitted_tail(
         h.lookahead(vec![entry], None);
         current_fixture::recover_target_reply(&mut owner, &mut h, &plan).await;
     }
+    run_published_tail(
+        h,
+        owner,
+        started,
+        original,
+        plan,
+        target_atoms,
+        vote,
+        reopen_seconds,
+    )
+    .await;
+}
+async fn run_published_tail(
+    mut h: A1History,
+    mut owner: CurrentWallet,
+    started: Instant,
+    original: (FieldBytes, cec_nam::dpos::Metadata),
+    plan: String,
+    target_atoms: u64,
+    vote: Vote,
+    reopen_seconds: f64,
+) {
+    let root = h.inner.root.clone();
+    let current = current_fixture::selected(&root);
+    let deadline = lifetime_work_deadline();
+    assert_eq!(h.height(), 19);
     let (requested, _, _) = execute_plan(&mut owner, &mut h, &plan, 20, 0).await;
     assert_eq!(requested.action, Action::RequestTarget);
     assert_eq!(requested.target_atoms, Some(target_atoms));

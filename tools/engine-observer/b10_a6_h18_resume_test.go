@@ -86,6 +86,14 @@ func b10A6H18Selected(now int64, cleanup bool) (b10A6H18Permit, b10A6Execution, 
 	if prior.Original != p.Original || prior.Invocation != p.Invocation || prior.Authorization != p.Authorization || prior.Genesis != p.Genesis || prior.Profile != p.Profile || prior.Known != p.Known || prior.Used != p.Used {
 		return p, execution, errors.New("A6_H18_ORIGINAL_TERMS")
 	}
+	execution, err = b10A6OriginalExecution(p.b10A6H17Permit)
+	return p, execution, err
+}
+
+// Both closed retained cuts bind the identical original execution objects.
+func b10A6OriginalExecution(p b10A6H17Permit) (b10A6Execution, error) {
+	var execution b10A6Execution
+	var err error
 	for _, binding := range []struct{ name, sha string }{{"execution.json", p.Original}, {"invocations/01.json", p.Invocation}, {"authorization.json", p.Authorization}, {"engine/config/genesis.json", p.Genesis}} {
 		var value []byte
 		if binding.name == "engine/config/genesis.json" {
@@ -96,47 +104,50 @@ func b10A6H18Selected(now int64, cleanup bool) (b10A6H18Permit, b10A6Execution, 
 		same := err == nil && digest(value) == binding.sha
 		clear(value)
 		if !same {
-			return p, execution, errors.New("A6_H18_ORIGINAL_IDENTITY")
+			return execution, errors.New("A6_H18_ORIGINAL_IDENTITY")
 		}
 	}
 	original, err := b05F1Read(filepath.Join(p.Root, "execution.json"))
 	if err != nil {
-		return p, execution, err
+		return execution, err
 	}
 	var old b10A6Execution
 	if llwrDecode(original, &old) != nil {
 		clear(original)
-		return p, execution, errors.New("A6_H18_ORIGINAL_EXECUTION")
+		return execution, errors.New("A6_H18_ORIGINAL_EXECUTION")
 	}
 	execution, err = b10A6CurrentParseExecution(b10A6V6Selection(), original, old.Source)
 	clear(original)
 	if err != nil {
-		return p, execution, err
+		return execution, err
 	}
 	invocation, err := b05F1Read(filepath.Join(p.Root, "invocations/01.json"))
 	if err != nil {
-		return p, execution, err
+		return execution, err
 	}
 	var initial b10A6Invocation
 	if llwrDecode(invocation, &initial) != nil {
 		clear(invocation)
-		return p, execution, errors.New("A6_H18_ORIGINAL_INVOCATION")
+		return execution, errors.New("A6_H18_ORIGINAL_INVOCATION")
 	}
 	_, err = b10A6CurrentParseInvocation(b10A6V6Selection(), invocation, filepath.Join(p.Root, "invocations/01.json"), p.Invocation, old.Source, initial.NotBefore, false)
 	clear(invocation)
-	return p, execution, err
+	return execution, err
 }
 func b10A6H18PriorAudit(raw, response []byte, f *s03Fixture) error {
 	current, _, err := b10A6H18Selected(time.Now().Unix(), false)
 	if err != nil {
 		return err
 	}
-	prior, err := b10A6H18PriorPermit(current.Prior)
+	return b10A6VerifyH17Audit(raw, response, f, current.Prior)
+}
+func b10A6VerifyH17Audit(raw, response []byte, f *s03Fixture, priorSHA string) error {
+	prior, err := b10A6H18PriorPermit(priorSHA)
 	if err != nil {
 		return err
 	}
 	var request b04ResumeRequest
-	expected := b04ResumeRequest{Op: b10A6H17Prefix.operation, Purpose: b10A6H17Prefix.purpose, Height: 17, GenesisSHA: prior.Genesis, TipHash: prior.Tip, PermitSHA: current.Prior, SourceCommit: prior.Source}
+	expected := b04ResumeRequest{Op: b10A6H17Prefix.operation, Purpose: b10A6H17Prefix.purpose, Height: 17, GenesisSHA: prior.Genesis, TipHash: prior.Tip, PermitSHA: priorSHA, SourceCommit: prior.Source}
 	if f.height != 17 || hex.EncodeToString(f.previousID.Hash) != prior.Tip || llwrDecode(raw, &request) != nil || request != expected {
 		return errors.New("A6_H18_PRIOR_AUDIT_REQUEST")
 	}
@@ -189,8 +200,12 @@ func b10A6ReadH18(f *s03Fixture, raw []byte) (s03Fixture, interface{}, error) {
 	if err != nil {
 		return empty, nil, err
 	}
+	return b10A6ReadSignedCut(f, raw, p, execution, b10A6H18Prefix, 21, os.Getenv("CEC_B10_A6_V6_H18_PERMIT_SHA256"))
+}
+func b10A6ReadSignedCut(f *s03Fixture, raw []byte, p b10A6H18Permit, execution b10A6Execution, prefix b10P3PrefixSelection, ordinal int, permitSHA string) (s03Fixture, interface{}, error) {
+	empty := s03Fixture{}
 	var request b04ResumeRequest
-	if llwrDecode(raw, &request) != nil || request.PermitSHA != os.Getenv("CEC_B10_A6_V6_H18_PERMIT_SHA256") || request.SourceCommit != p.Source || request.GenesisSHA != p.Genesis || request.TipHash != p.SignedTip || request.Height != 19 {
+	if llwrDecode(raw, &request) != nil || request.PermitSHA != permitSHA || request.SourceCommit != p.Source || request.GenesisSHA != p.Genesis || request.TipHash != p.SignedTip || request.Height != int64(p.SignedHeight) {
 		return empty, nil, errors.New("A6_H18_REQUEST_BINDING")
 	}
 	initRaw, err := b05F1Read(filepath.Join(p.Root, "driver-decisions/0000-request.json"))
@@ -200,40 +215,40 @@ func b10A6ReadH18(f *s03Fixture, raw []byte) (s03Fixture, interface{}, error) {
 		return empty, nil, errors.New("A6_H18_ORIGINAL_INIT_ID")
 	}
 	candidate := s03Fixture{root: f.root}
-	result, err := b10P3ResumeSelectedExactPrefix(&candidate, raw, b10A6H18Prefix)
+	result, err := b10P3ResumeSelectedExactPrefix(&candidate, raw, prefix)
 	if err != nil {
 		candidate.clearKeys()
 		return empty, nil, err
 	}
-	if candidate.height != 19 || digest(candidate.genesis.AppState) != execution.AppState {
+	if candidate.height != int64(p.SignedHeight) || digest(candidate.genesis.AppState) != execution.AppState {
 		candidate.clearKeys()
 		return empty, nil, errors.New("A6_H18_RESTORED_BINDING")
 	}
-	cachedRequest, err := b05F1Read(filepath.Join(p.Root, "driver-decisions/0020-request.json"))
+	cachedRequest, err := b05F1Read(filepath.Join(p.Root, fmt.Sprintf("driver-decisions/%04d-request.json", ordinal-1)))
 	if err != nil {
 		candidate.clearKeys()
 		return empty, nil, err
 	}
-	cachedResponse, err := b05F1Read(filepath.Join(p.Root, "driver-decisions/0020-response.json"))
+	cachedResponse, err := b05F1Read(filepath.Join(p.Root, fmt.Sprintf("driver-decisions/%04d-response.json", ordinal-1)))
 	if err != nil {
 		clear(cachedRequest)
 		candidate.clearKeys()
 		return empty, nil, err
 	}
 	var cached s07BlockRequest
-	if llwrDecode(cachedRequest, &cached) != nil || cached.Op != "block" || cached.Height != 19 || cached.Header != p.State {
+	if llwrDecode(cachedRequest, &cached) != nil || cached.Op != "block" || cached.Height != int64(p.SignedHeight) || cached.Header != p.State {
 		clear(cachedRequest)
 		clear(cachedResponse)
 		candidate.clearKeys()
 		return empty, nil, errors.New("A6_H18_CACHED_COMMITTED_STATE")
 	}
-	result.(map[string]interface{})["committed_height"] = 18
-	result.(map[string]interface{})["first_new_native_signature"] = 20
+	result.(map[string]interface{})["committed_height"] = p.Height
+	result.(map[string]interface{})["first_new_native_signature"] = p.SignedHeight + 1
 	result.(map[string]interface{})["cached_request_sha256"] = digest(cachedRequest)
 	result.(map[string]interface{})["cached_response_sha256"] = digest(cachedResponse)
 	clear(cachedRequest)
 	clear(cachedResponse)
-	responsePath := filepath.Join(p.Root, "driver-decisions/0021-response.json")
+	responsePath := filepath.Join(p.Root, fmt.Sprintf("driver-decisions/%04d-response.json", ordinal))
 	if _, statErr := os.Lstat(responsePath); statErr == nil {
 		saved, readErr := b05F1Read(responsePath)
 		if readErr != nil {

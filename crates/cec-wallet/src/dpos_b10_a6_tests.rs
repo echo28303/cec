@@ -117,3 +117,14 @@ async fn retained_target_v6_h18_no_signing_recovery_audit() {
 async fn continue_retained_target_v6_h18_exact_originals() {
     crate::dpos_b10_p4_tests::continue_retained_target_h18().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "same Root06 committed19/signed20 exact published Target recovery; no new signature, ownerplan or proof"]
+async fn retained_target_v6_h19_no_signing_recovery_audit() {
+    crate::dpos_b10_p4_tests::audit_retained_target_h19_no_signing_recovery().await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "same Root06 saved published Target20; originalcertificate queries only, firstnewnative21"]
+async fn continue_retained_target_v6_h19_exact_originals() {
+    crate::dpos_b10_p4_tests::continue_retained_target_h19().await;
+}

@@ -79,6 +79,7 @@ type s03Fixture struct {
 	a6H17Continuation bool
 	a6H17Checked      *b10A6H17Checked
 	a6H18Checked      *b10A6H18Checked
+	a6H19Checked      *b10A6H19Checked
 }
 
 func (f *s03Fixture) clearKeys() {

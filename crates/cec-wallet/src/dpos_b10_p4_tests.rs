@@ -2155,3 +2155,10 @@ pub(crate) async fn audit_retained_target_h18_no_signing_recovery() {
 pub(crate) async fn continue_retained_target_h18() {
     a1::continue_target_h18().await;
 }
+
+pub(crate) async fn audit_retained_target_h19_no_signing_recovery() {
+    a1::audit_target_h19_no_signing_recovery().await;
+}
+pub(crate) async fn continue_retained_target_h19() {
+    a1::continue_target_h19().await;
+}

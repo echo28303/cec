@@ -244,3 +244,24 @@ unchanged Guards before continuing. The first new native signature is20; the
 already committed marker18, Adopt12 and three saved plans/proofs are reused.
 The original before-fix quote receipt remains retained. Pure reader tests and
 source review pass; actual corrected audit and completion remain pending.
+
+The H18 audit passed on the same retained original: all four quotes became
+future8/paddingfalse/cap16/freshtrue/no refusal, with no state changes or new
+signature/plan/proof. Execution consumed cached selector19 and then found a
+remaining legacy Target getter in completion-horizon accounting. The checked
+lookup replaces that getter without changing the counter formula. A finite
+audit of21 guarded APIs found12 V2-capable caller sites; the horizon, vesting
+recovery, authenticated-prefix export and component-helper sites now use
+checked point/stream/witness APIs, with errors propagated. Existing archive,
+inclusion, source-consumption, commitment, nullifier and spendability checks
+remain intact. New focused regressions cover bounded point search and live/cold
+Target selection plus refusals.
+
+The stopped original is Guards19/owner17 with signed Target20 already retained
+and its original Reserve/Publish duties durable. Closed recovery authenticates
+that full private prefix, preserves pending handover state during audit and
+reuses cached20 exactly. Execution completes the same handover, retrieves the
+original RC/publish votes through guarded GetArtifact reads and requires the
+original receipt bytes. No Reserve/Publish request is reissued. The first new
+native signature is21; all three saved plans/proofs remain unchanged. Pure
+reader tests and source reviews pass; runtime completion remains pending.

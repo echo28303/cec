@@ -185,25 +185,69 @@ fn authorize(h: &History, bindings: &mut Vec<Option<Bound>>, next: &SignedNext) 
 /// authentication. Matching covers every actual BlockRequest input; neither
 /// this join nor the real B06 binding calls the native producer again.
 pub(super) fn restore_signed19(h: &mut A1History, saved: Value, response: Value) {
+    restore_signed_successor(h, saved, response, 19, None);
+}
+pub(super) fn restore_signed20(h: &mut A1History, saved: Value, response: Value, target: &[u8]) {
+    restore_signed_successor(h, saved, response, 20, Some(target));
+}
+fn restore_signed_successor(
+    h: &mut A1History,
+    saved: Value,
+    response: Value,
+    height: u64,
+    target: Option<&[u8]>,
+) {
     assert_eq!(h.inner.root, Path::new(a6::OWNER_HISTORY_RUN_ROOT));
-    assert_eq!(h.height(), 18);
+    assert_eq!(h.height() + 1, height);
     assert!(h.current.pending.is_none() && h.current.bindings.is_empty());
     let mut offered = Vec::new();
-    h.normalize_offered(19, &mut offered);
-    let seconds = 100 + 12 * 18;
+    if height == 19 {
+        h.normalize_offered(19, &mut offered);
+    } else {
+        assert_eq!(height, 20);
+        let original = fs::read(
+            h.inner
+                .root
+                .join("controls/held-target-publication.receipt"),
+        )
+        .unwrap();
+        let ledger = h.inner.writers[0].snapshot().unwrap();
+        let roster = ledger.cec_roster_at(20).unwrap();
+        let decoded = Receipt::decode_selected(
+            &original,
+            &ledger.context(),
+            &roster,
+            ledger.descriptor().limits().max_transaction_bytes,
+            ledger.descriptor().receipt_profile(),
+        )
+        .unwrap();
+        assert_eq!(
+            decoded.payment,
+            target.expect("exact retained Target candidate")
+        );
+        let mut entry = Vec::new();
+        put_bytes(&mut entry, &original).unwrap();
+        assert_eq!(
+            entry,
+            fs::read(h.inner.root.join("controls/held-target-publication.entry")).unwrap()
+        );
+        offered.push(entry);
+        h.normalize_offered(20, &mut offered);
+    }
+    let seconds = 100 + 12 * (height - 1);
     let expected = request(h, &offered, seconds);
     assert_eq!(
         saved, expected,
         "retained signed19 request differs from actual full proposal"
     );
     assert_eq!(response["op"], "block");
-    assert_eq!(response["height"], 19);
+    assert_eq!(response["height"], height);
     assert_eq!(response["time_seconds"], seconds);
     assert_eq!(response["time_nanos"], 123);
     h.current.pending = Some(SignedNext {
         canonical: serde_json::to_vec(&saved).unwrap(),
         response,
-        height: 19,
+        height,
         seconds,
     });
     let before = h
@@ -218,8 +262,14 @@ pub(super) fn restore_signed19(h: &mut A1History, saved: Value, response: Value)
             )
         })
         .collect::<Vec<_>>();
-    // sign() sees the exact existing cache and only binds normal current trust.
-    sign(h, &offered, seconds);
+    // Audit binds genuine current trust and preserves a pending private handover.
+    // Actual continuation alone may complete that same existing handover.
+    let state = &mut h.current;
+    authorize(
+        &h.inner,
+        &mut state.bindings,
+        state.pending.as_ref().unwrap(),
+    );
     for (writer, (status, financial, state)) in h.inner.writers.iter().zip(before) {
         assert_eq!(writer.status().unwrap(), status);
         assert_eq!(writer.financial_handover_status().unwrap(), financial);
@@ -366,7 +416,70 @@ pub(super) async fn recover_target_reply(owner: &mut CurrentWallet, h: &mut A1Hi
     let queue = SubmissionQueue::new();
     let connected = cluster(&h.inner, &queue).await;
     let ledger = h.inner.writers[0].snapshot().unwrap();
-    let (receipt, entry) = partial_fixture::certify_all(&connected.nodes, &ledger, &raw).await;
+    let tx = Candidate::decode(&raw).unwrap().identity().unwrap();
+    let fetch = |node: Arc<Node>, kind| async move {
+        let response = api(
+            node,
+            cec_api::Request::GetArtifact {
+                tx_id_hex: hex::encode(tx),
+                kind,
+            },
+        )
+        .await;
+        assert!(
+            response.ok,
+            "original publication artifact unavailable: {:?}",
+            response.code
+        );
+        cec_api::decode(
+            response.data.as_ref().unwrap()["artifact_b64"]
+                .as_str()
+                .unwrap(),
+            cec_nam::operation::MAX_CANDIDATE * 2,
+        )
+        .unwrap()
+    };
+    let reserve = fetch(
+        connected.nodes[0].clone(),
+        cec_api::ArtifactKind::ReservationCertificate,
+    )
+    .await;
+    let roster = ledger.cec_roster_at(20).unwrap();
+    let original_receipt = fs::read(
+        h.inner
+            .root
+            .join("controls/held-target-publication.receipt"),
+    )
+    .unwrap();
+    let original = Receipt::decode_selected(
+        &original_receipt,
+        &ledger.context(),
+        &roster,
+        ledger.descriptor().limits().max_transaction_bytes,
+        ledger.descriptor().receipt_profile(),
+    )
+    .unwrap();
+    assert_eq!(original.payment, raw);
+    assert_eq!(reserve, original.reserve.certificate().encode().unwrap());
+    let reserve = Certificate::decode(&reserve, &roster).unwrap();
+    reserve.verify(&ledger.context(), &roster).unwrap();
+    assert_eq!(reserve.phase(), Phase::Reserve);
+    assert_eq!(reserve.tx_id(), tx);
+    let mut votes = Vec::new();
+    for node in &connected.nodes {
+        let vote =
+            Vote::decode(&fetch(node.clone(), cec_api::ArtifactKind::PublishVote).await).unwrap();
+        assert_eq!(vote.tx, tx);
+        assert_eq!(vote.phase, Phase::Publish);
+        votes.push(vote);
+    }
+    let publish = certificate(&ledger, Phase::Publish, &votes);
+    assert_eq!(
+        publish.encode().unwrap(),
+        original.publish.certificate().encode().unwrap(),
+        "original publish subset or encoding changed"
+    );
+    let (receipt, entry) = receipt(&raw, &reserve, &publish);
     connected.shutdown().await.unwrap();
     drop(queue);
     assert_eq!(
