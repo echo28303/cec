@@ -401,7 +401,7 @@ fn check_originals(root: &Path, writers: &[Arc<DurableWriter>], joining: [u8; 32
                 assert!(statement.outputs[0].1.role == cec_nam::genesis_partition::Role::SelfBond);
                 assert_eq!(
                     statement.outputs[0].1.units.get(),
-                    dpos::Units::from_atoms(100_000_000).unwrap().get()
+                    u128::from(dpos::Units::from_atoms(100_000_000).unwrap().get())
                 );
                 deposit = Some(statement);
             }
@@ -425,9 +425,8 @@ fn check_originals(root: &Path, writers: &[Arc<DurableWriter>], joining: [u8; 32
     assert!(claim.metadata == deposit.outputs[0].1);
     assert!(claim.owner() == registration.as_ref().unwrap().financial_owner);
     assert_eq!(claim.origin(), deposit.entitlement);
-    assert_eq!(
-        claim.commitment(deposit.binding, deposit.profile).unwrap(),
-        deposit.outputs[0].0
+    assert!(
+        claim.commitment(deposit.binding, deposit.profile).unwrap() == deposit.outputs[0].0
     );
     let source = deposit.entitlement;
     assert_eq!(claim.metadata.reservation, source);
