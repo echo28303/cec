@@ -179,7 +179,7 @@ impl Driver {
         let pin: Value =
             serde_json::from_slice(&fs::read(native.join("independent-pin-3.json")).unwrap())
                 .unwrap();
-        let response=driver.call(json!({"op":"resume_w16_w20_s03_h3","purpose":"same-approved-original-run11","genesis_sha256":manifest["engine_genesis_sha256_hex"],"tip_block_hash_hex":pin["header_hash"],"initialization_request_sha256":hex::encode(sha(&root().join("initialization-request.json")))}));
+        let response=driver.call(json!({"op":"resume_w16_w20_s03_h3","purpose":"same-approved-original-run12","genesis_sha256":manifest["engine_genesis_sha256_hex"],"tip_block_hash_hex":pin["header_hash"],"initialization_request_sha256":hex::encode(sha(&root().join("initialization-request.json")))}));
         assert_eq!(response["height"], 3);
         (driver, response)
     }
@@ -408,7 +408,14 @@ fn genesis(owners: [Id; 3], helper: &Path, signed: &Path) -> Chain {
         blocks,
         height: 2,
         identities,
-        next_header_time: None,
+        next_header_time: Some((
+            second["next_header_time_seconds"].as_u64().unwrap(),
+            second["next_header_time_nanos"]
+                .as_u64()
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        )),
         source_owners: owners,
     }
 }
@@ -1834,6 +1841,11 @@ fn cold(config: &Path, selected: &Value, workers: &Workers, helper: &Path) {
     );
     let retained = original.load_original().unwrap();
     assert_eq!(retained.request_sha256_hex(), original.request_sha256_hex());
+    let transport = client.recorded_response(&retained).unwrap().unwrap();
+    assert!(matches!(
+        transport.status,
+        cec_wallet::runtime_ipc::ResponseStatus::Unknown
+    ));
     let response = original.query_original().unwrap();
     assert!(
         matches!(response.contact_payment.as_ref(),Some(Response::Operation{operation})if operation.financial==FinancialState::VerifiedFinal)
@@ -1843,7 +1855,7 @@ fn cold(config: &Path, selected: &Value, workers: &Workers, helper: &Path) {
     assert_eq!(native.ordinary_held.to_string(), "982");
     assert_eq!(native.reserved_inputs.to_string(), "0");
     assert!(!loss.dropped.load(std::sync::atomic::Ordering::Acquire));
-    put(&root().join("cold-original-readback.json"),&serde_json::to_vec(&json!({"source_process":std::process::id(),"original_id":original.local_request_id(),"request_sha256":original.request_sha256_hex(),"response":response,"balances":balances,"financial_dispatches":0,"selection_path":config,"source_head":selected["source_head"]})).unwrap());
+    put(&root().join("cold-original-readback.json"),&serde_json::to_vec(&json!({"source_process":std::process::id(),"original_id":original.local_request_id(),"request_sha256":original.request_sha256_hex(),"response":response,"historical_transport":transport,"balances":balances,"financial_dispatches":0,"selection_path":config,"source_head":selected["source_head"]})).unwrap());
     drop(original);
     drop(client);
     drop(loss);

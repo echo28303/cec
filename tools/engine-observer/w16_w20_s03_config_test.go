@@ -28,9 +28,11 @@ import (
 	"github.com/cometbft/cometbft/types"
 )
 
-const w16w20s03Root = "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s03/fixture-work/run-11"
+const w16w20s03Root = "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s03/fixture-work/run-12"
 
 var w16w20s03Resumed bool
+var w16w20s03Fresh bool
+var w16w20s03FreshInit string
 var w16w20s03SigningLock *os.File
 var w16w20s03ResumeIntent string
 
@@ -40,6 +42,69 @@ type w16w20s03ResumeRequest struct {
 	Genesis string `json:"genesis_sha256"`
 	Tip     string `json:"tip_block_hash_hex"`
 	Init    string `json:"initialization_request_sha256"`
+}
+
+func w16w20s03CheckFreshInit(f *s03Fixture, raw []byte) error {
+	if f.root != filepath.Join(w16w20s03Root, "native") {
+		return nil
+	}
+	if f.genesis != nil || f.keys != nil || w16w20s03Fresh || w16w20s03Resumed {
+		return errors.New("S03_FRESH_INIT_STATE")
+	}
+	for _, path := range []string{w16w20s03Root, f.root, filepath.Join(w16w20s03Root, "signing-duties")} {
+		if err := w16w20s03Directory(path); err != nil {
+			return err
+		}
+	}
+	if err := w16w20s03Inventory(0); err != nil {
+		return err
+	}
+	retained, err := w16w20s03Read(w16w20s03Duty(0, "request"))
+	if err != nil {
+		return err
+	}
+	defer clear(retained)
+	initRaw, err := w16w20s03Read(filepath.Join(w16w20s03Root, "initialization-request.json"))
+	if err != nil {
+		return err
+	}
+	defer clear(initRaw)
+	if !bytes.Equal(raw, retained) || !bytes.Equal(raw, initRaw) {
+		return errors.New("S03_FRESH_INIT_INTENT")
+	}
+	var init s03InitRequest
+	if llwrDecode(raw, &init) != nil || init.Op != "init" || init.InitialSeconds == nil || init.InitialNanos < 0 || init.InitialNanos >= 1000000000 || len(init.Validators) != 4 {
+		return errors.New("S03_FRESH_INIT_SHAPE")
+	}
+	defer func() {
+		for i := range init.Validators {
+			init.Validators[i].SeedHex = ""
+		}
+	}()
+	if time.Unix(*init.InitialSeconds, int64(init.InitialNanos)).Add(12 * time.Second).After(time.Now()) {
+		return errors.New("S03_INITIAL_COMMIT_FUTURE")
+	}
+	if err := w16w20s03AcquireSigner(f.root); err != nil {
+		return err
+	}
+	w16w20s03FreshInit = digest(raw)
+	w16w20s03Fresh = true
+	return nil
+}
+
+func w16w20s03AcquireSigner(root string) error {
+	lockPath := filepath.Join(root, "s03-continuation.lock")
+	fd, err := syscall.Open(lockPath, syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
+	if err != nil {
+		return err
+	}
+	lock := os.NewFile(uintptr(fd), lockPath)
+	if syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+		lock.Close()
+		return errors.New("S03_SIGNER_ALREADY_ACTIVE")
+	}
+	w16w20s03SigningLock = lock
+	return nil
 }
 
 // Retained initialization is private key custody, not public replay data. Read
@@ -121,8 +186,8 @@ func w16w20s03BlockPair(f *s03Fixture, height int64, sequence int) error {
 			return errors.New("S03_RETAINED_BLOCK_ENTRIES")
 		}
 	}
-	signedAt := b.Time.Add(time.Second)
-	if height > 3 {
+	signedAt := f.genesis.GenesisTime.Add(12 * time.Second)
+	if height > 1 {
 		if len(signed.Commit.Signatures) != 4 {
 			return errors.New("S03_NEW_SIGNING_HISTORY")
 		}
@@ -157,7 +222,7 @@ func w16w20s03BlockPair(f *s03Fixture, height int64, sequence int) error {
 	if llwrDecode(responseRaw, &response) != nil || response.Op != "block" || response.Height != height || response.Hash != hex.EncodeToString(b.Hash()) || response.Seconds != b.Time.Unix() || response.Nanos != b.Time.Nanosecond() || response.Evidence != digest(b.EvidenceHash) || json.Unmarshal(response.Native, &native) != nil || len(native) != 0 || json.Unmarshal(response.Age, &age) != nil || len(age) != 0 {
 		return errors.New("S03_RETAINED_BLOCK_RESPONSE")
 	}
-	if height > 3 {
+	{
 		nextTime, err := state.MedianTime(signed.Commit, f.roster)
 		if err != nil || response.NextSeconds != nextTime.Unix() || response.NextNanos != nextTime.Nanosecond() {
 			return errors.New("S03_NEXT_HEADER_TIME_RECEIPT")
@@ -166,9 +231,9 @@ func w16w20s03BlockPair(f *s03Fixture, height int64, sequence int) error {
 	return nil
 }
 
-// Unlike the scripted generic fixture, restart must not re-sign the predecessor
-// height to give its certificate a new timestamp. Retain that certificate and
-// its median header time; sign only the unused next height at actual wall time.
+// The exact fresh/current fixture never re-signs a predecessor. H1 preserves
+// genesis and its twelve-second initial certificate cadence; every later header
+// uses the retained certificate median and its new commit uses actual wall time.
 func w16w20s03ContinueBlock(f *s03Fixture, raw []byte) (interface{}, error) {
 	if err := w16w20s03CheckNext(f, raw, false); err != nil {
 		return nil, err
@@ -177,7 +242,11 @@ func w16w20s03ContinueBlock(f *s03Fixture, raw []byte) (interface{}, error) {
 	if llwrDecode(raw, &request) != nil {
 		return nil, errors.New("S03_NEW_BLOCK_REQUEST")
 	}
-	timestamp, err := state.MedianTime(f.previousCommit, f.roster)
+	timestamp := f.genesis.GenesisTime
+	var err error
+	if f.height > 0 {
+		timestamp, err = state.MedianTime(f.previousCommit, f.roster)
+	}
 	if err != nil || request.Seconds == nil || *request.Seconds != timestamp.Unix() || request.Nanos != timestamp.Nanosecond() {
 		return nil, errors.New("S03_RETAINED_COMMIT_MEDIAN_REQUIRED")
 	}
@@ -206,8 +275,12 @@ func w16w20s03ContinueBlock(f *s03Fixture, raw []byte) (interface{}, error) {
 		return nil, err
 	}
 	id := types.BlockID{Hash: block.Hash(), PartSetHeader: parts.Header()}
-	signedAt := time.Now().UTC()
-	if signedAt.Before(timestamp) {
+	now := time.Now().UTC()
+	signedAt := now
+	if request.Height == 1 {
+		signedAt = f.genesis.GenesisTime.Add(12 * time.Second)
+	}
+	if signedAt.After(now) || signedAt.Before(timestamp) {
 		return nil, errors.New("S03_WALL_CLOCK_BEFORE_MEDIAN")
 	}
 	commit, err := llwrCommit(f.genesis.ChainID, request.Height, id, f.roster, f.keys, signedAt)
@@ -242,7 +315,7 @@ func w16w20s03ContinueBlock(f *s03Fixture, raw []byte) (interface{}, error) {
 
 func w16w20s03ResumeH3(f *s03Fixture, raw []byte) (interface{}, error) {
 	var request w16w20s03ResumeRequest
-	if f.root != filepath.Join(w16w20s03Root, "native") || f.genesis != nil || f.keys != nil || f.height != 0 || w16w20s03Resumed || llwrDecode(raw, &request) != nil || request.Op != "resume_w16_w20_s03_h3" || request.Purpose != "same-approved-original-run11" {
+	if f.root != filepath.Join(w16w20s03Root, "native") || f.genesis != nil || f.keys != nil || f.height != 0 || w16w20s03Resumed || llwrDecode(raw, &request) != nil || request.Op != "resume_w16_w20_s03_h3" || request.Purpose != "same-approved-original-run12" {
 		return nil, errors.New("S03_EXACT_RESUME")
 	}
 	for _, path := range []string{w16w20s03Root, f.root, filepath.Join(f.root, "blocks"), filepath.Join(w16w20s03Root, "signing-duties")} {
@@ -383,17 +456,9 @@ func w16w20s03ResumeH3(f *s03Fixture, raw []byte) (interface{}, error) {
 	}
 	// The exclusive process lease outlives this handler. Existing retained
 	// headers and duty records are read-only; only new H4/H5 requests may sign.
-	lockPath := filepath.Join(f.root, "s03-continuation.lock")
-	fd, err := syscall.Open(lockPath, syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
-	if err != nil {
+	if err := w16w20s03AcquireSigner(f.root); err != nil {
 		return nil, err
 	}
-	lock := os.NewFile(uintptr(fd), lockPath)
-	if syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
-		lock.Close()
-		return nil, errors.New("S03_SIGNER_ALREADY_ACTIVE")
-	}
-	w16w20s03SigningLock = lock
 	resumed.height, resumed.previousID, resumed.previousCommit, resumed.previousResults = 3, tip.BlockID, signed.Commit, cecResultsHash(tip.Block.Txs)
 	*f = resumed
 	w16w20s03Resumed = true
@@ -410,50 +475,75 @@ func w16w20s03CheckNext(f *s03Fixture, raw []byte, finish bool) error {
 	if f.root != filepath.Join(w16w20s03Root, "native") {
 		return nil
 	}
-	if !w16w20s03Resumed {
-		if !finish && f.height < 3 {
-			return nil
-		}
-		return errors.New("S03_RESUME_REQUIRED")
+	if !w16w20s03Resumed && !w16w20s03Fresh {
+		return errors.New("S03_SELECTED_SIGNER_REQUIRED")
 	}
-	sequence := int(f.height) + 2
+	sequence := int(f.height) + 1
+	if w16w20s03Resumed {
+		sequence++
+	}
 	if finish {
 		if f.height != 5 {
 			return errors.New("S03_FINISH_HEIGHT")
 		}
-	} else if f.height < 3 || f.height >= 5 {
+	} else if f.height < 0 || f.height >= 5 {
 		return errors.New("S03_CONTINUATION_HEIGHT")
 	}
 	if err := w16w20s03Inventory(sequence); err != nil {
 		return err
 	}
-	resumeIntent, err := w16w20s03Read(w16w20s03Duty(4, "request"))
-	if err != nil || digest(resumeIntent) != w16w20s03ResumeIntent {
-		return errors.New("S03_CHANGED_RESUME_INTENT")
-	}
-	resumeReply, err := w16w20s03Read(w16w20s03Duty(4, "response"))
-	var resumed struct {
-		Op          string `json:"op"`
-		Height      int64  `json:"height"`
-		Genesis     string `json:"genesis_sha256"`
-		Tip         string `json:"tip_block_hash_hex"`
-		NextSeconds int64  `json:"next_header_time_seconds"`
-		NextNanos   int    `json:"next_header_time_nanos"`
-	}
-	tip, certificate, tipErr := s07ReadBlock(f, 3)
-	if err != nil || tipErr != nil || llwrDecode(resumeReply, &resumed) != nil || resumed.Op != "resume_w16_w20_s03_h3" || resumed.Height != 3 || resumed.Genesis != f.genesisSHA || resumed.Tip != hex.EncodeToString(tip.Block.Hash()) {
-		return errors.New("S03_RESUME_REPLY")
-	}
-	nextTime, err := state.MedianTime(certificate.Commit, f.roster)
-	if err != nil || resumed.NextSeconds != nextTime.Unix() || resumed.NextNanos != nextTime.Nanosecond() {
-		return errors.New("S03_RESUME_NEXT_TIME")
+	if w16w20s03Resumed {
+		resumeIntent, err := w16w20s03Read(w16w20s03Duty(4, "request"))
+		if err != nil || digest(resumeIntent) != w16w20s03ResumeIntent {
+			return errors.New("S03_CHANGED_RESUME_INTENT")
+		}
+		resumeReply, err := w16w20s03Read(w16w20s03Duty(4, "response"))
+		var resumed struct {
+			Op          string `json:"op"`
+			Height      int64  `json:"height"`
+			Genesis     string `json:"genesis_sha256"`
+			Tip         string `json:"tip_block_hash_hex"`
+			NextSeconds int64  `json:"next_header_time_seconds"`
+			NextNanos   int    `json:"next_header_time_nanos"`
+		}
+		tip, certificate, tipErr := s07ReadBlock(f, 3)
+		if err != nil || tipErr != nil || llwrDecode(resumeReply, &resumed) != nil || resumed.Op != "resume_w16_w20_s03_h3" || resumed.Height != 3 || resumed.Genesis != f.genesisSHA || resumed.Tip != hex.EncodeToString(tip.Block.Hash()) {
+			return errors.New("S03_RESUME_REPLY")
+		}
+		nextTime, err := state.MedianTime(certificate.Commit, f.roster)
+		if err != nil || resumed.NextSeconds != nextTime.Unix() || resumed.NextNanos != nextTime.Nanosecond() {
+			return errors.New("S03_RESUME_NEXT_TIME")
+		}
+	} else {
+		initRaw, err := w16w20s03Read(w16w20s03Duty(0, "request"))
+		if err != nil {
+			return err
+		}
+		defer clear(initRaw)
+		if digest(initRaw) != w16w20s03FreshInit {
+			return errors.New("S03_CHANGED_FRESH_INIT")
+		}
+		responseRaw, err := w16w20s03Read(w16w20s03Duty(0, "response"))
+		var response struct {
+			Op      string          `json:"op"`
+			Genesis string          `json:"genesis_sha256"`
+			Params  json.RawMessage `json:"native_evidence_params"`
+		}
+		var params s07EvidenceParams
+		if err != nil || llwrDecode(responseRaw, &response) != nil || response.Op != "init" || response.Genesis != f.genesisSHA || json.Unmarshal(response.Params, &params) != nil || !reflect.DeepEqual(params, s07NativeEvidenceParams(f)) {
+			return errors.New("S03_FRESH_INIT_RESPONSE")
+		}
 	}
 	pending, err := w16w20s03Read(w16w20s03Duty(sequence, "request"))
 	if err != nil || !bytes.Equal(pending, raw) {
 		return errors.New("S03_NEXT_SIGNING_INTENT")
 	}
-	if f.height > 3 {
-		if err := w16w20s03BlockPair(f, f.height, int(f.height)+1); err != nil {
+	if f.height > 0 {
+		previousSequence := int(f.height)
+		if w16w20s03Resumed && f.height > 3 {
+			previousSequence++
+		}
+		if err := w16w20s03BlockPair(f, f.height, previousSequence); err != nil {
 			return err
 		}
 	}

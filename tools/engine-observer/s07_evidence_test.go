@@ -669,6 +669,10 @@ func s07RunFixture(t *testing.T, root string, input io.Reader, output io.Writer)
 		}
 		switch op.Op {
 		case "init":
+			if err := w16w20s03CheckFreshInit(&f, raw); err != nil {
+				clear(raw)
+				return err
+			}
 			if err := b10A2CheckInvocation(&f, false); err != nil {
 				clear(raw)
 				return err
@@ -732,7 +736,7 @@ func s07RunFixture(t *testing.T, root string, input io.Reader, output io.Writer)
 		case "materialize_evidence":
 			response, err = s07MaterializeEvidence(&f, raw)
 		case "block":
-			if f.root == filepath.Join(w16w20s03Root, "native") && w16w20s03Resumed {
+			if f.root == filepath.Join(w16w20s03Root, "native") {
 				response, err = w16w20s03ContinueBlock(&f, raw)
 			} else if err = w16w20s03CheckNext(&f, raw, false); err == nil {
 				response, err = s07Block(&f, raw)
