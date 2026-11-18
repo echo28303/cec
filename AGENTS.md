@@ -1,6 +1,6 @@
 # CEC engineering instructions
 
-Updated 2026-11-16. Applies to CEC development, including DPoS, PNDR, NAM, wallets, swaps, and supporting tools.
+Updated 2026-11-18. Applies to CEC development, including DPoS, PNDR, NAM, wallets, swaps, and supporting tools.
 
 ## 1. Default: pre-testnet development
 
@@ -124,13 +124,27 @@ Read the relevant [test-efficiency runbook](docs/test-efficiency.md) before expe
 
 For relevant provider tests, the minimum baseline is [`9c89aef34c1eeb4cd7424935f3481f694a6da9d6`](https://github.com/echo28303/cec/commit/9c89aef34c1eeb4cd7424935f3481f694a6da9d6) or a verified equivalent/successor. Check the actual implementation and selected executable/source-including worker provenance; commit ancestry alone is insufficient. Keep complete fresh locked audits, current authority, corruption checks, response/accounting limits and WAL durability. Reuse authenticated data only within its authorized audit scope, never mutable authority across requests. Preserve historical binaries and bindings; missing provenance blocks the affected run, not independent authorized work. The runbook retains measured provenance, later wallet/provider improvements and exact S06 continuation permissions and limits.
 
-## 7. Delegate useful work, not ceremony
+## 7. Delegation and Daybreak Blue
 
-Use native subagents proactively for independent implementation, focused diagnosis, or a bounded review. Preserve the selected primary model and explicit routing; otherwise prefer the latest supported Sol model at High for ordinary children.
+### Proactive delegation
 
-Give each child a clear outcome, file ownership, and stopping condition. Use one writer per file set. Avoid duplicate builds, repeated reviews, unnecessary worktrees, and agents assigned merely to fill concurrency slots. Review sensitive changes independently when that is likely to catch a material error; a separate report is not required for every iteration.
+**Standing owner request: use native subagents proactively.** For substantial work, identify independent implementation, diagnosis, research, verification or review tasks and actually launch useful subagents promptly, without waiting for another request or reminder. Continue useful primary work while they run. Use **up to eight concurrent subagents across the session**, excluding the primary and including the Daybreak reviewer and any descendants, subject to the runtime's enforced limit and available resources. Eight is a ceiling, not a target; simple or tightly dependent work may remain with the primary.
 
-Before expensive parallel work, inspect actual CPU, memory, disk, and competing jobs. Use available capacity productively and coordinate worker counts. Keep matched performance comparisons free of competing heavy work. Authorized Daybreak-specific work uses an appropriately authorized GPT-5.6-Sol/High child; unavailable access is a blocker for that operation, not a reason to bypass restrictions.
+Preserve the selected primary model. Todd's current primary and ordinary-subagent defaults are **`gpt-6.2-sol` with `high` reasoning**, unless the active task explicitly selects otherwise. Give each child a bounded outcome, relevant context, file ownership and completion condition. Use one writer per shared file set; reuse suitable existing agents for follow-up work. Avoid duplicate builds, repeated reviews, unnecessary worktrees and work created merely to fill slots. Independently review sensitive changes when that is likely to catch a material error.
+
+Before expensive parallel work, inspect actual CPU, memory, disk and competing jobs; coordinate build and worker budgets across agents. Keep matched performance comparisons free of competing heavy work. Delegation does not enlarge the task's permissions or change its acceptance criteria.
+
+### Reusable Daybreak Blue reviewer
+
+When the authorized task calls for Daybreak Blue, use **one designated `gpt-5.6-sol` / `high` subagent**, while the primary and ordinary workers retain their selected models. Prefer the checked-in custom agent **`daybreak_reviewer`** at [`.codex/agents/daybreak_reviewer.toml`](.codex/agents/daybreak_reviewer.toml), which pins both settings. Spawn it as a fresh child with a complete scoped handoff, not a full-history fork that inherits the primary's agent type/model. If the custom agent is unavailable but the runtime supports direct model selection, explicitly select those same settings through the actual spawn controls. Prompt text or a role name alone does not change a model.
+
+Retain the reviewer's identifier and reuse that same available, authorized child for subsequent Daybreak tasks during the session. Send the current objective, scope, revision/diff and relevant evidence on each follow-up; a prior verdict does not cover later changes automatically. Replace the reviewer only when necessary, and carry forward its useful context.
+
+Before the first Daybreak operation, inspect the reviewer's actual model, reasoning and Daybreak status using available runtime/session evidence. If Daybreak is off, enable it for that child through a supported session control; **`/daybreak` is the Codex command**. It is a toggle: do not invoke it when already on, pass it to a shell, or assume sending it as ordinary agent text activates anything. Prefer a supported per-thread control. If the UI toggle also changes the saved default for future chats, restore only that saved default to its prior value while keeping the reviewer enabled; preserve the primary and ordinary-worker settings.
+
+Todd's standing request authorizes this in-scope setup and reuse; do not ask again merely because the reviewer starts with Daybreak off. If this client requires a user-operated toggle or reports missing hardware-key authentication, entitlement or model access, identify the exact required action once and continue independent authorized work. Distinguish disabled mode from unavailable access; never bypass access controls or relabel an ordinary review as Daybreak.
+
+Verify the effective settings/access to the extent the runtime exposes them; record any verification limitation honestly instead of inferring success from the child's prose. Recheck after a session/model/authentication change or access error. Report the affected Daybreak operation as blocked or not run only when the required route cannot actually run. These routing instructions do not make a Daybreak scan a new gate for every edit.
 
 ## 8. Scope, commits, and completion
 
