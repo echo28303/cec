@@ -1022,16 +1022,15 @@ fn stage_public_effects(
     Ok(())
 }
 
-/// A previously authenticated no-value B04 administrative control has no note
-/// proof or private owner effects. This classification supplies no operator
-/// authority: callers must first authenticate its historical row and inclusion.
-/// The original admitted genesis, never a replayed descriptor or saved payload,
-/// selects this current join; other profiles keep their existing refusals.
-pub(crate) fn is_admitted_b04_public_control(
+/// B04 and A7 can retain historically verified administrative controls without
+/// a note proof or private owner effects. The admitted original descriptor
+/// selects this classification, and callers separately check row identity and
+/// inclusion against authenticated history.
+pub(crate) fn is_admitted_public_control(
     admitted: &cec_ledger::NetworkDescriptor,
     payment: &cec_nam::operation::Candidate,
 ) -> bool {
-    admitted.dpos_b04_local()
+    (admitted.dpos_b04_local() || admitted.dpos_b10_a7_live_local())
         && admitted.network_admission_allowed()
         && matches!(
             payment.body.kind,
@@ -1075,7 +1074,7 @@ fn stage_public_effect_rows(
         } else if !matches!(
             payment.body.kind,
             cec_nam::operation::Kind::Register { .. } | cec_nam::operation::Kind::Rotate { .. }
-        ) && !is_admitted_b04_public_control(genesis.ledger().descriptor(), &payment)
+        ) && !is_admitted_public_control(genesis.ledger().descriptor(), &payment)
         {
             return Err(WalletError::Crypto);
         }

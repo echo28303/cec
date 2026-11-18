@@ -31,7 +31,8 @@ pub(crate) fn retains_keyed_native_prefix(descriptor: &NetworkDescriptor) -> boo
         || descriptor.dpos_b10_supply_vesting_local()
         || descriptor.dpos_b10_conditional_local()
         || descriptor.dpos_b10_swap_local()
-        || descriptor.dpos_b10_unified_local())
+        || descriptor.dpos_b10_unified_local()
+        || descriptor.dpos_b10_a7_live_local())
         && descriptor.network_admission_allowed())
         || (descriptor.dpos_authority_continuity()
             && !descriptor.network_admission_allowed()
@@ -918,7 +919,7 @@ pub(crate) fn supported_native_staking(staking: &cec_ledger::staking::State) -> 
         || profile == cec_core::pndr_s28_capacity::DposP10Local::identity()
         || profile == cec_core::pndr_s28_capacity::DposP11Local::identity()
 }
-fn staking_native_powers(
+pub(crate) fn staking_native_powers(
     staking: &cec_ledger::staking::State,
     height: u64,
 ) -> Result<Vec<NativePower>, ReplayError> {
@@ -1744,13 +1745,13 @@ fn retained_history_genesis(
     engine: &Path,
     blocks: &Path,
 ) -> Result<Option<ApplicationGenesis>, ReplayError> {
-    let root =
-        crate::genesis::retained_configured_root(engine).map_err(|_| ReplayError::Evidence)?;
+    let expected = crate::genesis::retained_native_history_path(genesis, engine)
+        .map_err(|_| ReplayError::Evidence)?;
     if !genesis
         .ledger()
         .descriptor()
         .dpos_b10_retained_frontier_local()
-        || blocks != root.join("public/blocks")
+        || blocks != expected
     {
         return Err(ReplayError::Evidence);
     }
@@ -1927,9 +1928,10 @@ impl VerifiedReplay {
             }
             let root = crate::genesis::retained_configured_root(engine_genesis_file)
                 .map_err(|_| ReplayError::Evidence)?;
-            if blocks_directory != root.join("public/blocks")
-                || !ledger.evidence_history_matches(blocks_directory)
-            {
+            let expected =
+                crate::genesis::retained_native_history_path(genesis, engine_genesis_file)
+                    .map_err(|_| ReplayError::Evidence)?;
+            if blocks_directory != expected || !ledger.evidence_history_matches(blocks_directory) {
                 return Err(ReplayError::Evidence);
             }
             let directory = root.join("public/staking/native-current-reader-v2");

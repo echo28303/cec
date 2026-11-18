@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::Read,
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::Path,
 };
@@ -340,13 +341,109 @@ fn validate_current_snapshot_configuration(
     Ok(())
 }
 
+const A7_NODE_REVISION_ENV: &str = "CEC_A7_NODE_REVISION_SHA256";
+
+fn a7_node_role_revision(
+    root: &Path,
+    selection_sha256: &str,
+    original_authorization: cec_core::Id,
+    original_node: &str,
+) -> Result<String> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+
+    const MAX_RECORD: u64 = 4096;
+    const FIELDS: &[&str] = &[
+        "schema_version",
+        "run_root",
+        "original_authorization_sha256_hex",
+        "original_node_sha256_hex",
+        "node_sha256_hex",
+        "source_commit",
+        "build_id",
+        "source_delta_sha256_hex",
+    ];
+
+    let pin = cec_api::id(selection_sha256)?;
+    let owner = rustix::process::geteuid().as_raw();
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let directory =
+        open(root, flags | OFlags::DIRECTORY, Mode::empty()).map_err(|_| Code::WrongNetwork)?;
+    let revisions = fs::File::from(
+        openat(
+            &directory,
+            "role-revisions",
+            flags | OFlags::DIRECTORY,
+            Mode::empty(),
+        )
+        .map_err(|_| Code::WrongNetwork)?,
+    );
+    let metadata = revisions.metadata().map_err(|_| Code::WrongNetwork)?;
+    if metadata.uid() != owner || metadata.mode() & 0o7777 != 0o700 {
+        return Err(Code::WrongNetwork);
+    }
+    let record = fs::File::from(
+        openat(
+            &revisions,
+            format!("{selection_sha256}.json").as_str(),
+            flags | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .map_err(|_| Code::WrongNetwork)?,
+    );
+    let metadata = record.metadata().map_err(|_| Code::WrongNetwork)?;
+    if !metadata.is_file()
+        || metadata.uid() != owner
+        || metadata.mode() & 0o7777 != 0o600
+        || metadata.len() == 0
+        || metadata.len() > MAX_RECORD
+    {
+        return Err(Code::WrongNetwork);
+    }
+    let mut raw = Vec::with_capacity(metadata.len() as usize);
+    record
+        .take(MAX_RECORD + 1)
+        .read_to_end(&mut raw)
+        .map_err(|_| Code::WrongNetwork)?;
+    if <cec_core::Id>::from(Sha256::digest(&raw)) != pin {
+        return Err(Code::WrongNetwork);
+    }
+    let value = cec_core::cj::parse(&raw, MAX_RECORD as usize).map_err(|_| Code::WrongNetwork)?;
+    let record = cec_core::cj::exact_fields(&value, FIELDS).map_err(|_| Code::WrongNetwork)?;
+    let new_node = text(&record["node_sha256_hex"])?;
+    let source = text(&record["source_commit"])?;
+    if record["schema_version"] != "cec-dpos-b10-a7-node-role-revision-v1"
+        || Some(text(&record["run_root"])?) != root.to_str()
+        || cec_api::id(text(&record["original_authorization_sha256_hex"])?)?
+            != original_authorization
+        || text(&record["original_node_sha256_hex"])? != original_node
+        || new_node == original_node
+        || cec_api::id(new_node)? == [0; 32]
+        || source.len() != 40
+        || !source
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || cec_api::id(text(&record["build_id"])?)? == [0; 32]
+        || cec_api::id(text(&record["source_delta_sha256_hex"])?)? == [0; 32]
+    {
+        return Err(Code::WrongNetwork);
+    }
+    Ok(new_node.to_owned())
+}
+
 pub(crate) fn validate_configuration(config: &Config, genesis: &ApplicationGenesis) -> Result<()> {
     let descriptor = genesis.ledger().descriptor();
-    let manifest = descriptor
+    let permit = descriptor
         .local_pndr_authorization()
-        .ok_or(Code::FastPathDisabled)?
-        .manifest();
-    if descriptor.dpos_b10_unified_local() || config.current_financial_history.is_some() {
+        .ok_or(Code::FastPathDisabled)?;
+    let manifest = permit.manifest();
+    let a7_live = descriptor.dpos_b10_a7_live_local();
+    let node_revision = std::env::var_os(A7_NODE_REVISION_ENV);
+    if node_revision.is_some() && !a7_live {
+        return Err(Code::WrongProfile);
+    }
+    if !a7_live
+        && (descriptor.dpos_b10_unified_local() || config.current_financial_history.is_some())
+    {
         return validate_current_snapshot_configuration(config, genesis, manifest);
     }
     let nodes = manifest["nodes"].as_array().ok_or(Code::WrongNetwork)?;
@@ -360,6 +457,85 @@ pub(crate) fn validate_configuration(config: &Config, genesis: &ApplicationGenes
         .iter()
         .position(|n| n["engine_node_id"] == config.engine_node_id)
         .ok_or(Code::WrongNetwork)?;
+    if a7_live {
+        let selected = permit.b10_a7_live().ok_or(Code::WrongProfile)?;
+        selected.check_clock().map_err(crate::error::ledger)?;
+        let root = Path::new(text(&manifest["run_root"])?);
+        let owner = root.join(format!("v{own}"));
+        if config.engine_genesis != owner.join("engine/config/genesis.json")
+            || config.database != owner.join("writer/db")
+            || config.identity != owner.join("writer/identity")
+            || config.transport_key != owner.join("transport.key")
+            || config.metrics_token != owner.join("metrics.token")
+            || config.profile_dir != root.join("profile")
+            || config.native_observer != root.join("bin/helper")
+            || config.anchor_sync.guard_directory != owner.join("guard")
+            || config.pndr_local_authorization.as_deref()
+                != Some(root.join("authorization.json").as_path())
+            || config.private_api_unix.is_some()
+            || config.dpos_operational_entry
+            || config.dpos_b07_local_service
+            || config.dpos_b08_local_service
+            || b06_snapshot
+        {
+            return Err(Code::WrongProfile);
+        }
+        let metadata = fs::symlink_metadata(root).map_err(|_| Code::WrongNetwork)?;
+        if !metadata.is_dir()
+            || metadata.uid() != rustix::process::geteuid().as_raw()
+            || metadata.permissions().mode() & 0o077 != 0
+        {
+            return Err(Code::WrongNetwork);
+        }
+        let (min_bytes, min_inodes) = selected.resource_floor();
+        let disk = rustix::fs::statvfs(root).map_err(|_| Code::StorageFailure)?;
+        if disk
+            .f_bavail
+            .checked_mul(disk.f_frsize)
+            .ok_or(Code::StorageFailure)?
+            < min_bytes
+            || disk.f_favail < min_inodes
+        {
+            return Err(Code::CapacityExhausted);
+        }
+        let original_node = text(&manifest["native_artifacts"]["node_sha256_hex"])?;
+        let revision = node_revision
+            .as_ref()
+            .map(|digest| {
+                a7_node_role_revision(
+                    root,
+                    digest.to_str().ok_or(Code::WrongNetwork)?,
+                    permit
+                        .retained_owner_frontier_authorization()
+                        .ok_or(Code::WrongProfile)?,
+                    original_node,
+                )
+            })
+            .transpose()?;
+        let selected_node = root.join(match &revision {
+            Some(digest) => format!("bin/node-a7-{digest}"),
+            None => "bin/node".into(),
+        });
+        let current = fs::metadata("/proc/self/exe").map_err(|_| Code::WrongNetwork)?;
+        let metadata = fs::symlink_metadata(&selected_node).map_err(|_| Code::WrongNetwork)?;
+        if !metadata.is_file()
+            || metadata.mode() & 0o222 != 0
+            || (revision.is_some()
+                && (metadata.mode() & 0o7777 != 0o500
+                    || metadata.uid() != rustix::process::geteuid().as_raw()))
+            || metadata.dev() != current.dev()
+            || metadata.ino() != current.ino()
+            || selected_node
+                .canonicalize()
+                .map_err(|_| Code::WrongNetwork)?
+                != selected_node
+        {
+            return Err(Code::WrongNetwork);
+        }
+        if crate::health::executable_hash()? != revision.as_deref().unwrap_or(original_node) {
+            return Err(Code::WrongNetwork);
+        }
+    }
     if descriptor.dpos_b08_local() || descriptor.dpos_b07_local() {
         let root = Path::new(if descriptor.dpos_b08_local() {
             cec_core::pndr_dpos_b08_binding::RUN_ROOT
@@ -523,6 +699,19 @@ pub(crate) fn validate_configuration(config: &Config, genesis: &ApplicationGenes
             }
         } else {
             validate_engine_configuration(&raw, nodes, index)?;
+            if a7_live {
+                let settings = settings(&raw)?;
+                let interval = cec_core::pndr_dpos_b10_a7_binding::BLOCK_INTERVAL_MS;
+                if settings.get(&("consensus".into(), "timeout_commit".into()))
+                    != Some(&format!("\"{interval}ms\""))
+                    || settings
+                        .get(&("consensus".into(), "skip_timeout_commit".into()))
+                        .map(String::as_str)
+                        != Some("false")
+                {
+                    return Err(Code::WrongNetwork);
+                }
+            }
         }
     }
     Ok(())

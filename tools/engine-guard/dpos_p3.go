@@ -67,19 +67,25 @@ const lifecycleProfile = "91694d0e6b5a4fc1a0d616b36b705376fab7c1b0538ea5a33573bb
 const lifecycleGenesisPopSchema = "cec-dpos-b01-native-lifecycle-genesis-pop-v1"
 
 func operationalDescriptor(schema string) bool {
-	return schema == operationalDescriptorSchema || schema == lifecycleDescriptorSchema || continuityDescriptor(schema)
+	return schema == operationalDescriptorSchema || schema == lifecycleDescriptorSchema || continuityDescriptor(schema) || schema == a7DescriptorSchema
 }
 func operationalPossession(schema string) bool {
-	return schema == operationalGenesisPopSchema || schema == lifecycleGenesisPopSchema || schema == continuityGenesisPopSchema || schema == continuityLivePopSchema
+	return schema == operationalGenesisPopSchema || schema == lifecycleGenesisPopSchema || schema == continuityGenesisPopSchema || schema == continuityLivePopSchema || schema == a7GenesisPopSchema
 }
 
 const operationalDescriptorSchema = "cec-network-dpos-s08-operational-entry-local-v1"
 const operationalProfile = "c2e56a2695836bb25757fbcefd557ee0b62bbad1f32b9e3348054736772a911c"
 const operationalGenesisPopSchema = "cec-s08-operational-entry-genesis-pop-v1"
 
+const namDescriptorSchema = "cec-network-nam-v1"
+const dposI5DescriptorSchema = "cec-network-dpos-i5-local-v1"
+const dposI5Profile = "355016fdfc09e9f46c95edfc167ff0375e28a48204e1982f4724cc691a62c807"
+
 const dposP3Profile = "0ddd97fbfb11ce121cddf39900987fe31024545a4d3ae506cff39c41afee0654"
 
 type dposP3DescriptorData struct {
+	digest    string
+	a7Genesis map[string]a7GenesisRegistration
 	Schema    string          `json:"schema_version"`
 	Genesis   string          `json:"genesis_artifact"`
 	Profile   string          `json:"profile_id"`
@@ -100,142 +106,81 @@ type dposP3DescriptorData struct {
 	} `json:"staking"`
 }
 
+// A nil descriptor means ordinary non-CEC app state. Every CEC wrapper must
+// select a supported descriptor, even for the explicit static NAM profile.
 func readDposP3Descriptor(genesis *types.GenesisDoc, config string) (*dposP3DescriptorData, error) {
 	if genesis == nil {
-		return nil, errors.New("P3 missing genesis")
+		return nil, errors.New("missing native genesis")
 	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(genesis.AppState, &fields) != nil {
+		return nil, errors.New("native app-state encoding")
+	}
+	var schema string
+	_ = json.Unmarshal(fields["schema_version"], &schema)
+	cecState := strings.HasPrefix(schema, "cec-") || strings.HasPrefix(genesis.ChainID, "cec0-")
+	for key := range fields {
+		switch strings.ToLower(key) {
+		case "schema_version":
+			var selector string
+			_ = json.Unmarshal(fields[key], &selector)
+			cecState = cecState || strings.HasPrefix(selector, "cec-")
+		case "network_descriptor_hex", "nam_genesis_hex", "config_hash_hex":
+			cecState = true
+		}
+	}
+	if !cecState {
+		return nil, nil
+	}
+
+	refused := errors.New("frozen CEC descriptor refused")
 	var wrapper struct {
 		Schema     string `json:"schema_version"`
 		Descriptor string `json:"network_descriptor_hex"`
 		Genesis    string `json:"nam_genesis_hex"`
 		Config     string `json:"config_hash_hex"`
 	}
-	// Ordinary non-CEC app state retains its static validation path. A CEC
-	// wrapper or descriptor encoding failure cannot erase the profile selector.
-	if json.Unmarshal(genesis.AppState, &wrapper) != nil {
-		return nil, errors.New("frozen descriptor wrapper encoding")
-	}
-	if wrapper.Descriptor == "" && wrapper.Schema != "cec-engine-app-state-nam-v1" {
-		return nil, nil
+	if len(fields) != 4 || schema != "cec-engine-app-state-nam-v1" ||
+		fields["network_descriptor_hex"] == nil || fields["nam_genesis_hex"] == nil || fields["config_hash_hex"] == nil ||
+		strictJSON(genesis.AppState, &wrapper) != nil || wrapper.Config != config || !lowerHex(config, 32) ||
+		genesis.ChainID != "cec0-"+config[:40] ||
+		len(wrapper.Descriptor) == 0 || len(wrapper.Descriptor) > 2*1024*1024 ||
+		!lowerHex(wrapper.Descriptor, len(wrapper.Descriptor)/2) ||
+		len(wrapper.Genesis) == 0 || !lowerHex(wrapper.Genesis, len(wrapper.Genesis)/2) {
+		return nil, refused
 	}
 	raw, err := hex.DecodeString(wrapper.Descriptor)
 	if err != nil {
-		return nil, errors.New("frozen descriptor hex encoding")
-	}
-	var selector struct {
-		Schema string `json:"schema_version"`
-	}
-	if json.Unmarshal(raw, &selector) != nil {
-		return nil, errors.New("frozen descriptor selector encoding")
-	}
-	if strings.HasPrefix(selector.Schema, "cec-network-swaps-s18-") && selector.Schema != "cec-network-swaps-s18-local-v1" {
-		return nil, errors.New("unsupported swaps S18 descriptor refused")
-	}
-	if strings.HasPrefix(selector.Schema, "cec-network-swaps-s09-") && selector.Schema != "cec-network-swaps-s09-local-v1" {
-		return nil, errors.New("unsupported swaps S09 descriptor refused")
-	}
-	if strings.HasPrefix(selector.Schema, "cec-network-swaps-s08-") && selector.Schema != "cec-network-swaps-s08-local-v1" {
-		return nil, errors.New("unsupported swaps S08 descriptor refused")
-	}
-	if strings.HasPrefix(selector.Schema, "cec-network-swaps-s07-") && selector.Schema != "cec-network-swaps-s07-local-v1" {
-		return nil, errors.New("unsupported swaps S07 descriptor refused")
-	}
-	if strings.HasPrefix(selector.Schema, "cec-network-swaps-s06-") && selector.Schema != "cec-network-swaps-s06-local-v1" {
-		return nil, errors.New("unsupported S06 descriptor refused")
-	}
-	if strings.HasPrefix(selector.Schema, "cec-network-swaps-s05-") && selector.Schema != "cec-network-swaps-s05-local-v1" {
-		return nil, errors.New("unsupported S05 descriptor refused")
-	}
-	if strings.HasPrefix(selector.Schema, "cec-network-swaps-s04-") && selector.Schema != "cec-network-swaps-s04-local-v1" {
-		return nil, errors.New("unsupported S04 descriptor refused")
-	}
-	if selector.Schema == "cec-network-dpos-s06-local-v1" || selector.Schema == "cec-network-dpos-s06-local-v2" {
-		return nil, errors.New("retired S06 descriptor refused")
-	}
-	if strings.HasPrefix(selector.Schema, "cec-network-dpos-s07-") && selector.Schema != "cec-network-dpos-s07-core-v1" {
-		return nil, errors.New("unsupported S07 descriptor refused")
-	}
-	if strings.HasPrefix(selector.Schema, "cec-network-dpos-b08-") && selector.Schema != b08DescriptorSchema {
-		return nil, errors.New("unsupported B08 native descriptor refused")
-	}
-	if strings.HasPrefix(selector.Schema, "cec-network-dpos-b07-") && selector.Schema != b07DescriptorSchema {
-		return nil, errors.New("unsupported B07 native descriptor refused")
-	}
-	if strings.HasPrefix(selector.Schema, "cec-network-dpos-b03-") && !continuityDescriptor(selector.Schema) {
-		return nil, errors.New("unsupported B03 native descriptor refused")
-	}
-	if strings.HasPrefix(selector.Schema, "cec-network-dpos-b01-") && selector.Schema != lifecycleDescriptorSchema {
-		return nil, errors.New("unsupported B01 native descriptor refused")
-	}
-	if strings.HasPrefix(selector.Schema, "cec-network-dpos-s08-") && selector.Schema != operationalDescriptorSchema {
-		return nil, errors.New("unsupported S08 native descriptor refused")
-	}
-	if !operationalDescriptor(selector.Schema) && selector.Schema != "cec-network-dpos-s05-p3-local-v1" && selector.Schema != "cec-network-dpos-s05-p5-local-v1" && selector.Schema != "cec-network-dpos-s05-p6-local-v1" && selector.Schema != "cec-network-dpos-s05-p7-local-v1" && selector.Schema != "cec-network-dpos-s05-p9-local-v1" && selector.Schema != "cec-network-dpos-s05-p10-local-v1" && selector.Schema != "cec-network-dpos-s05-p11-local-v1" && selector.Schema != "cec-network-nam-s10-local-v1" && selector.Schema != "cec-network-nam-s12-local-v1" && selector.Schema != "cec-network-dpos-s06-local-v3" && selector.Schema != "cec-network-swaps-s04-local-v1" && selector.Schema != "cec-network-dpos-s07-core-v1" && selector.Schema != "cec-network-swaps-s05-local-v1" && selector.Schema != "cec-network-swaps-s06-local-v1" && selector.Schema != "cec-network-swaps-s08-local-v1" && selector.Schema != "cec-network-swaps-s07-local-v1" && selector.Schema != "cec-network-swaps-s09-local-v1" && selector.Schema != "cec-network-swaps-s18-local-v1" {
-		var crossed struct {
-			Staking struct {
-				Profile string `json:"local_profile_hex"`
-			} `json:"staking"`
-		}
-		if json.Unmarshal(raw, &crossed) == nil && (crossed.Staking.Profile == operationalProfile || crossed.Staking.Profile == lifecycleProfile || crossed.Staking.Profile == continuityProfile || crossed.Staking.Profile == b08Profile || crossed.Staking.Profile == swapsS09Profile || crossed.Staking.Profile == swapsS18Profile) {
-			return nil, errors.New("crossed frozen profile refused")
-
-		}
-		return nil, nil
-	}
-	profile := dposP3Profile
-	if selector.Schema == b08DescriptorSchema {
-		profile = b08Profile
-	} else if continuityDescriptor(selector.Schema) {
-		profile = continuityProfile
-	} else if selector.Schema == lifecycleDescriptorSchema {
-		profile = lifecycleProfile
-	} else if selector.Schema == operationalDescriptorSchema {
-		profile = operationalProfile
-	} else if selector.Schema == "cec-network-dpos-s07-core-v1" {
-		profile = dposS07Profile
-	} else if selector.Schema == "cec-network-swaps-s18-local-v1" {
-		profile = swapsS18Profile
-	} else if selector.Schema == "cec-network-swaps-s09-local-v1" {
-		profile = swapsS09Profile
-	} else if selector.Schema == "cec-network-swaps-s08-local-v1" {
-		profile = swapsS08Profile
-	} else if selector.Schema == "cec-network-swaps-s07-local-v1" {
-		profile = swapsS07Profile
-	} else if selector.Schema == "cec-network-swaps-s06-local-v1" {
-		profile = swapsS06Profile
-	} else if selector.Schema == "cec-network-swaps-s05-local-v1" {
-		profile = swapsS05Profile
-	} else if selector.Schema == "cec-network-swaps-s04-local-v1" {
-		profile = swapsS04Profile
-	} else if selector.Schema == "cec-network-dpos-s06-local-v3" {
-		profile = dposS06Profile
-	} else if selector.Schema == "cec-network-nam-s12-local-v1" {
-		profile = namS12Profile
-	} else if selector.Schema == "cec-network-nam-s10-local-v1" {
-		profile = namS10Profile
-	} else if selector.Schema == "cec-network-dpos-s05-p11-local-v1" {
-		profile = dposP11Profile
-	} else if selector.Schema == "cec-network-dpos-s05-p10-local-v1" {
-		profile = dposP10Profile
-	} else if selector.Schema == "cec-network-dpos-s05-p9-local-v1" {
-		profile = dposP9Profile
-	} else if selector.Schema == "cec-network-dpos-s05-p7-local-v1" {
-		profile = dposP7Profile
-	} else if selector.Schema == "cec-network-dpos-s05-p6-local-v1" {
-		profile = dposP6Profile
-	} else if selector.Schema == "cec-network-dpos-s05-p5-local-v1" {
-		profile = dposP5Profile
-	}
-	refused := errors.New("fixed-four frozen descriptor refused")
-	if strictJSON(genesis.AppState, &wrapper) != nil || wrapper.Schema != "cec-engine-app-state-nam-v1" ||
-		wrapper.Config != config || !lowerHex(config, 32) || genesis.ChainID != "cec0-"+config[:40] ||
-		len(raw) > 1024*1024 || !lowerHex(wrapper.Descriptor, len(raw)) || len(wrapper.Genesis) == 0 || !lowerHex(wrapper.Genesis, len(wrapper.Genesis)/2) {
 		return nil, refused
 	}
 	var descriptor dposP3DescriptorData
-	if strictJSON(raw, &descriptor) != nil || descriptor.Staking.Profile != profile || descriptor.Staking.Initial != 1 ||
-		!lowerHex(descriptor.Genesis, 32) || !lowerHex(descriptor.Profile, 32) || len(descriptor.Roster) != 4 || len(genesis.Validators) != 4 {
+	if strictJSON(raw, &descriptor) != nil || !lowerHex(descriptor.Genesis, 32) || !lowerHex(descriptor.Profile, 32) ||
+		len(descriptor.Roster) != len(genesis.Validators) {
 		return nil, refused
+	}
+	profile, ok := descriptorStakingProfile(descriptor.Schema)
+	if !ok {
+		return nil, errors.New("unsupported CEC native descriptor")
+	}
+	switch descriptor.Schema {
+	case namDescriptorSchema:
+		// Ordinary NAM has no staking selector. Reject a descriptor that
+		// merely changes its schema while retaining a staking field.
+		var names map[string]json.RawMessage
+		if json.Unmarshal(raw, &names) != nil || len(names) != 6 ||
+			names["schema_version"] == nil || names["genesis_artifact"] == nil || names["profile_id"] == nil ||
+			names["consensus_limits"] == nil || names["resource_policy"] == nil || names["roster"] == nil ||
+			len(descriptor.Roster) == 0 {
+			return nil, refused
+		}
+	case dposI5DescriptorSchema:
+		if len(descriptor.Roster) != 1 || descriptor.Staking.Initial != 1 || descriptor.Staking.Profile != profile {
+			return nil, refused
+		}
+	default:
+		if len(descriptor.Roster) != 4 || descriptor.Staking.Initial != 1 || descriptor.Staking.Profile != profile {
+			return nil, refused
+		}
 	}
 	if descriptor.Schema == "cec-network-dpos-s06-local-v3" || descriptor.Schema == "cec-network-dpos-s07-core-v1" || operationalDescriptor(descriptor.Schema) {
 		unit := descriptor.Staking.Trust / 5
@@ -266,27 +211,109 @@ func readDposP3Descriptor(genesis *types.GenesisDoc, config string) (*dposP3Desc
 		}
 		seen[key], total = true, total+validator.Power
 	}
+	descriptor.digest = hex.EncodeToString(continuityDigest("NAM/descriptor", raw))
+	if descriptor.Schema == a7DescriptorSchema {
+		artifact, err := hex.DecodeString(wrapper.Genesis)
+		if err != nil || hex.EncodeToString(continuityDigest("NAM/genesis-artifact", artifact)) != descriptor.Genesis {
+			return nil, refused
+		}
+		descriptor.a7Genesis, err = a7GenesisRegistrations(artifact, &descriptor)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	return &descriptor, nil
 }
 
-func dposP3Descriptor(genesis *types.GenesisDoc, config string) (bool, error) {
-	descriptor, err := readDposP3Descriptor(genesis, config)
-	return descriptor != nil, err
+// This selector is also used to separate static NAM and the sole-key I5 route
+// from the fixed-genesis-roster DPoS profiles in bind, start and sync.
+func descriptorStakingProfile(schema string) (string, bool) {
+	switch schema {
+	case namDescriptorSchema:
+		return "", true
+	case dposI5DescriptorSchema:
+		return dposI5Profile, true
+	case a7DescriptorSchema:
+		return a7Profile, true
+	case b08DescriptorSchema:
+		return b08Profile, true
+	case continuityDescriptorSchema, b07DescriptorSchema:
+		return continuityProfile, true
+	case lifecycleDescriptorSchema:
+		return lifecycleProfile, true
+	case operationalDescriptorSchema:
+		return operationalProfile, true
+	case "cec-network-dpos-s07-core-v1":
+		return dposS07Profile, true
+	case "cec-network-swaps-s18-local-v1":
+		return swapsS18Profile, true
+	case "cec-network-swaps-s09-local-v1":
+		return swapsS09Profile, true
+	case "cec-network-swaps-s08-local-v1":
+		return swapsS08Profile, true
+	case "cec-network-swaps-s07-local-v1":
+		return swapsS07Profile, true
+	case "cec-network-swaps-s06-local-v1":
+		return swapsS06Profile, true
+	case "cec-network-swaps-s05-local-v1":
+		return swapsS05Profile, true
+	case "cec-network-swaps-s04-local-v1":
+		return swapsS04Profile, true
+	case "cec-network-dpos-s06-local-v3":
+		return dposS06Profile, true
+	case "cec-network-nam-s12-local-v1":
+		return namS12Profile, true
+	case "cec-network-nam-s10-local-v1":
+		return namS10Profile, true
+	case "cec-network-dpos-s05-p11-local-v1":
+		return dposP11Profile, true
+	case "cec-network-dpos-s05-p10-local-v1":
+		return dposP10Profile, true
+	case "cec-network-dpos-s05-p9-local-v1":
+		return dposP9Profile, true
+	case "cec-network-dpos-s05-p7-local-v1":
+		return dposP7Profile, true
+	case "cec-network-dpos-s05-p6-local-v1":
+		return dposP6Profile, true
+	case "cec-network-dpos-s05-p5-local-v1":
+		return dposP5Profile, true
+	case "cec-network-dpos-s05-p3-local-v1":
+		return dposP3Profile, true
+	default:
+		return "", false
+	}
+}
+
+func (d *dposP3DescriptorData) fixedGenesisRoster() bool {
+	return d != nil && d.Schema != namDescriptorSchema && d.Schema != dposI5DescriptorSchema
 }
 
 func dposP3SyncKeys(genesis *types.GenesisDoc, bound binding, id identity, possession *genesisPopRequest, result *genesisPopResult) (map[string]bool, error) {
 	descriptor, err := readDposP3Descriptor(genesis, bound.CECConfigHash)
-	if err != nil || descriptor == nil {
-		if err == nil && possession != nil && (operationalPossession(possession.Schema) || possession.Schema == "cec-swaps-s04-genesis-pop-v1" || possession.Schema == "cec-swaps-s05-genesis-pop-v1" || possession.Schema == "cec-swaps-s06-genesis-pop-v1" || possession.Schema == "cec-swaps-s18-genesis-pop-v1" || possession.Schema == "cec-swaps-s09-genesis-pop-v1" || possession.Schema == "cec-swaps-s08-genesis-pop-v1" || possession.Schema == "cec-swaps-s07-genesis-pop-v1") {
-			return nil, errors.New("swaps possession requires its exact descriptor")
-		}
+	if err != nil {
 		return nil, err
+	}
+	if !descriptor.fixedGenesisRoster() {
+		if descriptor != nil && descriptor.Schema == dposI5DescriptorSchema {
+			if possession == nil || result == nil || possession.Schema != "cec-dpos-i5-genesis-pop-v1" {
+				return nil, errors.New("native I5 requires retained possession")
+			}
+			_, err := dposI5SyncKey(genesis, bound, id, possession, result)
+			return nil, err
+		}
+		if possession != nil || result != nil {
+			return nil, errors.New("native possession requires its exact descriptor")
+		}
+		return nil, nil
 	}
 	if continuityDescriptor(descriptor.Schema) && bound.ValidatorIndex == -1 {
 		return continuityEnrolledSyncKeys(genesis, descriptor, bound, id, possession, result)
 	}
 	schema := "cec-dpos-s05-p3-genesis-pop-v1"
-	if continuityDescriptor(descriptor.Schema) {
+	if descriptor.Schema == a7DescriptorSchema {
+		schema = a7GenesisPopSchema
+	} else if continuityDescriptor(descriptor.Schema) {
 		schema = continuityGenesisPopSchema
 	} else if descriptor.Schema == lifecycleDescriptorSchema {
 		schema = lifecycleGenesisPopSchema
@@ -344,6 +371,13 @@ func dposP3SyncKeys(genesis *types.GenesisDoc, bound binding, id identity, posse
 	if err != nil || decodeErr != nil || keyErr != nil || len(public) != ed25519.PublicKeySize || !keys[string(public)] || result.RequestSHA256 != sha(request) ||
 		!ed25519.Verify(public, message, signature) {
 		return nil, refused
+	}
+	if descriptor.Schema == a7DescriptorSchema {
+		original, present := descriptor.a7Genesis[id.PublicKey]
+		if !present || original.pop != result.Signature || original.operator != possession.Registration.Operator ||
+			original.pool != possession.Registration.Pool {
+			return nil, errors.New("A7 retained possession differs from the native genesis registration")
+		}
 	}
 	return keys, nil
 }

@@ -197,6 +197,60 @@ fn b10_p7_current_selection_dispatch_and_independent_permit() {
         Some(2)
     );
     use cec_nam::operation::{AdmissionPolicy, Body, Candidate, Kind};
+    {
+        use cec_core::pndr_dpos_b10_a7_binding as a7;
+        let parse = |value: &serde_json::Value| {
+            let raw = cj::encode(value).unwrap();
+            crate::NetworkDescriptor::parse_nam(
+                &raw,
+                &state.genesis,
+                artifacts.clone(),
+                crate::descriptor_digest(&raw),
+            )
+        };
+        let mut live = descriptor.clone();
+        live["schema_version"] = json!(a7::DESCRIPTOR_SCHEMA);
+        assert!(parse(&live).is_err());
+        live["staking"]["local_profile_hex"] = json!(hex::encode(a7::profile()));
+        let a7_descriptor = parse(&live).unwrap();
+        assert!(a7_descriptor.dpos_b10_a7_live_local());
+        assert!(a7_descriptor.dpos_b10_retained_frontier_local());
+        assert!(!a7_descriptor.network_admission_allowed());
+        assert_eq!(a7_descriptor.staking_config().unwrap().epoch_blocks(), 5);
+        live["schema_version"] =
+            json!(cec_core::pndr_dpos_b10_a6_binding::OWNER_FRONTIER_DESCRIPTOR_SCHEMA);
+        assert!(parse(&live).is_err());
+
+        let mut control = Candidate {
+            body: Body {
+                context: a7_descriptor.nam_context().clone(),
+                admission: AdmissionPolicy::HistoricalNam2,
+                root: FieldBytes::new([0; 32]).unwrap(),
+                nullifiers: vec![],
+                outputs: vec![],
+                fee: 0,
+                kind: Kind::DposAdmin { statement: vec![] },
+            },
+            proof: vec![1],
+            signature: None,
+        };
+        assert!(matches!(
+            a7_descriptor.check_payment_kind(&control),
+            Err(crate::LedgerError::UnsupportedKind)
+        ));
+        for policy in [
+            AdmissionPolicy::NoExpiration,
+            AdmissionPolicy::ThroughHeight(7),
+        ] {
+            control.body.admission = policy;
+            // Both NAM3 forms reach the owning admin decoder, which rejects
+            // the deliberately malformed statement before any effect.
+            assert!(matches!(
+                a7_descriptor.check_payment_kind(&control),
+                Err(crate::LedgerError::Nam(_))
+            ));
+        }
+    }
     // DATA dispatch checks deliberately retain malformed statements: reaching
     // their real decoder proves selection does not bypass grammar or proofs.
     let kinds = vec![

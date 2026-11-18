@@ -1985,7 +1985,10 @@ impl DposOwnerContext<'_> {
         if self.retained_lookup {
             return Ok(());
         }
-        if self.publication_submission_barriers() && self.chain.is_none() {
+        if (self.publication_submission_barriers()
+            || self.genesis.ledger().descriptor().dpos_b10_a7_live_local())
+            && self.chain.is_none()
+        {
             return Err(WalletError::RecoveryGuarded);
         }
         self.chain.as_ref().map_or(Ok(()), |chain| chain.check())
@@ -2293,9 +2296,38 @@ impl DposOwnerContext<'_> {
                     return Err(WalletError::History);
                 }
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1800);
-                services
-                    .ok_or(WalletError::RecoveryGuarded)?
-                    .advance_history(self.wallet, self.view, height, deadline)?;
+                if self.genesis.ledger().descriptor().dpos_b10_a7_live_local() {
+                    let chain = self.chain.as_ref().ok_or(WalletError::RecoveryGuarded)?;
+                    if height != chain.height() {
+                        return Err(WalletError::History);
+                    }
+                    let parent = cec_abci::pndr_transport::current_request_deadline()
+                        .ok_or(WalletError::RecoveryGuarded)?;
+                    if height > self.view.height() {
+                        *self.view = crate::pndr_import_history::advance_until_checked(
+                            self.wallet,
+                            self.genesis,
+                            &crate::pndr_import_history::HistoryPaths {
+                                helper: &self.config.native_observer,
+                                engine_genesis: &self.config.engine_genesis_file,
+                                blocks: &self.config.history_cache,
+                                pages: self
+                                    .config
+                                    .public_pages_v2
+                                    .as_deref()
+                                    .ok_or(WalletError::History)?,
+                            },
+                            height,
+                            parent.min(deadline),
+                            &|completed| chain.check_completed(completed),
+                        )?;
+                    }
+                    chain.check_selected_view(self.view)?;
+                } else {
+                    services
+                        .ok_or(WalletError::RecoveryGuarded)?
+                        .advance_history(self.wallet, self.view, height, deadline)?;
+                }
                 Ok(json!({"height":self.view.height()}))
             }
             Command::Prove { plan } => {
@@ -2315,7 +2347,12 @@ impl DposOwnerContext<'_> {
                     "height":self.view.height(),"eligible":true}))
             }
             Command::Submit { plan } => self
-                .prepare_submit_inner(id(&plan)?, services, None, None)?
+                .prepare_submit_inner(
+                    id(&plan)?,
+                    services,
+                    cec_abci::pndr_transport::current_request_deadline(),
+                    None,
+                )?
                 .run()
                 .and_then(|result| {
                     let response = result.response.clone();
@@ -2328,7 +2365,7 @@ impl DposOwnerContext<'_> {
                 match self.prepare_submission_continuation_inner(
                     &continuation,
                     services,
-                    None,
+                    cec_abci::pndr_transport::current_request_deadline(),
                     None,
                 )? {
                     Some(job) => {
@@ -3109,8 +3146,14 @@ impl DposOwnerContext<'_> {
         services: Option<&crate::pndr_owner_services::PndrOwnerServices>,
     ) -> Result<Id> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1800);
+        let deadline = cec_abci::pndr_transport::current_request_deadline()
+            .map_or(deadline, |parent| parent.min(deadline));
         if let Some(job) = self.prepare_proof(id, deadline, services)? {
-            self.commit_proof(job.run()?)?;
+            let result = job.run()?;
+            if self.genesis.ledger().descriptor().dpos_b10_a7_live_local() {
+                self.retain_proof_observation(&result)?;
+            }
+            self.commit_proof(result)?;
         }
         Ok(self
             .wallet
@@ -3400,7 +3443,7 @@ impl DposOwnerContext<'_> {
             selected,
             parent,
             native_ready,
-            chain_dispatch: None,
+            chain_dispatch: self.chain.clone(),
             continuation: None,
         })
     }
@@ -5247,8 +5290,23 @@ impl CurrentWallet {
         authority: &crate::interactive_authority::InteractiveAuthority,
         authorization: &crate::interactive_authority::WireAuthorization,
     ) -> Result<Value> {
+        self.dpos_b10_authorized_command_with_chain(command, authority, authorization, None)
+    }
+    pub(crate) fn dpos_b10_authorized_command_with_chain(
+        &mut self,
+        command: Command,
+        authority: &crate::interactive_authority::InteractiveAuthority,
+        authorization: &crate::interactive_authority::WireAuthorization,
+        chain: Option<crate::pndr_owner_backend::ChainDispatch>,
+    ) -> Result<Value> {
         if !self.genesis.ledger().descriptor().dpos_b10_owner_caller() || !command.valid() {
             return Err(WalletError::Network);
+        }
+        if self.genesis.ledger().descriptor().dpos_b10_a7_live_local() {
+            let chain = chain.as_ref().ok_or(WalletError::RecoveryGuarded)?;
+            if !matches!(command, Command::Sync { .. }) {
+                chain.check_selected_view(&self.view)?;
+            }
         }
         let typed = crate::runtime_ipc::TypedRuntimeCommand::Staking {
             operation: command.clone(),
@@ -5256,18 +5314,22 @@ impl CurrentWallet {
         authority
             .admit_runtime(Some(authorization), &typed)
             .map_err(|_| WalletError::RecoveryGuarded)?;
-        self.dpos_command_owned(command)
+        self.dpos_command_owned(command, chain)
     }
     pub fn dpos_command(&mut self, command: Command) -> Result<Value> {
         if self.genesis.ledger().descriptor().dpos_b10_owner_caller() {
             return Err(WalletError::RecoveryGuarded);
         }
-        self.dpos_command_owned(command)
+        self.dpos_command_owned(command, None)
     }
-    fn dpos_command_owned(&mut self, command: Command) -> Result<Value> {
+    fn dpos_command_owned(
+        &mut self,
+        command: Command,
+        chain: Option<crate::pndr_owner_backend::ChainDispatch>,
+    ) -> Result<Value> {
         DposOwnerContext {
             retained_lookup: false,
-            chain: None,
+            chain,
             wallet: &mut self.wallet,
             view: &mut self.view,
             config: &self.config,

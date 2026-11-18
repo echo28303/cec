@@ -142,9 +142,21 @@ type launchOptions struct {
 	SuccessorHome           string
 	SuccessorGuardDirectory string
 	Floor                   string
+	A7AuthorizationSHA256   string
+	A7SourceCommit          string
 }
 
 func validatedGenesis(home string, id identity, opts launchOptions) (*types.GenesisDoc, binding, error) {
+	return validatedGenesisSelected(home, id, opts, nil)
+}
+
+func validatedGenesisSelected(home string, id identity, opts launchOptions, selected *a7Authorization) (*types.GenesisDoc, binding, error) {
+	return validatedGenesisWithAuthorization(home, id, opts, selected, readA7Authorization)
+}
+
+func validatedGenesisWithAuthorization(home string, id identity, opts launchOptions, selected *a7Authorization,
+	readA7 func(launchOptions, identity, *dposP3DescriptorData, binding) (*a7Authorization, error),
+) (*types.GenesisDoc, binding, error) {
 	var b binding
 	if !lowerHex(opts.RunID, 16) || !lowerHex(opts.CECConfigHash, 32) || !lowerHex(opts.GenesisSHA256, 32) {
 		return nil, b, errors.New("required frozen context identifiers")
@@ -188,7 +200,7 @@ func validatedGenesis(home string, id identity, opts launchOptions) (*types.Gene
 			return nil, b, errors.New("B07 exact native home refused")
 		}
 	}
-	p3 := descriptor != nil
+	p3 := descriptor.fixedGenesisRoster()
 	operational := p3 && operationalDescriptor(descriptor.Schema)
 	power := gen.Validators[0].Power
 	total := int64(0)
@@ -221,6 +233,18 @@ func validatedGenesis(home string, id identity, opts launchOptions) (*types.Gene
 		return nil, b, err
 	}
 	b = binding{RunID: opts.RunID, CECConfigHash: opts.CECConfigHash, GenesisSHA256: opts.GenesisSHA256, ChainID: gen.ChainID, ValidatorIndex: index, NativeConfigSHA256: sha(configRaw), Operational: operational}
+	if descriptor != nil && descriptor.Schema == a7DescriptorSchema {
+		authorization, err := readA7(opts, id, descriptor, b)
+		if err != nil {
+			return nil, binding{}, err
+		}
+		if selected != nil {
+			*selected = *authorization
+		}
+		b.A7AuthorizationSHA256 = opts.A7AuthorizationSHA256
+	} else if opts.A7AuthorizationSHA256 != "" || opts.A7SourceCommit != "" {
+		return nil, binding{}, errors.New("A7 selection requires its native descriptor")
+	}
 	return &gen, b, nil
 }
 
@@ -365,9 +389,14 @@ func (p *guardedProvider) provide(c *cfg.Config, logger log.Logger) (*node.Node,
 	if p.options.SuccessorHome != "" {
 		signerHome, guardDirectory = p.options.SuccessorHome, p.options.SuccessorGuardDirectory
 	}
+	auditStarted := time.Now()
 	g, err := openGuard(signerHome, guardDirectory, false)
 	if err != nil {
 		return nil, err
+	}
+	if g.bound.A7AuthorizationSHA256 != "" {
+		logger.Info("CEC_A7_PRIVATE_CUSTODY_AUDITED", "elapsed_ms", time.Since(auditStarted).Milliseconds(),
+			"records", g.journal.sequence, "journal_bytes", g.journal.size)
 	}
 	ready := false
 	defer func() {
@@ -399,7 +428,8 @@ func (p *guardedProvider) provide(c *cfg.Config, logger log.Logger) (*node.Node,
 	} else if g.successor != nil || g.id.CustodyRole != "" {
 		return nil, errors.New("successor requires its exact slot invocation")
 	}
-	gen, expected, err := validatedGenesis(p.options.Home, original, p.options)
+	var a7Selection a7Authorization
+	gen, expected, err := validatedGenesisSelected(p.options.Home, original, p.options, &a7Selection)
 	if err != nil {
 		return nil, err
 	}
@@ -450,6 +480,9 @@ func (p *guardedProvider) provide(c *cfg.Config, logger log.Logger) (*node.Node,
 		// Initial startup also goes through the pinned projection join. During
 		// NewNode the ABCI wrapper refuses all pre-RPC FinalizeBlock replay.
 		g.operational = &operationalAuthority{home: p.options.Home, genesis: gen, descriptor: descriptor, logger: logger}
+		if descriptor.Schema == a7DescriptorSchema {
+			g.operational.a7 = &a7Selection
+		}
 	}
 
 	p.signer = g

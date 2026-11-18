@@ -79,3 +79,6 @@ mod b08_native_tests;
 
 #[cfg(test)]
 mod b09_participation_tests;
+
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+mod b10_a7_fixture;

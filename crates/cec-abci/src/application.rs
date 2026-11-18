@@ -4,10 +4,9 @@ use cec_core::{
     Id,
     block_context::{BlockContext, ConsensusTime},
 };
-#[cfg(test)]
-use cec_ledger::NativeBlockInput;
-use cec_ledger::{Ledger, LedgerError};
-use cec_store::DurableWriter;
+use cec_ledger::{Ledger, LedgerError, NativeBlockInput};
+use cec_store::{DurableWriter, StoreError};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -82,10 +81,24 @@ impl TestApplicationWriter {
     fn committed_head(&self) -> Result<cec_store::CommittedHead, cec_store::StoreError> {
         self.durable().committed_head()
     }
+    fn select_retained_segment(&self) -> Result<(), StoreError> {
+        self.durable().select_retained_segment()
+    }
     fn native_authority_projection(
         &self,
     ) -> Result<cec_store::NativeAuthorityProjection, cec_store::StoreError> {
         self.durable().native_authority_projection()
+    }
+    fn native_authority_control_suffix(
+        &self,
+        projection: &cec_store::NativeAuthorityProjection,
+        after: Option<(u64, u32)>,
+    ) -> Result<
+        impl Iterator<Item = Result<cec_ledger::staking::ControlReceipt, cec_store::StoreError>> + use<>,
+        cec_store::StoreError,
+    > {
+        self.durable()
+            .native_authority_control_suffix(projection, after)
     }
     fn checkpoint_record(
         &self,
@@ -189,6 +202,43 @@ fn consensus_time(
         nanos: u32::try_from(time.nanos).map_err(|_| "CONSENSUS_TIME_INVALID")?,
     };
     time.validate().map_err(|_| "CONSENSUS_TIME_INVALID")
+}
+
+/// A7 selects the next public interval in the last block before its
+/// previously selected end. The following committed block anchors the
+/// private provision in the same writer's existing custody.
+fn a7_requires_segment(ledger: &Ledger, height: u64) -> bool {
+    ledger.descriptor().dpos_b10_a7_live_local()
+        && ledger.height().checked_add(1) == Some(height)
+        && ledger
+            .staking()
+            .is_some_and(|staking| height.checked_add(1) == staking.retained_selected_end())
+}
+
+fn a7_empty_native_evidence_hash() -> Id {
+    // Comet v0.38 hashes an empty evidence list as SHA256(empty). The pinned
+    // observer exports SHA256 of that exact header evidence root.
+    Sha256::digest(Sha256::digest([])).into()
+}
+
+fn a7_proposed_segment(ledger: &Ledger, height: u64) -> Result<Vec<u8>, StoreError> {
+    let staking = ledger.staking().ok_or(StoreError::Integrity)?;
+    let native = NativeBlockInput {
+        current: crate::observer::staking_native_powers(staking, height)
+            .map_err(|_| StoreError::Integrity)?,
+        next: crate::observer::staking_native_powers(
+            staking,
+            height.checked_add(1).ok_or(StoreError::Limit)?,
+        )
+        .map_err(|_| StoreError::Integrity)?,
+        evidence_hash: a7_empty_native_evidence_hash(),
+        evidence: Vec::new(),
+    };
+    Ok(cec_ledger::retained_lifetime::Transition::prepare(ledger, &native)?.encode()?)
+}
+
+fn a7_exact_segment(entries: &[impl AsRef<[u8]>], expected: &[u8]) -> bool {
+    matches!(entries, [entry] if entry.as_ref() == expected)
 }
 
 fn native_transaction_size(length: usize) -> Option<usize> {
@@ -526,8 +576,20 @@ impl CecApplication {
         {
             return Err(cec_store::StoreError::Configuration);
         }
-        let operational_projection = if genesis.ledger().descriptor().dpos_operational_native()
-            && !genesis.ledger().descriptor().admission_deadlines_enabled()
+        let descriptor = genesis.ledger().descriptor();
+        let operational_projection = if descriptor.dpos_b10_a7_live_local() {
+            let source = native_source
+                .as_ref()
+                .filter(|source| {
+                    source.helper.authority_continuity()
+                        && descriptor.network_admission_allowed()
+                        && genesis.ledger().evidence_rpc_matches(&source.rpc)
+                })
+                .ok_or(cec_store::StoreError::Configuration)?;
+            Some(Arc::new(operational_entry::ProjectionFile::open_a7(
+                &source.engine_genesis,
+            )?))
+        } else if descriptor.dpos_operational_native() && !descriptor.admission_deadlines_enabled()
         {
             let source = native_source
                 .as_ref()
@@ -614,6 +676,7 @@ impl CecApplication {
             operational_projection,
             optional_selection: None,
         };
+        application.complete_a7_retained_interval(&snapshot)?;
         application.publish_operational_projection()?;
         Ok(application)
     }
@@ -655,17 +718,44 @@ impl CecApplication {
         self.handshake_observed.load(Ordering::Acquire)
     }
 
+    fn complete_a7_retained_interval(&self, ledger: &Ledger) -> Result<(), StoreError> {
+        let height = ledger.height();
+        if !ledger.descriptor().dpos_b10_a7_live_local()
+            || height == 0
+            || height % cec_core::pndr_dpos_b10_a1_binding::SEGMENT_BLOCKS != 0
+        {
+            return Ok(());
+        }
+        // If Commit activated this exact cut before interruption, the
+        // ordinary writer reconciles the original private journal/DB event
+        // or completes the one still-missing selection at the same height.
+        self.writer.select_retained_segment()
+    }
+
     fn publish_operational_projection(&self) -> Result<(), cec_store::StoreError> {
         if let Some(file) = &self.operational_projection {
-            file.publish(&self.genesis, &self.writer.native_authority_projection()?)?;
+            let projection = self.writer.native_authority_projection()?;
+            if self.genesis.ledger().descriptor().dpos_b10_a7_live_local() {
+                file.publish_a7(&self.genesis, &projection, |after| {
+                    self.writer
+                        .native_authority_control_suffix(&projection, after)
+                })?;
+            } else {
+                file.publish(&self.genesis, &projection)?;
+            }
         }
         Ok(())
+    }
+
+    fn uses_legacy_operational_projection(&self) -> bool {
+        self.operational_projection.is_some()
+            && !self.genesis.ledger().descriptor().dpos_b10_a7_live_local()
     }
 
     /// Keep the historical component profiles closed and admit only the
     /// canonical controls of the independently selected closed capability.
     fn allows_native_entries(&self, ledger: &Ledger, txs: &[prost::bytes::Bytes]) -> bool {
-        if self.operational_projection.is_some() {
+        if self.uses_legacy_operational_projection() {
             if ledger.descriptor().dpos_authority_continuity() {
                 return txs.len() <= ledger.descriptor().limits().max_checkpoint_transactions
                     && txs
@@ -689,7 +779,7 @@ impl CecApplication {
         ledger: &Ledger,
         misbehavior: &[Misbehavior],
     ) -> bool {
-        self.operational_projection.is_some()
+        self.uses_legacy_operational_projection()
             && !misbehavior.is_empty()
             && (ledger.descriptor().dpos_native_lifecycle()
                 || ledger
@@ -736,7 +826,7 @@ impl Application for CecApplication {
             });
         let snapshot = self.snapshot();
         if !self.allows_native_entries(&snapshot, std::slice::from_ref(&request.tx))
-            || (self.operational_projection.is_some()
+            || (self.uses_legacy_operational_projection()
                 && snapshot
                     .staking()
                     .is_some_and(|state| state.terminal_halt().is_some()))
@@ -747,7 +837,7 @@ impl Application for CecApplication {
             };
         }
         crate::callback_metrics::state_recheck();
-        if self.operational_projection.is_some()
+        if self.uses_legacy_operational_projection()
             && (snapshot.descriptor().dpos_native_lifecycle()
                 || snapshot.descriptor().dpos_authority_continuity())
         {
@@ -787,7 +877,7 @@ impl Application for CecApplication {
         );
         let code = match result {
             Ok(entry)
-                if self.operational_projection.is_some()
+                if self.uses_legacy_operational_projection()
                     && snapshot
                         .staking()
                         .and_then(|state| state.rotation_receipt())
@@ -831,7 +921,25 @@ impl Application for CecApplication {
         ));
         crate::callback_metrics::native_prepare_limit(request.max_tx_bytes);
         let limits = snapshot.descriptor().limits();
-        if self.operational_projection.is_some() {
+        if a7_requires_segment(&snapshot, context.height) {
+            // ABCI cannot change its proposal's native evidence. The current
+            // transition requires empty evidence and a singleton entry, so an
+            // evidence-bearing round is refused at ProcessProposal.
+            if !request.misbehavior.is_empty() {
+                return ResponsePrepareProposal::default();
+            }
+            let entry = require(a7_proposed_segment(&snapshot, context.height));
+            if entry.len() > limits.max_checkpoint_bytes
+                || native_transaction_size(entry.len())
+                    .is_none_or(|size| size as u128 > request.max_tx_bytes as u128)
+            {
+                return ResponsePrepareProposal::default();
+            }
+            return ResponsePrepareProposal {
+                txs: vec![entry.into()],
+            };
+        }
+        if self.uses_legacy_operational_projection() {
             // A fresh request can wait for the actual evidence to be finalized
             // and reflected in committed eligibility. Do not predict verdicts
             // from provisional native misbehavior metadata.
@@ -1132,7 +1240,16 @@ impl Application for CecApplication {
                         status: response_process_proposal::ProposalStatus::Reject as i32,
                     };
                 };
-                if (self.operational_projection.is_some()
+                if a7_requires_segment(&snapshot, height)
+                    && (!request.misbehavior.is_empty()
+                        || !a7_proposed_segment(&snapshot, height)
+                            .is_ok_and(|expected| a7_exact_segment(&request.txs, &expected)))
+                {
+                    return ResponseProcessProposal {
+                        status: response_process_proposal::ProposalStatus::Reject as i32,
+                    };
+                }
+                if (self.uses_legacy_operational_projection()
                     || snapshot.descriptor().admission_deadlines_enabled())
                     && !request.txs.is_empty()
                 {
@@ -1246,6 +1363,18 @@ impl Application for CecApplication {
                 &entries,
                 staking,
             ));
+            if existing.is_none() && a7_requires_segment(&snapshot, height) {
+                let expected = require(
+                    cec_ledger::retained_lifetime::Transition::prepare(&snapshot, &native)
+                        .and_then(|transition| transition.encode()),
+                );
+                if !native.evidence.is_empty()
+                    || native.evidence_hash != a7_empty_native_evidence_hash()
+                    || !a7_exact_segment(&entries, &expected)
+                {
+                    require::<()>(Err("A7_RETAINED_INTERVAL_SELECTION_REFUSED"));
+                }
+            }
             require(
                 self.writer
                     .prepare_checkpoint_with_native_context(context, &entries, block_hash, &native),
@@ -1371,7 +1500,12 @@ impl Application for CecApplication {
         let (height, input_hash, optional) =
             require((*selected).ok_or("Commit without selected FinalizeBlock"));
         require(self.writer.commit_checkpoint(height, input_hash));
-        // Publish only after writer activation. The lifecycle lock keeps two
+        if self.genesis.ledger().descriptor().dpos_b10_a7_live_local()
+            && height % cec_core::pndr_dpos_b10_a1_binding::SEGMENT_BLOCKS == 0
+        {
+            require(self.complete_a7_retained_interval(&self.snapshot()));
+        }
+        // Publish only after writer activation and any private interval cut. The lifecycle lock keeps two
         // Commit callbacks from writing projections in the reverse order.
         require(self.publish_operational_projection());
         drop(selected);
@@ -1441,6 +1575,22 @@ mod fee_proposal_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a7_retained_boundary_requires_exact_singleton_and_empty_evidence_digest() {
+        // This is the observer digest over the empty Comet Merkle evidence
+        // commitment, independently calculated from its pinned wire formula.
+        assert_eq!(
+            hex::encode(a7_empty_native_evidence_hash()),
+            "5df6e0e2761359d30a8275058e299fcc0381534545f55cf43e41983f5d4c9456"
+        );
+        let selected = b"canonical-retained-selection".to_vec();
+        assert!(a7_exact_segment(std::slice::from_ref(&selected), &selected));
+        let empty: [Vec<u8>; 0] = [];
+        assert!(!a7_exact_segment(&empty, &selected));
+        assert!(!a7_exact_segment(&[selected.clone(), vec![]], &selected));
+        assert!(!a7_exact_segment(&[vec![0]], &selected));
+    }
+
     #[test]
     fn finalize_response_deletes_only_newly_removed_validator() {
         use cec_ledger::staking::Power;

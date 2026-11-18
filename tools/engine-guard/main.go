@@ -18,6 +18,8 @@ func options(command string, args []string) (launchOptions, error) {
 		f.StringVar(&o.RunID, "run-id", "", "frozen 16-byte run identity in lowercase hex")
 		f.StringVar(&o.CECConfigHash, "cec-config-hash", "", "frozen CEC descriptor hash in lowercase hex")
 		f.StringVar(&o.GenesisSHA256, "genesis-sha256", "", "exact native genesis file SHA-256")
+		f.StringVar(&o.A7AuthorizationSHA256, "a7-authorization-sha256", "", "independently pinned A7 live permit")
+		f.StringVar(&o.A7SourceCommit, "a7-source-commit", "", "selected A7 executable source revision")
 	}
 	if command == "start" {
 		f.StringVar(&o.SuccessorHome, "successor-home", "", "bound successor FilePV home")

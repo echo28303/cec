@@ -1106,6 +1106,58 @@ fn facts(p: &CheckedPayment) -> PaymentFacts {
     }
 }
 
+fn reserve_crosses_completed_handover(
+    origin: Option<AuthorityTag>,
+    financial: Option<AuthorityTag>,
+    current: Option<AuthorityTag>,
+) -> bool {
+    financial == current
+        && matches!((origin, current), (Some(origin), Some(current))
+            if origin.effective_height < current.effective_height)
+}
+
+#[cfg(test)]
+#[test]
+fn a7_reserve_continuation_requires_a_historical_origin_and_completed_handover() {
+    let old = AuthorityTag {
+        effective_height: 22,
+        identity: [22; 32],
+    };
+    let current = AuthorityTag {
+        effective_height: 37,
+        identity: [37; 32],
+    };
+    let crossed = AuthorityTag {
+        effective_height: 37,
+        identity: [42; 32],
+    };
+    assert!(reserve_crosses_completed_handover(
+        Some(old),
+        Some(current),
+        Some(current)
+    ));
+    assert!(!reserve_crosses_completed_handover(
+        None,
+        Some(current),
+        Some(current)
+    ));
+    assert!(!reserve_crosses_completed_handover(
+        Some(current),
+        Some(current),
+        Some(current)
+    ));
+    assert!(!reserve_crosses_completed_handover(
+        Some(old),
+        Some(old),
+        Some(current)
+    ));
+    assert!(!reserve_crosses_completed_handover(
+        Some(old),
+        Some(crossed),
+        Some(current)
+    ));
+}
+
 fn keyed_variant(tx: Id, bytes: &[u8]) -> Vec<u8> {
     let mut k = tx.to_vec();
     k.extend(codec::digest(b"CEC-PRIVATE-VARIANT-1", &[bytes]));
@@ -3324,19 +3376,34 @@ impl Inner {
         Ok(())
     }
     fn check_b06_financial_authority(&self) -> Result<(), StoreError> {
-        if self.state.ledger.descriptor().dpos_b06_local()
-            || self.state.ledger.descriptor().dpos_b04_local()
-            || self
-                .state
-                .ledger
-                .descriptor()
-                .dpos_b10_retained_frontier_local()
+        let ledger = &self.state.ledger;
+        let descriptor = ledger.descriptor();
+        #[cfg(feature = "pndr-local-network-candidate")]
+        if descriptor.dpos_b10_a7_live_local() {
+            let execution = descriptor
+                .local_pndr_authorization()
+                .and_then(|permit| permit.b10_a7_live())
+                .ok_or(StoreError::FastPathDisabled)?;
+            execution.check_clock()?;
+            if ledger.height() >= execution.max_native_height() {
+                return Err(StoreError::FastPathDisabled);
+            }
+            let (minimum_bytes, minimum_inodes) = execution.resource_floor();
+            let (available_bytes, available_inodes, _) =
+                financial_handover::retained_available(self.store.db.path())?;
+            if available_bytes < minimum_bytes || available_inodes < minimum_inodes {
+                return Err(StoreError::Busy);
+            }
+        }
+        if descriptor.dpos_b06_local()
+            || descriptor.dpos_b04_local()
+            || descriptor.dpos_b10_retained_frontier_local()
             || self.b06_authority.is_some()
         {
             self.b06_authority
                 .as_ref()
                 .ok_or(StoreError::FastPathDisabled)?
-                .check(&self.state.ledger)?;
+                .check(ledger)?;
         }
         Ok(())
     }
@@ -3355,6 +3422,35 @@ impl Inner {
         Ok(())
     }
     fn check_effect_event_clock(&self, event: &Event) -> Result<(), StoreError> {
+        if let Event::RetainedSegment(selection) = event
+            && self.state.ledger.descriptor().dpos_b10_a7_live_local()
+        {
+            #[cfg(feature = "pndr-local-network-candidate")]
+            {
+                let execution = self
+                    .state
+                    .ledger
+                    .descriptor()
+                    .local_pndr_authorization()
+                    .and_then(|permit| permit.b10_a7_live())
+                    .ok_or(StoreError::FastPathDisabled)?;
+                execution.check_clock()?;
+                if selection.height > execution.max_native_height() {
+                    return Err(StoreError::FastPathDisabled);
+                }
+                let (minimum_bytes, minimum_inodes) = execution.resource_floor();
+                let (available_bytes, available_inodes, _) =
+                    financial_handover::retained_available(self.store.db.path())?;
+                if available_bytes < minimum_bytes || available_inodes < minimum_inodes {
+                    return Err(StoreError::Busy);
+                }
+            }
+            #[cfg(not(feature = "pndr-local-network-candidate"))]
+            {
+                let _ = selection;
+                return Err(StoreError::FastPathDisabled);
+            }
+        }
         if let Event::OperationalExtension {
             permit,
             selection,
@@ -4397,6 +4493,14 @@ impl DurableWriter {
         } else {
             let l = &g.state.ledger;
             let staking = l.staking().ok_or(StoreError::Configuration)?;
+            if l.descriptor().dpos_b10_a7_live_local() {
+                let selected = staking.retained_selection().ok_or(StoreError::Integrity)?;
+                if selected.transition.predecessor_end != l.height()
+                    || selected.transition.selection_height()?.checked_add(1) != Some(l.height())
+                {
+                    return Err(StoreError::Integrity);
+                }
+            }
             let selection = crate::guard::SegmentSelection {
                 context: l.context(),
                 genesis: l.genesis_hash(),
@@ -4833,6 +4937,47 @@ impl DurableWriter {
         }
         Ok(projection)
     }
+    /// Pin the committed control selection under the writer lock. The returned
+    /// iterator owns that immutable root and reads its pages outside the lock.
+    pub fn native_authority_control_suffix(
+        &self,
+        projection: &NativeAuthorityProjection,
+        after: Option<(u64, u32)>,
+    ) -> Result<
+        impl Iterator<Item = Result<cec_ledger::staking::ControlReceipt, StoreError>> + use<>,
+        StoreError,
+    > {
+        let guard = self.lock()?;
+        let ledger = &guard.state.ledger;
+        if guard.failed
+            || guard.state.integrity_halt
+            || ledger.height() != projection.height
+            || ledger.state_hash() != projection.app_hash
+            || ledger.block_context().engine_hash != projection.block_hash
+            || !ledger.descriptor().dpos_b10_a7_live_local()
+        {
+            return Err(StoreError::Integrity);
+        }
+        let staking = ledger.staking().ok_or(StoreError::Integrity)?;
+        if ledger.descriptor().retirement_context(staking) != projection.context
+            || Some(
+                staking
+                    .checked_control_summary()
+                    .map_err(cec_ledger::LedgerError::Staking)?,
+            ) != projection.control_summary
+        {
+            return Err(StoreError::Integrity);
+        }
+        Ok(staking
+            .checked_retained_control_receipts_after(after)
+            .map_err(cec_ledger::LedgerError::Staking)?
+            .map(|row| {
+                row.map(|(_, receipt)| receipt)
+                    .map_err(cec_ledger::LedgerError::Staking)
+                    .map_err(StoreError::from)
+            }))
+    }
+
     pub fn status(&self) -> Result<WriterStatus, StoreError> {
         let g = self.lock()?;
         self.status_locked(&g)
@@ -5118,12 +5263,35 @@ impl DurableWriter {
     pub fn reserve(&self, payment: &[u8]) -> Result<VoteOutcome, StoreError> {
         self.require_network_admission()?;
         self.check_request_size(payment.len(), 0)?;
-        {
+        let retained_a7_original = {
             let g = self.lock()?;
-            let tx = g.state.ledger.descriptor().payment_id(payment)?;
+            let ledger = &g.state.ledger;
+            let descriptor = ledger.descriptor();
+            let tx = descriptor.payment_id(payment)?;
             if !g.state.intents.contains(&(Phase::Reserve, tx)) {
                 g.check_new_intent()?;
+                false
+            } else if descriptor.dpos_b10_a7_live_local()
+                && reserve_crosses_completed_handover(
+                    g.state.local.signing_authority(Phase::Reserve, tx)?,
+                    g.state.local.financial_authority_tag(),
+                    g.state.local.authority_tag(),
+                )
+                && ledger.applied_checked(&tx)?.is_none()
+            {
+                if g.store.get("tx", &tx)?.as_deref() != Some(payment) {
+                    return Err(StoreError::Integrity);
+                }
+                true
+            } else {
+                false
             }
+        };
+        if retained_a7_original {
+            // The old local intent cannot emit a vote for the new authority.
+            // The continuation path reauthenticates the currently installed
+            // handover, its learned facts, and admission under the writer lock.
+            return self.continue_financial(Phase::Reserve, payment, None);
         }
         let event = Event::Reserve(payment.to_vec());
         let validated = self.prevalidate(&event)?;
@@ -6049,10 +6217,8 @@ impl DurableWriter {
         }
         let transition = g.state.financial_transition()?;
         g.state.transition_rosters(&transition)?;
-        let pending = g.state.financial.pending_transition()?;
-        if pending != g.state.local.pending_handover_transition()
-            || pending.is_some_and(|pinned| pinned != &transition)
-        {
+        let pending = g.state.checked_pending_financial_transition()?;
+        if pending.is_some_and(|pinned| pinned != &transition) {
             return Err(StoreError::Integrity);
         }
         Ok((transition, pending.is_some()))
@@ -6067,11 +6233,7 @@ impl DurableWriter {
         if g.failed {
             return Err(StoreError::SigningHalted);
         }
-        let pending = g.state.financial.pending_transition()?;
-        if pending != g.state.local.pending_handover_transition() {
-            return Err(StoreError::Integrity);
-        }
-        Ok(pending.cloned())
+        Ok(g.state.checked_pending_financial_transition()?.cloned())
     }
 }
 

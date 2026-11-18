@@ -27,15 +27,16 @@ type identity struct {
 	CustodyRole    string `json:"custody_role,omitempty"`
 }
 type binding struct {
-	RunID              string `json:"run_id"`
-	CECConfigHash      string `json:"cec_config_hash"`
-	GenesisSHA256      string `json:"genesis_sha256"`
-	ChainID            string `json:"chain_id"`
-	ValidatorIndex     int32  `json:"validator_index"`
-	NativeConfigSHA256 string `json:"native_config_sha256"`
-	Operational        bool   `json:"operational,omitempty"`
-	LeaseDevice        uint64 `json:"lease_device,omitempty"`
-	LeaseInode         uint64 `json:"lease_inode,omitempty"`
+	RunID                 string `json:"run_id"`
+	CECConfigHash         string `json:"cec_config_hash"`
+	GenesisSHA256         string `json:"genesis_sha256"`
+	ChainID               string `json:"chain_id"`
+	ValidatorIndex        int32  `json:"validator_index"`
+	NativeConfigSHA256    string `json:"native_config_sha256"`
+	Operational           bool   `json:"operational,omitempty"`
+	LeaseDevice           uint64 `json:"lease_device,omitempty"`
+	LeaseInode            uint64 `json:"lease_inode,omitempty"`
+	A7AuthorizationSHA256 string `json:"a7_authorization_sha256,omitempty"`
 }
 type intent struct {
 	Kind                string `json:"kind"`

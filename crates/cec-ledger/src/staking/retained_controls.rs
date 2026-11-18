@@ -435,6 +435,10 @@ impl RetainedControls {
         Ok(())
     }
     pub(super) fn rows(&self, height: Option<u64>) -> ControlRows {
+        self.rows_after(height, None)
+    }
+
+    pub(super) fn rows_after(&self, height: Option<u64>, after: Option<(u64, u32)>) -> ControlRows {
         let mut prefix = vec![b'H'];
         if let Some(height) = height {
             prefix.extend(height.to_be_bytes());
@@ -443,7 +447,7 @@ impl RetainedControls {
             store: self.store.clone(),
             root: self.root.clone(),
             prefix,
-            after: None,
+            after: after.map(|(height, operation)| history_key(b'H', None, height, operation)),
             buffer: VecDeque::new(),
             finished: false,
             scheduled: false,

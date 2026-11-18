@@ -531,11 +531,26 @@ func s12CapturePair(c *s12CaptureStore, gen *types.GenesisDoc, height int64) (bl
 	return
 }
 func captureVerifiedPair(c *s12CaptureStore, gen *types.GenesisDoc, height int64, maxHeight int64) ([]byte, []byte, error) {
+	return captureVerifiedPairWithSets(c, gen, height, maxHeight, nil)
+}
+
+func captureVerifiedPairWithSets(c *s12CaptureStore, gen *types.GenesisDoc, height int64, maxHeight int64, sets []*types.ValidatorSet) ([]byte, []byte, error) {
 	if height < 1 || height > c.blocks.Height() || height > maxHeight {
 		return nil, nil, errors.New("S11_CAPTURE_HEIGHT")
 	}
-	vals, e := c.state.LoadValidators(height)
-	if e != nil || vals == nil || len(vals.Validators) < 1 || len(vals.Validators) > 4 {
+	maximum := 4
+	loadSet := c.state.LoadValidators
+	if sets != nil {
+		maximum = 32
+		loadSet = func(at int64) (*types.ValidatorSet, error) {
+			if at < 1 || at >= int64(len(sets)) || sets[at] == nil {
+				return nil, errors.New("A7_CAPTURE_VALIDATORS")
+			}
+			return sets[at], nil
+		}
+	}
+	vals, e := loadSet(height)
+	if e != nil || vals == nil || len(vals.Validators) < 1 || len(vals.Validators) > maximum {
 		return nil, nil, errors.New("S11_CAPTURE_VALIDATORS")
 	}
 	blockJSON, commitJSON, err := capturePair(c.blocks, height, gen.ChainID, types.MaxDataBytes(gen.ConsensusParams.Block.MaxBytes, gen.ConsensusParams.Evidence.MaxBytes, len(vals.Validators)), maxHeight, s12RecordLimit)
@@ -556,7 +571,7 @@ func captureVerifiedPair(c *s12CaptureStore, gen *types.GenesisDoc, height int64
 	if operationalVerifyCommit(block, vals, meta.BlockID, commit) != nil {
 		return nil, nil, errors.New("S11_CAPTURE_REAL_QUORUM")
 	}
-	next, e := c.state.LoadValidators(height + 1)
+	next, e := loadSet(height + 1)
 	params, pe := c.state.LoadConsensusParams(height)
 	if e != nil || next == nil || pe != nil || !reflect.DeepEqual(params, *gen.ConsensusParams) || !bytes.Equal(block.ConsensusHash, params.Hash()) || !bytes.Equal(block.NextValidatorsHash, next.Hash()) {
 		return nil, nil, errors.New("S11_CAPTURE_PARAMS_NEXT")
@@ -580,7 +595,7 @@ func captureVerifiedPair(c *s12CaptureStore, gen *types.GenesisDoc, height int64
 			!bytes.Equal(block.AppHash, previousResult.AppHash) || !bytes.Equal(block.LastResultsHash, sm.TxResultsHash(previousResult.TxResults)) {
 			return nil, nil, errors.New("S11_CAPTURE_PARENT_RESULTS")
 		}
-		previousVals, e := c.state.LoadValidators(height - 1)
+		previousVals, e := loadSet(height - 1)
 		if e != nil || previousVals.VerifyCommit(gen.ChainID, block.LastBlockID, height-1, block.LastCommit) != nil {
 			return nil, nil, errors.New("S11_CAPTURE_PARENT_QUORUM")
 		}

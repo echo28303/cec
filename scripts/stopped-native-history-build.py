@@ -32,9 +32,10 @@ GUARD_FILES = (
     "sync_protocol.go", "sync_control.go", "sync_socket.go", "sync_lifecycle.go",
     "sync_native.go", "native_storage.go", "native_storage_protocol.go",
     "dpos_p3.go", "terminal.go", "operational_entry.go", "rotation_custody.go",
-    "authority_continuity.go", "lifecycle_entry.go",
+    "authority_continuity.go", "lifecycle_entry.go", "a7_local.go", "a7_controls.go",
+    "nam3_candidate.go",
 )
-EXPORTER_FILES = ("main.go", "reader.go", "encoding.go", "s09_handshake.go")
+EXPORTER_FILES = ("main.go", "reader.go", "encoding.go", "s09_handshake.go", "a7_live.go")
 SOURCE_FILES = tuple("tools/engine-guard/" + name for name in GUARD_FILES) + tuple(
     "tools/stopped-native-history/" + name for name in EXPORTER_FILES)
 LEGACY_FILES = tuple("tools/engine-guard/" + name for name in (

@@ -249,22 +249,22 @@ async fn synchronized(
     writer: &Arc<DurableWriter>,
     application: &CecApplication,
     readers: Arc<Semaphore>,
-) -> bool {
+) -> Option<cec_store::CommittedHead> {
     tokio::time::timeout(
         Duration::from_secs(12),
         synchronized_inner(engine, writer, application, readers),
     )
     .await
-    .unwrap_or(false)
+    .unwrap_or(None)
 }
 async fn synchronized_inner(
     engine: &Engine,
     writer: &Arc<DurableWriter>,
     application: &CecApplication,
     readers: Arc<Semaphore>,
-) -> bool {
+) -> Option<cec_store::CommittedHead> {
     if !application.handshake_observed() {
-        return false;
+        return None;
     }
     let first = writer.clone();
     let Ok(head) = storage_read(readers.clone(), move || {
@@ -272,17 +272,20 @@ async fn synchronized_inner(
     })
     .await
     else {
-        return false;
+        return None;
     };
     if head.height == 0 || engine.synchronized(&head).await != Ok(true) {
-        return false;
+        return None;
     }
     let last = writer.clone();
+    let expected = head.clone();
     storage_read(readers, move || {
-        Ok(last.committed_head().map_err(error::store)? == head)
+        Ok(last.committed_head().map_err(error::store)? == expected)
     })
     .await
-        == Ok(true)
+    .ok()
+    .filter(|same| *same)
+    .map(|_| head)
 }
 
 /// Bounded disk reads stay off the I/O executor. Ownership of the permit moves
@@ -447,6 +450,37 @@ fn load_admitted_genesis(
         #[cfg(feature = "pndr-local-network-candidate")]
         {
             let authorization = private(path, cec_ledger::descriptor::MAX_DESCRIPTOR_BYTES as u64)?;
+            let manifest =
+                cec_core::cj::parse(&authorization, cec_ledger::descriptor::MAX_DESCRIPTOR_BYTES)
+                    .map_err(|_| Code::WrongProfile)?;
+            if manifest["schema_version"]
+                == cec_core::pndr_dpos_b10_a7_binding::AUTHORIZATION_SCHEMA
+            {
+                let root = path.parent().ok_or(Code::WrongProfile)?;
+                if path != &root.join("authorization.json")
+                    || !cec_core::pndr_dpos_b10_a7_binding::checked_run_root(root)
+                    || config.selected_financial_history()?.is_some()
+                    || !config.routes.iter().all(operational_entry_local_route)
+                {
+                    return Err(Code::WrongProfile);
+                }
+                let genesis = ApplicationGenesis::load_dpos_b10_a7_live_local_with_cancel(
+                    &config.native_observer,
+                    &config.engine_genesis,
+                    &format!("http://{}", config.engine_rpc),
+                    cec_api::id(&config.engine_genesis_sha256_hex)?,
+                    cec_api::id(&config.config_hash_hex)?,
+                    profile.artifacts(),
+                    profile.trust(),
+                    &authorization,
+                    root,
+                    Arc::new(AtomicBool::new(false)),
+                    Instant::now() + cec_abci::cli::PUBLIC_NATIVE_WAIT,
+                )
+                .map_err(|_| Code::SafetyHalt)?;
+                crate::local_authorization::validate_configuration(config, &genesis)?;
+                return Ok(Arc::new(genesis));
+            }
             let genesis = profile
                 .load_application(
                     &config.native_observer,
@@ -493,6 +527,7 @@ fn assemble_application(
 ) -> Result<CecApplication> {
     if genesis.ledger().descriptor().dpos_b07_local()
         || genesis.ledger().descriptor().dpos_b08_local()
+        || genesis.ledger().descriptor().dpos_b10_a7_live_local()
     {
         CecApplication::new_dpos_authority_continuity(
             writer,
@@ -603,11 +638,13 @@ where
     }
     let profile = NamProfileFiles::load(&config.profile_dir).map_err(|_| Code::SafetyHalt)?;
     let genesis = load_admitted_genesis(&config, &profile)?;
+    let a7_live = genesis.ledger().descriptor().dpos_b10_a7_live_local();
     if config.dpos_b06_financial_history.is_some() != genesis.ledger().descriptor().dpos_b06_local()
         || config.dpos_b04_financial_history.is_some()
             != genesis.ledger().descriptor().dpos_b04_local()
         || config.current_financial_history.is_some()
             && !genesis.ledger().descriptor().dpos_b10_unified_local()
+        || a7_live && (create || config.selected_financial_history()?.is_some())
         || config.selected_financial_history()?.is_some()
             && (create || !genesis.ledger().descriptor().network_admission_allowed())
     {
@@ -724,6 +761,22 @@ where
                 identity,
                 genesis.ledger().clone(),
                 resources,
+            )
+        } else if a7_live {
+            let root = config
+                .pndr_local_authorization
+                .as_deref()
+                .and_then(Path::parent)
+                .ok_or(Code::WrongProfile)?;
+            let replay = genesis
+                .ledger()
+                .replay_history_verifier(&root.join("history"))
+                .map_err(error::ledger)?;
+            DurableWriter::open_nam_with_limits_and_replay_history(
+                writer_config,
+                genesis.ledger().clone(),
+                resources,
+                &replay,
             )
         } else if genesis.ledger().descriptor().dpos_b10_unified_local() {
             let selected = config
@@ -877,12 +930,13 @@ where
         expected_chain_id: genesis.ledger().chain_id(),
         expected_node_id: config.engine_node_id.clone(),
     };
+    let live_a7 = a7_live.then(|| Arc::new(crate::live_a7::FinancialAuthority::default()));
     if let Some(selected) = &b06_financial {
         selected.check(&writer)?;
     } else {
         tokio::time::timeout(Duration::from_secs(90), async {
             loop {
-                if synchronized(
+                if let Some(synchronized) = synchronized(
                     &engine,
                     &writer,
                     observed_application.as_ref().unwrap(),
@@ -906,17 +960,29 @@ where
                         }),
                     )
                     .await
+                        && head == synchronized
                         && head.height == height
                         && status.app_hash == hex::encode(head.state_hash)
                     {
+                        if let Some(authority) = &live_a7 {
+                            if !authority.observe(Some((&head, &status))) {
+                                continue;
+                            }
+                            match writer.bind_b06_financial_authority(authority.clone()) {
+                                Ok(()) => {}
+                                Err(cec_store::StoreError::FastPathDisabled) => continue,
+                                Err(e) => return Err(error::store(e)),
+                            }
+                        }
                         break;
                     }
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
+            Ok(())
         })
         .await
-        .map_err(|_| Code::NotReady)?;
+        .map_err(|_| Code::NotReady)??;
     }
     let mut network = fixed::start_with_publish_reference(
         key,
@@ -967,6 +1033,9 @@ where
             {
                 match &operational_launch {
                     Some(selected) => selected.provenance.clone(),
+                    None if a7_live => crate::health::provenance_with_observer_lock(
+                        include_bytes!("../../../artifacts/abci-observer-b10-a7-lock.json"),
+                    )?,
                     None => crate::health::provenance()?,
                 }
             }
@@ -1052,29 +1121,23 @@ where
                 .expect("normal ABCI application");
             let recovery = monitor_node.anchor_sync.admission.recovery_token();
             let barrier = sync_control.status(None, Duration::from_secs(2)).await.ok();
-            let ready = synchronized(
+            let synchronized = synchronized(
                 &monitor_node.engine,
                 &monitor_node.writer,
                 observed_application,
                 monitor_node.readers.clone(),
             )
             .await;
-            let ready = if ready {
-                if let Some(status) = &barrier {
-                    if let Ok(head) = monitor_node
-                        .read(|node| node.writer.committed_head().map_err(error::store))
-                        .await
-                    {
-                        status.usable_height() == Some(head.height)
-                            && status.app_hash == hex::encode(head.state_hash)
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
-            } else {
-                ready
+            let cut = synchronized
+                .as_ref()
+                .zip(barrier.as_ref())
+                .filter(|(head, status)| {
+                    status.usable_height() == Some(head.height)
+                        && status.app_hash == hex::encode(head.state_hash)
+                });
+            let ready = match &live_a7 {
+                Some(authority) => authority.observe(cut),
+                None => cut.is_some(),
             };
             if ready
                 && let (Some(token), Some(status)) = (recovery, barrier.as_ref())

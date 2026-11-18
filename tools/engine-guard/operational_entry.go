@@ -65,6 +65,10 @@ type continuityFinancial struct {
 	KeyHex  string `json:"key_hex"`
 }
 type operationalProjection struct {
+	ControlCount   *uint64 `json:"control_count,omitempty"`
+	ControlRootHex string  `json:"control_root_hex,omitempty"`
+	ControlTipHex  string  `json:"control_tip_hex,omitempty"`
+
 	LiveCandidates       []continuityRegistration `json:"live_candidates,omitempty"`
 	LiveControls         []continuityControl      `json:"live_controls,omitempty"`
 	FinancialMapping     []continuityFinancial    `json:"financial_mapping,omitempty"`
@@ -102,10 +106,10 @@ func readOperationalProjection(home string) (operationalProjection, error) {
 		return p, err
 	}
 	raw, err := readFile(filepath.Join(config, "cec-native-authority.json"), true, 9*1024*1024)
-	if err != nil || strictJSON(raw, &p) != nil || !((p.Schema == operationalProjectionSchema && p.ProfileHex == operationalProfile) || (p.Schema == lifecycleProjectionSchema && p.ProfileHex == lifecycleProfile) || (p.Schema == continuityProjectionSchema && (p.ProfileHex == continuityProfile || p.ProfileHex == b08Profile))) {
+	if err != nil || strictJSON(raw, &p) != nil || !((p.Schema == operationalProjectionSchema && p.ProfileHex == operationalProfile) || (p.Schema == lifecycleProjectionSchema && p.ProfileHex == lifecycleProfile) || (p.Schema == continuityProjectionSchema && (p.ProfileHex == continuityProfile || p.ProfileHex == b08Profile)) || (p.Schema == a7ProjectionSchema && p.ProfileHex == a7Profile)) {
 		return p, errors.New("operational projection unavailable or wrong profile")
 	}
-	if p.Schema != continuityProjectionSchema && len(raw) > maxPrivateFile {
+	if p.Schema != continuityProjectionSchema && p.Schema != a7ProjectionSchema && len(raw) > maxPrivateFile {
 		return p, errors.New("legacy operational projection bound")
 	}
 	if p.Schema == continuityProjectionSchema && (p.Height > 128 || (p.ProfileHex == b08Profile && p.Height > 64)) {
@@ -122,6 +126,15 @@ func readOperationalProjection(home string) (operationalProjection, error) {
 			want[field] = nil
 		}
 	}
+	if p.Schema == a7ProjectionSchema {
+		for _, field := range []string{"live_candidates", "financial_mapping", "control_count", "control_root_hex", "control_tip_hex"} {
+			want[field] = nil
+		}
+		if p.ControlCount == nil || !lowerHex(p.ControlRootHex, 32) || !lowerHex(p.ControlTipHex, 32) ||
+			len(p.LiveCandidates) < 4 || len(p.LiveCandidates) > 128 || len(p.FinancialMapping) < 4 || len(p.FinancialMapping) > 32 {
+			return p, errors.New("A7 control projection shape")
+		}
+	}
 	if p.Schema == lifecycleProjectionSchema {
 		for _, field := range []string{"retirement", "emergency_removal", "removal_after_rotation"} {
 			want[field] = nil
@@ -135,7 +148,7 @@ func readOperationalProjection(home string) (operationalProjection, error) {
 			return p, errors.New("operational projection field missing")
 		}
 	}
-	if p.Height < 0 || p.Height > operationalMaxHeight || p.Nanos < 0 || p.Nanos >= 1_000_000_000 ||
+	if p.Height < 0 || (p.Schema != a7ProjectionSchema && p.Height > operationalMaxHeight) || p.Height > (1<<63)-8 || p.Nanos < 0 || p.Nanos >= 1_000_000_000 ||
 		!lowerHex(p.EngineGenesisSHA256, 32) || !lowerHex(p.ConfigHex, 32) || p.ChainID != "cec0-"+p.ConfigHex[:40] ||
 		!lowerHex(p.NetworkHex, 32) || !lowerHex(p.GenesisHex, 32) || !lowerHex(p.ProofHex, 32) ||
 		!lowerHex(p.StateBindingHex, 32) || !lowerHex(p.AppHashHex, 32) || len(p.Roster) != 4 {
@@ -158,6 +171,8 @@ func (p operationalProjection) matchContext(gen *types.GenesisDoc, d *dposP3Desc
 			(d.Schema == lifecycleDescriptorSchema && (p.Schema != lifecycleProjectionSchema || d.Staking.Profile != lifecycleProfile))) ||
 		p.ConfigHex != b.CECConfigHash || p.EngineGenesisSHA256 != b.GenesisSHA256 || p.ChainID != b.ChainID ||
 		p.ChainID != gen.ChainID || (continuityDescriptor(d.Schema) && (p.Schema != continuityProjectionSchema || p.ProfileHex != d.Staking.Profile || (d.Schema == b08DescriptorSchema && d.Staking.Profile != b08Profile) || (d.Schema != b08DescriptorSchema && d.Staking.Profile != continuityProfile))) ||
+		((d.Schema == a7DescriptorSchema) != (p.Schema == a7ProjectionSchema)) ||
+		(d.Schema == a7DescriptorSchema && (p.ProfileHex != a7Profile || !nonzeroRotationID(b.A7AuthorizationSHA256))) ||
 		p.GenesisHex != d.Genesis || p.ProofHex != d.Profile || len(p.Roster) != len(d.Roster) {
 		return errors.New("operational projection differs from frozen context")
 	}
@@ -299,7 +314,7 @@ type operationalFloor struct {
 }
 
 func (f operationalFloor) valid() bool {
-	if f.Height < 0 || f.Height > operationalMaxHeight || !lowerHex(f.AppHashHex, 32) ||
+	if f.Height < 0 || f.Height > (1<<63)-8 || !lowerHex(f.AppHashHex, 32) ||
 		!lowerHex(f.NextValidatorsHashHex, 32) {
 		return false
 	}
@@ -325,6 +340,8 @@ func (f operationalFloor) matchesID(id types.BlockID) bool {
 }
 
 type operationalAuthority struct {
+	a7            *a7Authorization
+	a7History     *a7CheckedControls
 	home          string
 	genesis       *types.GenesisDoc
 	descriptor    *dposP3DescriptorData
@@ -337,6 +354,7 @@ type operationalAuthority struct {
 }
 
 type operationalView struct {
+	a7History  *a7CheckedControls
 	projection operationalProjection
 	state      sm.State
 	floor      operationalFloor
@@ -454,6 +472,11 @@ func (g *guard) readOperationalView() (*operationalView, error) {
 	if err = p.matchContext(a.genesis, a.descriptor, *g.bound); err != nil {
 		return nil, err
 	}
+	if a.a7 != nil {
+		if p.NetworkHex != a.a7.Network || p.Height > a.a7.Execution.MaxHeight || !a.descriptor.matchA7GenesisRoster(p.Roster) {
+			return nil, errors.New("A7 committed projection differs from retained selection")
+		}
+	}
 	st, err := a.state.Load()
 	if err != nil || st.LastBlockHeight != p.Height || st.ChainID != p.ChainID || st.InitialHeight != 1 ||
 		!reflect.DeepEqual(st.ConsensusParams, *a.genesis.ConsensusParams) ||
@@ -470,7 +493,8 @@ func (g *guard) readOperationalView() (*operationalView, error) {
 	if a.view != nil && (p.Height <= a.view.floor.Height || !a.extends(a.view.floor, view.floor)) {
 		return nil, errors.New("operational view does not extend prior verified head")
 	}
-	if g.authority != nil && !a.extends(g.authority.Floor, view.floor) {
+	if g.authority != nil && (a.view == nil || g.authority.Floor.Height > a.view.floor.Height) &&
+		!a.extends(g.authority.Floor, view.floor) {
 		return nil, errors.New("operational view does not extend retained authority")
 	}
 	if g.successor != nil {
@@ -480,12 +504,21 @@ func (g *guard) readOperationalView() (*operationalView, error) {
 			return nil, errors.New("operational successor receipt changed")
 		}
 	}
-	a.view = view
+	a.view, a.a7History = view, view.a7History
 	return view, nil
 }
 
 func (a *operationalAuthority) verifyView(p operationalProjection, st sm.State) (*operationalView, error) {
-	keys, err := p.keys()
+	var keys operationalKeys
+	var checked *a7CheckedControls
+	var err error
+	if a.a7 != nil {
+		previous := a.a7History
+		a.a7History = nil
+		keys, checked, err = a.a7Keys(p, st, previous)
+	} else {
+		keys, err = p.keys()
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -511,7 +544,7 @@ func (a *operationalAuthority) verifyView(p operationalProjection, st sm.State) 
 			!bytes.Equal(a.genesis.AppHash, st.AppHash) {
 			return nil, errors.New("operational genesis base mismatch")
 		}
-		return &operationalView{projection: p, state: st, floor: floor}, nil
+		return &operationalView{a7History: checked, projection: p, state: st, floor: floor}, nil
 	}
 	current, err := keys.set(p.Current, h)
 	if err != nil || !operationalEqualSet(current, st.LastValidators) {
@@ -571,7 +604,7 @@ func (a *operationalAuthority) verifyView(p operationalProjection, st sm.State) 
 	floor.BlockHashHex = p.BlockHashHex
 	floor.PartSetTotal = id.PartSetHeader.Total
 	floor.PartSetHashHex = hex.EncodeToString(id.PartSetHeader.Hash)
-	return &operationalView{projection: p, state: st, floor: floor}, nil
+	return &operationalView{a7History: checked, projection: p, state: st, floor: floor}, nil
 }
 
 func operationalVerifyCommit(block *types.Block, validators *types.ValidatorSet, id types.BlockID, commit *types.Commit) error {
@@ -646,7 +679,7 @@ func (g *guard) acceptOperationalAuthority(r record) error {
 		return errors.New("operational authority record outside bound signing state")
 	}
 	var v operationalAuthorityRecord
-	if strictJSON(r.Data, &v) != nil || !v.Floor.valid() || v.KeyHex != g.id.PublicKey ||
+	if strictJSON(r.Data, &v) != nil || !v.Floor.valid() || (g.bound.A7AuthorizationSHA256 == "" && v.Floor.Height > operationalMaxHeight) || v.KeyHex != g.id.PublicKey ||
 		!g.validVoteIndex(v.ValidatorIndex) || !lowerHex(v.FutureSetHashHex, 32) ||
 		(v.Floor.Height != 0 && (!lowerHex(v.PreviousAppHashHex, 32) || !lowerHex(v.ParentSetHashHex, 32))) ||
 		(v.Floor.Height == 0 && (v.PreviousAppHashHex != "" || v.ParentSetHashHex != "" || v.RequestIdentity != "")) ||
@@ -696,6 +729,11 @@ func (g *guard) operationalRequest(kind, encoded string, request interface{}) ([
 	v, err := g.readOperationalView()
 	if err != nil {
 		return nil, err
+	}
+	if a7 := g.operational.a7; a7 != nil {
+		if err := a7.check(time.Now(), v.floor.Height+1); err != nil {
+			return nil, err
+		}
 	}
 	index, validator := v.state.Validators.GetByAddress(g.publicAddress())
 	if validator == nil || hex.EncodeToString(validator.PubKey.Bytes()) != g.id.PublicKey ||

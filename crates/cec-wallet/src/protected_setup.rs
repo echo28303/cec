@@ -2517,6 +2517,10 @@ mod dpos_b04_native;
 mod dpos_b06_f1_native;
 
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
+#[path = "dpos_b10_a7_native.rs"]
+mod dpos_b10_a7_native;
+
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
 #[path = "pndr_duplicate_tests.rs"]
 mod duplicate_tests;
 

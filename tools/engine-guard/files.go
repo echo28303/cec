@@ -73,7 +73,7 @@ func openRegular(path string, flags int, private bool, limit int64) (*os.File, e
 	if _, err := absolute(path); err != nil {
 		return nil, err
 	}
-	fd, err := syscall.Open(path, flags|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	fd, err := syscall.Open(path, flags|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, errors.New("required file unavailable")
 	}

@@ -36,29 +36,30 @@ type syncNativeSnapshot struct {
 // Tests may instantiate this package-private type without starting an engine;
 // there is no command, environment switch, or production fake-state route.
 type nativeSyncControl struct {
-	mu            sync.Mutex
-	context       syncContext
-	ownerUID      uint32
-	nonce         string
-	chainID       string
-	validatorHash []byte
-	i5Key         []byte
-	p3Keys        map[string]bool
-	s06           bool
-	s07           bool
-	operational   bool
-	parameters    types.ConsensusParams
-	hasPeers      bool
-	snapshot      func() syncNativeSnapshot
-	healthy       func() bool
-	signerStatus  func() (string, bool, string)
-	now           func() time.Time
-	tickets       chan *syncRestartTicket
-	pending       *syncRestartTicket
-	lastAccepted  time.Time
-	lastRequestID string
-	stopping      bool
-	closed        atomic.Bool
+	operationalHeightLimit int64
+	mu                     sync.Mutex
+	context                syncContext
+	ownerUID               uint32
+	nonce                  string
+	chainID                string
+	validatorHash          []byte
+	i5Key                  []byte
+	p3Keys                 map[string]bool
+	s06                    bool
+	s07                    bool
+	operational            bool
+	parameters             types.ConsensusParams
+	hasPeers               bool
+	snapshot               func() syncNativeSnapshot
+	healthy                func() bool
+	signerStatus           func() (string, bool, string)
+	now                    func() time.Time
+	tickets                chan *syncRestartTicket
+	pending                *syncRestartTicket
+	lastAccepted           time.Time
+	lastRequestID          string
+	stopping               bool
+	closed                 atomic.Bool
 	// Incremented only under mu by a successful STATUS. Atomic reads allow
 	// the bounded saturated-server reply without waiting on native work.
 	epoch atomic.Uint64
@@ -149,6 +150,7 @@ func newNativeSyncControl(options launchOptions, n *node.Node, g *guard) (*nativ
 	}
 	if operational != nil {
 		control.operational = true
+		control.operationalHeightLimit = operational.maxHeight()
 		control.snapshot = func() syncNativeSnapshot {
 			// Unlike legacy readiness observations, P6 STATUS certifies a
 			// coherent local application/native floor. It still advances
@@ -245,8 +247,8 @@ func dposI5SyncKey(genesis *types.GenesisDoc, bound binding, id identity, posses
 			Profile   string `json:"local_profile_hex"`
 		} `json:"staking"`
 	}
-	if strictJSON(raw, &descriptor) != nil || descriptor.Schema != "cec-network-dpos-i5-local-v1" ||
-		descriptor.Staking.Initial != 1 || descriptor.Staking.Profile != "355016fdfc09e9f46c95edfc167ff0375e28a48204e1982f4724cc691a62c807" ||
+	if strictJSON(raw, &descriptor) != nil || descriptor.Schema != dposI5DescriptorSchema ||
+		descriptor.Staking.Initial != 1 || descriptor.Staking.Profile != dposI5Profile ||
 		len(descriptor.Roster) != 1 || descriptor.Roster[0].Consensus != id.PublicKey ||
 		!lowerHex(descriptor.Genesis, 32) || !lowerHex(descriptor.Profile, 32) {
 		return nil, refused
@@ -281,8 +283,12 @@ func (c *nativeSyncControl) validState(state sm.State) bool {
 	// store/projection verifier. This lane never accepts a hint or ticket.
 	validAuthority := c.operational
 	if c.operational {
+		maximum := c.operationalHeightLimit
+		if maximum == 0 {
+			maximum = operationalMaxHeight
+		}
 		return state.ChainID == c.chainID && state.InitialHeight == 1 &&
-			state.LastBlockHeight >= 0 && state.LastBlockHeight <= operationalMaxHeight &&
+			state.LastBlockHeight >= 0 && state.LastBlockHeight <= maximum &&
 			state.Validators != nil && state.NextValidators != nil &&
 			reflect.DeepEqual(state.ConsensusParams, c.parameters) && len(state.AppHash) == 32
 	}

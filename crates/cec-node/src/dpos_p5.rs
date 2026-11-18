@@ -80,14 +80,16 @@ pub(crate) async fn control_b06(
     Ok(result)
 }
 
-/// Same current-writer handover controls for the exact ordinary native B07
-/// service. A live native commit owns target selection; no snapshot is authority.
+/// Current-writer handover controls for the selected live operator services.
+/// A live native commit owns target selection.
 pub(crate) async fn control_b07(
     node: Arc<Node>,
     action: Action,
     authorization: Option<&str>,
 ) -> Result<Value> {
-    if !(node.descriptor.dpos_b08_local() || node.descriptor.dpos_b07_local())
+    if !(node.descriptor.dpos_b08_local()
+        || node.descriptor.dpos_b07_local()
+        || node.descriptor.dpos_b10_a7_live_local())
         || !node.descriptor.dpos_authority_continuity()
         || !b06_handover_action_allowed(&action)
     {
@@ -95,6 +97,8 @@ pub(crate) async fn control_b07(
     }
     let profile = if node.descriptor.dpos_b08_local() {
         cec_core::pndr_dpos_b08_binding::profile()
+    } else if node.descriptor.dpos_b10_a7_live_local() {
+        cec_core::pndr_dpos_b10_a7_binding::profile()
     } else {
         cec_ledger::staking::authority_continuity_profile()
     };
@@ -342,12 +346,13 @@ async fn control_for_profile(
     }
     // The loaded descriptor has passed admission and the exact profile check.
     // Neither uploaded bytes nor the requested action can choose this bound.
-    let capacity = if node.descriptor.dpos_b08_local() {
-        Capacity::DposB08Local
-    } else if node.descriptor.dpos_b07_local()
+    let continuity_service = node.descriptor.dpos_b07_local()
         || node.descriptor.dpos_b06_local()
         || node.descriptor.dpos_b04_local()
-    {
+        || node.descriptor.dpos_b10_a7_live_local();
+    let capacity = if node.descriptor.dpos_b08_local() {
+        Capacity::DposB08Local
+    } else if continuity_service {
         Capacity::DposB03Local
     } else if node.descriptor.dpos_s06_local() || node.descriptor.swaps_s18_local() {
         Capacity::DposS06Local
@@ -414,15 +419,15 @@ async fn control_for_profile(
             Ok(json!({"received_bytes":received,"complete":received == total_bytes as usize}))
         }
         Action::Transition {} => {
-            if !(node.descriptor.dpos_s06_local() || node.descriptor.swaps_s18_local() || node.descriptor.dpos_b08_local() || node.descriptor.dpos_b07_local() || node.descriptor.dpos_b06_local() || node.descriptor.dpos_b04_local()) { return Err(Code::WrongProfile); }
+            if !(node.descriptor.dpos_s06_local() || node.descriptor.swaps_s18_local() || node.descriptor.dpos_b08_local() || continuity_service) { return Err(Code::WrongProfile); }
             node.read(move |node| {
                 let (transition, pending) = node.writer.selected_financial_transition().map_err(error::store)?;
                 transition_view_with_capacity(&transition, pending, capacity)
             }).await
         }
         Action::SealTransition { transition_b64 } => {
-            if !(node.descriptor.dpos_s06_local() || node.descriptor.swaps_s18_local() || node.descriptor.dpos_b08_local() || node.descriptor.dpos_b07_local() || node.descriptor.dpos_b06_local() || node.descriptor.dpos_b04_local()) { return Err(Code::WrongProfile); }
-            let maximum = if node.descriptor.dpos_b08_local() || node.descriptor.dpos_b07_local() || node.descriptor.dpos_b06_local() || node.descriptor.dpos_b04_local() { capacity.max_transition_bytes() } else { 1024 };
+            if !(node.descriptor.dpos_s06_local() || node.descriptor.swaps_s18_local() || node.descriptor.dpos_b08_local() || continuity_service) { return Err(Code::WrongProfile); }
+            let maximum = if node.descriptor.dpos_b08_local() || continuity_service { capacity.max_transition_bytes() } else { 1024 };
             let transition = Transition::decode_with_capacity(&cec_api::decode(&transition_b64, maximum)?, capacity).map_err(error::core)?;
             let writer = node.writer.clone();
             let report = node.blocking(move || writer.seal_financial(&transition).map_err(error::store)?.encode_with_capacity(capacity).map_err(error::core)).await?;
@@ -439,6 +444,7 @@ async fn control_for_profile(
         }
         Action::Install { sha256_hex } | Action::Release { sha256_hex } => {
             let install = install_action;
+            let a7_live = node.descriptor.dpos_b10_a7_live_local();
             let hash = cec_api::id(&sha256_hex)?;
             let raw = node.p5_stage.lock().map_err(|_|Code::SafetyHalt)?.as_ref().ok_or(Code::Malformed)?
                 .complete(if install {RecordKind::Manifest} else {RecordKind::Completion}, hash, capacity)?.to_vec();
@@ -449,8 +455,20 @@ async fn control_for_profile(
                     let ack = writer.install_financial(&manifest).map_err(error::store)?;
                     Ok(json!({"ack_b64":cec_api::encode(&ack.encode_with_capacity(capacity).map_err(error::core)?),"installed_root_hex":hex::encode(manifest.root_with_capacity(capacity).map_err(error::core)?)}))
                 } else {
-                    writer.release_financial(&Completion::decode_with_capacity(&raw, capacity).map_err(error::core)?).map_err(error::store)?;
-                    Ok(json!({"released":true}))
+                    let completion = Completion::decode_with_capacity(&raw, capacity).map_err(error::core)?;
+                    if a7_live
+                        && !completion.manifest.transition().map_err(error::core)?.target
+                            .contains_signer(writer.signer_index().map_err(error::store)?)
+                    {
+                        // The owning writer verifies the exact completion and
+                        // its private predecessor. An excluded operator has
+                        // no target ACK to release.
+                        writer.observe_financial_completion(&completion).map_err(error::store)?;
+                        Ok(json!({"observed":true}))
+                    } else {
+                        writer.release_financial(&completion).map_err(error::store)?;
+                        Ok(json!({"released":true}))
+                    }
                 }
             }).await
         }

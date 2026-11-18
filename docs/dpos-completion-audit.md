@@ -1800,3 +1800,25 @@ All owned actors are stopped; private originals and frozen artifacts remain.
 is observation-only, and T01–T04 remain unqualified. Topic-only publication does
 not merge main, qualify real operator/provider/GUI/distribution operation, freeze
 a release, or activate a public network.
+
+### 2026-11-17 UTC — B10/P7-A7 live-local operator PASS
+
+**`A7_LIVE_V2_OPERATOR_PASS` at the isolated inactive live-local scope.** The
+ordinary CEC node, ABCI writer and guarded CometBFT reached H1, H5 and H10 on
+the authenticated 12,000 ms/five-block profile. Signed Pause H12/E17 and
+Return H18/E22 changed the native and financial committees. The original
+protected Deposit continued after a refused first submission, committed at
+H64 and produced one owned claim covering 25 atoms at zero fee. The exact
+replay consumes the original funding source and confirms E65 activation.
+
+Survivors signed H69 with 210,012,627 of 260,000,040 voting power while slot 0
+was stopped. The same custody reopened and signed H75. At F74/signed H75 the
+engine, writer, four Guards and independent current-trust replay agreed,
+including actual H75/H76 authority. The original histories and failed attempts
+are retained and all services stopped. The E72 financial handover remained due
+after the restart and all three tested originals were already checkpointed.
+
+See the [maintained A7 contract and result](dpos-b10-backend-finish.md#a7-live-local-operator-integration)
+and [A7 support summary](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B10/P7/A7-SUMMARY.md).
+P7/B10 remains PARTIAL. D04, final D05 and D07 remain OPEN. T01–T04 remain
+`NOT_RUN` at qualification scope. Public activation remains disabled.

@@ -129,6 +129,7 @@ impl Config {
     /// never acquire the new paged monetary/claim-root format by this predicate.
     pub fn retained_frontier(self) -> bool {
         self.local_profile == cec_core::pndr_dpos_b10_a6_binding::owner_frontier_profile()
+            || self.local_profile == cec_core::pndr_dpos_b10_a7_binding::profile()
     }
 
     /// Explicit finite allowlist; never infer economics from committee size.

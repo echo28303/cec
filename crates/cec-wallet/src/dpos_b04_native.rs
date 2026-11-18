@@ -2985,7 +2985,7 @@ fn b04_retained_pause_public_control_precheck() {
         fs::read(root().join("native/pause-original-pools/candidate-0")).unwrap(),
         row.payment().bytes()
     );
-    assert!(crate::pndr_import_history::is_admitted_b04_public_control(
+    assert!(crate::pndr_import_history::is_admitted_public_control(
         wallet.ledger().descriptor(),
         candidate
     ));
@@ -2997,7 +2997,7 @@ fn b04_retained_pause_public_control_precheck() {
         cec_ledger::descriptor_digest(descriptor.bytes()),
     )
     .unwrap();
-    assert!(!crate::pndr_import_history::is_admitted_b04_public_control(
+    assert!(!crate::pndr_import_history::is_admitted_public_control(
         &bare, candidate
     ));
     println!(

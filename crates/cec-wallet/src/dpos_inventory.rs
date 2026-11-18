@@ -1180,7 +1180,7 @@ fn audit_commission_inventory_inner(
         let row = view.payment(i)?;
         let c = cec_nam::operation::Candidate::decode(&row.payment)
             .map_err(|_| WalletError::Artifact)?;
-        let public_control = crate::pndr_import_history::is_admitted_b04_public_control(d, &c);
+        let public_control = crate::pndr_import_history::is_admitted_public_control(d, &c);
         if c.identity().map_err(|_| WalletError::Artifact)? != row.tx
             || &c.body.context != d.nam_context()
             || row.nullifiers
