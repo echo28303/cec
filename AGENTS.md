@@ -1,6 +1,6 @@
 # CEC engineering instructions
 
-Updated 2026-11-18. Applies to CEC development, including DPoS, PNDR, NAM, wallets, swaps, and supporting tools.
+Updated 2026-11-19. Applies to CEC development, including DPoS, PNDR, NAM, wallets, swaps, and supporting tools.
 
 ## 1. Default: pre-testnet development
 
@@ -136,7 +136,9 @@ Before expensive parallel work, inspect actual CPU, memory, disk and competing j
 
 ### Reusable Daybreak Blue reviewer
 
-For an authorized Daybreak Blue review, require **`gpt-5.6-sol`, `high` reasoning and `daybreak_blue` on the actual review turn**. Preserve the primary and ordinary workers' selected models. Use a verified native **`daybreak_reviewer`** ([definition](.codex/agents/daybreak_reviewer.toml)) when the active runtime supports the complete route. Otherwise, proceed with a **separate reusable top-level Codex reviewer session** using the explicit initial/resume commands in [the Daybreak review runbook](docs/daybreak-review.md). A native-child limitation is a reason to use that supported route, not to stop the whole goal or keep retrying the same mechanism.
+**Reviewer-model update (2026-11-19):** `gpt-6-sol` / High is now the designated Daybreak Blue reviewer. Keep the primary and ordinary workers on `gpt-6.2-sol` / High; this revision does not change the Blue access requirement or the independent review gate.
+
+For an authorized Daybreak Blue review, require **`gpt-6-sol`, `high` reasoning and `daybreak_blue` on the actual review turn**. Preserve the primary and ordinary workers' selected models. Use a verified native **`daybreak_reviewer`** ([definition](.codex/agents/daybreak_reviewer.toml)) when the active runtime supports the complete route. Otherwise, proceed with a **separate reusable top-level Codex reviewer session** using the explicit initial/resume commands in [the Daybreak review runbook](docs/daybreak-review.md). A native-child limitation is a reason to use that supported route, not to stop the whole goal or keep retrying the same mechanism.
 
 **Owner-approved routing correction, 2026-11-18:** this separate-session route is authorized for in-scope reviews and supersedes earlier native-child-only workflow wording, including in existing execution packets. It changes only the review's execution mechanism. Preserve the designated model/effort/program, independent review, candidate bindings, acceptance criteria, publication authority and slice boundary. Record a traceable routing amendment when continuing a frozen packet; do not rewrite its historical files or evidence. No repeated approval is needed merely to select the supported reviewer route.
 

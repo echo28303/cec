@@ -1,10 +1,12 @@
 # Daybreak Blue review workflow
 
-Maintained routing policy, 2026-11-18. Applies only when the active task requires a Daybreak Blue review. Read this with the repository's AGENTS.md and the current goal.
+Maintained routing policy, updated 2026-11-19. Applies only when the active task requires a Daybreak Blue review. Read this with the repository's AGENTS.md and the current goal.
 
 ## Required result and permitted routes
 
-The designated independent reviewer must run with **model `gpt-5.6-sol`, effort `high`, and program `daybreak_blue`**, cover the exact proposed changes, and return an evidence-backed review. The primary and ordinary workers retain their selected settings.
+**Reviewer-model update (2026-11-19):** Select `gpt-6-sol` / High for new review turns. An existing dedicated interactive session at that model can be reused only when its actual turn's `daybreak_blue` selection is verified; a UI message that Daybreak is on for new turns is not by itself a completed-turn record. Do not run an interactive owner and `codex exec resume` against the same session concurrently; hand off single-writer ownership first.
+
+The designated independent reviewer must run with **model `gpt-6-sol`, effort `high`, and program `daybreak_blue`**, cover the exact proposed changes, and return an evidence-backed review. The primary and ordinary workers retain their selected settings.
 
 Use a native `daybreak_reviewer` if its initial and follow-up turns can satisfy that contract. Otherwise create a **separate top-level Codex session**, then reuse its exact returned thread UUID. This route is owner-authorized; it does not require another approval merely because a native child cannot select Blue. Record the routing correction when an older frozen packet says native child only. Preserve the packet, original freeze, review standard, publication gate and all other permissions.
 
@@ -47,7 +49,7 @@ Use ordinary `codex exec` with the review prompt. **Do not use `codex exec revie
 codex exec \
   --cd "$review_repo" \
   --sandbox read-only \
-  --model gpt-5.6-sol \
+  --model gpt-6-sol \
   -c 'model_provider="openai"' \
   -c 'model_reasoning_effort="high"' \
   -c 'approval_policy="never"' \
@@ -80,7 +82,7 @@ After the prompt is written, run:
 codex exec \
   --cd "$review_repo" \
   --sandbox read-only \
-  --model gpt-5.6-sol \
+  --model gpt-6-sol \
   -c 'model_provider="openai"' \
   -c 'model_reasoning_effort="high"' \
   -c 'approval_policy="never"' \
@@ -109,7 +111,7 @@ Establish that initial execution **and one actual follow-up** work before callin
 | --- | --- |
 | Reviewer thread | Exact returned reviewer UUID; same UUID on resume |
 | Turn identity | The matching runtime turn ID, not an invented ID from the exec event stream |
-| Local model / effort / program | `gpt-5.6-sol` / `high` / `daybreak_blue` for that turn |
+| Local model / effort / program | `gpt-6-sol` / `high` / `daybreak_blue` for that turn |
 | Completion | The same turn completed without a terminal error |
 | Review result | Substantive scoped review of the exact candidate; errors, refusals and coverage gaps remain explicit |
 
