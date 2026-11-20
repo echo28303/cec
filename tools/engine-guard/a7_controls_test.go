@@ -4,12 +4,16 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 
+	dbm "github.com/cometbft/cometbft-db"
 	"github.com/cometbft/cometbft/crypto/ed25519"
+	"github.com/cometbft/cometbft/libs/log"
+	"github.com/cometbft/cometbft/store"
 	"github.com/cometbft/cometbft/types"
 )
 
@@ -189,5 +193,187 @@ func TestA7ControlMatchesOnlyNativeReceiptAndExactOperation(t *testing.T) {
 	got, n, err = a7EntryControl(types.Tx(frame(nil, group)))
 	if err != nil || len(got) != 0 || n != 2 {
 		t.Fatal("fee group did not advance flattened operation position", err)
+	}
+}
+
+func TestA8RetainedPossessionBeforeEntry(t *testing.T) {
+	p, _, _ := a7TestRecords(t, 4)
+	p.Schema, p.ProfileHex = a8ProjectionSchema, a8Profile
+	ctx := bytes.Repeat([]byte{7}, 128)
+	contextID := continuityDigest("NAM/context", ctx)
+	operator, financial := ed25519.GenPrivKey(), ed25519.GenPrivKey()
+	operatorKey, financialKey := operator.PubKey().Bytes(), financial.PubKey().Bytes()
+	network, _ := hex.DecodeString(p.NetworkHex)
+	pool := continuityDigest("NAM/DPoS/stable-pool/v1", network, operatorKey)
+	poolHex := hex.EncodeToString(pool)
+	fold, err := newContinuityFold(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	statement := func(action byte, sequence uint64, payload []byte) []byte {
+		tag := "CECLIVE3"
+		if action == 1 {
+			tag = "CECLIVE2"
+		}
+		raw := []byte(tag)
+		for _, field := range []string{p.NetworkHex, p.GenesisHex, p.ConfigHex, p.ProofHex, p.StateBindingHex} {
+			b, _ := hex.DecodeString(field)
+			raw = append(raw, b...)
+		}
+		raw = append(raw, contextID...)
+		raw = append(raw, pool...)
+		raw = append(raw, bytes.Repeat([]byte{8}, 32)...)
+		raw = binary.LittleEndian.AppendUint64(raw, sequence)
+		return append(append(raw, action), payload...)
+	}
+
+	apply := func(height int64, raw, possession []byte) {
+		t.Helper()
+		raw = append(bytes.Clone(raw), possession...)
+		body := append([]byte("NAM3\x0a"), ctx...)
+		body = append(body, make([]byte, 43)...)
+		body = binary.LittleEndian.AppendUint32(body, uint32(len(raw)))
+		body = append(body, raw...)
+		sig, err := operator.Sign(continuityDigest("NAM/authorization", body, nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		candidate := append(append(body, 0, 0, 0, 0), sig...)
+		if err := fold.apply(p, continuityControl{AcceptedHeight: height}, candidate, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	newCustody := func(action byte, preceding string) (identity, genesisPopRequest, genesisPopResult) {
+		t.Helper()
+		root := testDirectory(t)
+		home, directory := filepath.Join(root, "native"), filepath.Join(root, "guard")
+		id, err := provision(home, directory)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pub, _ := hex.DecodeString(id.PublicKey)
+		var body []byte
+		if action == 1 {
+			registration := b03Registration(pool, operatorKey, pub)
+			p.LiveCandidates = append(p.LiveCandidates, continuityRegistration{poolHex, hex.EncodeToString(registration)})
+			body = statement(action, 1, registration)
+		} else {
+			old, _ := hex.DecodeString(preceding)
+			body = statement(action, 3, append(old, pub...))
+		}
+		pop := genesisPopRequest{Schema: continuityLivePopSchema, Context: hex.EncodeToString(contextID),
+			ContinuityHex: hex.EncodeToString(body), Registration: genesisRegistration{Pool: poolHex,
+				Operator: hex.EncodeToString(operatorKey), Consensus: id.PublicKey}}
+		result, err := signGenesisPop(home, directory, pop)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id, pop, result
+	}
+	entrant, entrantPop, entrantResult := newCustody(1, "")
+	successor, successorPop, successorResult := newCustody(8, entrant.PublicKey)
+	applyPop := func(height int64, pop genesisPopRequest, result genesisPopResult) {
+		t.Helper()
+		request, _ := hex.DecodeString(pop.ContinuityHex)
+		signature, _ := hex.DecodeString(result.Signature)
+		apply(height, request, signature)
+	}
+	applyPop(1, entrantPop, entrantResult)
+	financialEnroll := statement(7, 2, financialKey)
+	enrollmentProof, err := financial.Sign(continuityDigest("CEC/DPoS/financial-enrollment-possession/NOT-A-VOTE/v1", financialEnroll))
+	if err != nil {
+		t.Fatal(err)
+	}
+	apply(2, financialEnroll, enrollmentProof)
+	p.FinancialMapping = append(p.FinancialMapping, continuityFinancial{poolHex, hex.EncodeToString(financialKey)})
+	applyPop(8, successorPop, successorResult)
+	if err := fold.matchProjection(p); err != nil {
+		t.Fatal(err)
+	}
+	descriptor := &dposP3DescriptorData{Schema: a8DescriptorSchema, Genesis: p.GenesisHex, Profile: p.ProofHex}
+	bound := binding{ValidatorIndex: -1, A8AuthorizationSHA256: p.NetworkHex, CECConfigHash: p.ConfigHex}
+	variants := []struct {
+		id          identity
+		pop         genesisPopRequest
+		result      genesisPopResult
+		predecessor string
+		action      byte
+		entryHeight int64
+	}{
+		{entrant, entrantPop, entrantResult, "", 1, 7},
+		{successor, successorPop, successorResult, entrant.PublicKey, 8, 12},
+	}
+	val := func(key string) *types.Validator {
+		b, _ := hex.DecodeString(key)
+		return types.NewValidator(ed25519.PubKey(b), 3)
+	}
+	for _, test := range variants {
+		t.Run(fmt.Sprint(test.action), func(t *testing.T) {
+			exact, err := retainedLivePossession(descriptor, bound, test.id, &test.pop, &test.result)
+			if err != nil {
+				t.Fatal(err)
+			}
+			member := &a8Member{Key: test.id.PublicKey, Financial: hex.EncodeToString(financialKey),
+				Action: test.action, Predecessor: test.predecessor}
+			if !member.matchesRequest(p.NetworkHex, &test.pop) {
+				t.Fatal("selected native role refused")
+			}
+			floor := operationalFloor{Height: test.entryHeight - 1, BlockHashHex: p.NetworkHex,
+				PartSetTotal: 1, PartSetHashHex: p.GenesisHex, AppHashHex: p.ConfigHex, NextValidatorsHashHex: p.ProofHex}
+			view := &operationalView{floor: floor, a7History: &a7CheckedControls{fold: fold, firstNative: map[string]int64{member.Key: 0}}}
+			view.state.Validators = types.NewValidatorSet([]*types.Validator{val(member.Key)})
+			lastKey := p.Roster[0].ConsensusHex
+			if test.predecessor != "" {
+				lastKey = test.predecessor
+				view.a7History.firstNative[lastKey] = 7
+			}
+			view.state.LastValidators = types.NewValidatorSet([]*types.Validator{val(lastKey)})
+			db := dbm.NewMemDB()
+			t.Cleanup(func() { db.Close() })
+			blocks := store.NewBlockStore(db)
+			for h := int64(1); h <= floor.Height; h++ {
+				block := types.MakeBlock(h, nil, &types.Commit{}, nil)
+				parts, err := block.MakePartSet(types.BlockPartSizeBytes)
+				if err != nil {
+					t.Fatal(err)
+				}
+				blocks.SaveBlock(block, parts, &types.Commit{Height: h, BlockID: types.BlockID{Hash: block.Hash(), PartSetHeader: parts.Header()}})
+			}
+			selection := &a7Authorization{Network: p.NetworkHex, Member: member}
+			g := &guard{id: test.id, genesisPopIntent: &test.pop, genesisPopResult: &test.result,
+				operational: &operationalAuthority{a7: selection, logger: log.NewNopLogger(), blocks: blocks}}
+			encoded, _ := json.Marshal(floor)
+			if _, err = member.checkedPossession(view, exact); err != nil {
+				t.Fatal(err)
+			}
+			if err := g.installA8MemberFloor(view, string(encoded)); err != nil {
+				t.Fatal("authenticated components refused at E-1 without either future commit", err)
+			}
+			if test.predecessor != "" {
+				valid := view.state.Validators
+				view.state.Validators = types.NewValidatorSet([]*types.Validator{val(member.Key), val(test.predecessor)})
+				if err := g.installA8MemberFloor(view, string(encoded)); err == nil {
+					t.Fatal("successor opened while predecessor could still sign")
+				}
+				view.state.Validators = valid
+			}
+			if err := g.installA8MemberFloor(view, ""); err == nil {
+				t.Fatal("missing first-entry floor accepted")
+			}
+			if _, err := member.checkedPossession(view, p.GenesisHex); err == nil {
+				t.Fatal("crossed retained possession accepted")
+			}
+			otherRole := *member
+			otherRole.Financial = p.Roster[0].FinancialHex
+			if _, err := otherRole.checkedPossession(view, exact); err == nil {
+				t.Fatal("crossed financial enrollment accepted")
+			}
+			view.a7History.firstNative[member.Key] = test.entryHeight
+			if err := g.installA8MemberFloor(view, string(encoded)); err == nil {
+				t.Fatal("prior native membership recovered private signing history")
+			}
+		})
 	}
 }

@@ -15,6 +15,7 @@ import (
 
 const (
 	a7ProjectionSchema = "cec-native-authority-b10-a7-live-v1"
+	a8ProjectionSchema = "cec-native-authority-b10-a8-live-v1"
 	a7ControlsDir      = "cec-native-controls-a7"
 	a7ControlRows      = 32
 	a7CandidateBytes   = 67000
@@ -99,10 +100,11 @@ func decodeA7ControlChunk(raw []byte, config, predecessor string, first, through
 }
 
 type a7CheckedControls struct {
-	fold   *continuityFold
-	stream a7ControlStream
-	floor  operationalFloor
-	root   string
+	fold        *continuityFold
+	firstNative map[string]int64
+	stream      a7ControlStream
+	floor       operationalFloor
+	root        string
 }
 
 // Scan only the extension of the last accepted native cut. The caller consumes
@@ -135,6 +137,14 @@ func (a *operationalAuthority) a7Keys(p operationalProjection, st sm.State, prev
 				NextValidatorsHashHex: hex.EncodeToString(validators),
 			},
 		}
+		if p.Schema == a8ProjectionSchema && a.a7 != nil && a.a7.Member != nil {
+			// Track only the selected keys whose previous membership is
+			// needed to distinguish pristine entry from a later return.
+			c.firstNative = map[string]int64{a.a7.Member.Key: 0}
+			if a.a7.Member.Predecessor != "" {
+				c.firstNative[a.a7.Member.Predecessor] = 0
+			}
+		}
 	}
 	if *p.ControlCount < c.stream.next || !a.extends(c.floor, current) ||
 		(*p.ControlCount == c.stream.next && c.root != "" && c.root != p.ControlRootHex) {
@@ -153,7 +163,11 @@ func (a *operationalAuthority) a7Keys(p operationalProjection, st sm.State, prev
 	}
 	c.floor, c.root = current, p.ControlRootHex
 	if a.logger != nil && (previous == nil || c.stream.next != before) {
-		a.logger.Info("CEC_A7_CONTROL_HISTORY_CHECKED", "from", from, "through", current.Height,
+		event := "CEC_A7_CONTROL_HISTORY_CHECKED"
+		if p.Schema == a8ProjectionSchema {
+			event = "CEC_A8_CONTROL_HISTORY_CHECKED"
+		}
+		a.logger.Info(event, "from", from, "through", current.Height,
 			"controls", c.stream.next-before, "elapsed_ms", time.Since(started).Milliseconds())
 	}
 	return c.fold.keys, c, nil
@@ -185,8 +199,10 @@ func (a *operationalAuthority) a7CheckBlockControls(p operationalProjection, st 
 		!bytes.Equal(block.Hash(), meta.BlockID.Hash) {
 		return errA7Controls
 	}
+	current := st.LastValidators
 	if h < p.Height {
-		current, err := a.state.LoadValidators(h)
+		var err error
+		current, err = a.state.LoadValidators(h)
 		if err != nil || current == nil || current.ValidateBasic() != nil || len(current.Validators) > 32 ||
 			!bytes.Equal(current.Hash(), block.ValidatorsHash) {
 			return errA7Controls
@@ -200,6 +216,18 @@ func (a *operationalAuthority) a7CheckBlockControls(p operationalProjection, st 
 		commit := a.blocks.LoadBlockCommit(h)
 		if operationalVerifyCommit(block, current, meta.BlockID, commit) != nil {
 			return errA7Controls
+		}
+	}
+
+	if len(c.firstNative) != 0 {
+		if current == nil || current.ValidateBasic() != nil {
+			return errA7Controls
+		}
+		for _, member := range current.Validators {
+			key := hex.EncodeToString(member.PubKey.Bytes())
+			if first, tracked := c.firstNative[key]; tracked && first == 0 {
+				c.firstNative[key] = h
+			}
 		}
 	}
 

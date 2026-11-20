@@ -13,7 +13,10 @@ mod native_admission_history;
 #[path = "publication_index.rs"]
 mod publication_index;
 pub use b08_continuity::B08WriterContinuity;
-pub use financial_handover::{FinancialCandidateStatus, FinancialHandoverStatus};
+pub use financial_handover::{
+    A8FinancialCandidateEvidence, FinancialCandidateStatus, FinancialHandoverStatus,
+    ImportedReservation,
+};
 use financial_handover::{FinancialState, check_journal_headroom};
 use financial_history::{BootstrapReceipt, FinancialBootstrap, FinancialHistory};
 use native_admission_history::NativeAdmissionHistory;
@@ -59,6 +62,8 @@ pub struct WriterResourceLimits {
     pub queued_verifications: usize,
     pub max_pending_votes: usize,
     pub max_journal_bytes: u64,
+    /// Set by the runtime only after it admits the selected A8 executable.
+    pub a8_local_financial_facts: bool,
 }
 impl Default for WriterResourceLimits {
     fn default() -> Self {
@@ -67,10 +72,16 @@ impl Default for WriterResourceLimits {
             queued_verifications: 64,
             max_pending_votes: 4096,
             max_journal_bytes: 16 * 1024 * 1024 * 1024,
+            a8_local_financial_facts: false,
         }
     }
 }
 impl WriterResourceLimits {
+    pub fn with_a8_local_financial_facts(mut self) -> Self {
+        self.a8_local_financial_facts = true;
+        self
+    }
+
     pub(crate) fn check(&self) -> Result<(), StoreError> {
         if !(1..=32).contains(&self.proof_workers)
             || self.queued_verifications > 4096
@@ -597,7 +608,10 @@ impl EnrolledWriterAdmission {
         financial_history_file: Option<&Path>,
         replay: Option<&ReplayHistoryVerifier>,
     ) -> Result<Self, StoreError> {
-        if !genesis.descriptor().dpos_b10_retained_frontier_local() {
+        if !genesis.descriptor().dpos_b10_retained_frontier_local()
+            || genesis.descriptor().dpos_b10_a8_live_local()
+                && (financial_history_file.is_none() || replay.is_none())
+        {
             return Err(StoreError::Configuration);
         }
         let native = NativeAdmissionHistory::open(native_history_file)?;
@@ -614,6 +628,36 @@ impl EnrolledWriterAdmission {
             Some(native),
         )
     }
+
+    /// Join the selected pristine native role to the same stable financial
+    /// pool in the independently replayed entry snapshot.
+    pub fn check_native_entry_role(&self, key: Id, slot: usize) -> Result<(), StoreError> {
+        let ledger = &self.verified.as_ref().ok_or(StoreError::Integrity)?.ledger;
+        if !ledger.descriptor().dpos_b10_a8_live_local() {
+            return Err(StoreError::Configuration);
+        }
+        let before = ledger.height();
+        let entry = before.checked_add(1).ok_or(StoreError::Limit)?;
+        let mapping = ledger.financial_mapping_at(entry)?;
+        let (pool, financial_key) = mapping.get(slot).ok_or(StoreError::Configuration)?;
+        let staking = ledger.staking().ok_or(StoreError::Configuration)?;
+        if *financial_key != self.key
+            || staking
+                .authority_at(before)
+                .map_err(cec_ledger::LedgerError::Staking)?
+                .iter()
+                .any(|p| p.pool == *pool || p.consensus == key)
+            || !staking
+                .authority_at(entry)
+                .map_err(cec_ledger::LedgerError::Staking)?
+                .iter()
+                .any(|p| p.pool == *pool && p.consensus == key)
+        {
+            return Err(StoreError::Configuration);
+        }
+        Ok(())
+    }
+
     fn verify_selected(
         genesis: Ledger,
         checkpoints: Vec<CheckpointRecord>,
@@ -939,6 +983,12 @@ impl EnrolledWriterAdmission {
         }
         if next_completion.is_some() {
             return Err(StoreError::HistoryUnavailable);
+        }
+        if self.genesis.descriptor().dpos_b10_a8_live_local()
+            && self.transition.target.tag.effective_height.checked_sub(1)
+                != Some(state.ledger.height())
+        {
+            return Err(StoreError::Configuration);
         }
         let receipt = financial_cursor
             .as_ref()
@@ -1810,7 +1860,11 @@ impl State {
         custody: Option<&Path>,
         resources: WriterResourceLimits,
     ) -> Result<Self, StoreError> {
-        if genesis.height() != 0 {
+        if genesis.height() != 0
+            || resources.a8_local_financial_facts
+                && (!genesis.descriptor().dpos_b10_a8_live_local()
+                    || !genesis.descriptor().network_admission_allowed())
+        {
             return Err(StoreError::Configuration);
         }
         if genesis.descriptor().dpos_b10_retained_frontier_local() {
@@ -1833,8 +1887,13 @@ impl State {
         let mut local = LocalState::new(genesis.context(), genesis.tree_size(), &initial_roster)?;
         if genesis.descriptor().financial_handover_enabled() {
             local.enable_handover_with_capacity(financial_handover::handover_capacity(&genesis))?;
-            if genesis.descriptor().dpos_b10_retained_frontier_local() && custody.is_some() {
+            if genesis.descriptor().dpos_b10_retained_frontier_local()
+                && (custody.is_some() || resources.a8_local_financial_facts)
+            {
                 local.enable_retained_handover_intervals()?;
+            }
+            if resources.a8_local_financial_facts {
+                local.enable_a8_local_financial_facts()?;
             }
         }
         let financial =
@@ -3379,10 +3438,10 @@ impl Inner {
         let ledger = &self.state.ledger;
         let descriptor = ledger.descriptor();
         #[cfg(feature = "pndr-local-network-candidate")]
-        if descriptor.dpos_b10_a7_live_local() {
+        if descriptor.dpos_b10_retained_live_local() {
             let execution = descriptor
                 .local_pndr_authorization()
-                .and_then(|permit| permit.b10_a7_live())
+                .and_then(|permit| permit.retained_live())
                 .ok_or(StoreError::FastPathDisabled)?;
             execution.check_clock()?;
             if ledger.height() >= execution.max_native_height() {
@@ -3423,7 +3482,11 @@ impl Inner {
     }
     fn check_effect_event_clock(&self, event: &Event) -> Result<(), StoreError> {
         if let Event::RetainedSegment(selection) = event
-            && self.state.ledger.descriptor().dpos_b10_a7_live_local()
+            && self
+                .state
+                .ledger
+                .descriptor()
+                .dpos_b10_retained_live_local()
         {
             #[cfg(feature = "pndr-local-network-candidate")]
             {
@@ -3432,7 +3495,7 @@ impl Inner {
                     .ledger
                     .descriptor()
                     .local_pndr_authorization()
-                    .and_then(|permit| permit.b10_a7_live())
+                    .and_then(|permit| permit.retained_live())
                     .ok_or(StoreError::FastPathDisabled)?;
                 execution.check_clock()?;
                 if selection.height > execution.max_native_height() {
@@ -4493,7 +4556,7 @@ impl DurableWriter {
         } else {
             let l = &g.state.ledger;
             let staking = l.staking().ok_or(StoreError::Configuration)?;
-            if l.descriptor().dpos_b10_a7_live_local() {
+            if l.descriptor().dpos_b10_retained_live_local() {
                 let selected = staking.retained_selection().ok_or(StoreError::Integrity)?;
                 if selected.transition.predecessor_end != l.height()
                     || selected.transition.selection_height()?.checked_add(1) != Some(l.height())
@@ -4954,7 +5017,7 @@ impl DurableWriter {
             || ledger.height() != projection.height
             || ledger.state_hash() != projection.app_hash
             || ledger.block_context().engine_hash != projection.block_hash
-            || !ledger.descriptor().dpos_b10_a7_live_local()
+            || !ledger.descriptor().dpos_b10_retained_live_local()
         {
             return Err(StoreError::Integrity);
         }
@@ -5263,7 +5326,7 @@ impl DurableWriter {
     pub fn reserve(&self, payment: &[u8]) -> Result<VoteOutcome, StoreError> {
         self.require_network_admission()?;
         self.check_request_size(payment.len(), 0)?;
-        let retained_a7_original = {
+        let retained_live_original = {
             let g = self.lock()?;
             let ledger = &g.state.ledger;
             let descriptor = ledger.descriptor();
@@ -5271,7 +5334,7 @@ impl DurableWriter {
             if !g.state.intents.contains(&(Phase::Reserve, tx)) {
                 g.check_new_intent()?;
                 false
-            } else if descriptor.dpos_b10_a7_live_local()
+            } else if descriptor.dpos_b10_retained_live_local()
                 && reserve_crosses_completed_handover(
                     g.state.local.signing_authority(Phase::Reserve, tx)?,
                     g.state.local.financial_authority_tag(),
@@ -5287,7 +5350,7 @@ impl DurableWriter {
                 false
             }
         };
-        if retained_a7_original {
+        if retained_live_original {
             // The old local intent cannot emit a vote for the new authority.
             // The continuation path reauthenticates the currently installed
             // handover, its learned facts, and admission under the writer lock.
@@ -5897,6 +5960,13 @@ impl DurableWriter {
     /// This method does not sign, persist, recover an intent or expose a vote.
     pub fn historical_payment_duties(&self, tx: Id) -> Result<HistoricalPaymentDuties, StoreError> {
         let g = self.lock()?;
+        Self::historical_payment_duties_locked(&g, tx)
+    }
+
+    fn historical_payment_duties_locked(
+        g: &Inner,
+        tx: Id,
+    ) -> Result<HistoricalPaymentDuties, StoreError> {
         if g.failed || g.state.integrity_halt {
             return Err(StoreError::SigningHalted);
         }

@@ -298,6 +298,7 @@ enum ObserverExecution {
     B10RetainedAdmission,
     B10RetainedFrontierAdmission,
     B10A7LiveLocal,
+    B10A8LiveLocal,
     B09Participation,
 }
 pub struct NativeExecutable {
@@ -642,6 +643,22 @@ impl NativeExecutable {
         }
         Ok(executable)
     }
+    pub fn pin_b10_a8_live_local_controlled(
+        binary: &Path,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, NativeError> {
+        let executable = Self::pin_evidence_controlled(
+            binary,
+            cancel,
+            deadline,
+            include_bytes!("../../../artifacts/abci-observer-b10-a8-lock.json"),
+        )?;
+        if !matches!(executable.execution, ObserverExecution::B10A8LiveLocal) {
+            return Err(NativeError::BinaryPin);
+        }
+        Ok(executable)
+    }
     /// Fresh B08 helper pin; the historical B03 executable/lock remain unchanged.
     pub fn pin_b08_local_controlled(
         binary: &Path,
@@ -744,6 +761,7 @@ impl NativeExecutable {
                 ObserverExecution::B10RetainedFrontierAdmission
             }
             "cec-dpos-b10-a7-live-local-v1" => ObserverExecution::B10A7LiveLocal,
+            "cec-dpos-b10-a8-live-membership-v1" => ObserverExecution::B10A8LiveLocal,
             "cec-dpos-b09-participation-v1" => ObserverExecution::B09Participation,
             _ => return Err(NativeError::BinaryPin),
         };
@@ -994,6 +1012,7 @@ impl NativeExecutable {
                 | ObserverExecution::B10RetainedAdmission
                 | ObserverExecution::B10RetainedFrontierAdmission
                 | ObserverExecution::B10A7LiveLocal
+                | ObserverExecution::B10A8LiveLocal
                 | ObserverExecution::B09Participation
         )
     }
@@ -1146,6 +1165,8 @@ impl NativeProcess {
         }
         if matches!(executable.execution, ObserverExecution::B10A7LiveLocal) {
             selected_arguments.push(std::ffi::OsStr::new("--cec-dpos-b10-a7-live-local"));
+        } else if matches!(executable.execution, ObserverExecution::B10A8LiveLocal) {
+            selected_arguments.push(std::ffi::OsStr::new("--cec-dpos-b10-a8-live-membership"));
         } else if executable.authority_continuity() {
             selected_arguments.push(std::ffi::OsStr::new("--cec-dpos-b03-authority-continuity"));
         }

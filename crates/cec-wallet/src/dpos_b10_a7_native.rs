@@ -15,7 +15,7 @@ use cec_abci::{
     client_trust::{ClientTrust, GuardMode, IndependentHeaderPin, SystemClock},
     genesis::ApplicationGenesis,
 };
-use cec_core::{Id, pndr_dpos_b10_a7_binding as a7};
+use cec_core::{Id, pndr_dpos_b10_a7_binding as a7, pndr_dpos_b10_a8_binding as a8};
 use rand_core::{OsRng, RngCore};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -119,6 +119,8 @@ fn run_approved(
         Command::Prove { .. } => "deposit_prove_and_retain",
         Command::Check { .. } => "deposit_candidate_check",
         Command::Submit { .. } => "deposit_submit_and_retain",
+        Command::Reserve { .. } => "deposit_reserve_and_retain",
+        Command::RecoverReservation { .. } => "same_deposit_reservation_recovered",
         Command::ContinueSubmission { .. } => "deposit_continue_and_retain",
         Command::Confirm { .. } => "confirmed_owner_accounting",
         _ => "owner_approved_command",
@@ -141,7 +143,7 @@ fn load_genesis(
     request: &NativeRequest,
     root: &Path,
     deadline: Instant,
-) -> (Arc<ApplicationGenesis>, [SocketAddr; a7::MEMBERS]) {
+) -> (Arc<ApplicationGenesis>, Vec<SocketAddr>) {
     let authorization = checked_pin(
         &request.authorization,
         cec_ledger::descriptor::MAX_DESCRIPTOR_BYTES,
@@ -161,8 +163,13 @@ fn load_genesis(
     );
     let rpc = format!("http://{}", node["engine_rpc"].as_str().unwrap());
     let profile = cec_abci::cli::NamProfileFiles::load(&request.profile_directory).unwrap();
+    let load = if a8::checked_run_root(root) {
+        ApplicationGenesis::load_dpos_b10_a8_live_local_with_cancel
+    } else {
+        ApplicationGenesis::load_dpos_b10_a7_live_local_with_cancel
+    };
     let genesis = Arc::new(
-        ApplicationGenesis::load_dpos_b10_a7_live_local_with_cancel(
+        load(
             &request.history_helper,
             &request.engine_genesis,
             &rpc,
@@ -180,9 +187,7 @@ fn load_genesis(
     let addresses = nodes
         .iter()
         .map(|node| node["api_address"].as_str().unwrap().parse().unwrap())
-        .collect::<Vec<_>>()
-        .try_into()
-        .unwrap();
+        .collect();
     (genesis, addresses)
 }
 
@@ -202,7 +207,7 @@ fn native_read(
 }
 
 fn audit_original_writers(
-    addresses: [SocketAddr; a7::MEMBERS],
+    addresses: Vec<SocketAddr>,
     transaction: &str,
     candidate: Id,
     deadline: Instant,
@@ -300,18 +305,27 @@ fn continuation_command(
     transaction: &str,
     candidate_sha256: &str,
     config: Id,
+    reserved: bool,
 ) -> Command {
     let original = serde_json::to_vec(&RuntimeRequest {
         schema: runtime_ipc::SCHEMA.into(),
         command: TypedRuntimeCommand::Staking {
-            operation: Command::Submit { plan: plan.into() },
+            operation: if reserved {
+                Command::Reserve { plan: plan.into() }
+            } else {
+                Command::Submit { plan: plan.into() }
+            },
         },
     })
     .unwrap();
     runtime_ipc::decode_request(&original).unwrap();
     let request_hash: Id = Sha256::digest(original).into();
     let mut correction = Sha256::new();
-    correction.update(b"CEC-DPOS-B10-A7-ORIGINAL-DEPOSIT-CORRECTION-v1\0");
+    correction.update(if reserved {
+        b"CEC-DPOS-B10-A8-ORIGINAL-DEPOSIT-CONTINUATION-v1\0".as_slice()
+    } else {
+        b"CEC-DPOS-B10-A7-ORIGINAL-DEPOSIT-CORRECTION-v1\0".as_slice()
+    });
     correction.update(config);
     correction.update(request_hash);
     correction.update(digest(transaction));
@@ -345,7 +359,12 @@ fn audit(root: &Path, request: &NativeRequest, genesis: &ApplicationGenesis, dea
     assert_eq!(pin.header_height(), request.history_height + 1);
     let mut clock = SystemClock;
     let start = Instant::now();
-    let mut current = ClientTrust::bootstrap_b10_a7_live_local(
+    let bootstrap = if genesis.ledger().descriptor().dpos_b10_a8_live_local() {
+        ClientTrust::bootstrap_b10_a8_live_local
+    } else {
+        ClientTrust::bootstrap_b10_a7_live_local
+    };
+    let mut current = bootstrap(
         genesis,
         &request.history_helper,
         &request.engine_genesis,
@@ -374,11 +393,49 @@ fn audit(root: &Path, request: &NativeRequest, genesis: &ApplicationGenesis, dea
                 u128::from(principal_atoms) * u128::from(cec_nam::dpos::Q)
             );
             assert_eq!(ledger.collected_fees(), u128::from(fee));
-            json!({"height":height,"index":index,"transaction":hex::encode(transaction),
+            let mut accounting = json!({"height":height,"index":index,"transaction":hex::encode(transaction),
             "pool":pool,"role":role,"principal_atoms":principal_atoms,"fee":fee,
             "collected_fees":ledger.collected_fees().to_string(),"source_consumed":true,
             "effective_height":entry.effective_height,"realized_height":entry.realized_height,
-            "refunded_height":entry.refunded_height})
+            "refunded_height":entry.refunded_height});
+            if ledger.descriptor().dpos_b10_a8_live_local() {
+                let selected = load(&root.join("controls"), "membership.json");
+                let bond = load(&root.join("controls"), "bond.json");
+                let pool = digest(selected["pool_hex"].as_str().unwrap());
+                let source = digest(bond["source_hex"].as_str().unwrap());
+                let bond_id = digest(bond["identity_hex"].as_str().unwrap());
+                let bond_principal = bond["principal_atoms"].as_u64().unwrap();
+                let (bond_height, bond_index) = ledger.applied_checked(&bond_id).unwrap().unwrap();
+                let funded = staking.entry_record_checked(source).unwrap().unwrap();
+                assert!(staking.source_consumed_checked(source).unwrap());
+                assert_eq!((funded.accepted_height, funded.accepted_operation), (bond_height, bond_index));
+                assert_eq!(funded.pending.pool, pool);
+                assert!(funded.pending.role == cec_nam::genesis_partition::Role::SelfBond);
+                assert_eq!(funded.pending.units.get(), u128::from(bond_principal) * u128::from(cec_nam::dpos::Q));
+                let mapping = ledger.financial_mapping_at(ledger.height()).unwrap();
+                let expected_financial = digest(selected["financial_key_hex"].as_str().unwrap());
+                assert_eq!(mapping.len(), 5);
+                assert_eq!(mapping[4], (pool, expected_financial));
+                let history = staking.consensus_history(pool).unwrap();
+                assert_eq!(history.len(), 1);
+                let (old, new, accepted, emitted, effective, request_id) = history[0];
+                assert_eq!(hex::encode(old), selected["entrant_hex"]);
+                assert_eq!(hex::encode(new), selected["successor_hex"]);
+                let next_roster = ledger.cec_roster_at(ledger.height() + 1).unwrap();
+                accounting["membership"] = json!({
+                    "slot":4, "pool_hex":selected["pool_hex"], "financial_key_hex":selected["financial_key_hex"],
+                    "financial_mapping":mapping.into_iter().map(|(pool,key)|json!({
+                        "pool_hex":hex::encode(pool), "key_hex":hex::encode(key)
+                    })).collect::<Vec<_>>(),
+                    "next_financial_authority_hex":hex::encode(next_roster.authority_tag().unwrap().encode()),
+                    "bond":{"height":bond_height,"index":bond_index,"principal_atoms":bond_principal,
+                            "transaction":hex::encode(bond_id),"effective_height":funded.effective_height},
+                    "rotation":{"predecessor":hex::encode(old),"successor":hex::encode(new),
+                        "accepted_height":accepted,"emitted_height":emitted,"effective_height":effective,
+                        "request_id":hex::encode(request_id)}
+                });
+            }
+            accounting
         })
         .unwrap();
     let observed = serde_json::to_value(current.observe(&mut clock).unwrap()).unwrap();
@@ -398,7 +455,8 @@ async fn live_owner_phase() {
     let request: Request =
         serde_json::from_slice(&crate::secret_store::read_private(&config, 64 * 1024).unwrap())
             .unwrap();
-    assert!(a7::checked_run_root(&request.root));
+    let membership = cec_core::pndr_dpos_b10_a8_binding::checked_run_root(&request.root);
+    assert!(a7::checked_run_root(&request.root) || membership);
     assert!(config.starts_with(&request.root) && request.password_file.starts_with(&request.root));
     let deadline = Instant::now()
         .checked_add(Duration::from_secs(request.timeout_seconds))
@@ -426,7 +484,11 @@ async fn live_owner_phase() {
             },
             random(),
             namespace,
-            "B10 A7 fresh local staking owner",
+            if membership {
+                "B10 A8 fresh local staking owner"
+            } else {
+                "B10 A7 fresh local staking owner"
+            },
         )
         .unwrap();
         let identity = json!({
@@ -452,8 +514,10 @@ async fn live_owner_phase() {
     let (genesis, addresses) = load_genesis(&native, root, deadline);
     timing("pinned_genesis_load", start);
     let submit = match request.phase.as_str() {
-        "submit" => true,
+        "submit" if !membership => true,
+        "reserve" if membership => true,
         "continue" | "confirm" => false,
+        "confirm-retained" | "recover-reserve" if membership => false,
         "audit" => {
             audit(root, &native, &genesis, deadline);
             return;
@@ -619,14 +683,13 @@ async fn live_owner_phase() {
                 .unwrap();
             let prior = &retained["submission_reply"];
             let response = if prior["submission"]["status"] == "NOT_SUBMITTED" {
-                let response = run_approved(
-                    &wallet,
-                    &session,
-                    &mut staking,
-                    Command::Submit { plan },
-                    deadline,
-                )
-                .unwrap();
+                let dispatch = if membership {
+                    Command::Reserve { plan }
+                } else {
+                    Command::Submit { plan }
+                };
+                let response =
+                    run_approved(&wallet, &session, &mut staking, dispatch, deadline).unwrap();
                 retain(root, "owner-deposit-submission.json", &response);
                 response
             } else {
@@ -638,7 +701,7 @@ async fn live_owner_phase() {
             assert_eq!(response["transaction"], checked["transaction"]);
             println!(
                 "A7_OWNER_RESULT {}",
-                json!({"phase":"submit","transaction":response["transaction"],"candidate_sha256":response["candidate_sha256"],"submission":response["submission"]["status"]})
+                json!({"phase":request.phase,"transaction":response["transaction"],"candidate_sha256":response["candidate_sha256"],"submission":response["submission"]["status"]})
             );
         } else {
             let deposit: Command =
@@ -654,23 +717,96 @@ async fn live_owner_phase() {
                 .unwrap();
             assert_eq!(retained["transaction"], checked["transaction"]);
             assert_eq!(retained["candidate_sha256"], checked["candidate_sha256"]);
+            if request.phase == "recover-reserve" {
+                assert!(native.deposit.is_none());
+                let original = load(root, "owner-deposit-submission.json");
+                assert_eq!(retained["submission_reply"], original);
+                assert_eq!(
+                    original["submission"],
+                    json!({"status":"DEFERRED","observation":"NATIVE_ERROR_REPLY","api_code":"UNAVAILABLE"})
+                );
+                let transaction = checked["transaction"].as_str().unwrap();
+                let candidate = checked["candidate_sha256"].as_str().unwrap();
+                let Command::ContinueSubmission {
+                    plan,
+                    original_request_sha256,
+                    transaction,
+                    candidate_sha256,
+                    correction_id,
+                } = continuation_command(
+                    &plan,
+                    transaction,
+                    candidate,
+                    digest(&native.config_hash_hex),
+                    true,
+                )
+                else {
+                    unreachable!()
+                };
+                let mut correction = Sha256::new();
+                correction.update(b"CEC-DPOS-B10-A8-SAME-RESERVE-RECOVERY-v1\0");
+                correction.update(digest(&correction_id));
+                let command = Command::RecoverReservation {
+                    plan,
+                    original_request_sha256,
+                    transaction,
+                    candidate_sha256,
+                    correction_id: hex::encode(correction.finalize()),
+                };
+                let start = Instant::now();
+                wait_financial_window(
+                    native.api_address,
+                    &native.config_hash_hex,
+                    native.history_height,
+                    deadline,
+                );
+                timing("same_reserve_current_financial_window", start);
+                let result =
+                    run_approved(&wallet, &session, &mut staking, command, deadline).unwrap();
+                assert_eq!(result["transaction"], checked["transaction"]);
+                assert_eq!(result["candidate_sha256"], checked["candidate_sha256"]);
+                retain(root, "owner-deposit-reserve-recovery.json", &result);
+                println!(
+                    "A7_OWNER_RESULT {}",
+                    json!({"phase":"recover-reserve","transaction":result["transaction"],
+                        "candidate_sha256":result["candidate_sha256"],"submission":result["submission"]["status"]})
+                );
+                drop(staking);
+                wallet.close().unwrap();
+                return;
+            }
             if request.phase == "continue" {
                 assert!(native.deposit.is_none());
                 let transaction = checked["transaction"].as_str().unwrap();
                 let candidate = checked["candidate_sha256"].as_str().unwrap();
                 let original = load(root, "owner-deposit-submission.json");
                 assert_eq!(retained["submission_reply"], original);
-                assert_eq!(original["submission"]["status"], "DEFERRED");
-                assert_eq!(original["submission"]["observation"], "NATIVE_ERROR_REPLY");
-                assert_eq!(
-                    original["submission"]["api_code"],
-                    serde_json::to_value(cec_api::Code::NotReady).unwrap()
-                );
+                if membership {
+                    let status = original["submission"]["status"].as_str().unwrap();
+                    if status != "RESERVED_NOT_PUBLISHED" {
+                        assert_eq!(
+                            original["submission"],
+                            json!({"status":"DEFERRED","observation":"NATIVE_ERROR_REPLY","api_code":"UNAVAILABLE"})
+                        );
+                        let recovered = load(root, "owner-deposit-reserve-recovery.json");
+                        assert_eq!(recovered["submission"]["status"], "RESERVED_NOT_PUBLISHED");
+                        assert_eq!(recovered["transaction"], transaction);
+                        assert_eq!(recovered["candidate_sha256"], candidate);
+                    }
+                } else {
+                    assert_eq!(original["submission"]["status"], "DEFERRED");
+                    assert_eq!(original["submission"]["observation"], "NATIVE_ERROR_REPLY");
+                    assert_eq!(
+                        original["submission"]["api_code"],
+                        serde_json::to_value(cec_api::Code::NotReady).unwrap()
+                    );
+                }
                 let command = continuation_command(
                     &plan,
                     transaction,
                     candidate,
                     digest(&native.config_hash_hex),
+                    membership,
                 );
                 let binding = serde_json::to_value(&command).unwrap();
                 let prior = &retained["submission_continuation"];
@@ -694,8 +830,11 @@ async fn live_owner_phase() {
                     )
                 } else {
                     let start = Instant::now();
-                    let status =
-                        audit_original_writers(addresses, transaction, digest(candidate), deadline);
+                    let status = if membership {
+                        None
+                    } else {
+                        audit_original_writers(addresses, transaction, digest(candidate), deadline)
+                    };
                     timing("deposit_original_writer_audit", start);
                     if let Some(status) = status {
                         (status, "original_known_to_writer", None)
@@ -758,6 +897,9 @@ async fn live_owner_phase() {
                     deadline,
                 )
                 .unwrap();
+            if request.phase == "confirm-retained" {
+                assert_eq!(prior["completed"], true);
+            }
             let confirmed = if prior["completed"] == true {
                 prior
             } else {

@@ -1030,7 +1030,7 @@ pub(crate) fn is_admitted_public_control(
     admitted: &cec_ledger::NetworkDescriptor,
     payment: &cec_nam::operation::Candidate,
 ) -> bool {
-    (admitted.dpos_b04_local() || admitted.dpos_b10_a7_live_local())
+    (admitted.dpos_b04_local() || admitted.dpos_b10_retained_live_local())
         && admitted.network_admission_allowed()
         && matches!(
             payment.body.kind,

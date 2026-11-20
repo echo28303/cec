@@ -25,6 +25,10 @@ pub enum Action {
     Seal {},
     /// S06 only: select one authenticated cut, or return the unfinished cut.
     Transition {},
+    /// Selected A8 originals only: save native Stage frames for the entry floor.
+    ExportEnrollment {
+        floor_height: u64,
+    },
     /// S06 only: every old participant must seal these same canonical bytes.
     SealTransition {
         transition_b64: String,

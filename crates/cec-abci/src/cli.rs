@@ -43,6 +43,7 @@ pub(super) fn operational_entry_writer_limits() -> WriterResourceLimits {
         queued_verifications: 64,
         max_pending_votes: 4096,
         max_journal_bytes: 68_719_476_736,
+        ..Default::default()
     }
 }
 

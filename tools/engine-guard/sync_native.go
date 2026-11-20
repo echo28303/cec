@@ -366,6 +366,8 @@ func validSyncNativeArguments(expected launchOptions, args []string) bool {
 	flags.StringVar(&parsed.Floor, "floor", "", "")
 	flags.StringVar(&parsed.A7AuthorizationSHA256, "a7-authorization-sha256", "", "")
 	flags.StringVar(&parsed.A7SourceCommit, "a7-source-commit", "", "")
+	flags.StringVar(&parsed.A8AuthorizationSHA256, "a8-authorization-sha256", "", "")
+	flags.StringVar(&parsed.A8SourceCommit, "a8-source-commit", "", "")
 	return flags.Parse(args[2:]) == nil && flags.NArg() == 0 && parsed == expected
 }
 

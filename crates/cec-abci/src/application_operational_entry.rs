@@ -178,8 +178,13 @@ fn encode_projection(
         let (count, root) = p.control_summary.ok_or(StoreError::Integrity)?;
         // The selected live reader joins the stream with authenticated native
         // blocks. Earlier V2 capabilities publish observation alone.
-        if genesis.ledger().descriptor().dpos_b10_a7_live_local() {
-            projection["schema"] = json!("cec-native-authority-b10-a7-live-v1");
+        let descriptor = genesis.ledger().descriptor();
+        if descriptor.dpos_b10_retained_live_local() {
+            projection["schema"] = if descriptor.dpos_b10_a8_live_local() {
+                json!("cec-native-authority-b10-a8-live-v1")
+            } else {
+                json!("cec-native-authority-b10-a7-live-v1")
+            };
             projection["control_tip_hex"] =
                 json!(hex::encode(control_tip.ok_or(StoreError::Integrity)?));
         } else {

@@ -663,3 +663,9 @@ See the [A7 support summary](https://github.com/echo28303/cec-support/blob/codex
 for exact role provenance and scoped component results. P7/B10 remains PARTIAL.
 D04, final D05 and D07 remain OPEN. T01–T04 remain `NOT_RUN` at qualification
 scope. Public activation remains disabled.
+
+
+## A8 live membership
+
+The [A8 live membership path](dpos-b10-live-membership.md) extends the ordinary
+V2 stack with post-genesis enrollment and consensus-key succession.

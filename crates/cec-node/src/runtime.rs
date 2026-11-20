@@ -2,7 +2,8 @@
 //! The exact B06 financial snapshot service instead freshly verifies signed
 //! F/F+1 history against the original writer and exposes no consensus service.
 use crate::{
-    Node, anchor_sync, collector, engine::Engine, error, metrics::Metrics, peer, publication,
+    Node, anchor_sync, collector, engine::Engine, error, live_a7, metrics::Metrics, peer,
+    publication,
 };
 use cec_abci::{
     application::CecApplication,
@@ -453,18 +454,29 @@ fn load_admitted_genesis(
             let manifest =
                 cec_core::cj::parse(&authorization, cec_ledger::descriptor::MAX_DESCRIPTOR_BYTES)
                     .map_err(|_| Code::WrongProfile)?;
-            if manifest["schema_version"]
-                == cec_core::pndr_dpos_b10_a7_binding::AUTHORIZATION_SCHEMA
-            {
+            let a7 = manifest["schema_version"]
+                == cec_core::pndr_dpos_b10_a7_binding::AUTHORIZATION_SCHEMA;
+            let a8 = manifest["schema_version"]
+                == cec_core::pndr_dpos_b10_a8_binding::AUTHORIZATION_SCHEMA;
+            if a7 || a8 {
                 let root = path.parent().ok_or(Code::WrongProfile)?;
                 if path != &root.join("authorization.json")
-                    || !cec_core::pndr_dpos_b10_a7_binding::checked_run_root(root)
+                    || !(if a8 {
+                        cec_core::pndr_dpos_b10_a8_binding::checked_run_root(root)
+                    } else {
+                        cec_core::pndr_dpos_b10_a7_binding::checked_run_root(root)
+                    })
                     || config.selected_financial_history()?.is_some()
                     || !config.routes.iter().all(operational_entry_local_route)
                 {
                     return Err(Code::WrongProfile);
                 }
-                let genesis = ApplicationGenesis::load_dpos_b10_a7_live_local_with_cancel(
+                let loader = if a8 {
+                    ApplicationGenesis::load_dpos_b10_a8_live_local_with_cancel
+                } else {
+                    ApplicationGenesis::load_dpos_b10_a7_live_local_with_cancel
+                };
+                let genesis = loader(
                     &config.native_observer,
                     &config.engine_genesis,
                     &format!("http://{}", config.engine_rpc),
@@ -527,7 +539,7 @@ fn assemble_application(
 ) -> Result<CecApplication> {
     if genesis.ledger().descriptor().dpos_b07_local()
         || genesis.ledger().descriptor().dpos_b08_local()
-        || genesis.ledger().descriptor().dpos_b10_a7_live_local()
+        || genesis.ledger().descriptor().dpos_b10_retained_live_local()
     {
         CecApplication::new_dpos_authority_continuity(
             writer,
@@ -638,13 +650,20 @@ where
     }
     let profile = NamProfileFiles::load(&config.profile_dir).map_err(|_| Code::SafetyHalt)?;
     let genesis = load_admitted_genesis(&config, &profile)?;
-    let a7_live = genesis.ledger().descriptor().dpos_b10_a7_live_local();
-    if config.dpos_b06_financial_history.is_some() != genesis.ledger().descriptor().dpos_b06_local()
+    let descriptor = genesis.ledger().descriptor().clone();
+    let a8_live = descriptor.dpos_b10_a8_live_local();
+    let retained_live = descriptor.dpos_b10_retained_live_local();
+    let membership = live_a7::membership::Selection::for_configuration(&config, &descriptor)?;
+    let enrolled_role = membership.as_ref().filter(|selection| {
+        selection.role.slot() == cec_core::pndr_dpos_b10_a8_binding::FINANCIAL_SLOT
+    });
+    if config.dpos_b06_financial_history.is_some() != descriptor.dpos_b06_local()
         || config.dpos_b04_financial_history.is_some()
             != genesis.ledger().descriptor().dpos_b04_local()
         || config.current_financial_history.is_some()
             && !genesis.ledger().descriptor().dpos_b10_unified_local()
-        || a7_live && (create || config.selected_financial_history()?.is_some())
+        || retained_live && config.selected_financial_history()?.is_some()
+        || retained_live && create && enrolled_role.is_none_or(|s| s.role.index != s.role.slot())
         || config.selected_financial_history()?.is_some()
             && (create || !genesis.ledger().descriptor().network_admission_allowed())
     {
@@ -712,6 +731,11 @@ where
         },
         ..Default::default()
     };
+    let resources = if membership.is_some() {
+        resources.with_a8_local_financial_facts()
+    } else {
+        resources
+    };
     let readers = Arc::new(Semaphore::new(2));
     anchor_sync::peer_hint::validate_sources(
         &config.anchor_sync.sources,
@@ -720,6 +744,8 @@ where
     )?;
     if if config.current_financial_history.is_some() {
         !config.anchor_sync.sources.is_empty()
+    } else if membership.is_some() {
+        config.anchor_sync.sources.len() + 1 != cec_core::pndr_dpos_b10_a8_binding::ROLE_COUNT
     } else {
         config.anchor_sync.sources.len() + 1 != genesis.ledger().descriptor().members().len()
     } {
@@ -752,17 +778,18 @@ where
         database: config.database.clone(),
         identity: config.identity.clone(),
     };
+    let key = identity::Keypair::from_protobuf_encoding(&private(&config.transport_key, 4096)?)
+        .map_err(|_| Code::Malformed)?;
+    let own_peer = key.public().to_peer_id();
+    if membership.as_ref().is_some_and(|s| s.role.peer != own_peer) {
+        return Err(Code::WrongNetwork);
+    }
+    let token =
+        String::from_utf8(private(&config.metrics_token, 64)?).map_err(|_| Code::Malformed)?;
+    cec_api::id(&token)?;
+    let mut enrollment = None;
     let writer = Arc::new(
-        if create {
-            let identity =
-                ProvisionedIdentity::open_unbound(&config.identity).map_err(error::store)?;
-            DurableWriter::create_nam_with_limits(
-                writer_config,
-                identity,
-                genesis.ledger().clone(),
-                resources,
-            )
-        } else if a7_live {
+        if retained_live {
             let root = config
                 .pndr_local_authorization
                 .as_deref()
@@ -772,11 +799,43 @@ where
                 .ledger()
                 .replay_history_verifier(&root.join("history"))
                 .map_err(error::ledger)?;
-            DurableWriter::open_nam_with_limits_and_replay_history(
+            if let Some(selection) = enrolled_role {
+                let admission = selection.admission(genesis.ledger(), &replay)?;
+                let writer = if create {
+                    let identity = ProvisionedIdentity::open_unbound(&config.identity)
+                        .map_err(error::store)?;
+                    DurableWriter::create_nam_enrolled(
+                        writer_config,
+                        identity,
+                        &admission,
+                        resources,
+                    )
+                } else {
+                    DurableWriter::open_nam_enrolled_with_history_verifier(
+                        writer_config,
+                        &admission,
+                        resources,
+                        &replay,
+                    )
+                };
+                enrollment = Some(Arc::new(admission));
+                writer
+            } else {
+                DurableWriter::open_nam_with_limits_and_replay_history(
+                    writer_config,
+                    genesis.ledger().clone(),
+                    resources,
+                    &replay,
+                )
+            }
+        } else if create {
+            let identity =
+                ProvisionedIdentity::open_unbound(&config.identity).map_err(error::store)?;
+            DurableWriter::create_nam_with_limits(
                 writer_config,
+                identity,
                 genesis.ledger().clone(),
                 resources,
-                &replay,
             )
         } else if genesis.ledger().descriptor().dpos_b10_unified_local() {
             let selected = config
@@ -852,13 +911,6 @@ where
                 .map_err(error::store)?;
         }
     }
-    let key = identity::Keypair::from_protobuf_encoding(&private(&config.transport_key, 4096)?)
-        .map_err(|_| Code::Malformed)?;
-    let own_peer = key.public().to_peer_id();
-    let token =
-        String::from_utf8(private(&config.metrics_token, 64)?).map_err(|_| Code::Malformed)?;
-    cec_api::id(&token)?;
-    let descriptor = genesis.ledger().descriptor().clone();
     let context = genesis.ledger().context();
     let api_limits = api_admission_limits(descriptor.limits().max_frame_bytes, config.max_pending)?;
     if descriptor.dpos_native_financial() {
@@ -878,21 +930,25 @@ where
         .collect::<Result<BTreeMap<_, _>>>()?;
     if peers.len() != config.routes.len()
         || peers.keys().copied().collect::<BTreeSet<_>>()
-            != descriptor
-                .members()
-                .iter()
-                .map(|r| r.transport_peer_id)
+            != live_a7::membership::transport_routes(&descriptor)?
+                .into_iter()
+                .map(|(_, peer)| peer)
                 .collect()
         || !peers.contains_key(&own_peer)
     {
         return Err(Code::WrongNetwork);
     }
     let signer = writer.signer_index().map_err(error::store)? as usize;
-    if descriptor
-        .members()
-        .get(signer)
-        .is_none_or(|member| member.transport_peer_id != own_peer)
-    {
+    let owns_slot = if let Some(selection) = &membership {
+        selection.role.slot() == signer
+            && selection.role.financial_key == writer.public_key().map_err(error::store)?
+    } else {
+        descriptor
+            .members()
+            .get(signer)
+            .is_some_and(|member| member.transport_peer_id == own_peer)
+    };
+    if !owns_slot {
         return Err(Code::WrongNetwork);
     }
     let b06_financial = if config.selected_financial_history()?.is_some() {
@@ -930,7 +986,12 @@ where
         expected_chain_id: genesis.ledger().chain_id(),
         expected_node_id: config.engine_node_id.clone(),
     };
-    let live_a7 = a7_live.then(|| Arc::new(crate::live_a7::FinancialAuthority::default()));
+    let live_authority = retained_live.then(|| {
+        Arc::new(live_a7::FinancialAuthority::new(
+            enrolled_role.map(|selection| selection.role.native_key),
+        ))
+    });
+    let mut authority_bound = false;
     if let Some(selected) = &b06_financial {
         selected.check(&writer)?;
     } else {
@@ -964,14 +1025,39 @@ where
                         && head.height == height
                         && status.app_hash == hex::encode(head.state_hash)
                     {
-                        if let Some(authority) = &live_a7 {
+                        if let Some(authority) = &live_authority {
                             if !authority.observe(Some((&head, &status))) {
                                 continue;
                             }
-                            match writer.bind_b06_financial_authority(authority.clone()) {
-                                Ok(()) => {}
-                                Err(cec_store::StoreError::FastPathDisabled) => continue,
-                                Err(e) => return Err(error::store(e)),
+                            if !authority_bound {
+                                match writer.bind_b06_financial_authority(authority.clone()) {
+                                    Ok(()) => authority_bound = true,
+                                    Err(cec_store::StoreError::FastPathDisabled)
+                                        if a8_live && enrolled_role.is_none()
+                                            && live_a7::membership::awaiting_entrant(
+                                                &writer, &head, cec_api::id(&status.block_id_hash)?,
+                                            )? =>
+                                    {
+                                        // Export can serve this exact authenticated parent while
+                                        // every financial effect still requires a live binding.
+                                        break;
+                                    }
+                                    Err(cec_store::StoreError::FastPathDisabled) => continue,
+                                    Err(e) => return Err(error::store(e)),
+                                }
+                            }
+                            if let Some(admission) = &enrollment {
+                                let enrolling = writer.clone();
+                                let admission = admission.clone();
+                                match storage_read(readers.clone(), move || {
+                                    Ok(enrolling.finish_enrollment_bootstrap(&admission))
+                                })
+                                .await?
+                                {
+                                    Ok(()) => {}
+                                    Err(cec_store::StoreError::FastPathDisabled) => continue,
+                                    Err(e) => return Err(error::store(e)),
+                                }
                             }
                         }
                         break;
@@ -1020,6 +1106,7 @@ where
         engine,
         ready: AtomicBool::new(true),
         b06_financial,
+        awaiting_a8_financial_binding: AtomicBool::new(live_authority.is_some() && !authority_bound),
         workers: Arc::new(Semaphore::new(config.verification_workers)),
         readers,
         fee_collectors: Arc::new(Semaphore::new(1)),
@@ -1033,7 +1120,10 @@ where
             {
                 match &operational_launch {
                     Some(selected) => selected.provenance.clone(),
-                    None if a7_live => crate::health::provenance_with_observer_lock(
+                    None if a8_live => crate::health::provenance_with_observer_lock(
+                        include_bytes!("../../../artifacts/abci-observer-b10-a8-lock.json"),
+                    )?,
+                    None if retained_live => crate::health::provenance_with_observer_lock(
                         include_bytes!("../../../artifacts/abci-observer-b10-a7-lock.json"),
                     )?,
                     None => crate::health::provenance()?,
@@ -1135,10 +1225,25 @@ where
                     status.usable_height() == Some(head.height)
                         && status.app_hash == hex::encode(head.state_hash)
                 });
-            let ready = match &live_a7 {
+            let ready = match &live_authority {
                 Some(authority) => authority.observe(cut),
                 None => cut.is_some(),
             };
+            if ready && !authority_bound && let Some(authority) = &live_authority {
+                match monitor_node.writer.bind_b06_financial_authority(authority.clone()) {
+                    Ok(()) => {
+                        authority_bound = true;
+                        monitor_node.awaiting_a8_financial_binding.store(false, Ordering::Release);
+                    }
+                    Err(cec_store::StoreError::FastPathDisabled) => {}
+                    Err(error) => {
+                        let _ = monitor_node.admission.service.observe(epoch, false, None);
+                        let _ = monitor_node.set_ready(false);
+                        eprintln!("live financial authority binding refused: {}", error::store(error));
+                        break;
+                    }
+                }
+            }
             if ready
                 && let (Some(token), Some(status)) = (recovery, barrier.as_ref())
                 && let Some(height) = status.usable_height()
@@ -1175,6 +1280,7 @@ where
         let mut attempts = BTreeMap::<cec_core::Id, (u8, Instant)>::new();
         loop {
             if relay_node.b06_financial.is_none()
+                && !relay_node.awaiting_a8_financial_binding.load(Ordering::Acquire)
                 && relay_node.ready.load(Ordering::Acquire)
                 && !relay_node.descriptor.dpos_reward_only()
                 && relay_node.descriptor.network_admission_allowed()
@@ -1254,6 +1360,7 @@ where
                 });
             },
             Some(incoming)=network.incoming.recv()=>{
+                if node.awaiting_a8_financial_binding.load(Ordering::Acquire) {let _=incoming.respond(10,&(Code::NotReady as u16).to_le_bytes());continue;}
                 if tasks.len()>=config.max_pending {let _=incoming.respond(10,&(Code::Busy as u16).to_le_bytes());continue;}
                 let node=node.clone();tasks.spawn(async move {
                     let bytes=incoming.bytes.clone();let worker=node.clone();

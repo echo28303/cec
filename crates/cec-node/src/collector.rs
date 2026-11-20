@@ -12,7 +12,7 @@ use cec_core::{
     wire::{Frame, Phase, Reader, put_bytes},
 };
 use cec_network::fixed;
-use cec_store::{ArtifactKind, VoteOutcome};
+use cec_store::{ArtifactKind, ImportedReservation, VoteOutcome};
 use futures::{StreamExt, stream::FuturesUnordered};
 use libp2p::PeerId;
 use std::{
@@ -119,13 +119,13 @@ async fn retained(node: Arc<Node>, tx: Id, kind: u8) -> Option<Vec<u8>> {
         return Some(bytes);
     }
     let mut jobs = FuturesUnordered::new();
-    for (index, member) in node.descriptor.members().iter().enumerate() {
-        let peer = member.transport_peer_id;
+    let routes = crate::live_a7::membership::transport_routes(&node.descriptor).ok()?;
+    for (index, peer) in routes {
         if peer == node.own_peer {
             continue;
         }
         let node = node.clone();
-        jobs.push(async move { (index as u32, fetch(&node, peer, tx, kind).await) });
+        jobs.push(async move { (index, fetch(&node, peer, tx, kind).await) });
     }
     while let Some((index, result)) = jobs.next().await {
         let mut diagnostic =
@@ -169,9 +169,27 @@ pub(crate) async fn phase(
     attempt: u8,
     preferences: Arc<publish_reference::Preferences>,
 ) -> Result<Certificate> {
+    phase_in_authority(node, payment, rc, phase, attempt, preferences, None).await
+}
+
+async fn phase_in_authority(
+    node: Arc<Node>,
+    payment: Arc<Vec<u8>>,
+    rc: Option<Arc<Vec<u8>>>,
+    phase: Phase,
+    attempt: u8,
+    preferences: Arc<publish_reference::Preferences>,
+    continuation: Option<ImportedReservation>,
+) -> Result<Certificate> {
     let started = Instant::now();
     let tx = node.payment_id(&payment)?;
-    let roster = Arc::new(node.current_roster()?);
+    let (roster, routes) = crate::live_a7::membership::current_routes(&node)?;
+    if continuation.is_some_and(|selected| {
+        phase != Phase::Publish || roster.authority_tag() != Some(selected.authority())
+    }) {
+        return Err(Code::NotReady);
+    }
+    let roster = Arc::new(roster);
     let stage = match phase {
         Phase::Reserve => Stage::Reserve,
         Phase::Publish => Stage::Publish,
@@ -198,11 +216,10 @@ pub(crate) async fn phase(
     }
     let body = Arc::new(body);
     let mut jobs = FuturesUnordered::new();
-    for (index, member) in node.descriptor.members().iter().enumerate() {
-        if roster.power(index as u32) == 0 {
+    for (index, target) in routes {
+        if roster.power(index) == 0 {
             continue;
         }
-        let target = member.transport_peer_id;
         let roster = roster.clone();
         let node = node.clone();
         let body = body.clone();
@@ -229,7 +246,9 @@ pub(crate) async fn phase(
                             let result = match phase {
                                 Phase::Publish => {
                                     let rc = rc.as_ref().ok_or(Code::Malformed)?;
-                                    if admission.descriptor.dpos_native_financial()
+                                    if let Some(selection) = continuation {
+                                        writer.continue_reserved_publish(&payment, rc, selection)
+                                    } else if admission.descriptor.dpos_native_financial()
                                         && admission.certificate_roster(rc)?.authority_tag()
                                             != admission.current_roster()?.authority_tag()
                                     {
@@ -255,7 +274,7 @@ pub(crate) async fn phase(
                             node.writer
                                 .validate_vote_emission(&pending)
                                 .map_err(error::store)?;
-                            if pending.vote.signer != index as u32
+                            if pending.vote.signer != index
                                 || pending.vote.phase != phase
                                 || pending.vote.tx != tx
                             {
@@ -325,7 +344,7 @@ pub(crate) async fn phase(
                         &node,
                         &roster,
                         &response.bytes,
-                        index as u32,
+                        index,
                         phase,
                         tx,
                     )?;
@@ -339,7 +358,7 @@ pub(crate) async fn phase(
                 }
             }
             .await;
-            (index as u32, origin, result)
+            (index, origin, result)
         });
     }
     let mut votes: Vec<Vote> = Vec::new();
@@ -540,13 +559,12 @@ pub(crate) async fn publish_receipt(node: Arc<Node>, tx: Id, receipt: Vec<u8>) -
     put_bytes(&mut entry, &receipt).map_err(error::core)?;
     let receipt = Arc::new(receipt);
     let mut jobs = FuturesUnordered::new();
-    for (index, member) in node.descriptor.members().iter().enumerate() {
-        if member.transport_peer_id == node.own_peer {
+    for (index, target) in crate::live_a7::membership::transport_routes(&node.descriptor)? {
+        if target == node.own_peer {
             continue;
         }
         let node = node.clone();
         let receipt = receipt.clone();
-        let target = member.transport_peer_id;
         jobs.push(async move {
             receipt_relay::relay(
                 &node.network,
@@ -559,7 +577,7 @@ pub(crate) async fn publish_receipt(node: Arc<Node>, tx: Id, receipt: Vec<u8>) -
                         Diagnostic::new(Some(tx), Stage::ReceiptRelay, origin, Outcome::Started)
                             .result(result);
                     diagnostic.attempt = Some(attempt);
-                    diagnostic.peer_index = Some(index as u32);
+                    diagnostic.peer_index = Some(index);
                     node.metrics.diagnostic(diagnostic);
                 },
             )
@@ -594,6 +612,72 @@ pub(crate) async fn publish_receipt(node: Arc<Node>, tx: Id, receipt: Vec<u8>) -
 pub(crate) async fn test_publish_receipt(node: Arc<Node>, tx: Id, receipt: Vec<u8>) -> Result<()> {
     publish_receipt(node, tx, receipt).await
 }
+
+fn encode_receipt(node: &Node, payment: &[u8], rc: &[u8], pc: &Certificate) -> Result<Vec<u8>> {
+    let original = node.certificate_roster(rc)?;
+    let reserve = Certificate::decode(rc, &original).map_err(error::core)?;
+    Receipt::encode_selected(payment, &reserve, pc, node.descriptor.receipt_profile())
+        .map_err(error::core)
+}
+
+/// Continue only the reservation selected by the owning writer's completed
+/// cut. The ordinary Submit collector keeps its own retry and Reserve policy.
+pub(crate) async fn continue_reserved_payment(
+    node: Arc<Node>,
+    payment_b64: String,
+    reserve_b64: String,
+    check_only: bool,
+) -> Result<serde_json::Value> {
+    if !node.descriptor.dpos_b10_a8_live_local() {
+        return Err(Code::WrongProfile);
+    }
+    node.require_ready()?;
+    let _permit = if check_only {
+        None
+    } else {
+        Some(
+            node.fee_collectors
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| Code::Busy)?,
+        )
+    };
+    let limits = node.descriptor.limits();
+    let payment = Arc::new(cec_api::decode(&payment_b64, limits.max_transaction_bytes)?);
+    let reserve = Arc::new(cec_api::decode(&reserve_b64, limits.max_frame_bytes)?);
+    let tx = node.payment_id(&payment)?;
+    let (original_payment, original_reserve) = (payment.clone(), reserve.clone());
+    let issuer = node.clone();
+    let selection = node
+        .blocking(move || {
+            issuer.require_ready()?;
+            issuer
+                .writer
+                .select_imported_reservation(&original_payment, &original_reserve)
+                .map_err(error::store)
+        })
+        .await?;
+    if check_only {
+        return Ok(serde_json::json!({
+            "tx_id_hex":hex::encode(tx),
+            "status":"IMPORTED_RESERVATION_READY"
+        }));
+    }
+    let publication = phase_in_authority(
+        node.clone(),
+        payment.clone(),
+        Some(reserve.clone()),
+        Phase::Publish,
+        0,
+        Arc::new(publish_reference::Preferences::default()),
+        Some(selection),
+    )
+    .await?;
+    let receipt = encode_receipt(&node, &payment, &reserve, &publication)?;
+    publish_receipt(node, tx, receipt).await?;
+    Ok(serde_json::json!({"tx_id_hex":hex::encode(tx),"status":"SUBMITTED_UNKNOWN"}))
+}
+
 async fn collect_inner(node: Arc<Node>, payment: Vec<u8>) -> Result<()> {
     let tx = node.payment_id(&payment)?;
     peer::cheap_payment(&node, &payment)?;
@@ -664,17 +748,7 @@ async fn collect_inner(node: Arc<Node>, payment: Vec<u8>) -> Result<()> {
                     )
                     .await;
                     if let Ok(pc) = publication {
-                        let original_roster = node.certificate_roster(rc)?;
-                        let rc = Certificate::decode(rc, &original_roster).map_err(error::core)?;
-                        receipt = Some(
-                            Receipt::encode_selected(
-                                &payment,
-                                &rc,
-                                &pc,
-                                node.descriptor.receipt_profile(),
-                            )
-                            .map_err(error::core)?,
-                        );
+                        receipt = Some(encode_receipt(&node, &payment, rc, &pc)?);
                     }
                 }
             }

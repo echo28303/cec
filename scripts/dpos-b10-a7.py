@@ -391,14 +391,36 @@ class Live:
         self.wait(lambda: self.tip(indices) >= height, f"A7_HEIGHT_{height}", 45 + 30 * (height-1))
         self.mark("committed", height=height, indices=list(indices))
 
-    def launch(self, indices):
+    def role_home(self, index):
+        return self.root / f"v{index}"
+
+    def native_guard_command(self, index):
+        return guard_command(self.root, "start", index, self.public, self.selection, self.network,
+                             self.prepared["genesis_sha256"], self.prepared["permit_sha256"])
+
+    def financial_role(self, slot):
+        return slot
+
+    def financial_release_slots(self, required):
+        return range(4)
+
+    def before_financial_ack(self, index, required, slots, view):
+        pass
+
+    def pin_profile(self):
+        return PROFILE
+
+    def launch(self, indices, *, create=(), floors=None):
         for i in indices:
             self.generations[i] += 1
             env = {"CEC_BENCH_NODE_EVENTS": str(self.output / f"node-{i}-{self.generations[i]}.events.jsonl")}
             if self.node_revision is not None:
                 env["CEC_A7_NODE_REVISION_SHA256"] = self.node_revision
+            command = [self.node, "--config", self.role_home(i) / "node.json"]
+            if i in create:
+                command.append("--create")
             self.apps[i] = self.owned.spawn(f"node-{i}-{self.generations[i]}",
-                [self.node, "--config", self.root / f"v{i}/node.json"], env)
+                command, env)
         def abci_bound():
             for i in indices:
                 with socket.create_connection(b07.address(self.nodes[i]["abci"]), timeout=.3):
@@ -406,9 +428,10 @@ class Live:
             return True
         self.wait(abci_bound, "A7_ABCI_BOUND", 120, list(self.apps.values()))
         for i in indices:
-            self.engines[i] = self.owned.spawn(f"engine-create-{i}-{self.generations[i]}", guard_command(
-                self.root, "start", i, self.public, self.selection, self.network,
-                self.prepared["genesis_sha256"], self.prepared["permit_sha256"]))
+            command = self.native_guard_command(i)
+            if floors and i in floors:
+                command += ["--floor", json.dumps(floors[i], sort_keys=True, separators=(",", ":"))]
+            self.engines[i] = self.owned.spawn(f"engine-create-{i}-{self.generations[i]}", command)
         self.mark("services_started", indices=list(indices))
 
     def capture(self, through, index):
@@ -432,7 +455,7 @@ class Live:
                  "header_hash": block["block_id"]["hash"].lower(), "chain_id": self.public["chain_id"],
                  "engine_genesis_sha256": self.prepared["genesis_sha256"],
                  "cec_genesis_hash": permit["genesis_hash_hex"], "descriptor": permit["descriptor_id_hex"],
-                 "config_hash": permit["config_hash_hex"], "local_profile": PROFILE}
+                 "config_hash": permit["config_hash_hex"], "local_profile": self.pin_profile()}
         if path.exists():
             need(read(path) == value, "A7_CHANGED_INDEPENDENT_HEADER")
         else:
@@ -474,7 +497,7 @@ class Live:
             need(engine.wait(timeout=45) == 0 or not audit, "A7_NATIVE_CLEAN_EXIT")
             self.engines.pop(i)
             if audit:
-                native[i] = b01.cut(self.root, i)
+                native[i] = b01.cut(self.root, self.role_home(i).name.removeprefix("v"))
         for i in live_apps:
             os.kill(self.apps[i].pid, signal.SIGTERM)
             need(self.apps[i].wait(timeout=45) == 0, "A7_APPLICATION_CLEAN_EXIT")
@@ -483,7 +506,7 @@ class Live:
             need(row and row["abci_joined"] and row["application_signing_barrier"] and
                  row["active_workers"] == row["active_collectors"] == 0, "A7_APPLICATION_BARRIER")
         if audit:
-            need(all(b01.cut(self.root, i) == before for i, before in native.items()), "A7_SIGNING_AFTER_BARRIER")
+            need(all(b01.cut(self.root, self.role_home(i).name.removeprefix("v")) == before for i, before in native.items()), "A7_SIGNING_AFTER_BARRIER")
         self.mark("ordered_stop", indices=list(indices), native_floors=native)
         return native
 
@@ -520,7 +543,7 @@ class Live:
         app_hash = base64.b64decode(app["last_block_app_hash"], validate=True).hex()
         # /status names the header's previous application hash. The current
         # post-state comes from ABCI and the matching guarded writer projection.
-        projection = read(self.root / f"v{index}/engine/config/cec-native-authority.json")
+        projection = read(self.role_home(index) / "engine/config/cec-native-authority.json")
         if (projection["height"] != height or projection["app_hash_hex"] != app_hash or
                 projection["block_hash_hex"] != engine["latest_block_hash"].lower()):
             return None
@@ -561,6 +584,7 @@ class Live:
             slots = read(target / "handover-view.json")
 
             def original(index, name, action):
+                role = self.financial_role(index)
                 save(target / f"{name}-{index}-request.json", action)
                 effect = name in {"report", "ack", "release"}
                 cutoff = min(self.work_end, time.monotonic()+45)
@@ -568,9 +592,9 @@ class Live:
                 while time.monotonic() < cutoff:
                     attempt += 1
                     if effect:
-                        cut = self.wait(lambda: self.current_effect_cut(index), "A7_FRESH_EFFECT_CUT", 20)
+                        cut = self.wait(lambda: self.current_effect_cut(role), "A7_FRESH_EFFECT_CUT", 20)
                         save(target / f"{name}-{index}-cut-{attempt}.json", cut)
-                    reply = self.api(index, "dpos_p5_control", timeout=30, action=action)
+                    reply = self.api(role, "dpos_p5_control", timeout=30, action=action)
                     if reply.get("ok"):
                         save(target / f"{name}-{index}.json", reply)
                         return reply["data"]
@@ -595,9 +619,10 @@ class Live:
                 original(index, "report", {"kind": "seal_transition", "transition_b64": view["transition_b64"]})
             phase(self.owned, self.root, "handover-manifest", fixture, fixture=self.fixture)
             for index in slots["target_slots"]:
+                self.before_financial_ack(index, required, slots, view)
                 original(index, "ack", {"kind": "install", "sha256_hex": upload(index, "manifest")})
             phase(self.owned, self.root, "handover-completion", fixture, fixture=self.fixture)
-            for index in range(4):
+            for index in self.financial_release_slots(required):
                 original(index, "release", {"kind": "release", "sha256_hex": upload(index, "completion")})
             self.mark("financial_handover", transition=view["transition_id_hex"],
                       old=slots["old_slots"], target=slots["target_slots"])

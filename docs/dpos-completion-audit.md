@@ -1822,3 +1822,21 @@ See the [maintained A7 contract and result](dpos-b10-backend-finish.md#a7-live-l
 and [A7 support summary](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B10/P7/A7-SUMMARY.md).
 P7/B10 remains PARTIAL. D04, final D05 and D07 remain OPEN. T01–T04 remain
 `NOT_RUN` at qualification scope. Public activation remains disabled.
+
+### 2026-11-20 UTC — B10/P7 A8 live membership
+
+**A8 isolated live membership journey PASS.** The ordinary native services
+admitted the fifth member at H47 from H46 and its successor at H62 from H61.
+Both first precommits match their signed follow-on LastCommit and were required
+for strict weighted quorum. The exact four-to-five and five-to-five financial
+handovers completed. The original protected Deposit committed once at H53,
+produced one 25-atom claim at zero fee, and reopened with duplicate refusal.
+
+The used successor retained both private histories and signed H64 after an
+ordinary process restart. Independent SystemClock replay authenticated F69,
+signed H70 and the H71 authority. E67 was installed and no financial cut was due
+at F69. All services shut down cleanly. See the [maintained A8 result](dpos-b10-live-membership.md)
+and the separate [A8 support summary](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B10/P7/A8-SUMMARY.md).
+
+P7/B10 remains PARTIAL. D04, final D05 and D07 remain OPEN. T01–T04 remain
+`NOT_RUN` at qualification scope. Public activation remains disabled.

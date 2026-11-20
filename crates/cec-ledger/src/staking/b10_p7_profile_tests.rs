@@ -221,6 +221,20 @@ fn b10_p7_current_selection_dispatch_and_independent_permit() {
             json!(cec_core::pndr_dpos_b10_a6_binding::OWNER_FRONTIER_DESCRIPTOR_SCHEMA);
         assert!(parse(&live).is_err());
 
+        use cec_core::pndr_dpos_b10_a8_binding as a8;
+        live["schema_version"] = json!(a8::DESCRIPTOR_SCHEMA);
+        assert!(parse(&live).is_err());
+        live["staking"]["local_profile_hex"] = json!(hex::encode(a8::profile()));
+        let a8_descriptor = parse(&live).unwrap();
+        assert!(a8_descriptor.dpos_b10_a8_live_local());
+        assert!(!a8_descriptor.dpos_b10_a7_live_local());
+        assert!(a8_descriptor.dpos_b10_retained_frontier_local());
+        assert!(!a8_descriptor.network_admission_allowed());
+        assert_eq!(a8_descriptor.staking_config().unwrap().epoch_blocks(), 5);
+        assert_eq!(a8_descriptor.members().len(), 4);
+        live["schema_version"] = json!(a7::DESCRIPTOR_SCHEMA);
+        assert!(parse(&live).is_err());
+
         let mut control = Candidate {
             body: Body {
                 context: a7_descriptor.nam_context().clone(),

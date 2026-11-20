@@ -144,6 +144,8 @@ type launchOptions struct {
 	Floor                   string
 	A7AuthorizationSHA256   string
 	A7SourceCommit          string
+	A8AuthorizationSHA256   string
+	A8SourceCommit          string
 }
 
 func validatedGenesis(home string, id identity, opts launchOptions) (*types.GenesisDoc, binding, error) {
@@ -221,7 +223,7 @@ func validatedGenesisWithAuthorization(home string, id identity, opts launchOpti
 	pub, _ := hex.DecodeString(id.PublicKey)
 	index, val := types.NewValidatorSet(vals).GetByAddress(ed25519.PubKey(pub).Address())
 	if val == nil || !bytes.Equal(val.PubKey.Bytes(), pub) {
-		if descriptor == nil || (descriptor.Schema == b07DescriptorSchema || descriptor.Schema == b08DescriptorSchema) || !continuityDescriptor(descriptor.Schema) {
+		if descriptor == nil || (descriptor.Schema == b07DescriptorSchema || descriptor.Schema == b08DescriptorSchema) || !(continuityDescriptor(descriptor.Schema) || descriptor.Schema == a8DescriptorSchema) {
 			return nil, b, errors.New("native key absent from genesis")
 		}
 		// This is only a context projection. BIND/start still require retained PoP,
@@ -233,7 +235,7 @@ func validatedGenesisWithAuthorization(home string, id identity, opts launchOpti
 		return nil, b, err
 	}
 	b = binding{RunID: opts.RunID, CECConfigHash: opts.CECConfigHash, GenesisSHA256: opts.GenesisSHA256, ChainID: gen.ChainID, ValidatorIndex: index, NativeConfigSHA256: sha(configRaw), Operational: operational}
-	if descriptor != nil && descriptor.Schema == a7DescriptorSchema {
+	if descriptor != nil && retainedLiveDescriptor(descriptor.Schema) {
 		authorization, err := readA7(opts, id, descriptor, b)
 		if err != nil {
 			return nil, binding{}, err
@@ -241,9 +243,9 @@ func validatedGenesisWithAuthorization(home string, id identity, opts launchOpti
 		if selected != nil {
 			*selected = *authorization
 		}
-		b.A7AuthorizationSHA256 = opts.A7AuthorizationSHA256
-	} else if opts.A7AuthorizationSHA256 != "" || opts.A7SourceCommit != "" {
-		return nil, binding{}, errors.New("A7 selection requires its native descriptor")
+		b.A7AuthorizationSHA256, b.A8AuthorizationSHA256 = opts.A7AuthorizationSHA256, opts.A8AuthorizationSHA256
+	} else if opts.A7AuthorizationSHA256 != "" || opts.A7SourceCommit != "" || opts.A8AuthorizationSHA256 != "" || opts.A8SourceCommit != "" {
+		return nil, binding{}, errors.New("live selection requires its native descriptor")
 	}
 	return &gen, b, nil
 }
@@ -258,12 +260,16 @@ func bindFresh(opts launchOptions) error {
 		(g.journal.sequence == 3 && g.genesisPopIntent != nil && g.genesisPopResult != nil)) {
 		return errors.New("identity already bound")
 	}
-	gen, b, err := validatedGenesis(opts.Home, g.id, opts)
+	var selection a7Authorization
+	gen, b, err := validatedGenesisSelected(opts.Home, g.id, opts, &selection)
 	if err != nil {
 		return err
 	}
 	if _, err = dposP3SyncKeys(gen, b, g.id, g.genesisPopIntent, g.genesisPopResult); err != nil {
 		return err
+	}
+	if selection.Member != nil && !selection.Member.matchesRequest(selection.Network, g.genesisPopIntent) {
+		return errors.New("A8 selected custody role differs from retained possession")
 	}
 	configuration, err := loadConfiguration(opts.Home)
 	if err != nil {
@@ -394,8 +400,12 @@ func (p *guardedProvider) provide(c *cfg.Config, logger log.Logger) (*node.Node,
 	if err != nil {
 		return nil, err
 	}
-	if g.bound.A7AuthorizationSHA256 != "" {
-		logger.Info("CEC_A7_PRIVATE_CUSTODY_AUDITED", "elapsed_ms", time.Since(auditStarted).Milliseconds(),
+	if g.bound.A7AuthorizationSHA256 != "" || g.bound.A8AuthorizationSHA256 != "" {
+		event := "CEC_A7_PRIVATE_CUSTODY_AUDITED"
+		if g.bound.A8AuthorizationSHA256 != "" {
+			event = "CEC_A8_PRIVATE_CUSTODY_AUDITED"
+		}
+		logger.Info(event, "elapsed_ms", time.Since(auditStarted).Milliseconds(),
 			"records", g.journal.sequence, "journal_bytes", g.journal.size)
 	}
 	ready := false
@@ -480,7 +490,7 @@ func (p *guardedProvider) provide(c *cfg.Config, logger log.Logger) (*node.Node,
 		// Initial startup also goes through the pinned projection join. During
 		// NewNode the ABCI wrapper refuses all pre-RPC FinalizeBlock replay.
 		g.operational = &operationalAuthority{home: p.options.Home, genesis: gen, descriptor: descriptor, logger: logger}
-		if descriptor.Schema == a7DescriptorSchema {
+		if retainedLiveDescriptor(descriptor.Schema) {
 			g.operational.a7 = &a7Selection
 		}
 	}

@@ -144,7 +144,19 @@ fn validate_topology_routes(
     } else {
         matches!(nodes.len(), 4 | 9)
     };
-    if !supported_count || own >= nodes.len() {
+    if !supported_count {
+        return Err(Code::WrongNetwork);
+    }
+    validate_selected_routes(routes, sources, nodes, own)
+}
+
+fn validate_selected_routes(
+    routes: &[crate::runtime::Route],
+    sources: &[crate::anchor_sync::peer_hint::Source],
+    nodes: &[Value],
+    own: usize,
+) -> Result<()> {
+    if own >= nodes.len() {
         return Err(Code::WrongNetwork);
     }
     let configured_routes = routes
@@ -342,12 +354,14 @@ fn validate_current_snapshot_configuration(
 }
 
 const A7_NODE_REVISION_ENV: &str = "CEC_A7_NODE_REVISION_SHA256";
+const A8_NODE_REVISION_ENV: &str = "CEC_A8_NODE_REVISION_SHA256";
 
-fn a7_node_role_revision(
+fn retained_live_node_role_revision(
     root: &Path,
     selection_sha256: &str,
     original_authorization: cec_core::Id,
     original_node: &str,
+    schema: &str,
 ) -> Result<String> {
     use rustix::fs::{Mode, OFlags, open, openat};
 
@@ -411,7 +425,7 @@ fn a7_node_role_revision(
     let record = cec_core::cj::exact_fields(&value, FIELDS).map_err(|_| Code::WrongNetwork)?;
     let new_node = text(&record["node_sha256_hex"])?;
     let source = text(&record["source_commit"])?;
-    if record["schema_version"] != "cec-dpos-b10-a7-node-role-revision-v1"
+    if record["schema_version"] != schema
         || Some(text(&record["run_root"])?) != root.to_str()
         || cec_api::id(text(&record["original_authorization_sha256_hex"])?)?
             != original_authorization
@@ -436,12 +450,22 @@ pub(crate) fn validate_configuration(config: &Config, genesis: &ApplicationGenes
         .local_pndr_authorization()
         .ok_or(Code::FastPathDisabled)?;
     let manifest = permit.manifest();
-    let a7_live = descriptor.dpos_b10_a7_live_local();
-    let node_revision = std::env::var_os(A7_NODE_REVISION_ENV);
-    if node_revision.is_some() && !a7_live {
+    let retained_live = descriptor.dpos_b10_retained_live_local();
+    let membership = descriptor.dpos_b10_a8_live_local();
+    let a7_revision = std::env::var_os(A7_NODE_REVISION_ENV);
+    let a8_revision = std::env::var_os(A8_NODE_REVISION_ENV);
+    if a7_revision.is_some() && !descriptor.dpos_b10_a7_live_local()
+        || a8_revision.is_some() && !membership
+    {
         return Err(Code::WrongProfile);
     }
-    if !a7_live
+    let node_revision = a7_revision.or(a8_revision);
+    let (revision_schema, revision_prefix) = if membership {
+        ("cec-dpos-b10-a8-node-role-revision-v1", "node-a8")
+    } else {
+        ("cec-dpos-b10-a7-node-role-revision-v1", "node-a7")
+    };
+    if !retained_live
         && (descriptor.dpos_b10_unified_local() || config.current_financial_history.is_some())
     {
         return validate_current_snapshot_configuration(config, genesis, manifest);
@@ -457,14 +481,24 @@ pub(crate) fn validate_configuration(config: &Config, genesis: &ApplicationGenes
         .iter()
         .position(|n| n["engine_node_id"] == config.engine_node_id)
         .ok_or(Code::WrongNetwork)?;
-    if a7_live {
-        let selected = permit.b10_a7_live().ok_or(Code::WrongProfile)?;
+    if retained_live {
+        use cec_core::pndr_dpos_b10_a8_binding as a8;
+        let selected = permit.retained_live().ok_or(Code::WrongProfile)?;
         selected.check_clock().map_err(crate::error::ledger)?;
         let root = Path::new(text(&manifest["run_root"])?);
-        let owner = root.join(format!("v{own}"));
+        let owner = if membership {
+            root.join(a8::role_home(own).ok_or(Code::WrongProfile)?)
+        } else {
+            root.join(format!("v{own}"))
+        };
+        let writer = if membership && own > a8::FINANCIAL_SLOT {
+            root.join(a8::role_home(a8::FINANCIAL_SLOT).ok_or(Code::WrongProfile)?)
+        } else {
+            owner.clone()
+        };
         if config.engine_genesis != owner.join("engine/config/genesis.json")
-            || config.database != owner.join("writer/db")
-            || config.identity != owner.join("writer/identity")
+            || config.database != writer.join("writer/db")
+            || config.identity != writer.join("writer/identity")
             || config.transport_key != owner.join("transport.key")
             || config.metrics_token != owner.join("metrics.token")
             || config.profile_dir != root.join("profile")
@@ -502,18 +536,19 @@ pub(crate) fn validate_configuration(config: &Config, genesis: &ApplicationGenes
         let revision = node_revision
             .as_ref()
             .map(|digest| {
-                a7_node_role_revision(
+                retained_live_node_role_revision(
                     root,
                     digest.to_str().ok_or(Code::WrongNetwork)?,
                     permit
                         .retained_owner_frontier_authorization()
                         .ok_or(Code::WrongProfile)?,
                     original_node,
+                    revision_schema,
                 )
             })
             .transpose()?;
         let selected_node = root.join(match &revision {
-            Some(digest) => format!("bin/node-a7-{digest}"),
+            Some(digest) => format!("bin/{revision_prefix}-{digest}"),
             None => "bin/node".into(),
         });
         let current = fs::metadata("/proc/self/exe").map_err(|_| Code::WrongNetwork)?;
@@ -654,14 +689,23 @@ pub(crate) fn validate_configuration(config: &Config, genesis: &ApplicationGenes
             }
         }
     }
-    validate_topology_routes(
-        &config.routes,
-        &config.anchor_sync.sources,
-        &route_nodes,
-        own,
-        descriptor.dpos_enabled(),
-        descriptor.dpos_reward_only() || descriptor.dpos_native_financial(),
-    )?;
+    if membership {
+        validate_selected_routes(
+            &config.routes,
+            &config.anchor_sync.sources,
+            &route_nodes,
+            own,
+        )?;
+    } else {
+        validate_topology_routes(
+            &config.routes,
+            &config.anchor_sync.sources,
+            &route_nodes,
+            own,
+            descriptor.dpos_enabled(),
+            descriptor.dpos_reward_only() || descriptor.dpos_native_financial(),
+        )?;
+    }
     let key = identity::Keypair::from_protobuf_encoding(&super::runtime::private(
         &config.transport_key,
         4096,
@@ -699,7 +743,7 @@ pub(crate) fn validate_configuration(config: &Config, genesis: &ApplicationGenes
             }
         } else {
             validate_engine_configuration(&raw, nodes, index)?;
-            if a7_live {
+            if retained_live {
                 let settings = settings(&raw)?;
                 let interval = cec_core::pndr_dpos_b10_a7_binding::BLOCK_INTERVAL_MS;
                 if settings.get(&("consensus".into(), "timeout_commit".into()))

@@ -67,10 +67,10 @@ const lifecycleProfile = "91694d0e6b5a4fc1a0d616b36b705376fab7c1b0538ea5a33573bb
 const lifecycleGenesisPopSchema = "cec-dpos-b01-native-lifecycle-genesis-pop-v1"
 
 func operationalDescriptor(schema string) bool {
-	return schema == operationalDescriptorSchema || schema == lifecycleDescriptorSchema || continuityDescriptor(schema) || schema == a7DescriptorSchema
+	return schema == operationalDescriptorSchema || schema == lifecycleDescriptorSchema || continuityDescriptor(schema) || retainedLiveDescriptor(schema)
 }
 func operationalPossession(schema string) bool {
-	return schema == operationalGenesisPopSchema || schema == lifecycleGenesisPopSchema || schema == continuityGenesisPopSchema || schema == continuityLivePopSchema || schema == a7GenesisPopSchema
+	return schema == operationalGenesisPopSchema || schema == lifecycleGenesisPopSchema || schema == continuityGenesisPopSchema || schema == continuityLivePopSchema || schema == a7GenesisPopSchema || schema == a8GenesisPopSchema
 }
 
 const operationalDescriptorSchema = "cec-network-dpos-s08-operational-entry-local-v1"
@@ -212,7 +212,7 @@ func readDposP3Descriptor(genesis *types.GenesisDoc, config string) (*dposP3Desc
 		seen[key], total = true, total+validator.Power
 	}
 	descriptor.digest = hex.EncodeToString(continuityDigest("NAM/descriptor", raw))
-	if descriptor.Schema == a7DescriptorSchema {
+	if retainedLiveDescriptor(descriptor.Schema) {
 		artifact, err := hex.DecodeString(wrapper.Genesis)
 		if err != nil || hex.EncodeToString(continuityDigest("NAM/genesis-artifact", artifact)) != descriptor.Genesis {
 			return nil, refused
@@ -236,6 +236,8 @@ func descriptorStakingProfile(schema string) (string, bool) {
 		return dposI5Profile, true
 	case a7DescriptorSchema:
 		return a7Profile, true
+	case a8DescriptorSchema:
+		return a8Profile, true
 	case b08DescriptorSchema:
 		return b08Profile, true
 	case continuityDescriptorSchema, b07DescriptorSchema:
@@ -310,8 +312,18 @@ func dposP3SyncKeys(genesis *types.GenesisDoc, bound binding, id identity, posse
 	if continuityDescriptor(descriptor.Schema) && bound.ValidatorIndex == -1 {
 		return continuityEnrolledSyncKeys(genesis, descriptor, bound, id, possession, result)
 	}
+	if descriptor.Schema == a8DescriptorSchema && bound.ValidatorIndex == -1 {
+		if _, err := retainedLivePossession(descriptor, bound, id, possession, result); err != nil {
+			return nil, err
+		}
+		// Actual membership is joined to the retained control and managed
+		// native stores before the operational signer becomes available.
+		return nil, nil
+	}
 	schema := "cec-dpos-s05-p3-genesis-pop-v1"
-	if descriptor.Schema == a7DescriptorSchema {
+	if descriptor.Schema == a8DescriptorSchema {
+		schema = a8GenesisPopSchema
+	} else if descriptor.Schema == a7DescriptorSchema {
 		schema = a7GenesisPopSchema
 	} else if continuityDescriptor(descriptor.Schema) {
 		schema = continuityGenesisPopSchema
@@ -372,7 +384,7 @@ func dposP3SyncKeys(genesis *types.GenesisDoc, bound binding, id identity, posse
 		!ed25519.Verify(public, message, signature) {
 		return nil, refused
 	}
-	if descriptor.Schema == a7DescriptorSchema {
+	if retainedLiveDescriptor(descriptor.Schema) {
 		original, present := descriptor.a7Genesis[id.PublicKey]
 		if !present || original.pop != result.Signature || original.operator != possession.Registration.Operator ||
 			original.pool != possession.Registration.Pool {

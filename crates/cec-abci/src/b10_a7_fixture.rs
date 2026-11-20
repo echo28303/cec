@@ -10,7 +10,8 @@ use crate::{
 };
 use cec_core::{
     handover::{Capacity, Completion, InstallAck, Manifest, Report, Transition},
-    pndr_dpos_b10_a7_binding as a7, pndr_dpos_b10_p6_binding as integrated,
+    pndr_dpos_b10_a7_binding as a7, pndr_dpos_b10_a8_binding as a8,
+    pndr_dpos_b10_p6_binding as integrated,
 };
 use cec_crypto::NativeCrypto;
 use cec_ledger::{InitializationTrust, Ledger};
@@ -50,6 +51,64 @@ const MINIMUM: u64 = 1;
 const TRUST_SECONDS: u64 = 5 * 86_400;
 const EVIDENCE_SECONDS: u64 = 6 * 86_400;
 const UNBONDING_SECONDS: u64 = 7 * 86_400;
+
+#[path = "b10_a8_fixture.rs"]
+mod membership;
+
+fn is_membership(root: &Path) -> bool {
+    root.parent()
+        .and_then(Path::file_name)
+        .is_some_and(|name| name == a8::ROOT_NAMESPACE)
+}
+
+fn descriptor_schema(root: &Path) -> &'static str {
+    if is_membership(root) {
+        a8::DESCRIPTOR_SCHEMA
+    } else {
+        a7::DESCRIPTOR_SCHEMA
+    }
+}
+
+fn authorization_schema(root: &Path) -> &'static str {
+    if is_membership(root) {
+        a8::AUTHORIZATION_SCHEMA
+    } else {
+        a7::AUTHORIZATION_SCHEMA
+    }
+}
+
+fn profile(root: &Path) -> Id {
+    if is_membership(root) {
+        a8::profile()
+    } else {
+        a7::profile()
+    }
+}
+
+fn role_home(root: &Path, index: usize) -> PathBuf {
+    if is_membership(root) {
+        root.join(a8::role_home(index).expect("selected A8 role"))
+    } else {
+        root.join(format!("v{index}"))
+    }
+}
+
+fn genesis_pop_schema(root: &Path) -> (&'static str, &'static str) {
+    if is_membership(root) {
+        (
+            "cec-dpos-b10-a8-genesis-pop-v1",
+            "cec-dpos-b10-a8-genesis-pop-result-v1",
+        )
+    } else {
+        (POP_SCHEMA, POP_RESULT_SCHEMA)
+    }
+}
+
+fn genesis_pop_request(root: &Path, context: Id, registration: &gp::Registration) -> Value {
+    let mut value = request(context, registration);
+    value["schema"] = json!(genesis_pop_schema(root).0);
+    value
+}
 
 fn checked_file(path: &Path, maximum: usize) -> Vec<u8> {
     read_selected_file(path, maximum, true)
@@ -142,13 +201,27 @@ fn owner(secret: FieldBytes) -> FieldBytes {
 
 fn network(root: &Path) -> Value {
     let network = read(&root.join("network.json"));
-    assert_eq!(network["schema"], NETWORK_SCHEMA);
+    assert_eq!(
+        network["schema"],
+        if is_membership(root) {
+            "cec-b10-a8-native-loopback-v1"
+        } else {
+            NETWORK_SCHEMA
+        }
+    );
     assert_eq!(network["block_interval_ms"], a7::BLOCK_INTERVAL_MS);
     assert_eq!(network["epoch_blocks"], a7::EPOCH_BLOCKS);
     let run: [u8; 16] = fixed(&network["run_id"]);
     assert_ne!(run, [0; 16]);
     let nodes = network["nodes"].as_array().unwrap();
-    assert_eq!(nodes.len(), a7::MEMBERS);
+    assert_eq!(
+        nodes.len(),
+        if is_membership(root) {
+            a8::ROLE_COUNT
+        } else {
+            a7::MEMBERS
+        }
+    );
     for (index, node) in nodes.iter().enumerate() {
         assert_eq!(node["index"], index);
         let consensus = fixed(&node["public_key_hex"]);
@@ -233,7 +306,12 @@ impl GenesisPlan {
             &[],
         )
         .unwrap();
-        let allocations = supply::encode_allocations(&[
+        let membership_funds = if is_membership(root) {
+            membership::ENTRY_ALLOCATION
+        } else {
+            0
+        };
+        let mut allocations = vec![
             Allocation {
                 asset: NATIVE,
                 ordinal: 0,
@@ -243,7 +321,7 @@ impl GenesisPlan {
             Allocation {
                 asset: NATIVE,
                 ordinal: 1,
-                amount: 150 * TRILLION - 1_000,
+                amount: 150 * TRILLION - 1_000 - membership_funds,
                 owner: owner(bond),
             },
             Allocation {
@@ -252,8 +330,22 @@ impl GenesisPlan {
                 amount: 50 * TRILLION,
                 owner: owner(read_scalar("locked.secret")),
             },
-        ])
-        .unwrap();
+        ];
+        let mut classes = vec![
+            AllocationClass::PublicRecipient,
+            AllocationClass::PublicRecipient,
+            AllocationClass::PeerLync,
+        ];
+        if is_membership(root) {
+            allocations.push(Allocation {
+                asset: NATIVE,
+                ordinal: 3,
+                amount: membership_funds,
+                owner: owner(read_scalar("member-bond.secret")),
+            });
+            classes.push(AllocationClass::PublicRecipient);
+        }
+        let allocations = supply::encode_allocations(&allocations).unwrap();
         let plan = gp::Plan {
             config: gp::Config {
                 network: network_id,
@@ -266,11 +358,7 @@ impl GenesisPlan {
                     origin_height: 10,
                     interval_blocks: 172_800,
                 },
-                classes: vec![
-                    AllocationClass::PublicRecipient,
-                    AllocationClass::PublicRecipient,
-                    AllocationClass::PeerLync,
-                ],
+                classes,
             },
             registrations: nodes
                 .iter()
@@ -356,22 +444,29 @@ fn initialize(root: &Path) {
     put(&custody.join("finalizer.key"), &random());
     put(&custody.join("bond.secret"), &scalar().bytes());
     put(&custody.join("locked.secret"), &scalar().bytes());
+    if is_membership(root) {
+        put(&custody.join("member-bond.secret"), &scalar().bytes());
+    }
 
     let nodes = network["nodes"].as_array().unwrap();
-    let mut roles = Vec::new();
+    let mut roles: Vec<Value> = Vec::new();
     for (i, node) in nodes.iter().enumerate() {
-        let writer = config(root, i);
-        directory(writer.identity.parent().unwrap());
-        let financial = ProvisionedIdentity::provision(&writer.identity)
-            .unwrap()
-            .public_key();
+        let financial = if is_membership(root) && i == a8::ROLE_COUNT - 1 {
+            fixed::<32>(&roles[a8::FINANCIAL_SLOT]["financial_public_key_hex"])
+        } else {
+            let writer = config(root, i);
+            directory(writer.identity.parent().unwrap());
+            ProvisionedIdentity::provision(&writer.identity)
+                .unwrap()
+                .public_key()
+        };
         let transport = Keypair::generate_ed25519();
         put(
-            &root.join(format!("v{i}/transport.key")),
+            &role_home(root, i).join("transport.key"),
             &transport.to_protobuf_encoding().unwrap(),
         );
         put(
-            &root.join(format!("v{i}/metrics.token")),
+            &role_home(root, i).join("metrics.token"),
             hex::encode(random()).as_bytes(),
         );
         roles.push(json!({
@@ -388,7 +483,7 @@ fn initialize(root: &Path) {
         "proof_profile_hex": hex::encode(artifacts.identity()),
         "nodes": roles,
     });
-    let draft = GenesisPlan::read(root, &identities, nodes);
+    let draft = GenesisPlan::read(root, &identities, &nodes[..a7::MEMBERS]);
     let config = draft.config();
     let allocations = AllocationState::initialize(&config, &config).unwrap();
     let context = draft
@@ -398,7 +493,7 @@ fn initialize(root: &Path) {
     for (i, signed) in draft.plan.registrations.iter().enumerate() {
         save(
             &root.join(format!("genesis-pop-request-{i}.json")),
-            &request(context, &signed.registration),
+            &genesis_pop_request(root, context, &signed.registration),
         );
     }
     save(&custody.join("public.json"), &identities);
@@ -411,7 +506,7 @@ fn finish_genesis(root: &Path) {
     let selected = selection(root);
     assert_eq!(identities["owner_key_hex"], selected["owner_key_hex"]);
     assert_eq!(identities["network_id_hex"], selected["network_id_hex"]);
-    let mut draft = GenesisPlan::read(root, &identities, nodes);
+    let mut draft = GenesisPlan::read(root, &identities, &nodes[..a7::MEMBERS]);
     let artifacts = Arc::new(Artifacts::derive().unwrap());
     let proof = artifacts.identity();
     assert_eq!(identities["proof_profile_hex"], hex::encode(proof));
@@ -432,10 +527,10 @@ fn finish_genesis(root: &Path) {
         );
         assert_eq!(
             read(&root.join(format!("genesis-pop-request-{i}.json"))),
-            request(context, r)
+            genesis_pop_request(root, context, r)
         );
         let result = read(&root.join(format!("genesis-pop-{i}.json")));
-        assert_eq!(result["schema"], POP_RESULT_SCHEMA);
+        assert_eq!(result["schema"], genesis_pop_schema(root).1);
         assert_eq!(result["public_key_hex"], hex::encode(r.consensus));
         assert_eq!(result["context_hex"], hex::encode(context));
         let pop = fixed(&result["signature_hex"]);
@@ -471,7 +566,11 @@ fn finish_genesis(root: &Path) {
             .iter()
             .map(|signed| gp::Leg {
                 pool: signed.registration.pool,
-                amount: 10,
+                amount: if is_membership(root) {
+                    membership::ORIGINAL_BOND
+                } else {
+                    10
+                },
                 role: Role::SelfBond,
             })
             .collect(),
@@ -549,7 +648,7 @@ fn finish_public(
         policy: policy.id().unwrap(),
     };
     let roles = identities["nodes"].as_array().unwrap();
-    let members = roles
+    let members = roles[..a7::MEMBERS]
         .iter()
         .map(|role| {
             json!({
@@ -560,7 +659,7 @@ fn finish_public(
         })
         .collect::<Vec<_>>();
     let descriptor = cec_core::cj::encode(&json!({
-        "schema_version": a7::DESCRIPTOR_SCHEMA,
+        "schema_version": descriptor_schema(root),
         "genesis_artifact": hex::encode(genesis_trust.artifact),
         "profile_id": hex::encode(genesis_trust.proof),
         "roster": members,
@@ -574,7 +673,7 @@ fn finish_public(
         "staking": {
             "initial_height": 1, "protocol_minimum": MINIMUM, "trust_seconds": TRUST_SECONDS,
             "evidence_seconds": EVIDENCE_SECONDS, "unbonding_seconds": UNBONDING_SECONDS,
-            "local_profile_hex": hex::encode(a7::profile())
+            "local_profile_hex": hex::encode(profile(root))
         }
     })).unwrap();
     let trust = InitializationTrust {
@@ -605,7 +704,10 @@ fn finish_public(
     )
     .unwrap();
     let staking = ledger.staking().unwrap();
-    assert!(ledger.descriptor().dpos_b10_a7_live_local());
+    assert_eq!(
+        ledger.descriptor().dpos_b10_a7_live_local(),
+        !is_membership(root)
+    );
     assert_eq!(staking.config().epoch_blocks(), a7::EPOCH_BLOCKS);
     let powers = staking.authority_at(1).unwrap();
     assert_eq!(powers.len(), a7::MEMBERS);
@@ -615,7 +717,11 @@ fn finish_public(
             .all(|power| power.power == powers[0].power && power.power > 0)
     );
 
-    prepare_original_controls(root, &ledger, &draft.operators[0]);
+    if is_membership(root) {
+        membership::prepare_possession(root, &ledger, roles);
+    } else {
+        prepare_original_controls(root, &ledger, &draft.operators[0]);
+    }
 
     let opening = ledger.descriptor().nam_genesis().opening(0).unwrap();
     assert_eq!(opening.amount, 1000);
@@ -671,7 +777,7 @@ fn finish_public(
         &root.join("public.json"),
         &json!({
             "schema": PUBLIC_SCHEMA,
-            "profile": hex::encode(a7::profile()),
+            "profile": hex::encode(profile(root)),
             "block_interval_ms": a7::BLOCK_INTERVAL_MS,
             "epoch_blocks": a7::EPOCH_BLOCKS,
             "chain_id": ledger.chain_id(),
@@ -684,7 +790,7 @@ fn finish_public(
             "nam_context_hex": hex::encode(ledger.descriptor().nam_context().identity()),
             "state_binding_hex": hex::encode(controls.state_binding),
             "powers": powers.iter().map(|p|json!({"pool_hex": hex::encode(p.pool), "consensus_hex": hex::encode(p.consensus), "power": p.power})).collect::<Vec<_>>(),
-            "nodes": roles.iter().map(|role| {
+            "nodes": roles[..a7::MEMBERS].iter().map(|role| {
                 let r = draft.plan.registrations.iter().find(|signed| hex::encode(signed.registration.consensus) == role["native_public_key_hex"]).unwrap();
                 let mut row = role.clone();
                 row["pool_hex"] = json!(hex::encode(r.registration.pool));
@@ -719,7 +825,14 @@ fn selection(root: &Path) -> Value {
         ],
     )
     .unwrap();
-    assert_eq!(fields["schema"], SELECTION_SCHEMA);
+    assert_eq!(
+        fields["schema"],
+        if is_membership(root) {
+            "cec-b10-a8-selection-v1"
+        } else {
+            SELECTION_SCHEMA
+        }
+    );
     for name in ["source_commit", "support_commit"] {
         assert_ne!(fixed::<20>(&fields[name]), [0; 20]);
     }
@@ -884,7 +997,7 @@ fn prepare_config(root: &Path) {
     let selected = selection(root);
     let public = read(&root.join("public.json"));
     assert_eq!(public["schema"], PUBLIC_SCHEMA);
-    assert_eq!(public["profile"], hex::encode(a7::profile()));
+    assert_eq!(public["profile"], hex::encode(profile(root)));
     assert_eq!(public["epoch_blocks"], a7::EPOCH_BLOCKS);
     assert_eq!(public["block_interval_ms"], a7::BLOCK_INTERVAL_MS);
     assert_eq!(public["owner_key_hex"], selected["owner_key_hex"]);
@@ -910,10 +1023,11 @@ fn prepare_config(root: &Path) {
 
     let mut addresses = std::collections::BTreeSet::<String>::new();
     let nodes = network["nodes"].as_array().unwrap();
+    let identities = read(&root.join("fixture-custody/public.json"));
     let local_nodes = nodes.iter().enumerate().map(|(i,n)| {
-        let role = &public["nodes"][i];
+        let role = &identities["nodes"][i];
         assert_eq!(role["native_public_key_hex"], n["public_key_hex"]);
-        let home = root.join(format!("v{i}/engine/config"));
+        let home = role_home(root, i).join("engine/config");
         let actual = read_selected_file(&home.join("genesis.json"), 1024 * 1024, false);
         assert_eq!(actual, genesis_bytes);
         let engine_config = home.join("config.toml");
@@ -925,12 +1039,17 @@ fn prepare_config(root: &Path) {
             assert!(addresses.insert(address.clone()));
         }
         let transport_port = financial.strip_prefix("127.0.0.1:").unwrap();
-        let power = public["powers"].as_array().unwrap().iter().find(|row| row["consensus_hex"] == n["public_key_hex"]).unwrap();
-        let native = engine_powers.iter().find(|row| row["pub_key"] == n["pub_key"]).unwrap();
-        assert_eq!(native["power"], power["power"].as_u64().unwrap().to_string());
-        let key: Id = fixed(&n["public_key_hex"]);
-        let expected_address = hex::encode_upper(&Sha256::digest(key)[..20]);
-        assert_eq!(native["address"], expected_address);
+        let native = engine_powers.iter().find(|row| row["pub_key"] == n["pub_key"]);
+        if i < a7::MEMBERS {
+            let power = public["powers"].as_array().unwrap().iter().find(|row| row["consensus_hex"] == n["public_key_hex"]).unwrap();
+            let native = native.unwrap();
+            assert_eq!(native["power"], power["power"].as_u64().unwrap().to_string());
+            let key: Id = fixed(&n["public_key_hex"]);
+            let expected_address = hex::encode_upper(&Sha256::digest(key)[..20]);
+            assert_eq!(native["address"], expected_address);
+        } else {
+            assert!(native.is_none());
+        }
         json!({
             "cec_public_key_hex": role["financial_public_key_hex"], "comet_public_key_hex": role["native_public_key_hex"],
             "transport_peer_id": role["transport_peer_id"], "engine_node_id": n["node_id"],
@@ -940,7 +1059,7 @@ fn prepare_config(root: &Path) {
         })
     }).collect::<Vec<_>>();
     let mut permit = public["permit_context"].clone();
-    permit["schema_version"] = json!(a7::AUTHORIZATION_SCHEMA);
+    permit["schema_version"] = json!(authorization_schema(root));
     permit["capability"] = json!(a7::CAPABILITY);
     permit["run_id"] = network["run_id"].clone();
     permit["run_root"] = json!(root);
@@ -964,7 +1083,13 @@ fn prepare_config(root: &Path) {
         })
         .collect::<Vec<_>>();
     for (i, node) in local_nodes.iter().enumerate() {
-        let writer = config(root, i);
+        let writer_slot = if is_membership(root) {
+            i.min(a8::FINANCIAL_SLOT)
+        } else {
+            i
+        };
+        let writer = config(root, writer_slot);
+        let home = role_home(root, i);
         let sources = local_nodes
             .iter()
             .enumerate()
@@ -976,17 +1101,17 @@ fn prepare_config(root: &Path) {
             })
             .collect::<Vec<_>>();
         save(
-            &root.join(format!("v{i}/node.json")),
+            &home.join("node.json"),
             &json!({
                 "schema": "cec-node-config-v1",
                 "pndr_local_authorization": root.join("authorization.json"),
-                "engine_genesis":root.join(format!("v{i}/engine/config/genesis.json")),
+                "engine_genesis":home.join("engine/config/genesis.json"),
                 "engine_genesis_sha256_hex":genesis_sha, "config_hash_hex":public["config_hash_hex"],
                 "native_observer":root.join("bin/helper"), "profile_dir":root.join("profile"),
-                "database":writer.database, "identity":writer.identity, "transport_key":root.join(format!("v{i}/transport.key")),
-                "metrics_token":root.join(format!("v{i}/metrics.token")), "abci_address": node["abci_address"],
+                "database":writer.database, "identity":writer.identity, "transport_key":home.join("transport.key"),
+                "metrics_token":home.join("metrics.token"), "abci_address": node["abci_address"],
                 "api_address":node["api_address"], "engine_rpc":node["engine_rpc"], "engine_node_id":node["engine_node_id"],
-                "anchor_sync":{"run_id":network["run_id"], "guard_directory":root.join(format!("v{i}/guard")), "sources":sources},
+                "anchor_sync":{"run_id":network["run_id"], "guard_directory":home.join("guard"), "sources":sources},
                 "routes":routes, "verification_workers":1, "proof_threads":1, "collector_workers":1,
                 // The fixed transport derives both its connection and shared
                 // inbound/outbound request budgets from max_pending. Budget
@@ -1009,7 +1134,12 @@ fn checked_launch_genesis(root: &Path) -> ApplicationGenesis {
         "http://{}",
         permit["nodes"][0]["engine_rpc"].as_str().unwrap()
     );
-    let genesis = ApplicationGenesis::load_dpos_b10_a7_live_local_with_cancel(
+    let load = if is_membership(root) {
+        ApplicationGenesis::load_dpos_b10_a8_live_local_with_cancel
+    } else {
+        ApplicationGenesis::load_dpos_b10_a7_live_local_with_cancel
+    };
+    let genesis = load(
         &root.join("bin/helper"),
         &root.join("v0/engine/config/genesis.json"),
         &engine_rpc,
@@ -1245,7 +1375,8 @@ fn compose_handover(root: &Path, phase: &str) {
     assert_eq!(metadata.mode() & 0o7777, 0o700);
 
     let permit = read(&root.join("authorization.json"));
-    assert_eq!(permit["schema_version"], a7::AUTHORIZATION_SCHEMA);
+    assert_eq!(permit["schema_version"], authorization_schema(root));
+    assert_eq!(permit["local_profile_hex"], hex::encode(profile(root)));
     assert_eq!(permit["run_root"], root.to_str().unwrap());
     let capacity = Capacity::DposB03Local;
     let view = reply(&path.join("transition.json"), 64 * 1024);
@@ -1275,15 +1406,21 @@ fn compose_handover(root: &Path, phase: &str) {
         .as_array()
         .unwrap()
         .iter()
+        .take(if is_membership(root) {
+            a8::FINANCIAL_SLOT + 1
+        } else {
+            a7::MEMBERS
+        })
         .map(|node| fixed::<32>(&node["cec_public_key_hex"]))
         .collect::<Vec<_>>();
     for snapshot in [&transition.old, &transition.target] {
+        assert!(snapshot.members.len() >= a7::MEMBERS && snapshot.members.len() <= expected.len());
         assert!(
             snapshot
                 .members
                 .iter()
                 .map(|member| member.0)
-                .eq(expected.iter().copied())
+                .eq(expected[..snapshot.members.len()].iter().copied())
         );
     }
     let old = transition.old.active_signers().collect::<Vec<_>>();
@@ -1372,7 +1509,7 @@ fn compose_handover(root: &Path, phase: &str) {
 #[ignore = "selected A7 launcher phases only"]
 fn phase() {
     let root = PathBuf::from(std::env::var_os("CEC_B10_A7_ROOT").unwrap());
-    assert!(a7::checked_run_root(&root));
+    assert!(a7::checked_run_root(&root) || a8::checked_run_root(&root));
     let metadata = fs::symlink_metadata(&root).unwrap();
     assert!(metadata.is_dir());
     assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
@@ -1382,8 +1519,10 @@ fn phase() {
         "finish-genesis" => finish_genesis(&root),
         "prepare-config" => prepare_config(&root),
         "init-writers" => init_writers(&root),
-        "fifth-pop" => fifth_pop(&root),
-        "fifth-controls" => fifth_controls(&root),
+        "membership-controls" if is_membership(&root) => membership::controls(&root),
+        "membership-bond" if is_membership(&root) => membership::self_bond(&root),
+        "fifth-pop" if !is_membership(&root) => fifth_pop(&root),
+        "fifth-controls" if !is_membership(&root) => fifth_controls(&root),
         step @ ("handover-view" | "handover-manifest" | "handover-completion") => {
             compose_handover(&root, step)
         }

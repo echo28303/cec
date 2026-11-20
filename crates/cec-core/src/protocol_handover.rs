@@ -298,9 +298,28 @@ impl LocalState {
     ) -> Option<&crate::pndr_dpos_b04_capacity::VerifiedB04LocalCapacity> {
         self.b04_local_capacity.as_ref()
     }
-    /// The signed envelope remains B03; only one checked B04 supplement can
-    /// raise its local-origin admission count. All other limits are unchanged.
+    /// Only the owning writer may select this local provision after admitting
+    /// the exact A8 execution. Install at state birth, before history replay.
+    pub fn enable_a8_local_financial_facts(&mut self) -> Result<()> {
+        if self.handover_capacity != Some(Capacity::DposB03Local)
+            || self.retained_handover_provision
+                != Some((0, self.installed_transition_allowance().into()))
+            || self.b04_local_capacity.is_some()
+            || self.handover.is_some()
+            || !self.handover_originated.is_empty()
+            || !self.signing_authorities.is_empty()
+        {
+            return Err(Error::InvalidAuthorization);
+        }
+        self.a8_local_financial_facts = true;
+        Ok(())
+    }
+    /// The private writer provision selects only local fact headroom within
+    /// the signed B03 envelope.
     pub fn installed_local_payment_limit(&self) -> usize {
+        if self.a8_local_financial_facts {
+            return crate::pndr_dpos_b10_a8_binding::LOCAL_FINANCIAL_FACTS;
+        }
         self.b04_local_capacity.as_ref().map_or_else(
             || {
                 self.handover_capacity
@@ -323,6 +342,7 @@ impl LocalState {
         }
         if self.handover_capacity != Some(Capacity::DposB03Local)
             || self.operational_extension.is_some()
+            || self.a8_local_financial_facts
             || self.halted
             || !self.financial_ready()
             || self.pending_handover_transition().is_some()
@@ -1302,6 +1322,65 @@ mod completion_capacity_tests {
         );
         assert_eq!(Capacity::DposB03Local.max_payments(), 512);
     }
+    #[test]
+    fn selected_a8_provisions_exactly_nineteen_private_facts() {
+        let (_, context, _keys, roster) = fixture();
+        let mut baseline = LocalState::new(context, 0, &roster).unwrap();
+        baseline
+            .enable_handover_with_capacity(Capacity::DposB03Local)
+            .unwrap();
+        assert_eq!(
+            baseline.enable_a8_local_financial_facts(),
+            Err(Error::InvalidAuthorization)
+        );
+        baseline.enable_retained_handover_intervals().unwrap();
+        let mut selected = baseline.clone();
+        selected.enable_a8_local_financial_facts().unwrap();
+        for index in 1..=5 {
+            assert_eq!(
+                baseline.reserve(&facts(710 + index)),
+                Ok(Outcome::NewIntent)
+            );
+            assert_eq!(
+                selected.reserve(&facts(710 + index)),
+                Ok(Outcome::NewIntent)
+            );
+        }
+        assert_eq!(
+            baseline.handover_projection(),
+            selected.handover_projection()
+        );
+        assert_eq!(
+            baseline.enable_a8_local_financial_facts(),
+            Err(Error::InvalidAuthorization)
+        );
+        assert_eq!(
+            baseline.check_financial_completion_headroom(12, 12),
+            Err(Error::CapacityExhausted)
+        );
+        assert_eq!(selected.check_financial_completion_headroom(12, 12), Ok(()));
+        for index in 6..=7 {
+            assert_eq!(
+                selected.reserve(&facts(710 + index)),
+                Ok(Outcome::NewIntent)
+            );
+        }
+        assert_eq!(selected.installed_local_payment_limit(), 19);
+        assert_eq!(selected.remaining_handover_allowance(), Ok(8));
+        assert_eq!(
+            selected.check_financial_completion_headroom(12, 505),
+            Ok(())
+        );
+        assert_eq!(
+            selected.check_financial_completion_headroom(13, 505),
+            Err(Error::CapacityExhausted)
+        );
+        assert_eq!(
+            selected.check_financial_completion_headroom(12, 506),
+            Err(Error::CapacityExhausted)
+        );
+    }
+
     #[test]
     fn b08_capacity_is_fresh_finite_and_does_not_inherit_b04() {
         let (_, context, _keys, roster) = fixture();

@@ -39,6 +39,10 @@ func (o s12Options) a7() bool {
 	return o.A7AuthorizationSHA256 != ""
 }
 
+func (o s12Options) retainedLive() bool {
+	return o.a7() || o.a8()
+}
+
 type a7StoppedReport struct {
 	s12Report
 	AuthorizationSHA256 string `json:"authorization_sha256"`
@@ -51,9 +55,12 @@ type a7CaptureStamp struct {
 }
 
 type a7StoppedCustody struct {
-	key, writer *os.File
-	authority   *operationalAuthorityRecord
-	stamps      []a7CaptureStamp
+	key, writer    *os.File
+	authority      *operationalAuthorityRecord
+	stamps         []a7CaptureStamp
+	floor          a8StoppedFloor
+	first          *a8FirstPrecommit
+	firstPrecommit *a8PrecommitEvidence
 }
 
 func a7CaptureNamed(path string) (s12Stamp, error) {
@@ -105,21 +112,34 @@ func a7LockStoppedWriter(path string) (*os.File, error) {
 	return f, nil
 }
 
-func (s *a7StoppedCustody) open(c *s12CaptureStore, o s12Options, deadline time.Time) (result s12Context, err error) {
+func (s *a7StoppedCustody) lock(o s12Options, deadline time.Time) (result s12Context, err error) {
 	slot := filepath.Dir(o.Home)
 	root := filepath.Dir(slot)
 	namespace := filepath.Dir(root)
+	namespaceName, writerSlot := "dpos-b10-p7-a7", slot
+	if o.a8() {
+		namespaceName = "dpos-b10-p7-a8"
+	}
 	switch filepath.Base(slot) {
 	case "v0", "v1", "v2", "v3":
+		if o.A8FirstSignatureHeight != 0 {
+			return result, errA8FirstPrecommit
+		}
+	case "v4", "v4-successor":
+		if !o.a8() {
+			return result, errA7Path
+		}
+		// Both consensus roles share one enrolled financial writer.
+		writerSlot = filepath.Join(root, "v4")
 	default:
 		return result, errA7Path
 	}
-	if filepath.Base(namespace) != "dpos-b10-p7-a7" || filepath.Base(filepath.Dir(namespace)) != ".local" ||
+	if filepath.Base(namespace) != namespaceName || filepath.Base(filepath.Dir(namespace)) != ".local" ||
 		o.Home != filepath.Join(slot, "engine") || o.Guard != filepath.Join(slot, "guard") ||
 		s12Overlap(o.Output, root) || privateDir(root) != nil || privateDir(slot) != nil {
 		return result, errA7Path
 	}
-	writer := filepath.Join(slot, "writer", "db")
+	writer := filepath.Join(writerSlot, "writer", "db")
 	if privateDir(writer) != nil {
 		return result, errA7Writer
 	}
@@ -138,7 +158,7 @@ func (s *a7StoppedCustody) open(c *s12CaptureStore, o s12Options, deadline time.
 	if err != nil {
 		return result, errors.Join(errA7Selection, err)
 	}
-	keyPath, statePath, nodePath := nativePaths(o.Home)
+	keyPath, _, _ := nativePaths(o.Home)
 	s.key, err = openRegular(keyPath, syscall.O_RDONLY, true, maxPrivateFile)
 	if err != nil || syscall.Flock(int(s.key.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil ||
 		s.remember(keyPath) != nil || sameNamedFile(s.key) != nil {
@@ -148,9 +168,22 @@ func (s *a7StoppedCustody) open(c *s12CaptureStore, o s12Options, deadline time.
 	if err = s.remember(journalPath); err != nil {
 		return result, errA7Custody
 	}
+	return result, s.check()
+}
+
+func (s *a7StoppedCustody) audit(c *s12CaptureStore, o s12Options, context *s12Context, deadline time.Time) (err error) {
+	keyPath, statePath, nodePath := nativePaths(o.Home)
+	journalPath := filepath.Join(o.Guard, "journal.bin")
+	var first *a8FirstPrecommit
+	if o.A8FirstSignatureHeight != 0 {
+		first, err = loadA8FirstPrecommit(c, context.id.PublicKey, o.A8FirstSignatureHeight)
+		if err != nil {
+			return err
+		}
+	}
 	journalFile, err := openRegular(journalPath, syscall.O_RDONLY, true, maxJournal)
 	if err != nil {
-		return result, errA7Custody
+		return errA7Custody
 	}
 	defer func() { err = errors.Join(err, journalFile.Close()) }()
 	j := newJournal(journalFile, osDisk{})
@@ -159,29 +192,52 @@ func (s *a7StoppedCustody) open(c *s12CaptureStore, o s12Options, deadline time.
 		if err := s12CheckTime(deadline); err != nil {
 			return err
 		}
-		return state.acceptRecord(record)
+		if err := state.acceptRecord(record); err != nil {
+			return err
+		}
+		if first != nil && record.Kind == "COMMIT" {
+			return first.observe(&state)
+		}
+		return nil
 	})
 	defer clear(state.expectedState)
 	if err != nil || j.sequence < 4 || state.bound == nil || !state.bound.Operational ||
 		state.id.Home != o.Home || state.id.GuardDirectory != o.Guard || state.id.CustodyRole != "" ||
-		state.id.PublicKey != result.id.PublicKey || state.id.NodeID != result.id.NodeID ||
+		state.id.PublicKey != context.id.PublicKey || state.id.NodeID != context.id.NodeID ||
 		state.pending != nil || state.terminalFence != nil || state.successor != nil || state.rotationIntent != nil ||
-		state.genesisPopIntent == nil || state.genesisPopIntent.Schema != a7GenesisPopSchema || state.genesisPopResult == nil ||
+		state.genesisPopIntent == nil || state.genesisPopResult == nil ||
 		state.bound.A7AuthorizationSHA256 != o.A7AuthorizationSHA256 ||
+		state.bound.A8AuthorizationSHA256 != o.A8AuthorizationSHA256 ||
 		state.bound.RunID != o.RunID || state.bound.CECConfigHash != o.Config ||
 		state.bound.GenesisSHA256 != o.Genesis || state.bound.NativeConfigSHA256 != o.NativeConfig ||
-		sha(result.genesis) != o.Genesis || sameNamedFile(journalFile) != nil {
-		return result, errors.Join(errA7Custody, err)
+		sha(context.genesis) != o.Genesis || sameNamedFile(journalFile) != nil {
+		return errors.Join(errA7Custody, err)
+	}
+	schema := a7GenesisPopSchema
+	if o.a8() {
+		schema = a8GenesisPopSchema
+		if state.bound.ValidatorIndex == -1 {
+			schema = continuityLivePopSchema
+		}
+	}
+	if state.genesisPopIntent.Schema != schema {
+		return errA7Custody
+	}
+	if first != nil {
+		if err := first.checkJournal(&state); err != nil {
+			return err
+		}
+		s.first = first
 	}
 	device, inode, err := lockIdentity(c.owner)
 	if err != nil || device != state.bound.LeaseDevice || inode != state.bound.LeaseInode {
-		return result, errA7Custody
+		return errA7Custody
 	}
 	for _, path := range []string{keyPath, nodePath, statePath} {
 		raw, stamp, err := s12ReadContextFile(path, maxPrivateFile, false, deadline)
 		if err != nil || stamp.Mode&0777 != 0600 {
 			clear(raw)
-			return result, errors.Join(errA7Custody, err)
+			return errors.Join(errA7Custody, err)
 		}
 		valid := false
 		switch path {
@@ -198,18 +254,18 @@ func (s *a7StoppedCustody) open(c *s12CaptureStore, o s12Options, deadline time.
 		}
 		clear(raw)
 		if !valid {
-			return result, errA7Custody
+			return errA7Custody
 		}
 		stamp.Digest = ""
 		s.stamps = append(s.stamps, a7CaptureStamp{path, stamp})
 	}
 	if state.authority == nil || state.authority.Floor.Height > o.Height {
-		return result, errA7Custody
+		return errA7Custody
 	}
 	s.authority = state.authority
-	result.id, result.bound = state.id, *state.bound
-	result.possession, result.result = *state.genesisPopIntent, *state.genesisPopResult
-	return result, s.check()
+	context.id, context.bound = state.id, *state.bound
+	context.possession, context.result = *state.genesisPopIntent, *state.genesisPopResult
+	return s.check()
 }
 
 func (s *a7StoppedCustody) validate(c *s12CaptureStore, o s12Options, ctx s12Context) (*types.GenesisDoc, operationalProjection, []*types.ValidatorSet, error) {
@@ -219,7 +275,8 @@ func (s *a7StoppedCustody) validate(c *s12CaptureStore, o s12Options, ctx s12Con
 	}
 	var selection a7Authorization
 	opts := launchOptions{Home: o.Home, GuardDirectory: o.Guard, RunID: o.RunID, CECConfigHash: o.Config,
-		GenesisSHA256: o.Genesis, A7AuthorizationSHA256: o.A7AuthorizationSHA256, A7SourceCommit: o.A7SourceCommit}
+		GenesisSHA256: o.Genesis, A7AuthorizationSHA256: o.A7AuthorizationSHA256, A7SourceCommit: o.A7SourceCommit,
+		A8AuthorizationSHA256: o.A8AuthorizationSHA256, A8SourceCommit: o.A8SourceCommit}
 	gen, b, err := validatedGenesisWithAuthorization(o.Home, ctx.id, opts, &selection,
 		func(opts launchOptions, id identity, d *dposP3DescriptorData, b binding) (*a7Authorization, error) {
 			return readA7AuthorizationPinned(opts, id, d, b, func(root, expected string) bool {
@@ -243,8 +300,12 @@ func (s *a7StoppedCustody) validate(c *s12CaptureStore, o s12Options, ctx s12Con
 	}
 	d, err := readDposP3Descriptor(gen, o.Config)
 	p, pe := readOperationalProjection(o.Home)
-	if err != nil || pe != nil || d == nil || d.Schema != a7DescriptorSchema ||
-		p.Schema != a7ProjectionSchema || p.ProfileHex != a7Profile ||
+	descriptor, projection := a7DescriptorSchema, a7ProjectionSchema
+	if o.a8() {
+		descriptor, projection = a8DescriptorSchema, a8ProjectionSchema
+	}
+	if err != nil || pe != nil || d == nil || d.Schema != descriptor ||
+		p.Schema != projection || p.ProfileHex != o.Profile ||
 		p.matchContext(gen, d, b) != nil || p.Height != o.Height || p.Terminal ||
 		p.NetworkHex != selection.Network || !d.matchA7GenesisRoster(p.Roster) {
 		return fail(errA7Projection)
@@ -264,6 +325,16 @@ func (s *a7StoppedCustody) validate(c *s12CaptureStore, o s12Options, ctx s12Con
 	if err != nil || view.a7History == nil || !a.extends(s.authority.Floor, view.floor) {
 		return fail(errA7Join)
 	}
+	if selection.Member != nil {
+		identity := a8PossessionIdentity(&ctx.possession, &ctx.result)
+		if _, err := selection.Member.checkedPossession(view, identity); err != nil ||
+			s.authority.RequestIdentity != identity {
+			return fail(errA7Join)
+		}
+		if s.first != nil && view.a7History.firstNative[ctx.id.PublicKey] != o.A8FirstSignatureHeight {
+			return fail(errA8FirstPrecommit)
+		}
+	}
 	sets := make([]*types.ValidatorSet, o.Height+3)
 	for h := int64(1); h <= o.Height+2; h++ {
 		sets[h], err = c.state.LoadValidators(h)
@@ -273,6 +344,19 @@ func (s *a7StoppedCustody) validate(c *s12CaptureStore, o s12Options, ctx s12Con
 	}
 	if !operationalEqualSet(sets[o.Height+1], st.Validators) || !operationalEqualSet(sets[o.Height+2], st.NextValidators) {
 		return fail(errA7Sets)
+	}
+	if o.a8() {
+		s.floor = a8StoppedFloor{Parent: view.floor, CurrentSetHash: hex.EncodeToString(sets[o.Height].Hash()),
+			NextPlusOneSetHash: hex.EncodeToString(sets[o.Height+2].Hash())}
+		if o.Height > 1 {
+			s.floor.PreviousSetHash = hex.EncodeToString(sets[o.Height-1].Hash())
+		}
+		if s.first != nil {
+			s.firstPrecommit, err = s.first.evidence(c, sets, selection.Member, ctx.id.PublicKey)
+			if err != nil {
+				return fail(err)
+			}
+		}
 	}
 	return gen, p, sets, nil
 }

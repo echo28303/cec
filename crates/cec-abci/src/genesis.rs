@@ -114,6 +114,7 @@ enum ObserverProfile {
     B10RetainedLocal,
     B10RetainedFrontierLocal,
     B10A7LiveLocal,
+    B10A8LiveLocal,
     B04Local,
     SwapsS04,
     SwapsS08,
@@ -157,11 +158,26 @@ pub fn b10_a7_configured_root(engine_genesis: &Path) -> Result<&Path, BootstrapE
     Ok(root)
 }
 
+/// Resolve the selected A8 run from one of its exact native role homes.
+pub fn b10_a8_configured_root(engine_genesis: &Path) -> Result<&Path, BootstrapError> {
+    use cec_core::pndr_dpos_b10_a8_binding as a8;
+    let role = retained_configured_root(engine_genesis)?;
+    let root = role.parent().ok_or(BootstrapError::Contract)?;
+    let name = role.file_name().and_then(|name| name.to_str());
+    if !a8::checked_run_root(root) || !(0..a8::ROLE_COUNT).any(|index| a8::role_home(index) == name)
+    {
+        return Err(BootstrapError::Contract);
+    }
+    Ok(root)
+}
+
 pub(crate) fn retained_native_history_path(
     genesis: &ApplicationGenesis,
     engine_genesis: &Path,
 ) -> Result<std::path::PathBuf, BootstrapError> {
-    if genesis.ledger().descriptor().dpos_b10_a7_live_local() {
+    if genesis.ledger().descriptor().dpos_b10_a8_live_local() {
+        Ok(b10_a8_configured_root(engine_genesis)?.join("history"))
+    } else if genesis.ledger().descriptor().dpos_b10_a7_live_local() {
         Ok(b10_a7_configured_root(engine_genesis)?.join("history"))
     } else {
         Ok(retained_configured_root(engine_genesis)?.join("public/blocks"))
@@ -1407,7 +1423,74 @@ impl ApplicationGenesis {
         cancel: Arc<AtomicBool>,
         deadline: Instant,
     ) -> Result<Self, BootstrapError> {
-        if b10_a7_configured_root(engine_genesis)? != expected_root {
+        Self::load_dpos_b10_retained_live_local(
+            helper,
+            engine_genesis,
+            rpc,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            authorization,
+            expected_root,
+            cancel,
+            deadline,
+            ObserverProfile::B10A7LiveLocal,
+        )
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_dpos_b10_a8_live_local_with_cancel(
+        helper: &Path,
+        engine_genesis: &Path,
+        rpc: &str,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+        expected_root: &Path,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, BootstrapError> {
+        Self::load_dpos_b10_retained_live_local(
+            helper,
+            engine_genesis,
+            rpc,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            authorization,
+            expected_root,
+            cancel,
+            deadline,
+            ObserverProfile::B10A8LiveLocal,
+        )
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    fn load_dpos_b10_retained_live_local(
+        helper: &Path,
+        engine_genesis: &Path,
+        rpc: &str,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+        expected_root: &Path,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+        observer: ObserverProfile,
+    ) -> Result<Self, BootstrapError> {
+        let membership = matches!(observer, ObserverProfile::B10A8LiveLocal);
+        let configured_root = if membership {
+            b10_a8_configured_root(engine_genesis)?
+        } else {
+            b10_a7_configured_root(engine_genesis)?
+        };
+        if configured_root != expected_root {
             return Err(BootstrapError::Contract);
         }
         let mut genesis = Self::load_nam_with_observer(
@@ -1419,14 +1502,22 @@ impl ApplicationGenesis {
             trusted,
             cancel.clone(),
             deadline,
-            ObserverProfile::B10A7LiveLocal,
+            observer,
         )?;
         check_control(&cancel, deadline)?;
-        genesis.ledger.authorize_dpos_b10_a7_live_local(
-            authorization,
-            expected_root,
-            expected_engine_sha256,
-        )?;
+        if membership {
+            genesis.ledger.authorize_dpos_b10_a8_live_local(
+                authorization,
+                expected_root,
+                expected_engine_sha256,
+            )?;
+        } else {
+            genesis.ledger.authorize_dpos_b10_a7_live_local(
+                authorization,
+                expected_root,
+                expected_engine_sha256,
+            )?;
+        }
         let permit = genesis
             .ledger
             .descriptor()
@@ -1443,10 +1534,13 @@ impl ApplicationGenesis {
                 })
             })
             .ok_or(BootstrapError::Contract)?;
-        let observer_lock: serde_json::Value = serde_json::from_slice(include_bytes!(
-            "../../../artifacts/abci-observer-b10-a7-lock.json"
-        ))
-        .map_err(|_| BootstrapError::Contract)?;
+        let observer_lock: &[u8] = if membership {
+            include_bytes!("../../../artifacts/abci-observer-b10-a8-lock.json")
+        } else {
+            include_bytes!("../../../artifacts/abci-observer-b10-a7-lock.json")
+        };
+        let observer_lock: serde_json::Value =
+            serde_json::from_slice(observer_lock).map_err(|_| BootstrapError::Contract)?;
         if node["engine_rpc"].as_str() != rpc.strip_prefix("http://")
             || permit["native_artifacts"]["observer_sha256_hex"] != observer_lock["binary_sha256"]
         {
@@ -3065,6 +3159,11 @@ impl ApplicationGenesis {
                 cancel.clone(),
                 deadline,
             )?,
+            ObserverProfile::B10A8LiveLocal => NativeExecutable::pin_b10_a8_live_local_controlled(
+                helper,
+                cancel.clone(),
+                deadline,
+            )?,
             ObserverProfile::B10LifetimeLocal => {
                 NativeExecutable::pin_b10_lifetime_local_controlled(
                     helper,
@@ -3155,6 +3254,7 @@ impl ApplicationGenesis {
             ObserverProfile::B10RetainedLocal
                 | ObserverProfile::B10RetainedFrontierLocal
                 | ObserverProfile::B10A7LiveLocal
+                | ObserverProfile::B10A8LiveLocal
         ) {
             Ledger::initialize_nam_retained(
                 &crypto,
@@ -3211,6 +3311,7 @@ impl ApplicationGenesis {
                     | ObserverProfile::B10RetainedLocal
                     | ObserverProfile::B10RetainedFrontierLocal
                     | ObserverProfile::B10A7LiveLocal
+                    | ObserverProfile::B10A8LiveLocal
                     | ObserverProfile::B10Local
                     | ObserverProfile::B08Local
                     | ObserverProfile::B07Local
@@ -3273,6 +3374,7 @@ impl ApplicationGenesis {
                 | ObserverProfile::B10RetainedLocal
                 | ObserverProfile::B10RetainedFrontierLocal
                 | ObserverProfile::B10A7LiveLocal
+                | ObserverProfile::B10A8LiveLocal
                 | ObserverProfile::B10Local
                 | ObserverProfile::B08Local
                 | ObserverProfile::B07Local
@@ -3296,13 +3398,18 @@ impl ApplicationGenesis {
                     ObserverProfile::B10RetainedLocal
                         | ObserverProfile::B10RetainedFrontierLocal
                         | ObserverProfile::B10A7LiveLocal
+                        | ObserverProfile::B10A8LiveLocal
                 ) != ledger.descriptor().dpos_b10_retained_local()
                 || matches!(
                     observer,
-                    ObserverProfile::B10RetainedFrontierLocal | ObserverProfile::B10A7LiveLocal
+                    ObserverProfile::B10RetainedFrontierLocal
+                        | ObserverProfile::B10A7LiveLocal
+                        | ObserverProfile::B10A8LiveLocal
                 ) != ledger.descriptor().dpos_b10_retained_frontier_local()
                 || matches!(observer, ObserverProfile::B10A7LiveLocal)
                     != ledger.descriptor().dpos_b10_a7_live_local()
+                || matches!(observer, ObserverProfile::B10A8LiveLocal)
+                    != ledger.descriptor().dpos_b10_a8_live_local()
                 || matches!(
                     observer,
                     ObserverProfile::B10SupplyVestingLocal

@@ -67,6 +67,7 @@ pub struct Node {
     pub engine: engine::Engine,
     ready: AtomicBool,
     b06_financial: Option<Arc<b06_local::Selection>>,
+    awaiting_a8_financial_binding: AtomicBool,
     workers: Arc<Semaphore>,
     readers: Arc<Semaphore>,
     fee_collectors: Arc<Semaphore>,
@@ -86,10 +87,10 @@ pub struct Node {
 impl Node {
     pub(crate) fn require_operational_clock(&self) -> Result<()> {
         #[cfg(feature = "pndr-local-network-candidate")]
-        if self.descriptor.dpos_b10_a7_live_local() {
+        if self.descriptor.dpos_b10_retained_live_local() {
             self.descriptor
                 .local_pndr_authorization()
-                .and_then(|permit| permit.b10_a7_live())
+                .and_then(|permit| permit.retained_live())
                 .ok_or(Code::WrongProfile)?
                 .check_clock()
                 .map_err(error::ledger)?;
@@ -200,6 +201,9 @@ impl Node {
         Ok(())
     }
     pub fn require_ready(&self) -> Result<()> {
+        if self.awaiting_a8_financial_binding.load(Ordering::Acquire) {
+            return Err(Code::NotReady);
+        }
         self.require_operational_clock()?;
         self.require_consensus_ready()?;
         if self.descriptor.dpos_native_financial()
@@ -709,8 +713,8 @@ impl Node {
         // B10 current admission has no fixed-member native-history source.
         // Its normal node remains constructible; history must use the selected
         // independently authenticated offline observer path.
-        let a7_live = descriptor.dpos_b10_a7_live_local();
-        if descriptor.dpos_b10_unified_local() && !a7_live {
+        let retained_live = descriptor.dpos_b10_retained_live_local();
+        if descriptor.dpos_b10_unified_local() && !retained_live {
             return Err(Code::WrongProfile);
         }
         let p3 = descriptor.dpos_reward_only();
@@ -720,7 +724,9 @@ impl Node {
         let p7 = descriptor.dpos_commission_share() && !p11;
         let p10 = descriptor.dpos_reserve_recovery();
         let p9 = descriptor.dpos_reserve_capture() && !p10;
-        let expected_profile = if a7_live {
+        let expected_profile = if descriptor.dpos_b10_a8_live_local() {
+            cec_core::pndr_dpos_b10_a8_binding::profile()
+        } else if retained_live {
             cec_core::pndr_dpos_b10_a7_binding::profile()
         } else if descriptor.dpos_b10_swap_local() {
             cec_core::pndr_dpos_b10_p5_binding::profile()
@@ -799,7 +805,7 @@ impl Node {
         let permit = descriptor
             .local_pndr_authorization()
             .ok_or(Code::WrongProfile)?;
-        if a7_live
+        if retained_live
             || descriptor.dpos_b08_local()
             || descriptor.dpos_b07_local()
             || descriptor.dpos_b06_local()
@@ -809,7 +815,9 @@ impl Node {
                 permit.manifest(),
                 &self.engine,
                 &keys,
-                if a7_live {
+                if descriptor.dpos_b10_a8_live_local() {
+                    cec_core::pndr_dpos_b10_a8_binding::AUTHORIZATION_SCHEMA
+                } else if retained_live {
                     cec_core::pndr_dpos_b10_a7_binding::AUTHORIZATION_SCHEMA
                 } else if descriptor.dpos_b08_local() {
                     cec_core::pndr_dpos_b08_binding::AUTHORIZATION_SCHEMA
@@ -902,7 +910,7 @@ impl Node {
                     .into_iter()
                     .map(|power| power.consensus)
                     .collect::<Vec<_>>();
-                // For A7 the checked historical authority owns these keys.
+                // The live retained profiles use the checked historical authority.
                 // Genesis identifies the RPC source, and the engine decoder
                 // independently checks the exact returned set and its bounds.
                 if node.descriptor.dpos_s06_local() {
@@ -911,7 +919,7 @@ impl Node {
                     {
                         return Err(Code::WrongProfile);
                     }
-                } else if !a7_live
+                } else if !retained_live
                     && (selected.len() != keys.len()
                         || selected.iter().any(|key| !keys.contains(key)))
                 {
@@ -959,7 +967,7 @@ impl Node {
             Request::DposP5Control { action } => {
                 if self.descriptor.dpos_b08_local()
                     || self.descriptor.dpos_b07_local()
-                    || self.descriptor.dpos_b10_a7_live_local()
+                    || self.descriptor.dpos_b10_retained_live_local()
                 {
                     dpos_p5::control_b07(self.clone(), action, authorization.as_deref()).await
                 } else if self.descriptor.dpos_b06_local() || self.descriptor.dpos_b04_local() {
@@ -991,6 +999,9 @@ impl Node {
                 Ok(json!({"tx_id_hex":hex::encode(tx),"status":"VALID_NOT_RESERVED"}))
             }
             Request::SubmitPayment { payment_b64 } => self.submit_payment(payment_b64).await,
+            Request::ContinueReservedPayment { payment_b64, reserve_b64, check_only } => {
+                collector::continue_reserved_payment(self.clone(), payment_b64, reserve_b64, check_only).await
+            }
             Request::ReservePayment { payment_b64 } => fee_market::reserve(self.clone(),payment_b64).await,
             Request::SubmitFeeContribution { target_b64,reserve_b64,payment_b64,slot } => fee_market::contribute(self.clone(),target_b64,reserve_b64,payment_b64,slot,true).await,
             Request::CertifyFeeContribution { target_b64,reserve_b64,payment_b64,slot } => fee_market::contribute(self.clone(),target_b64,reserve_b64,payment_b64,slot,false).await,
@@ -1130,6 +1141,25 @@ impl Node {
         authorization: Option<String>,
     ) -> cec_api::http::ServerResponse {
         use cec_api::{checkpoints::Operation, http::ServerResponse};
+        if self.awaiting_a8_financial_binding.load(Ordering::Acquire)
+            && !matches!(
+                &request,
+                Request::GetHealth
+                    | Request::GetMetrics
+                    | Request::GetNetwork
+                    | Request::GetNativeValidators { .. }
+                    | Request::GetPaymentStatus { .. }
+                    | Request::GetArtifact { .. }
+                    | Request::DposP5Control {
+                        action: cec_api::dpos_p5::Action::Status {}
+                            | cec_api::dpos_p5::Action::Transition {}
+                            | cec_api::dpos_p5::Action::ExportEnrollment { .. },
+                    }
+            )
+        {
+            self.metrics.rejected.fetch_add(1, Ordering::Relaxed);
+            return ServerResponse::Json(Response::error(Code::NotReady));
+        }
         if let Some(operation) = Operation::from_request(&request) {
             let result = match self.require_network_admission() {
                 Ok(()) => self.checkpoint_operation(operation).await,
@@ -1234,12 +1264,19 @@ fn native_validators_exact_source(
     if manifest["schema_version"] != schema || keys.len() != members {
         return Err(Code::WrongProfile);
     }
+    let selected_count = if schema == cec_core::pndr_dpos_b10_a8_binding::AUTHORIZATION_SCHEMA {
+        cec_core::pndr_dpos_b10_a8_binding::ROLE_COUNT
+    } else {
+        keys.len()
+    };
     let nodes = manifest["nodes"]
         .as_array()
-        .filter(|nodes| nodes.len() == keys.len())
+        .filter(|nodes| nodes.len() == selected_count)
         .ok_or(Code::WrongProfile)?;
     let expected = keys.iter().map(hex::encode).collect::<BTreeSet<_>>();
     let actual = nodes
+        .get(..keys.len())
+        .ok_or(Code::WrongProfile)?
         .iter()
         .map(|node| {
             node["comet_public_key_hex"]

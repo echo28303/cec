@@ -60,6 +60,7 @@ def main():
                         help='build the closed offline S08 composed rotation/removal verifier')
     parser.add_argument('--s08-operational-entry', action='store_true',
                         help='build the closed S08-P6 keyed live and retained verifier')
+    parser.add_argument('--b10-a8-live-membership', action='store_true', help='build the distinct A8 live-membership observer role')
     parser.add_argument('--b10-a7-live-local', action='store_true', help='build the distinct A7 live-local observer role')
     parser.add_argument('--b10-retained-frontier-admission', action='store_true', help='build the distinct inactive A6 V2 retained-frontier normal observer role')
     parser.add_argument('--b10-retained-admission', action='store_true', help='build the distinct inactive A1 retained-history normal observer role')
@@ -78,13 +79,13 @@ def main():
     parser.add_argument('--candidate-lock', type=Path,
                         help='write a new private candidate lock; never replace the original public lock')
     args = parser.parse_args()
-    authority_continuity = args.b03_authority_continuity or args.b09_participation or args.b10_admission or args.b10_owner_admission or args.b10_supply_vesting_admission or args.b10_supply_vesting_admission_f1 or args.b10_conditional_admission or args.b10_swap_admission or args.b10_integrated_admission or args.b10_lifetime_admission or args.b10_retained_admission or args.b10_retained_frontier_admission or args.b10_a7_live_local
+    authority_continuity = args.b03_authority_continuity or args.b09_participation or args.b10_admission or args.b10_owner_admission or args.b10_supply_vesting_admission or args.b10_supply_vesting_admission_f1 or args.b10_conditional_admission or args.b10_swap_admission or args.b10_integrated_admission or args.b10_lifetime_admission or args.b10_retained_admission or args.b10_retained_frontier_admission or args.b10_a7_live_local or args.b10_a8_live_membership
     fixture_support = authority_continuity or args.swaps_s18
     candidate_lock = None
     capabilities = (
         args.swaps_s18, args.s06_known_subset, args.swaps_s04_fixed_four, args.s07_evidence,
         args.s08_rotation, args.s08_emergency_removal, args.s08_rotation_removal,
-        args.s08_operational_entry, args.b01_native_lifecycle, args.b03_authority_continuity, args.b09_participation, args.b10_admission, args.b10_owner_admission, args.b10_supply_vesting_admission, args.b10_supply_vesting_admission_f1, args.b10_conditional_admission, args.b10_swap_admission, args.b10_integrated_admission, args.b10_lifetime_admission, args.b10_retained_admission, args.b10_retained_frontier_admission, args.b10_a7_live_local,
+        args.s08_operational_entry, args.b01_native_lifecycle, args.b03_authority_continuity, args.b09_participation, args.b10_admission, args.b10_owner_admission, args.b10_supply_vesting_admission, args.b10_supply_vesting_admission_f1, args.b10_conditional_admission, args.b10_swap_admission, args.b10_integrated_admission, args.b10_lifetime_admission, args.b10_retained_admission, args.b10_retained_frontier_admission, args.b10_a7_live_local, args.b10_a8_live_membership,
     )
     if any(capabilities) or args.candidate_lock is not None:
         if (sum(capabilities) != 1
@@ -210,6 +211,7 @@ def main():
     if candidate_lock is not None:
         lock.update(original_observer_binary_sha256=original_lock['binary_sha256'],
                     capability=('cec-swaps-s18-local-v1' if args.swaps_s18 else
+                                'cec-dpos-b10-a8-live-membership-v1' if args.b10_a8_live_membership else
                                 'cec-dpos-b10-a7-live-local-v1' if args.b10_a7_live_local else
                                 'cec-dpos-b10-retained-frontier-admission-v2' if args.b10_retained_frontier_admission else
                                 'cec-dpos-b10-retained-admission-v1' if args.b10_retained_admission else

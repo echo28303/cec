@@ -35,7 +35,7 @@ GUARD_FILES = (
     "authority_continuity.go", "lifecycle_entry.go", "a7_local.go", "a7_controls.go",
     "nam3_candidate.go",
 )
-EXPORTER_FILES = ("main.go", "reader.go", "encoding.go", "s09_handshake.go", "a7_live.go")
+EXPORTER_FILES = ("main.go", "reader.go", "encoding.go", "s09_handshake.go", "a7_live.go", "a8_live.go")
 SOURCE_FILES = tuple("tools/engine-guard/" + name for name in GUARD_FILES) + tuple(
     "tools/stopped-native-history/" + name for name in EXPORTER_FILES)
 LEGACY_FILES = tuple("tools/engine-guard/" + name for name in (

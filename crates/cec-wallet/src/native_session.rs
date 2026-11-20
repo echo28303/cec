@@ -314,7 +314,7 @@ impl LocalStakingWallet<'_> {
 }
 
 impl NativeWallet {
-    /// Open the checked inactive A7 staking lane using this exact selected owner.
+    /// Open the checked inactive live V2 staking lane using this exact selected owner.
     /// The local claim has no external recipient or provider delivery.
     #[cfg(feature = "pndr-local-network-candidate")]
     pub fn open_local_staking<'a>(
@@ -335,11 +335,17 @@ impl NativeWallet {
         let descriptor = env.genesis.ledger().descriptor();
         let permit = descriptor
             .local_pndr_authorization()
-            .filter(|permit| descriptor.dpos_b10_a7_live_local() && permit.b10_a7_live().is_some())
+            .filter(|permit| {
+                descriptor.dpos_b10_retained_live_local() && permit.retained_live().is_some()
+            })
             .ok_or(WalletError::Network)?;
         let (key, owner) = permit.b10_owner().ok_or(WalletError::Network)?;
-        let root = cec_abci::genesis::b10_a7_configured_root(env.engine_genesis)
-            .map_err(|_| WalletError::Network)?;
+        let root = if descriptor.dpos_b10_a8_live_local() {
+            cec_abci::genesis::b10_a8_configured_root(env.engine_genesis)
+        } else {
+            cec_abci::genesis::b10_a7_configured_root(env.engine_genesis)
+        }
+        .map_err(|_| WalletError::Network)?;
         let engine_config = env.engine_genesis.with_file_name("config.toml");
         let api = api_address.to_string();
         let exact_member = permit.manifest()["nodes"].as_array().is_some_and(|nodes| {

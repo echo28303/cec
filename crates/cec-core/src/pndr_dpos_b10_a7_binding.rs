@@ -14,19 +14,24 @@ pub const MEMBERS: usize = crate::pndr_dpos_b10_p6_binding::MEMBERS;
 
 pub fn parameters() -> &'static [u8] {
     static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
-    BYTES.get_or_init(|| {
-        crate::cj::encode(&serde_json::json!({
-            "semantic_version": DESCRIPTOR_SCHEMA,
-            "descriptor_schema": DESCRIPTOR_SCHEMA,
-            "authorization_schema": AUTHORIZATION_SCHEMA,
-            "base_profile_hex": hex::encode(crate::pndr_dpos_b10_a6_binding::owner_frontier_profile()),
-            "activation": "inactive",
-            "transport": "local-native-live-only",
-            "block_interval_ms": BLOCK_INTERVAL_MS,
-            "epoch_blocks": EPOCH_BLOCKS,
-        }))
-        .expect("fixed retained live-local parameters")
-    })
+    BYTES.get_or_init(|| retained_live_parameters(DESCRIPTOR_SCHEMA, AUTHORIZATION_SCHEMA))
+}
+
+pub(crate) fn retained_live_parameters(
+    descriptor_schema: &str,
+    authorization_schema: &str,
+) -> Vec<u8> {
+    crate::cj::encode(&serde_json::json!({
+        "semantic_version": descriptor_schema,
+        "descriptor_schema": descriptor_schema,
+        "authorization_schema": authorization_schema,
+        "base_profile_hex": hex::encode(crate::pndr_dpos_b10_a6_binding::owner_frontier_profile()),
+        "activation": "inactive",
+        "transport": "local-native-live-only",
+        "block_interval_ms": BLOCK_INTERVAL_MS,
+        "epoch_blocks": EPOCH_BLOCKS,
+    }))
+    .expect("fixed retained live-local parameters")
 }
 
 pub fn profile() -> crate::Id {
@@ -37,11 +42,15 @@ pub fn profile() -> crate::Id {
 /// Run roots are direct children of the ignored A7 namespace. The caller
 /// supplies its independently selected root and checks private path ownership.
 pub fn checked_run_root(root: &Path) -> bool {
+    checked_namespace(root, ROOT_NAMESPACE)
+}
+
+pub(crate) fn checked_namespace(root: &Path, namespace: &str) -> bool {
     let Some(area) = root.parent() else {
         return false;
     };
     root.is_absolute()
-        && area.ends_with(Path::new(".local").join(ROOT_NAMESPACE))
+        && area.ends_with(Path::new(".local").join(namespace))
         && root.canonicalize().ok().as_deref() == Some(root)
 }
 

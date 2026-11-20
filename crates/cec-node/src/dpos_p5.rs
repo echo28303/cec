@@ -1,4 +1,4 @@
-//! Narrow owner control of the existing fixed-four guarded financial writer.
+//! Narrow owner control of guarded financial handovers.
 //! Staging conveys bytes only; the writer authenticates every installed fact.
 use crate::{Node, collector, error};
 use cec_api::{
@@ -87,16 +87,24 @@ pub(crate) async fn control_b07(
     action: Action,
     authorization: Option<&str>,
 ) -> Result<Value> {
+    let membership = node.descriptor.dpos_b10_a8_live_local();
     if !(node.descriptor.dpos_b08_local()
         || node.descriptor.dpos_b07_local()
-        || node.descriptor.dpos_b10_a7_live_local())
+        || node.descriptor.dpos_b10_retained_live_local())
         || !node.descriptor.dpos_authority_continuity()
-        || !b06_handover_action_allowed(&action)
+        || !(b06_handover_action_allowed(&action)
+            || membership
+                && matches!(
+                    &action,
+                    Action::ExportEnrollment { .. } | Action::CandidateStatus { .. }
+                ))
     {
         return Err(Code::WrongProfile);
     }
     let profile = if node.descriptor.dpos_b08_local() {
         cec_core::pndr_dpos_b08_binding::profile()
+    } else if membership {
+        cec_core::pndr_dpos_b10_a8_binding::profile()
     } else if node.descriptor.dpos_b10_a7_live_local() {
         cec_core::pndr_dpos_b10_a7_binding::profile()
     } else {
@@ -349,7 +357,7 @@ async fn control_for_profile(
     let continuity_service = node.descriptor.dpos_b07_local()
         || node.descriptor.dpos_b06_local()
         || node.descriptor.dpos_b04_local()
-        || node.descriptor.dpos_b10_a7_live_local();
+        || node.descriptor.dpos_b10_retained_live_local();
     let capacity = if node.descriptor.dpos_b08_local() {
         Capacity::DposB08Local
     } else if continuity_service {
@@ -366,6 +374,17 @@ async fn control_for_profile(
     }
     let install_action = matches!(&action, Action::Install { .. });
     match action {
+        Action::ExportEnrollment { floor_height } => {
+            #[cfg(feature = "pndr-local-network-candidate")]
+            if node.descriptor.dpos_b10_a8_live_local() {
+                let worker = node.clone();
+                return node.blocking(move || {
+                    crate::live_a7::membership::export_enrollment(&worker, floor_height)
+                }).await;
+            }
+            let _ = floor_height;
+            Err(Code::WrongProfile)
+        }
         Action::LearnReservation { payment_b64, reservation_b64 } => {
             if !node.descriptor.dpos_s06_local() { return Err(Code::WrongProfile); }
             let payment = cec_api::decode(&payment_b64, node.descriptor.limits().max_transaction_bytes)?;
@@ -408,8 +427,14 @@ async fn control_for_profile(
             let tx = cec_api::id(&tx_id_hex)?;
             node.read(move |node| {
                 let s = node.writer.financial_candidate_status(tx).map_err(error::store)?;
-                Ok(json!({"tx_id_hex":hex::encode(tx),"payment_known":s.payment_known,
-                    "fact_known":s.fact_known,"restriction_count":s.restriction_count}))
+                let mut report = json!({"tx_id_hex":hex::encode(tx),"payment_known":s.payment_known,
+                    "fact_known":s.fact_known,"restriction_count":s.restriction_count});
+                if let Some(evidence) = s.a8_evidence {
+                    report["checked_height"] = json!(evidence.checked_height);
+                    report["checked_state_hash_hex"] = json!(hex::encode(evidence.checked_state_hash));
+                    report["historical_duty"] = json!(evidence.historical_duty);
+                }
+                Ok(report)
             }).await
         }
         Action::Upload { record, sha256_hex, total_bytes, offset, chunk_b64 } => {
@@ -444,7 +469,7 @@ async fn control_for_profile(
         }
         Action::Install { sha256_hex } | Action::Release { sha256_hex } => {
             let install = install_action;
-            let a7_live = node.descriptor.dpos_b10_a7_live_local();
+            let retained_live = node.descriptor.dpos_b10_retained_live_local();
             let hash = cec_api::id(&sha256_hex)?;
             let raw = node.p5_stage.lock().map_err(|_|Code::SafetyHalt)?.as_ref().ok_or(Code::Malformed)?
                 .complete(if install {RecordKind::Manifest} else {RecordKind::Completion}, hash, capacity)?.to_vec();
@@ -456,7 +481,7 @@ async fn control_for_profile(
                     Ok(json!({"ack_b64":cec_api::encode(&ack.encode_with_capacity(capacity).map_err(error::core)?),"installed_root_hex":hex::encode(manifest.root_with_capacity(capacity).map_err(error::core)?)}))
                 } else {
                     let completion = Completion::decode_with_capacity(&raw, capacity).map_err(error::core)?;
-                    if a7_live
+                    if retained_live
                         && !completion.manifest.transition().map_err(error::core)?.target
                             .contains_signer(writer.signer_index().map_err(error::store)?)
                     {

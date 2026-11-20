@@ -651,7 +651,32 @@ pub struct FinancialCandidateStatus {
     pub payment_known: bool,
     pub fact_known: bool,
     pub restriction_count: usize,
+    pub a8_evidence: Option<A8FinancialCandidateEvidence>,
 }
+
+/// Exact current private-duty and durable-artifact observation for A8.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct A8FinancialCandidateEvidence {
+    pub checked_height: u64,
+    pub checked_state_hash: Id,
+    pub historical_duty: bool,
+}
+
+/// Process-local selection of one exact installed reservation dependency.
+#[derive(Clone, Copy)]
+pub struct ImportedReservation {
+    authority: AuthorityTag,
+    context: cec_core::wire::Context,
+    handover: Id,
+    dependency: Id,
+}
+
+impl ImportedReservation {
+    pub fn authority(self) -> AuthorityTag {
+        self.authority
+    }
+}
+
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct Dependency {
     pub(super) payment: Vec<u8>,
@@ -1839,14 +1864,14 @@ impl State {
             return Ok(pending.clone());
         }
         let old = historical_roster(&self.ledger, self.local.financial_authority_tag())?;
-        let target = self.ledger.cec_roster_at(
-            self.ledger
-                .height()
-                .checked_add(1)
-                .ok_or(StoreError::Limit)?,
-        )?;
-        let reference =
-            self.financial_reference(target.authority_tag().ok_or(StoreError::Configuration)?)?;
+        let next = self.ledger.height().checked_add(1).ok_or(StoreError::Limit)?;
+        let rotation = self.a8_due_rotation(&old, next)?;
+        let target = self.ledger.cec_roster_at(rotation.unwrap_or(next))?;
+        let tag = target.authority_tag().ok_or(StoreError::Configuration)?;
+        if rotation.is_some_and(|height| height != tag.effective_height) {
+            return Err(StoreError::Integrity);
+        }
+        let reference = self.financial_reference(tag)?;
         Ok(Transition::new_with_capacity(
             self.ledger.context(),
             &old,
@@ -1854,6 +1879,47 @@ impl State {
             reference,
             handover_capacity(&self.ledger),
         )?)
+    }
+
+    // A8 must transfer the selected pool's financial duties at the exact key
+    // succession even if native quorum has already reached another epoch.
+    // The writer still requires current financial authority for every effect.
+    fn a8_due_rotation(&self, old: &Roster, next: u64) -> Result<Option<u64>, StoreError> {
+        let slot = cec_core::pndr_dpos_b10_a8_binding::FINANCIAL_SLOT;
+        if !self.ledger.descriptor().dpos_b10_a8_live_local() || old.power(slot as u32) == 0 {
+            return Ok(None);
+        }
+        let prior = old
+            .authority_tag()
+            .ok_or(StoreError::Configuration)?
+            .effective_height;
+        let mapping = self.ledger.financial_mapping_at(prior)?;
+        let &(pool, _) = mapping.get(slot).ok_or(StoreError::Integrity)?;
+        let staking = self.ledger.staking().ok_or(StoreError::Configuration)?;
+        let consensus = |height| {
+            staking
+                .consensus_at(pool, height)
+                .map_err(cec_ledger::LedgerError::Staking)
+        };
+        if consensus(prior)? == consensus(next)? {
+            return Ok(None);
+        }
+        for (old_key, new_key, _, _, effective, _) in staking
+            .consensus_history(pool)
+            .map_err(cec_ledger::LedgerError::Staking)?
+        {
+            if effective > prior
+                && effective <= self.ledger.height()
+                && consensus(effective - 1)? == Some(old_key)
+                && consensus(effective)? == Some(new_key)
+            {
+                if self.ledger.financial_mapping_at(effective)? != mapping {
+                    return Err(StoreError::Integrity);
+                }
+                return Ok(Some(effective));
+            }
+        }
+        Ok(None)
     }
 
     pub(super) fn checked_pending_financial_transition(
@@ -1866,14 +1932,19 @@ impl State {
         }
         if let Some(local) = local
             && sealed.is_none()
-            && self.ledger.descriptor().dpos_b10_a7_live_local()
             && !local.old.contains_signer(self.signer)
             && local.target.contains_signer(self.signer)
         {
+            // A freshly enrolled target has a guarded FinancialJoin but no
+            // old seal. The join binds its exact replayed transition.
+            if self.enrollment_joined {
+                return Ok(Some(local));
+            }
             // A returning target has no old seal. Its authenticated durable
             // installation records the same pending transition until release.
             let id = local.id_with_capacity(handover_capacity(&self.ledger))?;
-            if let Some(manifest) = self.financial.installs.get(&id)
+            if self.ledger.descriptor().dpos_b10_retained_live_local()
+                && let Some(manifest) = self.financial.installs.get(&id)
                 && manifest.transition()? == local
                 && !self.financial.releases.contains_key(&id)
             {
@@ -2884,7 +2955,7 @@ impl State {
                     // the complete all-old manifest above, then join and
                     // install in this same durable batch. The retained
                     // predecessor and current native target still own admission.
-                    if !self.ledger.descriptor().dpos_b10_a7_live_local()
+                    if !self.ledger.descriptor().dpos_b10_retained_live_local()
                         || !capacity.stable_slots()
                         || self.enrollment_financial.is_some()
                         || self.local.pending_handover_transition().is_some()
@@ -3788,6 +3859,21 @@ impl DurableWriter {
         let g = self.lock()?;
         g.state.require_handover()?;
         let projection = g.state.local.handover_projection()?;
+        let a8_evidence = if g.state.ledger.descriptor().dpos_b10_a8_live_local() {
+            let historical_duty = Self::historical_payment_duties_locked(&g, tx)?.has_duty()
+                || g.state.ledger.applied_checked(&tx)?.is_some()
+                || g.payment_data(tx)?.is_some()
+                || !g.store.variants("rc", &tx, 1)?.is_empty()
+                || !g.store.variants("receipts", &tx, 1)?.is_empty();
+            g.check_b06_financial_authority()?;
+            Some(A8FinancialCandidateEvidence {
+                checked_height: g.state.ledger.height(),
+                checked_state_hash: g.state.ledger.state_hash(),
+                historical_duty,
+            })
+        } else {
+            None
+        };
         Ok(FinancialCandidateStatus {
             payment_known: g.state.financial.dependencies.contains_key(&tx),
             fact_known: projection.facts.iter().any(|fact| fact.tx == tx),
@@ -3796,6 +3882,7 @@ impl DurableWriter {
                 .iter()
                 .filter(|restriction| restriction.owner == tx)
                 .count(),
+            a8_evidence,
         })
     }
     /// Recheck cached/outbox delivery against the serialized signing state.
@@ -3857,7 +3944,9 @@ impl DurableWriter {
             ready: g.state.local.financial_ready()
                 && !g.failed
                 && !g.state.local.halted()
-                && !g.state.terminal_fenced(),
+                && !g.state.terminal_fenced()
+                && (!g.state.ledger.descriptor().dpos_b10_a8_live_local()
+                    || g.check_b06_financial_authority().is_ok()),
             sealed: g
                 .state
                 .financial
@@ -3884,6 +3973,9 @@ impl DurableWriter {
         g.state.require_handover()?;
         if !capacity.stable_slots() || g.failed || g.state.terminal_fenced() {
             return Err(StoreError::SigningHalted);
+        }
+        if g.state.enrollment_financial.is_some() && !g.state.enrollment_joined {
+            return Err(StoreError::FastPathDisabled);
         }
         if g.state.local.pending_handover_transition() == Some(transition) {
             return Ok(());
@@ -3961,31 +4053,45 @@ impl DurableWriter {
             .as_ref()
             .ok_or(StoreError::Configuration)?;
         source.fresh()?;
+        self.prepare_financial_accounting_history(&[], None)?;
+        let mut g = self.lock()?;
+        let receipt = admission.financial_receipt.ok_or(StoreError::Integrity)?;
+        let root = admission
+            .verified
+            .as_ref()
+            .ok_or(StoreError::Integrity)?
+            .local
+            .handover_completed_root();
+        if g.key.verifying_key().to_bytes() != admission.key
+            || g.state.ledger.context() != admission.genesis.context()
+            || g.state.ledger.genesis_hash() != admission.genesis.genesis_hash()
+            || g.state.enrollment_financial != Some((receipt, root))
         {
-            let g = self.lock()?;
-            let receipt = admission.financial_receipt.ok_or(StoreError::Integrity)?;
-            let root = admission
-                .verified
-                .as_ref()
-                .ok_or(StoreError::Integrity)?
-                .local
-                .handover_completed_root();
-            if g.key.verifying_key().to_bytes() != admission.key
-                || g.state.ledger.context() != admission.genesis.context()
-                || g.state.ledger.genesis_hash() != admission.genesis.genesis_hash()
-                || g.state.enrollment_financial != Some((receipt, root))
-                || g.state.financial.history.completed != receipt.count
-                || g.state.financial.history.tip != root
-            {
-                return Err(StoreError::HistoryUnavailable);
-            }
-            g.b06_authority
-                .as_ref()
-                .ok_or(StoreError::FastPathDisabled)?
-                .check(&g.state.ledger)?;
-            g.check_operational_clock()?;
+            return Err(StoreError::HistoryUnavailable);
         }
-        self.join_financial_target(&admission.transition)
+        let capacity = handover_capacity(&g.state.ledger);
+        g.state.require_handover()?;
+        if !capacity.stable_slots() || g.failed || g.state.terminal_fenced() {
+            return Err(StoreError::SigningHalted);
+        }
+        g.check_b06_financial_authority()?;
+        g.check_operational_clock()?;
+        // A used writer keeps its original join even after later financial
+        // releases. Only the unfinished first join consumes the prefix tip.
+        if g.state.enrollment_joined {
+            return Ok(());
+        }
+        if g.state.financial.history.completed != receipt.count
+            || g.state.financial.history.tip != root
+        {
+            return Err(StoreError::HistoryUnavailable);
+        }
+        g.persist(
+            &self.crypto,
+            Event::FinancialJoin(admission.transition.encode_with_capacity(capacity)?),
+            None,
+        )?;
+        g.check_operational_clock()
     }
     /// Catch up one complete quorum-verified financial cut for an intact unused,
     /// inactive signer. Missing private custody still fails at ordinary open;
@@ -4106,21 +4212,25 @@ impl DurableWriter {
                 .dpos_b10_retained_frontier_local())
             && g.state.financial_transition()? != *transition
         {
-            // A new B06/B04/V2 cut comes only from this actual current native F/F+1
-            // selection (or its already pinned unfinished original cut).
+            // Select only the owning native/financial chronology or its
+            // already pinned unfinished cut.
             return Err(StoreError::Integrity);
         }
         if !g.state.financial.seals.contains_key(&id) {
             if Some(transition.old.tag) != g.state.local.financial_authority_tag() {
                 return Err(StoreError::Configuration);
             }
-            g.state.transition_rosters(transition)?;
+            let (old, target) = g.state.transition_rosters(transition)?;
             let cut = g
                 .guard
                 .committed_seq
                 .checked_add(1)
                 .ok_or(StoreError::Limit)?;
             let mut local = g.state.local.clone();
+            if g.state.ledger.descriptor().dpos_b10_retained_frontier_local() {
+                local.owner_assert_historical_roster(&old)?;
+                local.owner_assert_historical_roster(&target)?;
+            }
             let projection =
                 local.seal_handover_with_capacity(transition, g.state.signer, cut, capacity)?;
             let dependencies = g.state.projection_dependencies(&projection)?;
@@ -4338,6 +4448,29 @@ impl DurableWriter {
         payment: &[u8],
         rc: Option<&[u8]>,
     ) -> Result<VoteOutcome, StoreError> {
+        self.continue_financial_in_authority(phase, payment, rc, None)
+    }
+
+    pub fn continue_reserved_publish(
+        &self,
+        payment: &[u8],
+        rc: &[u8],
+        selected: ImportedReservation,
+    ) -> Result<VoteOutcome, StoreError> {
+        if selected.dependency != codec::digest(b"CEC-A8-CARRIED-RESERVATION-v1\0", &[payment, rc])
+        {
+            return Err(StoreError::Core(cec_core::Error::RecoveryGuarded));
+        }
+        self.continue_financial_in_authority(Phase::Publish, payment, Some(rc), Some(selected))
+    }
+
+    fn continue_financial_in_authority(
+        &self,
+        phase: Phase,
+        payment: &[u8],
+        rc: Option<&[u8]>,
+        selected: Option<ImportedReservation>,
+    ) -> Result<VoteOutcome, StoreError> {
         let authority = {
             let g = self.lock()?;
             g.check_operational_clock()?;
@@ -4347,6 +4480,9 @@ impl DurableWriter {
                 .authority_tag()
                 .ok_or(StoreError::Configuration)?
         };
+        if selected.is_some_and(|selected| selected.authority != authority) {
+            return Err(StoreError::FastPathDisabled);
+        }
         self.check_request_size(payment.len(), rc.map_or(0, |b| b.len()))?;
         let event = Event::Continue {
             authority,
@@ -4359,6 +4495,17 @@ impl DurableWriter {
         let tx = *p.tx_id();
         let mut g = self.lock()?;
         g.check_operational_clock()?;
+        if g.state.ledger.descriptor().dpos_b10_a8_live_local() {
+            g.check_b06_financial_authority()?;
+        }
+        if selected.is_some_and(|selected| {
+            !g.state.ledger.descriptor().dpos_b10_a8_live_local()
+                || g.state.ledger.context() != selected.context
+                || g.state.local.authority_tag() != Some(selected.authority)
+                || g.state.financial.history.latest != Some(selected.handover)
+        }) {
+            return Err(StoreError::FastPathDisabled);
+        }
         validated.check_current(&g.state.ledger, &event)?;
         g.state
             .ledger
@@ -4380,6 +4527,84 @@ impl DurableWriter {
             }
         }
         g.sign_continuation(&self.crypto, phase, tx, authority)
+    }
+
+    /// Select the exact reservation carried into the current installed cut.
+    /// A valid alternative certificate, a post-cut learned certificate, or a
+    /// payment that lacks the private completed handover does not select this route.
+    pub fn select_imported_reservation(
+        &self,
+        payment: &[u8],
+        rc: &[u8],
+    ) -> Result<ImportedReservation, StoreError> {
+        self.check_request_size(payment.len(), rc.len())?;
+        let (authority, context, id, manifest) = {
+            let g = self.lock()?;
+            let ledger = &g.state.ledger;
+            if !ledger.descriptor().dpos_b10_a8_live_local() {
+                return Err(StoreError::FastPathDisabled);
+            }
+            let tx = ledger.descriptor().payment_id(payment)?;
+            if ledger.applied_checked(&tx)?.is_some() {
+                return Err(StoreError::Core(cec_core::Error::AlreadyCheckpointed));
+            }
+            g.check_b06_financial_authority()?;
+            let authority = g
+                .state
+                .local
+                .financial_authority_tag()
+                .ok_or(StoreError::Configuration)?;
+            if !g.state.local.financial_ready()
+                || Some(authority) != g.state.local.authority_tag()
+                || !g.state.financial.history.imported(&tx)
+                || g.store.get("rc", &keyed_variant(tx, rc))?.as_deref() != Some(rc)
+            {
+                return Err(StoreError::Core(cec_core::Error::RecoveryGuarded));
+            }
+            let original =
+                Certificate::authority_tag_from_bytes(rc)?.ok_or(StoreError::Configuration)?;
+            if original.effective_height >= authority.effective_height {
+                return Err(StoreError::Core(cec_core::Error::InvalidCertificate));
+            }
+            let id = g
+                .state
+                .financial
+                .history
+                .latest
+                .ok_or(StoreError::HistoryUnavailable)?;
+            let manifest = g
+                .retained_financial_raw(b"install", id)?
+                .ok_or(StoreError::HistoryUnavailable)?;
+            (authority, ledger.context(), id, manifest)
+        };
+        let capacity = Capacity::DposB03Local;
+        let manifest = Manifest::decode_with_capacity(&manifest, capacity)?;
+        let transition = manifest.transition()?;
+        if transition.id_with_capacity(capacity)? != id || transition.target.tag != authority {
+            return Err(StoreError::Integrity);
+        }
+        for raw in manifest
+            .reports
+            .iter()
+            .flat_map(|report| &report.dependencies)
+        {
+            let dependency = Dependency::decode(raw)?;
+            if dependency.payment == payment
+                && dependency
+                    .certificates
+                    .get(&Phase::Reserve)
+                    .map(Vec::as_slice)
+                    == Some(rc)
+            {
+                return Ok(ImportedReservation {
+                    authority,
+                    context,
+                    handover: id,
+                    dependency: codec::digest(b"CEC-A8-CARRIED-RESERVATION-v1\0", &[payment, rc]),
+                });
+            }
+        }
+        Err(StoreError::Core(cec_core::Error::RecoveryGuarded))
     }
 }
 
@@ -5562,7 +5787,11 @@ fn check_p8_dependency_capacity_with_local_limit(
 ) -> Result<(), StoreError> {
     if local_limit != capacity.max_local_payments()
         && !(capacity == Capacity::DposB03Local
-            && local_limit == cec_core::pndr_dpos_b04_capacity::MAX_LOCAL_PAYMENTS)
+            && [
+                cec_core::pndr_dpos_b04_capacity::MAX_LOCAL_PAYMENTS,
+                cec_core::pndr_dpos_b10_a8_binding::LOCAL_FINANCIAL_FACTS,
+            ]
+            .contains(&local_limit))
     {
         return Err(StoreError::Integrity);
     }
@@ -5594,6 +5823,49 @@ fn check_p8_dependency_capacity_with_local_limit(
 #[cfg(test)]
 mod p8_capacity_tests {
     use super::*;
+    #[test]
+    fn a8_local_provision_retains_count_byte_and_fresh_work_checks() {
+        let capacity = Capacity::DposB03Local;
+        let per = 16 * 1024 + 3 * (41 + AuthorityTag::SIZE + 4 + 32 * 64) + 128;
+        let local_limit = cec_core::pndr_dpos_b10_a8_binding::LOCAL_FINANCIAL_FACTS;
+        let quote = |authored, dependencies, local, global| {
+            check_p8_dependency_capacity_with_local_limit(
+                authored,
+                dependencies,
+                local,
+                global,
+                per,
+                false,
+                12,
+                capacity,
+                local_limit,
+            )
+        };
+        let local = capacity.max_origin_dependency_bytes() - 12 * per;
+        let global = capacity.global_dependency_bytes() - 12 * per;
+        assert!(quote(7, 500, local, global).is_ok());
+        assert!(matches!(
+            quote(8, 500, local, global),
+            Err(StoreError::Busy)
+        ));
+        assert!(matches!(
+            quote(7, 501, local, global),
+            Err(StoreError::Busy)
+        ));
+        assert!(matches!(
+            quote(7, 500, local + 1, global),
+            Err(StoreError::Busy)
+        ));
+        assert!(matches!(
+            quote(7, 500, local, global + 1),
+            Err(StoreError::Busy)
+        ));
+        assert!(matches!(
+            check_fresh_optional_capacity(true, 9, Some(8)),
+            Err(StoreError::Busy)
+        ));
+    }
+
     #[test]
     fn p7_only_previously_verified_reserve_dependency_is_prepaid() {
         // Classification DATA; validation/replay owns cryptographic RC validity.

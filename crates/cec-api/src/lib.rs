@@ -141,6 +141,11 @@ pub enum Request {
     SubmitPayment {
         payment_b64: String,
     },
+    ContinueReservedPayment {
+        payment_b64: String,
+        reserve_b64: String,
+        check_only: bool,
+    },
     ReservePayment {
         payment_b64: String,
     },
@@ -200,6 +205,7 @@ impl Request {
             Self::DposP10Control { .. } => "dpos_p10_control",
             Self::GetNetwork => "get_network",
             Self::SubmitPayment { .. } => "submit_payment",
+            Self::ContinueReservedPayment { .. } => "continue_reserved_payment",
             Self::ReservePayment { .. } => "reserve_payment",
             Self::SubmitFeeContribution { .. } => "submit_fee_contribution",
             Self::CertifyFeeContribution { .. } => "certify_fee_contribution",
@@ -256,6 +262,11 @@ enum StrictRequest {
     GetNetwork {},
     SubmitPayment {
         payment_b64: String,
+    },
+    ContinueReservedPayment {
+        payment_b64: String,
+        reserve_b64: String,
+        check_only: bool,
     },
     ReservePayment {
         payment_b64: String,
@@ -317,6 +328,15 @@ impl<'de> Deserialize<'de> for Request {
             StrictRequest::DposP10Control { action } => Self::DposP10Control { action },
             StrictRequest::GetNetwork {} => Self::GetNetwork,
             StrictRequest::SubmitPayment { payment_b64 } => Self::SubmitPayment { payment_b64 },
+            StrictRequest::ContinueReservedPayment {
+                payment_b64,
+                reserve_b64,
+                check_only,
+            } => Self::ContinueReservedPayment {
+                payment_b64,
+                reserve_b64,
+                check_only,
+            },
             StrictRequest::ReservePayment { payment_b64 } => Self::ReservePayment { payment_b64 },
             StrictRequest::SubmitFeeContribution {
                 target_b64,
@@ -433,6 +453,11 @@ mod tests {
             Request::GetHealth,
             Request::SubmitPayment {
                 payment_b64: "AA==".into(),
+            },
+            Request::ContinueReservedPayment {
+                payment_b64: "AA==".into(),
+                reserve_b64: "AQ==".into(),
+                check_only: true,
             },
             Request::StreamCheckpoints {
                 from_height: 1,
@@ -555,6 +580,12 @@ mod tests {
             )
             .is_err()
         );
+        for raw in [
+            r#"{"operation":"continue_reserved_payment","payment_b64":"AA==","reserve_b64":"AQ=="}"#,
+            r#"{"operation":"continue_reserved_payment","payment_b64":"AA==","reserve_b64":"AQ==","check_only":null}"#,
+        ] {
+            assert!(serde_json::from_str::<Request>(raw).is_err());
+        }
         for bytes in [vec![], vec![0], vec![0, 1], vec![0, 1, 2]] {
             let encoded = encode(&bytes);
             assert_eq!(decode(&encoded, bytes.len()).unwrap(), bytes);

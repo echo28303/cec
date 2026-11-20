@@ -74,7 +74,8 @@ async fn conditional(
     reserve: Vec<u8>,
     binding: ConditionalBinding,
 ) -> Result<Certificate> {
-    let roster = Arc::new(node.current_roster()?);
+    let (roster, routes) = crate::live_a7::membership::current_routes(&node)?;
+    let roster = Arc::new(roster);
     let statement = binding.statement_id().map_err(error::core)?;
     let mut body = Vec::new();
     put_bytes(&mut body, &target).map_err(error::core)?;
@@ -83,11 +84,10 @@ async fn conditional(
     body.extend(binding.encode().map_err(error::core)?);
     let body = Arc::new(body);
     let mut jobs = FuturesUnordered::new();
-    for (index, member) in node.descriptor.members().iter().enumerate() {
-        if roster.power(index as u32) == 0 {
+    for (index, peer) in routes {
+        if roster.power(index) == 0 {
             continue;
         }
-        let peer = member.transport_peer_id;
         let node = node.clone();
         let roster = roster.clone();
         let body = body.clone();
@@ -117,7 +117,7 @@ async fn conditional(
                     &node,
                     &roster,
                     &raw,
-                    index as u32,
+                    index,
                     Phase::ConditionalPublish,
                     statement,
                 )
@@ -175,13 +175,12 @@ async fn retain_submit(node: Arc<Node>, group: FeeGroup, submit: bool) -> Result
     put_bytes(&mut entry, &raw).map_err(error::core)?;
     // Preserve actual exact bytes on every retry; relay verifies full retention.
     let mut jobs = FuturesUnordered::new();
-    for member in node.descriptor.members() {
-        if member.transport_peer_id == node.own_peer {
+    for (_, peer) in crate::live_a7::membership::transport_routes(&node.descriptor)? {
+        if peer == node.own_peer {
             continue;
         }
         let node = node.clone();
         let raw = raw.clone();
-        let peer = member.transport_peer_id;
         jobs.push(async move {
             receipt_relay::relay(
                 &node.network,
@@ -202,15 +201,28 @@ async fn retain_submit(node: Arc<Node>, group: FeeGroup, submit: bool) -> Result
 }
 /// Syntactic routing only. Every accepted route still passes node validation
 /// and the existing quorum collector's independently guarded writer votes.
-fn reserve_claim_only(candidate: &cec_nam::operation::Candidate, s06: bool) -> Result<bool> {
+fn reserve_claim_only(
+    candidate: &cec_nam::operation::Candidate,
+    s06: bool,
+    membership: bool,
+) -> Result<bool> {
     match &candidate.body.kind {
         cec_nam::operation::Kind::Transfer if !candidate.body.nullifiers.is_empty() => Ok(false),
         cec_nam::operation::Kind::DposClaim { .. } if s06 => Ok(true),
+        cec_nam::operation::Kind::DposClaim { statement } if membership => {
+            let claim = cec_nam::dpos::Statement::decode(statement).map_err(|_| Code::Malformed)?;
+            if claim.action == cec_nam::dpos::Action::Deposit {
+                Ok(true)
+            } else {
+                Err(Code::Malformed)
+            }
+        }
         _ => Err(Code::Malformed),
     }
 }
 pub(crate) async fn reserve(node: Arc<Node>, payment_b64: String) -> Result<Value> {
     enabled(&node)?;
+    node.require_network_admission()?;
     let _permit = node
         .fee_collectors
         .clone()
@@ -218,7 +230,11 @@ pub(crate) async fn reserve(node: Arc<Node>, payment_b64: String) -> Result<Valu
         .map_err(|_| Code::Busy)?;
     let payment = cec_api::decode(&payment_b64, node.descriptor.limits().max_transaction_bytes)?;
     let candidate = cec_nam::operation::Candidate::decode(&payment).map_err(|_| Code::Malformed)?;
-    let claim_only = reserve_claim_only(&candidate, node.descriptor.dpos_s06_local())?;
+    let claim_only = reserve_claim_only(
+        &candidate,
+        node.descriptor.dpos_s06_local(),
+        node.descriptor.dpos_b10_a8_live_local(),
+    )?;
     let tx = node.validate(payment.clone()).await?;
     let cert = collector::phase(
         node.clone(),
@@ -460,8 +476,11 @@ mod reserve_tests {
         };
         let raw = claim.encode().unwrap();
         let decoded = Candidate::decode(&raw).unwrap();
-        assert_eq!(reserve_claim_only(&decoded, true), Ok(true));
-        assert_eq!(reserve_claim_only(&decoded, false), Err(Code::Malformed));
+        assert_eq!(reserve_claim_only(&decoded, true, false), Ok(true));
+        assert_eq!(
+            reserve_claim_only(&decoded, false, false),
+            Err(Code::Malformed)
+        );
         assert!(Candidate::decode(&raw[..raw.len() - 1]).is_err());
         let mut transfer = decoded.clone();
         transfer.body.kind = Kind::Transfer;
@@ -470,7 +489,7 @@ mod reserve_tests {
         let raw_transfer = transfer.encode().unwrap();
         let transfer = Candidate::decode(&raw_transfer).unwrap();
         for s06 in [false, true] {
-            assert_eq!(reserve_claim_only(&transfer, s06), Ok(false));
+            assert_eq!(reserve_claim_only(&transfer, s06, false), Ok(false));
         }
         let group = FeeGroup {
             target: raw_transfer.clone(),
@@ -484,7 +503,10 @@ mod reserve_tests {
         assert!(retained.additions.is_empty());
         let mut invalid = transfer.clone();
         invalid.body.nullifiers.clear();
-        assert_eq!(reserve_claim_only(&invalid, true), Err(Code::Malformed));
+        assert_eq!(
+            reserve_claim_only(&invalid, true, false),
+            Err(Code::Malformed)
+        );
         for kind in [
             Kind::FeeContribution {
                 target: [13; 32],
@@ -497,7 +519,10 @@ mod reserve_tests {
         ] {
             invalid.body.kind = kind;
             for s06 in [false, true] {
-                assert_eq!(reserve_claim_only(&invalid, s06), Err(Code::Malformed));
+                assert_eq!(
+                    reserve_claim_only(&invalid, s06, false),
+                    Err(Code::Malformed)
+                );
             }
         }
     }

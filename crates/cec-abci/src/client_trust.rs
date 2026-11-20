@@ -39,6 +39,7 @@ pub enum ClientTrustProfile {
     B10LifetimeLocal,
     B10RetainedLocal,
     B10A7LiveLocal,
+    B10A8LiveLocal,
 }
 impl ClientTrustProfile {
     fn check(self, ledger: &cec_ledger::Ledger) -> Result<()> {
@@ -107,7 +108,7 @@ impl ClientTrustProfile {
             }
             Self::B10RetainedLocal => {
                 ledger.descriptor().dpos_b10_retained_local()
-                    && !ledger.descriptor().dpos_b10_a7_live_local()
+                    && !ledger.descriptor().dpos_b10_retained_live_local()
                     && ledger.descriptor().dpos_authority_continuity()
                     && config.retained_history()
                     && config.epoch_blocks() == 5
@@ -115,6 +116,12 @@ impl ClientTrustProfile {
             Self::B10A7LiveLocal => {
                 ledger.descriptor().dpos_b10_a7_live_local()
                     && config.local_profile == cec_core::pndr_dpos_b10_a7_binding::profile()
+                    && config.retained_history()
+                    && config.epoch_blocks() == 5
+            }
+            Self::B10A8LiveLocal => {
+                ledger.descriptor().dpos_b10_a8_live_local()
+                    && config.local_profile == cec_core::pndr_dpos_b10_a8_binding::profile()
                     && config.retained_history()
                     && config.epoch_blocks() == 5
             }
@@ -136,6 +143,7 @@ impl ClientTrustProfile {
                         | Self::B10LifetimeLocal
                         | Self::B10RetainedLocal
                         | Self::B10A7LiveLocal
+                        | Self::B10A8LiveLocal
                 )
             || config.trust_seconds != TRUST_SECONDS as u64
         {
@@ -592,6 +600,26 @@ impl ClientTrust {
             deadline,
         )
     }
+    pub fn bootstrap_b10_a8_live_local(
+        genesis: &ApplicationGenesis,
+        helper: &Path,
+        engine: &Path,
+        blocks: &Path,
+        pin: IndependentHeaderPin,
+        clock: &mut impl ClientClock,
+        deadline: Instant,
+    ) -> Result<Self> {
+        Self::bootstrap_profile(
+            ClientTrustProfile::B10A8LiveLocal,
+            genesis,
+            helper,
+            engine,
+            blocks,
+            pin,
+            clock,
+            deadline,
+        )
+    }
     /// Inspect freshly verified state with live clock checks on both sides.
     /// The returned DATA cannot authorize a later asynchronous operation.
     pub fn with_current<T>(
@@ -750,6 +778,9 @@ impl ClientTrust {
                 ClientTrustProfile::B10A7LiveLocal => {
                     "cec-b10-a7-live-current-client-observation-v1"
                 }
+                ClientTrustProfile::B10A8LiveLocal => {
+                    "cec-b10-a8-live-current-client-observation-v1"
+                }
                 ClientTrustProfile::B10RetainedLocal => {
                     "cec-b10-retained-current-client-observation-v1"
                 }
@@ -771,6 +802,9 @@ impl ClientTrust {
                 }
                 ClientTrustProfile::B10A7LiveLocal => {
                     "B10_A7_LIVE_CLIENT_TRUST_VALID_AT_CHECKED_TIME"
+                }
+                ClientTrustProfile::B10A8LiveLocal => {
+                    "B10_A8_LIVE_CLIENT_TRUST_VALID_AT_CHECKED_TIME"
                 }
                 ClientTrustProfile::B10RetainedLocal => {
                     "B10_RETAINED_CLIENT_TRUST_VALID_AT_CHECKED_TIME"

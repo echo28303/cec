@@ -106,10 +106,10 @@ func readOperationalProjection(home string) (operationalProjection, error) {
 		return p, err
 	}
 	raw, err := readFile(filepath.Join(config, "cec-native-authority.json"), true, 9*1024*1024)
-	if err != nil || strictJSON(raw, &p) != nil || !((p.Schema == operationalProjectionSchema && p.ProfileHex == operationalProfile) || (p.Schema == lifecycleProjectionSchema && p.ProfileHex == lifecycleProfile) || (p.Schema == continuityProjectionSchema && (p.ProfileHex == continuityProfile || p.ProfileHex == b08Profile)) || (p.Schema == a7ProjectionSchema && p.ProfileHex == a7Profile)) {
+	if err != nil || strictJSON(raw, &p) != nil || !((p.Schema == operationalProjectionSchema && p.ProfileHex == operationalProfile) || (p.Schema == lifecycleProjectionSchema && p.ProfileHex == lifecycleProfile) || (p.Schema == continuityProjectionSchema && (p.ProfileHex == continuityProfile || p.ProfileHex == b08Profile)) || (p.Schema == a7ProjectionSchema && p.ProfileHex == a7Profile) || (p.Schema == a8ProjectionSchema && p.ProfileHex == a8Profile)) {
 		return p, errors.New("operational projection unavailable or wrong profile")
 	}
-	if p.Schema != continuityProjectionSchema && p.Schema != a7ProjectionSchema && len(raw) > maxPrivateFile {
+	if p.Schema != continuityProjectionSchema && !retainedLiveProjection(p.Schema) && len(raw) > maxPrivateFile {
 		return p, errors.New("legacy operational projection bound")
 	}
 	if p.Schema == continuityProjectionSchema && (p.Height > 128 || (p.ProfileHex == b08Profile && p.Height > 64)) {
@@ -126,7 +126,7 @@ func readOperationalProjection(home string) (operationalProjection, error) {
 			want[field] = nil
 		}
 	}
-	if p.Schema == a7ProjectionSchema {
+	if retainedLiveProjection(p.Schema) {
 		for _, field := range []string{"live_candidates", "financial_mapping", "control_count", "control_root_hex", "control_tip_hex"} {
 			want[field] = nil
 		}
@@ -148,7 +148,7 @@ func readOperationalProjection(home string) (operationalProjection, error) {
 			return p, errors.New("operational projection field missing")
 		}
 	}
-	if p.Height < 0 || (p.Schema != a7ProjectionSchema && p.Height > operationalMaxHeight) || p.Height > (1<<63)-8 || p.Nanos < 0 || p.Nanos >= 1_000_000_000 ||
+	if p.Height < 0 || (!retainedLiveProjection(p.Schema) && p.Height > operationalMaxHeight) || p.Height > (1<<63)-8 || p.Nanos < 0 || p.Nanos >= 1_000_000_000 ||
 		!lowerHex(p.EngineGenesisSHA256, 32) || !lowerHex(p.ConfigHex, 32) || p.ChainID != "cec0-"+p.ConfigHex[:40] ||
 		!lowerHex(p.NetworkHex, 32) || !lowerHex(p.GenesisHex, 32) || !lowerHex(p.ProofHex, 32) ||
 		!lowerHex(p.StateBindingHex, 32) || !lowerHex(p.AppHashHex, 32) || len(p.Roster) != 4 {
@@ -165,6 +165,10 @@ func readOperationalProjection(home string) (operationalProjection, error) {
 	return p, nil
 }
 
+func retainedLiveProjection(schema string) bool {
+	return schema == a7ProjectionSchema || schema == a8ProjectionSchema
+}
+
 func (p operationalProjection) matchContext(gen *types.GenesisDoc, d *dposP3DescriptorData, b binding) error {
 	if d == nil || gen == nil || !operationalDescriptor(d.Schema) ||
 		((d.Schema == operationalDescriptorSchema && (p.Schema != operationalProjectionSchema || d.Staking.Profile != operationalProfile)) ||
@@ -173,6 +177,8 @@ func (p operationalProjection) matchContext(gen *types.GenesisDoc, d *dposP3Desc
 		p.ChainID != gen.ChainID || (continuityDescriptor(d.Schema) && (p.Schema != continuityProjectionSchema || p.ProfileHex != d.Staking.Profile || (d.Schema == b08DescriptorSchema && d.Staking.Profile != b08Profile) || (d.Schema != b08DescriptorSchema && d.Staking.Profile != continuityProfile))) ||
 		((d.Schema == a7DescriptorSchema) != (p.Schema == a7ProjectionSchema)) ||
 		(d.Schema == a7DescriptorSchema && (p.ProfileHex != a7Profile || !nonzeroRotationID(b.A7AuthorizationSHA256))) ||
+		((d.Schema == a8DescriptorSchema) != (p.Schema == a8ProjectionSchema)) ||
+		(d.Schema == a8DescriptorSchema && (p.ProfileHex != a8Profile || !nonzeroRotationID(b.A8AuthorizationSHA256))) ||
 		p.GenesisHex != d.Genesis || p.ProofHex != d.Profile || len(p.Roster) != len(d.Roster) {
 		return errors.New("operational projection differs from frozen context")
 	}
@@ -394,6 +400,12 @@ func (g *guard) installOperationalAuthority(n *node.Node, rawFloor string) error
 	if g.successor != nil {
 		return g.installSuccessorFloor(view, rawFloor)
 	}
+	if a.a7 != nil && a.a7.Member != nil {
+		return g.installA8MemberFloor(view, rawFloor)
+	}
+	if rawFloor != "" {
+		return errors.New("native floor requires selected membership custody")
+	}
 	return nil
 }
 
@@ -445,6 +457,86 @@ func (g *guard) installSuccessorFloor(view *operationalView, rawFloor string) er
 	return nil
 }
 
+// The checkpoint is independently joined against the retained control stream,
+// Comet stores and ABCI results before this function sees it. A private first
+// decision can be reopened at that same E-1 while E is still uncommitted.
+func (g *guard) installA8MemberFloor(view *operationalView, rawFloor string) error {
+	member := g.operational.a7.Member
+	if !member.matchesRequest(g.operational.a7.Network, g.genesisPopIntent) || g.genesisPopResult == nil {
+		return errors.New("A8 selected custody role differs from retained possession")
+	}
+	fact, err := member.checkedPossession(view, a8PossessionIdentity(g.genesisPopIntent, g.genesisPopResult))
+	if err != nil {
+		return err
+	}
+	retry := g.operationalRetry
+	if rawFloor != "" || retry == nil {
+		floor, err := decodeOperationalFloor(rawFloor)
+		if err != nil || floor != view.floor {
+			return errors.New("A8 independently checked native floor mismatch")
+		}
+	}
+	a := g.operational
+	firstCommitted := view.a7History.firstNative[member.Key]
+	if firstCommitted == 0 {
+		if err := g.checkA8FirstFloor(view, fact); err != nil {
+			return err
+		}
+		if retry != nil && (retry.firstHeight != view.floor.Height+1 || retry.floor != view.floor) {
+			return errors.New("A8 first entry differs from retained signing floor")
+		}
+		a.logger.Info("CEC_A8_ENTRY_FLOOR", "height", view.floor.Height, "block_hash", view.floor.BlockHashHex,
+			"part_set_total", view.floor.PartSetTotal, "part_set_hash", view.floor.PartSetHashHex,
+			"app_hash", view.floor.AppHashHex, "next_validators_hash", view.floor.NextValidatorsHashHex,
+			"request_id", fact.identity)
+		if member.Action == 8 {
+			a.logger.Info("CEC_A8_PREDECESSOR_SIGNING_REFUSED",
+				"effective_height", fact.effective, "parent_height", view.floor.Height,
+				"parent_block_hash", view.floor.BlockHashHex, "parent_part_set_total", view.floor.PartSetTotal,
+				"parent_part_set_hash", view.floor.PartSetHashHex, "predecessor_key", member.Predecessor,
+				"successor_key", member.Key, "parent_validators_hash", hex.EncodeToString(view.state.LastValidators.Hash()),
+				"effective_validators_hash", view.floor.NextValidatorsHashHex, "request_id", fact.identity)
+		}
+		return nil
+	}
+	if retry == nil || retry.firstHeight != firstCommitted || !a.extends(retry.floor, view.floor) {
+		return errors.New("A8 restart lacks completed private signing history from first eligibility")
+	}
+	state, height, _, _, err := stateFields(g.expectedState)
+	if err != nil || height != retry.floor.Height+1 || height > view.floor.Height+1 || g.currentState() != nil {
+		return errors.New("A8 restart private signing state disagrees")
+	}
+	a.restarted = true
+	a.logger.Info("CEC_OPERATIONAL_RESTART_FLOOR", "height", view.floor.Height, "block_hash", view.floor.BlockHashHex,
+		"part_set_total", view.floor.PartSetTotal, "part_set_hash", view.floor.PartSetHashHex,
+		"app_hash", view.floor.AppHashHex, "next_validators_hash", view.floor.NextValidatorsHashHex,
+		"rotation_id", fact.identity, "sign_height", height, "sign_round", state.Round, "sign_step", state.Step,
+		"filepv_state_sha256", sha(g.expectedState), "journal_sequence", g.journal.sequence,
+		"journal_bytes", g.journal.size, "journal_tip_sha256", g.journal.tip)
+	return nil
+}
+
+func (g *guard) checkA8FirstFloor(view *operationalView, fact a8ControlPossession) error {
+	member := g.operational.a7.Member
+	parent := view.floor.Height
+	h := parent + 1
+	_, eligible := operationalSigningIndex(view.state.Validators, member.Key)
+	store := g.operational.blocks
+	if parent == 0 || h < fact.effective || !eligible ||
+		view.a7History.firstNative[member.Key] != 0 || store.Height() != parent ||
+		store.LoadSeenCommit(h) != nil || store.LoadBlockCommit(h) != nil {
+		return errors.New("A8 first signing requires joined E-1 floor and intact unused custody")
+	}
+	if member.Action == 8 {
+		_, previouslyEligible := operationalSigningIndex(view.state.LastValidators, member.Predecessor)
+		_, stillEligible := operationalSigningIndex(view.state.Validators, member.Predecessor)
+		if h != fact.effective || !previouslyEligible || stillEligible || view.a7History.firstNative[member.Predecessor] == 0 {
+			return errors.New("A8 successor floor disagrees with predecessor replacement")
+		}
+	}
+	return nil
+}
+
 func (g *guard) publicAddress() []byte {
 	pub, _ := hex.DecodeString(g.id.PublicKey)
 	return ed25519.PubKey(pub).Address()
@@ -483,14 +575,15 @@ func (g *guard) readOperationalView() (*operationalView, error) {
 		p.AppHashHex != hex.EncodeToString(st.AppHash) || a.blocks.Height() != p.Height {
 		return nil, errors.New("operational native and CEC heads disagree")
 	}
-	if a.view != nil && a.view.state.Equals(st) && reflect.DeepEqual(a.view.projection, p) {
+	sameView := a.view != nil && a.view.state.Equals(st) && reflect.DeepEqual(a.view.projection, p)
+	if sameView && (a.a7 == nil || a.a7History != nil) {
 		return a.view, nil
 	}
 	view, err := a.verifyView(p, st)
 	if err != nil {
 		return nil, err
 	}
-	if a.view != nil && (p.Height <= a.view.floor.Height || !a.extends(a.view.floor, view.floor)) {
+	if a.view != nil && ((!sameView && p.Height <= a.view.floor.Height) || !a.extends(a.view.floor, view.floor)) {
 		return nil, errors.New("operational view does not extend prior verified head")
 	}
 	if g.authority != nil && (a.view == nil || g.authority.Floor.Height > a.view.floor.Height) &&
@@ -679,7 +772,7 @@ func (g *guard) acceptOperationalAuthority(r record) error {
 		return errors.New("operational authority record outside bound signing state")
 	}
 	var v operationalAuthorityRecord
-	if strictJSON(r.Data, &v) != nil || !v.Floor.valid() || (g.bound.A7AuthorizationSHA256 == "" && v.Floor.Height > operationalMaxHeight) || v.KeyHex != g.id.PublicKey ||
+	if strictJSON(r.Data, &v) != nil || !v.Floor.valid() || (g.bound.A7AuthorizationSHA256 == "" && g.bound.A8AuthorizationSHA256 == "" && v.Floor.Height > operationalMaxHeight) || v.KeyHex != g.id.PublicKey ||
 		!g.validVoteIndex(v.ValidatorIndex) || !lowerHex(v.FutureSetHashHex, 32) ||
 		(v.Floor.Height != 0 && (!lowerHex(v.PreviousAppHashHex, 32) || !lowerHex(v.ParentSetHashHex, 32))) ||
 		(v.Floor.Height == 0 && (v.PreviousAppHashHex != "" || v.ParentSetHashHex != "" || v.RequestIdentity != "")) ||
@@ -689,12 +782,28 @@ func (g *guard) acceptOperationalAuthority(r record) error {
 			(g.authority.RequestIdentity != "" && v.RequestIdentity != g.authority.RequestIdentity))) {
 		return errors.New("operational authority record shape or order")
 	}
+	if g.bound.A8AuthorizationSHA256 != "" && g.bound.ValidatorIndex == -1 &&
+		(v.Floor.Height == 0 || g.genesisPopIntent == nil || g.genesisPopResult == nil ||
+			v.RequestIdentity != a8PossessionIdentity(g.genesisPopIntent, g.genesisPopResult)) {
+		return errors.New("A8 authority record differs from retained possession")
+	}
 	_, last, _, _, err := stateFields(g.expectedState)
 	if err != nil || last > v.Floor.Height {
 		return errors.New("operational authority regresses private signing state")
 	}
 	g.authority, g.authoritySequence = &v, r.Sequence
 	return nil
+}
+
+// The current authenticated signing set controls every fresh request. A
+// previous-signature retry is decided separately using exact retained bytes.
+func operationalSigningIndex(validators *types.ValidatorSet, key string) (int32, bool) {
+	public, err := hex.DecodeString(key)
+	if err != nil || len(public) != ed25519.PubKeySize || validators == nil {
+		return -1, false
+	}
+	index, validator := validators.GetByAddress(ed25519.PubKey(public).Address())
+	return index, validator != nil && bytes.Equal(validator.PubKey.Bytes(), public)
 }
 
 func operationalRequestRole(request interface{}, parent int64, index int32) bool {
@@ -735,9 +844,8 @@ func (g *guard) operationalRequest(kind, encoded string, request interface{}) ([
 			return nil, err
 		}
 	}
-	index, validator := v.state.Validators.GetByAddress(g.publicAddress())
-	if validator == nil || hex.EncodeToString(validator.PubKey.Bytes()) != g.id.PublicKey ||
-		!operationalRequestRole(request, v.floor.Height, index) {
+	index, eligible := operationalSigningIndex(v.state.Validators, g.id.PublicKey)
+	if !eligible || !operationalRequestRole(request, v.floor.Height, index) {
 		r := g.operationalRetry
 		// Only the latest committed response is retained. The exact previous
 		// request, including timestamp, must extend to this joined chain view.
@@ -747,11 +855,22 @@ func (g *guard) operationalRequest(kind, encoded string, request interface{}) ([
 		}
 		return hex.DecodeString(r.response)
 	}
-	if g.bound != nil && g.bound.ValidatorIndex == -1 && g.successor == nil && g.operationalRetry == nil {
-		h := v.floor.Height + 1
-		_, previous := v.state.LastValidators.GetByAddress(g.publicAddress())
-		if previous != nil || g.operational.blocks.Height() != h-1 || g.operational.blocks.LoadSeenCommit(h) != nil || g.operational.blocks.LoadBlockCommit(h) != nil {
-			return nil, errors.New("B03 first signing requires joined E-1 floor and intact unused custody")
+	if g.bound.ValidatorIndex == -1 && g.successor == nil && g.operationalRetry == nil {
+		a := g.operational
+		if a.a7 != nil && a.a7.Member != nil {
+			fact, err := a.a7.Member.checkedPossession(v, a8PossessionIdentity(g.genesisPopIntent, g.genesisPopResult))
+			if err != nil {
+				return nil, err
+			}
+			if err := g.checkA8FirstFloor(v, fact); err != nil {
+				return nil, err
+			}
+		} else {
+			h := v.floor.Height + 1
+			_, previous := v.state.LastValidators.GetByAddress(g.publicAddress())
+			if previous != nil || a.blocks.Height() != h-1 || a.blocks.LoadSeenCommit(h) != nil || a.blocks.LoadBlockCommit(h) != nil {
+				return nil, errors.New("B03 first signing requires joined E-1 floor and intact unused custody")
+			}
 		}
 	}
 	if g.successor != nil && g.operationalRetry == nil {

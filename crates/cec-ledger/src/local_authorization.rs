@@ -2,7 +2,7 @@
 //! consensus hashes or public replay state; reconstructed against verified
 //! genesis at each startup. Compilation and caller assertions grant no permit.
 use crate::{Ledger, LedgerError, Result, descriptor};
-use cec_core::{Id, cj, pndr_dpos_b10_a7_binding as a7};
+use cec_core::{Id, cj, pndr_dpos_b10_a7_binding as a7, pndr_dpos_b10_a8_binding as a8};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -92,7 +92,7 @@ impl LiveA7Execution {
 pub struct LocalPndrAuthorization {
     manifest: Value,
     owner_frontier_authorization: Option<Id>,
-    live_a7: Option<LiveA7Execution>,
+    retained_live: Option<LiveA7Execution>,
 }
 impl LocalPndrAuthorization {
     /// Immutable, public configuration pins. Contains no signing material.
@@ -102,7 +102,7 @@ impl LocalPndrAuthorization {
     /// Present only after a checked retained execution selection. This
     /// is a run stop bound, never the protocol's terminal height.
     pub fn retained_execution_limit(&self) -> Option<u64> {
-        if let Some(live) = self.b10_a7_live() {
+        if let Some(live) = self.retained_live() {
             return Some(live.max_native_height);
         }
         (self.manifest["schema_version"]
@@ -115,7 +115,7 @@ impl LocalPndrAuthorization {
             .flatten()
     }
     pub fn retained_fresh_work_limit(&self) -> Option<usize> {
-        if let Some(live) = self.b10_a7_live() {
+        if let Some(live) = self.retained_live() {
             return Some(live.max_fresh_work);
         }
         self.retained_execution_limit()?;
@@ -128,15 +128,23 @@ impl LocalPndrAuthorization {
         self.owner_frontier_authorization
     }
     pub fn b10_a7_live(&self) -> Option<LiveA7Execution> {
-        self.live_a7
+        if self.manifest["schema_version"] == a7::AUTHORIZATION_SCHEMA {
+            self.retained_live
+        } else {
+            None
+        }
+    }
+    pub fn retained_live(&self) -> Option<LiveA7Execution> {
+        self.retained_live
     }
     /// Called only after the full owning verifier. Canonical immutable bytes
     /// are hashed once here and the pin is reused by subsequent wallet gates.
     fn checked(manifest: Value) -> Result<Self> {
-        let live_a7 = (manifest["schema_version"] == a7::AUTHORIZATION_SCHEMA)
+        let retained_live = (manifest["schema_version"] == a7::AUTHORIZATION_SCHEMA
+            || manifest["schema_version"] == a8::AUTHORIZATION_SCHEMA)
             .then(|| LiveA7Execution::parse(&manifest["execution"]))
             .transpose()?;
-        let owner_frontier_authorization = if live_a7.is_some()
+        let owner_frontier_authorization = if retained_live.is_some()
             || manifest["schema_version"]
                 == cec_core::pndr_dpos_b10_a6_binding::OWNER_FRONTIER_AUTHORIZATION_SCHEMA
         {
@@ -147,7 +155,7 @@ impl LocalPndrAuthorization {
         Ok(Self {
             manifest,
             owner_frontier_authorization,
-            live_a7,
+            retained_live,
         })
     }
     /// Exact selected encrypted owner namespace; present only on a checked P2,
@@ -174,7 +182,7 @@ impl LocalPndrAuthorization {
                 != cec_core::pndr_dpos_b10_a6_binding::AUTHORIZATION_SCHEMA
             && self.manifest["schema_version"]
                 != cec_core::pndr_dpos_b10_a6_binding::OWNER_FRONTIER_AUTHORIZATION_SCHEMA
-            && self.live_a7.is_none()
+            && self.retained_live.is_none()
         {
             return None;
         }
@@ -357,7 +365,7 @@ impl Ledger {
         expected_root: &Path,
     ) -> Result<()> {
         if !self.descriptor().dpos_b10_retained_local()
-            || self.descriptor().dpos_b10_a7_live_local()
+            || self.descriptor().dpos_b10_retained_live_local()
         {
             return Err(LedgerError::Descriptor);
         }
@@ -385,8 +393,36 @@ impl Ledger {
         expected_root: &Path,
         native_genesis_sha256: Id,
     ) -> Result<()> {
-        if !self.descriptor().dpos_b10_a7_live_local()
-            || !a7::checked_run_root(expected_root)
+        if !self.descriptor().dpos_b10_a7_live_local() {
+            return Err(LedgerError::Descriptor);
+        }
+        self.authorize_dpos_b10_retained_live_local(raw, expected_root, native_genesis_sha256)
+    }
+
+    pub fn authorize_dpos_b10_a8_live_local(
+        &mut self,
+        raw: &[u8],
+        expected_root: &Path,
+        native_genesis_sha256: Id,
+    ) -> Result<()> {
+        if !self.descriptor().dpos_b10_a8_live_local() {
+            return Err(LedgerError::Descriptor);
+        }
+        self.authorize_dpos_b10_retained_live_local(raw, expected_root, native_genesis_sha256)
+    }
+
+    fn authorize_dpos_b10_retained_live_local(
+        &mut self,
+        raw: &[u8],
+        expected_root: &Path,
+        native_genesis_sha256: Id,
+    ) -> Result<()> {
+        let checked_root = if self.descriptor().dpos_b10_a8_live_local() {
+            a8::checked_run_root(expected_root)
+        } else {
+            a7::checked_run_root(expected_root)
+        };
+        if !checked_root
             || native_genesis_sha256 == [0; 32]
             || self.descriptor().native_genesis_sha() != Some(native_genesis_sha256)
         {
@@ -1209,10 +1245,11 @@ impl LocalPndrAuthorization {
         genesis: Id,
         native_genesis_sha256: Id,
         height: u64,
-        a7_root: Option<&Path>,
+        live_root: Option<&Path>,
     ) -> Result<Self> {
-        let a7_live = a7_root.is_some();
-        if a7_live != descriptor.dpos_b10_a7_live_local() {
+        let retained_live = live_root.is_some();
+        let membership = descriptor.dpos_b10_a8_live_local();
+        if retained_live != descriptor.dpos_b10_retained_live_local() {
             return Err(LedgerError::Descriptor);
         }
         let manifest = cj::parse(raw, descriptor::MAX_DESCRIPTOR_BYTES)?;
@@ -1235,7 +1272,7 @@ impl LocalPndrAuthorization {
         if descriptor.dpos_native_financial() {
             fields.push("native_artifacts");
         }
-        if a7_live {
+        if retained_live {
             fields.extend([
                 "run_root",
                 "source_commit",
@@ -1249,7 +1286,7 @@ impl LocalPndrAuthorization {
         }
         if descriptor.dpos_b06_local()
             || descriptor.dpos_b04_local()
-            || (descriptor.nam_fee_local() && !a7_live)
+            || (descriptor.nam_fee_local() && !retained_live)
             || descriptor.dpos_owner_transfer()
             || descriptor.dpos_commission_share()
             || descriptor.dpos_reserve_capture()
@@ -1270,7 +1307,7 @@ impl LocalPndrAuthorization {
             }
         }
         let m = cj::exact_fields(&manifest, &fields)?;
-        let fixture_root = if let Some(root) = a7_root {
+        let fixture_root = if let Some(root) = live_root {
             let source = descriptor::text(&m["source_commit"])?;
             if descriptor::text(&m["run_root"])? != root.to_str().ok_or(LedgerError::Descriptor)?
                 || Path::new(descriptor::text(&m["owner_root"])?) != root.join("owner/account")
@@ -1348,7 +1385,7 @@ impl LocalPndrAuthorization {
                 "guard_sha256_hex",
                 "observer_sha256_hex",
             ];
-            if a7_live {
+            if retained_live {
                 role_fields.push("node_sha256_hex");
             }
             let artifacts = cj::exact_fields(&m["native_artifacts"], &role_fields)?;
@@ -1358,7 +1395,7 @@ impl LocalPndrAuthorization {
                 }
             }
         }
-        if descriptor.nam_fee_local() && !a7_live {
+        if descriptor.nam_fee_local() && !retained_live {
             if descriptor.swaps_s18_local() {
                 cec_core::pndr_swaps_s18_binding::verify(&m["pndr_binding"])
             } else if descriptor.swaps_s09_local() {
@@ -1417,7 +1454,10 @@ impl LocalPndrAuthorization {
                 .map_err(|_| LedgerError::Descriptor)?;
         }
         let run_id = descriptor::text(&m["run_id"])?;
-        let correct_schema = if a7_live {
+        let correct_schema = if membership {
+            m["schema_version"] == a8::AUTHORIZATION_SCHEMA
+                && descriptor::hex_id(&m["local_profile_hex"])? == a8::profile()
+        } else if retained_live {
             m["schema_version"] == a7::AUTHORIZATION_SCHEMA
                 && descriptor::hex_id(&m["local_profile_hex"])? == a7::profile()
         } else if descriptor.dpos_b08_local() {
@@ -1572,15 +1612,26 @@ impl LocalPndrAuthorization {
         {
             return Err(LedgerError::Descriptor);
         }
+        let role_count = if membership {
+            a8::ROLE_COUNT
+        } else {
+            descriptor.members().len()
+        };
         let nodes = m["nodes"]
             .as_array()
-            .filter(|n| n.len() == descriptor.members().len())
+            .filter(|n| n.len() == role_count)
             .ok_or(LedgerError::Descriptor)?;
         let mut addresses = BTreeSet::new();
         let mut engine_ids = BTreeSet::new();
         let mut config_paths = BTreeSet::new();
-        let local_operator = a7_live || descriptor.dpos_b08_local() || descriptor.dpos_b07_local();
-        for (index, (node, member)) in nodes.iter().zip(descriptor.members()).enumerate() {
+        let local_operator =
+            retained_live || descriptor.dpos_b08_local() || descriptor.dpos_b07_local();
+        let mut transport_ids = BTreeSet::new();
+        let mut consensus = BTreeSet::new();
+        let mut financial = BTreeSet::new();
+        let mut entrant_financial = None;
+        for (index, node) in nodes.iter().enumerate() {
+            let member = descriptor.members().get(index);
             let mut fields = vec![
                 "cec_public_key_hex",
                 "comet_public_key_hex",
@@ -1594,14 +1645,19 @@ impl LocalPndrAuthorization {
                 "engine_config_path",
                 "engine_config_sha256_hex",
             ];
-            if !a7_live && (descriptor.dpos_reward_only() || descriptor.dpos_native_financial()) {
+            if !retained_live
+                && (descriptor.dpos_reward_only() || descriptor.dpos_native_financial())
+            {
                 fields.extend(["pool_id_hex", "operator_public_key_hex", "initial_power"]);
             }
             if descriptor.dpos_b08_local() || descriptor.dpos_b07_local() {
                 fields.extend(["financial_address", "financial_proxy_address"]);
             }
             let n = cj::exact_fields(node, &fields)?;
-            if !a7_live && (descriptor.dpos_reward_only() || descriptor.dpos_native_financial()) {
+            if !retained_live
+                && (descriptor.dpos_reward_only() || descriptor.dpos_native_financial())
+            {
+                let member = member.ok_or(LedgerError::Descriptor)?;
                 let pool = descriptor
                     .nam_genesis()
                     .partition()
@@ -1624,11 +1680,45 @@ impl LocalPndrAuthorization {
             }
             let engine_id = descriptor::text(&n["engine_node_id"])?;
             let path = descriptor::text(&n["engine_config_path"])?;
-            if descriptor::hex_id(&n["cec_public_key_hex"])? != member.cec_public_key
-                || descriptor::hex_id(&n["comet_public_key_hex"])? != member.comet_public_key
-                || descriptor::text(&n["transport_peer_id"])?
-                    != member.transport_peer_id.to_string()
-                || engine_id.len() != 40
+            let cec_key = descriptor::hex_id(&n["cec_public_key_hex"])?;
+            let native_key = descriptor::hex_id(&n["comet_public_key_hex"])?;
+            let transport_id = descriptor::text(&n["transport_peer_id"])?;
+            if let Some(member) = member {
+                if cec_key != member.cec_public_key
+                    || native_key != member.comet_public_key
+                    || transport_id != member.transport_peer_id.to_string()
+                {
+                    return Err(LedgerError::Descriptor);
+                }
+            }
+            if membership {
+                if cec_key == [0; 32]
+                    || native_key == [0; 32]
+                    || !transport_ids.insert(transport_id)
+                    || !consensus.insert(native_key)
+                    || !transport_id
+                        .parse::<libp2p_identity::PeerId>()
+                        .is_ok_and(|peer| peer.to_string() == transport_id)
+                {
+                    return Err(LedgerError::Descriptor);
+                }
+                if index <= a8::FINANCIAL_SLOT {
+                    if !financial.insert(cec_key) {
+                        return Err(LedgerError::Descriptor);
+                    }
+                    if index == a8::FINANCIAL_SLOT {
+                        entrant_financial = Some(cec_key);
+                    }
+                } else if entrant_financial != Some(cec_key) {
+                    return Err(LedgerError::Descriptor);
+                }
+            }
+            let role = if membership {
+                std::borrow::Cow::Borrowed(a8::role_home(index).ok_or(LedgerError::Descriptor)?)
+            } else {
+                std::borrow::Cow::Owned(format!("v{index}"))
+            };
+            if engine_id.len() != 40
                 || !engine_id
                     .bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -1638,7 +1728,8 @@ impl LocalPndrAuthorization {
                         != fixture_root
                             .as_ref()
                             .ok_or(LedgerError::Descriptor)?
-                            .join(format!("v{index}/engine/config/config.toml")))
+                            .join(role.as_ref())
+                            .join("engine/config/config.toml"))
                 || (!local_operator
                     && fixture_root.as_ref().is_some_and(|root| {
                         !Path::new(path).starts_with(root.join("native/validators"))
@@ -1654,7 +1745,9 @@ impl LocalPndrAuthorization {
             {
                 return Err(LedgerError::Descriptor);
             }
-            descriptor::hex_id(&n["engine_config_sha256_hex"])?;
+            if descriptor::hex_id(&n["engine_config_sha256_hex"])? == [0; 32] && membership {
+                return Err(LedgerError::Descriptor);
+            }
             for name in [
                 "api_address",
                 "abci_address",
@@ -1687,6 +1780,9 @@ impl LocalPndrAuthorization {
             if !addresses.insert(endpoint(&Value::String(address))?) {
                 return Err(LedgerError::Descriptor);
             }
+        }
+        if membership && !financial.is_disjoint(&consensus) {
+            return Err(LedgerError::Descriptor);
         }
         Self::checked(manifest)
     }

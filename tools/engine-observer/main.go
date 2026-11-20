@@ -52,6 +52,9 @@ const b10RetainedSchema = "cec-network-dpos-b10-retained-inactive-v1"
 const b10RetainedProfile = "ec4452ff22d1da4f63bfbfbc2c1ef167acf88e1e001e78515bb526e1a0503dad"
 const b10A7LiveSchema = "cec-network-dpos-b10-retained-frontier-live-local-v1"
 const b10A7LiveProfile = "8d26f3fd8679320a0e91d7235f2c262850f97962466099051e824f848fbad03d"
+const b10A8MembershipSchema = "cec-network-dpos-b10-retained-frontier-live-membership-v1"
+const b10A8MembershipProfile = "7f16e0ef3d711c0673e38c0b6e3ac44dd1d2cb30ab11999b80aac0b14dafab10"
+const b10A8MaxActiveNative = 5
 const b10A6V2Schema = "cec-network-dpos-b10-retained-frontier-inactive-v2"
 const b10A6V2Profile = "8fbeeda83152f64ff5b0d0aa40bf593f490dfb700be0dcd3dec204cf96eb1e98"
 const b10LifetimeSchema = "cec-network-dpos-b10-lifetime-inactive-v1"
@@ -102,6 +105,7 @@ const (
 	b03AuthorityContinuityCapability
 	swapsS18Capability
 	b10A7LiveCapability
+	b10A8MembershipCapability
 )
 
 // The caller can select the closed subset lane, but only the authenticated
@@ -158,8 +162,12 @@ func (d nativeDescriptorSelection) a7Live() bool {
 	return d.Schema == b10A7LiveSchema && d.Staking.Profile == b10A7LiveProfile
 }
 
+func (d nativeDescriptorSelection) a8Membership() bool {
+	return d.Schema == b10A8MembershipSchema && d.Staking.Profile == b10A8MembershipProfile
+}
+
 func (d nativeDescriptorSelection) claimsOperationalNative() bool {
-	return d.Schema == b10A7LiveSchema || d.Staking.Profile == b10A7LiveProfile || d.Schema == swapsS18Schema || d.Staking.Profile == swapsS18Profile || d.Schema == b10A6V2Schema || d.Staking.Profile == b10A6V2Profile || d.Schema == b10RetainedSchema || d.Staking.Profile == b10RetainedProfile || d.Schema == b10LifetimeSchema || d.Staking.Profile == b10LifetimeProfile || d.Schema == b10IntegratedSchema || d.Staking.Profile == b10IntegratedProfile || d.Schema == b10SwapLocalSchema || d.Staking.Profile == b10SwapLocalProfile || d.Schema == b10ConditionalLocalSchema || d.Staking.Profile == b10ConditionalLocalProfile || d.Schema == b10SupplyVestingF1LocalSchema || d.Staking.Profile == b10SupplyVestingF1LocalProfile || d.Schema == b10SupplyVestingLocalSchema || d.Staking.Profile == b10SupplyVestingLocalProfile || d.Schema == b10OwnerLocalSchema || d.Staking.Profile == b10OwnerLocalProfile || d.Schema == b10LocalSchema || d.Staking.Profile == b10LocalProfile || d.Schema == b08LocalSchema || d.Staking.Profile == b08LocalProfile || d.Schema == b07LocalSchema || d.Schema == b03AuthorityContinuitySchema || d.Schema == b06LocalSchema || d.Schema == b04LocalSchema || d.Staking.Profile == b03AuthorityContinuityProfile || d.claimsOperationalEntry() || d.Schema == b01NativeLifecycleSchema || d.Staking.Profile == b01NativeLifecycleProfile
+	return d.Schema == b10A8MembershipSchema || d.Staking.Profile == b10A8MembershipProfile || d.Schema == b10A7LiveSchema || d.Staking.Profile == b10A7LiveProfile || d.Schema == swapsS18Schema || d.Staking.Profile == swapsS18Profile || d.Schema == b10A6V2Schema || d.Staking.Profile == b10A6V2Profile || d.Schema == b10RetainedSchema || d.Staking.Profile == b10RetainedProfile || d.Schema == b10LifetimeSchema || d.Staking.Profile == b10LifetimeProfile || d.Schema == b10IntegratedSchema || d.Staking.Profile == b10IntegratedProfile || d.Schema == b10SwapLocalSchema || d.Staking.Profile == b10SwapLocalProfile || d.Schema == b10ConditionalLocalSchema || d.Staking.Profile == b10ConditionalLocalProfile || d.Schema == b10SupplyVestingF1LocalSchema || d.Staking.Profile == b10SupplyVestingF1LocalProfile || d.Schema == b10SupplyVestingLocalSchema || d.Staking.Profile == b10SupplyVestingLocalProfile || d.Schema == b10OwnerLocalSchema || d.Staking.Profile == b10OwnerLocalProfile || d.Schema == b10LocalSchema || d.Staking.Profile == b10LocalProfile || d.Schema == b08LocalSchema || d.Staking.Profile == b08LocalProfile || d.Schema == b07LocalSchema || d.Schema == b03AuthorityContinuitySchema || d.Schema == b06LocalSchema || d.Schema == b04LocalSchema || d.Staking.Profile == b03AuthorityContinuityProfile || d.claimsOperationalEntry() || d.Schema == b01NativeLifecycleSchema || d.Staking.Profile == b01NativeLifecycleProfile
 }
 
 func selectNativeCapability(genesis *types.GenesisDoc, keyed knownSubsetCapability) (knownSubsetCapability, error) {
@@ -172,6 +180,8 @@ func selectNativeCapability(genesis *types.GenesisDoc, keyed knownSubsetCapabili
 	}
 	var capability knownSubsetCapability
 	switch {
+	case keyed == b10A8MembershipCapability && descriptor.a8Membership():
+		capability = b10A8MembershipCapability
 	case keyed == b10A7LiveCapability && descriptor.a7Live():
 		capability = b10A7LiveCapability
 	case keyed == swapsS18Capability && descriptor.Schema == swapsS18Schema && descriptor.Staking.Profile == swapsS18Profile:
@@ -249,15 +259,25 @@ func checkKnownSubsetGenesis(genesis *types.GenesisDoc) error {
 }
 
 func (capability knownSubsetCapability) keyedValidatorMax() int {
-	if capability == b03AuthorityContinuityCapability || capability == b10A7LiveCapability {
+	switch capability {
+	case b10A8MembershipCapability:
+		return b10A8MaxActiveNative
+	case b03AuthorityContinuityCapability, b10A7LiveCapability:
 		return b03MaxActiveNative
+	default:
+		return 4
 	}
-	return 4
+}
+
+// Retained V2 live profiles carry the exact key window. The independent
+// application schedule owns historical membership and permanent exclusions.
+func (capability knownSubsetCapability) keyedWindow() bool {
+	return capability == b10A7LiveCapability || capability == b10A8MembershipCapability
 }
 
 func (capability knownSubsetCapability) operational() bool {
 	switch capability {
-	case s08OperationalEntryCapability, b01NativeLifecycleCapability, b03AuthorityContinuityCapability, b10A7LiveCapability:
+	case s08OperationalEntryCapability, b01NativeLifecycleCapability, b03AuthorityContinuityCapability, b10A7LiveCapability, b10A8MembershipCapability:
 		return true
 	default:
 		return false
@@ -266,8 +286,8 @@ func (capability knownSubsetCapability) operational() bool {
 
 func (capability knownSubsetCapability) acceptsCount(count int) bool {
 	switch capability {
-	case b03AuthorityContinuityCapability, b10A7LiveCapability:
-		return count >= 1 && count <= b03MaxActiveNative
+	case b03AuthorityContinuityCapability, b10A7LiveCapability, b10A8MembershipCapability:
+		return count >= 1 && count <= capability.keyedValidatorMax()
 	case s06SubsetCapability:
 		return count >= 3 && count <= 4
 	case s07EvidenceCapability, s08RotationCapability, s08EmergencyRemovalCapability, s08OperationalEntryCapability, b01NativeLifecycleCapability:
@@ -1345,7 +1365,7 @@ func finalizedEvidenceHistoryMode(block *types.Block, genesis *types.GenesisDoc,
 		keyHistory = newRotationKeyHistory(genesis)
 	}
 	earliest := int64(1)
-	if keyHistory != nil && keyHistory.capability == b10A7LiveCapability {
+	if keyHistory != nil && keyHistory.capability.keyedWindow() {
 		// An exact evidence identity cannot precede its reference. Walk the
 		// authenticated ancestry from the finalized block through the oldest
 		// dependency and check duplicate inclusion within that entire range.
@@ -1409,7 +1429,7 @@ func finalizedEvidenceHistoryMode(block *types.Block, genesis *types.GenesisDoc,
 		}
 		next, nextValidators = prior, vals
 	}
-	if keyHistory != nil && keyHistory.capability != b10A7LiveCapability {
+	if keyHistory != nil && !keyHistory.capability.keyedWindow() {
 		prior := history.entries[1].validators
 		for at := int64(2); at < block.Height; at++ {
 			target := history.entries[at].validators
@@ -1790,7 +1810,7 @@ func inspectFinalizedCapability(genesisFile, sha, rpc, blocks, expectedHash stri
 		return &result, nil
 	}
 	validatorLimit := maxValidators
-	if keyed == b10A7LiveCapability {
+	if keyed.keyedWindow() {
 		validatorLimit = keyed.keyedValidatorMax()
 	}
 	fetchVals := func(at int64) (*types.ValidatorSet, error) {
@@ -1948,6 +1968,7 @@ func observerCommand(arguments []string, input io.Reader, output io.Writer) erro
 	inspect := flags.Bool("inspect-genesis", false, "emit hash-checked native InitChain protobuf only")
 	swapsS18 := flags.Bool("cec-swaps-s18", false, "closed S18 fixed-four reweighting live and retained verifier")
 	rotation := flags.Bool("cec-dpos-s08-rotation", false, "reviewed finite offline S08 key-rotation capability")
+	a8Membership := flags.Bool("cec-dpos-b10-a8-live-membership", false, "closed A8 live membership evidence and retained replay capability")
 	a7Live := flags.Bool("cec-dpos-b10-a7-live-local", false, "closed A7 live-local native evidence and retained replay capability")
 	continuity := flags.Bool("cec-dpos-b03-authority-continuity", false, "closed B03 authenticated dynamic membership and retained replay capability")
 	lifecycle := flags.Bool("cec-dpos-b01-native-lifecycle", false, "reviewed closed B01 native lifecycle live and retained replay capability")
@@ -1968,7 +1989,12 @@ func observerCommand(arguments []string, input io.Reader, output io.Writer) erro
 		return errors.New("participation-v1 requires stream-v2 replay")
 	}
 	var keyed knownSubsetCapability
-	if *a7Live {
+	if *a8Membership {
+		if *a7Live || *swapsS18 || *continuity || *lifecycle || *operational || *rotation || *subset {
+			return errors.New("crossed native capabilities")
+		}
+		keyed = b10A8MembershipCapability
+	} else if *a7Live {
 		if *swapsS18 || *continuity || *lifecycle || *operational || *rotation || *subset {
 			return errors.New("crossed native capabilities")
 		}
@@ -2154,7 +2180,7 @@ func checkOperationalEntryWindow(genesis *types.GenesisDoc, sets []*types.Valida
 	for key := range initial {
 		h.used[key] = true
 	}
-	if h.capability != b10A7LiveCapability && len(h.used) > h.maxKeys() {
+	if !h.capability.keyedWindow() && len(h.used) > h.maxKeys() {
 		return errors.New("operational-entry key-history budget exceeded")
 	}
 	for i := 1; i < len(sets); i++ {
@@ -2180,7 +2206,9 @@ func (h *rotationKeyHistory) maxKeys() int {
 func newRotationKeyHistory(genesis *types.GenesisDoc) *rotationKeyHistory {
 	h := &rotationKeyHistory{used: make(map[string]bool), removed: make(map[string]bool)}
 	d, err := readNativeDescriptorSelection(genesis)
-	if err == nil && d.a7Live() {
+	if err == nil && d.a8Membership() {
+		h.capability = b10A8MembershipCapability
+	} else if err == nil && d.a7Live() {
 		h.capability = b10A7LiveCapability
 	} else if err == nil && (d.retainedNative() || (d.Schema == b10LifetimeSchema && d.Staking.Profile == b10LifetimeProfile) || (d.Schema == b10IntegratedSchema && d.Staking.Profile == b10IntegratedProfile) || (d.Schema == b10SwapLocalSchema && d.Staking.Profile == b10SwapLocalProfile) || (d.Schema == b10ConditionalLocalSchema && d.Staking.Profile == b10ConditionalLocalProfile) || (d.Schema == b10SupplyVestingF1LocalSchema && d.Staking.Profile == b10SupplyVestingF1LocalProfile) || (d.Schema == b10SupplyVestingLocalSchema && d.Staking.Profile == b10SupplyVestingLocalProfile) || (d.Schema == b10OwnerLocalSchema && d.Staking.Profile == b10OwnerLocalProfile) || (d.Schema == b10LocalSchema && d.Staking.Profile == b10LocalProfile) || (d.Schema == b08LocalSchema && d.Staking.Profile == b08LocalProfile) || ((d.Schema == b07LocalSchema || d.Schema == b03AuthorityContinuitySchema || d.Schema == b06LocalSchema || d.Schema == b04LocalSchema) && d.Staking.Profile == b03AuthorityContinuityProfile)) {
 		h.capability = b03AuthorityContinuityCapability
@@ -2199,12 +2227,12 @@ func (h *rotationKeyHistory) keys() []string {
 	return keys
 }
 
-// A7's exact previous/current/next sets have already been authenticated at
+// The exact previous/current/next sets have already been authenticated at
 // the corresponding block headers. The application independently checks
 // those sets against its schedule, which owns role history and key exclusions.
 // Keep the native continuation bounded to the keys it actually needs.
 func (h *rotationKeyHistory) prefixKeys(genesis *types.GenesisDoc, p nativePrefix) []string {
-	if h.capability != b10A7LiveCapability {
+	if !h.capability.keyedWindow() {
 		return h.keys()
 	}
 	keys := make(map[string]bool)
@@ -2235,7 +2263,7 @@ func (h *rotationKeyHistory) transition(old, next *types.ValidatorSet) error {
 	if _, err := setForKeyedSelected(nextRows, h.capability); err != nil {
 		return err
 	}
-	if h.capability == b10A7LiveCapability {
+	if h.capability.keyedWindow() {
 		return nil
 	}
 	if h.capability != b03AuthorityContinuityCapability && len(nextRows) > len(oldRows) {
@@ -2282,14 +2310,14 @@ func (h *rotationKeyHistory) transition(old, next *types.ValidatorSet) error {
 }
 func rotationHistoryFromPrefix(genesis *types.GenesisDoc, p nativePrefix, next *types.ValidatorSet) (*rotationKeyHistory, error) {
 	h := newRotationKeyHistory(genesis)
-	if h.capability == b10A7LiveCapability {
+	if h.capability.keyedWindow() {
 		for _, rows := range [][]evidenceValidator{p.CurrentValidators, p.NextValidators, p.PreviousValidators} {
 			if _, err := setForKeyedSelected(rows, h.capability); err != nil {
 				return nil, err
 			}
 		}
 		if !slices.Equal(p.RotationUsedKeys, h.prefixKeys(genesis, p)) {
-			return nil, errors.New("A7 rotation prefix key window mismatch")
+			return nil, errors.New("retained rotation prefix key window mismatch")
 		}
 		return h, nil
 	}

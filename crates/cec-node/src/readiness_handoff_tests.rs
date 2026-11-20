@@ -372,6 +372,7 @@ async fn networks(
             },
             ready: AtomicBool::new(true),
             b06_financial: None,
+            awaiting_a8_financial_binding: AtomicBool::new(false),
             // Two bounded verification slots let actual exact handlers overlap;
             // collector capacity stays one throughout this fixture.
             workers: Arc::new(Semaphore::new(if i == 0 { 2 } else { 1 })),

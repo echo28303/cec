@@ -569,6 +569,7 @@ async fn case(readiness_handoff: bool, fee_ordering: bool) -> TestResult {
         // callback, consensus connection or transport authentication is claimed.
         ready: AtomicBool::new(true),
         b06_financial: None,
+        awaiting_a8_financial_binding: AtomicBool::new(false),
         workers: Arc::new(Semaphore::new(1)),
         fee_collectors: Arc::new(Semaphore::new(1)),
         readers: Arc::new(Semaphore::new(1)),

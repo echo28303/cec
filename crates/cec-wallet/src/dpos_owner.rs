@@ -234,6 +234,18 @@ pub enum Command {
     Submit {
         plan: String,
     },
+    /// Leave the protected A8 Deposit reserved without starting publication.
+    Reserve {
+        plan: String,
+    },
+    /// Recover the original A8 Reserve after an explicit unavailable result.
+    RecoverReservation {
+        plan: String,
+        original_request_sha256: String,
+        transaction: String,
+        candidate_sha256: String,
+        correction_id: String,
+    },
     /// Fresh native consent for one bounded continuation of the exact original.
     ContinueSubmission {
         plan: String,
@@ -284,6 +296,8 @@ impl Command {
                 | Self::Prove { .. }
                 | Self::Check { .. }
                 | Self::Submit { .. }
+                | Self::Reserve { .. }
+                | Self::RecoverReservation { .. }
                 | Self::ContinueSubmission { .. }
                 | Self::Confirm { .. }
                 | Self::LookupConfirmation { .. }
@@ -517,10 +531,18 @@ impl Command {
             Self::Prove { plan }
             | Self::Check { plan }
             | Self::Submit { plan }
+            | Self::Reserve { plan }
             | Self::Confirm { plan }
             | Self::LookupConfirmation { plan }
             | Self::LookupPlan { plan } => identity(plan),
             Self::ContinueSubmission {
+                plan,
+                original_request_sha256,
+                transaction,
+                candidate_sha256,
+                correction_id,
+            }
+            | Self::RecoverReservation {
                 plan,
                 original_request_sha256,
                 transaction,
@@ -1986,7 +2008,11 @@ impl DposOwnerContext<'_> {
             return Ok(());
         }
         if (self.publication_submission_barriers()
-            || self.genesis.ledger().descriptor().dpos_b10_a7_live_local())
+            || self
+                .genesis
+                .ledger()
+                .descriptor()
+                .dpos_b10_retained_live_local())
             && self.chain.is_none()
         {
             return Err(WalletError::RecoveryGuarded);
@@ -2296,7 +2322,12 @@ impl DposOwnerContext<'_> {
                     return Err(WalletError::History);
                 }
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1800);
-                if self.genesis.ledger().descriptor().dpos_b10_a7_live_local() {
+                if self
+                    .genesis
+                    .ledger()
+                    .descriptor()
+                    .dpos_b10_retained_live_local()
+                {
                     let chain = self.chain.as_ref().ok_or(WalletError::RecoveryGuarded)?;
                     if height != chain.height() {
                         return Err(WalletError::History);
@@ -2346,19 +2377,24 @@ impl DposOwnerContext<'_> {
                     "statement_sha256":hex::encode(Sha256::digest(statement)),
                     "height":self.view.height(),"eligible":true}))
             }
-            Command::Submit { plan } => self
-                .prepare_submit_inner(
-                    id(&plan)?,
-                    services,
-                    cec_abci::pndr_transport::current_request_deadline(),
-                    None,
-                )?
-                .run()
-                .and_then(|result| {
-                    let response = result.response.clone();
-                    self.record_submission_observation(result)?;
-                    Ok(response)
-                }),
+            Command::Submit { ref plan } | Command::Reserve { ref plan } => {
+                let reserve = matches!(command, Command::Reserve { .. });
+                let result = self
+                    .prepare_submit_inner(
+                        id(plan)?,
+                        services,
+                        cec_abci::pndr_transport::current_request_deadline(),
+                        None,
+                        reserve,
+                    )?
+                    .run()?;
+                let response = result.response.clone();
+                self.record_submission_observation(result)?;
+                Ok(response)
+            }
+            recovery @ Command::RecoverReservation { .. } => {
+                self.recover_reservation(&recovery, services)
+            }
             continuation @ Command::ContinueSubmission { .. }
                 if self.genesis.ledger().descriptor().dpos_b10_owner_caller() =>
             {
@@ -3150,7 +3186,12 @@ impl DposOwnerContext<'_> {
             .map_or(deadline, |parent| parent.min(deadline));
         if let Some(job) = self.prepare_proof(id, deadline, services)? {
             let result = job.run()?;
-            if self.genesis.ledger().descriptor().dpos_b10_a7_live_local() {
+            if self
+                .genesis
+                .ledger()
+                .descriptor()
+                .dpos_b10_retained_live_local()
+            {
                 self.retain_proof_observation(&result)?;
             }
             self.commit_proof(result)?;
@@ -3320,7 +3361,7 @@ impl DposOwnerContext<'_> {
         parent: Option<std::time::Instant>,
         native_ready: Option<crate::pndr_owner_runtime::NativeReadyHook>,
     ) -> Result<DposSubmitJob> {
-        self.prepare_submit_inner(id, Some(services), parent, native_ready)
+        self.prepare_submit_inner(id, Some(services), parent, native_ready, false)
     }
     fn prepare_submit_inner(
         &mut self,
@@ -3328,9 +3369,17 @@ impl DposOwnerContext<'_> {
         services: Option<&crate::pndr_owner_services::PndrOwnerServices>,
         parent: Option<std::time::Instant>,
         native_ready: Option<crate::pndr_owner_runtime::NativeReadyHook>,
+        reserve: bool,
     ) -> Result<DposSubmitJob> {
         self.dpos_gate()?;
         let archived_barriers = self.durable_submission_barriers();
+        if reserve
+            && (!archived_barriers
+                || !self.genesis.ledger().descriptor().dpos_b10_a8_live_local()
+                || self.wallet.store.dpos_plan(&id)?.public()?.action != Action::Deposit)
+        {
+            return Err(WalletError::Network);
+        }
         if archived_barriers {
             if self
                 .wallet
@@ -3371,13 +3420,19 @@ impl DposOwnerContext<'_> {
             }
         }
         let mut job = self.checked_submit_job(id, services, parent, native_ready)?;
+        job.reserve = reserve;
         // The exact original intent is durable before queueing or transport.
         // A crash/lost reply leaves UNKNOWN and forbids another Submit.
         if archived_barriers {
+            let intent = if reserve {
+                "RESERVE_INTENT_RETAINED"
+            } else {
+                "SUBMIT_INTENT_RETAINED"
+            };
             let original = serde_json::to_vec(
                 &json!({"plan":hex::encode(id),"transaction":hex::encode(job.tx),
                 "candidate_sha256":hex::encode(Sha256::digest(&job.bytes)),
-                "submission":{"status":"UNKNOWN","observation":"SUBMIT_INTENT_RETAINED"}}),
+                "submission":{"status":"UNKNOWN","observation":intent}}),
             )
             .map_err(|_| WalletError::Artifact)?;
             let fence = encode_b06_submission_fence(&self.wallet.store, &original)?;
@@ -3445,8 +3500,103 @@ impl DposOwnerContext<'_> {
             native_ready,
             chain_dispatch: self.chain.clone(),
             continuation: None,
+            reserve: false,
+            carried_reserve: None,
         })
     }
+    fn recover_reservation(
+        &mut self,
+        command: &Command,
+        services: Option<&crate::pndr_owner_services::PndrOwnerServices>,
+    ) -> Result<Value> {
+        let Command::RecoverReservation {
+            plan,
+            original_request_sha256,
+            transaction,
+            candidate_sha256,
+            correction_id,
+        } = command
+        else {
+            return Err(WalletError::Request);
+        };
+        if !command.valid()
+            || !self.durable_submission_barriers()
+            || !self.genesis.ledger().descriptor().dpos_b10_a8_live_local()
+        {
+            return Err(WalletError::Network);
+        }
+        self.dpos_gate()?;
+        let plan_id = id(plan)?;
+        let fence = self
+            .wallet
+            .store
+            .b06_submission_record(submission_record(plan_id))?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let raw = decode_b06_submission_fence(&self.wallet.store, &fence)?;
+        let observed = self
+            .submission_observation(plan_id)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let deadline = cec_abci::pndr_transport::current_request_deadline();
+        let mut job = self.checked_submit_job(plan_id, services, deadline, None)?;
+        let original = check_b06_original_submission(&raw, plan_id, job.tx, &job.bytes)?;
+        let observed = check_b06_original_submission(&observed, plan_id, job.tx, &job.bytes)?;
+        if original["submission"]
+            != json!({"status":"UNKNOWN","observation":"RESERVE_INTENT_RETAINED"})
+            || observed["submission"]
+                != json!({"status":"DEFERRED","observation":"NATIVE_ERROR_REPLY","api_code":"UNAVAILABLE"})
+            || job.tx != id(transaction)?
+            || hex::encode(Sha256::digest(&job.bytes)) != *candidate_sha256
+            || original_reserve_request_sha256(plan)? != *original_request_sha256
+            || self.wallet.store.dpos_status(&plan_id)?.confirmed.is_some()
+            || self
+                .view
+                .applied(&job.tx)
+                .map_err(|_| WalletError::History)?
+                .is_some()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let binding = json!({"plan":plan,"original_request_sha256":original_request_sha256,
+            "transaction":transaction,"candidate_sha256":candidate_sha256,"correction_id":correction_id,
+            "original_intent_sha256":hex::encode(Sha256::digest(&raw))});
+        let slot = reservation_recovery_record(plan_id);
+        if let Some(prior) = self.wallet.store.b06_submission_record(slot)? {
+            let record: Value =
+                serde_json::from_slice(&prior).map_err(|_| WalletError::Artifact)?;
+            check_b06_submission_continuation(&record, &raw, plan_id, job.tx, &job.bytes)?;
+            if record["binding"] != binding || record["result"].is_null() {
+                return Err(WalletError::TerminalOperation);
+            }
+            return Ok(record["result"].clone());
+        }
+        if !read_original_submission_status(job.address, job.tx, deadline)
+            .is_ok_and(|status| status.is_none())
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.check_chain()?;
+        let pending = serde_json::to_vec(&json!({"binding":binding,"result":null}))
+            .map_err(|_| WalletError::Artifact)?;
+        self.wallet
+            .store
+            .b06_submission_records_write(&[(slot, &pending)])?;
+        self.wallet.refresh_view(self.view)?;
+        job.selected = self
+            .wallet
+            .store
+            .joint_head()?
+            .selection_hash()
+            .map_err(|_| WalletError::History)?;
+        job.reserve = true;
+        job.continuation = Some(binding);
+        // The status read happened before taking the latch. The existing job
+        // checks fresh chain authority at the actual ReservePayment write.
+        let result = job.run()?;
+        let response = result.response.clone();
+        self.record_submission_observation(result)?;
+        Ok(response)
+    }
+
     /// Same original only. UNKNOWN is retained uncertainty, not permission: this
     /// entry is reachable only through exact fresh native consent after the host's
     /// authoritative original audit. The ordinary Submit barrier remains intact.
@@ -3548,14 +3698,61 @@ impl DposOwnerContext<'_> {
         {
             return Ok(None);
         }
-        if original["submission"]["status"] != "UNKNOWN"
-            || !(observed["submission"]["status"] == "UNKNOWN"
+        let reserve_original = original["submission"]["observation"] == "RESERVE_INTENT_RETAINED";
+        let carried_reserve = if reserve_original {
+            if !self.genesis.ledger().descriptor().dpos_b10_a8_live_local()
+                || original_reserve_request_sha256(plan)? != *original_request_sha256
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            let observed = if observed["submission"]["status"] == "RESERVED_NOT_PUBLISHED" {
+                observed
+            } else {
+                let resumed = self
+                    .wallet
+                    .store
+                    .b06_submission_record(reservation_recovery_record(plan_id))?
+                    .ok_or(WalletError::RecoveryGuarded)?;
+                let retained: Value =
+                    serde_json::from_slice(&resumed).map_err(|_| WalletError::Artifact)?;
+                let candidate = self
+                    .wallet
+                    .store
+                    .dpos_candidate(&plan_id)?
+                    .ok_or(WalletError::RecoveryGuarded)?;
+                let bytes = cec_api::decode(&candidate.bytes, cec_nam::operation::MAX_CANDIDATE)
+                    .map_err(|_| WalletError::Artifact)?;
+                check_b06_submission_continuation(&retained, &raw, plan_id, candidate.id, &bytes)?;
+                retained["result"].clone()
+            };
+            if observed["submission"]["status"] != "RESERVED_NOT_PUBLISHED"
+                || observed["submission"]["tx_id_hex"] != *transaction
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            let reserve = observed["submission"]["reserve_b64"]
+                .as_str()
+                .ok_or(WalletError::Artifact)?;
+            if cec_api::decode(reserve, 64 * 1024)
+                .map_err(|_| WalletError::Artifact)?
+                .is_empty()
+            {
+                return Err(WalletError::Artifact);
+            }
+            Some(reserve.to_owned())
+        } else {
+            if !(observed["submission"]["status"] == "UNKNOWN"
                 || (observed["submission"]["status"] == "DEFERRED"
                     && observed["submission"]["observation"] == "NATIVE_ERROR_REPLY"
                     && observed["submission"]["api_code"]
                         == serde_json::to_value(cec_api::Code::NotReady)
                             .map_err(|_| WalletError::Artifact)?))
-        {
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            None
+        };
+        if original["submission"]["status"] != "UNKNOWN" {
             return Err(WalletError::RecoveryGuarded);
         }
         let mut job = self.checked_submit_job(plan_id, services, parent, native_ready)?;
@@ -3564,6 +3761,34 @@ impl DposOwnerContext<'_> {
         {
             return Err(WalletError::RecoveryGuarded);
         }
+        if let Some(reserve) = &carried_reserve {
+            // Repairable availability checks occur before the one-shot
+            // continuation slot is consumed. The writer checks this same
+            // exact candidate and certificate again at its dispatch edge.
+            let timeout = parent.map_or(std::time::Duration::from_secs(5), |end| {
+                end.saturating_duration_since(std::time::Instant::now())
+                    .min(std::time::Duration::from_secs(5))
+            });
+            if timeout.is_zero() {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            let readiness = cec_api::http::post_blocking(
+                job.address,
+                &cec_api::Request::ContinueReservedPayment {
+                    payment_b64: cec_api::encode(&job.bytes),
+                    reserve_b64: reserve.clone(),
+                    check_only: true,
+                },
+                64 * 1024,
+                timeout,
+            )
+            .and_then(cec_api::Response::into_result)
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+            if readiness != json!({"tx_id_hex":transaction,"status":"IMPORTED_RESERVATION_READY"}) {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        job.carried_reserve = carried_reserve;
         let binding = json!({"plan":plan,"original_request_sha256":original_request_sha256,
             "transaction":transaction,"candidate_sha256":candidate_sha256,"correction_id":correction_id,
             "original_intent_sha256":hex::encode(Sha256::digest(&raw))});
@@ -3603,7 +3828,11 @@ impl DposOwnerContext<'_> {
             return Err(WalletError::RecoveryGuarded);
         }
         if let Some(binding) = result.continuation {
-            let slot = submission_continuation_record(result.plan);
+            let slot = if result.reserve {
+                reservation_recovery_record(result.plan)
+            } else {
+                submission_continuation_record(result.plan)
+            };
             let raw = self
                 .wallet
                 .store
@@ -3627,7 +3856,11 @@ impl DposOwnerContext<'_> {
             check_b06_submission_continuation(&saved, &original, result.plan, tx, &bytes)?;
             saved["result"] = result.response;
             let encoded = serde_json::to_vec(&saved).map_err(|_| WalletError::Artifact)?;
-            self.wallet.store.runtime_job_write(slot, &encoded, false)?;
+            if !result.reserve {
+                self.wallet.store.runtime_job_write(slot, &encoded, false)?;
+            }
+            // The local Reserve recovery has one owning encrypted record.
+            // A completed archive write is the durable result read on reopen.
             self.wallet
                 .store
                 .b06_submission_records_write(&[(slot, &encoded)])?;
@@ -3978,7 +4211,7 @@ pub(crate) fn audit_b06_submission_recovery(
                 .b06_submission_record(submission_record(plan.id))?
                 .ok_or(WalletError::RecoveryGuarded)?;
             let original = decode_b06_submission_fence(store, &raw)?;
-            check_b06_original_submission(&original, plan.id, candidate.id, &bytes)?;
+            let intent = check_b06_original_submission(&original, plan.id, candidate.id, &bytes)?;
             if let Some(raw) =
                 store.b06_submission_record(submission_observation_record(plan.id))?
             {
@@ -3986,6 +4219,20 @@ pub(crate) fn audit_b06_submission_recovery(
             }
             if let Some(raw) =
                 store.b06_submission_record(submission_continuation_record(plan.id))?
+            {
+                let saved: Value =
+                    serde_json::from_slice(&raw).map_err(|_| WalletError::Artifact)?;
+                check_b06_submission_continuation(
+                    &saved,
+                    &original,
+                    plan.id,
+                    candidate.id,
+                    &bytes,
+                )?;
+            }
+            if intent["submission"]["observation"] == "RESERVE_INTENT_RETAINED"
+                && let Some(raw) =
+                    store.b06_submission_record(reservation_recovery_record(plan.id))?
             {
                 let saved: Value =
                     serde_json::from_slice(&raw).map_err(|_| WalletError::Artifact)?;
@@ -4267,6 +4514,24 @@ fn project_b06_submission_continuation(
     archived["result"] = sidecar["result"].clone();
     Ok((archived, "retained_sidecar"))
 }
+fn original_reserve_request_sha256(plan: &str) -> Result<String> {
+    let request = serde_json::to_vec(&crate::runtime_ipc::RuntimeRequest {
+        schema: crate::runtime_ipc::SCHEMA.into(),
+        command: crate::runtime_ipc::TypedRuntimeCommand::Staking {
+            operation: Command::Reserve {
+                plan: plan.to_owned(),
+            },
+        },
+    })
+    .map_err(|_| WalletError::Artifact)?;
+    Ok(hex::encode(Sha256::digest(request)))
+}
+fn reservation_recovery_record(plan: Id) -> Id {
+    let mut hash = Sha256::new();
+    hash.update(b"CEC-DPOS-B10-A8-RESERVATION-RECOVERY-v1\0");
+    hash.update(plan);
+    hash.finalize().into()
+}
 fn submission_observation_record(plan: Id) -> Id {
     let mut hash = Sha256::new();
     hash.update(b"CEC-DPOS-B06-ORIGINAL-SUBMISSION-OBSERVATION-v1\0");
@@ -4296,10 +4561,13 @@ pub(crate) struct DposSubmitJob {
     native_ready: Option<crate::pndr_owner_runtime::NativeReadyHook>,
     chain_dispatch: Option<crate::pndr_owner_backend::ChainDispatch>,
     continuation: Option<Value>,
+    reserve: bool,
+    carried_reserve: Option<String>,
 }
 pub(crate) struct DposSubmitResult {
     pub(crate) plan: Id,
     continuation: Option<Value>,
+    reserve: bool,
     tx: Id,
     response: Value,
 }
@@ -4331,30 +4599,41 @@ impl DposSubmitJob {
             // Do not repeat that observation before opening the same request.
             Ok(())
         };
-        let request = cec_api::Request::SubmitPayment {
-            payment_b64: cec_api::encode(&self.bytes),
-        };
-        let response = if self.continuation.is_some() {
-            continue_submission_lookup_first(
-                self.address,
-                self.tx,
-                &request,
-                self.parent,
-                guard,
-                self.native_ready.as_deref(),
-            )
+        let payment_b64 = cec_api::encode(&self.bytes);
+        let request = if self.reserve {
+            cec_api::Request::ReservePayment { payment_b64 }
+        } else if let Some(reserve_b64) = &self.carried_reserve {
+            cec_api::Request::ContinueReservedPayment {
+                payment_b64,
+                reserve_b64: reserve_b64.clone(),
+                check_only: false,
+            }
         } else {
-            submit_with_readiness_retry(
-                self.address,
-                &request,
-                self.parent,
-                guard,
-                self.native_ready.as_deref(),
-            )
+            cec_api::Request::SubmitPayment { payment_b64 }
         };
+        let response =
+            if self.continuation.is_some() && !self.reserve && self.carried_reserve.is_none() {
+                continue_submission_lookup_first(
+                    self.address,
+                    self.tx,
+                    &request,
+                    self.parent,
+                    guard,
+                    self.native_ready.as_deref(),
+                )
+            } else {
+                submit_with_readiness_retry(
+                    self.address,
+                    &request,
+                    self.parent,
+                    guard,
+                    self.native_ready.as_deref(),
+                )
+            };
         Ok(DposSubmitResult {
             plan: self.plan,
             continuation: self.continuation,
+            reserve: self.reserve,
             tx: self.tx,
             response: json!({"plan":hex::encode(self.plan),"transaction":hex::encode(self.tx),"candidate_sha256":hex::encode(Sha256::digest(&self.bytes)),"submission":response}),
         })
@@ -4373,6 +4652,21 @@ fn continue_submission_lookup_first(
     guard: impl FnMut() -> cec_api::Result<()>,
     native_ready: Option<&(dyn Fn() -> cec_api::Result<()> + Send + Sync)>,
 ) -> Value {
+    let observed = read_original_submission_status(address, transaction, parent);
+    match observed {
+        Ok(Some(value)) => value,
+        Ok(None) => submit_with_readiness_retry(address, request, parent, guard, native_ready),
+        Err(code) => {
+            json!({"status":"UNKNOWN","observation":"ORIGINAL_STATUS_UNCERTAIN","api_code":code})
+        }
+    }
+}
+
+fn read_original_submission_status(
+    address: std::net::SocketAddr,
+    transaction: Id,
+    parent: Option<std::time::Instant>,
+) -> cec_api::Result<Option<Value>> {
     let timeout = parent.map_or(std::time::Duration::from_secs(5), |end| {
         end.saturating_duration_since(std::time::Instant::now())
             .min(std::time::Duration::from_secs(5))
@@ -4390,15 +4684,7 @@ fn continue_submission_lookup_first(
         )
         .and_then(cec_api::Response::into_result)
     };
-    let observed =
-        observed.and_then(|value| validate_original_submission_status(value, transaction));
-    match observed {
-        Ok(Some(value)) => value,
-        Ok(None) => submit_with_readiness_retry(address, request, parent, guard, native_ready),
-        Err(code) => {
-            json!({"status":"UNKNOWN","observation":"ORIGINAL_STATUS_UNCERTAIN","api_code":code})
-        }
-    }
+    observed.and_then(|value| validate_original_submission_status(value, transaction))
 }
 
 /// Exact existing Node::local_status DATA grammar, not a financial receipt
@@ -5302,7 +5588,12 @@ impl CurrentWallet {
         if !self.genesis.ledger().descriptor().dpos_b10_owner_caller() || !command.valid() {
             return Err(WalletError::Network);
         }
-        if self.genesis.ledger().descriptor().dpos_b10_a7_live_local() {
+        if self
+            .genesis
+            .ledger()
+            .descriptor()
+            .dpos_b10_retained_live_local()
+        {
             let chain = chain.as_ref().ok_or(WalletError::RecoveryGuarded)?;
             if !matches!(command, Command::Sync { .. }) {
                 chain.check_selected_view(&self.view)?;

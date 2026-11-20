@@ -134,7 +134,8 @@ pub(crate) async fn relay_one(
     peer_cursor: usize,
 ) -> Result<usize> {
     node.require_ready()?;
-    let roster = Arc::new(node.current_roster()?);
+    let (roster, routes) = crate::live_a7::membership::current_routes(&node)?;
+    let roster = Arc::new(roster);
     // A recovery payment never enters the ordinary Publish relay. Durable
     // store selection additionally excludes fenced old publication history.
     peer::cheap_payment(&node, &artifact.payment)?;
@@ -142,15 +143,9 @@ pub(crate) async fn relay_one(
     put_bytes(&mut body, &artifact.payment).map_err(error::core)?;
     put_bytes(&mut body, &artifact.reservation_certificate).map_err(error::core)?;
     let body = Arc::new(body);
-    let mut peers = node
-        .descriptor
-        .members()
-        .iter()
-        .enumerate()
-        .filter(|(index, member)| {
-            member.transport_peer_id != node.own_peer && roster.power(*index as u32) > 0
-        })
-        .map(|(index, member)| (index as u32, member.transport_peer_id))
+    let mut peers = routes
+        .into_iter()
+        .filter(|(index, peer)| *peer != node.own_peer && roster.power(*index) > 0)
         .collect::<Vec<_>>();
     rotate_peers(&mut peers, peer_cursor);
     let tx = artifact.tx;
@@ -320,11 +315,16 @@ async fn run_loop(node: LoopSource) {
     let mut peer_cursor = 0usize;
     let remote_peers = loop_source!(
         &node,
-        |node| node.descriptor.members().len().saturating_sub(1),
+        |node| if node.descriptor.dpos_b10_a8_live_local() {
+            cec_core::pndr_dpos_b10_a8_binding::FINANCIAL_SLOT
+        } else {
+            node.descriptor.members().len().saturating_sub(1)
+        },
         |_script| 3usize
     );
     loop {
-        if loop_source!(&node, |node| node.ready.load(Ordering::Acquire), |script| {
+        if loop_source!(&node, |node| node.ready.load(Ordering::Acquire)
+            && !node.awaiting_a8_financial_binding.load(Ordering::Acquire), |script| {
             script.ready.load(Ordering::Acquire)
         }) && let Ok(page) = loop_source!(
             &node,

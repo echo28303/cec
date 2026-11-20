@@ -201,7 +201,9 @@ impl NativeChainTrust {
     ) -> Result<Arc<Self>> {
         let pin = input.pin()?; // independent digest comparison precedes history access
         let mut clock = NativeClock::new();
-        let profile = if genesis.ledger().descriptor().dpos_b10_a7_live_local() {
+        let profile = if genesis.ledger().descriptor().dpos_b10_a8_live_local() {
+            ClientTrustProfile::B10A8LiveLocal
+        } else if genesis.ledger().descriptor().dpos_b10_a7_live_local() {
             ClientTrustProfile::B10A7LiveLocal
         } else if genesis.ledger().descriptor().dpos_b10_retained_local() {
             ClientTrustProfile::B10RetainedLocal
@@ -344,7 +346,8 @@ pub(crate) fn requires_current(command: &crate::runtime_ipc::TypedRuntimeCommand
         #[cfg(feature = "pndr-send-candidate")]
         T::ContactPayment {
             operation:
-                crate::pndr_api::Command::Query { .. } | crate::pndr_api::Command::Activity { .. }
+                crate::pndr_api::Command::Query { .. }
+                | crate::pndr_api::Command::Activity { .. }
                 | crate::pndr_api::Command::RequestOriginal { .. },
         } => false,
         #[cfg(feature = "pndr-send-candidate")]

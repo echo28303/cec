@@ -37,6 +37,7 @@ type binding struct {
 	LeaseDevice           uint64 `json:"lease_device,omitempty"`
 	LeaseInode            uint64 `json:"lease_inode,omitempty"`
 	A7AuthorizationSHA256 string `json:"a7_authorization_sha256,omitempty"`
+	A8AuthorizationSHA256 string `json:"a8_authorization_sha256,omitempty"`
 }
 type intent struct {
 	Kind                string `json:"kind"`

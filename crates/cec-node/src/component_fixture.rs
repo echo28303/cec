@@ -100,6 +100,7 @@ fn compose_node(
         engine,
         ready: AtomicBool::new(true),
         b06_financial: None,
+        awaiting_a8_financial_binding: AtomicBool::new(false),
         workers: Arc::new(Semaphore::new(2)),
         readers: Arc::new(Semaphore::new(1)),
         fee_collectors: Arc::new(Semaphore::new(1)),

@@ -96,6 +96,14 @@ func continuityCandidate(raw []byte) (statement, message, signature []byte, err 
 
 var errContinuityHistory = errors.New("authenticated authority history refused")
 
+type a8ControlPossession struct {
+	identity  string
+	pool      string
+	action    byte
+	preceding string
+	effective int64
+}
+
 type continuityFold struct {
 	keys              operationalKeys
 	used, roles       map[string]bool
@@ -103,6 +111,7 @@ type continuityFold struct {
 	enrolled          map[string]bool
 	previousHeight    int64
 	previousOperation uint32
+	a8Possessions     map[string]a8ControlPossession
 }
 
 func newContinuityFold(p operationalProjection) (*continuityFold, error) {
@@ -126,7 +135,11 @@ func newContinuityFold(p operationalProjection) (*continuityFold, error) {
 			return nil, errContinuityHistory
 		}
 	}
-	return &continuityFold{keys: k, used: used, roles: roles, mapping: mapping, enrolled: enrolled}, nil
+	fold := &continuityFold{keys: k, used: used, roles: roles, mapping: mapping, enrolled: enrolled}
+	if p.Schema == a8ProjectionSchema {
+		fold.a8Possessions = map[string]a8ControlPossession{}
+	}
+	return fold, nil
 }
 
 func (f *continuityFold) apply(p operationalProjection, c continuityControl, raw []byte, live bool) error {
@@ -258,6 +271,16 @@ func (f *continuityFold) apply(p operationalProjection, c continuityControl, raw
 	default:
 		return errContinuityHistory
 	}
+	if f.a8Possessions != nil && (action == 1 || action == 8) {
+		var preceding string
+		if action == 8 {
+			preceding = hex.EncodeToString(r[273:305])
+		}
+		f.a8Possessions[row.key] = a8ControlPossession{
+			identity: hex.EncodeToString(continuityDigest("CEC/DPoS/live-control-request/v1", r)),
+			pool:     pool, action: action, preceding: preceding, effective: event.height,
+		}
+	}
 	row.sequence = sequence
 	if action == 1 || action == 3 || action == 4 || action == 8 || action == 9 {
 		row.events = append(row.events, event)
@@ -359,6 +382,33 @@ func continuityPossessionMessage(r genesisPopRequest, public string) ([]byte, er
 		return fail()
 	}
 	return continuityDigest(domain, raw), nil
+}
+
+func retainedLivePossession(d *dposP3DescriptorData, b binding, id identity, pop *genesisPopRequest, result *genesisPopResult) (string, error) {
+	refused := errors.New("A8 non-genesis retained custody possession refused")
+	if !nonzeroRotationID(b.A8AuthorizationSHA256) || b.ValidatorIndex != -1 ||
+		pop == nil || result == nil || pop.Schema != continuityLivePopSchema ||
+		result.Schema != genesisPopResultSchema(pop.Schema) ||
+		result.PublicKey != id.PublicKey || result.Context != pop.Context {
+		return "", refused
+	}
+	message, err := genesisPopMessage(*pop, id.PublicKey)
+	raw, _ := hex.DecodeString(pop.ContinuityHex)
+	public, _ := hex.DecodeString(id.PublicKey)
+	signature, _ := hex.DecodeString(result.Signature)
+	request, _ := json.Marshal(pop)
+	if err != nil || !lowerHex(result.Signature, 64) || result.RequestSHA256 != sha(request) ||
+		hex.EncodeToString(raw[40:72]) != d.Genesis || hex.EncodeToString(raw[72:104]) != b.CECConfigHash ||
+		hex.EncodeToString(raw[104:136]) != d.Profile || !verifyNAM3AdministrativeSignature(public, message, signature) {
+		return "", refused
+	}
+	return a8PossessionIdentity(pop, result), nil
+}
+
+func a8PossessionIdentity(pop *genesisPopRequest, result *genesisPopResult) string {
+	body, _ := hex.DecodeString(pop.ContinuityHex)
+	signature, _ := hex.DecodeString(result.Signature)
+	return hex.EncodeToString(continuityDigest("CEC/DPoS/live-control-request/v1", append(body, signature...)))
 }
 
 func continuityEnrolledSyncKeys(gen *types.GenesisDoc, d *dposP3DescriptorData, b binding, id identity, pop *genesisPopRequest, result *genesisPopResult) (map[string]bool, error) {

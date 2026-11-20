@@ -208,7 +208,7 @@ fn consensus_time(
 /// previously selected end. The following committed block anchors the
 /// private provision in the same writer's existing custody.
 fn a7_requires_segment(ledger: &Ledger, height: u64) -> bool {
-    ledger.descriptor().dpos_b10_a7_live_local()
+    ledger.descriptor().dpos_b10_retained_live_local()
         && ledger.height().checked_add(1) == Some(height)
         && ledger
             .staking()
@@ -577,7 +577,7 @@ impl CecApplication {
             return Err(cec_store::StoreError::Configuration);
         }
         let descriptor = genesis.ledger().descriptor();
-        let operational_projection = if descriptor.dpos_b10_a7_live_local() {
+        let operational_projection = if descriptor.dpos_b10_retained_live_local() {
             let source = native_source
                 .as_ref()
                 .filter(|source| {
@@ -720,7 +720,7 @@ impl CecApplication {
 
     fn complete_a7_retained_interval(&self, ledger: &Ledger) -> Result<(), StoreError> {
         let height = ledger.height();
-        if !ledger.descriptor().dpos_b10_a7_live_local()
+        if !ledger.descriptor().dpos_b10_retained_live_local()
             || height == 0
             || height % cec_core::pndr_dpos_b10_a1_binding::SEGMENT_BLOCKS != 0
         {
@@ -735,7 +735,12 @@ impl CecApplication {
     fn publish_operational_projection(&self) -> Result<(), cec_store::StoreError> {
         if let Some(file) = &self.operational_projection {
             let projection = self.writer.native_authority_projection()?;
-            if self.genesis.ledger().descriptor().dpos_b10_a7_live_local() {
+            if self
+                .genesis
+                .ledger()
+                .descriptor()
+                .dpos_b10_retained_live_local()
+            {
                 file.publish_a7(&self.genesis, &projection, |after| {
                     self.writer
                         .native_authority_control_suffix(&projection, after)
@@ -749,7 +754,11 @@ impl CecApplication {
 
     fn uses_legacy_operational_projection(&self) -> bool {
         self.operational_projection.is_some()
-            && !self.genesis.ledger().descriptor().dpos_b10_a7_live_local()
+            && !self
+                .genesis
+                .ledger()
+                .descriptor()
+                .dpos_b10_retained_live_local()
     }
 
     /// Keep the historical component profiles closed and admit only the
@@ -1500,7 +1509,11 @@ impl Application for CecApplication {
         let (height, input_hash, optional) =
             require((*selected).ok_or("Commit without selected FinalizeBlock"));
         require(self.writer.commit_checkpoint(height, input_hash));
-        if self.genesis.ledger().descriptor().dpos_b10_a7_live_local()
+        if self
+            .genesis
+            .ledger()
+            .descriptor()
+            .dpos_b10_retained_live_local()
             && height % cec_core::pndr_dpos_b10_a1_binding::SEGMENT_BLOCKS == 0
         {
             require(self.complete_a7_retained_interval(&self.snapshot()));

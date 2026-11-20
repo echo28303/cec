@@ -1276,6 +1276,8 @@ pub(crate) fn classify(command: &TypedRuntimeCommand) -> ActionClass {
                 | C::Merge { .. }
                 | C::Prove { .. }
                 | C::Check { .. }
+                | C::Reserve { .. }
+                | C::RecoverReservation { .. }
                 | C::Submit { .. }
                 | C::ContinueSubmission { .. }
                 | C::Confirm { .. }
