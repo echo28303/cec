@@ -60,7 +60,9 @@ issuer powers. A standalone claim proof is not a NAM candidate.
 
 The separately selected [B10-P4 conditional admission](dpos-b10-conditional-admission.md)
 extends current explicit owner deadlines through the existing conditional path.
-It leaves the historical fee scopes and open D07 public policy unchanged.
+The [D07 owner amendment](dpos-s01-owner-decisions-v2.md#d07--open-18) selects
+manual acceleration with explicit approval and user-set limits for the initial
+synthetic testnet release candidate.
 
 Anyone may manually offer their OWN CEC against an ordinary Transfer with a
 real input. No target-payer relationship, target-owner co-signature or stable

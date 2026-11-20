@@ -1,5 +1,11 @@
 # DPoS completion audit A01
 
+**Current D07 selection:** [the owner amendment](dpos-s01-owner-decisions-v2.md#d07--open-18)
+requires manual fee acceleration, approval for each added fee and user-set
+limits in the initial synthetic testnet release candidate. Successor
+implementation and candidate testing are pending. The S01 v1 entry below
+describes the earlier exclusion and its evidence.
+
 **2026-11-17 A6 conditional inactive backend PASS:** [completed retained backend](dpos-b10-backend-finish.md)
 records native Target/Wide payouts, exact paged history/current work, enrollment,
 separate-process recovery and measured provisioning intervals. P7/B10 remains
