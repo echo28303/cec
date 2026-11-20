@@ -125,6 +125,7 @@ pub struct LocalState {
     operational_extension: Option<crate::pndr_swaps_s08_extension::VerifiedOperationalExtension>,
     b04_local_capacity: Option<crate::pndr_dpos_b04_capacity::VerifiedB04LocalCapacity>,
     a8_local_financial_facts: bool,
+    s01_financial_projection: bool,
     learned: crate::handover::SafetyProjection,
     continuations: OrdSet<(Phase, Id, AuthorityTag)>,
     signing_authorities: OrdMap<(Phase, Id), Option<AuthorityTag>>,
@@ -184,6 +185,7 @@ impl LocalState {
             operational_extension: None,
             b04_local_capacity: None,
             a8_local_financial_facts: false,
+            s01_financial_projection: false,
             learned: crate::handover::SafetyProjection::default(),
             continuations: OrdSet::new(),
             signing_authorities: OrdMap::new(),
@@ -571,6 +573,9 @@ impl LocalState {
                 return Ok(Outcome::SafetyHalt);
             }
         }
+        if self.s01_financial_projection && self.checkpoint_tx.contains(&payment.tx) {
+            return Ok(Outcome::AlreadyCheckpointed);
+        }
         for nf in payment.nullifiers.iter().copied() {
             self.certified_owner.insert(nf, payment.tx);
             self.publication_owner.insert(nf, payment.tx);
@@ -615,12 +620,15 @@ impl LocalState {
                     .get(&nf)
                     .is_some_and(|old| *old != payment.tx);
         }
-        self.facts.insert(payment.tx, payment.clone());
+        let checkpointed = self.checkpoint_tx.contains(&payment.tx);
+        if !self.s01_financial_projection || contradiction || !checkpointed {
+            self.facts.insert(payment.tx, payment.clone());
+        }
         if contradiction {
             self.halted = true;
             return Ok(Outcome::SafetyHalt);
         }
-        if self.checkpoint_tx.contains(&payment.tx) {
+        if checkpointed {
             return Ok(Outcome::AlreadyCheckpointed);
         }
         let existing = payment

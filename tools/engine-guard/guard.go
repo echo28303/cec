@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -83,7 +84,13 @@ func openGuard(home, directory string, permitUnbound bool) (*guard, error) {
 	if err = syscall.Flock(int(g.keyLock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		return nil, errors.New("native key already owned")
 	}
-	jf, err := openRegular(filepath.Join(directory, "journal.bin"), syscall.O_RDWR|syscall.O_APPEND, true, maxJournal)
+	limit := int64(maxJournal)
+	if s01CustodyPaths(home, directory) {
+		// This only allows examining a file in the new namespace. The frame
+		// reader retains its legacy bound until it verifies the S01 BIND.
+		limit = math.MaxInt64
+	}
+	jf, err := openRegular(filepath.Join(directory, "journal.bin"), syscall.O_RDWR|syscall.O_APPEND, true, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -211,8 +218,14 @@ func (g *guard) acceptRecord(r record) error {
 		// A7 uses a distinct genesis PoP and a durable independently selected permit pin.
 		a7Genesis := g.genesisPopIntent != nil && g.genesisPopIntent.Schema == a7GenesisPopSchema
 		a8Genesis := g.genesisPopIntent != nil && g.genesisPopIntent.Schema == a8GenesisPopSchema
-		if a8Genesis || b.A8AuthorizationSHA256 != "" {
-			a8Member := b.ValidatorIndex == -1 && g.genesisPopIntent != nil && g.genesisPopIntent.Schema == continuityLivePopSchema
+		s01Genesis := g.genesisPopIntent != nil && g.genesisPopIntent.Schema == s01GenesisPopSchema
+		a8Member := b.ValidatorIndex == -1 && g.genesisPopIntent != nil && g.genesisPopIntent.Schema == continuityLivePopSchema
+		if s01Genesis || b.S01ProfileHex != "" {
+			if b.S01ProfileHex != s01Profile || !nonzeroRotationID(b.A8AuthorizationSHA256) || !b.Operational ||
+				!(s01Genesis && b.ValidatorIndex >= 0 || a8Member) || !s01CustodyPaths(g.id.Home, g.id.GuardDirectory) {
+				return errors.New("invalid S01 native binding")
+			}
+		} else if a8Genesis || b.A8AuthorizationSHA256 != "" {
 			if !b.Operational || !nonzeroRotationID(b.A8AuthorizationSHA256) ||
 				!(a8Genesis && b.ValidatorIndex >= 0 || a8Member) {
 				return errors.New("invalid A8 native binding")
@@ -223,6 +236,9 @@ func (g *guard) acceptRecord(r record) error {
 			return errors.New("invalid A7 native binding")
 		}
 		g.bound = &b
+		if b.S01ProfileHex == s01Profile && g.journal != nil {
+			g.journal.s01 = true
+		}
 	case "ROTATION_POP_INTENT", "ROTATION_POP_RESULT", "SUCCESSOR_BIND":
 		return g.acceptRotationCustodyRecord(r)
 	case "OPERATIONAL_AUTHORITY":
@@ -357,7 +373,7 @@ func (g *guard) validVoteIndex(index int32) bool {
 		// Decoding only bounds shape. Fresh signing and replay of PREPARE
 		// each check the exact index from their own height's authority.
 		maximum := int32(4)
-		if g.genesisPopIntent != nil && (g.genesisPopIntent.Schema == continuityLivePopSchema || g.genesisPopIntent.Schema == continuityGenesisPopSchema || g.genesisPopIntent.Schema == a7GenesisPopSchema || g.genesisPopIntent.Schema == a8GenesisPopSchema) {
+		if g.genesisPopIntent != nil && (g.genesisPopIntent.Schema == continuityLivePopSchema || g.genesisPopIntent.Schema == continuityGenesisPopSchema || g.genesisPopIntent.Schema == a7GenesisPopSchema || g.genesisPopIntent.Schema == a8GenesisPopSchema || g.genesisPopIntent.Schema == s01GenesisPopSchema) {
 			maximum = 32
 		}
 		return index >= 0 && index < maximum

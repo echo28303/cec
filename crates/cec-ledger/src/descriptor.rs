@@ -7,6 +7,7 @@ use cec_core::{
     cj,
 };
 use cec_nam::{
+    dpos::admin::{ControlAction, ControlRequest},
     fees::{ResourcePolicy, ResourceUsage},
     genesis::Genesis,
     proof::Artifacts,
@@ -62,6 +63,85 @@ pub struct RosterMember {
     pub comet_public_key: Id,
     pub transport_peer_id: PeerId,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct S01Membership {
+    pub entrant_consensus_key: Id,
+    pub financial_key: Id,
+    pub successor_consensus_key: Id,
+    pub operator_key: Id,
+    pub pool: Id,
+}
+
+impl S01Membership {
+    fn parse(value: &Value, genesis: &Genesis, mut genesis_keys: BTreeSet<Id>) -> Result<Self> {
+        let fields = cj::exact_fields(
+            value,
+            &[
+                "entrant_consensus_key_hex",
+                "financial_key_hex",
+                "successor_consensus_key_hex",
+                "operator_key_hex",
+            ],
+        )?;
+        let bootstrap = genesis.allocations().bootstrap();
+        genesis_keys.insert(bootstrap.admission_key);
+        genesis_keys.extend(
+            genesis
+                .allocations()
+                .tokens()
+                .iter()
+                .map(|token| token.issuer),
+        );
+        genesis_keys.extend(
+            genesis
+                .partition()
+                .pools()
+                .iter()
+                .map(|pool| pool.registration.operator),
+        );
+        let mut distinct_key = |field: &str| -> Result<Id> {
+            let key = hex_id(&fields[field])?;
+            cec_nam::supply::key(key).map_err(|_| LedgerError::Descriptor)?;
+            if !genesis_keys.insert(key) {
+                return Err(LedgerError::Descriptor);
+            }
+            Ok(key)
+        };
+        let entrant_consensus_key = distinct_key("entrant_consensus_key_hex")?;
+        let financial_key = distinct_key("financial_key_hex")?;
+        let successor_consensus_key = distinct_key("successor_consensus_key_hex")?;
+        let operator_key = distinct_key("operator_key_hex")?;
+        Ok(Self {
+            entrant_consensus_key,
+            financial_key,
+            successor_consensus_key,
+            operator_key,
+            pool: cec_nam::genesis_partition::stable_pool_id(bootstrap.network, operator_key),
+        })
+    }
+
+    fn allows(self, request: &ControlRequest) -> bool {
+        match &request.action {
+            ControlAction::Register { registration, .. } => {
+                request.pool == self.pool
+                    && registration.operator == self.operator_key
+                    && registration.consensus == self.entrant_consensus_key
+            }
+            ControlAction::FinancialEnroll { financial_key, .. } => {
+                request.pool == self.pool && *financial_key == self.financial_key
+            }
+            ControlAction::RotateConsensus {
+                old_key, new_key, ..
+            } => {
+                request.pool == self.pool
+                    && *old_key == self.entrant_consensus_key
+                    && *new_key == self.successor_consensus_key
+            }
+            _ => true,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct NetworkDescriptor {
     raw: Vec<u8>,
@@ -70,6 +150,7 @@ pub struct NetworkDescriptor {
     dpos_b07_local: bool,
     dpos_b10_a7_live_local: bool,
     dpos_b10_a8_live_local: bool,
+    s01_membership: Option<S01Membership>,
     dpos_b08_local: bool,
     dpos_b10_integrated_local: bool,
     dpos_b10_lifetime_local: bool,
@@ -156,8 +237,11 @@ impl NetworkDescriptor {
             v["schema_version"] == cec_core::pndr_dpos_b10_a7_binding::DESCRIPTOR_SCHEMA;
         let dpos_b10_a8_live_local =
             v["schema_version"] == cec_core::pndr_dpos_b10_a8_binding::DESCRIPTOR_SCHEMA;
+        let dpos_s01_candidate =
+            v["schema_version"] == cec_core::dpos_s01_candidate::DESCRIPTOR_SCHEMA;
         let dpos_b10_retained_frontier_local = dpos_b10_a7_live_local
             || dpos_b10_a8_live_local
+            || dpos_s01_candidate
             || v["schema_version"]
                 == cec_core::pndr_dpos_b10_a6_binding::OWNER_FRONTIER_DESCRIPTOR_SCHEMA;
         let dpos_b10_retained_local = dpos_b10_retained_frontier_local
@@ -276,6 +360,9 @@ impl NetworkDescriptor {
         if dpos {
             names.push("staking");
         }
+        if dpos_s01_candidate {
+            names.push("s01_membership");
+        }
         let m = cj::exact_fields(&v, &names)?;
         if (!dpos && m["schema_version"] != "cec-network-nam-v1")
             || hex_id(&m["genesis_artifact"])? != genesis.artifact_identity()
@@ -355,6 +442,8 @@ impl NetworkDescriptor {
                         cec_core::pndr_dpos_b10_a7_binding::profile()
                     } else if dpos_b10_a8_live_local {
                         cec_core::pndr_dpos_b10_a8_binding::profile()
+                    } else if dpos_s01_candidate {
+                        cec_core::dpos_s01_candidate::profile()
                     } else if dpos_b10_retained_frontier_local {
                         cec_core::pndr_dpos_b10_a6_binding::owner_frontier_profile()
                     } else if dpos_b10_retained_local {
@@ -583,6 +672,9 @@ impl NetworkDescriptor {
                 return Err(LedgerError::Descriptor);
             }
         }
+        let s01_membership = dpos_s01_candidate
+            .then(|| S01Membership::parse(&m["s01_membership"], genesis, keys))
+            .transpose()?;
         let roster =
             Roster::from_keys(&members.iter().map(|m| m.cec_public_key).collect::<Vec<_>>())?;
         Roster::from_keys(
@@ -669,6 +761,7 @@ impl NetworkDescriptor {
             dpos_b07_local,
             dpos_b10_a7_live_local,
             dpos_b10_a8_live_local,
+            s01_membership,
             dpos_b08_local,
             dpos_b10_integrated_local,
             dpos_b10_lifetime_local,
@@ -908,8 +1001,17 @@ impl NetworkDescriptor {
     pub fn dpos_b10_a8_live_local(&self) -> bool {
         self.dpos_b10_a8_live_local
     }
+    pub fn dpos_s01_candidate(&self) -> bool {
+        self.s01_membership.is_some()
+    }
+    pub fn s01_membership(&self) -> Option<S01Membership> {
+        self.s01_membership
+    }
+    pub fn dpos_b10_live_membership_local(&self) -> bool {
+        self.dpos_b10_a8_live_local || self.dpos_s01_candidate()
+    }
     pub fn dpos_b10_retained_live_local(&self) -> bool {
-        self.dpos_b10_a7_live_local || self.dpos_b10_a8_live_local
+        self.dpos_b10_a7_live_local || self.dpos_b10_live_membership_local()
     }
     /// Fresh paged-held/claim-root codecs; never inferred from a local permit.
     pub fn dpos_b10_retained_frontier_local(&self) -> bool {
@@ -950,6 +1052,20 @@ impl NetworkDescriptor {
         #[cfg(not(feature = "pndr-local-network-candidate"))]
         None
     }
+    /// A retained evaluator requires the checked permit even when its
+    /// selected storage can grow through the native signed height domain.
+    pub(crate) fn retained_evaluation_height_limit(&self) -> Option<u64> {
+        if !self.dpos_s01_candidate() {
+            return self.retained_execution_limit();
+        }
+        #[cfg(feature = "pndr-local-network-candidate")]
+        return self
+            .local_pndr_authorization()
+            .and_then(|authorization| authorization.retained_live())
+            .map(|_| cec_core::dpos_s01_candidate::MAX_NATIVE_HEIGHT);
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        None
+    }
     pub fn dpos_b10_integrated_fresh_work_limit(&self) -> Option<usize> {
         self.dpos_b10_integrated_local
             .then_some(cec_core::pndr_dpos_b10_p6_binding::MAX_FRESH_WORK)
@@ -958,7 +1074,13 @@ impl NetworkDescriptor {
         self.dpos_b10_unified_local() || self.dpos_b10_swap_local
     }
     pub fn conditional_admission(&self) -> bool {
-        self.dpos_b10_unified_local() || self.dpos_b10_conditional_local
+        self.fee_acceleration_allowed()
+            && (self.dpos_b10_unified_local() || self.dpos_b10_conditional_local)
+    }
+    /// Public-candidate policy fence. Each historical format still requires
+    /// its own existing fee-group and conditional-admission predicates.
+    pub fn fee_acceleration_allowed(&self) -> bool {
+        !self.dpos_s01_candidate()
     }
     pub fn supply_vesting_admission(&self) -> bool {
         self.dpos_b10_unified_local() || self.dpos_b10_supply_vesting_local
@@ -1044,7 +1166,8 @@ impl NetworkDescriptor {
     }
     /// Shared optional fee-group mechanics, independently authorized profiles.
     pub fn nam_fee_local(&self) -> bool {
-        self.conditional_admission()
+        self.dpos_b10_unified_local()
+            || self.dpos_b10_conditional_local
             || self.nam_s10_local()
             || self.nam_s12_local()
             || self.dpos_s06_local()
@@ -1115,18 +1238,19 @@ impl NetworkDescriptor {
             return Err(LedgerError::UnsupportedKind);
         }
         if let cec_nam::operation::Kind::DposAdmin { statement } = &candidate.body.kind {
-            let request = cec_nam::dpos::admin::ControlRequest::decode(statement)
-                .map_err(LedgerError::Nam)?;
+            let request = ControlRequest::decode(statement).map_err(LedgerError::Nam)?;
+            if self
+                .s01_membership
+                .is_some_and(|selected| !selected.allows(&request))
+            {
+                return Err(LedgerError::UnsupportedKind);
+            }
             if request.continuity_action() && !self.dpos_authority_continuity() {
                 return Err(LedgerError::UnsupportedKind);
             }
             let new_key = match &request.action {
-                cec_nam::dpos::admin::ControlAction::FinancialEnroll { financial_key, .. } => {
-                    Some(*financial_key)
-                }
-                cec_nam::dpos::admin::ControlAction::RotateConsensus { new_key, .. } => {
-                    Some(*new_key)
-                }
+                ControlAction::FinancialEnroll { financial_key, .. } => Some(*financial_key),
+                ControlAction::RotateConsensus { new_key, .. } => Some(*new_key),
                 _ => None,
             };
             if new_key.is_some_and(|key| {
@@ -1136,9 +1260,7 @@ impl NetworkDescriptor {
             }) {
                 return Err(LedgerError::UnsupportedKind);
             }
-            if let cec_nam::dpos::admin::ControlAction::Register { registration, .. } =
-                request.action
-            {
+            if let ControlAction::Register { registration, .. } = request.action {
                 if self
                     .members
                     .iter()

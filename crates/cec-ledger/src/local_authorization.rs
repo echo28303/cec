@@ -2,7 +2,10 @@
 //! consensus hashes or public replay state; reconstructed against verified
 //! genesis at each startup. Compilation and caller assertions grant no permit.
 use crate::{Ledger, LedgerError, Result, descriptor};
-use cec_core::{Id, cj, pndr_dpos_b10_a7_binding as a7, pndr_dpos_b10_a8_binding as a8};
+use cec_core::{
+    Id, cj, dpos_s01_candidate as s01, pndr_dpos_b10_a7_binding as a7,
+    pndr_dpos_b10_a8_binding as a8,
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -14,57 +17,76 @@ use std::{
 };
 
 #[derive(Clone, Copy, Debug)]
-pub struct LiveA7Execution {
+struct HistoricalLiveLimits {
     not_before_unix: u64,
     expires_unix: u64,
     max_native_height: u64,
     max_fresh_work: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RetainedLiveExecution {
+    historical: Option<HistoricalLiveLimits>,
     min_free_bytes: u64,
     min_free_inodes: u64,
 }
 
-impl LiveA7Execution {
-    fn parse(value: &Value) -> Result<Self> {
-        let fields = cj::exact_fields(
-            value,
-            &[
-                "not_before_unix",
-                "expires_unix",
-                "max_native_height",
-                "max_fresh_work",
-                "min_free_bytes",
-                "min_free_inodes",
-            ],
-        )?;
+impl RetainedLiveExecution {
+    fn parse(value: &Value, candidate: bool) -> Result<Self> {
+        let fields = if candidate {
+            cj::exact_fields(value, &["min_free_bytes", "min_free_inodes"])?
+        } else {
+            cj::exact_fields(
+                value,
+                &[
+                    "not_before_unix",
+                    "expires_unix",
+                    "max_native_height",
+                    "max_fresh_work",
+                    "min_free_bytes",
+                    "min_free_inodes",
+                ],
+            )?
+        };
         let positive = |name: &str| {
             fields[name]
                 .as_u64()
                 .filter(|v| *v != 0)
                 .ok_or(LedgerError::Descriptor)
         };
-        let execution = Self {
-            not_before_unix: positive("not_before_unix")?,
-            expires_unix: positive("expires_unix")?,
-            max_native_height: positive("max_native_height")?,
-            max_fresh_work: usize::try_from(positive("max_fresh_work")?)
-                .map_err(|_| LedgerError::Descriptor)?,
+        let historical = if candidate {
+            None
+        } else {
+            let limits = HistoricalLiveLimits {
+                not_before_unix: positive("not_before_unix")?,
+                expires_unix: positive("expires_unix")?,
+                max_native_height: positive("max_native_height")?,
+                max_fresh_work: usize::try_from(positive("max_fresh_work")?)
+                    .map_err(|_| LedgerError::Descriptor)?,
+            };
+            if limits.expires_unix <= limits.not_before_unix
+                || limits.expires_unix > i64::MAX as u64
+                || limits.max_native_height > i64::MAX as u64 - 7
+                || limits.max_fresh_work
+                    > cec_core::handover::Capacity::DposB03Local.max_local_payments()
+            {
+                return Err(LedgerError::Descriptor);
+            }
+            Some(limits)
+        };
+        Ok(Self {
+            historical,
             min_free_bytes: positive("min_free_bytes")?,
             min_free_inodes: positive("min_free_inodes")?,
-        };
-        if execution.expires_unix <= execution.not_before_unix
-            || execution.expires_unix > i64::MAX as u64
-            || execution.max_native_height > i64::MAX as u64 - 7
-            || execution.max_fresh_work
-                > cec_core::handover::Capacity::DposB03Local.max_local_payments()
-        {
-            return Err(LedgerError::Descriptor);
-        }
-        Ok(execution)
+        })
     }
 
-    /// Live effect owners use wall time. Historical audit/replay checks the
-    /// authenticated height and history separately and can run after expiry.
+    /// Live effect owners enforce any historical operating lease against the
+    /// wall clock. Current native trust is checked independently for S01.
     pub fn check_clock(self) -> Result<()> {
+        if self.historical.is_none() {
+            return Ok(());
+        }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| LedgerError::Descriptor)?
@@ -73,14 +95,21 @@ impl LiveA7Execution {
     }
 
     fn check_at(self, now: u64) -> Result<()> {
-        if now < self.not_before_unix || now >= self.expires_unix {
+        if self
+            .historical
+            .is_some_and(|limits| now < limits.not_before_unix || now >= limits.expires_unix)
+        {
             return Err(LedgerError::RetainedExecutionAuthorizationRequired);
         }
         Ok(())
     }
 
-    pub fn max_native_height(self) -> u64 {
-        self.max_native_height
+    pub fn max_native_height(self) -> Option<u64> {
+        self.historical.map(|limits| limits.max_native_height)
+    }
+
+    fn max_fresh_work(self) -> Option<usize> {
+        self.historical.map(|limits| limits.max_fresh_work)
     }
 
     pub fn resource_floor(self) -> (u64, u64) {
@@ -92,7 +121,7 @@ impl LiveA7Execution {
 pub struct LocalPndrAuthorization {
     manifest: Value,
     owner_frontier_authorization: Option<Id>,
-    retained_live: Option<LiveA7Execution>,
+    retained_live: Option<RetainedLiveExecution>,
 }
 impl LocalPndrAuthorization {
     /// Immutable, public configuration pins. Contains no signing material.
@@ -103,7 +132,7 @@ impl LocalPndrAuthorization {
     /// is a run stop bound, never the protocol's terminal height.
     pub fn retained_execution_limit(&self) -> Option<u64> {
         if let Some(live) = self.retained_live() {
-            return Some(live.max_native_height);
+            return live.max_native_height();
         }
         (self.manifest["schema_version"]
             == cec_core::pndr_dpos_b10_a1_binding::AUTHORIZATION_SCHEMA
@@ -116,7 +145,7 @@ impl LocalPndrAuthorization {
     }
     pub fn retained_fresh_work_limit(&self) -> Option<usize> {
         if let Some(live) = self.retained_live() {
-            return Some(live.max_fresh_work);
+            return live.max_fresh_work();
         }
         self.retained_execution_limit()?;
         usize::try_from(self.manifest["execution"]["max_fresh_work"].as_u64()?).ok()
@@ -127,22 +156,24 @@ impl LocalPndrAuthorization {
     pub fn retained_owner_frontier_authorization(&self) -> Option<Id> {
         self.owner_frontier_authorization
     }
-    pub fn b10_a7_live(&self) -> Option<LiveA7Execution> {
+    pub fn b10_a7_live(&self) -> Option<RetainedLiveExecution> {
         if self.manifest["schema_version"] == a7::AUTHORIZATION_SCHEMA {
             self.retained_live
         } else {
             None
         }
     }
-    pub fn retained_live(&self) -> Option<LiveA7Execution> {
+    pub fn retained_live(&self) -> Option<RetainedLiveExecution> {
         self.retained_live
     }
     /// Called only after the full owning verifier. Canonical immutable bytes
     /// are hashed once here and the pin is reused by subsequent wallet gates.
     fn checked(manifest: Value) -> Result<Self> {
+        let candidate = manifest["schema_version"] == s01::AUTHORIZATION_SCHEMA;
         let retained_live = (manifest["schema_version"] == a7::AUTHORIZATION_SCHEMA
-            || manifest["schema_version"] == a8::AUTHORIZATION_SCHEMA)
-            .then(|| LiveA7Execution::parse(&manifest["execution"]))
+            || manifest["schema_version"] == a8::AUTHORIZATION_SCHEMA
+            || candidate)
+            .then(|| RetainedLiveExecution::parse(&manifest["execution"], candidate))
             .transpose()?;
         let owner_frontier_authorization = if retained_live.is_some()
             || manifest["schema_version"]
@@ -411,13 +442,27 @@ impl Ledger {
         self.authorize_dpos_b10_retained_live_local(raw, expected_root, native_genesis_sha256)
     }
 
+    pub fn authorize_dpos_s01_candidate(
+        &mut self,
+        raw: &[u8],
+        expected_root: &Path,
+        native_genesis_sha256: Id,
+    ) -> Result<()> {
+        if !self.descriptor().dpos_s01_candidate() {
+            return Err(LedgerError::Descriptor);
+        }
+        self.authorize_dpos_b10_retained_live_local(raw, expected_root, native_genesis_sha256)
+    }
+
     fn authorize_dpos_b10_retained_live_local(
         &mut self,
         raw: &[u8],
         expected_root: &Path,
         native_genesis_sha256: Id,
     ) -> Result<()> {
-        let checked_root = if self.descriptor().dpos_b10_a8_live_local() {
+        let checked_root = if self.descriptor().dpos_s01_candidate() {
+            s01::checked_run_root(expected_root)
+        } else if self.descriptor().dpos_b10_a8_live_local() {
             a8::checked_run_root(expected_root)
         } else {
             a7::checked_run_root(expected_root)
@@ -1248,7 +1293,7 @@ impl LocalPndrAuthorization {
         live_root: Option<&Path>,
     ) -> Result<Self> {
         let retained_live = live_root.is_some();
-        let membership = descriptor.dpos_b10_a8_live_local();
+        let membership = descriptor.dpos_b10_live_membership_local();
         if retained_live != descriptor.dpos_b10_retained_live_local() {
             return Err(LedgerError::Descriptor);
         }
@@ -1454,7 +1499,10 @@ impl LocalPndrAuthorization {
                 .map_err(|_| LedgerError::Descriptor)?;
         }
         let run_id = descriptor::text(&m["run_id"])?;
-        let correct_schema = if membership {
+        let correct_schema = if descriptor.dpos_s01_candidate() {
+            m["schema_version"] == s01::AUTHORIZATION_SCHEMA
+                && descriptor::hex_id(&m["local_profile_hex"])? == s01::profile()
+        } else if membership {
             m["schema_version"] == a8::AUTHORIZATION_SCHEMA
                 && descriptor::hex_id(&m["local_profile_hex"])? == a8::profile()
         } else if retained_live {
@@ -1621,6 +1669,11 @@ impl LocalPndrAuthorization {
             .as_array()
             .filter(|n| n.len() == role_count)
             .ok_or(LedgerError::Descriptor)?;
+        let selected_membership = if descriptor.dpos_s01_candidate() {
+            Some(descriptor.s01_membership().ok_or(LedgerError::Descriptor)?)
+        } else {
+            None
+        };
         let mut addresses = BTreeSet::new();
         let mut engine_ids = BTreeSet::new();
         let mut config_paths = BTreeSet::new();
@@ -1688,6 +1741,18 @@ impl LocalPndrAuthorization {
                     || native_key != member.comet_public_key
                     || transport_id != member.transport_peer_id.to_string()
                 {
+                    return Err(LedgerError::Descriptor);
+                }
+            }
+            if let Some(selected) = &selected_membership
+                && index >= a8::FINANCIAL_SLOT
+            {
+                let expected = if index == a8::FINANCIAL_SLOT {
+                    selected.entrant_consensus_key
+                } else {
+                    selected.successor_consensus_key
+                };
+                if cec_key != selected.financial_key || native_key != expected {
                     return Err(LedgerError::Descriptor);
                 }
             }
@@ -1800,8 +1865,8 @@ mod tests {
             "min_free_bytes": 64 * 1024 * 1024,
             "min_free_inodes": 1024,
         });
-        let execution = super::LiveA7Execution::parse(&valid).unwrap();
-        assert_eq!(execution.max_native_height(), 200);
+        let execution = super::RetainedLiveExecution::parse(&valid, false).unwrap();
+        assert_eq!(execution.max_native_height(), Some(200));
         assert_eq!(execution.resource_floor(), (64 * 1024 * 1024, 1024));
         assert!(execution.check_at(99).is_err());
         assert!(execution.check_at(100).is_ok());
@@ -1810,11 +1875,46 @@ mod tests {
         for field in valid.as_object().unwrap().keys() {
             let mut wrong = valid.clone();
             wrong[field] = serde_json::json!(0);
-            assert!(super::LiveA7Execution::parse(&wrong).is_err(), "{field}");
+            assert!(
+                super::RetainedLiveExecution::parse(&wrong, false).is_err(),
+                "{field}"
+            );
         }
         let mut wrong = valid;
         wrong["max_fresh_work"] = serde_json::json!(u64::MAX);
-        assert!(super::LiveA7Execution::parse(&wrong).is_err());
+        assert!(super::RetainedLiveExecution::parse(&wrong, false).is_err());
+    }
+
+    #[test]
+    fn s01_retained_execution_requires_only_exact_positive_resource_floors() {
+        let execution = serde_json::json!({"min_free_bytes": 128, "min_free_inodes": 2});
+        let permit = super::LocalPndrAuthorization::checked(serde_json::json!({
+            "schema_version": super::s01::AUTHORIZATION_SCHEMA,
+            "execution": execution,
+        }))
+        .unwrap();
+        let checked = permit.retained_live().unwrap();
+        assert_eq!(checked.resource_floor(), (128, 2));
+        assert!(checked.check_at(1).is_ok());
+        assert!(checked.check_at(u64::MAX).is_ok());
+        assert_eq!(permit.retained_execution_limit(), None);
+        assert_eq!(permit.retained_fresh_work_limit(), None);
+        assert!(permit.retained_owner_frontier_authorization().is_some());
+        assert!(super::RetainedLiveExecution::parse(&execution, false).is_err());
+        for (name, value) in [
+            ("min_free_bytes", 0),
+            ("min_free_inodes", 0),
+            ("max_native_height", 800),
+            ("max_fresh_work", 8),
+            ("expires_unix", 800),
+        ] {
+            let mut wrong = execution.clone();
+            wrong[name] = serde_json::json!(value);
+            assert!(
+                super::RetainedLiveExecution::parse(&wrong, true).is_err(),
+                "{name}"
+            );
+        }
     }
 
     #[test]

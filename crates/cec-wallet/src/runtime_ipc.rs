@@ -246,6 +246,7 @@ pub(crate) fn reply_response_diagnostic(
         Some(ResponseCode::ContactConflicted) => "contact_conflicted",
         Some(ResponseCode::ContactExpired) => "contact_expired",
         Some(ResponseCode::ContactUnavailable) => "contact_unavailable",
+        Some(ResponseCode::FeeAccelerationUnavailable) => "fee_acceleration_unavailable",
     };
     eprintln!(
         "S08_REPLY1 stage={stage} status={} error_code={code} elapsed_ms={}",
@@ -394,6 +395,7 @@ pub enum ResponseCode {
     ContactConflicted,
     ContactExpired,
     ContactUnavailable,
+    FeeAccelerationUnavailable,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

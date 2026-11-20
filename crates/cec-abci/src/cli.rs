@@ -333,6 +333,7 @@ pub struct NodeOptions {
     pub inspect: bool,
     pub replay: bool,
     pub s07_client_observe: bool,
+    dpos_s01_client_observe: bool,
     pub participation_history: bool,
     pub s07_development: bool,
     pub create_client_guard: bool,
@@ -352,6 +353,7 @@ impl NodeOptions {
             inspect: false,
             replay: false,
             s07_client_observe: false,
+            dpos_s01_client_observe: false,
             participation_history: false,
             s07_development: false,
             create_client_guard: false,
@@ -368,6 +370,7 @@ impl NodeOptions {
                 "--inspect" => Some(&mut result.inspect),
                 "--replay" => Some(&mut result.replay),
                 "--s07-client-observe" => Some(&mut result.s07_client_observe),
+                "--dpos-s01-client-observe" => Some(&mut result.dpos_s01_client_observe),
                 "--participation-history" => Some(&mut result.participation_history),
                 "--s07-development" => Some(&mut result.s07_development),
                 "--create-client-guard" => Some(&mut result.create_client_guard),
@@ -416,6 +419,45 @@ impl NodeOptions {
         self.dpos_operational_entry || self.dpos_native_lifecycle || self.dpos_authority_continuity
     }
     fn validate_modes(&self) -> CliResult<()> {
+        if self.dpos_s01_client_observe {
+            const REQUIRED: [&str; 9] = [
+                "--genesis",
+                "--genesis-sha256",
+                "--config-hash",
+                "--native-helper",
+                "--profile",
+                "--engine-rpc",
+                "--dpos-local-authorization",
+                "--height",
+                "--trusted-header",
+            ];
+            if !cfg!(feature = "pndr-local-network-candidate")
+                || self.audit_dpos_genesis
+                || self.audit_dpos_native_genesis
+                || self.operational_native()
+                || self.create
+                || self.inspect
+                || self.replay
+                || self.s07_client_observe
+                || self.participation_history
+                || self.s07_development
+                || self.create_client_guard
+                || self.recover_client_guard
+                || self.values.len() != REQUIRED.len()
+            {
+                return Err("S01 client observation requires its nine read-only options".into());
+            }
+            for key in REQUIRED {
+                let value = self.value(key)?;
+                if value.is_empty() || value.starts_with("--") {
+                    return Err("S01 client observation requires nonempty options".into());
+                }
+            }
+            self.id("--genesis-sha256")?;
+            self.id("--config-hash")?;
+            self.observation_height()?;
+            return Ok(());
+        }
         if self.participation_history {
             const REQUIRED: [&str; 8] = [
                 "--genesis",
@@ -719,7 +761,7 @@ impl NodeOptions {
     fn observation_height(&self) -> CliResult<u64> {
         let height: u64 = self.value("--height")?.parse()?;
         if height == 0 || height.checked_add(1).is_none() {
-            return Err("current S07 state height must be positive and have an F+1 header".into());
+            return Err("observation height must be positive and have an F+1 header".into());
         }
         Ok(height)
     }
@@ -739,6 +781,55 @@ impl NodeOptions {
     }
     pub fn load_genesis(&self, profile: &NamProfileFiles) -> CliResult<Arc<ApplicationGenesis>> {
         self.validate_modes()?;
+        #[cfg(feature = "pndr-local-network-candidate")]
+        if self.dpos_s01_client_observe {
+            use std::{
+                io::Read,
+                os::unix::fs::{MetadataExt, OpenOptionsExt},
+            };
+            const MAX_AUTHORIZATION: u64 = cec_ledger::descriptor::MAX_DESCRIPTOR_BYTES as u64;
+            let engine = self.path("--genesis")?;
+            let root = crate::genesis::dpos_s01_configured_root(engine)?;
+            let permit = self.path("--dpos-local-authorization")?;
+            if permit != root.join("authorization.json") {
+                return Err(
+                    "S01 client observation requires its selected authorization path".into(),
+                );
+            }
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(permit)?;
+            let metadata = file.metadata()?;
+            if !metadata.is_file()
+                || metadata.uid() != unsafe { libc::geteuid() }
+                || metadata.mode() & 0o7777 != 0o600
+                || metadata.nlink() != 1
+                || metadata.len() > MAX_AUTHORIZATION
+            {
+                return Err("invalid bounded S01 authorization".into());
+            }
+            let mut bytes = Vec::new();
+            file.take(MAX_AUTHORIZATION + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > MAX_AUTHORIZATION {
+                return Err("invalid bounded S01 authorization".into());
+            }
+            return Ok(Arc::new(
+                ApplicationGenesis::load_dpos_s01_candidate_with_cancel(
+                    self.path("--native-helper")?,
+                    engine,
+                    self.value("--engine-rpc")?,
+                    self.id("--genesis-sha256")?,
+                    self.id("--config-hash")?,
+                    profile.artifacts(),
+                    profile.trust(),
+                    &bytes,
+                    root,
+                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    std::time::Instant::now() + PUBLIC_NATIVE_WAIT,
+                )?,
+            ));
+        }
         if self.participation_history {
             return Ok(Arc::new(ApplicationGenesis::load_participation_history(
                 self.path("--native-helper")?,
@@ -811,7 +902,8 @@ impl NodeOptions {
         } else if genesis.ledger().descriptor().dpos_operational_native() {
             return Err("operational entry writer requires --dpos-operational-entry".into());
         }
-        if self.participation_history
+        if self.dpos_s01_client_observe
+            || self.participation_history
             || self.s07_client_observe
             || self.s07_development
             || (!self.operational_native() && genesis.ledger().descriptor().dpos_s07_core())
@@ -904,8 +996,12 @@ impl NodeOptions {
         TransportLimits,
     )> {
         self.validate_modes()?;
-        if self.s07_client_observe || self.s07_development || self.participation_history {
-            return Err("S07 DEVELOPMENT readers cannot start a service".into());
+        if self.dpos_s01_client_observe
+            || self.s07_client_observe
+            || self.s07_development
+            || self.participation_history
+        {
+            return Err("read-only observation cannot start a service".into());
         }
         let profile_path = if self.operational_native() {
             self.path("--profile")?.canonicalize()?
@@ -1037,6 +1133,34 @@ impl NodeOptions {
             // Publish only after native completion/EOF/exit, CEC replay, exact
             // independent cut join and complete projection have all succeeded.
             println!("{}", serde_json::to_string(&report)?);
+        } else if self.dpos_s01_client_observe {
+            let pin = IndependentHeaderPin::load(self.path("--trusted-header")?)?;
+            if pin.header_height()
+                != self
+                    .observation_height()?
+                    .checked_add(1)
+                    .ok_or("S01 header height overflow")?
+            {
+                return Err("independent trusted header must be exactly F+1 for --height F".into());
+            }
+            let profile = NamProfileFiles::load(self.path("--profile")?)?;
+            let genesis = self.load_genesis(&profile)?;
+            let engine = self.path("--genesis")?;
+            let blocks = crate::genesis::retained_native_history_path(&genesis, engine)?;
+            let mut clock = SystemClock;
+            let mut trust = ClientTrust::bootstrap_dpos_s01_candidate(
+                &genesis,
+                self.path("--native-helper")?,
+                engine,
+                &blocks,
+                pin,
+                &mut SystemClock,
+                std::time::Instant::now() + PUBLIC_NATIVE_WAIT,
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string(&trust.observe(&mut SystemClock)?)?
+            );
         } else if self.s07_client_observe {
             let profile = NamProfileFiles::load(self.path("--profile")?)?;
             let genesis = self.load_genesis(&profile)?;

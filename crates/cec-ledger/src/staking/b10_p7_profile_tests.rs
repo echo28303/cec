@@ -235,6 +235,75 @@ fn b10_p7_current_selection_dispatch_and_independent_permit() {
         live["schema_version"] = json!(a7::DESCRIPTOR_SCHEMA);
         assert!(parse(&live).is_err());
 
+        use cec_core::dpos_s01_candidate as s01;
+        live["schema_version"] = json!(s01::DESCRIPTOR_SCHEMA);
+        assert!(parse(&live).is_err());
+        live["staking"]["local_profile_hex"] = json!(hex::encode(s01::profile()));
+        assert!(parse(&live).is_err());
+        let [entrant, financial, successor, operator] =
+            [173, 174, 175, 176].map(|seed| SigningKey::from_bytes(&[seed; 32]));
+        live["s01_membership"] = json!({
+            "entrant_consensus_key_hex": hex::encode(entrant.verifying_key().as_bytes()),
+            "financial_key_hex": hex::encode(financial.verifying_key().as_bytes()),
+            "successor_consensus_key_hex": hex::encode(successor.verifying_key().as_bytes()),
+            "operator_key_hex": hex::encode(operator.verifying_key().as_bytes()),
+        });
+        let s01_descriptor = parse(&live).unwrap();
+        let genesis_pool = &state.genesis.partition().pools()[0].registration;
+        for invalid in [
+            json!(hex::encode([0; 32])),
+            live["s01_membership"]["entrant_consensus_key_hex"].clone(),
+            live["roster"][0]["cec_public_key_hex"].clone(),
+            json!(hex::encode(genesis_pool.consensus)),
+            json!(hex::encode(genesis_pool.operator)),
+            json!(hex::encode(
+                state.genesis.allocations().bootstrap().admission_key
+            )),
+        ] {
+            let mut crossed = live.clone();
+            crossed["s01_membership"]["financial_key_hex"] = invalid;
+            assert!(parse(&crossed).is_err());
+        }
+        let mut crossed = live.clone();
+        crossed["s01_membership"]["extra"] = json!(false);
+        assert!(parse(&crossed).is_err());
+        crossed = live.clone();
+        let different_operator = SigningKey::from_bytes(&[177; 32]);
+        crossed["s01_membership"]["operator_key_hex"] =
+            json!(hex::encode(different_operator.verifying_key().as_bytes()));
+        assert_ne!(
+            parse(&crossed).unwrap().configuration_id(),
+            s01_descriptor.configuration_id()
+        );
+        crossed = live.clone();
+        crossed["schema_version"] = json!(a8::DESCRIPTOR_SCHEMA);
+        crossed["staking"]["local_profile_hex"] = json!(hex::encode(a8::profile()));
+        assert!(parse(&crossed).is_err());
+        assert!(s01_descriptor.dpos_s01_candidate());
+        assert!(s01_descriptor.dpos_b10_live_membership_local());
+        assert!(s01_descriptor.dpos_b10_retained_frontier_local());
+        assert!(!s01_descriptor.dpos_b10_a8_live_local());
+        assert!(!s01_descriptor.network_admission_allowed());
+        assert_eq!(s01_descriptor.retained_evaluation_height_limit(), None);
+        assert_eq!(s01_descriptor.staking_config().unwrap().epoch_blocks(), 5);
+        assert!(s01_descriptor.nam_fee_local());
+        assert!(s01_descriptor.admission_kind_supported(&Kind::Transfer));
+        assert!(!s01_descriptor.conditional_admission());
+        assert!(a8_descriptor.conditional_admission());
+        assert!(a8_descriptor.s01_membership().is_none());
+        crate::fee_market::assert_s01_acceleration_group_refusal(
+            &ledger,
+            &s01_descriptor,
+            &a8_descriptor,
+            &crypto,
+        );
+        assert_s01_selected_membership(
+            &ledger,
+            &s01_descriptor,
+            &crypto,
+            [&entrant, &financial, &successor, &operator],
+        );
+
         let mut control = Candidate {
             body: Body {
                 context: a7_descriptor.nam_context().clone(),
@@ -483,4 +552,215 @@ fn b10_p7_current_selection_dispatch_and_independent_permit() {
         assert!(initialize(&descriptor).is_err());
     }
     std::fs::remove_dir_all(&area).unwrap();
+}
+
+fn assert_s01_selected_membership(
+    ledger: &crate::Ledger,
+    descriptor: &crate::NetworkDescriptor,
+    crypto: &cec_crypto::NativeCrypto,
+    [entrant, financial, successor, operator]: [&SigningKey; 4],
+) {
+    use cec_nam::{
+        dpos::admin::{ControlAction, ControlRequest},
+        operation::{AdmissionPolicy, Body, Candidate, Kind},
+    };
+    let key = |signer: &SigningKey| signer.verifying_key().to_bytes();
+    let unrelated = SigningKey::from_bytes(&[177; 32]);
+    let context = descriptor.retirement_context(ledger.staking().unwrap());
+    let pool = |admin| gp::stable_pool_id(context.network, admin);
+    let selected = descriptor.s01_membership().unwrap();
+    assert_eq!(selected.entrant_consensus_key, key(entrant));
+    assert_eq!(selected.financial_key, key(financial));
+    assert_eq!(selected.successor_consensus_key, key(successor));
+    assert_eq!(selected.operator_key, key(operator));
+    assert_eq!(selected.pool, pool(key(operator)));
+
+    let registration = |admin, native| gp::Registration {
+        pool: pool(admin),
+        operator: admin,
+        consensus: native,
+        financial_owner: scalar(9),
+        initial_commission: 0,
+        commission: 0,
+        maximum_commission: 0,
+        self_bond_minimum: 2,
+        metadata: String::new(),
+        sequence: 0,
+        paused: false,
+        retired: false,
+    };
+    let selected_origin = registration(key(operator), key(entrant));
+    let other_origin = registration(key(&unrelated), key(entrant));
+    let register = |registration| ControlAction::Register {
+        registration,
+        consensus_pop: [0; 64],
+    };
+    let enroll = |financial_key| ControlAction::FinancialEnroll {
+        financial_key,
+        possession: [0; 64],
+    };
+    let rotate = |old_key, new_key| ControlAction::RotateConsensus {
+        old_key,
+        new_key,
+        possession: [0; 64],
+    };
+    let mut view = crate::state_view::MemoryView { ledger };
+    let mut evaluator = crate::state_view::Evaluator::new(&mut view, descriptor, ledger.context());
+    let mut check = |admin: &SigningKey,
+                     pop: &SigningKey,
+                     origin: &gp::Registration,
+                     sequence,
+                     action,
+                     allowed: bool| {
+        let mut request = ControlRequest {
+            context,
+            nam_context: descriptor.nam_context().identity(),
+            pool: origin.pool,
+            request_id: [13; 32],
+            sequence,
+            action,
+        };
+        let message = if sequence == 1 {
+            request.registration_pop_message().unwrap()
+        } else {
+            request.possession_message().unwrap()
+        };
+        let signed = pop.sign(&message).to_bytes();
+        match &mut request.action {
+            ControlAction::Register { consensus_pop, .. } => *consensus_pop = signed,
+            ControlAction::FinancialEnroll { possession, .. }
+            | ControlAction::RotateConsensus { possession, .. } => *possession = signed,
+            _ => unreachable!(),
+        }
+        for admission in [
+            AdmissionPolicy::NoExpiration,
+            AdmissionPolicy::ThroughHeight(7),
+        ] {
+            let mut candidate = Candidate {
+                body: Body {
+                    admission,
+                    context: descriptor.nam_context().clone(),
+                    root: scalar(0),
+                    nullifiers: vec![],
+                    outputs: vec![],
+                    fee: 0,
+                    kind: Kind::DposAdmin {
+                        statement: request.encode().unwrap(),
+                    },
+                },
+                proof: vec![],
+                signature: None,
+            };
+            candidate.signature = Some(
+                admin
+                    .sign(&candidate.authorization_message().unwrap())
+                    .to_bytes(),
+            );
+            assert!(
+                request
+                    .verify_candidate(
+                        &candidate,
+                        context,
+                        (sequence != 1).then_some(origin),
+                        sequence
+                    )
+                    .is_ok()
+            );
+            assert_eq!(descriptor.check_payment_kind(&candidate).is_ok(), allowed);
+            if !allowed {
+                let bytes = candidate.encode().unwrap();
+                assert!(matches!(
+                    evaluator.verify(crypto, &bytes),
+                    Err(crate::LedgerError::UnsupportedKind)
+                ));
+                if matches!(admission, AdmissionPolicy::ThroughHeight(_)) {
+                    let marker = crate::admission::encode(&bytes).unwrap();
+                    assert!(matches!(
+                        evaluator.validate_checkpoint_entry(crypto, &marker),
+                        Err(crate::LedgerError::UnsupportedKind)
+                    ));
+                }
+            }
+        }
+    };
+    check(
+        operator,
+        entrant,
+        &selected_origin,
+        1,
+        register(selected_origin.clone()),
+        true,
+    );
+    check(
+        operator,
+        &unrelated,
+        &selected_origin,
+        1,
+        register(registration(key(operator), key(&unrelated))),
+        false,
+    );
+    check(
+        &unrelated,
+        entrant,
+        &other_origin,
+        1,
+        register(other_origin.clone()),
+        false,
+    );
+    check(
+        operator,
+        financial,
+        &selected_origin,
+        2,
+        enroll(key(financial)),
+        true,
+    );
+    check(
+        operator,
+        &unrelated,
+        &selected_origin,
+        2,
+        enroll(key(&unrelated)),
+        false,
+    );
+    check(
+        &unrelated,
+        financial,
+        &other_origin,
+        2,
+        enroll(key(financial)),
+        false,
+    );
+    check(
+        operator,
+        successor,
+        &selected_origin,
+        3,
+        rotate(key(entrant), key(successor)),
+        true,
+    );
+    check(
+        operator,
+        successor,
+        &selected_origin,
+        3,
+        rotate(key(&unrelated), key(successor)),
+        false,
+    );
+    check(
+        operator,
+        &unrelated,
+        &selected_origin,
+        3,
+        rotate(key(entrant), key(&unrelated)),
+        false,
+    );
+    check(
+        &unrelated,
+        successor,
+        &other_origin,
+        3,
+        rotate(key(entrant), key(successor)),
+        false,
+    );
 }

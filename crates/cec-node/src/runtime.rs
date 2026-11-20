@@ -458,10 +458,15 @@ fn load_admitted_genesis(
                 == cec_core::pndr_dpos_b10_a7_binding::AUTHORIZATION_SCHEMA;
             let a8 = manifest["schema_version"]
                 == cec_core::pndr_dpos_b10_a8_binding::AUTHORIZATION_SCHEMA;
-            if a7 || a8 {
+            let s01 =
+                manifest["schema_version"] == cec_core::dpos_s01_candidate::AUTHORIZATION_SCHEMA;
+            if a7 || a8 || s01 {
                 let root = path.parent().ok_or(Code::WrongProfile)?;
                 if path != &root.join("authorization.json")
-                    || !(if a8 {
+                    || !(if s01 {
+                        cec_abci::genesis::dpos_s01_configured_root(&config.engine_genesis).ok()
+                            == Some(root)
+                    } else if a8 {
                         cec_core::pndr_dpos_b10_a8_binding::checked_run_root(root)
                     } else {
                         cec_core::pndr_dpos_b10_a7_binding::checked_run_root(root)
@@ -471,7 +476,9 @@ fn load_admitted_genesis(
                 {
                     return Err(Code::WrongProfile);
                 }
-                let loader = if a8 {
+                let loader = if s01 {
+                    ApplicationGenesis::load_dpos_s01_candidate_with_cancel
+                } else if a8 {
                     ApplicationGenesis::load_dpos_b10_a8_live_local_with_cancel
                 } else {
                     ApplicationGenesis::load_dpos_b10_a7_live_local_with_cancel
@@ -651,7 +658,9 @@ where
     let profile = NamProfileFiles::load(&config.profile_dir).map_err(|_| Code::SafetyHalt)?;
     let genesis = load_admitted_genesis(&config, &profile)?;
     let descriptor = genesis.ledger().descriptor().clone();
-    let a8_live = descriptor.dpos_b10_a8_live_local();
+    #[cfg(feature = "pndr-local-network-candidate")]
+    let s01 = descriptor.dpos_s01_candidate();
+    let live_membership = descriptor.dpos_b10_live_membership_local();
     let retained_live = descriptor.dpos_b10_retained_live_local();
     let membership = live_a7::membership::Selection::for_configuration(&config, &descriptor)?;
     let enrolled_role = membership.as_ref().filter(|selection| {
@@ -1033,9 +1042,12 @@ where
                                 match writer.bind_b06_financial_authority(authority.clone()) {
                                     Ok(()) => authority_bound = true,
                                     Err(cec_store::StoreError::FastPathDisabled)
-                                        if a8_live && enrolled_role.is_none()
+                                        if live_membership
+                                            && enrolled_role.is_none()
                                             && live_a7::membership::awaiting_entrant(
-                                                &writer, &head, cec_api::id(&status.block_id_hash)?,
+                                                &writer,
+                                                &head,
+                                                cec_api::id(&status.block_id_hash)?,
                                             )? =>
                                     {
                                         // Export can serve this exact authenticated parent while
@@ -1095,7 +1107,7 @@ where
             genesis.ledger().chain_id(),
         )
     });
-    admission.service.arm()?;
+    admission.service.arm(retained_live)?;
     let node = Arc::new(Node {
         writer,
         genesis,
@@ -1106,7 +1118,9 @@ where
         engine,
         ready: AtomicBool::new(true),
         b06_financial,
-        awaiting_a8_financial_binding: AtomicBool::new(live_authority.is_some() && !authority_bound),
+        awaiting_a8_financial_binding: AtomicBool::new(
+            live_authority.is_some() && !authority_bound,
+        ),
         workers: Arc::new(Semaphore::new(config.verification_workers)),
         readers,
         fee_collectors: Arc::new(Semaphore::new(1)),
@@ -1120,7 +1134,10 @@ where
             {
                 match &operational_launch {
                     Some(selected) => selected.provenance.clone(),
-                    None if a8_live => crate::health::provenance_with_observer_lock(
+                    None if s01 => crate::health::provenance_with_observer_lock(include_bytes!(
+                        "../../../artifacts/abci-observer-dpos-s01-lock.json"
+                    ))?,
+                    None if live_membership => crate::health::provenance_with_observer_lock(
                         include_bytes!("../../../artifacts/abci-observer-b10-a8-lock.json"),
                     )?,
                     None if retained_live => crate::health::provenance_with_observer_lock(
@@ -1198,7 +1215,10 @@ where
             }
             if let Some(selected) = &monitor_node.b06_financial {
                 let ready = selected.check(&monitor_node.writer).is_ok();
-                let _ = monitor_node.admission.service.observe(epoch, ready, None);
+                let _ = monitor_node
+                    .admission
+                    .service
+                    .observe(epoch, ready, None, None);
                 let _ = monitor_node.set_ready(ready);
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 continue;
@@ -1229,17 +1249,31 @@ where
                 Some(authority) => authority.observe(cut),
                 None => cut.is_some(),
             };
-            if ready && !authority_bound && let Some(authority) = &live_authority {
-                match monitor_node.writer.bind_b06_financial_authority(authority.clone()) {
+            if ready
+                && !authority_bound
+                && let Some(authority) = &live_authority
+            {
+                match monitor_node
+                    .writer
+                    .bind_b06_financial_authority(authority.clone())
+                {
                     Ok(()) => {
                         authority_bound = true;
-                        monitor_node.awaiting_a8_financial_binding.store(false, Ordering::Release);
+                        monitor_node
+                            .awaiting_a8_financial_binding
+                            .store(false, Ordering::Release);
                     }
                     Err(cec_store::StoreError::FastPathDisabled) => {}
                     Err(error) => {
-                        let _ = monitor_node.admission.service.observe(epoch, false, None);
+                        let _ = monitor_node
+                            .admission
+                            .service
+                            .observe(epoch, false, None, None);
                         let _ = monitor_node.set_ready(false);
-                        eprintln!("live financial authority binding refused: {}", error::store(error));
+                        eprintln!(
+                            "live financial authority binding refused: {}",
+                            error::store(error)
+                        );
                         break;
                     }
                 }
@@ -1266,7 +1300,12 @@ where
                 monitor_node.anchor_sync.admission.resume(token);
             }
             let guard = barrier.as_ref().map(|status| serde_json::json!({"committed_height":status.native_height,"private_signing_height":status.private_signing_height.as_ref().filter(|h|!h.is_empty()),"signer_usable":status.signer_usable,"signer_reason":status.signer_reason,"block_sync":status.block_sync,"transition_pending":status.transition_pending,"control_epoch":status.control_epoch}));
-            let _ = monitor_node.admission.service.observe(epoch, ready, guard);
+            let _ = monitor_node.admission.service.observe(
+                epoch,
+                ready,
+                cut.map(|(head, _)| head.height),
+                guard,
+            );
             let _ = monitor_node.set_ready(ready);
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
@@ -1280,7 +1319,9 @@ where
         let mut attempts = BTreeMap::<cec_core::Id, (u8, Instant)>::new();
         loop {
             if relay_node.b06_financial.is_none()
-                && !relay_node.awaiting_a8_financial_binding.load(Ordering::Acquire)
+                && !relay_node
+                    .awaiting_a8_financial_binding
+                    .load(Ordering::Acquire)
                 && relay_node.ready.load(Ordering::Acquire)
                 && !relay_node.descriptor.dpos_reward_only()
                 && relay_node.descriptor.network_admission_allowed()
@@ -1336,7 +1377,7 @@ where
     });
     println!(
         "{}",
-        serde_json::json!({"status":"READY","api_address":api.as_ref().map(|server| server.address),"private_api_unix_enabled":private_api.is_some(),"config_hash_hex":hex::encode(node.context.config),"mode":if node.descriptor.dpos_b10_unified_local()&&node.b06_financial.is_some(){"current-inactive-financial-snapshot"}else if node.descriptor.dpos_b04_local(){"b04-local-financial-snapshot"}else if node.b06_financial.is_some(){"b06-local-financial-snapshot"}else{"cec"},"consensus_ready":node.b06_financial.is_none()&&node.admission.service.fresh_ready()})
+        serde_json::json!({"status":"READY","api_address":api.as_ref().map(|server| server.address),"private_api_unix_enabled":private_api.is_some(),"config_hash_hex":hex::encode(node.context.config),"mode":if node.descriptor.dpos_b10_unified_local()&&node.b06_financial.is_some(){"current-inactive-financial-snapshot"}else if node.descriptor.dpos_b04_local(){"b04-local-financial-snapshot"}else if node.b06_financial.is_some(){"b06-local-financial-snapshot"}else{"cec"},"consensus_ready":node.b06_financial.is_none()&&node.admission.service.consensus_ready()})
     );
     let final_requested = loop {
         tokio::select! {

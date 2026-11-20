@@ -13,11 +13,13 @@ mod native_admission_history;
 #[path = "publication_index.rs"]
 mod publication_index;
 pub use b08_continuity::B08WriterContinuity;
+#[cfg(test)]
+use financial_handover::check_journal_headroom;
 pub use financial_handover::{
     A8FinancialCandidateEvidence, FinancialCandidateStatus, FinancialHandoverStatus,
     ImportedReservation,
 };
-use financial_handover::{FinancialState, check_journal_headroom};
+use financial_handover::{FinancialState, check_selected_journal_headroom};
 use financial_history::{BootstrapReceipt, FinancialBootstrap, FinancialHistory};
 use native_admission_history::NativeAdmissionHistory;
 use publication_index::PublicationIndex;
@@ -609,7 +611,7 @@ impl EnrolledWriterAdmission {
         replay: Option<&ReplayHistoryVerifier>,
     ) -> Result<Self, StoreError> {
         if !genesis.descriptor().dpos_b10_retained_frontier_local()
-            || genesis.descriptor().dpos_b10_a8_live_local()
+            || genesis.descriptor().dpos_b10_live_membership_local()
                 && (financial_history_file.is_none() || replay.is_none())
         {
             return Err(StoreError::Configuration);
@@ -633,7 +635,7 @@ impl EnrolledWriterAdmission {
     /// pool in the independently replayed entry snapshot.
     pub fn check_native_entry_role(&self, key: Id, slot: usize) -> Result<(), StoreError> {
         let ledger = &self.verified.as_ref().ok_or(StoreError::Integrity)?.ledger;
-        if !ledger.descriptor().dpos_b10_a8_live_local() {
+        if !ledger.descriptor().dpos_b10_live_membership_local() {
             return Err(StoreError::Configuration);
         }
         let before = ledger.height();
@@ -984,7 +986,7 @@ impl EnrolledWriterAdmission {
         if next_completion.is_some() {
             return Err(StoreError::HistoryUnavailable);
         }
-        if self.genesis.descriptor().dpos_b10_a8_live_local()
+        if self.genesis.descriptor().dpos_b10_live_membership_local()
             && self.transition.target.tag.effective_height.checked_sub(1)
                 != Some(state.ledger.height())
         {
@@ -1860,9 +1862,11 @@ impl State {
         custody: Option<&Path>,
         resources: WriterResourceLimits,
     ) -> Result<Self, StoreError> {
+        let selected_local_facts =
+            resources.a8_local_financial_facts || genesis.descriptor().dpos_s01_candidate();
         if genesis.height() != 0
-            || resources.a8_local_financial_facts
-                && (!genesis.descriptor().dpos_b10_a8_live_local()
+            || selected_local_facts
+                && (!genesis.descriptor().dpos_b10_live_membership_local()
                     || !genesis.descriptor().network_admission_allowed())
         {
             return Err(StoreError::Configuration);
@@ -1888,12 +1892,15 @@ impl State {
         if genesis.descriptor().financial_handover_enabled() {
             local.enable_handover_with_capacity(financial_handover::handover_capacity(&genesis))?;
             if genesis.descriptor().dpos_b10_retained_frontier_local()
-                && (custody.is_some() || resources.a8_local_financial_facts)
+                && (custody.is_some() || selected_local_facts)
             {
                 local.enable_retained_handover_intervals()?;
             }
-            if resources.a8_local_financial_facts {
+            if selected_local_facts {
                 local.enable_a8_local_financial_facts()?;
+            }
+            if genesis.descriptor().dpos_s01_candidate() {
+                local.enable_s01_financial_projection()?;
             }
         }
         let financial =
@@ -1924,6 +1931,143 @@ impl State {
             #[cfg(test)]
             emission_clock_probe: None,
         })
+    }
+    fn active_payment_duties(&self, tx: Id) -> Result<HistoricalPaymentDuties, StoreError> {
+        let count = |n: usize| u64::try_from(n).map_err(|_| StoreError::Limit);
+        let mut result = HistoricalPaymentDuties::default();
+        for key @ (_, id) in &self.intents {
+            if *id == tx {
+                result.ordinary_intents += 1;
+                if !self.votes.contains_key(key) {
+                    result.ordinary_unsigned_intents += 1;
+                }
+            }
+        }
+        for key @ (_, id) in &self.unsigned_intents {
+            if *id == tx && (!self.intents.contains(key) || self.votes.contains_key(key)) {
+                return Err(StoreError::Integrity);
+            }
+        }
+        for ((phase, id), pending) in &self.votes {
+            if *id != tx {
+                continue;
+            }
+            if pending.vote.phase != *phase
+                || pending.vote.tx != tx
+                || !self.intents.contains(&(*phase, tx))
+                || self.outbox.get(&pending.id) != Some(pending)
+                || self.financial.outbox.contains_key(&pending.id)
+            {
+                return Err(StoreError::Integrity);
+            }
+            result.ordinary_votes += 1;
+        }
+        for key @ (_, id, _) in &self.financial.continuations {
+            if *id == tx {
+                result.financial_continuations += 1;
+                if !self.financial.votes.contains_key(key) {
+                    result.financial_unsigned_continuations += 1;
+                }
+            }
+        }
+        for ((phase, id, authority), pending) in &self.financial.votes {
+            if *id != tx {
+                continue;
+            }
+            if pending.vote.phase != *phase
+                || pending.vote.tx != tx
+                || !self
+                    .financial
+                    .continuations
+                    .contains(&(*phase, tx, *authority))
+                || self.outbox.get(&pending.id) != Some(pending)
+                || self.financial.outbox.get(&pending.id) != Some(authority)
+            {
+                return Err(StoreError::Integrity);
+            }
+            result.financial_votes += 1;
+        }
+        for (id, authority) in &self.financial.outbox {
+            let pending = self.outbox.get(id).ok_or(StoreError::Integrity)?;
+            if pending.vote.tx == tx
+                && self
+                    .financial
+                    .votes
+                    .get(&(pending.vote.phase, tx, *authority))
+                    != Some(pending)
+            {
+                return Err(StoreError::Integrity);
+            }
+        }
+        for (id, pending) in &self.outbox {
+            if pending.vote.tx != tx {
+                continue;
+            }
+            if pending.id != *id {
+                return Err(StoreError::Integrity);
+            }
+            let owner = if let Some(authority) = self.financial.outbox.get(id) {
+                self.financial
+                    .votes
+                    .get(&(pending.vote.phase, tx, *authority))
+            } else {
+                self.votes.get(&(pending.vote.phase, tx))
+            };
+            if owner != Some(pending) {
+                return Err(StoreError::Integrity);
+            }
+            result.outbox_rows += 1;
+            if self.pending_outbox.contains(id) {
+                result.pending_outbox_rows += 1;
+            }
+        }
+        for id in &self.pending_outbox {
+            let pending = self.outbox.get(id).ok_or(StoreError::Integrity)?;
+            if pending.vote.tx == tx && pending.delivered {
+                return Err(StoreError::Integrity);
+            }
+        }
+        if self.ledger.descriptor().dpos_b10_retained_frontier_local() {
+            let counts = self.financial.private_counts(tx);
+            result.financial_continuations = counts.intents;
+            result.financial_unsigned_continuations = counts.unsigned;
+            result.financial_votes = counts.votes;
+            let ordinary = self
+                .outbox
+                .iter()
+                .filter(|(id, pending)| {
+                    pending.vote.tx == tx && !self.financial.outbox.contains_key(id)
+                })
+                .count();
+            result.outbox_rows = counts
+                .votes
+                .checked_add(count(ordinary)?)
+                .ok_or(StoreError::Limit)?;
+        }
+        result.reservation_history_rows = count(
+            self.local
+                .reserve_history()
+                .values()
+                .filter(|id| **id == tx)
+                .count(),
+        )?;
+        result.authority_reservation_history_rows = count(
+            self.local
+                .authority_reserve_history()
+                .values()
+                .filter(|id| **id == tx)
+                .count(),
+        )?;
+        result.active_reservation_rows = count(
+            self.local
+                .active_reservations()
+                .values()
+                .filter(|id| **id == tx)
+                .count(),
+        )?;
+        result.local_reservation = self.local.has_reservation(&tx);
+        result.financial_dependency = self.financial.historical_dependency(tx);
+        Ok(result)
     }
     fn vote_permitted(&self, phase: Phase, tx: Id) -> bool {
         !self.integrity_halt
@@ -2577,51 +2721,62 @@ impl State {
                 self.pending_outbox.insert(seq);
             }
             Event::Delivered(id) => {
-                let archived = if self.ledger.descriptor().dpos_b10_retained_frontier_local() {
-                    self.financial.history.vote(*id)?
-                } else {
-                    None
-                };
-                let authority = self
-                    .financial
-                    .outbox
-                    .get(id)
-                    .copied()
-                    .or_else(|| archived.as_ref().map(|(tag, _)| *tag));
-                let mut vote = self
-                    .outbox
-                    .get(id)
-                    .cloned()
-                    .or_else(|| archived.map(|(_, vote)| vote))
-                    .ok_or(StoreError::NotFound)?;
-                if !vote.delivered && self.pending_outbox.remove(id).is_some() {
-                    self.pending_intent_count = self
-                        .pending_intent_count
-                        .checked_sub(1)
-                        .ok_or(StoreError::Integrity)?;
-                }
-                let first_delivery = !vote.delivered;
-                vote.delivered = true;
-                if let Some(tag) = authority {
-                    if self.ledger.descriptor().dpos_b10_retained_frontier_local() {
-                        if first_delivery {
-                            self.financial.note_first_delivery()?;
-                        }
-                        self.financial.history.retain_vote(tag, &vote)?;
+                if self.ledger.descriptor().dpos_s01_candidate()
+                    && let Some(mut vote) = self.financial.history.retired_ordinary_vote(*id)?
+                {
+                    if vote.delivered {
+                        return Err(StoreError::Integrity);
                     }
-                    if Some(tag) == self.local.authority_tag() {
-                        self.financial
-                            .votes
-                            .insert((vote.vote.phase, vote.vote.tx, tag), vote.clone());
-                        self.financial.outbox.insert(*id, tag);
+                    vote.delivered = true;
+                    self.financial.history.retain_retired_ordinary_vote(&vote)?;
+                    records.push(Record::new("outbox", id.to_be_bytes(), outbox_value(&vote)));
+                } else {
+                    let archived = if self.ledger.descriptor().dpos_b10_retained_frontier_local() {
+                        self.financial.history.vote(*id)?
+                    } else {
+                        None
+                    };
+                    let authority = self
+                        .financial
+                        .outbox
+                        .get(id)
+                        .copied()
+                        .or_else(|| archived.as_ref().map(|(tag, _)| *tag));
+                    let mut vote = self
+                        .outbox
+                        .get(id)
+                        .cloned()
+                        .or_else(|| archived.map(|(_, vote)| vote))
+                        .ok_or(StoreError::NotFound)?;
+                    if !vote.delivered && self.pending_outbox.remove(id).is_some() {
+                        self.pending_intent_count = self
+                            .pending_intent_count
+                            .checked_sub(1)
+                            .ok_or(StoreError::Integrity)?;
+                    }
+                    let first_delivery = !vote.delivered;
+                    vote.delivered = true;
+                    if let Some(tag) = authority {
+                        if self.ledger.descriptor().dpos_b10_retained_frontier_local() {
+                            if first_delivery {
+                                self.financial.note_first_delivery()?;
+                            }
+                            self.financial.history.retain_vote(tag, &vote)?;
+                        }
+                        if Some(tag) == self.local.authority_tag() {
+                            self.financial
+                                .votes
+                                .insert((vote.vote.phase, vote.vote.tx, tag), vote.clone());
+                            self.financial.outbox.insert(*id, tag);
+                            self.outbox.insert(*id, vote.clone());
+                        }
+                    } else {
+                        self.votes
+                            .insert((vote.vote.phase, vote.vote.tx), vote.clone());
                         self.outbox.insert(*id, vote.clone());
                     }
-                } else {
-                    self.votes
-                        .insert((vote.vote.phase, vote.vote.tx), vote.clone());
-                    self.outbox.insert(*id, vote.clone());
+                    records.push(Record::new("outbox", id.to_be_bytes(), outbox_value(&vote)));
                 }
-                records.push(Record::new("outbox", id.to_be_bytes(), outbox_value(&vote)));
             }
             Event::Stage {
                 height,
@@ -3067,6 +3222,61 @@ fn normalized_paths(config: &WriterConfig) -> Result<(PathBuf, PathBuf), StoreEr
     check_private(database.parent().ok_or(StoreError::Layout)?, true)?;
     Ok((database, identity))
 }
+/// The ordinary node selects this route before opening the private writer.
+/// Direct writer users must bind the same selected financial key and slot.
+fn check_s01_writer_selection(
+    ledger: &Ledger,
+    database: &Path,
+    identity: &Path,
+    key: Id,
+) -> Result<(), StoreError> {
+    let descriptor = ledger.descriptor();
+    if !descriptor.dpos_s01_candidate() {
+        return Ok(());
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    {
+        use cec_core::pndr_dpos_b10_a8_binding::{FINANCIAL_SLOT, role_home};
+        use std::os::unix::fs::MetadataExt;
+        let permit = descriptor
+            .local_pndr_authorization()
+            .filter(|permit| {
+                descriptor.network_admission_allowed() && permit.retained_live().is_some()
+            })
+            .ok_or(StoreError::FastPathDisabled)?;
+        let manifest = permit.manifest();
+        let root = manifest["run_root"]
+            .as_str()
+            .ok_or(StoreError::Configuration)?;
+        let key = hex::encode(key);
+        let slot = manifest["nodes"]
+            .as_array()
+            .and_then(|nodes| {
+                nodes
+                    .iter()
+                    .take(FINANCIAL_SLOT + 1)
+                    .position(|node| node["cec_public_key_hex"] == key.as_str())
+            })
+            .and_then(role_home)
+            .ok_or(StoreError::Configuration)?;
+        let writer = Path::new(root).join(slot).join("writer");
+        if identity != writer.join("identity")
+            || database != writer.join("db")
+            || std::fs::metadata(&writer)?.dev() != std::fs::metadata(identity)?.dev()
+            || database.exists()
+                && std::fs::metadata(database)?.dev() != std::fs::metadata(identity)?.dev()
+        {
+            return Err(StoreError::Configuration);
+        }
+        Ok(())
+    }
+    #[cfg(not(feature = "pndr-local-network-candidate"))]
+    {
+        let _ = (database, identity, key);
+        Err(StoreError::FastPathDisabled)
+    }
+}
+
 fn marker(seq: u64, hash: Id) -> Vec<u8> {
     let mut b = vec![1];
     b.extend(seq.to_le_bytes());
@@ -3402,8 +3612,9 @@ impl Inner {
             return Err(StoreError::SigningHalted);
         }
         let pending = self.state.pending_intent_count;
-        if self.guard.len()? >= self.resources.max_journal_bytes
-            || pending >= self.resources.max_pending_votes
+        if pending >= self.resources.max_pending_votes
+            || (!self.state.ledger.descriptor().dpos_s01_candidate()
+                && self.guard.len()? >= self.resources.max_journal_bytes)
         {
             return Err(StoreError::Busy);
         }
@@ -3434,17 +3645,22 @@ impl Inner {
         }
         Ok(())
     }
-    fn check_b06_financial_authority(&self) -> Result<(), StoreError> {
-        let ledger = &self.state.ledger;
-        let descriptor = ledger.descriptor();
+    fn check_retained_live_execution(&self, height: u64) -> Result<(), StoreError> {
         #[cfg(feature = "pndr-local-network-candidate")]
-        if descriptor.dpos_b10_retained_live_local() {
-            let execution = descriptor
+        {
+            let execution = self
+                .state
+                .ledger
+                .descriptor()
                 .local_pndr_authorization()
                 .and_then(|permit| permit.retained_live())
                 .ok_or(StoreError::FastPathDisabled)?;
             execution.check_clock()?;
-            if ledger.height() >= execution.max_native_height() {
+            if execution
+                .max_native_height()
+                .is_some_and(|maximum| height > maximum)
+                || height > cec_core::dpos_s01_candidate::MAX_NATIVE_HEIGHT
+            {
                 return Err(StoreError::FastPathDisabled);
             }
             let (minimum_bytes, minimum_inodes) = execution.resource_floor();
@@ -3453,6 +3669,22 @@ impl Inner {
             if available_bytes < minimum_bytes || available_inodes < minimum_inodes {
                 return Err(StoreError::Busy);
             }
+            Ok(())
+        }
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        {
+            let _ = height;
+            Err(StoreError::FastPathDisabled)
+        }
+    }
+    fn check_b06_financial_authority(&self) -> Result<(), StoreError> {
+        let ledger = &self.state.ledger;
+        let descriptor = ledger.descriptor();
+        #[cfg(feature = "pndr-local-network-candidate")]
+        if descriptor.dpos_b10_retained_live_local() {
+            self.check_retained_live_execution(
+                ledger.height().checked_add(1).ok_or(StoreError::Limit)?,
+            )?;
         }
         if descriptor.dpos_b06_local()
             || descriptor.dpos_b04_local()
@@ -3481,38 +3713,15 @@ impl Inner {
         Ok(())
     }
     fn check_effect_event_clock(&self, event: &Event) -> Result<(), StoreError> {
-        if let Event::RetainedSegment(selection) = event
-            && self
-                .state
-                .ledger
-                .descriptor()
-                .dpos_b10_retained_live_local()
-        {
-            #[cfg(feature = "pndr-local-network-candidate")]
-            {
-                let execution = self
-                    .state
-                    .ledger
-                    .descriptor()
-                    .local_pndr_authorization()
-                    .and_then(|permit| permit.retained_live())
-                    .ok_or(StoreError::FastPathDisabled)?;
-                execution.check_clock()?;
-                if selection.height > execution.max_native_height() {
-                    return Err(StoreError::FastPathDisabled);
-                }
-                let (minimum_bytes, minimum_inodes) = execution.resource_floor();
-                let (available_bytes, available_inodes, _) =
-                    financial_handover::retained_available(self.store.db.path())?;
-                if available_bytes < minimum_bytes || available_inodes < minimum_inodes {
-                    return Err(StoreError::Busy);
-                }
+        let descriptor = self.state.ledger.descriptor();
+        match event {
+            Event::RetainedSegment(selection) if descriptor.dpos_b10_retained_live_local() => {
+                self.check_retained_live_execution(selection.height)?;
             }
-            #[cfg(not(feature = "pndr-local-network-candidate"))]
-            {
-                let _ = selection;
-                return Err(StoreError::FastPathDisabled);
+            Event::Stage { height, .. } if descriptor.dpos_s01_candidate() => {
+                self.check_retained_live_execution(*height)?;
             }
+            _ => {}
         }
         if let Event::OperationalExtension {
             permit,
@@ -3599,10 +3808,11 @@ impl Inner {
         if matches!(&event, Event::OperationalEffectLease { .. }) {
             // A clock-only event must not recalculate/debit monetary credit or
             // reinterpret the preceding operation's accounting flags.
-            check_journal_headroom(
+            check_selected_journal_headroom(
+                &next.ledger,
                 self.guard.projected_len(&records)?,
                 next.financial.credit,
-                self.resources.max_journal_bytes,
+                self.resources,
             )?;
         } else {
             self.check_financial_capacity(&next, &records, &event)?;
@@ -3943,6 +4153,7 @@ impl DurableWriter {
         if database.exists() || directory != identity.directory.canonicalize()? {
             return Err(StoreError::Exists);
         }
+        check_s01_writer_selection(&genesis, &database, &directory, identity.public_key())?;
         let mut checked_crypto = NativeCrypto::new();
         checked_crypto
             .configure_verification(resources.proof_workers, resources.queued_verifications)?;
@@ -4006,10 +4217,11 @@ impl DurableWriter {
         }
 
         if initialized.ledger.descriptor().financial_handover_enabled() {
-            check_journal_headroom(
+            check_selected_journal_headroom(
+                &initialized.ledger,
                 guard.projected_len(&records)?,
                 initialized.financial.credit,
-                resources.max_journal_bytes,
+                resources,
             )?;
         }
         // The final private birth allocation happened after the last native
@@ -4302,13 +4514,14 @@ impl DurableWriter {
                 return Err(StoreError::Integrity);
             }
             if guard.segment_generation != selection.generation {
-                check_journal_headroom(
+                check_selected_journal_headroom(
+                    &state.ledger,
                     guard
                         .len()?
                         .checked_add(Guard::SEGMENT_SELECTION_BYTES)
                         .ok_or(StoreError::Limit)?,
                     state.financial.credit,
-                    resources.max_journal_bytes,
+                    resources,
                 )?;
             }
             guard.select_segment(selection)?;
@@ -4316,10 +4529,11 @@ impl DurableWriter {
             return Err(StoreError::Integrity);
         }
         if state.ledger.descriptor().financial_handover_enabled() {
-            check_journal_headroom(
+            check_selected_journal_headroom(
+                &state.ledger,
                 guard.len()?,
                 state.financial.credit,
-                resources.max_journal_bytes,
+                resources,
             )?;
         }
         Ok(Self {
@@ -4363,12 +4577,18 @@ impl DurableWriter {
         crypto.configure_verification(resources.proof_workers, resources.queued_verifications)?;
         let crypto = Arc::new(crypto);
         let key = load_key(&directory)?;
+        check_s01_writer_selection(
+            &genesis,
+            &database,
+            &directory,
+            key.verifying_key().to_bytes(),
+        )?;
         // A used A1 custody cannot create a replacement empty database.
         if !database.exists() {
             return Err(StoreError::HistoryUnavailable);
         }
         let mut store = Store::open_existing(&database)?;
-        financial_handover::prepare_retained_audit(&store, &genesis, resources)?;
+        financial_handover::prepare_retained_audit(&store, &genesis, &directory, resources)?;
         let audit_path = directory.join(format!(
             "retained-audit-{}-{}",
             std::process::id(),
@@ -4453,23 +4673,25 @@ impl DurableWriter {
         }
         if let Some(selection) = &state.retained_selection {
             if guard.segment_generation != selection.generation {
-                check_journal_headroom(
+                check_selected_journal_headroom(
+                    &state.ledger,
                     guard
                         .len()?
                         .checked_add(Guard::SEGMENT_SELECTION_BYTES)
                         .ok_or(StoreError::Limit)?,
                     state.financial.credit,
-                    resources.max_journal_bytes,
+                    resources,
                 )?;
             }
             guard.select_segment(selection)?;
         } else if guard.segment_generation != 0 {
             return Err(StoreError::Integrity);
         }
-        check_journal_headroom(
+        check_selected_journal_headroom(
+            &state.ledger,
             guard.len()?,
             state.financial.credit,
-            resources.max_journal_bytes,
+            resources,
         )?;
         drop(audit);
         // Only the successfully checked derived image is disposable. On any
@@ -4593,13 +4815,14 @@ impl DurableWriter {
         };
         let result = (|| {
             if g.guard.segment_generation != selection.generation {
-                check_journal_headroom(
+                check_selected_journal_headroom(
+                    &g.state.ledger,
                     g.guard
                         .len()?
                         .checked_add(Guard::SEGMENT_SELECTION_BYTES)
                         .ok_or(StoreError::Limit)?,
                     g.state.financial.credit,
-                    g.resources.max_journal_bytes,
+                    g.resources,
                 )?;
             }
             g.guard.select_segment(&selection)
@@ -4772,7 +4995,8 @@ impl DurableWriter {
     /// completion and consensus validity never consult this local gate.
     pub fn set_nam_s10_fee_window(&self, height: Option<u64>) -> Result<(), StoreError> {
         let g = self.lock()?;
-        if !g.state.ledger.descriptor().nam_fee_local() {
+        let descriptor = g.state.ledger.descriptor();
+        if !descriptor.nam_fee_local() || !descriptor.fee_acceleration_allowed() {
             return Err(StoreError::FastPathDisabled);
         }
         if height.is_some_and(|h| g.state.ledger.height().checked_add(1) != Some(h)) {
@@ -5414,6 +5638,11 @@ impl DurableWriter {
         } else {
             planned.publish(&facts(payment), reserve)?
         };
+        if g.state.ledger.descriptor().dpos_s01_candidate()
+            && planned_outcome == Outcome::AlreadyCheckpointed
+        {
+            return Ok(VoteOutcome::AlreadyCheckpointed);
+        }
         if planned_outcome == Outcome::ExistingIntent
             && planned == g.state.local
             && g.completed_publication(&event, tx)?
@@ -5669,13 +5898,17 @@ impl DurableWriter {
                 .descriptor()
                 .dpos_b10_retained_frontier_local() =>
             {
-                g.state
-                    .financial
-                    .history
-                    .vote(id)?
-                    .ok_or(StoreError::NotFound)?
-                    .1
-                    .delivered
+                let history = &g.state.financial.history;
+                if let Some((_, vote)) = history.vote(id)? {
+                    vote.delivered
+                } else if g.state.ledger.descriptor().dpos_s01_candidate() {
+                    history
+                        .retired_ordinary_vote(id)?
+                        .ok_or(StoreError::NotFound)?
+                        .delivered
+                } else {
+                    return Err(StoreError::NotFound);
+                }
             }
             None => return Err(StoreError::NotFound),
         };
@@ -5812,6 +6045,9 @@ impl DurableWriter {
             if g.state.ledger.descriptor().dpos_b10_retained_local() {
                 if g.state.ledger.state_hash() != snapshot.state_hash() {
                     return Err(StoreError::Busy);
+                }
+                if g.state.ledger.descriptor().dpos_s01_candidate() {
+                    g.check_retained_live_execution(height)?;
                 }
                 g.check_retained_storage(&g.state, None)?;
                 g.install_retained_publication_budget()?;
@@ -5970,151 +6206,12 @@ impl DurableWriter {
         if g.failed || g.state.integrity_halt {
             return Err(StoreError::SigningHalted);
         }
-        let count = |n: usize| u64::try_from(n).map_err(|_| StoreError::Limit);
-        let mut result = HistoricalPaymentDuties::default();
-        for key @ (_, id) in &g.state.intents {
-            if *id == tx {
-                result.ordinary_intents += 1;
-                if !g.state.votes.contains_key(key) {
-                    result.ordinary_unsigned_intents += 1;
-                }
-            }
-        }
-        for key @ (_, id) in &g.state.unsigned_intents {
-            if *id == tx && (!g.state.intents.contains(key) || g.state.votes.contains_key(key)) {
-                return Err(StoreError::Integrity);
-            }
-        }
-        for ((phase, id), pending) in &g.state.votes {
-            if *id != tx {
-                continue;
-            }
-            if pending.vote.phase != *phase
-                || pending.vote.tx != tx
-                || !g.state.intents.contains(&(*phase, tx))
-                || g.state.outbox.get(&pending.id) != Some(pending)
-                || g.state.financial.outbox.contains_key(&pending.id)
-            {
-                return Err(StoreError::Integrity);
-            }
-            result.ordinary_votes += 1;
-        }
-        for key @ (_, id, _) in &g.state.financial.continuations {
-            if *id == tx {
-                result.financial_continuations += 1;
-                if !g.state.financial.votes.contains_key(key) {
-                    result.financial_unsigned_continuations += 1;
-                }
-            }
-        }
-        for ((phase, id, authority), pending) in &g.state.financial.votes {
-            if *id != tx {
-                continue;
-            }
-            if pending.vote.phase != *phase
-                || pending.vote.tx != tx
-                || !g
-                    .state
-                    .financial
-                    .continuations
-                    .contains(&(*phase, tx, *authority))
-                || g.state.outbox.get(&pending.id) != Some(pending)
-                || g.state.financial.outbox.get(&pending.id) != Some(authority)
-            {
-                return Err(StoreError::Integrity);
-            }
-            result.financial_votes += 1;
-        }
-        for (id, authority) in &g.state.financial.outbox {
-            let pending = g.state.outbox.get(id).ok_or(StoreError::Integrity)?;
-            if pending.vote.tx == tx
-                && g.state
-                    .financial
-                    .votes
-                    .get(&(pending.vote.phase, tx, *authority))
-                    != Some(pending)
-            {
-                return Err(StoreError::Integrity);
-            }
-        }
-        for (id, pending) in &g.state.outbox {
-            if pending.vote.tx != tx {
-                continue;
-            }
-            if pending.id != *id {
-                return Err(StoreError::Integrity);
-            }
-            let owner = if let Some(authority) = g.state.financial.outbox.get(id) {
-                g.state
-                    .financial
-                    .votes
-                    .get(&(pending.vote.phase, tx, *authority))
-            } else {
-                g.state.votes.get(&(pending.vote.phase, tx))
-            };
-            if owner != Some(pending) {
-                return Err(StoreError::Integrity);
-            }
-            result.outbox_rows += 1;
-            if g.state.pending_outbox.contains(id) {
-                result.pending_outbox_rows += 1;
-            }
-        }
-        for id in &g.state.pending_outbox {
-            let pending = g.state.outbox.get(id).ok_or(StoreError::Integrity)?;
-            if pending.vote.tx == tx && pending.delivered {
-                return Err(StoreError::Integrity);
-            }
-        }
-        if g.state
-            .ledger
-            .descriptor()
-            .dpos_b10_retained_frontier_local()
+        if g.state.ledger.descriptor().dpos_s01_candidate()
+            && let Some(duties) = g.state.financial.history.settled_dependency(tx)?
         {
-            let counts = g.state.financial.private_counts(tx);
-            result.financial_continuations = counts.intents;
-            result.financial_unsigned_continuations = counts.unsigned;
-            result.financial_votes = counts.votes;
-            let ordinary = g
-                .state
-                .outbox
-                .iter()
-                .filter(|(id, pending)| {
-                    pending.vote.tx == tx && !g.state.financial.outbox.contains_key(id)
-                })
-                .count();
-            result.outbox_rows = counts
-                .votes
-                .checked_add(count(ordinary)?)
-                .ok_or(StoreError::Limit)?;
+            return Ok(duties);
         }
-        result.reservation_history_rows = count(
-            g.state
-                .local
-                .reserve_history()
-                .values()
-                .filter(|id| **id == tx)
-                .count(),
-        )?;
-        result.authority_reservation_history_rows = count(
-            g.state
-                .local
-                .authority_reserve_history()
-                .values()
-                .filter(|id| **id == tx)
-                .count(),
-        )?;
-        result.active_reservation_rows = count(
-            g.state
-                .local
-                .active_reservations()
-                .values()
-                .filter(|id| **id == tx)
-                .count(),
-        )?;
-        result.local_reservation = g.state.local.has_reservation(&tx);
-        result.financial_dependency = g.state.financial.historical_dependency(tx);
-        Ok(result)
+        g.state.active_payment_duties(tx)
     }
     /// Retrieve at most 64 retained variants by transaction identity. Votes are
     /// returned only after their complete signature/outbox durable transition.

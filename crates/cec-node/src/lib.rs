@@ -724,7 +724,9 @@ impl Node {
         let p7 = descriptor.dpos_commission_share() && !p11;
         let p10 = descriptor.dpos_reserve_recovery();
         let p9 = descriptor.dpos_reserve_capture() && !p10;
-        let expected_profile = if descriptor.dpos_b10_a8_live_local() {
+        let expected_profile = if descriptor.dpos_s01_candidate() {
+            cec_core::dpos_s01_candidate::profile()
+        } else if descriptor.dpos_b10_a8_live_local() {
             cec_core::pndr_dpos_b10_a8_binding::profile()
         } else if retained_live {
             cec_core::pndr_dpos_b10_a7_binding::profile()
@@ -815,7 +817,9 @@ impl Node {
                 permit.manifest(),
                 &self.engine,
                 &keys,
-                if descriptor.dpos_b10_a8_live_local() {
+                if descriptor.dpos_s01_candidate() {
+                    cec_core::dpos_s01_candidate::AUTHORIZATION_SCHEMA
+                } else if descriptor.dpos_b10_a8_live_local() {
                     cec_core::pndr_dpos_b10_a8_binding::AUTHORIZATION_SCHEMA
                 } else if retained_live {
                     cec_core::pndr_dpos_b10_a7_binding::AUTHORIZATION_SCHEMA
@@ -977,7 +981,7 @@ impl Node {
                 }
             },
             Request::NamS10FeeWindow {height} => {
-                if !self.descriptor.nam_fee_local() {return Err(Code::FastPathDisabled);}
+                if !self.descriptor.nam_fee_local() || !self.descriptor.fee_acceleration_allowed() {return Err(Code::FastPathDisabled);}
                 if authorization.as_deref()!=Some(self.metrics_authorization.as_str()) {return Err(Code::LocalAuthRequired);}
                 self.writer.set_nam_s10_fee_window(height).map_err(error::store)?;
                 Ok(json!({"status":"LOCAL_OPTIONAL_WINDOW","height":height,"head":self.writer.committed_head().map_err(error::store)?.height}))
@@ -988,9 +992,14 @@ impl Node {
             Request::DposP9Control { action } => dpos_p5::control_p9(self.clone(), action, authorization.as_deref()).await,
             Request::DposP11Control { action } => dpos_p5::control_p11(self.clone(), action, authorization.as_deref()).await,
             Request::DposP10Control { action } => dpos_p5::control_p10(self.clone(), action, authorization.as_deref()).await,
-            Request::GetNetwork => Ok(
-                json!({"network_descriptor_b64":cec_api::encode(self.descriptor.bytes()),"network_id_hex":hex::encode(self.context.network),"config_hash_hex":hex::encode(self.context.config),"profile_id_hex":hex::encode(self.context.profile),"genesis_hash_hex":hex::encode(self.genesis.ledger().genesis_hash()),"engine_genesis_sha256_hex":hex::encode(self.genesis.engine_sha256()),"mode":"cec"}),
-            ),
+            Request::GetNetwork => {
+                let mut network = json!({"network_descriptor_b64":cec_api::encode(self.descriptor.bytes()),"network_id_hex":hex::encode(self.context.network),"config_hash_hex":hex::encode(self.context.config),"profile_id_hex":hex::encode(self.context.profile),"genesis_hash_hex":hex::encode(self.genesis.ledger().genesis_hash()),"engine_genesis_sha256_hex":hex::encode(self.genesis.engine_sha256()),"mode":"cec"});
+                if self.descriptor.dpos_s01_candidate() {
+                    network["candidate"] = serde_json::from_slice(cec_core::dpos_s01_candidate::parameters())
+                        .expect("fixed S01 candidate capability");
+                }
+                Ok(network)
+            },
             Request::GetNativeValidators { height } => self.native_validators(height).await,
             Request::DryRun { payment_b64 } => {
                 let payment =
@@ -1074,8 +1083,14 @@ impl Node {
                 let (queued, active) = node.admission.counts()?;
                 let financial_ready = financial.get("ready").and_then(Value::as_bool);
                 let operator_service = node.admission.service.projection(node.b06_financial.is_some(), node.anchor_sync.admission.paused(), financial_ready, writer.signing_halted, head.height, queued, active)?;
+                let locally_ready = node.ready.load(Ordering::Acquire) && node.admission.service.fresh_ready();
+                let consensus_ready = node.b06_financial.is_none() && if node.descriptor.dpos_b10_retained_live_local() {
+                    operator_service["native"]["consensus_available"].as_bool() == Some(true)
+                } else {
+                    locally_ready
+                };
                 Ok(
-                    json!({"operator_service":operator_service,"ready":current_financial_snapshot&&node.ready.load(Ordering::Acquire)&&node.admission.service.fresh_ready()&&!node.anchor_sync.admission.paused()&&financial_ready!=Some(false)&&!writer.signing_halted,"consensus_ready":node.ready.load(Ordering::Acquire)&&node.admission.service.fresh_ready()&&node.b06_financial.is_none(),"readiness_source":if node.descriptor.dpos_b04_local(){"b04-independent-signed-history"}else if node.b06_financial.is_some(){"b06-independent-signed-history"}else{"native-engine"},"financial":financial,"height":head.height,"state_hash_hex":hex::encode(head.state_hash),"config_hash_hex":hex::encode(node.context.config),"profile_id_hex":hex::encode(node.context.profile),"signing_halted":writer.signing_halted,"reserve_count":writer.reserve_count,"reserve_budget":writer.reserve_budget,"durable_sequence":writer.durable_sequence,"backlog":node.admission.len()?,"payment_backlog":payment_backlog,"verification_active":writer.active_verifications,"verification_queued":writer.queued_verifications,"version":env!("CARGO_PKG_VERSION"),"version_hashes":node.provenance,"disk":health::disk(&node.database),"minimum_free_disk_bytes":node.minimum_free_disk_bytes}),
+                    json!({"operator_service":operator_service,"ready":current_financial_snapshot&&locally_ready&&(node.b06_financial.is_some()||consensus_ready)&&!node.anchor_sync.admission.paused()&&financial_ready!=Some(false)&&!writer.signing_halted,"consensus_ready":consensus_ready,"readiness_source":if node.descriptor.dpos_b04_local(){"b04-independent-signed-history"}else if node.b06_financial.is_some(){"b06-independent-signed-history"}else{"native-engine"},"financial":financial,"height":head.height,"state_hash_hex":hex::encode(head.state_hash),"config_hash_hex":hex::encode(node.context.config),"profile_id_hex":hex::encode(node.context.profile),"signing_halted":writer.signing_halted,"reserve_count":writer.reserve_count,"reserve_budget":writer.reserve_budget,"durable_sequence":writer.durable_sequence,"backlog":node.admission.len()?,"payment_backlog":payment_backlog,"verification_active":writer.active_verifications,"verification_queued":writer.queued_verifications,"version":env!("CARGO_PKG_VERSION"),"version_hashes":node.provenance,"disk":health::disk(&node.database),"minimum_free_disk_bytes":node.minimum_free_disk_bytes}),
                 )
             }).await,
             Request::GetMetrics => {
@@ -1264,7 +1279,11 @@ fn native_validators_exact_source(
     if manifest["schema_version"] != schema || keys.len() != members {
         return Err(Code::WrongProfile);
     }
-    let selected_count = if schema == cec_core::pndr_dpos_b10_a8_binding::AUTHORIZATION_SCHEMA {
+    let selected_count = if matches!(
+        schema,
+        cec_core::pndr_dpos_b10_a8_binding::AUTHORIZATION_SCHEMA
+            | cec_core::dpos_s01_candidate::AUTHORIZATION_SCHEMA
+    ) {
         cec_core::pndr_dpos_b10_a8_binding::ROLE_COUNT
     } else {
         keys.len()

@@ -314,6 +314,113 @@ impl LocalState {
         self.a8_local_financial_facts = true;
         Ok(())
     }
+    /// Selected only by the S01 owning writer at state birth. The exact
+    /// archive remains with the writer; this changes its active projection.
+    pub fn enable_s01_financial_projection(&mut self) -> Result<()> {
+        if !self.a8_local_financial_facts
+            || self.handover.is_some()
+            || self.handover_count != 0
+            || !self.facts.is_empty()
+        {
+            return Err(Error::InvalidAuthorization);
+        }
+        self.s01_financial_projection = true;
+        Ok(())
+    }
+
+    /// The owning writer has proved that each exact original settled no later
+    /// than the completed handover's authenticated shared reference. The
+    /// private journal and archive retain the removed working records.
+    pub fn retire_checkpointed_financial_facts(&mut self, ids: &[Id]) -> Result<()> {
+        if !self.s01_financial_projection
+            || self.handover_count == 0
+            || self
+                .handover
+                .as_ref()
+                .is_some_and(|cut| cut.released.is_none())
+            || self.halted
+            || self.learned.halted
+            || !self.conditional.is_empty()
+            || !self.learned.conditional.is_empty()
+        {
+            return Err(Error::InvalidState);
+        }
+        let retiring: BTreeSet<Id> = ids.iter().copied().collect();
+        if retiring.len() != ids.len() {
+            return Err(Error::InvalidState);
+        }
+        for tx in &retiring {
+            let fact = self.facts.get(tx).ok_or(Error::InvalidState)?;
+            if !self.checkpoint_tx.contains(tx)
+                || fact
+                    .nullifiers
+                    .iter()
+                    .any(|nf| self.checkpoint_spends.get(nf) != Some(tx))
+                || fact
+                    .authority
+                    .is_some_and(|scope| self.authority_checkpoint_owner.get(&scope) != Some(tx))
+            {
+                return Err(Error::InvalidState);
+            }
+        }
+        for tx in &retiring {
+            let fact = self.facts.remove(tx).expect("validated settled fact");
+            self.handover_originated.remove(tx);
+            self.reserved.remove(tx);
+            self.published.remove(tx);
+            for phase in [Phase::Reserve, Phase::Publish] {
+                self.signing_authorities.remove(&(phase, *tx));
+                self.retained_originated_intents.remove(&(phase, *tx));
+            }
+            for map in [
+                &mut self.reserve_history,
+                &mut self.active_reservations,
+                &mut self.publication_owner,
+                &mut self.finalized_owner,
+                &mut self.certified_owner,
+            ] {
+                for nf in &fact.nullifiers {
+                    if map.get(nf) == Some(tx) {
+                        map.remove(nf);
+                    }
+                }
+            }
+            if let Some(claim) = fact.authority {
+                for map in [
+                    &mut self.authority_reserve_history,
+                    &mut self.authority_active_reservations,
+                    &mut self.authority_publication_owner,
+                    &mut self.authority_finalized_owner,
+                    &mut self.authority_certified_owner,
+                ] {
+                    if map.get(&claim) == Some(tx) {
+                        map.remove(&claim);
+                    }
+                }
+                let pending = claim.pending_identity();
+                if self.authority_pending.get(&pending) == Some(tx) {
+                    self.authority_pending.remove(&pending);
+                }
+            }
+        }
+        self.learned
+            .facts
+            .retain(|fact| !retiring.contains(&fact.tx));
+        self.learned
+            .restrictions
+            .retain(|restriction| !retiring.contains(&restriction.owner));
+        self.learned
+            .intents
+            .retain(|intent| !retiring.contains(&intent.tx));
+        self.continuations = self
+            .continuations
+            .iter()
+            .filter(|(_, tx, _)| !retiring.contains(tx))
+            .copied()
+            .collect();
+        self.retain_working_authority_snapshots();
+        Ok(())
+    }
     /// The private writer provision selects only local fact headroom within
     /// the signed B03 envelope.
     pub fn installed_local_payment_limit(&self) -> usize {
@@ -1379,6 +1486,71 @@ mod completion_capacity_tests {
             selected.check_financial_completion_headroom(12, 506),
             Err(Error::CapacityExhausted)
         );
+    }
+
+    #[test]
+    fn s01_settled_projection_reuses_capacity_without_dropping_an_unsettled_fact() {
+        let (_, context, _, roster) = fixture();
+        let mut state = LocalState::new(context, 0, &roster).unwrap();
+        state
+            .enable_handover_with_capacity(Capacity::DposB03Local)
+            .unwrap();
+        state.enable_retained_handover_intervals().unwrap();
+        state.enable_a8_local_financial_facts().unwrap();
+        let mut historical = state.clone();
+        state.enable_s01_financial_projection().unwrap();
+        let payments = (1..=19).map(facts).collect::<Vec<_>>();
+        let settled = &payments[..18];
+        let retired = settled.iter().map(|p| p.tx).collect::<Vec<_>>();
+        for projection in [&mut state, &mut historical] {
+            for fact in &payments {
+                assert_eq!(projection.reserve(fact), Ok(Outcome::NewIntent));
+            }
+            assert_eq!(
+                projection.reserve(&facts(20)),
+                Err(Error::CapacityExhausted)
+            );
+            projection.checkpoint(settled).unwrap();
+        }
+        let before_cut = state.clone();
+        assert_eq!(
+            state.retire_checkpointed_financial_facts(&retired),
+            Err(Error::InvalidState)
+        );
+        assert_eq!(state, before_cut);
+        // This is projection-level DATA. The writer owns signed completion
+        // verification and the exact original's position at its common cut.
+        for projection in [&mut state, &mut historical] {
+            projection.record_completed_handover([91; 32]).unwrap();
+        }
+        assert_eq!(
+            historical.retire_checkpointed_financial_facts(&retired),
+            Err(Error::InvalidState)
+        );
+        let before_refusal = state.clone();
+        let mixed = payments.iter().map(|p| p.tx).collect::<Vec<_>>();
+        assert_eq!(
+            state.retire_checkpointed_financial_facts(&mixed),
+            Err(Error::InvalidState)
+        );
+        assert_eq!(state, before_refusal);
+        state.retire_checkpointed_financial_facts(&retired).unwrap();
+        assert_eq!(state.reserve_count, before_refusal.reserve_count);
+        assert_eq!(state.obligated_leaves, before_refusal.obligated_leaves);
+        assert_eq!(
+            state.handover_projection().unwrap().payment_facts(),
+            &payments[18..]
+        );
+        assert!(!state.signing_permitted(Phase::Reserve, retired[0]));
+        assert_eq!(state.reserve(&payments[18]), Ok(Outcome::ExistingIntent));
+        assert_eq!(
+            state.reserve(&payments[0]),
+            Ok(Outcome::AlreadyCheckpointed)
+        );
+        for index in 20..=37 {
+            assert_eq!(state.reserve(&facts(index)), Ok(Outcome::NewIntent));
+        }
+        assert_eq!(state.reserve(&facts(38)), Err(Error::CapacityExhausted));
     }
 
     #[test]

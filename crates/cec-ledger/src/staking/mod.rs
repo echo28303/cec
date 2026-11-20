@@ -131,6 +131,7 @@ impl Config {
         self.local_profile == cec_core::pndr_dpos_b10_a6_binding::owner_frontier_profile()
             || self.local_profile == cec_core::pndr_dpos_b10_a7_binding::profile()
             || self.local_profile == cec_core::pndr_dpos_b10_a8_binding::profile()
+            || self.local_profile == cec_core::dpos_s01_candidate::profile()
     }
 
     /// Explicit finite allowlist; never infer economics from committee size.

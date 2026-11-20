@@ -538,6 +538,141 @@ impl FinancialHistory {
             .root
             .encode())
     }
+    fn settled_dependency_key(tx: Id) -> Vec<u8> {
+        let mut key = vec![5];
+        key.extend(tx);
+        key
+    }
+    pub(super) fn settled_dependency(
+        &self,
+        tx: Id,
+    ) -> Result<Option<HistoricalPaymentDuties>, StoreError> {
+        Ok(self.read_settled_dependency(tx)?.map(|(_, duties)| duties))
+    }
+    fn read_settled_dependency(
+        &self,
+        tx: Id,
+    ) -> Result<Option<((u64, u32), HistoricalPaymentDuties)>, StoreError> {
+        if !self.enabled() {
+            return Ok(None);
+        }
+        let Some(raw) = self.get(&Self::settled_dependency_key(tx))? else {
+            return Ok(None);
+        };
+        let mut reader = Reader::new(&raw, 144)?;
+        if reader.u8()? != 1 {
+            return Err(StoreError::Integrity);
+        }
+        let inclusion = (reader.u64()?, reader.u32()?);
+        if inclusion.0 == 0 {
+            return Err(StoreError::Integrity);
+        }
+        let _: Id = reader.fixed()?;
+        let mut duties = HistoricalPaymentDuties {
+            ordinary_intents: reader.u64()?,
+            ordinary_unsigned_intents: reader.u64()?,
+            ordinary_votes: reader.u64()?,
+            financial_continuations: reader.u64()?,
+            financial_unsigned_continuations: reader.u64()?,
+            financial_votes: reader.u64()?,
+            outbox_rows: reader.u64()?,
+            pending_outbox_rows: reader.u64()?,
+            reservation_history_rows: reader.u64()?,
+            authority_reservation_history_rows: reader.u64()?,
+            active_reservation_rows: reader.u64()?,
+            local_reservation: false,
+            financial_dependency: true,
+        };
+        duties.local_reservation = match reader.u8()? {
+            0 => false,
+            1 => true,
+            _ => return Err(StoreError::Integrity),
+        };
+        reader.finish()?;
+        Ok(Some((inclusion, duties)))
+    }
+    pub(super) fn retire_dependency(
+        &mut self,
+        tx: Id,
+        inclusion: (u64, u32),
+        dependency: Id,
+        duties: HistoricalPaymentDuties,
+    ) -> Result<(), StoreError> {
+        self.imported.remove(&tx);
+        if !self.enabled() {
+            // Unused admission scratch has only the immutable signed input
+            // stream. The owning import later constructs its private index.
+            return Ok(());
+        }
+        if let Some((prior, _)) = self.read_settled_dependency(tx)? {
+            return if prior == inclusion {
+                Ok(())
+            } else {
+                Err(StoreError::Integrity)
+            };
+        }
+        let mut value = vec![1];
+        value.extend(inclusion.0.to_le_bytes());
+        value.extend(inclusion.1.to_le_bytes());
+        value.extend(dependency);
+        for count in [
+            duties.ordinary_intents,
+            duties.ordinary_unsigned_intents,
+            duties.ordinary_votes,
+            duties.financial_continuations,
+            duties.financial_unsigned_continuations,
+            duties.financial_votes,
+            duties.outbox_rows,
+            duties.pending_outbox_rows,
+            duties.reservation_history_rows,
+            duties.authority_reservation_history_rows,
+            duties.active_reservation_rows,
+        ] {
+            value.extend(count.to_le_bytes());
+        }
+        value.push(u8::from(duties.local_reservation));
+        self.put(Self::settled_dependency_key(tx), value)
+    }
+    fn retired_ordinary_vote_key(id: u64) -> Vec<u8> {
+        let mut key = vec![6];
+        key.extend(id.to_be_bytes());
+        key
+    }
+    pub(super) fn retired_ordinary_vote(&self, id: u64) -> Result<Option<PendingVote>, StoreError> {
+        if !self.enabled() {
+            return Ok(None);
+        }
+        let Some(value) = self.get(&Self::retired_ordinary_vote_key(id))? else {
+            return Ok(None);
+        };
+        let mut reader = Reader::new(&value, 2 + Vote::SIZE)?;
+        if reader.u8()? != 1 {
+            return Err(StoreError::Integrity);
+        }
+        let delivered = match reader.u8()? {
+            0 => false,
+            1 => true,
+            _ => return Err(StoreError::Integrity),
+        };
+        let vote = Vote::decode(reader.take(Vote::SIZE)?)?;
+        reader.finish()?;
+        Ok(Some(PendingVote {
+            id,
+            vote,
+            delivered,
+        }))
+    }
+    pub(super) fn retain_retired_ordinary_vote(
+        &mut self,
+        vote: &PendingVote,
+    ) -> Result<(), StoreError> {
+        if let Some(old) = self.retired_ordinary_vote(vote.id)?
+            && (old.vote != vote.vote || old.delivered && !vote.delivered)
+        {
+            return Err(StoreError::Integrity);
+        }
+        self.put(Self::retired_ordinary_vote_key(vote.id), outbox_value(vote))
+    }
     pub(super) fn imported(&self, id: &Id) -> bool {
         self.imported.contains(id)
     }
@@ -629,6 +764,72 @@ mod tests {
             },
         )
     }
+    #[test]
+    fn settled_dependency_keeps_duty_history_and_late_delivery_at_the_selected_root() {
+        let (path, mut history) = fixture();
+        let tx = [11; 32];
+        history.import(tx);
+        let predecessor = history.clone();
+        let duties = HistoricalPaymentDuties {
+            ordinary_intents: 1,
+            ordinary_votes: 1,
+            outbox_rows: 1,
+            reservation_history_rows: 1,
+            local_reservation: true,
+            financial_dependency: true,
+            ..HistoricalPaymentDuties::default()
+        };
+        history
+            .retire_dependency(tx, (7, 0), [1; 32], duties)
+            .unwrap();
+        assert!(!history.imported(&tx));
+        assert!(predecessor.imported(&tx));
+        assert_eq!(predecessor.settled_dependency(tx).unwrap(), None);
+        assert_eq!(history.settled_dependency(tx).unwrap(), Some(duties));
+        assert!(
+            history
+                .retire_dependency(tx, (8, 0), [1; 32], duties)
+                .is_err()
+        );
+
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let context = Context {
+            network: [2; 32],
+            config: [3; 32],
+            profile: [5; 32],
+        };
+        let roster = Roster::from_keys(&[key.verifying_key().to_bytes()]).unwrap();
+        let vote = Vote {
+            phase: Phase::Reserve,
+            tx,
+            signer: 0,
+            signature: key
+                .sign(&roster.statement(&context, Phase::Reserve, tx))
+                .to_bytes(),
+        };
+        roster.verify_vote(&context, &vote).unwrap();
+        let mut pending = PendingVote {
+            id: 9,
+            vote,
+            delivered: false,
+        };
+        history.retain_retired_ordinary_vote(&pending).unwrap();
+        let before = history.clone();
+        pending.delivered = true;
+        history.retain_retired_ordinary_vote(&pending).unwrap();
+        assert_eq!(
+            history.retired_ordinary_vote(9).unwrap(),
+            Some(pending.clone())
+        );
+        assert!(!before.retired_ordinary_vote(9).unwrap().unwrap().delivered);
+        pending.delivered = false;
+        assert!(history.retain_retired_ordinary_vote(&pending).is_err());
+        drop(before);
+        drop(predecessor);
+        drop(history);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
     #[test]
     fn paged_old_retry_and_intent_membership_refuse_missing_corrupt_or_crossed_rows() {
         use std::os::unix::fs::PermissionsExt;

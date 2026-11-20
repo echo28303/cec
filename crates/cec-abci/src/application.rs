@@ -931,10 +931,9 @@ impl Application for CecApplication {
         crate::callback_metrics::native_prepare_limit(request.max_tx_bytes);
         let limits = snapshot.descriptor().limits();
         if a7_requires_segment(&snapshot, context.height) {
-            // ABCI cannot change its proposal's native evidence. The current
-            // transition requires empty evidence and a singleton entry, so an
-            // evidence-bearing round is refused at ProcessProposal.
-            if !request.misbehavior.is_empty() {
+            // S01's interval entry binds the prestate and selected authority.
+            // The owning Finalize path authenticates the block's actual evidence.
+            if !snapshot.descriptor().dpos_s01_candidate() && !request.misbehavior.is_empty() {
                 return ResponsePrepareProposal::default();
             }
             let entry = require(a7_proposed_segment(&snapshot, context.height));
@@ -1250,7 +1249,8 @@ impl Application for CecApplication {
                     };
                 };
                 if a7_requires_segment(&snapshot, height)
-                    && (!request.misbehavior.is_empty()
+                    && ((!snapshot.descriptor().dpos_s01_candidate()
+                        && !request.misbehavior.is_empty())
                         || !a7_proposed_segment(&snapshot, height)
                             .is_ok_and(|expected| a7_exact_segment(&request.txs, &expected)))
                 {
@@ -1377,8 +1377,9 @@ impl Application for CecApplication {
                     cec_ledger::retained_lifetime::Transition::prepare(&snapshot, &native)
                         .and_then(|transition| transition.encode()),
                 );
-                if !native.evidence.is_empty()
-                    || native.evidence_hash != a7_empty_native_evidence_hash()
+                if (!snapshot.descriptor().dpos_s01_candidate()
+                    && (!native.evidence.is_empty()
+                        || native.evidence_hash != a7_empty_native_evidence_hash()))
                     || !a7_exact_segment(&entries, &expected)
                 {
                     require::<()>(Err("A7_RETAINED_INTERVAL_SELECTION_REFUSED"));

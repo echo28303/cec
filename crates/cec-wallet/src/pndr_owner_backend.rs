@@ -858,6 +858,7 @@ fn backend_error_class(error: &WalletError) -> &'static str {
         WalletError::ContactConflicted => "contact_conflicted",
         WalletError::ContactExpired => "contact_expired",
         WalletError::ContactUnavailable => "contact_unavailable",
+        WalletError::FeeAccelerationUnavailable => "fee_acceleration_unavailable",
         WalletError::PersonalConflict => "personal_record_conflict",
         WalletError::PersonalDependency => "personal_dependency",
         WalletError::TerminalOperation => "terminal_operation",
@@ -934,6 +935,7 @@ fn code(error: &WalletError) -> ResponseCode {
         WalletError::ContactConflicted => ResponseCode::ContactConflicted,
         WalletError::ContactExpired => ResponseCode::ContactExpired,
         WalletError::ContactUnavailable => ResponseCode::ContactUnavailable,
+        WalletError::FeeAccelerationUnavailable => ResponseCode::FeeAccelerationUnavailable,
         WalletError::Insufficient => ResponseCode::InsufficientValue,
         WalletError::Consolidation => ResponseCode::ConsolidationRequired,
         WalletError::Limit => ResponseCode::CapacityDeferred,
@@ -1015,6 +1017,17 @@ fn project_remote_error(
 #[cfg(test)]
 mod projection_tests {
     use super::*;
+    #[test]
+    fn unavailable_fee_acceleration_is_a_typed_refusal() {
+        let response = RuntimeResponse::refused(code(&WalletError::FeeAccelerationUnavailable));
+        let wire = serde_json::to_value(&response).unwrap();
+        assert_eq!(wire["status"], "REFUSED");
+        assert_eq!(wire["error_code"], "FEE_ACCELERATION_UNAVAILABLE");
+        let decoded: RuntimeResponse = serde_json::from_value(wire).unwrap();
+        assert!(decoded.error_code == Some(ResponseCode::FeeAccelerationUnavailable));
+        assert!(decoded.contact_payment.is_none());
+    }
+
     #[test]
     fn guarded_remote_failure_preserves_financial_and_initial_evidence() {
         let mut item = api::ActivityItem {

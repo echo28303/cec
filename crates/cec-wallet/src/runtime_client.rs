@@ -163,6 +163,7 @@ pub enum ClientError {
     ContactConflicted,
     ContactExpired,
     ContactUnavailable,
+    FeeAccelerationUnavailable,
     PublicLimit,
     PublicBudget,
     Authorization,
@@ -184,6 +185,7 @@ impl std::fmt::Display for ClientError {
             Self::ContactConflicted => "RUNTIME_CLIENT_CONTACT_CONFLICTED",
             Self::ContactExpired => "RUNTIME_CLIENT_CONTACT_EXPIRED",
             Self::ContactUnavailable => "RUNTIME_CLIENT_CONTACT_UNAVAILABLE",
+            Self::FeeAccelerationUnavailable => "RUNTIME_CLIENT_FEE_ACCELERATION_UNAVAILABLE",
             Self::PublicLimit => "RUNTIME_CLIENT_PUBLIC_STORAGE_LIMIT",
             Self::PublicBudget => "RUNTIME_CLIENT_PUBLIC_STORAGE_AUTHORITY",
             Self::Authorization => "RUNTIME_CLIENT_INTERACTIVE_AUTHORIZATION",
@@ -3736,6 +3738,9 @@ impl RuntimeClient {
             }
             Some(runtime_ipc::ResponseCode::ContactUnavailable) => {
                 return Err(ClientError::ContactUnavailable);
+            }
+            Some(runtime_ipc::ResponseCode::FeeAccelerationUnavailable) => {
+                return Err(ClientError::FeeAccelerationUnavailable);
             }
             _ => (),
         }

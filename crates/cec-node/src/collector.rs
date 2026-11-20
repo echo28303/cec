@@ -426,6 +426,7 @@ pub(crate) async fn ensure_conditional_admission(
     payment: &[u8],
     reserve: &[u8],
 ) -> Result<()> {
+    crate::fee_market::require_acceleration(node)?;
     let candidate = cec_nam::operation::Candidate::decode(payment).map_err(|_| Code::Malformed)?;
     if !matches!(
         candidate.body.kind,
@@ -628,7 +629,7 @@ pub(crate) async fn continue_reserved_payment(
     reserve_b64: String,
     check_only: bool,
 ) -> Result<serde_json::Value> {
-    if !node.descriptor.dpos_b10_a8_live_local() {
+    if !node.descriptor.dpos_b10_live_membership_local() {
         return Err(Code::WrongProfile);
     }
     node.require_ready()?;

@@ -482,6 +482,8 @@ pub enum WalletError {
     /// remains unknown and existing protected trust is retained.
     #[error("CONTACT_VERIFICATION_UNAVAILABLE")]
     ContactUnavailable,
+    #[error("FEE_ACCELERATION_UNAVAILABLE")]
+    FeeAccelerationUnavailable,
     #[error("PERSONAL_RECORD_CONFLICT")]
     PersonalConflict,
     /// A bounded personal history is missing authenticated causal ancestry.

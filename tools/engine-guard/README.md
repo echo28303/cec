@@ -1,5 +1,19 @@
 # Guarded native launcher — source candidate
 
+The inactive synthetic S01 candidate uses its own descriptor, native projection
+and genesis possession schemas. The existing `--a8-authorization-sha256` and
+`--a8-source-commit` arguments select the exact independent S01 permit under
+`.local/dpos-s01/<run>`. S01 checks the permit's free-byte and free-inode
+floors at start and before signing. Its signing authority still depends on the
+authenticated committed native view and retained custody.
+
+An S01 journal validates the entire locked, checksummed signing history through
+EOF before reopening custody. Once the journal reader has validated the exact
+S01 binding, the journal can grow past the historical aggregate limits. Frame
+and request bounds, filesystem capacity and maximum file length, and numeric
+representation still apply. Cold verification grows with retained history.
+There is no pruning, conversion or recreation of signing history.
+
 S07-H01's separate closed DEVELOPMENT profile uses the pinned engine unchanged.
 Its ABCI client intercepts `cec.terminal`, binds height/block/result/context, and
 fsyncs `TERMINAL_FENCE` in the existing private signing journal before returning

@@ -9,6 +9,7 @@ use crate::{
     s07_native_tests::config,
 };
 use cec_core::{
+    dpos_s01_candidate as s01,
     handover::{Capacity, Completion, InstallAck, Manifest, Report, Transition},
     pndr_dpos_b10_a7_binding as a7, pndr_dpos_b10_a8_binding as a8,
     pndr_dpos_b10_p6_binding as integrated,
@@ -55,14 +56,25 @@ const UNBONDING_SECONDS: u64 = 7 * 86_400;
 #[path = "b10_a8_fixture.rs"]
 mod membership;
 
-fn is_membership(root: &Path) -> bool {
+fn fixture_namespace(root: &Path) -> &str {
     root.parent()
         .and_then(Path::file_name)
-        .is_some_and(|name| name == a8::ROOT_NAMESPACE)
+        .and_then(|name| name.to_str())
+        .expect("checked isolated run namespace")
+}
+
+fn is_s01(root: &Path) -> bool {
+    fixture_namespace(root) == s01::ROOT_NAMESPACE
+}
+
+fn is_membership(root: &Path) -> bool {
+    is_s01(root) || fixture_namespace(root) == a8::ROOT_NAMESPACE
 }
 
 fn descriptor_schema(root: &Path) -> &'static str {
-    if is_membership(root) {
+    if is_s01(root) {
+        s01::DESCRIPTOR_SCHEMA
+    } else if is_membership(root) {
         a8::DESCRIPTOR_SCHEMA
     } else {
         a7::DESCRIPTOR_SCHEMA
@@ -70,7 +82,9 @@ fn descriptor_schema(root: &Path) -> &'static str {
 }
 
 fn authorization_schema(root: &Path) -> &'static str {
-    if is_membership(root) {
+    if is_s01(root) {
+        s01::AUTHORIZATION_SCHEMA
+    } else if is_membership(root) {
         a8::AUTHORIZATION_SCHEMA
     } else {
         a7::AUTHORIZATION_SCHEMA
@@ -78,7 +92,9 @@ fn authorization_schema(root: &Path) -> &'static str {
 }
 
 fn profile(root: &Path) -> Id {
-    if is_membership(root) {
+    if is_s01(root) {
+        s01::profile()
+    } else if is_membership(root) {
         a8::profile()
     } else {
         a7::profile()
@@ -94,7 +110,12 @@ fn role_home(root: &Path, index: usize) -> PathBuf {
 }
 
 fn genesis_pop_schema(root: &Path) -> (&'static str, &'static str) {
-    if is_membership(root) {
+    if is_s01(root) {
+        (
+            "cec-dpos-s01-genesis-pop-v1",
+            "cec-dpos-s01-genesis-pop-result-v1",
+        )
+    } else if is_membership(root) {
         (
             "cec-dpos-b10-a8-genesis-pop-v1",
             "cec-dpos-b10-a8-genesis-pop-result-v1",
@@ -203,7 +224,9 @@ fn network(root: &Path) -> Value {
     let network = read(&root.join("network.json"));
     assert_eq!(
         network["schema"],
-        if is_membership(root) {
+        if is_s01(root) {
+            "cec-dpos-s01-native-loopback-v1"
+        } else if is_membership(root) {
             "cec-b10-a8-native-loopback-v1"
         } else {
             NETWORK_SCHEMA
@@ -447,6 +470,9 @@ fn initialize(root: &Path) {
     if is_membership(root) {
         put(&custody.join("member-bond.secret"), &scalar().bytes());
     }
+    if is_s01(root) {
+        put(&custody.join("member-operator.key"), &random());
+    }
 
     let nodes = network["nodes"].as_array().unwrap();
     let mut roles: Vec<Value> = Vec::new();
@@ -658,7 +684,8 @@ fn finish_public(
             })
         })
         .collect::<Vec<_>>();
-    let descriptor = cec_core::cj::encode(&json!({
+    let member_operator = is_membership(root).then(|| membership::operator(root));
+    let mut descriptor = json!({
         "schema_version": descriptor_schema(root),
         "genesis_artifact": hex::encode(genesis_trust.artifact),
         "profile_id": hex::encode(genesis_trust.proof),
@@ -675,7 +702,18 @@ fn finish_public(
             "evidence_seconds": EVIDENCE_SECONDS, "unbonding_seconds": UNBONDING_SECONDS,
             "local_profile_hex": hex::encode(profile(root))
         }
-    })).unwrap();
+    });
+    if is_s01(root) {
+        let entrant = &roles[a8::FINANCIAL_SLOT];
+        let successor = &roles[a8::ROLE_COUNT - 1];
+        descriptor["s01_membership"] = json!({
+            "entrant_consensus_key_hex": entrant["native_public_key_hex"],
+            "financial_key_hex": entrant["financial_public_key_hex"],
+            "successor_consensus_key_hex": successor["native_public_key_hex"],
+            "operator_key_hex": hex::encode(member_operator.as_ref().unwrap().verifying_key().to_bytes()),
+        });
+    }
+    let descriptor = cec_core::cj::encode(&descriptor).unwrap();
     let trust = InitializationTrust {
         genesis: genesis_trust,
         descriptor: cec_ledger::descriptor_digest(&descriptor),
@@ -717,8 +755,8 @@ fn finish_public(
             .all(|power| power.power == powers[0].power && power.power > 0)
     );
 
-    if is_membership(root) {
-        membership::prepare_possession(root, &ledger, roles);
+    if let Some(operator) = member_operator.as_ref() {
+        membership::prepare_possession(root, &ledger, roles, operator);
     } else {
         prepare_original_controls(root, &ledger, &draft.operators[0]);
     }
@@ -827,7 +865,9 @@ fn selection(root: &Path) -> Value {
     .unwrap();
     assert_eq!(
         fields["schema"],
-        if is_membership(root) {
+        if is_s01(root) {
+            "cec-dpos-s01-selection-v1"
+        } else if is_membership(root) {
             "cec-b10-a8-selection-v1"
         } else {
             SELECTION_SCHEMA
@@ -853,8 +893,9 @@ fn selection(root: &Path) -> Value {
     for digest in artifacts.values() {
         assert_ne!(fixed::<32>(digest), [0; 32]);
     }
-    let execution = cec_core::cj::exact_fields(
-        &fields["execution"],
+    let execution_fields: &[&str] = if is_s01(root) {
+        &["min_free_bytes", "min_free_inodes"]
+    } else {
         &[
             "not_before_unix",
             "expires_unix",
@@ -862,18 +903,20 @@ fn selection(root: &Path) -> Value {
             "max_fresh_work",
             "min_free_bytes",
             "min_free_inodes",
-        ],
-    )
-    .unwrap();
+        ]
+    };
+    let execution = cec_core::cj::exact_fields(&fields["execution"], execution_fields).unwrap();
     assert!(
         execution
             .values()
             .all(|value| value.as_u64().is_some_and(|n| n > 0))
     );
-    assert!(
-        execution["not_before_unix"].as_u64().unwrap()
-            < execution["expires_unix"].as_u64().unwrap()
-    );
+    if !is_s01(root) {
+        assert!(
+            execution["not_before_unix"].as_u64().unwrap()
+                < execution["expires_unix"].as_u64().unwrap()
+        );
+    }
     selected
 }
 
@@ -1134,7 +1177,9 @@ fn checked_launch_genesis(root: &Path) -> ApplicationGenesis {
         "http://{}",
         permit["nodes"][0]["engine_rpc"].as_str().unwrap()
     );
-    let load = if is_membership(root) {
+    let load = if is_s01(root) {
+        ApplicationGenesis::load_dpos_s01_candidate_with_cancel
+    } else if is_membership(root) {
         ApplicationGenesis::load_dpos_b10_a8_live_local_with_cancel
     } else {
         ApplicationGenesis::load_dpos_b10_a7_live_local_with_cancel
@@ -1506,10 +1551,12 @@ fn compose_handover(root: &Path, phase: &str) {
 }
 
 #[test]
-#[ignore = "selected A7 launcher phases only"]
+#[ignore = "selected A7, A8 and S01 launcher phases only"]
 fn phase() {
     let root = PathBuf::from(std::env::var_os("CEC_B10_A7_ROOT").unwrap());
-    assert!(a7::checked_run_root(&root) || a8::checked_run_root(&root));
+    assert!(
+        a7::checked_run_root(&root) || a8::checked_run_root(&root) || s01::checked_run_root(&root)
+    );
     let metadata = fs::symlink_metadata(&root).unwrap();
     assert!(metadata.is_dir());
     assert_eq!(metadata.uid(), unsafe { libc::geteuid() });

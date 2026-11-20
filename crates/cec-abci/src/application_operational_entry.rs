@@ -180,7 +180,9 @@ fn encode_projection(
         // blocks. Earlier V2 capabilities publish observation alone.
         let descriptor = genesis.ledger().descriptor();
         if descriptor.dpos_b10_retained_live_local() {
-            projection["schema"] = if descriptor.dpos_b10_a8_live_local() {
+            projection["schema"] = if descriptor.dpos_s01_candidate() {
+                json!("cec-native-authority-dpos-s01-v1")
+            } else if descriptor.dpos_b10_a8_live_local() {
                 json!("cec-native-authority-b10-a8-live-v1")
             } else {
                 json!("cec-native-authority-b10-a7-live-v1")

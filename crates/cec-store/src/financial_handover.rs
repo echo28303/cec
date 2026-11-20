@@ -51,6 +51,22 @@ pub(super) fn check_journal_headroom(
     }
     Ok(())
 }
+/// Historical profiles retain their exact total journal allowance. S01's
+/// retained intervals are priced against physical space at the owning store.
+pub(super) fn check_selected_journal_headroom(
+    ledger: &Ledger,
+    journal: u64,
+    credit: u64,
+    resources: WriterResourceLimits,
+) -> Result<(), StoreError> {
+    if ledger.descriptor().dpos_s01_candidate() {
+        journal.checked_add(credit).ok_or(StoreError::Limit)?;
+        Ok(())
+    } else {
+        check_journal_headroom(journal, credit, resources.max_journal_bytes)
+    }
+}
+
 /// Finite additional-space quote for the current retained interval. Existing
 /// files remain; free-space observation is not an exclusive physical reserve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,6 +156,30 @@ fn retained_space_quote(
         .ok_or(StoreError::Limit)?;
     Ok(RetainedSpaceQuote { bytes, inodes })
 }
+fn retained_with_operating_floor(
+    ledger: &Ledger,
+    quote: RetainedSpaceQuote,
+) -> Result<RetainedSpaceQuote, StoreError> {
+    if !ledger.descriptor().dpos_s01_candidate() {
+        return Ok(quote);
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    {
+        let (bytes, inodes) = ledger
+            .descriptor()
+            .local_pndr_authorization()
+            .and_then(|permit| permit.retained_live())
+            .ok_or(StoreError::FastPathDisabled)?
+            .resource_floor();
+        Ok(RetainedSpaceQuote {
+            bytes: quote.bytes.checked_add(bytes).ok_or(StoreError::Limit)?,
+            inodes: quote.inodes.checked_add(inodes).ok_or(StoreError::Limit)?,
+        })
+    }
+    #[cfg(not(feature = "pndr-local-network-candidate"))]
+    Err(StoreError::FastPathDisabled)
+}
+
 fn retained_check_available(
     quote: RetainedSpaceQuote,
     bytes: u64,
@@ -232,7 +272,7 @@ pub(super) fn native_history_genesis_budget(
         genesis,
         handover_capacity(genesis).max_transitions() as usize,
     )?;
-    check_journal_headroom(80, credit, resources.max_journal_bytes)?;
+    check_selected_journal_headroom(genesis, 80, credit, resources)?;
     let quote = retained_space_quote(
         staking
             .retained_interval_resources()
@@ -245,16 +285,17 @@ pub(super) fn native_history_genesis_budget(
         80,
         credit,
     )?;
+    let quote = retained_with_operating_floor(genesis, quote)?;
     let (bytes, inodes, _) = retained_available(directory)?;
     retained_check_available(quote, bytes, inodes)?;
     retained_publication_budget(directory, quote)
 }
-/// Before the single complete Guard fold is available, use its selected maximum
-/// journal allowance together with actual DB metadata. This deliberately
-/// over-reserves rather than rereading every predecessor merely to inventory it.
+/// Price candidate cold recovery from observed journal and DB metadata. The
+/// exclusive Guard fold still authenticates every retained frame and segment.
 pub(super) fn prepare_retained_audit(
     store: &Store,
     genesis: &Ledger,
+    directory: &std::path::Path,
     resources: WriterResourceLimits,
 ) -> Result<(), StoreError> {
     use std::os::unix::fs::MetadataExt;
@@ -266,6 +307,34 @@ pub(super) fn prepare_retained_audit(
         return Err(StoreError::Configuration);
     }
     let sample = retained_store_sample(store)?;
+    let journal = if genesis.descriptor().dpos_s01_candidate() {
+        let device = std::fs::metadata(store.db.path())?.dev();
+        if std::fs::metadata(directory)?.dev() != device {
+            return Err(StoreError::Configuration);
+        }
+        let original = std::fs::symlink_metadata(directory.join("cec-continuity.bin"))?;
+        if !original.is_file() || original.dev() != device {
+            return Err(StoreError::Configuration);
+        }
+        let mut bytes = original.len();
+        for entry in std::fs::read_dir(directory)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name.to_str().is_some_and(|name| {
+                name.starts_with("cec-continuity-segment-") && name.ends_with(".bin")
+            }) {
+                let metadata = std::fs::symlink_metadata(entry.path())?;
+                if !metadata.is_file() || metadata.dev() != device {
+                    return Err(StoreError::Configuration);
+                }
+                bytes = bytes.checked_add(metadata.len()).ok_or(StoreError::Limit)?;
+            }
+        }
+        bytes
+    } else {
+        // Preserve the historical configured audit envelope.
+        resources.max_journal_bytes
+    };
     let credit = financial_headroom(
         genesis,
         handover_capacity(genesis).max_transitions() as usize,
@@ -275,9 +344,10 @@ pub(super) fn prepare_retained_audit(
             .retained_interval_resources()
             .map_err(cec_ledger::LedgerError::Staking)?,
         sample,
-        resources.max_journal_bytes,
+        journal,
         credit,
     )?;
+    let quote = retained_with_operating_floor(genesis, quote)?;
     let (bytes, inodes, _) = retained_available(store.db.path())?;
     retained_check_available(quote, bytes, inodes)?;
     staking
@@ -367,6 +437,7 @@ impl Inner {
                 .checked_add(growth.peak_names)
                 .ok_or(StoreError::Limit)?;
         }
+        let quote = retained_with_operating_floor(&next.ledger, quote)?;
         Ok(Some((public_dir.to_path_buf(), quote)))
     }
     pub(super) fn check_retained_storage(
@@ -444,6 +515,7 @@ pub(super) struct FinancialState {
     new_optional: bool,
     completing: bool,
     authored: BTreeSet<Id>,
+    archived_dependencies: usize,
     private_counts: BTreeMap<Id, PrivateContinuationCounts>,
     // Actual signed continuation records still awaiting their first delivery
     // update, including retired authorities. Never reset by interval/cut.
@@ -594,15 +666,17 @@ impl FinancialState {
         })
     }
     fn known_original_count(&self) -> Result<usize, StoreError> {
-        self.authored
-            .len()
-            .checked_add(
-                self.dependencies
-                    .keys()
-                    .filter(|tx| !self.authored.contains(*tx))
-                    .count(),
-            )
-            .ok_or(StoreError::Limit)
+        let mut total = self.archived_dependencies;
+        for id in self.authored.iter().chain(
+            self.dependencies
+                .keys()
+                .filter(|tx| !self.authored.contains(*tx)),
+        ) {
+            if self.archived_dependencies == 0 || self.history.settled_dependency(*id)?.is_none() {
+                total = total.checked_add(1).ok_or(StoreError::Limit)?;
+            }
+        }
+        Ok(total)
     }
     pub(super) fn has_original_candidate_history(&self, tx: Id) -> bool {
         self.dependencies.contains_key(&tx)
@@ -643,6 +717,10 @@ pub struct FinancialHandoverStatus {
     pub remaining_handovers: usize,
     /// Monotonic verified original IDs, including imported financial duties.
     pub lifetime_known_originals: usize,
+    pub active_financial_dependencies: usize,
+    pub archived_financial_dependencies: usize,
+    pub retained_public_generation: Option<u64>,
+    pub retained_private_generation: Option<u64>,
 }
 /// Public safety knowledge only; no input opening, witness or private journal
 /// record is returned. This query does not learn or install a dependency.
@@ -660,6 +738,7 @@ pub struct A8FinancialCandidateEvidence {
     pub checked_height: u64,
     pub checked_state_hash: Id,
     pub historical_duty: bool,
+    pub settled_archived: bool,
 }
 
 /// Process-local selection of one exact installed reservation dependency.
@@ -1864,7 +1943,11 @@ impl State {
             return Ok(pending.clone());
         }
         let old = historical_roster(&self.ledger, self.local.financial_authority_tag())?;
-        let next = self.ledger.height().checked_add(1).ok_or(StoreError::Limit)?;
+        let next = self
+            .ledger
+            .height()
+            .checked_add(1)
+            .ok_or(StoreError::Limit)?;
         let rotation = self.a8_due_rotation(&old, next)?;
         let target = self.ledger.cec_roster_at(rotation.unwrap_or(next))?;
         let tag = target.authority_tag().ok_or(StoreError::Configuration)?;
@@ -1886,7 +1969,8 @@ impl State {
     // The writer still requires current financial authority for every effect.
     fn a8_due_rotation(&self, old: &Roster, next: u64) -> Result<Option<u64>, StoreError> {
         let slot = cec_core::pndr_dpos_b10_a8_binding::FINANCIAL_SLOT;
-        if !self.ledger.descriptor().dpos_b10_a8_live_local() || old.power(slot as u32) == 0 {
+        if !self.ledger.descriptor().dpos_b10_live_membership_local() || old.power(slot as u32) == 0
+        {
             return Ok(None);
         }
         let prior = old
@@ -2168,6 +2252,7 @@ impl State {
         )?;
         self.local
             .import_retained_handover_history(completion, own_signer)?;
+        self.retire_s01_completed_dependencies(completion.manifest.transition()?)?;
         Ok(())
     }
     pub(super) fn transition_rosters(
@@ -2184,6 +2269,115 @@ impl State {
         transition.verify_with_capacity(&old, &target, handover_capacity(&self.ledger))?;
         Ok((old, target))
     }
+    /// Only the completed all-old/all-target handshake's canonical native
+    /// reference can release a settled fact from the active private envelope.
+    /// The original journal and DB retain all signed records and their bytes.
+    fn retire_s01_completed_dependencies(
+        &mut self,
+        transition: &Transition,
+    ) -> Result<(), StoreError> {
+        if !self.ledger.descriptor().dpos_s01_candidate() || self.local.halted() {
+            return Ok(());
+        }
+        let projection = self.local.handover_projection()?;
+        if projection.halted || !projection.conditional.is_empty() {
+            return Ok(());
+        }
+        let cut = transition
+            .target
+            .tag
+            .effective_height
+            .checked_sub(1)
+            .ok_or(StoreError::Integrity)?;
+        let settled = self
+            .dependency_inclusions()?
+            .into_iter()
+            .filter(|(_, (height, _))| *height <= cut)
+            .collect::<Vec<_>>();
+        if settled.is_empty() {
+            return Ok(());
+        }
+        self.prime_native_checkpoint_facts(std::iter::empty())?;
+        let scoped = self
+            .local
+            .retained_native_scope()
+            .map(|fact| fact.tx)
+            .collect::<BTreeSet<_>>();
+        let mut retired = Vec::new();
+        for (tx, inclusion) in settled {
+            if !scoped.contains(&tx) {
+                return Err(StoreError::Integrity);
+            }
+            // A still-emittable vote or unresolved in-flight effect cannot
+            // become history through a projection rewrite.
+            if self.unsigned_intents.iter().any(|(_, id)| *id == tx)
+                || self
+                    .pending_outbox
+                    .iter()
+                    .any(|id| self.outbox.get(id).is_some_and(|vote| vote.vote.tx == tx))
+                || self.financial.continuations.iter().any(|(phase, id, tag)| {
+                    *id == tx && self.local.continuation_permitted(*phase, *id, *tag)
+                })
+            {
+                continue;
+            }
+            let duties = self.active_payment_duties(tx)?;
+            let dependency = self
+                .financial
+                .dependencies
+                .get(&tx)
+                .ok_or(StoreError::Integrity)?;
+            let dependency =
+                codec::digest(b"CEC-S01-SETTLED-DEPENDENCY-v1\0", &[&dependency.encode()?]);
+            if self.financial.history.enabled()
+                && self.financial.history.settled_dependency(tx)?.is_none()
+            {
+                self.financial.archived_dependencies = self
+                    .financial
+                    .archived_dependencies
+                    .checked_add(1)
+                    .ok_or(StoreError::Limit)?;
+            }
+            self.financial
+                .history
+                .retire_dependency(tx, inclusion, dependency, duties)?;
+            for phase in [Phase::Reserve, Phase::Publish] {
+                let key = (phase, tx);
+                self.intents.remove(&key);
+                if let Some(vote) = self.votes.remove(&key) {
+                    self.financial.history.retain_retired_ordinary_vote(&vote)?;
+                    self.outbox.remove(&vote.id).ok_or(StoreError::Integrity)?;
+                }
+            }
+            let continuations = self
+                .financial
+                .continuations
+                .iter()
+                .filter(|(_, id, _)| *id == tx)
+                .copied()
+                .collect::<Vec<_>>();
+            for key in continuations {
+                self.financial.continuations.remove(&key);
+                if let Some(vote) = self.financial.votes.remove(&key) {
+                    self.financial
+                        .outbox
+                        .remove(&vote.id)
+                        .ok_or(StoreError::Integrity)?;
+                    self.outbox.remove(&vote.id).ok_or(StoreError::Integrity)?;
+                }
+            }
+            self.financial.dependencies.remove(&tx);
+            self.financial.authored.remove(&tx);
+            self.financial.private_counts.remove(&tx);
+            retired.push(tx);
+        }
+        if !retired.is_empty() {
+            self.local.retire_checkpointed_financial_facts(&retired)?;
+            self.native_checkpoint_projection = None;
+        }
+        Ok(())
+    }
+
     fn merge_dependency(&mut self, tx: Id, dependency: Dependency) -> Result<(), StoreError> {
         if let Some(old) = self.financial.dependencies.get_mut(&tx) {
             if old.payment != dependency.payment {
@@ -2235,6 +2429,14 @@ impl State {
         );
         if let Some(payment) = checked.and_then(|v| v.payment.as_ref()) {
             let tx = *payment.tx_id();
+            if self.ledger.descriptor().dpos_s01_candidate()
+                && !self.financial.dependencies.contains_key(&tx)
+                && self.ledger.applied_checked(&tx)?.is_some()
+            {
+                // Checked late certificate variants remain in Guard/DB, but
+                // cannot promote an exact settled native original into work.
+                return Ok(());
+            }
             // Capture the P7 classification BEFORE this request merges a new
             // certificate. A first Publish cannot manufacture its own prior
             // lifetime allocation from the certificate in that same request.
@@ -2773,6 +2975,7 @@ impl State {
                 }
                 self.local
                     .import_retained_handover_history(&completion, self.signer)?;
+                self.retire_s01_completed_dependencies(transition)?;
                 self.financial.history.retain_intents(&completion)?;
                 self.financial.history.record(b"history", id, raw)?;
                 let tip = self.financial.history.complete(
@@ -2841,6 +3044,7 @@ impl State {
                         self.signer,
                         capacity,
                     )?;
+                self.retire_s01_completed_dependencies(transition)?;
                 if self.ledger.descriptor().dpos_b10_retained_frontier_local() {
                     self.financial.history.retain_intents(&completion)?;
                     self.financial.history.record(b"observe", id, raw)?;
@@ -3041,6 +3245,7 @@ impl State {
                 }
                 self.local
                     .release_handover_with_capacity(&completion, capacity)?;
+                self.retire_s01_completed_dependencies(completion.manifest.transition()?)?;
                 if self.ledger.descriptor().dpos_b10_retained_frontier_local() {
                     self.financial.history.retain_intents(&completion)?;
                     self.financial.history.record(b"release", id, raw)?;
@@ -3566,10 +3771,11 @@ impl Inner {
             )?;
         }
         let _ = event;
-        check_journal_headroom(
+        check_selected_journal_headroom(
+            &next.ledger,
             self.guard.projected_len(records)?,
             next.financial.credit,
-            self.resources.max_journal_bytes,
+            self.resources,
         )?;
         self.check_retained_storage(next, Some(records))?;
         Ok(())
@@ -3859,7 +4065,9 @@ impl DurableWriter {
         let g = self.lock()?;
         g.state.require_handover()?;
         let projection = g.state.local.handover_projection()?;
-        let a8_evidence = if g.state.ledger.descriptor().dpos_b10_a8_live_local() {
+        let settled_archived = g.state.ledger.descriptor().dpos_s01_candidate()
+            && g.state.financial.history.settled_dependency(tx)?.is_some();
+        let a8_evidence = if g.state.ledger.descriptor().dpos_b10_live_membership_local() {
             let historical_duty = Self::historical_payment_duties_locked(&g, tx)?.has_duty()
                 || g.state.ledger.applied_checked(&tx)?.is_some()
                 || g.payment_data(tx)?.is_some()
@@ -3870,13 +4078,14 @@ impl DurableWriter {
                 checked_height: g.state.ledger.height(),
                 checked_state_hash: g.state.ledger.state_hash(),
                 historical_duty,
+                settled_archived,
             })
         } else {
             None
         };
         Ok(FinancialCandidateStatus {
-            payment_known: g.state.financial.dependencies.contains_key(&tx),
-            fact_known: projection.facts.iter().any(|fact| fact.tx == tx),
+            payment_known: settled_archived || g.state.financial.dependencies.contains_key(&tx),
+            fact_known: settled_archived || projection.facts.iter().any(|fact| fact.tx == tx),
             restriction_count: projection
                 .restrictions
                 .iter()
@@ -3935,6 +4144,19 @@ impl DurableWriter {
             .installed_root(handover_capacity(&g.state.ledger))?;
         Ok(FinancialHandoverStatus {
             lifetime_known_originals: g.state.financial.known_original_count()?,
+            active_financial_dependencies: g.state.financial.dependencies.len(),
+            archived_financial_dependencies: g.state.financial.archived_dependencies,
+            retained_public_generation: g
+                .state
+                .ledger
+                .staking()
+                .and_then(|s| s.retained_history_generation()),
+            retained_private_generation: g
+                .state
+                .ledger
+                .descriptor()
+                .dpos_b10_retained_local()
+                .then_some(g.guard.segment_generation),
             effective: if g.state.local.financial_authority_suspended() {
                 None
             } else {
@@ -3945,7 +4167,7 @@ impl DurableWriter {
                 && !g.failed
                 && !g.state.local.halted()
                 && !g.state.terminal_fenced()
-                && (!g.state.ledger.descriptor().dpos_b10_a8_live_local()
+                && (!g.state.ledger.descriptor().dpos_b10_live_membership_local()
                     || g.check_b06_financial_authority().is_ok()),
             sealed: g
                 .state
@@ -3955,7 +4177,17 @@ impl DurableWriter {
                 .any(|id| !g.state.financial.releases.contains_key(id)),
             installed,
             reserved_journal_bytes: g.state.financial.credit,
-            max_journal_bytes: g.resources.max_journal_bytes,
+            max_journal_bytes: if g.state.ledger.descriptor().dpos_s01_candidate() {
+                // Physical upper bound only. Actual admission also prices
+                // completion credit, audit overlap and publication headroom.
+                let (available, _, _) = retained_available(g.store.db.path())?;
+                g.guard
+                    .len()?
+                    .checked_add(available)
+                    .ok_or(StoreError::Limit)?
+            } else {
+                g.resources.max_journal_bytes
+            },
             completed_handovers: g.state.local.completed_handovers(),
             remaining_handovers: g.state.local.remaining_handover_allowance()?,
         })
@@ -4227,7 +4459,11 @@ impl DurableWriter {
                 .checked_add(1)
                 .ok_or(StoreError::Limit)?;
             let mut local = g.state.local.clone();
-            if g.state.ledger.descriptor().dpos_b10_retained_frontier_local() {
+            if g.state
+                .ledger
+                .descriptor()
+                .dpos_b10_retained_frontier_local()
+            {
                 local.owner_assert_historical_roster(&old)?;
                 local.owner_assert_historical_roster(&target)?;
             }
@@ -4495,11 +4731,11 @@ impl DurableWriter {
         let tx = *p.tx_id();
         let mut g = self.lock()?;
         g.check_operational_clock()?;
-        if g.state.ledger.descriptor().dpos_b10_a8_live_local() {
+        if g.state.ledger.descriptor().dpos_b10_live_membership_local() {
             g.check_b06_financial_authority()?;
         }
         if selected.is_some_and(|selected| {
-            !g.state.ledger.descriptor().dpos_b10_a8_live_local()
+            !g.state.ledger.descriptor().dpos_b10_live_membership_local()
                 || g.state.ledger.context() != selected.context
                 || g.state.local.authority_tag() != Some(selected.authority)
                 || g.state.financial.history.latest != Some(selected.handover)
@@ -4510,6 +4746,11 @@ impl DurableWriter {
         g.state
             .ledger
             .require_reservation_admission(p.nam_candidate().ok_or(StoreError::Configuration)?)?;
+        if g.state.ledger.descriptor().dpos_s01_candidate()
+            && g.state.ledger.applied_checked(&tx)?.is_some()
+        {
+            return Ok(VoteOutcome::AlreadyCheckpointed);
+        }
         if !g
             .state
             .financial
@@ -4541,7 +4782,7 @@ impl DurableWriter {
         let (authority, context, id, manifest) = {
             let g = self.lock()?;
             let ledger = &g.state.ledger;
-            if !ledger.descriptor().dpos_b10_a8_live_local() {
+            if !ledger.descriptor().dpos_b10_live_membership_local() {
                 return Err(StoreError::FastPathDisabled);
             }
             let tx = ledger.descriptor().payment_id(payment)?;

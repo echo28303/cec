@@ -43,6 +43,31 @@ func TestB10A8MembershipObserverEntryAndSuccession(t *testing.T) {
 	testLiveNativeObserver(t, a8ObserverFlag, b10A8MembershipSchema, b10A8MembershipProfile, true)
 }
 
+const s01ObserverFlag = "--cec-dpos-s01-candidate"
+
+func TestDposS01CandidateObserverEntryAndSuccession(t *testing.T) {
+	testLiveNativeObserver(t, s01ObserverFlag, dposS01Schema, dposS01Profile, true)
+}
+
+func TestDposS01CandidateObserverContext(t *testing.T) {
+	f := s07FreshFixture(t)
+	for _, test := range []struct {
+		schema, profile string
+		selector        knownSubsetCapability
+	}{
+		{b10A8MembershipSchema, b10A8MembershipProfile, dposS01CandidateCapability},
+		{b10A8MembershipSchema, dposS01Profile, dposS01CandidateCapability},
+		{dposS01Schema, b10A8MembershipProfile, dposS01CandidateCapability},
+		{dposS01Schema, dposS01Profile, b10A8MembershipCapability},
+		{dposS01Schema, dposS01Profile, 0},
+	} {
+		doc := s08RotationRemovalGenesis(t, f, test.schema, test.profile)
+		if _, err := selectNativeCapability(doc, test.selector); err == nil {
+			t.Fatal("crossed S01 native observer selection", test)
+		}
+	}
+}
+
 func testLiveNativeObserver(t *testing.T, selector, schema, profile string, rotate bool) {
 	t.Helper()
 	f := s07FreshFixture(t)
@@ -142,7 +167,7 @@ func testLiveNativeObserver(t *testing.T, selector, schema, profile string, rota
 			if rotate {
 				crossed = a7ObserverFlag
 			}
-			for _, legacy := range [][]string{{}, {crossed}, {"--cec-dpos-b03-authority-continuity"}, {selector, "--s06-known-subset"}} {
+			for _, legacy := range [][]string{{}, {crossed}, {"--cec-dpos-b03-authority-continuity"}, {selector, "--s06-known-subset"}, {s01ObserverFlag, a8ObserverFlag}} {
 				if out, err := call(append(legacy, "--verify-finalized-evidence", "--rpc-url", server.URL)...); err == nil || len(out) != 0 {
 					t.Fatal("crossed live selector produced output", legacy, err)
 				}

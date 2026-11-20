@@ -106,7 +106,7 @@ func readOperationalProjection(home string) (operationalProjection, error) {
 		return p, err
 	}
 	raw, err := readFile(filepath.Join(config, "cec-native-authority.json"), true, 9*1024*1024)
-	if err != nil || strictJSON(raw, &p) != nil || !((p.Schema == operationalProjectionSchema && p.ProfileHex == operationalProfile) || (p.Schema == lifecycleProjectionSchema && p.ProfileHex == lifecycleProfile) || (p.Schema == continuityProjectionSchema && (p.ProfileHex == continuityProfile || p.ProfileHex == b08Profile)) || (p.Schema == a7ProjectionSchema && p.ProfileHex == a7Profile) || (p.Schema == a8ProjectionSchema && p.ProfileHex == a8Profile)) {
+	if err != nil || strictJSON(raw, &p) != nil || !p.hasSelectedProfile() {
 		return p, errors.New("operational projection unavailable or wrong profile")
 	}
 	if p.Schema != continuityProjectionSchema && !retainedLiveProjection(p.Schema) && len(raw) > maxPrivateFile {
@@ -148,7 +148,7 @@ func readOperationalProjection(home string) (operationalProjection, error) {
 			return p, errors.New("operational projection field missing")
 		}
 	}
-	if p.Height < 0 || (!retainedLiveProjection(p.Schema) && p.Height > operationalMaxHeight) || p.Height > (1<<63)-8 || p.Nanos < 0 || p.Nanos >= 1_000_000_000 ||
+	if p.Height < 0 || (!retainedLiveProjection(p.Schema) && p.Height > operationalMaxHeight) || p.Height > nativeMaxHeight || p.Nanos < 0 || p.Nanos >= 1_000_000_000 ||
 		!lowerHex(p.EngineGenesisSHA256, 32) || !lowerHex(p.ConfigHex, 32) || p.ChainID != "cec0-"+p.ConfigHex[:40] ||
 		!lowerHex(p.NetworkHex, 32) || !lowerHex(p.GenesisHex, 32) || !lowerHex(p.ProofHex, 32) ||
 		!lowerHex(p.StateBindingHex, 32) || !lowerHex(p.AppHashHex, 32) || len(p.Roster) != 4 {
@@ -166,7 +166,30 @@ func readOperationalProjection(home string) (operationalProjection, error) {
 }
 
 func retainedLiveProjection(schema string) bool {
-	return schema == a7ProjectionSchema || schema == a8ProjectionSchema
+	return schema == a7ProjectionSchema || membershipProjection(schema)
+}
+
+func membershipProjection(schema string) bool {
+	return schema == a8ProjectionSchema || schema == s01ProjectionSchema
+}
+
+func (p operationalProjection) hasSelectedProfile() bool {
+	switch p.Schema {
+	case operationalProjectionSchema:
+		return p.ProfileHex == operationalProfile
+	case lifecycleProjectionSchema:
+		return p.ProfileHex == lifecycleProfile
+	case continuityProjectionSchema:
+		return p.ProfileHex == continuityProfile || p.ProfileHex == b08Profile
+	case a7ProjectionSchema:
+		return p.ProfileHex == a7Profile
+	case a8ProjectionSchema:
+		return p.ProfileHex == a8Profile
+	case s01ProjectionSchema:
+		return p.ProfileHex == s01Profile
+	default:
+		return false
+	}
 }
 
 func (p operationalProjection) matchContext(gen *types.GenesisDoc, d *dposP3DescriptorData, b binding) error {
@@ -178,7 +201,10 @@ func (p operationalProjection) matchContext(gen *types.GenesisDoc, d *dposP3Desc
 		((d.Schema == a7DescriptorSchema) != (p.Schema == a7ProjectionSchema)) ||
 		(d.Schema == a7DescriptorSchema && (p.ProfileHex != a7Profile || !nonzeroRotationID(b.A7AuthorizationSHA256))) ||
 		((d.Schema == a8DescriptorSchema) != (p.Schema == a8ProjectionSchema)) ||
-		(d.Schema == a8DescriptorSchema && (p.ProfileHex != a8Profile || !nonzeroRotationID(b.A8AuthorizationSHA256))) ||
+		((d.Schema == s01DescriptorSchema) != (p.Schema == s01ProjectionSchema)) ||
+		(d.Schema == s01DescriptorSchema && b.S01ProfileHex != s01Profile) ||
+		(d.Schema != s01DescriptorSchema && b.S01ProfileHex != "") ||
+		(membershipDescriptor(d.Schema) && (p.ProfileHex != d.Staking.Profile || !p.hasSelectedProfile() || !nonzeroRotationID(b.A8AuthorizationSHA256))) ||
 		p.GenesisHex != d.Genesis || p.ProofHex != d.Profile || len(p.Roster) != len(d.Roster) {
 		return errors.New("operational projection differs from frozen context")
 	}

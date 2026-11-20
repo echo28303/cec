@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	dbm "github.com/cometbft/cometbft-db"
 	"github.com/cometbft/cometbft/crypto/ed25519"
@@ -116,7 +117,7 @@ func TestA7RetainedControlsGrowAndFreshlyReopen(t *testing.T) {
 		previousTip, tip = tip, sha(raw)
 	}
 	for _, reopen := range []bool{false, true} {
-		fold, err := newContinuityFold(p)
+		fold, err := newContinuityFold(p, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -169,30 +170,82 @@ func TestA7ControlMatchesOnlyNativeReceiptAndExactOperation(t *testing.T) {
 	body := frame(nil, candidate)
 	body = frame(body, []byte{1})
 	body = frame(body, []byte{2})
-	got, n, err := a7EntryControl(types.Tx(frame(nil, body)))
+	got, n, err := a7EntryControl(types.Tx(frame(nil, body)), false)
 	if err != nil || n != 1 || !bytes.Equal(got, candidate) {
 		t.Fatal("ordinary control receipt failed native extraction", err)
 	}
 	for _, marker := range []string{"CECADM01", "CECADM02", "CECRSG01"} {
-		got, n, err = a7EntryControl(types.Tx(frame(nil, append([]byte(marker), body...))))
+		got, n, err = a7EntryControl(types.Tx(frame(nil, append([]byte(marker), body...))), false)
 		if err != nil || len(got) != 0 || n != 0 {
 			t.Fatal("admission DATA counted as an accepted control", err)
 		}
 	}
-	if _, _, err := a7EntryControl(types.Tx(frame(nil, append(body, 1)))); err == nil {
+	if _, _, err := a7EntryControl(types.Tx(frame(nil, append(body, 1))), false); err == nil {
 		t.Fatal("corrupt receipt tail accepted")
 	}
-	group := []byte("CEC-NAM-FEE-GROUP\x00")
-	for i := 0; i < 3; i++ {
+	group := frame([]byte("CEC-NAM-FEE-GROUP\x00"), []byte("NAM3\x01"))
+	for i := 0; i < 2; i++ {
 		group = frame(group, []byte{1})
 	}
-	group = append(group, 1)
-	group = append(group, make([]byte, 129)...)
-	group = frame(group, []byte{1})
-	group = frame(group, []byte{2})
-	got, n, err = a7EntryControl(types.Tx(frame(nil, group)))
+	contributed := append(append([]byte(nil), group...), 1)
+	contributed = append(contributed, make([]byte, 129)...)
+	contributed = frame(contributed, []byte{1})
+	contributed = frame(contributed, []byte{2})
+	got, n, err = a7EntryControl(types.Tx(frame(nil, contributed)), false)
 	if err != nil || len(got) != 0 || n != 2 {
 		t.Fatal("fee group did not advance flattened operation position", err)
+	}
+	if _, _, err := a7EntryControl(types.Tx(frame(nil, contributed)), true); err == nil {
+		t.Fatal("S01 joined a new group fee contribution")
+	}
+	got, n, err = a7EntryControl(types.Tx(frame(nil, append(group, 0))), true)
+	if err != nil || len(got) != 0 || n != 1 {
+		t.Fatal("S01 refused a group with only the original transfer", err)
+	}
+	direct := frame(nil, append([]byte("NAM3"), 2))
+	direct = frame(frame(direct, []byte{1}), []byte{2})
+	if _, _, err := a7EntryControl(types.Tx(frame(nil, direct)), true); err == nil {
+		t.Fatal("S01 joined a standalone fee contribution")
+	}
+	wrapped := frame([]byte("CEC-NAM-FEE-GROUP\x00"), []byte("NAM3\x02"))
+	wrapped = append(frame(frame(wrapped, []byte{1}), nil), 0)
+	if _, _, err := a7EntryControl(types.Tx(frame(nil, wrapped)), true); err == nil {
+		t.Fatal("S01 joined a contribution represented as a group target")
+	}
+}
+
+func TestS01ExactResourceOnlyExecutionPolicy(t *testing.T) {
+	valid := []byte(`{"min_free_bytes":1,"min_free_inodes":1}`)
+	execution, err := liveExecution(valid, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selection := a7Authorization{S01: true, Root: t.TempDir(), Execution: execution}
+	if err := selection.check(time.Unix(-1, 0), nativeMaxHeight); err != nil {
+		t.Fatal("S01 failed a representable height without a lease deadline", err)
+	}
+	if err := selection.check(time.Now(), nativeMaxHeight+1); err == nil {
+		t.Fatal("S01 accepted an unrepresentable native height")
+	}
+	selection.Execution.MinFreeBytes = ^uint64(0)
+	if err := selection.check(time.Now(), 1); err == nil {
+		t.Fatal("S01 accepted an unavailable resource reserve")
+	}
+	if _, err := liveExecution(valid, false); err == nil {
+		t.Fatal("A8 accepted a resource-only permit")
+	}
+	bounded := []byte(`{"not_before_unix":5,"expires_unix":10,"max_native_height":10,"max_fresh_work":1,"min_free_bytes":1,"min_free_inodes":1}`)
+	if _, err := liveExecution(bounded, false); err != nil {
+		t.Fatal("A8 exact bounded permit rejected", err)
+	}
+	for _, raw := range []string{
+		string(bounded), `{"min_free_bytes":0,"min_free_inodes":1}`, `{"min_free_bytes":1}`,
+		`{"MIN_FREE_BYTES":1,"min_free_inodes":1}`,
+		`{"min_free_bytes":1,"min_free_bytes":1,"min_free_inodes":1}`,
+	} {
+		if _, err := liveExecution([]byte(raw), true); err == nil {
+			t.Fatalf("S01 accepted a different execution policy %s", raw)
+		}
 	}
 }
 
@@ -206,7 +259,7 @@ func TestA8RetainedPossessionBeforeEntry(t *testing.T) {
 	network, _ := hex.DecodeString(p.NetworkHex)
 	pool := continuityDigest("NAM/DPoS/stable-pool/v1", network, operatorKey)
 	poolHex := hex.EncodeToString(pool)
-	fold, err := newContinuityFold(p)
+	fold, err := newContinuityFold(p, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -228,6 +281,11 @@ func TestA8RetainedPossessionBeforeEntry(t *testing.T) {
 		return append(append(raw, action), payload...)
 	}
 
+	type verifiedControl struct {
+		coordinate continuityControl
+		candidate  []byte
+	}
+	var controls []verifiedControl
 	apply := func(height int64, raw, possession []byte) {
 		t.Helper()
 		raw = append(bytes.Clone(raw), possession...)
@@ -240,9 +298,11 @@ func TestA8RetainedPossessionBeforeEntry(t *testing.T) {
 			t.Fatal(err)
 		}
 		candidate := append(append(body, 0, 0, 0, 0), sig...)
-		if err := fold.apply(p, continuityControl{AcceptedHeight: height}, candidate, true); err != nil {
+		coordinate := continuityControl{AcceptedHeight: height}
+		if err := fold.apply(p, coordinate, candidate, true); err != nil {
 			t.Fatal(err)
 		}
+		controls = append(controls, verifiedControl{coordinate, candidate})
 	}
 
 	newCustody := func(action byte, preceding string) (identity, genesisPopRequest, genesisPopResult) {
@@ -292,6 +352,43 @@ func TestA8RetainedPossessionBeforeEntry(t *testing.T) {
 	if err := fold.matchProjection(p); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("S01 exact membership", func(t *testing.T) {
+		s01 := p
+		s01.Schema, s01.ProfileHex = s01ProjectionSchema, s01Profile
+		selected := s01Membership{
+			Entrant: entrant.PublicKey, Financial: hex.EncodeToString(financialKey),
+			Successor: successor.PublicKey, Operator: hex.EncodeToString(operatorKey),
+		}
+		if _, err := newContinuityFold(s01, nil); err == nil {
+			t.Fatal("S01 control fold accepted missing role selection")
+		}
+		checked, err := newContinuityFold(s01, &selected)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, control := range controls {
+			wrong := selected
+			switch i {
+			case 0:
+				wrong.Entrant = successor.PublicKey
+			case 1:
+				wrong.Financial = p.Roster[0].FinancialHex
+			case 2:
+				wrong.Successor = p.Roster[0].ConsensusHex
+			}
+			checked.s01 = &wrong
+			if err := checked.apply(s01, control.coordinate, control.candidate, true); err == nil {
+				t.Fatalf("S01 accepted genuine signed control at height %d with crossed role", control.coordinate.AcceptedHeight)
+			}
+			checked.s01 = &selected
+			if err := checked.apply(s01, control.coordinate, control.candidate, true); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := checked.matchProjection(s01); err != nil {
+			t.Fatal(err)
+		}
+	})
 	descriptor := &dposP3DescriptorData{Schema: a8DescriptorSchema, Genesis: p.GenesisHex, Profile: p.ProofHex}
 	bound := binding{ValidatorIndex: -1, A8AuthorizationSHA256: p.NetworkHex, CECConfigHash: p.ConfigHex}
 	variants := []struct {

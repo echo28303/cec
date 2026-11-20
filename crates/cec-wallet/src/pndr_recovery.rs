@@ -5885,7 +5885,8 @@ fn s09_protected_authority_scope(path: &Path) -> bool {
     #[cfg(feature = "pndr-local-network-candidate")]
     if path.parent().and_then(Path::parent).is_some_and(|root| {
         (cec_core::pndr_dpos_b10_a7_binding::checked_run_root(root)
-            || cec_core::pndr_dpos_b10_a8_binding::checked_run_root(root))
+            || cec_core::pndr_dpos_b10_a8_binding::checked_run_root(root)
+            || cec_core::dpos_s01_candidate::checked_run_root(root))
             && path == root.join("owner/account")
     }) {
         return true;

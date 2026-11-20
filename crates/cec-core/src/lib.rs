@@ -99,6 +99,7 @@ pub enum Error {
 /// Authenticated private master Catalog lineage (separate from account FENCE).
 pub mod pndr_catalog_authority;
 
+pub mod dpos_s01_candidate;
 pub mod pndr_dpos_b07_binding;
 pub mod pndr_dpos_b08_binding;
 pub mod pndr_dpos_b10_a1_binding;

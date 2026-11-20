@@ -223,7 +223,7 @@ func validatedGenesisWithAuthorization(home string, id identity, opts launchOpti
 	pub, _ := hex.DecodeString(id.PublicKey)
 	index, val := types.NewValidatorSet(vals).GetByAddress(ed25519.PubKey(pub).Address())
 	if val == nil || !bytes.Equal(val.PubKey.Bytes(), pub) {
-		if descriptor == nil || (descriptor.Schema == b07DescriptorSchema || descriptor.Schema == b08DescriptorSchema) || !(continuityDescriptor(descriptor.Schema) || descriptor.Schema == a8DescriptorSchema) {
+		if descriptor == nil || (descriptor.Schema == b07DescriptorSchema || descriptor.Schema == b08DescriptorSchema) || !(continuityDescriptor(descriptor.Schema) || membershipDescriptor(descriptor.Schema)) {
 			return nil, b, errors.New("native key absent from genesis")
 		}
 		// This is only a context projection. BIND/start still require retained PoP,
@@ -244,6 +244,9 @@ func validatedGenesisWithAuthorization(home string, id identity, opts launchOpti
 			*selected = *authorization
 		}
 		b.A7AuthorizationSHA256, b.A8AuthorizationSHA256 = opts.A7AuthorizationSHA256, opts.A8AuthorizationSHA256
+		if descriptor.Schema == s01DescriptorSchema {
+			b.S01ProfileHex = s01Profile
+		}
 	} else if opts.A7AuthorizationSHA256 != "" || opts.A7SourceCommit != "" || opts.A8AuthorizationSHA256 != "" || opts.A8SourceCommit != "" {
 		return nil, binding{}, errors.New("live selection requires its native descriptor")
 	}
@@ -404,6 +407,9 @@ func (p *guardedProvider) provide(c *cfg.Config, logger log.Logger) (*node.Node,
 		event := "CEC_A7_PRIVATE_CUSTODY_AUDITED"
 		if g.bound.A8AuthorizationSHA256 != "" {
 			event = "CEC_A8_PRIVATE_CUSTODY_AUDITED"
+		}
+		if g.bound.S01ProfileHex == s01Profile {
+			event = "CEC_S01_PRIVATE_CUSTODY_AUDITED"
 		}
 		logger.Info(event, "elapsed_ms", time.Since(auditStarted).Milliseconds(),
 			"records", g.journal.sequence, "journal_bytes", g.journal.size)

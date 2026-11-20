@@ -451,11 +451,11 @@ pub(crate) fn validate_configuration(config: &Config, genesis: &ApplicationGenes
         .ok_or(Code::FastPathDisabled)?;
     let manifest = permit.manifest();
     let retained_live = descriptor.dpos_b10_retained_live_local();
-    let membership = descriptor.dpos_b10_a8_live_local();
+    let membership = descriptor.dpos_b10_live_membership_local();
     let a7_revision = std::env::var_os(A7_NODE_REVISION_ENV);
     let a8_revision = std::env::var_os(A8_NODE_REVISION_ENV);
     if a7_revision.is_some() && !descriptor.dpos_b10_a7_live_local()
-        || a8_revision.is_some() && !membership
+        || a8_revision.is_some() && !descriptor.dpos_b10_a8_live_local()
     {
         return Err(Code::WrongProfile);
     }

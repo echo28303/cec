@@ -20,6 +20,12 @@ fn enabled(node: &Node) -> Result<()> {
     }
     Ok(())
 }
+pub(crate) fn require_acceleration(node: &Node) -> Result<()> {
+    if !node.descriptor.fee_acceleration_allowed() {
+        return Err(Code::FastPathDisabled);
+    }
+    Ok(())
+}
 pub(crate) fn vote(
     node: &Node,
     target: &[u8],
@@ -27,6 +33,7 @@ pub(crate) fn vote(
     reserve: &[u8],
     binding: ConditionalBinding,
 ) -> Result<Vote> {
+    require_acceleration(node)?;
     enabled(node)?;
     let outcome = node
         .writer
@@ -50,6 +57,7 @@ pub(crate) fn vote(
     }
 }
 pub(crate) fn peer_vote(node: &Node, body: &[u8]) -> Result<(u8, Vec<u8>)> {
+    require_acceleration(node)?;
     enabled(node)?;
     let mut r = Reader::new(body, node.descriptor.limits().max_frame_bytes).map_err(error::core)?;
     let target = r
@@ -233,7 +241,7 @@ pub(crate) async fn reserve(node: Arc<Node>, payment_b64: String) -> Result<Valu
     let claim_only = reserve_claim_only(
         &candidate,
         node.descriptor.dpos_s06_local(),
-        node.descriptor.dpos_b10_a8_live_local(),
+        node.descriptor.dpos_b10_live_membership_local(),
     )?;
     let tx = node.validate(payment.clone()).await?;
     let cert = collector::phase(
@@ -284,6 +292,7 @@ pub(crate) async fn contribute(
     slot: u8,
     submit: bool,
 ) -> Result<Value> {
+    require_acceleration(&node)?;
     enabled(&node)?;
     let _permit = node
         .fee_collectors
@@ -384,6 +393,9 @@ pub(crate) async fn submit(node: Arc<Node>, group_b64: String) -> Result<Value> 
         .map_err(|_| Code::Busy)?;
     let raw = cec_api::decode(&group_b64, node.descriptor.limits().max_frame_bytes)?;
     let group = FeeGroup::decode(&raw).map_err(error::core)?;
+    if !group.additions.is_empty() {
+        require_acceleration(&node)?;
+    }
     let id = cec_nam::operation::Candidate::decode(&group.target)
         .map_err(|_| Code::Malformed)?
         .identity()

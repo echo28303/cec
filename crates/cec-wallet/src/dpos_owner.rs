@@ -3375,7 +3375,11 @@ impl DposOwnerContext<'_> {
         let archived_barriers = self.durable_submission_barriers();
         if reserve
             && (!archived_barriers
-                || !self.genesis.ledger().descriptor().dpos_b10_a8_live_local()
+                || !self
+                    .genesis
+                    .ledger()
+                    .descriptor()
+                    .dpos_b10_live_membership_local()
                 || self.wallet.store.dpos_plan(&id)?.public()?.action != Action::Deposit)
         {
             return Err(WalletError::Network);
@@ -3521,7 +3525,11 @@ impl DposOwnerContext<'_> {
         };
         if !command.valid()
             || !self.durable_submission_barriers()
-            || !self.genesis.ledger().descriptor().dpos_b10_a8_live_local()
+            || !self
+                .genesis
+                .ledger()
+                .descriptor()
+                .dpos_b10_live_membership_local()
         {
             return Err(WalletError::Network);
         }
@@ -3700,7 +3708,11 @@ impl DposOwnerContext<'_> {
         }
         let reserve_original = original["submission"]["observation"] == "RESERVE_INTENT_RETAINED";
         let carried_reserve = if reserve_original {
-            if !self.genesis.ledger().descriptor().dpos_b10_a8_live_local()
+            if !self
+                .genesis
+                .ledger()
+                .descriptor()
+                .dpos_b10_live_membership_local()
                 || original_reserve_request_sha256(plan)? != *original_request_sha256
             {
                 return Err(WalletError::RecoveryGuarded);

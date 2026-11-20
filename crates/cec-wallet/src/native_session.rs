@@ -340,7 +340,9 @@ impl NativeWallet {
             })
             .ok_or(WalletError::Network)?;
         let (key, owner) = permit.b10_owner().ok_or(WalletError::Network)?;
-        let root = if descriptor.dpos_b10_a8_live_local() {
+        let root = if descriptor.dpos_s01_candidate() {
+            cec_abci::genesis::dpos_s01_configured_root(env.engine_genesis)
+        } else if descriptor.dpos_b10_a8_live_local() {
             cec_abci::genesis::b10_a8_configured_root(env.engine_genesis)
         } else {
             cec_abci::genesis::b10_a7_configured_root(env.engine_genesis)

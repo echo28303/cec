@@ -166,25 +166,7 @@ impl NativeBlockInput {
         + staking::MAX_CLAIMS * Self::MAX_EVIDENCE_RECORD_BYTES;
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut bytes = b"CECNI\x01\x00".to_vec();
-        for roster in [&self.current, &self.next] {
-            if roster.is_empty() || roster.len() > Self::MAX_ROSTER_MEMBERS {
-                return Err(LedgerError::PublicStateCorrupt);
-            }
-            bytes.extend((roster.len() as u32).to_le_bytes());
-            let mut seen = BTreeSet::new();
-            let mut total = 0u64;
-            for p in roster {
-                if p.consensus == [0; 32] || !seen.insert(p.consensus) || p.power == 0 {
-                    return Err(LedgerError::PublicStateCorrupt);
-                }
-                total = total
-                    .checked_add(p.power)
-                    .filter(|v| *v <= i64::MAX as u64 / 8)
-                    .ok_or(LedgerError::Arithmetic)?;
-                bytes.extend(p.consensus);
-                bytes.extend(p.power.to_le_bytes());
-            }
-        }
+        self.encode_authorities(&mut bytes)?;
         if self.evidence_hash == [0; 32] || self.evidence.len() > staking::MAX_CLAIMS {
             return Err(LedgerError::PublicStateCorrupt);
         }
@@ -224,6 +206,28 @@ impl NativeBlockInput {
             return Err(LedgerError::Capacity);
         }
         Ok(bytes)
+    }
+    fn encode_authorities(&self, bytes: &mut Vec<u8>) -> Result<()> {
+        for roster in [&self.current, &self.next] {
+            if roster.is_empty() || roster.len() > Self::MAX_ROSTER_MEMBERS {
+                return Err(LedgerError::PublicStateCorrupt);
+            }
+            bytes.extend((roster.len() as u32).to_le_bytes());
+            let mut seen = BTreeSet::new();
+            let mut total = 0u64;
+            for p in roster {
+                if p.consensus == [0; 32] || !seen.insert(p.consensus) || p.power == 0 {
+                    return Err(LedgerError::PublicStateCorrupt);
+                }
+                total = total
+                    .checked_add(p.power)
+                    .filter(|v| *v <= i64::MAX as u64 / 8)
+                    .ok_or(LedgerError::Arithmetic)?;
+                bytes.extend(p.consensus);
+                bytes.extend(p.power.to_le_bytes());
+            }
+        }
+        Ok(())
     }
     pub fn decode(raw: &[u8]) -> Result<Self> {
         let mut r = Reader::new(raw, Self::MAX_ENCODED_BYTES)?;
@@ -286,6 +290,14 @@ impl NativeBlockInput {
         Ok(cec_nam::digest(
             b"CEC/DPoS/native-finalized-input/v1",
             &[&self.encode()?],
+        ))
+    }
+    fn retained_candidate_authority_identity(&self) -> Result<Id> {
+        let mut bytes = Vec::new();
+        self.encode_authorities(&mut bytes)?;
+        Ok(cec_nam::digest(
+            b"CEC/DPoS/S01/retained-segment-authorities/v1",
+            &[&bytes],
         ))
     }
 }

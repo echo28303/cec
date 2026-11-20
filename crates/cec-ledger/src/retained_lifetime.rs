@@ -62,7 +62,7 @@ impl Transition {
             history_root: state
                 .retained_history_root()
                 .ok_or(LedgerError::Descriptor)?,
-            native_input: native.identity()?,
+            native_input: Self::native_binding(ledger.descriptor(), native)?,
         };
         value.check(
             ledger.context(),
@@ -72,6 +72,19 @@ impl Transition {
             state,
         )?;
         Ok(value)
+    }
+    pub(crate) fn native_binding(
+        descriptor: &crate::NetworkDescriptor,
+        native: &NativeBlockInput,
+    ) -> Result<Id> {
+        if descriptor.dpos_s01_candidate() {
+            // Prepare and Process do not have the finalized evidence bytes.
+            // Finalization checks the complete input and records the selecting
+            // block and its verified evidence in authenticated retained history.
+            native.retained_candidate_authority_identity()
+        } else {
+            native.identity()
+        }
     }
     pub fn successor_end(&self) -> Result<u64> {
         self.predecessor_end
@@ -215,6 +228,44 @@ impl Transition {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn s01_interval_binding_preserves_selected_authority_across_evidence() {
+        let power = |n| crate::NativePower {
+            consensus: [n; 32],
+            power: u64::from(n),
+        };
+        let proposed = NativeBlockInput {
+            current: vec![power(1), power(2)],
+            next: vec![power(1), power(2)],
+            evidence_hash: [6; 32],
+            evidence: vec![],
+        };
+        let mut actual = proposed.clone();
+        actual.evidence_hash = [7; 32];
+        actual.evidence.push(crate::staking::ObservedEvidence {
+            identity: [8; 32],
+            validator: Some([2; 32]),
+            offense_height: 17,
+            offense_seconds: 204,
+            offense_nanos: 0,
+            finalized_height: 19,
+            finalized_seconds: 228,
+            finalized_nanos: 0,
+            kind: 1,
+        });
+        let committed_authority = proposed.retained_candidate_authority_identity().unwrap();
+        assert_eq!(
+            committed_authority,
+            actual.retained_candidate_authority_identity().unwrap()
+        );
+        assert_ne!(proposed.identity().unwrap(), actual.identity().unwrap());
+        actual.next[1].power += 1;
+        assert_ne!(
+            committed_authority,
+            actual.retained_candidate_authority_identity().unwrap()
+        );
+    }
+
     #[test]
     fn retained_selection_codec_binds_predecessor_and_checked_coordinates() {
         let mut transition = Transition {

@@ -87,7 +87,7 @@ pub(crate) async fn control_b07(
     action: Action,
     authorization: Option<&str>,
 ) -> Result<Value> {
-    let membership = node.descriptor.dpos_b10_a8_live_local();
+    let membership = node.descriptor.dpos_b10_live_membership_local();
     if !(node.descriptor.dpos_b08_local()
         || node.descriptor.dpos_b07_local()
         || node.descriptor.dpos_b10_retained_live_local())
@@ -103,7 +103,9 @@ pub(crate) async fn control_b07(
     }
     let profile = if node.descriptor.dpos_b08_local() {
         cec_core::pndr_dpos_b08_binding::profile()
-    } else if membership {
+    } else if node.descriptor.dpos_s01_candidate() {
+        cec_core::dpos_s01_candidate::profile()
+    } else if node.descriptor.dpos_b10_a8_live_local() {
         cec_core::pndr_dpos_b10_a8_binding::profile()
     } else if node.descriptor.dpos_b10_a7_live_local() {
         cec_core::pndr_dpos_b10_a7_binding::profile()
@@ -376,7 +378,7 @@ async fn control_for_profile(
     match action {
         Action::ExportEnrollment { floor_height } => {
             #[cfg(feature = "pndr-local-network-candidate")]
-            if node.descriptor.dpos_b10_a8_live_local() {
+            if node.descriptor.dpos_b10_live_membership_local() {
                 let worker = node.clone();
                 return node.blocking(move || {
                     crate::live_a7::membership::export_enrollment(&worker, floor_height)
@@ -411,7 +413,12 @@ async fn control_for_profile(
             let pending_transition_b64 = pending.as_ref().map(|t| t.encode_with_capacity(capacity).map(|raw| cec_api::encode(&raw))).transpose().map_err(error::core)?;
             let pending_transition_id_hex = pending.as_ref().map(|t| t.id_with_capacity(capacity).map(hex::encode)).transpose().map_err(error::core)?;
             let tag = |tag: Option<cec_core::certificate::AuthorityTag>| tag.map(|tag| hex::encode(tag.encode()));
-            Ok(json!({"consensus_ready":node.ready.load(std::sync::atomic::Ordering::Acquire) && node.b06_financial.is_none(),
+            let consensus_ready = node.b06_financial.is_none() && if node.descriptor.dpos_b10_retained_live_local() {
+                node.admission.service.consensus_ready()
+            } else {
+                node.ready.load(std::sync::atomic::Ordering::Acquire)
+            };
+            let mut report = json!({"consensus_ready":consensus_ready,
                 "financial_ready":status.ready,"operational_extension":operational_extension,
                 "effective_authority_hex":tag(status.effective),
                 "financial_authority_hex":tag(status.financial),"sealed":status.sealed,
@@ -421,7 +428,14 @@ async fn control_for_profile(
                 "transport":{"chunk_bytes":CHUNK_BYTES,"staging_slots":1,
                     "max_report_bytes":capacity.max_report_bytes(),
                     "max_manifest_bytes":capacity.max_manifest_bytes(),
-                    "max_completion_bytes":capacity.max_completion_bytes()}}))
+                    "max_completion_bytes":capacity.max_completion_bytes()}});
+            if node.descriptor.dpos_s01_candidate() {
+                report["active_financial_dependencies"] = json!(status.active_financial_dependencies);
+                report["archived_financial_dependencies"] = json!(status.archived_financial_dependencies);
+                report["retained_public_generation"] = json!(status.retained_public_generation);
+                report["retained_private_generation"] = json!(status.retained_private_generation);
+            }
+            Ok(report)
         }).await,
         Action::CandidateStatus { tx_id_hex } => {
             let tx = cec_api::id(&tx_id_hex)?;
@@ -433,6 +447,9 @@ async fn control_for_profile(
                     report["checked_height"] = json!(evidence.checked_height);
                     report["checked_state_hash_hex"] = json!(hex::encode(evidence.checked_state_hash));
                     report["historical_duty"] = json!(evidence.historical_duty);
+                    if node.descriptor.dpos_s01_candidate() {
+                        report["settled_archived"] = json!(evidence.settled_archived);
+                    }
                 }
                 Ok(report)
             }).await

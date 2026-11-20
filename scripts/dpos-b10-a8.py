@@ -69,11 +69,22 @@ def crossed_role_preflight(root, owned):
 
 
 def prepare(args):
-    root = selected_root(args.name)
-    ROOTS.mkdir(mode=0o700, parents=True, exist_ok=True)
-    store, build_id, build = load_build(args.build)
+    def execution():
+        now = int(time.time())
+        return {"not_before_unix": now, "expires_unix": now + args.lease_seconds,
+                "max_native_height": args.height_limit, "max_fresh_work": args.fresh_work,
+                "min_free_bytes": args.min_free_bytes, "min_free_inodes": args.min_free_inodes}
+
+    prepare_loopback(selected_root(args.name), args.build, args.support_commit, load_build, execution)
+
+
+def prepare_loopback(root, build_selection, support_commit, build_loader, execution, *,
+                     selection_schema="cec-b10-a8-selection-v1", network_schema="cec-b10-a8-native-loopback-v1",
+                     controller=Path(__file__)):
+    root.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    store, build_id, build = build_loader(build_selection)
     source = b07.s08.git("rev-parse", "HEAD")
-    need(len(args.support_commit) == 40 and all(c in "0123456789abcdef" for c in args.support_commit),
+    need(len(support_commit) == 40 and all(c in "0123456789abcdef" for c in support_commit),
          "A8_SUPPORT_REVISION")
     need(build["provenance"]["source_commit"] == source, "A8_BUILD_SOURCE")
     for path, expected in build["provenance"].get("selected_source_sha256", {}).items():
@@ -102,15 +113,13 @@ def prepare(args):
 
     try:
         owner = a7.owner_phase(owned, root, {"phase": "owner-key"})
-        now = int(time.time())
-        execution = {"not_before_unix": now, "expires_unix": now + args.lease_seconds,
-                     "max_native_height": args.height_limit, "max_fresh_work": args.fresh_work,
-                     "min_free_bytes": args.min_free_bytes, "min_free_inodes": args.min_free_inodes}
+        execution = execution()
         fs = os.statvfs(root)
-        need(fs.f_bavail * fs.f_frsize >= args.min_free_bytes and fs.f_favail >= args.min_free_inodes,
+        need(fs.f_bavail * fs.f_frsize >= execution["min_free_bytes"] and
+             fs.f_favail >= execution["min_free_inodes"],
              "A8_STORAGE_BEFORE_NATIVE_CUSTODY")
-        selection = {"schema": "cec-b10-a8-selection-v1", "source_commit": source,
-                     "support_commit": args.support_commit, "build_id": build_id, "execution": execution,
+        selection = {"schema": selection_schema, "source_commit": source,
+                     "support_commit": support_commit, "build_id": build_id, "execution": execution,
                      "network_id_hex": owner["network_id_hex"], "owner_key_hex": owner["owner_key_hex"],
                      "native_artifacts": {field + "_sha256_hex": build["roles"][role]["sha256"]
                                           for field, role in (("engine", "engine"), ("guard", "guard"),
@@ -132,7 +141,7 @@ def prepare(args):
                           "financial": financial, "node_id": identity["node_id"],
                           "public_key_hex": identity["public_key_hex"],
                           "pub_key": read(home / "config/genesis.json")["validators"][0]["pub_key"]})
-        network = {"schema": "cec-b10-a8-native-loopback-v1", "run_id": os.urandom(16).hex(),
+        network = {"schema": network_schema, "run_id": os.urandom(16).hex(),
                    "nodes": nodes, "block_interval_ms": 12000, "epoch_blocks": 5}
         save(root / "network.json", network)
         a7.phase(owned, root, "init", seconds=600)
@@ -182,7 +191,7 @@ def prepare(args):
             owned.finite(f"node-preflight-{i}", [root / "bin/node", "--config", root / role / "node.json", "--preflight"], 300)
         crossed_role_preflight(root, owned)
         save(root / "prepared.json", {"build_id": build_id, "genesis_sha256": genesis_sha,
-                                      "permit_sha256": permit_sha, "controller_sha256": digest(Path(__file__)),
+                                      "permit_sha256": permit_sha, "controller_sha256": digest(controller),
                                       "fixture": "fixture", "seconds": time.monotonic() - started})
     finally:
         save(root / "preparation-cleanup.json", b01.cleanup(owned))
@@ -190,6 +199,8 @@ def prepare(args):
 
 
 class Live(a7.Live):
+    build_loader = staticmethod(load_build)
+
     def __init__(self, root, output):
         self.root, self.output = root, output
         self.network = read(root / "network.json")
@@ -204,7 +215,7 @@ class Live(a7.Live):
              self.prepared["genesis_sha256"] == digest(root / "engine-genesis.json"), "A8_PREPARED_BYTES_CHANGED")
         retained = read(root / "artifact-build.json")
         need(retained["build_id"] == self.prepared["build_id"] == self.selection["build_id"], "A8_BUILD_BINDING")
-        _, _, build = load_build(retained["build_id"])
+        _, _, build = self.build_loader(retained["build_id"])
         need(retained["build"] == build, "A8_RETAINED_BUILD_CHANGED")
         for role, row in build["roles"].items():
             artifacts.observe(root / "bin" / role, row["sha256"], readonly=True)
@@ -213,9 +224,12 @@ class Live(a7.Live):
         self.generations = [0] * len(ROLE_NAMES)
         self.captured = 0
         self.started = time.monotonic()
-        self.work_end = self.started + self.selection["execution"]["expires_unix"] - time.time() - 120
+        self.work_end = self.run_deadline()
         self.events = []
         self.member_role = 4
+
+    def run_deadline(self):
+        return self.started + self.selection["execution"]["expires_unix"] - time.time() - 120
 
     def role_home(self, index):
         return self.root / ROLE_NAMES[index]

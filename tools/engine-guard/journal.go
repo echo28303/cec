@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
@@ -8,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"os"
 	"syscall"
 )
@@ -38,6 +40,7 @@ type binding struct {
 	LeaseInode            uint64 `json:"lease_inode,omitempty"`
 	A7AuthorizationSHA256 string `json:"a7_authorization_sha256,omitempty"`
 	A8AuthorizationSHA256 string `json:"a8_authorization_sha256,omitempty"`
+	S01ProfileHex         string `json:"s01_profile_hex,omitempty"`
 }
 type intent struct {
 	Kind                string `json:"kind"`
@@ -66,19 +69,30 @@ type journal struct {
 	sequence uint64
 	tip      string
 	disk     diskOps
+	s01      bool
 }
 
 func newJournal(f *os.File, d diskOps) *journal {
 	return &journal{file: f, tip: hex.EncodeToString(make([]byte, 32)), disk: d}
 }
 
+func (j *journal) fitsFrame(length int64) bool {
+	const overhead = 4 + sha256.Size
+	if length <= 0 || length > maxPrivateFile || j.sequence == math.MaxUint64 ||
+		j.size > math.MaxInt64-overhead-length {
+		return false
+	}
+	return j.s01 || (j.sequence < maxRecords && j.size <= maxJournal-overhead-length)
+}
+
 func (j *journal) read(accept func(record) error) error {
 	if _, err := j.file.Seek(0, io.SeekStart); err != nil {
 		return errors.New("journal seek")
 	}
+	input := bufio.NewReader(j.file)
 	for {
 		var frame [4]byte
-		n, err := io.ReadFull(j.file, frame[:])
+		n, err := io.ReadFull(input, frame[:])
 		if err == io.EOF && n == 0 {
 			break
 		}
@@ -86,15 +100,15 @@ func (j *journal) read(accept func(record) error) error {
 			return errors.New("incomplete journal frame")
 		}
 		length := binary.BigEndian.Uint32(frame[:])
-		if length == 0 || length > maxPrivateFile || j.sequence >= maxRecords || j.size+int64(length)+36 > maxJournal {
+		if !j.fitsFrame(int64(length)) {
 			return errors.New("journal bound")
 		}
 		raw := make([]byte, length)
 		var checksum [32]byte
-		if _, err = io.ReadFull(j.file, raw); err != nil {
+		if _, err = io.ReadFull(input, raw); err != nil {
 			return errors.New("incomplete journal record")
 		}
-		if _, err = io.ReadFull(j.file, checksum[:]); err != nil {
+		if _, err = io.ReadFull(input, checksum[:]); err != nil {
 			return errors.New("incomplete journal checksum")
 		}
 		actual := sha256.Sum256(raw)
@@ -119,6 +133,10 @@ func (j *journal) read(accept func(record) error) error {
 	if j.sequence == 0 {
 		return errors.New("empty journal")
 	}
+	info, err := j.file.Stat()
+	if err != nil || info.Size() != j.size {
+		return errors.New("journal length changed or incomplete EOF")
+	}
 	return sameNamedFile(j.file)
 }
 
@@ -134,9 +152,12 @@ func (j *journal) append(kind string, data interface{}, stage string) (uint64, e
 	if err != nil {
 		return 0, errors.New("journal payload encoding")
 	}
+	if j.sequence == math.MaxUint64 {
+		return 0, errors.New("journal sequence exhausted")
+	}
 	r := record{Sequence: j.sequence + 1, Previous: j.tip, Kind: kind, Data: body}
 	raw, err := json.Marshal(r)
-	if err != nil || len(raw) > maxPrivateFile || j.sequence >= maxRecords || j.size+int64(len(raw))+36 > maxJournal {
+	if err != nil || !j.fitsFrame(int64(len(raw))) {
 		return 0, errors.New("journal append bound")
 	}
 	checksum := sha256.Sum256(raw)

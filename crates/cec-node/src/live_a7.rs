@@ -131,7 +131,7 @@ pub(crate) mod membership {
 
     fn roles(descriptor: &NetworkDescriptor) -> Result<Vec<Role>> {
         #[cfg(feature = "pndr-local-network-candidate")]
-        if descriptor.dpos_b10_a8_live_local() {
+        if descriptor.dpos_b10_live_membership_local() {
             let nodes = descriptor
                 .local_pndr_authorization()
                 .ok_or(Code::WrongProfile)?
@@ -170,7 +170,7 @@ pub(crate) mod membership {
             config: &Config,
             descriptor: &NetworkDescriptor,
         ) -> Result<Option<Self>> {
-            if !descriptor.dpos_b10_a8_live_local() {
+            if !descriptor.dpos_b10_live_membership_local() {
                 return Ok(None);
             }
             let roles = roles(descriptor)?;
@@ -276,7 +276,7 @@ pub(crate) mod membership {
     ) -> Result<bool> {
         let ledger = writer.snapshot().map_err(error::store)?;
         let block = ledger.block_context();
-        if !ledger.descriptor().dpos_b10_a8_live_local()
+        if !ledger.descriptor().dpos_b10_live_membership_local()
             || ledger.height() != head.height
             || ledger.state_hash() != head.state_hash
             || block.height != head.height
@@ -285,7 +285,9 @@ pub(crate) mod membership {
             return Ok(false);
         }
         let profile_roles = roles(ledger.descriptor())?;
-        let entrant = profile_roles.get(FINANCIAL_SLOT).ok_or(Code::WrongProfile)?;
+        let entrant = profile_roles
+            .get(FINANCIAL_SLOT)
+            .ok_or(Code::WrongProfile)?;
         let staking = ledger.staking().ok_or(Code::WrongProfile)?;
         let authority = |height| {
             staking
@@ -294,12 +296,19 @@ pub(crate) mod membership {
         };
         let previous = authority(head.height)?;
         let target = authority(head.height.checked_add(1).ok_or(Code::SafetyHalt)?)?;
-        let total = target.iter().map(|entry| u128::from(entry.power)).sum::<u128>();
+        let total = target
+            .iter()
+            .map(|entry| u128::from(entry.power))
+            .sum::<u128>();
         Ok(previous.len() == FINANCIAL_SLOT
             && target.len() == FINANCIAL_SLOT + 1
             && profile_roles[..FINANCIAL_SLOT].iter().all(|role| {
-                previous.iter().any(|entry| entry.consensus == role.native_key)
-                    && target.iter().any(|entry| entry.consensus == role.native_key)
+                previous
+                    .iter()
+                    .any(|entry| entry.consensus == role.native_key)
+                    && target
+                        .iter()
+                        .any(|entry| entry.consensus == role.native_key)
             })
             && target.iter().any(|entry| {
                 entry.consensus == entrant.native_key
@@ -331,15 +340,16 @@ pub(crate) mod membership {
         let manifest = permit.manifest();
         let root = Path::new(manifest["run_root"].as_str().ok_or(Code::WrongProfile)?);
         let roles = roles(&node.descriptor)?;
+        let maximum_height = permit
+            .retained_live()
+            .ok_or(Code::WrongProfile)?
+            .max_native_height()
+            .unwrap_or(cec_core::dpos_s01_candidate::MAX_NATIVE_HEIGHT);
         if !roles
             .iter()
             .any(|role| role.index < FINANCIAL_SLOT && role.peer == node.own_peer)
             || floor_height == 0
-            || floor_height
-                >= permit
-                    .retained_live()
-                    .ok_or(Code::WrongProfile)?
-                    .max_native_height()
+            || floor_height >= maximum_height
         {
             return Err(Code::WrongProfile);
         }
@@ -410,7 +420,7 @@ pub(crate) mod membership {
     }
 
     pub(crate) fn transport_routes(descriptor: &NetworkDescriptor) -> Result<Vec<(u32, PeerId)>> {
-        if descriptor.dpos_b10_a8_live_local() {
+        if descriptor.dpos_b10_live_membership_local() {
             return Ok(roles(descriptor)?
                 .into_iter()
                 .map(|role| (role.slot() as u32, role.peer))
@@ -425,7 +435,7 @@ pub(crate) mod membership {
     }
 
     pub(crate) fn current_routes(node: &Node) -> Result<(Roster, Vec<(u32, PeerId)>)> {
-        if !node.descriptor.dpos_b10_a8_live_local() {
+        if !node.descriptor.dpos_b10_live_membership_local() {
             return Ok((node.current_roster()?, transport_routes(&node.descriptor)?));
         }
         let ledger = node.writer.snapshot().map_err(error::store)?;

@@ -241,7 +241,8 @@ pub fn conservative_contribution_resources(
     reserve: &[u8],
     fee: u64,
 ) -> Result<ResourceUsage> {
-    if !matches!(target.body.kind, Kind::Transfer)
+    if !descriptor.fee_acceleration_allowed()
+        || !matches!(target.body.kind, Kind::Transfer)
         || target.body.context != *descriptor.nam_context()
     {
         return Err(LedgerError::UnsupportedKind);
@@ -443,7 +444,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         target: &crate::VerifiedPayment,
         addition: &crate::VerifiedPayment,
     ) -> Result<()> {
-        if !self.descriptor.nam_fee_local() {
+        if !self.descriptor.nam_fee_local() || !self.descriptor.fee_acceleration_allowed() {
             return Err(LedgerError::UnsupportedKind);
         }
         let target_candidate = target.nam_candidate().ok_or(LedgerError::UnsupportedKind)?;
@@ -639,6 +640,9 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             return Err(LedgerError::UnsupportedKind);
         }
         let group = FeeGroup::decode(raw)?;
+        if !group.additions.is_empty() && !self.descriptor.fee_acceleration_allowed() {
+            return Err(LedgerError::UnsupportedKind);
+        }
         let target = Candidate::decode(&group.target).map_err(LedgerError::Nam)?;
         if !matches!(target.body.kind, Kind::Transfer) || target.body.nullifiers.is_empty() {
             return Err(LedgerError::UnsupportedKind);
@@ -784,6 +788,52 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         };
         enclose_resources(&candidates, raw.len(), signatures, records)
     }
+}
+
+#[cfg(test)]
+pub(crate) fn assert_s01_acceleration_group_refusal(
+    ledger: &crate::Ledger,
+    candidate: &crate::NetworkDescriptor,
+    a8: &crate::NetworkDescriptor,
+    crypto: &NativeCrypto,
+) {
+    // The deliberately invalid target distinguishes reaching normal target
+    // decoding from refusing an unavailable group before monetary validation.
+    let mut group = FeeGroup {
+        target: vec![1],
+        reserve: vec![2],
+        publish: None,
+        additions: vec![cec_core::conditional::ConditionalEntry {
+            payment: vec![3],
+            certificate: vec![4],
+            binding: cec_core::conditional::ConditionalBinding {
+                context: [1; 32],
+                target: [2; 32],
+                contribution: [3; 32],
+                exclusion: [4; 32],
+                slot: 0,
+            },
+        }],
+    };
+    let mut view = crate::state_view::MemoryView { ledger };
+    let mut selected = Evaluator::new(&mut view, candidate, ledger.context());
+    let with_addition = group.encode().unwrap();
+    assert!(matches!(
+        selected.verify_fee_group_evidence(crypto, &with_addition),
+        Err(LedgerError::UnsupportedKind)
+    ));
+    group.additions.clear();
+    assert!(matches!(
+        selected.verify_fee_group_evidence(crypto, &group.encode().unwrap()),
+        Err(LedgerError::Nam(_))
+    ));
+
+    let mut view = crate::state_view::MemoryView { ledger };
+    let mut historical = Evaluator::new(&mut view, a8, ledger.context());
+    assert!(matches!(
+        historical.verify_fee_group_evidence(crypto, &with_addition),
+        Err(LedgerError::Nam(_))
+    ));
 }
 
 #[cfg(test)]

@@ -13,8 +13,23 @@ pub(super) const ENTRY_ALLOCATION: u64 = SELF_BOND + 100;
 const POP: &str = "cec-dpos-b03-live-key-possession-v1";
 const POP_RESULT: &str = "cec-dpos-b03-live-key-possession-result-v1";
 
-pub(super) fn prepare_possession(root: &Path, ledger: &Ledger, roles: &[Value]) {
-    let operator = SigningKey::from_bytes(&random());
+pub(super) fn operator(root: &Path) -> SigningKey {
+    let bytes = if is_s01(root) {
+        checked_file(&root.join("fixture-custody/member-operator.key"), 32)
+            .try_into()
+            .unwrap()
+    } else {
+        random()
+    };
+    SigningKey::from_bytes(&bytes)
+}
+
+pub(super) fn prepare_possession(
+    root: &Path,
+    ledger: &Ledger,
+    roles: &[Value],
+    operator: &SigningKey,
+) {
     let operator_key = operator.verifying_key().to_bytes();
     let entrant: Id = fixed(&roles[a8::FINANCIAL_SLOT]["native_public_key_hex"]);
     let successor: Id = fixed(&roles[a8::ROLE_COUNT - 1]["native_public_key_hex"]);
@@ -40,7 +55,11 @@ pub(super) fn prepare_possession(root: &Path, ledger: &Ledger, roles: &[Value]) 
         commission: 0,
         maximum_commission: 0,
         self_bond_minimum: MINIMUM,
-        metadata: "A8 fresh bonded pool".into(),
+        metadata: if is_s01(root) {
+            "S01 synthetic bonded pool".into()
+        } else {
+            "A8 fresh bonded pool".into()
+        },
         sequence: 0,
         paused: false,
         retired: false,
@@ -72,10 +91,12 @@ pub(super) fn prepare_possession(root: &Path, ledger: &Ledger, roles: &[Value]) 
     );
     let path = root.join("controls");
     directory(&path);
-    put(
-        &root.join("fixture-custody/member-operator.key"),
-        &operator.to_bytes(),
-    );
+    if !is_s01(root) {
+        put(
+            &root.join("fixture-custody/member-operator.key"),
+            &operator.to_bytes(),
+        );
+    }
     let mut next_registration = registration.clone();
     next_registration.consensus = successor;
     for (name, action, statement) in [

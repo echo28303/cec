@@ -315,7 +315,7 @@ async fn run_loop(node: LoopSource) {
     let mut peer_cursor = 0usize;
     let remote_peers = loop_source!(
         &node,
-        |node| if node.descriptor.dpos_b10_a8_live_local() {
+        |node| if node.descriptor.dpos_b10_live_membership_local() {
             cec_core::pndr_dpos_b10_a8_binding::FINANCIAL_SLOT
         } else {
             node.descriptor.members().len().saturating_sub(1)

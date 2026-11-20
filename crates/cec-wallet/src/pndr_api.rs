@@ -573,6 +573,9 @@ impl ContributionRequest {
         &self,
         descriptor: &cec_ledger::descriptor::NetworkDescriptor,
     ) -> crate::Result<Option<crate::WalletAdmissionPolicy>> {
+        if !descriptor.fee_acceleration_allowed() {
+            return Err(crate::WalletError::FeeAccelerationUnavailable);
+        }
         let kind = self.kind()?;
         let policy = if descriptor.admission_deadlines_enabled() {
             Some(self.admission)

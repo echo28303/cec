@@ -828,11 +828,9 @@ impl<'a, V: StateView> Evaluator<'a, V> {
     /// workers. Both replay backends execute this same preflight and fold.
     pub(crate) fn preflight(&self, height: u64, entries: &[Vec<u8>]) -> Result<StateSummary> {
         if self.descriptor.dpos_b10_retained_local() {
-            // The storage end may advance repeatedly; a checked local permit
-            // still supplies a separate finite execution stop for both views.
             let maximum = self
                 .descriptor
-                .retained_execution_limit()
+                .retained_evaluation_height_limit()
                 .ok_or(LedgerError::RetainedExecutionAuthorizationRequired)?;
             if height > maximum {
                 return Err(LedgerError::Height);
@@ -1013,8 +1011,12 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                     return Err(LedgerError::Capacity);
                 }
                 if let Some(native) = &self.native {
-                    if !native.evidence.is_empty()
-                        || transition.native_input != native.identity()?
+                    if (!self.descriptor.dpos_s01_candidate() && !native.evidence.is_empty())
+                        || transition.native_input
+                            != crate::retained_lifetime::Transition::native_binding(
+                                self.descriptor,
+                                native,
+                            )?
                     {
                         return Err(LedgerError::Height);
                     }

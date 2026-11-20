@@ -14,13 +14,14 @@ import (
 )
 
 const (
-	a7ProjectionSchema = "cec-native-authority-b10-a7-live-v1"
-	a8ProjectionSchema = "cec-native-authority-b10-a8-live-v1"
-	a7ControlsDir      = "cec-native-controls-a7"
-	a7ControlRows      = 32
-	a7CandidateBytes   = 67000
-	a7ControlFileBytes = 84 + a7ControlRows*(16+a7CandidateBytes)
-	zeroHash           = "0000000000000000000000000000000000000000000000000000000000000000"
+	a7ProjectionSchema  = "cec-native-authority-b10-a7-live-v1"
+	a8ProjectionSchema  = "cec-native-authority-b10-a8-live-v1"
+	s01ProjectionSchema = "cec-native-authority-dpos-s01-v1"
+	a7ControlsDir       = "cec-native-controls-a7"
+	a7ControlRows       = 32
+	a7CandidateBytes    = 67000
+	a7ControlFileBytes  = 84 + a7ControlRows*(16+a7CandidateBytes)
+	zeroHash            = "0000000000000000000000000000000000000000000000000000000000000000"
 )
 
 var errA7Controls = errors.New("A7 retained controls disagree with authenticated native history")
@@ -121,7 +122,11 @@ func (a *operationalAuthority) a7Keys(p operationalProjection, st sm.State, prev
 	}
 	c := previous
 	if c == nil {
-		fold, err := newContinuityFold(p)
+		var selection *s01Membership
+		if a.descriptor != nil {
+			selection = a.descriptor.s01Membership
+		}
+		fold, err := newContinuityFold(p, selection)
 		if err != nil {
 			return operationalKeys{}, nil, err
 		}
@@ -137,7 +142,7 @@ func (a *operationalAuthority) a7Keys(p operationalProjection, st sm.State, prev
 				NextValidatorsHashHex: hex.EncodeToString(validators),
 			},
 		}
-		if p.Schema == a8ProjectionSchema && a.a7 != nil && a.a7.Member != nil {
+		if membershipProjection(p.Schema) && a.a7 != nil && a.a7.Member != nil {
 			// Track only the selected keys whose previous membership is
 			// needed to distinguish pristine entry from a later return.
 			c.firstNative = map[string]int64{a.a7.Member.Key: 0}
@@ -166,6 +171,9 @@ func (a *operationalAuthority) a7Keys(p operationalProjection, st sm.State, prev
 		event := "CEC_A7_CONTROL_HISTORY_CHECKED"
 		if p.Schema == a8ProjectionSchema {
 			event = "CEC_A8_CONTROL_HISTORY_CHECKED"
+		}
+		if p.Schema == s01ProjectionSchema {
+			event = "CEC_S01_CONTROL_HISTORY_CHECKED"
 		}
 		a.logger.Info(event, "from", from, "through", current.Height,
 			"controls", c.stream.next-before, "elapsed_ms", time.Since(started).Milliseconds())
@@ -252,7 +260,7 @@ func (a *operationalAuthority) a7CheckBlockControls(p operationalProjection, st 
 		if result.TxResults[i] == nil || result.TxResults[i].Code != 0 {
 			return errA7Controls
 		}
-		candidate, operations, err := a7EntryControl(entry)
+		candidate, operations, err := a7EntryControl(entry, p.Schema == s01ProjectionSchema)
 		if err != nil || operations > ^uint32(0)-position {
 			return errA7Controls
 		}
@@ -283,7 +291,7 @@ func a7WireBytes(raw []byte) (part, tail []byte, ok bool) {
 // Count flattened operations as the evaluator does. Admission markers and
 // retained segment controls are bookkeeping entries. A fee group contains
 // exactly one Transfer and its FeeContributions, with no administrative row.
-func a7EntryControl(raw types.Tx) ([]byte, uint32, error) {
+func a7EntryControl(raw types.Tx, s01 bool) ([]byte, uint32, error) {
 	body, tail, ok := a7WireBytes(raw)
 	if !ok || len(tail) != 0 || len(body) < 8 {
 		return nil, 0, errA7Controls
@@ -296,12 +304,16 @@ func a7EntryControl(raw types.Tx) ([]byte, uint32, error) {
 	if bytes.HasPrefix(body, []byte(group)) {
 		tail := body[len(group):]
 		for i := 0; i < 3; i++ {
-			_, tail, ok = a7WireBytes(tail)
+			var part []byte
+			part, tail, ok = a7WireBytes(tail)
 			if !ok {
 				return nil, 0, errA7Controls
 			}
+			if s01 && i == 0 && (len(part) < 5 || string(part[:4]) != "NAM3" || part[4] != 1) {
+				return nil, 0, errA7Controls
+			}
 		}
-		if len(tail) == 0 || tail[0] > 8 {
+		if len(tail) == 0 || tail[0] > 8 || (s01 && tail[0] != 0) {
 			return nil, 0, errA7Controls
 		}
 		n := uint32(tail[0])
@@ -324,7 +336,7 @@ func a7EntryControl(raw types.Tx) ([]byte, uint32, error) {
 		return nil, n + 1, nil
 	}
 	candidate, tail, ok := a7WireBytes(body)
-	if !ok || len(candidate) < 5 || string(candidate[:4]) != "NAM3" {
+	if !ok || len(candidate) < 5 || string(candidate[:4]) != "NAM3" || (s01 && candidate[4] == 2) {
 		return nil, 0, errA7Controls
 	}
 	for i := 0; i < 2; i++ {

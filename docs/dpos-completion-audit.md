@@ -1840,3 +1840,15 @@ and the separate [A8 support summary](https://github.com/echo28303/cec-support/b
 
 P7/B10 remains PARTIAL. D04, final D05 and D07 remain OPEN. T01–T04 remain
 `NOT_RUN` at qualification scope. Public activation remains disabled.
+
+### 2026-11-20 UTC — S01 owner decisions and inactive candidate
+
+The [S01 v1 decision record](dpos-s01-owner-decisions-v1.md) records Todd's
+approval of fail-closed halt and restoration of original authorized quorum
+custody for D04, and exclusion of public fee acceleration for D07. These
+selections supersede the historical OPEN rows for this release scope. The
+[S01 candidate and dependency matrix](dpos-s01-candidate-v1.md) identifies
+the inactive backend and the workload and dependency boundaries for S02/T01.
+Final D05 numbers, applicable external acceptance and T01–T04 release
+qualification remain outstanding. B10 remains PARTIAL and public activation
+remains disabled.
