@@ -577,6 +577,9 @@ def retained_recovery(live, previous):
     group, restart = prior["group"], prior["restart"]
     need(0 in group and restart in group and len(group) == len(set(group))
          and set(group).issubset(ORIGINALS) and len(group) < len(ORIGINALS), "S01_RETAINED_RECOVERY_SIGNING_GROUP")
+    failure = (retained / f"node-{restart}-2.stderr").read_bytes()
+    need(failure.strip() == b"MALFORMED" and hashlib.sha256(failure).hexdigest() == prior["previous_failure_sha256"],
+         "S01_RETAINED_RECOVERY_ORIGINAL_FAILURE")
     event_paths = sorted(previous.glob("event-*.json"))
     events = [read(path) for path in event_paths]
     need([row["event"] for row in events] == ["retained_original_halt_selected", "services_started", "committed",
