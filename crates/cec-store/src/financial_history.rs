@@ -547,12 +547,6 @@ impl FinancialHistory {
         &self,
         tx: Id,
     ) -> Result<Option<HistoricalPaymentDuties>, StoreError> {
-        Ok(self.read_settled_dependency(tx)?.map(|(_, duties)| duties))
-    }
-    fn read_settled_dependency(
-        &self,
-        tx: Id,
-    ) -> Result<Option<((u64, u32), HistoricalPaymentDuties)>, StoreError> {
         if !self.enabled() {
             return Ok(None);
         }
@@ -563,11 +557,12 @@ impl FinancialHistory {
         if reader.u8()? != 1 {
             return Err(StoreError::Integrity);
         }
-        let inclusion = (reader.u64()?, reader.u32()?);
-        if inclusion.0 == 0 {
+        let height = reader.u64()?;
+        let _: u32 = reader.u32()?;
+        let dependency: Id = reader.fixed()?;
+        if height == 0 || dependency == [0; 32] {
             return Err(StoreError::Integrity);
         }
-        let _: Id = reader.fixed()?;
         let mut duties = HistoricalPaymentDuties {
             ordinary_intents: reader.u64()?,
             ordinary_unsigned_intents: reader.u64()?,
@@ -589,7 +584,7 @@ impl FinancialHistory {
             _ => return Err(StoreError::Integrity),
         };
         reader.finish()?;
-        Ok(Some((inclusion, duties)))
+        Ok(Some(duties))
     }
     pub(super) fn retire_dependency(
         &mut self,
@@ -598,18 +593,14 @@ impl FinancialHistory {
         dependency: Id,
         duties: HistoricalPaymentDuties,
     ) -> Result<(), StoreError> {
-        self.imported.remove(&tx);
         if !self.enabled() {
             // Unused admission scratch has only the immutable signed input
             // stream. The owning import later constructs its private index.
+            self.imported.remove(&tx);
             return Ok(());
         }
-        if let Some((prior, _)) = self.read_settled_dependency(tx)? {
-            return if prior == inclusion {
-                Ok(())
-            } else {
-                Err(StoreError::Integrity)
-            };
+        if inclusion.0 == 0 || dependency == [0; 32] || !duties.financial_dependency {
+            return Err(StoreError::Integrity);
         }
         let mut value = vec![1];
         value.extend(inclusion.0.to_le_bytes());
@@ -631,7 +622,14 @@ impl FinancialHistory {
             value.extend(count.to_le_bytes());
         }
         value.push(u8::from(duties.local_reservation));
-        self.put(Self::settled_dependency_key(tx), value)
+        let key = Self::settled_dependency_key(tx);
+        match self.get(&key)? {
+            Some(prior) if prior != value => return Err(StoreError::Integrity),
+            Some(_) => {}
+            None => self.put(key, value)?,
+        }
+        self.imported.remove(&tx);
+        Ok(())
     }
     fn retired_ordinary_vote_key(id: u64) -> Vec<u8> {
         let mut key = vec![6];
@@ -786,11 +784,29 @@ mod tests {
         assert!(predecessor.imported(&tx));
         assert_eq!(predecessor.settled_dependency(tx).unwrap(), None);
         assert_eq!(history.settled_dependency(tx).unwrap(), Some(duties));
+        history
+            .retire_dependency(tx, (7, 0), [1; 32], duties)
+            .unwrap();
         assert!(
             history
                 .retire_dependency(tx, (8, 0), [1; 32], duties)
                 .is_err()
         );
+        assert!(
+            history
+                .retire_dependency(tx, (7, 0), [2; 32], duties)
+                .is_err()
+        );
+        let changed = HistoricalPaymentDuties {
+            ordinary_votes: 2,
+            ..duties
+        };
+        assert!(
+            history
+                .retire_dependency(tx, (7, 0), [1; 32], changed)
+                .is_err()
+        );
+        assert_eq!(history.settled_dependency(tx).unwrap(), Some(duties));
 
         let key = SigningKey::from_bytes(&[7; 32]);
         let context = Context {
