@@ -244,6 +244,7 @@ fn capacity_error_class(error: &crate::WalletError) -> &'static str {
         WalletError::PersonalConflict => "personal_record_conflict",
         WalletError::PersonalDependency => "personal_dependency",
         WalletError::TerminalOperation => "terminal_operation",
+        WalletError::FeeAccelerationUnavailable => "fee_acceleration_unavailable",
     }
 }
 fn capacity_probe_report(

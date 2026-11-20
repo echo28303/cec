@@ -129,7 +129,9 @@ class Live(a8.Live):
             need(all(reply.get("ok") is False and reply.get("code") == "FAST_PATH_DISABLED"
                      for reply in replies.values()), "S01_EXCLUDED_ACCELERATION_REFUSED_BEFORE_DECODE")
             after = census()
-            if before["height"] != after["height"]:
+            # A native stage can advance the journal before its block changes
+            # the committed head. Retry the same refused reads at a stable cut.
+            if (before["height"], before["durable_sequence"]) != (after["height"], after["durable_sequence"]):
                 return None
             need(before == after, "S01_EXCLUDED_ACCELERATION_ZERO_EFFECT")
             return replies, after
@@ -254,15 +256,16 @@ class Live(a8.Live):
                         or candidate["checked_state_hash_hex"] != cuts[i]["app_hash"]):
                     return None
                 need(candidate["tx_id_hex"] == transaction and candidate["payment_known"] is True
-                     and candidate["fact_known"] is True and candidate["restriction_count"] == 0
+                     and candidate["fact_known"] is True and candidate["historical_duty"] is True
+                     and candidate["restriction_count"] == 0
                      and status["active_financial_dependencies"] == 0
                      and status["archived_financial_dependencies"] == 1, "S01_ARCHIVAL_WRITER_ACCOUNTING")
                 found.append({"role": i, "candidate": candidate, "status": {key: status[key] for key in (
-                    "installed_root_hex", "completed_handovers", "active_financial_dependencies",
+                    "installed_root_hex", "financial_authority_hex", "completed_handovers", "active_financial_dependencies",
                     "archived_financial_dependencies", "retained_public_generation", "retained_private_generation")}})
             return found if len({row["status"]["installed_root_hex"] for row in found}) == 1 else None
 
-        facts = self.wait(observe, "S01_FIRST_COMPLETED_COMMON_CUT_ARCHIVES_EXACT_ORIGINAL", 180)
+        facts = self.wait(observe, "S01_COMPLETED_COMMON_CUT_ARCHIVES_EXACT_ORIGINAL", 180)
         for i in ORIGINALS:
             payment = self.api(i, "get_payment_status", tx_id_hex=transaction)
             saved = self.api(i, "get_artifact", tx_id_hex=transaction, kind="payment")
@@ -270,7 +273,20 @@ class Live(a8.Live):
                  and payment["data"]["checkpoint_height"] == included and saved.get("ok")
                  and hashlib.sha256(base64.b64decode(saved["data"]["artifact_b64"], validate=True)).hexdigest()
                  == candidate_hash, "S01_ARCHIVED_EXACT_ORIGINAL_LOOKUP")
-        self.mark("one_original_archived_at_completed_cut", transaction=transaction, inclusion=included, writers=facts)
+        first_covering_cut = None
+        for event in self.events:
+            if event["event"] != "financial_handover":
+                continue
+            directory = self.root / "collections" / (event["transition"] + "-" + self.output.name)
+            effective = read(directory / "handover-view.json")["target_effective_height"]
+            if effective - 1 >= included:
+                first_covering_cut = {"effective_height": effective, "transition": event["transition"],
+                                      "authority_hex": read(directory / "transition.json")["target_authority_hex"]}
+                break
+        need(first_covering_cut is not None, "S01_ARCHIVED_AFTER_INSTALLED_CUT")
+        at_first = all(row["status"]["financial_authority_hex"] == first_covering_cut["authority_hex"] for row in facts)
+        self.mark("one_original_archived_at_completed_cut", transaction=transaction, inclusion=included,
+                  first_covering_cut=first_covering_cut, observed_at_first_covering_cut=at_first, writers=facts)
 
     def verify_first_interval(self):
         first = read(self.root / "history/block-19.json")["result"]
