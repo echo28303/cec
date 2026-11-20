@@ -109,6 +109,8 @@ mod nam_payments_checks;
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
 mod nam_payments_native;
 pub mod native_amounts;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub mod native_batch_import;
 #[cfg(feature = "pndr-send-candidate")]
 pub mod send_input_plan;
 #[cfg(feature = "pndr-send-candidate")]

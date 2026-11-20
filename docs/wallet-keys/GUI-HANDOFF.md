@@ -1903,3 +1903,20 @@ history and owning balances. This is the caller contract, not a claim of passed
 cold readback or delivery. The guarded S03 diagnostic joins the workflow original
 via its native intent ID; a send request's distinct random `local_command` release
 ID must not be substituted for that original or used to infer financial completion.
+
+## W16–W20 S04 batch composition caller
+
+Use the existing Send draft surface for Add recipient and Add asset. Begin a
+native editor for the authenticated source and publish its complete preview.
+Keep original file line numbers on import errors. Show per-asset totals, the
+optional selected CEC fee and its conditional single-transaction funding
+arithmetic. Display an unavailable transaction count and preserve the
+distinction between this summary and an ordinary financial review.
+
+Present the exact draft revision before offering Replace. If the preview
+expands a kept message's audience, display the newly included recipients and
+obtain the user's explicit choice for that preview. Keep the private note on
+the local editor surface. Clear rendered preview copies on source switch and
+Lock. Template CRUD uses the existing private records, and template use enters
+the same draft preview. See the native table and template contract in
+[W16–W20 main backend notes](W16-W20-BACKEND.md#s04--recipient-first-batch-editor-local-tables-and-templates).

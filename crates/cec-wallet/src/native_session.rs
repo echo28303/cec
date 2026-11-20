@@ -114,10 +114,10 @@ pub use recovery_inventory::{
 #[path = "native_personal_records.rs"]
 mod personal_records;
 pub use personal_records::{
-    AppliedPersonalRecords, ContactDestinationView, MAX_CONTACT_SEARCH_QUERY_BYTES,
-    MAX_CONTACT_SEARCH_RESULTS, PersonalAccountView, PersonalApplication, PersonalContextView,
-    PersonalOrigin, PersonalRecordView, PersonalRecords, PersonalRecordsView,
-    PersonalSyncEnrollment, PersonalValueView,
+    AppliedPersonalRecords, BatchTemplateLegView, ContactDestinationView,
+    MAX_CONTACT_SEARCH_QUERY_BYTES, MAX_CONTACT_SEARCH_RESULTS, PersonalAccountView,
+    PersonalApplication, PersonalContextView, PersonalOrigin, PersonalRecordView, PersonalRecords,
+    PersonalRecordsView, PersonalSyncEnrollment, PersonalValueView,
 };
 pub(crate) use personal_records::{
     record_view as personal_record_view, view as restored_personal_view,

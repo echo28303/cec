@@ -30,6 +30,10 @@ mod tests;
 mod share_intake;
 pub use share_intake::{ShareDraftChoice, ShareDraftOutcome, ShareIntake};
 
+#[path = "native_batch_editor.rs"]
+mod batch_editor;
+pub use batch_editor::*;
+
 pub const MAX_NETWORKS: usize = 8;
 pub const MAX_DRAFTS: usize = 16;
 pub const MAX_DRAFT_BYTES: usize = 64 * 1024;
@@ -256,6 +260,24 @@ struct Draft {
     parent: Option<Id>,
     account: AccountIdentity,
     fields: DraftFields,
+    // Omission preserves existing canonical draft and mutation bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    batch: Option<BatchDraft>,
+}
+impl Draft {
+    fn selected_fee(&self) -> Option<u64> {
+        self.batch.map_or_else(
+            // Old zero-fee DATA did not distinguish an explicit zero from
+            // an unset field. Keep the bytes and leave that selection unknown.
+            || (self.fields.fee != 0).then_some(self.fields.fee),
+            |batch| batch.fee_selected.then_some(self.fields.fee),
+        )
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchDraft {
+    fee_selected: bool,
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -323,7 +345,15 @@ impl State {
                         .all(|p| p.id != d.id && !p.account.same_source(&d.account))
                     && context_valid(d.account.context.into())
                     && encode(&d.fields)?.len() <= MAX_DRAFT_BYTES
-                    && d.fields.rows.len() <= input::MAX_INPUT_ROWS,
+                    && match d.batch {
+                        None => d.fields.rows.len() <= input::MAX_INPUT_ROWS,
+                        Some(batch) => {
+                            !d.fields.rows.is_empty()
+                                && d.fields.rows.len() <= MAX_BATCH_ROWS
+                                && d.fields.request_id.is_none()
+                                && (batch.fee_selected || d.fields.fee == 0)
+                        }
+                    },
             )?;
             if !contexts.contains(&d.account.context) {
                 contexts.push(d.account.context);
@@ -376,6 +406,7 @@ pub struct DraftView {
     pub revision: Id,
     pub parent: Option<Id>,
     pub fields: DraftFields,
+    pub selected_fee: Option<u64>,
 }
 pub struct BatchPreparation {
     token: ViewToken,
@@ -412,6 +443,7 @@ pub struct NativeNetwork {
     generation: u64,
     directory: PathBuf,
     share_generation: u64,
+    batch_generation: u64,
     vault: Id,
     native: Option<(Arc<InteractiveAuthority>, Session)>,
     uncertain: bool,
@@ -459,6 +491,7 @@ impl NativeNetwork {
             instance: random()?,
             generation: 0,
             share_generation: 0,
+            batch_generation: 0,
             directory: key.root().to_owned(),
             vault: key.vault_id(),
             native: None,
@@ -506,6 +539,7 @@ impl NativeNetwork {
             instance: random()?,
             generation: 0,
             share_generation: 0,
+            batch_generation: 0,
             directory: key.root().to_owned(),
             vault: key.vault_id(),
             native: None,
@@ -983,7 +1017,7 @@ impl NativeNetwork {
         revision: Id,
         fields: DraftFields,
     ) -> Result<()> {
-        self.edit_draft_inner(token, account, id, parent, revision, fields)
+        self.edit_draft_inner(token, account, id, parent, revision, fields, false)
             .map(|_| ())
     }
     fn edit_draft_inner(
@@ -994,6 +1028,7 @@ impl NativeNetwork {
         parent: Option<Id>,
         revision: Id,
         fields: DraftFields,
+        replace_batch_from_share: bool,
     ) -> Result<bool> {
         self.draft_scope(token, account)?;
         require(id != [0; 32] && revision != [0; 32] && parent != Some(revision))?;
@@ -1008,25 +1043,40 @@ impl NativeNetwork {
         if self.replay(revision, intent)? {
             return Ok(true);
         }
-        let mut state = self.state.clone();
-        let next = Draft {
-            id,
+        if !replace_batch_from_share
+            && self
+                .state
+                .drafts
+                .iter()
+                .any(|draft| draft.id == id && draft.batch.is_some())
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.install_draft(
             revision,
-            parent,
-            account: account.identity.clone(),
-            fields,
-        };
-        if let Some(old) = state.drafts.iter_mut().find(|d| d.id == id) {
-            require(old.account == account.identity && parent == Some(old.revision))?;
+            intent,
+            Draft {
+                id,
+                revision,
+                parent,
+                account: account.identity.clone(),
+                fields,
+                batch: None,
+            },
+        )?;
+        Ok(false)
+    }
+    fn install_draft(&mut self, revision: Id, intent: Id, next: Draft) -> Result<()> {
+        let mut state = self.state.clone();
+        if let Some(old) = state.drafts.iter_mut().find(|d| d.id == next.id) {
+            require(old.account == next.account && next.parent == Some(old.revision))?;
             *old = next;
         } else {
-            require(parent.is_none())?;
+            require(next.parent.is_none())?;
             state.drafts.push(next);
         }
-        // State validation also owns one-per-source-account occupancy, including
-        // alternate backend descriptors and authenticated old-format records.
-        self.commit(revision, intent, state)?;
-        Ok(false)
+        // The same state validation and store CAS own occupancy for all formats.
+        self.commit(revision, intent, state)
     }
     /// Discover the selected account's current draft after navigation or cold
     /// reopen. Absence is explicit and never manufactures a fresh draft.
@@ -1053,6 +1103,7 @@ impl NativeNetwork {
                     revision: d.revision,
                     parent: d.parent,
                     fields: d.fields.clone(),
+                    selected_fee: d.selected_fee(),
                 })
             })
             .map_err(refused)
@@ -1142,7 +1193,9 @@ impl NativeNetwork {
             .find(|d| d.id == id && d.revision == revision && d.account == account.identity)
             .ok_or(WalletError::RecoveryGuarded)?;
         require(
-            d.account.context == self.state.selected.context && inputs.len() == d.fields.rows.len(),
+            d.account.context == self.state.selected.context
+                && inputs.len() == d.fields.rows.len()
+                && (d.batch.is_none() || d.fields.rows.len() == 1),
         )?;
         require(
             inputs
@@ -1180,6 +1233,13 @@ impl NativeNetwork {
     ) -> Result<BatchPreparation> {
         self.require_writable()?;
         account.check_wallet(wallet, session)?;
+        require(
+            self.state
+                .drafts
+                .iter()
+                .find(|d| d.id == id)
+                .is_some_and(|d| d.batch.is_none_or(|batch| batch.fee_selected)),
+        )?;
         let command = self.checked_draft(token, account, id, revision, inputs, trusted_now)?;
         let binding = hash(&encode(&(
             self.instance,

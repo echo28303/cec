@@ -188,6 +188,13 @@ fn lease(root: &Path) -> Result<File> {
     files::lease_current(&path, &file)?;
     Ok(file)
 }
+pub(crate) fn allocation_receipt_digest(receipt: &cec_wallet_catalog::Receipt) -> Result<Id> {
+    Ok(digest(
+        b"CEC-S11-ALLOCATION-RECEIPT-v1\0",
+        &serde_json::to_vec(receipt).map_err(|_| WalletError::Artifact)?,
+    ))
+}
+
 impl ProtectedSetup {
     /// A fixed read-only selection is available only before a saved selector
     /// exists. Never bypass an existing selection or a partial initialization.
@@ -416,10 +423,7 @@ impl ProtectedSetup {
             wallet: data.allocation.scope.wallet_id,
             origin: data.allocation.scope.root_ref,
             owner: account.owner()?,
-            allocation: digest(
-                b"CEC-S11-ALLOCATION-RECEIPT-v1\0",
-                &serde_json::to_vec(receipt).map_err(|_| WalletError::Artifact)?,
-            ),
+            allocation: allocation_receipt_digest(receipt)?,
             backend: binding.backend.clone(),
             context,
             key: self.exchange_record_key()?,
@@ -486,6 +490,24 @@ impl NetworkStore {
         self.check()?;
         Ok((selected, pending))
     }
+    /// Hold the protected revision stable through a render-only callback.
+    /// Lifecycle is held by the caller, in the same order as a durable update.
+    pub(crate) fn publish_snapshot<T>(
+        &self,
+        expected: &NetworkSnapshot,
+        publish: impl FnOnce() -> T,
+    ) -> Result<T> {
+        self.check()?;
+        let guard = lease(self.key.root())?;
+        let selected = self.read_path(&self.key.root().join(SELECTED))?;
+        if &selected != expected || self.pending()?.is_some() {
+            return Err(refused());
+        }
+        files::lease_current(&self.key.root().join(LOCK), &guard)?;
+        self.check()?;
+        Ok(publish())
+    }
+
     /// Replay an authenticated native command intent without reconstructing an
     /// obsolete aggregate. Later selected edits remain selected unchanged.
     /// This is bookkeeping only; the selector owns command-specific intent hashes.

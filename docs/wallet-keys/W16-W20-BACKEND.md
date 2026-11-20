@@ -343,3 +343,104 @@ reply for an exact retained request, without contacting the actor. No receipt
 before an attempt returns `None`; a retained attempt with a missing receipt stays
 Unknown/guarded. This DATA never establishes current financial finality, renews
 terms or permits redelivery. Query the same original for its owning outcome.
+
+## S04 — recipient-first batch editor, local tables and templates
+
+Open the selected `NativeNetwork`, authenticate the original `AccountRoute`
+and current wallet session, and open `RecipientTrust`. Call
+`begin_batch_editor` with the genesis for that authenticated retained cut.
+The editor takes denominations and resource policy from the same retained view
+used for saved-cut Send planning. Each distinct recipient resolves through the
+native accepted receiving history. An input root, a saved contact name, and a
+ticker carry no authority.
+
+### Edit, display, and save
+
+- Begin with one row. Add or remove recipients and asset legs by passing the
+  complete proposed rows and separate `BatchTerms` to `preview` or `revise`.
+  A row names the full receiving root and asset and contains native exact
+  denomination text. Unresolved rows remain editable and block apply.
+- Call `publish` to render the preview for its exact source, retained cut,
+  protected selection and draft revision. A complete summary exposes groups
+  sorted by full root, stable input order within each group, full destination
+  and policy identifiers, and per-asset exact totals sorted by full asset ID.
+  The two sides of every duplicate root/asset pair are reported.
+- An optional selected CEC fee gives conditional single-transaction arithmetic
+  of CEC principal plus that fee once. An absent fee leaves CEC funding
+  unavailable. Input selection, change, live protection and quotes require
+  their financial owners. Transaction count remains unavailable without a real
+  plan. The active NAM proof shape and authenticated resource policy can
+  report a bound or leave input planning required.
+- Supply `Create` or `Replace` with the displayed exact draft ID and parent.
+  Create reports an existing draft without writing over it. When a kept shared
+  message gains recipients, show `added_audience` and require an explicit
+  choice for that preview. Keep the private note in its own installation-local
+  field. Reopen with a new editor and `reopen` after saving or restarting.
+  A stale saved receiving policy remains unresolved with the original signed
+  bytes retained. A signed payment request stays on its ordinary S01 route.
+- A preview is ephemeral. A new editor, changed selection or source, and Lock
+  revoke its fresh publication and apply. The original `retry` path only
+  acknowledges an already selected exact mutation. It preserves successors
+  and cannot apply an old proposal. For a pending protected candidate after
+  process loss, use the existing `open_saved` exact operation recovery.
+
+S04 keeps the existing canonical draft rows and exact original receiving
+bytes. The existing 64 KiB encoded draft limit includes signed objects and
+notes. The editor admits up to 64 proposed rows and 4 KiB of private note text
+within that limit. These budgets bound private storage and rendering. They are
+independent of the proof shape. Working draft discard and the ordinary
+one-row S03 planning/review entry points retain their existing ownership.
+Multi-row S04 drafts refuse the ordinary financial handoff.
+
+### Deliberate local CSV and TSV
+
+The trusted picker supplies an already opened regular local file to
+`preview_file`, which reads from the beginning, or hands the native owner its immutable bytes once
+through `preview_import`. Select CSV or TSV deliberately. Version 1 requires
+the three exact fields `recipient_root,asset_id,amount` in that order, with tab
+separators for TSV. The root and asset are 64 lowercase hexadecimal digits.
+Use 64 zeros for CEC. Context comes from the native selection. An extra context
+or private field in the schema is a whole-document refusal.
+
+Use UTF-8 without BOM, LF or CRLF and an optional final newline. Quoting,
+multiline cells, repeated or missing headers, incomplete rows and extra
+columns are structural refusals. Amounts use the native exact denomination
+grammar. For CSV enter decimal values without grouping commas. Fields are
+inert text. Render invalid cells as text with controls visibly escaped.
+URLs, paths, formulas, ticker aliases and dynamic Max can never resolve as legs.
+
+The parser caps one input at 64 KiB, 64 data rows and 256 bytes per field to
+bound reading, preview construction and native resolution. Preview contains
+the original file line numbers and all recoverable field and duplicate errors.
+`revise` validates the whole edited table again. Apply binds the acquired file
+digest and exact edited input to the native draft CAS. Import starts with
+empty message and private note and an unselected fee. An explicit replacement
+uses those displayed terms unless the user edits them before applying.
+
+### Private templates
+
+`PersonalValue::BatchTemplate` uses the existing personal-record CRUD
+and the existing `Template` sync family. Save, update, list and remove with
+the native personal-record methods and their causal revisions. A template
+stores its authenticated source scope, name and up to 32 ordered full
+recipient/asset patterns. A leg carries an optional positive exact atom count
+serialized as a decimal string. Amount-less legs require editing before apply.
+The existing 16 KiB record and 1 MiB snapshot limits apply. Ordinary legacy
+template records remain readable. Native draft application uses the original
+derived account route. Imported catalog identities can remain scoped metadata
+without acquiring a Send route.
+
+`preview_template` reads the one live exact revision through the protected
+owner. It checks source context, recipient policy and authenticated asset
+precision. A conflicting, deleted, replaced or foreign revision refuses.
+Use the preview's normal edit and draft CAS paths. Template use leaves the
+message, installation-private note and fee unset. No financial quote, lock,
+original, fresh authorization, or dynamic Max is stored in a template.
+Manual same-wallet personal sync and encrypted FullWallet metadata
+capture/application carry the same record revisions. Another wallet's
+access to a shared account conveys no access to the first wallet's templates.
+
+The [native batch editor example](../../crates/cec-wallet/examples/batch_editor.rs)
+shows the protected caller and cold reopen. S04 performs draft editing and
+personal metadata operations only. Guided splitting, batch financial execution,
+GUI and public activation remain outside S04.

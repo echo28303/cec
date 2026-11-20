@@ -3,8 +3,8 @@
 //! an interruption reconciles only those exact original snapshot bytes.
 use super::*;
 use crate::personal_records::{
-    MAX_SNAPSHOT_BYTES, PersonalAccount, PersonalMutation, PersonalResolution, PersonalSnapshot,
-    PersonalValue,
+    BatchTemplateLeg, MAX_SNAPSHOT_BYTES, PersonalAccount, PersonalMutation, PersonalResolution,
+    PersonalSnapshot, PersonalValue,
 };
 use crate::protected_records::{OVERHEAD, RecordPurpose, SelectedRecordKey};
 use crate::wallet_recovery_package::files;
@@ -446,6 +446,35 @@ impl PersonalStore {
         self.check(&admit)?;
         Ok(snapshot)
     }
+    /// Hold the ordinary writer lease through the caller's native proposal or
+    /// draft CAS. The caller may use the network boundary and must not reenter
+    /// the personal store.
+    pub(crate) fn with_current_batch_template<T>(
+        &self,
+        id: Id,
+        revision: Id,
+        backend: &cec_wallet_catalog::BackendReference,
+        admit: impl Fn() -> Result<()>,
+        use_template: impl FnOnce(&PersonalAccount, &[BatchTemplateLeg]) -> Result<T>,
+    ) -> Result<T> {
+        self.check(&admit)?;
+        let catalog = self.catalog()?;
+        let lease = self.lease()?;
+        let snapshot = self.read(false)?;
+        let PersonalValue::BatchTemplate { account, legs, .. } =
+            snapshot.current_value(id, revision)?
+        else {
+            return Err(refused());
+        };
+        self.account(account, &catalog, Some(backend))?;
+        self.check(&admit)?;
+        let lock_path = self.key.root().join("setup.lock");
+        files::lease_current(&lock_path, &lease)?;
+        let result = use_template(account, legs)?;
+        files::lease_current(&lock_path, &lease)?;
+        self.check(&admit)?;
+        Ok(result)
+    }
     fn catalog(&self) -> Result<Option<Catalog>> {
         if self.captured.is_some() {
             return Ok(None);
@@ -459,7 +488,12 @@ impl PersonalStore {
         .map(Some)
         .map_err(catalog_error)
     }
-    fn account(&self, account: &PersonalAccount, catalog: &Option<Catalog>) -> Result<()> {
+    fn account(
+        &self,
+        account: &PersonalAccount,
+        catalog: &Option<Catalog>,
+        expected_backend: Option<&cec_wallet_catalog::BackendReference>,
+    ) -> Result<()> {
         account.validate(self.scope)?;
         match account {
             PersonalAccount::Derived {
@@ -501,6 +535,7 @@ impl PersonalStore {
                 if backend.genesis != identity.genesis
                     || backend.configuration != identity.configuration
                     || backend.profile != identity.profile
+                    || expected_backend.is_some_and(|expected| expected != backend)
                 {
                     return Err(refused());
                 }
@@ -516,7 +551,7 @@ impl PersonalStore {
                         .map_err(catalog_error)?
                         == Some(receipt)
                 };
-                if !matches {
+                if !matches || expected_backend.is_some() {
                     // Captured custody cannot authenticate a newer Catalog row.
                     return Err(refused());
                 }
@@ -526,16 +561,10 @@ impl PersonalStore {
     }
     fn value(&self, value: &PersonalValue, catalog: &Option<Catalog>) -> Result<()> {
         value.validate(self.scope)?;
-        match value {
-            PersonalValue::Annotation { account, .. } | PersonalValue::Template { account, .. } => {
-                self.account(account, catalog)
-            }
-            PersonalValue::Note {
-                account: Some(account),
-                ..
-            } => self.account(account, catalog),
-            _ => Ok(()),
+        if let Some(account) = value.account() {
+            self.account(account, catalog, None)?;
         }
+        Ok(())
     }
     pub(crate) fn mutate(
         &self,

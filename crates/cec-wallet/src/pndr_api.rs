@@ -160,7 +160,7 @@ pub(crate) fn activity_cursor(value: &str) -> Option<ActivityCursor> {
         hex::decode(raw).ok()?.try_into().ok()?,
     ))
 }
-fn memo_valid(value: &str) -> bool {
+pub(crate) fn memo_valid(value: &str) -> bool {
     value.len() <= MAX_MEMO_BYTES && !value.chars().any(char::is_control)
 }
 fn request_id_valid(value: &Option<String>) -> bool {
