@@ -43,6 +43,15 @@ storage. Unavailable resources, originals, current authority or required
 history preserve obligations and can hold progress. The original [Path A
 decision and adoption](dpos-b10-lifetime-decision.md) describe the assumptions.
 
+The writer moves an exact settled dependency out of its active projection
+after a completed all-old/all-target cut authenticates its inclusion. The
+private archive binds the inclusion, dependency digest and historical duty
+counts. The original journal, certificates and receipts remain available to
+replay and exact lookup. A still-emittable vote, uncertain effect or incomplete
+original keeps its active capacity allocation. Pending work, note capacity,
+actual filesystem space, and native coordinate and file-size domains still
+constrain progress. These are operating limits for the isolated candidate.
+
 ## S02 measurement and remaining external acceptance
 
 T01 measures named representative hardware, cadence, proposal and queue

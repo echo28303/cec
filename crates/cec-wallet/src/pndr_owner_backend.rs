@@ -1021,7 +1021,7 @@ mod projection_tests {
     fn unavailable_fee_acceleration_is_a_typed_refusal() {
         let response = RuntimeResponse::refused(code(&WalletError::FeeAccelerationUnavailable));
         let wire = serde_json::to_value(&response).unwrap();
-        assert_eq!(wire["status"], "REFUSED");
+        assert_eq!(wire["status"], "refused");
         assert_eq!(wire["error_code"], "FEE_ACCELERATION_UNAVAILABLE");
         let decoded: RuntimeResponse = serde_json::from_value(wire).unwrap();
         assert!(decoded.error_code == Some(ResponseCode::FeeAccelerationUnavailable));
