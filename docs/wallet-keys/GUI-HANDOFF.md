@@ -1920,3 +1920,40 @@ the local editor surface. Clear rendered preview copies on source switch and
 Lock. Template CRUD uses the existing private records, and template use enters
 the same draft preview. See the native table and template contract in
 [W16–W20 main backend notes](W16-W20-BACKEND.md#s04--recipient-first-batch-editor-local-tables-and-templates).
+
+## W16–W20 S05 batch payment caller
+
+1. Start with the exact saved draft revision and call
+   `NativeNetwork::plan_draft_payment`. Route its `Send` variant to the
+   existing S03 review and original. For its `Batch` variant, display the
+   whole `BatchPaymentSummary` through `publish_batch_plan` before calling
+   `select_batch_plan`. Offer an atomic transaction when it fits. Offer a
+   guided split for a supported capacity-constrained plan and obtain separate
+   opt-in. Show complete part membership, exact recipient assets and amounts,
+   each fee and the aggregate CEC funding. A split can finish in part.
+2. For each child, use `review_batch_part` and `publish_batch_review`. Show
+   the updated whole summary and the child's complete `BatchFinancialReviewView`
+   before asking the user to approve that child. Keep exact values visible even
+   with Hide Amounts. Show the full message audience and keep the installation
+   private note inside the editor. Publication callbacks only copy or render
+   DATA. Clear private copies on Lock or source change.
+3. Call `approve_batch_part` only for that displayed child, then consume
+   `NativeApprovedSend::deliver_once`. Remember the stable original ID and the
+   protected batch's source, draft ID and revision. On an interruption use the
+   reported operation IDs and original route to reconcile what was retained.
+   Reopen fixed membership with `open_batch_selection` before later reviews.
+   Changed terms on an unapproved child require the refreshed whole summary
+   and fresh approval of that exact child. Each child has its own one-use
+   dispatch handle.
+4. Use `observe_batch` for mixed and cold results, including after a draft
+   disappears. Show an unapproved part, uncertain association, retained
+   original, historical attempt result and owning financial status according
+   to the returned fields. Unknown remains unresolved. A verified part can
+   stay visible while another is unresolved. Advance only after earlier
+   originals have owner-verified finality and initial protection. Recipient
+   retrieval and spendability have their own evidence.
+
+The [S05 backend contract](W16-W20-BACKEND.md#s05--managed-batch-execution-and-guided-splits)
+defines the native entry points and observation requirements. This handoff
+describes the backend caller. GUI and native journey qualification remain
+pending.

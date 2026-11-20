@@ -98,6 +98,16 @@ impl NativeSendReview {
 }
 
 impl NativeApprovedSend {
+    pub(crate) fn from_retained(
+        original: OriginalCommandRoute,
+        authorization: WireAuthorization,
+    ) -> Self {
+        Self {
+            original,
+            authorization,
+        }
+    }
+
     pub fn original(&self) -> &OriginalCommandRoute {
         &self.original
     }
@@ -357,10 +367,10 @@ impl NativeNetwork {
             Ok(authorization)
         })();
         match result {
-            Ok(authorization) => Ok(NativeApprovedSend {
-                original: retained_original.expect("retained original before dispatch grant"),
+            Ok(authorization) => Ok(NativeApprovedSend::from_retained(
+                retained_original.expect("retained original before dispatch grant"),
                 authorization,
-            }),
+            )),
             Err(cause) => Err(SendApprovalFailure {
                 cause,
                 original_id,

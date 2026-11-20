@@ -31,6 +31,18 @@ pub(super) struct Generated {
     pub native: [SigningKey; 4],
 }
 
+pub(super) fn fixture_token(asset: Id, issuer: Id, issued: u64) -> TokenRecord {
+    TokenRecord {
+        asset,
+        precision: 2,
+        issuer,
+        policy: SupplyPolicy::LifetimeCap(issued.into()),
+        lifetime_issued: issued.into(),
+        burned: 0,
+        authority_nonce: 0,
+    }
+}
+
 pub(super) fn generate(owner: Id, token: Id) -> Generated {
     let artifacts = Arc::new(Artifacts::derive().unwrap());
     let policy = ResourcePolicy {
@@ -62,15 +74,7 @@ pub(super) fn generate(owner: Id, token: Id) -> Generated {
             burned: 0,
             eligible_rewards: 0,
         },
-        &[TokenRecord {
-            asset: token,
-            precision: 2,
-            issuer: admission,
-            policy: SupplyPolicy::LifetimeCap(1400),
-            lifetime_issued: 1400,
-            burned: 0,
-            authority_nonce: 0,
-        }],
+        &[fixture_token(token, admission, 1400)],
     )
     .unwrap();
     let owner = FieldBytes::new(owner).unwrap();

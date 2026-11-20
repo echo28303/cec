@@ -12,8 +12,8 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -22,8 +22,23 @@ pub struct ReplyLoss {
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
     pub dropped: Arc<AtomicBool>,
+    counts: Arc<FinancialDispatches>,
+    target: Arc<LossTarget>,
     paths: Vec<(PathBuf, cec_core::local_socket::PinnedSocketPath)>,
 }
+#[derive(Default)]
+struct FinancialDispatches {
+    confirm: AtomicUsize,
+    reserve: AtomicUsize,
+    continue_original: AtomicUsize,
+}
+
+enum LossTarget {
+    FirstAccepted,
+    Exact(Mutex<Option<String>>),
+    ObserveOnly,
+}
+
 fn read(stream: &mut UnixStream) -> Vec<u8> {
     let mut len = [0; 4];
     stream.read_exact(&mut len).unwrap();
@@ -42,8 +57,44 @@ fn write(stream: &mut UnixStream, raw: &[u8]) -> std::io::Result<()> {
 }
 impl ReplyLoss {
     pub fn start(path: &Path, actor: &Path, receipt: &Path) -> Self {
+        Self::with_target(path, actor, receipt, LossTarget::FirstAccepted)
+    }
+
+    pub fn exact(path: &Path, actor: &Path, receipt: &Path) -> Self {
+        Self::with_target(path, actor, receipt, LossTarget::Exact(Mutex::new(None)))
+    }
+
+    pub fn observe_only(path: &Path, actor: &Path, receipt: &Path) -> Self {
+        Self::with_target(path, actor, receipt, LossTarget::ObserveOnly)
+    }
+
+    pub fn withhold_once(&self, original_id: &str) {
+        let LossTarget::Exact(selected) = self.target.as_ref() else {
+            panic!("reply withholding requires the exact-target proxy");
+        };
+        assert_eq!(original_id.len(), 32);
+        assert!(
+            selected
+                .lock()
+                .unwrap()
+                .replace(original_id.to_owned())
+                .is_none()
+        );
+    }
+
+    pub fn financial_dispatches(&self) -> [usize; 3] {
+        [
+            self.counts.confirm.load(Ordering::Acquire),
+            self.counts.reserve.load(Ordering::Acquire),
+            self.counts.continue_original.load(Ordering::Acquire),
+        ]
+    }
+
+    fn with_target(path: &Path, actor: &Path, receipt: &Path, target: LossTarget) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let dropped = Arc::new(AtomicBool::new(false));
+        let counts = Arc::new(FinancialDispatches::default());
+        let target = Arc::new(target);
         let mut threads = Vec::new();
         let mut paths = Vec::new();
         for control in [false, true] {
@@ -65,6 +116,8 @@ impl ReplyLoss {
             listener.set_nonblocking(true).unwrap();
             let s = stop.clone();
             let d = dropped.clone();
+            let counts = counts.clone();
+            let target = target.clone();
             let actor = cec_core::local_socket::PinnedSocketPath::new(&actor).unwrap();
             let receipt = receipt.to_owned();
             let thread = thread::spawn(move || {
@@ -86,8 +139,35 @@ impl ReplyLoss {
                         .unwrap_or(&parsed)
                         .get("command")
                         .unwrap();
+                    let operation = &typed["operation"];
+                    let financial = match typed["command"].as_str() {
+                        Some("contact_payment") => match operation["operation"].as_str() {
+                            Some("confirm") => Some(&counts.confirm),
+                            Some("reserve") => Some(&counts.reserve),
+                            Some("continue") => Some(&counts.continue_original),
+                            _ => None,
+                        },
+                        Some("recovered_operation_continue") => Some(&counts.continue_original),
+                        _ => None,
+                    };
+                    if let Some(count) = financial {
+                        count.fetch_add(1, Ordering::AcqRel);
+                        if matches!(*target, LossTarget::ObserveOnly) {
+                            continue;
+                        }
+                    }
                     let confirm = typed["command"] == "contact_payment"
-                        && typed["operation"]["operation"] == "confirm";
+                        && operation["operation"] == "confirm";
+                    let selected = confirm
+                        && match target.as_ref() {
+                            LossTarget::FirstAccepted => true,
+                            LossTarget::Exact(id) => id
+                                .lock()
+                                .unwrap()
+                                .as_deref()
+                                .is_some_and(|id| operation["command_id"] == id),
+                            LossTarget::ObserveOnly => false,
+                        };
                     let started = Instant::now();
                     actor.check_current().unwrap();
                     let mut backend = UnixStream::connect(actor.kernel_path()).unwrap();
@@ -117,7 +197,10 @@ impl ReplyLoss {
                             .unwrap();
                         file.sync_all().unwrap();
                     }
-                    if confirm && reply["status"] == "accepted" && !d.swap(true, Ordering::AcqRel) {
+                    let eligible_reply = reply["status"] == "accepted"
+                        || (matches!(target.as_ref(), LossTarget::Exact(_))
+                            && reply["status"] == "unknown");
+                    if selected && eligible_reply && !d.swap(true, Ordering::AcqRel) {
                         let record = json!({"boundary":"real actor Confirm reply received then deliberately dropped","request_envelope_sha256":hex::encode(Sha256::digest(&request)),"command_id":typed["operation"]["command_id"],"actor_status":reply["status"]});
                         let mut file = fs::OpenOptions::new()
                             .write(true)
@@ -143,6 +226,8 @@ impl ReplyLoss {
             stop,
             threads,
             dropped,
+            counts,
+            target,
             paths,
         }
     }

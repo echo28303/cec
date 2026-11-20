@@ -9,7 +9,7 @@ use cec_crypto::pndr_nd1 as nd1;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 use zeroize::Zeroizing;
 
 /// Both explicitly checked transports enter the same durable release and
@@ -838,7 +838,7 @@ fn choose_asset_funding(
     smallest: Option<(u64, Id)>,
     ordinary: bool,
     exact: bool,
-) -> Result<(Vec<Id>, u128)> {
+) -> Result<(Vec<(u64, Id)>, u128)> {
     let candidates = if ordinary && !exact {
         smallest.map(|n| vec![n]).unwrap_or(largest)
     } else {
@@ -853,7 +853,7 @@ fn choose_asset_funding(
         total = total
             .checked_add(u128::from(amount))
             .ok_or(WalletError::Arithmetic)?;
-        selected.push(nf);
+        selected.push((amount, nf));
     }
     if total < needed {
         return Err(WalletError::Insufficient);
@@ -889,7 +889,7 @@ impl CheckedFunding {
                 .min();
             let (asset_selected, total) =
                 choose_asset_funding(needed, largest, smallest, ordinary, exact)?;
-            selected.extend(asset_selected);
+            selected.extend(asset_selected.into_iter().map(|(_, nf)| nf));
             if total > needed {
                 changes.push((
                     asset,
@@ -937,6 +937,100 @@ impl CheckedFunding {
     }
 }
 
+/// One bounded authenticated input scan for all partition thresholds. Notes
+/// and assignments stay in the owner. Only aggregate and shape leave this call.
+#[derive(Default)]
+pub(crate) struct CheckedBatchFunding {
+    by_asset: BTreeMap<Id, BTreeMap<u64, Vec<Id>>>,
+    totals: BTreeMap<Id, u128>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct BatchFundingNote {
+    pub(crate) asset: Id,
+    pub(crate) amount: u64,
+    pub(crate) nullifier: Id,
+}
+
+impl CheckedBatchFunding {
+    pub(crate) fn observe(&mut self, asset: Id, amount: u64, nullifier: Id) -> Result<()> {
+        let total = self.totals.entry(asset).or_default();
+        *total = total
+            .checked_add(u128::from(amount))
+            .ok_or(WalletError::Arithmetic)?;
+        // The owning scan visits nullifiers in strictly ascending order.
+        self.by_asset
+            .entry(asset)
+            .or_default()
+            .entry(amount)
+            .or_default()
+            .push(nullifier);
+        Ok(())
+    }
+
+    pub(crate) fn available(&self, asset: Id, excluded: &BTreeMap<Id, BatchFundingNote>) -> u128 {
+        // Exclusions are distinct notes selected from this authenticated
+        // index. Their sum is bounded by the checked original total.
+        let used = excluded
+            .values()
+            .filter(|note| note.asset == asset)
+            .map(|note| u128::from(note.amount))
+            .sum::<u128>();
+        self.totals.get(&asset).copied().unwrap_or_default() - used
+    }
+
+    pub(crate) fn select(
+        &self,
+        required: &BTreeMap<Id, u128>,
+        excluded: &BTreeMap<Id, BatchFundingNote>,
+    ) -> Result<(Vec<BatchFundingNote>, Vec<(Id, u64)>)> {
+        let mut inputs = Vec::new();
+        let mut changes = Vec::new();
+        for (&asset, &needed) in required {
+            let amounts = self.by_asset.get(&asset).ok_or(WalletError::Insufficient)?;
+            // The ordinary owner first takes the smallest sufficient eligible
+            // note, then falls back to largest first with the same tie break.
+            let smallest = u64::try_from(needed).ok().and_then(|threshold| {
+                amounts.range(threshold..).find_map(|(&amount, notes)| {
+                    notes
+                        .iter()
+                        .copied()
+                        .find(|nf| !excluded.contains_key(nf))
+                        .map(|nf| (amount, nf))
+                })
+            });
+            let largest = if smallest.is_some() {
+                Vec::new()
+            } else {
+                amounts
+                    .iter()
+                    .rev()
+                    .flat_map(|(&amount, notes)| notes.iter().map(move |nf| (amount, *nf)))
+                    .filter(|(_, nf)| !excluded.contains_key(nf))
+                    .take(cec_nam::note::INPUTS)
+                    .collect()
+            };
+            let (selected, total) = choose_asset_funding(needed, largest, smallest, true, false)?;
+            inputs.extend(
+                selected
+                    .into_iter()
+                    .map(|(amount, nullifier)| BatchFundingNote {
+                        asset,
+                        amount,
+                        nullifier,
+                    }),
+            );
+            if total > needed {
+                changes.push((
+                    asset,
+                    u64::try_from(total - needed).map_err(|_| WalletError::Arithmetic)?,
+                ));
+            }
+        }
+        Ok((inputs, changes))
+    }
+}
+
 #[cfg(test)]
 mod send_input_selection_tests {
     use super::*;
@@ -968,6 +1062,42 @@ mod send_input_selection_tests {
             result.largest.insert(asset, rows);
         }
         result
+    }
+
+    #[test]
+    fn batch_and_scalar_select_the_same_threshold_and_nullifier_ties() {
+        let asset = cec_nam::note::NATIVE;
+        let amounts = [100, 100, 90, 7, 7, 1];
+        let mut batch = CheckedBatchFunding::default();
+        for (index, amount) in amounts.into_iter().enumerate() {
+            batch
+                .observe(asset, amount, [u8::try_from(index + 2).unwrap(); 32])
+                .unwrap();
+        }
+        let mut excluded = BTreeMap::new();
+        for threshold in [7, 8, 100, 101, 195, 289] {
+            let required = BTreeMap::from([(asset, u128::from(threshold))]);
+            let (original, original_changes) = funding(&amounts, &[], threshold)
+                .select(required.clone(), true, false)
+                .unwrap();
+            let (planned, changes) = batch.select(&required, &excluded).unwrap();
+            assert_eq!(
+                planned
+                    .iter()
+                    .map(|note| note.nullifier)
+                    .collect::<Vec<_>>(),
+                original
+            );
+            assert_eq!(changes, original_changes);
+        }
+        let required = BTreeMap::from([(asset, 7)]);
+        let first = batch.select(&required, &excluded).unwrap().0[0];
+        assert_eq!(first.nullifier, [5; 32]);
+        excluded.insert(first.nullifier, first);
+        assert_eq!(
+            batch.select(&required, &excluded).unwrap().0[0].nullifier,
+            [6; 32]
+        );
     }
 
     #[test]
@@ -1021,12 +1151,69 @@ impl WalletV2 {
         selected_funding: Option<&[Id]>,
         maximum_notes: Option<u64>,
     ) -> Result<CheckedFunding> {
-        let mut checked = self.pndr_ordinary_validation(view)?;
         let mut result = CheckedFunding {
-            largest: std::collections::BTreeMap::new(),
-            smallest: std::collections::BTreeMap::new(),
+            largest: BTreeMap::new(),
+            smallest: BTreeMap::new(),
             eligible_cec: 0,
         };
+        self.pndr_scan_funding(
+            view,
+            required,
+            selected_funding,
+            maximum_notes,
+            |asset, amount, nullifier| {
+                // Only the bounded planner consumes this advisory pool total.
+                if maximum_notes.is_some() && asset == cec_nam::note::NATIVE {
+                    result.eligible_cec = result
+                        .eligible_cec
+                        .checked_add(u128::from(amount))
+                        .ok_or(WalletError::Arithmetic)?;
+                }
+                let candidate = (amount, nullifier);
+                if selected_funding.is_none()
+                    && u128::from(amount) >= required[&asset]
+                    && result
+                        .smallest
+                        .get(&asset)
+                        .is_none_or(|old| candidate < *old)
+                {
+                    result.smallest.insert(asset, candidate);
+                }
+                let rows = result.largest.entry(asset).or_default();
+                rows.push(candidate);
+                rows.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+                rows.truncate(cec_nam::note::INPUTS);
+                Ok(())
+            },
+        )?;
+        Ok(result)
+    }
+
+    pub(crate) fn pndr_checked_batch_funding(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        required: &BTreeMap<Id, u128>,
+    ) -> Result<CheckedBatchFunding> {
+        let mut result = CheckedBatchFunding::default();
+        self.pndr_scan_funding(
+            view,
+            required,
+            None,
+            Some(crate::ordinary_balances::MAX_ORDINARY_BALANCE_NOTES),
+            |asset, amount, nullifier| result.observe(asset, amount, nullifier),
+        )?;
+        Ok(result)
+    }
+
+    fn pndr_scan_funding(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        required: &BTreeMap<Id, u128>,
+        selected_funding: Option<&[Id]>,
+        maximum_notes: Option<u64>,
+        mut observe: impl FnMut(Id, u64, Id) -> Result<()>,
+    ) -> Result<()> {
+        let mut checked = self.pndr_ordinary_validation(view)?;
         let mut count = 0u64;
         let mut after = None;
         loop {
@@ -1056,32 +1243,11 @@ impl WalletV2 {
                     .pndr_association(&note.nullifier)?
                     .ok_or(WalletError::Note)?;
                 drop(self.pndr_eligible_note_at_cut(view, note, &association, &mut checked)?);
-                // Only the bounded planner consumes this advisory pool total.
-                // The ordinary sender's selection and accounting stay unchanged.
-                if maximum_notes.is_some() && opening.asset == cec_nam::note::NATIVE {
-                    result.eligible_cec = result
-                        .eligible_cec
-                        .checked_add(u128::from(opening.amount))
-                        .ok_or(WalletError::Arithmetic)?;
-                }
-                let candidate = (opening.amount, note.nullifier);
-                if selected_funding.is_none()
-                    && u128::from(opening.amount) >= required[&opening.asset]
-                    && result
-                        .smallest
-                        .get(&opening.asset)
-                        .is_none_or(|old| candidate < *old)
-                {
-                    result.smallest.insert(opening.asset, candidate);
-                }
-                let rows = result.largest.entry(opening.asset).or_default();
-                rows.push(candidate);
-                rows.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-                rows.truncate(cec_nam::note::INPUTS);
+                observe(opening.asset, opening.amount, note.nullifier)?;
             }
         }
         self.pndr_context(view)?;
-        Ok(result)
+        Ok(())
     }
     /// Derive the immutable disposition only after fresh policies, accepted
     /// root, witness, input/unspent and original reservation checks. No proof is

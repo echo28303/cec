@@ -642,13 +642,9 @@ impl ContactRuntime {
             return Err(WalletError::Network);
         }
         let sender = self.selected(wallet, self.change_root, 2, now)?;
-        let mut until = now
-            .checked_add(300)
-            .ok_or(WalletError::Arithmetic)?
-            .min(sender.valid_until());
+        let mut request_valid_until = None;
         let mut selected = std::collections::BTreeMap::new();
         let mut policies = Vec::with_capacity(legs.len());
-        let mut quoted = Vec::with_capacity(legs.len());
         for leg in legs {
             let asset = id(&leg.asset_hex)?;
             if asset != cec_nam::note::NATIVE
@@ -665,19 +661,56 @@ impl ContactRuntime {
                 selected.insert(root, self.selected(wallet, root, 1, now)?);
             }
             let policy = selected.get(&root).ok_or(WalletError::Artifact)?;
-            until = until.min(policy.valid_until());
             if let Some(request_id) = &request_id {
                 let request =
                     self.check_request(wallet, request_id, policy, asset, leg.amount, memo, now)?;
-                until = until.min(request.terms()?.expires_at);
+                request_valid_until = Some(request.terms()?.expires_at);
             }
+            policies.push(policy.clone());
+        }
+        let quote = self.assemble_quote(
+            legs,
+            &policies,
+            &sender,
+            fee,
+            memo,
+            request_id,
+            request_valid_until,
+            now,
+        )?;
+        Ok((quote, policies, sender))
+    }
+
+    /// Encode a proposal after its owning caller has already validated all
+    /// ordered legs and checked the exact current receiving policies.
+    pub(crate) fn assemble_quote(
+        &self,
+        legs: &[PaymentLeg],
+        policies: &[CheckedReceivingPolicy],
+        sender: &CheckedReceivingPolicy,
+        fee: u64,
+        memo: &str,
+        request_id: Option<String>,
+        request_valid_until: Option<u64>,
+        now: u64,
+    ) -> Result<Quote> {
+        if legs.len() != policies.len() {
+            return Err(WalletError::Artifact);
+        }
+        let mut valid_until = now
+            .checked_add(300)
+            .ok_or(WalletError::Arithmetic)?
+            .min(sender.valid_until())
+            .min(request_valid_until.unwrap_or(u64::MAX));
+        let mut quoted = Vec::with_capacity(legs.len());
+        for (leg, policy) in legs.iter().zip(policies) {
+            valid_until = valid_until.min(policy.valid_until());
             quoted.push(QuoteLeg {
                 payment: leg.clone(),
                 bundle_id_hex: hex::encode(policy.bundle_id()),
                 policy_commitment_hex: hex::encode(policy.policy_commitment()),
                 bundle_generation: policy.generation(),
             });
-            policies.push(policy.clone());
         }
         let mut quote = Quote {
             admission: None,
@@ -693,11 +726,11 @@ impl ContactRuntime {
             fee,
             memo: memo.into(),
             request_id,
-            valid_until: until,
+            valid_until,
             service_allowance: ServiceAllowance::Covered,
         };
         quote.quote_id = digest_quote(&quote)?;
-        Ok((quote, policies, sender))
+        Ok(quote)
     }
     fn revalidate(
         &self,

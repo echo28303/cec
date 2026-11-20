@@ -323,7 +323,7 @@ no delivery claim. Retain the historical Unknown transport receipt separately
 from the queried owning outcome, signed history and balances. This describes the
 readback contract; successful cold execution must be established separately.
 
-`s03_guarded_original_disposition` is a diagnostic read of authenticated retained
+`fixture_guarded_original_disposition` is a diagnostic read of authenticated retained
 state, with writable opening explicitly refused. It joins the 16-byte workflow
 original through `operation.native_command` to the 32-byte owning intent and send
 request, then checks `request.matches_intent`. The request's `local_command` is a
@@ -390,7 +390,7 @@ notes. The editor admits up to 64 proposed rows and 4 KiB of private note text
 within that limit. These budgets bound private storage and rendering. They are
 independent of the proof shape. Working draft discard and the ordinary
 one-row S03 planning/review entry points retain their existing ownership.
-Multi-row S04 drafts refuse the ordinary financial handoff.
+Multi-row drafts use the [S05 financial handoff](#s05--managed-batch-execution-and-guided-splits).
 
 ### Deliberate local CSV and TSV
 
@@ -444,3 +444,116 @@ The [native batch editor example](../../crates/cec-wallet/examples/batch_editor.
 shows the protected caller and cold reopen. S04 performs draft editing and
 personal metadata operations only. Guided splitting, batch financial execution,
 GUI and public activation remain outside S04.
+
+## S05 — managed batch execution and guided splits
+
+Use `NativeNetwork::plan_draft_payment` with the current `NativeWallet`,
+`Session`, `AccountRoute`, managed `RuntimeClient`, exact saved draft ID and
+revision, ordered signed receiving inputs, and `SendChoices`.
+`NativeDraftPaymentPlan::Send` returns the ordinary S03 plan and uses its
+existing review and original ID. `NativeDraftPaymentPlan::Batch` returns the
+opaque `NativeBatchPlan` for a multi-row draft. Batch legs carry fixed amounts.
+Signed fixed requests and Max use the ordinary single-Send route.
+
+### Plan and choose the disposition
+
+`publish_batch_plan` revalidates the owner cut and publishes a
+`BatchPaymentSummary`. Render the exact source and full network context,
+cut, draft and revision, distinct recipients, ordered whole-leg membership,
+and per-asset principal. Show each proposed part's quote, expiry, exact CEC
+fee, measured inputs and change, and observed service capacity. Display the
+checked fee sum and CEC principal plus that sum. Use `BatchTermsStatus` to
+label the current reviewed cut, forecast terms that need later review, and
+retained originals. An unavailable transaction count or fee stays unavailable.
+The shared message goes to the displayed recipient roots. Keep the private
+note in its encrypted working draft.
+
+The current owner assesses eligible inputs, the real per-asset change,
+authenticated resource and admission policy, and sender and recipient service
+capacity. With the selected NAM shape each transaction can use up to three
+inputs and seven total payout and change outputs. Quote expiry is a service
+clock boundary. A supported height cutoff is a separate network admission
+term. The S04 row and file bounds govern editing and storage.
+
+Call `select_batch_plan` after publishing the summary. Use `allow_split=false`
+for a feasible atomic payment. Obtain explicit split consent before passing
+`true` for a capacity-constrained proposal with a supported partition. The
+planner chooses deterministic contiguous groups of complete legs and verifies
+disjoint eligible inputs at the reviewed cut. A future part is revalidated at
+its own cut. S05 supports explicit Zero and Custom fees for the split and can
+refuse when funding, policy, service capacity, or a safe partition is
+unavailable. Before the first approval, a changed proposal goes through a
+new plan and summary. Each child settles independently.
+
+### Review and approve one part
+
+1. Call `review_batch_part` for the next part using the `NativeBatchSelection`.
+   Before starting a later part, the backend checks the earlier originals for
+   verified finality and established initial protection. Use
+   `open_batch_selection` to load the fixed membership after a new cut or a
+   restart.
+2. Call `publish_batch_review` with the opaque `NativeBatchReview`. The
+   callback receives the current whole-batch summary and the complete
+   `BatchFinancialReviewView` for this part. Display every ordered recipient
+   policy, exact amount and asset, fee, change, admission and service terms,
+   quote expiry, and message audience. The callback may copy or render the DATA
+   and must return before reentering the native owner. Require a new display
+   and consent when those terms drift. The host keeps exact approval amounts
+   visible and clears private copies on Lock or source change.
+3. On explicit consent, consume that displayed review with
+   `approve_batch_part`. The first approval fixes the selected disposition
+   and row membership in the protected CAS. The backend associates the exact
+   Confirm request hash with the stable child before retaining its protected
+   request and full-context route. Success returns the existing
+   `NativeApprovedSend`. Consume its `deliver_once` handle for the one
+   permitted dispatch attempt.
+
+A fixed, never-approved part can use current fee and accepted receiving
+terms with the same stable child and assigned legs. Reopen the protected
+selection, supply current signed receiving inputs for the remaining legs, and
+publish the updated whole summary and exact new review. Earlier parts in the
+summary keep their exact retained quote. Refresh requires the matching saved
+draft revision. If fixed membership is no longer feasible,
+`BatchPartReviewFailure::Unavailable` supplies the current reason and the
+unaltered assignment for the partial group. An approved or possibly retained child keeps
+its exact request and cannot acquire a replacement.
+
+### Observe protected originals
+
+Keep the batch's exact source, draft ID and revision and each stable
+`NativeBatchReview::original_id` in the trusted host. A `BatchApprovalFailure`
+reports the selection and association operation IDs and the original's
+retention uncertainty. After process loss, `pending_batch_operation` can
+authenticate the exact interrupted batch CAS operation through the existing
+custody credential. Use that ID with `open_saved` to reconcile the candidate. An incomplete
+request or route after association remains uncertain. Load existing records
+through their authenticated owner and preserve the association.
+
+`observe_batch` opens the protected group for the original source and draft
+revision, including when the working draft is absent. It uses the original
+route, exact request hash, and retained full Confirm to validate each owning
+Query's operation identity, ordered legs, fee and request association.
+`BatchObservationView` presents each part's row membership, original ID,
+request hash, historical transport status and owning `ActivityItem` when
+available. It distinguishes unapproved, association uncertain, retained,
+attempted Unknown, pending, conclusively refused, retired and verified. A
+refused Query leaves the attempted original unresolved. A recorded pre-forward
+refusal can establish that the one attempt did not reach its actor.
+
+Mark the group complete only when every part has owner-verified finality and
+established initial protection. Keep that sender evidence distinct from
+recipient retrieval and spendability. After reauthenticating the same custody
+in a new process, reopen the original managed owner against its signed history
+and query the same originals. The observation path performs zero approval,
+Confirm, Continue, proof, reservation or submission operations. A later
+verified observation leaves the historical Unknown receipt intact.
+
+The implementation reuses the ordinary selector, native consent, original
+retention and one payment lane. The protected group stores disposition,
+membership and original hashes. The isolated signed Fixed-NAM fixture
+verified the mixed-asset atomic payment, the explicitly chosen split and
+independent cold readback of their original requests. The fixture uses
+authenticated signed history to reconcile the sender, including when
+recipient discovery is unavailable. The full Activity and GUI work belong
+to later slices. See the [native batch entry points](../../crates/cec-wallet/src/native_batch_send.rs)
+and [signed fixture caller](../../crates/cec-wallet/examples/send_financial/batch_fixture.rs).

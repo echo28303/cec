@@ -26,6 +26,28 @@ use std::{
 };
 
 pub const ROOT: &str = cec_core::pndr_s28_grant::WALLET_W16_W20_S03_ROOT;
+/// Exact isolated selections that share the ordinary protected setup paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fixture {
+    S03,
+    S05Atomic,
+    S05Split,
+    S05AtomicRepair,
+    S05SplitRepair,
+}
+impl Fixture {
+    pub fn root(self) -> &'static Path {
+        Path::new(match self {
+            Self::S03 => ROOT,
+            Self::S05Atomic => cec_core::pndr_s28_grant::WALLET_W16_W20_S05_ROOT,
+            Self::S05Split => cec_core::pndr_s28_grant::WALLET_W16_W20_S05_SPLIT_ROOT,
+            Self::S05AtomicRepair => {
+                cec_core::pndr_s28_grant::WALLET_W16_W20_S05_ATOMIC_REPAIR_ROOT
+            }
+            Self::S05SplitRepair => cec_core::pndr_s28_grant::WALLET_W16_W20_S05_SPLIT_REPAIR_ROOT,
+        })
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     Payer,
@@ -61,6 +83,7 @@ pub struct Workers {
 }
 /// No deserializer or public constructor: each slot comes from real custody.
 pub struct EnrolledServiceOwner {
+    fixture: Fixture,
     role: Role,
     original: [u8; 160],
 }
@@ -154,24 +177,26 @@ pub enum S03GuardedIntentState {
     Proved,
 }
 impl NativeWallet {
-    /// Reconcile only the retained S03 original against existing signed history.
+    /// Reconcile only the retained selected original against existing signed history.
     /// This runs no recipient discovery, proof, signing or payment submission.
     /// Current publication custody, native replay and inclusion owners still
     /// authenticate and commit every public/private transition.
-    pub fn s03_reconcile_original_history(
+    pub fn fixture_reconcile_original_history(
         &self,
         session: &Session,
+        fixture: Fixture,
         request: &crate::pndr_owner_setup::CreateWallet,
         env: &SetupEnvironment<'_>,
         settings: &ServiceSettings,
         original: [u8; 16],
         deadline: Instant,
     ) -> Result<u64> {
+        require(matches!(fixture, Fixture::S03 | Fixture::S05AtomicRepair))?;
         let selected = self.selected(session)?;
-        require(selected.directory() == root().join("custody/p/account"))?;
+        require(selected.directory() == fixture.root().join("custody/p/account"))?;
         require(original != [0; 16] && Instant::now() < deadline)?;
         let origin = u64::from_be_bytes(
-            crate::secret_store::read_private(&root().join("funding-origin"), 8)?
+            crate::secret_store::read_private(&fixture.root().join("funding-origin"), 8)?
                 .try_into()
                 .map_err(|_| WalletError::Artifact)?,
         );
@@ -224,9 +249,10 @@ impl NativeWallet {
     /// This opens an explicitly guarded head, verifies independent native custody
     /// and anti-rewind state, and refuses any writable financial capability.
     /// Returned facts do not establish submission, finality or current services.
-    pub fn s03_guarded_original_disposition(
+    pub fn fixture_guarded_original_disposition(
         &self,
         session: &Session,
+        fixture: Fixture,
         role: Role,
         original: [u8; 16],
     ) -> Result<S03GuardedOriginalDisposition> {
@@ -234,7 +260,14 @@ impl NativeWallet {
             result.inspect_err(|error| eprintln!("S03 guarded read {stage}: {error:?}"))
         }
         let selected = self.selected(session)?;
-        require(selected.directory() == root().join("custody").join(role.name()).join("account"))?;
+        require(
+            selected.directory()
+                == fixture
+                    .root()
+                    .join("custody")
+                    .join(role.name())
+                    .join("account"),
+        )?;
         require(original != [0; 16])?;
         let _lease = selected.setup_lease()?;
         let original_context = selected.original()?.0;
@@ -343,26 +376,42 @@ impl NativeWallet {
     /// Read the existing encrypted selected-owner status, including semantic
     /// saved-kit validation. The legacy plaintext status reader cannot inspect
     /// this custody and must never be treated as a readiness fallback.
-    pub fn s03_protection_status(
+    pub fn fixture_protection_status(
         &self,
         session: &Session,
+        fixture: Fixture,
         role: Role,
         enrollment: &crate::pndr_owner_setup::ProtectedEnrollment,
     ) -> Result<crate::pndr_owner_setup::SetupStatus> {
         let selected = self.selected(session)?;
-        require(selected.directory() == root().join("custody").join(role.name()).join("account"))?;
+        require(
+            selected.directory()
+                == fixture
+                    .root()
+                    .join("custody")
+                    .join(role.name())
+                    .join("account"),
+        )?;
         selected.protection_status(enrollment)
     }
     /// Materialize this one original into its exact service-only tmpfs slot.
     /// No spending key, callback, arbitrary output directory or grant escapes.
-    pub fn s03_prepare_services(
+    pub fn fixture_prepare_services(
         &self,
         session: &Session,
+        fixture: Fixture,
         role: Role,
         env: &SetupEnvironment<'_>,
     ) -> Result<EnrolledServiceOwner> {
         let selected = self.selected(session)?;
-        require(selected.directory() == root().join("custody").join(role.name()).join("account"))?;
+        require(
+            selected.directory()
+                == fixture
+                    .root()
+                    .join("custody")
+                    .join(role.name())
+                    .join("account"),
+        )?;
         let descriptor = env.genesis.ledger().descriptor();
         let permit = descriptor
             .local_pndr_authorization()
@@ -384,7 +433,7 @@ impl NativeWallet {
                 ]
                 .concat(),
         )?;
-        let destination = root().join("w").join(role.name());
+        let destination = fixture.root().join("w").join(role.name());
         private_tmpfs(&destination)?;
         selected.with_service_bootstrap(|original, backend, receive, change, _| {
             for (name, bytes) in [
@@ -406,13 +455,18 @@ impl NativeWallet {
             }
             Ok(())
         })?;
-        Ok(EnrolledServiceOwner { role, original })
+        Ok(EnrolledServiceOwner {
+            fixture,
+            role,
+            original,
+        })
     }
     /// Retain the existing NAM original-history format with this exact fresh
     /// owner/service/worker selection before the original recovery kit is made.
-    pub fn s03_retain_history(
+    pub fn fixture_retain_history(
         &self,
         session: &Session,
+        fixture: Fixture,
         role: Role,
         env: &SetupEnvironment<'_>,
         workers: &Workers,
@@ -423,7 +477,14 @@ impl NativeWallet {
             NAM_HISTORY_SOURCE_SCHEMA, NamHistorySourceV1, OriginalHistorySource,
         };
         let selected = self.selected(session)?;
-        require(selected.directory() == root().join("custody").join(role.name()).join("account"))?;
+        require(
+            selected.directory()
+                == fixture
+                    .root()
+                    .join("custody")
+                    .join(role.name())
+                    .join("account"),
+        )?;
         require(
             selected.public_owner()?
                 == source_owners[[Role::Payer, Role::Recipient, Role::Onward]
@@ -439,7 +500,7 @@ impl NativeWallet {
             .ok_or(WalletError::Network)?;
         let trust = env.genesis.initialization_trust();
         let selected_workers = [("archive",&workers.archive),("verifier",&workers.verifier),("envelope",&workers.envelope),("provider",&workers.provider),("current_discovery",&workers.provider),("contact",&workers.contact),("seal",&workers.seal)].into_iter().map(|(name,pin)| (name.to_owned(),serde_json::json!({"path":pin.path,"sha256_hex":pin.sha256_hex,"abi":cec_core::pndr_nam_binding::abi(name)}))).collect::<serde_json::Map<_,_>>();
-        let owners = [("alice","p"),("bob","q"),("carol","r")].into_iter().zip(source_owners).map(|((name,role),key)| serde_json::json!({"owner":name,"owner_key_hex":hex::encode(key),"owner_root":root().join("w").join(role),"endpoint_root":root().join(role)})).collect::<Vec<_>>();
+        let owners = [("alice","p"),("bob","q"),("carol","r")].into_iter().zip(source_owners).map(|((name,role),key)| serde_json::json!({"owner":name,"owner_key_hex":hex::encode(key),"owner_root":fixture.root().join("w").join(role),"endpoint_root":fixture.root().join(role)})).collect::<Vec<_>>();
         let history = NamHistorySourceV1 {
             schema: NAM_HISTORY_SOURCE_SCHEMA.into(),
             history: CurrentHistorySourceV2 {
@@ -465,7 +526,7 @@ impl NativeWallet {
             history_helper_sha256_hex: hex::encode(Sha256::digest(
                 fs::read(env.history_helper).map_err(|_| WalletError::Io)?,
             )),
-            binding: serde_json::json!({"capacity_id_hex":hex::encode(cec_core::pndr_publication::Capacity::S28LocalV1.identity()),"owners":owners,"workers":selected_workers,"restored_owner_root":root().join("restored/bob")}),
+            binding: serde_json::json!({"capacity_id_hex":hex::encode(cec_core::pndr_publication::Capacity::S28LocalV1.identity()),"owners":owners,"workers":selected_workers,"restored_owner_root":fixture.root().join("restored/bob")}),
         };
         let raw = serde_json::to_vec(&history).map_err(|_| WalletError::Artifact)?;
         NamHistorySourceV1::decode(&raw, &selected.original()?.0)?;
@@ -476,47 +537,64 @@ impl NativeWallet {
 
     /// Construct pins by reading this authenticated owner's records and the
     /// actual coordinator's independently enrolled peer route.
-    pub fn s03_service_settings(
+    pub fn fixture_service_settings(
         &self,
         session: &Session,
+        fixture: Fixture,
         role: Role,
         workers: &Workers,
         required_until: u64,
     ) -> Result<ServiceSettings> {
         let selected = self.selected(session)?;
-        let owner = root().join("custody").join(role.name()).join("account");
+        let owner = fixture
+            .root()
+            .join("custody")
+            .join(role.name())
+            .join("account");
         require(selected.directory() == owner && required_until > 0)?;
         let pin_own = |name: &str, max| -> Result<PinnedFile> {
             let path = owner.join(name);
             let bytes = selected.read(&path, max)?;
             Ok(digest_pin(path, &bytes))
         };
-        let endpoint = root().join(role.name());
+        let endpoint = fixture.root().join(role.name());
         private_tmpfs(&endpoint)?;
-        let peer = root()
-            .join("w")
-            .join(role.next())
-            .join("receive-key.cipher");
-        let peer_pin = tmpfs_pin(peer, 65536)?;
         let mut recipients = BTreeMap::new();
-        recipients.insert(
-            peer_pin.sha256_hex.clone(),
-            RecipientServiceSettings {
-                enrollment: tmpfs_pin(
-                    endpoint
-                        .join("routes")
-                        .join(&peer_pin.sha256_hex)
-                        .join("enrollment"),
-                    16384,
-                )?,
-                key_cipher: peer_pin,
-            },
-        );
+        for peer in [Role::Payer, Role::Recipient, Role::Onward] {
+            if peer == role || (fixture == Fixture::S03 && peer.name() != role.next()) {
+                continue;
+            }
+            let peer_pin = tmpfs_pin(
+                fixture
+                    .root()
+                    .join("w")
+                    .join(peer.name())
+                    .join("receive-key.cipher"),
+                65536,
+            )?;
+            require(
+                recipients
+                    .insert(
+                        peer_pin.sha256_hex.clone(),
+                        RecipientServiceSettings {
+                            enrollment: tmpfs_pin(
+                                endpoint
+                                    .join("routes")
+                                    .join(&peer_pin.sha256_hex)
+                                    .join("enrollment"),
+                                16384,
+                            )?,
+                            key_cipher: peer_pin,
+                        },
+                    )
+                    .is_none(),
+            )?;
+        }
         Ok(ServiceSettings {
             archive_codec: ArchiveCodecSettings::S28LocalV1,
             current_local_plan: Some({
-                crate::pndr_owner_setup::private_directory(root())?;
-                let path = root().join("provider-setup-plan");
+                crate::pndr_owner_setup::private_directory(fixture.root())?;
+                let path = fixture.root().join("provider-setup-plan");
                 let bytes = crate::secret_store::read_private(&path, 16384)?;
                 digest_pin(path, &bytes)
             }),
@@ -527,7 +605,7 @@ impl NativeWallet {
             original: pin_own("original", 160)?,
             recovery_backend: pin_own("recovery-backend", 16384)?,
             replacement_bootstrap: None,
-            clock: root().join("clock"),
+            clock: fixture.root().join("clock"),
             recipients,
             sender_key_cipher: pin_own("change-key.cipher", 65536)?,
             discovery_original: tmpfs_pin(endpoint.join("own-receive-original"), 16384)?,
@@ -542,10 +620,22 @@ impl NativeWallet {
     }
     /// Retain the exact already authenticated writer bytes through normal
     /// encrypted owner custody, for the ordinary owner-contained runtime route.
-    pub fn s03_retain_runtime_writer(&self, session: &Session, role: Role) -> Result<PinnedFile> {
+    pub fn fixture_retain_runtime_writer(
+        &self,
+        session: &Session,
+        fixture: Fixture,
+        role: Role,
+    ) -> Result<PinnedFile> {
         let selected = self.selected(session)?;
-        require(selected.directory() == root().join("custody").join(role.name()).join("account"))?;
-        let source = root().join(role.name()).join("writer-context");
+        require(
+            selected.directory()
+                == fixture
+                    .root()
+                    .join("custody")
+                    .join(role.name())
+                    .join("account"),
+        )?;
+        let source = fixture.root().join(role.name()).join("writer-context");
         private_tmpfs(source.parent().ok_or(WalletError::Permissions)?)?;
         let bytes = crate::secret_store::read_private(&source, 40)?;
         require(bytes.len() == 40)?;
@@ -554,9 +644,21 @@ impl NativeWallet {
         Ok(digest_pin(path, &bytes))
     }
     /// Signed public policy DATA only, issued by actual completed protection.
-    pub fn s03_signed_policies(&self, session: &Session, role: Role) -> Result<[Vec<u8>; 2]> {
+    pub fn fixture_signed_policies(
+        &self,
+        session: &Session,
+        fixture: Fixture,
+        role: Role,
+    ) -> Result<[Vec<u8>; 2]> {
         let selected = self.selected(session)?;
-        require(selected.directory() == root().join("custody").join(role.name()).join("account"))?;
+        require(
+            selected.directory()
+                == fixture
+                    .root()
+                    .join("custody")
+                    .join(role.name())
+                    .join("account"),
+        )?;
         Ok([
             selected
                 .read(
@@ -584,9 +686,11 @@ impl Services {
         workers: &Workers,
         deadline: Instant,
     ) -> Result<Self> {
+        let fixture = owners[0].fixture;
         for (index, owner) in owners.iter().enumerate() {
             require(
-                owner.role == [Role::Payer, Role::Recipient, Role::Onward][index]
+                owner.fixture == fixture
+                    && owner.role == [Role::Payer, Role::Recipient, Role::Onward][index]
                     && owner.original[..128] == owners[0].original[..128]
                     && owners[..index]
                         .iter()
@@ -597,7 +701,11 @@ impl Services {
             executable(pin)?;
         }
         let mut plan = b"PNDRCURRENTD\x01\x01".to_vec();
-        for path in [root(), &root().join("clock"), &workers.archive.path] {
+        for path in [
+            fixture.root(),
+            &fixture.root().join("clock"),
+            &workers.archive.path,
+        ] {
             blob(&mut plan, path)?;
         }
         plan.extend(hex::decode(&workers.archive.sha256_hex).map_err(|_| WalletError::Artifact)?);
@@ -608,11 +716,11 @@ impl Services {
                 "receive-key.cipher",
                 "change-key.cipher",
             ] {
-                blob(&mut plan, &root().join("w").join(role).join(name))?;
+                blob(&mut plan, &fixture.root().join("w").join(role).join(name))?;
             }
         }
         // The plan carries paths and public artifact pins, never private bytes.
-        let path = root().join("provider-setup-plan");
+        let path = fixture.root().join("provider-setup-plan");
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -622,7 +730,7 @@ impl Services {
         file.write_all(&plan)
             .and_then(|_| file.sync_all())
             .map_err(|_| WalletError::Io)?;
-        let captures = root().join("runtime-captures");
+        let captures = fixture.root().join("runtime-captures");
         private_tmpfs(&captures)?;
         let log = |name| {
             OpenOptions::new()
@@ -654,7 +762,7 @@ impl Services {
         };
         while !["p", "q", "r"]
             .iter()
-            .all(|role| root().join(role).join("c.sock").exists())
+            .all(|role| fixture.root().join(role).join("c.sock").exists())
         {
             require(
                 Instant::now() < deadline
@@ -680,32 +788,46 @@ impl Services {
         server: &PinnedFile,
         deadline: Instant,
     ) -> Result<Self> {
+        Self::resume_fixture(Fixture::S03, workers, server, deadline)
+    }
+
+    /// Reopen the original authenticated service image for a selected reader.
+    pub fn resume_fixture(
+        fixture: Fixture,
+        workers: &Workers,
+        server: &PinnedFile,
+        deadline: Instant,
+    ) -> Result<Self> {
         executable(server)?;
         for pin in [&workers.archive, &workers.coordinator] {
             executable(pin)?;
         }
-        crate::pndr_owner_setup::private_directory(root())?;
+        crate::pndr_owner_setup::private_directory(fixture.root())?;
         let mut expected = b"PNDRCURRENTD\x01\x01".to_vec();
-        for path in [root(), &root().join("clock"), &workers.archive.path] {
+        for path in [
+            fixture.root(),
+            &fixture.root().join("clock"),
+            &workers.archive.path,
+        ] {
             blob(&mut expected, path)?;
         }
         expected
             .extend(hex::decode(&workers.archive.sha256_hex).map_err(|_| WalletError::Artifact)?);
         for role in ["p", "q", "r"] {
-            private_tmpfs(&root().join("w").join(role))?;
-            private_tmpfs(&root().join(role))?;
+            private_tmpfs(&fixture.root().join("w").join(role))?;
+            private_tmpfs(&fixture.root().join(role))?;
             for name in [
                 "original",
                 "recovery-backend",
                 "receive-key.cipher",
                 "change-key.cipher",
             ] {
-                let path = root().join("w").join(role).join(name);
+                let path = fixture.root().join("w").join(role).join(name);
                 crate::secret_store::read_private(&path, 65536)?;
                 blob(&mut expected, &path)?;
             }
             for domain in ["sa", "sb", "ra", "rb"] {
-                let path = root().join(role).join(domain);
+                let path = fixture.root().join(role).join(domain);
                 crate::pndr_owner_setup::private_directory(&path)?;
                 for name in ["config", "seed"] {
                     crate::secret_store::read_private(&path.join(name), 16384)?;
@@ -719,7 +841,7 @@ impl Services {
                 "own-receive-original",
                 "writer-context",
             ] {
-                crate::secret_store::read_private(&root().join(role).join(name), 16384)?;
+                crate::secret_store::read_private(&fixture.root().join(role).join(name), 16384)?;
             }
         }
         for name in [
@@ -732,13 +854,15 @@ impl Services {
             "session-c",
             "provider-setup-inputs",
         ] {
-            require(crate::secret_store::read_private(&root().join(name), 32)?.len() == 32)?;
+            require(
+                crate::secret_store::read_private(&fixture.root().join(name), 32)?.len() == 32,
+            )?;
         }
         // Preserve the original funded clock byte-for-byte; no write or renewal.
-        crate::secret_store::read_private(&root().join("clock"), 64)?;
-        let plan = root().join("provider-setup-plan");
+        crate::secret_store::read_private(&fixture.root().join("clock"), 64)?;
+        let plan = fixture.root().join("provider-setup-plan");
         require(crate::secret_store::read_private(&plan, 16384)? == expected)?;
-        let captures = root().join("runtime-captures");
+        let captures = fixture.root().join("runtime-captures");
         private_tmpfs(&captures)?;
         let serial = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -775,7 +899,7 @@ impl Services {
         };
         while !["p", "q", "r"]
             .iter()
-            .all(|role| root().join(role).join("c.sock").exists())
+            .all(|role| fixture.root().join(role).join("c.sock").exists())
         {
             require(
                 Instant::now() < deadline

@@ -2,6 +2,11 @@
 //! signatures, proofs and signed native checkpoints. No mock financial owner.
 #[path = "send_financial/api.rs"]
 mod api;
+#[path = "send_financial/batch_fixture.rs"]
+mod batch_fixture;
+#[allow(dead_code)]
+#[path = "support/nam_genesis.rs"]
+mod nam_genesis;
 #[path = "send_financial/reply_loss.rs"]
 mod reply_loss;
 
@@ -29,7 +34,7 @@ use cec_wallet::{
     pndr_owner_setup::{CreateWallet, SetupEnvironment},
     pndr_recovery_kit::{ArchiveWorkerPin, TransportMode},
     protected_setup::{Credential, Protection},
-    s03_financial_fixture::{self as fixture, Role, Services, Workers},
+    s03_financial_fixture::{Fixture, Role, Services, Workers},
     wallet_accounts::{AccountBinding, AccountContext},
     wallet_recovery_package::portable::random_package_id,
 };
@@ -44,7 +49,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 type Id = [u8; 32];
@@ -88,8 +93,12 @@ fn checked_pin(p: &cec_wallet::pndr_owner_runtime::PinnedFile) {
 fn role(index: usize) -> Role {
     [Role::Payer, Role::Recipient, Role::Onward][index]
 }
+static FIXTURE: OnceLock<Fixture> = OnceLock::new();
+fn fixture() -> Fixture {
+    *FIXTURE.get().unwrap_or(&Fixture::S03)
+}
 fn root() -> &'static Path {
-    Path::new(fixture::ROOT)
+    fixture().root()
 }
 struct Driver {
     child: Child,
@@ -258,6 +267,27 @@ fn genesis(owners: [Id; 3], helper: &Path, signed: &Path) -> Chain {
     }
     .encode()
     .unwrap();
+    let (tokens, allocations) = if fixture() != Fixture::S03 {
+        batch_fixture::allocations(owners, admission)
+    } else {
+        let mut allocations = owners
+            .iter()
+            .enumerate()
+            .map(|(index, owner)| Allocation {
+                asset: NATIVE,
+                ordinal: index as u32,
+                amount: 1000,
+                owner: FieldBytes::new(*owner).unwrap(),
+            })
+            .collect::<Vec<_>>();
+        allocations.push(Allocation {
+            asset: NATIVE,
+            ordinal: 3,
+            amount: u64::try_from(supply::GENESIS_CEC).unwrap() - 3000,
+            owner: FieldBytes::new(cec_wallet::nam_owner_from_seed(&random()).unwrap()).unwrap(),
+        });
+        (Vec::new(), allocations)
+    };
     let registry = supply::encode_registry(
         &NativeSupply {
             precision: 0,
@@ -266,25 +296,9 @@ fn genesis(owners: [Id; 3], helper: &Path, signed: &Path) -> Chain {
             burned: 0,
             eligible_rewards: 0,
         },
-        &[],
+        &tokens,
     )
     .unwrap();
-    let mut allocations = owners
-        .iter()
-        .enumerate()
-        .map(|(index, owner)| Allocation {
-            asset: NATIVE,
-            ordinal: index as u32,
-            amount: 1000,
-            owner: FieldBytes::new(*owner).unwrap(),
-        })
-        .collect::<Vec<_>>();
-    allocations.push(Allocation {
-        asset: NATIVE,
-        ordinal: 3,
-        amount: u64::try_from(supply::GENESIS_CEC).unwrap() - 3000,
-        owner: FieldBytes::new(cec_wallet::nam_owner_from_seed(&random()).unwrap()).unwrap(),
-    });
     let allocations = supply::encode_allocations(&allocations).unwrap();
     let bytes = genesis::build(
         &GenesisConfig {
@@ -397,9 +411,15 @@ fn genesis(owners: [Id; 3], helper: &Path, signed: &Path) -> Chain {
     driver.call(json!({"op":"block","height":1,"header_app_hash_hex":hex::encode(ledger.state_hash()),"entries_hex":[],"evidence_case":"none","time_seconds":time-12,"time_nanos":123}));
     let replay = VerifiedReplay::replay(&genesis, helper, &engine, &blocks, 1).unwrap();
     assert_eq!(replay.ledger().height(), 1);
+    if fixture() != Fixture::S03 {
+        eprintln!("S05_SIGNED_FIXED_NAM_READY height=1");
+    }
     let second=driver.call(json!({"op":"block","height":2,"header_app_hash_hex":hex::encode(replay.ledger().state_hash()),"entries_hex":[],"evidence_case":"none","time_seconds":time,"time_nanos":123}));
     let replay = VerifiedReplay::replay(&genesis, helper, &engine, &blocks, 2).unwrap();
     assert_eq!(replay.ledger().height(), 2);
+    if fixture() != Fixture::S03 {
+        eprintln!("S05_SIGNED_FIXED_NAM_READY height=2");
+    }
     put(&root().join("initial-checkpoints.json"),&serde_json::to_vec(&json!({"height":2,"native_tip":hex::encode(replay.native_tip()),"state":hex::encode(replay.ledger().state_hash()),"signed_response":second,"exception":"specialized genuine signed NAM checkpoint fixture has no staking epochs; no epoch claim"})).unwrap());
     Chain {
         driver,
@@ -452,6 +472,16 @@ fn main() {
             .expect("private selected worker JSON"),
     );
     let selected: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    let kind = [
+        Fixture::S05Atomic,
+        Fixture::S05Split,
+        Fixture::S05AtomicRepair,
+        Fixture::S05SplitRepair,
+    ]
+    .into_iter()
+    .find(|kind| selected["fixture"].as_str() == kind.root().to_str())
+    .unwrap_or(Fixture::S03);
+    FIXTURE.set(kind).unwrap();
     let workers: Workers = serde_json::from_value(selected["workers"].clone()).unwrap();
     for pin in [
         &workers.archive,
@@ -475,12 +505,24 @@ fn main() {
         selected["signed_fixture"]["sha256_hex"]
     );
     let phase = std::env::args().skip(2).collect::<Vec<_>>();
-    if phase == ["--phase", "readback"] {
-        readback(&selected, &workers, &helper);
+    if kind == Fixture::S05AtomicRepair && phase == ["--phase", "reconcile"] {
+        batch_fixture::reconcile(&config, &selected, &workers, &helper);
+        return;
+    }
+    if kind != Fixture::S03 && phase == ["--phase", "cold"] {
+        batch_fixture::cold(&selected, &workers, &helper);
         return;
     }
     if phase == ["--phase", "inspect-original"] {
         inspect_original(&selected, &workers, &helper);
+        return;
+    }
+    assert!(
+        kind == Fixture::S03 || phase.is_empty() || phase == ["--phase", "full"],
+        "S05 uses one fresh journey and independent same-custody observation"
+    );
+    if phase == ["--phase", "readback"] {
+        readback(&selected, &workers, &helper);
         return;
     }
     if phase == ["--phase", "resume"] {
@@ -596,7 +638,7 @@ fn main() {
         network.attach_native(&wallet, &session).unwrap();
         handles.push(
             wallet
-                .s03_prepare_services(&session, role(index), &env)
+                .fixture_prepare_services(&session, fixture(), role(index), &env)
                 .unwrap(),
         );
         owners.push(Owner {
@@ -611,26 +653,42 @@ fn main() {
         });
     }
     // No provider is opened until every original has actual independent custody.
-    put(&root().join("clock"), &now().to_be_bytes());
-    put(&root().join("funding-origin"), &now().to_be_bytes());
+    let origin = now();
+    put(&root().join("clock"), &origin.to_be_bytes());
+    put(&root().join("funding-origin"), &origin.to_be_bytes());
     let services = Services::start(
         handles.try_into().ok().unwrap(),
         &workers,
         Instant::now() + Duration::from_secs(300),
     )
     .unwrap();
-    let origin = u64::from_be_bytes(fs::read(root().join("clock")).unwrap().try_into().unwrap());
     let clock = WallClock::start();
     let required_until = origin + 1800;
-    for (index, owner) in owners.iter_mut().enumerate() {
+    let protection_order = if kind == Fixture::S03 {
+        [0, 1, 2]
+    } else {
+        [1, 2, 0]
+    };
+    for index in protection_order {
+        let owner = &mut owners[index];
+        if index == 0 && kind != Fixture::S03 {
+            batch_fixture::save_draft(owner, &env, &workers);
+        }
         let settings = owner
             .wallet
-            .s03_service_settings(&owner.session, role(index), &workers, required_until)
+            .fixture_service_settings(
+                &owner.session,
+                fixture(),
+                role(index),
+                &workers,
+                required_until,
+            )
             .unwrap();
         let history = owner
             .wallet
-            .s03_retain_history(
+            .fixture_retain_history(
                 &owner.session,
+                fixture(),
                 role(index),
                 &env,
                 &workers,
@@ -662,7 +720,7 @@ fn main() {
             .unwrap();
         let status = owner
             .wallet
-            .s03_protection_status(&owner.session, role(index), &enrollment)
+            .fixture_protection_status(&owner.session, fixture(), role(index), &enrollment)
             .unwrap();
         assert!(status.service_protection_verified);
         assert!(matches!(
@@ -671,7 +729,7 @@ fn main() {
         ));
         let policies = owner
             .wallet
-            .s03_signed_policies(&owner.session, role(index))
+            .fixture_signed_policies(&owner.session, fixture(), role(index))
             .unwrap();
         put(
             &root().join(format!("{}-receive.public", role(index).name())),
@@ -683,19 +741,17 @@ fn main() {
         );
         owner
             .wallet
-            .s03_retain_runtime_writer(&owner.session, role(index))
+            .fixture_retain_runtime_writer(&owner.session, fixture(), role(index))
             .unwrap();
         put(&root().join(format!("{}-protected.json",role(index).name())),&serde_json::to_vec(&json!({"role":role(index).name(),"genuine_protected_enrollment":true,"saved_original_kit_checked":true,"receive_policy_sha256":hex::encode(Sha256::digest(&policies[0])),"change_policy_sha256":hex::encode(Sha256::digest(&policies[1]))})).unwrap());
         eprintln!("S03_REAL_PROTECTION_COMPLETE role={}", role(index).name());
     }
-    native_financial(
-        &mut chain,
-        &mut owners[0],
-        &env,
-        &workers,
-        &config,
-        required_until,
-    );
+    let payer = &mut owners[0];
+    if kind != Fixture::S03 {
+        batch_fixture::run(&mut chain, payer, &env, &workers, &config, required_until);
+    } else {
+        native_financial(&mut chain, payer, &env, &workers, &config, required_until);
+    }
     for owner in owners {
         owner.wallet.close().unwrap();
     }
@@ -727,20 +783,27 @@ fn runtime_config(
     env: &SetupEnvironment<'_>,
     workers: &Workers,
     required_until: u64,
-    target: u64,
+    target: impl Into<Option<u64>>,
 ) -> cec_wallet::pndr_owner_runtime::OwnerRuntimeConfig {
+    let target: Option<u64> = target.into();
     let mut settings = owner
         .wallet
-        .s03_service_settings(&owner.session, Role::Payer, workers, required_until)
+        .fixture_service_settings(
+            &owner.session,
+            fixture(),
+            Role::Payer,
+            workers,
+            required_until,
+        )
         .unwrap();
     settings.writer_context = owner
         .wallet
-        .s03_retain_runtime_writer(&owner.session, Role::Payer)
+        .fixture_retain_runtime_writer(&owner.session, fixture(), Role::Payer)
         .unwrap();
     let context = owner.binding.context;
     let policies = owner
         .wallet
-        .s03_signed_policies(&owner.session, Role::Payer)
+        .fixture_signed_policies(&owner.session, fixture(), Role::Payer)
         .unwrap();
     let own_root = hex::encode(&policies[0][11..43]);
     let change_root = hex::encode(&policies[1][11..43]);
@@ -869,23 +932,7 @@ fn import_policy(
         matches!(response.contact_payment, Some(Response::ContactAccepted { acceptance_id_hex: accepted, review: actual }) if accepted == acceptance_id_hex && actual == review)
     );
 }
-fn native_financial(
-    chain: &mut Chain,
-    owner: &mut Owner,
-    env: &SetupEnvironment<'_>,
-    workers: &Workers,
-    selection: &Path,
-    required_until: u64,
-) {
-    use cec_wallet::{
-        native_network::{DraftFields, DraftRow},
-        native_network_input::SignedInput,
-        native_send_planning::SendChoices,
-        pndr_api::{FinancialState, PaymentLeg},
-        runtime_client::RuntimeClient,
-        send_plan_policy::{DeadlineChoice, FeeChoice},
-    };
-    use std::sync::atomic::{AtomicBool, Ordering};
+fn initial_api(chain: &mut Chain, env: &SetupEnvironment<'_>) -> Arc<Mutex<api::FinancialApi>> {
     // Initialize the genuine durable writers at the same authenticated H2 cut.
     let mut api = api::FinancialApi::create(
         &root().join("api"),
@@ -914,7 +961,26 @@ fn native_financial(
     put(&root().join("nam-trust-selection.json"),&serde_json::to_vec(&json!({"profile":root().join("profile"),"engine":chain.engine,"blocks":chain.blocks,"helper":env.history_helper,"authorization":root().join("local-authorization.json"),"pin":root().join("native/independent-pin-3.json")})).unwrap());
     api.commit_signed(&[], signed_checkpoint(chain, env.history_helper, replay2));
     assert_eq!(api.ledger().height(), 2);
-    let api = Arc::new(Mutex::new(api));
+    Arc::new(Mutex::new(api))
+}
+fn native_financial(
+    chain: &mut Chain,
+    owner: &mut Owner,
+    env: &SetupEnvironment<'_>,
+    workers: &Workers,
+    selection: &Path,
+    required_until: u64,
+) {
+    use cec_wallet::{
+        native_network::{DraftFields, DraftRow},
+        native_network_input::SignedInput,
+        native_send_planning::SendChoices,
+        pndr_api::{FinancialState, PaymentLeg},
+        runtime_client::RuntimeClient,
+        send_plan_policy::{DeadlineChoice, FeeChoice},
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let api = initial_api(chain, env);
     let server = api::ApiServer::start("127.0.0.1:29402".parse().unwrap(), api.clone());
     let receiving = fs::read(root().join("q-receive.public")).unwrap();
     let sender = fs::read(root().join("p-change.public")).unwrap();
@@ -1457,15 +1523,46 @@ fn inspect_original(selected: &Value, workers: &Workers, helper: &Path) {
         },
     };
     let owner = open_retained_owner(&env);
-    let approved: Value =
-        serde_json::from_slice(&fs::read(root().join("approved-original.json")).unwrap()).unwrap();
-    let original = hex::decode(approved["original_id"].as_str().unwrap())
-        .unwrap()
-        .try_into()
+    let batch = fixture() != Fixture::S03;
+    let file = if batch {
+        "s05-part-0-approved.json"
+    } else {
+        "approved-original.json"
+    };
+    let approved: Value = serde_json::from_slice(&fs::read(root().join(file)).unwrap()).unwrap();
+    let original_id = approved["original_id"].as_str().unwrap();
+    let state = owner.request.directory.join("runtime-client");
+    let client = Arc::new(
+        owner
+            .wallet
+            .runtime_client(
+                &owner.session,
+                &owner.request.directory.join("client.sock"),
+                &state,
+            )
+            .unwrap(),
+    );
+    let route = owner
+        .network
+        .open_original_with_client(
+            &owner.wallet,
+            &owner.session,
+            &owner.account,
+            &client,
+            original_id,
+        )
         .unwrap();
+    assert_eq!(
+        route.request_sha256_hex(),
+        approved["request_sha256"].as_str().unwrap()
+    );
+    let retained = route.load_original().unwrap();
+    let transport: Value =
+        serde_json::to_value(client.recorded_response(&retained).unwrap()).unwrap();
+    let original = hex::decode(original_id).unwrap().try_into().unwrap();
     let disposition = owner
         .wallet
-        .s03_guarded_original_disposition(&owner.session, Role::Payer, original)
+        .fixture_guarded_original_disposition(&owner.session, fixture(), Role::Payer, original)
         .unwrap();
     let checkpoints = (1..=2)
         .map(|height| {
@@ -1484,12 +1581,34 @@ fn inspect_original(selected: &Value, workers: &Workers, helper: &Path) {
         .collect();
     let api = api::FinancialApi::open(&root().join("api"), genesis, checkpoints);
     let ledger = api.ledger();
-    let result = json!({"source_head":selected["source_head"],"scope":"authenticated guarded retained wallet and complete locked writer journals; no current service authority or monetary callbacks","guarded_original":disposition,"writer_height":ledger.height(),"writer_collected_fees":ledger.collected_fees().to_string(),"retained_packet_count":api.retained_packet_count(),"pending_complete_packet_count":api.pending_entries().len(),"original_quote_valid_until":serde_json::from_slice::<Value>(&fs::read(root().join("exact-native-review.json")).unwrap()).unwrap()["quote_valid_until"],"original_required_until":u64::from_be_bytes(fs::read(root().join("funding-origin")).unwrap().try_into().unwrap())+1800,"actual_observed_wall_seconds":now()});
+    let review: Value = serde_json::from_slice(
+        &fs::read(root().join(if batch {
+            "s05-part-0-review.json"
+        } else {
+            "exact-native-review.json"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let quote_valid_until = if batch {
+        &review[1]["quote_valid_until"]
+    } else {
+        &review["quote_valid_until"]
+    };
+    let result = json!({"source_head":selected["source_head"],"scope":"authenticated guarded retained wallet and complete locked writer journals; no current service authority or monetary callbacks","guarded_original":disposition,"transport":transport,"writer_height":ledger.height(),"writer_collected_fees":ledger.collected_fees().to_string(),"retained_packet_count":api.retained_packet_count(),"pending_complete_packet_count":api.pending_entries().len(),"original_quote_valid_until":quote_valid_until,"original_required_until":u64::from_be_bytes(fs::read(root().join("funding-origin")).unwrap().try_into().unwrap())+1800,"actual_observed_wall_seconds":now()});
     put(
         &root().join("guarded-original-inspection-01.json"),
         &serde_json::to_vec(&result).unwrap(),
     );
-    println!("{}", result);
+    let status = &result["transport"]["status"];
+    let error = &result["transport"]["error_code"];
+    println!(
+        "guarded observation writer_height={} packets={} transport_status={} transport_error={}",
+        ledger.height(),
+        api.retained_packet_count(),
+        status,
+        error
+    );
     owner.wallet.close().unwrap();
 }
 fn readback(selected: &Value, workers: &Workers, helper: &Path) {
@@ -1563,7 +1682,7 @@ fn readback(selected: &Value, workers: &Workers, helper: &Path) {
         .unwrap();
     let disposition = owner
         .wallet
-        .s03_guarded_original_disposition(&owner.session, Role::Payer, local_id)
+        .fixture_guarded_original_disposition(&owner.session, fixture(), Role::Payer, local_id)
         .unwrap();
     put(
         &observations.join("cold-guarded-before-readback.json"),
@@ -1605,8 +1724,9 @@ fn readback(selected: &Value, workers: &Workers, helper: &Path) {
     let config = runtime_config(&owner, &env, workers, required_until, 4);
     let reconciled = owner
         .wallet
-        .s03_reconcile_original_history(
+        .fixture_reconcile_original_history(
             &owner.session,
+            Fixture::S03,
             &owner.request,
             &env,
             &config.services,

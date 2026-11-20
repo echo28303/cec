@@ -97,10 +97,8 @@ const ROOTS: [&str; 37] = [
 fn local_roots() -> impl Iterator<Item = &'static str> {
     ROOTS
         .into_iter()
-        .chain([
-            pndr_private::s28_grant::WALLET_W16_W20_S03_ROOT,
-            pndr_private::s28_grant::WALLET_W16_W20_S03_PROTECTED_WORKER_ROOT,
-        ])
+        .chain(pndr_private::s28_grant::W16_W20_FINANCIAL_ROOTS)
+        .chain(pndr_private::s28_grant::W16_W20_FINANCIAL_WORKER_ROOTS)
         .chain([
             pndr_private::s28_grant::DPOS_B04_PROTECTED_WORKER_ROOT,
             pndr_private::s28_grant::DPOS_B04_RECOVERED_PROTECTED_WORKER_ROOT,
@@ -304,7 +302,7 @@ fn parent(path: &Path) -> Result<()> {
     inside(path)?;
     let directory = path.parent().ok_or(Error::Storage)?;
     if let Some(root) = protected_roots()
-        .chain([pndr_private::s28_grant::WALLET_W16_W20_S03_PROTECTED_WORKER_ROOT])
+        .chain(pndr_private::s28_grant::W16_W20_FINANCIAL_WORKER_ROOTS)
         .find(|root| path.starts_with(root))
     {
         protected_isolation(Path::new(root))?;

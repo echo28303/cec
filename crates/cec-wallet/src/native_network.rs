@@ -1067,9 +1067,12 @@ impl NativeNetwork {
         Ok(false)
     }
     fn install_draft(&mut self, revision: Id, intent: Id, next: Draft) -> Result<()> {
+        let source = hash(&encode(&next.account)?);
         let mut state = self.state.clone();
+        let snapshot = self.snapshot.as_ref().ok_or(WalletError::RecoveryGuarded)?;
         if let Some(old) = state.drafts.iter_mut().find(|d| d.id == next.id) {
             require(old.account == next.account && next.parent == Some(old.revision))?;
+            require(snapshot.batch(source, old.id, old.revision).is_none())?;
             *old = next;
         } else {
             require(next.parent.is_none())?;
@@ -1405,6 +1408,12 @@ redact!(
     PreparedBatch,
     NativeNetwork
 );
+
+#[path = "native_batch_send.rs"]
+mod batch_send;
+#[cfg(test)]
+pub(crate) use batch_send::classify_batch_child;
+pub use batch_send::*;
 
 fn borrow_credential<'a>(credential: &'a Credential<'a>) -> Credential<'a> {
     match credential {

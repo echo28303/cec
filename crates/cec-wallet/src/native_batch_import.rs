@@ -12,7 +12,7 @@ use std::fmt;
 /// The document cap matches the draft byte budget. The row cap bounds preview
 /// work and the field cap allows editable errors beyond a valid 64-byte value.
 pub const MAX_IMPORT_BYTES: usize = 64 * 1024;
-pub const MAX_IMPORT_ROWS: usize = 64;
+pub const MAX_IMPORT_ROWS: usize = crate::send_planning::MAX_BATCH_SEND_LEGS;
 pub const MAX_IMPORT_FIELD_BYTES: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

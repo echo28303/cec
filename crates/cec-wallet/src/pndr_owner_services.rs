@@ -4618,12 +4618,12 @@ impl PndrOwnerServices {
             let root = plan.path.parent().ok_or(WalletError::Network)?;
             let nam = [
                 cec_core::pndr_nam_binding::RUN_ROOT,
-                cec_core::pndr_s28_grant::WALLET_W16_W20_S03_ROOT,
-            "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03",
+                "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-NAM/S07/run-03",
                 "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-01",
                 "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-s08-dpos-i1-source/.local/CEC-NAM/S08/integration-run-02",
             ]
             .iter()
+            .chain(cec_core::pndr_s28_grant::W16_W20_FINANCIAL_ROOTS.iter())
             .any(|allowed| root == Path::new(allowed));
             let i5 = root == Path::new(DPOS_I5_RUN);
             if i5 {
@@ -6647,6 +6647,54 @@ impl PndrOwnerServices {
         deadline: Instant,
     ) -> Result<()> {
         self.advance_history_input(wallet, view, height, deadline, true, None)
+    }
+
+    pub(crate) fn is_w16_w20_s05_history(&self) -> bool {
+        use cec_core::pndr_s28_grant::{W16_W20_FINANCIAL_ROOTS, WALLET_W16_W20_S03_ROOT};
+        self.protected.is_some()
+            && W16_W20_FINANCIAL_ROOTS.into_iter().any(|root| {
+                root != WALLET_W16_W20_S03_ROOT
+                    && self.config.endpoint_root == Path::new(root).join("p")
+                    && self.config.history_blocks == Path::new(root).join("native/blocks")
+            })
+    }
+
+    /// The selected signed-component fixture has no resident consensus daemon.
+    /// A contiguous local successor supplies a target hint only. The ordinary
+    /// history path verifies signatures, inclusion and authenticated ownership.
+    pub(crate) fn advance_w16_w20_s05_history(
+        &self,
+        wallet: &mut WalletV2,
+        view: &mut VerifiedIncremental,
+        deadline: Instant,
+    ) -> Result<()> {
+        let descriptor = self.genesis.ledger().descriptor();
+        if !self.is_w16_w20_s05_history()
+            || descriptor.dpos_enabled()
+            || descriptor.local_pndr_authorization().is_none_or(|permit| {
+                permit.manifest()["schema_version"] != "cec-nam-local-network-authorization-v1"
+            })
+            || !self.current_local_capacity()?
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let mut height = view.height();
+        let blocks = &self.config.history_blocks;
+        // The exact signer selection ends at H5 or H7, each an independent successor.
+        use cec_core::pndr_s28_grant::{
+            WALLET_W16_W20_S05_SPLIT_REPAIR_ROOT, WALLET_W16_W20_S05_SPLIT_ROOT,
+        };
+        let split = [WALLET_W16_W20_S05_SPLIT_ROOT, WALLET_W16_W20_S05_SPLIT_REPAIR_ROOT]
+            .into_iter()
+            .any(|root| self.config.history_blocks == Path::new(root).join("native/blocks"));
+        let limit = if split { 6 } else { 4 };
+        while height < limit
+            && blocks.join(format!("block-{}.json", height + 2)).is_file()
+            && blocks.join(format!("commit-{}.json", height + 2)).is_file()
+        {
+            height += 1;
+        }
+        self.advance_history(wallet, view, height, deadline)
     }
 
     /// Use the independent native history endpoint authenticated by the live

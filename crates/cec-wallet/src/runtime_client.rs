@@ -1932,6 +1932,31 @@ impl RuntimeClient {
         let retained = self.retain(command)?;
         self.bind_original(binding, account, &retained)
     }
+    /// Check the interruption boundary of a protected batch association.
+    /// A missing original is conservative uncertainty. A present route must
+    /// agree with the hash already fixed by the protected organizational CAS.
+    pub(crate) fn batch_original_incomplete(&self, id: &str, expected: crate::Id) -> Result<bool> {
+        self.check_live()?;
+        let exists = |path: PathBuf| match fs::symlink_metadata(path) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(_) => Err(ClientError::Io),
+        };
+        let route = exists(self.original_route_path(id)?)?;
+        let request = exists(self.request_path(id)?)?;
+        if request && !route {
+            return Err(ClientError::Context);
+        }
+        if route
+            && !request
+            && self.read_original_route(id)?.request_sha256_hex != hex::encode(expected)
+        {
+            return Err(ClientError::Context);
+        }
+        self.check_live()?;
+        Ok(!request)
+    }
+
     /// Cold opening only loads an existing authenticated full-context adjunct;
     /// legacy originals lacking one remain guarded instead of being backfilled.
     pub(crate) fn load_original_route(

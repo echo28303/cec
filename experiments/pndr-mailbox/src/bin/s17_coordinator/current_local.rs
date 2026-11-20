@@ -1890,7 +1890,7 @@ fn recipient_funding_root<'a>(
     Ok(root)
 }
 
-/// The S03 original S28 upload path retains new objects through the original
+/// The W16–W20 original S28 upload path retains new objects through the original
 /// funded endpoint (see retention_until), independently of the shorter signed
 /// contact admission window. Project and charge that actual storage obligation;
 /// the request's minimum coverage remains unchanged in its response and checks.
@@ -1901,11 +1901,11 @@ fn workflow_projection_until(
     now: u64,
     required_until: u64,
 ) -> Result<u64> {
-    if l::current_local_root(work).as_deref()
-        != Some(Path::new(
-            pndr_mailbox::pndr_s28_grant::WALLET_W16_W20_S03_ROOT,
-        ))
-    {
+    if !l::current_local_root(work).as_deref().is_some_and(|root| {
+        pndr_mailbox::pndr_s28_grant::W16_W20_FINANCIAL_ROOTS
+            .into_iter()
+            .any(|run| root == Path::new(run))
+    }) {
         return Ok(required_until);
     }
     let origin = original_origin.ok_or(Error::Denied)?;

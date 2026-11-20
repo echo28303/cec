@@ -36,6 +36,10 @@ pub enum Command {
     PlanSend {
         request: crate::send_planning::SendPlanRequest,
     },
+    /// Read-only ordered whole-draft fit and guided partition assessment.
+    PlanBatchSend {
+        request: crate::send_planning::BatchSendPlanRequest,
+    },
     /// Advisory work/fee context for an ordinary Send with these payment legs.
     Estimate {
         legs: Vec<PaymentLeg>,
@@ -185,6 +189,7 @@ impl Command {
     pub fn valid(&self) -> bool {
         match self {
             Self::PlanSend { request } => request.valid(),
+            Self::PlanBatchSend { request } => request.valid(),
             Self::AcceptContact {
                 acceptance_id_hex,
                 review,
@@ -1281,6 +1286,9 @@ pub enum Response {
     SendPlan {
         plan: crate::send_planning::SendPlanData,
     },
+    BatchSendPlan {
+        plan: crate::send_planning::BatchSendPlanData,
+    },
     Estimate {
         estimate: crate::fee_estimator::FeeEstimate,
     },
@@ -1334,6 +1342,9 @@ impl Response {
         self.valid()
             && match (self, command) {
                 (Self::SendPlan { plan }, Command::PlanSend { request }) => plan.valid_for(request),
+                (Self::BatchSendPlan { plan }, Command::PlanBatchSend { request }) => {
+                    plan.valid_for(request)
+                }
                 (
                     Self::ContactPreview { review, .. },
                     Command::PreviewContact {
@@ -1582,6 +1593,7 @@ impl Response {
                     && c.valid_until > 0
             }
             Self::SendPlan { plan } => plan.valid(),
+            Self::BatchSendPlan { plan } => plan.valid(),
             Self::Quote { quote } => quote.valid(),
             Self::Estimate { estimate } => estimate.valid(),
             Self::SupplyEstimate { request, estimate } => {
@@ -2069,6 +2081,10 @@ enum CommandWire {
     PlanSend {
         request: crate::send_planning::SendPlanRequest,
     },
+    /// Read-only ordered whole-draft fit and guided partition assessment.
+    PlanBatchSend {
+        request: crate::send_planning::BatchSendPlanRequest,
+    },
     Estimate {
         legs: Vec<PaymentLeg>,
         max_age_seconds: u64,
@@ -2198,6 +2214,7 @@ impl<'de> Deserialize<'de> for Command {
             },
             CommandWire::Contact { root_hex } => Self::Contact { root_hex },
             CommandWire::PlanSend { request } => Self::PlanSend { request },
+            CommandWire::PlanBatchSend { request } => Self::PlanBatchSend { request },
             CommandWire::Estimate {
                 legs,
                 max_age_seconds,
@@ -2299,7 +2316,7 @@ impl<'de> Deserialize<'de> for Command {
 
 /// Canonical NAM client amounts. JSON numbers and alternate decimal spellings
 /// are refused before any owner command reaches authorization.
-mod atomic_note {
+pub(crate) mod atomic_note {
     use serde::{Deserialize, Deserializer, Serializer};
     pub fn serialize<S: Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&value.to_string())

@@ -54,7 +54,6 @@ pub const PRIVATE_S29_SECOND: &str =
 
 pub fn is_current_nam_root(path: &Path) -> bool {
     [
-        crate::pndr_s28_grant::WALLET_W16_W20_S03_ROOT,
         PRIVATE_NAM_S07,
         PRIVATE_NAM_S08,
         PRIVATE_NAM_S08_SECOND,
@@ -65,6 +64,7 @@ pub fn is_current_nam_root(path: &Path) -> bool {
         PRIVATE_NAM_S12,
     ]
     .into_iter()
+    .chain(crate::pndr_s28_grant::W16_W20_FINANCIAL_ROOTS)
     .any(|root| path.as_os_str() == Path::new(root).as_os_str())
 }
 
@@ -539,7 +539,6 @@ pub fn current_local_root(path: &Path) -> Option<PathBuf> {
     .into_iter()
     .map(|name| parent.join(name))
     .chain([
-        PathBuf::from(crate::pndr_s28_grant::WALLET_W16_W20_S03_ROOT),
         PathBuf::from(PRIVATE_NAM_S07),
         PathBuf::from(PRIVATE_NAM_S08),
         PathBuf::from(PRIVATE_NAM_S08_SECOND),
@@ -573,6 +572,11 @@ pub fn current_local_root(path: &Path) -> Option<PathBuf> {
         PathBuf::from("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/check-b-absent-02"),
         PathBuf::from("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/check-r2-01"),
     ])
+    .chain(
+        crate::pndr_s28_grant::W16_W20_FINANCIAL_ROOTS
+            .into_iter()
+            .map(PathBuf::from),
+    )
     .chain(PRIVATE_SWAPS_S04_ROOTS.into_iter().map(PathBuf::from))
     .chain(PRIVATE_SWAPS_S05_ROOTS.into_iter().map(PathBuf::from))
     .chain(PRIVATE_SWAPS_S06_ROOTS.into_iter().map(PathBuf::from))
@@ -602,7 +606,6 @@ pub fn is_s28_capacity_path(path: &Path) -> bool {
     let parent = Path::new(PRIVATE_S28).parent().expect("fixed root");
     path.is_absolute()
         && [
-            PathBuf::from(crate::pndr_s28_grant::WALLET_W16_W20_S03_ROOT),
             PathBuf::from(PRIVATE_NAM_S07),
             PathBuf::from(PRIVATE_NAM_S08),
             PathBuf::from(PRIVATE_NAM_S08_SECOND),
@@ -642,6 +645,11 @@ pub fn is_s28_capacity_path(path: &Path) -> bool {
             PathBuf::from("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/check-r2-01"),
         ]
         .into_iter()
+        .chain(
+            crate::pndr_s28_grant::W16_W20_FINANCIAL_ROOTS
+                .into_iter()
+                .map(PathBuf::from),
+        )
         .chain(PRIVATE_SWAPS_S04_ROOTS.into_iter().map(PathBuf::from))
         .chain(PRIVATE_SWAPS_S05_ROOTS.into_iter().map(PathBuf::from))
         .chain(PRIVATE_SWAPS_S06_ROOTS.into_iter().map(PathBuf::from))

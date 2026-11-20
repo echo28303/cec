@@ -673,7 +673,10 @@ fn ordinary_reuse_and_administrative_funding_choose_the_prescribed_sources() {
             false,
         )
         .unwrap();
-        assert_eq!(selected, (vec![large], u128::from(large_amount)));
+        assert_eq!(
+            selected,
+            (vec![(large_amount, large)], u128::from(large_amount))
+        );
     }
     // Carol R selects the exact released CEC30, leaving collected C-change31.
     assert_eq!(
@@ -685,12 +688,12 @@ fn ordinary_reuse_and_administrative_funding_choose_the_prescribed_sources() {
             false
         )
         .unwrap(),
-        (vec![small], 30)
+        (vec![(30, small)], 30)
     );
     // Explicit contribution funding never silently substitutes another note.
     assert_eq!(
         choose_asset_funding(9, vec![(40, large)], None, false, true).unwrap(),
-        (vec![large], 40)
+        (vec![(40, large)], 40)
     );
 }
 

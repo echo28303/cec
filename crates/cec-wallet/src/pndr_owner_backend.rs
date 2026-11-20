@@ -3821,6 +3821,24 @@ impl PndrOwnerBackend {
                 });
                 Ok(response)
             }
+            TypedRuntimeCommand::Sync
+                if self.config.history_target.is_none() && self.services.is_w16_w20_s05_history() =>
+            {
+                if self.config.receive_only || self.recovered_observation {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+                if self.inflight.is_some() {
+                    return Ok(RuntimeResponse::refused(ResponseCode::TransportBusy));
+                }
+                let deadline =
+                    history_observation_deadline(self.config.observation_deadline, Instant::now())?;
+                self.services.advance_w16_w20_s05_history(
+                    &mut self.wallet,
+                    &mut self.view,
+                    deadline,
+                )?;
+                Ok(RuntimeResponse::new(ResponseStatus::Accepted))
+            }
             TypedRuntimeCommand::Sync => {
                 self.queue_discovery();
                 if self.recovered_observation {
@@ -4120,6 +4138,31 @@ impl PndrOwnerBackend {
                             self.config.observation_deadline,
                         )?;
                         self.response(ResponseStatus::Observed, Response::SendPlan { plan }, None)
+                    }
+                    Command::PlanBatchSend { request } => {
+                        if self.frozen() || self.policy.paused {
+                            return Err(WalletError::Busy);
+                        }
+                        #[cfg(feature = "pndr-local-network-candidate")]
+                        let allow_local =
+                            matches!(self.config.release, ReleaseTarget::Local { .. });
+                        #[cfg(not(feature = "pndr-local-network-candidate"))]
+                        let allow_local = false;
+                        let plan = crate::send_planning::plan_batch_send(
+                            &mut self.wallet,
+                            &mut self.view,
+                            &self.contact,
+                            &self.services,
+                            &request,
+                            now,
+                            allow_local,
+                            self.config.observation_deadline,
+                        )?;
+                        self.response(
+                            ResponseStatus::Observed,
+                            Response::BatchSendPlan { plan },
+                            None,
+                        )
                     }
                     Command::Estimate {
                         legs,

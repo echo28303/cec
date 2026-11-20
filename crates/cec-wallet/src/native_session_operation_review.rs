@@ -103,6 +103,51 @@ pub(crate) fn original_request_sha256(original: &Command) -> Result<Id> {
     Ok(Sha256::digest(serde_json::to_vec(&request).map_err(|_| WalletError::Artifact)?).into())
 }
 
+/// Bind an owning Query reply to the full retained Confirm. Query framing
+/// alone only checks the command ID. A refused/unavailable read establishes
+/// no disposition for the original.
+#[cfg(all(target_os = "linux", feature = "wallet-accounts-candidate"))]
+pub(crate) fn observed_confirm_operation<'a>(
+    original: &Command,
+    response: &'a crate::runtime_ipc::RuntimeResponse,
+) -> Result<Option<&'a ActivityItem>> {
+    use crate::{
+        pndr_api::Response,
+        runtime_ipc::{ResponseStatus, TypedRuntimeCommand},
+    };
+    let Command::Confirm { command_id, .. } = original else {
+        return Err(WalletError::RecoveryGuarded);
+    };
+    let query = TypedRuntimeCommand::ContactPayment {
+        operation: Command::Query {
+            command_id: command_id.clone(),
+        },
+    };
+    if !original.valid() || !response.valid_for(&query) || response.payload.is_some() {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let Some(payment @ Response::Operation { operation }) = response.contact_payment.as_ref()
+    else {
+        if matches!(
+            response.status,
+            ResponseStatus::Unknown | ResponseStatus::Refused | ResponseStatus::Deferred
+        ) && response.contact_payment.is_none()
+        {
+            return Ok(None);
+        }
+        return Err(WalletError::RecoveryGuarded);
+    };
+    if response.status == ResponseStatus::Observed
+        && response.error_code.is_none()
+        && response.command_id.as_ref() == Some(command_id)
+        && payment.valid_for(original)
+    {
+        Ok(Some(operation))
+    } else {
+        Err(WalletError::RecoveryGuarded)
+    }
+}
+
 #[derive(Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewedPaymentLeg {

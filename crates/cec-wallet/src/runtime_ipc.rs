@@ -138,6 +138,7 @@ fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, Duration) {
                     | crate::pndr_api::Command::Discover { .. }
                     | crate::pndr_api::Command::Quote { .. }
                     | crate::pndr_api::Command::PlanSend { .. }
+                    | crate::pndr_api::Command::PlanBatchSend { .. }
                     | crate::pndr_api::Command::Estimate { .. }
                     | crate::pndr_api::Command::EstimateSupply { .. }
                     | crate::pndr_api::Command::EstimateContribution { .. }
@@ -899,24 +900,39 @@ pub struct RuntimeResponse {
     pub swap: Option<serde_json::Value>,
 }
 
-/// Portable request replies have exactly one data variant and bind the exact
-/// operation. Refusals never carry a partial public signed object.
+/// These contact replies carry exactly one payload binding the exact
+/// operation. A refusal carries no partial plan or public signed object.
 #[cfg(feature = "pndr-send-candidate")]
-fn fixed_request_response_valid(response: &RuntimeResponse, command: &TypedRuntimeCommand) -> bool {
+fn exclusive_contact_response_valid(
+    response: &RuntimeResponse,
+    command: &TypedRuntimeCommand,
+) -> bool {
     use crate::pndr_api::{Command as C, Response as R};
-    let selected = matches!(
+    let batch = matches!(
         command,
         TypedRuntimeCommand::ContactPayment {
-            operation: C::CreateFixedRequest { .. }
-                | C::InspectFixedRequest { .. }
-                | C::ImportFixedRequest { .. }
-                | C::RequestOriginal { .. }
-                | C::ExportFixedRequest { .. }
+            operation: C::PlanBatchSend { .. },
         }
     );
+    let selected = batch
+        || matches!(
+            command,
+            TypedRuntimeCommand::ContactPayment {
+                operation: C::CreateFixedRequest { .. }
+                    | C::InspectFixedRequest { .. }
+                    | C::ImportFixedRequest { .. }
+                    | C::RequestOriginal { .. }
+                    | C::ExportFixedRequest { .. }
+            }
+        );
     let payload = matches!(
         response.contact_payment,
-        Some(R::FixedRequest { .. } | R::FixedRequestExport { .. } | R::RequestOriginal { .. })
+        Some(
+            R::FixedRequest { .. }
+                | R::FixedRequestExport { .. }
+                | R::RequestOriginal { .. }
+                | R::BatchSendPlan { .. }
+        )
     );
     if !selected && !payload {
         return true;
@@ -935,11 +951,21 @@ fn fixed_request_response_valid(response: &RuntimeResponse, command: &TypedRunti
         && response.snapshot_preview.is_none()
         && response.snapshot_job.is_none()
         && response.private_control_delivery.is_none();
+    if batch
+        && matches!(
+            response.status,
+            ResponseStatus::Accepted | ResponseStatus::Stopped
+        )
+    {
+        return false;
+    }
     if !matches!(
         response.status,
         ResponseStatus::Accepted | ResponseStatus::Observed
     ) {
-        return exclusive && response.contact_payment.is_none();
+        return exclusive
+            && response.contact_payment.is_none()
+            && (!batch || response.command_id.is_none());
     }
     exclusive
         && response.error_code.is_none()
@@ -994,7 +1020,7 @@ impl RuntimeResponse {
                 }
                 _ => None,
             };
-            if !fixed_request_response_valid(self, command)
+            if !exclusive_contact_response_valid(self, command)
                 || !assets_response_valid(self, command)
                 || !ordinary_balances_response_valid(self, command)
                 || !offer_response_valid(self, command)
@@ -3764,6 +3790,137 @@ mod tests {
             ResponseStatus::Observed
         ));
         assert!(actor.join().is_ok());
+    }
+
+    #[cfg(all(target_os = "linux", feature = "wallet-accounts-candidate"))]
+    #[test]
+    fn batch_original_refusal_is_retained_from_actual_preforward_ipc() {
+        use crate::{
+            interactive_authority::InteractiveAuthority,
+            native_network::{BatchOriginalState, classify_batch_child},
+            native_session_operation_review::observed_confirm_operation,
+            pndr_api::{Command, PaymentLeg, Quote, QuoteLeg, ServiceAllowance},
+            pndr_contact_runtime::digest_quote,
+            runtime_client::{ClientError, RuntimeClient},
+        };
+        let directory = TestDirectory::new();
+        let (channels, normal, _control, _emergency) = channels();
+        drop(normal);
+        let gate = InteractiveAuthority::new([81; 32], true, [82; 32]).unwrap();
+        let session = gate
+            .open_session_if(&gate.authentication_stamp().unwrap())
+            .unwrap();
+        let _server =
+            UnixServer::bind_authorized(&directory.socket(), channels, Some(gate.clone())).unwrap();
+        let key = crate::protected_records::SelectedRecordKey::from_persisted(
+            [71; 32],
+            [72; 32],
+            [73; 32],
+            [74; 32],
+            &directory.path,
+        )
+        .unwrap();
+        let state = directory.path.join("client");
+        fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
+        let open = || {
+            RuntimeClient::open_protected_managed(
+                &directory.socket(),
+                &state,
+                key.clone(),
+                gate.clone(),
+                session.clone(),
+            )
+            .unwrap()
+        };
+        let id = hex::encode([10; 16]);
+        let mut quote = Quote {
+            admission: None,
+            quote_id: String::new(),
+            legs: vec![
+                QuoteLeg {
+                    payment: PaymentLeg {
+                        root_hex: hex::encode([3; 32]),
+                        asset_hex: hex::encode([0; 32]),
+                        amount: 4,
+                    },
+                    bundle_id_hex: hex::encode([11; 32]),
+                    policy_commitment_hex: hex::encode([12; 32]),
+                    bundle_generation: 1,
+                },
+                QuoteLeg {
+                    payment: PaymentLeg {
+                        root_hex: hex::encode([4; 32]),
+                        asset_hex: hex::encode([1; 32]),
+                        amount: 6,
+                    },
+                    bundle_id_hex: hex::encode([21; 32]),
+                    policy_commitment_hex: hex::encode([22; 32]),
+                    bundle_generation: 1,
+                },
+            ],
+            sender_bundle_id_hex: hex::encode([31; 32]),
+            sender_policy_commitment_hex: hex::encode([32; 32]),
+            sender_bundle_generation: 1,
+            network_hex: hex::encode([41; 32]),
+            config_hex: hex::encode([42; 32]),
+            profile_hex: hex::encode([43; 32]),
+            genesis_hex: hex::encode([44; 32]),
+            fee: 1,
+            memo: "shared message".into(),
+            request_id: None,
+            valid_until: 200,
+            service_allowance: ServiceAllowance::Covered,
+        };
+        quote.quote_id = digest_quote(&quote).unwrap();
+        let client = open();
+        let original = client
+            .retain_contact_confirmation(id.clone(), quote.clone())
+            .unwrap();
+        let preview = gate.preview_runtime(&session, original.command()).unwrap();
+        let approval = gate.approve_ordinary(&session, &preview).unwrap();
+        let response = client
+            .deliver_once_authorized(&original, &approval)
+            .unwrap();
+        assert!(response.status == ResponseStatus::Refused);
+        assert!(response.error_code == Some(ResponseCode::ActorUnavailable));
+        assert_eq!(response.command_id.as_deref(), Some(id.as_str()));
+        let expected_hash = original.request_sha256_hex().to_owned();
+        drop(client);
+
+        let client = open();
+        let exact = client.load(&id).unwrap();
+        assert_eq!(exact.request_sha256_hex(), expected_hash);
+        let TypedRuntimeCommand::ContactPayment { operation } = exact.command() else {
+            panic!("original Confirm required");
+        };
+        assert!(matches!(
+            operation, Command::Confirm { command_id, quote: actual }
+                if command_id == &id && actual == &quote
+        ));
+        let receipt = client.recorded_response(&exact).unwrap().unwrap();
+        assert!(receipt.status == ResponseStatus::Refused);
+        assert!(receipt.error_code == Some(ResponseCode::ActorUnavailable));
+        let observation = client.query_original(&exact).unwrap();
+        let observed = observed_confirm_operation(operation, &observation).unwrap();
+        assert!(observed.is_none());
+        assert_eq!(
+            classify_batch_child(observed, Some(&receipt)),
+            BatchOriginalState::Refused
+        );
+        assert_eq!(
+            classify_batch_child(observed, None),
+            BatchOriginalState::Unknown
+        );
+        let repeat = gate
+            .approve_ordinary(
+                &session,
+                &gate.preview_runtime(&session, exact.command()).unwrap(),
+            )
+            .unwrap();
+        assert!(matches!(
+            client.deliver_once_authorized(&exact, &repeat),
+            Err(ClientError::AlreadyAttempted)
+        ));
     }
 
     #[test]

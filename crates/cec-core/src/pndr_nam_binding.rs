@@ -15,13 +15,13 @@ pub fn verify(value: &Value) -> Result<Binding> {
         .remove("restored_owner_root")
         .and_then(|v| v.as_str().map(str::to_owned))
         .ok_or(Error::InvalidAuthorization)?;
-    let s03 = crate::pndr_s28_grant::WALLET_W16_W20_S03_ROOT;
     let run = if restored == RESTORED_OWNER_ROOT {
         RUN_ROOT
-    } else if restored == format!("{s03}/restored/bob") {
-        s03
     } else {
-        return Err(Error::InvalidAuthorization);
+        crate::pndr_s28_grant::W16_W20_FINANCIAL_ROOTS
+            .into_iter()
+            .find(|root| restored == format!("{root}/restored/bob"))
+            .ok_or(Error::InvalidAuthorization)?
     };
 
     pndr_p6_binding::verify_for_capacity(
