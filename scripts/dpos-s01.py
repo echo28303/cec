@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import base64
+from contextlib import contextmanager
+import fcntl
 from functools import partial
 import hashlib
 import importlib.util
@@ -11,6 +13,7 @@ from itertools import combinations
 import json
 import os
 from pathlib import Path
+import stat
 import struct
 import time
 
@@ -31,6 +34,27 @@ journey = a7.base.module("a8_journey", CHECKOUT / "scripts/dpos-b10-a8-journey.p
 def root_path(name):
     need(artifacts.NAME.fullmatch(name), "S01_SELECTION_NAME")
     return artifacts.canonical(ROOTS / name)
+
+
+@contextmanager
+def controller_lock(root):
+    owner = root.stat()
+    need(stat.S_ISDIR(owner.st_mode) and owner.st_uid == os.getuid() and stat.S_IMODE(owner.st_mode) == 0o700,
+         "S01_PRIVATE_CONTROLLER_ROOT")
+    path = root / "controller.lock"
+    descriptor = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, 0o600)
+    try:
+        identity = os.fstat(descriptor)
+        named = path.stat(follow_symlinks=False)
+        need(stat.S_ISREG(identity.st_mode) and identity.st_uid == os.getuid() and identity.st_nlink == 1
+             and stat.S_IMODE(identity.st_mode) == 0o600 and os.path.samestat(identity, named), "S01_CONTROLLER_LOCK_FILE")
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("S01_CONTROLLER_ALREADY_ACTIVE") from None
+        yield
+    finally:
+        os.close(descriptor)
 
 
 def load_build(selection, prior_controller_sha=None):
@@ -95,7 +119,9 @@ class Live(a8.Live):
         rows = result["validators"]
         addresses = self.original_addresses()
         need(int(result["block_height"]) == height and len(rows) == int(result["total"]) == len(ORIGINALS)
-             and {row["address"] for row in rows} == set(addresses), "S01_EXACT_ORIGINAL_ROSTER")
+             and {row["address"] for row in rows} == set(addresses)
+             and all(row["pub_key"] == self.nodes[addresses[row["address"]]]["pub_key"] for row in rows),
+             "S01_EXACT_ORIGINAL_ROSTER")
         powers = {addresses[row["address"]]: int(row["voting_power"]) for row in rows}
         need(all(value > 0 for value in powers.values()), "S01_POSITIVE_NATIVE_POWER")
         return powers
@@ -148,23 +174,40 @@ class Live(a8.Live):
         self.mark("candidate_capability_and_excluded_acceleration", profile=PROFILE, parameters=parameters,
                   refusals=refusals, unchanged_writer_census=unchanged)
 
-    def recovery_commit(self, restart, signers, height, prior_power):
+    def recovery_commit(self, restart, signers, height):
         self.observe_height(height + 1, signers)
-        raw, result = self.rpc(0, f"/block?height={height + 1}")
-        commit = result["block"]["last_commit"]
+        self.capture(height + 1, 0)
+        self.verify_recovery(restart, signers, height)
+
+    def recovery_facts(self, restart, signers, height):
+        history = self.root / "history"
+        signed_block = read(history / f"block-{height}.json")["result"]
+        following = read(history / f"block-{height+1}.json")["result"]
+        commit = following["block"]["last_commit"]
         addresses = self.original_addresses()
-        votes = [addresses[row["validator_address"]] for row in commit["signatures"] if row["block_id_flag"] == 2]
-        raw_power, powers = self.native_power(height)
+        votes = [addresses[row["validator_address"]] for row in commit["signatures"]
+                 if row["block_id_flag"] == 2 and row["signature"]]
+        powers = self.original_power_at(read(history / f"validators-{height}.json")["result"], height)
         total = sum(powers.values())
         signed = sum(powers[i] for i in votes)
-        need(int(commit["height"]) == height and powers == prior_power and set(votes) == set(signers)
+        need(int(commit["height"]) == height and int(following["block"]["header"]["height"]) == height + 1
+             and following["block"]["header"]["last_block_id"] == commit["block_id"] == signed_block["block_id"]
+             and set(votes) == set(signers)
              and len(votes) == len(set(votes)) and restart in votes and strict_quorum(signed, total)
              and not strict_quorum(signed - powers[restart], total), "S01_NEEDED_ORIGINAL_SIGNATURE")
-        a8.put(self.output / "recovery-follow-on.json", raw)
-        a8.put(self.output / "recovery-validators.json", raw_power)
-        self.mark("original_custody_needed_signature", role=restart, signed_height=height, follow_on=height + 1,
-                  signed_power=signed, signed_without_restored_power=signed - powers[restart], total_power=total,
-                  block_id=commit["block_id"])
+        return {"role": restart, "signed_height": height, "follow_on": height + 1, "signed_power": signed,
+                "signed_without_restored_power": signed - powers[restart], "total_power": total,
+                "powers_at_signature_height": powers, "block_id": commit["block_id"],
+                "follow_on_block_id": following["block_id"]}
+
+    def verify_recovery(self, restart, signers, height, prior_frame_sha256=None):
+        facts = self.recovery_facts(restart, signers, height)
+        self.owned.finite("recovery-observer", [self.root / "bin/helper", "--cec-dpos-s01-candidate",
+                          "--verify-evidence", "--genesis", self.root / "engine-genesis.json", "--genesis-sha256",
+                          self.prepared["genesis_sha256"], "--height", str(height + 1), "--blocks", self.root / "history"], 45)
+        frame_sha256 = digest(self.output / "recovery-observer.stdout")
+        need(prior_frame_sha256 is None or frame_sha256 == prior_frame_sha256, "S01_EXACT_RETAINED_OBSERVER_FRAME")
+        self.mark("original_custody_needed_signature", **facts, observer_frame_sha256=frame_sha256)
 
     def quorum_loss_and_restore(self):
         self.wait(lambda: self.common_financial_cut(ORIGINALS, 0), "S01_PRE_LOSS_FINANCIAL_CUT", 160)
@@ -215,7 +258,7 @@ class Live(a8.Live):
         self.capture(stall_height, 0)
         self.launch((restart,))
         restored_height = max(stall_height, custody[restart]["highest_private_height"]) + 1
-        self.recovery_commit(restart, group, restored_height, powers)
+        self.recovery_commit(restart, group, restored_height)
         self.finish_original_reopen(stall_height, group)
         return restart, custody[restart]
 
@@ -364,8 +407,7 @@ def finish(live, restore):
             save(live.output / "cleanup.json", a8.b01.cleanup(live.owned))
 
 
-def run(args):
-    root = root_path(args.name)
+def run(root):
     output = root / "ordinary-live"
     a8.b07.private_directory(output)
     live = Live(root, output)
@@ -484,8 +526,7 @@ def retained_failure(live):
             "stopped_native": native, "stopped_financial": financial}
 
 
-def resume(args):
-    root = root_path(args.name)
+def resume(root, args):
     need(artifacts.NAME.fullmatch(args.attempt) and args.attempt.startswith("ordinary-live-"), "S01_CONTINUATION_NAME")
     output = artifacts.canonical(root / args.attempt)
     prepared = read(root / "prepared.json")
@@ -502,7 +543,7 @@ def resume(args):
                   first_reopen=restart, continuing_group=group, previous_attempt=selected["previous_attempt"])
         live.launch(group)
         height = max(live.captured, *(row["highest_private_height"] for row in native.values())) + 1
-        live.recovery_commit(restart, group, height, selected["powers"])
+        live.recovery_commit(restart, group, height)
         live.finish_original_reopen(selected["floor"], group)
         for i in ORIGINALS:
             home = live.role_home(i)
@@ -514,6 +555,98 @@ def resume(args):
         live.mark("reopened_original_native_and_financial_prefixes", roles=list(ORIGINALS), signed_height=height,
                   previous_pid=selected["previous_successful_pid"], new_pid=live.engines[restart].pid)
         return restart, native[restart]
+
+    finish(live, restore)
+
+
+def retained_recovery(live, previous):
+    prior_path = previous / "resume-selection.json"
+    prior = read(prior_path)
+    retained = live.root / "ordinary-live"
+    need(prior["schema"] == "cec-dpos-s01-original-reopen-continuation-v1" and prior["previous_attempt"] == retained.name
+         and prior["build_id"] == live.prepared["build_id"] and prior["permit_sha256"] == live.prepared["permit_sha256"]
+         and prior["genesis_sha256"] == live.prepared["genesis_sha256"]
+         and prior["original_controller_sha256"] == live.prepared["controller_sha256"]
+         and prior["prepared_sha256"] == digest(live.root / "prepared.json")
+         and prior["artifact_build_sha256"] == digest(live.root / "artifact-build.json")
+         and prior["previous_cleanup_sha256"] == digest(retained / "cleanup.json")
+         and prior["previous_event_sha256"] == {path.name: digest(path) for path in retained.glob("event-*.json")},
+         "S01_RETAINED_RECOVERY_SOURCE_SELECTION")
+    need(not list(live.root.glob("owner-deposit-*")) and not (live.root / "owner-setup.json").exists()
+         and not list(live.root.glob("ordinary-live*/owner-*.request.json")), "S01_RECOVERY_REQUIRES_NO_DEPOSIT_INTENT")
+    group, restart = prior["group"], prior["restart"]
+    need(0 in group and restart in group and len(group) == len(set(group))
+         and set(group).issubset(ORIGINALS) and len(group) < len(ORIGINALS), "S01_RETAINED_RECOVERY_SIGNING_GROUP")
+    event_paths = sorted(previous.glob("event-*.json"))
+    events = [read(path) for path in event_paths]
+    need([row["event"] for row in events] == ["retained_original_halt_selected", "services_started", "committed",
+         "failure_history_retained", "ordered_stop"], "S01_RETAINED_RECOVERY_STOP_SCOPE")
+    height = max(prior["floor"], *(row["highest_private_height"] for row in prior["stopped_native"].values())) + 1
+    floor = height + 1
+    need(events[0]["original_build"] == prior["build_id"] and events[0]["first_reopen"] == restart
+         and events[0]["floor"] == prior["floor"] and events[0]["continuing_group"] == group
+         and events[1]["indices"] == events[2]["indices"] == events[4]["indices"] == group
+         and events[2]["height"] == events[3]["height"] == floor, "S01_RETAINED_RECOVERY_EXACT_FOLLOW_ON")
+    cleanup_path = previous / "cleanup.json"
+    cleanup = read(cleanup_path)
+    need({row["label"] for row in cleanup} == {f"{label}-{i}-1" for i in group for label in ("engine-create", "node")}
+         and len(cleanup) == 2 * len(group)
+         and all(row["group_empty"] and not row["forced"] and row["exit_code"] == 0 for row in cleanup),
+         "S01_RETAINED_RECOVERY_GROUPS_CLOSED")
+    history = live.root / "history"
+    need(not (history / f"block-{floor+1}.json").exists() and not (history / f"commit-{floor+1}.json").exists(),
+         "S01_RETAINED_RECOVERY_EXACT_HISTORY_END")
+    facts = live.recovery_facts(restart, group, height)
+    frame_path = previous / f"signed-h{floor}-observer.frame"
+    block_hash = facts["follow_on_block_id"]["hash"].lower()
+    recovered_native = {i: a8.b01.cut(live.root, str(i)) for i in ORIGINALS}
+    for i in ORIGINALS:
+        home = live.role_home(i)
+        old = prior["stopped_native"][str(i)]
+        financial = prior["stopped_financial"][str(i)]
+        native = recovered_native[i]
+        need(native["custody_sha256"] == old["custody_sha256"] and native["config_sha256"] == old["config_sha256"]
+             and journey.prefix_hash(home / "guard/journal.bin", old["journal_bytes"]) == old["journal_sha256"]
+             and journey.prefix_hash(home / "writer/identity/cec-continuity.bin", financial["bytes"]) == financial["sha256"],
+             "S01_RETAINED_RECOVERY_ORIGINAL_PRIVATE_PREFIXES")
+        if i in group:
+            projection = read(home / "engine/config/cec-native-authority.json")
+            need(native["floor_height"] == floor and projection["block_hash_hex"] == block_hash
+                 and native["floor_sha256"] == recovered_native[0]["floor_sha256"]
+                 and native["highest_private_height"] >= height, "S01_RETAINED_RECOVERY_COMMITTED_AND_PRIVATE_FLOORS")
+        else:
+            need(native == old, "S01_RETAINED_RECOVERY_WITHHELD_ORIGINAL_UNCHANGED")
+
+    return {"schema": "cec-dpos-s01-recovered-original-continuation-v1", "build_id": prior["build_id"],
+            "permit_sha256": prior["permit_sha256"], "genesis_sha256": prior["genesis_sha256"], "floor": floor,
+            "previous_attempt": previous.name, "prior_selection_sha256": digest(prior_path),
+            "prior_cleanup_sha256": digest(cleanup_path), "prior_event_sha256": {path.name: digest(path) for path in event_paths},
+            "original_controller_sha256": prior["original_controller_sha256"], "prior_controller_sha256": prior["controller_sha256"],
+            "controller_sha256": digest(Path(__file__)), "prior_observer_frame_sha256": digest(frame_path),
+            "group": group, "stopped_native": recovered_native, "recovery": facts}
+
+
+def resume_recovered(root, args):
+    for name in (args.previous, args.attempt):
+        need(artifacts.NAME.fullmatch(name) and name.startswith("ordinary-live-"), "S01_CONTINUATION_NAME")
+    need(args.previous != args.attempt, "S01_NEW_CONTINUATION_OUTPUT")
+    output = artifacts.canonical(root / args.attempt)
+    prepared = read(root / "prepared.json")
+    live = Live(root, output, prior_controller_sha=prepared["controller_sha256"])
+    selected = retained_recovery(live, artifacts.canonical(root / args.previous))
+    a8.b07.private_directory(output)
+    save(output / "resume-selection.json", selected)
+    live.captured = selected["floor"]
+
+    def restore():
+        witnesses = selected["recovery"]
+        restart = witnesses["role"]
+        live.verify_recovery(restart, selected["group"], witnesses["signed_height"], selected["prior_observer_frame_sha256"])
+        live.mark("retained_recovered_original_selected", floor=live.captured, previous_attempt=args.previous,
+                  original_build=selected["build_id"], retained_private_floors=selected["stopped_native"])
+        live.launch(ORIGINALS)
+        live.finish_original_reopen(selected["floor"], ORIGINALS)
+        return restart, selected["stopped_native"][restart]
 
     finish(live, restore)
 
@@ -533,13 +666,22 @@ def main():
     resume_start = commands.add_parser("resume-after-quorum-loss")
     resume_start.add_argument("name")
     resume_start.add_argument("--attempt", required=True)
+    recovered_start = commands.add_parser("resume-after-recovery")
+    recovered_start.add_argument("name")
+    recovered_start.add_argument("--previous", required=True)
+    recovered_start.add_argument("--attempt", required=True)
     args = parser.parse_args()
     if args.command == "prepare":
         prepare(args)
-    elif args.command == "run":
-        run(args)
     else:
-        resume(args)
+        root = root_path(args.name)
+        with controller_lock(root):
+            if args.command == "run":
+                run(root)
+            elif args.command == "resume-after-quorum-loss":
+                resume(root, args)
+            else:
+                resume_recovered(root, args)
 
 
 if __name__ == "__main__":
