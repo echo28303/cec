@@ -291,11 +291,11 @@ fn check_retained_service_inputs(root: &Path) {
     }
 }
 
-fn require_empty_client_state(path: &Path) {
+fn require_empty_private_directory(path: &Path) {
     crate::pndr_owner_setup::private_directory(path).unwrap();
     assert!(
         fs::read_dir(path).unwrap().next().is_none(),
-        "S02 saved-ready continuation encountered retained client state: {}",
+        "S02 saved-ready continuation requires an empty private directory: {}",
         path.display()
     );
 }
@@ -325,12 +325,12 @@ fn check_saved_ready_continuation(root: &Path) {
     for state in ["runtime-client", "runtime-client-concurrent"] {
         let path = owner.join(state);
         match fs::symlink_metadata(&path) {
-            Ok(_) => require_empty_client_state(&path),
+            Ok(_) => require_empty_private_directory(&path),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
             Err(error) => panic!("S02 retained client state metadata: {error}"),
         }
     }
-    require_empty_client_state(&root.join("fee-protected"));
+    require_empty_private_directory(&root.join("fee-protected"));
     assert!(
         fs::symlink_metadata(root.join("protected-history-trust.json"))
             .unwrap()
@@ -991,7 +991,7 @@ fn exercise(fixture: &Fixture<'_>, funding: &[Id], resume_saved: bool, deadline:
     let state_b = fixture.request.directory.join("runtime-client-concurrent");
     for state in [&state_a, &state_b] {
         if resume_saved && fs::symlink_metadata(state).is_ok() {
-            require_empty_client_state(state);
+            require_empty_private_directory(state);
         } else {
             crate::pndr_owner_setup::new_directory(state).unwrap();
         }
@@ -1240,6 +1240,7 @@ fn phase() {
             .enroll(credential(), &account, &create, &environment)
             .unwrap()
     };
+    assert_eq!(selected.public_owner().unwrap(), key);
     let (_process, service_settings) =
         services(root, &selected, coordinator, &provider, resume, deadline);
     let history_trust = root.join("protected-history-trust.json");
@@ -1278,6 +1279,7 @@ fn phase() {
         assert!(status.service_protection_verified);
         ready.recovery_card()
     };
+    assert_eq!(card.required_until, service_settings.required_until);
     let funding = selected_funding(
         &selected,
         &create,
