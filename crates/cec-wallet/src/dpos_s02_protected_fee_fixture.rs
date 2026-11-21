@@ -317,7 +317,10 @@ fn unknown_probe_records(client: &Path, id: &str) -> [Vec<u8>; 3] {
     let maximum = crate::runtime_client::RECORD_BYTES + crate::protected_records::OVERHEAD;
     let records =
         UNKNOWN_PROBE_FILES.map(|suffix| read(&client.join(format!("{id}{suffix}")), maximum));
-    assert!(records[1].is_empty(), "S02 original delivery lock is not empty");
+    assert!(
+        records[1].is_empty(),
+        "S02 original delivery lock is not empty"
+    );
     records
 }
 
@@ -1166,16 +1169,22 @@ fn exercise(
             let Response::Activity { items, next_after } = client
                 .contact_payment(Command::Activity {
                     after: None,
-                    limit: 1,
+                    limit: pndr_api::MAX_ACTIVITY,
                 })
                 .unwrap()
             else {
                 panic!("wrong S02 owning activity response");
             };
             assert!(
-                items.is_empty() && next_after.is_none(),
-                "S02 retained no-policy probe has owning activity"
+                next_after.is_none()
+                    && items.iter().all(|item| {
+                        item.direction == pndr_api::ActivityDirection::Incoming
+                            && item.command_id.is_none()
+                            && item.contribution.is_none()
+                    }),
+                "S02 retained no-policy probe has incomplete or outgoing owning activity"
             );
+            eprintln!("S02_ORIGINAL_EFFECTS outgoing=0 incoming={}", items.len());
             // The retained attempted receipt stays UNKNOWN. Only an unrelated
             // command ID can exercise the refusal after these owning reads.
             let new_probe = fresh(&client, request.clone());
@@ -1354,7 +1363,12 @@ fn phase() {
     }
     let retained_probe = resume_saved
         .then(|| {
-            check_saved_ready_continuation(root, open_guard, resume_preview, resume_unknown_no_policy)
+            check_saved_ready_continuation(
+                root,
+                open_guard,
+                resume_preview,
+                resume_unknown_no_policy,
+            )
         })
         .flatten();
     let timeout = native.timeout_seconds.unwrap_or(900);

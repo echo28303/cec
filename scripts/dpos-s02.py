@@ -711,9 +711,13 @@ def run(args):
     else:
         output = previous
     if args.attempt_label is not None:
-        need(args.resume_protected_guarded and artifacts.NAME.fullmatch(args.attempt_label),
-             "S02_GUARDED_ATTEMPT_LABEL")
+        need((args.resume_protected_guarded or args.resume_protected_no_policy)
+             and artifacts.NAME.fullmatch(args.attempt_label), "S02_PROTECTED_ATTEMPT_LABEL")
         output = output.with_name(output.name + "-" + args.attempt_label)
+    if args.prior_no_policy is not None:
+        need(args.resume_protected_no_policy and args.attempt_label
+             and (args.prior_no_policy == "default" or artifacts.NAME.fullmatch(args.prior_no_policy))
+             and args.prior_no_policy != args.attempt_label, "S02_PRIOR_NO_POLICY_ATTEMPT")
     a8.b07.private_directory(output)
     with s01.controller_lock(root):
         prior_controller = read(root / "prepared.json")["controller_sha256"] if retained else None
@@ -729,6 +733,11 @@ def run(args):
                 checkpoint, stage = root / "ordinary-live-protected-reopened", "guarded"
             elif args.resume_protected_no_policy:
                 checkpoint, stage = root / "ordinary-live-protected-preview-reopened", "no-policy"
+                if args.prior_no_policy is not None:
+                    name = "ordinary-live-protected-no-policy-reopened"
+                    if args.prior_no_policy != "default":
+                        name += "-" + args.prior_no_policy
+                    checkpoint = root / name
             else:
                 checkpoint = previous
                 stage = "preview" if args.resume_protected_preview else "saved" if args.resume_protected_saved else "enrolled"
@@ -801,6 +810,7 @@ def main():
     continuation.add_argument("--resume-protected-preview", metavar="OWNER_REVISION_BUILD")
     continuation.add_argument("--resume-protected-no-policy", metavar="OWNER_REVISION_BUILD")
     measure.add_argument("--attempt-label")
+    measure.add_argument("--prior-no-policy")
     measure.set_defaults(action=run)
     args = parser.parse_args()
     args.action(args)
