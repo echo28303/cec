@@ -595,6 +595,8 @@ def run(args):
             live.resources("same-custody-process-restart", height=live.tip(a8.ORIGINALS),
                            reopen_and_successor_seconds=time.monotonic() - before,
                            cache="ordinary OS cache")
+            live.capture(live.tip(a8.ORIGINALS), 0)
+            live.stop(a8.ORIGINALS)
         finally:
             try:
                 if live.apps or live.engines:

@@ -25,6 +25,14 @@ at 23.567 seconds. The independent F22 replay took 0.859 seconds after
 13.564 seconds of genesis loading. Three atoms were distributed once, the
 fee holding was zero at the checked cut, and the omitted input was unspent.
 
+The ordinary protected Deposit settled once at H30 with 25 atoms of principal
+and zero fee. A new process using the same original validator custody
+signed again at H41 after a survivor quorum carried H35. The restart and
+signed-successor observation took 87.707 seconds with ordinary OS caches.
+At H41 the run had 371 MB allocated, 8,238 inodes and 374 open file descriptors
+across the measured processes. The four WAL files accounted for 295 MB
+allocated with 4.37 MB of logical content. The snapshot reports both measures.
+
 | Parameter | Recommendation and basis |
 | --- | --- |
 | Cadence | **PROPOSED** 12 seconds and five blocks per epoch for the initial synthetic testnet. The measured steady range leaves an observed 0.334–0.408-second per-header overhead on this host. Repeat the workload under the accepted X04 network before freezing either value. |
