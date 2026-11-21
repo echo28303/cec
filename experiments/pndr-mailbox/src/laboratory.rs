@@ -289,6 +289,7 @@ fn wallet_local_root(path: &Path) -> Option<&'static Path> {
 pub fn is_dpos_s06_root(path: &Path) -> bool {
     [PRIVATE_DPOS_S06_PREFLIGHT, PRIVATE_DPOS_S06]
         .into_iter()
+        .chain(crate::pndr_s28_grant::WALLET_W16_W20_S06_ROOTS)
         .chain(crate::pndr_s28_grant::VIEW_S03_ROOTS)
         .chain(crate::pndr_s28_grant::VIEW_S07_ROOTS)
         .chain(crate::pndr_s28_grant::WALLET_W03_S03_ROOTS)
@@ -572,6 +573,7 @@ pub fn current_local_root(path: &Path) -> Option<PathBuf> {
         PathBuf::from("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/check-b-absent-02"),
         PathBuf::from("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/check-r2-01"),
     ])
+    .chain(crate::pndr_s28_grant::WALLET_W16_W20_S06_ROOTS.into_iter().map(PathBuf::from))
     .chain(
         crate::pndr_s28_grant::W16_W20_FINANCIAL_ROOTS
             .into_iter()
@@ -645,6 +647,7 @@ pub fn is_s28_capacity_path(path: &Path) -> bool {
             PathBuf::from("/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/check-r2-01"),
         ]
         .into_iter()
+        .chain(crate::pndr_s28_grant::WALLET_W16_W20_S06_ROOTS.into_iter().map(PathBuf::from))
         .chain(
             crate::pndr_s28_grant::W16_W20_FINANCIAL_ROOTS
                 .into_iter()

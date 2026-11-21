@@ -53,7 +53,7 @@ fn header_data(at: ConsensusTime) -> BlockEvidence {
 
 #[test]
 fn data_exact_expiry_future_and_invalid_clock_edges() {
-    let anchor = Anchor::verified(&header_data(time(100, 123))).unwrap();
+    let anchor = Anchor::verified(&header_data(time(100, 123)), TRUST_SECONDS).unwrap();
     assert_eq!(anchor.expires, time(432_100, 123));
     assert!(matches!(
         anchor.usable(time(100, 122)),
@@ -70,16 +70,20 @@ fn data_exact_expiry_future_and_invalid_clock_edges() {
             Err(ClientTrustError::Clock)
         ));
         assert!(matches!(
-            Anchor::verified(&header_data(invalid)),
+            Anchor::verified(&header_data(invalid), TRUST_SECONDS),
             Err(ClientTrustError::Clock)
         ));
     }
     let maximum = cec_core::block_context::MAX_CONSENSUS_SECONDS as i64;
     assert!(matches!(
-        Anchor::verified(&header_data(time(maximum, 0))),
+        Anchor::verified(&header_data(time(maximum, 0)), TRUST_SECONDS),
         Err(ClientTrustError::Clock)
     ));
-    let edge = Anchor::verified(&header_data(time(maximum - TRUST_SECONDS, 999_999_999))).unwrap();
+    let edge = Anchor::verified(
+        &header_data(time(maximum - TRUST_SECONDS, 999_999_999)),
+        TRUST_SECONDS,
+    )
+    .unwrap();
     assert_eq!(edge.expires, time(maximum, 999_999_999));
     assert!(matches!(
         edge.usable(edge.expires),
@@ -88,12 +92,18 @@ fn data_exact_expiry_future_and_invalid_clock_edges() {
     let mut missing = header_data(time(1, 0));
     missing.consensus_time = None;
     assert!(matches!(
-        Anchor::verified(&missing),
+        Anchor::verified(&missing, TRUST_SECONDS),
         Err(ClientTrustError::Context)
     ));
     assert!(matches!(
         ScriptClock::new([]).now(),
         Err(ClientTrustError::Clock)
+    ));
+    let local = Anchor::verified(&header_data(time(100, 123)), 500).unwrap();
+    assert!(local.usable(time(600, 122)).is_ok());
+    assert!(matches!(
+        local.usable(time(600, 123)),
+        Err(ClientTrustError::Expired)
     ));
 }
 

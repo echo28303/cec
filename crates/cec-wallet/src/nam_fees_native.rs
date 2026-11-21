@@ -459,6 +459,7 @@ impl Run {
             return Ok(Command::Contribute {
                 command_id: command,
                 request: api::ContributionRequest {
+                    review: None,
                     admission: crate::WalletAdmissionPolicy::NoExpiration,
                     target_b64: cec_api::encode(&target),
                     reserve_b64: cec_api::encode(&reserve),

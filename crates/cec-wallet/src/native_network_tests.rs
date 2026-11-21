@@ -323,6 +323,7 @@ fn asset_follows_preserve_canonical_old_shape_and_reject_invalid_records() {
     state.validate().unwrap();
     assert!(state.follows.is_empty());
     assert!(!state.hide_amounts);
+    assert!(state.acceleration.is_default());
     assert!(state.locked_receiving.is_none());
     assert_eq!(encode(&state).unwrap(), bytes);
     let initial = OldState {

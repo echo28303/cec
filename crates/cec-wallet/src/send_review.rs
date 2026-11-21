@@ -48,6 +48,13 @@ macro_rules! write_line {
     };
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SendDisposition {
+    Confirm,
+    ReserveOnly,
+}
+
 /// Bounded native-to-renderer DATA. The constructor is crate-private and this
 /// type cannot be deserialized or supplied as consent. Full values are always
 /// available, including when ordinary wallet displays use Hide Amounts.
@@ -56,6 +63,7 @@ pub struct FinancialReviewView {
     pub source_account_hex: String,
     pub source_wallet_hex: String,
     pub command_id: String,
+    pub disposition: SendDisposition,
     pub quote_id: String,
     pub cut: OrdinaryBalanceCut,
     pub recipient_root_hex: String,
@@ -157,6 +165,7 @@ impl FinancialReviewView {
             source_account_hex: hex::encode(source_account),
             source_wallet_hex: hex::encode(plan.wallet_id),
             command_id: command_id.into(),
+            disposition: SendDisposition::Confirm,
             quote_id: quote.quote_id.clone(),
             cut: plan.cut.clone(),
             recipient_root_hex: payment.root_hex.clone(),
@@ -212,6 +221,14 @@ impl FinancialReviewView {
         line!("Source account", self.source_account_hex);
         line!("Source wallet", self.source_wallet_hex);
         line!("Original command", self.command_id);
+        line!(
+            "Initial disposition",
+            match self.disposition {
+                SendDisposition::Confirm => "Confirm and publish this payment",
+                SendDisposition::ReserveOnly =>
+                    "Reserve only. Authorize funding restrictions, proof, protection and Reserve acquisition. Ordinary publication and any contribution require separate authority.",
+            }
+        );
         line!("Canonical quote ID", self.quote_id);
         render_cut(&mut text, &self.cut);
         line!("Recipient root", self.recipient_root_hex);
@@ -1046,6 +1063,7 @@ mod tests {
             },
         };
         let activity = ActivityItem {
+            original_request_sha256_hex: None,
             activity_id: format!("outgoing:{command_id}"),
             direction: ActivityDirection::Outgoing,
             command_id: Some(command_id.clone()),

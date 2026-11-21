@@ -34,6 +34,11 @@ pub enum Fixture {
     S05Split,
     S05AtomicRepair,
     S05SplitRepair,
+    S06FeesR1,
+    S06FeesR2,
+    S06FeesR3,
+    S06FeesR4,
+    S06FeesR5,
 }
 impl Fixture {
     pub fn root(self) -> &'static Path {
@@ -45,7 +50,19 @@ impl Fixture {
                 cec_core::pndr_s28_grant::WALLET_W16_W20_S05_ATOMIC_REPAIR_ROOT
             }
             Self::S05SplitRepair => cec_core::pndr_s28_grant::WALLET_W16_W20_S05_SPLIT_REPAIR_ROOT,
+            Self::S06FeesR1 => cec_core::pndr_dpos_s06_binding::FINANCIAL_ROOTS[0],
+            Self::S06FeesR2 => cec_core::pndr_dpos_s06_binding::FINANCIAL_ROOTS[1],
+            Self::S06FeesR3 => cec_core::pndr_dpos_s06_binding::FINANCIAL_ROOTS[2],
+            Self::S06FeesR4 => cec_core::pndr_dpos_s06_binding::FINANCIAL_ROOTS[3],
+            Self::S06FeesR5 => cec_core::pndr_dpos_s06_binding::FINANCIAL_ROOTS[4],
         })
+    }
+
+    pub fn is_fee_fixture(self) -> bool {
+        matches!(
+            self,
+            Self::S06FeesR1 | Self::S06FeesR2 | Self::S06FeesR3 | Self::S06FeesR4 | Self::S06FeesR5
+        )
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,7 +193,111 @@ pub enum S03GuardedIntentState {
     Prepared,
     Proved,
 }
+#[derive(serde::Serialize)]
+pub struct S06GuardedFeeOriginalEvidence {
+    pub command_id: String,
+    pub initial_protection: bool,
+    pub proof_dispatched: bool,
+    pub candidate_sha256_hex: String,
+}
+
+#[derive(serde::Serialize)]
+pub struct S06GuardedFeeReadback {
+    pub fees: Vec<crate::pndr_api::FeeFacts>,
+    pub balances: crate::ordinary_balances::OrdinaryBalances,
+    pub originals: Vec<S06GuardedFeeOriginalEvidence>,
+}
+
+fn open_fixture_guarded_store(
+    selected: &crate::protected_setup::SelectedOwner,
+) -> Result<crate::wallet_store::WalletStore> {
+    let original = selected.original()?.0;
+    let binding = |start: usize| -> Id {
+        original[start..start + 32]
+            .try_into()
+            .expect("fixed original")
+    };
+    let context = cec_abci::joint_head::Context {
+        network: binding(0),
+        config: binding(32),
+        profile: binding(64),
+        genesis: binding(96),
+    };
+    let wallet = selected.directory().join("wallet");
+    let keyring = selected.financial_keyring();
+    let indexed = wallet.join("indexed-objects-v2");
+    let head = cec_abci::joint_head::OpenedJointHead::open_guarded_custodied(
+        &keyring,
+        &indexed.join("objects"),
+        context,
+        binding(128),
+        selected.identity().clone(),
+        |opening, identity| {
+            crate::financial_custody::authenticate_selection(&wallet, &keyring, opening, identity)
+                .map_err(|_| cec_abci::joint_head::Error::Corrupt)
+        },
+    )
+    .map_err(crate::indexed_store::joint_error)?;
+    let mut store = crate::wallet_store::WalletStore::open_joint(&indexed, head)?;
+    selected.check_store(&mut store)?;
+    require(matches!(
+        store.check_native_writable(),
+        Err(WalletError::PersistenceUncertain)
+    ))?;
+    Ok(store)
+}
+
 impl NativeWallet {
+    /// Read the three owned genesis funding notes before the managed actor takes
+    /// the writer lease. Exact review still freshly verifies each chosen note.
+    pub fn fixture_fee_funding(
+        &self,
+        session: &Session,
+        request: &crate::pndr_owner_setup::CreateWallet,
+        env: &SetupEnvironment<'_>,
+        settings: &ServiceSettings,
+        deadline: Instant,
+    ) -> Result<BTreeMap<u64, Id>> {
+        let selected = self.selected(session)?;
+        require(
+            cec_core::pndr_dpos_s06_binding::FINANCIAL_ROOTS
+                .into_iter()
+                .any(|root| selected.directory() == Path::new(root).join("custody/p/account")),
+        )?;
+        let mut current = selected.open_current(request, env, settings, deadline)?;
+        let mut checked = current.wallet.pndr_ordinary_validation(&mut current.view)?;
+        let mut funding = BTreeMap::new();
+        for note in current.wallet.store.nam_notes(None, 32)? {
+            let opening = note.opening()?;
+            if opening.asset != cec_nam::note::NATIVE {
+                continue;
+            }
+            require([30, 40, 1000].contains(&opening.amount))?;
+            require(current.wallet.store.lock_data(&note.nullifier)?.is_none())?;
+            require(
+                current
+                    .view
+                    .spend(&note.nullifier)
+                    .map_err(|_| WalletError::History)?
+                    .is_none(),
+            )?;
+            let association = current
+                .wallet
+                .store
+                .pndr_association(&note.nullifier)?
+                .ok_or(WalletError::Note)?;
+            current.wallet.pndr_eligible_note_at_cut(
+                &mut current.view,
+                &note,
+                &association,
+                &mut checked,
+            )?;
+            require(funding.insert(opening.amount, note.nullifier).is_none())?;
+        }
+        require(funding.len() == 3)?;
+        Ok(funding)
+    }
+
     /// Reconcile only the retained selected original against existing signed history.
     /// This runs no recipient discovery, proof, signing or payment submission.
     /// Current publication custody, native replay and inclusion owners still
@@ -270,52 +391,11 @@ impl NativeWallet {
         )?;
         require(original != [0; 16])?;
         let _lease = selected.setup_lease()?;
-        let original_context = selected.original()?.0;
-        let context = cec_abci::joint_head::Context {
-            network: original_context[..32]
-                .try_into()
-                .map_err(|_| WalletError::Artifact)?,
-            config: original_context[32..64]
-                .try_into()
-                .map_err(|_| WalletError::Artifact)?,
-            profile: original_context[64..96]
-                .try_into()
-                .map_err(|_| WalletError::Artifact)?,
-            genesis: original_context[96..128]
-                .try_into()
-                .map_err(|_| WalletError::Artifact)?,
-        };
-        let wallet = selected.directory().join("wallet");
-        let keyring = selected.financial_keyring();
-        let indexed = wallet.join("indexed-objects-v2");
-        let head = cec_abci::joint_head::OpenedJointHead::open_guarded_custodied(
-            &keyring,
-            &indexed.join("objects"),
-            context,
-            original_context[128..]
-                .try_into()
-                .map_err(|_| WalletError::Artifact)?,
-            selected.identity().clone(),
-            |opening, identity| {
-                crate::financial_custody::authenticate_selection(
-                    &wallet, &keyring, opening, identity,
-                )
-                .map_err(|_| cec_abci::joint_head::Error::Corrupt)
-            },
-        )
-        .map_err(crate::indexed_store::joint_error)?;
-        let retained_public_height = head
+        let mut store = checked("guarded open", open_fixture_guarded_store(selected))?;
+        let retained_public_height = store
+            .joint_head()?
             .replay_height()
             .map_err(crate::indexed_store::joint_error)?;
-        let mut store = crate::wallet_store::WalletStore::open_joint(&indexed, head)?;
-        checked("owner identity", selected.check_store(&mut store))?;
-        checked(
-            "writable refusal",
-            require(matches!(
-                store.check_native_writable(),
-                Err(WalletError::PersistenceUncertain)
-            )),
-        )?;
         let operation = checked("operation", store.pndr_workflow_operation(&original))?;
         let Some(operation) = operation else {
             self.selected(session)?;
@@ -373,6 +453,98 @@ impl NativeWallet {
             }),
         })
     }
+    /// Reopen the exact already selected S06 financial cut in guarded mode.
+    /// The caller compares this cut with independently replayed signed history.
+    /// This method has no actor, provider, release, or reconciliation path.
+    pub fn fixture_guarded_s06_fee_readback(
+        &self,
+        session: &Session,
+        fixture: Fixture,
+        env: &SetupEnvironment<'_>,
+        originals: [[u8; 16]; 2],
+    ) -> Result<S06GuardedFeeReadback> {
+        let selected = self.selected(session)?;
+        let owner_root = fixture.root().join("custody/p/account");
+        let descriptor = env.genesis.ledger().descriptor();
+        let permit = descriptor
+            .local_pndr_authorization()
+            .ok_or(WalletError::Network)?;
+        let binding = &permit.manifest()["pndr_binding"];
+        require(
+            fixture.is_fee_fixture()
+                && descriptor.dpos_s06_local()
+                && selected.directory() == owner_root
+                && env.history_blocks == fixture.root().join("history")
+                && binding["schema_version"]
+                    == cec_core::pndr_dpos_s06_binding::FINANCIAL_BINDING_SCHEMA
+                && binding["restored_owner_root"]
+                    == serde_json::json!(fixture.root().join("restored/bob"))
+                && originals[0] != originals[1]
+                && originals.iter().all(|id| *id != [0; 16]),
+        )?;
+        let _lease = selected.setup_lease()?;
+        let store = open_fixture_guarded_store(selected)?;
+        let mut view = cec_abci::incremental::VerifiedIncremental::restore(
+            &env.genesis,
+            store.joint_head()?,
+            &owner_root.join("public-pages"),
+        )
+        .map_err(|_| WalletError::History)?;
+        let mut wallet = crate::wallet_v2::WalletV2::from_store(store);
+        let mut fees = Vec::with_capacity(originals.len());
+        let mut evidence = Vec::with_capacity(originals.len());
+        for (index, local) in originals.into_iter().enumerate() {
+            let operation = wallet
+                .store
+                .pndr_workflow_operation(&local)?
+                .ok_or(WalletError::UnknownOperation)?;
+            require(if index == 0 {
+                operation.reserve_only()
+            } else {
+                operation
+                    .contribution()
+                    .is_some_and(|approval| approval.request.review.is_some())
+            })?;
+            let command = operation.native_command;
+            let candidate = wallet
+                .store
+                .pndr_outbox(&command)?
+                .ok_or(WalletError::History)?;
+            let initial_protection = wallet.store.pndr_workflow_initial_protection(&command)?;
+            let proof_dispatched = wallet.store.pndr_workflow_proof_dispatched(&command)?;
+            require(initial_protection && proof_dispatched)?;
+            let facts = wallet.pndr_fee_facts(&mut view, &env.genesis.crypto(), &operation)?;
+            require(
+                facts.valid_for_original(&operation.fee_original()?) && facts.collected.is_some(),
+            )?;
+            fees.push(facts);
+            evidence.push(S06GuardedFeeOriginalEvidence {
+                command_id: hex::encode(local),
+                initial_protection,
+                proof_dispatched,
+                candidate_sha256_hex: hex::encode(Sha256::digest(&candidate.bytes)),
+            });
+        }
+        let balances = wallet.ordinary_balances(&mut view)?;
+        require(
+            fees.iter().all(|facts| {
+                facts.context.wallet_id == balances.wallet_id && facts.context.cut == balances.cut
+            }) && fees[0].transaction_id_hex == fees[1].target_id_hex
+                && fees[0].collected.as_ref().map(|fee| &fee.checkpoint)
+                    == fees[1].collected.as_ref().map(|fee| &fee.checkpoint)
+                && matches!(
+                    wallet.store.check_native_writable(),
+                    Err(WalletError::PersistenceUncertain)
+                ),
+        )?;
+        self.selected(session)?;
+        Ok(S06GuardedFeeReadback {
+            fees,
+            balances,
+            originals: evidence,
+        })
+    }
+
     /// Read the existing encrypted selected-owner status, including semantic
     /// saved-kit validation. The legacy plaintext status reader cannot inspect
     /// this custody and must never be treated as a readiness fallback.
@@ -416,11 +588,22 @@ impl NativeWallet {
         let permit = descriptor
             .local_pndr_authorization()
             .ok_or(WalletError::Network)?;
-        require(
+        let admitted = if fixture.is_fee_fixture() {
+            require(descriptor.dpos_s06_local() && descriptor.nam_fee_local())?;
+            let binding =
+                cec_core::pndr_dpos_s06_binding::verify(&permit.manifest()["pndr_binding"])
+                    .map_err(|_| WalletError::Network)?;
+            let key = selected.public_owner()?;
+            binding.owners.iter().any(|owner| {
+                owner.owner_root == selected.directory()
+                    && owner.endpoint_root == fixture.root().join(role.name())
+                    && owner.owner_key == key
+            })
+        } else {
             !descriptor.dpos_enabled()
-                && descriptor.network_admission_allowed()
-                && permit.manifest()["schema_version"] == "cec-nam-local-network-authorization-v1",
-        )?;
+                && permit.manifest()["schema_version"] == "cec-nam-local-network-authorization-v1"
+        };
+        require(admitted && descriptor.network_admission_allowed())?;
         let context = env.genesis.ledger().context();
         let original = selected.original()?.0;
         require(
@@ -473,8 +656,9 @@ impl NativeWallet {
         source_owners: [Id; 3],
     ) -> Result<PathBuf> {
         use crate::pndr_owner_restore::{
-            CURRENT_HISTORY_SOURCE_SCHEMA, CurrentHistorySourceV2, HISTORY_SOURCE_SCHEMA,
-            NAM_HISTORY_SOURCE_SCHEMA, NamHistorySourceV1, OriginalHistorySource,
+            CURRENT_HISTORY_SOURCE_SCHEMA, CurrentHistorySourceV2, DPOS_S06_HISTORY_SOURCE_SCHEMA,
+            DposS06HistorySourceV3, HISTORY_SOURCE_SCHEMA, NAM_HISTORY_SOURCE_SCHEMA,
+            NamHistorySourceV1, OriginalHistorySource,
         };
         let selected = self.selected(session)?;
         require(
@@ -499,6 +683,44 @@ impl NativeWallet {
             .local_pndr_authorization()
             .ok_or(WalletError::Network)?;
         let trust = env.genesis.initialization_trust();
+        if fixture.is_fee_fixture() {
+            let binding = &authorization.manifest()["pndr_binding"];
+            let address = authorization.manifest()["nodes"][0]["api_address"]
+                .as_str()
+                .ok_or(WalletError::Network)?
+                .parse()
+                .map_err(|_| WalletError::Network)?;
+            let source = DposS06HistorySourceV3 {
+                schema: DPOS_S06_HISTORY_SOURCE_SCHEMA.into(),
+                history: CurrentHistorySourceV2 {
+                    schema: CURRENT_HISTORY_SOURCE_SCHEMA.into(),
+                    profile: "dpos-s06-local-v3".into(),
+                    source: OriginalHistorySource {
+                        schema: HISTORY_SOURCE_SCHEMA.into(),
+                        engine_genesis_sha256_hex: hex::encode(env.genesis.engine_sha256()),
+                        address,
+                    },
+                    genesis_artifact_hex: hex::encode(trust.genesis.artifact),
+                    proof_hex: hex::encode(trust.genesis.proof),
+                    policy_hex: hex::encode(trust.genesis.policy),
+                    descriptor_hex: hex::encode(trust.descriptor),
+                    local_authorization_b64: cec_api::encode(
+                        &cec_core::cj::encode(authorization.manifest())
+                            .map_err(|_| WalletError::Artifact)?,
+                    ),
+                },
+                history_helper_path: env.history_helper.into(),
+                history_helper_sha256_hex: hex::encode(Sha256::digest(
+                    fs::read(env.history_helper).map_err(|_| WalletError::Io)?,
+                )),
+                binding: binding.clone(),
+            };
+            let raw = serde_json::to_vec(&source).map_err(|_| WalletError::Artifact)?;
+            DposS06HistorySourceV3::decode(&raw, &selected.original()?.0)?;
+            let path = selected.directory().join("history-trust");
+            selected.retain(&path, &raw, 262144)?;
+            return Ok(path);
+        }
         let selected_workers = [("archive",&workers.archive),("verifier",&workers.verifier),("envelope",&workers.envelope),("provider",&workers.provider),("current_discovery",&workers.provider),("contact",&workers.contact),("seal",&workers.seal)].into_iter().map(|(name,pin)| (name.to_owned(),serde_json::json!({"path":pin.path,"sha256_hex":pin.sha256_hex,"abi":cec_core::pndr_nam_binding::abi(name)}))).collect::<serde_json::Map<_,_>>();
         let owners = [("alice","p"),("bob","q"),("carol","r")].into_iter().zip(source_owners).map(|((name,role),key)| serde_json::json!({"owner":name,"owner_key_hex":hex::encode(key),"owner_root":fixture.root().join("w").join(role),"endpoint_root":fixture.root().join(role)})).collect::<Vec<_>>();
         let history = NamHistorySourceV1 {
@@ -591,7 +813,11 @@ impl NativeWallet {
             )?;
         }
         Ok(ServiceSettings {
-            archive_codec: ArchiveCodecSettings::S28LocalV1,
+            archive_codec: if fixture.is_fee_fixture() {
+                ArchiveCodecSettings::DposI5LocalV1
+            } else {
+                ArchiveCodecSettings::S28LocalV1
+            },
             current_local_plan: Some({
                 crate::pndr_owner_setup::private_directory(fixture.root())?;
                 let path = fixture.root().join("provider-setup-plan");
@@ -614,7 +840,7 @@ impl NativeWallet {
             archive_verifier: workers.verifier.clone(),
             envelope_worker: workers.envelope.clone(),
             provider_worker: workers.provider.clone(),
-            current_discovery_worker: None,
+            current_discovery_worker: fixture.is_fee_fixture().then(|| workers.provider.clone()),
             required_until,
         })
     }

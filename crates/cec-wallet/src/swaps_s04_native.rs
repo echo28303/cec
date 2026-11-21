@@ -171,6 +171,7 @@ fn original_guarded_wait_distinguishes_progress_finality_and_other_commands() {
     use crate::pndr_api as api;
     let id = "11".repeat(16);
     let mut operation = api::ActivityItem {
+        original_request_sha256_hex: None,
         activity_id: format!("outgoing:{id}"),
         direction: api::ActivityDirection::Outgoing,
         supply: None,

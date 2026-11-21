@@ -613,7 +613,7 @@ impl Drop for ApiServer {
     }
 }
 
-fn signed_entries(raw: &[u8], maximum: usize, height: u64) -> Vec<Vec<u8>> {
+pub(super) fn signed_entries(raw: &[u8], maximum: usize, height: u64) -> Vec<Vec<u8>> {
     let exported: Value = serde_json::from_slice(raw).unwrap();
     let exported = exported.get("result").unwrap_or(&exported);
     assert_eq!(

@@ -97,6 +97,7 @@ const ROOTS: [&str; 37] = [
 fn local_roots() -> impl Iterator<Item = &'static str> {
     ROOTS
         .into_iter()
+        .chain(pndr_private::s28_grant::WALLET_W16_W20_S06_ROOTS)
         .chain(pndr_private::s28_grant::W16_W20_FINANCIAL_ROOTS)
         .chain(pndr_private::s28_grant::W16_W20_FINANCIAL_WORKER_ROOTS)
         .chain([
@@ -543,6 +544,7 @@ fn run(raw: &[u8]) -> Result<u8> {
                 || original_path.starts_with(NAM_S12_ROOT)
                 || original_path.starts_with(DPOS_S06_PREFLIGHT_ROOT)
                 || original_path.starts_with(DPOS_S06_ROOT)
+                || pndr_private::s28_grant::WALLET_W16_W20_S06_ROOTS.into_iter().any(|root| original_path.starts_with(root))
                 || pndr_private::s28_grant::VIEW_S03_ROOTS
                     .iter()
                     .chain(pndr_private::s28_grant::VIEW_S07_ROOTS.iter())

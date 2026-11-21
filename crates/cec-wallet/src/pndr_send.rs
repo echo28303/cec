@@ -141,6 +141,40 @@ fn retained_reserve_result(
     })))
 }
 
+/// Parse only bounded canonical data before selecting an authenticated history
+/// target. A supplied authority tag is a replay hint until the QC verifies.
+pub(crate) fn fee_release_authority_height(
+    evidence: &crate::pndr_api::FeeReleaseEvidence,
+) -> Result<u64> {
+    if !evidence.valid() {
+        return Err(WalletError::Receipt);
+    }
+    let height = |raw: &[u8]| {
+        cec_core::certificate::Certificate::authority_tag_from_bytes(raw)
+            .map(|tag| tag.map_or(0, |tag| tag.effective_height))
+            .map_err(|_| WalletError::Receipt)
+    };
+    if let Some(encoded) = &evidence.reserve_b64 {
+        let raw = cec_api::decode(encoded, cec_nam::fees::MAX_EXCLUSION_CERTIFICATE_BYTES)
+            .map_err(|_| WalletError::Receipt)?;
+        return height(&raw);
+    }
+    let encoded = evidence.group_b64.as_ref().ok_or(WalletError::Receipt)?;
+    let raw = cec_api::decode(encoded, cec_core::conditional::MAX_GROUP_BYTES)
+        .map_err(|_| WalletError::Receipt)?;
+    let group = cec_core::conditional::FeeGroup::decode(&raw).map_err(|_| WalletError::Receipt)?;
+    if group.encode().map_err(|_| WalletError::Receipt)? != raw {
+        return Err(WalletError::Receipt);
+    }
+    std::iter::once(group.reserve.as_slice())
+        .chain(group.publish.as_deref())
+        .chain(group.additions.iter().map(|entry| entry.certificate.as_slice()))
+        .try_fold(0, |max, raw| Ok(max.max(height(raw)?)))
+}
+
+pub(crate) type FeeReleaseHistory<'a> =
+    dyn Fn(&mut WalletV2, &mut VerifiedIncremental, u64) -> Result<()> + 'a;
+
 pub(crate) enum PndrBegin {
     Proof(PndrProofIntent),
     Retained,
@@ -1668,37 +1702,55 @@ impl WalletV2 {
         request: &crate::pndr_api::ContributionRequest,
     ) -> Result<()> {
         Self::pndr_check_contribution_target(view, request)?;
-        let selected = request
-            .funding
-            .iter()
-            .map(|v| {
-                hex::decode(v)
-                    .map_err(|_| WalletError::Request)?
-                    .try_into()
-                    .map_err(|_| WalletError::Request)
-            })
-            .collect::<Result<Vec<Id>>>()?;
+        self.pndr_contribution_inputs(view, request).map(|_| ())
+    }
+    pub(crate) fn pndr_contribution_inputs(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        request: &crate::pndr_api::ContributionRequest,
+    ) -> Result<(Vec<crate::pndr_api::FeeFundingInput>, u128, u64)> {
+        use cec_nam::note::NATIVE;
         let target = request.target()?;
-        if target
-            .body
-            .nullifiers
-            .iter()
-            .any(|nf| selected.contains(&nf.bytes()))
-        {
-            return Err(WalletError::Request);
+        let mut checked = self.pndr_ordinary_validation(view)?;
+        let mut rows = Vec::with_capacity(request.funding.len());
+        let mut total = 0u128;
+        for item in &request.funding {
+            let nf: Id = hex::decode(item)
+                .map_err(|_| WalletError::Request)?
+                .try_into()
+                .map_err(|_| WalletError::Request)?;
+            if target
+                .body
+                .nullifiers
+                .iter()
+                .any(|input| input.bytes() == nf)
+                || self.store.lock_data(&nf)?.is_some()
+                || view.spend(&nf).map_err(history)?.is_some()
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            let input = self.store.nam_note(&nf)?.ok_or(WalletError::Note)?;
+            let association = self.store.pndr_association(&nf)?.ok_or(WalletError::Note)?;
+            let opening = self
+                .pndr_eligible_note_at_cut(view, &input, &association, &mut checked)?
+                .opening;
+            if opening.asset != NATIVE {
+                return Err(WalletError::Request);
+            }
+            total = total
+                .checked_add(u128::from(opening.amount))
+                .ok_or(WalletError::Arithmetic)?;
+            rows.push(crate::pndr_api::FeeFundingInput {
+                nullifier_hex: item.clone(),
+                asset_hex: hex::encode(opening.asset),
+                amount: opening.amount,
+            });
         }
-        let mut command = [0; 32];
-        OsRng
-            .try_fill_bytes(&mut command)
-            .map_err(|_| WalletError::Entropy)?;
-        let funding = crate::NamPaymentRequest {
-            admission: request.selected_admission(view.network_descriptor())?,
-            network: view.context().network,
-            legs: vec![],
-            fee: request.fee,
-        };
-        self.pndr_select_nam_debit_selected(view, command, &funding, None, Some(&selected))?;
-        Ok(())
+        let change = total
+            .checked_sub(u128::from(request.fee))
+            .ok_or(WalletError::Insufficient)?;
+        let change = u64::try_from(change).map_err(|_| WalletError::Arithmetic)?;
+        Ok((rows, total, change))
     }
     pub(crate) fn pndr_begin_contribution(
         &mut self,
@@ -1753,20 +1805,20 @@ impl WalletV2 {
             observed_height: view.height(),
             observed_state: view.state_hash(),
         };
+        if self.store.conditional_retirement(command)?.is_none()
+            && self.store.intent_state(&command)?.is_some()
+        {
+            for nf in &self.store.intent_data(&command)?.inputs {
+                // Neither partial proof history nor a candidate identifies a
+                // still-unspent input. Check the authenticated cut before release.
+                if view.spend(nf).map_err(history)?.is_some() {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+            }
+        }
         let changed = if row.is_some() {
             self.store.retire_conditional(command, &data)?
         } else {
-            if self.store.conditional_retirement(command)?.is_none()
-                && self.store.intent_state(&command)?.is_some()
-            {
-                for nf in &self.store.intent_data(&command)?.inputs {
-                    // No candidate ID survived. A spent input cannot be labeled
-                    // uncharged merely from a missing worker result.
-                    if view.spend(nf).map_err(history)?.is_some() {
-                        return Err(WalletError::RecoveryGuarded);
-                    }
-                }
-            }
             self.store.retire_prepared_conditional(command, &data)?
         };
         self.refresh_view(view)?;
@@ -2960,6 +3012,7 @@ impl WalletV2 {
             max_response,
             timeout,
             trusted_now,
+            None,
         )
     }
 
@@ -2975,6 +3028,7 @@ impl WalletV2 {
         max_response: usize,
         timeout: Duration,
         trusted_now: &dyn Fn() -> Result<u64>,
+        fee_history: Option<&FeeReleaseHistory<'_>>,
     ) -> Result<cec_api::Response> {
         // Current Swap admission appoints only the checked native-only owner lane. Its
         // permit contains no provider capability; this public/protected route
@@ -2989,7 +3043,7 @@ impl WalletV2 {
         if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
             return Err(WalletError::RecoveryGuarded);
         }
-        let _deadline_scope = deadline.map(cec_abci::pndr_transport::request_deadline_scope);
+        let transport_deadline = deadline.map(cec_abci::pndr_transport::request_deadline_scope);
         if max_response == 0
             || max_response > 64 * 1024 * 1024
             || timeout.is_zero()
@@ -3136,6 +3190,23 @@ impl WalletV2 {
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_owned),
             };
+            if let Some(join) = fee_history {
+                if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+                // The selected release's HTTP budget ends with the response.
+                // Protected receipt observation retains any real enclosing
+                // parent and independently checks the original deadline.
+                drop(transport_deadline);
+                if data.get("tx_id_hex").and_then(serde_json::Value::as_str)
+                    != Some(evidence.transaction_id_hex.as_str())
+                    || evidence.reserve_b64.is_some() != saved.reserve_only
+                    || evidence.group_b64.is_some() != saved.contribution.is_some()
+                {
+                    return Err(WalletError::Receipt);
+                }
+                join(self, view, fee_release_authority_height(&evidence)?)?;
+            }
             if saved.reserve_only {
                 view.validate_fee_target(
                     &released.bytes,
@@ -3154,6 +3225,11 @@ impl WalletV2 {
                 let raw = cec_api::decode(group, cec_core::conditional::MAX_GROUP_BYTES)
                     .map_err(|_| WalletError::Receipt)?;
                 view.verify_fee_group_evidence(&raw).map_err(history)?;
+            }
+            if fee_history.is_some()
+                && deadline.is_some_and(|end| std::time::Instant::now() >= end)
+            {
+                return Err(WalletError::RecoveryGuarded);
             }
             self.store
                 .pndr_retain_fee_release_evidence(command, &evidence)?;
@@ -3598,9 +3674,8 @@ impl WalletV2 {
             .store
             .operation(&row.tx)?
             .ok_or(WalletError::Artifact)?;
-        if view.applied(&row.tx).map_err(history)?.is_none() {
-            return Err(WalletError::NotSynchronized);
-        }
+        let (height, _) = view.applied(&row.tx).map_err(history)?
+            .ok_or(WalletError::NotSynchronized)?;
         let payment = verify_nam(view, &row.bytes)?;
         if (payment.body().needs_proof()
             && !view
@@ -3624,6 +3699,7 @@ impl WalletV2 {
         }
         Ok(CheckedInclusion {
             tx: row.tx,
+            height,
             consumed: operation.owned_real_inputs,
             selection_hash: view.selection_hash(),
             expected_private_generation: self.store.generation(),

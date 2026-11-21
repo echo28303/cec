@@ -30,12 +30,14 @@ pub struct ReplyLoss {
 struct FinancialDispatches {
     confirm: AtomicUsize,
     reserve: AtomicUsize,
+    contribute: AtomicUsize,
     continue_original: AtomicUsize,
 }
 
 enum LossTarget {
     FirstAccepted,
     Exact(Mutex<Option<String>>),
+    Contribution(Mutex<Option<String>>),
     ObserveOnly,
 }
 
@@ -64,13 +66,18 @@ impl ReplyLoss {
         Self::with_target(path, actor, receipt, LossTarget::Exact(Mutex::new(None)))
     }
 
+    pub fn contribution(path: &Path, actor: &Path, receipt: &Path) -> Self {
+        Self::with_target(path, actor, receipt, LossTarget::Contribution(Mutex::new(None)))
+    }
+
     pub fn observe_only(path: &Path, actor: &Path, receipt: &Path) -> Self {
         Self::with_target(path, actor, receipt, LossTarget::ObserveOnly)
     }
 
     pub fn withhold_once(&self, original_id: &str) {
-        let LossTarget::Exact(selected) = self.target.as_ref() else {
-            panic!("reply withholding requires the exact-target proxy");
+        let selected = match self.target.as_ref() {
+            LossTarget::Exact(selected) | LossTarget::Contribution(selected) => selected,
+            _ => panic!("reply withholding requires the exact-target proxy"),
         };
         assert_eq!(original_id.len(), 32);
         assert!(
@@ -88,6 +95,10 @@ impl ReplyLoss {
             self.counts.reserve.load(Ordering::Acquire),
             self.counts.continue_original.load(Ordering::Acquire),
         ]
+    }
+
+    pub fn contribution_dispatches(&self) -> usize {
+        self.counts.contribute.load(Ordering::Acquire)
     }
 
     fn with_target(path: &Path, actor: &Path, receipt: &Path, target: LossTarget) -> Self {
@@ -144,6 +155,7 @@ impl ReplyLoss {
                         Some("contact_payment") => match operation["operation"].as_str() {
                             Some("confirm") => Some(&counts.confirm),
                             Some("reserve") => Some(&counts.reserve),
+                            Some("contribute") => Some(&counts.contribute),
                             Some("continue") => Some(&counts.continue_original),
                             _ => None,
                         },
@@ -156,16 +168,21 @@ impl ReplyLoss {
                             continue;
                         }
                     }
-                    let confirm = typed["command"] == "contact_payment"
-                        && operation["operation"] == "confirm";
-                    let selected = confirm
+                    let selected_id = |id: &Mutex<Option<String>>| {
+                        id.lock()
+                            .unwrap()
+                            .as_deref()
+                            .is_some_and(|id| operation["command_id"] == id)
+                    };
+                    let selected = typed["command"] == "contact_payment"
                         && match target.as_ref() {
-                            LossTarget::FirstAccepted => true,
-                            LossTarget::Exact(id) => id
-                                .lock()
-                                .unwrap()
-                                .as_deref()
-                                .is_some_and(|id| operation["command_id"] == id),
+                            LossTarget::FirstAccepted => operation["operation"] == "confirm",
+                            LossTarget::Exact(id) => {
+                                operation["operation"] == "confirm" && selected_id(id)
+                            }
+                            LossTarget::Contribution(id) => {
+                                operation["operation"] == "contribute" && selected_id(id)
+                            }
                             LossTarget::ObserveOnly => false,
                         };
                     let started = Instant::now();
@@ -199,9 +216,22 @@ impl ReplyLoss {
                     }
                     let eligible_reply = reply["status"] == "accepted"
                         || (matches!(target.as_ref(), LossTarget::Exact(_))
-                            && reply["status"] == "unknown");
+                            && reply["status"] == "unknown")
+                        || matches!(target.as_ref(), LossTarget::Contribution(_));
                     if selected && eligible_reply && !d.swap(true, Ordering::AcqRel) {
-                        let record = json!({"boundary":"real actor Confirm reply received then deliberately dropped","request_envelope_sha256":hex::encode(Sha256::digest(&request)),"command_id":typed["operation"]["command_id"],"actor_status":reply["status"]});
+                        let record = if matches!(target.as_ref(), LossTarget::Contribution(_)) {
+                            json!({
+                                "boundary":"real actor Contribute reply received then deliberately dropped",
+                                "request_envelope_sha256":hex::encode(Sha256::digest(&request)),
+                                "command_id":operation["command_id"],
+                                "actor_status":reply["status"],
+                                "actor_response_sha256":hex::encode(Sha256::digest(&response)),
+                                "actor_response_b64":cec_api::encode(&response),
+                                "backend_elapsed_ms":started.elapsed().as_millis(),
+                            })
+                        } else {
+                            json!({"boundary":"real actor Confirm reply received then deliberately dropped","request_envelope_sha256":hex::encode(Sha256::digest(&request)),"command_id":operation["command_id"],"actor_status":reply["status"]})
+                        };
                         let mut file = fs::OpenOptions::new()
                             .write(true)
                             .create_new(true)

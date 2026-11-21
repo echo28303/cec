@@ -142,8 +142,11 @@ fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, Duration) {
                     | crate::pndr_api::Command::Estimate { .. }
                     | crate::pndr_api::Command::EstimateSupply { .. }
                     | crate::pndr_api::Command::EstimateContribution { .. }
+                    | crate::pndr_api::Command::PreviewContribution { .. }
+                    | crate::pndr_api::Command::Contribute { .. }
                     | crate::pndr_api::Command::Query { .. }
                     | crate::pndr_api::Command::FeeEvidence { .. }
+                    | crate::pndr_api::Command::FeeFacts { .. }
                     | crate::pndr_api::Command::Activity { .. }
                     | crate::pndr_api::Command::CreateFixedRequest { .. }
                     | crate::pndr_api::Command::InspectFixedRequest { .. }
@@ -908,13 +911,13 @@ fn exclusive_contact_response_valid(
     command: &TypedRuntimeCommand,
 ) -> bool {
     use crate::pndr_api::{Command as C, Response as R};
-    let batch = matches!(
+    let read = matches!(
         command,
         TypedRuntimeCommand::ContactPayment {
-            operation: C::PlanBatchSend { .. },
+            operation: C::PlanBatchSend { .. } | C::PreviewContribution { .. } | C::FeeFacts { .. },
         }
     );
-    let selected = batch
+    let selected = read
         || matches!(
             command,
             TypedRuntimeCommand::ContactPayment {
@@ -932,6 +935,8 @@ fn exclusive_contact_response_valid(
                 | R::FixedRequestExport { .. }
                 | R::RequestOriginal { .. }
                 | R::BatchSendPlan { .. }
+                | R::ContributionPreview { .. }
+                | R::FeeFacts { .. }
         )
     );
     if !selected && !payload {
@@ -951,7 +956,7 @@ fn exclusive_contact_response_valid(
         && response.snapshot_preview.is_none()
         && response.snapshot_job.is_none()
         && response.private_control_delivery.is_none();
-    if batch
+    if read
         && matches!(
             response.status,
             ResponseStatus::Accepted | ResponseStatus::Stopped
@@ -965,7 +970,11 @@ fn exclusive_contact_response_valid(
     ) {
         return exclusive
             && response.contact_payment.is_none()
-            && (!batch || response.command_id.is_none());
+            && (!read
+                || response
+                    .command_id
+                    .as_deref()
+                    .is_none_or(|id| Some(id) == command.command_id()));
     }
     exclusive
         && response.error_code.is_none()
@@ -3070,6 +3079,7 @@ mod tests {
                 activity_id: format!("incoming:{}", "11".repeat(32)),
                 direction: api::ActivityDirection::Incoming,
                 command_id: None,
+                original_request_sha256_hex: None,
                 sender_identity: api::SenderIdentity::Unverified,
                 transaction_id_hex: Some("22".repeat(32)),
                 legs: vec![api::PaymentLeg {
@@ -3152,6 +3162,7 @@ mod tests {
                         activity_id: format!("outgoing:{original}"),
                         direction: api::ActivityDirection::Outgoing,
                         command_id: Some(original.clone()),
+                        original_request_sha256_hex: None,
                         sender_identity: api::SenderIdentity::Unverified,
                         transaction_id_hex: Some("11".repeat(32)),
                         legs: vec![api::PaymentLeg {

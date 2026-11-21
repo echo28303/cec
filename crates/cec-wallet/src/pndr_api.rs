@@ -55,6 +55,9 @@ pub enum Command {
         request: ContributionRequest,
         max_age_seconds: u64,
     },
+    PreviewContribution {
+        request: ContributionRequest,
+    },
     Quote {
         legs: Vec<PaymentLeg>,
         memo: String,
@@ -87,6 +90,9 @@ pub enum Command {
         command_id: String,
     },
     FeeEvidence {
+        command_id: String,
+    },
+    FeeFacts {
         command_id: String,
     },
     Activity {
@@ -177,6 +183,7 @@ impl Command {
             | Self::Supply { command_id, .. }
             | Self::Contribute { command_id, .. }
             | Self::Reserve { command_id, .. }
+            | Self::FeeFacts { command_id }
             | Self::FeeEvidence { command_id }
             | Self::Continue { command_id }
             | Self::CreateRequest { command_id, .. }
@@ -263,6 +270,7 @@ impl Command {
                 request.valid()
                     && (1..=crate::fee_estimator::MAX_AGE_SECONDS).contains(max_age_seconds)
             }
+            Self::PreviewContribution { request } => request.valid(),
             Self::Confirm { command_id, quote } | Self::Reserve { command_id, quote } => {
                 hex_id(command_id, 32) && quote.valid()
             }
@@ -276,6 +284,7 @@ impl Command {
             } => hex_id(command_id, 32) && request.valid(),
             Self::Query { command_id }
             | Self::Continue { command_id }
+            | Self::FeeFacts { command_id }
             | Self::FeeEvidence { command_id } => hex_id(command_id, 32),
             Self::Activity { after, limit } => {
                 *limit > 0
@@ -568,6 +577,8 @@ pub struct ContributionRequest {
     pub slot: u8,
     pub certify_only: bool,
     pub funding: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<ContributionReviewBinding>,
     #[serde(with = "atomic_fee")]
     pub fee: u64,
 }
@@ -611,6 +622,10 @@ impl ContributionRequest {
     pub fn valid(&self) -> bool {
         self.admission.valid()
             && self.fee > 0
+            && self
+                .review
+                .as_ref()
+                .is_none_or(ContributionReviewBinding::valid)
             && !self.funding.is_empty()
             && self.funding.len() <= cec_nam::note::INPUTS
             && self.funding.iter().all(|nf| hex_id(nf, 64))
@@ -651,11 +666,400 @@ impl ContributionApproval {
             && (self.delivery.admission == Some(self.request.admission)
                 || (self.delivery.admission.is_none()
                     && self.request.admission == crate::WalletAdmissionPolicy::NoExpiration))
+            && self.request.review.as_ref().is_none_or(|review| {
+                review.valid_until == self.delivery.valid_until
+            })
             && self.delivery.valid_context()
             && self.delivery.legs.is_empty()
             && self.delivery.fee == self.request.fee
             && self.delivery.memo.is_empty()
             && self.delivery.request_id.is_none()
+    }
+}
+
+/// The selected protected account and authenticated public/private observation.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeeContext {
+    pub wallet_id: [u8; 32],
+    pub cut: crate::ordinary_balances::OrdinaryBalanceCut,
+    pub nam_context_hex: String,
+    pub proof_hex: String,
+    pub policy_hex: String,
+}
+impl FeeContext {
+    fn valid(&self, observation: &FeeCut) -> bool {
+        self.wallet_id != [0; 32]
+            && self.cut.cut_id != [0; 32]
+            && self.cut.private_generation > 0
+            && self.cut.verified_height == observation.height
+            && self.cut.private_scan_height == observation.height
+            && [&self.nam_context_hex, &self.proof_hex, &self.policy_hex]
+                .iter()
+                .all(|id| hex_id(id, 64))
+            && observation.valid()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeeCut {
+    pub height: u64,
+    pub state_hash_hex: String,
+    pub block_hash_hex: Option<String>,
+}
+impl FeeCut {
+    fn valid(&self) -> bool {
+        hex_id(&self.state_hash_hex, 64)
+            && match &self.block_hash_hex {
+                Some(hash) => self.height > 0 && hex_id(hash, 64),
+                None => self.height == 0,
+            }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeeFundingInput {
+    pub nullifier_hex: String,
+    pub asset_hex: String,
+    #[serde(with = "atomic_note")]
+    pub amount: u64,
+}
+impl FeeFundingInput {
+    fn valid(&self) -> bool {
+        hex_id(&self.nullifier_hex, 64) && hex_id(&self.asset_hex, 64) && self.amount > 0
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeeAmount {
+    pub asset_hex: String,
+    pub amount: crate::native_amounts::Amount,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeeFunding {
+    pub inputs: Vec<FeeFundingInput>,
+    pub principal: Vec<FeeAmount>,
+    pub change: Vec<FeeAmount>,
+}
+
+impl FeeFunding {
+    fn valid(&self, fee: u64) -> bool {
+        if self.inputs.is_empty()
+            || self.inputs.len() > cec_nam::note::INPUTS
+            || self
+                .inputs
+                .windows(2)
+                .any(|rows| rows[0].nullifier_hex >= rows[1].nullifier_hex)
+            || self.inputs.iter().any(|row| !row.valid())
+        {
+            return false;
+        }
+        let mut total = std::collections::BTreeMap::<String, u128>::new();
+        for row in &self.inputs {
+            // A bounded sum of u64 note values fits in u128.
+            *total.entry(row.asset_hex.clone()).or_default() += u128::from(row.amount);
+        }
+        if fee > 0 {
+            let Some(native) = total.get_mut(&hex::encode(cec_nam::note::NATIVE)) else {
+                return false;
+            };
+            let Some(remaining) = native.checked_sub(u128::from(fee)) else {
+                return false;
+            };
+            *native = remaining;
+        }
+        for rows in [&self.principal, &self.change] {
+            if rows.len() > cec_nam::note::OUTPUTS
+                || rows
+                    .windows(2)
+                    .any(|pair| pair[0].asset_hex >= pair[1].asset_hex)
+            {
+                return false;
+            }
+            for row in rows {
+                let Some(value) = total.get_mut(&row.asset_hex) else {
+                    return false;
+                };
+                let amount = row.amount.atomic().0;
+                let Some(remaining) = value.checked_sub(amount) else {
+                    return false;
+                };
+                if amount == 0 {
+                    return false;
+                }
+                *value = remaining;
+            }
+        }
+        total.into_values().all(|remaining| remaining == 0)
+    }
+}
+
+/// The owner authenticates the receipt against the exact provisional review.
+/// Its original public cut remains bound when later current checks advance.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContributionReviewBinding {
+    pub observed_height: u64,
+    pub observed_state_hex: String,
+    pub valid_until: u64,
+    pub receipt_hex: String,
+}
+impl ContributionReviewBinding {
+    fn valid(&self) -> bool {
+        hex_id(&self.observed_state_hex, 64)
+            && hex_id(&self.receipt_hex, 64)
+            && self.valid_until > 0
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContributionSlotStatus {
+    /// The selected writer did not report a published occupant at this cut.
+    /// Quorum, capacity and exclusive slot assignment remain with the writers.
+    Provisional,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContributionReview {
+    pub request: ContributionRequest,
+    pub binding: ContributionReviewBinding,
+    pub context: FeeContext,
+    pub observation: FeeCut,
+    pub target_id_hex: String,
+    pub exclusion_id_hex: String,
+    #[serde(with = "atomic_fee")]
+    pub target_fee: u64,
+    pub inputs: Vec<FeeFundingInput>,
+    pub input_total: crate::native_amounts::Amount,
+    #[serde(with = "atomic_fee")]
+    pub change: u64,
+    pub valid_until: u64,
+    pub cutoff_height: Option<u64>,
+    pub slot_status: ContributionSlotStatus,
+    pub useful: bool,
+}
+impl ContributionReview {
+    pub fn approved_request(&self) -> ContributionRequest {
+        let mut request = self.request.clone();
+        request.review = Some(self.binding.clone());
+        request
+    }
+
+    pub fn valid(&self) -> bool {
+        self.context.valid(&self.observation)
+            && self.request.valid()
+            && self.binding.valid()
+            && self.binding.valid_until == self.valid_until
+            && self.binding.observed_height <= self.observation.height
+            && (self.binding.observed_height < self.observation.height
+                || self.binding.observed_state_hex == self.observation.state_hash_hex)
+            && self
+                .request
+                .review
+                .as_ref()
+                .is_none_or(|binding| binding == &self.binding)
+            && self.cutoff_height
+                == match self.request.admission {
+                    crate::WalletAdmissionPolicy::NoExpiration => None,
+                    crate::WalletAdmissionPolicy::ThroughHeight(height) => Some(height),
+                }
+            && self.request.kind().is_ok_and(|kind| {
+                matches!(kind, cec_nam::operation::Kind::FeeContribution { target, exclusion }
+                    if hex::encode(target) == self.target_id_hex
+                    && hex::encode(exclusion) == self.exclusion_id_hex)
+            })
+            && self.request.target().is_ok_and(|target| {
+                target.body.fee == self.target_fee
+                    && hex::encode(target.body.context.identity()) == self.context.nam_context_hex
+                    && hex::encode(target.body.context.proof) == self.context.proof_hex
+                    && hex::encode(target.body.context.policy) == self.context.policy_hex
+            })
+            && self.inputs.len() == self.request.funding.len()
+            && self
+                .inputs
+                .iter()
+                .zip(&self.request.funding)
+                .all(|(input, expected)| {
+                    input.valid()
+                        && &input.nullifier_hex == expected
+                        && input.asset_hex == hex::encode(cec_nam::note::NATIVE)
+                })
+            && self
+                .inputs
+                .iter()
+                .map(|input| u128::from(input.amount))
+                .sum::<u128>()
+                == self.input_total.atomic().0
+            && self.input_total.atomic().0 == u128::from(self.request.fee) + u128::from(self.change)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeeReserve {
+    pub target_id_hex: String,
+    pub exclusion_id_hex: String,
+    pub reserve_b64: String,
+}
+
+impl FeeReserve {
+    fn valid_for(&self, nam_context: &str, target: &str) -> bool {
+        fn decode_id(id: &str) -> Option<[u8; 32]> {
+            if !hex_id(id, 64) {
+                return None;
+            }
+            hex::decode(id).ok()?.try_into().ok()
+        }
+        let (Some(context), Some(target_id)) = (decode_id(nam_context), decode_id(target)) else {
+            return false;
+        };
+        self.target_id_hex == target
+            && cec_api::decode(
+                &self.reserve_b64,
+                cec_nam::fees::MAX_EXCLUSION_CERTIFICATE_BYTES,
+            )
+            .is_ok_and(|raw| {
+                cec_api::encode(&raw) == self.reserve_b64
+                    && cec_nam::fees::exclusion_evidence_id(context, target_id, &raw)
+                        .is_ok_and(|id| hex::encode(id) == self.exclusion_id_hex)
+            })
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeeCollection {
+    pub checkpoint: FeeCut,
+    #[serde(with = "atomic_fee")]
+    pub fee: u64,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeeRetirement {
+    pub checkpoint: FeeCut,
+    pub target_id_hex: String,
+    pub target_included_height: Option<u64>,
+    pub invalidating_winner_hex: Option<String>,
+    /// These original inputs were uncharged at the authenticated release cut.
+    pub released_inputs: Vec<FeeFundingInput>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeeFacts {
+    pub command_id: String,
+    pub native_command_id_hex: String,
+    pub original_request_sha256_hex: String,
+    pub transaction_id_hex: Option<String>,
+    pub context: FeeContext,
+    pub observation: FeeCut,
+    #[serde(with = "atomic_fee")]
+    pub approved_fee: u64,
+    pub quote_valid_until: u64,
+    pub target_id_hex: Option<String>,
+    pub locked_funding: Option<FeeFunding>,
+    pub reserve: Option<FeeReserve>,
+    pub collected: Option<FeeCollection>,
+    pub released_uncollected: Option<FeeRetirement>,
+    pub outcome_uncertain: bool,
+}
+impl FeeFacts {
+    pub fn valid(&self) -> bool {
+        self.context.valid(&self.observation)
+            && hex_id(&self.command_id, 32)
+            && hex_id(&self.native_command_id_hex, 64)
+            && hex_id(&self.original_request_sha256_hex, 64)
+            && self
+                .transaction_id_hex
+                .as_ref()
+                .is_none_or(|id| hex_id(id, 64))
+            && self.target_id_hex.as_ref().is_none_or(|id| hex_id(id, 64))
+            && self.quote_valid_until > 0
+            && self
+                .locked_funding
+                .as_ref()
+                .is_none_or(|funding| funding.valid(self.approved_fee))
+            && self.reserve.as_ref().is_none_or(|reserve| {
+                self.target_id_hex
+                    .as_ref()
+                    .or(self.transaction_id_hex.as_ref())
+                    .is_some_and(|target| reserve.valid_for(&self.context.nam_context_hex, target))
+            })
+            && !(self.collected.is_some() && self.released_uncollected.is_some())
+            && self.collected.as_ref().is_none_or(|collected| {
+                self.transaction_id_hex.is_some()
+                    && collected.checkpoint.valid()
+                    && collected.checkpoint.height > 0
+                    && collected.checkpoint.height <= self.observation.height
+                    && collected.fee == self.approved_fee
+                    && !self.outcome_uncertain
+            })
+            && self.released_uncollected.as_ref().is_none_or(|released| {
+                self.target_id_hex.as_ref() == Some(&released.target_id_hex)
+                    && released.checkpoint.valid()
+                    && released.checkpoint.height > 0
+                    && released.checkpoint.height <= self.observation.height
+                    && self.locked_funding.is_none()
+                    && released
+                        .target_included_height
+                        .is_none_or(|height| height > 0 && height <= released.checkpoint.height)
+                    && released
+                        .invalidating_winner_hex
+                        .as_ref()
+                        .is_none_or(|winner| hex_id(winner, 64))
+                    && released.released_inputs.len() <= cec_nam::note::INPUTS
+                    && released
+                        .released_inputs
+                        .windows(2)
+                        .all(|pair| pair[0].nullifier_hex < pair[1].nullifier_hex)
+                    && released.released_inputs.iter().all(FeeFundingInput::valid)
+                    && released.target_included_height.is_some()
+                        != released.invalidating_winner_hex.is_some()
+                    && !self.outcome_uncertain
+            })
+    }
+
+    pub fn valid_for_original(&self, original: &Command) -> bool {
+        let matches_terms = match original {
+            Command::Confirm { quote, .. } | Command::Reserve { quote, .. } => {
+                self.approved_fee == quote.fee
+                    && self.quote_valid_until == quote.valid_until
+                    && self.target_id_hex.is_none()
+                    && hex::encode(self.context.cut.network) == quote.network_hex
+                    && hex::encode(self.context.cut.config) == quote.config_hex
+                    && hex::encode(self.context.cut.profile) == quote.profile_hex
+                    && hex::encode(self.context.cut.genesis) == quote.genesis_hex
+            }
+            Command::Contribute { request, .. } => {
+                self.approved_fee == request.fee
+                    && request
+                        .review
+                        .as_ref()
+                        .is_none_or(|binding| self.quote_valid_until == binding.valid_until)
+                    && self
+                        .reserve
+                        .as_ref()
+                        .is_some_and(|reserve| reserve.reserve_b64 == request.reserve_b64)
+                    && request.kind().is_ok_and(|kind| {
+                        matches!(kind, cec_nam::operation::Kind::FeeContribution { target, .. }
+                        if self.target_id_hex.as_ref() == Some(&hex::encode(target)))
+                    })
+            }
+            _ => false,
+        };
+        self.valid()
+            && matches_terms
+            && original.command_id() == Some(&self.command_id)
+            && crate::native_session_operation_review::original_request_sha256(original)
+                .is_ok_and(|hash| hex::encode(hash) == self.original_request_sha256_hex)
     }
 }
 
@@ -1004,6 +1408,8 @@ pub struct ActivityItem {
     pub activity_id: String,
     pub direction: ActivityDirection,
     pub command_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_request_sha256_hex: Option<String>,
     pub sender_identity: SenderIdentity,
     pub transaction_id_hex: Option<String>,
     pub legs: Vec<PaymentLeg>,
@@ -1080,6 +1486,12 @@ impl ActivityItem {
                 .transaction_id_hex
                 .as_ref()
                 .is_none_or(|id| hex_id(id, 64))
+            && self
+                .original_request_sha256_hex
+                .as_ref()
+                .is_none_or(|hash| {
+                    self.direction == ActivityDirection::Outgoing && hex_id(hash, 64)
+                })
             && request_id_valid(&self.request_id)
             && self.display == project_display(self.financial, self.initial_protection)
             && (self.financial != FinancialState::VerifiedFinal
@@ -1300,6 +1712,9 @@ pub enum Response {
         request: ContributionRequest,
         estimate: crate::fee_estimator::FeeEstimate,
     },
+    ContributionPreview {
+        review: ContributionReview,
+    },
     Quote {
         quote: Quote,
     },
@@ -1309,6 +1724,9 @@ pub enum Response {
     FeeEvidence {
         command_id: String,
         evidence: FeeReleaseEvidence,
+    },
+    FeeFacts {
+        facts: FeeFacts,
     },
     Activity {
         items: Vec<ActivityItem>,
@@ -1341,6 +1759,13 @@ impl Response {
     pub fn valid_for(&self, command: &Command) -> bool {
         self.valid()
             && match (self, command) {
+                (
+                    Self::ContributionPreview { review },
+                    Command::PreviewContribution { request },
+                ) => review.request == *request,
+                (Self::FeeFacts { facts }, Command::FeeFacts { command_id }) => {
+                    &facts.command_id == command_id
+                }
                 (Self::SendPlan { plan }, Command::PlanSend { request }) => plan.valid_for(request),
                 (Self::BatchSendPlan { plan }, Command::PlanBatchSend { request }) => {
                     plan.valid_for(request)
@@ -1485,6 +1910,11 @@ impl Response {
                 ) => {
                     operation.command_id.as_ref() == Some(command_id)
                         && operation.contribution.as_ref() == Some(request)
+                        && operation.fee == Some(request.fee)
+                        && operation.supply.is_none()
+                        && operation.legs.is_empty()
+                        && operation.request_id.is_none()
+                        && !operation.reserve_only
                 }
                 (
                     Self::FeeEvidence {
@@ -1604,6 +2034,8 @@ impl Response {
             Self::ContributionEstimate { request, estimate } => {
                 request.valid() && estimate.valid() && estimate.amounts.is_empty()
             }
+            Self::ContributionPreview { review } => review.valid(),
+            Self::FeeFacts { facts } => facts.valid(),
             Self::Operation { operation } => operation.valid(),
             Self::FeeEvidence {
                 command_id,
@@ -1685,6 +2117,27 @@ pub fn generic_notification() -> &'static str {
 mod tests {
     use super::*;
     #[test]
+    fn fee_funding_conserves_whole_inputs_and_keeps_fee_distinct() {
+        let native = hex::encode(cec_nam::note::NATIVE);
+        let mut funding = FeeFunding {
+            inputs: vec![FeeFundingInput {
+                nullifier_hex: "77".repeat(32),
+                asset_hex: native.clone(),
+                amount: 100,
+            }],
+            principal: vec![],
+            change: vec![FeeAmount {
+                asset_hex: native,
+                amount: cec_nam::amount::Atomic(99).into(),
+            }],
+        };
+        assert!(funding.valid(1));
+        assert!(!funding.valid(100));
+        funding.inputs[0].amount = 99;
+        assert!(!funding.valid(1));
+    }
+
+    #[test]
     fn contact_absence_is_exact_read_data_never_a_verification_result() {
         let root_hex = "11".repeat(32);
         let absent = Response::ContactAbsent {
@@ -1738,6 +2191,7 @@ mod tests {
     #[test]
     fn incoming_activity_has_its_own_identity_and_current_eligibility() {
         let item = ActivityItem {
+            original_request_sha256_hex: None,
             activity_id: format!("incoming:{}", "12".repeat(32)),
             direction: ActivityDirection::Incoming,
             supply: None,
@@ -2097,6 +2551,9 @@ enum CommandWire {
         request: ContributionRequest,
         max_age_seconds: u64,
     },
+    PreviewContribution {
+        request: ContributionRequest,
+    },
     Quote {
         legs: Vec<PaymentLeg>,
         memo: String,
@@ -2127,6 +2584,9 @@ enum CommandWire {
         command_id: String,
     },
     FeeEvidence {
+        command_id: String,
+    },
+    FeeFacts {
         command_id: String,
     },
     Activity {
@@ -2266,6 +2726,8 @@ impl<'de> Deserialize<'de> for Command {
             CommandWire::Continue { command_id } => Self::Continue { command_id },
             CommandWire::Query { command_id } => Self::Query { command_id },
             CommandWire::FeeEvidence { command_id } => Self::FeeEvidence { command_id },
+            CommandWire::FeeFacts { command_id } => Self::FeeFacts { command_id },
+            CommandWire::PreviewContribution { request } => Self::PreviewContribution { request },
             CommandWire::Activity { after, limit } => Self::Activity { after, limit },
             CommandWire::CreateRequest {
                 command_id,

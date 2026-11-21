@@ -7,6 +7,11 @@ use serde_json::Value;
 pub const RUN_ROOT: &str = crate::pndr_s28_grant::S06_ROOTS[0];
 
 pub const PREFLIGHT_ROOT: &str = crate::pndr_s28_grant::S06_ROOTS[1];
+pub const FINANCIAL_ROOTS: [&str; 5] = crate::pndr_s28_grant::WALLET_W16_W20_S06_ROOTS;
+pub const FINANCIAL_BINDING_SCHEMA: &str = "cec-wallet-w16-w20-s06-binding-v1";
+pub fn is_financial_fixture_root(root: &std::path::Path) -> bool {
+    FINANCIAL_ROOTS.iter().any(|allowed| root.as_os_str() == std::path::Path::new(allowed).as_os_str())
+}
 pub const RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FAST/v1/run-02/restored/bob";
 pub const PREFLIGHT_RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FAST/v1/preflight-02/restored/bob";
 pub const WALLET_W03_ROOTS: [&str; 2] = crate::pndr_s28_grant::WALLET_W03_S03_ROOTS;
@@ -37,7 +42,8 @@ pub fn fixture_roots() -> impl Iterator<Item = &'static str> {
         .chain(WALLET_W03_S08_ROOTS)
 }
 pub fn is_fixture_root(root: &std::path::Path) -> bool {
-    if crate::pndr_wallet_w06_s10_binding::is_fixture_root(root)
+    if is_financial_fixture_root(root)
+        || crate::pndr_wallet_w06_s10_binding::is_fixture_root(root)
         || crate::pndr_wallet_w06_s09_binding::is_fixture_root(root)
         || crate::pndr_dpos_b06_binding::is_fixture_root(root)
         || crate::pndr_dpos_b04_binding::is_fixture_root(root)
@@ -59,6 +65,9 @@ pub fn is_fixture_root(root: &std::path::Path) -> bool {
 /// The selected destination is data authenticated by the original binding;
 /// a path match never supplies FENCE or writable-owner authority.
 pub fn restored_owner_root(root: &std::path::Path) -> Option<std::path::PathBuf> {
+    if is_financial_fixture_root(root) {
+        return Some(root.join("restored/bob"));
+    }
     if crate::pndr_wallet_w06_s10_binding::is_fixture_root(root) {
         return crate::pndr_wallet_w06_s10_binding::restored_owner_root(root);
     }
@@ -137,6 +146,37 @@ fn verify_w03_s07(value: &Value) -> Result<Binding> {
         .ok_or(Error::InvalidAuthorization)
 }
 pub fn verify(value: &Value) -> Result<Binding> {
+    if value["schema_version"] == FINANCIAL_BINDING_SCHEMA {
+        let mut original = value.clone();
+        let fields = original.as_object_mut().ok_or(Error::Malformed)?;
+        fields.remove("schema_version");
+        let restored = fields.remove("restored_owner_root").ok_or(Error::InvalidAuthorization)?;
+        let selected_root = FINANCIAL_ROOTS.into_iter()
+            .find(|allowed| restored == serde_json::json!(std::path::Path::new(allowed).join("restored/bob")))
+            .ok_or(Error::InvalidAuthorization)?;
+        let root = std::path::Path::new(selected_root);
+        let owners = fields
+            .get_mut("owners")
+            .and_then(Value::as_array_mut)
+            .ok_or(Error::Malformed)?;
+        let roles = [("alice", "p", "p"), ("bob", "q", "q"), ("carol", "r", "r")];
+        for (owner, (_, role, _)) in owners.iter_mut().zip(roles) {
+            if owner["owner_root"] != serde_json::json!(root.join("custody").join(role).join("account")) {
+                return Err(Error::InvalidAuthorization);
+            }
+            owner["owner_root"] = serde_json::json!(root.join("w").join(role));
+        }
+        let mut binding = pndr_p6_binding::verify_for_capacity(
+            &original,
+            selected_root,
+            &roles,
+            crate::pndr_publication::Capacity::DposI5LocalV1.identity(),
+        )?;
+        for (owner, (_, role, _)) in binding.owners.iter_mut().zip(roles) {
+            owner.owner_root = root.join("custody").join(role).join("account");
+        }
+        return Ok(binding);
+    }
     if value["schema_version"] == crate::pndr_wallet_w06_s10_binding::SCHEMA {
         return crate::pndr_wallet_w06_s10_binding::verify(value);
     }
@@ -219,6 +259,24 @@ mod tests {
             "owners":([("alice","p"),("bob","q"),("carol","r")]).into_iter().enumerate().map(|(i,(owner,role))|
                 json!({"owner":owner,"owner_key_hex":hex::encode([i as u8+1;32]),"owner_root":format!("{root}/w/{role}"),"endpoint_root":format!("{root}/{role}")})).collect::<Vec<_>>(),
             "workers":ROLES.into_iter().enumerate().map(|(i,role)|(role.to_owned(),json!({"path":format!("/immutable/{role}"),"sha256_hex":hex::encode([i as u8+10;32]),"abi":abi(role)}))).collect::<serde_json::Map<_,_>>()})
+    }
+    #[test]
+    fn financial_binding_requires_its_exact_typed_root() {
+        for root in FINANCIAL_ROOTS {
+            let mut selected = binding(root);
+            assert!(verify(&selected).is_err());
+            selected["schema_version"] = json!(FINANCIAL_BINDING_SCHEMA);
+            for (index, role) in ["p", "q", "r"].into_iter().enumerate() {
+                selected["owners"][index]["owner_root"] = json!(format!("{root}/custody/{role}/account"));
+            }
+            assert!(verify(&selected).is_ok());
+            let mut crossed = binding(RUN_ROOT);
+            crossed["schema_version"] = json!(FINANCIAL_BINDING_SCHEMA);
+            assert!(verify(&crossed).is_err());
+            selected["owners"][0]["owner_root"] = json!(format!("{root}/w/q"));
+            assert!(verify(&selected).is_err());
+            assert!(!is_fixture_root(&std::path::PathBuf::from(format!("{root}/."))));
+        }
     }
     #[test]
     fn wallet_w03_s08_binds_only_authorized_independent_case() {

@@ -1041,6 +1041,7 @@ impl ContactRuntime {
         command_id: &str,
         request: &ContributionRequest,
         now: u64,
+        reviewed: Option<Quote>,
     ) -> Result<(WorkflowOperation, bool)> {
         let command = id(command_id)?;
         if let Some(old) = wallet.store.pndr_workflow_operation(&command)? {
@@ -1049,12 +1050,15 @@ impl ContactRuntime {
             }
             return Ok((old, false));
         }
-        wallet.pndr_preflight_contribution_funding(view, request)?;
-        let admission = request.selected_admission(view.network_descriptor())?;
-        let (mut delivery, _, _) =
-            self.delivery_with_policies(wallet, view, &[], request.fee, "", None, now, true)?;
-        delivery.admission = admission;
-        delivery.quote_id = digest_quote(&delivery)?;
+        let delivery = if let Some(delivery) = reviewed {
+            delivery
+        } else if request.review.is_some() {
+            self.contribution_review_terms(wallet, view, request, now)?
+                .delivery
+        } else {
+            wallet.pndr_preflight_contribution_funding(view, request)?;
+            self.contribution_delivery(wallet, view, request, now)?
+        };
         let approval = ContributionApproval {
             request: request.clone(),
             delivery,
@@ -1072,6 +1076,25 @@ impl ContactRuntime {
             .store
             .pndr_workflow_confirm_contribution(command, &approval, hash.finalize().into())
     }
+    pub(crate) fn contribution_delivery(
+        &self,
+        wallet: &mut WalletV2,
+        view: &VerifiedIncremental,
+        request: &ContributionRequest,
+        now: u64,
+    ) -> Result<Quote> {
+        let (mut delivery, _, _) =
+            self.delivery_with_policies(wallet, view, &[], request.fee, "", None, now, true)?;
+        delivery.admission = request.selected_admission(view.network_descriptor())?;
+        if let Some(binding) = &request.review {
+            if now >= binding.valid_until || binding.valid_until > delivery.valid_until {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            delivery.valid_until = binding.valid_until;
+        }
+        delivery.quote_id = digest_quote(&delivery)?;
+        Ok(delivery)
+    }
     pub(crate) fn contribution_policy(
         &self,
         wallet: &mut WalletV2,
@@ -1081,6 +1104,9 @@ impl ContactRuntime {
     ) -> Result<CheckedReceivingPolicy> {
         if !approval.valid() || digest_quote(&approval.delivery)? != approval.delivery.quote_id {
             return Err(WalletError::Artifact);
+        }
+        if approval.request.review.is_some() && now >= approval.delivery.valid_until {
+            return Err(WalletError::RecoveryGuarded);
         }
         WalletV2::pndr_check_contribution_target(view, &approval.request)?;
         let (mut current, _, sender) = self.delivery_with_policies(
@@ -1305,10 +1331,21 @@ impl ContactRuntime {
         crypto: &NativeCrypto,
         operation: &WorkflowOperation,
     ) -> Result<ActivityItem> {
-        let outbox = wallet.store.pndr_outbox(&operation.native_command)?;
         if operation.contribution().is_some() {
             wallet.pndr_reconcile_contribution(view, operation.native_command)?;
         }
+        self.retained_activity(wallet, view, crypto, operation)
+    }
+
+    /// Restricted recovered readers have no authority to rewrite local guards.
+    pub(crate) fn retained_activity(
+        &self,
+        wallet: &mut WalletV2,
+        view: &mut VerifiedIncremental,
+        crypto: &NativeCrypto,
+        operation: &WorkflowOperation,
+    ) -> Result<ActivityItem> {
+        let outbox = wallet.store.pndr_outbox(&operation.native_command)?;
         let retired = wallet
             .store
             .conditional_retirement(operation.native_command)?
@@ -1346,6 +1383,13 @@ impl ContactRuntime {
             FinancialState::IntentRetained
         };
         Ok(ActivityItem {
+            original_request_sha256_hex: if operation.payment_quote().is_ok()
+                || operation.contribution().is_some()
+            {
+                Some(operation.fee_original_hash()?)
+            } else {
+                None
+            },
             activity_id: format!("outgoing:{}", hex::encode(operation.command)),
             direction: ActivityDirection::Outgoing,
             command_id: Some(hex::encode(operation.command)),

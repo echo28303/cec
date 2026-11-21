@@ -2057,12 +2057,19 @@ impl NativeRecoveredWallet {
         client: &RuntimeClient,
         retained: &crate::runtime_client::RetainedCommand,
     ) -> Result<RecoveredOperationReview> {
-        self.selected(session)?;
+        let selected = self.selected(session)?;
         if self.runtime.is_none() {
             return Err(WalletError::RecoveryGuarded);
         }
         client
-            .check_managed_session(&self.authority, session)
+            .check_managed_account(
+                &self.authority,
+                session,
+                match self.shared_writer.as_ref() {
+                    Some(shared) => shared.records()?,
+                    None => selected.records(),
+                },
+            )
             .map_err(refused)?;
         use crate::native_session_operation_review::RecoveredOperationAcquisition as Acquisition;
         if client.validate_original_contact_attempt(retained).is_err() {
@@ -2079,16 +2086,14 @@ impl NativeRecoveredWallet {
         let command = TypedRuntimeCommand::RecoveredOperationContinue {
             selection: evidence.selection.clone(),
         };
-        let approval = if evidence.next_effect
-            == crate::native_session_operation_review::RecoveredOperationEffect::Terminal
-        {
-            None
-        } else {
+        let approval = if evidence.next_effect.can_continue() {
             Some(
                 self.authority
                     .preview_runtime(session, &command)
                     .map_err(refused)?,
             )
+        } else {
+            None
         };
         let identity = client.managed_identity().map_err(refused)?;
         self.authority
@@ -2142,8 +2147,7 @@ impl NativeRecoveredWallet {
             .map_err(refused)?;
         if self.runtime.is_none()
             || review.evidence.paused
-            || review.evidence.next_effect
-                == crate::native_session_operation_review::RecoveredOperationEffect::Terminal
+            || !review.evidence.next_effect.can_continue()
         {
             return Err(WalletError::RecoveryGuarded);
         }
@@ -2165,12 +2169,19 @@ impl NativeRecoveredWallet {
         review: RecoveredOperationReview,
         authorization: &WireAuthorization,
     ) -> Result<crate::runtime_ipc::RuntimeResponse> {
-        self.selected(session)?;
+        let selected = self.selected(session)?;
         self.authority
             .check_session(&review.session)
             .map_err(refused)?;
         client
-            .check_managed_session(&self.authority, session)
+            .check_managed_account(
+                &self.authority,
+                session,
+                match self.shared_writer.as_ref() {
+                    Some(shared) => shared.records()?,
+                    None => selected.records(),
+                },
+            )
             .map_err(refused)?;
         if self.runtime.is_none()
             || client.managed_identity().map_err(refused)? != review.client
@@ -2188,6 +2199,9 @@ impl NativeRecoveredWallet {
             == crate::native_session_operation_review::RecoveredOperationEffect::Terminal
         {
             return client.query_original(retained).map_err(refused);
+        }
+        if !review.evidence.next_effect.can_continue() {
+            return Err(WalletError::RecoveryGuarded);
         }
         client
             .continue_original_contact_payment_authorized(
@@ -2270,10 +2284,12 @@ mod operation_review_tests {
                 request_sha256: original_request_sha256(&original).unwrap(),
             },
             original,
+            fee_context: None,
             observation: ActivityItem {
                 activity_id: format!("outgoing:{command_id}"),
                 direction: ActivityDirection::Outgoing,
                 command_id: Some(command_id),
+                original_request_sha256_hex: None,
                 sender_identity: SenderIdentity::Unverified,
                 transaction_id_hex: None,
                 legs: vec![payment],

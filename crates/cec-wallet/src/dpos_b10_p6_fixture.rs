@@ -679,6 +679,7 @@ pub(super) async fn run_trace(
     let finite = owner.prepare_contribution(
         [1; 16],
         crate::pndr_api::ContributionRequest {
+            review: None,
             admission: WalletAdmissionPolicy::ThroughHeight(14),
             target_b64: cec_api::encode(&target),
             reserve_b64: cec_api::encode(&reserve),

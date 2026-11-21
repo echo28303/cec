@@ -34,6 +34,10 @@ pub use share_intake::{ShareDraftChoice, ShareDraftOutcome, ShareIntake};
 mod batch_editor;
 pub use batch_editor::*;
 
+#[path = "native_contribution.rs"]
+mod contribution;
+pub use contribution::{NativeContributionReview, NativeContributionView};
+
 pub const MAX_NETWORKS: usize = 8;
 pub const MAX_DRAFTS: usize = 16;
 pub const MAX_DRAFT_BYTES: usize = 64 * 1024;
@@ -307,6 +311,8 @@ struct State {
     follows: Vec<AssetFollow>,
     #[serde(default, skip_serializing_if = "is_false")]
     hide_amounts: bool,
+    #[serde(default, skip_serializing_if = "AccelerationPreferences::is_default")]
+    acceleration: AccelerationPreferences,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     locked_receiving: Option<LockedReceivingConsent>,
 }
@@ -316,7 +322,8 @@ impl State {
             self.version == 1
                 && context_valid(self.selected.context.into())
                 && self.selected.id != [0; 32]
-                && self.drafts.len() <= MAX_DRAFTS,
+                && self.drafts.len() <= MAX_DRAFTS
+                && self.acceleration.valid(),
         )?;
         if let Some(consent) = &self.locked_receiving {
             require(
@@ -559,6 +566,7 @@ impl NativeNetwork {
             drafts: Vec::new(),
             follows: Vec::new(),
             hide_amounts: false,
+            acceleration: AccelerationPreferences::default(),
             locked_receiving: None,
         }
     }
@@ -1299,7 +1307,7 @@ impl NativeNetwork {
             quote_request: command,
         })
     }
-    /// Retains NOT_DISPATCHED contact Confirm DATA using the actual client codec.
+    /// Retains NOT_DISPATCHED contact payment DATA using the actual client codec.
     /// Full account and socket route are pinned before the request is retained.
     pub fn retain_original(
         &self,
@@ -1361,9 +1369,7 @@ impl NativeNetwork {
     ) -> Result<OriginalCommandRoute> {
         self.require_writable()?;
         account.check_wallet(wallet, session)?;
-        client
-            .check_managed_session(&wallet.authority, session)
-            .map_err(refused)?;
+        wallet.check_managed_client(session, client)?;
         client
             .load_original_route(&account.binding(), account.digest()?, id)
             .map_err(refused)?
@@ -1385,9 +1391,7 @@ impl NativeNetwork {
         self.require_writable()?;
         self.ordinary_balance_cached(token)?;
         self.ordinary_balance_binding(wallet, session, account)?;
-        client
-            .check_managed_session(&wallet.authority, session)
-            .map_err(refused)?;
+        wallet.check_managed_client(session, client)?;
         client
             .retain_bound(&account.binding(), account.digest()?, command)
             .map_err(refused)?
@@ -1414,6 +1418,11 @@ mod batch_send;
 #[cfg(test)]
 pub(crate) use batch_send::classify_batch_child;
 pub use batch_send::*;
+
+#[path = "native_fee_states.rs"]
+mod fee_states;
+use fee_states::AccelerationPreferences;
+pub use fee_states::*;
 
 fn borrow_credential<'a>(credential: &'a Credential<'a>) -> Credential<'a> {
     match credential {

@@ -726,6 +726,15 @@ impl NativeWallet {
         )
         .map_err(refused)
     }
+    pub(crate) fn check_managed_client(
+        &self,
+        session: &Session,
+        client: &RuntimeClient,
+    ) -> Result<()> {
+        client
+            .check_managed_account(&self.authority, session, self.runtime_records(session)?)
+            .map_err(refused)
+    }
     fn runtime_records(
         &self,
         session: &Session,
@@ -834,6 +843,9 @@ impl NativeWallet {
             || matches!(
                 command,
                 TypedRuntimeCommand::RecoveredOperationContinue { .. }
+                    | TypedRuntimeCommand::ContactPayment {
+                        operation: crate::pndr_api::Command::Contribute { .. },
+                    }
             )
         {
             return Err(WalletError::RecoveryGuarded);

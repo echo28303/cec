@@ -21,7 +21,7 @@ pub enum DisplayValue<T> {
     Visible { value: T },
 }
 impl<T> DisplayValue<T> {
-    fn project(value: T, hide: bool) -> Self {
+    pub(crate) fn project(value: T, hide: bool) -> Self {
         if hide {
             Self::Hidden
         } else {

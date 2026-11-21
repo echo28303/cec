@@ -1189,9 +1189,11 @@ pub(crate) fn classify(command: &TypedRuntimeCommand) -> ActionClass {
                 | C::PlanBatchSend { .. }
                 | C::Estimate { .. }
                 | C::EstimateContribution { .. }
+                | C::PreviewContribution { .. }
                 | C::Quote { .. }
                 | C::Query { .. }
                 | C::FeeEvidence { .. }
+                | C::FeeFacts { .. }
                 | C::Activity { .. }
                 | C::InspectRequest { .. }
                 | C::InspectFixedRequest { .. }

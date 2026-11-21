@@ -2812,6 +2812,7 @@ impl PndrOwnerServices {
                             Some(
                                 cec_core::pndr_dpos_b04_binding::SCHEMA
                                     | cec_core::pndr_dpos_b06_binding::SCHEMA
+                                    | cec_core::pndr_dpos_s06_binding::FINANCIAL_BINDING_SCHEMA
                                     | cec_core::pndr_wallet_s01b_binding::SCHEMA
                                     | cec_core::pndr_wallet_s02_binding::SCHEMA
                                     | cec_core::pndr_wallet_s08_binding::SCHEMA
@@ -3675,6 +3676,10 @@ impl PndrOwnerServices {
         ]
         .concat();
         let s08 = cec_core::pndr_wallet_s08_binding::is_fixture_root(Path::new(run_root));
+        let retained_fixture_writer = cec_core::pndr_dpos_s06_binding::is_financial_fixture_root(Path::new(run_root))
+            && self.protected.is_some()
+            && self.config.owner_root == selected.owner_root
+            && self.config.writer_context == selected.owner_root.join("writer-context");
         let expected_plan = if b04 {
             let role = self
                 .config
@@ -3718,12 +3723,12 @@ impl PndrOwnerServices {
             || self.config.sender_key_cipher != selected.owner_root.join("change-key.cipher")
             || self.config.receive_enrollment
                 != selected.endpoint_root.join("own-receive-enrollment")
-            || self.config.writer_context
+            || (!retained_fixture_writer && self.config.writer_context
                 != if s08 {
                     selected.owner_root.join("writer-context")
                 } else {
                     selected.endpoint_root.join("writer-context")
-                }
+                })
             || ![
                 ("own-receive-original", "receive-key.cipher"),
                 ("sender-original", "change-key.cipher"),
@@ -6320,9 +6325,17 @@ impl PndrOwnerServices {
         selection: &crate::pndr_owner_runtime::CheckedLocalSelection,
         maximum: usize,
         timeout: Duration,
+        observation_deadline: Option<Instant>,
     ) -> Result<cec_api::Response> {
         self.check_protection_result(wallet, &refreshed)?;
         let protected = refreshed.protected;
+        let join_fee_history = |wallet: &mut WalletV2, view: &mut VerifiedIncremental, height| {
+            self.join_w16_w20_s06_fee_authority(
+                wallet, view, protected.command, height, observation_deadline,
+            )
+        };
+        let fee_history: Option<&crate::wallet_v2::pndr_send::FeeReleaseHistory<'_>> =
+            self.is_w16_w20_s06_history().then_some(&join_fee_history);
         wallet.pndr_submit_transport(
             view,
             &self.genesis,
@@ -6334,6 +6347,7 @@ impl PndrOwnerServices {
             maximum,
             timeout,
             &|| self.trusted_now(),
+            fee_history,
         )
     }
 
@@ -6657,6 +6671,185 @@ impl PndrOwnerServices {
                     && self.config.endpoint_root == Path::new(root).join("p")
                     && self.config.history_blocks == Path::new(root).join("native/blocks")
             })
+    }
+
+    pub(crate) fn is_w16_w20_s06_history(&self) -> bool {
+        use cec_core::pndr_dpos_s06_binding::{FINANCIAL_BINDING_SCHEMA, is_financial_fixture_root};
+        let Some(root) = self.config.endpoint_root.parent().filter(|root| is_financial_fixture_root(root)) else {
+            return false;
+        };
+        let descriptor = self.genesis.ledger().descriptor();
+        self.protected.is_some()
+            && self.config.endpoint_root == root.join("p")
+            && self.config.owner_root == root.join("custody/p/account")
+            && self.config.history_blocks == root.join("history")
+            && descriptor.dpos_s06_local()
+            && descriptor.local_pndr_authorization().is_some_and(|permit| {
+                permit.manifest()["pndr_binding"]["schema_version"] == FINANCIAL_BINDING_SCHEMA
+            })
+    }
+
+    /// The live fixture mirrors the selected node's canonical signed DATA.
+    /// Coverage is only a replay target. Existing protected history admission
+    /// verifies signatures, current authority and durable reconciliation.
+    pub(crate) fn advance_w16_w20_s06_history(
+        &self,
+        wallet: &mut WalletV2,
+        view: &mut VerifiedIncremental,
+        deadline: Instant,
+    ) -> Result<()> {
+        if !self.is_w16_w20_s06_history() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let height = self.available_w16_w20_s06_history(view.height());
+        self.advance_history(wallet, view, height, deadline)
+    }
+
+    fn available_w16_w20_s06_history(&self, mut height: u64) -> u64 {
+        let maximum = cec_core::pndr_s28_capacity::DposS06Local::MAX_NATIVE_HEIGHT;
+        while height + 1 < maximum
+            && self.config.history_blocks.join(format!("block-{}.json", height + 2)).is_file()
+            && self.config.history_blocks.join(format!("commit-{}.json", height + 2)).is_file()
+        {
+            height += 1;
+        }
+        height
+    }
+
+    /// An untrusted fee QC tag identifies the minimum needed signed successor.
+    /// Never change a wallet selection based on the tag alone.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    fn join_w16_w20_s06_fee_authority(
+        &self,
+        wallet: &mut WalletV2,
+        view: &mut VerifiedIncremental,
+        original: Id,
+        effective_height: u64,
+        observation_deadline: Option<Instant>,
+    ) -> Result<()> {
+        if !self.is_w16_w20_s06_history() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let required = effective_height.saturating_sub(1);
+        if view.height() >= required {
+            return Ok(());
+        }
+        let maximum = cec_core::pndr_s28_capacity::DposS06Local::MAX_NATIVE_HEIGHT;
+        if effective_height > maximum {
+            return Err(WalletError::History);
+        }
+        let local_deadline = |now| now + Duration::from_secs(120);
+        let deadline = match (observation_deadline, cec_abci::pndr_transport::current_request_deadline()) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => local_deadline(Instant::now()),
+        };
+        // The existing mirror is sequential. The successor required for this
+        // authority can have been signed just after its latest complete cut.
+        let block = self.config.history_blocks.join(format!("block-{effective_height}.json"));
+        let commit = self.config.history_blocks.join(format!("commit-{effective_height}.json"));
+        while !block.is_file() || !commit.is_file() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(WalletError::NotSynchronized);
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(250)));
+        }
+        eprintln!("PNDR_SUBMIT stage=FEE_AUTHORITY_HISTORY");
+        // A fee receipt observation has no sibling finalization scope.
+        self.advance_history_input(wallet, view, required, deadline, true, Some(original))
+    }
+
+    /// Observe the immutable selected network artifact for the already
+    /// protected original. Every failure leaves the old guards in place.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) fn recover_w16_w20_s06_reserve(
+        &self,
+        wallet: &mut WalletV2,
+        view: &mut VerifiedIncremental,
+        operation: &WorkflowOperation,
+        selection: &crate::pndr_owner_runtime::CheckedLocalSelection,
+        timeout: Duration,
+        deadline: Instant,
+    ) -> Result<()> {
+        if !self.is_w16_w20_s06_history()
+            || !operation.reserve_only()
+            || !selection.matches_genesis(&self.genesis)
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let command = operation.native_command;
+        wallet.pndr_context(view)?;
+        let outbox = wallet.store.pndr_outbox(&command)?.ok_or(WalletError::RecoveryGuarded)?;
+        if !wallet.store.pndr_workflow_initial_protection(&command)? {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        wallet.store.private_transport_pin(Some(selection.durable_pin()))?;
+        let existing = wallet.store.pndr_fee_release_evidence(&command)?;
+        let already_retained = existing.is_some();
+        let evidence = if let Some(old) = existing {
+            old
+        } else {
+            let id = hex::encode(outbox.tx);
+            let observed = {
+                // Only this read inherits the synthesized observation scope.
+                // A genuine outer effect parent remains in force for the
+                // standard protected publication below.
+                let _read_deadline = cec_abci::pndr_transport::request_deadline_scope(deadline);
+                selection.read_fee_group(id.clone(), timeout)
+                    .map_err(|_| WalletError::NotSynchronized)?
+            };
+            let encoded = observed["group_b64"].as_str().ok_or(WalletError::Receipt)?;
+            let raw = cec_api::decode(encoded, cec_core::conditional::MAX_GROUP_BYTES)
+                .map_err(|_| WalletError::Receipt)?;
+            let group = cec_core::conditional::FeeGroup::decode(&raw)
+                .map_err(|_| WalletError::Receipt)?;
+            if observed["tx_id_hex"] != id || observed["target_id_hex"] != id
+                || cec_api::encode(&raw) != encoded
+                || group.encode().map_err(|_| WalletError::Receipt)? != raw
+                || group.target != outbox.bytes
+            {
+                return Err(WalletError::Receipt);
+            }
+            crate::pndr_api::FeeReleaseEvidence {
+                transaction_id_hex: id,
+                reserve_b64: Some(cec_api::encode(&group.reserve)),
+                group_b64: None,
+            }
+        };
+        self.join_w16_w20_s06_fee_authority(
+            wallet, view, command,
+            crate::wallet_v2::pndr_send::fee_release_authority_height(&evidence)?,
+            Some(deadline),
+        )?;
+        let reserve = cec_api::decode(
+            evidence.reserve_b64.as_deref().ok_or(WalletError::Receipt)?,
+            cec_nam::fees::MAX_EXCLUSION_CERTIFICATE_BYTES,
+        ).map_err(|_| WalletError::Receipt)?;
+        let target_state = view.fee_target_state(&outbox.bytes)
+            .map_err(|_| WalletError::History)?;
+        let verified = match target_state {
+            cec_ledger::fee_market::TargetState::Pending => view.validate_fee_target(&outbox.bytes, &reserve),
+            _ if already_retained => {
+                let group = cec_core::conditional::FeeGroup {
+                    target: outbox.bytes.clone(), reserve, publish: None, additions: Vec::new(),
+                }.encode().map_err(|_| WalletError::Receipt)?;
+                view.verify_fee_group_evidence(&group)
+            }
+            _ => return Err(WalletError::TerminalOperation),
+        }.map_err(|_| WalletError::History)?;
+        if verified != outbox.tx {
+            return Err(WalletError::Receipt);
+        }
+        if !already_retained {
+            if Instant::now() >= deadline {
+                return Err(WalletError::NotSynchronized);
+            }
+            wallet.store.check_joint_selection(view.selection_hash())?;
+            wallet.store.pndr_retain_fee_release_evidence(command, &evidence)?;
+            wallet.refresh_view(view)?;
+        }
+        Ok(())
     }
 
     /// The selected signed-component fixture has no resident consensus daemon.

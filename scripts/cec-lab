@@ -748,11 +748,11 @@ def reviewed_guard_candidate(path: Path, binary: Path | None = None,
     return candidate
 
 
-def reference_guard_candidate(path: Path | None = None, *, dpos_i5: bool = False, dpos_p3: bool = False, dpos_p5: bool = False, dpos_p6: bool = False, dpos_p7: bool = False, dpos_p9: bool = False, dpos_p10: bool = False, dpos_p11: bool = False, nam_s10: bool = False, nam_s12: bool = False, dpos_s06: bool = False, swaps_s04: bool = False, swaps_s05: bool = False, swaps_s06: bool = False, swaps_s07: bool = False, swaps_s08: bool = False, swaps_s09: bool = False, swaps_s18: bool = False) -> tuple[Path, dict]:
+def reference_guard_candidate(path: Path | None = None, *, binary: Path | None = None, dpos_i5: bool = False, dpos_p3: bool = False, dpos_p5: bool = False, dpos_p6: bool = False, dpos_p7: bool = False, dpos_p9: bool = False, dpos_p10: bool = False, dpos_p11: bool = False, nam_s10: bool = False, nam_s12: bool = False, dpos_s06: bool = False, swaps_s04: bool = False, swaps_s05: bool = False, swaps_s06: bool = False, swaps_s07: bool = False, swaps_s08: bool = False, swaps_s09: bool = False, swaps_s18: bool = False) -> tuple[Path, dict]:
     """Resolve the reviewed default, never an original-engine signing fallback."""
     selected = DEFAULT_GUARD_CANDIDATE if path is None else Path(path)
     require(not (dpos_i5 or dpos_p3 or dpos_p5 or dpos_p6 or dpos_p7 or dpos_p9 or dpos_p10 or dpos_p11 or nam_s10 or nam_s12 or dpos_s06 or swaps_s04 or swaps_s05 or swaps_s06 or swaps_s08 or swaps_s18 or swaps_s09 or swaps_s07) or path is not None, "DPOS_REVIEWED_GUARD_CANDIDATE_REQUIRED")
-    return selected, reviewed_guard_candidate(selected, original_lock=ROOT / "artifacts/abci-engine-lock.json", dpos_i5=dpos_i5, dpos_p3=dpos_p3, dpos_p5=dpos_p5, dpos_p6=dpos_p6, dpos_p7=dpos_p7, dpos_p9=dpos_p9, dpos_p10=dpos_p10, dpos_p11=dpos_p11, nam_s10=nam_s10, nam_s12=nam_s12, dpos_s06=dpos_s06, swaps_s04=swaps_s04, swaps_s05=swaps_s05, swaps_s06=swaps_s06, swaps_s07=swaps_s07, swaps_s08=swaps_s08, swaps_s09=swaps_s09, swaps_s18=swaps_s18)
+    return selected, reviewed_guard_candidate(selected, binary=binary, original_lock=ROOT / "artifacts/abci-engine-lock.json", dpos_i5=dpos_i5, dpos_p3=dpos_p3, dpos_p5=dpos_p5, dpos_p6=dpos_p6, dpos_p7=dpos_p7, dpos_p9=dpos_p9, dpos_p10=dpos_p10, dpos_p11=dpos_p11, nam_s10=nam_s10, nam_s12=nam_s12, dpos_s06=dpos_s06, swaps_s04=swaps_s04, swaps_s05=swaps_s05, swaps_s06=swaps_s06, swaps_s07=swaps_s07, swaps_s08=swaps_s08, swaps_s09=swaps_s09, swaps_s18=swaps_s18)
 
 
 def provisioned_native_files(home: Path, guard: Path) -> dict:
@@ -4016,7 +4016,10 @@ def dpos_s06_run_path(path):
     wallet_w03_s05 = Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w03/cec/.local/w03-s05")
     wallet_w03_s07 = wallet_w03.parent / "w03-s07"
     wallet_w03_s08 = wallet_w03.parent / "w03-s08"
-    return wallet_s08_run_path(path) or Path(path) in (wallet_w03_s08 / "r1/native",
+    financial = Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s06")
+    return wallet_s08_run_path(path) or Path(path) in (financial / "r1/native", financial / "r2/native",
+                          financial / "r3/native", financial / "r4/native", financial / "r5/native",
+                          wallet_w03_s08 / "r1/native",
                           wallet_w03_s07 / "r1/native", wallet_w03_s07 / "r2/native",
                           wallet_w03_s05 / "r1/native", wallet_w03_s05 / "r2/native",
                           wallet_w03 / "r1/native", wallet_w03 / "r2/native",
@@ -4899,7 +4902,9 @@ def initialize(args) -> dict:
     require(not dpos_i5 or Path(args.run_dir).absolute() == ROOT / ".local/CEC-DPoS/S04-I5/run-r3-01/native",
             "DPOS_I5_EXACT_FRESH_ROOT_REQUIRED")
     require(not plan.get("pndr_local_authorization") or _current_local_topology(plan), "PNDR_LOCAL_COMPLETE_TOPOLOGY_REQUIRED")
-    candidate_path, candidate = reference_guard_candidate(getattr(args, "engine_guard_candidate", None), dpos_i5=dpos_i5, dpos_p3=dpos_p3, dpos_p5=dpos_p5, dpos_p6=dpos_p6, dpos_p7=dpos_p7, dpos_p9=dpos_p9, dpos_p10=dpos_p10, dpos_p11=dpos_p11, nam_s10=nam_s10, nam_s12=nam_s12, dpos_s06=dpos_s06, swaps_s04=swaps_s04, swaps_s05=swaps_s05, swaps_s06=swaps_s06, swaps_s07=swaps_s07, swaps_s08=swaps_s08, swaps_s09=swaps_s09, swaps_s18=swaps_s18)
+    selected_guard = (store.object(selected_build["roles"]["engine_guard"]["sha256"])
+                      if selected_build is not None else None)
+    candidate_path, candidate = reference_guard_candidate(getattr(args, "engine_guard_candidate", None), binary=selected_guard, dpos_i5=dpos_i5, dpos_p3=dpos_p3, dpos_p5=dpos_p5, dpos_p6=dpos_p6, dpos_p7=dpos_p7, dpos_p9=dpos_p9, dpos_p10=dpos_p10, dpos_p11=dpos_p11, nam_s10=nam_s10, nam_s12=nam_s12, dpos_s06=dpos_s06, swaps_s04=swaps_s04, swaps_s05=swaps_s05, swaps_s06=swaps_s06, swaps_s07=swaps_s07, swaps_s08=swaps_s08, swaps_s09=swaps_s09, swaps_s18=swaps_s18)
     if dpos_p6 or dpos_p7 or dpos_p9 or dpos_p10 or dpos_p11 or nam_s10 or nam_s12 or dpos_s06 or swaps_s04 or swaps_s05 or swaps_s06 or swaps_s08 or swaps_s18 or swaps_s09 or swaps_s07:
         validate_owner_worker_files(plan.get("swaps_s08_binding" if swaps_s08 else "swaps_s18_binding" if swaps_s18 else "swaps_s09_binding" if swaps_s09 else "swaps_s07_binding" if swaps_s07 else "swaps_s06_binding" if swaps_s06 else "swaps_s05_binding" if swaps_s05 else "swaps_s04_binding" if swaps_s04 else "dpos_s06_binding" if dpos_s06 else "nam_s12_binding" if nam_s12 else "nam_s10_binding" if nam_s10 else "dpos_p11_binding" if dpos_p11 else "dpos_p10_binding" if dpos_p10 else "dpos_p9_binding" if dpos_p9 else "dpos_p7_binding" if dpos_p7 else "dpos_p6_binding"), swaps_s04=swaps_s04, swaps_s05=swaps_s05, swaps_s06=swaps_s06, swaps_s07=swaps_s07, swaps_s08=swaps_s08, swaps_s09=swaps_s09, swaps_s18=swaps_s18)
     resource_policy = load_policy(getattr(args, "resource_config", None))
@@ -4955,7 +4960,7 @@ def initialize(args) -> dict:
                                           else "artifacts/abci-observer-lock.json"))
         require(digest(sources["engine"][0]) == engine_lock["engine"]["binary_sha256"], "ENGINE_PIN_MISMATCH")
         require(digest(sources["helper"][0]) == observer_lock["binary_sha256"], "OBSERVER_PIN_MISMATCH")
-        sources["engine_guard"] = (Path(candidate["binary"]), "cec-engine-guard")
+        sources["engine_guard"] = (selected_guard or Path(candidate["binary"]), "cec-engine-guard")
         sources.update(driver=(Path(__file__), "cec-lab-driver.py"),
                        artifact_helper=(helper_source, "cec_artifacts.py"))
         if selected_build is not None:

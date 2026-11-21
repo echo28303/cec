@@ -39,6 +39,8 @@ pub enum ClientTrustProfile {
     B10LifetimeLocal,
     B10RetainedLocal,
     B10A7LiveLocal,
+    /// Fee-enabled W16–W20 wallet selection on the authenticated DPoS S06 profile.
+    WalletS06Local,
 }
 impl ClientTrustProfile {
     fn check(self, ledger: &cec_ledger::Ledger) -> Result<()> {
@@ -118,6 +120,24 @@ impl ClientTrustProfile {
                     && config.retained_history()
                     && config.epoch_blocks() == 5
             }
+            Self::WalletS06Local => {
+                #[cfg(feature = "pndr-local-network-candidate")]
+                {
+                    let descriptor = ledger.descriptor();
+                    descriptor.nam_fee_local()
+                        && descriptor.dpos_s06_local()
+                        && config.local_profile
+                            == cec_core::pndr_s28_capacity::DposS06Local::identity()
+                        && config.epoch_blocks()
+                            == cec_core::pndr_s28_capacity::DposS06Local::EPOCH_BLOCKS
+                        && descriptor.local_pndr_authorization().is_some_and(|permit| {
+                            permit.manifest()["pndr_binding"]["schema_version"]
+                                == cec_core::pndr_dpos_s06_binding::FINANCIAL_BINDING_SCHEMA
+                        })
+                }
+                #[cfg(not(feature = "pndr-local-network-candidate"))]
+                false
+            }
             Self::B04Local => {
                 ledger.descriptor().dpos_b04_local()
                     && ledger.descriptor().dpos_authority_continuity()
@@ -136,12 +156,31 @@ impl ClientTrustProfile {
                         | Self::B10LifetimeLocal
                         | Self::B10RetainedLocal
                         | Self::B10A7LiveLocal
+                        | Self::WalletS06Local
                 )
-            || config.trust_seconds != TRUST_SECONDS as u64
+            || (self != Self::WalletS06Local && config.trust_seconds != TRUST_SECONDS as u64)
         {
             return Err(ClientTrustError::Context);
         }
         Ok(())
+    }
+
+    fn trust_seconds(self, ledger: &cec_ledger::Ledger) -> Result<i64> {
+        if self == Self::WalletS06Local {
+            // The shorter selected clock belongs to the authenticated staking config.
+            let seconds = ledger
+                .staking()
+                .ok_or(ClientTrustError::Context)?
+                .config()
+                .trust_seconds;
+            let seconds = i64::try_from(seconds).map_err(|_| ClientTrustError::Context)?;
+            if !(1..=TRUST_SECONDS).contains(&seconds) {
+                return Err(ClientTrustError::Context);
+            }
+            Ok(seconds)
+        } else {
+            Ok(TRUST_SECONDS)
+        }
     }
 }
 
@@ -348,12 +387,12 @@ struct Anchor {
 impl Anchor {
     // Private: callers cannot turn public/serde-constructible BlockEvidence into
     // authority. Every call site obtains this header directly from the verifier.
-    fn verified(header: &BlockEvidence) -> Result<Self> {
+    fn verified(header: &BlockEvidence, trust_seconds: i64) -> Result<Self> {
         let time = checked_time(header.consensus_time.ok_or(ClientTrustError::Context)?)?;
         let expires = checked_time(ConsensusTime {
             seconds: time
                 .seconds
-                .checked_add(TRUST_SECONDS)
+                .checked_add(trust_seconds)
                 .ok_or(ClientTrustError::Clock)?,
             nanos: time.nanos,
         })?;
@@ -619,7 +658,8 @@ impl ClientTrust {
             return Err(ClientTrustError::Context);
         }
         let before = checked_time(clock.now()?)?;
-        let (replay, anchor) = Self::verify_pin(genesis, helper, engine, blocks, &pin, deadline)?;
+        let (replay, anchor) =
+            Self::verify_pin(profile, genesis, helper, engine, blocks, &pin, deadline)?;
         Self::finish_bootstrap(profile, identity, replay, anchor, before, clock)
     }
     // Only internally verified replay/header values reach this helper. P9 exact
@@ -656,6 +696,7 @@ impl ClientTrust {
         Ok(trust)
     }
     fn verify_pin(
+        profile: ClientTrustProfile,
         genesis: &ApplicationGenesis,
         helper: &Path,
         engine: &Path,
@@ -690,7 +731,8 @@ impl ClientTrust {
         if header.height != pin.header_height || header.block_hash != pin.header_hash {
             return Err(ClientTrustError::Pin);
         }
-        Ok((replay, Anchor::verified(&header)?))
+        let anchor = Anchor::verified(&header, profile.trust_seconds(replay.ledger())?)?;
+        Ok((replay, anchor))
     }
     fn verify_follow_on(
         replay: &VerifiedReplay,
@@ -753,6 +795,9 @@ impl ClientTrust {
                 ClientTrustProfile::B10RetainedLocal => {
                     "cec-b10-retained-current-client-observation-v1"
                 }
+                ClientTrustProfile::WalletS06Local => {
+                    "cec-wallet-s06-current-client-observation-v1"
+                }
                 ClientTrustProfile::CurrentDpos | ClientTrustProfile::B06Local => {
                     "cec-b06-current-client-observation-v1"
                 }
@@ -774,6 +819,9 @@ impl ClientTrust {
                 }
                 ClientTrustProfile::B10RetainedLocal => {
                     "B10_RETAINED_CLIENT_TRUST_VALID_AT_CHECKED_TIME"
+                }
+                ClientTrustProfile::WalletS06Local => {
+                    "WALLET_S06_CLIENT_TRUST_VALID_AT_CHECKED_TIME"
                 }
                 ClientTrustProfile::CurrentDpos | ClientTrustProfile::B06Local => {
                     "B06_CLIENT_TRUST_VALID_AT_CHECKED_TIME"
@@ -831,7 +879,8 @@ impl ClientTrust {
             }
             let header =
                 Self::verify_follow_on(&replay, genesis, helper, engine, blocks, deadline)?;
-            Ok((replay, Anchor::verified(&header)?))
+            let anchor = Anchor::verified(&header, self.profile.trust_seconds(replay.ledger())?)?;
+            Ok((replay, anchor))
         })();
         let after = self.read_clock(clock)?;
         self.anchor.usable(after)?;
@@ -863,7 +912,15 @@ impl ClientTrust {
             return Err(ClientTrustError::Pin);
         }
         let before = self.read_clock(clock)?;
-        let work = Self::verify_pin(genesis, helper, engine, blocks, &pin, deadline);
+        let work = Self::verify_pin(
+            self.profile,
+            genesis,
+            helper,
+            engine,
+            blocks,
+            &pin,
+            deadline,
+        );
         let after = self.read_clock(clock)?;
         let (replay, anchor) = work?;
         anchor.usable(before)?;

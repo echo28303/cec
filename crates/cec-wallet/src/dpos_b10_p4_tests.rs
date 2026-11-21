@@ -1014,6 +1014,7 @@ async fn run_trace(
     assert_eq!(funds.len(), 3);
     let request = |index: usize, policy: WalletAdmissionPolicy, slot: u8, fee: u64| {
         crate::pndr_api::ContributionRequest {
+            review: None,
             admission: policy,
             target_b64: cec_api::encode(&target),
             reserve_b64: cec_api::encode(&reserve),

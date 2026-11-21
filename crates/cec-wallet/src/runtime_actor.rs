@@ -2792,6 +2792,7 @@ mod late_read_tests {
                 activity_id: format!("outgoing:{command}"),
                 direction: ActivityDirection::Outgoing,
                 command_id: Some(command.into()),
+                original_request_sha256_hex: None,
                 sender_identity: SenderIdentity::Unverified,
                 transaction_id_hex: Some("22".repeat(32)),
                 supply: None,

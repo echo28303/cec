@@ -61,7 +61,7 @@ def verify_selection(selected, run):
         assert stat.st_mode & 0o100 and digest(path) == pin["sha256_hex"], path
 
 
-def retain_services(run, record):
+def retain_services(run, record, scope=SERVICE_SCOPE):
     # The archive contains private enrollment material and provider state. Its
     # only disk representation is owner-only ciphertext and a separate key.
     image = io.BytesIO()
@@ -70,12 +70,12 @@ def retain_services(run, record):
             archive.add(run / name, arcname=name)
     nonce = os.urandom(12)
     key = AESGCM.generate_key(bit_length=256)
-    payload = AESGCM(key).encrypt(nonce, image.getvalue(), SERVICE_SCOPE)
+    payload = AESGCM(key).encrypt(nonce, image.getvalue(), scope)
     save_bytes(record / "services.key", key)
     save_bytes(record / "services.aesgcm", b"CECS05SR\x01" + nonce + payload)
 
 
-def restore_services(run, record):
+def restore_services(run, record, scope=SERVICE_SCOPE):
     key_file = record / "services.key"
     retained = record / "services.aesgcm"
     for path in (key_file, retained):
@@ -86,7 +86,7 @@ def restore_services(run, record):
     assert raw.startswith(SERVICE_MAGIC)
     prefix = len(SERVICE_MAGIC)
     image = AESGCM(key_file.read_bytes()).decrypt(
-        raw[prefix:prefix + 12], raw[prefix + 12:], SERVICE_SCOPE,
+        raw[prefix:prefix + 12], raw[prefix + 12:], scope,
     )
     del raw
     with tarfile.open(fileobj=io.BytesIO(image), mode="r:gz") as archive:

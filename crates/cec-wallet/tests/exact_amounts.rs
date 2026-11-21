@@ -419,6 +419,7 @@ fn unchanged_public_supply_codecs_keep_nested_u128_and_raw_lexemes() {
 #[test]
 fn unchanged_optional_fee_codec_keeps_unavailable_distinct_from_zero() {
     let item = pndr_api::ActivityItem {
+        original_request_sha256_hex: None,
         activity_id: format!("incoming:{}", "12".repeat(32)),
         direction: pndr_api::ActivityDirection::Incoming,
         command_id: None,

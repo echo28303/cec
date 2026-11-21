@@ -147,6 +147,7 @@ fn prepared_conditional_terminal_retains_unknown_proof_history_and_releases_only
     let context = core.ledger.context();
     let approval = ContributionApproval {
         request: ContributionRequest {
+            review: None,
             admission: crate::WalletAdmissionPolicy::NoExpiration,
             target_b64: cec_api::encode(&target.encode().unwrap()),
             reserve_b64: cec_api::encode(&reserve),
@@ -318,6 +319,38 @@ fn finish_retired_archive(
     pndr_recovery::audit_conditional_archive_component(&mut imported, core).unwrap();
     let terminal = imported.conditional_retirement(command).unwrap().unwrap();
     let authenticated = core.state_hashes[&terminal.observed_height];
+    let original = imported.nam_note(&nf).unwrap().unwrap().opening().unwrap();
+    let cut = crate::pndr_api::FeeCut {
+        height: terminal.observed_height,
+        state_hash_hex: hex::encode(authenticated),
+        // This component has authenticated evaluator state and four real
+        // writers. It does not provide an independently signed native block.
+        block_hash_hex: None,
+    };
+    let projection = crate::pndr_fee_projection::fee_retirement_projection(
+        &terminal,
+        cut.clone(),
+        vec![crate::pndr_api::FeeFundingInput {
+            nullifier_hex: hex::encode(nf),
+            asset_hex: hex::encode(original.asset),
+            amount: original.amount,
+        }],
+    )
+    .unwrap();
+    assert!(projection.checkpoint == cut);
+    assert_eq!(projection.target_id_hex, hex::encode(terminal.target));
+    assert_eq!(projection.target_included_height, terminal.included_height);
+    assert_eq!(projection.released_inputs[0].amount, 15);
+    assert_eq!(projection.released_inputs[0].asset_hex, hex::encode(NATIVE));
+    assert_eq!(projection.released_inputs[0].nullifier_hex, hex::encode(nf));
+    #[cfg(all(target_os = "linux", feature = "wallet-accounts-candidate"))]
+    {
+        use crate::native_network::NativeFeeRelease;
+        let visible = NativeFeeRelease::project(projection.clone(), false);
+        assert_eq!(visible.released_inputs.exact().unwrap()[0].amount, 15);
+        let hidden = NativeFeeRelease::project(projection, true);
+        assert!(hidden.released_inputs.exact().is_none());
+    }
     let generation = imported.generation();
     core.state_hashes.insert(terminal.observed_height, [0; 32]);
     assert!(matches!(

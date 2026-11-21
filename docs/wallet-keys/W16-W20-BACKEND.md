@@ -557,3 +557,90 @@ authenticated signed history to reconcile the sender, including when
 recipient discovery is unavailable. The full Activity and GUI work belong
 to later slices. See the [native batch entry points](../../crates/cec-wallet/src/native_batch_send.rs)
 and [signed fixture caller](../../crates/cec-wallet/examples/send_financial/batch_fixture.rs).
+
+## S06 — native fees and conditional contributions
+
+Use the existing plan and exact review to present an initial fee suggestion or
+quote. Suggested fees require qualified estimator observations. Zero and Custom
+remain deliberate choices. Once an exact original is retained, its own approved
+CEC fee is immutable. Provider service funding has a separate basis.
+
+### Fee and funding details
+
+Reopen the exact original with `open_original_with_client` and pass its route
+to `observe_original_fee` on the current selected account. The view carries the
+protected request identity, historical IPC response and the latest verified owner
+facts. It distinguishes the approved CEC offer, complete input amounts held by
+local guards, principal and change, an authenticated network Reserve, and a fee
+collected in a named checkpoint. A released uncollected contribution identifies
+the authenticated retirement cut and the original uncharged inputs. A transport
+timeout or unknown reply keeps its historical status even after the owner
+verifies collection. A missing current fact stays unavailable or guarded.
+The owner may reconcile an old contribution guard while answering a fee fact
+or original query. That reconciliation needs authenticated terminal history
+and the original input evidence. It grants no new approval or dispatch.
+
+The passive view follows the installation's Hide Amounts preference.
+`observe_batch` joins each assigned constituent to its own original fee detail.
+It includes a group approved or collected total when the relevant constituents
+establish that total. A collected total requires a coherent owner cut. Linked
+additions keep their own original IDs, fees and settlement results. Their target
+link never creates a second fee entry on the original payment.
+
+### Check and approve a contribution
+
+1. The trusted native host supplies the public target, its exact Reserve,
+   an explicit positive CEC fee and prospective owned inputs, slot, admission
+   policy and publication disposition. Call `check_acceleration` for one
+   read-only check. The resident owner authenticates the target and current
+   evidence, qualifies the selected route and checks disjoint pre-state funding
+   without imposing a restriction. Prospective slot evidence is provisional.
+   The writer and quorum enforce occupancy and capacity when work is dispatched.
+2. An eligible opportunity can yield a cue via `acceleration_suggestion` when
+   the owner also has evidence of usefulness. The host calls it at a relevant
+   observation boundary. An ordinary Confirm with mandatory publication is
+   outside that suggestion. A cue is dismissible for that exact account and
+   target. `set_acceleration_suggestions` controls proactive suggestions for the
+   installation. Dismissed and disabled cues skip the owner request. Manual
+   Check remains available.
+3. To proceed, acquire `review_contribution` and display it with
+   `publish_contribution_review`. Show the exact account/backend, target,
+   Reserve and exclusion, added fee, selected inputs, total, change, slot,
+   admission and quote expiry, and whether it certifies only or submits. Show
+   that the fee collects only with this target in the same checkpoint. The
+   actual authorization view keeps its exact amounts visible.
+4. On separate explicit consent use `approve_contribution` for the same
+   displayed review. The native owner rechecks the exact current terms. The
+   retained original binds the full account and exact typed contribution
+   before the approved handle can dispatch. Use the one-use `deliver_once`
+   handle. A missing reply is reconciled by querying the same original. A
+   deliberate continuation follows the existing owning policy and preserves
+   funding, proof, certificate, slot and original request.
+
+When a native fee reply refers to later writer authority, the owner verifies
+the necessary signed successor before retaining the receipt. For an already
+protected Reserve, query the exact original before an explicit Continue.
+The selected owner can read the writer's exact FeeGroup, compare its target
+to the retained outbox, and retain a verified Reserve receipt. This readback
+has no additional Reserve request or target proof.
+
+The isolated native caller uses `review_reserve_send` to select Reserve-only at
+the target's first exact review. That approval permits target funding
+restrictions, proof and protection, and network Reserve acquisition. It carries
+the same stable draft original identity as ordinary `review_send`. Confirm
+remains the default. Once the guarded Reserve-only release finishes, the lane
+can accept a separately approved contribution while the target keeps its
+funding restrictions. Eligibility and settlement give no assurance of quicker
+inclusion.
+
+The wallet selects live trust for this fixture only when the checked local
+permit enrolls the fee-enabled DPoS S06 wallet purpose. The profile binds
+12-second blocks and five-block epochs. Successor headers authenticate the
+owner's current cut. The anchor uses the enrolled staking trust window and
+the existing protected continuity guard.
+
+For a stopped, settled fixture after the service window closes, the example's
+`guarded-settled-readback` phase opens the retained custody and both original
+routes for data only. It matches their candidate proofs, Reserve certificate,
+fees and balance cut to the signed settlement. Historical IPC receipts retain
+their original status. The guarded reader grants no financial authority.

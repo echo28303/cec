@@ -77,6 +77,8 @@ pub(crate) struct StatusData {
 /// Constructed only from exact authenticated current outbox inclusion.
 pub(crate) struct CheckedInclusion {
     tx: Id,
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) height: u64,
     consumed: Vec<Id>,
     selection_hash: Id,
     expected_private_generation: u64,

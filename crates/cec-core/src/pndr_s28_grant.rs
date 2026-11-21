@@ -66,6 +66,14 @@ pub const S06_ROOTS: [&str; 2] = [
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FAST/v1/run-02",
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FAST/v1/preflight-02",
 ];
+/// Fresh ordinary-payment and conditional-fee composition under DposS06Local.
+pub const WALLET_W16_W20_S06_ROOTS: [&str; 5] = [
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s06/r1",
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s06/r2",
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s06/r3",
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s06/r4",
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s06/r5",
+];
 /// One fresh protected S01B fixture. The path selects routing DATA only;
 /// original enrollment, native authority and service grants remain mandatory.
 pub const WALLET_W04_W05_S01B_ROOT: &str =
@@ -1614,6 +1622,7 @@ pub fn verify_local_endpoint_files(
     let s06 = root.parent().is_some_and(|parent| {
         S06_ROOTS
             .iter()
+            .chain(WALLET_W16_W20_S06_ROOTS.iter())
             .chain(VIEW_S03_ROOTS.iter())
             .chain(VIEW_S07_ROOTS.iter())
             .chain(WALLET_W03_S03_ROOTS.iter())
@@ -1725,6 +1734,7 @@ fn s28_endpoint_root(endpoint: &std::path::Path) -> Result<std::path::PathBuf> {
         .into_iter()
         .chain(NAM_S12_ROOTS)
         .chain(S06_ROOTS)
+        .chain(WALLET_W16_W20_S06_ROOTS)
         .chain(VIEW_S03_ROOTS)
         .chain(VIEW_S07_ROOTS)
         .chain(SWAPS_S04_ROOTS)

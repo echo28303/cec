@@ -538,6 +538,7 @@ fn contribution_approval_retains_public_target_own_funding_and_exact_slot() {
         signature: None,
     };
     let request = crate::pndr_api::ContributionRequest {
+        review: None,
         admission: crate::WalletAdmissionPolicy::NoExpiration,
         target_b64: cec_api::encode(&target.encode().unwrap()),
         reserve_b64: cec_api::encode(b"not-authenticated-quorum-evidence"),

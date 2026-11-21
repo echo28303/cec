@@ -1,6 +1,8 @@
 //! Managed batch review and organizational linkage for the existing Send owner.
 use super::*;
 use crate::{
+    native_amounts::Amount,
+    native_privacy_display::DisplayValue,
     native_send_planning::{NativeApprovedSend, NativeSendPlan, SendApprovalFailure, SendChoices},
     native_session_operation_review::{observed_confirm_operation, original_request_sha256},
     pndr_api::{ActivityItem, FinancialState, InitialProtection, Quote, Response},
@@ -213,6 +215,13 @@ pub struct BatchObservationView {
     pub batch: Id,
     pub complete: bool,
     pub parts: Vec<BatchOriginalView>,
+    pub fees: BatchFeeTotals,
+}
+
+#[derive(Serialize)]
+pub struct BatchFeeTotals {
+    pub approved_cec: Option<DisplayValue<Amount>>,
+    pub collected_cec: Option<DisplayValue<Amount>>,
 }
 
 #[derive(Serialize)]
@@ -223,6 +232,7 @@ pub struct BatchOriginalView {
     pub state: BatchOriginalState,
     pub historical_transport: Option<ResponseStatus>,
     pub operation: Option<ActivityItem>,
+    pub fee_detail: Option<NativeFeeDisplay>,
 }
 
 struct BatchProposal {
@@ -934,7 +944,8 @@ impl NativeNetwork {
         }
         (0..index)
             .map(|part| {
-                let (status, quote) = self.observe_batch_child(owner, client, record, part)?;
+                let (status, quote) =
+                    self.observe_batch_child(owner, client, record, part, None)?;
                 require(
                     status.state == BatchOriginalState::Verified
                         && status.operation.as_ref().is_some_and(|operation| {
@@ -963,14 +974,16 @@ impl NativeNetwork {
             account,
             client,
         };
-        let (token, source, _, _) = self.ordinary_balance_binding(wallet, session, account)?;
-        owner.identity()?;
+        let (token, fee_owner) = self.fee_display_owner(wallet, session, account, client)?;
         let record = self
-            .batch_record(source, id, revision)?
+            .batch_record(account.digest()?, id, revision)?
             .ok_or(WalletError::RecoveryGuarded)?;
         let mut parts = Vec::with_capacity(record.parts.len());
         for index in 0..record.parts.len() {
-            parts.push(self.observe_batch_child(&owner, client, &record, index)?.0);
+            parts.push(
+                self.observe_batch_child(&owner, client, &record, index, Some(&fee_owner))?
+                    .0,
+            );
         }
         let complete = parts.iter().all(|part| {
             part.state == BatchOriginalState::Verified
@@ -978,10 +991,20 @@ impl NativeNetwork {
                     operation.initial_protection == InitialProtection::Established
                 })
         });
+        let hidden = self.hide_amounts()?;
+        let fees = batch_fee_totals(&parts)?;
+        if hidden {
+            for part in &mut parts {
+                // ActivityItem carries raw amounts inside the exact legs.
+                // Publish financial status and redacted fee detail instead.
+                part.operation = None;
+            }
+        }
         self.ordinary_balance_publish(&token, || BatchObservationView {
             batch: record.id,
             complete,
             parts,
+            fees,
         })
     }
 
@@ -991,6 +1014,7 @@ impl NativeNetwork {
         client: &Arc<RuntimeClient>,
         record: &BatchRecord,
         index: usize,
+        fee_owner: Option<&super::fee_states::FeeDisplayOwner<'_>>,
     ) -> Result<(BatchOriginalView, Option<Quote>)> {
         let part = &record.parts[index];
         let original_id = record.child_id(index).ok_or(WalletError::RecoveryGuarded)?;
@@ -1001,6 +1025,7 @@ impl NativeNetwork {
             state: BatchOriginalState::Unapproved,
             historical_transport: None,
             operation: None,
+            fee_detail: None,
         };
         let Some(request_hash) = part.request_hash else {
             return Ok((view, None));
@@ -1033,16 +1058,26 @@ impl NativeNetwork {
                 && quote.legs.len() == part.end - part.start
                 && part_intent(&quote.payments(), &quote.memo)? == part.intent,
         )?;
-        let receipt = match client.recorded_response(&retained) {
-            Ok(None) => {
-                view.state = BatchOriginalState::Retained;
-                return Ok((view, Some(quote.clone())));
+        let (receipt, attempted) = match client.recorded_response(&retained) {
+            Ok(receipt) => {
+                let attempted = receipt.is_some();
+                (receipt, attempted)
             }
-            Ok(Some(receipt)) => Some(receipt),
-            Err(ClientError::UnknownQueryOriginal) => None,
+            Err(ClientError::UnknownQueryOriginal) => (None, true),
             Err(error) => return Err(refused(error)),
         };
-        view.historical_transport = receipt.as_ref().map(|receipt| receipt.status);
+        view.historical_transport = attempted.then(|| {
+            receipt
+                .as_ref()
+                .map_or(ResponseStatus::Unknown, |reply| reply.status)
+        });
+        if !attempted {
+            view.state = BatchOriginalState::Retained;
+            view.fee_detail = fee_owner
+                .map(|owner| owner.observe_retained(&retained, None))
+                .transpose()?;
+            return Ok((view, Some(quote.clone())));
+        }
         let observation = match client.query_original(&retained) {
             Ok(response) => Some(response),
             Err(ClientError::UnknownQueryOriginal) => None,
@@ -1055,8 +1090,70 @@ impl NativeNetwork {
             .flatten();
         view.state = classify_batch_child(operation, receipt.as_ref());
         view.operation = operation.cloned();
+        view.fee_detail = fee_owner
+            .map(|owner| owner.observe_retained(&retained, view.historical_transport))
+            .transpose()?;
         Ok((view, Some(quote.clone())))
     }
+}
+
+fn batch_fee_totals(parts: &[BatchOriginalView]) -> Result<BatchFeeTotals> {
+    let mut totals = BatchFeeTotals {
+        approved_cec: None,
+        collected_cec: None,
+    };
+    let Some(details) = parts
+        .iter()
+        .map(|part| part.fee_detail.as_ref())
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Ok(totals);
+    };
+    let Some(first) = details.first() else {
+        return Ok(totals);
+    };
+    totals.approved_cec = Some(sum_fees(
+        details.iter().map(|child| &child.approved_fee_cec),
+    )?);
+    let zero = DisplayValue::project(
+        cec_nam::amount::Atomic(0).into(),
+        first.approved_fee_cec.exact().is_none(),
+    );
+    if first.owning_cut.is_some()
+        && details.iter().all(|child| {
+            child.owning_cut == first.owning_cut && child.checkpoint == first.checkpoint
+        })
+        && let Some(collected) = details
+            .iter()
+            .map(|child| {
+                child
+                    .collection
+                    .as_ref()
+                    .map(|collection| &collection.fee_cec)
+                    .or_else(|| child.released_uncollected.as_ref().map(|_| &zero))
+            })
+            .collect::<Option<Vec<_>>>()
+    {
+        totals.collected_cec = Some(sum_fees(collected.into_iter())?);
+    }
+    Ok(totals)
+}
+
+fn sum_fees<'a>(
+    fees: impl Iterator<Item = &'a DisplayValue<Amount>>,
+) -> Result<DisplayValue<Amount>> {
+    let mut atoms = 0u128;
+    for fee in fees {
+        let Some(fee) = fee.exact() else {
+            return Ok(DisplayValue::Hidden);
+        };
+        atoms = atoms
+            .checked_add(fee.atomic().0)
+            .ok_or(WalletError::Limit)?;
+    }
+    Ok(DisplayValue::Visible {
+        value: cec_nam::amount::Atomic(atoms).into(),
+    })
 }
 
 pub(crate) fn classify_batch_child(

@@ -1588,15 +1588,13 @@ fn audit_conditional_send_history(
             } else {
                 return Err(WalletError::History);
             }
-            if outbox.is_none() {
-                for nf in &store.intent_data(&command)?.inputs {
-                    if let Some(winner) = replay.spend(nf)? {
-                        if replay
-                            .applied(&winner)?
-                            .is_none_or(|at| at.0 <= terminal.observed_height)
-                        {
-                            return Err(WalletError::History);
-                        }
+            for nf in &store.intent_data(&command)?.inputs {
+                if let Some(winner) = replay.spend(nf)? {
+                    if replay
+                        .applied(&winner)?
+                        .is_none_or(|at| at.0 <= terminal.observed_height)
+                    {
+                        return Err(WalletError::History);
                     }
                 }
             }
@@ -5906,6 +5904,16 @@ fn s09_protected_authority_scope(path: &Path) -> bool {
     if w16_w20_protected_scope(path).is_some() {
         return true;
     }
+    if cec_core::pndr_dpos_s06_binding::FINANCIAL_ROOTS.into_iter().any(|root| {
+        let root = Path::new(root);
+        ["p", "q", "r"].into_iter().any(|role| {
+            path == root.join(role) || path == root.join("custody").join(role).join("account")
+        })
+    }) {
+        // Keep the frozen worker's generic isolated tmpfs mount name. It receives
+        // staged exact original bytes, never the selected host account path.
+        return true;
+    }
     use cec_core::pndr_dpos_b04_binding as b04;
     use cec_core::pndr_dpos_b06_binding as b06;
     use cec_core::pndr_wallet_s05b_binding as s05b;
@@ -6074,6 +6082,7 @@ fn s28_archive_run(path: &Path) -> Result<std::path::PathBuf> {
     ]
     .into_iter()
     .chain(cec_core::pndr_s28_grant::W16_W20_FINANCIAL_ROOTS)
+    .chain(cec_core::pndr_dpos_s06_binding::FINANCIAL_ROOTS)
     .chain(cec_core::pndr_wallet_w06_s09_binding::ROUTES.map(|route| route.root))
         .chain(cec_core::pndr_wallet_w06_s10_binding::ROUTES.map(|route| route.root))
         .chain(cec_core::pndr_swaps_s04_binding::ROOTS)

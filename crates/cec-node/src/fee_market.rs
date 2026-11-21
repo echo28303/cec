@@ -11,7 +11,7 @@ use cec_core::{
 use cec_store::VoteOutcome;
 use futures::{StreamExt, stream::FuturesUnordered};
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, sync::Arc};
+use std::{collections::BTreeSet, sync::{Arc, atomic::Ordering}};
 
 fn enabled(node: &Node) -> Result<()> {
     node.require_ready()?;
@@ -27,6 +27,7 @@ pub(crate) fn vote(
     reserve: &[u8],
     binding: ConditionalBinding,
 ) -> Result<Vote> {
+    node.metrics.conditional_vote_requests.fetch_add(1, Ordering::Relaxed);
     enabled(node)?;
     let outcome = node
         .writer
@@ -210,6 +211,7 @@ fn reserve_claim_only(candidate: &cec_nam::operation::Candidate, s06: bool) -> R
     }
 }
 pub(crate) async fn reserve(node: Arc<Node>, payment_b64: String) -> Result<Value> {
+    node.metrics.fee_reserve_requests.fetch_add(1, Ordering::Relaxed);
     enabled(&node)?;
     let _permit = node
         .fee_collectors
@@ -268,6 +270,12 @@ pub(crate) async fn contribute(
     slot: u8,
     submit: bool,
 ) -> Result<Value> {
+    let attempts = if submit {
+        &node.metrics.fee_contribution_submissions
+    } else {
+        &node.metrics.fee_certify_requests
+    };
+    attempts.fetch_add(1, Ordering::Relaxed);
     enabled(&node)?;
     let _permit = node
         .fee_collectors
@@ -360,6 +368,7 @@ pub(crate) async fn contribute(
     )
 }
 pub(crate) async fn submit(node: Arc<Node>, group_b64: String) -> Result<Value> {
+    node.metrics.fee_group_submissions.fetch_add(1, Ordering::Relaxed);
     enabled(&node)?;
     let _permit = node
         .fee_collectors

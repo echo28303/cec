@@ -409,6 +409,31 @@ impl WalletStore {
         }
         Ok(())
     }
+    /// Use the retained transaction-to-intent join already written with the
+    /// candidate. A pending Confirm can never supply Reserve-only intent.
+    pub(crate) fn pndr_exact_reserve_original(
+        &mut self,
+        target: &Id,
+        target_bytes: &[u8],
+        reserve_b64: &str,
+    ) -> Result<bool> {
+        let Some(native_command) = self.optional::<Id>(&key(b"p/credit-owner/", target))? else {
+            return Ok(false);
+        };
+        let Some(operation) = self.pndr_workflow_native_operation(native_command)? else {
+            return Ok(false);
+        };
+        if !operation.reserve_only() {
+            return Ok(false);
+        }
+        let outbox = self.pndr_outbox(&native_command)?.ok_or(WalletError::History)?;
+        if outbox.tx != *target || outbox.bytes != target_bytes {
+            return Err(WalletError::History);
+        }
+        let evidence = self.pndr_fee_release_evidence(&native_command)?;
+        Ok(evidence.as_ref().and_then(|row| row.reserve_b64.as_deref()) == Some(reserve_b64)
+            && self.pndr_workflow_initial_protection(&native_command)?)
+    }
     pub(crate) fn pndr_fee_release_evidence(
         &mut self,
         command: &Id,

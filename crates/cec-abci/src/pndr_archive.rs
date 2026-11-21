@@ -187,12 +187,12 @@ impl Verifier {
     fn sandbox_base(&self) -> Result<Command> {
         let mut command = Command::new("/usr/bin/bwrap");
         // The unchanged MaintenanceBudget requires 17,933,074,432 bytes of
-        // free scratch before retaining its encrypted restore journal. One
-        // ordinary reservation adds 3,040,149,504 bytes of completion allowance,
-        // requiring 20,973,223,936 bytes before bounded archive/work space.
-        // A finite 20 GiB ceiling covers that valid case; tmpfs allocates only
-        // pages actually written. The maintenance checks are unchanged.
-        // Larger unsupported maintenance obligations still refuse normally.
+        // base free scratch before retaining its encrypted restore journal.
+        // An unresolved transfer and a separate contribution can each retain
+        // up to 3,040,149,504 bytes of completion allowance, for a combined
+        // 24,013,373,440 bytes before bounded archive and restore work.
+        // A finite 24 GiB ceiling covers this case. tmpfs allocates only
+        // written pages; the archive and maintenance checks stay in force.
         command.args([
             "--die-with-parent",
             "--unshare-all",
@@ -204,7 +204,7 @@ impl Verifier {
             "--dev",
             "/dev",
             "--size",
-            "21474836480",
+            "25769803776",
             "--tmpfs",
             "/dev/shm",
             "--perms",

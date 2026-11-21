@@ -615,6 +615,7 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
             cec_core::pndr_wallet_s08_binding::RUN_ROOT,
         ]
         .into_iter()
+        .chain(cec_core::pndr_dpos_s06_binding::FINANCIAL_ROOTS)
         .chain(cec_core::pndr_swaps_s04_binding::ROOTS)
         .chain(cec_core::pndr_swaps_s05_binding::ROOTS)
         .chain(cec_core::pndr_swaps_s06_binding::ROOTS)
@@ -807,6 +808,7 @@ mod p3 {
         }
     }
     const ORDINALS: [u32; 4] = [0, 2, 3, 4];
+    const FINANCIAL_POOLS: [&str; 4] = ["fee-pool-0", "fee-pool-1", "fee-pool-2", "fee-pool-3"];
 
     #[derive(Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -832,7 +834,9 @@ mod p3 {
                 "operator-v002",
                 "operator-v003",
             ]
-            .contains(&purpose),
+            .contains(&purpose)
+                || (cec_core::pndr_dpos_s06_binding::is_financial_fixture_root(root)
+                    && FINANCIAL_POOLS.contains(&purpose)),
             "DPOS_P3_KEY_PURPOSE",
         )?;
         if cec_core::pndr_wallet_s08_binding::is_fixture_root(root) {
@@ -862,6 +866,7 @@ mod p3 {
                         .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS.iter())
                         .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S08_ROOTS.iter())
                         .any(|allowed| root == Path::new(allowed))
+                        || cec_core::pndr_dpos_s06_binding::is_financial_fixture_root(root)
                     {
                         "w/reserve/setup-secrets"
                     } else if swaps_s18(root) {
@@ -896,6 +901,8 @@ mod p3 {
             b"CEC-SWAPS-S05-FRESH-GENESIS-KEY-v1\0".as_slice()
         } else if s04(root) {
             b"CEC-SWAPS-S04-FRESH-GENESIS-KEY-v1\0".as_slice()
+        } else if cec_core::pndr_dpos_s06_binding::is_financial_fixture_root(root) {
+            b"CEC-W16-W20-S06-FRESH-GENESIS-KEY-v1\0".as_slice()
         } else if s06(root) {
             b"CEC-DPOS-S06-FRESH-GENESIS-KEY-v1\0".as_slice()
         } else if s12(root) {
@@ -998,7 +1005,25 @@ mod p3 {
             save(output, &result)?;
             return Ok(result);
         }
+        let managed_owner_keys = if cec_core::pndr_dpos_s06_binding::is_financial_fixture_root(root) {
+            let protected: Value = read(&root.join("protected-owner-keys.json"))?;
+            need(
+                protected["schema"] == "cec-wallet-w16-w20-s06-protected-owner-keys-v1",
+                "W16_W20_S06_PROTECTED_OWNER_KEYS",
+            )?;
+            Some(protected)
+        } else {
+            None
+        };
         for (name, label) in OWNERS.into_iter().chain([("reserve", "reserve")]) {
+            if let Some(keys) = managed_owner_keys.as_ref().filter(|_| matches!(name, "p" | "q" | "r")) {
+                let value = keys["owners"][label]
+                    .as_str()
+                    .ok_or("W16_W20_S06_PROTECTED_OWNER_KEY")?;
+                ck(FieldBytes::new(id(value)?), "W16_W20_S06_PROTECTED_OWNER_KEY")?;
+                owners.insert(label, value.to_owned());
+                continue;
+            }
             #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
             if super::w03_fixture::staged_root(root) && name == "q" {
                 // Genesis may plan Q's public credit; no Q allocation/directory
@@ -1483,7 +1508,13 @@ mod p3 {
                         asset: NATIVE,
                         ordinal,
                         amount,
-                        owner: owners[2],
+                        // The managed fee case uses both of these already
+                        // eligible notes in the target owner's account.
+                        owner: if cec_core::pndr_dpos_s06_binding::is_financial_fixture_root(root) {
+                            owners[0]
+                        } else {
+                            owners[2]
+                        },
                     }),
                 );
             }
@@ -1881,6 +1912,25 @@ mod p3 {
                 )?;
             }
             pool_owners
+        } else if cec_core::pndr_dpos_s06_binding::is_financial_fixture_root(root) {
+            let binding = ck(
+                cec_core::pndr_dpos_s06_binding::verify(&plan["dpos_s06_binding"]),
+                "W16_W20_S06_GENESIS_BINDING",
+            )?;
+            need(
+                binding.owners.iter().zip(&owners).all(|(bound, actual)| bound.owner_key == actual.bytes()),
+                "W16_W20_S06_GENESIS_OWNER",
+            )?;
+            let mut pool_owners = Vec::with_capacity(4);
+            for (index, ordinal) in ORDINALS.into_iter().enumerate() {
+                let seed = Zeroizing::new(authority(root, FINANCIAL_POOLS[index])?.to_bytes());
+                let key = ck(crate::nam_owner_from_seed(&seed), "W16_W20_S06_POOL_OWNER")?;
+                let pool_owner = ck(FieldBytes::new(key), "W16_W20_S06_POOL_OWNER")?;
+                allocations.iter_mut().find(|row| row.asset == NATIVE && row.ordinal == ordinal)
+                    .ok_or("W16_W20_S06_POOL_ALLOCATION")?.owner = pool_owner;
+                pool_owners.push(pool_owner);
+            }
+            pool_owners
         } else if cec_core::pndr_wallet_s08_binding::is_fixture_root(root) {
             let binding = ck(
                 cec_core::pndr_wallet_s08_binding::verify(&plan["dpos_s06_binding"]),
@@ -2273,6 +2323,9 @@ mod p3 {
             let secret = if cec_core::pndr_wallet_s08_binding::is_fixture_root(root) {
                 let seed = selected_s08_genesis_seed(&format!("pool-owner-{i}"))?;
                 ck(crate::nam_spending_secret(&seed), "S08_GENESIS_POOL_SECRET")?
+            } else if cec_core::pndr_dpos_s06_binding::is_financial_fixture_root(root) {
+                let seed = Zeroizing::new(authority(root, FINANCIAL_POOLS[i])?.to_bytes());
+                ck(crate::nam_spending_secret(&seed), "W16_W20_S06_POOL_SECRET")?
             } else if derived {
                 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
                 {
@@ -2365,7 +2418,11 @@ mod p3 {
 
     pub(super) fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
         let root = PathBuf::from(
-            if input.starts_with(cec_core::pndr_wallet_s08_binding::RUN_ROOT)
+            if let Some(root) = cec_core::pndr_dpos_s06_binding::FINANCIAL_ROOTS
+                .into_iter().find(|root| input.starts_with(root) || output.starts_with(root))
+            {
+                root
+            } else if input.starts_with(cec_core::pndr_wallet_s08_binding::RUN_ROOT)
                 || output.starts_with(cec_core::pndr_wallet_s08_binding::RUN_ROOT)
             {
                 cec_core::pndr_wallet_s08_binding::RUN_ROOT
@@ -3169,6 +3226,28 @@ mod p3 {
             assert_eq!(plan.config.classes.len(), 14);
             current.schema = "cec-nam-s12-genesis-prepared-v1".into();
             assert!(genesis_plan(&current, [1; 32]).is_err());
+        }
+
+        #[test]
+        fn managed_s06_has_three_disjoint_existing_payer_allocations() {
+            let owners = [1, 2, 3, 4].map(|identity| {
+                let mut bytes = [0; 32];
+                bytes[0] = identity;
+                FieldBytes::new(bytes).unwrap()
+            });
+            let mut bytes = [0; 32];
+            bytes[0] = 5;
+            let reserve = FieldBytes::new(bytes).unwrap();
+            let root = Path::new(cec_core::pndr_dpos_s06_binding::FINANCIAL_ROOTS[1]);
+            let allocations = allocation_plan(root, &owners, reserve, None).unwrap();
+            let liquid = allocations.iter()
+                .filter(|row| row.asset == NATIVE && row.owner == owners[0]
+                    && !ORDINALS.contains(&row.ordinal))
+                .map(|row| (row.ordinal, row.amount))
+                .collect::<Vec<_>>();
+            assert_eq!(liquid, [(6, 1000), (8, 40), (9, 30)]);
+            assert_eq!(allocations.iter().filter(|row| row.asset == NATIVE)
+                .map(|row| row.amount as u128).sum::<u128>(), supply::GENESIS_CEC);
         }
 
         #[test]

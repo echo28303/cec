@@ -215,7 +215,17 @@ impl NativeChainTrust {
             ClientTrustProfile::CurrentDpos
         };
         #[cfg(feature = "pndr-local-network-candidate")]
-        let profile = if genesis.ledger().staking().is_none() {
+        let profile = if genesis.ledger().descriptor().dpos_s06_local()
+            && genesis
+                .ledger()
+                .descriptor()
+                .local_pndr_authorization()
+                .is_some_and(|permit| {
+                    permit.manifest()["pndr_binding"]["schema_version"]
+                        == cec_core::pndr_dpos_s06_binding::FINANCIAL_BINDING_SCHEMA
+                }) {
+            ClientTrustProfile::WalletS06Local
+        } else if genesis.ledger().staking().is_none() {
             // The sealed profile independently requires the exact checked NAM
             // runtime permit; absence of staking alone never grants authority.
             ClientTrustProfile::CurrentNamLocal
@@ -298,6 +308,40 @@ impl NativeChainTrust {
         }
         Ok(())
     }
+    /// Join the resident wallet's fee facts to the independently verified
+    /// native public cut before exposing them through the protected selection.
+    #[cfg(all(target_os = "linux", feature = "wallet-accounts-candidate"))]
+    pub(crate) fn check_fee_cut(
+        &self,
+        fee: &crate::pndr_api::FeeContext,
+        checkpoint: &crate::pndr_api::FeeCut,
+    ) -> Result<()> {
+        let genesis = self.genesis.ledger();
+        let context = genesis.context();
+        let nam = genesis.descriptor().nam_context();
+        if fee.cut.network != context.network
+            || fee.cut.config != context.config
+            || fee.cut.profile != context.profile
+            || fee.cut.genesis != genesis.genesis_hash()
+            || fee.nam_context_hex != hex::encode(nam.identity())
+            || fee.proof_hex != hex::encode(nam.proof)
+            || fee.policy_hex != hex::encode(nam.policy)
+            || fee.cut.verified_height != checkpoint.height
+        {
+            return Err(NativeTrustError::Snapshot);
+        }
+        let mut live = self.live.lock().map_err(|_| NativeTrustError::Required)?;
+        let Live { trust, clock } = &mut *live;
+        if trust.with_current(clock, |ledger| {
+            ledger.height() == checkpoint.height
+                && hex::encode(ledger.state_hash()) == checkpoint.state_hash_hex
+                && ledger.block_context().engine_hash.map(hex::encode) == checkpoint.block_hash_hex
+        })? {
+            Ok(())
+        } else {
+            Err(NativeTrustError::Snapshot)
+        }
+    }
     pub(crate) fn renew(
         &self,
         engine: &Path,
@@ -344,7 +388,8 @@ pub(crate) fn requires_current(command: &crate::runtime_ipc::TypedRuntimeCommand
         #[cfg(feature = "pndr-send-candidate")]
         T::ContactPayment {
             operation:
-                crate::pndr_api::Command::Query { .. } | crate::pndr_api::Command::Activity { .. }
+                crate::pndr_api::Command::Query { .. }
+                | crate::pndr_api::Command::Activity { .. }
                 | crate::pndr_api::Command::RequestOriginal { .. },
         } => false,
         #[cfg(feature = "pndr-send-candidate")]

@@ -490,6 +490,36 @@ impl VerifiedIncremental {
                 .map(|entry| entry.entry_id())
         })
     }
+    /// Exact optional group resources at the same authenticated cut as its
+    /// current eligibility checks. This read cannot reserve a conditional slot.
+    pub fn current_fee_group_resources(
+        &mut self,
+        group: &[u8],
+        prospective_fee: u64,
+    ) -> Result<(Id, cec_nam::fees::ResourceUsage), ReplayError> {
+        let crypto = self.crypto.clone();
+        self.read(|ledger| {
+            let descriptor = ledger.network_descriptor().clone();
+            let context = ledger.context();
+            let mut evaluator =
+                cec_ledger::state_view::Evaluator::new(ledger, &descriptor, context);
+            let checked = evaluator.validate_fee_group(&crypto, group)?;
+            let selected = checked
+                .fee_group()
+                .ok_or(cec_ledger::LedgerError::UnsupportedKind)?;
+            let target = cec_nam::operation::Candidate::decode(&selected.target)
+                .map_err(cec_ledger::LedgerError::Nam)?;
+            evaluator.check_prospective_conditional_capacity(
+                &target,
+                &selected.reserve,
+                prospective_fee,
+            )?;
+            let mut framed = Vec::new();
+            cec_core::wire::put_bytes(&mut framed, group)?;
+            let usage = evaluator.entry_resources(&framed, &checked)?;
+            Ok((checked.entry_id(), usage))
+        })
+    }
     /// Cryptographic association remains available after settlement/retirement;
     /// callers separately authenticate target terminal history before release.
     pub fn verify_fee_group_evidence(&mut self, group: &[u8]) -> Result<Id, ReplayError> {
