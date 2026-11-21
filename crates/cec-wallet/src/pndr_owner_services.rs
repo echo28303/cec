@@ -2754,7 +2754,15 @@ impl PndrOwnerServices {
     /// Exact native enrollment source only. Other custody layouts do not fall
     /// back to a raw public file when the protected original is unavailable.
     pub(crate) fn native_receiving_bundle(&self) -> Result<Zeroizing<Vec<u8>>> {
-        let path = self.config.owner_root.join("receive-bundle");
+        self.native_delivery_bundle("receive-bundle")
+    }
+
+    pub(crate) fn native_change_bundle(&self) -> Result<Zeroizing<Vec<u8>>> {
+        self.native_delivery_bundle("change-bundle")
+    }
+
+    fn native_delivery_bundle(&self, name: &str) -> Result<Zeroizing<Vec<u8>>> {
+        let path = self.config.owner_root.join(name);
         let protected = self
             .protected
             .as_ref()

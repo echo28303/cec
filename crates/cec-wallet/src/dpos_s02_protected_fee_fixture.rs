@@ -45,11 +45,16 @@ use zeroize::Zeroizing;
 const SLOT: [u8; 16] = [0xa7; 16];
 const OFFER_FEE: u64 = 2;
 const OMIT_FEE: u64 = 1;
-const UNKNOWN_PROBE_FILES: [&str; 3] = [".request.json", ".delivery.lock", ".receipt.json"];
+const ATTEMPTED_PROBE_FILES: [&str; 3] = [".request.json", ".delivery.lock", ".receipt.json"];
 
 enum RetainedProbe {
     Preview(String),
-    UnknownNoPolicy { id: String, records: [Vec<u8>; 3] },
+    UnknownNoPolicy(Vec<AttemptedProbe>),
+}
+
+struct AttemptedProbe {
+    id: String,
+    records: [Vec<u8>; 3],
 }
 
 #[derive(Deserialize)]
@@ -313,10 +318,10 @@ fn require_empty_private_directory(path: &Path) {
     );
 }
 
-fn unknown_probe_records(client: &Path, id: &str) -> [Vec<u8>; 3] {
+fn attempted_probe_records(client: &Path, id: &str) -> [Vec<u8>; 3] {
     let maximum = crate::runtime_client::RECORD_BYTES + crate::protected_records::OVERHEAD;
     let records =
-        UNKNOWN_PROBE_FILES.map(|suffix| read(&client.join(format!("{id}{suffix}")), maximum));
+        ATTEMPTED_PROBE_FILES.map(|suffix| read(&client.join(format!("{id}{suffix}")), maximum));
     assert!(
         records[1].is_empty(),
         "S02 original delivery lock is not empty"
@@ -348,25 +353,33 @@ fn retained_client_original(owner: &Path, attempted: bool) -> RetainedProbe {
     assert!(files(&concurrent) == ["context.json".to_owned()].into());
     let mut retained = files(&client);
     assert!(retained.remove("context.json"));
-    let original = retained
+    let originals = retained
         .iter()
-        .find_map(|name| name.strip_suffix(".request.json"))
-        .unwrap();
-    assert!(pndr_api::hex_id(original, 32));
+        .filter_map(|name| name.strip_suffix(".request.json"))
+        .collect::<Vec<_>>();
+    assert!(originals.iter().all(|id| pndr_api::hex_id(id, 32)));
     if attempted {
-        assert_eq!(retained.len(), UNKNOWN_PROBE_FILES.len());
-        assert!(
-            UNKNOWN_PROBE_FILES
-                .iter()
-                .all(|suffix| retained.contains(&format!("{original}{suffix}")))
-        );
-        RetainedProbe::UnknownNoPolicy {
-            id: original.to_owned(),
-            records: unknown_probe_records(&client, original),
-        }
+        assert!((1..=2).contains(&originals.len()));
+        assert_eq!(retained.len(), originals.len() * ATTEMPTED_PROBE_FILES.len());
+        RetainedProbe::UnknownNoPolicy(
+            originals
+                .into_iter()
+                .map(|id| {
+                    assert!(
+                        ATTEMPTED_PROBE_FILES
+                            .iter()
+                            .all(|suffix| retained.contains(&format!("{id}{suffix}")))
+                    );
+                    AttemptedProbe {
+                        id: id.to_owned(),
+                        records: attempted_probe_records(&client, id),
+                    }
+                })
+                .collect(),
+        )
     } else {
         assert_eq!(retained.len(), 1);
-        RetainedProbe::Preview(original.to_owned())
+        RetainedProbe::Preview(originals.first().unwrap().to_string())
     }
 }
 
@@ -1147,7 +1160,7 @@ fn exercise(
         original
     };
     let retained_unknown_no_policy_unchanged =
-        matches!(&retained_probe, Some(RetainedProbe::UnknownNoPolicy { .. }));
+        matches!(&retained_probe, Some(RetainedProbe::UnknownNoPolicy(_)));
     let no_policy = match retained_probe {
         Some(RetainedProbe::Preview(id)) => {
             let original = load_probe(&id);
@@ -1159,13 +1172,24 @@ fn exercise(
             let grant = approve(&wallet, &session, original.command());
             client.deliver_once_authorized(&original, &grant).unwrap()
         }
-        Some(RetainedProbe::UnknownNoPolicy { id, records }) => {
-            let original = load_probe(&id);
-            assert!(client.test_original_receipt_is_unknown(&original).unwrap());
-            check_refusal(
-                &client.query_original(&original).unwrap(),
-                ResponseCode::RuntimeRefused,
-            );
+        Some(RetainedProbe::UnknownNoPolicy(probes)) => {
+            let mut unknown = 0;
+            for probe in &probes {
+                let original = load_probe(&probe.id);
+                if client.test_original_receipt_is_unknown(&original).unwrap() {
+                    unknown += 1;
+                } else {
+                    check_refusal(
+                        &client.recorded_response(&original).unwrap().unwrap(),
+                        ResponseCode::AuthorityGuarded,
+                    );
+                }
+                check_refusal(
+                    &client.query_original(&original).unwrap(),
+                    ResponseCode::RuntimeRefused,
+                );
+            }
+            assert_eq!(unknown, 1);
             let Response::Activity { items, next_after } = client
                 .contact_payment(Command::Activity {
                     after: None,
@@ -1185,12 +1209,18 @@ fn exercise(
                 "S02 retained no-policy probe has incomplete or outgoing owning activity"
             );
             eprintln!("S02_ORIGINAL_EFFECTS outgoing=0 incoming={}", items.len());
-            // The retained attempted receipt stays UNKNOWN. Only an unrelated
-            // command ID can exercise the refusal after these owning reads.
+            // The retained receipts preserve their original observations. Only
+            // a new command ID can exercise the refusal after these owning reads.
             let new_probe = fresh(&client, request.clone());
-            assert!(new_probe.command_id() != Some(id.as_str()));
+            assert!(
+                probes
+                    .iter()
+                    .all(|probe| new_probe.command_id() != Some(probe.id.as_str()))
+            );
             let response = deliver(&wallet, &session, &client, new_probe).1;
-            assert!(unknown_probe_records(&state_a, &id) == records);
+            for probe in probes {
+                assert!(attempted_probe_records(&state_a, &probe.id) == probe.records);
+            }
             response
         }
         None => deliver(&wallet, &session, &client, fresh(&client, request.clone())).1,

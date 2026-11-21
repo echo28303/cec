@@ -4406,6 +4406,7 @@ impl PndrOwnerBackend {
                             Some((
                                 self.authority.as_deref().ok_or(WalletError::RecoveryGuarded)?,
                                 self.authorization.as_ref().ok_or(WalletError::RecoveryGuarded)?,
+                                self.services.as_ref(),
                             ))
                         } else {
                             None
@@ -8855,6 +8856,7 @@ impl Backend for PndrOwnerBackend {
                             &mut self.view,
                             approval,
                             now,
+                            Some(&self.services),
                         )?;
                         self.wallet.pndr_begin_contribution(
                             &mut self.view,

@@ -4,6 +4,7 @@
 use crate::{
     Id, Result, WalletError,
     pndr_api::{self as api, *},
+    pndr_owner_services::PndrOwnerServices,
     pndr_send_contact::{CheckedReceivingPolicy, PinnedContactWorker},
     wallet_store::pndr_workflow_store::{
         OwnerRecoveryPermit, RequestDisposition, WorkflowOperation, WorkflowPaymentRequest,
@@ -213,22 +214,31 @@ impl ContactRuntime {
     pub(crate) fn native_own_receiving_for_request(
         &self,
         wallet: &mut WalletV2,
-        services: &crate::pndr_owner_services::PndrOwnerServices,
+        services: &PndrOwnerServices,
         now: u64,
     ) -> Result<CheckedReceivingPolicy> {
         let signed = services.native_receiving_bundle()?;
-        let policy = if wallet.store.pndr_contact(&self.own_root)?.is_some() {
-            // Preserve every existing signed-history/time floor. A different
-            // application selection cannot silently replace the native original.
-            let selected = self.selected(wallet, self.own_root, 1, now)?;
-            if selected.signed_bundle() != signed.as_slice() {
+        self.native_owned_policy(wallet, self.own_root, 1, &signed, now)
+    }
+    fn native_owned_policy(
+        &self,
+        wallet: &mut WalletV2,
+        root: Id,
+        role: u8,
+        signed: &[u8],
+        now: u64,
+    ) -> Result<CheckedReceivingPolicy> {
+        let policy = if wallet.store.pndr_contact(&root)?.is_some() {
+            // Preserve existing signed history and time floors.
+            let selected = self.selected(wallet, root, role, now)?;
+            if selected.signed_bundle() != signed {
                 return Err(WalletError::RecoveryGuarded);
             }
             selected
         } else {
-            // The current native owner supports its original generation1 path;
-            // a bare later generation cannot manufacture missing ancestry.
-            CheckedReceivingPolicy::verify(&signed, self.own_root, &self.context(1)?, now)?
+            // Native enrollment has generation 1. Later generations need
+            // retained ancestry and cannot be established from this record.
+            CheckedReceivingPolicy::verify(signed, root, &self.context(role)?, now)?
         };
         if policy.destination() != wallet.nam_owner()?.bytes() {
             return Err(WalletError::RecoveryGuarded);
@@ -623,6 +633,20 @@ impl ContactRuntime {
         now: u64,
         supply: bool,
     ) -> Result<(Quote, Vec<CheckedReceivingPolicy>, CheckedReceivingPolicy)> {
+        self.delivery_with_sender(wallet, view, legs, fee, memo, request_id, now, supply, None)
+    }
+    fn delivery_with_sender(
+        &self,
+        wallet: &mut WalletV2,
+        view: &VerifiedIncremental,
+        legs: &[PaymentLeg],
+        fee: u64,
+        memo: &str,
+        request_id: Option<String>,
+        now: u64,
+        supply: bool,
+        enrolled_change: Option<&PndrOwnerServices>,
+    ) -> Result<(Quote, Vec<CheckedReceivingPolicy>, CheckedReceivingPolicy)> {
         if !(supply && legs.is_empty() && memo.is_empty() && request_id.is_none())
             && !(Command::Quote {
                 legs: legs.to_vec(),
@@ -641,7 +665,13 @@ impl ContactRuntime {
         {
             return Err(WalletError::Network);
         }
-        let sender = self.selected(wallet, self.change_root, 2, now)?;
+        let sender = match enrolled_change {
+            Some(services) => {
+                let signed = services.native_change_bundle()?;
+                self.native_owned_policy(wallet, self.change_root, 2, &signed, now)?
+            }
+            None => self.selected(wallet, self.change_root, 2, now)?,
+        };
         let mut until = now
             .checked_add(300)
             .ok_or(WalletError::Arithmetic)?
@@ -1011,6 +1041,7 @@ impl ContactRuntime {
         authorization: Option<(
             &crate::interactive_authority::InteractiveAuthority,
             &crate::interactive_authority::WireAuthorization,
+            &PndrOwnerServices,
         )>,
     ) -> Result<(WorkflowOperation, bool)> {
         let command = id(command_id)?;
@@ -1025,14 +1056,28 @@ impl ContactRuntime {
             return Ok((old, false));
         }
         let authorization = if budgeted {
-            Some(authorization.ok_or(WalletError::RecoveryGuarded)?)
+            let authorization = authorization.ok_or(WalletError::RecoveryGuarded)?;
+            wallet
+                .store
+                .pndr_contribution_limits()?
+                .ok_or(WalletError::ContributionLimitsRequired)?;
+            Some(authorization)
         } else {
             None
         };
         wallet.pndr_preflight_contribution_funding(view, request)?;
         let admission = request.selected_admission(view.network_descriptor())?;
-        let (mut delivery, _, _) =
-            self.delivery_with_policies(wallet, view, &[], request.fee, "", None, now, true)?;
+        let (mut delivery, _, _) = self.delivery_with_sender(
+            wallet,
+            view,
+            &[],
+            request.fee,
+            "",
+            None,
+            now,
+            true,
+            authorization.map(|(_, _, services)| services),
+        )?;
         delivery.admission = admission;
         delivery.quote_id = digest_quote(&delivery)?;
         let approval = ContributionApproval {
@@ -1050,7 +1095,7 @@ impl ContactRuntime {
         hash.update(command);
         let native_command = hash.finalize().into();
         wallet.refresh_view(view)?;
-        if let Some((gate, wire)) = authorization {
+        if let Some((gate, wire, _)) = authorization {
             gate.publish_wire(wire, || {
                 wallet.store.pndr_workflow_confirm_contribution(
                     command,
@@ -1075,12 +1120,18 @@ impl ContactRuntime {
         view: &mut VerifiedIncremental,
         approval: &ContributionApproval,
         now: u64,
+        services: Option<&PndrOwnerServices>,
     ) -> Result<CheckedReceivingPolicy> {
         if !approval.valid() || digest_quote(&approval.delivery)? != approval.delivery.quote_id {
             return Err(WalletError::Artifact);
         }
         WalletV2::pndr_check_contribution_target(view, &approval.request)?;
-        let (mut current, _, sender) = self.delivery_with_policies(
+        let enrolled_change = if view.network_descriptor().dpos_s02_candidate() {
+            Some(services.ok_or(WalletError::RecoveryGuarded)?)
+        } else {
+            None
+        };
+        let (mut current, _, sender) = self.delivery_with_sender(
             wallet,
             view,
             &[],
@@ -1089,6 +1140,7 @@ impl ContactRuntime {
             None,
             now,
             true,
+            enrolled_change,
         )?;
         if approval.delivery.valid_until > current.valid_until {
             return Err(WalletError::RecoveryGuarded);

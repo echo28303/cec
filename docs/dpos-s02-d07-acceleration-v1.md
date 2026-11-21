@@ -48,6 +48,9 @@ the product's trusted caller and display.
 The S02 protected wallet's local release route supports Transfer and
 FeeContribution. Its permit selects the exact payer and provider workers,
 and the same-pair restore checks the recovered writer's native-use guard.
+Contribution confirmation and proof preparation use the payer's enrolled
+protected change bundle. They verify its signed role, destination and
+context, and respect any retained contact history and time floor.
 
 ## T01 development run
 
