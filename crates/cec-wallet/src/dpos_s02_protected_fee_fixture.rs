@@ -545,10 +545,11 @@ impl Fixture<'_> {
         .unwrap()
     }
 
-    fn open(
+    fn open_at(
         &self,
         deadline: Instant,
         mode: GuardMode,
+        history: Option<&SignedHistory>,
     ) -> (NativeWallet, crate::interactive_authority::Session) {
         let (mut wallet, session) =
             NativeWallet::begin_open(&self.native.root.join("owner"), self.vault)
@@ -560,17 +561,22 @@ impl Fixture<'_> {
                     &self.environment,
                 )
                 .unwrap();
+        let mut config = self.runtime_config();
+        let pin = if let Some(history) = history {
+            config.history_target = Some(history.history_height);
+            &history.history_pin
+        } else {
+            self.native.history_pin.as_ref().unwrap()
+        };
         wallet
             .provision_chain_trust(
                 &session,
                 self.environment.genesis.clone(),
-                &self.trust_input(self.native.history_pin.as_ref().unwrap(), mode),
+                &self.trust_input(pin, mode),
                 deadline,
             )
             .unwrap();
-        wallet
-            .start(&session, self.runtime_config(), deadline)
-            .unwrap();
+        wallet.start(&session, config, deadline).unwrap();
         (wallet, session)
     }
 
@@ -949,6 +955,28 @@ fn check_history_pin(root: &Path, label: &str, height: u64, pin: &PinnedFile) {
     assert_eq!(Some(pin.header_height()), height.checked_add(1));
 }
 
+fn request_fee_history(root: &Path, offer: &str, floor: u64) {
+    crate::pndr_owner_setup::write_new(
+        &root
+            .join("fee-protected")
+            .join(format!("await-{offer}-history.json")),
+        &serde_json::to_vec(&json!({"restored_floor":floor})).unwrap(),
+    )
+    .unwrap();
+}
+
+fn wait_for_fee_history(root: &Path, offer: &str, floor: u64, deadline: Instant) -> SignedHistory {
+    let history: SignedHistory = wait_for_history(
+        &root
+            .join("fee-protected")
+            .join(format!("{offer}-history.json")),
+        deadline,
+    );
+    assert!(history.history_height >= floor);
+    check_history_pin(root, offer, history.history_height, &history.history_pin);
+    history
+}
+
 fn watch_terminal_history(root: &Path, deadline: Instant) -> TerminalHistory {
     let facts = wait_for_history::<TerminalHistory>(
         &root.join("fee-protected/terminal-history.json"),
@@ -972,23 +1000,36 @@ fn owned_operation(client: &RuntimeClient, command: &str) -> pndr_api::ActivityI
     operation
 }
 
-struct OmittedArtifactHint {
+struct FeeArtifactHint {
     transaction: String,
     authority_height: u64,
     group_digest: String,
 }
 
-fn wait_for_omitted_artifact(
+impl FeeArtifactHint {
+    fn check_evidence(&self, evidence: &pndr_api::FeeReleaseEvidence) {
+        assert!(evidence.transaction_id_hex == self.transaction);
+        let group = cec_api::decode(
+            evidence.group_b64.as_deref().unwrap(),
+            cec_core::conditional::MAX_GROUP_BYTES,
+        )
+        .unwrap();
+        assert!(hash(&group) == self.group_digest);
+    }
+}
+
+fn wait_for_fee_artifact(
     fixture: &Fixture<'_>,
     client: &RuntimeClient,
     original: &RetainedCommand,
     request: &ContributionRequest,
+    offer: &'static str,
     deadline: Instant,
-) -> OmittedArtifactHint {
+) -> FeeArtifactHint {
     let command = original.command_id().unwrap();
     let mut transaction: Option<String> = None;
     let mut last_report = Instant::now();
-    eprintln!("S02_OMITTED_ARTIFACT status=OBSERVING");
+    eprintln!("S02_FEE_ARTIFACT offer={offer} status=OBSERVING");
     while Instant::now() < deadline {
         let status = if let Some(tx) = &transaction {
             let (result, observation) = fixture.native.node(
@@ -1022,10 +1063,10 @@ fn wait_for_omitted_artifact(
                     .unwrap()
                     .unwrap();
                     eprintln!(
-                        "S02_OMITTED_ARTIFACT status=RETAINED_HINT authority_height={}",
+                        "S02_FEE_ARTIFACT offer={offer} status=RETAINED_HINT authority_height={}",
                         tag.effective_height
                     );
-                    return OmittedArtifactHint {
+                    return FeeArtifactHint {
                         transaction: tx.clone(),
                         authority_height: tag.effective_height,
                         group_digest: hash(&raw),
@@ -1037,7 +1078,7 @@ fn wait_for_omitted_artifact(
             match client.query_original(original) {
                 Ok(response) if response.status == ResponseStatus::Observed => {
                     let Some(Response::Operation { operation }) = response.contact_payment else {
-                        panic!("wrong S02 omitted original observation");
+                        panic!("wrong S02 {offer} original observation");
                     };
                     assert!(operation.command_id.as_deref() == Some(command));
                     assert!(operation.contribution.as_ref() == Some(request));
@@ -1047,7 +1088,7 @@ fn wait_for_omitted_artifact(
                 Ok(response) => {
                     assert!(
                         response.status != ResponseStatus::Refused,
-                        "S02 omitted original refused: {}",
+                        "S02 {offer} original refused: {}",
                         response_code(&response)
                     );
                     response_code(&response)
@@ -1056,12 +1097,12 @@ fn wait_for_omitted_artifact(
             }
         };
         if last_report.elapsed() >= Duration::from_secs(10) {
-            eprintln!("S02_OMITTED_ARTIFACT status={status}");
+            eprintln!("S02_FEE_ARTIFACT offer={offer} status={status}");
             last_report = Instant::now();
         }
         thread::sleep(Duration::from_millis(500));
     }
-    panic!("S02 exact omitted original node artifact was unavailable");
+    panic!("S02 exact {offer} original node artifact was unavailable");
 }
 
 fn reserved_atoms(client: &RuntimeClient) -> u128 {
@@ -1243,7 +1284,14 @@ fn recovered_budget(
         "S02 omitted offer refusal: {}",
         response_code(&response)
     );
-    let hint = wait_for_omitted_artifact(fixture, &client, &omitted_request, &blocked, deadline);
+    let hint = wait_for_fee_artifact(
+        fixture,
+        &client,
+        &omitted_request,
+        &blocked,
+        "omitted",
+        deadline,
+    );
     let (wallet, client, omitted, omitted_history_reconciliation_ms) =
         match observe_fee_evidence(&client, &omitted_command) {
             Ok(evidence) => (wallet, client, evidence, None),
@@ -1251,28 +1299,13 @@ fn recovered_budget(
                 let started = Instant::now();
                 let floor = restored_started_at.max(hint.authority_height);
                 eprintln!("S02_OMITTED_HISTORY status=REQUESTED floor={floor} reason={reason}");
-                let output = root.join("fee-protected");
-                crate::pndr_owner_setup::write_new(
-                    &output.join("await-omitted-history.json"),
-                    &serde_json::to_vec(&json!({"restored_floor":floor})).unwrap(),
-                )
-                .unwrap();
+                request_fee_history(root, "omitted", floor);
                 let receipt = client.receipt_file(&omitted_request).unwrap();
                 let original_bytes = fs::read(&receipt).unwrap();
                 let request_digest = omitted_request.request_sha256_hex();
                 drop(client);
                 wallet.close().unwrap();
-                let history = wait_for_history::<SignedHistory>(
-                    &output.join("omitted-history.json"),
-                    deadline,
-                );
-                assert!(history.history_height >= floor);
-                check_history_pin(
-                    root,
-                    "omitted",
-                    history.history_height,
-                    &history.history_pin,
-                );
+                let history = wait_for_fee_history(root, "omitted", floor, deadline);
                 let (wallet, session, _) = fixture.open_restored(
                     Some((history.history_height, &history.history_pin)),
                     deadline,
@@ -1293,13 +1326,7 @@ fn recovered_budget(
                 )
             }
         };
-    assert!(omitted.transaction_id_hex == hint.transaction);
-    let group = cec_api::decode(
-        omitted.group_b64.as_deref().unwrap(),
-        cec_core::conditional::MAX_GROUP_BYTES,
-    )
-    .unwrap();
-    assert!(hash(&group) == hint.group_digest);
+    hint.check_evidence(&omitted);
     let omitted_certified_ms = prepared.elapsed().as_millis();
     assert_ne!(winner.transaction_id_hex, omitted.transaction_id_hex);
     let before = reserved_atoms(&client);
@@ -1578,7 +1605,7 @@ fn exercise(
             }
         }
     }
-    let (wallet, session) = fixture.open(deadline, initial_guard);
+    let (wallet, session) = fixture.open_at(deadline, initial_guard, None);
     let client = wallet
         .runtime_client(&session, &root.join("o"), &state_a)
         .unwrap();
@@ -1624,11 +1651,51 @@ fn exercise(
     let command_id = original.command_id().unwrap().to_owned();
     let receipt = client.receipt_file(&original).unwrap();
     let unknown_cipher = fs::read(&receipt).unwrap();
+    let mut winner_history = None;
+    let mut winner_hint = None;
+    let mut winner_reconciling = None;
+    let (wallet, session, client, concurrent) = if resumed_certified_original {
+        (wallet, session, client, concurrent)
+    } else {
+        let hint = wait_for_fee_artifact(fixture, &client, &original, &request, "winner", deadline);
+        winner_reconciling = Some(Instant::now());
+        let floor = fixture
+            .native
+            .history_height
+            .unwrap()
+            .max(hint.authority_height);
+        eprintln!("S02_WINNER_HISTORY status=REQUESTED floor={floor}");
+        request_fee_history(root, "winner", floor);
+        drop(concurrent);
+        drop(client);
+        wallet.close().unwrap();
+        let history = wait_for_fee_history(root, "winner", floor, deadline);
+        let (wallet, session) = fixture.open_at(deadline, GuardMode::Open, Some(&history));
+        let client = wallet
+            .runtime_client(&session, &root.join("o"), &state_a)
+            .unwrap();
+        check_policy(&client, Some(selected));
+        let reopened = load_exact_contribution(&client, &command_id, &request);
+        assert!(reopened.request_sha256_hex() == original.request_sha256_hex());
+        assert!(client.test_original_receipt_is_unknown(&reopened).unwrap());
+        assert!(fs::read(&receipt).unwrap() == unknown_cipher);
+        let concurrent = wallet
+            .runtime_client(&session, &root.join("o"), &state_b)
+            .unwrap();
+        winner_history = Some(history);
+        winner_hint = Some(hint);
+        (wallet, session, client, concurrent)
+    };
     // The owning actor serializes network jobs. Observe the exact certificate
     // first so the next refusal demonstrates the durable cap while the first
     // offer remains collectible, independent of the in-flight job limit.
     let evidence = fee_evidence(&client, &original, &command_id, evidence_deadline);
     let certificate_ms = started.elapsed().as_millis();
+    let winner_history_reconciliation_ms =
+        winner_reconciling.map(|time| time.elapsed().as_millis());
+    if let Some(hint) = winner_hint {
+        hint.check_evidence(&evidence);
+    }
     assert!(fs::read(&receipt).unwrap() == unknown_cipher);
     if let Some(expected) = funding.reserved_original {
         assert!(evidence.transaction_id_hex == hex::encode(expected));
@@ -1648,7 +1715,7 @@ fn exercise(
     drop(client);
     wallet.close().unwrap();
     let restart = Instant::now();
-    let (wallet, session) = fixture.open(deadline, GuardMode::Open);
+    let (wallet, session) = fixture.open_at(deadline, GuardMode::Open, winner_history.as_ref());
     let client = wallet
         .runtime_client(&session, &root.join("o"), &state_a)
         .unwrap();
@@ -1684,6 +1751,7 @@ fn exercise(
     );
     json!({"phase":"protected","ok":true,"approval_and_certificate_ms":(!resumed_certified_original).then_some(certificate_ms),"same_runtime_reopen_ms":reopened_ms,
            "resumed_certified_original":resumed_certified_original,"certificate_reconciliation_ms":resumed_certified_original.then_some(certificate_ms),
+           "winner_history_reconciliation_ms":winner_history_reconciliation_ms,
            "target_id":target_id,"protected_id":evidence.transaction_id_hex,
            "group_sha256":hash(&raw),"group_bytes":raw.len(),"fee_atoms":OFFER_FEE,
            "presented_s02_terms":{"target_id":target_id,"profile_hex":hex::encode(request.target().unwrap().body.context.proof),"added_fee_atoms":OFFER_FEE},
