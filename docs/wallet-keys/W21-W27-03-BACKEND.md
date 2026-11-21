@@ -223,7 +223,7 @@ the selected isolated fixture. [Native Activity example](../../crates/cec-wallet
 | --- | --- |
 | S02 Receipts and export | `native_secret_output` and the [disclosure contract](../disclosure/CONTRACT.md) own scoped consent and proof strength. Selected native Transfer and canonical Swap payout disclosure have different support. Deliberate exact local history export remains separate. |
 | S03 Service routes and privacy | `NativeNetwork` owns protected public-history route selection. `private_network` supplies the enrolled onion transport, and `native_privacy_display` continues to own local masking. |
-| S04 Protection | `pndr_send_protection`, `pndr_archive_verifier` and `native_session_repair` own current evidence and narrowly scoped repair. Awaiting protection and unchecked services remain distinct. W22.04 fee and funding policy is deferred. |
+| S04 Protection | The managed PNDR owner checks the selected original through the sender archive and independently enrolled providers. Its local maintenance worker owns exact-copy repair. |
 | S05 Staking reads | `RuntimeClient::staking_status`, `dpos_owner` and the live registry own bounded position and pool evidence. Full holdings, reward and slashing presentation require their own checked coverage. |
 | S06 Manual staking actions | `dpos_owner` and `pndr_owner_backend` own selected local actions. A8 membership and B04 recovery/action evidence are independently scoped. Unstake all needs an exact eligible cut and separate native approval per original. |
 | S07 External swap custody | `swap_owner`, `swap_recovery` and `swap_recovery_activation` own existing recovery and reservation seams. Dedicated BTC and ETH/Base custody still needs its own protection, refund, backup and device-loss contract. |
@@ -422,3 +422,48 @@ with the local owners. The renderer gets the bounded route projection and
 verified cut only. Direct exposes IP and timing. Tor improves the path's
 metadata exposure and the service still sees a public selector and timing.
 The normal external caller is `send_financial --phase w21-service-routing`.
+
+## S04 original protection
+
+Use `NativeNetwork::begin_original_protection` with the current protected
+Derived `NativeWallet`, session, `AccountRoute`, managed `RuntimeClient` and
+retained `OriginalCommandRoute`. Start a passive check with
+`start_original_protection_observation` and collect through
+`collect_original_protection` using the same opaque query. A pending reply is
+work in progress. A completed reply is bounded to this original and evidence
+cut. Account coverage includes the one inspected obligation and reports
+incomplete enumeration. Clear the projection and query when the account,
+wallet, network, protected revision or session changes.
+
+Protected requires fresh challenges of both required members, the original
+ciphertext and unexpired funded retention, the checked local sender archive
+and its recovery dependencies, and the current native writer and publication.
+Capacity denotes the original admitted allocation with its existing safeguards.
+Reduced redundancy requires a signed exact absence and a complete checked
+surviving copy. A failed or incomplete check gives Verification unavailable.
+An established local retention expiry can require attention. No eligible
+obligation is a separate result. Keep payment finality, a recipient's verified
+import, and complete personal backup readiness on their respective surfaces.
+
+For the enrolled local copy maintenance lane, an eligible result enables
+`start_original_protection_repair` on the same query, followed by collection.
+The native caller may invoke it automatically while the selected session is
+active. The owner schedules from a fresh signed observation and durably records
+the exact original allocation. The worker may reinstall only the original
+recipient ciphertext in that same provider's existing funded association.
+It authenticates the selected owner, the current writer and the maintenance
+credential before dispatch. The provider preserves its grant, receipt, expiry
+and accounting. A fresh challenge to the restored member and a separate full
+ordinary protection read establish the new Protected cut. Uncertain replies
+keep the same exact intent for reconciliation before any attempt.
+
+The display includes the last verified time, two recent repair outcomes and
+one notice per meaningful checked transition. Ordinary transport delay is
+quiet. Treat a previous verification time as historical when a fresh check is
+unavailable. Lock revokes the query and cancels follow-on work before the
+owner joins its workers. The managed route supports the enrolled S28 local
+fixture. A saved Tor-required policy refuses this lane before direct dispatch.
+New provider trust, fee renewal, external provider repair and W22.04 funding
+remain outside the admitted maintenance operation.
+
+The normal Linux example is `send_financial --phase w21-protection-repair`.

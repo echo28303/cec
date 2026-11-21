@@ -761,6 +761,17 @@ impl NativeNetwork {
         account: &AccountRoute,
     ) -> Result<(ViewToken, Id, Id, AccountContext)> {
         self.ordinary_balance_sample()?;
+        let (account_id, wallet_id, context) =
+            self.selected_account_binding(wallet, session, account)?;
+        Ok((self.token()?, account_id, wallet_id, context))
+    }
+
+    fn selected_account_binding(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+    ) -> Result<(Id, Id, AccountContext)> {
         account.check_wallet(wallet, session)?;
         let (authority, attached) = self.native()?;
         require(Arc::ptr_eq(authority, &wallet.authority))?;
@@ -771,8 +782,39 @@ impl NativeNetwork {
                 && account.context() == context
                 && account.identity.context == self.state.selected.context,
         )?;
-        Ok((self.token()?, account.digest()?, wallet_id, context))
+        Ok((account.digest()?, wallet_id, context))
     }
+
+    pub(crate) fn original_protection_binding(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+        client: &RuntimeClient,
+        original: &OriginalCommandRoute,
+    ) -> Result<(Id, AccountContext)> {
+        let (account_id, _, context) = self.selected_account_binding(wallet, session, account)?;
+        wallet.check_managed_client(session, client)?;
+        let binding = original.account_binding();
+        require(
+            original.account_identity() == account_id
+                && binding.context == context
+                && binding.backend == account.identity.backend,
+        )?;
+        original.check_route_client(client).map_err(refused)?;
+        Ok((account_id, context))
+    }
+
+    pub(crate) fn original_protection_lease(
+        &self,
+        token: &ViewToken,
+    ) -> Result<Arc<dyn Fn() -> Result<std::fs::File> + Send + Sync>> {
+        self.ordinary_balance_cached(token)?;
+        let store = self.store.clone().ok_or(WalletError::RecoveryGuarded)?;
+        let snapshot = self.snapshot.clone().ok_or(WalletError::RecoveryGuarded)?;
+        Ok(Arc::new(move || store.lease_snapshot(&snapshot)))
+    }
+
     fn ordinary_balance_sample(&self) -> Result<()> {
         self.sample_current()?;
         // A different native selector can edit the same authenticated store.

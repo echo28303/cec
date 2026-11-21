@@ -404,3 +404,217 @@ fn timely_completion_still_requires_current_funding_and_admission() -> Result<()
     store.audit_inner()?;
     Ok(())
 }
+
+#[test]
+fn selected_funded_copy_restores_exact_payload_without_admission_or_receipt_change() -> Result<()> {
+    use super::super::copy_repair as copy;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    let (temp, store, clock, provisioned) = fixture(Policy::s28_local([3; 32], [4; 32], 100)?)?;
+    let stage = permission(&provisioned, 1)?;
+    let sponsor = permission(&provisioned, 2)?;
+    let ciphertext = [21; 64];
+    let ticket = reserve(&store, &stage, 31, &ciphertext)?;
+    let object = [41; 32];
+    let saved_receipt = materialize(&store, &stage, 31, &ticket, &ciphertext)?;
+    let receipt = Receipt::verify(
+        &saved_receipt,
+        &store.pin(),
+        &stage.fields().namespace,
+        &object,
+        &store.metrics,
+    )?;
+    let association = Association::from_receipt(&receipt);
+    let protection = call(
+        &store,
+        &sponsor,
+        3,
+        32,
+        &protect_body(10000, std::slice::from_ref(&association))?,
+    )?;
+    let mut reference = [0; 64];
+    reference[..32].copy_from_slice(&sponsor.fields().grant);
+    reference[32..].fill(32);
+    let selector = copy::Selector { reference, object };
+    let current = copy::Current {
+        head: [51; 32],
+        generation: 1,
+        session: [53; 32],
+    };
+    let selection = copy::LocalSelection {
+        config_digest: hash(&store.config.raw, &store.metrics),
+        selector,
+    };
+    let maintainer = SigningKey::from_bytes(&[82; 32]);
+    let request_id = [83; 32];
+    let signed = |op, challenge, stable, nonce, payload: &[u8]| {
+        let digest = if payload.is_empty() {
+            [0; 32]
+        } else {
+            hash(payload, &Metrics::default())
+        };
+        let mut request = Vec::new();
+        selector.encode(&mut request);
+        current.encode(&mut request);
+        let message = copy::authorization_message(
+            selection,
+            op,
+            [challenge; 32],
+            current,
+            digest,
+            stable,
+            nonce,
+        );
+        request.extend(maintainer.sign(&message).to_bytes());
+        request.extend(stable);
+        request.extend(nonce);
+        request.extend(payload);
+        request
+    };
+    let authorized = |op, challenge, nonce, bytes| signed(op, challenge, request_id, nonce, bytes);
+    let probe = authorized(copy::PROBE, 54, [0; 32], &[]);
+    assert!(matches!(
+        call(&store, &stage, copy::PROBE, 54, &probe),
+        Err(Error::Denied)
+    ));
+
+    let before = accounting(&store)?;
+    let counts = store.audit()?;
+    let sequence = store.seq()?;
+    let root = temp.0.join("namespace");
+    let pin = store.pin();
+    // Owned disposable fixture, with the signed index/retry and all funded
+    // records intact. No ordinary endpoint allows this test alteration.
+    let mut batch = WriteBatch::default();
+    batch.delete(key(b'O', &[&stage.fields().namespace, &object]));
+    store
+        .db
+        .write_opt(batch, &durability())
+        .map_err(|_| Error::PersistenceUncertain)?;
+    drop(store);
+    assert!(matches!(
+        Store::open_with_clock(&root, Arc::new(Metrics::default()), clock.clone()),
+        Err(Error::IntegrityFailure)
+    ));
+    let store = Store::open_selected(
+        &root,
+        Arc::new(Metrics::default()),
+        clock.clone(),
+        0,
+        Some(copy::Authority::new(
+            selection,
+            maintainer.verifying_key().to_bytes(),
+        )?),
+    )?;
+    assert!(matches!(store.audit(), Err(Error::Busy)));
+    let read_only = signed(copy::PROBE, 53, [0; 32], [0; 32], &[]);
+    let raw = call(&store, &stage, copy::PROBE, 53, &read_only)?;
+    assert!(!copy::Evidence::verify(&raw, &pin, [53; 32], &store.metrics)?.available);
+    assert!(
+        store
+            .copy_nonce
+            .lock()
+            .map_err(|_| Error::Invalid)?
+            .is_none()
+    );
+    let raw = call(&store, &stage, copy::PROBE, 54, &probe)?;
+    let (proof, authorization) = raw.split_at(copy::EVIDENCE_LEN);
+    let first_nonce: Id = authorization.try_into().map_err(|_| Error::Invalid)?;
+    let observed = copy::Evidence::verify(proof, &pin, [54; 32], &store.metrics)?;
+    assert!(!observed.available);
+    assert!(observed.association == association);
+    assert!(observed.current == current);
+    assert_eq!(observed.reference, reference);
+    assert_eq!(observed.config_digest, selection.config_digest);
+    assert_eq!(
+        observed.protection_digest,
+        hash(&protection, &store.metrics)
+    );
+    assert_eq!(observed.funded_until, 10000);
+    assert!(matches!(
+        copy::Evidence::verify(proof, &pin, [55; 32], &store.metrics),
+        Err(Error::Denied)
+    ));
+    let mut wrong_selector = probe.clone();
+    wrong_selector[64] ^= 1;
+    assert!(matches!(
+        call(&store, &stage, copy::PROBE, 55, &wrong_selector),
+        Err(Error::Denied)
+    ));
+    assert!(matches!(
+        call(&store, &sponsor, copy::PROBE, 54, &probe),
+        Err(Error::Denied)
+    ));
+    let mut stage_only = probe.clone();
+    stage_only[copy::SELECTOR_LEN + copy::CURRENT_LEN..copy::REQUEST_LEN - 64].fill(0);
+    assert!(matches!(
+        call(&store, &stage, copy::PROBE, 54, &stage_only),
+        Err(Error::Denied)
+    ));
+    let refreshed = authorized(copy::PROBE, 55, [0; 32], &[]);
+    let raw = call(&store, &stage, copy::PROBE, 55, &refreshed)?;
+    let nonce: Id = raw[copy::EVIDENCE_LEN..]
+        .try_into()
+        .map_err(|_| Error::Invalid)?;
+    assert_ne!(first_nonce, nonce);
+    assert!(matches!(
+        call(
+            &store,
+            &stage,
+            copy::RESTORE,
+            56,
+            &authorized(copy::RESTORE, 56, first_nonce, &ciphertext)
+        ),
+        Err(Error::Denied)
+    ));
+    let changed = authorized(copy::RESTORE, 56, nonce, &[20; 64]);
+    assert!(matches!(
+        call(&store, &stage, copy::RESTORE, 56, &changed),
+        Err(Error::ImmutableConflict)
+    ));
+    let crossed = signed(copy::RESTORE, 56, [84; 32], nonce, &ciphertext);
+    assert!(matches!(
+        call(&store, &stage, copy::RESTORE, 56, &crossed),
+        Err(Error::Denied)
+    ));
+    let request = authorized(copy::RESTORE, 56, nonce, &ciphertext);
+    let mut slot = store.copy_nonce.lock().map_err(|_| Error::Invalid)?;
+    slot.as_mut().ok_or(Error::Invalid)?.expires_at = std::time::Instant::now();
+    drop(slot);
+    assert!(matches!(
+        call(&store, &stage, copy::RESTORE, 56, &request),
+        Err(Error::Denied)
+    ));
+    let refreshed = authorized(copy::PROBE, 57, [0; 32], &[]);
+    let raw = call(&store, &stage, copy::PROBE, 57, &refreshed)?;
+    let nonce: Id = raw[copy::EVIDENCE_LEN..]
+        .try_into()
+        .map_err(|_| Error::Invalid)?;
+    let request = authorized(copy::RESTORE, 56, nonce, &ciphertext);
+    let writes = store.metrics.snapshot()[metric::SYNC_BATCH];
+    let raw = call(&store, &stage, copy::RESTORE, 56, &request)?;
+    assert!(copy::Evidence::verify(&raw, &pin, [56; 32], &store.metrics)?.available);
+    let raw = call(&store, &stage, copy::RESTORE, 56, &request)?;
+    assert!(copy::Evidence::verify(&raw, &pin, [56; 32], &store.metrics)?.available);
+    assert_eq!(store.metrics.snapshot()[metric::SYNC_BATCH], writes + 1);
+    assert_eq!(accounting(&store)?, before);
+    assert!(store.audit()? == counts);
+    assert_eq!(store.seq()?, sequence);
+    clock.0.store(10000, Ordering::SeqCst);
+    assert!(matches!(
+        call(
+            &store,
+            &stage,
+            copy::PROBE,
+            58,
+            &authorized(copy::PROBE, 58, [0; 32], &[])
+        ),
+        Err(Error::Denied)
+    ));
+    drop(store);
+    let reopened = Store::open_with_clock(&root, Arc::new(Metrics::default()), clock)?;
+    let (same, bytes) = reopened.association(&object)?;
+    assert_eq!(same.bytes(), saved_receipt);
+    assert_eq!(bytes, ciphertext);
+    Ok(())
+}

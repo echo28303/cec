@@ -44,6 +44,7 @@ pub enum Fixture {
     S07LifecycleR3,
     S08DirectR1,
     S08DirectR2,
+    W21ProtectionRepair,
 }
 impl Fixture {
     pub fn root(self) -> &'static Path {
@@ -65,6 +66,7 @@ impl Fixture {
             Self::S07LifecycleR3 => cec_core::pndr_dpos_s06_binding::LIFECYCLE_R3_ROOT,
             Self::S08DirectR1 => cec_core::pndr_dpos_s06_binding::DIRECT_R1_ROOT,
             Self::S08DirectR2 => cec_core::pndr_dpos_s06_binding::DIRECT_R2_ROOT,
+            Self::W21ProtectionRepair => cec_core::pndr_s28_grant::WALLET_W21_W27_S04_ROOT,
         })
     }
 
@@ -241,7 +243,527 @@ pub struct S07HistoricalFeeDisplay {
     pub hidden: crate::native_network::NativeFeeDisplay,
 }
 
+/// Private controller bindings for one disposable, already sealed original.
+pub struct W21StagedProtection {
+    original: [u8; 16],
+    pub command: Id,
+    recipient_route: Id,
+    pub ciphertext_sha256: Id,
+    quote: crate::pndr_api::Quote,
+    pub financial_state: Id,
+}
+
+fn w21_s04_financial_state(
+    store: &mut crate::wallet_store::WalletStore,
+    command: Id,
+) -> Result<Id> {
+    let outbox = store.pndr_outbox(&command)?.ok_or(WalletError::Artifact)?;
+    let locks = store.inspection_locks()?;
+    require(
+        store.pndr_workflow_proof_dispatched(&command)?
+            && store.pndr_workflow_initial_protection(&command)?
+            && store.receipt(&outbox.tx)?.is_none()
+            && locks.len() == 1
+            && locks[0].1.original == outbox.tx,
+    )?;
+    let mut state = Sha256::new();
+    state.update(store.pndr_send_local_state(&command)?);
+    state.update(serde_json::to_vec(&locks).map_err(|_| WalletError::Artifact)?);
+    Ok(state.finalize().into())
+}
+
+fn w21_stage<T>(stage: &str, result: Result<T>) -> Result<T> {
+    result.inspect_err(|error| eprintln!("W21_S04_FIXTURE_STAGE stage={stage} class={error}"))
+}
+
+fn protect_w21_original(
+    current: &mut crate::CurrentWallet,
+    services: &crate::pndr_owner_services::PndrOwnerServices,
+    operation: &crate::wallet_store::pndr_workflow_store::WorkflowOperation,
+    deadline: Instant,
+) -> Result<W21StagedProtection> {
+    use crate::{
+        pndr_api::Command,
+        pndr_owner_services::ProtectionNext,
+        wallet_store::{IntentState, pndr_send_store::ExposureObservation},
+    };
+
+    let Command::Confirm { command_id, quote } = operation.fee_original()? else {
+        return Err(WalletError::Request);
+    };
+    require(command_id == hex::encode(operation.command))?;
+    let command = operation.native_command;
+    let store = &mut current.wallet.store;
+    let outbox = store.pndr_outbox(&command)?.ok_or(WalletError::Artifact)?;
+    let request = store
+        .pndr_send_request(&command)?
+        .ok_or(WalletError::Artifact)?;
+    let frames = store.pndr_frames(&command)?.ok_or(WalletError::Artifact)?;
+    require(
+        outbox.outputs.len() == 2
+            && request.legs.len() == 1
+            && frames.len() == 2
+            && store.pndr_workflow_proof_dispatched(&command)?
+            && !store.pndr_workflow_initial_protection(&command)?
+            && matches!(store.intent_state(&command)?, Some(IntentState::Proved { tx }) if tx == outbox.tx)
+            && store.receipt(&outbox.tx)?.is_none()
+            && Instant::now() < deadline,
+    )?;
+    eprintln!(
+        "W21_S04_FIXTURE_STAGE stage=FRAMES_RETAINED outputs={}",
+        frames.len()
+    );
+
+    let _request_deadline = cec_abci::pndr_transport::request_deadline_scope(deadline);
+    let (authority, _) = w21_stage(
+        "CURRENT_WRITER",
+        services.checked_retained_publication(current.view.selection_hash()),
+    )?;
+    let absent_escape = |wallet: &mut crate::wallet_v2::WalletV2| -> Result<()> {
+        require(matches!(
+            wallet.store.pndr_recovered_exposure(&command, &authority)?,
+            ExposureObservation::Unknown
+        ))
+    };
+    w21_stage("CHECK_UNRELEASED", absent_escape(&mut current.wallet))?;
+    let job = w21_stage(
+        "PREPARE_PROTECTION",
+        services.prepare_protection(&mut current.wallet, command),
+    )?;
+    let result = w21_stage("UPLOAD_AND_CHALLENGE", job.run())?;
+    let next = w21_stage(
+        "RETAIN_INITIAL_PROTECTION",
+        services.observe_protection(&mut current.wallet, &mut current.view, result, true),
+    )?;
+    let refreshed = match next {
+        ProtectionNext::Reprotect(job) | ProtectionNext::ReleaseRefresh(job) => {
+            w21_stage("CHALLENGE_CURRENT_PROTECTION", job.run())?
+        }
+    };
+    w21_stage(
+        "CHECK_CURRENT_PROTECTION",
+        services.check_protection_result(&mut current.wallet, &refreshed),
+    )?;
+    w21_stage("CHECK_NO_RELEASE", absent_escape(&mut current.wallet))?;
+    let financial_state = w21_stage(
+        "FINANCIAL_STATE",
+        w21_s04_financial_state(&mut current.wallet.store, command),
+    )?;
+    Ok(W21StagedProtection {
+        original: operation.command,
+        command,
+        recipient_route: request.legs[0].recipient.recovery_locator,
+        ciphertext_sha256: Sha256::digest(&frames[0].note).into(),
+        quote,
+        financial_state,
+    })
+}
+
 impl NativeWallet {
+    /// Prepare the one synthetic test original before observing protection.
+    /// Its signer/worker preflight is identical to an ordinary local send.
+    /// This path has no release target and never calls escape or submission.
+    #[doc(hidden)]
+    pub fn fixture_stage_w21_protection(
+        &self,
+        session: &Session,
+        request: &crate::pndr_owner_setup::CreateWallet,
+        env: &SetupEnvironment<'_>,
+        settings: &ServiceSettings,
+        workers: &Workers,
+        original: [u8; 16],
+        deadline: Instant,
+    ) -> Result<W21StagedProtection> {
+        use crate::{
+            NamPaymentLeg, NamPaymentRequest, pndr_api::PaymentLeg,
+            pndr_contact_runtime::ContactRuntime, pndr_send_contact::PinnedContactWorker,
+            wallet_v2::pndr_send::PndrBegin,
+        };
+        use cec_crypto::{NativeCrypto, pndr_contacts::RequestContext, pndr_nd1};
+        use cec_nam::note::{FieldBytes, NATIVE};
+
+        let fixture = Fixture::W21ProtectionRepair;
+        let root = fixture.root();
+        let selected = self.selected(session)?;
+        require(
+            selected.directory() == root.join("custody/p/account")
+                && settings.endpoint_root == root.join("p")
+                && matches!(settings.archive_codec, ArchiveCodecSettings::S28LocalV1)
+                && env.original_height == 2
+                && env.genesis.ledger().staking().is_none()
+                && env
+                    .genesis
+                    .ledger()
+                    .descriptor()
+                    .network_admission_allowed()
+                && original != [0; 16]
+                && Instant::now() < deadline,
+        )?;
+        crate::pndr_owner_setup::private_directory(root)?;
+        private_tmpfs(root)?;
+        let intent_path = root.join("s04-fixture-original-intent");
+        // A failed stage retains its one-use duty and guarded original. It is
+        // never permissible to generate replacement bytes under the same run.
+        write_new(&intent_path, &original)?;
+
+        let mut current = selected.open_current(request, env, settings, deadline)?;
+        require(current.view.height() == env.original_height)?;
+        self.authority
+            .check_chain_snapshot(
+                &env.genesis,
+                current.view.height(),
+                current.view.state_hash(),
+                current.view.root(),
+            )
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        let services = crate::pndr_owner_setup::selected_services(selected, env, settings)?;
+        let context = env.genesis.ledger().context();
+        let context = RequestContext {
+            network: context.network,
+            config: context.config,
+            profile: context.profile,
+            genesis: env.genesis.ledger().genesis_hash(),
+        };
+        let network = context.network;
+        let bundle = |path: &str| crate::secret_store::read_private(&root.join(path), 16384);
+        let own = bundle("p-receive.public")?;
+        let change = bundle("p-change.public")?;
+        let recipient = bundle("q-receive.public")?;
+        let root_id = |bundle: &[u8]| -> Result<Id> {
+            bundle
+                .get(11..43)
+                .ok_or(WalletError::Artifact)?
+                .try_into()
+                .map_err(|_| WalletError::Artifact)
+        };
+        executable(&workers.contact)?;
+        executable(&workers.seal)?;
+        let pin = |worker: &PinnedFile| -> Result<Id> {
+            hex::decode(&worker.sha256_hex)
+                .map_err(|_| WalletError::Artifact)?
+                .try_into()
+                .map_err(|_| WalletError::Artifact)
+        };
+        let contact = ContactRuntime {
+            own_root: root_id(&own)?,
+            change_root: root_id(&change)?,
+            context,
+            worker: PinnedContactWorker::pin(&workers.contact.path, pin(&workers.contact)?)?,
+        };
+        let recipient_root = hex::encode(root_id(&recipient)?);
+        let now = services.trusted_now()?;
+        for (label, bundle) in [
+            ("Disposable payer change", &change),
+            ("Disposable recipient", &recipient),
+        ] {
+            let root_hex = hex::encode(root_id(bundle)?);
+            let history = [cec_api::encode(bundle)];
+            let (review, _) =
+                contact.preview_contact(&mut current.wallet, &root_hex, label, &history, now)?;
+            let acceptance =
+                hex::encode(crate::wallet_recovery_package::portable::random_package_id()?);
+            contact.accept_contact(
+                &mut current.wallet,
+                &acceptance,
+                &review,
+                label,
+                &history,
+                now,
+            )?;
+            current.wallet.refresh_view(&mut current.view)?;
+        }
+        let legs = [PaymentLeg {
+            root_hex: recipient_root,
+            asset_hex: hex::encode(NATIVE),
+            amount: 17,
+        }];
+        let (quote, receivers, sender) = contact.delivery_with_policies(
+            &mut current.wallet,
+            &current.view,
+            &legs,
+            1,
+            "",
+            None,
+            now,
+            false,
+        )?;
+        let (operation, fresh) = contact.confirm(
+            &mut current.wallet,
+            &current.view,
+            &hex::encode(original),
+            &quote,
+            now,
+        )?;
+        require(fresh && receivers.len() == 1)?;
+        current.wallet.refresh_view(&mut current.view)?;
+        let command = operation.native_command;
+        let request = NamPaymentRequest {
+            admission: quote.admission,
+            network,
+            legs: vec![NamPaymentLeg {
+                asset: NATIVE,
+                receiver: FieldBytes::new(receivers[0].destination())
+                    .map_err(|_| WalletError::Artifact)?,
+                amount: 17,
+            }],
+            fee: quote.fee,
+        };
+        let PndrBegin::Proof(mut proof) = current.wallet.pndr_begin_contact_send(
+            &mut current.view,
+            command,
+            &request,
+            &receivers,
+            &sender,
+            now,
+            b"",
+        )?
+        else {
+            return Err(WalletError::RecoveryGuarded);
+        };
+        current.wallet.refresh_view(&mut current.view)?;
+        let capacity = services.preflight_full_workflow(
+            &mut current.wallet,
+            command,
+            services.send_publication_bound(),
+        )?;
+        require(capacity.service_credit_authorization_verified)?;
+        current.wallet.pndr_prepare_current_proof(
+            &mut current.view,
+            &mut proof,
+            services.trusted_now()?,
+            deadline,
+        )?;
+        current
+            .wallet
+            .pndr_mark_owner_proof_dispatch(original, command)?;
+        current.wallet.refresh_view(&mut current.view)?;
+        let capacity = services.preflight_full_workflow(
+            &mut current.wallet,
+            command,
+            services.send_publication_bound(),
+        )?;
+        require(
+            capacity.service_credit_authorization_verified
+                && capacity.admitted_head == Some(current.view.selection_hash())
+                && capacity.admission_commitment.is_some()
+                && Instant::now() < deadline,
+        )?;
+        let crypto = NativeCrypto::new();
+        let proved = w21_stage("PROVE", proof.prove_current(&crypto))?;
+        w21_stage(
+            "RETAIN_PROVED",
+            current
+                .wallet
+                .pndr_commit_signed_until(&mut current.view, &crypto, proved, deadline),
+        )?;
+        w21_stage(
+            "SYNC_PROVED",
+            current.wallet.refresh_view(&mut current.view),
+        )?;
+        let store = &mut current.wallet.store;
+        let outbox = w21_stage(
+            "READ_OUTBOX",
+            store
+                .pndr_outbox(&command)
+                .and_then(|outbox| outbox.ok_or(WalletError::Artifact)),
+        )?;
+        let saved = w21_stage(
+            "READ_ORIGINAL_REQUEST",
+            store
+                .pndr_send_request(&command)
+                .and_then(|request| request.ok_or(WalletError::Artifact)),
+        )?;
+        w21_stage(
+            "OUTPUT_SHAPE",
+            require(outbox.outputs.len() == 2 && saved.legs.len() == 1),
+        )?;
+        let sealer = w21_stage(
+            "PIN_SEALER",
+            crate::pndr_seal::PinnedSealWorker::pin(&workers.seal.path, pin(&workers.seal)?)
+                .map_err(|_| WalletError::Artifact),
+        )?;
+        for (index, output) in outbox.outputs.iter().enumerate() {
+            let (key, context) = match (output.role, output.leg) {
+                (1, Some(0)) => (
+                    &saved.legs[0].recipient.key,
+                    &saved.legs[0].recipient.context,
+                ),
+                (2, None) => (&saved.sender_key, &saved.change_context),
+                _ => return w21_stage("OUTPUT_ROLE", Err(WalletError::Artifact)),
+            };
+            let context = w21_stage(
+                "OUTPUT_CONTEXT",
+                pndr_nd1::Context::decode(context).map_err(|_| WalletError::Artifact),
+            )?;
+            let frame = w21_stage(
+                "SEAL_OUTPUT",
+                crate::pndr_seal::seal(
+                    &sealer,
+                    key,
+                    &output.payload,
+                    &context,
+                    deadline
+                        .checked_duration_since(Instant::now())
+                        .ok_or(WalletError::RecoveryGuarded)?
+                        .min(Duration::from_secs(120)),
+                )
+                .map_err(|_| WalletError::Artifact),
+            )?;
+            w21_stage(
+                "RETAIN_FRAME",
+                current.wallet.store.pndr_retain_frame(
+                    command,
+                    index,
+                    pndr_nd1::Purpose::Delivery,
+                    frame.frame(),
+                ),
+            )?;
+            w21_stage("SYNC_FRAME", current.wallet.refresh_view(&mut current.view))?;
+        }
+        let staged = protect_w21_original(&mut current, &services, &operation, deadline)?;
+        selected.check_store(&mut current.wallet.store)?;
+        self.selected(session)?;
+        Ok(staged)
+    }
+
+    /// Authenticate the already protected fixture original without invoking its
+    /// proof, seal, upload, or initial-protection paths again.
+    #[doc(hidden)]
+    pub fn fixture_load_w21_protected_original(
+        &self,
+        session: &Session,
+        original_intent_sha256: Id,
+    ) -> Result<W21StagedProtection> {
+        use crate::{pndr_api::Command, wallet_store::IntentState};
+
+        let root = Fixture::W21ProtectionRepair.root();
+        let selected = self.selected(session)?;
+        require(selected.directory() == root.join("custody/p/account"))?;
+        let intent =
+            crate::secret_store::read_private(&root.join("s04-fixture-original-intent"), 16)?;
+        require(<Id>::from(Sha256::digest(&intent)) == original_intent_sha256)?;
+        let original: [u8; 16] = intent.try_into().map_err(|_| WalletError::Artifact)?;
+        let _lease = selected.setup_lease()?;
+        let mut store = selected.open_guarded_financial_store()?;
+        let operation = store
+            .pndr_workflow_operation(&original)?
+            .ok_or(WalletError::UnknownOperation)?;
+        let Command::Confirm { command_id, quote } = operation.fee_original()? else {
+            return Err(WalletError::Request);
+        };
+        let command = operation.native_command;
+        let outbox = store.pndr_outbox(&command)?.ok_or(WalletError::Artifact)?;
+        let request = store
+            .pndr_send_request(&command)?
+            .ok_or(WalletError::Artifact)?;
+        let frames = store.pndr_frames(&command)?.ok_or(WalletError::Artifact)?;
+        require(
+            operation.command == original
+                && command_id == hex::encode(original)
+                && store.pndr_send_commands(2)? == vec![command]
+                && outbox.outputs.len() == 2
+                && matches!(
+                    (outbox.outputs[0].role, outbox.outputs[0].leg),
+                    (1, Some(0))
+                )
+                && matches!((outbox.outputs[1].role, outbox.outputs[1].leg), (2, None))
+                && request.legs.len() == 1
+                && frames.len() == 2
+                && matches!(store.intent_state(&command)?, Some(IntentState::Proved { tx }) if tx == outbox.tx),
+        )?;
+        let financial_state = w21_s04_financial_state(&mut store, command)?;
+        self.selected(session)?;
+        Ok(W21StagedProtection {
+            original,
+            command,
+            quote,
+            recipient_route: request.legs[0].recipient.recovery_locator,
+            ciphertext_sha256: Sha256::digest(&frames[0].note).into(),
+            financial_state,
+        })
+    }
+
+    /// Bind the already retained fixture original to the managed native client.
+    #[doc(hidden)]
+    pub fn fixture_bind_w21_protection_route(
+        &self,
+        session: &Session,
+        network: &crate::native_network::NativeNetwork,
+        account: &crate::native_network::AccountRoute,
+        client: &std::sync::Arc<crate::runtime_client::RuntimeClient>,
+        staged: &W21StagedProtection,
+    ) -> Result<crate::runtime_client::OriginalCommandRoute> {
+        let root = Fixture::W21ProtectionRepair.root();
+        require(self.selected(session)?.directory() == root.join("custody/p/account"))?;
+        let pinned =
+            crate::secret_store::read_private(&root.join("s04-fixture-original-intent"), 16)?;
+        require(pinned.as_slice() == staged.original)?;
+        network.retain_managed_original(
+            self,
+            session,
+            &network.token()?,
+            account,
+            client,
+            crate::runtime_ipc::TypedRuntimeCommand::ContactPayment {
+                operation: crate::pndr_api::Command::Confirm {
+                    command_id: hex::encode(staged.original),
+                    quote: staged.quote.clone(),
+                },
+            },
+        )
+    }
+
+    /// Compare selected retained payment DATA after stopping the native actor.
+    #[doc(hidden)]
+    pub fn fixture_w21_protection_financial_state(
+        &self,
+        session: &Session,
+        command: Id,
+    ) -> Result<Id> {
+        let selected = self.selected(session)?;
+        require(
+            selected.directory()
+                == Fixture::W21ProtectionRepair
+                    .root()
+                    .join("custody/p/account"),
+        )?;
+        let _lease = selected.setup_lease()?;
+        let mut store = selected.open_guarded_financial_store()?;
+        let result = w21_s04_financial_state(&mut store, command)?;
+        self.selected(session)?;
+        Ok(result)
+    }
+
+    /// A selected disposable fixture coordinator alone supports this cut.
+    #[doc(hidden)]
+    pub fn fixture_lose_w21_recipient_copy(
+        &self,
+        session: &Session,
+        staged: &W21StagedProtection,
+    ) -> Result<()> {
+        let root = Fixture::W21ProtectionRepair.root();
+        let selected = self.selected(session)?;
+        require(
+            selected.directory() == root.join("custody/p/account")
+                && staged.recipient_route != [0; 32]
+                && staged.command != [0; 32]
+                && staged.ciphertext_sha256 != [0; 32],
+        )?;
+        crate::pndr_owner_setup::private_directory(root)?;
+        private_tmpfs(root)?;
+        let mut frame = staged.recipient_route.to_vec();
+        frame.push(54);
+        frame.extend(staged.command);
+        frame.extend(staged.ciphertext_sha256);
+        let response = crate::pndr_send_protection::coordinator_request_for_capacity(
+            &root.join("p/c.sock"),
+            45,
+            &frame,
+            cec_core::pndr_publication::Capacity::S28LocalV1,
+        )
+        .map_err(|_| WalletError::RecoveryGuarded)?;
+        require(response == b"PNDRS04LOSS\x01")
+    }
     /// Read the three owned genesis funding notes before the managed actor takes
     /// the writer lease. Exact review still freshly verifies each chosen note.
     pub fn fixture_fee_funding(

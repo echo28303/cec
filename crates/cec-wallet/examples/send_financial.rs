@@ -8,6 +8,8 @@ mod batch_fixture;
 mod fee_fixture;
 #[path = "send_financial/logical_activity_fixture.rs"]
 mod logical_activity_fixture;
+#[path = "send_financial/protection_repair_fixture.rs"]
+mod protection_repair_fixture;
 #[allow(dead_code)]
 #[path = "support/nam_genesis.rs"]
 mod nam_genesis;
@@ -273,7 +275,7 @@ fn genesis(owners: [Id; 3], helper: &Path, signed: &Path) -> Chain {
     }
     .encode()
     .unwrap();
-    let (tokens, allocations) = if fixture() != Fixture::S03 {
+    let (tokens, allocations) = if !matches!(fixture(), Fixture::S03 | Fixture::W21ProtectionRepair) {
         batch_fixture::allocations(owners, admission)
     } else {
         let mut allocations = owners
@@ -456,15 +458,32 @@ struct Owner {
     binding: AccountBinding,
 }
 fn configuration(context: AccountContext) -> NetworkConfiguration {
-    NetworkConfiguration::new(
-        vec![InstalledNetwork {
-            id: [0x33; 32],
-            label: "S03 isolated signed monetary fixture".into(),
-            context,
+    let mut installed = vec![InstalledNetwork {
+        id: [0x33; 32],
+        label: if fixture() == Fixture::W21ProtectionRepair {
+            "Disposable S04 signed NAM fixture".into()
+        } else {
+            "S03 isolated signed monetary fixture".into()
+        },
+        context,
+        kind: NetworkKind::Testnet,
+        enabled: true,
+        release_qualified: true,
+    }];
+    if fixture() == Fixture::W21ProtectionRepair {
+        let mut alternate = context;
+        alternate.network[0] ^= 0x80;
+        installed.push(InstalledNetwork {
+            id: protection_repair_fixture::ALTERNATE_VIEW,
+            label: "Other disposable account context".into(),
+            context: alternate,
             kind: NetworkKind::Testnet,
             enabled: true,
             release_qualified: true,
-        }],
+        });
+    }
+    NetworkConfiguration::new(
+        installed,
         ReleaseDefault::PublicTestnet {
             testnet: [0x33; 32],
         },
@@ -493,6 +512,7 @@ fn main() {
         Fixture::S07LifecycleR3,
         Fixture::S08DirectR1,
         Fixture::S08DirectR2,
+        Fixture::W21ProtectionRepair,
     ]
     .into_iter()
     .find(|kind| selected["fixture"].as_str() == kind.root().to_str())
@@ -500,6 +520,9 @@ fn main() {
     FIXTURE.set(kind).unwrap();
     let workers: Workers = serde_json::from_value(selected["workers"].clone()).unwrap();
     let phase = std::env::args().skip(2).collect::<Vec<_>>();
+    let protection_repair = kind == Fixture::W21ProtectionRepair;
+    let resume_protection = phase == ["--phase", "w21-protection-resume-v6"];
+    assert_eq!(protection_repair, resume_protection || phase == ["--phase", "w21-protection-repair"]);
     if phase == ["--phase", "w21-service-routing"] {
         return service_routing_fixture::run(&selected, &workers);
     }
@@ -540,6 +563,9 @@ fn main() {
         hex::encode(sha(&signed)),
         selected["signed_fixture"]["sha256_hex"]
     );
+    if resume_protection {
+        return protection_repair_fixture::resume_v6(&config, &selected, &workers, &helper);
+    }
     if kind == Fixture::S05AtomicRepair && phase == ["--phase", "reconcile"] {
         batch_fixture::reconcile(&config, &selected, &workers, &helper);
         return;
@@ -553,7 +579,7 @@ fn main() {
         return;
     }
     assert!(
-        kind == Fixture::S03 || phase.is_empty() || phase == ["--phase", "full"],
+        kind == Fixture::S03 || protection_repair || phase.is_empty() || phase == ["--phase", "full"],
         "S05 uses one fresh journey and independent same-custody observation"
     );
     if phase == ["--phase", "readback"] {
@@ -569,9 +595,16 @@ fn main() {
         return;
     }
     assert!(
-        phase.is_empty() || phase == ["--phase", "full"],
+        protection_repair || phase.is_empty() || phase == ["--phase", "full"],
         "only selected full or same-original cold phase"
     );
+    let public_engine_genesis = if protection_repair {
+        let path = protection_repair_fixture::public_engine_genesis_path(&config, &selected);
+        protection_repair_fixture::validate_root();
+        Some(path)
+    } else {
+        None
+    };
     assert!(
         !root().join("initialization-request.json").exists(),
         "fresh explicit selection only; never reset original"
@@ -617,6 +650,9 @@ fn main() {
         custodies.push(custody);
     }
     let mut chain = genesis(owners_public.try_into().unwrap(), &helper, &signed);
+    if let Some(path) = public_engine_genesis {
+        protection_repair_fixture::retain_public_engine_genesis(&mut chain, path);
+    }
     let engine = chain.engine.clone();
     let blocks = chain.blocks.clone();
     let env = SetupEnvironment {
@@ -699,14 +735,14 @@ fn main() {
     .unwrap();
     let clock = WallClock::start();
     let required_until = origin + 1800;
-    let protection_order = if kind == Fixture::S03 {
+    let protection_order = if matches!(kind, Fixture::S03 | Fixture::W21ProtectionRepair) {
         [0, 1, 2]
     } else {
         [1, 2, 0]
     };
     for index in protection_order {
         let owner = &mut owners[index];
-        if index == 0 && kind != Fixture::S03 {
+        if index == 0 && !matches!(kind, Fixture::S03 | Fixture::W21ProtectionRepair) {
             batch_fixture::save_draft(owner, &env, &workers);
         }
         let settings = owner
@@ -782,7 +818,9 @@ fn main() {
         eprintln!("S03_REAL_PROTECTION_COMPLETE role={}", role(index).name());
     }
     let payer = &mut owners[0];
-    if kind != Fixture::S03 {
+    if protection_repair {
+        protection_repair_fixture::run(&mut chain, payer, &env, &workers, required_until);
+    } else if kind != Fixture::S03 {
         batch_fixture::run(&mut chain, payer, &env, &workers, &config, required_until);
     } else {
         native_financial(&mut chain, payer, &env, &workers, &config, required_until);
@@ -792,7 +830,9 @@ fn main() {
     }
     services.stop().unwrap();
     drop(clock);
-    chain.driver.finish();
+    if !protection_repair {
+        chain.driver.finish();
+    }
 }
 fn pin(path: &Path) -> cec_wallet::pndr_owner_runtime::PinnedFile {
     cec_wallet::pndr_owner_runtime::PinnedFile {

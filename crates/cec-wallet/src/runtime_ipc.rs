@@ -151,6 +151,7 @@ pub(crate) fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, D
                     | crate::pndr_api::Command::FeeEvidence { .. }
                     | crate::pndr_api::Command::FeeFacts { .. }
                     | crate::pndr_api::Command::ObserveOriginal { .. }
+                    | crate::pndr_api::Command::Protection { .. }
                     | crate::pndr_api::Command::Activity { .. }
                     | crate::pndr_api::Command::PassiveActivity { .. }
                     | crate::pndr_api::Command::IncomingActivity { .. }
@@ -932,6 +933,7 @@ fn exclusive_contact_response_valid(
                 | C::PreviewBudgetedContribution { .. }
                 | C::FeeFacts { .. }
                 | C::ObserveOriginal { .. }
+                | C::Protection { .. }
                 | C::PassiveActivity { .. }
                 | C::IncomingActivity { .. },
         }
@@ -958,6 +960,7 @@ fn exclusive_contact_response_valid(
                 | R::BudgetedContributionPreview { .. }
                 | R::FeeFacts { .. }
                 | R::PassiveOriginal { .. }
+                | R::Protection { .. }
                 | R::PassiveActivity { .. }
                 | R::IncomingActivity { .. }
         )
@@ -1205,6 +1208,19 @@ fn hex_id(value: &str, digits: usize) -> bool {
 }
 
 impl TypedRuntimeCommand {
+    pub(crate) fn requires_managed_protection(&self) -> bool {
+        #[cfg(feature = "pndr-send-candidate")]
+        if matches!(
+            self,
+            Self::ContactPayment {
+                operation: crate::pndr_api::Command::Protection { .. }
+            }
+        ) {
+            return true;
+        }
+        false
+    }
+
     fn control_lane(&self) -> bool {
         matches!(
             self,
@@ -1900,7 +1916,10 @@ fn serve_connection(
         return;
     };
     let cleanup = matches!(&request.command, TypedRuntimeCommand::Stop);
-    if !cleanup && authority.is_some_and(|gate| gate.check_wire(authorization.as_ref()).is_err()) {
+    if (request.command.requires_managed_protection() && authority.is_none())
+        || (!cleanup
+            && authority.is_some_and(|gate| gate.check_wire(authorization.as_ref()).is_err()))
+    {
         write_response(
             &mut stream,
             RuntimeResponse::refused(ResponseCode::AuthorityGuarded),
@@ -2018,11 +2037,16 @@ fn serve_connection(
         &disclosure_context,
         TypedRuntimeCommand::ContactPayment {
             operation: crate::pndr_api::Command::ObserveOriginal { .. }
+                | crate::pndr_api::Command::Protection { .. }
                 | crate::pndr_api::Command::PassiveActivity { .. }
         }
     ) || matches!(
         &result.contact_payment,
-        Some(crate::pndr_api::Response::PassiveOriginal { .. } | crate::pndr_api::Response::PassiveActivity { .. })
+        Some(
+            crate::pndr_api::Response::PassiveOriginal { .. }
+                | crate::pndr_api::Response::Protection { .. }
+                | crate::pndr_api::Response::PassiveActivity { .. }
+        )
     );
     #[cfg(feature = "pndr-send-candidate")]
     let disclosure_valid = disclosure_response_valid(&result, &disclosure_context)

@@ -101,6 +101,20 @@ native result and render the verified cut only through
 account, network or protected revision changes. Inspect original operations
 through their existing owners. [S03 API and supported operations](W21-W27-03-BACKEND.md#s03-selected-service-profiles)
 
+## W21–W27.03 S04 protection and repair
+
+Use the protected native original route from Activity. Begin, start and
+collect the same native protection query. Show its copy coverage, evidence
+time, recovery and retention checks, allowed action and recent repair
+outcomes. The selected account summary covers that inspected operation only.
+Keep last verified time visible as history when a current check is unavailable.
+
+Schedule the native repair only on a current Eligible result. Collect the
+result through the same query. Surface verified degradation or restoration
+notices once and keep ordinary timeouts quiet. Discard on Lock or context
+change. Show payment confirmation, recipient availability and wallet backups
+through their own owners. [S04 native caller and eligibility contract](W21-W27-03-BACKEND.md#s04-original-protection)
+
 ## B06 current chain trust join
 
 The trusted native host can provision exact independent pin expectations through

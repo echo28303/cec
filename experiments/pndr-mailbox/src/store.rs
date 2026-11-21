@@ -15,7 +15,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -27,6 +27,8 @@ pub mod admission;
 pub mod catalog;
 #[path = "catalog_authority.rs"]
 pub mod catalog_authority;
+#[path = "copy_repair.rs"]
+pub mod copy_repair;
 #[path = "journal.rs"]
 pub mod journal;
 #[path = "migration.rs"]
@@ -332,6 +334,11 @@ impl Config {
     }
 }
 
+enum AuditPayloads {
+    Ordinary,
+    Repair { missing: Option<Id> },
+}
+
 pub struct Store {
     root: std::path::PathBuf,
     db: DB,
@@ -345,6 +352,11 @@ pub struct Store {
     // Local host admission floor, additive to the unchanged signed policy.
     admission_free_bytes: u64,
     poisoned: AtomicBool,
+    copy_repair: OnceLock<copy_repair::Authority>,
+    // A checked absent copy denies ordinary requests while its exact
+    // repair remains possible. Other corruption retains the usual poison.
+    copy_missing: AtomicBool,
+    copy_nonce: Mutex<Option<copy_repair::WriteNonce>>,
     metrics: Arc<Metrics>,
     #[cfg(test)]
     pub(crate) hook: Option<super::Hook>,
@@ -512,6 +524,9 @@ impl Store {
             clock: Arc::new(admission::HostClock),
             admission_free_bytes: 0,
             poisoned: AtomicBool::new(false),
+            copy_repair: OnceLock::new(),
+            copy_missing: AtomicBool::new(false),
+            copy_nonce: Mutex::new(None),
             metrics,
             #[cfg(test)]
             hook: None,
@@ -534,6 +549,15 @@ impl Store {
         metrics: Arc<Metrics>,
         clock: Arc<dyn admission::Clock>,
         admission_free_bytes: u64,
+    ) -> Result<Self> {
+        Self::open_selected(root, metrics, clock, admission_free_bytes, None)
+    }
+    pub(crate) fn open_selected(
+        root: &Path,
+        metrics: Arc<Metrics>,
+        clock: Arc<dyn admission::Clock>,
+        admission_free_bytes: u64,
+        copy_repair: Option<copy_repair::Authority>,
     ) -> Result<Self> {
         #[cfg(test)]
         let diag_started = std::time::Instant::now();
@@ -566,6 +590,9 @@ impl Store {
         let config = Config::parse(raw, &signer, &metrics)?;
         #[cfg(test)]
         reopen_component_tests::phase("CONFIG", diag_started);
+        if let Some(selection) = &copy_repair {
+            selection.selection.check_config(config.capacity, &config.raw, &metrics)?;
+        }
         let path = root.join("db");
         verify_db_files(&path)?;
         #[cfg(test)]
@@ -576,6 +603,10 @@ impl Store {
         let db = DB::open(&options(false), &path).map_err(|_| Error::IntegrityFailure)?;
         #[cfg(test)]
         reopen_component_tests::phase("DB_OPEN", diag_started);
+        let selection = OnceLock::new();
+        if let Some(copy_repair) = copy_repair {
+            selection.set(copy_repair).map_err(|_| Error::Invalid)?;
+        }
         let store = Self {
             root: root.to_owned(),
             db,
@@ -586,11 +617,18 @@ impl Store {
             clock,
             admission_free_bytes,
             poisoned: AtomicBool::new(false),
+            copy_repair: selection,
+            copy_missing: AtomicBool::new(false),
+            copy_nonce: Mutex::new(None),
             metrics,
             #[cfg(test)]
             hook: None,
         };
-        store.audit_inner()?;
+        if let Some(selection) = store.copy_repair.get() {
+            store.check_copy_repair_startup(&selection.selection)?;
+        } else {
+            store.audit_inner()?;
+        }
         #[cfg(test)]
         reopen_component_tests::phase("AUDIT", diag_started);
         Ok(store)
@@ -1003,6 +1041,7 @@ impl Store {
             &BTreeSet::new(),
             0,
             Some(&payload),
+            AuditPayloads::Ordinary,
             |counts, _, _, _| {
                 self.inventory_catalog(catalog, &send)?;
                 let transactions = self.inventory_publications(pair, &send)?;
@@ -1159,13 +1198,20 @@ impl Store {
             BTreeMap<Id, Vec<u8>>,
         ) -> Result<T>,
     ) -> Result<T> {
-        self.audit_inner_stream(requested, payload_limit, None, finish)
+        self.audit_inner_stream(
+            requested,
+            payload_limit,
+            None,
+            AuditPayloads::Ordinary,
+            finish,
+        )
     }
     fn audit_inner_stream<T>(
         &self,
         requested: &BTreeSet<Id>,
         payload_limit: usize,
         provisional: Option<&(dyn Fn(&Receipt, &[u8]) -> Result<()> + Sync)>,
+        physical: AuditPayloads,
         finish: impl FnOnce(
             Counts,
             &AuditedAssociations,
@@ -1173,6 +1219,11 @@ impl Store {
             BTreeMap<Id, Vec<u8>>,
         ) -> Result<T>,
     ) -> Result<T> {
+        if matches!(physical, AuditPayloads::Ordinary)
+            && self.copy_missing.load(Ordering::SeqCst)
+        {
+            return Err(Error::Busy);
+        }
         if payload_limit > super::protocol::GET_BATCH_MAX_PAYLOAD
             || requested.len() > super::protocol::GET_BATCH_MAX_COUNT
         {
@@ -1343,7 +1394,17 @@ impl Store {
             retain_payloads,
             provisional,
         };
-        let objects = self.audit_objects(&work, claimed_total.bytes)?;
+        let mut objects = self.audit_objects(&work, claimed_total.bytes)?;
+        if let AuditPayloads::Repair { missing: Some(id) } = physical {
+            // Only the dedicated repair audit may represent an absent O by its
+            // checked I/R length. All other physical rows and metadata still
+            // have to pass. No read response can contain bytes for this row.
+            if provisional.is_some() || !requested.is_empty() || objects.lengths.contains_key(&id) {
+                return Err(Error::IntegrityFailure);
+            }
+            let receipt = indexes.get(&id).ok_or(Error::Denied)?;
+            objects.lengths.insert(id, receipt.fields().length as usize);
+        }
         if objects.lengths.keys().ne(indexes.keys())
             || seen
                 .checked_add(objects.lengths.len())

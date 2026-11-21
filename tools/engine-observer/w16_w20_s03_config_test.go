@@ -38,8 +38,10 @@ const w16w20s05AtomicRepairRoot = "/media/echo/WD4TB1/privacy_coin/cec_subagents
 
 const w16w20s05SplitRepairRoot = "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s05/fixture-work/run-04"
 
+const w21w27s04ProtectionRoot = "/dev/shm/cec-w21-s04-r1"
+
 func w16w20FinancialRun(nativeRoot string) string {
-	for _, root := range []string{w16w20s03Root, w16w20s05Root, w16w20s05SplitRoot, w16w20s05AtomicRepairRoot, w16w20s05SplitRepairRoot} {
+	for _, root := range []string{w16w20s03Root, w16w20s05Root, w16w20s05SplitRoot, w16w20s05AtomicRepairRoot, w16w20s05SplitRepairRoot, w21w27s04ProtectionRoot} {
 		if nativeRoot == filepath.Join(root, "native") {
 			return root
 		}
@@ -502,6 +504,9 @@ func w16w20s03CheckNext(f *s03Fixture, raw []byte, finish bool) error {
 		sequence++
 	}
 	limit := int64(5)
+	if root == w21w27s04ProtectionRoot {
+		limit = 3
+	}
 	if root == w16w20s05SplitRoot || root == w16w20s05SplitRepairRoot {
 		// H1/H2 readiness, H3 initial pin, two children and their successors.
 		limit = 7
@@ -575,6 +580,9 @@ func w16w20s03CheckNext(f *s03Fixture, raw []byte, finish bool) error {
 		var request s07BlockRequest
 		if llwrDecode(raw, &request) != nil || request.Op != "block" || request.Height != f.height+1 || request.Seconds == nil || request.Nanos < 0 || request.Nanos >= 1000000000 || request.Evidence != "none" || request.RetainedEvidence != "" || request.Reference != 0 || request.Conflicting != 0 || request.DuplicateConsensus != "" || request.Current != nil || request.Next != nil || request.CurrentKeyed != nil || request.NextKeyed != nil || request.PreviousKeyed != nil {
 			return errors.New("S03_NEW_DUTY_SHAPE")
+		}
+		if root == w21w27s04ProtectionRoot && len(request.Entries) != 0 {
+			return errors.New("W21_S04_EMPTY_HISTORY_ONLY")
 		}
 		now := time.Now()
 		selected := time.Unix(*request.Seconds, int64(request.Nanos))

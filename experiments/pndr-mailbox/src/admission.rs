@@ -983,7 +983,7 @@ pub struct Header10 {
 }
 impl Header10 {
     pub fn parse(declared: usize, raw: &[u8], pin: &Pin, m: &Metrics) -> Result<Self> {
-        if raw.len() != HEADER || &raw[..9] != b"PNDRS10Q\x01" || !matches!(raw[9], 1..=6) {
+        if raw.len() != HEADER || &raw[..9] != b"PNDRS10Q\x01" || !matches!(raw[9], 1..=8) {
             return Err(Error::Invalid);
         }
         let length = u32::from_be_bytes(raw[380..384].try_into().unwrap()) as usize;
@@ -994,6 +994,11 @@ impl Header10 {
             4 => length == 104,
             5 => length == 64,
             6 => length == TICKET_LEN,
+            super::copy_repair::PROBE => length == super::copy_repair::REQUEST_LEN,
+            super::copy_repair::RESTORE => {
+                (super::copy_repair::REQUEST_LEN + 1..=super::copy_repair::REQUEST_LEN + MAX_OBJECT)
+                    .contains(&length)
+            }
             _ => false,
         };
         if !bounded || HEADER.checked_add(length) != Some(declared) {
@@ -1003,7 +1008,7 @@ impl Header10 {
         let right = permission.fields.right;
         if !matches!(
             (raw[9], right),
-            (1 | 2 | 6, 1) | (3, 2) | (4, 3) | (5, 2 | 3)
+            (1 | 2 | 6..=8, 1) | (3, 2) | (4, 3) | (5, 2 | 3)
         ) {
             return Err(Error::Denied);
         }
@@ -1281,6 +1286,39 @@ fn encode_counts(n: [u64; 16]) -> Vec<u8> {
 impl Store {
     pub fn funded(&self) -> bool {
         self.config.funded.is_some()
+    }
+    pub(super) fn audited_copy_protection(
+        &self,
+        audit: &HistoricalProtectionAudit,
+        reference: [u8; 64],
+        association: &Association,
+        permission: Option<&Permission>,
+    ) -> Result<Protected> {
+        let mut protected = None;
+        audit.visit(&[reference], |selected| {
+            let fields = selected.fields();
+            let ledger = &audit.ledger;
+            selected.current_at(self.now(ledger)?)?;
+            if ledger.drain != 0 || !fields.members.contains(association) {
+                return Err(Error::Denied);
+            }
+            if let Some(permission) = permission {
+                self.enabled(ledger, permission)?;
+                let grant = permission.fields();
+                if grant.right != 1
+                    || grant.account != fields.account
+                    || grant.namespace != fields.namespace
+                    || grant.policy != fields.policy
+                    || grant.stage != association.grant
+                    || grant.generation != association.generation
+                {
+                    return Err(Error::Denied);
+                }
+            }
+            protected = Some(selected.clone());
+            Ok(())
+        })?;
+        protected.ok_or(Error::Denied)
     }
     pub(super) fn fc(&self) -> Result<&FundedConfig> {
         self.config.funded.as_ref().ok_or(Error::Denied)
@@ -1928,6 +1966,12 @@ impl Store {
         Ok(bytes.to_vec())
     }
     pub fn handle10(&self, h: &Header10, body: &[u8]) -> Result<Vec<u8>> {
+        if matches!(h.op, super::copy_repair::PROBE | super::copy_repair::RESTORE) {
+            if body.len() != h.length {
+                return Err(Error::Invalid);
+            }
+            return self.handle_copy_repair(h, body);
+        }
         self.authorize10(&h.permission)?;
         if !matches!(
             (h.op, h.permission.fields.right),

@@ -575,6 +575,21 @@ impl Pin {
     }
 }
 impl ServiceSigner {
+    pub(crate) fn copy_repair_evidence(
+        &self,
+        evidence: super::copy_repair::Evidence,
+    ) -> Result<Vec<u8>> {
+        use super::copy_repair::{EVIDENCE_BODY, EVIDENCE_KIND};
+        let mut body = evidence.body(&self.pin);
+        if body.len() != EVIDENCE_BODY {
+            return Err(Error::IntegrityFailure);
+        }
+        let sig = self.key.sign(&s10_message(EVIDENCE_KIND, &body));
+        self.metrics.add(metric::RECEIPT_SIGN, 1);
+        body.extend(sig.to_bytes());
+        Ok(body)
+    }
+
     pub(crate) fn permission(
         &self,
         fields: super::admission::PermissionFields,

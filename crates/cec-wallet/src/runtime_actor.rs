@@ -89,6 +89,8 @@ pub(crate) enum TicketScope {
     Durable,
     Disclosure,
     Snapshot,
+    #[cfg(feature = "pndr-send-candidate")]
+    Protection,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct JobTicket {
@@ -856,7 +858,9 @@ impl LateReadKey {
             | TypedRuntimeCommand::SnapshotCancel { .. } => None,
             #[cfg(feature = "pndr-send-candidate")]
             TypedRuntimeCommand::ContactPayment {
-                operation: crate::pndr_api::Command::ObserveOriginal { .. },
+                operation:
+                    crate::pndr_api::Command::ObserveOriginal { .. }
+                    | crate::pndr_api::Command::Protection { .. },
             } => None,
             TypedRuntimeCommand::Status => Some(Self::Status),
             #[cfg(feature = "pndr-local-network-candidate")]
@@ -1224,6 +1228,10 @@ fn run<B: Backend>(
                             reply(message, RuntimeResponse::refused(ResponseCode::ChainTrustGuarded));
                             continue;
                         }
+                        if command.requires_managed_protection() && authority.is_none() {
+                            reply(message, RuntimeResponse::refused(ResponseCode::AuthorityGuarded));
+                            continue;
+                        }
                         if authority.as_ref().is_some_and(|gate| {
                             message.authorization.as_ref().is_none_or(|wire| {
                                 gate.check_runtime_grant(wire, &command).is_err()
@@ -1338,7 +1346,7 @@ fn run<B: Backend>(
                                 if let Err(TrySendError::Disconnected(response)) = delivery {
                                     // Unmanaged actors already own this result
                                     // in the generic late-observation slot below.
-                                    if authority.is_some() {
+                                    if authority.is_some() && !command.requires_managed_protection() {
                                         backend.retain_undelivered_response(&command, &response);
                                     }
                                     backend.undelivered_private(&command);

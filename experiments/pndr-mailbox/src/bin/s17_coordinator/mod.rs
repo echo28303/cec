@@ -16,6 +16,7 @@ pub(crate) mod in_process;
 mod multi_routes;
 pub(super) mod preflight;
 mod publication;
+mod protection_repair;
 mod s18;
 mod s19;
 mod s26;
@@ -1803,10 +1804,25 @@ fn read_evidence_at(
     now: impl Fn() -> Result<u64>,
     diagnostic: &mut EvidenceDiagnostic,
 ) -> Result<Vec<u8>> {
-    l::need(evidence_indices_allowed(
-        pair.capacity,
-        &scopes.iter().map(|scope| scope.index).collect::<Vec<_>>(),
-    ))?;
+    read_evidence_at_scoped(pair, scopes, challenges, floors, now, diagnostic, None)
+}
+
+fn read_evidence_at_scoped(
+    pair: &w::Pair,
+    scopes: &[ReadEvidenceScope<'_>],
+    challenges: Option<&[p::Id; 4]>,
+    floors: Option<&[c::Floor; 4]>,
+    now: impl Fn() -> Result<u64>,
+    diagnostic: &mut EvidenceDiagnostic,
+    missing_recipient: Option<usize>,
+) -> Result<Vec<u8>> {
+    let indices = scopes.iter().map(|scope| scope.index).collect::<Vec<_>>();
+    l::need(match missing_recipient {
+        Some(0) => pair.capacity == w::Capacity::S28LocalV1 && indices == [1, 2, 3],
+        Some(2) => pair.capacity == w::Capacity::S28LocalV1 && indices == [0, 1, 3],
+        Some(_) => false,
+        None => evidence_indices_allowed(pair.capacity, &indices),
+    })?;
     diagnostic.stage = EvidenceStage::ResponseEncode;
     let mut out = {
         let mut b = b"PNDRS17CV\x02".to_vec();
@@ -3378,6 +3394,11 @@ impl Driver {
             return Err(Error::Denied);
         }
         match op {
+            protection_repair::INSPECT | protection_repair::RESTORE => {
+                protection_repair::handle(self, op, body)
+            }
+            #[cfg(feature = "s04-disposable-fixture")]
+            protection_repair::FIXTURE_LOSS => protection_repair::handle(self, op, body),
             45 => multi_routes::handle(self, body),
             46 => multi_routes::register(self, body),
             // The existing upload-only ACK is not protection evidence. S25

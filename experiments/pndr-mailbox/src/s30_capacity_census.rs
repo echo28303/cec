@@ -41,6 +41,9 @@ fn read_only_store(root: &Path, now: u64) -> Result<Store> {
         clock: Arc::new(Clock(now)),
         admission_free_bytes: 0,
         poisoned: AtomicBool::new(false),
+            copy_repair: OnceLock::new(),
+            copy_missing: AtomicBool::new(false),
+            copy_nonce: Mutex::new(None),
         metrics,
         hook: None,
     })

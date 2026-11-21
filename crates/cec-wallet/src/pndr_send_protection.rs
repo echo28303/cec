@@ -782,6 +782,15 @@ impl RecipientProtectionSource {
 }
 impl ProtectionSource for RecipientProtectionSource {
     fn refresh(&mut self) -> Result<CheckedProtection> {
+        self.refresh_with_dispatch(None)
+    }
+}
+
+impl RecipientProtectionSource {
+    fn refresh_with_dispatch(
+        &mut self,
+        dispatch: Option<&CopyDispatch<'_>>,
+    ) -> Result<CheckedProtection> {
         use std::io::Read;
         let mut challenges = [[0; 32]; 4];
         let mut entropy = std::fs::File::open("/dev/urandom").map_err(|_| Error::Authority)?;
@@ -794,7 +803,9 @@ impl ProtectionSource for RecipientProtectionSource {
                 .map_err(|_| Error::Authority)?;
         }
         let request = challenges.concat();
-        let response = if self.routed {
+        let response = if let Some(dispatch) = dispatch {
+            self.guarded_exchange(21, &request, dispatch)
+        } else if self.routed {
             coordinator_route_request_with_receiver_evidence(
                 &self.endpoint,
                 self.route,
@@ -889,6 +900,242 @@ impl ProtectionSource for RecipientProtectionSource {
         })?;
         self.floors = next;
         Ok(checked)
+    }
+}
+
+/// Signed state of one exact previously funded allocation. A missing
+/// observation additionally carries a checked surviving copy.
+pub(crate) struct CheckedCopy {
+    pub(crate) domain: usize,
+    pub(crate) allocation: Id,
+    pub(crate) obligation: Id,
+    pub(crate) digest: Id,
+    pub(crate) length: usize,
+    pub(crate) checked_at: u64,
+    pub(crate) retained_until: u64,
+    pub(crate) available: bool,
+    selector: [u8; 96],
+}
+
+const COPY_PROBE: u8 = 52;
+const COPY_RESTORE: u8 = 53;
+const COPY_EVIDENCE_BODY: usize = 558;
+const COPY_EVIDENCE_LEN: usize = COPY_EVIDENCE_BODY + 64;
+pub(crate) type CopyDispatch<'a> = dyn Fn(&mut dyn FnMut() -> Result<()>) -> Result<()> + 'a;
+
+fn new_challenges<const N: usize>() -> Result<[Id; N]> {
+    use std::io::Read;
+    let mut challenges = [[0; 32]; N];
+    let mut entropy = std::fs::File::open("/dev/urandom").map_err(|_| Error::Authority)?;
+    for challenge in &mut challenges {
+        entropy.read_exact(challenge).map_err(|_| Error::Authority)?;
+        if *challenge == [0; 32] {
+            return Err(Error::Authority);
+        }
+    }
+    Ok(challenges)
+}
+
+impl RecipientProtectionSource {
+    fn trusted_now(&self) -> Result<u64> {
+        let raw =
+            crate::secret_store::read_private(&self.clock, 8).map_err(|_| Error::Authority)?;
+        let now = number(&raw, 0)?;
+        if raw.len() != 8 || now == 0 {
+            return Err(Error::Authority);
+        }
+        Ok(now)
+    }
+
+    fn check_repair_profile(&self) -> Result<()> {
+        if !self.routed
+            || self.route == [0; 32]
+            || !independent_scope_pairs(&self.pair, &self.recipient_pair)?
+        {
+            return Err(Error::Domain);
+        }
+        for (role, pair) in [&self.recipient_pair, &self.pair].into_iter().enumerate() {
+            let a = &self.enrollments[role];
+            let b = &self.enrollments[role + 2];
+            if a.failure_domain == b.failure_domain {
+                return Err(Error::Domain);
+            }
+            for (domain, entry) in [a, b].into_iter().enumerate() {
+                if entry.service != pair.domains[domain].service
+                    || entry.key != pair.domains[domain].key
+                    || entry.failure_domain == [0; 32]
+                    || entry.network.as_slice() != &pair.original[..32]
+                {
+                    return Err(Error::Domain);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn guarded_exchange(&self, op: u8, request: &[u8], dispatch: &CopyDispatch<'_>) -> Result<Vec<u8>> {
+        if !self.routed || self.pair.capacity != Capacity::S28LocalV1 || self.receiver_evidence.is_some() {
+            return Err(Error::Domain);
+        }
+        cec_abci::pndr_transport::UnixTransport::new_for_capacity_with_archive_codec(
+            &self.endpoint,
+            self.pair.capacity,
+            cec_abci::pndr_transport::ArchiveCodec::S28LocalV1,
+        )
+        .map_err(|_| Error::Authority)?;
+        crate::wallet_store::pndr_recovery::verify_s28_endpoint_authority(&self.endpoint)
+            .map_err(|_| Error::Authority)?;
+        let mut body = zeroize::Zeroizing::new(self.route.to_vec());
+        body.push(op);
+        body.extend(self.obligation.command);
+        body.extend(request);
+        let budget = coordinator_remaining_budget(coordinator_timeout(op, self.pair.capacity))?;
+        let stream = cec_abci::pndr_transport::connect_owner_nonblocking(&self.endpoint)
+            .map_err(|_| Error::Authority)?;
+        coordinator_exchange_checked(
+            stream, 45, &body, self.pair.capacity, budget, true, None, Some(dispatch),
+        )
+    }
+
+    fn inspect_copy(&self, current: &[u8; 72], dispatch: &CopyDispatch<'_>) -> Result<CheckedCopy> {
+        self.check_repair_profile()?;
+        let started_at = self.trusted_now()?;
+        let challenges = new_challenges::<4>()?;
+        let mut request = current.to_vec();
+        request.extend(challenges.concat());
+        let raw = self.guarded_exchange(COPY_PROBE, &request, dispatch)?;
+        let mut r = EvidenceReader { bytes: &raw, at: 0 };
+        r.tag(b"PNDRS04OBS\x01")?;
+        let index = usize::from(r.byte()?);
+        if !matches!(index, 0 | 2) {
+            return Err(Error::Domain);
+        }
+        let loss = r.take(COPY_EVIDENCE_LEN)?;
+        let e = &self.enrollments[index];
+        if !loss.starts_with(b"PNDRS04A\x01") || &loss[265..337] != current {
+            return Err(Error::Readback);
+        }
+        let available = match loss[525] {
+            0 => false,
+            1 => true,
+            _ => return Err(Error::Readback),
+        };
+        for (at, expected) in [
+            (9, e.network),
+            (41, e.service),
+            (73, e.namespace),
+            (105, e.account),
+            (137, e.policy),
+            (169, challenges[index]),
+            (526, e.config),
+        ] {
+            if id(loss, at)? != expected {
+                return Err(Error::Domain);
+            }
+        }
+        verify_signature(
+            e.key,
+            b"CEC-PNDR-S10-AUTH\x01",
+            5,
+            &loss[..COPY_EVIDENCE_BODY],
+            &loss[COPY_EVIDENCE_BODY..],
+        )?;
+        let checked_at = number(loss, 509)?;
+        let retained_until = number(loss, 517)?;
+        let now = self.trusted_now()?;
+        if checked_at < started_at || checked_at > now || now >= self.until
+            || retained_until < self.until
+        {
+            return Err(Error::Retention);
+        }
+        let mut selector = [0; 96];
+        selector[..64].copy_from_slice(&loss[201..265]);
+        selector[64..].copy_from_slice(&loss[337..369]);
+        if selector.chunks_exact(32).any(|part| part == [0; 32]) || id(loss, 477)? == [0; 32] {
+            return Err(Error::Receipt);
+        }
+        let digest = id(loss, 373)?;
+        let length = u32::from_be_bytes(loss[369..373].try_into().unwrap());
+        let recipient = Scope::Recipient(self.route);
+        let eligible = self.obligation.nodes.iter().any(|node| {
+            node.scope == recipient
+                && node.role == Role::Note
+                && node.digest == digest
+                && node.length == length
+        });
+        if !eligible {
+            return Err(Error::Changed);
+        }
+        // The other three roles must pass all ordinary challenge, catalog,
+        // receipt, ciphertext and retention checks. Only this single signed
+        // missing recipient copy is accepted as a special case.
+        if available {
+            r.end()?;
+        } else {
+            let evidence = decode_evidence_mask(
+                &raw[r.at..],
+                &self.pair,
+                &self.enrollments,
+                &challenges,
+                0b1111 & !(1 << index),
+            )?;
+            for scope in evidence.into_iter().flat_map(|provider| provider.scopes) {
+                let mut scope = scope;
+                if matches!(scope.scope, Scope::Recipient(_)) {
+                    scope.scope = recipient;
+                }
+                verify_scope(&scope, &self.obligation, now, self.until, self.pair.capacity)?;
+            }
+        }
+        let mut allocation = Sha256::new();
+        allocation.update(b"CEC-PNDR-S04-EXACT-ALLOCATION-v1");
+        allocation.update(&loss[9..169]);
+        allocation.update(selector);
+        allocation.update(&loss[337..509]);
+        allocation.update(e.config);
+        allocation.update(retained_until.to_be_bytes());
+        Ok(CheckedCopy {
+            domain: index / 2,
+            allocation: allocation.finalize().into(),
+            obligation: self.obligation.identity_for_capacity(self.pair.capacity)?,
+            digest,
+            length: length as usize,
+            checked_at,
+            retained_until,
+            available,
+            selector,
+        })
+    }
+
+    fn restore_copy(
+        &self,
+        current: &[u8; 72],
+        target: &CheckedCopy,
+        ciphertext: &[u8],
+        repair_id: Id,
+        dispatch: &CopyDispatch<'_>,
+    ) -> Result<()> {
+        self.check_repair_profile()?;
+        if repair_id == [0; 32]
+            || target.available
+            || target.obligation != self.obligation.identity_for_capacity(self.pair.capacity)?
+            || ciphertext.len() != target.length
+            || hash(ciphertext) != target.digest
+            || self.trusted_now()? >= self.until
+        {
+            return Err(Error::Changed);
+        }
+        let mut request = zeroize::Zeroizing::new(Vec::with_capacity(201 + ciphertext.len()));
+        request.push((target.domain * 2) as u8);
+        request.extend(target.selector);
+        request.extend(current);
+        request.extend(repair_id);
+        request.extend(ciphertext);
+        let raw = self.guarded_exchange(COPY_RESTORE, &request, dispatch)?;
+        if raw != b"PNDRS04REPAIR\x01" {
+            return Err(Error::Authority);
+        }
+        Ok(())
     }
 }
 /// A single enrolled receiving pair uses the same complete challenged evidence
@@ -1033,12 +1280,40 @@ impl SocketProtectionSource {
             obligation,
         })
     }
-}
-impl ProtectionSource for SocketProtectionSource {
-    fn refresh(&mut self) -> Result<CheckedProtection> {
+    /// Observe current retained evidence without registering for financial ESCAPE.
+    pub(crate) fn refresh_passive(&mut self, dispatch: &CopyDispatch<'_>) -> Result<CheckedProtection> {
+        self.refresh_checked(false, Some(dispatch))
+    }
+
+    pub(crate) fn inspect_copy(&self, current: &[u8; 72], dispatch: &CopyDispatch<'_>) -> Result<CheckedCopy> {
+        let [source] = self.sources.as_slice() else {
+            return Err(Error::Domain);
+        };
+        source.inspect_copy(current, dispatch)
+    }
+
+    pub(crate) fn restore_copy(
+        &self,
+        current: &[u8; 72],
+        target: &CheckedCopy,
+        ciphertext: &[u8],
+        repair_id: Id,
+        dispatch: &CopyDispatch<'_>,
+    ) -> Result<()> {
+        let [source] = self.sources.as_slice() else {
+            return Err(Error::Domain);
+        };
+        source.restore_copy(current, target, ciphertext, repair_id, dispatch)
+    }
+
+    fn refresh_checked(
+        &mut self,
+        register_for_escape: bool,
+        dispatch: Option<&CopyDispatch<'_>>,
+    ) -> Result<CheckedProtection> {
         let mut checked = Vec::new();
         for (_ordinal, source) in self.sources.iter_mut().enumerate() {
-            checked.push(source.refresh().inspect_err(|_error| {
+            checked.push(source.refresh_with_dispatch(dispatch).inspect_err(|_error| {
                 #[cfg(test)] eprintln!("PNDR_PROTECTION_FAILURE stage=CHILD_REFRESH ordinal={_ordinal} class={_error:?}");
             })?);
         }
@@ -1071,7 +1346,8 @@ impl ProtectionSource for SocketProtectionSource {
         }
         // Volatile registration gives the shared writer enough exact route
         // information to repeat current coverage authentication at ESCAPE.
-        let response = coordinator_request_with_receiver_evidence(
+        if register_for_escape {
+            let response = coordinator_request_with_receiver_evidence(
             &self.sources[0].endpoint,
             46,
             &registration,
@@ -1085,7 +1361,8 @@ impl ProtectionSource for SocketProtectionSource {
         if response != b"PNDRNAMROUTES\x01" {
             #[cfg(test)]
             eprintln!("PNDR_PROTECTION_FAILURE stage=REGISTER_ACK subop=46");
-            return Err(Error::Authority);
+                return Err(Error::Authority);
+            }
         }
         Ok(CheckedProtection {
             obligation: self.obligation.clone(),
@@ -1096,6 +1373,12 @@ impl ProtectionSource for SocketProtectionSource {
             contact_references: references,
             original_nam_sender: None,
         })
+    }
+}
+
+impl ProtectionSource for SocketProtectionSource {
+    fn refresh(&mut self) -> Result<CheckedProtection> {
+        self.refresh_checked(true, None)
     }
 }
 
@@ -1216,9 +1499,20 @@ fn decode_evidence_scopes(
     challenges: &[Id; 4],
     sender_only: bool,
 ) -> Result<[ProviderEvidence; 2]> {
-    if enrollments.len() != 4
-        || (sender_only && (challenges[0] != [0; 32] || challenges[2] != [0; 32]))
-    {
+    if sender_only && (challenges[0] != [0; 32] || challenges[2] != [0; 32]) {
+        return Err(Error::Domain);
+    }
+    decode_evidence_mask(raw, pair, enrollments, challenges, if sender_only { 0b1010 } else { 0b1111 })
+}
+
+fn decode_evidence_mask(
+    raw: &[u8],
+    pair: &Pair,
+    enrollments: &[CatalogEnrollment],
+    challenges: &[Id; 4],
+    mask: u8,
+) -> Result<[ProviderEvidence; 2]> {
+    if enrollments.len() != 4 {
         return Err(Error::Domain);
     }
     if raw.len() > S28Local::MAX_INVENTORY_BYTES {
@@ -1237,7 +1531,10 @@ fn decode_evidence_scopes(
     let mut providers = Vec::new();
     for domain in 0..2 {
         let mut scopes = Vec::new();
-        for scope in if sender_only { 1..2 } else { 0..2 } {
+        for scope in 0..2 {
+            if mask & (1 << (domain * 2 + usize::from(scope))) == 0 {
+                continue;
+            }
             if r.byte()? != scope {
                 return Err(Error::Domain);
             }
@@ -1639,6 +1936,19 @@ fn coordinator_exchange_with_deadline(
     absolute: bool,
     original_deadline: Option<std::time::Instant>,
 ) -> Result<Vec<u8>> {
+    coordinator_exchange_checked(stream, op, body, capacity, budget, absolute, original_deadline, None)
+}
+
+fn coordinator_exchange_checked(
+    stream: std::os::unix::net::UnixStream,
+    op: u8,
+    body: &[u8],
+    capacity: Capacity,
+    budget: std::time::Duration,
+    absolute: bool,
+    original_deadline: Option<std::time::Instant>,
+    dispatch: Option<&CopyDispatch<'_>>,
+) -> Result<Vec<u8>> {
     use std::io::{Read, Write};
     // Re-admit after connect, before setup or any request bytes. Only the exact
     // S06 FENCE caller supplies this fixed parent; other paths keep their waits.
@@ -1679,7 +1989,11 @@ fn coordinator_exchange_with_deadline(
     let mut stream = CoordinatorDeadlineStream {
         inner: stream,
         deadline,
-        write_deadline: deadline.map(|end| end.min(started + std::time::Duration::from_secs(10))),
+        write_deadline: if dispatch.is_some() {
+            None
+        } else {
+            deadline.map(|end| end.min(started + std::time::Duration::from_secs(10)))
+        },
     };
     let exchange_deadline = stream.deadline;
     let io_failure = |stage, error: &std::io::Error| {
@@ -1695,12 +2009,16 @@ fn coordinator_exchange_with_deadline(
             );
         }
     };
-    #[cfg(any(
-        feature = "local-fault-tests",
-        feature = "pndr-local-network-candidate"
-    ))]
-    cec_abci::pndr_call_metrics::coordinator_started();
-    stream
+    if dispatch.is_some() {
+        stream.inner.set_nonblocking(true).map_err(|_| Error::Authority)?;
+    }
+    let mut send = || {
+        #[cfg(any(
+            feature = "local-fault-tests",
+            feature = "pndr-local-network-candidate"
+        ))]
+        cec_abci::pndr_call_metrics::coordinator_started();
+        stream
         .write_all(b"PNDR-NATIVE-COORD-v1\n")
         .and_then(|_| stream.write_all(&[op]))
         .and_then(|_| stream.write_all(&(body.len() as u64).to_be_bytes()))
@@ -1709,13 +2027,26 @@ fn coordinator_exchange_with_deadline(
             io_failure("WRITE_REQUEST", &_error);
             Error::Authority
         })?;
-    stream
+        stream
         .inner
         .shutdown(std::net::Shutdown::Write)
         .map_err(|_error| {
             io_failure("SHUTDOWN_WRITE", &_error);
             Error::Authority
-        })?;
+        })
+    };
+    if let Some(dispatch) = dispatch {
+        // The protected admission callback holds the session mutex only
+        // while handing this small frame to the nonblocking Unix socket.
+        // WouldBlock leaves the original durable repair unresolved.
+        if exchange_deadline.is_some_and(|end| std::time::Instant::now() >= end) {
+            return Err(Error::Authority);
+        }
+        dispatch(&mut send)?;
+        stream.inner.set_nonblocking(false).map_err(|_| Error::Authority)?;
+    } else {
+        send()?;
+    }
     let mut magic = [0; b"PNDR-NATIVE-COORD-RESULT-v1\n".len()];
     stream.read_exact(&mut magic).map_err(|error| {
         io_failure("READ_MAGIC", &error);

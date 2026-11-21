@@ -150,6 +150,8 @@ pub mod native_network_input;
 pub mod native_passkey;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod native_privacy_display;
+#[cfg(feature = "pndr-send-candidate")]
+pub mod native_protection;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod native_receiving;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]

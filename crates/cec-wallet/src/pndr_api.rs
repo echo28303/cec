@@ -103,6 +103,10 @@ pub enum Command {
         command_id: String,
         original_request_sha256_hex: String,
     },
+    /// Native-selected PNDR protection work, separate from the financial original.
+    Protection {
+        request: crate::native_protection::ProtectionRequest,
+    },
     FeeEvidence {
         command_id: String,
     },
@@ -318,6 +322,7 @@ impl Command {
                 command_id,
                 original_request_sha256_hex,
             } => hex_id(command_id, 32) && hex_id(original_request_sha256_hex, 64),
+            Self::Protection { request } => request.valid(),
             Self::Query { command_id }
             | Self::Continue { command_id }
             | Self::FeeFacts { command_id }
@@ -2094,6 +2099,9 @@ pub enum Response {
     PassiveOriginal {
         observation: Box<PassiveOriginalObservation>,
     },
+    Protection {
+        observation: Box<crate::native_protection::ProtectionResponse>,
+    },
     FeeEvidence {
         command_id: String,
         evidence: FeeReleaseEvidence,
@@ -2152,6 +2160,9 @@ impl Response {
                     observation.activity.command_id.as_ref() == Some(command_id)
                         && observation.activity.original_request_sha256_hex.as_ref()
                             == Some(original_request_sha256_hex)
+                }
+                (Self::Protection { observation }, Command::Protection { request }) => {
+                    &observation.request == request
                 }
                 (Self::SendPlan { plan }, Command::PlanSend { request }) => plan.valid_for(request),
                 (Self::BatchSendPlan { plan }, Command::PlanBatchSend { request }) => {
@@ -2458,6 +2469,7 @@ impl Response {
             Self::ContributionPreview { review } => review.valid(),
             Self::FeeFacts { facts } => facts.valid(),
             Self::PassiveOriginal { observation } => observation.valid(),
+            Self::Protection { observation } => observation.valid(),
             Self::Operation { operation } => operation.valid(),
             Self::FeeEvidence {
                 command_id,
@@ -3020,6 +3032,9 @@ enum CommandWire {
         command_id: String,
         original_request_sha256_hex: String,
     },
+    Protection {
+        request: crate::native_protection::ProtectionRequest,
+    },
     FeeEvidence {
         command_id: String,
     },
@@ -3187,6 +3202,7 @@ impl<'de> Deserialize<'de> for Command {
             CommandWire::Query { command_id } => Self::Query { command_id },
             CommandWire::ObserveOriginal { command_id, original_request_sha256_hex } =>
                 Self::ObserveOriginal { command_id, original_request_sha256_hex },
+            CommandWire::Protection { request } => Self::Protection { request },
             CommandWire::FeeEvidence { command_id } => Self::FeeEvidence { command_id },
             CommandWire::FeeFacts { command_id } => Self::FeeFacts { command_id },
             CommandWire::PreviewContribution { request } => Self::PreviewContribution { request },

@@ -658,8 +658,11 @@ pub(super) fn handle(driver: &mut Driver, body: &[u8]) -> Result<Vec<u8>> {
     let mut request = l::Cursor::new(body);
     let route = request.array()?;
     let operation = request.byte()?;
-    l::need(matches!(operation, 21 | 34 | 35))?;
-    let command = if matches!(operation, 21 | 34) {
+    let protection_repair = matches!(operation, protection_repair::INSPECT | protection_repair::RESTORE);
+    #[cfg(feature = "s04-disposable-fixture")]
+    let protection_repair = protection_repair || operation == protection_repair::FIXTURE_LOSS;
+    l::need(matches!(operation, 21 | 34 | 35) || protection_repair)?;
+    let command = if matches!(operation, 21 | 34) || protection_repair {
         Some(request.array()?)
     } else {
         None

@@ -2886,6 +2886,7 @@ impl RuntimeClient {
                     | crate::pndr_api::Command::PreviewBudgetedContribution { .. }
                     | crate::pndr_api::Command::FeeFacts { .. }
                     | crate::pndr_api::Command::ObserveOriginal { .. }
+                    | crate::pndr_api::Command::Protection { .. }
                     | crate::pndr_api::Command::PassiveActivity { .. },
             } | TypedRuntimeCommand::OrdinaryBalances
                 | TypedRuntimeCommand::Assets { .. }
@@ -3012,6 +3013,7 @@ impl RuntimeClient {
                     | crate::pndr_api::Command::PreviewBudgetedContribution { .. }
                     | crate::pndr_api::Command::FeeFacts { .. }
                     | crate::pndr_api::Command::ObserveOriginal { .. }
+                    | crate::pndr_api::Command::Protection { .. }
                     | crate::pndr_api::Command::PassiveActivity { .. },
             } | TypedRuntimeCommand::OrdinaryBalances
                 | TypedRuntimeCommand::Assets { .. }
@@ -4296,6 +4298,7 @@ impl RuntimeClient {
                 | crate::pndr_api::Command::CreateRequest { .. }
                 | crate::pndr_api::Command::CreateFixedRequest { .. }
                 | crate::pndr_api::Command::ObserveOriginal { .. }
+                | crate::pndr_api::Command::Protection { .. }
                 | crate::pndr_api::Command::Discover { .. }
         ) {
             return Err(ClientError::Invalid);
@@ -4327,6 +4330,35 @@ impl RuntimeClient {
             ResponseStatus::Deferred => Err(ClientError::Deferred),
             ResponseStatus::Unknown => Err(ClientError::UnknownQueryOriginal),
             _ => Err(ClientError::RuntimeRefused),
+        }
+    }
+
+    /// Native protected work only. The ticket and repair grant never enter
+    /// the retained financial request or receipt codecs.
+    #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+    pub(crate) fn request_protection(
+        &self,
+        request: crate::native_protection::ProtectionRequest,
+        authorization: Option<&WireAuthorization>,
+        guard: impl FnMut() -> runtime_ipc::Result<()>,
+    ) -> Result<Box<crate::native_protection::ProtectionResponse>> {
+        use crate::pndr_api::{Command, Response};
+        self.managed_identity()?;
+        let command = TypedRuntimeCommand::ContactPayment {
+            operation: Command::Protection { request },
+        };
+        let response = self.managed_call_guarded(command.clone(), authorization, guard)?;
+        if !response.valid_for(&command) {
+            return Err(ClientError::Invalid);
+        }
+        match (response.status, response.contact_payment) {
+            (ResponseStatus::Observed, Some(Response::Protection { observation })) => {
+                Ok(observation)
+            }
+            (ResponseStatus::Deferred, _) => Err(ClientError::Deferred),
+            (ResponseStatus::Unknown, _) => Err(ClientError::UnknownQueryOriginal),
+            (ResponseStatus::Refused, _) => Err(ClientError::RuntimeRefused),
+            _ => Err(ClientError::Invalid),
         }
     }
 

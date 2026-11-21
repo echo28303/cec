@@ -1365,6 +1365,7 @@ impl Providers {
             root: root.to_owned(),
         };
         let executable = std::env::current_exe().map_err(|_| Error::StorageUnavailable)?;
+        let repair_maintainer = protection_repair::prepare_maintainer(root)?;
         for domain in 0..2 {
             let swaps_s18 = l::is_swaps_s18_root(root);
             let mut request = if swaps_s18 { SWAPS_S18_TAG } else { TAG }.to_vec();
@@ -1374,6 +1375,9 @@ impl Providers {
             request.push(domain);
             for index in (0..roots.len()).step_by(2) {
                 path_blob(&mut request, &roots[index + domain as usize])?;
+            }
+            if let Some(public_key) = repair_maintainer {
+                request.extend(public_key);
             }
             let plan = provider_plan_path(root, domain, &request);
             s26::stable(&plan, &request)?;
@@ -1546,7 +1550,15 @@ fn provider(raw: &[u8]) -> Result<()> {
         l::need(path == root.join(name))?;
         selected.push(path);
     }
+    let _repair_maintainer: Option<p::Id> =
+        if root == Path::new(pndr_mailbox::pndr_s28_grant::WALLET_W21_W27_S04_ROOT) {
+            Some(r.array()?)
+        } else {
+            None
+        };
     r.end()?;
+    #[cfg(feature = "s04-disposable-fixture")]
+    let mut disposable = None;
     for path in selected {
         s26::stale_socket(&path.join("m.sock"))?;
         let node = Node::open_with_clock(
@@ -1556,6 +1568,12 @@ fn provider(raw: &[u8]) -> Result<()> {
         )?;
         if l::is_swaps_s08_root(&root) {
             node.control().require_original_catalog_delivery()?;
+        }
+        #[cfg(feature = "s04-disposable-fixture")]
+        if root == Path::new(pndr_mailbox::pndr_s28_grant::WALLET_W21_W27_S04_ROOT)
+            && path == root.join("q/ra")
+        {
+            disposable = Some(node.control());
         }
         nodes.push(node);
     }
@@ -1576,14 +1594,37 @@ fn provider(raw: &[u8]) -> Result<()> {
             }
         }));
     }
-    while !STOP.load(Ordering::SeqCst) && threads.iter().all(|t| !t.is_finished()) {
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let monitor = (|| {
+        while !STOP.load(Ordering::SeqCst) && threads.iter().all(|t| !t.is_finished()) {
+            #[cfg(feature = "s04-disposable-fixture")]
+            if let Some(control) = disposable.as_ref() {
+                use pndr_mailbox::copy_repair::{RepairSelection, SELECTION_LEN};
+
+                let request = root.join("s04-copy-repair");
+                if request.try_exists().map_err(|_| Error::StorageUnavailable)? {
+                    let raw = l::read(&request, SELECTION_LEN)?;
+                    control.omit_disposable_copy(
+                        &RepairSelection::parse(&raw)?,
+                        _repair_maintainer.ok_or(Error::Denied)?,
+                    )?;
+                    protection_repair::publish_fixture_file(
+                        &root,
+                        "s04-copy-lost",
+                        &p::hash(&raw, &Metrics::default()),
+                    )?;
+                    disposable = None;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    })();
     flag.store(true, Ordering::SeqCst);
     let mut good = true;
     for child in threads {
         good &= matches!(child.join(), Ok(Ok(())));
     }
+    monitor?;
     l::need(good)
 }
 

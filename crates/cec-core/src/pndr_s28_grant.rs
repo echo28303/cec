@@ -20,19 +20,24 @@ pub const WALLET_W16_W20_S05_ATOMIC_REPAIR_ROOT: &str = "/media/echo/WD4TB1/priv
 pub const WALLET_W16_W20_S05_ATOMIC_REPAIR_PROTECTED_WORKER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s05/fixture-work/run-03/protected-worker";
 pub const WALLET_W16_W20_S05_SPLIT_REPAIR_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s05/fixture-work/run-04";
 pub const WALLET_W16_W20_S05_SPLIT_REPAIR_PROTECTED_WORKER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s05/fixture-work/run-04/protected-worker";
-pub const W16_W20_FINANCIAL_ROOTS: [&str; 5] = [
+/// Fresh disposable W21–W27 protection repair under the existing S28 layout.
+pub const WALLET_W21_W27_S04_ROOT: &str = "/dev/shm/cec-w21-s04-r1";
+pub const WALLET_W21_W27_S04_PROTECTED_WORKER_ROOT: &str = "/dev/shm/cec-w21-s04-r1/protected-worker";
+pub const W16_W20_FINANCIAL_ROOTS: [&str; 6] = [
     WALLET_W16_W20_S03_ROOT,
     WALLET_W16_W20_S05_ROOT,
     WALLET_W16_W20_S05_SPLIT_ROOT,
     WALLET_W16_W20_S05_ATOMIC_REPAIR_ROOT,
     WALLET_W16_W20_S05_SPLIT_REPAIR_ROOT,
+    WALLET_W21_W27_S04_ROOT,
 ];
-pub const W16_W20_FINANCIAL_WORKER_ROOTS: [&str; 5] = [
+pub const W16_W20_FINANCIAL_WORKER_ROOTS: [&str; 6] = [
     WALLET_W16_W20_S03_PROTECTED_WORKER_ROOT,
     WALLET_W16_W20_S05_PROTECTED_WORKER_ROOT,
     WALLET_W16_W20_S05_SPLIT_PROTECTED_WORKER_ROOT,
     WALLET_W16_W20_S05_ATOMIC_REPAIR_PROTECTED_WORKER_ROOT,
     WALLET_W16_W20_S05_SPLIT_REPAIR_PROTECTED_WORKER_ROOT,
+    WALLET_W21_W27_S04_PROTECTED_WORKER_ROOT,
 ];
 pub const DPOS_B04_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b04/financial-01";
 pub const DPOS_B04_PROTECTED_WORKER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b04/financial-01/protected-worker";

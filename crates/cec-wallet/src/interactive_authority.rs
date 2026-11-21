@@ -146,6 +146,31 @@ struct State {
     protected: bool,
     pending: BTreeMap<[u8; 32], Pending>,
     private_tokens: BTreeMap<[u8; 32], PrivateToken>,
+    #[cfg(feature = "pndr-send-candidate")]
+    protection_selection: Option<ProtectionSelection>,
+}
+impl State {
+    fn clear_ephemeral(&mut self) {
+        self.pending.clear();
+        self.private_tokens.clear();
+        #[cfg(feature = "pndr-send-candidate")]
+        {
+            self.protection_selection = None;
+        }
+    }
+}
+#[cfg(feature = "pndr-send-candidate")]
+struct ProtectionSelection {
+    original: crate::native_protection::ProtectionRequest,
+    lease: Arc<dyn Fn() -> crate::Result<std::fs::File> + Send + Sync>,
+}
+#[cfg(feature = "pndr-send-candidate")]
+impl ProtectionSelection {
+    fn matches(&self, request: &crate::native_protection::ProtectionRequest) -> bool {
+        self.original.ticket == request.ticket
+            && self.original.original_command_id == request.original_command_id
+            && self.original.original_request_sha256_hex == request.original_request_sha256_hex
+    }
 }
 pub(crate) struct InteractiveAuthority {
     instance: [u8; 32],
@@ -337,14 +362,12 @@ impl InteractiveAuthority {
         s.configuration = configuration;
         // Grants/projections belong to the previous custody selection, even
         // though the already authenticated native session remains the same.
-        s.pending.clear();
-        s.private_tokens.clear();
+        s.clear_ephemeral();
         Ok(())
     }
     fn invalidate_locked(&self, s: &mut State) {
         s.session = None;
-        s.pending.clear();
-        s.private_tokens.clear();
+        s.clear_ephemeral();
         s.generation = s.generation.saturating_add(1);
         if let Ok(mut chain) = self.chain.lock() {
             chain.1 = None;
@@ -413,6 +436,8 @@ impl InteractiveAuthority {
                 protected,
                 pending: BTreeMap::new(),
                 private_tokens: BTreeMap::new(),
+                #[cfg(feature = "pndr-send-candidate")]
+                protection_selection: None,
             }),
             revocations: Mutex::new(Vec::new()),
             configuration_check: Mutex::new(None),
@@ -446,8 +471,7 @@ impl InteractiveAuthority {
             }
         }
         s.session = Some(secret);
-        s.pending.clear();
-        s.private_tokens.clear();
+        s.clear_ephemeral();
         Ok(Session {
             instance: self.instance,
             secret,
@@ -580,11 +604,129 @@ impl InteractiveAuthority {
             command,
             TypedRuntimeCommand::ContactPayment {
                 operation: crate::pndr_api::Command::Contribute { .. }
+                    | crate::pndr_api::Command::Protection { .. }
             }
         ) {
             return Err(AuthorityError::Refused);
         }
         self.preview_exact(session, classify(command), self.digest(command)?)
+    }
+
+    #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+    pub(crate) fn bind_protection_selection(
+        &self,
+        session: &Session,
+        original: crate::native_protection::ProtectionRequest,
+        lease: Arc<dyn Fn() -> crate::Result<std::fs::File> + Send + Sync>,
+    ) -> Result<()> {
+        use crate::native_protection::ProtectionAction;
+        let mut state = self.checked_state()?;
+        if !state.protected
+            || !self.session_valid(&state, session)
+            || original.action != ProtectionAction::StartObserve
+            || !original.valid()
+        {
+            return Err(AuthorityError::Refused);
+        }
+        let _current_selection = lease().map_err(|_| AuthorityError::Refused)?;
+        state.protection_selection = Some(ProtectionSelection { original, lease });
+        Ok(())
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn lease_protection_selection(
+        &self,
+        request: &crate::native_protection::ProtectionRequest,
+    ) -> Result<std::fs::File> {
+        let state = self.checked_state()?;
+        Self::checked_protection_lease(&state, request)
+    }
+
+    /// Orders the repair handoff against Lock, selection replacement, and
+    /// chain-grant retirement. The callback performs one bounded nonblocking
+    /// IPC handoff and must not reenter native authority.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn dispatch_protection_selection<T>(
+        &self,
+        request: &crate::native_protection::ProtectionRequest,
+        expected_epoch: u64,
+        expected_chain: Option<u64>,
+        dispatch: impl FnOnce() -> T,
+    ) -> Result<T> {
+        use crate::native_protection::ProtectionAction;
+        if request.action != ProtectionAction::StartRepair || !request.valid() {
+            return Err(AuthorityError::Refused);
+        }
+        self.with_current_protection(request, expected_epoch, expected_chain, dispatch)
+    }
+
+    /// Order the actor's small protected metadata commit with selection and
+    /// lifecycle changes. Remote work and wallet/proof checks happen outside
+    /// this admission point.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn with_current_protection<T>(
+        &self,
+        request: &crate::native_protection::ProtectionRequest,
+        expected_epoch: u64,
+        expected_chain: Option<u64>,
+        commit: impl FnOnce() -> T,
+    ) -> Result<T> {
+        let state = self.checked_state()?;
+        let _lease = Self::checked_protection_lease(&state, request)?;
+        if state.generation != expected_epoch
+            || expected_chain.is_some_and(|epoch| self.chain_epoch().ok() != Some(epoch))
+        {
+            return Err(AuthorityError::Refused);
+        }
+        Ok(commit())
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    fn checked_protection_lease(
+        state: &State,
+        request: &crate::native_protection::ProtectionRequest,
+    ) -> Result<std::fs::File> {
+        let selected = state
+            .protection_selection
+            .as_ref()
+            .filter(|selected| state.session.is_some() && selected.matches(request))
+            .ok_or(AuthorityError::Refused)?;
+        (selected.lease)().map_err(|_| AuthorityError::Refused)
+    }
+
+    #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+    pub(crate) fn publish_protection_selection<T>(
+        &self,
+        session: &Session,
+        request: &crate::native_protection::ProtectionRequest,
+        publish: impl FnOnce() -> T,
+    ) -> Result<T> {
+        let state = self.checked_state()?;
+        if !self.session_valid(&state, session) {
+            return Err(AuthorityError::Refused);
+        }
+        let _lease = Self::checked_protection_lease(&state, request)?;
+        Ok(publish())
+    }
+
+    #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+    pub(crate) fn protection_repair_grant(
+        &self,
+        session: &Session,
+        command: &TypedRuntimeCommand,
+    ) -> Result<WireAuthorization> {
+        use crate::native_protection::ProtectionAction;
+        let TypedRuntimeCommand::ContactPayment {
+            operation: crate::pndr_api::Command::Protection { request },
+        } = command
+        else {
+            return Err(AuthorityError::Refused);
+        };
+        if request.action != ProtectionAction::StartRepair || !request.valid() {
+            return Err(AuthorityError::Refused);
+        }
+        let preview = self.preview_exact(session, ActionClass::Ordinary, self.digest(command)?)?;
+        self.approve_ordinary(session, &preview)
     }
 
     #[cfg(feature = "pndr-send-candidate")]
@@ -973,6 +1115,18 @@ impl InteractiveAuthority {
         #[cfg(feature = "pndr-send-candidate")]
         {
             use TypedRuntimeCommand as T;
+            if let T::ContactPayment {
+                operation: crate::pndr_api::Command::Protection { request },
+            } = command
+            {
+                if !s
+                    .protection_selection
+                    .as_ref()
+                    .is_some_and(|selected| selected.matches(request))
+                {
+                    return Err(AuthorityError::Refused);
+                }
+            }
             let token = match command {
                 T::ControlCollect { token } | T::ControlCancel { token } => {
                     Some((token, PrivateKind::Control))
@@ -1255,6 +1409,11 @@ pub(crate) fn classify(command: &TypedRuntimeCommand) -> ActionClass {
         T::ContactPayment { operation } => {
             use crate::pndr_api::Command as C;
             match operation {
+                C::Protection { request } => match request.action {
+                    crate::native_protection::ProtectionAction::StartRepair => Ordinary,
+                    crate::native_protection::ProtectionAction::StartObserve
+                    | crate::native_protection::ProtectionAction::Collect => Read,
+                },
                 C::Supply { request, .. } => classify_supply(request),
                 C::EstimateSupply { request, .. } => match classify_supply(request) {
                     Ordinary => Read,

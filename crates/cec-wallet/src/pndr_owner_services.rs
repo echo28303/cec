@@ -902,6 +902,87 @@ pub(crate) struct ProtectedCommand {
     original_sender: Option<NamOriginalSenderBinding>,
 }
 
+/// Detached diagnostics only receive checked encrypted material and an exact
+/// enrolled current writer to revalidate. They own no wallet or release job.
+pub(crate) struct ProtectionDiagnostics {
+    snapshot: ProtectionSnapshot,
+    source: protection::SocketProtectionSource,
+    writer: Arc<Authority>,
+    publication: Id,
+    current: [u8; 72],
+    pub(crate) required_until: u64,
+}
+
+impl ProtectionDiagnostics {
+    pub(crate) fn generation(&self) -> u64 {
+        self.snapshot.generation
+    }
+
+    pub(crate) fn check_wallet(&self, wallet: &mut WalletV2) -> Result<()> {
+        self.snapshot.check_current(wallet, self.snapshot.command)?;
+        self.check_writer()
+    }
+
+    pub(crate) fn check_writer(&self) -> Result<()> {
+        let current = self
+            .writer
+            .escape_context(self.snapshot.selection)
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        if current.0 != self.publication
+            || current.1.to_be_bytes() != self.current[32..40]
+            || current.2 != self.current[40..]
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn refresh(
+        &mut self,
+        dispatch: &protection::CopyDispatch<'_>,
+    ) -> protection::Result<protection::CheckedProtection> {
+        self.source.refresh_passive(dispatch)
+    }
+
+    pub(crate) fn inspect_copy(
+        &self,
+        dispatch: &protection::CopyDispatch<'_>,
+    ) -> protection::Result<protection::CheckedCopy> {
+        self.source.inspect_copy(&self.current, dispatch)
+    }
+
+    pub(crate) fn restore(
+        &self,
+        target: &protection::CheckedCopy,
+        ciphertext: &[u8],
+        repair_id: Id,
+        dispatch: &protection::CopyDispatch<'_>,
+    ) -> protection::Result<()> {
+        self.source.restore_copy(&self.current, target, ciphertext, repair_id, dispatch)
+    }
+
+    pub(crate) fn exact_ciphertext(
+        &self,
+        wallet: &mut WalletV2,
+        target: &protection::CheckedCopy,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        self.check_wallet(wallet)?;
+        let frames = wallet
+            .store
+            .pndr_frames(&self.snapshot.command)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let mut matches = frames.into_iter().filter(|frame| {
+            frame.note.len() == target.length
+                && <Id>::from(Sha256::digest(&frame.note)) == target.digest
+        });
+        let mut frame = matches.next().ok_or(WalletError::RecoveryGuarded)?;
+        if matches.next().is_some() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(Zeroizing::new(std::mem::take(&mut frame.note)))
+    }
+}
+
 /// Original policy provenance for one immutable NAM operation. Only this
 /// module's verified restored-service path constructs it; raw selected catalog
 /// references and current writer/ESCAPE authority remain unchanged.
@@ -6254,6 +6335,57 @@ impl PndrOwnerServices {
         wallet: &mut WalletV2,
         command: Id,
     ) -> Result<ProtectionJob> {
+        let (snapshot, protected, uploads) =
+            self.prepare_protection_with_material(wallet, command, true)?;
+        Ok(ProtectionJob::Upload {
+            snapshot,
+            uploads,
+            protected,
+        })
+    }
+
+    pub(crate) fn prepare_protection_diagnostics(
+        &self,
+        wallet: &mut WalletV2,
+        command: Id,
+    ) -> Result<ProtectionDiagnostics> {
+        if self.record_key().is_none()
+            || self.config.replacement_bootstrap.is_some()
+            || local_codec_capacity(self.config.archive_codec) != Capacity::S28LocalV1
+            || self.trusted_now()? >= self.config.required_until
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let (snapshot, protected, _) =
+            self.prepare_protection_with_material(wallet, command, false)?;
+        let writer = self.connect()?;
+        let (publication, generation, session) = writer
+            .escape_context(snapshot.selection)
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        let mut current = [0; 72];
+        current[..32].copy_from_slice(&snapshot.selection);
+        current[32..40].copy_from_slice(&generation.to_be_bytes());
+        current[40..].copy_from_slice(&session);
+        let selected = ProtectionDiagnostics {
+            snapshot,
+            source: protected.source,
+            writer,
+            publication,
+            current,
+            required_until: self.config.required_until,
+        };
+        selected.snapshot.check_current(wallet, command)?;
+        Ok(selected)
+    }
+
+    /// Build the exact same checked obligation for inspection without preparing
+    /// a deposit/protection request or granting financial release authority.
+    fn prepare_protection_with_material(
+        &self,
+        wallet: &mut WalletV2,
+        command: Id,
+        prepare_upload: bool,
+    ) -> Result<(ProtectionSnapshot, ProtectedCommand, Vec<ProtectionUpload>)> {
         #[cfg(test)]
         eprintln!("PNDR_PROTECTION_PREPARE inventory");
         let snapshot = ProtectionSnapshot::capture(wallet, command)?;
@@ -6289,6 +6421,7 @@ impl PndrOwnerServices {
             &enrollment,
             nam_source.as_ref(),
             nam_selection,
+            prepare_upload,
         )?;
         let PreparedProtectionMaterial {
             snapshot,
@@ -6308,16 +6441,16 @@ impl PndrOwnerServices {
             self.config.required_until,
         ))?
         .with_receiver_endpoint_evidence(self.receiver_evidence.clone())?;
-        Ok(ProtectionJob::Upload {
+        Ok((
             snapshot,
-            uploads,
-            protected: ProtectedCommand {
+            ProtectedCommand {
                 command,
                 archive,
                 source,
                 original_sender,
             },
-        })
+            uploads,
+        ))
     }
 
     pub(crate) fn release_to(
@@ -8922,6 +9055,7 @@ pub(crate) fn prepare_scalar_protection(
         &enrollment,
         None,
         None,
+        true,
     )?;
     if material.enrollments.len() != 1
         || material.uploads.len() != 1
@@ -8991,6 +9125,7 @@ fn prepare_protection_material(
     enrollment: &[u8],
     nam_source: Option<&crate::pndr_owner_restore::NamHistorySourceV1>,
     nam_selection: Option<&crate::pndr_owner_replacement::SelectedArrangement>,
+    prepare_upload: bool,
 ) -> Result<PreparedProtectionMaterial> {
     let (pair, _, _) = guarded(protection::enrollment_context(&enrollment))?;
     if pair.original != ctx.original.0 {
@@ -9106,10 +9241,12 @@ fn prepare_protection_material(
             generation,
             ancestors,
         });
-        objects
-            .entry(scope)
-            .or_default()
-            .push((scope, bytes.to_vec()));
+        if prepare_upload {
+            objects
+                .entry(scope)
+                .or_default()
+                .push((scope, bytes.to_vec()));
+        }
         Ok(index)
     };
     let mut enrollments = BTreeMap::<Id, Vec<u8>>::new();
@@ -9348,9 +9485,9 @@ fn prepare_protection_material(
     if enrollments.is_empty() {
         enrollments.insert([0; 32], enrollment.to_vec());
     }
-    let sender_objects = objects.get(&Scope::Sender).ok_or(WalletError::Artifact)?;
     let mut uploads = Vec::new();
-    for route in enrollments.keys() {
+    for route in enrollments.keys().filter(|_| prepare_upload) {
+        let sender_objects = objects.get(&Scope::Sender).ok_or(WalletError::Artifact)?;
         let mut selected = if *route == [0; 32] {
             Vec::new()
         } else {

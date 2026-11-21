@@ -71,6 +71,11 @@ pub(crate) mod bitcoin;
 #[path = "swap_claim_continuation.rs"]
 pub(crate) mod claim_continuation;
 
+#[path = "pndr_protection_history.rs"]
+mod protection_history;
+#[path = "pndr_protection_maintenance.rs"]
+mod protection_maintenance;
+
 // S06 reviews only ordinary contact payments. A request-linked Payment owns
 // additional request duties and must not acquire this bounded effect scope.
 fn recovered_payment_supported(operation: &WorkflowOperation) -> bool {
@@ -712,6 +717,7 @@ pub(crate) enum OwnerNetworkJob {
     #[cfg(feature = "pndr-local-network-candidate")]
     StakingSubmit(crate::dpos_owner::DposSubmitJob),
     Protection(ProtectionJob),
+    ProtectionMaintenance(Box<protection_maintenance::Work>),
     Request {
         command: Option<[u8; 16]>,
         job: RequestJob,
@@ -731,6 +737,7 @@ pub(crate) enum OwnerNetworkResult {
     #[cfg(feature = "pndr-local-network-candidate")]
     StakingSubmitted(crate::dpos_owner::DposSubmitResult),
     Protection(ProtectionResult),
+    ProtectionMaintenance(Box<protection_maintenance::Done>),
     Request {
         command: Option<[u8; 16]>,
         result: RequestResult,
@@ -838,6 +845,8 @@ pub(crate) struct PndrOwnerBackend {
     last_discovery: Option<(u16, u16)>,
     control_jobs: ControlJobs,
     snapshot_jobs: SnapshotJobs,
+    protection_slot: Option<protection_maintenance::Slot>,
+    protection_target: Option<protection_history::RepairIdentity>,
 }
 // Closed scalar diagnostics only: no identifiers, paths or private payloads.
 fn backend_error_class(error: &WalletError) -> &'static str {
@@ -2647,6 +2656,8 @@ impl PndrOwnerBackend {
             last_discovery: None,
             control_jobs: ControlJobs::default(),
             snapshot_jobs: SnapshotJobs::default(),
+            protection_slot: None,
+            protection_target: None,
         })
     }
     /// The new Contact disposition is unconsumed DATA until an exact Continue
@@ -4847,6 +4858,7 @@ impl PndrOwnerBackend {
                             Some(command_id),
                         )
                     }
+                    Command::Protection { .. } => Err(WalletError::RecoveryGuarded),
                     Command::FeeFacts { command_id } => {
                         let command = local(&command_id)?;
                         if self.pending.as_ref().is_some_and(|pending| {
@@ -9004,6 +9016,21 @@ impl Backend for PndrOwnerBackend {
         &mut self,
         request: RuntimeRequest,
     ) -> std::result::Result<RuntimeResponse, ActorError> {
+        if matches!(
+            request.command,
+            TypedRuntimeCommand::ContactPayment { operation: Command::Protection { .. } }
+        ) {
+            return Ok(self.protection_command(request.command)
+                .unwrap_or_else(|error| RuntimeResponse::refused(code(&error))));
+        }
+        if self.protection_slot.as_ref().is_some_and(protection_maintenance::Slot::active)
+            && !matches!(request.command, TypedRuntimeCommand::Status | TypedRuntimeCommand::Stop)
+        {
+            let mut response = RuntimeResponse::new(ResponseStatus::Deferred);
+            response.error_code = Some(ResponseCode::TransportBusy);
+            response.command_id = request.command.command_id().map(str::to_owned);
+            return Ok(response);
+        }
         if self.current_chain_selected()
             && crate::native_chain_trust::requires_current(&request.command)
             && self.chain_dispatch().is_err()
@@ -9274,6 +9301,15 @@ impl Backend for PndrOwnerBackend {
             .as_ref()
             .and_then(|selected| selected.s18_effect_deadline())
             .map(cec_abci::pndr_transport::request_deadline_scope);
+        if self.protection_slot.as_ref().is_some_and(protection_maintenance::Slot::active) {
+            if pool == Pool::Network && self.inflight.is_none() && !self.policy.paused
+                && let Some((ticket, work)) = self.protection_work()
+            {
+                self.inflight = Some((ticket, pool));
+                return Ok(Some(WorkJob::Network { ticket, job: OwnerNetworkJob::ProtectionMaintenance(work) }));
+            }
+            return Ok(None);
+        }
         // No current permission survives an expiry or selected trust change.
         // Refusal leaves original operations and their input locks intact.
         let chain = match self.chain_dispatch() {
@@ -10028,6 +10064,9 @@ impl Backend for PndrOwnerBackend {
                 .run()
                 .map(OwnerNetworkResult::Protection)
                 .map_err(|_| WorkerError::Failed),
+            OwnerNetworkJob::ProtectionMaintenance(job) => job.run()
+                .map(Box::new)
+                .map(OwnerNetworkResult::ProtectionMaintenance),
             OwnerNetworkJob::Request { command, job } => RequestRuntime::run(job)
                 .map(|result| OwnerNetworkResult::Request { command, result })
                 .map_err(|_| WorkerError::Failed),
@@ -10112,6 +10151,19 @@ impl Backend for PndrOwnerBackend {
         ticket: JobTicket,
         result: WorkerResult<Self::ProofResult, Self::NetworkResult>,
     ) -> std::result::Result<Apply, ActorError> {
+        if ticket.scope == TicketScope::Protection {
+            let output = match result {
+                WorkerResult::Network(Ok(OwnerNetworkResult::ProtectionMaintenance(output))) => Some(*output),
+                _ => None,
+            };
+            return Ok(if self.protection_result(ticket, output).is_ok() {
+                Apply::Applied
+            } else {
+                self.protection_slot = None;
+                self.protection_target = None;
+                Apply::StaleRetained
+            });
+        }
         // Detached results are facts about the original, not new authority.
         // Retain receipts/UNKNOWN and completed proof bytes even if chain trust
         // or lifecycle permission expired while a worker was waiting.
@@ -10271,6 +10323,9 @@ impl Backend for PndrOwnerBackend {
         }
         let request_work = self.request_work.take();
         let applied = match result {
+            WorkerResult::Network(Ok(OwnerNetworkResult::ProtectionMaintenance(_))) => {
+                return Ok(Apply::StaleRetained);
+            }
             WorkerResult::Proof(Ok(
                 OwnerProofResult::Control(_) | OwnerProofResult::Snapshot(_),
             )) => {
@@ -10726,6 +10781,11 @@ impl Backend for PndrOwnerBackend {
         ticket: JobTicket,
         result: WorkerResult<Self::ProofResult, Self::NetworkResult>,
     ) -> std::result::Result<Apply, ActorError> {
+        if ticket.scope == TicketScope::Protection {
+            self.protection_slot = None;
+            self.protection_target = None;
+            return Ok(Apply::StaleRetained);
+        }
         #[cfg(feature = "pndr-local-network-candidate")]
         let result = match result {
             WorkerResult::Network(Ok(OwnerNetworkResult::StakingSubmitted(result))) => {
@@ -10800,6 +10860,13 @@ impl Backend for PndrOwnerBackend {
         ticket: JobTicket,
         _reason: DeferReason,
     ) -> std::result::Result<(), ActorError> {
+        if ticket.scope == TicketScope::Protection {
+            if self.protection_result(ticket, None).is_err() {
+                self.protection_slot = None;
+                self.protection_target = None;
+            }
+            return Ok(());
+        }
         if ticket.scope == TicketScope::Snapshot {
             self.snapshot_jobs.complete(ticket, None);
             return Ok(());
@@ -10942,6 +11009,8 @@ impl Backend for PndrOwnerBackend {
     fn cancel_all_durable(&mut self, reason: DeferReason) -> std::result::Result<(), ActorError> {
         self.control_jobs.clear();
         self.snapshot_jobs.clear();
+        self.protection_slot = None;
+        self.protection_target = None;
         // Process shutdown invalidates work tickets, not the owner's retained
         // pause preference. Reopening still never resumes a monetary operation
         // from a stored row, but explicit discovery remains usable.

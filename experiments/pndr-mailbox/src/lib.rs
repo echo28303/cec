@@ -21,7 +21,7 @@ pub mod pndr_s28_capacity;
 pub mod pndr_s28_grant;
 pub mod protocol;
 pub mod store;
-pub use store::{admission, catalog, catalog_authority, journal, migration, publication};
+pub use store::{admission, catalog, catalog_authority, copy_repair, journal, migration, publication};
 
 use protocol::{Header, MAX_REQUEST, REQUEST_FIXED};
 use std::{
@@ -375,6 +375,17 @@ fn peer_allowed(stream: &UnixStream) -> bool {
             && cred.uid == libc::geteuid()
     }
 }
+fn copy_peer_waiting(stream: &UnixStream) -> bool {
+    let mut descriptor = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLRDHUP,
+        revents: 0,
+    };
+    // The repair requester keeps its connection open waiting for the reply.
+    // A timed-out queued write may not acquire authority after sender FENCE.
+    unsafe { libc::poll(&mut descriptor, 1, 0) == 0 }
+}
+
 struct WorkerPermit(Arc<Metrics>);
 impl Drop for WorkerPermit {
     fn drop(&mut self) {
@@ -421,6 +432,7 @@ pub struct Node {
     socket: PathBuf,
     socket_path: local_socket::PinnedSocketPath,
     metrics: Arc<Metrics>,
+    cut_role: Option<copy_repair::CutRole>,
 }
 /// Narrow owner-local administration. This grants no protocol capability or
 /// signing-key access and does not permit deleting or re-enabling obligations.
@@ -433,6 +445,15 @@ impl Control {
     /// no migration can retire delivery under an unchanged catalog HEAD.
     pub fn require_original_catalog_delivery(&self) -> Result<()> {
         self.store.require_original_catalog_delivery()
+    }
+
+    #[cfg(feature = "s04-disposable-fixture")]
+    pub fn omit_disposable_copy(
+        &self,
+        selection: &copy_repair::RepairSelection,
+        maintainer: protocol::Id,
+    ) -> Result<()> {
+        self.store.omit_disposable_copy(selection, maintainer)
     }
 
     /// Complete one exact expired, unreleased reservation using this provider's
@@ -482,6 +503,7 @@ impl Node {
             metrics,
             clock,
             admission_free_bytes,
+            None,
         )
     }
     /// Explicit private listener alias for isolated nonfinancial transport
@@ -493,20 +515,39 @@ impl Node {
         metrics: Arc<Metrics>,
         clock: Arc<dyn admission::Clock>,
     ) -> Result<Self> {
-        Self::open_at_socket_and_admission_floor(root, socket, metrics, clock, 0)
+        Self::open_at_socket_and_admission_floor(root, socket, metrics, clock, 0, None)
     }
+    /// Explicit launcher-only selection for an existing local funded copy.
+    pub fn open_with_copy_repair(
+        root: &Path,
+        metrics: Arc<Metrics>,
+        clock: Arc<dyn admission::Clock>,
+        authority: copy_repair::Authority,
+    ) -> Result<Self> {
+        Self::open_at_socket_and_admission_floor(
+            root,
+            &root.join("m.sock"),
+            metrics,
+            clock,
+            0,
+            Some(authority),
+        )
+    }
+
     fn open_at_socket_and_admission_floor(
         root: &Path,
         socket: &Path,
         metrics: Arc<Metrics>,
         clock: Arc<dyn admission::Clock>,
         admission_free_bytes: u64,
+        copy_repair: Option<copy_repair::Authority>,
     ) -> Result<Self> {
-        let store = Arc::new(store::Store::open_with_clock_and_admission_floor(
+        let store = Arc::new(store::Store::open_selected(
             root,
             metrics.clone(),
             clock,
             admission_free_bytes,
+            copy_repair,
         )?);
         if !socket.is_absolute()
             || !socket
@@ -545,6 +586,7 @@ impl Node {
             socket: socket.to_path_buf(),
             socket_path,
             metrics,
+            cut_role: copy_repair::cut_role(root),
         })
     }
     #[cfg(test)]
@@ -598,6 +640,7 @@ impl Node {
                         .peak(metric::WORKER_PEAK, self.metrics.snapshot()[metric::ACTIVE]);
                     let metrics = self.metrics.clone();
                     let store = self.store.clone();
+                    let cut_role = self.cut_role;
                     let started = Instant::now();
                     let deadline = started + Duration::from_secs(2);
                     workers.push(thread::spawn(move || {
@@ -813,6 +856,9 @@ impl Node {
                                 if let Some(hook) = &store.hook {
                                     hook(Stage::BeforeWork)?;
                                 }
+                                let _cut = (cut_role == Some(copy_repair::CutRole::Sender))
+                                    .then(|| copy_repair::sender_cut_guard(true))
+                                    .transpose()?;
                                 let data = store.handle13(&header, &body)?;
                                 Ok(migration::response(op, &query, Ok(data)).to_vec())
                             } else if s12pub {
@@ -859,6 +905,19 @@ impl Node {
                                 if let Some(hook) = &store.hook {
                                     hook(Stage::BeforeWork)?;
                                 }
+                                let observe_only = matches!(
+                                    h.op,
+                                    publication::OBSERVE
+                                        | publication::GET
+                                        | publication::GET_BATCH
+                                        | publication::CURRENT
+                                        | publication::GET_ESCAPE
+                                        | publication::GET_ESCAPE_FOR
+                                );
+                                let _cut = (cut_role == Some(copy_repair::CutRole::Sender)
+                                    && !observe_only)
+                                    .then(|| copy_repair::sender_cut_guard(true))
+                                    .transpose()?;
                                 in_process::execute(
                                     &store,
                                     in_process::Operation::Publication(&h, &body),
@@ -892,6 +951,10 @@ impl Node {
                                     deadline,
                                     &metrics,
                                 )?;
+                                let _cut = (cut_role == Some(copy_repair::CutRole::Sender)
+                                    && h.op != journal::OBSERVE)
+                                    .then(|| copy_repair::sender_cut_guard(true))
+                                    .transpose()?;
                                 in_process::execute(
                                     &store,
                                     in_process::Operation::Journal(&h, &body[..h.length]),
@@ -946,7 +1009,11 @@ impl Node {
                                     &store.pin(),
                                     &metrics,
                                 )?;
-                                store.authorize10(&h.permission)?;
+                                if matches!(h.op, copy_repair::PROBE | copy_repair::RESTORE) {
+                                    store.authorize_copy_repair_header(&h)?;
+                                } else {
+                                    store.authorize10(&h.permission)?;
+                                }
                                 if h.length > store.admission_materialize_limit() {
                                     return Err(Error::Denied);
                                 }
@@ -969,6 +1036,13 @@ impl Node {
                                     } else {
                                         Stage::BeforeWork
                                     })?;
+                                }
+                                let cut = (cut_role == Some(copy_repair::CutRole::Recipient)
+                                    && h.op == copy_repair::RESTORE)
+                                    .then(|| copy_repair::sender_cut_guard(false))
+                                    .transpose()?;
+                                if cut.is_some() && !copy_peer_waiting(&stream) {
+                                    return Err(Error::Denied);
                                 }
                                 in_process::execute(&store, in_process::Operation::Admission(&h, &bytes))
                             } else {
