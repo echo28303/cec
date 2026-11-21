@@ -252,6 +252,10 @@ fn check_pre_protection_continuation(root: &Path) {
             path.display()
         );
     }
+    check_retained_service_inputs(root);
+}
+
+fn check_retained_service_inputs(root: &Path) {
     for relative in [
         "clock",
         "funding-origin",
@@ -281,10 +285,58 @@ fn check_pre_protection_continuation(root: &Path) {
         });
         assert!(
             metadata.is_file(),
-            "S02 retained pre-protection input kind: {}",
+            "S02 retained provider input kind: {}",
             path.display()
         );
     }
+}
+
+fn require_empty_client_state(path: &Path) {
+    crate::pndr_owner_setup::private_directory(path).unwrap();
+    assert!(
+        fs::read_dir(path).unwrap().next().is_none(),
+        "S02 saved-ready continuation encountered retained client state: {}",
+        path.display()
+    );
+}
+
+fn check_saved_ready_continuation(root: &Path) {
+    let owner = binding::owner_root(root);
+    let custody = root.join("fee-custody");
+    for path in [
+        root.join("owner-chain-guard"),
+        root.join("owner/chain-trust-binding"),
+        root.join("o"),
+        root.join("o.control"),
+        root.join("r"),
+        root.join("r.control"),
+        binding::restored_root(root),
+        fee_file(&custody, PROTECTED, "group"),
+        fee_file(&custody, PROTECTED, "candidate"),
+        fee_file(&custody, PROTECTED_OMITTED, "group"),
+        fee_file(&custody, PROTECTED_OMITTED, "candidate"),
+    ] {
+        assert!(
+            matches!(fs::symlink_metadata(&path), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+            "S02 saved-ready continuation encountered a later-stage record: {}",
+            path.display()
+        );
+    }
+    for state in ["runtime-client", "runtime-client-concurrent"] {
+        let path = owner.join(state);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => require_empty_client_state(&path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => panic!("S02 retained client state metadata: {error}"),
+        }
+    }
+    require_empty_client_state(&root.join("fee-protected"));
+    assert!(
+        fs::symlink_metadata(root.join("protected-history-trust.json"))
+            .unwrap()
+            .is_file()
+    );
+    check_retained_service_inputs(root);
 }
 
 struct Fixture<'a> {
@@ -930,15 +982,20 @@ fn recovered_budget(
            "disposition":disposition})
 }
 
-fn exercise(fixture: &Fixture<'_>, funding: &[Id], deadline: Instant) -> Value {
+fn exercise(fixture: &Fixture<'_>, funding: &[Id], resume_saved: bool, deadline: Instant) -> Value {
     let root = &fixture.native.root;
     let custody = root.join("fee-custody");
     let target = candidate(&custody, TARGET);
     let reserve = reserve_bytes(&custody);
     let state_a = fixture.request.directory.join("runtime-client");
     let state_b = fixture.request.directory.join("runtime-client-concurrent");
-    crate::pndr_owner_setup::new_directory(&state_a).unwrap();
-    crate::pndr_owner_setup::new_directory(&state_b).unwrap();
+    for state in [&state_a, &state_b] {
+        if resume_saved && fs::symlink_metadata(state).is_ok() {
+            require_empty_client_state(state);
+        } else {
+            crate::pndr_owner_setup::new_directory(state).unwrap();
+        }
+    }
     let (wallet, session) = fixture.open(deadline, GuardMode::Create);
     let client = wallet
         .runtime_client(&session, &root.join("o"), &state_a)
@@ -1077,10 +1134,16 @@ fn phase() {
     let fields = value.as_object_mut().unwrap();
     let coordinator: PinnedFile =
         serde_json::from_value(fields.remove("coordinator").unwrap()).unwrap();
-    let resume: bool = fields
+    let resume_enrolled: bool = fields
         .remove("resume_enrolled_before_protection")
         .map(|value| serde_json::from_value(value).unwrap())
         .unwrap_or(false);
+    let resume_saved: bool = fields
+        .remove("resume_saved_before_contribution")
+        .map(|value| serde_json::from_value(value).unwrap())
+        .unwrap_or(false);
+    assert!(!(resume_enrolled && resume_saved));
+    let resume = resume_enrolled || resume_saved;
     let setup_height: Option<u64> = fields
         .remove("setup_history_height")
         .map(|value| serde_json::from_value(value).unwrap());
@@ -1091,8 +1154,11 @@ fn phase() {
     assert!(cec_core::dpos_s02_candidate::checked_run_root(root));
     assert!(file.starts_with(root) && file.canonicalize().unwrap() == file);
     crate::pndr_owner_setup::private_directory(root).unwrap();
-    if resume {
+    if resume_enrolled {
         check_pre_protection_continuation(root);
+    }
+    if resume_saved {
+        check_saved_ready_continuation(root);
     }
     let timeout = native.timeout_seconds.unwrap_or(900);
     assert!((1..=1800).contains(&timeout));
@@ -1186,28 +1252,32 @@ fn phase() {
             "local_authorization_b64":cec_api::encode(&authorization)},
         "history_helper_path":helper.path,"history_helper_sha256_hex":helper.sha256_hex,"binding":manifest["pndr_binding"],
     })).unwrap());
-    let ready = selected
-        .protect(
-            &create,
-            &environment,
-            service_settings.clone(),
-            history_trust,
-        )
-        .unwrap();
-    let saved = create.directory.join("saved");
-    crate::pndr_owner_setup::new_directory(&saved).unwrap();
-    let checked = selected
-        .save_recovery(
-            &ready,
-            &saved.join("original-kit.cec"),
-            &saved.join("original-card.cec"),
-        )
-        .unwrap();
-    assert!(checked.report.read_back_authenticated);
-    let status = selected.protection_status(&ready).unwrap();
-    assert_eq!(status.state, SetupState::ReadyToReceive);
-    assert!(status.service_protection_verified);
-    let card = ready.recovery_card();
+    let card = if resume_saved {
+        selected.retained_recovery_trust().unwrap()
+    } else {
+        let ready = selected
+            .protect(
+                &create,
+                &environment,
+                service_settings.clone(),
+                history_trust,
+            )
+            .unwrap();
+        let saved = create.directory.join("saved");
+        crate::pndr_owner_setup::new_directory(&saved).unwrap();
+        let checked = selected
+            .save_recovery(
+                &ready,
+                &saved.join("original-kit.cec"),
+                &saved.join("original-card.cec"),
+            )
+            .unwrap();
+        assert!(checked.report.read_back_authenticated);
+        let status = selected.protection_status(&ready).unwrap();
+        assert_eq!(status.state, SetupState::ReadyToReceive);
+        assert!(status.service_protection_verified);
+        ready.recovery_card()
+    };
     let funding = selected_funding(
         &selected,
         &create,
@@ -1215,7 +1285,6 @@ fn phase() {
         &service_settings,
         deadline,
     );
-    drop(ready);
     drop(setup);
     let fixture = Fixture {
         native: &native,
@@ -1229,6 +1298,6 @@ fn phase() {
         provider,
         card,
     };
-    let result = exercise(&fixture, &funding, deadline);
+    let result = exercise(&fixture, &funding, resume_saved, deadline);
     println!("S02_FEE_RESULT {result}");
 }

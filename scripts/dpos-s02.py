@@ -78,6 +78,19 @@ def protected_view(root):
     return view
 
 
+def protected_replay_scratch(root):
+    # This leaf stores independently reconstructed public history. The
+    # permit's free-space floor applies here as it does to native replay.
+    path = root / "owner-replay-scratch"
+    if not path.exists():
+        a8.b07.private_directory(path)
+    info = path.lstat()
+    need(path == path.resolve(strict=True) and path.is_dir() and info.st_uid == os.getuid()
+         and info.st_mode & 0o777 == 0o700 and info.st_dev == root.stat().st_dev,
+         "S02_PRIVATE_PUBLIC_REPLAY_SCRATCH")
+    return path
+
+
 def protected_command(root, request, command, environment, retained_view):
     """Give the selected protected caller custody and public history only."""
     shared = load_module("protected_launcher", "scripts/wallet-w04-w05-s01b.py")
@@ -117,7 +130,8 @@ def protected_command(root, request, command, environment, retained_view):
                "--clearenv", "--tmpfs", "/", "--proc", "/proc", "--dev", "/dev",
                "--tmpfs", "/dev/shm", "--tmpfs", "/tmp",
                "--bind", view, root, "--bind", root / "owner", root / "owner",
-               "--bind", public_output, public_output]
+               "--bind", public_output, public_output,
+               "--bind", protected_replay_scratch(root), root / "v0/public/staking/native-current-reader-v2"]
     for destination, source in {**loaders, **readonly}.items():
         sandbox += ["--ro-bind", source, destination]
     for key, value in {"PATH": "/usr/bin:/bin", "HOME": str(root), "TMPDIR": "/tmp", "LANG": "C",
@@ -417,8 +431,9 @@ class Live(a8.Live):
             target_id = self.fee("prepare", **self.history_inputs())["target_id"]
             self.native_fee_attempt("reserve")
         else:
-            target_id, setup_height, retained_view = retained
-            resume_fields = {"resume_enrolled_before_protection": True, "setup_history_height": setup_height}
+            target_id, setup_height, retained_view, saved = retained
+            flag = "resume_saved_before_contribution" if saved else "resume_enrolled_before_protection"
+            resume_fields = {flag: True, "setup_history_height": setup_height}
         provider = read(self.root / "pndr-binding.json")["workers"]["provider"]
         self.phase_peak = {}
         submission = None
@@ -585,7 +600,7 @@ def conditional_continuation(live, previous, revision):
     return target[0]
 
 
-def protected_continuation(live, previous, revision):
+def protected_continuation(live, previous, revision, *, saved_protection):
     rows = read(previous / "cleanup.json")
     need(all(row["group_empty"] and not row["forced"] for row in rows)
          and sum(row["label"] == "protected-protected" for row in rows) == 1,
@@ -603,14 +618,21 @@ def protected_continuation(live, previous, revision):
     need(artifacts.HEX.fullmatch(target) and reserves[0]["tx_id_hex"] == target
          and reserves[0]["observation"] == "NATIVE_REPLY"
          and reserves[0]["status"] == "RESERVED_NOT_PUBLISHED", "S02_RETAINED_PROTECTED_RESERVE")
-    saved = read(previous / "protected-protected.request.json")
-    need(saved["phase"] == "protected" and saved["root"] == str(live.root)
-         and saved["authorization"]["sha256_hex"] == live.prepared["permit_sha256"],
+    request = read(previous / "protected-protected.request.json")
+    need(request["phase"] == "protected" and request["root"] == str(live.root)
+         and request["authorization"]["sha256_hex"] == live.prepared["permit_sha256"],
          "S02_RETAINED_PROTECTED_REQUEST")
+    if saved_protection:
+        account = live.root / "owner/account"
+        saved_markers = ("protection-ready", "saved-recovery-selection", "saved-kit-exported",
+                         "saved-kit-checked", "saved/original-kit.cec", "saved/original-card.cec")
+        need(all((account / name).is_file() for name in saved_markers)
+             and not (view / "owner-chain-guard").exists()
+             and not (view / "recovered/account").exists(), "S02_RETAINED_BEFORE_FIRST_CONTRIBUTION")
     floor = events[-2]["height"]
-    setup_height = saved["history_height"]
-    need(10 <= setup_height <= floor and digest(Path(saved["history_pin"]["path"])) ==
-         saved["history_pin"]["sha256_hex"], "S02_RETAINED_PROTECTED_SETUP_CUT")
+    setup_height = request["history_height"]
+    need(10 <= setup_height <= floor and digest(Path(request["history_pin"]["path"])) ==
+         request["history_pin"]["sha256_hex"], "S02_RETAINED_PROTECTED_SETUP_CUT")
     floors = {i: a8.b01.cut(live.root, str(i)) for i in a8.ORIGINALS}
     need(all(row["floor_height"] == floor and row["floor_sha256"] == floors[0]["floor_sha256"]
              for row in floors.values()), "S02_PROTECTED_AGREED_NATIVE_FLOOR")
@@ -622,21 +644,22 @@ def protected_continuation(live, previous, revision):
     save(live.output / "continuation.json", {
         "previous": previous.name, "prior_cleanup_sha256": digest(previous / "cleanup.json"),
         "floor": floor, "stopped_native_floors": floors, "custody_sha256": custody,
-        "original_target": target, "original_setup_height": setup_height,
+        "original_target": target, "original_setup_height": setup_height, "saved_protection": saved_protection,
         "protected_view": {"device": view_info.st_dev, "inode": view_info.st_ino},
         "owner_revision": {"build_id": revision_id, "source_commit": provenance["source_commit"],
                            "original_sha256": before["sha256"], "sha256": after["sha256"]},
     })
-    return target, setup_height, view
+    return target, setup_height, view, saved_protection
 
 
 def run(args):
     root = root_path(args.name)
     previous = root / "ordinary-live"
-    retained = args.resume_basic or args.resume_fee or args.resume_protected
+    protected_revision = args.resume_protected or args.resume_protected_saved
+    retained = args.resume_basic or args.resume_fee or protected_revision
     output = (root / "ordinary-live-reopened" if args.resume_basic else root / "ordinary-live-fee-reopened"
               if args.resume_fee else root / "ordinary-live-protected-reopened"
-              if args.resume_protected else previous)
+              if protected_revision else previous)
     a8.b07.private_directory(output)
     with s01.controller_lock(root):
         prior_controller = read(root / "prepared.json")["controller_sha256"] if retained else None
@@ -647,8 +670,9 @@ def run(args):
             basic_continuation(live, previous)
         elif args.resume_fee:
             exact_target = conditional_continuation(live, root / "ordinary-live-reopened", args.resume_fee)
-        elif args.resume_protected:
-            protected = protected_continuation(live, previous, args.resume_protected)
+        elif protected_revision:
+            protected = protected_continuation(live, previous, protected_revision,
+                                                saved_protection=bool(args.resume_protected_saved))
         try:
             live.mark("t01_environment", qualification="DEV_HOST", machine=platform.machine(),
                       kernel=platform.release(), cpu_affinity=len(os.sched_getaffinity(0)),
@@ -711,6 +735,7 @@ def main():
     continuation.add_argument("--resume-basic", action="store_true")
     continuation.add_argument("--resume-fee", metavar="NODE_REVISION_BUILD")
     continuation.add_argument("--resume-protected", metavar="OWNER_REVISION_BUILD")
+    continuation.add_argument("--resume-protected-saved", metavar="OWNER_REVISION_BUILD")
     measure.set_defaults(action=run)
     args = parser.parse_args()
     args.action(args)
