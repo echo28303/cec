@@ -434,12 +434,14 @@ class Live(a8.Live):
             target_id, setup_height, retained_view, stage = retained
             flag = "resume_enrolled_before_protection" if stage == "enrolled" else "resume_saved_before_contribution"
             resume_fields = {flag: True, "setup_history_height": setup_height}
-            if stage in {"guarded", "preview", "no-policy"}:
+            if stage in {"guarded", "preview", "no-policy", "certified"}:
                 resume_fields["open_retained_chain_guard"] = True
             if stage == "preview":
                 resume_fields["resume_retained_preview"] = True
             if stage == "no-policy":
                 resume_fields["resume_unknown_no_policy"] = True
+            if stage == "certified":
+                resume_fields["resume_certified_original"] = True
         with (self.root / "fee-custody/target.reserve").open("rb") as certificate:
             tag = certificate.read(41)
         need(len(tag) == 41 and tag[0] & 0x80, "S02_TAGGED_TARGET_RESERVE")
@@ -466,16 +468,18 @@ class Live(a8.Live):
             nonlocal submission
             self.sample_phase()
             self.join_financial_cut(a8.ORIGINALS, 0)
-            restored_marker = stage / "await-restored-history.json"
-            if restored_marker.is_file() and not (stage / "restored-history.json").exists():
-                restored = read(restored_marker)
-                floor = restored["restored_floor"]
+            for label in ("restored", "omitted"):
+                marker = stage / f"await-{label}-history.json"
+                if not marker.is_file() or (stage / f"{label}-history.json").exists():
+                    continue
+                floor = read(marker)["restored_floor"]
                 need(type(floor) is int and floor > 0, "S02_PROTECTED_RESTORED_FLOOR")
                 if self.tip(a8.ORIGINALS) > floor:
                     history = self.history_inputs()
                     need(history["history_height"] >= floor, "S02_RESTORED_SIGNED_FLOOR")
-                    publish_history("restored", history)
-                    self.mark("t01_restored_history", restored_floor=floor, history_height=history["history_height"])
+                    publish_history(label, history)
+                    self.mark(f"t01_{label}_history", restored_floor=floor,
+                              history_height=history["history_height"])
             marker = stage / "await-settlement.json"
             if submission is not None or not marker.is_file():
                 return
@@ -656,9 +660,9 @@ def protected_continuation(live, revision, *, initial, previous, stage):
              and not (view / "recovered/account").exists(), "S02_RETAINED_BEFORE_FIRST_CONTRIBUTION")
         guard = view / "owner-chain-guard"
         binding = live.root / "owner/chain-trust-binding"
-        if stage in {"guarded", "preview", "no-policy"}:
+        if stage in {"guarded", "preview", "no-policy", "certified"}:
             need(guard.is_dir() and binding.is_file(), "S02_EXACT_RETAINED_PAYER_GUARD")
-            if stage in {"guarded", "no-policy"}:
+            if stage in {"guarded", "no-policy", "certified"}:
                 prior = read(previous / "continuation.json")
                 need(prior["original_target"] == target and prior["original_setup_height"] == request["history_height"]
                      and prior["saved_protection"], "S02_EXACT_PRIOR_PAYER_CHECKPOINT")
@@ -681,7 +685,7 @@ def protected_continuation(live, revision, *, initial, previous, stage):
         "floor": floor, "stopped_native_floors": floors, "custody_sha256": custody,
         "original_target": target, "original_setup_height": setup_height,
         "saved_protection": stage != "enrolled",
-        "open_retained_chain_guard": stage in {"guarded", "preview", "no-policy"},
+        "open_retained_chain_guard": stage in {"guarded", "preview", "no-policy", "certified"},
         "protected_view": {"device": view_info.st_dev, "inode": view_info.st_ino},
         "owner_revision": {"build_id": revision_id, "source_commit": provenance["source_commit"],
                            "original_sha256": before["sha256"], "sha256": after["sha256"]},
@@ -694,7 +698,7 @@ def run(args):
     previous = root / "ordinary-live"
     protected_revision = (args.resume_protected or args.resume_protected_saved
                           or args.resume_protected_guarded or args.resume_protected_preview
-                          or args.resume_protected_no_policy)
+                          or args.resume_protected_no_policy or args.resume_protected_certified)
     retained = args.resume_basic or args.resume_fee or protected_revision
     if args.resume_basic:
         output = root / "ordinary-live-reopened"
@@ -706,6 +710,8 @@ def run(args):
         output = root / "ordinary-live-protected-preview-reopened"
     elif args.resume_protected_no_policy:
         output = root / "ordinary-live-protected-no-policy-reopened"
+    elif args.resume_protected_certified:
+        output = root / "ordinary-live-protected-certified-reopened"
     elif protected_revision:
         output = root / "ordinary-live-protected-reopened"
     else:
@@ -718,6 +724,9 @@ def run(args):
         need(args.resume_protected_no_policy and args.attempt_label
              and (args.prior_no_policy == "default" or artifacts.NAME.fullmatch(args.prior_no_policy))
              and args.prior_no_policy != args.attempt_label, "S02_PRIOR_NO_POLICY_ATTEMPT")
+    if args.prior_certified is not None or args.resume_protected_certified:
+        need(args.resume_protected_certified and args.prior_certified
+             and artifacts.NAME.fullmatch(args.prior_certified), "S02_PRIOR_CERTIFIED_ATTEMPT")
     a8.b07.private_directory(output)
     with s01.controller_lock(root):
         prior_controller = read(root / "prepared.json")["controller_sha256"] if retained else None
@@ -731,6 +740,9 @@ def run(args):
         elif protected_revision:
             if args.resume_protected_guarded:
                 checkpoint, stage = root / "ordinary-live-protected-reopened", "guarded"
+            elif args.resume_protected_certified:
+                checkpoint = root / ("ordinary-live-protected-no-policy-reopened-" + args.prior_certified)
+                stage = "certified"
             elif args.resume_protected_no_policy:
                 checkpoint, stage = root / "ordinary-live-protected-preview-reopened", "no-policy"
                 if args.prior_no_policy is not None:
@@ -809,6 +821,8 @@ def main():
     continuation.add_argument("--resume-protected-guarded", metavar="OWNER_REVISION_BUILD")
     continuation.add_argument("--resume-protected-preview", metavar="OWNER_REVISION_BUILD")
     continuation.add_argument("--resume-protected-no-policy", metavar="OWNER_REVISION_BUILD")
+    continuation.add_argument("--resume-protected-certified", metavar="OWNER_REVISION_BUILD")
+    measure.add_argument("--prior-certified")
     measure.add_argument("--attempt-label")
     measure.add_argument("--prior-no-policy")
     measure.set_defaults(action=run)

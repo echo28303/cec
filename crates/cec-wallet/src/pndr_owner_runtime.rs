@@ -585,6 +585,29 @@ impl CheckedLocalSelection {
     pub(crate) fn native_ready(&self) -> Option<NativeReadyHook> {
         self.native_ready.clone()
     }
+    /// Observe the exact contribution artifact already retained by the node.
+    /// This route cannot certify, submit or install a transport binding.
+    pub(crate) fn read_fee_contribution<F: FnMut() -> cec_api::Result<()>>(
+        &self,
+        transaction_id: &str,
+        maximum: usize,
+        timeout: Duration,
+        guard: F,
+    ) -> cec_api::Result<cec_api::Response> {
+        cec_api::http::post_blocking_guarded_local_accounted(
+            self.address,
+            &cec_api::Request::GetFeeContribution {
+                tx_id_hex: transaction_id.into(),
+            },
+            maximum,
+            timeout,
+            self.request_deadline(),
+            guard,
+            None::<fn() -> cec_api::Result<()>>,
+        )
+        .map(|(response, _)| response)
+    }
+
     pub(crate) fn post_guarded<F: FnMut() -> cec_api::Result<()>>(
         &self,
         request: &cec_api::Request,

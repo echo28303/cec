@@ -3067,12 +3067,58 @@ impl WalletV2 {
             if let Some(group) = &evidence.group_b64 {
                 let raw = cec_api::decode(group, cec_core::conditional::MAX_GROUP_BYTES)
                     .map_err(|_| WalletError::Receipt)?;
-                view.verify_fee_group_evidence(&raw).map_err(history)?;
+                if saved.contribution.is_some() && view.network_descriptor().dpos_s02_candidate() {
+                    match self.pndr_verify_contribution_evidence(view, &raw) {
+                        Ok(()) => (),
+                        // The node may certify under a roster beyond this
+                        // selected history. Keep the wallet original uncertain.
+                        // A later owning read can verify the retained artifact
+                        // at a newer authenticated cut without another offer.
+                        Err(WalletError::NotSynchronized) => {
+                            self.store.pndr_check_fee_release_evidence(&command, &evidence)?;
+                            return Ok(response);
+                        }
+                        Err(error) => return Err(error),
+                    }
+                } else {
+                    view.verify_fee_group_evidence(&raw).map_err(history)?;
+                }
             }
             self.store
                 .pndr_retain_fee_release_evidence(command, &evidence)?;
         }
         Ok(response)
+    }
+
+    pub(crate) fn pndr_verify_contribution_evidence(
+        &self,
+        view: &mut VerifiedIncremental,
+        raw: &[u8],
+    ) -> Result<()> {
+        let Err(error) = view.verify_fee_group_evidence(raw) else {
+            return Ok(());
+        };
+        let group = cec_core::conditional::FeeGroup::decode(raw)
+            .map_err(|_| WalletError::Receipt)?;
+        let mut required = 0;
+        for certificate in std::iter::once(group.reserve.as_slice())
+            .chain(group.publish.as_deref())
+            .chain(group.additions.iter().map(|entry| entry.certificate.as_slice()))
+        {
+            if let Some(tag) = cec_core::certificate::Certificate::authority_tag_from_bytes(certificate)
+                .map_err(|_| WalletError::Receipt)?
+            {
+                required = required.max(tag.effective_height);
+            }
+        }
+        if required > view.height().saturating_add(1) {
+            eprintln!(
+                "S02_CONTRIBUTION_EVIDENCE stage=await_history floor={} required_authority={required}",
+                view.height()
+            );
+            return Err(WalletError::NotSynchronized);
+        }
+        Err(history(error))
     }
 
     fn pndr_recheck_release(

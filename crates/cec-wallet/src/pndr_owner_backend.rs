@@ -3220,6 +3220,72 @@ impl PndrOwnerBackend {
         }
         self.wallet.store.check_contribution_writer(&self.view)
     }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    fn observe_s02_contribution(
+        &mut self,
+        operation: &WorkflowOperation,
+    ) -> Result<api::FeeReleaseEvidence> {
+        self.check_s02_contribution_authority()?;
+        let contribution = operation.contribution().ok_or(WalletError::Request)?;
+        self.wallet.store.pndr_require_budgeted_original(operation)?;
+        let command = operation.native_command;
+        let outbox = self
+            .wallet
+            .store
+            .pndr_outbox(&command)?
+            .ok_or(WalletError::NotSynchronized)?;
+        let ReleaseTarget::Local {
+            selection,
+            maximum,
+            timeout,
+        } = &self.config.release
+        else {
+            return Err(WalletError::RecoveryGuarded);
+        };
+        self.wallet
+            .store
+            .require_private_transport_pin(selection.durable_pin())?;
+        let chain = self.chain_dispatch()?.ok_or(WalletError::RecoveryGuarded)?;
+        let transaction_id_hex = hex::encode(outbox.tx);
+        let reply = selection
+            .read_fee_contribution(&transaction_id_hex, *maximum, *timeout, || {
+                chain
+                    .check_selected_view(&self.view)
+                    .map_err(|_| cec_api::Code::RecoveryGuarded)
+            })
+            .map_err(|_| WalletError::Io)?;
+        if !reply.ok {
+            return Err(WalletError::NotSynchronized);
+        }
+        let data = reply.data.as_ref().ok_or(WalletError::Receipt)?;
+        let target_id = contribution.request.target_id_hex()?;
+        if data.get("tx_id_hex").and_then(serde_json::Value::as_str) != Some(&transaction_id_hex)
+            || data.get("target_id_hex").and_then(serde_json::Value::as_str) != Some(&target_id)
+        {
+            return Err(WalletError::Receipt);
+        }
+        let group = data
+            .get("group_b64")
+            .and_then(serde_json::Value::as_str)
+            .ok_or(WalletError::Receipt)?;
+        let raw = cec_api::decode(group, cec_core::conditional::MAX_GROUP_BYTES)
+            .map_err(|_| WalletError::Receipt)?;
+        let evidence = api::FeeReleaseEvidence {
+            transaction_id_hex,
+            reserve_b64: None,
+            group_b64: Some(group.into()),
+        };
+        self.wallet
+            .store
+            .pndr_check_fee_release_evidence(&command, &evidence)?;
+        self.wallet
+            .pndr_verify_contribution_evidence(&mut self.view, &raw)?;
+        chain.check_selected_view(&self.view)?;
+        #[cfg(test)]
+        eprintln!("S02_CONTRIBUTION_EVIDENCE stage=verified_lookup floor={}", self.view.height());
+        Ok(evidence)
+    }
+
     fn queue_accepted_operation(
         &mut self,
         operation: &WorkflowOperation,
@@ -4381,11 +4447,20 @@ impl PndrOwnerBackend {
                             .store
                             .pndr_workflow_operation(&local(&command_id)?)?
                             .ok_or(WalletError::UnknownOperation)?;
-                        let evidence = self
+                        let evidence = match self
                             .wallet
                             .store
                             .pndr_fee_release_evidence(&operation.native_command)?
-                            .ok_or(WalletError::NotSynchronized)?;
+                        {
+                            Some(evidence) => evidence,
+                            #[cfg(feature = "pndr-local-network-candidate")]
+                            None if operation.contribution().is_some()
+                                && self.view.network_descriptor().dpos_s02_candidate() =>
+                            {
+                                self.observe_s02_contribution(&operation)?
+                            }
+                            None => return Err(WalletError::NotSynchronized),
+                        };
                         self.response(
                             ResponseStatus::Observed,
                             Response::FeeEvidence {

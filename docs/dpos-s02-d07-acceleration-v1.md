@@ -52,7 +52,11 @@ Contribution confirmation and proof preparation use the payer's enrolled
 protected change bundle. They verify its signed role, destination and
 context, and respect any retained contact history and time floor. The
 same-account handoff retains the signed bundle under the restored wallet's
-protected record key before opening its actor.
+protected record key before opening its actor. A certificate under a
+newer roster leaves the original pending until the wallet selects
+authenticated history that covers it. The owning read uses the pinned
+node's retained certificate lookup and checks the exact original,
+target, Reserve and group under that history.
 
 ## T01 development run
 

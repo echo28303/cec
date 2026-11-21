@@ -424,7 +424,7 @@ impl WalletStore {
         }
         Ok(evidence)
     }
-    fn pndr_check_fee_release_evidence(
+    pub(crate) fn pndr_check_fee_release_evidence(
         &mut self,
         command: &Id,
         e: &crate::pndr_api::FeeReleaseEvidence,

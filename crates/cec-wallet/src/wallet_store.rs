@@ -1417,14 +1417,25 @@ impl WalletStore {
     /// wallet history. A missing/different selection on reopen cannot downgrade
     /// a pending private operation into development transport. Local socket paths
     /// are deliberately not part of this authority; callers supply canonical pins.
+    const PRIVATE_TRANSPORT_KEY: &[u8] = b"p/private-transport-v1/";
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) fn require_private_transport_pin(&mut self, selection: &[u8]) -> Result<()> {
+        self.ensure_committed()?;
+        let retained: Vec<u8> = self.required(Self::PRIVATE_TRANSPORT_KEY)?;
+        if selection != retained.as_slice() {
+            return Err(WalletError::Artifact);
+        }
+        Ok(())
+    }
+
     pub(crate) fn private_transport_pin(&mut self, selection: Option<&[u8]>) -> Result<()> {
         self.ensure_committed()?;
         self.metadata()?;
-        const KEY: &[u8] = b"p/private-transport-v1/";
         if selection.is_some_and(|pin| pin.is_empty() || pin.len() > 64 * 1024) {
             return Err(WalletError::Limit);
         }
-        if let Some(retained) = self.engine.read(KEY)? {
+        if let Some(retained) = self.engine.read(Self::PRIVATE_TRANSPORT_KEY)? {
             let retained: Vec<u8> = decode(&retained)?;
             if selection != Some(retained.as_slice()) {
                 return Err(WalletError::Artifact);
@@ -1438,7 +1449,7 @@ impl WalletStore {
                 return Err(WalletError::Artifact);
             }
             let mut batch = self.batch();
-            batch.retained(KEY.to_vec(), &pin)?;
+            batch.retained(Self::PRIVATE_TRANSPORT_KEY.to_vec(), &pin)?;
             self.commit(batch)?;
         }
         Ok(())
