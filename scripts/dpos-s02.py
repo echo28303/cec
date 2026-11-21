@@ -439,12 +439,31 @@ class Live(a8.Live):
         provider = read(self.root / "pndr-binding.json")["workers"]["provider"]
         self.phase_peak = {}
         submission = None
+        stage = self.root / "fee-protected"
+
+        def publish_history(label, history, **facts):
+            pin = stage / f"{label}-pin.json"
+            a8.put(pin, Path(history["history_pin"]["path"]).read_bytes())
+            need(digest(pin) == history["history_pin"]["sha256_hex"], "S02_EXACT_PROTECTED_PIN_BYTES")
+            artifacts.write_json(stage / f"{label}-history.json", {
+                **facts, "history_height": history["history_height"],
+                "history_pin": {"path": str(pin), "sha256_hex": history["history_pin"]["sha256_hex"]},
+            })
 
         def keep_current():
             nonlocal submission
             self.sample_phase()
             self.join_financial_cut(a8.ORIGINALS, 0)
-            stage = self.root / "fee-protected"
+            restored_marker = stage / "await-restored-history.json"
+            if restored_marker.is_file() and not (stage / "restored-history.json").exists():
+                restored = read(restored_marker)
+                floor = restored["restored_floor"]
+                need(type(floor) is int and floor > 0, "S02_PROTECTED_RESTORED_FLOOR")
+                if self.tip(a8.ORIGINALS) > floor:
+                    history = self.history_inputs()
+                    need(history["history_height"] >= floor, "S02_RESTORED_SIGNED_FLOOR")
+                    publish_history("restored", history)
+                    self.mark("t01_restored_history", restored_floor=floor, history_height=history["history_height"])
             marker = stage / "await-settlement.json"
             if submission is not None or not marker.is_file():
                 return
@@ -461,15 +480,7 @@ class Live(a8.Live):
                 submission = self.observe_fee_settlement(original["target_id"], "submit-protected")
             finally:
                 self.phase_peak = protected_peak
-            history = self.history_inputs()
-            pin = stage / "terminal-pin.json"
-            a8.put(pin, Path(history["history_pin"]["path"]).read_bytes())
-            need(digest(pin) == history["history_pin"]["sha256_hex"], "S02_SAME_TERMINAL_PIN_BYTES")
-            artifacts.write_json(stage / "terminal-history.json", {
-                "group_height": submission,
-                "history_height": history["history_height"],
-                "history_pin": {"path": str(pin), "sha256_hex": history["history_pin"]["sha256_hex"]},
-            })
+            publish_history("terminal", self.history_inputs(), group_height=submission)
 
         result, elapsed = fee_phase(self.owned, self.root, "protected", seconds=1080, executable=self.owner,
                                     while_running=keep_current, protected=True, retained_view=retained_view,

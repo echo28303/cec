@@ -84,14 +84,26 @@ fn check_limits_selection(value: ContributionLimitsSelection) -> Result<()> {
 }
 
 impl WalletStore {
-    pub(crate) fn is_budgeted_contribution_profile(&self) -> Result<bool> {
-        Ok(self.workflow_context()?.profile == cec_core::dpos_s02_candidate::profile())
+    pub(crate) fn pndr_contribution_scope(&mut self, view: &VerifiedIncremental) -> Result<bool> {
+        let context = view.context();
+        self.check_workflow_audit_context(&cec_abci::joint_head::Context {
+            network: context.network,
+            config: context.config,
+            genesis: view.genesis_hash(),
+            profile: context.profile,
+        })?;
+        self.check_joint_selection(view.selection_hash())?;
+        Ok(view.network_descriptor().dpos_s02_candidate())
     }
 
-    pub(crate) fn check_contribution_writer(&mut self) -> Result<()> {
-        if !self.is_budgeted_contribution_profile()? {
+    pub(crate) fn check_contribution_writer(&mut self, view: &VerifiedIncremental) -> Result<()> {
+        if !self.pndr_contribution_scope(view)? {
             return Err(WalletError::FeeAccelerationUnavailable);
         }
+        self.check_budget_publication_writer()
+    }
+
+    fn check_budget_publication_writer(&mut self) -> Result<()> {
         self.check_native_writable()?;
         // An enrolled joint writer publishes the complete private generation
         // under the current provider epoch. A local flock, offline archive or
@@ -121,10 +133,11 @@ impl WalletStore {
 
     pub(crate) fn pndr_set_contribution_limits(
         &mut self,
+        view: &VerifiedIncremental,
         expected_generation: u64,
         limits: ContributionLimits,
     ) -> Result<ContributionLimitsSelection> {
-        self.check_contribution_writer()?;
+        self.check_contribution_writer(view)?;
         let selected = self.pndr_contribution_limits()?;
         let generation = expected_generation
             .checked_add(1)
@@ -144,46 +157,44 @@ impl WalletStore {
         Ok(result)
     }
 
-    pub(super) fn pndr_check_budgeted_original(
+    pub(crate) fn pndr_require_budgeted_original(
         &mut self,
         operation: &WorkflowOperation,
     ) -> Result<()> {
-        if let Some(approval) = operation.contribution()
-            && self.is_budgeted_contribution_profile()?
+        let original = self.required(&key(ORIGINAL, &operation.native_command))?;
+        self.check_budgeted_original(operation, &original)
+    }
+
+    fn check_budgeted_original(
+        &mut self,
+        operation: &WorkflowOperation,
+        original: &BudgetedContribution,
+    ) -> Result<()> {
+        let approval = operation.contribution().ok_or(WalletError::Artifact)?;
+        let limits: ContributionLimitsSelection =
+            self.required(&limits_history_key(original.policy_generation))?;
+        check_limits_selection(limits)?;
+        if original.command != operation.command
+            || original.native_command != operation.native_command
+            || original.fee != approval.request.fee
+            || limits.generation != original.policy_generation
+            || limits.limits.max_fee_atoms < original.fee
+            || limits.limits.max_offers == 0
+            || limits.limits.max_pending == 0
         {
-            let original: BudgetedContribution =
-                self.required(&key(ORIGINAL, &operation.native_command))?;
-            let limits: ContributionLimitsSelection =
-                self.required(&limits_history_key(original.policy_generation))?;
-            check_limits_selection(limits)?;
-            if original.command != operation.command
-                || original.native_command != operation.native_command
-                || original.fee != approval.request.fee
-                || limits.generation != original.policy_generation
-                || limits.limits.max_fee_atoms < original.fee
-                || limits.limits.max_offers == 0
-                || limits.limits.max_pending == 0
-            {
-                return Err(WalletError::History);
-            }
+            return Err(WalletError::History);
         }
         Ok(())
     }
 
+    // Called after the owning transaction checked the complete selected
+    // context and selected this descriptor's S02 contribution budget.
     pub(super) fn pndr_budget_original(
         &mut self,
         view: &mut VerifiedIncremental,
         operation: &WorkflowOperation,
     ) -> Result<BudgetedContribution> {
-        self.check_contribution_writer()?;
-        let context = view.context();
-        self.check_workflow_audit_context(&cec_abci::joint_head::Context {
-            network: context.network,
-            config: context.config,
-            genesis: view.genesis_hash(),
-            profile: context.profile,
-        })?;
-        self.check_joint_selection(view.selection_hash())?;
+        self.check_budget_publication_writer()?;
         let limits = self
             .pndr_contribution_limits()?
             .ok_or(WalletError::ContributionLimitsRequired)?;
@@ -253,11 +264,7 @@ impl WalletStore {
     }
 
     pub(super) fn audit_contribution_budget(&mut self) -> Result<()> {
-        let allowed = self.is_budgeted_contribution_profile()?;
         let limits = self.pndr_contribution_limits()?;
-        if limits.is_some() && !allowed {
-            return Err(WalletError::Network);
-        }
         let mut cursor = None;
         let mut generation = 0u64;
         loop {
@@ -293,17 +300,13 @@ impl WalletStore {
             )?;
             for (k, raw) in page.rows {
                 let original: BudgetedContribution = decode(&raw)?;
-                if !allowed
-                    || k != key(ORIGINAL, &original.native_command)
-                    || self
-                        .pndr_workflow_operation(&original.command)?
-                        .is_none_or(|operation| {
-                            operation.native_command != original.native_command
-                                || operation.contribution().is_none()
-                        })
-                {
+                if limits.is_none() || k != key(ORIGINAL, &original.native_command) {
                     return Err(WalletError::History);
                 }
+                let operation = self
+                    .pndr_workflow_operation(&original.command)?
+                    .ok_or(WalletError::History)?;
+                self.check_budgeted_original(&operation, &original)?;
             }
             cursor = page.next;
             if cursor.is_none() {
@@ -311,6 +314,46 @@ impl WalletStore {
             }
         }
         Ok(())
+    }
+
+    /// Complete the structural archive audit once the owning verified
+    /// descriptor is available. A context hash alone cannot select S02.
+    pub(crate) fn audit_contribution_budget_scope(
+        &mut self,
+        descriptor: &cec_ledger::descriptor::NetworkDescriptor,
+        genesis: Id,
+    ) -> Result<()> {
+        self.check_workflow_audit_context(&cec_abci::joint_head::Context {
+            network: descriptor.network_id(),
+            config: descriptor.configuration_id(),
+            genesis,
+            profile: descriptor.profile_id(),
+        })?;
+        if !descriptor.dpos_s02_candidate() {
+            return if self.pndr_contribution_limits()?.is_some() {
+                Err(WalletError::Network)
+            } else {
+                Ok(())
+            };
+        }
+        let mut after = None;
+        loop {
+            let operations = self.pndr_workflow_operations(after, PAGE as u16)?;
+            if operations.is_empty() {
+                return Ok(());
+            }
+            for operation in &operations {
+                if operation.contribution().is_some()
+                    && self
+                        .engine
+                        .read(&key(ORIGINAL, &operation.native_command))?
+                        .is_none()
+                {
+                    return Err(WalletError::History);
+                }
+            }
+            after = operations.last().map(|operation| operation.command);
+        }
     }
 }
 

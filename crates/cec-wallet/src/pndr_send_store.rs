@@ -289,10 +289,7 @@ impl WalletStore {
             return Err(WalletError::Artifact);
         }
         let operation = self.pndr_workflow_native_operation(request.command)?;
-        if operation.is_none()
-            && request.contribution.is_some()
-            && self.is_budgeted_contribution_profile()?
-        {
+        if operation.is_none() && request.contribution.is_some() {
             return Err(WalletError::RecoveryGuarded);
         }
         if let Some(operation) = operation {

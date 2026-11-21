@@ -1014,13 +1014,17 @@ impl ContactRuntime {
         )>,
     ) -> Result<(WorkflowOperation, bool)> {
         let command = id(command_id)?;
+        let budgeted = wallet.store.pndr_contribution_scope(view)?;
         if let Some(old) = wallet.store.pndr_workflow_operation(&command)? {
             if old.contribution().is_none_or(|s| s.request != *request) {
                 return Err(WalletError::Request);
             }
+            if budgeted {
+                wallet.store.pndr_require_budgeted_original(&old)?;
+            }
             return Ok((old, false));
         }
-        let authorization = if view.network_descriptor().dpos_s02_candidate() {
+        let authorization = if budgeted {
             Some(authorization.ok_or(WalletError::RecoveryGuarded)?)
         } else {
             None
@@ -1045,8 +1049,8 @@ impl ContactRuntime {
         hash.update(self.own_root);
         hash.update(command);
         let native_command = hash.finalize().into();
+        wallet.refresh_view(view)?;
         if let Some((gate, wire)) = authorization {
-            wallet.refresh_view(view)?;
             gate.publish_wire(wire, || {
                 wallet.store.pndr_workflow_confirm_contribution(
                     command,
@@ -1057,9 +1061,12 @@ impl ContactRuntime {
             })
             .map_err(|_| WalletError::RecoveryGuarded)?
         } else {
-            wallet
-                .store
-                .pndr_workflow_confirm_contribution(command, &approval, native_command, None)
+            wallet.store.pndr_workflow_confirm_contribution(
+                command,
+                &approval,
+                native_command,
+                Some(view),
+            )
         }
     }
     pub(crate) fn contribution_policy(

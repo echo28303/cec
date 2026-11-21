@@ -1568,6 +1568,31 @@ impl WalletV2 {
     ) -> Result<PndrBegin> {
         self.pndr_begin_supply_inner(view, operation, &[], sender, trusted_now, None)
     }
+
+    /// Preparation, proof adoption and release each own independent selected
+    /// state checks. At those boundaries join the exact S02 request to its
+    /// durable protected approval before using any contribution outbox.
+    fn pndr_check_contribution_budget(
+        &mut self,
+        view: &VerifiedIncremental,
+        request: &SendRequestData,
+    ) -> Result<()> {
+        if let Some(approval) = &request.contribution
+            && view.network_descriptor().dpos_s02_candidate()
+        {
+            self.store.check_contribution_writer(view)?;
+            let operation = self
+                .store
+                .pndr_workflow_native_operation(request.command)?
+                .ok_or(WalletError::RecoveryGuarded)?;
+            if operation.contribution() != Some(approval) {
+                return Err(WalletError::History);
+            }
+            self.store.pndr_require_budgeted_original(&operation)?;
+        }
+        Ok(())
+    }
+
     /// Resolve only from this wallet's authenticated selected native history.
     /// Missing replies, mempool absence and local refusal never enter this path.
     pub(crate) fn pndr_reconcile_contribution(
@@ -1583,6 +1608,9 @@ impl WalletV2 {
         let Some(approval) = operation.contribution() else {
             return Ok(false);
         };
+        if view.network_descriptor().dpos_s02_candidate() {
+            self.store.pndr_require_budgeted_original(&operation)?;
+        }
         let row = self.store.pndr_outbox(&command)?;
         if let Some(row) = &row {
             if view.applied(&row.tx).map_err(history)?.is_some() {
@@ -1612,6 +1640,9 @@ impl WalletV2 {
             observed_height: view.height(),
             observed_state: view.state_hash(),
         };
+        if view.network_descriptor().dpos_s02_candidate() {
+            self.store.check_contribution_writer(view)?;
+        }
         let changed = if row.is_some() {
             self.store.retire_conditional(command, &data)?
         } else {
@@ -1680,12 +1711,13 @@ impl WalletV2 {
         let contribution = operation.contribution().cloned();
         let command = operation.native_command;
         if contribution.is_some() && view.network_descriptor().dpos_s02_candidate() {
-            self.store.check_contribution_writer()?;
+            self.store.check_contribution_writer(view)?;
             if self.store.pndr_workflow_native_operation(command)?.as_ref() != Some(operation)
                 || self.store.conditional_retirement(command)?.is_some()
             {
                 return Err(WalletError::RecoveryGuarded);
             }
+            self.store.pndr_require_budgeted_original(operation)?;
         }
         let kind = match (&supply, &contribution) {
             (Some(s), None) => s.request.kind(s.nonce)?,
@@ -2589,6 +2621,7 @@ impl WalletV2 {
             &request.kind()?,
         )?;
         self.store.pndr_check_admission_workflow(&request)?;
+        self.pndr_check_contribution_budget(view, &request)?;
         if let Some(approval) = &request.contribution {
             Self::pndr_check_contribution_deadline(view, &approval.request, None)?;
         }
@@ -2728,6 +2761,7 @@ impl WalletV2 {
             .store
             .pndr_send_request(&result.row.command)?
             .ok_or(WalletError::Artifact)?;
+        self.pndr_check_contribution_budget(view, &request)?;
         let selected = request.candidate_scope(&intent)?;
         if root != intent.anchor
             || (checked.body().needs_proof() && !view.accepted_root(&root).map_err(history)?)
@@ -3163,6 +3197,7 @@ impl WalletV2 {
             return Err(WalletError::Network);
         }
         if let Some(c) = &request.contribution {
+            self.pndr_check_contribution_budget(view, &request)?;
             Self::pndr_check_contribution_deadline(view, &c.request, Some(row.tx))?;
             Self::pndr_check_contribution_target(view, &c.request)?;
         }

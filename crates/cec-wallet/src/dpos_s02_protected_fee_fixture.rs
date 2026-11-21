@@ -54,6 +54,13 @@ struct TerminalHistory {
     history_pin: PinnedFile,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignedHistory {
+    history_height: u64,
+    history_pin: PinnedFile,
+}
+
 fn physical_pin(path: &Path, maximum: usize) -> PinnedFile {
     let bytes = read(path, maximum);
     PinnedFile {
@@ -468,10 +475,9 @@ impl Fixture<'_> {
 
     fn open_restored(
         &self,
-        height: u64,
-        pin: &PinnedFile,
+        history: Option<(u64, &PinnedFile)>,
         deadline: Instant,
-    ) -> (NativeWallet, crate::interactive_authority::Session) {
+    ) -> (NativeWallet, crate::interactive_authority::Session, u64) {
         let root = &self.native.root;
         let (mut wallet, session) = NativeWallet::begin_open(&root.join("owner"), self.vault)
             .unwrap()
@@ -489,6 +495,29 @@ impl Fixture<'_> {
             .unwrap();
         let settings = config.services.clone();
         assert_eq!(config.socket, root.join("r"));
+        let restored_floor = config.history_target.unwrap();
+        let fresh;
+        let (height, pin) = match history {
+            Some(target) => target,
+            None => {
+                let output = root.join("fee-protected");
+                crate::pndr_owner_setup::write_new(
+                    &output.join("await-restored-history.json"),
+                    &serde_json::to_vec(&json!({"restored_floor":restored_floor})).unwrap(),
+                )
+                .unwrap();
+                fresh = wait_for_history::<SignedHistory>(
+                    &output.join("restored-history.json"),
+                    deadline,
+                );
+                check_history_pin(root, "restored", fresh.history_height, &fresh.history_pin);
+                (fresh.history_height, &fresh.history_pin)
+            }
+        };
+        assert!(
+            height >= restored_floor,
+            "S02 restored history must cover its authenticated floor"
+        );
         config.history_target = Some(height);
         wallet
             .provision_chain_trust(
@@ -523,7 +552,7 @@ impl Fixture<'_> {
                 deadline,
             )
             .unwrap();
-        (wallet, session)
+        (wallet, session, height)
     }
 
     fn restore_request(&self, deadline: Instant) -> OwnerRestoreRequest {
@@ -727,27 +756,36 @@ fn retain_contribution(
     raw
 }
 
-fn watch_terminal_history(root: &Path, deadline: Instant) -> TerminalHistory {
-    let output = root.join("fee-protected");
-    let path = output.join("terminal-history.json");
+fn wait_for_history<T: serde::de::DeserializeOwned>(path: &Path, deadline: Instant) -> T {
     while Instant::now() < deadline {
-        match fs::symlink_metadata(&path) {
-            Ok(_) => {
-                let facts: TerminalHistory = serde_json::from_slice(&read(&path, 4096)).unwrap();
-                assert_eq!(facts.history_pin.path, output.join("terminal-pin.json"));
-                assert!(facts.group_height > 0 && facts.history_height >= facts.group_height);
-                let pin = IndependentHeaderPin::from_json(&pinned(&facts.history_pin, root, 4096))
-                    .unwrap();
-                assert_eq!(pin.header_height(), facts.history_height + 1);
-                return facts;
-            }
+        match fs::symlink_metadata(path) {
+            Ok(_) => return serde_json::from_slice(&read(path, 4096)).unwrap(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 thread::sleep(Duration::from_millis(200))
             }
-            Err(error) => panic!("S02 terminal history selection: {error}"),
+            Err(error) => panic!("S02 signed history selection: {error}"),
         }
     }
-    panic!("S02 signed terminal history never acquired");
+    panic!("S02 signed history never acquired: {}", path.display());
+}
+
+fn check_history_pin(root: &Path, label: &str, height: u64, pin: &PinnedFile) {
+    assert_eq!(
+        pin.path,
+        root.join("fee-protected").join(format!("{label}-pin.json"))
+    );
+    let pin = IndependentHeaderPin::from_json(&pinned(pin, root, 4096)).unwrap();
+    assert_eq!(Some(pin.header_height()), height.checked_add(1));
+}
+
+fn watch_terminal_history(root: &Path, deadline: Instant) -> TerminalHistory {
+    let facts = wait_for_history::<TerminalHistory>(
+        &root.join("fee-protected/terminal-history.json"),
+        deadline,
+    );
+    assert!(facts.group_height > 0 && facts.history_height >= facts.group_height);
+    check_history_pin(root, "terminal", facts.history_height, &facts.history_pin);
+    facts
 }
 
 fn owned_operation(client: &RuntimeClient, command: &str) -> pndr_api::ActivityItem {
@@ -785,8 +823,8 @@ fn verify_wallet_disposition(
 ) -> Value {
     let started = Instant::now();
     let root = &fixture.native.root;
-    let (wallet, session) =
-        fixture.open_restored(facts.history_height, &facts.history_pin, deadline);
+    let (wallet, session, _) =
+        fixture.open_restored(Some((facts.history_height, &facts.history_pin)), deadline);
     let client = wallet
         .runtime_client(&session, &root.join("r"), client_root)
         .unwrap();
@@ -873,11 +911,7 @@ fn recovered_budget(
     assert!(restored.join("restore-complete").is_file());
     let source_recovery_ms = started.elapsed().as_millis();
     let opened = Instant::now();
-    let (wallet, session) = fixture.open_restored(
-        fixture.native.history_height.unwrap(),
-        fixture.native.history_pin.as_ref().unwrap(),
-        deadline,
-    );
+    let (wallet, session, restored_started_at) = fixture.open_restored(None, deadline);
     let client_root = restored.join("runtime-client");
     crate::pndr_owner_setup::new_directory(&client_root).unwrap();
     let client = wallet
@@ -983,7 +1017,8 @@ fn recovered_budget(
         deadline,
     );
     json!({"same_pair_fence_sha256":hash(&fence),"restoration_ms":source_recovery_ms,
-           "recovered_actor_open_and_budget_ms":reopened_ms,"policy_generation":selection.generation,
+           "recovered_actor_open_and_budget_ms":reopened_ms, "recovered_actor_start_history_height":restored_started_at,
+           "policy_generation":selection.generation,
            "selected_terminal_policy_generation":selected.generation,
            "exact_original_restored":true,"independently_funded_new_offer_refused":true,
            "omitted_id":omitted.transaction_id_hex, "omitted_offer_atoms":OMIT_FEE,

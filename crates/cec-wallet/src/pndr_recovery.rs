@@ -853,6 +853,8 @@ fn audit_joint_financial_history(
     if registry.context() != descriptor.nam_context() {
         return Err(WalletError::Network);
     }
+    #[cfg(feature = "pndr-send-candidate")]
+    store.audit_contribution_budget_scope(descriptor, genesis.ledger().genesis_hash())?;
     let verifier = crate::wallet_v2::native_verifier(descriptor)?;
     for kind in [HistoryKind::Operations, HistoryKind::Receipts] {
         let mut cursor = None;

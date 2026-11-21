@@ -5167,7 +5167,12 @@ fn restore_mode_with_shared_completion(
     } else {
         request.destination.join("public-pages")
     };
-    if protected_original {
+    if dpos_s02 && resume_writer {
+        restore_stage(
+            "PROTECTED_PUBLIC_PAGES",
+            crate::pndr_owner_setup::private_directory(&pages),
+        )?;
+    } else if protected_original && !dpos_s02 {
         // Public native page stores otherwise inherit the process umask. Keep
         // the selected protected restore directory private before first use;
         // existing unsafe metadata is refused, never silently chmod/replaced.
@@ -5620,7 +5625,11 @@ fn restore_mode_with_shared_completion(
                     Some(selected) => PinnedArchiveWorker::pin_protected(
                         &request.kit.worker.path,
                         request.kit.worker.sha256,
-                        selected.authority_root,
+                        if dpos_s02 {
+                            &request.destination
+                        } else {
+                            selected.authority_root
+                        },
                     )?
                     .select_protected_backend(selected.credential.duplicate_for_worker())?
                     .select_protected_archive_identity(selected.identity.clone())?
@@ -5853,6 +5862,14 @@ fn restore_mode_with_shared_completion(
                 deadline,
             ),
         )?;
+        if dpos_s02 {
+            // Fresh replay owns creation of the previously absent public root.
+            // Check its private mode before handing authority over to this owner.
+            restore_stage(
+                "PROTECTED_PUBLIC_PAGES",
+                crate::pndr_owner_setup::private_directory(&pages),
+            )?;
+        }
         if !recovery && !nam && tip.ok_or(WalletError::History)? < bound.height() {
             return Err(WalletError::NotSynchronized);
         }

@@ -1874,7 +1874,6 @@ impl WalletStore {
             }
             self.check_workflow_operation(value)?;
             self.check_workflow_retained(value)?;
-            self.pndr_check_budgeted_original(value)?;
             if let Some(approval) = value.supply() {
                 let selected: Id = self.required(&supply_sequence_key(approval)?)?;
                 if selected != value.native_command {
@@ -5000,6 +4999,13 @@ impl WalletStore {
         view: Option<&mut cec_abci::incremental::VerifiedIncremental>,
     ) -> Result<(WorkflowOperation, bool)> {
         self.ensure_committed()?;
+        let budgeted = match view.as_deref() {
+            Some(view) => self.pndr_contribution_scope(view)?,
+            #[cfg(test)]
+            None => false, // Historical component DATA without an owning native view.
+            #[cfg(not(test))]
+            None => return Err(WalletError::RecoveryGuarded),
+        };
         let value = WorkflowOperation {
             request_association: None,
             command,
@@ -5009,6 +5015,9 @@ impl WalletStore {
         self.check_workflow_operation(&value)?;
         if let Some(old) = self.pndr_workflow_operation(&command)? {
             return if old == value {
+                if budgeted {
+                    self.pndr_require_budgeted_original(&old)?;
+                }
                 Ok((old, false))
             } else {
                 Err(WalletError::Request)
@@ -5025,7 +5034,7 @@ impl WalletStore {
         {
             return Err(WalletError::Request);
         }
-        let budget = if self.is_budgeted_contribution_profile()? {
+        let budget = if budgeted {
             Some(self.pndr_budget_original(view.ok_or(WalletError::RecoveryGuarded)?, &value)?)
         } else {
             None

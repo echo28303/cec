@@ -26,6 +26,9 @@ policy refusing wallet admission. Protected accounting includes collectible
 and uncertain originals alongside settled fees in the window. Authenticated
 noncollection permits retirement. Existing approval, deadline, input
 restrictions and UNKNOWN survive a lost response or a change to the limits.
+The current authenticated candidate descriptor selects budget enforcement.
+The protected writer also checks the wallet's network, configuration,
+genesis, proof profile, and joint selection before applying it.
 [Admission and handover contract](dpos-b10-conditional-admission.md)
 
 Native validators authenticate the monetary proofs, admission permission
@@ -37,10 +40,14 @@ and exercises the wallet policy at its owning interface.
 
 The native SDK's `preview_command` retrieves the terms from the selected
 wallet actor. A caller presents `ActionPreview::contribution_terms()`, which
-includes the verified Transfer ID, profile and added CEC atoms. It passes
+includes the verified Transfer ID, proof profile and added CEC atoms. It passes
 those same displayed terms to `approve_contribution` for a one-use grant.
 The restored wallet SDK uses the same interface. X01 tracks acceptance of
 the product's trusted caller and display.
+
+The S02 protected wallet's local release route supports Transfer and
+FeeContribution. Its permit selects the exact payer and provider workers,
+and the same-pair restore checks the recovered writer's native-use guard.
 
 ## T01 development run
 

@@ -2480,6 +2480,11 @@ impl PndrOwnerBackend {
                 None
             }
         };
+        wallet.store.check_joint_selection(view.selection_hash())?;
+        wallet.store.audit_contribution_budget_scope(
+            view.network_descriptor(),
+            view.genesis_hash(),
+        )?;
         wallet.store.private_transport_pin(private)?;
         wallet.refresh_view(&mut view)?;
         let policy_id = owner_policy_id(
@@ -3213,7 +3218,7 @@ impl PndrOwnerBackend {
         if !self.contribution_custody || self.authority.is_none() {
             return Err(WalletError::RecoveryGuarded);
         }
-        self.wallet.store.check_contribution_writer()
+        self.wallet.store.check_contribution_writer(&self.view)
     }
     fn queue_accepted_operation(
         &mut self,
@@ -4244,6 +4249,9 @@ impl PndrOwnerBackend {
                             if approval.request != request {
                                 return Err(WalletError::Request);
                             }
+                            if self.view.network_descriptor().dpos_s02_candidate() {
+                                self.wallet.store.pndr_require_budgeted_original(&original)?;
+                            }
                             approval.request.target_id_hex()?
                         } else {
                             hex::encode(WalletV2::pndr_check_contribution_target(
@@ -4286,9 +4294,11 @@ impl PndrOwnerBackend {
                         let wire = self.authorization.clone().ok_or(WalletError::RecoveryGuarded)?;
                         let selected = gate
                             .publish_wire(&wire, || {
-                                self.wallet
-                                    .store
-                                    .pndr_set_contribution_limits(expected_generation, limits)
+                                self.wallet.store.pndr_set_contribution_limits(
+                                    &self.view,
+                                    expected_generation,
+                                    limits,
+                                )
                             })
                             .map_err(|_| WalletError::RecoveryGuarded)??;
                         self.response(
