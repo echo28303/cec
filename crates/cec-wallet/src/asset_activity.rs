@@ -147,6 +147,7 @@ mod tests {
             signature: None,
         };
         let contribution = ContributionRequest {
+            review: None,
             admission: crate::WalletAdmissionPolicy::NoExpiration,
             target_b64: cec_api::encode(&target.encode().unwrap()),
             reserve_b64: cec_api::encode(&[1]),
@@ -157,6 +158,7 @@ mod tests {
         };
         assert!(contribution.valid());
         let original = ActivityItem {
+            original_request_sha256_hex: None,
             activity_id: format!("outgoing:{}", "12".repeat(16)),
             direction: ActivityDirection::Outgoing,
             command_id: Some("12".repeat(16)),

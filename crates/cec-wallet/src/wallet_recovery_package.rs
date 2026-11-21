@@ -771,17 +771,11 @@ fn validate_personal_contexts(
     root: &[u8; 32],
     intended: &IntendedCapture,
 ) -> Result<()> {
-    use crate::personal_records::{PersonalAccount, PersonalValue};
+    use crate::personal_records::PersonalAccount;
     let root = RootSecret::from_bytes(*root);
     for value in personal.values() {
-        let account = match value {
-            PersonalValue::Annotation { account, .. }
-            | PersonalValue::Template { account, .. }
-            | PersonalValue::Note {
-                account: Some(account),
-                ..
-            } => account,
-            _ => continue,
+        let Some(account) = value.account() else {
+            continue;
         };
         match account {
             PersonalAccount::Imported { receipt } => require(

@@ -38,6 +38,7 @@ const MAX_BATCH_WRITES: usize = 64;
 const OP_SEQUENCE: &[u8] = b"p/op-seq/";
 const RECEIPT_SEQUENCE: &[u8] = b"p/receipt-seq/";
 const EVENT_SEQUENCE: &[u8] = b"p/event/";
+const PRIVATE_TRANSPORT_PIN: &[u8] = b"p/private-transport-v1/";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -696,7 +697,7 @@ impl WalletStore {
         self.metadata()?;
         let pin = self
             .engine
-            .read(b"p/private-transport-v1/")?
+            .read(PRIVATE_TRANSPORT_PIN)?
             .ok_or(WalletError::Artifact)?;
         let pin: Vec<u8> = decode(&pin)?;
         if pin.is_empty() || pin.len() > 64 * 1024 {
@@ -1417,12 +1418,10 @@ impl WalletStore {
     /// wallet history. A missing/different selection on reopen cannot downgrade
     /// a pending private operation into development transport. Local socket paths
     /// are deliberately not part of this authority; callers supply canonical pins.
-    const PRIVATE_TRANSPORT_KEY: &[u8] = b"p/private-transport-v1/";
-
     #[cfg(feature = "pndr-local-network-candidate")]
     pub(crate) fn require_private_transport_pin(&mut self, selection: &[u8]) -> Result<()> {
         self.ensure_committed()?;
-        let retained: Vec<u8> = self.required(Self::PRIVATE_TRANSPORT_KEY)?;
+        let retained: Vec<u8> = self.required(PRIVATE_TRANSPORT_PIN)?;
         if selection != retained.as_slice() {
             return Err(WalletError::Artifact);
         }
@@ -1435,7 +1434,7 @@ impl WalletStore {
         if selection.is_some_and(|pin| pin.is_empty() || pin.len() > 64 * 1024) {
             return Err(WalletError::Limit);
         }
-        if let Some(retained) = self.engine.read(Self::PRIVATE_TRANSPORT_KEY)? {
+        if let Some(retained) = self.engine.read(PRIVATE_TRANSPORT_PIN)? {
             let retained: Vec<u8> = decode(&retained)?;
             if selection != Some(retained.as_slice()) {
                 return Err(WalletError::Artifact);
@@ -1449,7 +1448,7 @@ impl WalletStore {
                 return Err(WalletError::Artifact);
             }
             let mut batch = self.batch();
-            batch.retained(Self::PRIVATE_TRANSPORT_KEY.to_vec(), &pin)?;
+            batch.retained(PRIVATE_TRANSPORT_PIN.to_vec(), &pin)?;
             self.commit(batch)?;
         }
         Ok(())

@@ -18,6 +18,13 @@ use cec_abci::incremental::VerifiedIncremental;
 use serde::{Deserialize, Serialize};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+mod batch;
+pub(crate) use batch::plan_batch_send;
+pub use batch::{
+    BatchAssessment, BatchChange, BatchPartPlan, BatchRecipientPlan, BatchSendPlanData,
+    BatchSendPlanRequest, BatchServiceBasis, MAX_BATCH_SEND_LEGS,
+};
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SendPlanRequest {
@@ -531,20 +538,7 @@ pub(crate) fn plan_send_with_estimator(
         Availability::Available { value } => value,
         Availability::Unavailable { .. } => &fallback_admission,
     };
-    // Reuse the native mapper rather than infer feasibility from input count or
-    // balance. Its current NAM3 baseline uses NoExpiration; the finite policy
-    // adds exactly one fixed-width u64 to this ordinary Transfer/enclosing wire.
-    let mut resource_bound = cec_ledger::fee_market::conservative_transfer_resources(&descriptor)
-        .map_err(|_| WalletError::Limit)?;
-    if matches!(
-        selected_admission.wire,
-        Some(crate::WalletAdmissionPolicy::ThroughHeight(_))
-    ) {
-        resource_bound.public_bytes = resource_bound
-            .public_bytes
-            .checked_add(8)
-            .ok_or(WalletError::Arithmetic)?;
-    }
+    let resource_bound = transfer_resource_bound(&descriptor, selected_admission)?;
     let resource_policy = descriptor.resource_policy();
     let resource_policy_id = resource_policy.id().map_err(|_| WalletError::Network)?;
     let resource_capacity = resource_policy.check_capacity(resource_bound).is_ok();
@@ -746,6 +740,26 @@ pub(crate) fn plan_send_with_estimator(
         return Err(WalletError::Artifact);
     }
     Ok(result)
+}
+
+/// NAM3 finite Transfer adds a fixed-width u64 to the conservative owner's
+/// NoExpiration wire budget. The proof shape and all other work are unchanged.
+fn transfer_resource_bound(
+    descriptor: &cec_ledger::descriptor::NetworkDescriptor,
+    admission: &SelectedAdmission,
+) -> Result<cec_nam::fees::ResourceUsage> {
+    let mut bound = cec_ledger::fee_market::conservative_transfer_resources(descriptor)
+        .map_err(|_| WalletError::Limit)?;
+    if matches!(
+        admission.wire,
+        Some(crate::WalletAdmissionPolicy::ThroughHeight(_))
+    ) {
+        bound.public_bytes = bound
+            .public_bytes
+            .checked_add(8)
+            .ok_or(WalletError::Arithmetic)?;
+    }
+    Ok(bound)
 }
 
 fn fee_atoms(atoms: &str) -> Option<u64> {

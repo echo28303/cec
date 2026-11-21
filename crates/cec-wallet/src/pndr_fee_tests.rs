@@ -538,6 +538,7 @@ fn contribution_approval_retains_public_target_own_funding_and_exact_slot() {
         signature: None,
     };
     let request = crate::pndr_api::ContributionRequest {
+        review: None,
         admission: crate::WalletAdmissionPolicy::NoExpiration,
         target_b64: cec_api::encode(&target.encode().unwrap()),
         reserve_b64: cec_api::encode(b"not-authenticated-quorum-evidence"),
@@ -701,6 +702,38 @@ fn contribution_approval_retains_public_target_own_funding_and_exact_slot() {
         assert!(gate.approve_contribution(&session, &preview, &changed).is_err());
     }
     let grant = gate.approve_contribution(&session, &preview, &terms).unwrap();
+    let binding = crate::pndr_api::ContributionReviewBinding {
+        observed_height: 7,
+        observed_state_hex: "22".repeat(32),
+        valid_until: 30,
+        receipt_hex: "33".repeat(32),
+    };
+    let mut reviewed = request.clone();
+    reviewed.review = Some(binding.clone());
+    let reviewed = runtime(contribution(reviewed));
+    assert!(gate.preview_runtime(&session, &reviewed).is_err());
+    assert!(
+        gate.preview_contribution(&session, &reviewed, terms)
+            .is_err()
+    );
+    assert!(
+        gate.preview_reviewed_contribution(&session, &command, &binding)
+            .is_err()
+    );
+    let mut other_binding = binding.clone();
+    other_binding.valid_until += 1;
+    assert!(
+        gate.preview_reviewed_contribution(&session, &reviewed, &other_binding)
+            .is_err()
+    );
+    let approved_review = gate
+        .preview_reviewed_contribution(&session, &reviewed, &binding)
+        .and_then(|preview| gate.approve_ordinary(&session, &preview))
+        .unwrap();
+    assert!(gate.check_runtime_grant(&approved_review, &command).is_err());
+    gate.admit_runtime(Some(&approved_review), &reviewed).unwrap();
+    assert!(gate.admit_runtime(Some(&approved_review), &reviewed).is_err());
+
     let mut changed_fee = request.clone();
     changed_fee.fee += 1;
     assert!(
@@ -734,7 +767,10 @@ fn ordinary_reuse_and_administrative_funding_choose_the_prescribed_sources() {
             false,
         )
         .unwrap();
-        assert_eq!(selected, (vec![large], u128::from(large_amount)));
+        assert_eq!(
+            selected,
+            (vec![(large_amount, large)], u128::from(large_amount))
+        );
     }
     // Carol R selects the exact released CEC30, leaving collected C-change31.
     assert_eq!(
@@ -746,12 +782,12 @@ fn ordinary_reuse_and_administrative_funding_choose_the_prescribed_sources() {
             false
         )
         .unwrap(),
-        (vec![small], 30)
+        (vec![(30, small)], 30)
     );
     // Explicit contribution funding never silently substitutes another note.
     assert_eq!(
         choose_asset_funding(9, vec![(40, large)], None, false, true).unwrap(),
-        (vec![large], 40)
+        (vec![(40, large)], 40)
     );
 }
 

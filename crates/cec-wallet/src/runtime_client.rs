@@ -20,6 +20,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 pub(crate) const RECORD_BYTES: usize = 128 * 1024;
@@ -200,6 +201,33 @@ impl std::fmt::Debug for ClientError {
 }
 impl std::error::Error for ClientError {}
 pub type Result<T> = std::result::Result<T, ClientError>;
+
+#[cfg(feature = "pndr-send-candidate")]
+fn original_contact_reply_matches(
+    response: &RuntimeResponse,
+    original: &crate::pndr_api::Command,
+    request_hash: &str,
+    require_owner_hash: bool,
+) -> bool {
+    use crate::pndr_api::Response;
+    if response.payload.is_some() {
+        return false;
+    }
+    match &response.contact_payment {
+        Some(data @ Response::Operation { operation }) => {
+            data.valid_for(original)
+                && match operation.original_request_sha256_hex.as_deref() {
+                    Some(observed) => observed == request_hash,
+                    None => !require_owner_hash,
+                }
+        }
+        None => !matches!(
+            response.status,
+            ResponseStatus::Accepted | ResponseStatus::Observed
+        ),
+        _ => false,
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -430,6 +458,50 @@ struct OriginalRouteRecord {
     socket_path_sha256_hex: String,
     local_request_id: String,
     request_sha256_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    state_path_sha256_hex: Option<String>,
+    /// Canonical typed request saved with the route's first durable write.
+    /// Historical hash-only routes keep their separate request requirement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request_json: Option<String>,
+}
+#[cfg(all(target_os = "linux", feature = "wallet-accounts-candidate"))]
+impl OriginalRouteRecord {
+    fn context(&self) -> crate::wallet_accounts::AccountContext {
+        crate::wallet_accounts::AccountContext {
+            network: self.network,
+            configuration: self.configuration,
+            profile: self.profile,
+            genesis: self.genesis,
+        }
+    }
+    fn verify_owner(
+        &self,
+        binding: &crate::wallet_accounts::AccountBinding,
+        account: [u8; 32],
+    ) -> Result<()> {
+        if account == [0; 32]
+            || self.account != account
+            || self.backend != binding.backend
+            || binding.backend.version == 0
+            || binding.backend.genesis != binding.context.genesis
+            || binding.backend.configuration != binding.context.configuration
+            || binding.backend.profile != binding.context.profile
+            || self.context() != binding.context
+        {
+            return Err(ClientError::Context);
+        }
+        Ok(())
+    }
+    fn verify_request(&self, retained: &RetainedCommand) -> Result<()> {
+        if retained.request_sha256_hex() != self.request_sha256_hex
+            || bound_original_command_id(retained.command(), self.context())?
+                != self.local_request_id
+        {
+            return Err(ClientError::Context);
+        }
+        Ok(())
+    }
 }
 #[cfg(all(target_os = "linux", feature = "wallet-accounts-candidate"))]
 impl OriginalCommandRoute {
@@ -455,12 +527,7 @@ impl OriginalCommandRoute {
         Ok(())
     }
     pub fn context(&self) -> crate::wallet_accounts::AccountContext {
-        crate::wallet_accounts::AccountContext {
-            network: self.record.network,
-            configuration: self.record.configuration,
-            profile: self.record.profile,
-            genesis: self.record.genesis,
-        }
+        self.record.context()
     }
     pub fn account_binding(&self) -> crate::wallet_accounts::AccountBinding {
         crate::wallet_accounts::AccountBinding {
@@ -482,6 +549,16 @@ impl OriginalCommandRoute {
     /// Path equality alone is insufficient: the protected custody scope and the
     /// immutable encrypted route adjunct must also match the original owner.
     pub fn resolve(&self, client: &RuntimeClient) -> Result<RetainedCommand> {
+        self.check_route_client(client)?;
+        let stored = client.read_original_route(self.local_request_id())?;
+        if stored != self.record {
+            return Err(ClientError::Context);
+        }
+        let retained = client.load_route_request(&stored)?;
+        self.publish_observation(client, retained)
+    }
+
+    pub(crate) fn check_route_client(&self, client: &RuntimeClient) -> Result<()> {
         self.check_observation()?;
         self.client.check_live()?;
         client.check_live()?;
@@ -495,14 +572,10 @@ impl OriginalCommandRoute {
         {
             return Err(ClientError::Context);
         }
-        let stored = client.read_original_route(self.local_request_id())?;
-        if stored != self.record {
-            return Err(ClientError::Context);
-        }
-        let retained = client.load(self.local_request_id())?;
-        if retained.request_sha256_hex() != self.request_sha256_hex() {
-            return Err(ClientError::Context);
-        }
+        Ok(())
+    }
+
+    fn publish_observation<T>(&self, client: &RuntimeClient, value: T) -> Result<T> {
         // Publish private DATA while every owning lifecycle gate is held. An
         // observation/client gate can be the same authority; deduplicate it and
         // order distinct authorities to avoid recursive or reversed lock order.
@@ -518,18 +591,15 @@ impl OriginalCommandRoute {
         }
         gates.sort_by_key(|(authority, _)| Arc::as_ptr(authority));
         gates.dedup_by(|left, right| Arc::ptr_eq(left.0, right.0));
-        fn publish(
-            gates: &[(&Arc<InteractiveAuthority>, &Session)],
-            retained: RetainedCommand,
-        ) -> Result<RetainedCommand> {
+        fn publish<T>(gates: &[(&Arc<InteractiveAuthority>, &Session)], value: T) -> Result<T> {
             match gates.split_first() {
                 Some(((authority, session), rest)) => authority
-                    .publish_session(session, || publish(rest, retained))
+                    .publish_session(session, || publish(rest, value))
                     .map_err(|_| ClientError::Authorization)?,
-                None => Ok(retained),
+                None => Ok(value),
             }
         }
-        publish(&gates, retained)
+        publish(&gates, value)
     }
     /// Exact original discovery uses its captured client, never visible state.
     pub fn load_original(&self) -> Result<RetainedCommand> {
@@ -543,7 +613,65 @@ impl OriginalCommandRoute {
     pub fn query_with_client(&self, client: &RuntimeClient) -> Result<RuntimeResponse> {
         let retained = self.resolve(client)?;
         client.managed_identity()?;
-        client.query_original(&retained)
+        client.query_resolved_original(&retained, true)
+    }
+
+    /// Reuse the already authenticated request from this captured route.
+    pub(crate) fn observe_resolved_original(
+        &self,
+        client: &RuntimeClient,
+        retained: &RetainedCommand,
+    ) -> Result<RuntimeResponse> {
+        use crate::pndr_api::{Command, Response};
+        self.check_route_client(client)?;
+        self.record.verify_request(retained)?;
+        client.managed_identity()?;
+        let TypedRuntimeCommand::ContactPayment {
+            operation: original,
+        } = retained.command()
+        else {
+            return Err(ClientError::Context);
+        };
+        let command = TypedRuntimeCommand::ContactPayment {
+            operation: Command::ObserveOriginal {
+                command_id: self.local_request_id().into(),
+                original_request_sha256_hex: self.request_sha256_hex().into(),
+            },
+        };
+        let response = client.call_runtime(command)?;
+        if response.status == ResponseStatus::Observed {
+            let context = self.context();
+            if !matches!(&response.contact_payment,
+                Some(Response::PassiveOriginal { observation })
+                if observation.valid_for_original(original)
+                    && observation.context.selection.network == context.network
+                    && observation.context.selection.config == context.configuration
+                    && observation.context.selection.profile == context.profile
+                    && observation.context.selection.genesis == context.genesis)
+            {
+                return Err(ClientError::Context);
+            }
+        }
+        self.publish_observation(client, response)
+    }
+
+    pub(crate) fn recorded_response_for_resolved_original(
+        &self,
+        client: &RuntimeClient,
+        retained: &RetainedCommand,
+    ) -> Result<Option<RuntimeResponse>> {
+        self.check_route_client(client)?;
+        self.record.verify_request(retained)?;
+        let response = client.read_recorded_response(retained)?;
+        self.publish_observation(client, response)
+    }
+    /// Read the historical transport receipt from this authenticated route.
+    pub fn recorded_response_with_client(
+        &self,
+        client: &RuntimeClient,
+    ) -> Result<Option<RuntimeResponse>> {
+        let retained = self.resolve(client)?;
+        self.recorded_response_for_resolved_original(client, &retained)
     }
     pub fn deliver_once_authorized(
         &self,
@@ -583,6 +711,30 @@ pub struct RuntimeClient {
     public_budget: Option<cec_swap_core::public_store::SharedRoleBudget>,
     protection: Option<crate::protected_records::SelectedRecordKey>,
     managed: Option<ManagedSession>,
+    financial_dispatch_attempts: AtomicU64,
+    financial_dispatch_writes: AtomicU64,
+}
+
+fn is_pndr_financial_dispatch(command: &TypedRuntimeCommand) -> bool {
+    #[cfg(feature = "pndr-send-candidate")]
+    {
+        use crate::pndr_api::Command;
+        matches!(
+            command,
+            TypedRuntimeCommand::ContactPayment {
+                operation: Command::Confirm { .. }
+                    | Command::Supply { .. }
+                    | Command::Reserve { .. }
+                    | Command::Contribute { .. }
+                    | Command::Continue { .. },
+            } | TypedRuntimeCommand::RecoveredOperationContinue { .. }
+        )
+    }
+    #[cfg(not(feature = "pndr-send-candidate"))]
+    {
+        let _ = command;
+        false
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1778,91 +1930,141 @@ fn validate_confirmation_observation_response(
     Ok(())
 }
 
+/// Command-specific validation of the DATA belonging to a protected route.
+/// The enclosing record binds the complete selected account, backend
+/// generation and configuration independently of candidate context.
+#[cfg(all(target_os = "linux", feature = "wallet-accounts-candidate"))]
+fn bound_original_command_id(
+    command: &TypedRuntimeCommand,
+    context: crate::wallet_accounts::AccountContext,
+) -> Result<&str> {
+    use crate::pndr_api::Command;
+    let TypedRuntimeCommand::ContactPayment { operation } = command else {
+        return Err(ClientError::Invalid);
+    };
+    match operation {
+        Command::Confirm { command_id, quote } | Command::Reserve { command_id, quote } => {
+            if quote.network_hex != hex::encode(context.network)
+                || quote.config_hex != hex::encode(context.configuration)
+                || quote.profile_hex != hex::encode(context.profile)
+                || quote.genesis_hex != hex::encode(context.genesis)
+            {
+                return Err(ClientError::Context);
+            }
+            Ok(command_id)
+        }
+        Command::Contribute {
+            command_id,
+            request,
+        } => {
+            let target = request.target().map_err(|_| ClientError::Invalid)?;
+            if request.review.is_none()
+                || target.body.context.genesis != context.genesis
+                || target.body.context.proof != context.profile
+            {
+                return Err(ClientError::Context);
+            }
+            Ok(command_id)
+        }
+        _ => Err(ClientError::Invalid),
+    }
+}
+
 #[cfg(all(target_os = "linux", feature = "wallet-accounts-candidate"))]
 impl RuntimeClient {
-    fn original_route_path(&self, id: &str) -> Result<PathBuf> {
+    fn local_original_route_path(&self, id: &str) -> Result<PathBuf> {
         if !identifier(id) {
             return Err(ClientError::Invalid);
         }
         Ok(self.state.join(format!("{id}.route.json")))
     }
+    fn original_route_path(&self, id: &str) -> Result<PathBuf> {
+        let local = self.local_original_route_path(id)?;
+        if self.managed.is_none() {
+            return Ok(local);
+        }
+        let key = self.protection.as_ref().ok_or(ClientError::Authorization)?;
+        Ok(key.root().join(format!("native-original-{id}.route.json")))
+    }
+    fn state_path_hash(&self) -> String {
+        use std::os::unix::ffi::OsStrExt;
+        hash(self.state.as_os_str().as_bytes())
+    }
+    fn original_route_location(&self, id: &str) -> Result<(PathBuf, bool)> {
+        let path = self.original_route_path(id)?;
+        match fs::symlink_metadata(&path) {
+            Ok(_) => Ok((path, self.managed.is_some())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok((self.local_original_route_path(id)?, false))
+            }
+            Err(_) => Err(ClientError::Io),
+        }
+    }
     fn read_original_route(&self, id: &str) -> Result<OriginalRouteRecord> {
         if self.protection.is_none() {
             return Err(ClientError::Authorization);
         }
-        let record: OriginalRouteRecord = serde_json::from_slice(
-            &self.read_record(&self.original_route_path(id)?, RECORD_BYTES)?,
-        )
-        .map_err(|_| ClientError::Invalid)?;
+        let (path, account_owned) = self.original_route_location(id)?;
+        let record: OriginalRouteRecord =
+            serde_json::from_slice(&self.read_record(&path, RECORD_BYTES)?)
+                .map_err(|_| ClientError::Invalid)?;
         if record.schema != "cec-wallet-original-route-v1"
             || record.local_request_id != id
             || record.socket_path_sha256_hex != self.socket_hash
+            || (account_owned
+                && (record.state_path_sha256_hex.as_ref() != Some(&self.state_path_hash())
+                    || record.request_json.is_none()))
+            || record
+                .request_json
+                .as_ref()
+                .is_some_and(|request| hash(request.as_bytes()) != record.request_sha256_hex)
         {
             return Err(ClientError::Context);
         }
         Ok(record)
     }
-    /// Called only with the normal native account owner's authenticated binding
-    /// and original allocation/import identity. Never infer this from a page.
-    fn bind_original(
-        self: &Arc<Self>,
-        binding: &crate::wallet_accounts::AccountBinding,
-        account: [u8; 32],
-        retained: &RetainedCommand,
-    ) -> Result<OriginalCommandRoute> {
-        self.check_live()?;
-        if self.protection.is_none()
-            || account == [0; 32]
-            || binding.backend.version == 0
-            || binding.backend.genesis != binding.context.genesis
-            || binding.backend.configuration != binding.context.configuration
-            || binding.backend.profile != binding.context.profile
-        {
-            return Err(ClientError::Context);
-        }
-        let current = self.load(retained.local_request_id())?;
-        if current.request_sha256_hex() != retained.request_sha256_hex() {
-            return Err(ClientError::Context);
-        }
-        #[cfg(feature = "pndr-send-candidate")]
-        if let TypedRuntimeCommand::ContactPayment {
-            operation: crate::pndr_api::Command::Confirm { quote, .. },
-        } = current.command()
-        {
-            if quote.network_hex != hex::encode(binding.context.network)
-                || quote.config_hex != hex::encode(binding.context.configuration)
-                || quote.profile_hex != hex::encode(binding.context.profile)
-                || quote.genesis_hex != hex::encode(binding.context.genesis)
-            {
-                return Err(ClientError::Context);
+    fn load_route_request(&self, route: &OriginalRouteRecord) -> Result<RetainedCommand> {
+        let id = &route.local_request_id;
+        let retained = match fs::symlink_metadata(self.request_path(id)?) {
+            Ok(_) => self.load(id)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let raw = route
+                    .request_json
+                    .as_ref()
+                    .ok_or(ClientError::UnknownQueryOriginal)?;
+                let request = runtime_ipc::decode_request(raw.as_bytes())
+                    .map_err(|_| ClientError::Invalid)?;
+                if encode(&request)?.as_slice() != raw.as_bytes() {
+                    return Err(ClientError::Context);
+                }
+                RetainedCommand {
+                    record: RequestRecord {
+                        schema: REQUEST_SCHEMA.into(),
+                        local_request_id: id.clone(),
+                        socket_path_sha256_hex: self.socket_hash.clone(),
+                        request_sha256_hex: route.request_sha256_hex.clone(),
+                        request,
+                    },
+                }
             }
-        }
-        let record = OriginalRouteRecord {
-            schema: "cec-wallet-original-route-v1".into(),
-            account,
-            backend: binding.backend.clone(),
-            network: binding.context.network,
-            configuration: binding.context.configuration,
-            profile: binding.context.profile,
-            genesis: binding.context.genesis,
-            socket_path_sha256_hex: self.socket_hash.clone(),
-            local_request_id: current.local_request_id().into(),
-            request_sha256_hex: current.request_sha256_hex().into(),
+            Err(_) => return Err(ClientError::Io),
         };
-        if self.read_original_route(current.local_request_id())? != record {
-            return Err(ClientError::Context);
-        }
+        route.verify_request(&retained)?;
         self.check_live()?;
-        Ok(OriginalCommandRoute {
-            client: self.clone(),
-            record,
-            observation: None,
-        })
+        Ok(retained)
     }
-    /// Offline contact-confirmation DATA retention. Publish its immutable owning
+    pub(crate) fn has_original_route(&self, id: &str) -> Result<bool> {
+        self.check_live()?;
+        let (path, _) = self.original_route_location(id)?;
+        match fs::symlink_metadata(path) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(_) => Err(ClientError::Io),
+        }
+    }
+    /// Contact payment DATA retention. Publish its immutable owning
     /// route first, so interruption can resume only these exact bytes. Existing
     /// historical originals with no full-context adjunct are never backfilled.
-    #[cfg(feature = "pndr-send-candidate")]
     pub(crate) fn retain_bound(
         self: &Arc<Self>,
         binding: &crate::wallet_accounts::AccountBinding,
@@ -1870,22 +2072,13 @@ impl RuntimeClient {
         command: TypedRuntimeCommand,
     ) -> Result<OriginalCommandRoute> {
         self.check_live()?;
-        let TypedRuntimeCommand::ContactPayment {
-            operation: crate::pndr_api::Command::Confirm { command_id, quote },
-        } = &command
-        else {
-            return Err(ClientError::Invalid);
-        };
+        let command_id = bound_original_command_id(&command, binding.context)?;
         if self.protection.is_none()
             || account == [0; 32]
             || binding.backend.version == 0
             || binding.backend.genesis != binding.context.genesis
             || binding.backend.configuration != binding.context.configuration
             || binding.backend.profile != binding.context.profile
-            || quote.network_hex != hex::encode(binding.context.network)
-            || quote.config_hex != hex::encode(binding.context.configuration)
-            || quote.profile_hex != hex::encode(binding.context.profile)
-            || quote.genesis_hex != hex::encode(binding.context.genesis)
         {
             return Err(ClientError::Context);
         }
@@ -1895,7 +2088,7 @@ impl RuntimeClient {
         };
         let bytes = encode(&request)?;
         runtime_ipc::decode_request(&bytes).map_err(|_| ClientError::Invalid)?;
-        let record = OriginalRouteRecord {
+        let candidate = OriginalRouteRecord {
             schema: "cec-wallet-original-route-v1".into(),
             account,
             backend: binding.backend.clone(),
@@ -1904,37 +2097,109 @@ impl RuntimeClient {
             profile: binding.context.profile,
             genesis: binding.context.genesis,
             socket_path_sha256_hex: self.socket_hash.clone(),
-            local_request_id: command_id.clone(),
+            local_request_id: command_id.into(),
             request_sha256_hex: hash(&bytes),
+            state_path_sha256_hex: self.managed.as_ref().map(|_| self.state_path_hash()),
+            request_json: Some(String::from_utf8(bytes).map_err(|_| ClientError::Invalid)?),
+        };
+        let read_existing = || {
+            let existing = self.read_original_route(command_id)?;
+            existing.verify_owner(binding, account)?;
+            if existing.request_sha256_hex != candidate.request_sha256_hex {
+                return Err(ClientError::Context);
+            }
+            Ok(existing)
         };
         let path = self.original_route_path(command_id)?;
-        match fs::symlink_metadata(&path) {
-            Ok(_) => {
-                if self.read_original_route(command_id)? != record {
-                    return Err(ClientError::Context);
-                }
+        let existing = if self.has_original_route(command_id)? {
+            Some(read_existing()?)
+        } else {
+            match fs::symlink_metadata(self.request_path(command_id)?) {
+                Ok(_) => return Err(ClientError::Context),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(_) => return Err(ClientError::Io),
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                match fs::symlink_metadata(self.request_path(command_id)?) {
-                    Ok(_) => return Err(ClientError::Context),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(_) => return Err(ClientError::Io),
-                }
-                if let Err(error) = self.new_record(&path, &encode(&record)?) {
-                    if self.read_original_route(command_id)? != record {
-                        return Err(error);
-                    }
-                }
+        };
+        let record = if let Some(route) =
+            existing.filter(|route| self.managed.is_none() || route.state_path_sha256_hex.is_some())
+        {
+            route
+        } else {
+            // Existing local full-context adjuncts can only claim the shared
+            // assignment with their identical request and original account.
+            match self.new_record(&path, &encode(&candidate)?) {
+                Ok(_) => candidate,
+                Err(error) => read_existing().or(Err(error))?,
             }
-            Err(_) => return Err(ClientError::Io),
-        }
+        };
         #[cfg(test)]
         if INTERRUPT_ORIGINAL_ROUTE.with(|fault| fault.replace(false)) {
             return Err(ClientError::Io);
         }
         let retained = self.retain(command)?;
-        self.bind_original(binding, account, &retained)
+        record.verify_request(&retained)?;
+        self.check_live()?;
+        Ok(OriginalCommandRoute {
+            client: self.clone(),
+            record,
+            observation: None,
+        })
     }
+    fn verify_managed_original_assignment(&self, retained: &RetainedCommand) -> Result<bool> {
+        if self.managed.is_none() {
+            return Ok(false);
+        }
+        let id = retained.local_request_id();
+        match fs::symlink_metadata(self.original_route_path(id)?) {
+            Ok(_) => {
+                self.read_original_route(id)?.verify_request(retained)?;
+                Ok(true)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(_) => Err(ClientError::Io),
+        }
+    }
+    fn fee_recovery_context(
+        &self,
+        retained: &RetainedCommand,
+    ) -> Result<crate::native_session_operation_review::RecoveredFeeContext> {
+        let route = self.read_original_route(retained.local_request_id())?;
+        route.verify_request(retained)?;
+        let context = route.context();
+        Ok(
+            crate::native_session_operation_review::RecoveredFeeContext {
+                network: hex::encode(context.network),
+                configuration: hex::encode(context.configuration),
+                profile: hex::encode(context.profile),
+                genesis: hex::encode(context.genesis),
+            },
+        )
+    }
+    /// Check the interruption boundary of a protected batch association.
+    /// A missing original is conservative uncertainty. A present route must
+    /// agree with the hash already fixed by the protected organizational CAS.
+    pub(crate) fn batch_original_incomplete(&self, id: &str, expected: crate::Id) -> Result<bool> {
+        self.check_live()?;
+        let exists = |path: PathBuf| match fs::symlink_metadata(path) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(_) => Err(ClientError::Io),
+        };
+        let route = self.has_original_route(id)?;
+        let request = exists(self.request_path(id)?)?;
+        if request && !route {
+            return Err(ClientError::Context);
+        }
+        if route
+            && !request
+            && self.read_original_route(id)?.request_sha256_hex != hex::encode(expected)
+        {
+            return Err(ClientError::Context);
+        }
+        self.check_live()?;
+        Ok(!request)
+    }
+
     /// Cold opening only loads an existing authenticated full-context adjunct;
     /// legacy originals lacking one remain guarded instead of being backfilled.
     pub(crate) fn load_original_route(
@@ -1943,13 +2208,27 @@ impl RuntimeClient {
         account: [u8; 32],
         id: &str,
     ) -> Result<OriginalCommandRoute> {
-        self.read_original_route(id)?;
-        let retained = self.load(id)?;
-        self.bind_original(binding, account, &retained)
+        self.check_live()?;
+        let record = self.read_original_route(id)?;
+        record.verify_owner(binding, account)?;
+        self.load_route_request(&record)?;
+        Ok(OriginalCommandRoute {
+            client: self.clone(),
+            record,
+            observation: None,
+        })
     }
 }
 
 impl RuntimeClient {
+    fn load_original_data(&self, id: &str) -> Result<RetainedCommand> {
+        #[cfg(all(target_os = "linux", feature = "wallet-accounts-candidate"))]
+        if self.protection.is_some() && self.has_original_route(id)? {
+            let route = self.read_original_route(id)?;
+            return self.load_route_request(&route);
+        }
+        self.load(id)
+    }
     /// Mandatory native session authority; only the coordinator can supply it.
     pub(crate) fn open_protected_managed(
         socket: &Path,
@@ -2001,6 +2280,24 @@ impl RuntimeClient {
             .authority
             .check_session(session)
             .map_err(|_| ClientError::Authorization)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "wallet-accounts-candidate"))]
+    pub(crate) fn check_managed_account(
+        &self,
+        authority: &Arc<InteractiveAuthority>,
+        session: &Session,
+        key: &crate::protected_records::SelectedRecordKey,
+    ) -> Result<()> {
+        self.check_managed_session(authority, session)?;
+        if !self
+            .protection
+            .as_ref()
+            .is_some_and(|selected| selected.same_account_scope(key))
+        {
+            return Err(ClientError::Context);
+        }
+        Ok(())
     }
 
     pub(crate) fn check_live(&self) -> Result<()> {
@@ -2064,6 +2361,11 @@ impl RuntimeClient {
             return runtime_ipc::call_guarded(&self.socket, command, guard)
                 .map_err(|_| ClientError::UnknownQueryOriginal);
         };
+        let financial = is_pndr_financial_dispatch(&command);
+        if financial {
+            self.financial_dispatch_attempts
+                .fetch_add(1, Ordering::Relaxed);
+        }
         let cleanup = crate::interactive_authority::classify(&command) == ActionClass::Cleanup;
         if cleanup {
             return runtime_ipc::call(&self.socket, command)
@@ -2082,21 +2384,45 @@ impl RuntimeClient {
             }
         };
         let chain_command = command.clone();
-        let response = runtime_ipc::call_authorized_guarded(&self.socket, command, wire, || {
-            guard()?;
-            managed
-                .authority
-                .check_chain(&chain_command)
-                .map_err(|_| runtime_ipc::IpcError::Permissions)?;
-            managed
-                .check()
-                .map_err(|_| runtime_ipc::IpcError::Permissions)
-        })
+        let response = runtime_ipc::call_managed_guarded(
+            &self.socket,
+            command,
+            wire,
+            || {
+                guard()?;
+                managed
+                    .authority
+                    .check_chain(&chain_command)
+                    .map_err(|_| runtime_ipc::IpcError::Permissions)?;
+                managed
+                    .check()
+                    .map_err(|_| runtime_ipc::IpcError::Permissions)
+            },
+            || {
+                if financial {
+                    self.financial_dispatch_writes
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            },
+        )
         .map_err(|_| ClientError::UnknownQueryOriginal)?;
         managed
             .authority
             .publish_session(&managed.session, || response)
             .map_err(|_| ClientError::Authorization)
+    }
+
+    /// Process-local diagnostics for this managed client's PNDR payment
+    /// commands, including explicit recovery aliases. Returns calls reaching
+    /// IPC dispatch and complete request frames written to the socket.
+    /// Take comparisons outside in-flight calls. A write alone proves neither
+    /// actor acceptance nor a monetary effect. Local approval and durable
+    /// attempt gates precede this dispatch boundary.
+    pub fn financial_dispatch_counts(&self) -> (u64, u64) {
+        (
+            self.financial_dispatch_attempts.load(Ordering::Relaxed),
+            self.financial_dispatch_writes.load(Ordering::Relaxed),
+        )
     }
 
     #[cfg(feature = "pndr-send-candidate")]
@@ -2349,6 +2675,8 @@ impl RuntimeClient {
             public_budget,
             protection,
             managed,
+            financial_dispatch_attempts: AtomicU64::new(0),
+            financial_dispatch_writes: AtomicU64::new(0),
         })
     }
 
@@ -2450,7 +2778,12 @@ impl RuntimeClient {
         #[cfg(feature = "pndr-send-candidate")]
         if matches!(
             &command,
-            TypedRuntimeCommand::OrdinaryBalances
+            TypedRuntimeCommand::ContactPayment {
+                operation: crate::pndr_api::Command::PreviewContribution { .. }
+                    | crate::pndr_api::Command::PreviewBudgetedContribution { .. }
+                    | crate::pndr_api::Command::FeeFacts { .. }
+                    | crate::pndr_api::Command::ObserveOriginal { .. },
+            } | TypedRuntimeCommand::OrdinaryBalances
                 | TypedRuntimeCommand::Assets { .. }
                 | TypedRuntimeCommand::DisclosurePreview { .. }
                 | TypedRuntimeCommand::DisclosureExport { .. }
@@ -2570,7 +2903,12 @@ impl RuntimeClient {
         #[cfg(feature = "pndr-send-candidate")]
         if matches!(
             &record.request.command,
-            TypedRuntimeCommand::OrdinaryBalances
+            TypedRuntimeCommand::ContactPayment {
+                operation: crate::pndr_api::Command::PreviewContribution { .. }
+                    | crate::pndr_api::Command::PreviewBudgetedContribution { .. }
+                    | crate::pndr_api::Command::FeeFacts { .. }
+                    | crate::pndr_api::Command::ObserveOriginal { .. },
+            } | TypedRuntimeCommand::OrdinaryBalances
                 | TypedRuntimeCommand::Assets { .. }
                 | TypedRuntimeCommand::DisclosurePreview { .. }
                 | TypedRuntimeCommand::DisclosureExport { .. }
@@ -2631,6 +2969,23 @@ impl RuntimeClient {
         if current.record.request_sha256_hex != retained.record.request_sha256_hex {
             return Err(ClientError::Context);
         }
+        #[cfg(all(target_os = "linux", feature = "wallet-accounts-candidate"))]
+        let require_owner_hash = self.verify_managed_original_assignment(&current)?;
+        #[cfg(all(
+            feature = "pndr-send-candidate",
+            not(all(target_os = "linux", feature = "wallet-accounts-candidate"))
+        ))]
+        let require_owner_hash = false;
+        #[cfg(feature = "pndr-send-candidate")]
+        let contact_original = match retained.command() {
+            TypedRuntimeCommand::ContactPayment {
+                operation:
+                    operation @ (crate::pndr_api::Command::Confirm { .. }
+                    | crate::pndr_api::Command::Reserve { .. }
+                    | crate::pndr_api::Command::Contribute { .. }),
+            } => Some(operation),
+            _ => None,
+        };
         let lock_path = self
             .state
             .join(format!("{}.delivery.lock", retained.local_request_id()));
@@ -2700,6 +3055,19 @@ impl RuntimeClient {
         let response = self
             .managed_call(current.record.request.command, authorization)
             .unwrap_or_else(|_| unknown(retained.command_id()));
+        #[cfg(feature = "pndr-send-candidate")]
+        let response = if contact_original.is_some_and(|operation| {
+            !original_contact_reply_matches(
+                &response,
+                operation,
+                retained.request_sha256_hex(),
+                require_owner_hash,
+            )
+        }) {
+            unknown(retained.command_id())
+        } else {
+            response
+        };
         #[cfg(all(test, feature = "pndr-send-candidate"))]
         if test_discard_contact_reply(retained, &response)? {
             // The synchronized DeliveryAttemptedUnknown receipt deliberately
@@ -2747,10 +3115,17 @@ impl RuntimeClient {
     /// Historical transport DATA only. This does not contact the actor, renew
     /// a quote, authorize continuation or establish the current money outcome.
     pub fn recorded_response(&self, retained: &RetainedCommand) -> Result<Option<RuntimeResponse>> {
-        let current = self.load(retained.local_request_id())?;
+        let current = self.load_original_data(retained.local_request_id())?;
         if current.request_sha256_hex() != retained.request_sha256_hex() {
             return Err(ClientError::Context);
         }
+        self.read_recorded_response(&current)
+    }
+
+    fn read_recorded_response(
+        &self,
+        retained: &RetainedCommand,
+    ) -> Result<Option<RuntimeResponse>> {
         let path = self.receipt_path(retained.local_request_id())?;
         match fs::symlink_metadata(&path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -2776,7 +3151,33 @@ impl RuntimeClient {
             || receipt.request_sha256_hex != retained.request_sha256_hex()
             || matches!(receipt.phase, ReceiptPhase::DeliveryAttemptedUnknown)
                 != matches!(receipt.response.status, ResponseStatus::Unknown)
-            || !receipt.response.valid_for(current.command())
+            || !receipt.response.valid_for(retained.command())
+        {
+            return Err(ClientError::Context);
+        }
+        #[cfg(feature = "pndr-send-candidate")]
+        if let TypedRuntimeCommand::ContactPayment {
+            operation:
+                original @ (crate::pndr_api::Command::Confirm { .. }
+                | crate::pndr_api::Command::Reserve { .. }
+                | crate::pndr_api::Command::Contribute { .. }),
+        } = retained.command()
+            && !original_contact_reply_matches(
+                &receipt.response,
+                original,
+                retained.request_sha256_hex(),
+                false,
+            )
+        {
+            return Err(ClientError::Context);
+        }
+        #[cfg(feature = "pndr-send-candidate")]
+        if let Some(crate::pndr_api::Response::Operation { operation }) =
+            &receipt.response.contact_payment
+            && operation
+                .original_request_sha256_hex
+                .as_deref()
+                .is_some_and(|hash| hash != retained.request_sha256_hex())
         {
             return Err(ClientError::Context);
         }
@@ -2785,10 +3186,22 @@ impl RuntimeClient {
     }
 
     pub fn query_original(&self, retained: &RetainedCommand) -> Result<RuntimeResponse> {
-        let current = self.load(retained.local_request_id())?;
+        let current = self.load_original_data(retained.local_request_id())?;
         if current.request_sha256_hex() != retained.request_sha256_hex() {
             return Err(ClientError::Context);
         }
+        #[cfg(all(target_os = "linux", feature = "wallet-accounts-candidate"))]
+        let require_owner_hash = self.verify_managed_original_assignment(&current)?;
+        #[cfg(not(all(target_os = "linux", feature = "wallet-accounts-candidate")))]
+        let require_owner_hash = false;
+        self.query_resolved_original(&current, require_owner_hash)
+    }
+
+    fn query_resolved_original(
+        &self,
+        current: &RetainedCommand,
+        #[allow(unused_variables)] require_owner_hash: bool,
+    ) -> Result<RuntimeResponse> {
         #[cfg(feature = "pndr-send-candidate")]
         if let TypedRuntimeCommand::ContactPayment {
             operation: original @ crate::pndr_api::Command::Quote { .. },
@@ -2925,7 +3338,44 @@ impl RuntimeClient {
             }
             return Ok(response);
         }
-        let id = retained.command_id().ok_or(ClientError::Invalid)?;
+        #[cfg(feature = "pndr-send-candidate")]
+        if let TypedRuntimeCommand::ContactPayment {
+            operation:
+                original @ (crate::pndr_api::Command::Confirm { command_id, .. }
+                | crate::pndr_api::Command::Reserve { command_id, .. }
+                | crate::pndr_api::Command::Contribute { command_id, .. }),
+        } = current.command()
+        {
+            use crate::pndr_api::{Command, Response};
+            let response = self
+                .call_runtime(TypedRuntimeCommand::ContactPayment {
+                    operation: Command::Query {
+                        command_id: command_id.clone(),
+                    },
+                })
+                .map_err(|_| ClientError::UnknownQueryOriginal)?;
+            if response.payload.is_some() {
+                return Err(ClientError::Context);
+            }
+            match &response.contact_payment {
+                Some(data @ Response::Operation { operation })
+                    if response.status == ResponseStatus::Observed
+                        && response.error_code.is_none()
+                        && response.command_id.as_ref() == Some(command_id)
+                        && data.valid_for(original)
+                        && match operation.original_request_sha256_hex.as_deref() {
+                            Some(observed) => observed == current.request_sha256_hex(),
+                            None => !require_owner_hash,
+                        } => {}
+                None if matches!(
+                    response.status,
+                    ResponseStatus::Refused | ResponseStatus::Deferred | ResponseStatus::Unknown
+                ) => {}
+                _ => return Err(ClientError::Context),
+            }
+            return Ok(response);
+        }
+        let id = current.command_id().ok_or(ClientError::Invalid)?;
         #[cfg(feature = "pndr-send-candidate")]
         if matches!(
             &current.record.request.command,
@@ -3723,6 +4173,7 @@ impl RuntimeClient {
                 | crate::pndr_api::Command::Continue { .. }
                 | crate::pndr_api::Command::CreateRequest { .. }
                 | crate::pndr_api::Command::CreateFixedRequest { .. }
+                | crate::pndr_api::Command::ObserveOriginal { .. }
                 | crate::pndr_api::Command::Discover { .. }
         ) {
             return Err(ClientError::Invalid);
@@ -3824,7 +4275,7 @@ impl RuntimeClient {
         &self,
         retained: &RetainedCommand,
     ) -> Result<crate::pndr_api::Command> {
-        let current = self.load(retained.local_request_id())?;
+        let current = self.load_original_data(retained.local_request_id())?;
         if current.request_sha256_hex() != retained.request_sha256_hex() {
             return Err(ClientError::Context);
         }
@@ -3842,28 +4293,17 @@ impl RuntimeClient {
         if command_id != current.local_request_id() {
             return Err(ClientError::Context);
         }
-        let receipt: ReceiptRecord = serde_json::from_slice(&self.read_record(
-            &self.receipt_path(current.local_request_id())?,
-            RECORD_BYTES,
-        )?)
-        .map_err(|_| ClientError::Invalid)?;
-        if receipt.schema != RECEIPT_SCHEMA
-            || receipt.local_request_id != current.local_request_id()
-            || receipt.request_sha256_hex != current.request_sha256_hex()
-            || receipt
-                .response
-                .command_id
-                .as_deref()
-                .is_some_and(|seen| seen != command_id)
-            || receipt
-                .response
-                .contact_payment
-                .as_ref()
-                .is_some_and(|response| !response.valid_for(original))
+        let receipt = self
+            .read_recorded_response(&current)?
+            .ok_or(ClientError::UnknownQueryOriginal)?;
+        if receipt
+            .command_id
+            .as_deref()
+            .is_some_and(|seen| seen != command_id)
             || matches!(
-                receipt.response.status,
+                receipt.status,
                 ResponseStatus::Accepted | ResponseStatus::Observed
-            ) && receipt.response.contact_payment.is_none()
+            ) && receipt.contact_payment.is_none()
         {
             return Err(ClientError::Context);
         }
@@ -3903,9 +4343,15 @@ impl RuntimeClient {
     ) -> Result<crate::native_session_operation_review::RecoveredOperationEvidence> {
         self.managed_identity()?;
         let original = self.validate_original_contact_attempt(retained)?;
-        if !matches!(&original, crate::pndr_api::Command::Confirm { .. }) {
-            return Err(ClientError::Invalid);
-        }
+        use crate::pndr_api::Command;
+        let fee_context = match &original {
+            Command::Confirm { .. } => None,
+            #[cfg(all(target_os = "linux", feature = "wallet-accounts-candidate"))]
+            Command::Reserve { .. } | Command::Contribute { .. } => {
+                Some(self.fee_recovery_context(retained)?)
+            }
+            _ => return Err(ClientError::Invalid),
+        };
         let response = self.call_runtime(TypedRuntimeCommand::RecoveredOperationReview {
             command_id: original.command_id().ok_or(ClientError::Invalid)?.into(),
         })?;
@@ -3915,6 +4361,7 @@ impl RuntimeClient {
         let evidence = response.recovered_operation.ok_or(ClientError::Context)?;
         if !evidence.valid()
             || evidence.original != original
+            || evidence.fee_context != fee_context
             || hex::encode(evidence.selection.request_sha256) != retained.request_sha256_hex()
         {
             return Err(ClientError::Context);
@@ -3933,6 +4380,10 @@ impl RuntimeClient {
     ) -> Result<RuntimeResponse> {
         let original = self.validate_original_contact_attempt(retained)?;
         let command_id = original.command_id().ok_or(ClientError::Invalid)?;
+        #[cfg(all(target_os = "linux", feature = "wallet-accounts-candidate"))]
+        let require_owner_hash = self.verify_managed_original_assignment(retained)?;
+        #[cfg(not(all(target_os = "linux", feature = "wallet-accounts-candidate")))]
+        let require_owner_hash = false;
         let (command, authorization) = match approved {
             Some((selection, wire)) => {
                 if !selection.valid()
@@ -3959,16 +4410,31 @@ impl RuntimeClient {
             ),
         };
         let response = self.managed_call(command, authorization)?;
-        if response
-            .contact_payment
-            .as_ref()
-            .is_some_and(|operation| !operation.valid_for(&original))
-            || matches!(
-                response.status,
-                ResponseStatus::Accepted | ResponseStatus::Observed
-            ) && response.contact_payment.is_none()
-        {
-            return Err(ClientError::Context);
+        match &original {
+            crate::pndr_api::Command::Confirm { .. }
+            | crate::pndr_api::Command::Reserve { .. }
+            | crate::pndr_api::Command::Contribute { .. } => {
+                if !original_contact_reply_matches(
+                    &response,
+                    &original,
+                    retained.request_sha256_hex(),
+                    require_owner_hash,
+                ) {
+                    return Ok(unknown(Some(command_id)));
+                }
+            }
+            _ if response
+                .contact_payment
+                .as_ref()
+                .is_some_and(|data| !data.valid_for(&original))
+                || matches!(
+                    response.status,
+                    ResponseStatus::Accepted | ResponseStatus::Observed
+                ) && response.contact_payment.is_none() =>
+            {
+                return Err(ClientError::Context);
+            }
+            _ => {}
         }
         Ok(response)
     }
@@ -4684,6 +5150,180 @@ mod tests {
     fn original_route_refuses_wrong_client_and_preserves_managed_grants() {
         network_route_grant_harness(|| {});
     }
+
+    #[test]
+    #[cfg(all(target_os = "linux", feature = "wallet-accounts-candidate"))]
+    fn original_reserve_route_keeps_its_disposition_and_full_owner_hash() {
+        use crate::pndr_api::*;
+
+        let fixture = Fixture::new();
+        let authority = InteractiveAuthority::new([81; 32], true, [82; 32]).unwrap();
+        let session = authority
+            .open_session_if(&authority.authentication_stamp().unwrap())
+            .unwrap();
+        let open = || {
+            Arc::new(
+                RuntimeClient::open_protected_managed(
+                    &fixture.socket(),
+                    &fixture.directory.join("state"),
+                    protected_key(&fixture),
+                    authority.clone(),
+                    session.clone(),
+                )
+                .unwrap(),
+            )
+        };
+        let binding = route_binding(10);
+        let confirm = route_confirmation(&binding);
+        let TypedRuntimeCommand::ContactPayment {
+            operation: Command::Confirm { command_id, quote },
+        } = &confirm
+        else {
+            panic!("expected Confirm");
+        };
+        let reserve = TypedRuntimeCommand::ContactPayment {
+            operation: Command::Reserve {
+                command_id: command_id.clone(),
+                quote: quote.clone(),
+            },
+        };
+        let client = open();
+        let original = client
+            .retain_bound(&binding, [91; 32], reserve.clone())
+            .unwrap();
+        let expected_hash = original.request_sha256_hex().to_owned();
+        assert!(matches!(
+            client.retain_bound(&binding, [91; 32], confirm.clone()),
+            Err(ClientError::Context)
+        ));
+        let alternate_state = fixture.directory.join("alternate-state");
+        fs::create_dir(&alternate_state).unwrap();
+        fs::set_permissions(&alternate_state, Permissions::from_mode(0o700)).unwrap();
+        let alternate = Arc::new(
+            RuntimeClient::open_protected_managed(
+                &fixture.socket(),
+                &alternate_state,
+                protected_key(&fixture),
+                authority.clone(),
+                session.clone(),
+            )
+            .unwrap(),
+        );
+        assert!(matches!(
+            alternate.retain_bound(&binding, [91; 32], confirm.clone()),
+            Err(ClientError::Context)
+        ));
+        assert!(
+            alternate
+                .load_original_route(&binding, [91; 32], command_id)
+                .is_err()
+        );
+        drop(original);
+        drop(client);
+
+        let client = open();
+        let reopened = client
+            .load_original_route(&binding, [91; 32], command_id)
+            .unwrap();
+        assert_eq!(
+            encode(reopened.load_original().unwrap().command()).unwrap(),
+            encode(&reserve).unwrap()
+        );
+        assert!(
+            reopened
+                .recorded_response_with_client(&client)
+                .unwrap()
+                .is_none()
+        );
+
+        let wrong_hash = hash(
+            &encode(&RuntimeRequest {
+                schema: runtime_ipc::SCHEMA.into(),
+                command: confirm.clone(),
+            })
+            .unwrap(),
+        );
+        assert_ne!(wrong_hash, expected_hash);
+        let (channels, inbox) = runtime_ipc::bounded_actor_channels();
+        let _server =
+            UnixServer::bind_authorized(&fixture.socket(), channels, Some(authority.clone()))
+                .unwrap();
+        let (command_id, quote) = (command_id.clone(), quote.clone());
+        let actor = std::thread::spawn(move || {
+            let first = inbox.normal.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(matches!(
+                first.command,
+                TypedRuntimeCommand::ContactPayment {
+                    operation: Command::Reserve { command_id: seen, .. },
+                } if seen == command_id
+            ));
+            let mut incomplete_ack = RuntimeResponse::new(ResponseStatus::Accepted);
+            incomplete_ack.command_id = Some(command_id.clone());
+            first.reply.send(incomplete_ack).unwrap();
+            for hash in [Some(wrong_hash), None, Some(expected_hash)] {
+                let message = inbox.normal.recv_timeout(Duration::from_secs(2)).unwrap();
+                assert!(matches!(
+                    message.command,
+                    TypedRuntimeCommand::ContactPayment {
+                        operation: Command::Query { command_id: queried },
+                    } if queried == command_id
+                ));
+                // Transport DATA at the actual request/response boundary.
+                let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+                response.command_id = Some(command_id.clone());
+                response.contact_payment = Some(Response::Operation {
+                    operation: ActivityItem {
+                        activity_id: format!("outgoing:{command_id}"),
+                        direction: ActivityDirection::Outgoing,
+                        command_id: Some(command_id.clone()),
+                        original_request_sha256_hex: hash,
+                        sender_identity: SenderIdentity::Unverified,
+                        transaction_id_hex: None,
+                        legs: quote.payments(),
+                        supply: None,
+                        contribution: None,
+                        reserve_only: true,
+                        fee: Some(quote.fee),
+                        request_id: quote.request_id.clone(),
+                        financial: FinancialState::IntentRetained,
+                        delivery: DeliveryState::NotDispatched,
+                        protection: ProtectionState::NotEstablished,
+                        initial_protection: InitialProtection::NotEstablished,
+                        display: DisplayState::WaitingToConnect,
+                        freshness: Freshness::Current,
+                        verified_height: 1,
+                    },
+                });
+                message.reply.send(response).unwrap();
+            }
+        });
+        let approval = authority
+            .approve_ordinary(
+                &session,
+                &authority.preview_runtime(&session, &reserve).unwrap(),
+            )
+            .unwrap();
+        assert!(
+            reopened.deliver_once_authorized(&approval).unwrap().status == ResponseStatus::Unknown
+        );
+        for _ in 0..2 {
+            assert!(matches!(
+                reopened.query_original(),
+                Err(ClientError::Context)
+            ));
+        }
+        assert!(reopened.query_original().unwrap().status == ResponseStatus::Observed);
+        actor.join().unwrap();
+        assert!(
+            reopened
+                .recorded_response_with_client(&client)
+                .unwrap()
+                .unwrap()
+                .status
+                == ResponseStatus::Unknown
+        );
+    }
+
     #[test]
     #[cfg(all(target_os = "linux", feature = "wallet-accounts-candidate"))]
     fn original_route_cold_reopen_refuses_rebinding_and_legacy_backfill() {
@@ -4708,11 +5348,14 @@ mod tests {
         drop(client);
         let reopened =
             Arc::new(RuntimeClient::open_protected(&fixture.socket(), &state, key).unwrap());
-        assert!(
-            reopened
-                .load_original_route(&binding, [91; 32], &id)
-                .is_err()
+        let pending = reopened
+            .load_original_route(&binding, [91; 32], &id)
+            .unwrap();
+        assert_eq!(
+            encode(pending.load_original().unwrap().command()).unwrap(),
+            encode(&command).unwrap()
         );
+        assert!(!reopened.request_path(&id).unwrap().exists());
         let reconciled = reopened.retain_bound(&binding, [91; 32], command).unwrap();
         assert!(reconciled.context() == binding.context);
         let restored = reconciled.load_original().unwrap();
@@ -5467,6 +6110,7 @@ mod tests {
                 activity_id: format!("outgoing:{id}"),
                 direction: crate::pndr_api::ActivityDirection::Outgoing,
                 command_id: Some(id.clone()),
+                original_request_sha256_hex: None,
                 sender_identity: crate::pndr_api::SenderIdentity::Unverified,
                 transaction_id_hex: None,
                 legs: quote.payments(),
@@ -5986,10 +6630,11 @@ mod tests {
         ));
         let receipt_path = client.receipt_file(&retained).unwrap();
         let held_receipt = receipt_path.with_extension("held");
+        let before_missing_records = client.financial_dispatch_counts();
         fs::rename(&receipt_path, &held_receipt).unwrap();
         assert!(matches!(
             client.continue_original_contact_payment_authorized(&retained, &selection, &wire),
-            Err(ClientError::PrivateFile)
+            Err(ClientError::UnknownQueryOriginal)
         ));
         assert_eq!(
             fs::read(client.request_file(&retained).unwrap()).unwrap(),
@@ -6009,6 +6654,7 @@ mod tests {
         ));
         assert_eq!(fs::read(&receipt_path).unwrap(), receipt_bytes);
         fs::rename(&held_request, &request_path).unwrap();
+        assert_eq!(client.financial_dispatch_counts(), before_missing_records);
         let mut changed_cut = selection.clone();
         changed_cut.evidence = [93; 32];
         assert!(matches!(
@@ -6031,6 +6677,7 @@ mod tests {
             response.command_id = Some(id);
             message.reply.send(response).unwrap();
         });
+        let (attempts, writes) = client.financial_dispatch_counts();
         assert!(
             client
                 .continue_original_contact_payment_authorized(&retained, &selection, &wire)
@@ -6039,6 +6686,10 @@ mod tests {
                 == ResponseStatus::Unknown
         );
         actor.join().unwrap();
+        assert_eq!(
+            client.financial_dispatch_counts(),
+            (attempts + 1, writes + 1)
+        );
         assert!(matches!(
             client.continue_original_contact_payment_authorized(&retained, &selection, &wire),
             Err(ClientError::Authorization)

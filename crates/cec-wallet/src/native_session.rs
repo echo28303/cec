@@ -114,10 +114,10 @@ pub use recovery_inventory::{
 #[path = "native_personal_records.rs"]
 mod personal_records;
 pub use personal_records::{
-    AppliedPersonalRecords, ContactDestinationView, MAX_CONTACT_SEARCH_QUERY_BYTES,
-    MAX_CONTACT_SEARCH_RESULTS, PersonalAccountView, PersonalApplication, PersonalContextView,
-    PersonalOrigin, PersonalRecordView, PersonalRecords, PersonalRecordsView,
-    PersonalSyncEnrollment, PersonalValueView,
+    AppliedPersonalRecords, BatchTemplateLegView, ContactDestinationView,
+    MAX_CONTACT_SEARCH_QUERY_BYTES, MAX_CONTACT_SEARCH_RESULTS, PersonalAccountView,
+    PersonalApplication, PersonalContextView, PersonalOrigin, PersonalRecordView, PersonalRecords,
+    PersonalRecordsView, PersonalSyncEnrollment, PersonalValueView,
 };
 pub(crate) use personal_records::{
     record_view as personal_record_view, view as restored_personal_view,
@@ -734,6 +734,15 @@ impl NativeWallet {
         )
         .map_err(refused)
     }
+    pub(crate) fn check_managed_client(
+        &self,
+        session: &Session,
+        client: &RuntimeClient,
+    ) -> Result<()> {
+        client
+            .check_managed_account(&self.authority, session, self.runtime_records(session)?)
+            .map_err(refused)
+    }
     fn runtime_records(
         &self,
         session: &Session,
@@ -857,6 +866,7 @@ impl NativeWallet {
                 operation: crate::pndr_api::Command::Contribute { .. }
             }
         ) {
+            // The owner actor refuses this terms path for a reviewed S06 contribution.
             return self
                 .runtime
                 .as_ref()
@@ -951,8 +961,14 @@ impl NativeWallet {
         }
         match stopped {
             Ok(report) => {
-                self.cleanup_failed = report.as_ref().is_some_and(|r| r.terminal_error.is_some());
-                if self.cleanup_failed {
+                let terminal_error = report.as_ref().is_some_and(|r| r.terminal_error.is_some());
+                // An actor can exit after abandoning a worker without a wallet
+                // writer. Preserve that incomplete cleanup in host status even
+                // when another Lock call has no actor left to report it.
+                self.cleanup_failed |= report
+                    .as_ref()
+                    .is_some_and(|r| r.terminal_error.is_some() || r.unfinished_workers != 0);
+                if terminal_error {
                     if let Some(report) = &report {
                         eprintln!(
                             "NATIVE_OWNER_STOP error={} stage={} class={}",

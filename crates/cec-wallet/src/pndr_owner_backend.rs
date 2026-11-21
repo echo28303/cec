@@ -79,6 +79,15 @@ fn recovered_payment_supported(operation: &WorkflowOperation) -> bool {
         if quote.request_id.is_none())
 }
 
+fn recovered_fee_observation_supported(operation: &WorkflowOperation) -> bool {
+    use crate::wallet_store::pndr_workflow_store::WorkflowIntent;
+    match &operation.intent {
+        WorkflowIntent::ReservedPayment(quote) => quote.request_id.is_none(),
+        WorkflowIntent::Contribution(approval) => approval.request.review.is_some(),
+        _ => false,
+    }
+}
+
 fn history_observation_deadline(parent: Option<Instant>, now: Instant) -> Result<Instant> {
     let deadline = match parent {
         Some(deadline) => deadline,
@@ -425,7 +434,7 @@ fn protection_query_deferral(
     let command_id = match request {
         TypedRuntimeCommand::CommandStatus { command_id }
         | TypedRuntimeCommand::ContactPayment {
-            operation: Command::Query { command_id },
+            operation: Command::Query { command_id } | Command::ObserveOriginal { command_id, .. },
         } => command_id,
         _ => return None,
     };
@@ -1039,6 +1048,7 @@ mod projection_tests {
     #[test]
     fn guarded_remote_failure_preserves_financial_and_initial_evidence() {
         let mut item = api::ActivityItem {
+            original_request_sha256_hex: None,
             activity_id: format!("outgoing:{}", "11".repeat(16)),
             direction: api::ActivityDirection::Outgoing,
             supply: None,
@@ -2901,12 +2911,15 @@ impl PndrOwnerBackend {
         }) {
             return Err(WalletError::Busy);
         }
-        let mut item = self.contact.activity(
-            &mut self.wallet,
-            &mut self.view,
-            &self.config.crypto,
-            operation,
-        )?;
+        let mut item = if self.recovered_observation {
+            self.contact.retained_activity(
+                &mut self.wallet, &mut self.view, &self.config.crypto, operation,
+            )?
+        } else {
+            self.contact.activity(
+                &mut self.wallet, &mut self.view, &self.config.crypto, operation,
+            )?
+        };
         if item.financial == api::FinancialState::RetiredUncollected
             && self
                 .pending
@@ -2924,6 +2937,138 @@ impl PndrOwnerBackend {
         }
         Ok(item)
     }
+    fn passive_original(
+        &mut self,
+        command_id: &str,
+        original_request_sha256_hex: &str,
+        observed_at: u64,
+    ) -> Result<api::PassiveOriginalObservation> {
+        use crate::pndr_fee_projection::fee_cut;
+
+        if self.authority.is_none() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let operation = self.contact.retained_original(&mut self.wallet, &self.view, command_id)?;
+        if operation.fee_original_hash()? != original_request_sha256_hex
+            || (self.recovered_observation
+                && !recovered_payment_supported(&operation)
+                && !recovered_fee_observation_supported(&operation))
+        {
+            return Err(WalletError::UnknownOperation);
+        }
+        if self.pending.as_ref().is_some_and(|pending| {
+            pending.phase == Phase::ProofFlight && pending.operation.command != operation.command
+        }) {
+            return Err(WalletError::Busy);
+        }
+        let native = operation.native_command;
+        let outbox = self.wallet.store.pndr_outbox(&native)?;
+        let retirement = self.wallet.store.conditional_retirement(native)?;
+        let height = self.view.height();
+        let observation = fee_cut(&mut self.view, height)?;
+        let included_height = if let Some(row) = &outbox {
+            self.wallet.pndr_retained_inclusion_height(&mut self.view, row)?
+        } else {
+            self.wallet.pndr_context(&mut self.view)?;
+            None
+        };
+        if included_height.is_some() && retirement.is_some() {
+            return Err(WalletError::History);
+        }
+        let inclusion = included_height
+            .map(|included_height| {
+                if included_height == height {
+                    Ok(observation.clone())
+                } else {
+                    fee_cut(&mut self.view, included_height)
+                }
+            })
+            .transpose()?;
+        let mut activity = self.contact.retained_activity_at_cut(
+            &mut self.wallet,
+            height,
+            &operation,
+            outbox.as_ref().map(|row| row.tx),
+            retirement.is_some(),
+            inclusion.is_some(),
+        )?;
+        if let Some(pending) = self
+            .pending
+            .as_ref()
+            .filter(|p| p.operation.command == operation.command)
+        {
+            project_remote_error(&mut activity, pending.remote_started, pending.error);
+        }
+        let fees = match self.wallet.pndr_fee_facts_at_cut(
+            &mut self.view,
+            &operation,
+            outbox.as_ref(),
+            retirement.as_ref(),
+            observation.clone(),
+            inclusion.clone(),
+        ) {
+            Ok(facts) => Some(facts),
+            Err(WalletError::NotSynchronized) => {
+                if let Some(retired) = &retirement {
+                    let state = self.view.state_hash_at(retired.observed_height)
+                        .map_err(|_| WalletError::History)?;
+                    if state != retired.observed_state {
+                        return Err(WalletError::History);
+                    }
+                }
+                None
+            }
+            Err(error) => return Err(error),
+        };
+        let selected = self.view.context();
+        let nam = self.view.network_descriptor().nam_context();
+        let context = api::PassiveOriginalContext {
+            wallet_id: if let Some(facts) = &fees {
+                facts.context.wallet_id
+            } else {
+                self.wallet.store.joint_head()?.wallet_identity()
+                    .map_err(|_| WalletError::History)?
+            },
+            selection: cec_abci::joint_head::Context {
+                network: selected.network,
+                config: selected.config,
+                profile: selected.profile,
+                genesis: self.view.genesis_hash(),
+            },
+            nam_context_hex: hex::encode(nam.identity()),
+            proof_hex: hex::encode(nam.proof),
+            policy_hex: hex::encode(nam.policy),
+        };
+        let proof_dispatched = self.wallet.pndr_owner_proof_dispatched(native)?;
+        let submitted = self.wallet.store.pndr_submission_acknowledgment(&native, outbox.as_ref())?
+            .is_some();
+        Ok(api::PassiveOriginalObservation {
+            activity,
+            context,
+            observation,
+            inclusion,
+            fees,
+            proof_dispatched,
+            submitted,
+            observed_at,
+        })
+    }
+    fn incoming_activity_facts(&mut self, tx_id_hex: &str) -> Result<api::IncomingActivityFacts> {
+        let service_valid_until = self.services.config.required_until;
+        let current_service = !self.frozen()
+            && !self.policy.paused
+            && !self.config.receive_only
+            && !self.recovered_observation
+            && self.authority.is_some()
+            && self.config.observation_deadline.is_some_and(|end| Instant::now() < end)
+            && self.services.trusted_now().is_ok_and(|now| now < service_valid_until);
+        self.wallet.pndr_incoming_activity(
+            &mut self.view,
+            full_id(tx_id_hex)?,
+            current_service.then_some(service_valid_until),
+        )
+    }
+
     fn incoming_activity(&mut self, nf: Id) -> Result<Option<api::ActivityItem>> {
         let timed = self
             .config
@@ -2990,6 +3135,7 @@ impl PndrOwnerBackend {
             };
             let initial = api::InitialProtection::NotEstablished;
             let item = api::ActivityItem {
+                original_request_sha256_hex: None,
                 activity_id: format!("incoming:{}", hex::encode(nf)),
                 direction: api::ActivityDirection::Incoming,
                 supply: None,
@@ -3193,6 +3339,110 @@ impl PndrOwnerBackend {
             None => (),
         }
     }
+    fn reviewed_contribution_profile(&self) -> bool {
+        let descriptor = self.view.network_descriptor();
+        descriptor.dpos_s06_local()
+            && descriptor.local_pndr_authorization().is_some_and(|permit| {
+                permit.manifest()["pndr_binding"]["schema_version"]
+                    == cec_core::pndr_dpos_s06_binding::FINANCIAL_BINDING_SCHEMA
+            })
+    }
+
+    fn checked_contribution_terms(
+        &mut self,
+        request: &api::ContributionRequest,
+        now: u64,
+    ) -> Result<(crate::pndr_fee_projection::ContributionTerms, bool)> {
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        {
+            let _ = (request, now);
+            Err(WalletError::Network)
+        }
+        #[cfg(feature = "pndr-local-network-candidate")]
+        {
+            if self.frozen() || self.policy.paused || self.config.receive_only
+                || self.owner_recovery.is_some() || self.request_work.is_some()
+                || self.pending_request.is_some() {
+                return Err(WalletError::Busy);
+            }
+            if !self.reviewed_contribution_profile()
+                || request.admission != crate::WalletAdmissionPolicy::NoExpiration {
+                return Err(WalletError::Network);
+            }
+            let ReleaseTarget::Local { selection, timeout, .. } = &self.config.release else {
+                return Err(WalletError::Network);
+            };
+            if !selection.matches_genesis(&self.config.staking_genesis) {
+                return Err(WalletError::Network);
+            }
+            self.wallet.pndr_context(&mut self.view)?;
+            let target = request.target()?;
+            let target_id = target.identity().map_err(|_| WalletError::Request)?;
+            let target_id_hex = hex::encode(target_id);
+            let observed = selection.read_fee_group(target_id_hex.clone(), *timeout)
+                .map_err(|_| WalletError::NotSynchronized)?;
+            let encoded = observed["group_b64"].as_str().ok_or(WalletError::Artifact)?;
+            let raw = cec_api::decode(encoded, cec_core::conditional::MAX_GROUP_BYTES)
+                .map_err(|_| WalletError::Artifact)?;
+            let group = cec_core::conditional::FeeGroup::decode(&raw).map_err(|_| WalletError::Artifact)?;
+            if observed["target_id_hex"] != target_id_hex || observed["tx_id_hex"] != target_id_hex
+                || cec_api::encode(&raw) != encoded
+                || group.target != target.encode().map_err(|_| WalletError::Request)?
+                || group.reserve != request.reserve()?
+                || !group.additions.is_empty() {
+                // The selected route qualifies the first visible addition.
+                // Existing additions require full prospective resource and
+                // conflict accounting across all their exact candidate inputs.
+                return Err(WalletError::RecoveryGuarded);
+            }
+            let (checked_target, target_usage) = self.view.current_fee_group_resources(&raw, request.fee)
+                .map_err(|_| WalletError::History)?;
+            if checked_target != target_id {
+                return Err(WalletError::Artifact);
+            }
+            let staking = self.view.staking().map_err(|_| WalletError::History)?;
+            let descriptor = self.view.network_descriptor();
+            let next_height = self.view.height().checked_add(1).ok_or(WalletError::Arithmetic)?;
+            let current = cec_ledger::cec_roster(descriptor, staking.as_ref(), next_height)
+                .map_err(|_| WalletError::History)?;
+            let reserve_authority = cec_core::certificate::Certificate::authority_tag_from_bytes(&group.reserve)
+                .map_err(|_| WalletError::History)?
+                .ok_or(WalletError::History)?;
+            let reserve_roster = cec_ledger::cec_roster(descriptor, staking.as_ref(), reserve_authority.effective_height)
+                .map_err(|_| WalletError::History)?;
+            if current.authority_tag().is_none()
+                || reserve_roster.authority_tag() != Some(reserve_authority)
+                || !current.keys().eq(reserve_roster.keys())
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            let usage = cec_ledger::fee_market::conservative_contribution_resources(descriptor, &target, &group.reserve, request.fee)
+                .map_err(|_| WalletError::Limit)?;
+            let policy = descriptor.resource_policy();
+            let target_work = policy.work(target_usage).map_err(|_| WalletError::Limit)?;
+            let group_work = policy.work(usage).map_err(|_| WalletError::Limit)?;
+            let fee_sum = target.body.fee.checked_add(request.fee).ok_or(WalletError::Arithmetic)?;
+            // Restrict proactive advice to the owner's still-guarded
+            // operation, while an explicit manual check may use public evidence.
+            let mut own_locked = self.wallet.store.pndr_exact_reserve_original(
+                &target_id, &group.target, &request.reserve_b64,
+            )?;
+            for input in &target.body.nullifiers {
+                own_locked &= self.wallet.store.lock_data(&input.bytes())?
+                    .is_some_and(|lock| lock.original == target_id);
+            }
+            let useful = own_locked && group.publish.is_none()
+                && cec_nam::fee_selection::compare_rates(
+                    u128::from(fee_sum), group_work, u128::from(target.body.fee), target_work,
+                ).map_err(|_| WalletError::Limit)? == std::cmp::Ordering::Greater;
+            let now = self.services.trusted_now()?.max(now);
+            let terms = self.contact.contribution_terms_for_target(
+                &mut self.wallet, &mut self.view, request, checked_target, now,
+            )?;
+            Ok((terms, useful))
+        }
+    }
+
     fn check_payment_lane(&self, id: [u8; 16]) -> Result<()> {
         if self
             .owner_recovery
@@ -3322,6 +3572,22 @@ impl PndrOwnerBackend {
             .wallet
             .pndr_owner_proof_dispatched(operation.native_command)?;
         if let Some(outbox) = &outbox {
+            if operation.reserve_only()
+                && self.services.is_w16_w20_s06_history()
+                && self.wallet.store.pndr_workflow_initial_protection(&operation.native_command)?
+            {
+                // A duplicate financial request may observe known evidence.
+                // It cannot reroute an ambiguously released protected original
+                // into another native collector. Explicit Continue owns the
+                // query-first, read-only rejoin for that original.
+                if self.wallet.store.pndr_fee_release_evidence(&operation.native_command)?.is_some() {
+                    if self.pending.as_ref().is_some_and(|pending| pending.operation.command == operation.command) {
+                        self.pending = None;
+                    }
+                    return Ok(ResponseStatus::Observed);
+                }
+                return Err(WalletError::RecoveryGuarded);
+            }
             if self
                 .view
                 .applied(&outbox.tx)
@@ -3593,42 +3859,39 @@ impl PndrOwnerBackend {
             .iter()
             .find(|op| op.command == command)
             .ok_or(WalletError::UnknownOperation)?;
-        if !recovered_payment_supported(operation) {
+        let fee_observation_only = recovered_fee_observation_supported(operation);
+        if !recovered_payment_supported(operation) && !fee_observation_only {
             return Err(WalletError::RecoveryGuarded);
         }
-        let original = Command::Confirm {
-            command_id: command_id.into(),
-            quote: operation.delivery().clone(),
-        };
-        // Payment activity's inclusion path is read-only. Other families' activity
-        // can reconcile/confirm, so they are refused before reaching this reader.
-        let observation = self.contact.activity(
+        let original = operation.fee_original()?;
+        let observation = self.contact.retained_activity(
             &mut self.wallet,
             &mut self.view,
             &self.config.crypto,
             operation,
         )?;
-        let outbox = self.wallet.store.pndr_outbox(&operation.native_command)?;
-        let terminal =
-            recovered_operation_terminal(&mut self.wallet.store, &mut self.view, operation)?;
         if observation.financial == api::FinancialState::VerifiedFinal
-            && !self
-                .wallet
-                .store
-                .pndr_workflow_initial_protection(&operation.native_command)?
+            && observation.initial_protection != api::InitialProtection::Established
         {
             return Err(WalletError::RecoveryGuarded);
         }
-        let next_effect = if terminal {
+        let next_effect = if fee_observation_only {
+            if matches!(observation.financial,
+                api::FinancialState::VerifiedFinal | api::FinancialState::RetiredUncollected)
+            {
+                Effect::Terminal
+            } else {
+                Effect::ObserveOriginal
+            }
+        } else if recovered_operation_terminal(&mut self.wallet.store, &mut self.view, operation)? {
             Effect::Terminal
-        } else if outbox.is_some() && observation.financial == api::FinancialState::VerifiedFinal {
-            Effect::FinishOriginal
-        } else if outbox.is_some() {
-            Effect::SubmitCandidate
-        } else if self
-            .wallet
-            .pndr_owner_proof_dispatched(operation.native_command)?
-        {
+        } else if self.wallet.store.pndr_outbox(&operation.native_command)?.is_some() {
+            if observation.financial == api::FinancialState::VerifiedFinal {
+                Effect::FinishOriginal
+            } else {
+                Effect::SubmitCandidate
+            }
+        } else if self.wallet.pndr_owner_proof_dispatched(operation.native_command)? {
             // Lost proof ownership is not authority to recreate a proof.
             return Err(WalletError::RecoveryGuarded);
         } else {
@@ -3651,6 +3914,15 @@ impl PndrOwnerBackend {
         h.update(serde_json::to_vec(&original).map_err(|_| WalletError::Artifact)?);
         h.update(serde_json::to_vec(&observation).map_err(|_| WalletError::Artifact)?);
         h.update(serde_json::to_vec(&next_effect).map_err(|_| WalletError::Artifact)?);
+        let fee_context = fee_observation_only.then(|| {
+            let quote = operation.delivery();
+            crate::native_session_operation_review::RecoveredFeeContext {
+                network: quote.network_hex.clone(),
+                configuration: quote.config_hex.clone(),
+                profile: quote.profile_hex.clone(),
+                genesis: quote.genesis_hex.clone(),
+            }
+        });
         let evidence = RecoveredOperationEvidence {
             selection: RecoveredOperationSelection {
                 command_id: command_id.into(),
@@ -3658,6 +3930,7 @@ impl PndrOwnerBackend {
                 request_sha256,
             },
             original,
+            fee_context,
             observation,
             next_effect,
             pending_siblings,
@@ -3677,14 +3950,16 @@ impl PndrOwnerBackend {
             | T::RecoveredOperationContinue { .. } => true,
             T::CommandStatus { command_id }
             | T::ContactPayment {
-                operation: Command::Query { command_id },
+                operation: Command::Query { command_id } | Command::FeeFacts { command_id },
             } => self
                 .wallet
                 .store
                 .pndr_workflow_operation(&local(command_id)?)?
-                .is_some_and(|op| recovered_payment_supported(&op)),
+                .is_some_and(|op| {
+                    recovered_payment_supported(&op) || recovered_fee_observation_supported(&op)
+                }),
             T::ContactPayment {
-                operation: Command::Activity { .. },
+                operation: Command::Activity { .. } | Command::ObserveOriginal { .. } | Command::IncomingActivity { .. },
             } => true,
             T::Sync => false,
             T::ReceivedSpendability { tx_id_hex } => {
@@ -3711,7 +3986,10 @@ impl PndrOwnerBackend {
         if !matches!(
             &command,
             TypedRuntimeCommand::ContactPayment {
-                operation: Command::Query { .. } | Command::Continue { .. }
+                operation: Command::Query { .. }
+                    | Command::Continue { .. }
+                    | Command::ObserveOriginal { .. }
+                    | Command::IncomingActivity { .. }
             } | TypedRuntimeCommand::CommandStatus { .. }
         ) {
             self.queried_contact = None;
@@ -3741,6 +4019,9 @@ impl PndrOwnerBackend {
                     return Err(WalletError::RecoveryGuarded);
                 }
                 let evidence = self.recovered_review(&selection.command_id)?;
+                if !matches!(&evidence.original, Command::Confirm { .. }) {
+                    return Err(WalletError::RecoveryGuarded);
+                }
                 // A newer authenticated terminal outcome is a read, not a replay.
                 if evidence.next_effect
                     == crate::native_session_operation_review::RecoveredOperationEffect::Terminal
@@ -3924,6 +4205,43 @@ impl PndrOwnerBackend {
                 });
                 Ok(response)
             }
+            TypedRuntimeCommand::Sync
+                if self.config.history_target.is_none() && self.services.is_w16_w20_s05_history() =>
+            {
+                if self.config.receive_only || self.recovered_observation {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+                if self.inflight.is_some() {
+                    return Ok(RuntimeResponse::refused(ResponseCode::TransportBusy));
+                }
+                let deadline =
+                    history_observation_deadline(self.config.observation_deadline, Instant::now())?;
+                self.services.advance_w16_w20_s05_history(
+                    &mut self.wallet,
+                    &mut self.view,
+                    deadline,
+                )?;
+                Ok(RuntimeResponse::new(ResponseStatus::Accepted))
+            }
+            TypedRuntimeCommand::Sync
+                if self.config.history_target.is_none()
+                    && (self.services.is_w16_w20_s06_history() || self.services.is_w16_w20_s07_history()) =>
+            {
+                if self.config.receive_only || self.recovered_observation {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+                if self.inflight.is_some() {
+                    return Ok(RuntimeResponse::refused(ResponseCode::TransportBusy));
+                }
+                let deadline =
+                    history_observation_deadline(self.config.observation_deadline, Instant::now())?;
+                self.services.advance_w16_w20_local_history(
+                    &mut self.wallet,
+                    &mut self.view,
+                    deadline,
+                )?;
+                Ok(RuntimeResponse::new(ResponseStatus::Accepted))
+            }
             TypedRuntimeCommand::Sync => {
                 self.queue_discovery();
                 if self.recovered_observation {
@@ -4077,7 +4395,13 @@ impl PndrOwnerBackend {
                 if !operation.valid() {
                     return Err(WalletError::Request);
                 }
-                let now = self.services.trusted_now()?;
+                // Historical recipient import stays readable if service time
+                // cannot independently qualify fresh eligibility.
+                let now = if matches!(&operation, Command::IncomingActivity { .. }) {
+                    0
+                } else {
+                    self.services.trusted_now()?
+                };
                 match operation {
                     Command::PreviewContact {
                         root_hex,
@@ -4224,6 +4548,31 @@ impl PndrOwnerBackend {
                         )?;
                         self.response(ResponseStatus::Observed, Response::SendPlan { plan }, None)
                     }
+                    Command::PlanBatchSend { request } => {
+                        if self.frozen() || self.policy.paused {
+                            return Err(WalletError::Busy);
+                        }
+                        #[cfg(feature = "pndr-local-network-candidate")]
+                        let allow_local =
+                            matches!(self.config.release, ReleaseTarget::Local { .. });
+                        #[cfg(not(feature = "pndr-local-network-candidate"))]
+                        let allow_local = false;
+                        let plan = crate::send_planning::plan_batch_send(
+                            &mut self.wallet,
+                            &mut self.view,
+                            &self.contact,
+                            &self.services,
+                            &request,
+                            now,
+                            allow_local,
+                            self.config.observation_deadline,
+                        )?;
+                        self.response(
+                            ResponseStatus::Observed,
+                            Response::BatchSendPlan { plan },
+                            None,
+                        )
+                    }
                     Command::Estimate {
                         legs,
                         max_age_seconds,
@@ -4299,10 +4648,13 @@ impl PndrOwnerBackend {
                             None,
                         )
                     }
-                    Command::PreviewContribution {
+                    Command::PreviewBudgetedContribution {
                         command_id,
                         request,
                     } => {
+                        if request.review.is_some() || self.reviewed_contribution_profile() {
+                            return Err(WalletError::Request);
+                        }
                         if self.view.network_descriptor().dpos_s02_candidate() {
                             self.check_s02_contribution_authority()?;
                         }
@@ -4332,7 +4684,7 @@ impl PndrOwnerBackend {
                         };
                         self.response(
                             ResponseStatus::Observed,
-                            Response::ContributionPreview {
+                            Response::BudgetedContributionPreview {
                                 command_id: command_id.clone(),
                                 terms,
                             },
@@ -4453,6 +4805,45 @@ impl PndrOwnerBackend {
                             Some(command_id),
                         )
                     }
+                    Command::PreviewContribution { request } => {
+                        let (terms, useful) = self.checked_contribution_terms(&request, now)?;
+                        let review = self.contact.contribution_review_projection(
+                            &mut self.wallet, &mut self.view, request, terms, useful,
+                        )?;
+                        self.response(ResponseStatus::Observed, Response::ContributionPreview { review }, None)
+                    }
+                    Command::ObserveOriginal {
+                        command_id,
+                        original_request_sha256_hex,
+                    } => {
+                        let observation =
+                            self.passive_original(&command_id, &original_request_sha256_hex, now)?;
+                        self.response(
+                            ResponseStatus::Observed,
+                            Response::PassiveOriginal { observation: Box::new(observation) },
+                            Some(command_id),
+                        )
+                    }
+                    Command::FeeFacts { command_id } => {
+                        let command = local(&command_id)?;
+                        if self.pending.as_ref().is_some_and(|pending| {
+                            pending.phase == Phase::ProofFlight && pending.operation.command != command
+                        }) {
+                            return Err(WalletError::Busy);
+                        }
+                        let operation = self.wallet.store.pndr_workflow_operation(&command)?
+                            .ok_or(WalletError::UnknownOperation)?;
+                        if !self.recovered_observation && operation.contribution().is_some() {
+                            self.wallet.pndr_reconcile_contribution(&mut self.view, operation.native_command)?;
+                        }
+                        let facts = self.wallet.pndr_fee_facts(&mut self.view, &self.config.crypto, &operation)?;
+                        if facts.released_uncollected.is_some()
+                            && self.pending.as_ref().is_some_and(|pending| pending.operation.command == command)
+                        {
+                            self.pending = None;
+                        }
+                        self.response(ResponseStatus::Observed, Response::FeeFacts { facts }, Some(command_id))
+                    }
                     Command::FeeEvidence { command_id } => {
                         let operation = self
                             .wallet
@@ -4488,6 +4879,16 @@ impl PndrOwnerBackend {
                     } => {
                         let id = local(&command_id)?;
                         self.check_payment_lane(id)?;
+                        let reviewed = if self.reviewed_contribution_profile()
+                            && self.wallet.store.pndr_workflow_operation(&id)?.is_none()
+                        {
+                            if request.review.is_none() {
+                                return Err(WalletError::Request);
+                            }
+                            Some(self.checked_contribution_terms(&request, now)?.0.delivery)
+                        } else {
+                            None
+                        };
                         let authorization = if self.view.network_descriptor().dpos_s02_candidate() {
                             self.check_s02_contribution_authority()?;
                             Some((
@@ -4505,6 +4906,7 @@ impl PndrOwnerBackend {
                             &request,
                             now,
                             authorization,
+                            reviewed,
                         )?;
                         let status = self.queue_accepted_operation(&operation)?;
                         let item = self.activity(&operation)?;
@@ -4579,6 +4981,32 @@ impl PndrOwnerBackend {
                                 Ok(())
                             })?;
                             self.consume_contact_transfer_recovery(request, &operation, now)?;
+                        }
+                        #[cfg(feature = "pndr-local-network-candidate")]
+                        if operation.reserve_only()
+                            && self.services.is_w16_w20_s06_history()
+                            && self.wallet.store.pndr_outbox(&operation.native_command)?.is_some()
+                            && self.wallet.store.pndr_workflow_initial_protection(&operation.native_command)?
+                        {
+                            if self.inflight.is_some() || self.queried_contact.take() != Some(operation.command) {
+                                return Err(WalletError::RecoveryGuarded);
+                            }
+                            let ReleaseTarget::Local { selection, timeout, .. } = &self.config.release else {
+                                return Err(WalletError::Network);
+                            };
+                            let deadline = history_observation_deadline(self.config.observation_deadline, Instant::now())?;
+                            self.services.recover_w16_w20_s06_reserve(
+                                &mut self.wallet, &mut self.view, &operation, selection, *timeout, deadline,
+                            )?;
+                            if self.pending.as_ref().is_some_and(|old| old.operation.command == operation.command) {
+                                self.pending = None;
+                            }
+                            let item = self.activity(&operation)?;
+                            return self.response(
+                                ResponseStatus::Observed,
+                                Response::Operation { operation: item },
+                                Some(command_id),
+                            );
                         }
                         let status = contact_recovery_stage(Stage::Queue, || {
                             self.queue_accepted_operation(&operation)
@@ -4659,6 +5087,14 @@ impl PndrOwnerBackend {
                     Command::Activity { after, limit } => {
                         let page = self.activity_page(after.as_deref(), limit)?;
                         self.response(ResponseStatus::Observed, page, None)
+                    }
+                    Command::IncomingActivity { tx_id_hex } => {
+                        let facts = self.incoming_activity_facts(&tx_id_hex)?;
+                        self.response(
+                            ResponseStatus::Observed,
+                            Response::IncomingActivity { facts },
+                            None,
+                        )
                     }
                     Command::Discover { limit } => {
                         // The existing original-kit delivery worker returns a
@@ -7576,6 +8012,7 @@ impl PndrOwnerBackend {
                     selection,
                     *maximum,
                     *timeout,
+                    self.config.observation_deadline,
                 )?;
             }
             ReleaseTarget::Offline { path } => {

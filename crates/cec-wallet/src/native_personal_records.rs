@@ -2,11 +2,11 @@
 //! capability is constructed by reading, editing or applying these records.
 use super::*;
 use crate::personal_records::{
-    Appearance, ContactProvenance, PersonalAccount, PersonalMutation, PersonalSnapshot,
-    PersonalStore, PersonalSummary, PersonalValue,
+    Appearance, BatchTemplateLeg, ContactProvenance, PersonalAccount, PersonalMutation,
+    PersonalSnapshot, PersonalStore, PersonalSummary, PersonalValue,
 };
 use crate::wallet_recovery_package::portable::InactiveImport;
-use cec_wallet_catalog::{ImportedIdentity, ImportedOrigin, Scope};
+use cec_wallet_catalog::{BackendReference, ImportedIdentity, ImportedOrigin, Scope};
 
 /// Dedicated native metadata capability issued once after master authentication.
 /// Its key and scope stay private. Every operation rechecks the original session
@@ -49,6 +49,13 @@ pub struct PersonalContextView {
 pub struct ContactDestinationView {
     pub recipient: Id,
     pub context: PersonalContextView,
+}
+
+#[derive(Clone, PartialEq, Eq, serde::Serialize)]
+pub struct BatchTemplateLegView {
+    pub recipient: String,
+    pub asset: String,
+    pub amount: Option<String>,
 }
 
 pub const MAX_CONTACT_SEARCH_QUERY_BYTES: usize = 256;
@@ -94,6 +101,11 @@ pub enum PersonalValueView {
     Preference {
         appearance: Appearance,
     },
+    BatchTemplate {
+        account: PersonalAccountView,
+        name: String,
+        legs: Vec<BatchTemplateLegView>,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq, serde::Serialize)]
@@ -122,6 +134,7 @@ conceal_debug!(
     PersonalAccountView,
     PersonalContextView,
     ContactDestinationView,
+    BatchTemplateLegView,
     PersonalValueView,
     PersonalRecordView,
     PersonalRecordsView,
@@ -234,6 +247,22 @@ pub(crate) fn record_view(r: crate::personal_records::PersonalRecord) -> Persona
             memo,
         },
         PersonalValue::Preference { appearance } => PersonalValueView::Preference { appearance },
+        PersonalValue::BatchTemplate {
+            account: a,
+            name,
+            legs,
+        } => PersonalValueView::BatchTemplate {
+            account: account(&a),
+            name,
+            legs: legs
+                .into_iter()
+                .map(|leg| BatchTemplateLegView {
+                    recipient: hex::encode(leg.recipient),
+                    asset: hex::encode(leg.asset),
+                    amount: leg.amount.map(|atoms| atoms.to_string()),
+                })
+                .collect(),
+        },
     });
     PersonalRecordView {
         id: r.id,
@@ -548,6 +577,23 @@ impl NativeWallet {
         self.authority
             .publish_session(session, || result)
             .map_err(refused)
+    }
+    pub(crate) fn with_current_batch_template<T>(
+        &self,
+        session: &Session,
+        records: &PersonalRecords,
+        id: Id,
+        revision: Id,
+        backend: &BackendReference,
+        use_template: impl FnOnce(&PersonalAccount, &[BatchTemplateLeg]) -> Result<T>,
+    ) -> Result<T> {
+        records.store.with_current_batch_template(
+            id,
+            revision,
+            backend,
+            || self.check_personal(session, records),
+            use_template,
+        )
     }
     /// Private, bounded search of a freshly authenticated selected snapshot.
     /// Results are ordered by record ID. Case-folded substring matching reads

@@ -608,6 +608,25 @@ impl CheckedLocalSelection {
         .map(|(response, _)| response)
     }
 
+    pub(crate) fn read_fee_group(
+        &self,
+        target_id_hex: String,
+        timeout: Duration,
+    ) -> cec_api::Result<serde_json::Value> {
+        // Public observation uses the authenticated loopback selection and its
+        // existing budget. It must not invoke either financial release hook.
+        let request = cec_api::Request::GetFeeGroup { target_id_hex };
+        let maximum = cec_core::conditional::MAX_GROUP_BYTES.div_ceil(3) * 4 + 1024;
+        let response = if let Some(deadline) = self.request_deadline() {
+            cec_api::http::post_blocking_guarded_local_until(
+                self.address, &request, maximum, timeout, deadline, || Ok(()),
+            )?
+        } else {
+            cec_api::http::post_blocking(self.address, &request, maximum, timeout)?
+        };
+        response.into_result()
+    }
+
     pub(crate) fn post_guarded<F: FnMut() -> cec_api::Result<()>>(
         &self,
         request: &cec_api::Request,
@@ -3491,7 +3510,7 @@ impl OwnerRuntimeHandle {
             return Err(WalletError::Request);
         };
         let actor = self.actor.as_ref().ok_or(WalletError::RecoveryGuarded)?;
-        let operation = Command::PreviewContribution {
+        let operation = Command::PreviewBudgetedContribution {
             command_id: command_id.clone(),
             request: request.clone(),
         };
@@ -3526,7 +3545,8 @@ impl OwnerRuntimeHandle {
             );
             return Err(WalletError::RecoveryGuarded);
         }
-        let Some(Response::ContributionPreview { terms, .. }) = response.contact_payment else {
+        let Some(Response::BudgetedContributionPreview { terms, .. }) = response.contact_payment
+        else {
             return Err(WalletError::Artifact);
         };
         authority

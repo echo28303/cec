@@ -1581,6 +1581,7 @@ fn transfer_query_first_keeps_exact_attempt_and_never_continues_unknown_observat
         };
         let tx = "cd".repeat(32);
         let operation = api::ActivityItem {
+            original_request_sha256_hex: None,
             activity_id: format!("outgoing:{id}"),
             direction: api::ActivityDirection::Outgoing,
             command_id: Some(id.clone()),

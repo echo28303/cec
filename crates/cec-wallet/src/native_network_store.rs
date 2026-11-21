@@ -1,10 +1,17 @@
-//! Bounded local S11 view records. The selector owns the private draft schema;
-//! this adapter owns authenticated custody, exact-original CAS and durability.
-//! No personal-record synchronization or financial actor is involved.
+//! Protected local view and batch organization. The selector owns private
+//! draft and payment terms. This adapter owns authenticated CAS and durability.
 use super::*;
+use crate::native_amounts::Precision;
+use crate::native_batch_import::MAX_IMPORT_ROWS;
 use crate::protected_records::{OVERHEAD, RecordPurpose, SelectedRecordKey};
 use crate::wallet_recovery_package::files;
-use std::{os::fd::AsRawFd, os::unix::fs::MetadataExt, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+    os::fd::AsRawFd,
+    os::unix::fs::MetadataExt,
+    sync::Arc,
+};
 
 const SELECTED: &str = "network-view-v1";
 const CANDIDATE: &str = "network-view-v1-candidate";
@@ -22,6 +29,157 @@ struct Operation {
     request: Id,
     parent: Id,
 }
+
+/// Immutable disposition for one exact multi-row draft revision. Child
+/// request hashes are references into the independently owned original store.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BatchRecord {
+    pub(crate) id: Id,
+    pub(crate) source: Id,
+    pub(crate) draft: Id,
+    pub(crate) revision: Id,
+    pub(crate) plan: Id,
+    pub(crate) rows: usize,
+    pub(crate) precision: Vec<u8>,
+    pub(crate) parts: Vec<BatchPartRecord>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BatchPartRecord {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) intent: Id,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) request_hash: Option<Id>,
+}
+
+impl BatchRecord {
+    pub(crate) fn new(
+        source: Id,
+        draft: Id,
+        revision: Id,
+        plan: Id,
+        rows: usize,
+        precision: Vec<u8>,
+        parts: Vec<(Range<usize>, Id)>,
+    ) -> Result<Self> {
+        let record = Self {
+            id: Self::group_id(source, draft, revision),
+            source,
+            draft,
+            revision,
+            plan,
+            rows,
+            precision,
+            parts: parts
+                .into_iter()
+                .map(|(range, intent)| BatchPartRecord {
+                    start: range.start,
+                    end: range.end,
+                    intent,
+                    request_hash: None,
+                })
+                .collect(),
+        };
+        record.validate()?;
+        Ok(record)
+    }
+
+    fn group_id(source: Id, draft: Id, revision: Id) -> Id {
+        let mut h = Sha256::new();
+        h.update(b"CEC-S05-BATCH-v1\0");
+        h.update(source);
+        h.update(draft);
+        h.update(revision);
+        h.finalize().into()
+    }
+
+    fn part_digest(&self, index: usize, domain: &[u8], binding: &[u8]) -> Option<Id> {
+        self.parts.get(index)?;
+        let mut h = Sha256::new();
+        h.update(domain);
+        h.update(self.id);
+        h.update((index as u64).to_le_bytes());
+        h.update(binding);
+        Some(h.finalize().into())
+    }
+
+    pub(crate) fn child_id(&self, index: usize) -> Option<String> {
+        let digest = self.part_digest(index, b"CEC-S05-BATCH-CHILD-v1\0", &[])?;
+        Some(hex::encode(&digest[..16]))
+    }
+
+    pub(crate) fn fix_operation(&self) -> Id {
+        self.disposition_operation().0
+    }
+
+    pub(crate) fn association_operation(&self, index: usize, request_hash: Id) -> Option<Id> {
+        self.part_digest(index, b"CEC-S05-BATCH-ASSOCIATE-v1\0", &request_hash)
+    }
+
+    fn disposition_operation(&self) -> (Id, Id) {
+        let intent = self.disposition_intent();
+        (digest(b"CEC-S05-BATCH-FIX-v1\0", &intent), intent)
+    }
+
+    fn disposition_intent(&self) -> Id {
+        let mut h = Sha256::new();
+        h.update(b"CEC-S05-BATCH-DISPOSITION-v1\0");
+        h.update(self.id);
+        h.update(self.plan);
+        h.update((self.rows as u64).to_le_bytes());
+        h.update(&self.precision);
+        for part in &self.parts {
+            h.update((part.start as u64).to_le_bytes());
+            h.update((part.end as u64).to_le_bytes());
+            h.update(part.intent);
+        }
+        h.finalize().into()
+    }
+
+    fn validate(&self) -> Result<()> {
+        if [self.id, self.source, self.draft, self.revision, self.plan].contains(&[0; 32])
+            || self.id != Self::group_id(self.source, self.draft, self.revision)
+            || !(2..=MAX_IMPORT_ROWS).contains(&self.rows)
+            || self.precision.len() != self.rows
+            || self
+                .precision
+                .iter()
+                .any(|&digits| Precision::new(digits).is_err())
+            || self.parts.is_empty()
+            || self.parts.len() > self.rows
+        {
+            return Err(refused());
+        }
+        let mut next = 0;
+        for part in &self.parts {
+            if part.start != next
+                || !(part.start + 1..=self.rows).contains(&part.end)
+                || part.intent == [0; 32]
+                || part.request_hash == Some([0; 32])
+            {
+                return Err(refused());
+            }
+            next = part.end;
+        }
+        if next != self.rows {
+            return Err(refused());
+        }
+        Ok(())
+    }
+}
+
+fn batch_mutation_request(operation: Id, parent: Id, intent: Id) -> Id {
+    let mut h = Sha256::new();
+    h.update(b"CEC-S05-BATCH-MUTATION-v1\0");
+    h.update(operation);
+    h.update(parent);
+    h.update(intent);
+    h.finalize().into()
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct NetworkSnapshot {
@@ -33,6 +191,9 @@ pub(crate) struct NetworkSnapshot {
     operations: Vec<Operation>,
     #[serde(with = "body_codec")]
     body: Vec<u8>,
+    // With no batches the original snapshot and its digest stay byte-identical.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    batches: Vec<BatchRecord>,
 }
 mod body_codec {
     use base64::{Engine, engine::general_purpose::STANDARD};
@@ -73,7 +234,13 @@ pub(crate) struct NetworkAccountBinding {
 macro_rules! redacted_debug { ($($t:ty),*) => { $( impl std::fmt::Debug for $t {
     fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {f.write_str(concat!(stringify!($t),"([REDACTED])"))}
 })* }; }
-redacted_debug!(NetworkSnapshot, NetworkStore, NetworkAccountBinding);
+redacted_debug!(
+    NetworkSnapshot,
+    NetworkStore,
+    NetworkAccountBinding,
+    BatchRecord,
+    BatchPartRecord
+);
 fn refused() -> WalletError {
     WalletError::RecoveryGuarded
 }
@@ -101,6 +268,7 @@ impl NetworkSnapshot {
             parent: None,
             operations: vec![],
             body: body.to_vec(),
+            batches: vec![],
         };
         snapshot.encode()?;
         Ok(snapshot)
@@ -113,6 +281,12 @@ impl NetworkSnapshot {
     }
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.body
+    }
+    pub(crate) fn batch(&self, source: Id, draft: Id, revision: Id) -> Option<&BatchRecord> {
+        self.batch_by_id(BatchRecord::group_id(source, draft, revision))
+    }
+    pub(crate) fn batch_by_id(&self, id: Id) -> Option<&BatchRecord> {
+        self.batches.iter().find(|batch| batch.id == id)
     }
     #[cfg(test)]
     pub(crate) fn revision(&self) -> u64 {
@@ -135,10 +309,50 @@ impl NetworkSnapshot {
         if self.body.len() > MAX_BODY_BYTES || self.operations.len() > MAX_OPERATIONS {
             return Err(WalletError::Limit);
         }
-        let mut ids = std::collections::BTreeSet::new();
-        for op in &self.operations {
-            if [op.id, op.intent, op.parent, op.request].contains(&[0; 32]) || !ids.insert(op.id) {
+        let mut operations = BTreeMap::new();
+        for (index, op) in self.operations.iter().enumerate() {
+            if [op.id, op.intent, op.parent, op.request].contains(&[0; 32])
+                || operations.insert(op.id, (index, op)).is_some()
+            {
                 return Err(refused());
+            }
+        }
+        let lookup = |id, intent| {
+            let (index, operation) = operations.get(&id).ok_or_else(refused)?;
+            if operation.intent != intent
+                || operation.request != batch_mutation_request(id, operation.parent, intent)
+            {
+                return Err(refused());
+            }
+            Ok(*index)
+        };
+        let mut next_fix = 0;
+        let mut bound_batches = BTreeSet::new();
+        let mut bound_requests = BTreeSet::new();
+        for batch in &self.batches {
+            batch.validate()?;
+            let (operation, intent) = batch.disposition_operation();
+            let fixed = lookup(operation, intent)?;
+            if fixed < next_fix || !bound_batches.insert(batch.id) {
+                return Err(refused());
+            }
+            next_fix = fixed + 1;
+            let mut prior_association = Some(fixed);
+            for (index, part) in batch.parts.iter().enumerate() {
+                if let Some(request_hash) = part.request_hash {
+                    let operation = batch
+                        .association_operation(index, request_hash)
+                        .ok_or_else(refused)?;
+                    let associated = lookup(operation, request_hash)?;
+                    if prior_association.is_none_or(|prior| associated <= prior)
+                        || !bound_requests.insert(request_hash)
+                    {
+                        return Err(refused());
+                    }
+                    prior_association = Some(associated);
+                } else {
+                    prior_association = None;
+                }
             }
         }
         Ok(())
@@ -167,9 +381,61 @@ impl NetworkSnapshot {
             && self.revision == old.revision + 1
             && self.operations.len() == old.operations.len() + 1
             && self.operations[..old.operations.len()] == old.operations[..]
+            && self.batch_successor_of(old)
+    }
+
+    fn batch_successor_of(&self, old: &Self) -> bool {
+        let operation = self.operations.last().expect("successor operation").id;
+        if let Some(new_records) = self.batches.strip_prefix(old.batches.as_slice()) {
+            return match new_records {
+                [] => true,
+                [batch] => {
+                    self.body == old.body
+                        && batch.fix_operation() == operation
+                        && batch.parts.iter().all(|part| part.request_hash.is_none())
+                }
+                _ => false,
+            };
+        }
+        if self.body != old.body || self.batches.len() != old.batches.len() {
+            return false;
+        }
+        let mut changed = self
+            .batches
+            .iter()
+            .zip(&old.batches)
+            .filter(|(new, old)| new != old);
+        let Some((new, old)) = changed.next() else {
+            return false;
+        };
+        if changed.next().is_some()
+            || new.disposition_intent() != old.disposition_intent()
+            || new.parts.len() != old.parts.len()
+        {
+            return false;
+        }
+        let mut associations = new
+            .parts
+            .iter()
+            .zip(&old.parts)
+            .enumerate()
+            .filter(|(_, (new, old))| new.request_hash != old.request_hash);
+        associations
+            .next()
+            .is_some_and(|(index, (new_part, old_part))| {
+                old_part.request_hash.is_none()
+                    && new_part
+                        .request_hash
+                        .and_then(|request_hash| new.association_operation(index, request_hash))
+                        == Some(operation)
+            })
+            && associations.next().is_none()
     }
 }
 fn lease(root: &Path) -> Result<File> {
+    acquire_lease(root, libc::LOCK_EX)
+}
+fn acquire_lease(root: &Path, mode: libc::c_int) -> Result<File> {
     let path = root.join(LOCK);
     let file = OpenOptions::new()
         .read(true)
@@ -181,13 +447,20 @@ fn lease(root: &Path) -> Result<File> {
         || m.nlink() != 1
         || m.uid() != unsafe { libc::geteuid() }
         || m.mode() & 0o7777 != 0o600
-        || unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0
+        || unsafe { libc::flock(file.as_raw_fd(), mode | libc::LOCK_NB) } != 0
     {
         return Err(refused());
     }
     files::lease_current(&path, &file)?;
     Ok(file)
 }
+pub(crate) fn allocation_receipt_digest(receipt: &cec_wallet_catalog::Receipt) -> Result<Id> {
+    Ok(digest(
+        b"CEC-S11-ALLOCATION-RECEIPT-v1\0",
+        &serde_json::to_vec(receipt).map_err(|_| WalletError::Artifact)?,
+    ))
+}
+
 impl ProtectedSetup {
     /// A fixed read-only selection is available only before a saved selector
     /// exists. Never bypass an existing selection or a partial initialization.
@@ -230,6 +503,12 @@ impl ProtectedSetup {
             initial: data.network_view_initialized.ok_or_else(refused)?,
             current: self.configuration_check()?,
         })
+    }
+    /// Read the batch candidate of an already anchored view. The caller opens
+    /// existing protected custody with its current credential first.
+    pub(crate) fn pending_batch_operation(&self) -> Result<Option<Id>> {
+        let data = self.load()?;
+        self.network_view_handle(&data)?.pending_batch_operation()
     }
     /// This separate cold-open path resumes only the exact optional S11 anchor.
     /// A selected/candidate draft mutation is reconciled explicitly by operation.
@@ -416,10 +695,7 @@ impl ProtectedSetup {
             wallet: data.allocation.scope.wallet_id,
             origin: data.allocation.scope.root_ref,
             owner: account.owner()?,
-            allocation: digest(
-                b"CEC-S11-ALLOCATION-RECEIPT-v1\0",
-                &serde_json::to_vec(receipt).map_err(|_| WalletError::Artifact)?,
-            ),
+            allocation: allocation_receipt_digest(receipt)?,
             backend: binding.backend.clone(),
             context,
             key: self.exchange_record_key()?,
@@ -470,22 +746,63 @@ impl NetworkStore {
         Ok(selected)
     }
     pub(crate) fn snapshot_for_reconciliation(&self) -> Result<(NetworkSnapshot, Option<Id>)> {
-        self.check()?;
-        let guard = lease(self.key.root())?;
-        let selected = self.read_path(&self.key.root().join(SELECTED))?;
-        let pending = self
-            .pending()?
-            .map(|p| {
-                if !p.successor_of(&selected) {
-                    return Err(WalletError::PersistenceUncertain);
-                }
-                Ok(p.operations.last().ok_or_else(refused)?.id)
+        let (selected, candidate) = self.snapshot_and_candidate()?;
+        let operation = candidate
+            .map(|pending| {
+                pending
+                    .operations
+                    .last()
+                    .map(|op| op.id)
+                    .ok_or_else(refused)
             })
             .transpose()?;
+        Ok((selected, operation))
+    }
+
+    /// Discover the exact batch write after an interrupted process without
+    /// selecting it or disclosing an unrelated draft mutation's identity.
+    pub(crate) fn pending_batch_operation(&self) -> Result<Option<Id>> {
+        let (selected, candidate) = self.snapshot_and_candidate()?;
+        let Some(candidate) = candidate else {
+            return Ok(None);
+        };
+        if selected.batches == candidate.batches {
+            return Err(WalletError::PersistenceUncertain);
+        }
+        let operation = candidate.operations.last().ok_or_else(refused)?.id;
+        Ok(Some(operation))
+    }
+
+    fn snapshot_and_candidate(&self) -> Result<(NetworkSnapshot, Option<NetworkSnapshot>)> {
+        self.check()?;
+        let guard = acquire_lease(self.key.root(), libc::LOCK_SH)?;
+        let selected = self.read_path(&self.key.root().join(SELECTED))?;
+        let pending = self.pending()?;
+        if pending.as_ref().is_some_and(|p| !p.successor_of(&selected)) {
+            return Err(WalletError::PersistenceUncertain);
+        }
         files::lease_current(&self.key.root().join(LOCK), &guard)?;
         self.check()?;
         Ok((selected, pending))
     }
+    /// Hold the protected revision stable through a render-only callback.
+    /// Lifecycle is held by the caller, in the same order as a durable update.
+    pub(crate) fn publish_snapshot<T>(
+        &self,
+        expected: &NetworkSnapshot,
+        publish: impl FnOnce() -> T,
+    ) -> Result<T> {
+        self.check()?;
+        let guard = acquire_lease(self.key.root(), libc::LOCK_SH)?;
+        let selected = self.read_path(&self.key.root().join(SELECTED))?;
+        if &selected != expected || self.pending()?.is_some() {
+            return Err(refused());
+        }
+        files::lease_current(&self.key.root().join(LOCK), &guard)?;
+        self.check()?;
+        Ok(publish())
+    }
+
     /// Replay an authenticated native command intent without reconstructing an
     /// obsolete aggregate. Later selected edits remain selected unchanged.
     /// This is bookkeeping only; the selector owns command-specific intent hashes.
@@ -603,22 +920,103 @@ impl NetworkStore {
         if old.operations.len() >= MAX_OPERATIONS {
             return Err(WalletError::Limit);
         }
-        let mut next = old.clone();
+        let mut next = old;
         next.body.zeroize();
         next.body = body.to_vec();
-        next.revision += 1;
-        next.parent = Some(parent);
-        next.operations.push(Operation {
+        let op = Operation {
             id: operation,
             intent,
             request,
             parent,
-        });
-        next.encode()?; // Aggregate limit is checked before candidate mutation.
-        if self.pending()?.is_some_and(|candidate| candidate != next) {
+        };
+        self.publish_update(next, op, self.pending()?, &guard)
+    }
+
+    /// Bind the disposition before consequential approval. An exact replay
+    /// uses the selected record or explicit reconciliation, never a new claim.
+    pub(crate) fn fix_batch(&self, parent: Id, record: &BatchRecord) -> Result<NetworkSnapshot> {
+        record.validate()?;
+        self.update_batch(parent, |next| {
+            if next.batch_by_id(record.id).is_some()
+                || record.parts.iter().any(|part| part.request_hash.is_some())
+            {
+                return Err(refused());
+            }
+            next.batches.push(record.clone());
+            Ok(record.disposition_operation())
+        })
+    }
+
+    /// Before publishing an approved native original, durably fix its exact
+    /// request hash. Reopening uses the owning original route and request. A
+    /// missing original after this boundary remains uncertain.
+    pub(crate) fn associate_batch_original(
+        &self,
+        parent: Id,
+        batch_id: Id,
+        index: usize,
+        request_hash: Id,
+    ) -> Result<NetworkSnapshot> {
+        if request_hash == [0; 32] {
+            return Err(refused());
+        }
+        self.update_batch(parent, |next| {
+            let batch = next
+                .batches
+                .iter_mut()
+                .find(|batch| batch.id == batch_id)
+                .ok_or_else(refused)?;
+            let operation = batch
+                .association_operation(index, request_hash)
+                .ok_or_else(refused)?;
+            let (prior, remaining) = batch.parts.split_at_mut(index);
+            let part = remaining.first_mut().ok_or_else(refused)?;
+            if part.request_hash.is_some() || prior.iter().any(|part| part.request_hash.is_none()) {
+                return Err(refused());
+            }
+            part.request_hash = Some(request_hash);
+            Ok((operation, request_hash))
+        })
+    }
+
+    fn update_batch(
+        &self,
+        parent: Id,
+        update: impl FnOnce(&mut NetworkSnapshot) -> Result<(Id, Id)>,
+    ) -> Result<NetworkSnapshot> {
+        self.check()?;
+        let guard = lease(self.key.root())?;
+        let mut next = self.read_path(&self.key.root().join(SELECTED))?;
+        if self.pending()?.is_some() {
             return Err(WalletError::PersistenceUncertain);
         }
-        self.publish(&next, &guard)?;
+        if next.digest() != parent {
+            return Err(refused());
+        }
+        let (id, intent) = update(&mut next)?;
+        let operation = Operation {
+            id,
+            intent,
+            request: batch_mutation_request(id, parent, intent),
+            parent,
+        };
+        self.publish_update(next, operation, None, &guard)
+    }
+
+    fn publish_update(
+        &self,
+        mut next: NetworkSnapshot,
+        operation: Operation,
+        pending: Option<NetworkSnapshot>,
+        guard: &File,
+    ) -> Result<NetworkSnapshot> {
+        next.revision += 1;
+        next.parent = Some(operation.parent);
+        next.operations.push(operation);
+        if pending.is_some_and(|candidate| candidate != next) {
+            return Err(WalletError::PersistenceUncertain);
+        }
+        self.publish(&next, guard)?;
         Ok(next)
     }
     pub(crate) fn reconcile(&self, operation: Id) -> Result<Option<NetworkSnapshot>> {
@@ -763,6 +1161,10 @@ mod tests {
         assert!(store.retry_intent([21; 32], a_intent).is_err());
         let candidate_path = root.join("custody").join(CANDIDATE);
         let candidate = fs::read(&candidate_path).unwrap();
+        assert!(matches!(
+            custody.pending_batch_operation(),
+            Err(WalletError::PersistenceUncertain)
+        ));
         assert_eq!(fs::read(&path).unwrap(), before);
         assert!(store.snapshot().is_err());
         drop(first);
@@ -839,6 +1241,187 @@ mod tests {
             )
             .is_err()
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn batch_disposition_and_exact_original_survive_candidate_interruption() {
+        let (root, mut custody) = custody();
+        let store = custody
+            .open_network_view(credential(), b"canonical draft retained separately")
+            .unwrap();
+        let initial = store.snapshot().unwrap();
+        assert!(
+            !std::str::from_utf8(&initial.encode().unwrap())
+                .unwrap()
+                .contains("\"batches\"")
+        );
+        let (source, draft, revision, plan) = ([31; 32], [32; 32], [33; 32], [34; 32]);
+        assert!(
+            BatchRecord::new(
+                source,
+                draft,
+                revision,
+                plan,
+                1,
+                vec![0],
+                vec![(0..1, [35; 32])]
+            )
+            .is_err()
+        );
+        for invalid_precision in [vec![0, 2], vec![0, 2, u8::MAX]] {
+            assert!(
+                BatchRecord::new(
+                    source,
+                    draft,
+                    revision,
+                    plan,
+                    3,
+                    invalid_precision,
+                    vec![(0..3, [35; 32])]
+                )
+                .is_err()
+            );
+        }
+        let precision = vec![0, 2, 2];
+        for bad in [1..3, 3..3] {
+            assert!(
+                BatchRecord::new(
+                    source,
+                    draft,
+                    revision,
+                    plan,
+                    3,
+                    precision.clone(),
+                    vec![(0..2, [35; 32]), (bad, [36; 32])],
+                )
+                .is_err()
+            );
+        }
+        let split = BatchRecord::new(
+            source,
+            draft,
+            revision,
+            plan,
+            3,
+            precision.clone(),
+            vec![(0..2, [35; 32]), (2..3, [36; 32])],
+        )
+        .unwrap();
+        let atomic = BatchRecord::new(
+            source,
+            draft,
+            revision,
+            [37; 32],
+            3,
+            precision.clone(),
+            vec![(0..3, [38; 32])],
+        )
+        .unwrap();
+        assert_eq!(split.id, atomic.id);
+        assert_ne!(split.fix_operation(), atomic.fix_operation());
+        assert_ne!(split.child_id(0), split.child_id(1));
+        assert_eq!(split.child_id(0).unwrap().len(), 32);
+
+        fail_after_next_candidate();
+        assert!(matches!(
+            store.fix_batch(initial.digest(), &split),
+            Err(WalletError::PersistenceUncertain)
+        ));
+        assert!(matches!(
+            store.fix_batch(initial.digest(), &atomic),
+            Err(WalletError::PersistenceUncertain)
+        ));
+        let (still_initial, pending) = store.snapshot_for_reconciliation().unwrap();
+        assert_eq!(still_initial, initial);
+        assert_eq!(pending, Some(split.fix_operation()));
+        assert_eq!(custody.pending_batch_operation().unwrap(), pending);
+        assert!(store.reconcile(atomic.fix_operation()).is_err());
+        let fixed = store.reconcile(split.fix_operation()).unwrap().unwrap();
+        assert_eq!(fixed.batch(source, draft, revision), Some(&split));
+        assert_eq!(fixed.bytes(), initial.bytes());
+        assert!(store.fix_batch(fixed.digest(), &atomic).is_err());
+        let next_revision = BatchRecord::new(
+            source,
+            draft,
+            [39; 32],
+            plan,
+            3,
+            precision.clone(),
+            vec![(0..3, [38; 32])],
+        )
+        .unwrap();
+        assert_ne!(split.child_id(0), next_revision.child_id(0));
+        let request = [40; 32];
+        assert!(
+            store
+                .associate_batch_original(initial.digest(), split.id, 0, request)
+                .is_err()
+        );
+        assert!(
+            store
+                .associate_batch_original(fixed.digest(), split.id, 1, request)
+                .is_err()
+        );
+        fail_after_next_candidate();
+        assert!(matches!(
+            store.associate_batch_original(fixed.digest(), split.id, 0, request),
+            Err(WalletError::PersistenceUncertain)
+        ));
+        drop(store);
+        drop(custody);
+
+        let original_operation = split.association_operation(0, request).unwrap();
+        let mut custody =
+            ProtectedSetup::open(&root.join("custody"), [8; 32], credential()).unwrap();
+        assert_eq!(
+            custody.pending_batch_operation().unwrap(),
+            Some(original_operation)
+        );
+        let store = custody.open_network_view(credential(), b"unused").unwrap();
+        assert_eq!(
+            store.snapshot_for_reconciliation().unwrap(),
+            (fixed, Some(original_operation))
+        );
+        for wrong in [
+            split.association_operation(0, [41; 32]),
+            split.association_operation(1, request),
+        ] {
+            assert!(store.reconcile(wrong.unwrap()).is_err());
+        }
+        let selected = store.reconcile(original_operation).unwrap().unwrap();
+        assert_eq!(custody.pending_batch_operation().unwrap(), None);
+        let record = selected.batch_by_id(split.id).unwrap();
+        assert_eq!(record.child_id(0), split.child_id(0));
+        assert_eq!(record.precision, precision);
+        assert_eq!(record.parts[0].request_hash, Some(request));
+        assert_eq!(record.parts[1].request_hash, None);
+        for repeated in [request, [41; 32]] {
+            assert!(
+                store
+                    .associate_batch_original(selected.digest(), record.id, 0, repeated)
+                    .is_err()
+            );
+        }
+        assert!(
+            store
+                .associate_batch_original(selected.digest(), record.id, 1, request)
+                .is_err()
+        );
+        let updated = store
+            .update(
+                [42; 32],
+                selected.digest(),
+                b"original draft body no longer present",
+            )
+            .unwrap();
+        let renewed = store.fix_batch(updated.digest(), &next_revision).unwrap();
+        assert_eq!(renewed.batch(source, draft, revision), Some(record));
+        assert_eq!(
+            renewed.batch(source, draft, next_revision.revision),
+            Some(&next_revision)
+        );
+        drop(store);
+        drop(custody);
         fs::remove_dir_all(root).unwrap();
     }
     #[test]

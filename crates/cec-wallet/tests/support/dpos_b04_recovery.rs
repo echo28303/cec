@@ -1540,6 +1540,7 @@ fn b04_selected_observation_data() {
         &response
     ));
     let item = api::ActivityItem {
+        original_request_sha256_hex: None,
         activity_id: format!("incoming:{}", "12".repeat(32)),
         direction: api::ActivityDirection::Incoming,
         command_id: None,

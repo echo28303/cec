@@ -509,7 +509,8 @@ fn open_guarded(
         // Historical verification can resolve exact staged constraint bytes even
         // after expiry. It cannot grant current authority: finish_bootstrap and
         // observe still enforce every P8 freshness check after durable recovery.
-        let verified = ClientTrust::verify_pin(genesis, helper, engine, blocks, &pin, deadline);
+        let verified =
+            ClientTrust::verify_pin(profile, genesis, helper, engine, blocks, &pin, deadline);
         let (replay, anchor) = match verified {
             Ok(value) => value,
             Err(_) => return Err(ClientGuardError::Uncertain.into()),

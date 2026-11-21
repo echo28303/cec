@@ -26,7 +26,48 @@ pub enum RecoveredOperationEffect {
     FirstProof,
     SubmitCandidate,
     FinishOriginal,
+    /// The exact original is observable. This projection grants no resumed
+    /// proof, release, or conditional signing work on restored custody.
+    ObserveOriginal,
     Terminal,
+}
+impl RecoveredOperationEffect {
+    pub(crate) fn can_continue(self) -> bool {
+        matches!(
+            self,
+            Self::FirstProof | Self::SubmitCandidate | Self::FinishOriginal
+        )
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveredFeeContext {
+    pub network: String,
+    pub configuration: String,
+    pub profile: String,
+    pub genesis: String,
+}
+impl RecoveredFeeContext {
+    fn from_quote(quote: &crate::pndr_api::Quote) -> Self {
+        Self {
+            network: quote.network_hex.clone(),
+            configuration: quote.config_hex.clone(),
+            profile: quote.profile_hex.clone(),
+            genesis: quote.genesis_hex.clone(),
+        }
+    }
+
+    fn valid(&self) -> bool {
+        [
+            &self.network,
+            &self.configuration,
+            &self.profile,
+            &self.genesis,
+        ]
+        .into_iter()
+        .all(|id| crate::pndr_api::hex_id(id, 64))
+    }
 }
 
 /// Owner-private transport, never a renderer projection or approval source.
@@ -35,6 +76,8 @@ pub enum RecoveredOperationEffect {
 pub struct RecoveredOperationEvidence {
     pub selection: RecoveredOperationSelection,
     pub original: Command,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fee_context: Option<RecoveredFeeContext>,
     pub observation: ActivityItem,
     pub next_effect: RecoveredOperationEffect,
     pub pending_siblings: u32,
@@ -42,29 +85,91 @@ pub struct RecoveredOperationEvidence {
 }
 impl RecoveredOperationEvidence {
     pub(crate) fn valid(&self) -> bool {
+        let final_protected = self.observation.financial == FinancialState::VerifiedFinal
+            && self.observation.initial_protection == InitialProtection::Established;
+        let family_valid = match &self.original {
+            Command::Confirm { .. } => {
+                self.fee_context.is_none()
+                    && (self.next_effect.can_continue()
+                        || self.next_effect == RecoveredOperationEffect::Terminal
+                            && final_protected)
+            }
+            Command::Reserve { quote, .. } => {
+                self.fee_context.as_ref() == Some(&RecoveredFeeContext::from_quote(quote))
+                    && (self.next_effect == RecoveredOperationEffect::ObserveOriginal
+                        || self.next_effect == RecoveredOperationEffect::Terminal
+                            && final_protected)
+            }
+            Command::Contribute { request, .. } => {
+                let Some(context) = &self.fee_context else {
+                    return false;
+                };
+                request.review.is_some()
+                    && context.valid()
+                    && request.target().is_ok_and(|target| {
+                        hex::encode(target.body.context.genesis) == context.genesis
+                            && hex::encode(target.body.context.proof) == context.profile
+                    })
+                    && (self.next_effect == RecoveredOperationEffect::ObserveOriginal
+                        || self.next_effect == RecoveredOperationEffect::Terminal
+                            && (final_protected
+                                || self.observation.financial
+                                    == FinancialState::RetiredUncollected))
+            }
+            _ => false,
+        };
         self.selection.valid()
-            && matches!(&self.original, Command::Confirm { command_id, .. }
-                if command_id == &self.selection.command_id)
+            && family_valid
+            && self.original.command_id() == Some(self.selection.command_id.as_str())
             && self.original.valid()
             && original_request_sha256(&self.original).ok() == Some(self.selection.request_sha256)
+            && match self.observation.original_request_sha256_hex.as_deref() {
+                Some(hash) => hash == hex::encode(self.selection.request_sha256),
+                None => matches!(self.original, Command::Confirm { .. }),
+            }
             && crate::pndr_api::Response::Operation {
                 operation: self.observation.clone(),
             }
             .valid_for(&self.original)
-            && (self.next_effect != RecoveredOperationEffect::Terminal
-                || self.observation.financial == FinancialState::VerifiedFinal
-                    && self.observation.initial_protection == InitialProtection::Established)
     }
     pub(crate) fn view(&self) -> Result<RecoveredOperationView> {
         if !self.valid() {
             return Err(WalletError::RecoveryGuarded);
         }
-        let Command::Confirm { quote, .. } = &self.original else {
-            return Err(WalletError::RecoveryGuarded);
+        let (legs, fee, context, reserve_only, contribution) = match &self.original {
+            Command::Confirm { quote, .. } | Command::Reserve { quote, .. } => (
+                quote.payments(),
+                quote.fee,
+                RecoveredFeeContext::from_quote(quote),
+                matches!(self.original, Command::Reserve { .. }),
+                None,
+            ),
+            Command::Contribute { request, .. } => {
+                let cec_nam::operation::Kind::FeeContribution { target, exclusion } =
+                    request.kind()?
+                else {
+                    return Err(WalletError::RecoveryGuarded);
+                };
+                (
+                    Vec::new(),
+                    request.fee,
+                    self.fee_context
+                        .clone()
+                        .ok_or(WalletError::RecoveryGuarded)?,
+                    false,
+                    Some(RecoveredContributionView {
+                        target: hex::encode(target),
+                        exclusion: hex::encode(exclusion),
+                        slot: request.slot,
+                        funding: request.funding.clone(),
+                        certify_only: request.certify_only,
+                    }),
+                )
+            }
+            _ => return Err(WalletError::RecoveryGuarded),
         };
         Ok(RecoveredOperationView {
-            payments: quote
-                .payments()
+            payments: legs
                 .into_iter()
                 .map(|leg| ReviewedPaymentLeg {
                     recipient_root: leg.root_hex,
@@ -72,11 +177,13 @@ impl RecoveredOperationEvidence {
                     amount: leg.amount.to_string(),
                 })
                 .collect(),
-            fee: quote.fee.to_string(),
-            network: quote.network_hex.clone(),
-            configuration: quote.config_hex.clone(),
-            profile: quote.profile_hex.clone(),
-            genesis: quote.genesis_hex.clone(),
+            fee: fee.to_string(),
+            network: context.network,
+            configuration: context.configuration,
+            profile: context.profile,
+            genesis: context.genesis,
+            reserve_only,
+            contribution,
             financial: self.observation.financial,
             next_effect: self.next_effect,
             transaction: self.observation.transaction_id_hex.clone(),
@@ -103,6 +210,51 @@ pub(crate) fn original_request_sha256(original: &Command) -> Result<Id> {
     Ok(Sha256::digest(serde_json::to_vec(&request).map_err(|_| WalletError::Artifact)?).into())
 }
 
+/// Bind an owning Query reply to the full retained Confirm. Query framing
+/// alone only checks the command ID. A refused/unavailable read establishes
+/// no disposition for the original.
+#[cfg(all(target_os = "linux", feature = "wallet-accounts-candidate"))]
+pub(crate) fn observed_confirm_operation<'a>(
+    original: &Command,
+    response: &'a crate::runtime_ipc::RuntimeResponse,
+) -> Result<Option<&'a ActivityItem>> {
+    use crate::{
+        pndr_api::Response,
+        runtime_ipc::{ResponseStatus, TypedRuntimeCommand},
+    };
+    let Command::Confirm { command_id, .. } = original else {
+        return Err(WalletError::RecoveryGuarded);
+    };
+    let query = TypedRuntimeCommand::ContactPayment {
+        operation: Command::Query {
+            command_id: command_id.clone(),
+        },
+    };
+    if !original.valid() || !response.valid_for(&query) || response.payload.is_some() {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let Some(payment @ Response::Operation { operation }) = response.contact_payment.as_ref()
+    else {
+        if matches!(
+            response.status,
+            ResponseStatus::Unknown | ResponseStatus::Refused | ResponseStatus::Deferred
+        ) && response.contact_payment.is_none()
+        {
+            return Ok(None);
+        }
+        return Err(WalletError::RecoveryGuarded);
+    };
+    if response.status == ResponseStatus::Observed
+        && response.error_code.is_none()
+        && response.command_id.as_ref() == Some(command_id)
+        && payment.valid_for(original)
+    {
+        Ok(Some(operation))
+    } else {
+        Err(WalletError::RecoveryGuarded)
+    }
+}
+
 #[derive(Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewedPaymentLeg {
@@ -125,6 +277,8 @@ pub enum RecoveredOperationAcquisition {
 pub struct RecoveredOperationCapabilities {
     pub ordinary_contact_payment: RecoveredFamilyCapability,
     pub request_linked_contact_payment: RecoveredFamilyCapability,
+    pub reserve_only: RecoveredFamilyCapability,
+    pub conditional_contribution: RecoveredFamilyCapability,
     pub staking: RecoveredFamilyCapability,
     pub swap: RecoveredFamilyCapability,
 }
@@ -132,6 +286,7 @@ pub struct RecoveredOperationCapabilities {
 #[serde(rename_all = "snake_case")]
 pub enum RecoveredFamilyCapability {
     SupportedConditional,
+    SupportedObservation,
     Unsupported,
 }
 impl RecoveredOperationCapabilities {
@@ -139,6 +294,8 @@ impl RecoveredOperationCapabilities {
         Self {
             ordinary_contact_payment: RecoveredFamilyCapability::SupportedConditional,
             request_linked_contact_payment: RecoveredFamilyCapability::Unsupported,
+            reserve_only: RecoveredFamilyCapability::SupportedObservation,
+            conditional_contribution: RecoveredFamilyCapability::SupportedObservation,
             staking: RecoveredFamilyCapability::Unsupported,
             swap: RecoveredFamilyCapability::Unsupported,
         }
@@ -154,6 +311,8 @@ pub struct RecoveredOperationView {
     pub configuration: String,
     pub profile: String,
     pub genesis: String,
+    pub reserve_only: bool,
+    pub contribution: Option<RecoveredContributionView>,
     pub financial: FinancialState,
     pub next_effect: RecoveredOperationEffect,
     pub transaction: Option<String>,
@@ -169,6 +328,15 @@ pub struct RecoveredOperationView {
     pub capabilities: RecoveredOperationCapabilities,
 }
 
+#[derive(Serialize)]
+pub struct RecoveredContributionView {
+    pub target: String,
+    pub exclusion: String,
+    pub slot: u8,
+    pub funding: Vec<String>,
+    pub certify_only: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,6 +348,8 @@ mod tests {
             serde_json::json!({
                 "ordinary_contact_payment":"supported_conditional",
                 "request_linked_contact_payment":"unsupported",
+                "reserve_only":"supported_observation",
+                "conditional_contribution":"supported_observation",
                 "staking":"unsupported",
                 "swap":"unsupported",
             })

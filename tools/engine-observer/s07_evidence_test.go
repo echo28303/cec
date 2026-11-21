@@ -802,7 +802,7 @@ func s07RunFixture(t *testing.T, root string, input io.Reader, output io.Writer)
 		case "materialize_evidence":
 			response, err = s07MaterializeEvidence(&f, raw)
 		case "block":
-			if f.root == filepath.Join(w16w20s03Root, "native") {
+			if w16w20FinancialRun(f.root) != "" {
 				response, err = w16w20s03ContinueBlock(&f, raw)
 			} else if err = w16w20s03CheckNext(&f, raw, false); err == nil {
 				response, err = s07Block(&f, raw)

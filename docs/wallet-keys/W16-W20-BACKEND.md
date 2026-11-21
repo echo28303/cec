@@ -1,5 +1,9 @@
 # W16–W20 native Send foundation
 
+Start with the [integrated native Send caller](#s08--direct-managed-send-and-cold-original-lookup)
+for the current payment and Activity sequence. The earlier sections describe
+the owning APIs and the scope of their original evidence.
+
 ## S01: protected unapproved working drafts
 
 The Linux normal native API is `native_network::NativeNetwork`, using
@@ -38,7 +42,7 @@ SOURCE_NEEDED; live W16.02 concerns later Send Max and supplies no missing vote.
    including alternate backend descriptors for the same original allocation.
 4. `DraftFields` preserves ordered exact `DraftRow` input bytes and `PaymentLeg`
    full recipient/asset identities and integer amounts. `memo` is the optional
-   payment-wide **recipient-visible message**. `private_note` is the independent
+   payment-wide message intended for the recipient. `private_note` is the independent
    **private installation-local annotation**. `request_id` and existing `fee`
    DATA remain unapproved; S01 supplies no fee advice or authorized quote.
    Incomplete direct editor fields can be saved; future financial use must pass
@@ -104,10 +108,8 @@ Send adapter must join exact recipient acceptance and fresh financial checks.
 
 Simplification: share and direct edits now use one draft CAS/commit path. No second
 journal, resolver, signer, migration framework or draft manager was introduced.
-The [S01 support report](https://github.com/echo28303/cec-support/blob/codex/w16-w20/reports/CEC-W16-W20/S01/SUMMARY.md)
-owns actual normal/cold and unit results, binary bindings and failures. S02–S08,
-GUI, public activation, live payment/delivery and platform qualification are outside
-this milestone; they must not be inferred from draft persistence evidence.
+The S01 evidence covers protected draft persistence and intake, including an
+independent reopen. [S01 support report](https://github.com/echo28303/cec-support/blob/codex/w16-w20/reports/CEC-W16-W20/S01/SUMMARY.md)
 
 ## S02: exact non-spending single-Send planning
 
@@ -323,7 +325,7 @@ no delivery claim. Retain the historical Unknown transport receipt separately
 from the queried owning outcome, signed history and balances. This describes the
 readback contract; successful cold execution must be established separately.
 
-`s03_guarded_original_disposition` is a diagnostic read of authenticated retained
+`fixture_guarded_original_disposition` is a diagnostic read of authenticated retained
 state, with writable opening explicitly refused. It joins the 16-byte workflow
 original through `operation.native_command` to the 32-byte owning intent and send
 request, then checks `request.matches_intent`. The request's `local_command` is a
@@ -334,12 +336,421 @@ establish neither finality nor current service authority.
 Simplification: reuse the existing fixed-plan, full-command consent and protected
 original codecs. The only new persistent DATA is the existing original request/
 route representation; review handles remain RAM-only. S03 execution and cold
-qualification are recorded separately from the historical S01/S02 results in the
-new S03 support report. Complete Activity, GUI, S04–S08 and public activation are
-outside this caller contract.
+qualification are recorded in the S03 support report. The current host uses
+[passive original Activity](#s07--activity-passive-observation-and-wallet-lifecycle)
+for routine observation.
 
 `RuntimeClient::recorded_response` reads the authenticated historical transport
 reply for an exact retained request, without contacting the actor. No receipt
 before an attempt returns `None`; a retained attempt with a missing receipt stays
 Unknown/guarded. This DATA never establishes current financial finality, renews
 terms or permits redelivery. Query the same original for its owning outcome.
+
+## S04 — recipient-first batch editor, local tables and templates
+
+Open the selected `NativeNetwork`, authenticate the original `AccountRoute`
+and current wallet session, and open `RecipientTrust`. Call
+`begin_batch_editor` with the genesis for that authenticated retained cut.
+The editor takes denominations and resource policy from the same retained view
+used for saved-cut Send planning. Each distinct recipient resolves through the
+native accepted receiving history. An input root, a saved contact name, and a
+ticker carry no authority.
+
+### Edit, display, and save
+
+- Begin with one row. Add or remove recipients and asset legs by passing the
+  complete proposed rows and separate `BatchTerms` to `preview` or `revise`.
+  A row names the full receiving root and asset and contains native exact
+  denomination text. Unresolved rows remain editable and block apply.
+- Call `publish` to render the preview for its exact source, retained cut,
+  protected selection and draft revision. A complete summary exposes groups
+  sorted by full root, stable input order within each group, full destination
+  and policy identifiers, and per-asset exact totals sorted by full asset ID.
+  The two sides of every duplicate root/asset pair are reported.
+- An optional selected CEC fee gives conditional single-transaction arithmetic
+  of CEC principal plus that fee once. An absent fee leaves CEC funding
+  unavailable. Input selection, change, live protection and quotes require
+  their financial owners. Transaction count remains unavailable without a real
+  plan. The active NAM proof shape and authenticated resource policy can
+  report a bound or leave input planning required.
+- Supply `Create` or `Replace` with the displayed exact draft ID and parent.
+  Create reports an existing draft without writing over it. When a kept shared
+  message gains recipients, show `added_audience` and require an explicit
+  choice for that preview. Keep the private note in its own installation-local
+  field. Reopen with a new editor and `reopen` after saving or restarting.
+  A stale saved receiving policy remains unresolved with the original signed
+  bytes retained. A signed payment request stays on its ordinary S01 route.
+- A preview is ephemeral. A new editor, changed selection or source, and Lock
+  revoke its fresh publication and apply. The original `retry` path only
+  acknowledges an already selected exact mutation. It preserves successors
+  and cannot apply an old proposal. For a pending protected candidate after
+  process loss, use the existing `open_saved` exact operation recovery.
+
+S04 keeps the existing canonical draft rows and exact original receiving
+bytes. The existing 64 KiB encoded draft limit includes signed objects and
+notes. The editor admits up to 64 proposed rows and 4 KiB of private note text
+within that limit. These budgets bound private storage and rendering. They are
+independent of the proof shape. Working draft discard and the ordinary
+one-row S03 planning/review entry points retain their existing ownership.
+Multi-row drafts use the [S05 financial handoff](#s05--managed-batch-execution-and-guided-splits).
+
+### Deliberate local CSV and TSV
+
+The trusted picker supplies an already opened regular local file to
+`preview_file`, which reads from the beginning, or hands the native owner its immutable bytes once
+through `preview_import`. Select CSV or TSV deliberately. Version 1 requires
+the three exact fields `recipient_root,asset_id,amount` in that order, with tab
+separators for TSV. The root and asset are 64 lowercase hexadecimal digits.
+Use 64 zeros for CEC. Context comes from the native selection. An extra context
+or private field in the schema is a whole-document refusal.
+
+Use UTF-8 without BOM, LF or CRLF and an optional final newline. Quoting,
+multiline cells, repeated or missing headers, incomplete rows and extra
+columns are structural refusals. Amounts use the native exact denomination
+grammar. For CSV enter decimal values without grouping commas. Fields are
+inert text. Render invalid cells as text with controls visibly escaped.
+URLs, paths, formulas, ticker aliases and dynamic Max can never resolve as legs.
+
+The parser caps one input at 64 KiB, 64 data rows and 256 bytes per field to
+bound reading, preview construction and native resolution. Preview contains
+the original file line numbers and all recoverable field and duplicate errors.
+`revise` validates the whole edited table again. Apply binds the acquired file
+digest and exact edited input to the native draft CAS. Import starts with
+empty message and private note and an unselected fee. An explicit replacement
+uses those displayed terms unless the user edits them before applying.
+
+### Private templates
+
+`PersonalValue::BatchTemplate` uses the existing personal-record CRUD
+and the existing `Template` sync family. Save, update, list and remove with
+the native personal-record methods and their causal revisions. A template
+stores its authenticated source scope, name and up to 32 ordered full
+recipient/asset patterns. A leg carries an optional positive exact atom count
+serialized as a decimal string. Amount-less legs require editing before apply.
+The existing 16 KiB record and 1 MiB snapshot limits apply. Ordinary legacy
+template records remain readable. Native draft application uses the original
+derived account route. Imported catalog identities can remain scoped metadata
+without acquiring a Send route.
+
+`preview_template` reads the one live exact revision through the protected
+owner. It checks source context, recipient policy and authenticated asset
+precision. A conflicting, deleted, replaced or foreign revision refuses.
+Use the preview's normal edit and draft CAS paths. Template use leaves the
+message, installation-private note and fee unset. No financial quote, lock,
+original, fresh authorization, or dynamic Max is stored in a template.
+Manual same-wallet personal sync and encrypted FullWallet metadata
+capture/application carry the same record revisions. Another wallet's
+access to a shared account conveys no access to the first wallet's templates.
+
+The [native batch editor example](../../crates/cec-wallet/examples/batch_editor.rs)
+shows the protected caller and cold reopen. S04 performs draft editing and
+personal metadata operations only. Guided splitting, batch financial execution,
+GUI and public activation remain outside S04.
+
+## S05 — managed batch execution and guided splits
+
+Use `NativeNetwork::plan_draft_payment` with the current `NativeWallet`,
+`Session`, `AccountRoute`, managed `RuntimeClient`, exact saved draft ID and
+revision, ordered signed receiving inputs, and `SendChoices`.
+`NativeDraftPaymentPlan::Send` returns the ordinary S03 plan and uses its
+existing review and original ID. `NativeDraftPaymentPlan::Batch` returns the
+opaque `NativeBatchPlan` for a multi-row draft. Batch legs carry fixed amounts.
+Signed fixed requests and Max use the ordinary single-Send route.
+
+### Plan and choose the disposition
+
+`publish_batch_plan` revalidates the owner cut and publishes a
+`BatchPaymentSummary`. Render the exact source and full network context,
+cut, draft and revision, distinct recipients, ordered whole-leg membership,
+and per-asset principal. Show each proposed part's quote, expiry, exact CEC
+fee, measured inputs and change, and observed service capacity. Display the
+checked fee sum and CEC principal plus that sum. Use `BatchTermsStatus` to
+label the current reviewed cut, forecast terms that need later review, and
+retained originals. An unavailable transaction count or fee stays unavailable.
+The displayed recipient roots identify the intended audience. The ordinary
+final payment payload carries no message text. Keep the private
+note in its encrypted working draft.
+
+The current owner assesses eligible inputs, the real per-asset change,
+authenticated resource and admission policy, and sender and recipient service
+capacity. With the selected NAM shape each transaction can use up to three
+inputs and seven total payout and change outputs. Quote expiry is a service
+clock boundary. A supported height cutoff is a separate network admission
+term. The S04 row and file bounds govern editing and storage.
+
+Call `select_batch_plan` after publishing the summary. Use `allow_split=false`
+for a feasible atomic payment. Obtain explicit split consent before passing
+`true` for a capacity-constrained proposal with a supported partition. The
+planner chooses deterministic contiguous groups of complete legs and verifies
+disjoint eligible inputs at the reviewed cut. A future part is revalidated at
+its own cut. S05 supports explicit Zero and Custom fees for the split and can
+refuse when funding, policy, service capacity, or a safe partition is
+unavailable. Before the first approval, a changed proposal goes through a
+new plan and summary. Each child settles independently.
+
+### Review and approve one part
+
+1. Call `review_batch_part` for the next part using the `NativeBatchSelection`.
+   Before starting a later part, the backend checks the earlier originals for
+   verified finality and established initial protection. Use
+   `open_batch_selection` to load the fixed membership after a new cut or a
+   restart.
+2. Call `publish_batch_review` with the opaque `NativeBatchReview`. The
+   callback receives the current whole-batch summary and the complete
+   `BatchFinancialReviewView` for this part. Display every ordered recipient
+   policy, exact amount and asset, fee, change, admission and service terms,
+   quote expiry, and message audience. The callback may copy or render the DATA
+   and must return before reentering the native owner. Require a new display
+   and consent when those terms drift. The host keeps exact approval amounts
+   visible and clears private copies on Lock or source change.
+3. On explicit consent, consume that displayed review with
+   `approve_batch_part`. The first approval fixes the selected disposition
+   and row membership in the protected CAS. The backend associates the exact
+   Confirm request hash with the stable child before retaining its protected
+   request and full-context route. Success returns the existing
+   `NativeApprovedSend`. Consume its `deliver_once` handle for the one
+   permitted dispatch attempt.
+
+A fixed, never-approved part can use current fee and accepted receiving
+terms with the same stable child and assigned legs. Reopen the protected
+selection, supply current signed receiving inputs for the remaining legs, and
+publish the updated whole summary and exact new review. Earlier parts in the
+summary keep their exact retained quote. Refresh requires the matching saved
+draft revision. If fixed membership is no longer feasible,
+`BatchPartReviewFailure::Unavailable` supplies the current reason and the
+unaltered assignment for the partial group. An approved or possibly retained child keeps
+its exact request and cannot acquire a replacement.
+
+### Observe protected originals
+
+Keep the batch's exact source, draft ID and revision and each stable
+`NativeBatchReview::original_id` in the trusted host. A `BatchApprovalFailure`
+reports the selection and association operation IDs and the original's
+retention uncertainty. After process loss, `pending_batch_operation` can
+authenticate the exact interrupted batch CAS operation through the existing
+custody credential. Use that ID with `open_saved` to reconcile the candidate. An incomplete
+request or route after association remains uncertain. Load existing records
+through their authenticated owner and preserve the association.
+
+`observe_batch` opens the protected group for the original source and draft
+revision, including when the working draft is absent. It uses the original
+route, exact request hash, and retained full Confirm to validate each child's
+passive Activity evidence, ordered legs, fee and request association.
+`BatchObservationView` presents each part's row membership, original ID,
+request hash, historical transport status and redacted native Activity when
+available. It distinguishes unapproved, association uncertain, retained,
+attempted Unknown, pending, conclusively refused, retired and verified. A
+refused Query leaves the attempted original unresolved. A recorded pre-forward
+refusal can establish that the one attempt did not reach its actor.
+
+Mark the group complete only when every assigned part has owner-verified finality and
+established initial protection. Keep that sender evidence distinct from
+recipient retrieval and spendability. After reauthenticating the same custody
+in a new process, reopen the original managed owner against its signed history
+and query the same originals. The observation path performs zero approval,
+Confirm, Continue, proof, reservation or submission operations. A later
+verified observation leaves the historical Unknown receipt intact.
+
+The implementation reuses the ordinary selector, native consent, original
+retention and one payment lane. The protected group stores disposition,
+membership and original hashes. The isolated signed Fixed-NAM fixture
+verified the mixed-asset atomic payment, the explicitly chosen split and
+independent cold readback of their original requests. The fixture uses
+authenticated signed history to reconcile the sender, including when
+recipient discovery is unavailable. See the [native batch entry points](../../crates/cec-wallet/src/native_batch_send.rs)
+and [signed fixture caller](../../crates/cec-wallet/examples/send_financial/batch_fixture.rs).
+
+## S06 — native fees and conditional contributions
+
+Use the existing plan and exact review to present an initial fee suggestion or
+quote. Suggested fees require qualified estimator observations. Zero and Custom
+remain deliberate choices. Once an exact original is retained, its own approved
+CEC fee is immutable. Provider service funding has a separate basis.
+
+### Fee and funding details
+
+Reopen the exact original with `open_original_with_client` and pass its route
+to `observe_original_fee` on the current selected account. The view carries the
+protected request identity, historical IPC response and the latest verified owner
+facts. It distinguishes the approved CEC offer, complete input amounts held by
+local guards, principal and change, an authenticated network Reserve, and a fee
+collected in a named checkpoint. A released uncollected contribution identifies
+the authenticated retirement cut and the original uncharged inputs. A transport
+timeout or unknown reply keeps its historical status even after the owner
+verifies collection. A missing current fact stays unavailable or guarded.
+The owner may reconcile an old contribution guard while answering a fee fact
+or original query. That reconciliation needs authenticated terminal history
+and the original input evidence. It grants no new approval or dispatch.
+
+The fee display follows the installation's Hide Amounts preference.
+`observe_batch` joins each assigned constituent to its own original fee detail.
+It includes a group approved or collected total when the relevant constituents
+establish that total. A collected total requires a coherent owner cut. Linked
+additions keep their own original IDs, fees and settlement results. Their target
+link never creates a second fee entry on the original payment.
+
+### Check and approve a contribution
+
+1. The trusted native host supplies the public target, its exact Reserve,
+   an explicit positive CEC fee and prospective owned inputs, slot, admission
+   policy and publication disposition. Call `check_acceleration` for one
+   read-only check. The resident owner authenticates the target and current
+   evidence, qualifies the selected route and checks disjoint pre-state funding
+   without imposing a restriction. Prospective slot evidence is provisional.
+   The writer and quorum enforce occupancy and capacity when work is dispatched.
+2. An eligible opportunity can yield a cue via `acceleration_suggestion` when
+   the owner also has evidence of usefulness. The host calls it at a relevant
+   observation boundary. An ordinary Confirm with mandatory publication is
+   outside that suggestion. A cue is dismissible for that exact account and
+   target. `set_acceleration_suggestions` controls proactive suggestions for the
+   installation. Dismissed and disabled cues skip the owner request. Manual
+   Check remains available.
+3. To proceed, acquire `review_contribution` and display it with
+   `publish_contribution_review`. Show the exact account/backend, target,
+   Reserve and exclusion, added fee, selected inputs, total, change, slot,
+   admission and quote expiry, and whether it certifies only or submits. Show
+   that the fee collects only with this target in the same checkpoint. The
+   actual authorization view keeps its exact amounts visible.
+4. On separate explicit consent use `approve_contribution` for the same
+   displayed review. The native owner rechecks the exact current terms. The
+   retained original binds the full account and exact typed contribution
+   before the approved handle can dispatch. Use the one-use `deliver_once`
+   handle. A missing reply is reconciled by querying the same original. A
+   deliberate continuation follows the existing owning policy and preserves
+   funding, proof, certificate, slot and original request.
+
+When a native fee reply refers to later writer authority, the owner verifies
+the necessary signed successor before retaining the receipt. For an already
+protected Reserve, query the exact original before an explicit Continue.
+The selected owner can read the writer's exact FeeGroup, compare its target
+to the retained outbox, and retain a verified Reserve receipt. This readback
+has no additional Reserve request or target proof.
+
+The isolated native caller uses `review_reserve_send` to select Reserve-only at
+the target's first exact review. That approval permits target funding
+restrictions, proof and protection, and network Reserve acquisition. It carries
+the same stable draft original identity as ordinary `review_send`. Confirm
+remains the default. Once the guarded Reserve-only release finishes, the lane
+can accept a separately approved contribution while the target keeps its
+funding restrictions. Eligibility and settlement give no assurance of quicker
+inclusion.
+
+The wallet selects live trust for this fixture only when the checked local
+permit enrolls the fee-enabled DPoS S06 wallet purpose. The profile binds
+12-second blocks and five-block epochs. Successor headers authenticate the
+owner's current cut. The anchor uses the enrolled staking trust window and
+the existing protected continuity guard.
+
+For a stopped, settled fixture after the service window closes, the example's
+`guarded-settled-readback` phase opens the retained custody and both original
+routes for data only. It matches their candidate proofs, Reserve certificate,
+fees and balance cut to the signed settlement. Historical IPC receipts retain
+their original status. The guarded reader grants no financial authority.
+
+## S07 — Activity, passive observation and wallet lifecycle
+
+Keep the owning account and protected original route when navigating away
+from Send. After explicit unlock in a fresh process, load the original with
+`open_original_with_client` and the same authenticated managed account.
+On the Activity, reconnect and other relevant availability events, call
+`observe_original_activity`. The explicit **Check original status** button
+calls `check_original_status`. Both use the same bounded passive read and
+coalesce overlapping requests for the exact original in the selected view.
+For a background read, acquire a request with `begin_original_activity` on
+the wallet thread, call the request's `read` off-thread and return it to
+`finish_original_activity` on the wallet thread. Final publication checks the
+original account, view generation, session and current privacy policy.
+Schedule only while access is active. Each completed read needs a new
+qualifying event before another automatic read. Pending and uncertain
+results stay in Activity.
+
+Display the primary status and expand the independent evidence as needed.
+The original IPC receipt remains historical. Preparation, durable proof
+dispatch, actual candidate preparation, initial private protection, exact
+admission and signed inclusion have independent owning evidence. The
+admission detail requires the retained reply from the exact guarded
+submission. Display financial confirmation at its signed cut, with the
+verified observation cut and time when available. Amounts and fees in
+passive Activity, copy and batch details follow the current Hide Amounts
+preference. Render exact amounts during a deliberate financial review.
+
+The new read leaves financial state, reservations and recovery eligibility
+untouched. Explicit owner Sync, Query and the existing FeeFacts route retain
+their owning reconciliation rules. A confirmed amount or released fee
+restriction in Activity comes from completed owning evidence. Batch parents
+keep the fixed membership and independent originals. Group completion
+requires every assigned part to have verified inclusion and established
+initial protection. Contributions retain their own fees and results.
+
+The inspecting recipient calls `observe_incoming_activity` with its own
+managed account and the exact transaction. Received comes from the
+recipient's authenticated output association. Available additionally needs
+the same current public and private scan cut and actual unspent, unlocked
+eligibility. The recipient can still show the authenticated Received record
+when that cut is guarded. Sender Activity carries no recipient import or
+reading signal.
+
+For native Lock, trusted desktop lifecycle events and final-window close,
+revoke access before joining local work. With an asynchronous event, service
+`finish_pending_cleanup` and inspect its actual terminal error and unfinished
+worker counts. Preserve the exact original and its restrictions through
+revocation and restart. A pre-Lock release can settle independently. Enable
+draft discard only on unapproved drafts. Keep the same-original review
+and explicit continuation boundary for any consequential recovery.
+See the [native Activity example](../../crates/cec-wallet/examples/send_financial/activity_fixture.rs)
+and [owner API](../../crates/cec-wallet/PNDR-OWNER-API.md#requests-discovery-and-activity).
+
+## S08 — direct managed Send and cold original lookup
+
+1. Open protected custody, attach a current native method session and authenticate
+   the selected spending account and full network context. Independently verify
+   and explicitly accept the recipient's signed receiving policy. Save or reopen
+   the unapproved working draft for that account and context.
+2. Pass its exact ID and revision, the accepted signed input, and the selected
+   fee and admission choices to `plan_draft_payment`. Use the returned `Send`
+   plan with `review_send`. For `Batch`, use the whole summary and per-part
+   consent. An oversized whole transaction needs a supported split and explicit
+   split selection before any part can be reviewed.
+3. Display `publish_send_review` with the full source and recipient identity,
+   exact asset and principal, debit, input and change-output counts, CEC fee,
+   message audience, signed admission and separate policy, quote and service
+   bounds. The callback copies or renders DATA and returns before another owner
+   call. Hide Amounts applies to
+   passive displays. Exact consent remains visible. Material drift requires a
+   new display and approval.
+4. Use `approve_send` to retain the exact typed request, stable original ID and
+   owning route. Consume its one-use handle with `deliver_once` over the managed
+   actor connection. Keep the historical response with the original, including
+   spontaneous `Unknown` at the ordinary reply bound. Use that same ID after an
+   uncertain result. The durable attempt gate refuses another dispatch.
+5. Use `observe_original_activity` or `check_original_status` for live passive
+   display. If the owner needs to advance authenticated history, invoke its
+   explicitly authorized Sync separately. Show signed inclusion and initial
+   private protection as separate owner facts. Keep proof, fee collection and
+   spending restrictions tied to their actual original and verified cut.
+6. Revoke access and inspect native cleanup before launching a separate process.
+   Authenticate the same custody and captured account and route under a current
+   managed service selection. Use `open_original_with_client` and the same
+   passive Activity API. The passive phase requires zero financial approvals,
+   dispatches, proofs and submissions. The retained receipt, exact request,
+   verified observations and any remaining restrictions stay with the original.
+
+The selected ordinary profile supports an exact Custom CEC fee and
+`NoExpiration` through its historical NAM2 Transfer grammar. Quote, recipient,
+request, service and trust bounds still apply. Suggested requires qualified
+current observations. Default requires
+authenticated calibration. Finite admission depends on the applicable signed
+profile. Display unavailable choices as returned. Keep the installation-private
+note in the editor. The sender's payment message and audience appear in review.
+The ordinary final private payload carries no memo or request reference, so
+recipient message delivery remains unqualified.
+
+The native Send sample uses ordinary features in a standalone consumer.
+Launch the owned managed fixture with its checked S08 selection. The launcher
+starts the frozen consumer in `direct-live`. That phase starts an independent
+`direct-cold` process with the same selection and current services.
+[Native Send sample](../../crates/cec-wallet/examples/send_financial.rs)
+
+```sh
+python3 -B scripts/wallet-w16-w20-s08.py <checked-S08-selection.json>
+```

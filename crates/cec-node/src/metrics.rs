@@ -21,6 +21,11 @@ pub struct Metrics {
     pub rejected: AtomicU64,
     pub complete: AtomicU64,
     pub unresolved: AtomicU64,
+    pub(crate) fee_reserve_requests: AtomicU64,
+    pub(crate) fee_certify_requests: AtomicU64,
+    pub(crate) fee_contribution_submissions: AtomicU64,
+    pub(crate) fee_group_submissions: AtomicU64,
+    pub(crate) conditional_vote_requests: AtomicU64,
     reserve_us: Mutex<VecDeque<u64>>,
     publish_us: Mutex<VecDeque<u64>>,
     collect_us: Mutex<VecDeque<u64>>,
@@ -271,6 +276,13 @@ impl Metrics {
         if self.bench_enabled() {
             value["bench_events"] = self.bench_events.snapshot();
         }
+        value["fee_market_requests"] = json!({
+            "reserve": self.fee_reserve_requests.load(Ordering::Relaxed),
+            "certify": self.fee_certify_requests.load(Ordering::Relaxed),
+            "submit_contribution": self.fee_contribution_submissions.load(Ordering::Relaxed),
+            "submit_group": self.fee_group_submissions.load(Ordering::Relaxed),
+            "conditional_votes": self.conditional_vote_requests.load(Ordering::Relaxed),
+        });
         value
     }
 }

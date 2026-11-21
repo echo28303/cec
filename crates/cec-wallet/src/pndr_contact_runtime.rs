@@ -672,13 +672,9 @@ impl ContactRuntime {
             }
             None => self.selected(wallet, self.change_root, 2, now)?,
         };
-        let mut until = now
-            .checked_add(300)
-            .ok_or(WalletError::Arithmetic)?
-            .min(sender.valid_until());
+        let mut request_valid_until = None;
         let mut selected = std::collections::BTreeMap::new();
         let mut policies = Vec::with_capacity(legs.len());
-        let mut quoted = Vec::with_capacity(legs.len());
         for leg in legs {
             let asset = id(&leg.asset_hex)?;
             if asset != cec_nam::note::NATIVE
@@ -695,19 +691,56 @@ impl ContactRuntime {
                 selected.insert(root, self.selected(wallet, root, 1, now)?);
             }
             let policy = selected.get(&root).ok_or(WalletError::Artifact)?;
-            until = until.min(policy.valid_until());
             if let Some(request_id) = &request_id {
                 let request =
                     self.check_request(wallet, request_id, policy, asset, leg.amount, memo, now)?;
-                until = until.min(request.terms()?.expires_at);
+                request_valid_until = Some(request.terms()?.expires_at);
             }
+            policies.push(policy.clone());
+        }
+        let quote = self.assemble_quote(
+            legs,
+            &policies,
+            &sender,
+            fee,
+            memo,
+            request_id,
+            request_valid_until,
+            now,
+        )?;
+        Ok((quote, policies, sender))
+    }
+
+    /// Encode a proposal after its owning caller has already validated all
+    /// ordered legs and checked the exact current receiving policies.
+    pub(crate) fn assemble_quote(
+        &self,
+        legs: &[PaymentLeg],
+        policies: &[CheckedReceivingPolicy],
+        sender: &CheckedReceivingPolicy,
+        fee: u64,
+        memo: &str,
+        request_id: Option<String>,
+        request_valid_until: Option<u64>,
+        now: u64,
+    ) -> Result<Quote> {
+        if legs.len() != policies.len() {
+            return Err(WalletError::Artifact);
+        }
+        let mut valid_until = now
+            .checked_add(300)
+            .ok_or(WalletError::Arithmetic)?
+            .min(sender.valid_until())
+            .min(request_valid_until.unwrap_or(u64::MAX));
+        let mut quoted = Vec::with_capacity(legs.len());
+        for (leg, policy) in legs.iter().zip(policies) {
+            valid_until = valid_until.min(policy.valid_until());
             quoted.push(QuoteLeg {
                 payment: leg.clone(),
                 bundle_id_hex: hex::encode(policy.bundle_id()),
                 policy_commitment_hex: hex::encode(policy.policy_commitment()),
                 bundle_generation: policy.generation(),
             });
-            policies.push(policy.clone());
         }
         let mut quote = Quote {
             admission: None,
@@ -723,11 +756,11 @@ impl ContactRuntime {
             fee,
             memo: memo.into(),
             request_id,
-            valid_until: until,
+            valid_until,
             service_allowance: ServiceAllowance::Covered,
         };
         quote.quote_id = digest_quote(&quote)?;
-        Ok((quote, policies, sender))
+        Ok(quote)
     }
     fn revalidate(
         &self,
@@ -1043,9 +1076,16 @@ impl ContactRuntime {
             &crate::interactive_authority::WireAuthorization,
             &PndrOwnerServices,
         )>,
+        reviewed: Option<Quote>,
     ) -> Result<(WorkflowOperation, bool)> {
         let command = id(command_id)?;
         let budgeted = wallet.store.pndr_contribution_scope(view)?;
+        if budgeted && (request.review.is_some() || reviewed.is_some()) {
+            return Err(WalletError::Request);
+        }
+        if reviewed.is_some() && request.review.is_none() {
+            return Err(WalletError::Artifact);
+        }
         if let Some(old) = wallet.store.pndr_workflow_operation(&command)? {
             if old.contribution().is_none_or(|s| s.request != *request) {
                 return Err(WalletError::Request);
@@ -1065,21 +1105,21 @@ impl ContactRuntime {
         } else {
             None
         };
-        wallet.pndr_preflight_contribution_funding(view, request)?;
-        let admission = request.selected_admission(view.network_descriptor())?;
-        let (mut delivery, _, _) = self.delivery_with_sender(
-            wallet,
-            view,
-            &[],
-            request.fee,
-            "",
-            None,
-            now,
-            true,
-            authorization.map(|(_, _, services)| services),
-        )?;
-        delivery.admission = admission;
-        delivery.quote_id = digest_quote(&delivery)?;
+        let delivery = if let Some(delivery) = reviewed {
+            delivery
+        } else if request.review.is_some() {
+            self.contribution_review_terms(wallet, view, request, now)?
+                .delivery
+        } else {
+            wallet.pndr_preflight_contribution_funding(view, request)?;
+            self.contribution_delivery_with_sender(
+                wallet,
+                view,
+                request,
+                now,
+                authorization.map(|(_, _, services)| services),
+            )?
+        };
         let approval = ContributionApproval {
             request: request.clone(),
             delivery,
@@ -1094,8 +1134,8 @@ impl ContactRuntime {
         hash.update(self.own_root);
         hash.update(command);
         let native_command = hash.finalize().into();
-        wallet.refresh_view(view)?;
         if let Some((gate, wire, _)) = authorization {
+            wallet.refresh_view(view)?;
             gate.publish_wire(wire, || {
                 wallet.store.pndr_workflow_confirm_contribution(
                     command,
@@ -1114,6 +1154,44 @@ impl ContactRuntime {
             )
         }
     }
+    pub(crate) fn contribution_delivery(
+        &self,
+        wallet: &mut WalletV2,
+        view: &VerifiedIncremental,
+        request: &ContributionRequest,
+        now: u64,
+    ) -> Result<Quote> {
+        self.contribution_delivery_with_sender(wallet, view, request, now, None)
+    }
+    fn contribution_delivery_with_sender(
+        &self,
+        wallet: &mut WalletV2,
+        view: &VerifiedIncremental,
+        request: &ContributionRequest,
+        now: u64,
+        enrolled_change: Option<&PndrOwnerServices>,
+    ) -> Result<Quote> {
+        let (mut delivery, _, _) = self.delivery_with_sender(
+            wallet,
+            view,
+            &[],
+            request.fee,
+            "",
+            None,
+            now,
+            true,
+            enrolled_change,
+        )?;
+        delivery.admission = request.selected_admission(view.network_descriptor())?;
+        if let Some(binding) = &request.review {
+            if now >= binding.valid_until || binding.valid_until > delivery.valid_until {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            delivery.valid_until = binding.valid_until;
+        }
+        delivery.quote_id = digest_quote(&delivery)?;
+        Ok(delivery)
+    }
     pub(crate) fn contribution_policy(
         &self,
         wallet: &mut WalletV2,
@@ -1124,6 +1202,9 @@ impl ContactRuntime {
     ) -> Result<CheckedReceivingPolicy> {
         if !approval.valid() || digest_quote(&approval.delivery)? != approval.delivery.quote_id {
             return Err(WalletError::Artifact);
+        }
+        if approval.request.review.is_some() && now >= approval.delivery.valid_until {
+            return Err(WalletError::RecoveryGuarded);
         }
         WalletV2::pndr_check_contribution_target(view, &approval.request)?;
         let enrolled_change = if view.network_descriptor().dpos_s02_candidate() {
@@ -1328,6 +1409,15 @@ impl ContactRuntime {
         view: &VerifiedIncremental,
         command_id: &str,
     ) -> Result<WorkflowOperation> {
+        self.retained_original(wallet, view, command_id)
+    }
+
+    pub(crate) fn retained_original(
+        &self,
+        wallet: &mut WalletV2,
+        view: &VerifiedIncremental,
+        command_id: &str,
+    ) -> Result<WorkflowOperation> {
         let operation = wallet
             .store
             .pndr_workflow_operation(&id(command_id)?)?
@@ -1354,23 +1444,48 @@ impl ContactRuntime {
         crypto: &NativeCrypto,
         operation: &WorkflowOperation,
     ) -> Result<ActivityItem> {
-        let outbox = wallet.store.pndr_outbox(&operation.native_command)?;
         if operation.contribution().is_some() {
             wallet.pndr_reconcile_contribution(view, operation.native_command)?;
         }
+        self.retained_activity(wallet, view, crypto, operation)
+    }
+
+    /// Restricted recovered readers have no authority to rewrite local guards.
+    pub(crate) fn retained_activity(
+        &self,
+        wallet: &mut WalletV2,
+        view: &mut VerifiedIncremental,
+        _crypto: &NativeCrypto,
+        operation: &WorkflowOperation,
+    ) -> Result<ActivityItem> {
+        let outbox = wallet.store.pndr_outbox(&operation.native_command)?;
         let retired = wallet
             .store
             .conditional_retirement(operation.native_command)?
             .is_some();
-        let finality = if outbox.is_some() && !retired {
-            match wallet.pndr_inspect_inclusion(view, crypto, operation.native_command) {
-                Ok(_) => true,
-                Err(WalletError::NotSynchronized) => false,
-                Err(error) => return Err(error),
-            }
-        } else {
-            false
+        let finality = match &outbox {
+            Some(row) if !retired => wallet.pndr_retained_inclusion_height(view, row)?.is_some(),
+            _ => false,
         };
+        self.retained_activity_at_cut(
+            wallet,
+            view.height(),
+            operation,
+            outbox.map(|row| row.tx),
+            retired,
+            finality,
+        )
+    }
+
+    pub(crate) fn retained_activity_at_cut(
+        &self,
+        wallet: &mut WalletV2,
+        height: u64,
+        operation: &WorkflowOperation,
+        transaction: Option<Id>,
+        retired: bool,
+        finality: bool,
+    ) -> Result<ActivityItem> {
         let protected = wallet
             .store
             .pndr_workflow_initial_protection(&operation.native_command)?;
@@ -1383,7 +1498,7 @@ impl ContactRuntime {
             FinancialState::RetiredUncollected
         } else if finality {
             FinancialState::VerifiedFinal
-        } else if outbox.is_some() {
+        } else if transaction.is_some() {
             FinancialState::OutcomeUncertain
         } else if wallet
             .store
@@ -1395,11 +1510,18 @@ impl ContactRuntime {
             FinancialState::IntentRetained
         };
         Ok(ActivityItem {
+            original_request_sha256_hex: if operation.payment_quote().is_ok()
+                || operation.contribution().is_some()
+            {
+                Some(operation.fee_original_hash()?)
+            } else {
+                None
+            },
             activity_id: format!("outgoing:{}", hex::encode(operation.command)),
             direction: ActivityDirection::Outgoing,
             command_id: Some(hex::encode(operation.command)),
             sender_identity: SenderIdentity::Unverified,
-            transaction_id_hex: outbox.map(|o| hex::encode(o.tx)),
+            transaction_id_hex: transaction.map(hex::encode),
             legs: operation.delivery().payments(),
             supply: operation.supply().map(|s| s.request.clone()),
             contribution: operation.contribution().map(|s| s.request.clone()),
@@ -1421,7 +1543,7 @@ impl ContactRuntime {
             initial_protection: initial,
             display: project_display(financial, initial),
             freshness: Freshness::Cached,
-            verified_height: view.height(),
+            verified_height: height,
         })
     }
 }

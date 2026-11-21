@@ -293,8 +293,15 @@ impl NativeNetwork {
                 revision,
             } => (id, Some(parent), revision),
         };
-        let replayed =
-            self.edit_draft_inner(&intake.token, account, id, parent, revision, fields)?;
+        let replayed = self.edit_draft_inner(
+            &intake.token,
+            account,
+            id,
+            parent,
+            revision,
+            fields,
+            parent.is_some(),
+        )?;
         if replayed {
             Ok(ShareDraftOutcome::Duplicate { id, revision })
         } else {

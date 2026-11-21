@@ -12,7 +12,7 @@ use crate::{
     runtime_ipc::{RuntimeResponse, TypedRuntimeCommand},
     send_plan_policy::{DeadlineChoice, FeeChoice},
     send_planning::{SendPlanData, SendPlanRequest},
-    send_review::FinancialReviewView,
+    send_review::{FinancialReviewView, SendDisposition},
     wallet_accounts::AccountContext,
 };
 use sha2::{Digest, Sha256};
@@ -98,6 +98,16 @@ impl NativeSendReview {
 }
 
 impl NativeApprovedSend {
+    pub(crate) fn from_retained(
+        original: OriginalCommandRoute,
+        authorization: WireAuthorization,
+    ) -> Self {
+        Self {
+            original,
+            authorization,
+        }
+    }
+
     pub fn original(&self) -> &OriginalCommandRoute {
         &self.original
     }
@@ -192,7 +202,7 @@ impl NativeSendPlan {
             } else {
                 "native_observation_at_owner_cut_requires_current_spending_review"
             },
-            message_audience: "memo_is_recipient_visible_private_note_stays_in_local_encrypted_draft",
+            message_audience: "Message intended for the recipient. This payment cannot deliver message text. The private note stays in the local encrypted draft.",
             recipient_message: &self.request.memo,
             plan: &self.data,
         }
@@ -242,9 +252,54 @@ impl NativeNetwork {
         plan: NativeSendPlan,
         inputs: &[SignedInput<'_>],
     ) -> Result<NativeSendReview> {
+        self.review_send_with_disposition(
+            wallet,
+            session,
+            account,
+            client,
+            plan,
+            inputs,
+            SendDisposition::Confirm,
+        )
+    }
+
+    /// Explicit initial Reserve-only review for the isolated native caller.
+    /// This shares the exact draft-revision original with ordinary Confirm.
+    #[allow(clippy::too_many_arguments)]
+    pub fn review_reserve_send(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+        client: &Arc<RuntimeClient>,
+        plan: NativeSendPlan,
+        inputs: &[SignedInput<'_>],
+    ) -> Result<NativeSendReview> {
+        self.review_send_with_disposition(
+            wallet,
+            session,
+            account,
+            client,
+            plan,
+            inputs,
+            SendDisposition::ReserveOnly,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn review_send_with_disposition(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+        client: &Arc<RuntimeClient>,
+        plan: NativeSendPlan,
+        inputs: &[SignedInput<'_>],
+        disposition: SendDisposition,
+    ) -> Result<NativeSendReview> {
         let destination = recipient_destination(&plan, inputs)?;
         let command_id = draft_original_id(plan.account, plan.draft, plan.revision);
-        let view =
+        let mut view =
             self.publish_send_plan(wallet, session, account, client, &plan, inputs, |_| {
                 FinancialReviewView::from_authenticated_plan(
                     plan.account,
@@ -253,14 +308,17 @@ impl NativeNetwork {
                     destination,
                 )
             })??;
+        view.disposition = disposition;
         let quote = plan
             .data
             .quote
             .clone()
             .ok_or(WalletError::RecoveryGuarded)?;
-        let command = TypedRuntimeCommand::ContactPayment {
-            operation: Command::Confirm { command_id, quote },
+        let operation = match disposition {
+            SendDisposition::Confirm => Command::Confirm { command_id, quote },
+            SendDisposition::ReserveOnly => Command::Reserve { command_id, quote },
         };
+        let command = TypedRuntimeCommand::ContactPayment { operation };
         let preview = wallet.preview_command(session, &command)?;
         let token = plan.token.clone();
         self.ordinary_balance_publish(&token, || NativeSendReview {
@@ -357,10 +415,10 @@ impl NativeNetwork {
             Ok(authorization)
         })();
         match result {
-            Ok(authorization) => Ok(NativeApprovedSend {
-                original: retained_original.expect("retained original before dispatch grant"),
+            Ok(authorization) => Ok(NativeApprovedSend::from_retained(
+                retained_original.expect("retained original before dispatch grant"),
                 authorization,
-            }),
+            )),
             Err(cause) => Err(SendApprovalFailure {
                 cause,
                 original_id,

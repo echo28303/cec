@@ -6,16 +6,9 @@ use cec_abci::{
     genesis::{ApplicationGenesis, EngineAppState},
     observer::VerifiedReplay,
 };
-use cec_crypto::{NativeCrypto, pndr_contacts::ContactIssuer};
+use cec_crypto::NativeCrypto;
 use cec_ledger::{InitializationTrust, Ledger};
-use cec_nam::{
-    fees::{ResourcePolicy, ResourceUsage},
-    genesis,
-    note::{FieldBytes, NATIVE},
-    proof::Artifacts,
-    registry::GenesisConfig,
-    supply::{self, Allocation, Bootstrap, NativeSupply, SupplyPolicy, TokenRecord},
-};
+use cec_nam::{note::NATIVE, proof::Artifacts};
 use cec_wallet::{
     native_amounts::{Amount, Precision},
     native_network::{
@@ -35,8 +28,6 @@ use cec_wallet::{
     wallet_recovery_package::portable::random_package_id,
 };
 use cec_wallet_catalog::BackendReference;
-use ed25519_dalek::SigningKey;
-use libp2p_identity::Keypair;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -48,6 +39,12 @@ use std::{
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
+
+#[path = "support/nam_genesis.rs"]
+mod nam_genesis;
+#[path = "support/recipient_offer.rs"]
+mod recipient_offer;
+use recipient_offer::receiving_proposal;
 
 type Id = [u8; 32];
 const ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s02/component/case-01";
@@ -110,65 +107,6 @@ fn now() -> u64 {
         .unwrap()
         .as_secs()
 }
-fn kem_public(fixture: &Path) -> Vec<u8> {
-    let mut child = Command::new(fixture)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"PNDRNAMF\x01\x01")
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert!(output.status.success() && output.stderr.is_empty());
-    let output = zeroize::Zeroizing::new(output.stdout);
-    assert_eq!(output.len(), 32 + 1216);
-    output[32..].to_vec()
-}
-fn receiving_proposal(context: AccountContext, kem_fixture: &Path) -> (ContactIssuer, Vec<u8>) {
-    // An independently generated signer and valid public KEM keys propose this
-    // test destination. Acceptance is the genuine native explicit owner action.
-    // This is no claim of receiver availability, delivery or ReadyToReceive.
-    let issuer = ContactIssuer::generate().unwrap();
-    let mut body = b"PNDRS08B\x02".to_vec();
-    body.extend(1u16.to_be_bytes());
-    body.extend(issuer.public_key().contact_exchange_bytes());
-    for id in [
-        context.network,
-        context.configuration,
-        context.profile,
-        context.genesis,
-    ] {
-        body.extend(id);
-    }
-    body.extend(1u64.to_be_bytes());
-    body.extend([0; 32]);
-    body.extend((now() - 1).to_be_bytes());
-    body.extend((now() + 3600).to_be_bytes());
-    body.push(4);
-    body.extend(cec_wallet::nam_owner_from_seed(&random()).unwrap());
-    body.extend(1u64.to_be_bytes());
-    body.extend(kem_public(kem_fixture));
-    body.extend(1u64.to_be_bytes());
-    body.extend(kem_public(kem_fixture));
-    body.push(0);
-    for n in [0x647au16, 1, 3] {
-        body.extend(n.to_be_bytes());
-    }
-    for id in [random(), random(), random(), random()] {
-        body.extend(id);
-    }
-    body.push(1);
-    assert_eq!(body.len(), cec_crypto::pndr_contacts::BUNDLE_BODY_LEN);
-    let signature = issuer.sign_bundle(&body).unwrap();
-    body.extend(signature);
-    (issuer, body)
-}
-
 fn recipient(
     wallet: &NativeWallet,
     session: &Session,
@@ -1083,120 +1021,11 @@ fn genesis(
     helper: &Path,
     fixture: &Path,
 ) -> (Arc<ApplicationGenesis>, PathBuf, PathBuf) {
-    let artifacts = Arc::new(Artifacts::derive().unwrap());
-    let policy = ResourcePolicy {
-        weights: ResourceUsage {
-            public_bytes: 1,
-            decode_items: 1,
-            monetary_proofs: 1,
-            auth_signatures: 1,
-            state_queries: 1,
-            nullifier_writes: 1,
-            output_appends: 1,
-        },
-        max_public_bytes: 1_048_576,
-        max_work: 2_000_000,
-    };
-    let admission = SigningKey::from_bytes(&random()).verifying_key().to_bytes();
-    let bootstrap = Bootstrap {
-        network: random(),
-        native_precision: 0,
-        admission_key: admission,
-    }
-    .encode()
-    .unwrap();
-    let registry = supply::encode_registry(
-        &NativeSupply {
-            precision: 0,
-            genesis_issued: supply::GENESIS_CEC,
-            future_issued: 0,
-            burned: 0,
-            eligible_rewards: 0,
-        },
-        &[TokenRecord {
-            asset: TOKEN,
-            precision: 2,
-            issuer: admission,
-            policy: SupplyPolicy::LifetimeCap(1400),
-            lifetime_issued: 1400,
-            burned: 0,
-            authority_nonce: 0,
-        }],
-    )
-    .unwrap();
-    let owner = FieldBytes::new(owner).unwrap();
-    let remainder = FieldBytes::new(cec_wallet::nam_owner_from_seed(&random()).unwrap()).unwrap();
-    let allocations = supply::encode_allocations(&[
-        Allocation {
-            asset: NATIVE,
-            ordinal: 0,
-            amount: 1000,
-            owner,
-        },
-        Allocation {
-            asset: NATIVE,
-            ordinal: 1,
-            amount: u64::try_from(supply::GENESIS_CEC).unwrap() - 1000,
-            owner: remainder,
-        },
-        Allocation {
-            asset: TOKEN,
-            ordinal: 0,
-            amount: 1400,
-            owner,
-        },
-    ])
-    .unwrap();
-    let bytes = genesis::build(
-        &GenesisConfig {
-            bootstrap: &bootstrap,
-            registry: &registry,
-            allocations: &allocations,
-        },
-        artifacts.identity(),
-        policy.id().unwrap(),
-    )
-    .unwrap();
-    let genesis_trust = genesis::Trust {
-        artifact: genesis::artifact_identity(&bytes),
-        proof: artifacts.identity(),
-        policy: policy.id().unwrap(),
-    };
-    let native: [SigningKey; 4] = std::array::from_fn(|_| SigningKey::from_bytes(&random()));
-    let roster = native.iter().map(|key| json!({"cec_public_key_hex":hex::encode(SigningKey::from_bytes(&random()).verifying_key().to_bytes()),"comet_public_key_hex":hex::encode(key.verifying_key().to_bytes()),"transport_peer_id":Keypair::ed25519_from_bytes(random()).unwrap().public().to_peer_id().to_string()})).collect::<Vec<_>>();
-    let descriptor = cec_core::cj::encode(&json!({"schema_version":"cec-network-nam-v1","genesis_artifact":hex::encode(genesis_trust.artifact),"profile_id":hex::encode(artifacts.identity()),"roster":roster,"consensus_limits":{"max_transaction_bytes":cec_nam::operation::MAX_CANDIDATE,"max_frame_bytes":131072,"max_checkpoint_bytes":1048576,"max_checkpoint_transactions":64},"resource_policy":{"weights":[1,1,1,1,1,1,1],"max_public_bytes":policy.max_public_bytes,"max_work":policy.max_work.to_string()}})).unwrap();
-    let trust = InitializationTrust {
-        genesis: genesis_trust,
-        descriptor: cec_ledger::descriptor_digest(&descriptor),
-    };
+    let generated = nam_genesis::generate(owner, TOKEN);
     let profile = root.join("profile");
     mkdir(&profile);
-    put(&profile.join("initialization-trust.json"), &serde_json::to_vec(&json!({"schema":"cec-nam-initialization-trust-v1", "genesis_artifact":hex::encode(trust.genesis.artifact), "proof":hex::encode(trust.genesis.proof), "policy":hex::encode(trust.genesis.policy), "descriptor":hex::encode(trust.descriptor)})).unwrap());
-    put(
-        &profile.join("nam-parameters.bin"),
-        artifacts.parameter_bytes(),
-    );
-    put(
-        &profile.join("nam-verifier.bin"),
-        artifacts.verifier_bytes(),
-    );
-    put(
-        &profile.join("Cargo.lock"),
-        include_bytes!("../../../Cargo.lock"),
-    );
-    let ledger = Ledger::initialize_nam(
-        &NativeCrypto::new(),
-        artifacts.clone(),
-        &descriptor,
-        &bytes,
-        &trust,
-    )
-    .unwrap();
-    let state = EngineAppState {
-        network_descriptor: descriptor,
-        nam_genesis: bytes,
-        config_hash: ledger.context().config,
-    };
+    nam_genesis::write_profile(&profile, &generated, put);
+    let nam_genesis::Generated { artifacts, ledger, trust, state, native } = generated;
     let init = json!({"op":"init","chain_id":state.chain_id(),"app_state_hex":hex::encode(state.encode().unwrap()),"app_hash_hex":hex::encode(ledger.state_hash()),"validators":native.iter().map(|k|json!({"seed_hex":hex::encode(k.to_bytes()),"power":10})).collect::<Vec<_>>()});
     drop(native);
     put(

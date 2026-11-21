@@ -216,6 +216,7 @@ fn s08_c2_original_read_timeout_never_authorizes_continue_or_crossed_data() {
     }
     let transaction = "44".repeat(32);
     let item = api::ActivityItem {
+        original_request_sha256_hex: None,
         activity_id: format!("outgoing:{command}"),
         direction: api::ActivityDirection::Outgoing,
         command_id: Some(command.clone()),

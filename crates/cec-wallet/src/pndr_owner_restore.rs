@@ -1874,11 +1874,12 @@ fn publication_authority_with_dependencies_inner(
             60,
         )),
     )?;
-    if let Some(descriptor) = genesis
-        .map(|g| g.ledger().descriptor())
-        .filter(|descriptor| descriptor.dpos_s02_candidate())
-    {
-        verifier = guarded(verifier.with_s02_contribution_scratch(descriptor))?;
+    if let Some(descriptor) = genesis.map(|g| g.ledger().descriptor()) {
+        verifier = if descriptor.dpos_s02_candidate() {
+            guarded(verifier.with_s02_contribution_scratch(descriptor))?
+        } else {
+            verifier.with_wallet_financial_scratch(descriptor)
+        };
     }
     for (path, expected) in dependencies {
         verifier = restore_stage(
@@ -5657,12 +5658,11 @@ fn restore_mode_with_shared_completion(
                                 &private_root,
                                 60,
                             ))?;
+                            let descriptor = genesis.ledger().descriptor();
                             let verifier = if dpos_s02 {
-                                guarded(verifier.with_s02_contribution_scratch(
-                                    genesis.ledger().descriptor(),
-                                ))?
+                                guarded(verifier.with_s02_contribution_scratch(descriptor))?
                             } else {
-                                verifier
+                                verifier.with_wallet_financial_scratch(descriptor)
                             };
                             Arc::new(
                                 verifier

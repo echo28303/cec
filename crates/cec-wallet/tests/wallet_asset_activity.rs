@@ -25,6 +25,7 @@ fn outgoing() -> ActivityItem {
     let financial = FinancialState::IntentRetained;
     let initial_protection = InitialProtection::NotEstablished;
     ActivityItem {
+        original_request_sha256_hex: None,
         activity_id: format!("outgoing:{}", "12".repeat(16)),
         direction: ActivityDirection::Outgoing,
         command_id: Some("12".repeat(16)),

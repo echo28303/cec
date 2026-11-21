@@ -10,6 +10,30 @@ use sha2::{Digest, Sha256};
 /// native context, original enrollment and signed provider grants still verify.
 pub const WALLET_W16_W20_S03_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s03/fixture-work/run-12";
 pub const WALLET_W16_W20_S03_PROTECTED_WORKER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s03/fixture-work/run-01/protected-worker";
+/// The fresh S05 mixed-asset financial fixture; never used for S03 continuation.
+pub const WALLET_W16_W20_S05_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s05/fixture-work/run-01";
+pub const WALLET_W16_W20_S05_PROTECTED_WORKER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s05/fixture-work/run-01/protected-worker";
+pub const WALLET_W16_W20_S05_SPLIT_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s05/fixture-work/run-02";
+pub const WALLET_W16_W20_S05_SPLIT_PROTECTED_WORKER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s05/fixture-work/run-02/protected-worker";
+/// One independently funded atomic fixture after the original readback failure.
+pub const WALLET_W16_W20_S05_ATOMIC_REPAIR_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s05/fixture-work/run-03";
+pub const WALLET_W16_W20_S05_ATOMIC_REPAIR_PROTECTED_WORKER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s05/fixture-work/run-03/protected-worker";
+pub const WALLET_W16_W20_S05_SPLIT_REPAIR_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s05/fixture-work/run-04";
+pub const WALLET_W16_W20_S05_SPLIT_REPAIR_PROTECTED_WORKER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s05/fixture-work/run-04/protected-worker";
+pub const W16_W20_FINANCIAL_ROOTS: [&str; 5] = [
+    WALLET_W16_W20_S03_ROOT,
+    WALLET_W16_W20_S05_ROOT,
+    WALLET_W16_W20_S05_SPLIT_ROOT,
+    WALLET_W16_W20_S05_ATOMIC_REPAIR_ROOT,
+    WALLET_W16_W20_S05_SPLIT_REPAIR_ROOT,
+];
+pub const W16_W20_FINANCIAL_WORKER_ROOTS: [&str; 5] = [
+    WALLET_W16_W20_S03_PROTECTED_WORKER_ROOT,
+    WALLET_W16_W20_S05_PROTECTED_WORKER_ROOT,
+    WALLET_W16_W20_S05_SPLIT_PROTECTED_WORKER_ROOT,
+    WALLET_W16_W20_S05_ATOMIC_REPAIR_PROTECTED_WORKER_ROOT,
+    WALLET_W16_W20_S05_SPLIT_REPAIR_PROTECTED_WORKER_ROOT,
+];
 pub const DPOS_B04_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b04/financial-01";
 pub const DPOS_B04_PROTECTED_WORKER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b04/financial-01/protected-worker";
 pub const DPOS_B04_RECOVERED_PROTECTED_WORKER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b04/financial-01/recovered-protected-worker";
@@ -42,6 +66,38 @@ pub const S06_ROOTS: [&str; 2] = [
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FAST/v1/run-02",
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FAST/v1/preflight-02",
 ];
+/// Fresh ordinary-payment and conditional-fee composition under DposS06Local.
+pub const WALLET_W16_W20_S06_ROOTS: [&str; 5] = [
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s06/r1",
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s06/r2",
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s06/r3",
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s06/r4",
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s06/r5",
+];
+/// Exact fresh W16–W20 lifecycle fixture. Used only as routing DATA; original
+/// enrollment and signed service grants authenticate separately.
+pub const WALLET_W16_W20_S07_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s07/r1";
+pub const WALLET_W16_W20_S07_R2_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s07/r2";
+pub const WALLET_W16_W20_S07_R3_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s07/r3";
+/// Fresh S08 direct Send routing. The bound permit and grants authorize use.
+pub const WALLET_W16_W20_S08_R1_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s08/r1";
+pub const WALLET_W16_W20_S08_R2_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s08/r2";
+pub fn w16_w20_dpos_financial_roots() -> impl Iterator<Item = &'static str> {
+    WALLET_W16_W20_S06_ROOTS
+        .into_iter()
+        .chain([
+            WALLET_W16_W20_S07_ROOT,
+            WALLET_W16_W20_S07_R2_ROOT,
+            WALLET_W16_W20_S07_R3_ROOT,
+            WALLET_W16_W20_S08_R1_ROOT,
+            WALLET_W16_W20_S08_R2_ROOT,
+        ])
+}
 /// One fresh protected S01B fixture. The path selects routing DATA only;
 /// original enrollment, native authority and service grants remain mandatory.
 pub const WALLET_W04_W05_S01B_ROOT: &str =
@@ -1590,13 +1646,14 @@ pub fn verify_local_endpoint_files(
     let s02 = dpos_s02_run_for_endpoint(&root).is_some();
     let s06 = root.parent().is_some_and(|parent| {
         S06_ROOTS
-            .iter()
-            .chain(VIEW_S03_ROOTS.iter())
-            .chain(VIEW_S07_ROOTS.iter())
-            .chain(WALLET_W03_S03_ROOTS.iter())
-            .chain(WALLET_W03_S05_ROOTS.iter())
-            .chain(WALLET_W03_S07_ROOTS.iter())
-            .chain(WALLET_W03_S08_ROOTS.iter())
+            .into_iter()
+            .chain(w16_w20_dpos_financial_roots())
+            .chain(VIEW_S03_ROOTS)
+            .chain(VIEW_S07_ROOTS)
+            .chain(WALLET_W03_S03_ROOTS)
+            .chain(WALLET_W03_S05_ROOTS)
+            .chain(WALLET_W03_S07_ROOTS)
+            .chain(WALLET_W03_S08_ROOTS)
             .any(|run| parent == std::path::Path::new(run))
     });
     need(
@@ -1658,10 +1715,12 @@ fn s28_endpoint_root(endpoint: &std::path::Path) -> Result<std::path::PathBuf> {
     {
         return Ok(root.to_path_buf());
     }
-    for role in ["p", "q", "r"] {
-        let root = std::path::Path::new(WALLET_W16_W20_S03_ROOT).join(role);
-        if endpoint.as_os_str() == root.join("c.sock").as_os_str() {
-            return Ok(root);
+    for run in W16_W20_FINANCIAL_ROOTS {
+        for role in ["p", "q", "r"] {
+            let root = std::path::Path::new(run).join(role);
+            if endpoint.as_os_str() == root.join("c.sock").as_os_str() {
+                return Ok(root);
+            }
         }
     }
     for role in ["p", "q"] {
@@ -1727,6 +1786,7 @@ fn s28_endpoint_root(endpoint: &std::path::Path) -> Result<std::path::PathBuf> {
         .into_iter()
         .chain(NAM_S12_ROOTS)
         .chain(S06_ROOTS)
+        .chain(w16_w20_dpos_financial_roots())
         .chain(VIEW_S03_ROOTS)
         .chain(VIEW_S07_ROOTS)
         .chain(SWAPS_S04_ROOTS)

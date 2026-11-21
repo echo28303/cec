@@ -266,6 +266,7 @@ impl Caller {
                 &request,
                 self.now,
                 None,
+                None,
             )
             .unwrap();
         self.wallet.refresh_view(&mut self.view).unwrap();
@@ -306,6 +307,7 @@ impl Caller {
                 &approval.request,
                 self.now,
                 None,
+                None,
             )
             .unwrap();
         assert!(!fresh);
@@ -320,6 +322,7 @@ impl Caller {
                     &hex::encode(command),
                     &changed,
                     self.now,
+                    None,
                     None,
                 )
                 .is_err()

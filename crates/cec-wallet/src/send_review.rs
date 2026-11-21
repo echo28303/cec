@@ -1,4 +1,4 @@
-//! Exact single-Send presentation DATA, never a spending or authentication token.
+//! Exact Send presentation DATA, never a spending or authentication token.
 //!
 //! The native owner authenticates the plan, recipient destination and current
 //! source before calling the constructor. This module only checks structural
@@ -6,15 +6,15 @@
 //! input, masking option, deserializer, quote creator or approval operation.
 use crate::{
     Id, Result, WalletAdmissionPolicy, WalletError,
-    fee_estimator::FeeEstimate,
+    fee_estimator::{Advice, FeeEstimate},
     native_amounts::{Amount, Precision},
     ordinary_balances::OrdinaryBalanceCut,
-    pndr_api::ServiceAllowance,
+    pndr_api::{Quote, ServiceAllowance},
     send_plan_policy::{DeadlineChoice, FeeChoice},
     send_planning::{PlanningConstraint, SendPlanData},
 };
 use serde::Serialize;
-use std::fmt::Write;
+use std::{collections::BTreeMap, fmt::Write};
 
 /// Full exact asset identity and quantity. Atoms and decimal units are strings;
 /// no floating point, locale conversion, rounding or identity shortening occurs.
@@ -27,7 +27,7 @@ pub struct ReviewAmount {
 }
 
 impl ReviewAmount {
-    fn new(asset_hex: String, atoms: u128, precision: u8) -> Result<Self> {
+    pub(crate) fn new(asset_hex: String, atoms: u128, precision: u8) -> Result<Self> {
         let amount = Amount::from(cec_nam::amount::Atomic(atoms));
         let decimal = Precision::new(precision)
             .map_err(|_| WalletError::Artifact)?
@@ -42,6 +42,19 @@ impl ReviewAmount {
     }
 }
 
+macro_rules! write_line {
+    ($text:expr, $label:expr, $value:expr) => {
+        writeln!($text, "{}: {}", $label, $value).expect("String write")
+    };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SendDisposition {
+    Confirm,
+    ReserveOnly,
+}
+
 /// Bounded native-to-renderer DATA. The constructor is crate-private and this
 /// type cannot be deserialized or supplied as consent. Full values are always
 /// available, including when ordinary wallet displays use Hide Amounts.
@@ -50,6 +63,7 @@ pub struct FinancialReviewView {
     pub source_account_hex: String,
     pub source_wallet_hex: String,
     pub command_id: String,
+    pub disposition: SendDisposition,
     pub quote_id: String,
     pub cut: OrdinaryBalanceCut,
     pub recipient_root_hex: String,
@@ -145,40 +159,13 @@ impl FinancialReviewView {
         } else {
             u128::from(quote.fee)
         };
-        let mut warnings = vec![
-            "Review DATA is not approval, dispatch, finality, protection, retrieval or spendability evidence. Explicit native approval is still required.".into(),
-            "A fee offer does not guarantee inclusion or settlement time.".into(),
-        ];
-        if quote.fee == 0 {
-            warnings
-                .push("The selected exact CEC fee is zero; inclusion is not guaranteed.".into());
-        }
-        let admission_basis = match quote.admission {
-            None => {
-                warnings
-                    .push("Historical NAM2 admission has no network-enforced expiration.".into());
-                "Historical NAM2 grammar: no network-enforced expiration; selected authenticated descriptor/context and verified cut are the basis.".into()
-            }
-            Some(WalletAdmissionPolicy::NoExpiration) => {
-                warnings.push("Network admission has no expiration.".into());
-                "NAM3 NoExpiration, bound by the canonical quote; selected authenticated descriptor/context and verified cut are the basis.".into()
-            }
-            Some(WalletAdmissionPolicy::ThroughHeight(height)) => format!(
-                "NAM3 ThroughHeight {height} (inclusive committed height), bound by the canonical quote; selected authenticated descriptor/context and verified cut are the basis. This is admission expiry, not a settlement deadline."
-            ),
-        };
-        let mut unavailable_facts = vec![
-            "Delivery/protection completion, recipient retrieval/reading, and recipient spendability are not established by a quote.".into(),
-            "Independent service retention duration and service availability beyond the quoted allowance are unavailable in this projection.".into(),
-            "Settlement time and fiat valuation are unavailable.".into(),
-        ];
-        if plan.estimate.is_none() {
-            unavailable_facts.push("Authenticated recent market fee advice is unavailable; the exact selected fee remains as displayed.".into());
-        }
+        let (admission_basis, warnings) = review_admission(quote);
+        let unavailable_facts = unavailable_facts(plan.estimate.as_ref());
         Ok(Self {
             source_account_hex: hex::encode(source_account),
             source_wallet_hex: hex::encode(plan.wallet_id),
             command_id: command_id.into(),
+            disposition: SendDisposition::Confirm,
             quote_id: quote.quote_id.clone(),
             cut: plan.cut.clone(),
             recipient_root_hex: payment.root_hex.clone(),
@@ -208,11 +195,9 @@ impl FinancialReviewView {
             request_valid_until: plan.request_valid_until,
             quote_valid_until: quote.valid_until,
             plan_valid_until: plan.plan_valid_until,
-            service_allowance: match quote.service_allowance {
-                ServiceAllowance::Covered => "Covered by quoted service allowance; this does not establish service completion.".into(),
-            },
+            service_allowance: service_allowance(quote.service_allowance).into(),
             recipient_message: quote.memo.clone(),
-            message_audience: "Recipient-visible message for the exact recipient root/destination above, included in the approved payment delivery; not an owner-only annotation.".into(),
+            message_audience: "Intended for the exact recipient root and destination above. This payment cannot deliver message text.".into(),
             fee_estimate: plan.estimate.clone(),
             warnings,
             unavailable_facts,
@@ -225,7 +210,7 @@ impl FinancialReviewView {
         let mut text = String::new();
         macro_rules! line {
             ($label:expr, $value:expr) => {
-                writeln!(&mut text, "{}: {}", $label, $value).expect("String write")
+                write_line!(&mut text, $label, $value)
             };
         }
         line!("Exact financial review", "native quote projection DATA");
@@ -236,16 +221,16 @@ impl FinancialReviewView {
         line!("Source account", self.source_account_hex);
         line!("Source wallet", self.source_wallet_hex);
         line!("Original command", self.command_id);
+        line!(
+            "Initial disposition",
+            match self.disposition {
+                SendDisposition::Confirm => "Confirm and publish this payment",
+                SendDisposition::ReserveOnly =>
+                    "Reserve only. Authorize funding restrictions, proof, protection and Reserve acquisition. Ordinary publication and any contribution require separate authority.",
+            }
+        );
         line!("Canonical quote ID", self.quote_id);
-        line!("Network", hex::encode(self.cut.network));
-        line!("Configuration", hex::encode(self.cut.config));
-        line!("Profile", hex::encode(self.cut.profile));
-        line!("Genesis", hex::encode(self.cut.genesis));
-        line!("Acquisition cut", hex::encode(self.cut.cut_id));
-        line!("Verified height", self.cut.verified_height);
-        line!("Private scan height", self.cut.private_scan_height);
-        line!("Private generation", self.cut.private_generation);
-        line!("Public scan count", self.cut.public_scan_count);
+        render_cut(&mut text, &self.cut);
         line!("Recipient root", self.recipient_root_hex);
         line!("Recipient destination", self.recipient_destination_hex);
         line!("Recipient bundle", self.recipient_bundle_hex);
@@ -270,38 +255,13 @@ impl FinancialReviewView {
         render_amount(&mut text, "Exact CEC fee", &self.cec_fee);
         render_amount(&mut text, "Total CEC funding", &self.total_cec_funding);
         line!("Fixed Max selected", self.maximum);
-        line!(
-            "Fee choice",
-            match &self.fee_choice {
-                FeeChoice::Suggested => "Suggested".into(),
-                FeeChoice::Zero => "Zero".into(),
-                FeeChoice::Custom { atoms } => format!("Custom {atoms} CEC atoms"),
-            }
-        );
-        line!(
-            "Deadline choice",
-            match &self.deadline_choice {
-                DeadlineChoice::Default => "Default".into(),
-                DeadlineChoice::NoExpiration => "NoExpiration".into(),
-                DeadlineChoice::ThroughHeight { height } => format!("ThroughHeight {height}"),
-            }
-        );
+        render_choices(&mut text, &self.fee_choice, &self.deadline_choice);
         line!("Network admission basis", self.admission_basis);
-        line!("Resource policy", self.resource_policy_hex);
-        for (label, value) in [
-            "Public bytes",
-            "Decode items",
-            "Monetary proofs",
-            "Authorization signatures",
-            "State queries",
-            "Nullifier writes",
-            "Output appends",
-        ]
-        .iter()
-        .zip(self.resource_upper_bound)
-        {
-            line!(format!("Resource upper bound - {label}"), value);
-        }
+        render_resource_bounds(
+            &mut text,
+            &self.resource_policy_hex,
+            self.resource_upper_bound,
+        );
         line!("Selected inputs", self.input_count);
         line!("Change outputs", self.change_output_count);
         line!("Receiving/service clock at planning", self.planned_at);
@@ -327,21 +287,459 @@ impl FinancialReviewView {
         line!("Service coverage", self.service_allowance);
         line!("Recipient message", format!("{:?}", self.recipient_message));
         line!("Message audience", self.message_audience);
-        if let Some(estimate) = &self.fee_estimate {
-            // Exact bounded owner observation DATA, including its independent
-            // Unix freshness clock and source/capacity/advice limitations.
-            line!(
-                "Fee observation details (Unix clock)",
-                serde_json::to_string_pretty(estimate).expect("FeeEstimate serialization")
-            );
-        }
-        for warning in &self.warnings {
-            line!("Warning", warning);
-        }
-        for fact in &self.unavailable_facts {
-            line!("Unavailable fact", fact);
-        }
+        render_notices(
+            &mut text,
+            self.fee_estimate.as_ref(),
+            &self.warnings,
+            &self.unavailable_facts,
+        );
         text
+    }
+}
+
+/// The authenticated recipient facts that are outside the Quote wire grammar,
+/// in exactly the quote's leg order.
+pub(crate) struct BatchReviewLegInput {
+    pub destination: Id,
+    pub precision: u8,
+    pub valid_until: u64,
+}
+
+pub(crate) struct BatchReviewChangeInput {
+    pub asset: Id,
+    pub atoms: u64,
+}
+
+pub(crate) struct BatchReviewInput<'a> {
+    pub wallet_id: Id,
+    pub cut: &'a OrdinaryBalanceCut,
+    pub legs: &'a [BatchReviewLegInput],
+    pub fee_choice: &'a FeeChoice,
+    pub deadline_choice: &'a DeadlineChoice,
+    pub resource_policy_id: Id,
+    pub resource_upper_bound: [u64; 7],
+    pub input_count: u8,
+    pub change_output_count: u8,
+    pub changes: &'a [BatchReviewChangeInput],
+    pub planned_at: u64,
+    pub sender_valid_until: u64,
+    pub plan_valid_until: u64,
+    pub fee_estimate: Option<&'a FeeEstimate>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct BatchReviewLeg {
+    pub recipient_root_hex: String,
+    pub recipient_destination_hex: String,
+    pub recipient_bundle_hex: String,
+    pub recipient_policy_commitment_hex: String,
+    pub recipient_bundle_generation: u64,
+    pub recipient_valid_until: u64,
+    pub payment: ReviewAmount,
+}
+
+/// Full review of one atomic batch transaction or one guided split part.
+/// The native review handle owns publication and consent to its exact Confirm.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct BatchFinancialReviewView {
+    pub source_account_hex: String,
+    pub source_wallet_hex: String,
+    pub command_id: String,
+    pub quote_id: String,
+    pub cut: OrdinaryBalanceCut,
+    /// Complete canonical wire order, including independently selected policies.
+    pub legs: Vec<BatchReviewLeg>,
+    pub sender_bundle_hex: String,
+    pub sender_policy_commitment_hex: String,
+    pub sender_bundle_generation: u64,
+    pub principal_totals: Vec<ReviewAmount>,
+    /// Includes the selected CEC fee exactly once, in canonical asset order.
+    pub debits: Vec<ReviewAmount>,
+    pub cec_fee: ReviewAmount,
+    pub total_cec_funding: ReviewAmount,
+    pub fee_choice: FeeChoice,
+    pub deadline_choice: DeadlineChoice,
+    pub admission_basis: String,
+    pub resource_policy_hex: String,
+    /// Same term order as the single Send review.
+    pub resource_upper_bound: [u64; 7],
+    pub input_count: u8,
+    pub change_output_count: u8,
+    pub changes: Vec<ReviewAmount>,
+    pub planned_at: u64,
+    pub sender_valid_until: u64,
+    pub quote_valid_until: u64,
+    pub plan_valid_until: u64,
+    pub service_allowance: String,
+    pub recipient_message: String,
+    pub message_audience: String,
+    pub fee_estimate: Option<FeeEstimate>,
+    pub warnings: Vec<String>,
+    pub unavailable_facts: Vec<String>,
+}
+
+impl BatchFinancialReviewView {
+    /// The native caller must obtain the inputs directly from the current owner
+    /// and authenticate their association with the selected part and source.
+    pub(crate) fn from_authenticated_plan(
+        source_account: Id,
+        command_id: &str,
+        quote: &Quote,
+        plan: BatchReviewInput<'_>,
+    ) -> Result<Self> {
+        let cut = plan.cut;
+        if [
+            source_account,
+            plan.wallet_id,
+            cut.cut_id,
+            plan.resource_policy_id,
+        ]
+        .contains(&[0; 32])
+            || !crate::pndr_api::hex_id(command_id, 32)
+            || !quote.valid()
+            || crate::pndr_contact_runtime::digest_quote(quote)? != quote.quote_id
+            || quote.request_id.is_some()
+            || quote.network_hex != hex::encode(cut.network)
+            || quote.config_hex != hex::encode(cut.config)
+            || quote.profile_hex != hex::encode(cut.profile)
+            || quote.genesis_hex != hex::encode(cut.genesis)
+            || cut.verified_height != cut.private_scan_height
+            || plan.legs.len() != quote.legs.len()
+            || plan.resource_upper_bound[0] == 0
+            || plan.input_count == 0
+            || usize::from(plan.input_count) > cec_nam::note::INPUTS
+            || usize::from(plan.change_output_count) != plan.changes.len()
+            || quote.legs.len() + plan.changes.len() > cec_nam::note::OUTPUTS
+            || plan.planned_at == 0
+            || plan.plan_valid_until != quote.valid_until
+            || quote.valid_until <= plan.planned_at
+            || quote.valid_until > plan.sender_valid_until
+            || !batch_selected_terms_match(quote, &plan)
+        {
+            return Err(WalletError::Request);
+        }
+        let cec = hex::encode(cec_nam::note::NATIVE);
+        let mut precision = BTreeMap::from([(cec.clone(), 0)]);
+        let mut legs = Vec::with_capacity(quote.legs.len());
+        for (leg, input) in quote.legs.iter().zip(plan.legs) {
+            let asset = &leg.payment.asset_hex;
+            if input.destination == [0; 32]
+                || input.valid_until < quote.valid_until
+                || precision
+                    .insert(asset.clone(), input.precision)
+                    .is_some_and(|p| p != input.precision)
+            {
+                return Err(WalletError::Request);
+            }
+            legs.push(BatchReviewLeg {
+                recipient_root_hex: leg.payment.root_hex.clone(),
+                recipient_destination_hex: hex::encode(input.destination),
+                recipient_bundle_hex: leg.bundle_id_hex.clone(),
+                recipient_policy_commitment_hex: leg.policy_commitment_hex.clone(),
+                recipient_bundle_generation: leg.bundle_generation,
+                recipient_valid_until: input.valid_until,
+                payment: ReviewAmount::new(
+                    asset.clone(),
+                    u128::from(leg.payment.amount),
+                    input.precision,
+                )?,
+            });
+        }
+        let totals = quote.debits().ok_or(WalletError::Arithmetic)?;
+        let mut principal_totals = Vec::with_capacity(totals.len());
+        let mut debits = Vec::with_capacity(totals.len());
+        let mut cec_funding = 0;
+        for (asset, atoms) in &totals {
+            let digits = precision[asset];
+            let mut principal = *atoms;
+            if asset == &cec {
+                cec_funding = *atoms;
+                principal = atoms
+                    .checked_sub(u128::from(quote.fee))
+                    .ok_or(WalletError::Arithmetic)?;
+            }
+            if principal > 0 {
+                principal_totals.push(ReviewAmount::new(asset.clone(), principal, digits)?);
+            }
+            debits.push(ReviewAmount::new(asset.clone(), *atoms, digits)?);
+        }
+        let mut changes = BTreeMap::new();
+        for change in plan.changes {
+            let asset = hex::encode(change.asset);
+            if change.atoms == 0
+                || !totals.iter().any(|(debited, _)| debited == &asset)
+                || changes.insert(asset, change.atoms).is_some()
+            {
+                return Err(WalletError::Request);
+            }
+        }
+        let changes = changes
+            .into_iter()
+            .map(|(asset, atoms)| {
+                ReviewAmount::new(asset.clone(), u128::from(atoms), precision[&asset])
+            })
+            .collect::<Result<_>>()?;
+        let (admission_basis, warnings) = review_admission(quote);
+        Ok(Self {
+            source_account_hex: hex::encode(source_account),
+            source_wallet_hex: hex::encode(plan.wallet_id),
+            command_id: command_id.into(),
+            quote_id: quote.quote_id.clone(),
+            cut: cut.clone(),
+            legs,
+            sender_bundle_hex: quote.sender_bundle_id_hex.clone(),
+            sender_policy_commitment_hex: quote.sender_policy_commitment_hex.clone(),
+            sender_bundle_generation: quote.sender_bundle_generation,
+            principal_totals,
+            debits,
+            cec_fee: ReviewAmount::new(cec.clone(), u128::from(quote.fee), 0)?,
+            total_cec_funding: ReviewAmount::new(cec, cec_funding, 0)?,
+            fee_choice: plan.fee_choice.clone(),
+            deadline_choice: plan.deadline_choice.clone(),
+            admission_basis,
+            resource_policy_hex: hex::encode(plan.resource_policy_id),
+            resource_upper_bound: plan.resource_upper_bound,
+            input_count: plan.input_count,
+            change_output_count: plan.change_output_count,
+            changes,
+            planned_at: plan.planned_at,
+            sender_valid_until: plan.sender_valid_until,
+            quote_valid_until: quote.valid_until,
+            plan_valid_until: plan.plan_valid_until,
+            service_allowance: service_allowance(quote.service_allowance).into(),
+            recipient_message: quote.memo.clone(),
+            message_audience: "Intended for every exact recipient root and destination above. This payment cannot deliver message text.".into(),
+            fee_estimate: plan.fee_estimate.cloned(),
+            warnings,
+            unavailable_facts: unavailable_facts(plan.fee_estimate),
+        })
+    }
+
+    /// Exact display with all terms and individual recipient policies expanded.
+    pub fn render_text(&self) -> String {
+        let mut text = String::new();
+        macro_rules! line {
+            ($label:expr, $value:expr) => {
+                write_line!(&mut text, $label, $value)
+            };
+        }
+        line!("Exact financial review", "one native batch transaction");
+        line!("Source account", self.source_account_hex);
+        line!("Source wallet", self.source_wallet_hex);
+        line!("Original command", self.command_id);
+        line!("Canonical quote ID", self.quote_id);
+        render_cut(&mut text, &self.cut);
+        for (index, leg) in self.legs.iter().enumerate() {
+            line!("Payment leg", index + 1);
+            line!("Recipient root", leg.recipient_root_hex);
+            line!("Recipient destination", leg.recipient_destination_hex);
+            line!("Recipient bundle", leg.recipient_bundle_hex);
+            line!(
+                "Recipient policy commitment",
+                leg.recipient_policy_commitment_hex
+            );
+            line!(
+                "Recipient bundle generation",
+                leg.recipient_bundle_generation
+            );
+            line!(
+                "Recipient policy expires (service clock)",
+                leg.recipient_valid_until
+            );
+            render_amount(&mut text, "Payment", &leg.payment);
+        }
+        line!("Sender bundle", self.sender_bundle_hex);
+        line!(
+            "Sender policy commitment",
+            self.sender_policy_commitment_hex
+        );
+        line!("Sender bundle generation", self.sender_bundle_generation);
+        for amount in &self.principal_totals {
+            render_amount(&mut text, "Total recipient principal", amount);
+        }
+        for debit in &self.debits {
+            render_amount(&mut text, "Total asset debit (fee included once)", debit);
+        }
+        render_amount(&mut text, "Exact CEC fee", &self.cec_fee);
+        render_amount(&mut text, "Total CEC funding", &self.total_cec_funding);
+        render_choices(&mut text, &self.fee_choice, &self.deadline_choice);
+        line!("Network admission basis", self.admission_basis);
+        render_resource_bounds(
+            &mut text,
+            &self.resource_policy_hex,
+            self.resource_upper_bound,
+        );
+        line!("Selected inputs", self.input_count);
+        line!("Change outputs", self.change_output_count);
+        for change in &self.changes {
+            render_amount(&mut text, "Change to source wallet", change);
+        }
+        line!("Receiving/service clock at planning", self.planned_at);
+        line!(
+            "Sender policy expires (service clock)",
+            self.sender_valid_until
+        );
+        line!("Quote expires (service clock)", self.quote_valid_until);
+        line!(
+            "Review allowance expires (minimum service bound)",
+            self.plan_valid_until
+        );
+        line!("Service coverage", self.service_allowance);
+        line!(
+            "Recipient message",
+            format_args!("{:?}", self.recipient_message)
+        );
+        line!("Message audience", self.message_audience);
+        render_notices(
+            &mut text,
+            self.fee_estimate.as_ref(),
+            &self.warnings,
+            &self.unavailable_facts,
+        );
+        text
+    }
+}
+
+fn batch_selected_terms_match(quote: &Quote, plan: &BatchReviewInput<'_>) -> bool {
+    if plan.fee_estimate.is_some_and(|estimate| {
+        !estimate.valid() || estimate.policy_id_hex != hex::encode(plan.resource_policy_id)
+    }) {
+        return false;
+    }
+    let fee_matches = match plan.fee_choice {
+        FeeChoice::Zero => quote.fee == 0,
+        FeeChoice::Custom { atoms } => atoms == &quote.fee.to_string(),
+        FeeChoice::Suggested => matches!(
+            plan.fee_estimate.map(|estimate| &estimate.advice),
+            Some(Advice::Recent { suggested_fee, .. }) if suggested_fee == &quote.fee.to_string()
+        ),
+    };
+    fee_matches
+        && match (plan.deadline_choice, quote.admission) {
+            (DeadlineChoice::NoExpiration, None | Some(WalletAdmissionPolicy::NoExpiration)) => {
+                true
+            }
+            (
+                DeadlineChoice::ThroughHeight { height },
+                Some(WalletAdmissionPolicy::ThroughHeight(bound)),
+            ) => height == &bound.to_string() && bound > plan.cut.verified_height,
+            _ => false,
+        }
+}
+
+fn review_admission(quote: &Quote) -> (String, Vec<String>) {
+    let mut warnings = vec![
+        "Review DATA is not approval, dispatch, finality, protection, retrieval or spendability evidence. Explicit native approval is still required.".into(),
+        "A fee offer does not guarantee inclusion or settlement time.".into(),
+    ];
+    if quote.fee == 0 {
+        warnings.push("The selected exact CEC fee is zero; inclusion is not guaranteed.".into());
+    }
+    let basis = match quote.admission {
+        None => {
+            warnings.push("Historical NAM2 admission has no network-enforced expiration.".into());
+            "Historical NAM2 grammar: no network-enforced expiration; selected authenticated descriptor/context and verified cut are the basis.".into()
+        }
+        Some(WalletAdmissionPolicy::NoExpiration) => {
+            warnings.push("Network admission has no expiration.".into());
+            "NAM3 NoExpiration, bound by the canonical quote; selected authenticated descriptor/context and verified cut are the basis.".into()
+        }
+        Some(WalletAdmissionPolicy::ThroughHeight(height)) => format!(
+            "NAM3 ThroughHeight {height} (inclusive committed height), bound by the canonical quote; selected authenticated descriptor/context and verified cut are the basis. This is admission expiry, not a settlement deadline."
+        ),
+    };
+    (basis, warnings)
+}
+
+fn service_allowance(allowance: ServiceAllowance) -> &'static str {
+    match allowance {
+        ServiceAllowance::Covered => {
+            "Covered by quoted service allowance; this does not establish service completion."
+        }
+    }
+}
+
+fn unavailable_facts(estimate: Option<&FeeEstimate>) -> Vec<String> {
+    let mut facts = vec![
+        "Delivery/protection completion, recipient retrieval/reading, and recipient spendability are not established by a quote.".into(),
+        "Independent service retention duration and service availability beyond the quoted allowance are unavailable in this projection.".into(),
+        "Settlement time and fiat valuation are unavailable.".into(),
+    ];
+    if estimate.is_none() {
+        facts.push("Authenticated recent market fee advice is unavailable; the exact selected fee remains as displayed.".into());
+    }
+    facts
+}
+
+fn render_cut(text: &mut String, cut: &OrdinaryBalanceCut) {
+    write_line!(text, "Network", hex::encode(cut.network));
+    write_line!(text, "Configuration", hex::encode(cut.config));
+    write_line!(text, "Profile", hex::encode(cut.profile));
+    write_line!(text, "Genesis", hex::encode(cut.genesis));
+    write_line!(text, "Acquisition cut", hex::encode(cut.cut_id));
+    write_line!(text, "Verified height", cut.verified_height);
+    write_line!(text, "Private scan height", cut.private_scan_height);
+    write_line!(text, "Private generation", cut.private_generation);
+    write_line!(text, "Public scan count", cut.public_scan_count);
+}
+
+fn render_choices(text: &mut String, fee: &FeeChoice, deadline: &DeadlineChoice) {
+    write_line!(
+        text,
+        "Fee choice",
+        match fee {
+            FeeChoice::Suggested => "Suggested".into(),
+            FeeChoice::Zero => "Zero".into(),
+            FeeChoice::Custom { atoms } => format!("Custom {atoms} CEC atoms"),
+        }
+    );
+    write_line!(
+        text,
+        "Deadline choice",
+        match deadline {
+            DeadlineChoice::Default => "Default".into(),
+            DeadlineChoice::NoExpiration => "NoExpiration".into(),
+            DeadlineChoice::ThroughHeight { height } => format!("ThroughHeight {height}"),
+        }
+    );
+}
+
+fn render_resource_bounds(text: &mut String, policy: &str, bounds: [u64; 7]) {
+    write_line!(text, "Resource policy", policy);
+    for (label, value) in [
+        "Public bytes",
+        "Decode items",
+        "Monetary proofs",
+        "Authorization signatures",
+        "State queries",
+        "Nullifier writes",
+        "Output appends",
+    ]
+    .iter()
+    .zip(bounds)
+    {
+        write_line!(text, format_args!("Resource upper bound - {label}"), value);
+    }
+}
+
+fn render_notices(
+    text: &mut String,
+    estimate: Option<&FeeEstimate>,
+    warnings: &[String],
+    unavailable_facts: &[String],
+) {
+    if let Some(estimate) = estimate {
+        write_line!(
+            text,
+            "Fee observation details (Unix clock)",
+            serde_json::to_string_pretty(estimate).expect("FeeEstimate serialization")
+        );
+    }
+    for warning in warnings {
+        write_line!(text, "Warning", warning);
+    }
+    for fact in unavailable_facts {
+        write_line!(text, "Unavailable fact", fact);
     }
 }
 
@@ -466,7 +864,8 @@ mod tests {
         }
         assert!(text.contains("1.23456 units; 123456 atoms; precision 5"));
         assert!(text.contains("exact recipient message"));
-        assert!(text.contains("Message audience: Recipient-visible"));
+        assert!(text.contains("Message audience: Intended for the exact recipient"));
+        assert!(text.contains("This payment cannot deliver message text."));
         assert!(text.contains("1300"));
         assert!(text.contains("2500"));
         assert!(text.contains("2000"));
@@ -533,6 +932,194 @@ mod tests {
         assert!(
             FinancialReviewView::from_authenticated_plan([15; 32], "invalid", &original, [17; 32])
                 .is_err()
+        );
+    }
+
+    fn mixed_quote() -> (SendPlanData, Quote) {
+        let plan = plan(cec_nam::note::NATIVE, 0);
+        let mut quote = plan.quote.clone().unwrap();
+        let mut token = quote.legs[0].clone();
+        token.payment.root_hex = hex::encode([21; 32]);
+        token.payment.asset_hex = hex::encode([18; 32]);
+        token.payment.amount = u64::MAX;
+        token.bundle_id_hex = hex::encode([22; 32]);
+        token.policy_commitment_hex = hex::encode([23; 32]);
+        token.bundle_generation = 7;
+        quote.legs.push(token.clone());
+        token.payment.root_hex = hex::encode([25; 32]);
+        token.bundle_id_hex = hex::encode([26; 32]);
+        token.policy_commitment_hex = hex::encode([27; 32]);
+        quote.legs.push(token);
+        quote.quote_id = crate::pndr_contact_runtime::digest_quote(&quote).unwrap();
+        (plan, quote)
+    }
+
+    #[test]
+    fn batch_review_preserves_order_exact_terms_wide_totals_and_change() {
+        let (plan, mut quote) = mixed_quote();
+        let mut legs = [
+            BatchReviewLegInput {
+                destination: [17; 32],
+                precision: 0,
+                valid_until: 1400,
+            },
+            BatchReviewLegInput {
+                destination: [24; 32],
+                precision: 5,
+                valid_until: 1500,
+            },
+            BatchReviewLegInput {
+                destination: [28; 32],
+                precision: 5,
+                valid_until: 1600,
+            },
+        ];
+        let changes = [BatchReviewChangeInput {
+            asset: [18; 32],
+            atoms: 4242,
+        }];
+        let review = |quote: &Quote, legs: &[BatchReviewLegInput]| {
+            BatchFinancialReviewView::from_authenticated_plan(
+                [15; 32],
+                &hex::encode([16; 16]),
+                quote,
+                BatchReviewInput {
+                    wallet_id: plan.wallet_id,
+                    cut: &plan.cut,
+                    legs,
+                    fee_choice: &plan.fee_choice,
+                    deadline_choice: &plan.deadline_choice,
+                    resource_policy_id: plan.resource_policy_id,
+                    resource_upper_bound: plan.resource_upper_bound,
+                    input_count: 3,
+                    change_output_count: 1,
+                    changes: &changes,
+                    planned_at: plan.planned_at,
+                    sender_valid_until: plan.sender_valid_until.unwrap(),
+                    plan_valid_until: plan.plan_valid_until,
+                    fee_estimate: None,
+                },
+            )
+        };
+        let view = review(&quote, &legs).unwrap();
+        let token_total = (u128::from(u64::MAX) * 2).to_string();
+        assert_eq!(view.legs.len(), 3);
+        assert_eq!(view.legs[1].recipient_root_hex, hex::encode([21; 32]));
+        assert_eq!(
+            view.legs[2].recipient_destination_hex,
+            hex::encode([28; 32])
+        );
+        assert_eq!(
+            view.legs[2].recipient_policy_commitment_hex,
+            hex::encode([27; 32])
+        );
+        assert_eq!(view.legs[2].payment.atoms, u64::MAX.to_string());
+        assert_eq!(view.principal_totals[0].atoms, "123456");
+        assert_eq!(view.principal_totals[1].atoms, token_total);
+        assert_eq!(view.debits[0].atoms, "123463");
+        assert_eq!(view.debits[1].atoms, token_total);
+        assert_eq!(view.cec_fee.atoms, "7");
+        assert_eq!(view.total_cec_funding.atoms, "123463");
+        assert_eq!(view.changes[0].decimal, "0.04242");
+        let text = view.render_text();
+        assert!(text.contains("exact recipient message"));
+        assert!(text.contains("Message audience: Intended for every exact recipient"));
+        assert!(text.contains("This payment cannot deliver message text."));
+        assert!(text.contains("0.04242 units; 4242 atoms; precision 5"));
+        assert!(text.contains(&hex::encode([27; 32])));
+        assert!(text.contains("Recipient policy expires (service clock): 1600"));
+        assert!(
+            !serde_json::to_string(&view)
+                .unwrap()
+                .contains("private_note")
+        );
+
+        legs[2].precision = 4;
+        assert!(review(&quote, &legs).is_err());
+        legs[2].precision = 5;
+        legs[2].valid_until = 1299;
+        assert!(review(&quote, &legs).is_err());
+        legs[2].valid_until = 1600;
+        quote.fee += 1;
+        quote.quote_id = crate::pndr_contact_runtime::digest_quote(&quote).unwrap();
+        assert!(review(&quote, &legs).is_err());
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", feature = "wallet-accounts-candidate"))]
+    fn batch_original_read_validates_full_confirm_available_facts() {
+        use crate::{
+            native_session_operation_review::observed_confirm_operation,
+            pndr_api::{
+                ActivityDirection, ActivityItem, Command, DeliveryState, DisplayState,
+                FinancialState, Freshness, InitialProtection, ProtectionState, Response,
+                SenderIdentity,
+            },
+            runtime_ipc::{ResponseCode, ResponseStatus, RuntimeResponse, TypedRuntimeCommand},
+        };
+        let (_, quote) = mixed_quote();
+        let command_id = hex::encode([16; 16]);
+        let query = TypedRuntimeCommand::ContactPayment {
+            operation: Command::Query {
+                command_id: command_id.clone(),
+            },
+        };
+        let activity = ActivityItem {
+            original_request_sha256_hex: None,
+            activity_id: format!("outgoing:{command_id}"),
+            direction: ActivityDirection::Outgoing,
+            command_id: Some(command_id.clone()),
+            sender_identity: SenderIdentity::Unverified,
+            transaction_id_hex: Some(hex::encode([40; 32])),
+            legs: quote.payments(),
+            supply: None,
+            contribution: None,
+            reserve_only: false,
+            fee: Some(quote.fee),
+            request_id: None,
+            financial: FinancialState::VerifiedFinal,
+            delivery: DeliveryState::Protected,
+            protection: ProtectionState::Protected,
+            initial_protection: InitialProtection::Established,
+            display: DisplayState::Sent,
+            freshness: Freshness::Current,
+            verified_height: 13,
+        };
+        let original = Command::Confirm {
+            command_id: command_id.clone(),
+            quote,
+        };
+        let reply = |operation: ActivityItem| {
+            let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+            response.command_id = Some(command_id.clone());
+            response.contact_payment = Some(Response::Operation { operation });
+            response
+        };
+        let exact = reply(activity.clone());
+        assert!(
+            observed_confirm_operation(&original, &exact)
+                .unwrap()
+                .is_some()
+        );
+
+        let mut changed_legs = activity.clone();
+        changed_legs.legs.swap(0, 1);
+        let mut changed_fee = activity.clone();
+        changed_fee.fee = Some(8);
+        let mut changed_request = activity.clone();
+        changed_request.request_id = Some(hex::encode([45; 32]));
+        let mut changed_kind = activity.clone();
+        changed_kind.reserve_only = true;
+        for changed in [changed_legs, changed_fee, changed_request, changed_kind] {
+            let response = reply(changed);
+            assert!(response.valid_for(&query));
+            assert!(observed_confirm_operation(&original, &response).is_err());
+        }
+        let refused = RuntimeResponse::refused(ResponseCode::RuntimeRefused);
+        assert!(
+            observed_confirm_operation(&original, &refused)
+                .unwrap()
+                .is_none()
         );
     }
 }

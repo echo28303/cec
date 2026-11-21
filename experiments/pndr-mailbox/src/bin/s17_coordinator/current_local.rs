@@ -1899,10 +1899,9 @@ fn recipient_funding_root<'a>(
     Ok(root)
 }
 
-/// The S03 original S28 upload path retains new objects through the original
-/// funded endpoint (see retention_until), independently of the shorter signed
-/// contact admission window. Project and charge that actual storage obligation;
-/// the request's minimum coverage remains unchanged in its response and checks.
+/// The W16–W20 original upload paths retain new objects through the original
+/// funded endpoint (see retention_until). Use that storage obligation for the
+/// capacity projection while preserving the signed contact admission window.
 fn workflow_projection_until(
     work: &Path,
     policy: &a::Policy,
@@ -1910,11 +1909,12 @@ fn workflow_projection_until(
     now: u64,
     required_until: u64,
 ) -> Result<u64> {
-    if l::current_local_root(work).as_deref()
-        != Some(Path::new(
-            pndr_mailbox::pndr_s28_grant::WALLET_W16_W20_S03_ROOT,
-        ))
-    {
+    if !l::current_local_root(work).as_deref().is_some_and(|root| {
+        pndr_mailbox::pndr_s28_grant::W16_W20_FINANCIAL_ROOTS
+            .into_iter()
+            .chain(pndr_mailbox::pndr_s28_grant::w16_w20_dpos_financial_roots())
+            .any(|run| root == Path::new(run))
+    }) {
         return Ok(required_until);
     }
     let origin = original_origin.ok_or(Error::Denied)?;
@@ -1922,7 +1922,7 @@ fn workflow_projection_until(
         .checked_add(w::S28Local::FUNDED_SECONDS)
         .ok_or(Error::Invalid)?;
     l::need(
-        policy.capacity == w::Capacity::S28LocalV1
+        policy.capacity == capacity(work)
             && l::is_s28_capacity_path(work)
             && policy.origin()? == origin
             && policy.max_funded_until == funded_until
@@ -3960,7 +3960,7 @@ mod tests {
     }
 
     #[test]
-    fn s03_capacity_projects_original_storage_without_renewing_contact_window() {
+    fn wallet_financial_projects_original_storage_without_renewing_contact_window() {
         let root = Path::new(pndr_mailbox::pndr_s28_grant::WALLET_W16_W20_S03_ROOT);
         let origin = 100;
         let now = origin + 10;
@@ -3992,8 +3992,27 @@ mod tests {
                 workflow_projection_until(work, &changed, Some(origin), now, required).is_err()
             );
         }
-        // Existing non-S03/DPos projection terms retain their selected input.
         let dpos = a::Policy::dpos_i5_local([3; 32], [4; 32], origin).unwrap();
+        for root in pndr_mailbox::pndr_s28_grant::WALLET_W16_W20_S06_ROOTS.map(Path::new) {
+            for work in [
+                root.join("p/send"),
+                root.join("p/routes").join("01".repeat(32)).join("recv"),
+            ] {
+                assert_eq!(
+                    workflow_projection_until(&work, &dpos, Some(origin), now, required)
+                        .unwrap(),
+                    origin + w::S28Local::FUNDED_SECONDS
+                );
+                assert!(
+                    workflow_projection_until(&work, &policy, Some(origin), now, required)
+                        .is_err()
+                );
+                assert!(
+                    workflow_projection_until(&work, &dpos, Some(origin), required, required)
+                        .is_err()
+                );
+            }
+        }
         assert_eq!(
             workflow_projection_until(
                 &Path::new(l::PRIVATE_DPOS_S06).join("p/send"),

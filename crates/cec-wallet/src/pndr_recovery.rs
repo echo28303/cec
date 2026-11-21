@@ -1590,15 +1590,13 @@ fn audit_conditional_send_history(
             } else {
                 return Err(WalletError::History);
             }
-            if outbox.is_none() {
-                for nf in &store.intent_data(&command)?.inputs {
-                    if let Some(winner) = replay.spend(nf)? {
-                        if replay
-                            .applied(&winner)?
-                            .is_none_or(|at| at.0 <= terminal.observed_height)
-                        {
-                            return Err(WalletError::History);
-                        }
+            for nf in &store.intent_data(&command)?.inputs {
+                if let Some(winner) = replay.spend(nf)? {
+                    if replay
+                        .applied(&winner)?
+                        .is_none_or(|at| at.0 <= terminal.observed_height)
+                    {
+                        return Err(WalletError::History);
                     }
                 }
             }
@@ -4001,16 +3999,12 @@ impl PinnedArchiveWorker {
         Ok(worker)
     }
     fn protected_namespace(&self) -> Result<&Path> {
-        if self.authority_root.as_deref().is_some_and(|authority| {
-            let root = Path::new(cec_core::pndr_s28_grant::WALLET_W16_W20_S03_ROOT);
-            ["p", "q", "r"].into_iter().any(|role| {
-                authority == root.join(role)
-                    || authority == root.join("custody").join(role).join("account")
-            })
-        }) {
-            return Ok(Path::new(
-                cec_core::pndr_s28_grant::WALLET_W16_W20_S03_PROTECTED_WORKER_ROOT,
-            ));
+        if let Some(sandbox) = self
+            .authority_root
+            .as_deref()
+            .and_then(w16_w20_protected_scope)
+        {
+            return Ok(Path::new(sandbox));
         }
         if let Some(scope) = self.component.as_ref().filter(|_| self.protected) {
             return cec_core::pndr_in_process::ORDINARY_BALANCE_ROUTES
@@ -5880,6 +5874,24 @@ mod descriptor_tests {
     }
 }
 
+#[cfg(feature = "pndr-send-candidate")]
+fn w16_w20_protected_scope(path: &Path) -> Option<&'static str> {
+    use cec_core::pndr_s28_grant::{W16_W20_FINANCIAL_ROOTS, W16_W20_FINANCIAL_WORKER_ROOTS};
+    W16_W20_FINANCIAL_ROOTS
+        .into_iter()
+        .zip(W16_W20_FINANCIAL_WORKER_ROOTS)
+        .find_map(|(root, sandbox)| {
+            let root = Path::new(root);
+            ["p", "q", "r"]
+                .into_iter()
+                .any(|role| {
+                    path == root.join(role)
+                        || path == root.join("custody").join(role).join("account")
+                })
+                .then_some(sandbox)
+        })
+}
+
 /// Fresh S09 protected custody admits exactly the original account, recovered
 /// account and provider endpoint. Its enclosing master/root is not authority.
 #[cfg(feature = "pndr-send-candidate")]
@@ -5900,10 +5912,17 @@ fn s09_protected_authority_scope(path: &Path) -> bool {
     }) {
         return true;
     }
-    let s03 = Path::new(cec_core::pndr_s28_grant::WALLET_W16_W20_S03_ROOT);
-    if ["p", "q", "r"].into_iter().any(|role| {
-        path == s03.join(role) || path == s03.join("custody").join(role).join("account")
+    if w16_w20_protected_scope(path).is_some() {
+        return true;
+    }
+    if cec_core::pndr_dpos_s06_binding::financial_fixture_roots().any(|root| {
+        let root = Path::new(root);
+        ["p", "q", "r"].into_iter().any(|role| {
+            path == root.join(role) || path == root.join("custody").join(role).join("account")
+        })
     }) {
+        // Keep the frozen worker's generic isolated tmpfs mount name. It receives
+        // staged exact original bytes, never the selected host account path.
         return true;
     }
     use cec_core::pndr_dpos_b04_binding as b04;
@@ -6037,7 +6056,6 @@ fn s28_archive_run(path: &Path) -> Result<std::path::PathBuf> {
         ));
     }
     [
-        cec_core::pndr_s28_grant::WALLET_W16_W20_S03_ROOT,
         cec_core::pndr_wallet_s09_binding::RUN_ROOT,
         cec_core::pndr_wallet_s10_binding::RUN_ROOT,
         cec_core::pndr_wallet_s05b_binding::RUN_ROOT,
@@ -6090,7 +6108,10 @@ fn s28_archive_run(path: &Path) -> Result<std::path::PathBuf> {
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/check-b-absent-02",
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/check-r2-01",
     ]
-    .into_iter().chain(cec_core::pndr_wallet_w06_s09_binding::ROUTES.map(|route| route.root))
+    .into_iter()
+    .chain(cec_core::pndr_s28_grant::W16_W20_FINANCIAL_ROOTS)
+    .chain(cec_core::pndr_dpos_s06_binding::financial_fixture_roots())
+    .chain(cec_core::pndr_wallet_w06_s09_binding::ROUTES.map(|route| route.root))
         .chain(cec_core::pndr_wallet_w06_s10_binding::ROUTES.map(|route| route.root))
         .chain(cec_core::pndr_swaps_s04_binding::ROOTS)
         .chain(cec_core::pndr_swaps_s05_binding::ROOTS)

@@ -76,12 +76,15 @@ fn selected_endpoint_scope(endpoint: &Path) -> bool {
     if cec_core::pndr_dpos_s02_binding::run_for_endpoint(endpoint).is_some() {
         return true;
     }
-    if ["p", "q", "r"].into_iter().any(|role| {
-        endpoint.as_os_str()
-            == Path::new(cec_core::pndr_s28_grant::WALLET_W16_W20_S03_ROOT)
-                .join(role)
-                .as_os_str()
-    }) {
+    if cec_core::pndr_s28_grant::W16_W20_FINANCIAL_ROOTS
+        .into_iter()
+        .chain(cec_core::pndr_dpos_s06_binding::financial_fixture_roots())
+        .any(|root| {
+            ["p", "q", "r"]
+                .into_iter()
+                .any(|role| endpoint.as_os_str() == Path::new(root).join(role).as_os_str())
+        })
+    {
         return true;
     }
     if cec_core::pndr_swaps_s18_binding::ROUTES

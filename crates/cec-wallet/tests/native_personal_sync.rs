@@ -9,7 +9,8 @@ use cec_wallet::{
     native_restore_staging::{RestoreExpectations, RestoreOpening, StagedRestore},
     native_session::{LifecycleEvent, NativeWallet, PersonalRecords, PersonalValueView, Session},
     personal_records::{
-        Appearance, ContactProvenance, PersonalMutation, PersonalResolution, PersonalValue,
+        Appearance, BatchTemplateLeg, ContactProvenance, PersonalAccount, PersonalMutation,
+        PersonalResolution, PersonalValue,
     },
     personal_sync::{PersonalSync, SyncView},
     pndr_api::{PaymentLeg, Quote, QuoteLeg, ServiceAllowance},
@@ -18,11 +19,11 @@ use cec_wallet::{
     runtime_client::RuntimeClient,
     selected_spending,
     wallet_recovery_package::{
-        OfflineChecker,
+        IntendedCapture, OfflineChecker, RecoveryPreview,
         portable::{self, MethodDescriptor, MethodMaterial, PortablePlan},
     },
 };
-use cec_wallet_catalog::ImportedIdentity;
+use cec_wallet_catalog::{ImportReceipt, ImportedIdentity};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -158,14 +159,8 @@ fn semantic(view: &SyncView) -> Vec<u8> {
     conflicts.sort();
     serde_json::to_vec(&(records, conflicts)).unwrap()
 }
-fn enroll(
-    wallet: &NativeWallet,
-    session: &Session,
-    records: &PersonalRecords,
-    password: &[u8],
-) -> PersonalSync {
+fn enroll(wallet: &NativeWallet, session: &Session, records: &PersonalRecords) -> PersonalSync {
     let enrollment = wallet.preview_personal_sync(session, records).unwrap();
-    let _ = password;
     let auth = wallet
         .approve(session, enrollment.authorization_preview())
         .unwrap();
@@ -213,7 +208,7 @@ fn import_viewing(
     root: &Path,
     checker: &OfflineChecker,
     helpers: &PinnedHelpers,
-) {
+) -> ImportReceipt {
     let mut custody = ProtectedSetup::create(
         directory,
         id,
@@ -254,20 +249,41 @@ fn import_viewing(
         origin: cec_wallet_catalog::ImportedOrigin::Viewing,
         authority_digest: expected.content_digest,
     };
-    drop(
-        custody
-            .import_viewing_saved(
-                current(password),
-                &file,
-                &expected,
-                &approval,
-                checker,
-                helpers,
-            )
-            .unwrap(),
-    );
+    custody
+        .import_viewing_saved(
+            current(password),
+            &file,
+            &expected,
+            &approval,
+            checker,
+            helpers,
+        )
+        .unwrap()
+        .receipt()
+        .clone()
 }
-fn save_backup(
+
+struct SavedBackup {
+    file: PathBuf,
+    plan: PortablePlan,
+    intended: IntendedCapture,
+    preview: RecoveryPreview,
+    password: Zeroizing<Vec<u8>>,
+}
+impl SavedBackup {
+    fn restore_expectations(&self) -> RestoreExpectations {
+        let raw = fs::read(&self.file).unwrap();
+        RestoreExpectations::new(
+            self.plan.clone(),
+            self.intended.clone(),
+            self.preview.clone(),
+            Sha256::digest(&raw).into(),
+            raw.len() as u64,
+        )
+        .unwrap()
+    }
+}
+fn save_capture(
     wallet: &mut NativeWallet,
     session: &Session,
     password: &[u8],
@@ -275,7 +291,7 @@ fn save_backup(
     name: &str,
     checker: &OfflineChecker,
     helpers: &PinnedHelpers,
-) -> (PathBuf, RestoreExpectations, Zeroizing<Vec<u8>>) {
+) -> SavedBackup {
     let mut records = wallet
         .open_copy_records(session, current(password))
         .unwrap();
@@ -330,16 +346,26 @@ fn save_backup(
             },
         )
         .unwrap();
-    let raw = fs::read(&file).unwrap();
-    let expected = RestoreExpectations::new(
+    SavedBackup {
+        file,
         plan,
         intended,
         preview,
-        Sha256::digest(&raw).into(),
-        raw.len() as u64,
-    )
-    .unwrap();
-    (file, expected, package_password)
+        password: package_password,
+    }
+}
+fn save_backup(
+    wallet: &mut NativeWallet,
+    session: &Session,
+    password: &[u8],
+    root: &Path,
+    name: &str,
+    checker: &OfflineChecker,
+    helpers: &PinnedHelpers,
+) -> (PathBuf, RestoreExpectations, Zeroizing<Vec<u8>>) {
+    let saved = save_capture(wallet, session, password, root, name, checker, helpers);
+    let expected = saved.restore_expectations();
+    (saved.file, expected, saved.password)
 }
 fn stage(
     parent: &Path,
@@ -401,27 +427,21 @@ fn exchange(source: &mut PersonalSync, destination: &mut PersonalSync, bundle: u
     destination.apply(&preview).unwrap();
 }
 
-#[test]
-#[ignore = "explicit pinned offline helpers; genuine saved FullWallet and source-denied cold child"]
-fn genuine_same_original_personal_sync_and_cold_reopen() {
-    let root =
-        PathBuf::from(std::env::var_os("CEC_S08_ROOT").expect("explicit private fixture root"));
-    assert!(!root.exists());
-    mkdir(&root);
+fn pinned_fixture(root: &Path) -> (PinnedHelpers, OfflineChecker, view::Content) {
     let (crypto, ch) = saved_copy_fixture::helper(
-        &root,
+        root,
         "CEC_S01_VIEW_CRYPTO",
         "crypto",
         "fac7d62ade7da8f23c7db5129b3012428d7752a18a989c12c41244ed92bc9867",
     );
     let (scopes, sh) = saved_copy_fixture::helper(
-        &root,
+        root,
         "CEC_S01_VIEW_SCOPES",
         "scopes",
         "b0a40c9d67dd3d581bb8d594a2b7ef4e7eeb2104c2a5067ddd42af34ba9cc6a0",
     );
     let (fixture, fh) = saved_copy_fixture::helper(
-        &root,
+        root,
         "CEC_S01_ND1_FIXTURE",
         "nd1",
         "be88fe429884c62b034a5137648372b05187e331650493d880d2e348503b61b3",
@@ -434,9 +454,328 @@ fn genuine_same_original_personal_sync_and_cold_reopen() {
             path: root.join("unused"),
             sha256: [0; 32],
         },
-        workspace: root.clone(),
+        workspace: root.to_owned(),
     };
     let viewing = saved_copy_fixture::content(&worker);
+    (helpers, checker, viewing)
+}
+
+#[test]
+#[ignore = "explicit pinned offline helpers; protected template sync and saved FullWallet"]
+fn genuine_batch_template_sync_and_saved_full_wallet_application() {
+    const TEMPLATE: Id = [80; 32];
+    const RETAINED: Id = [81; 32];
+    const TEMPLATE_MARKER: &str = "S04_PRIVATE_BATCH_TEMPLATE_CANARY";
+    let root = PathBuf::from(std::env::var_os("CEC_S04_METADATA_ROOT").unwrap());
+    assert!(root.is_absolute());
+    mkdir(&root);
+    let (helpers, checker, viewing) = pinned_fixture(&root);
+    let source_password = Zeroizing::new(portable::random_package_id().unwrap());
+    let foreign_password = Zeroizing::new(portable::random_package_id().unwrap());
+    let source = root.join("source");
+    let foreign = root.join("foreign");
+    let source_receipt = import_viewing(
+        &source,
+        [1; 32],
+        source_password.as_slice(),
+        &viewing,
+        &root,
+        &checker,
+        &helpers,
+    );
+    let foreign_receipt = import_viewing(
+        &foreign,
+        [2; 32],
+        foreign_password.as_slice(),
+        &viewing,
+        &root,
+        &checker,
+        &helpers,
+    );
+    assert!(source_receipt.command.metadata.identity == foreign_receipt.command.metadata.identity);
+    assert!(source_receipt.command.scope != foreign_receipt.command.scope);
+
+    let account = PersonalAccount::Imported {
+        receipt: source_receipt,
+    };
+    let legs = vec![
+        BatchTemplateLeg {
+            recipient: viewing.deliveries[0].contact_root,
+            asset: [4; 32],
+            amount: Some(u64::MAX),
+        },
+        BatchTemplateLeg {
+            recipient: viewing.deliveries[1].contact_root,
+            asset: [3; 32],
+            amount: None,
+        },
+    ];
+    let template = |name: &str| PersonalValue::BatchTemplate {
+        account: account.clone(),
+        name: name.into(),
+        legs: legs.clone(),
+    };
+    let source_current = || current(source_password.as_slice());
+    let open_source = || {
+        NativeWallet::begin_open(&source, [1; 32])
+            .unwrap()
+            .open_methods(source_current())
+            .unwrap()
+    };
+    let (mut wallet, session) = open_source();
+    drop(
+        wallet
+            .open_copy_records(&session, source_current())
+            .unwrap(),
+    );
+    drop(
+        wallet
+            .open_personal_records(&session, source_current())
+            .unwrap(),
+    );
+    wallet.close().unwrap();
+    // Fixture-only earlier closed cut. It will be opened only at the original
+    // logical path, after the source session has closed and its files are held.
+    let earlier = root.join("earlier");
+    mkdir(&earlier);
+    for (relative, bytes) in files(&source) {
+        let path = earlier.join(relative);
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(path.parent().unwrap())
+            .unwrap();
+        private_write(&path, &bytes);
+    }
+
+    let (mut wallet, session) = open_source();
+    let records = wallet
+        .open_personal_records(&session, source_current())
+        .unwrap();
+    let common_view = wallet
+        .mutate_personal_records(
+            &session,
+            &records,
+            &mutation(80, TEMPLATE, None, Some(template(TEMPLATE_MARKER))),
+        )
+        .unwrap();
+    let parent = common_view.records[0].revision;
+    match common_view.records[0].value.as_ref().unwrap() {
+        PersonalValueView::BatchTemplate {
+            name,
+            legs: projected,
+            ..
+        } => {
+            assert_eq!(name, TEMPLATE_MARKER);
+            assert_eq!(projected.len(), legs.len());
+            for (shown, leg) in projected.iter().zip(&legs) {
+                assert_eq!(shown.recipient, hex::encode(leg.recipient));
+                assert_eq!(shown.asset, hex::encode(leg.asset));
+                assert_eq!(shown.amount, leg.amount.map(|amount| amount.to_string()));
+            }
+        }
+        _ => panic!("protected batch template missing"),
+    }
+    let (file, expected, password) = save_backup(
+        &mut wallet,
+        &session,
+        source_password.as_slice(),
+        &root,
+        "common",
+        &checker,
+        &helpers,
+    );
+    let staged_dir = root.join("destination");
+    let mut staged = stage(
+        &staged_dir,
+        [70; 32],
+        [71; 32],
+        &file,
+        expected,
+        password,
+        &checker,
+        &helpers,
+    );
+    assert_eq!(staged.personal_records().unwrap(), common_view);
+    let progress = staged.progress().unwrap();
+    assert!(!progress.current_catalog_established);
+    assert!(progress.rows.iter().all(|row| !row.financially_usable));
+    let mut a = enroll(&wallet, &session, &records);
+    assert!(
+        staged
+            .open_personal_sync(destination_current(), |_| false)
+            .is_err()
+    );
+    let mut b = destination_sync(&mut staged);
+    assert_eq!(b.acquire().unwrap().records, common_view);
+
+    let source_branch = mutation(
+        82,
+        TEMPLATE,
+        Some(parent),
+        Some(template("source template edit")),
+    );
+    let staged_branch = mutation(
+        83,
+        TEMPLATE,
+        Some(parent),
+        Some(template("staged template edit")),
+    );
+    a.mutate(&source_branch).unwrap();
+    b.mutate(&staged_branch).unwrap();
+    let ab = root.join("template-a-b.sync");
+    exchange(&mut a, &mut b, 30, &ab);
+    exchange(&mut b, &mut a, 31, &root.join("template-b-a.sync"));
+    let conflict = a.acquire().unwrap();
+    assert_eq!(semantic(&conflict), semantic(&b.acquire().unwrap()));
+    assert!(conflict.records.records[0].conflicted && conflict.records.records[0].value.is_none());
+    let heads = &conflict.conflicts[0].heads;
+    assert_eq!(heads.len(), 2);
+    assert!(
+        heads
+            .iter()
+            .all(|head| matches!(&head.value, Some(PersonalValueView::BatchTemplate { .. })))
+    );
+    let stale = mutation(84, TEMPLATE, Some(parent), Some(template("stale branch")));
+    assert!(matches!(
+        a.mutate(&stale),
+        Err(cec_wallet::WalletError::PersonalConflict)
+    ));
+    a.resolve(&PersonalResolution {
+        request_id: [85; 32],
+        record_id: TEMPLATE,
+        expected_heads: heads.iter().map(|head| head.revision).collect(),
+        value: None,
+    })
+    .unwrap();
+    a.mutate(&mutation(
+        86,
+        RETAINED,
+        None,
+        Some(template(TEMPLATE_MARKER)),
+    ))
+    .unwrap();
+    exchange(&mut a, &mut b, 32, &root.join("template-resolved.sync"));
+    let prior = b.preview_file(&ab).unwrap();
+    b.apply(&prior).unwrap();
+    let synced = b.acquire().unwrap();
+    assert!(synced.conflicts.is_empty());
+    assert!(synced.records.records[0].value.is_none());
+    assert!(matches!(
+        b.mutate(&mutation(
+            87,
+            TEMPLATE,
+            Some(synced.records.records[0].revision),
+            Some(template("resurrection"))
+        )),
+        Err(cec_wallet::WalletError::PersonalConflict)
+    ));
+    assert!(matches!(
+        synced.records.records[1].value,
+        Some(PersonalValueView::BatchTemplate { .. })
+    ));
+    assert_eq!(staged.personal_records().unwrap(), common_view);
+
+    let saved = save_capture(
+        &mut wallet,
+        &session,
+        source_password.as_slice(),
+        &root,
+        "resolved",
+        &checker,
+        &helpers,
+    );
+    for path in [&ab, &saved.file] {
+        assert!(
+            !fs::read(path)
+                .unwrap()
+                .windows(TEMPLATE_MARKER.len())
+                .any(|window| window == TEMPLATE_MARKER.as_bytes())
+        );
+    }
+    drop(b);
+    drop(staged);
+    drop(a);
+    let final_view = wallet.personal_records(&session, &records).unwrap();
+    drop(records);
+    wallet.close().unwrap();
+    fs::rename(&source, root.join("held-source")).unwrap();
+
+    // Source custody is absent at its original location while the saved
+    // encrypted file is opened through the owning verifier.
+    let inactive = portable::import_file_with_imports(
+        &saved.file,
+        &saved.plan,
+        MethodMaterial::Password {
+            slot: [3; 16],
+            password: saved.password,
+        },
+        &saved.intended,
+        &saved.preview,
+        &checker,
+        &helpers,
+    )
+    .unwrap();
+    assert_eq!(inactive.status(), "INACTIVE_IMPORT");
+
+    let (mut other, other_session) = NativeWallet::begin_open(&foreign, [2; 32])
+        .unwrap()
+        .open_methods(current(foreign_password.as_slice()))
+        .unwrap();
+    let other_records = other
+        .open_personal_records(&other_session, current(foreign_password.as_slice()))
+        .unwrap();
+    let other_sync = enroll(&other, &other_session, &other_records);
+    let before_refusal = files(&foreign);
+    assert!(other_sync.preview_file(&ab).is_err());
+    assert!(
+        other
+            .preview_personal_application(&other_session, &other_records, &inactive)
+            .is_err()
+    );
+    assert_eq!(files(&foreign), before_refusal);
+    drop(other_sync);
+    drop(other_records);
+    other.close().unwrap();
+
+    fs::rename(earlier, &source).unwrap();
+    let (mut original, session) = open_source();
+    let records = original
+        .open_personal_records(&session, source_current())
+        .unwrap();
+    assert!(
+        original
+            .personal_records(&session, &records)
+            .unwrap()
+            .records
+            .is_empty()
+    );
+    let application = original
+        .preview_personal_application(&session, &records, &inactive)
+        .unwrap();
+    let authorization = original
+        .approve(&session, application.authorization_preview())
+        .unwrap();
+    let applied = original
+        .apply_personal_records(&session, &records, &application, &authorization)
+        .unwrap();
+    assert_eq!(applied.view(), &final_view);
+    assert_eq!(
+        original.personal_records(&session, &records).unwrap(),
+        final_view
+    );
+    drop(records);
+    original.close().unwrap();
+}
+
+#[test]
+#[ignore = "explicit pinned offline helpers; genuine saved FullWallet and source-denied cold child"]
+fn genuine_same_original_personal_sync_and_cold_reopen() {
+    let root =
+        PathBuf::from(std::env::var_os("CEC_S08_ROOT").expect("explicit private fixture root"));
+    assert!(!root.exists());
+    mkdir(&root);
+    let (helpers, checker, viewing) = pinned_fixture(&root);
     let source_password = Zeroizing::new(portable::random_package_id().unwrap());
     let foreign_password = Zeroizing::new(portable::random_package_id().unwrap());
     let source = root.join("source");
@@ -524,7 +863,7 @@ fn genuine_same_original_personal_sync_and_cold_reopen() {
             .iter()
             .all(|row| !row.financially_usable)
     );
-    let mut a = enroll(&wallet, &session, &records, source_password.as_slice());
+    let mut a = enroll(&wallet, &session, &records);
     assert!(
         staged
             .open_personal_sync(destination_current(), |_| false)
@@ -609,12 +948,7 @@ fn genuine_same_original_personal_sync_and_cold_reopen() {
     let foreign_records = foreign_wallet
         .open_personal_records(&foreign_session, current(foreign_password.as_slice()))
         .unwrap();
-    let foreign_sync = enroll(
-        &foreign_wallet,
-        &foreign_session,
-        &foreign_records,
-        foreign_password.as_slice(),
-    );
+    let foreign_sync = enroll(&foreign_wallet, &foreign_session, &foreign_records);
     let foreign_before = files(&foreign);
     assert!(foreign_sync.preview_file(&ab).is_err());
     assert_eq!(files(&foreign), foreign_before);
@@ -875,7 +1209,7 @@ fn genuine_same_original_personal_sync_and_cold_reopen() {
     let records = wallet
         .open_personal_records(&session, current(source_password.as_slice()))
         .unwrap();
-    let mut a = enroll(&wallet, &session, &records, source_password.as_slice());
+    let mut a = enroll(&wallet, &session, &records);
     let local = root.join("local-preference.sync");
     exchange(&mut a, &mut b, 56, &local);
     assert!(

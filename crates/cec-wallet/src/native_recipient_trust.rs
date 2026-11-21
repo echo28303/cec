@@ -41,6 +41,33 @@ impl RecipientTrust {
             return Err(WalletError::RecoveryGuarded);
         }
         self.clock_floor = time;
+        self.refresh_saved_cut(genesis)?;
+        let expected = &self.custody.context;
+        let view = self.planner_view.as_mut().ok_or(WalletError::History)?;
+        let plan = crate::send_planning::plan_send_with_estimator(
+            &mut self.custody.wallet,
+            view,
+            &self.runtime,
+            request,
+            time,
+            None,
+            None,
+        )?;
+        if plan.wallet_id != self.custody.wallet_id
+            || plan.cut.network != expected.network
+            || plan.cut.config != expected.config
+            || plan.cut.profile != expected.profile
+            || plan.cut.genesis != expected.genesis
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.custody.check_current()?;
+        self.authority
+            .publish_session(&self.session, || plan)
+            .map_err(refused)
+    }
+
+    fn refresh_saved_cut(&mut self, genesis: &cec_abci::genesis::ApplicationGenesis) -> Result<()> {
         let expected = &self.custody.context;
         let actual = genesis.ledger().context();
         if actual.network != expected.network
@@ -76,27 +103,40 @@ impl RecipientTrust {
         // reuses the already checked public pages only when their exact public
         // record, context and wallet remain unchanged; public drift refuses.
         self.custody.wallet.refresh_view(view)?;
-        let plan = crate::send_planning::plan_send_with_estimator(
-            &mut self.custody.wallet,
-            view,
-            &self.runtime,
-            request,
-            time,
-            None,
-            None,
-        )?;
-        if plan.wallet_id != self.custody.wallet_id
-            || plan.cut.network != expected.network
-            || plan.cut.config != expected.config
-            || plan.cut.profile != expected.profile
-            || plan.cut.genesis != expected.genesis
-        {
-            return Err(WalletError::RecoveryGuarded);
-        }
+        Ok(())
+    }
+
+    /// Registry and resource policy from the same authenticated retained cut
+    /// used by native planning, without preparing or requesting a quote.
+    pub(crate) fn batch_registry(
+        &mut self,
+        genesis: &cec_abci::genesis::ApplicationGenesis,
+    ) -> Result<(cec_nam::registry::Registry, cec_ledger::NetworkDescriptor)> {
+        self.refresh_saved_cut(genesis)?;
+        let view = self.planner_view.as_ref().ok_or(WalletError::History)?;
+        Ok((
+            view.nam_registry().map_err(|_| WalletError::History)?,
+            view.network_descriptor().clone(),
+        ))
+    }
+
+    pub(crate) fn batch_selection(&self) -> Result<Id> {
         self.custody.check_current()?;
-        self.authority
-            .publish_session(&self.session, || plan)
-            .map_err(refused)
+        self.custody
+            .wallet
+            .store
+            .joint_head()?
+            .selection_hash()
+            .map_err(|_| WalletError::History)
+    }
+
+    pub(crate) fn batch_receiving(
+        &mut self,
+        root: Id,
+        time: u64,
+    ) -> Result<crate::pndr_send_contact::CheckedReceivingPolicy> {
+        self.runtime
+            .selected(&mut self.custody.wallet, root, 1, time)
     }
 
     pub(crate) fn request_owner(&self) -> Id {

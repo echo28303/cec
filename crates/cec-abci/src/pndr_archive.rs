@@ -23,6 +23,8 @@ const INPUT: &[u8] = b"PNDR-NATIVE-ARCHIVE-VERIFY-v1\n";
 const OUTPUT: &[u8] = b"PNDR-NATIVE-ARCHIVE-VERIFIED-v1\n";
 const MAX_ARCHIVE: usize = 64 * 1024 * 1024;
 const NOFOLLOW: i32 = 0x20000;
+const STANDARD_SCRATCH: &str = "21474836480"; // 20 GiB
+const CONTRIBUTION_SCRATCH: &str = "25769803776"; // 24 GiB
 
 /// Pinned once from the reviewed final immutable artifact configuration, never
 /// supplied alongside an individual candidate/archive. The exact open executable
@@ -101,7 +103,7 @@ impl Verifier {
             root: private_root.to_path_buf(),
             seconds,
             deadline_limit: None,
-            scratch_size: "21474836480", // 20 GiB
+            scratch_size: STANDARD_SCRATCH,
             supplemental: None,
             public_files,
             #[cfg(test)]
@@ -180,8 +182,33 @@ impl Verifier {
         if !descriptor.dpos_s02_candidate() || !descriptor.network_admission_allowed() {
             return Err(Error::Guarded);
         }
-        self.scratch_size = "25769803776"; // 24 GiB
+        self.scratch_size = CONTRIBUTION_SCRATCH;
         Ok(self)
+    }
+    /// The admitted W16–W20 selection can retain the original Transfer and
+    /// a separate contribution together, each with a completion credit.
+    pub fn with_wallet_financial_scratch(
+        self,
+        descriptor: &cec_ledger::descriptor::NetworkDescriptor,
+    ) -> Self {
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        let _ = descriptor;
+        #[cfg(feature = "pndr-local-network-candidate")]
+        if descriptor.network_admission_allowed()
+            && descriptor.dpos_s06_local()
+            && descriptor.nam_fee_local()
+            && descriptor.local_pndr_authorization().is_some_and(|permit| {
+                cec_core::pndr_dpos_s06_binding::is_wallet_financial_schema(
+                    &permit.manifest()["pndr_binding"]["schema_version"],
+                )
+            })
+        {
+            return Self {
+                scratch_size: CONTRIBUTION_SCRATCH,
+                ..self
+            };
+        }
+        self
     }
     fn sandbox_command(&self) -> Result<Command> {
         #[cfg(test)]
@@ -202,13 +229,11 @@ impl Verifier {
     }
     fn sandbox_base(&self) -> Result<Command> {
         let mut command = Command::new("/usr/bin/bwrap");
-        // The unchanged MaintenanceBudget requires 17,933,074,432 bytes of
-        // free scratch before retaining its encrypted restore journal. One
-        // ordinary reservation adds 3,040,149,504 bytes of completion allowance,
-        // requiring 20,973,223,936 bytes before bounded archive/work space.
-        // The default 20 GiB ceiling covers that valid case. The S02 payer
-        // selection covers two full credits and bounded scratch in 24 GiB.
-        // Tmpfs allocates pages as written and the maintenance checks apply.
+        // After the 17,933,074,432-byte maintenance floor, each pending
+        // reservation can add 3,040,149,504 bytes of completion allowance.
+        // The default covers one credit and bounded work space. The admitted
+        // S02 payer and W16–W20 selections can cover two. Tmpfs allocates pages
+        // as written and the archive and maintenance checks still apply.
         command.args([
             "--die-with-parent",
             "--unshare-all",

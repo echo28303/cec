@@ -444,13 +444,53 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         target: &crate::VerifiedPayment,
         addition: &crate::VerifiedPayment,
     ) -> Result<()> {
+        let target = target.nam_candidate().ok_or(LedgerError::UnsupportedKind)?;
+        let addition = addition
+            .nam_candidate()
+            .ok_or(LedgerError::UnsupportedKind)?;
+        self.check_conditional_candidate_capacity(target, addition)
+    }
+
+    /// Reuse the writer's whole-slot envelope before exact owner review. The
+    /// placeholder addition only supplies a conservative serialized shape.
+    pub fn check_prospective_conditional_capacity(
+        &mut self,
+        target: &Candidate,
+        reserve: &[u8],
+        fee: u64,
+    ) -> Result<()> {
+        let target_id = target.identity().map_err(LedgerError::Nam)?;
+        let exclusion = cec_nam::fees::exclusion_evidence_id(
+            target.body.context.identity(),
+            target_id,
+            reserve,
+        )
+        .map_err(LedgerError::Nam)?;
+        let mut addition = advisory_candidate(
+            self.descriptor,
+            &Kind::FeeContribution {
+                target: target_id,
+                exclusion,
+            },
+            fee,
+        )?;
+        // A verified target supplies the exact fixed proof shape expected by
+        // the writer; resources use the bounded maximum input/output shape.
+        if target.proof.len() > addition.proof.len() {
+            return Err(LedgerError::Capacity);
+        }
+        addition.proof.truncate(target.proof.len());
+        self.check_conditional_candidate_capacity(target, &addition)
+    }
+
+    fn check_conditional_candidate_capacity(
+        &mut self,
+        target_candidate: &Candidate,
+        addition_candidate: &Candidate,
+    ) -> Result<()> {
         if !self.descriptor.nam_fee_local() || !self.descriptor.fee_acceleration_allowed() {
             return Err(LedgerError::UnsupportedKind);
         }
-        let target_candidate = target.nam_candidate().ok_or(LedgerError::UnsupportedKind)?;
-        let addition_candidate = addition
-            .nam_candidate()
-            .ok_or(LedgerError::UnsupportedKind)?;
         if !matches!(target_candidate.body.kind, Kind::Transfer)
             || !matches!(addition_candidate.body.kind, Kind::FeeContribution { .. })
             || target_candidate.proof.len() != addition_candidate.proof.len()
@@ -529,8 +569,8 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             reserve,
         )?;
         self.check_fee_source(
-            (target.fee() as u128)
-                .checked_add(addition.fee() as u128)
+            (target_candidate.body.fee as u128)
+                .checked_add(addition_candidate.body.fee as u128)
                 .ok_or(LedgerError::Arithmetic)?,
         )
     }

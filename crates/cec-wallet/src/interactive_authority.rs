@@ -599,12 +599,31 @@ impl InteractiveAuthority {
         else {
             return Err(AuthorityError::Refused);
         };
-        if !operation.valid() || !terms.matches_request(request) {
+        if !operation.valid() || request.review.is_some() || !terms.matches_request(request) {
             return Err(AuthorityError::Refused);
         }
         let mut preview = self.preview_exact(session, classify(command), self.digest(command)?)?;
         preview.contribution_terms = Some(terms);
         Ok(preview)
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn preview_reviewed_contribution(
+        &self,
+        session: &Session,
+        command: &TypedRuntimeCommand,
+        authenticated: &crate::pndr_api::ContributionReviewBinding,
+    ) -> Result<ActionPreview> {
+        let TypedRuntimeCommand::ContactPayment {
+            operation: operation @ crate::pndr_api::Command::Contribute { request, .. },
+        } = command
+        else {
+            return Err(AuthorityError::Refused);
+        };
+        if !operation.valid() || request.review.as_ref() != Some(authenticated) {
+            return Err(AuthorityError::Refused);
+        }
+        self.preview_exact(session, ActionClass::Ordinary, self.digest(command)?)
     }
     /// Binds native method/export source and destination bytes supplied by the
     /// coordinator. Prospective passwords must not be supplied here.
@@ -1243,14 +1262,19 @@ pub(crate) fn classify(command: &TypedRuntimeCommand) -> ActionClass {
                 C::PreviewContact { .. }
                 | C::Contact { .. }
                 | C::PlanSend { .. }
+                | C::PlanBatchSend { .. }
                 | C::Estimate { .. }
                 | C::EstimateContribution { .. }
                 | C::PreviewContribution { .. }
+                | C::PreviewBudgetedContribution { .. }
                 | C::ContributionLimits
                 | C::Quote { .. }
                 | C::Query { .. }
+                | C::ObserveOriginal { .. }
                 | C::FeeEvidence { .. }
+                | C::FeeFacts { .. }
                 | C::Activity { .. }
+                | C::IncomingActivity { .. }
                 | C::InspectRequest { .. }
                 | C::InspectFixedRequest { .. }
                 | C::RequestOriginal { .. }

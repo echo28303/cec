@@ -2,6 +2,7 @@
 //! Bounded causal history retains alternatives, resolutions and terminal deletions.
 use crate::{Result, WalletError};
 use cec_core::Id;
+use cec_crypto::pndr_contacts::ContactPublicKey;
 use cec_wallet_catalog::{ImportReceipt, ImportedIdentity, Receipt, Scope};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
@@ -16,6 +17,8 @@ pub const MAX_TEXT_BYTES: usize = 4096;
 /// Includes the immutable original destination.
 pub const MAX_CONTACT_DESTINATIONS: usize = 8;
 pub const MAX_CONTACT_NOTE_BYTES: usize = MAX_TEXT_BYTES;
+/// Bounded advisory patterns fit the existing per-record and snapshot budgets.
+pub const MAX_BATCH_TEMPLATE_LEGS: usize = 32;
 const MAX_RECORD_BYTES: usize = 16 * 1024;
 pub const MAX_APPLIED_BUNDLES: usize = 128;
 pub const PERSONAL_SNAPSHOT_VERSION: u16 = 2;
@@ -74,6 +77,44 @@ pub enum Appearance {
     Dark,
 }
 
+/// Full recipient root and asset ID in the template account's operating context.
+/// An absent amount requires user input when the pattern is used.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatchTemplateLeg {
+    pub recipient: Id,
+    pub asset: Id,
+    #[serde(
+        default,
+        with = "optional_note",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub amount: Option<u64>,
+}
+
+mod optional_note {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(
+        value: &Option<u64>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        value.map(|atoms| atoms.to_string()).serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<u64>, D::Error> {
+        Option::<String>::deserialize(deserializer)?
+            .map(|amount| {
+                cec_nam::amount::Atomic::parse(&amount)
+                    .and_then(cec_nam::amount::Atomic::note)
+                    .map_err(|_| serde::de::Error::custom("invalid template amount"))
+            })
+            .transpose()
+    }
+}
+
 /// Closed display-only schema. Account labels remain owned by Catalog;
 /// WalletLabel is an optional wallet-wide display override only.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,6 +158,12 @@ pub enum PersonalValue {
     },
     Preference {
         appearance: Appearance,
+    },
+    /// A reusable private pattern within the existing Template sync scope.
+    BatchTemplate {
+        account: PersonalAccount,
+        name: String,
+        legs: Vec<BatchTemplateLeg>,
     },
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -235,6 +282,7 @@ redacted!(
     PersonalConflict,
     ContactProvenance,
     ContactDestination,
+    BatchTemplateLeg,
     Appearance
 );
 
@@ -312,6 +360,32 @@ impl PersonalAccount {
     }
 }
 impl PersonalValue {
+    pub(crate) fn account(&self) -> Option<&PersonalAccount> {
+        match self {
+            Self::Annotation { account, .. }
+            | Self::Template { account, .. }
+            | Self::BatchTemplate { account, .. } => Some(account),
+            Self::Note { account, .. } => account.as_ref(),
+            Self::WalletLabel { .. }
+            | Self::Contact { .. }
+            | Self::Category { .. }
+            | Self::Preference { .. } => None,
+        }
+    }
+
+    fn sync_supported(&self) -> bool {
+        match self {
+            Self::WalletLabel { .. }
+            | Self::Contact { .. }
+            | Self::Annotation { .. }
+            | Self::Note { .. }
+            | Self::Category { .. }
+            | Self::Template { .. }
+            | Self::BatchTemplate { .. } => true,
+            Self::Preference { .. } => false,
+        }
+    }
+
     /// New local edits are control-safe. Historical decoding and exact-original
     /// retry retain the byte semantics of already authenticated old contacts.
     fn validate_edit(&self) -> Result<()> {
@@ -381,6 +455,23 @@ impl PersonalValue {
                 payment.valid() && contact != &Some([0; 32]) && text(memo, 1024)
             }
             Self::Preference { .. } => true,
+            Self::BatchTemplate {
+                account,
+                name,
+                legs,
+            } => {
+                account.validate(scope)?;
+                let mut destinations = BTreeSet::new();
+                !name.trim().is_empty()
+                    && contact_text(name, 256)
+                    && !legs.is_empty()
+                    && legs.len() <= MAX_BATCH_TEMPLATE_LEGS
+                    && legs.iter().all(|leg| {
+                        ContactPublicKey::parse(leg.recipient).is_ok()
+                            && leg.amount != Some(0)
+                            && destinations.insert((leg.recipient, leg.asset))
+                    })
+            }
         };
         if !valid
             || serde_json::to_vec(self)
@@ -424,8 +515,10 @@ fn same_target(old: &PersonalValue, new: &PersonalValue) -> bool {
         ) => a == b && ao == bo,
         (PersonalValue::Note { account: a, .. }, PersonalValue::Note { account: b, .. }) => a == b,
         (
-            PersonalValue::Template { account: a, .. },
-            PersonalValue::Template { account: b, .. },
+            PersonalValue::Template { account: a, .. }
+            | PersonalValue::BatchTemplate { account: a, .. },
+            PersonalValue::Template { account: b, .. }
+            | PersonalValue::BatchTemplate { account: b, .. },
         ) => a == b,
         _ => false,
     }
@@ -557,6 +650,18 @@ impl PersonalSnapshot {
                 }
             })
             .collect()
+    }
+    pub(crate) fn current_value(&self, record_id: Id, revision: Id) -> Result<&PersonalValue> {
+        let heads = self.heads();
+        let current = heads
+            .get(&record_id)
+            .filter(|heads| heads.len() == 1 && heads[0].revision == revision)
+            .ok_or(WalletError::PersonalConflict)?[0];
+        current
+            .mutation
+            .value
+            .as_ref()
+            .ok_or(WalletError::PersonalConflict)
     }
     pub fn conflicts(&self) -> Vec<PersonalConflict> {
         self.heads()
@@ -815,7 +920,12 @@ impl PersonalSnapshot {
         let excluded: BTreeSet<Id> = self
             .revisions
             .iter()
-            .filter(|e| matches!(e.mutation.value, Some(PersonalValue::Preference { .. })))
+            .filter(|e| {
+                e.mutation
+                    .value
+                    .as_ref()
+                    .is_some_and(|v| !v.sync_supported())
+            })
             .map(|e| e.mutation.record_id)
             .collect();
         let mut next = self.clone();
@@ -826,11 +936,7 @@ impl PersonalSnapshot {
     }
     pub(crate) fn validate_sync(&self) -> Result<()> {
         self.validate(self.scope)?;
-        if !self.applied_bundles.is_empty()
-            || self
-                .values()
-                .any(|v| matches!(v, PersonalValue::Preference { .. }))
-        {
+        if !self.applied_bundles.is_empty() || self.values().any(|v| !v.sync_supported()) {
             return refused();
         }
         Ok(())
@@ -928,6 +1034,142 @@ mod tests {
             favorite: true,
             private_note: "private note marker".into(),
         }
+    }
+    #[test]
+    fn s04_batch_template_exact_amounts_and_retained_template_lineage() {
+        use cec_crypto::pndr_contacts::ContactIssuer;
+        use cec_wallet_keys::{DerivationPath, DerivationVersion, Purpose};
+
+        let mut first = ContactIssuer::generate()
+            .unwrap()
+            .public_key()
+            .contact_exchange_bytes();
+        // Both compressed encodings are valid receiving keys. In particular,
+        // the high bit is the sign of the point, not part of a field element.
+        first[31] &= 0x7f;
+        let mut second = first;
+        second[31] |= 0x80;
+        assert!(ContactPublicKey::parse(first).is_ok());
+        assert!(ContactPublicKey::parse(second).is_ok());
+        let account = PersonalAccount::Derived {
+            allocation: Receipt {
+                command: cec_wallet_catalog::Command {
+                    scope: scope(),
+                    request_id: [3; 32],
+                    expected_generation: 0,
+                    action: cec_wallet_catalog::Action::Allocate {
+                        version: DerivationVersion::DevV1,
+                        namespace: [4; 32],
+                        label: "account".into(),
+                    },
+                },
+                generation: 1,
+                path: DerivationPath {
+                    version: DerivationVersion::DevV1,
+                    network_namespace: [4; 32],
+                    account_index: 0,
+                    purpose: Purpose::FinancialSeed,
+                },
+            },
+            identity: contact_destination(7, 1).identity,
+        };
+        let legacy = PersonalMutation {
+            request_id: [5; 32],
+            record_id: [6; 32],
+            expected_parent: None,
+            value: Some(PersonalValue::Template {
+                account: account.clone(),
+                payment: crate::pndr_api::PaymentLeg {
+                    root_hex: hex::encode(first),
+                    asset_hex: hex::encode(cec_nam::note::NATIVE),
+                    amount: 7,
+                },
+                contact: None,
+                memo: "legacy message".into(),
+            }),
+        };
+        let old = PersonalSnapshot::empty(scope())
+            .unwrap()
+            .successor(&legacy)
+            .unwrap();
+        let old_revision = old.records()[0].revision;
+        let legs = vec![
+            BatchTemplateLeg {
+                recipient: first,
+                asset: cec_nam::note::NATIVE,
+                amount: Some(u64::MAX),
+            },
+            BatchTemplateLeg {
+                recipient: second,
+                asset: [9; 32],
+                amount: None,
+            },
+        ];
+        let batch = PersonalValue::BatchTemplate {
+            account,
+            name: "recurring patterns".into(),
+            legs,
+        };
+        let wire = serde_json::to_value(&batch).unwrap();
+        assert_eq!(
+            wire["legs"][0]["amount"].as_str(),
+            Some("18446744073709551615")
+        );
+        assert!(wire["legs"][1].get("amount").is_none());
+        for invalid in [
+            serde_json::json!(1),
+            serde_json::json!("01"),
+            serde_json::json!("0"),
+            serde_json::json!("18446744073709551616"),
+        ] {
+            let mut candidate = wire.clone();
+            candidate["legs"][0]["amount"] = invalid;
+            assert!(serde_json::from_value::<PersonalValue>(candidate).is_err());
+        }
+        let mut candidate = wire;
+        candidate["private_note"] = serde_json::json!("installation-local");
+        assert!(serde_json::from_value::<PersonalValue>(candidate).is_err());
+
+        let mut duplicate = batch.clone();
+        if let PersonalValue::BatchTemplate { legs, .. } = &mut duplicate {
+            legs.push(legs[0].clone());
+        }
+        assert!(duplicate.validate(scope()).is_err());
+        let update = PersonalMutation {
+            request_id: [8; 32],
+            record_id: legacy.record_id,
+            expected_parent: Some(old_revision),
+            value: Some(batch.clone()),
+        };
+        let updated = old.successor(&update).unwrap();
+        let revision = updated.records()[0].revision;
+        assert!(updated.revisions[0] == old.revisions[0]);
+        let synced = updated.sync_projection().unwrap();
+        let reopened =
+            PersonalSnapshot::decode(&synced.canonical_bytes().unwrap(), scope()).unwrap();
+        assert_eq!(
+            reopened.current_value(legacy.record_id, revision).unwrap(),
+            &batch
+        );
+        assert!(
+            reopened
+                .current_value(legacy.record_id, old_revision)
+                .is_err()
+        );
+        let deleted = reopened
+            .successor(&PersonalMutation {
+                request_id: [9; 32],
+                record_id: legacy.record_id,
+                expected_parent: Some(revision),
+                value: None,
+            })
+            .unwrap();
+        assert!(deleted.current_value(legacy.record_id, revision).is_err());
+        assert!(
+            deleted
+                .current_value(legacy.record_id, deleted.records()[0].revision)
+                .is_err()
+        );
     }
     #[test]
     fn s05_frozen_old_contact_bytes_and_revision_remain_exact() {

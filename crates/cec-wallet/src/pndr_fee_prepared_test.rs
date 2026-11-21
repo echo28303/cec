@@ -1,13 +1,23 @@
 //! Real encrypted intent/proof-dispatch retirement after a lost worker result.
 //! Four-writer/common-ledger inputs are COMPONENT DATA, not native finality.
 use super::*;
-use crate::pndr_api::{ContributionApproval, ContributionRequest, Quote, ServiceAllowance};
+use crate::{
+    pndr_api::{
+        ContributionApproval, ContributionRequest, FinancialState, Quote, ServiceAllowance,
+    },
+    pndr_contact_runtime::ContactRuntime,
+    pndr_send_contact::PinnedContactWorker,
+    wallet_v2::WalletV2,
+};
+use cec_crypto::pndr_contacts::RequestContext;
 use cec_nam::{
     note::{FieldBytes, NATIVE, Opening},
     operation::Candidate,
     proof::{Prover, SpendWitness},
 };
 use pndr_send_store::SendRequestData;
+use sha2::{Digest, Sha256};
+use std::os::unix::fs::PermissionsExt;
 
 #[test]
 #[ignore = "S10 real encrypted prepared fee intent and common-writer terminal proof"]
@@ -147,6 +157,7 @@ fn prepared_conditional_terminal_retains_unknown_proof_history_and_releases_only
     let context = core.ledger.context();
     let approval = ContributionApproval {
         request: ContributionRequest {
+            review: None,
             admission: crate::WalletAdmissionPolicy::NoExpiration,
             target_b64: cec_api::encode(&target.encode().unwrap()),
             reserve_b64: cec_api::encode(&reserve),
@@ -259,6 +270,60 @@ fn prepared_conditional_terminal_retains_unknown_proof_history_and_releases_only
         observed_height: core.ledger.height(),
         observed_state: core.ledger.state_hash(),
     };
+    let mut wallet = WalletV2::from_store(store);
+    let operation = wallet
+        .store
+        .pndr_workflow_operation(&local)
+        .unwrap()
+        .unwrap();
+    let generation = wallet.store.generation();
+    // This fixture exercises the same retained projection as S07 with the
+    // quorum/common-ledger cut established above. No contact worker is used.
+    let executable = root.join("unused-contact-worker");
+    let bytes = b"#!/bin/false\n";
+    fs::write(&executable, bytes).unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o500)).unwrap();
+    let contact = ContactRuntime {
+        own_root: [11; 32],
+        change_root: [12; 32],
+        context: RequestContext {
+            network: context.network,
+            config: context.config,
+            profile: context.profile,
+            genesis: genesis.genesis_hash(),
+        },
+        worker: PinnedContactWorker::pin(&executable, Sha256::digest(bytes).into()).unwrap(),
+    };
+    let observation = contact
+        .retained_activity_at_cut(
+            &mut wallet,
+            data.observed_height,
+            &operation,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+    assert!(observation.valid());
+    assert!(observation.financial == FinancialState::Preparing);
+    assert_eq!(observation.verified_height, data.observed_height);
+    assert_eq!(
+        observation.original_request_sha256_hex,
+        Some(operation.fee_original_hash().unwrap())
+    );
+    let mut store = wallet.store;
+    assert_eq!(store.generation(), generation);
+    assert!(store.pndr_workflow_operation(&local).unwrap().as_ref() == Some(&operation));
+    assert_eq!(store.lock_data(&nf).unwrap().unwrap().original, command);
+    assert!(store.conditional_retirement(command).unwrap().is_none());
+    assert!(store.pndr_workflow_proof_dispatched(&command).unwrap());
+    assert!(store.pndr_outbox(&command).unwrap().is_none());
+    assert!(
+        store
+            .pndr_submission_acknowledgment(&command, None)
+            .unwrap()
+            .is_none()
+    );
     assert!(store.retire_prepared_conditional(command, &data).unwrap());
     assert!(store.lock_data(&nf).unwrap().is_none());
     assert!(store.pndr_workflow_proof_dispatched(&command).unwrap());
@@ -271,6 +336,9 @@ fn prepared_conditional_terminal_retains_unknown_proof_history_and_releases_only
     let before = store.generation();
     assert!(!store.retire_prepared_conditional(command, &data).unwrap());
     assert_eq!(store.generation(), before);
+    eprintln!(
+        "S07_PASSIVE_RETIREMENT_COMPONENT pass=checked_terminal_target_preserved_original_guard_before_explicit_retirement"
+    );
     drop(store);
     let mut reopened = from_engine(
         IndexedStore::component_reopen(&root.join("wallet"), super::context(&genesis), [51; 32])
@@ -318,6 +386,38 @@ fn finish_retired_archive(
     pndr_recovery::audit_conditional_archive_component(&mut imported, core).unwrap();
     let terminal = imported.conditional_retirement(command).unwrap().unwrap();
     let authenticated = core.state_hashes[&terminal.observed_height];
+    let original = imported.nam_note(&nf).unwrap().unwrap().opening().unwrap();
+    let cut = crate::pndr_api::FeeCut {
+        height: terminal.observed_height,
+        state_hash_hex: hex::encode(authenticated),
+        // This component has authenticated evaluator state and four real
+        // writers. It does not provide an independently signed native block.
+        block_hash_hex: None,
+    };
+    let projection = crate::pndr_fee_projection::fee_retirement_projection(
+        &terminal,
+        cut.clone(),
+        vec![crate::pndr_api::FeeFundingInput {
+            nullifier_hex: hex::encode(nf),
+            asset_hex: hex::encode(original.asset),
+            amount: original.amount,
+        }],
+    )
+    .unwrap();
+    assert!(projection.checkpoint == cut);
+    assert_eq!(projection.target_id_hex, hex::encode(terminal.target));
+    assert_eq!(projection.target_included_height, terminal.included_height);
+    assert_eq!(projection.released_inputs[0].amount, 15);
+    assert_eq!(projection.released_inputs[0].asset_hex, hex::encode(NATIVE));
+    assert_eq!(projection.released_inputs[0].nullifier_hex, hex::encode(nf));
+    #[cfg(all(target_os = "linux", feature = "wallet-accounts-candidate"))]
+    {
+        use crate::native_network::NativeFeeRelease;
+        let visible = NativeFeeRelease::project(projection.clone(), false);
+        assert_eq!(visible.released_inputs.exact().unwrap()[0].amount, 15);
+        let hidden = NativeFeeRelease::project(projection, true);
+        assert!(hidden.released_inputs.exact().is_none());
+    }
     let generation = imported.generation();
     core.state_hashes.insert(terminal.observed_height, [0; 32]);
     assert!(matches!(

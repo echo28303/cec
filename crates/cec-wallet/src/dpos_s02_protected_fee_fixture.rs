@@ -999,6 +999,7 @@ fn contribution(
         slot,
         certify_only: true,
         funding: vec![hex::encode(funding)],
+        review: None,
         fee,
     }
 }

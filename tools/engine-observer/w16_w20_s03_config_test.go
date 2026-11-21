@@ -30,6 +30,23 @@ import (
 
 const w16w20s03Root = "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s03/fixture-work/run-12"
 
+const w16w20s05Root = "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s05/fixture-work/run-01"
+
+const w16w20s05SplitRoot = "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s05/fixture-work/run-02"
+
+const w16w20s05AtomicRepairRoot = "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s05/fixture-work/run-03"
+
+const w16w20s05SplitRepairRoot = "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s05/fixture-work/run-04"
+
+func w16w20FinancialRun(nativeRoot string) string {
+	for _, root := range []string{w16w20s03Root, w16w20s05Root, w16w20s05SplitRoot, w16w20s05AtomicRepairRoot, w16w20s05SplitRepairRoot} {
+		if nativeRoot == filepath.Join(root, "native") {
+			return root
+		}
+	}
+	return ""
+}
+
 var w16w20s03Resumed bool
 var w16w20s03Fresh bool
 var w16w20s03FreshInit string
@@ -45,26 +62,27 @@ type w16w20s03ResumeRequest struct {
 }
 
 func w16w20s03CheckFreshInit(f *s03Fixture, raw []byte) error {
-	if f.root != filepath.Join(w16w20s03Root, "native") {
+	root := w16w20FinancialRun(f.root)
+	if root == "" {
 		return nil
 	}
 	if f.genesis != nil || f.keys != nil || w16w20s03Fresh || w16w20s03Resumed {
 		return errors.New("S03_FRESH_INIT_STATE")
 	}
-	for _, path := range []string{w16w20s03Root, f.root, filepath.Join(w16w20s03Root, "signing-duties")} {
+	for _, path := range []string{root, f.root, filepath.Join(root, "signing-duties")} {
 		if err := w16w20s03Directory(path); err != nil {
 			return err
 		}
 	}
-	if err := w16w20s03Inventory(0); err != nil {
+	if err := w16w20s03Inventory(root, 0); err != nil {
 		return err
 	}
-	retained, err := w16w20s03Read(w16w20s03Duty(0, "request"))
+	retained, err := w16w20s03Read(w16w20s03Duty(root, 0, "request"))
 	if err != nil {
 		return err
 	}
 	defer clear(retained)
-	initRaw, err := w16w20s03Read(filepath.Join(w16w20s03Root, "initialization-request.json"))
+	initRaw, err := w16w20s03Read(filepath.Join(root, "initialization-request.json"))
 	if err != nil {
 		return err
 	}
@@ -135,11 +153,11 @@ func w16w20s03Directory(path string) error {
 	}
 	return nil
 }
-func w16w20s03Duty(sequence int, kind string) string {
-	return filepath.Join(w16w20s03Root, "signing-duties", fmt.Sprintf("%03d-%s.json", sequence, kind))
+func w16w20s03Duty(root string, sequence int, kind string) string {
+	return filepath.Join(root, "signing-duties", fmt.Sprintf("%03d-%s.json", sequence, kind))
 }
-func w16w20s03Inventory(sequence int) error {
-	names, err := os.ReadDir(filepath.Join(w16w20s03Root, "signing-duties"))
+func w16w20s03Inventory(root string, sequence int) error {
+	names, err := os.ReadDir(filepath.Join(root, "signing-duties"))
 	if err != nil {
 		return err
 	}
@@ -163,7 +181,7 @@ func w16w20s03Inventory(sequence int) error {
 	return nil
 }
 func w16w20s03BlockPair(f *s03Fixture, height int64, sequence int) error {
-	raw, err := w16w20s03Read(w16w20s03Duty(sequence, "request"))
+	raw, err := w16w20s03Read(w16w20s03Duty(w16w20FinancialRun(f.root), sequence, "request"))
 	if err != nil {
 		return err
 	}
@@ -202,7 +220,7 @@ func w16w20s03BlockPair(f *s03Fixture, height int64, sequence int) error {
 	if height > 1 && b04EverySignature(f.genesis.ChainID, f.roster, b.LastCommit, b.Time) != nil {
 		return errors.New("S03_RETAINED_PREVIOUS_SIGNATURES")
 	}
-	responseRaw, err := w16w20s03Read(w16w20s03Duty(sequence, "response"))
+	responseRaw, err := w16w20s03Read(w16w20s03Duty(w16w20FinancialRun(f.root), sequence, "response"))
 	if err != nil {
 		return err
 	}
@@ -323,10 +341,10 @@ func w16w20s03ResumeH3(f *s03Fixture, raw []byte) (interface{}, error) {
 			return nil, err
 		}
 	}
-	if err := w16w20s03Inventory(4); err != nil {
+	if err := w16w20s03Inventory(w16w20s03Root, 4); err != nil {
 		return nil, err
 	}
-	pending, err := w16w20s03Read(w16w20s03Duty(4, "request"))
+	pending, err := w16w20s03Read(w16w20s03Duty(w16w20s03Root, 4, "request"))
 	if err != nil || !bytes.Equal(pending, raw) {
 		return nil, errors.New("S03_RESUME_INTENT")
 	}
@@ -335,7 +353,7 @@ func w16w20s03ResumeH3(f *s03Fixture, raw []byte) (interface{}, error) {
 		return nil, err
 	}
 	defer clear(initRaw)
-	retainedInit, err := w16w20s03Read(w16w20s03Duty(0, "request"))
+	retainedInit, err := w16w20s03Read(w16w20s03Duty(w16w20s03Root, 0, "request"))
 	if err != nil {
 		return nil, err
 	}
@@ -410,7 +428,7 @@ func w16w20s03ResumeH3(f *s03Fixture, raw []byte) (interface{}, error) {
 		}
 		resumed.keys[address] = key
 	}
-	initResponse, err := w16w20s03Read(w16w20s03Duty(0, "response"))
+	initResponse, err := w16w20s03Read(w16w20s03Duty(w16w20s03Root, 0, "response"))
 	var initialized struct {
 		Op      string          `json:"op"`
 		Genesis string          `json:"genesis_sha256"`
@@ -472,7 +490,8 @@ func w16w20s03ResumeH3(f *s03Fixture, raw []byte) (interface{}, error) {
 }
 
 func w16w20s03CheckNext(f *s03Fixture, raw []byte, finish bool) error {
-	if f.root != filepath.Join(w16w20s03Root, "native") {
+	root := w16w20FinancialRun(f.root)
+	if root == "" {
 		return nil
 	}
 	if !w16w20s03Resumed && !w16w20s03Fresh {
@@ -482,22 +501,27 @@ func w16w20s03CheckNext(f *s03Fixture, raw []byte, finish bool) error {
 	if w16w20s03Resumed {
 		sequence++
 	}
+	limit := int64(5)
+	if root == w16w20s05SplitRoot || root == w16w20s05SplitRepairRoot {
+		// H1/H2 readiness, H3 initial pin, two children and their successors.
+		limit = 7
+	}
 	if finish {
-		if f.height != 5 {
+		if f.height != limit {
 			return errors.New("S03_FINISH_HEIGHT")
 		}
-	} else if f.height < 0 || f.height >= 5 {
+	} else if f.height < 0 || f.height >= limit {
 		return errors.New("S03_CONTINUATION_HEIGHT")
 	}
-	if err := w16w20s03Inventory(sequence); err != nil {
+	if err := w16w20s03Inventory(root, sequence); err != nil {
 		return err
 	}
 	if w16w20s03Resumed {
-		resumeIntent, err := w16w20s03Read(w16w20s03Duty(4, "request"))
+		resumeIntent, err := w16w20s03Read(w16w20s03Duty(root, 4, "request"))
 		if err != nil || digest(resumeIntent) != w16w20s03ResumeIntent {
 			return errors.New("S03_CHANGED_RESUME_INTENT")
 		}
-		resumeReply, err := w16w20s03Read(w16w20s03Duty(4, "response"))
+		resumeReply, err := w16w20s03Read(w16w20s03Duty(root, 4, "response"))
 		var resumed struct {
 			Op          string `json:"op"`
 			Height      int64  `json:"height"`
@@ -515,7 +539,7 @@ func w16w20s03CheckNext(f *s03Fixture, raw []byte, finish bool) error {
 			return errors.New("S03_RESUME_NEXT_TIME")
 		}
 	} else {
-		initRaw, err := w16w20s03Read(w16w20s03Duty(0, "request"))
+		initRaw, err := w16w20s03Read(w16w20s03Duty(root, 0, "request"))
 		if err != nil {
 			return err
 		}
@@ -523,7 +547,7 @@ func w16w20s03CheckNext(f *s03Fixture, raw []byte, finish bool) error {
 		if digest(initRaw) != w16w20s03FreshInit {
 			return errors.New("S03_CHANGED_FRESH_INIT")
 		}
-		responseRaw, err := w16w20s03Read(w16w20s03Duty(0, "response"))
+		responseRaw, err := w16w20s03Read(w16w20s03Duty(root, 0, "response"))
 		var response struct {
 			Op      string          `json:"op"`
 			Genesis string          `json:"genesis_sha256"`
@@ -534,7 +558,7 @@ func w16w20s03CheckNext(f *s03Fixture, raw []byte, finish bool) error {
 			return errors.New("S03_FRESH_INIT_RESPONSE")
 		}
 	}
-	pending, err := w16w20s03Read(w16w20s03Duty(sequence, "request"))
+	pending, err := w16w20s03Read(w16w20s03Duty(root, sequence, "request"))
 	if err != nil || !bytes.Equal(pending, raw) {
 		return errors.New("S03_NEXT_SIGNING_INTENT")
 	}
@@ -571,7 +595,7 @@ func TestW16W20S03NativeConfigs(t *testing.T) {
 	if root == "" {
 		t.Skip("explicit owned S03 root required")
 	}
-	if root != w16w20s03Root {
+	if w16w20FinancialRun(filepath.Join(root, "native")) != root {
 		t.Fatal("S03_CONFIG_EXACT_ROOT")
 	}
 	info, err := os.Lstat(root)
@@ -591,6 +615,9 @@ func TestW16W20S03NativeConfigs(t *testing.T) {
 		}
 		cfg := cmtcfg.DefaultConfig().SetRoot(home)
 		cfg.Moniker = "cec-s03-signed-component"
+		if root != w16w20s03Root {
+			cfg.Moniker = "cec-s05-signed-component"
+		}
 		cfg.ProxyApp = "tcp://127.0.0.1:" + w16w20s03Port(index, 1)
 		cfg.RPC.ListenAddress = "tcp://127.0.0.1:" + w16w20s03Port(index, 2)
 		cfg.RPC.GRPCListenAddress = ""
