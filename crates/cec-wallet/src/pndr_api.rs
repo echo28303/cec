@@ -113,6 +113,11 @@ pub enum Command {
         after: Option<String>,
         limit: u16,
     },
+    /// Bounded census of authenticated originals and imported payment IDs.
+    PassiveActivity {
+        after: Option<String>,
+        limit: u16,
+    },
     /// Exact recipient-local read of ordinary imported outputs.
     IncomingActivity {
         tx_id_hex: String,
@@ -167,6 +172,7 @@ pub(crate) fn hex_id(value: &str, digits: usize) -> bool {
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum ActivityCursor {
     Outgoing([u8; 16]),
     Incoming([u8; 32]),
@@ -316,7 +322,7 @@ impl Command {
             | Self::Continue { command_id }
             | Self::FeeFacts { command_id }
             | Self::FeeEvidence { command_id } => hex_id(command_id, 32),
-            Self::Activity { after, limit } => {
+            Self::Activity { after, limit } | Self::PassiveActivity { after, limit } => {
                 *limit > 0
                     && *limit <= MAX_ACTIVITY
                     && after
@@ -821,6 +827,8 @@ pub struct IncomingActivityFacts {
     pub transaction_id_hex: String,
     pub context: OwnerPaymentObservationContext,
     pub observation: FeeCut,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_selection: Option<crate::Id>,
     pub availability: Option<IncomingAvailability>,
     pub outputs: Vec<IncomingActivityOutput>,
 }
@@ -1238,6 +1246,111 @@ pub struct OwnerPaymentObservationContext {
 }
 pub type PassiveOriginalContext = OwnerPaymentObservationContext;
 
+impl OwnerPaymentObservationContext {
+    fn valid(&self) -> bool {
+        [
+            self.wallet_id,
+            self.selection.network,
+            self.selection.config,
+            self.selection.profile,
+            self.selection.genesis,
+        ]
+        .iter()
+        .all(|id| *id != [0; 32])
+            && hex_id(&self.nam_context_hex, 64)
+            && self.proof_hex == hex::encode(self.selection.profile)
+            && hex_id(&self.policy_hex, 64)
+    }
+}
+
+/// Owner-private references from a bounded passive page. Exact amounts,
+/// statuses and signed terms are owned by the corresponding detail reads.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "direction", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PassiveActivityItem {
+    Outgoing {
+        command_id: String,
+        request_hash: Option<crate::Id>,
+        kind: PassiveActivityKind,
+    },
+    Incoming {
+        tx_id_hex: String,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PassiveActivityKind {
+    Payment,
+    ReserveOnly,
+    FeeContribution,
+    CertifyOnlyContribution,
+    Supply,
+    Swap,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PassiveActivityPage {
+    pub context: PassiveOriginalContext,
+    pub observation: FeeCut,
+    pub private_selection: crate::Id,
+    pub items: Vec<PassiveActivityItem>,
+    pub next_after: Option<String>,
+}
+
+impl PassiveActivityPage {
+    fn valid(&self) -> bool {
+        self.context.valid()
+            && self.observation.valid()
+            && self.private_selection != [0; 32]
+            && self.items.len() <= usize::from(MAX_ACTIVITY)
+            && self.next_after.as_deref().is_none_or(|id| activity_cursor(id).is_some())
+            && self.items.iter().all(|item| match item {
+                PassiveActivityItem::Outgoing { command_id, request_hash, kind } => {
+                    hex_id(command_id, 32)
+                        && *request_hash != Some([0; 32])
+                        && (request_hash.is_none()
+                            == matches!(kind, PassiveActivityKind::Supply | PassiveActivityKind::Swap))
+                }
+                PassiveActivityItem::Incoming { tx_id_hex } => hex_id(tx_id_hex, 64),
+            })
+    }
+
+    fn valid_for_page(&self, after: Option<&str>, limit: u16) -> bool {
+        let mut lower = after.and_then(activity_cursor);
+        let upper = self.next_after.as_deref().and_then(activity_cursor);
+        if !(1..=MAX_ACTIVITY).contains(&limit)
+            || self.items.len() > usize::from(limit)
+            || (after.is_some() && lower.is_none())
+            || upper.is_some_and(|end| Some(end) <= lower)
+        {
+            return false;
+        }
+        let mut in_received = matches!(lower, Some(ActivityCursor::Incoming(_)));
+        for item in &self.items {
+            match item {
+                PassiveActivityItem::Outgoing { command_id, .. } => {
+                    let Some(id @ ActivityCursor::Outgoing(_)) = activity_cursor(command_id) else {
+                        return false;
+                    };
+                    if in_received || Some(id) <= lower || upper.is_some_and(|end| id > end) {
+                        return false;
+                    }
+                    lower = Some(id);
+                }
+                PassiveActivityItem::Incoming { .. } => {
+                    if matches!(upper, Some(ActivityCursor::Outgoing(_))) {
+                        return false;
+                    }
+                    in_received = true;
+                }
+            }
+        }
+        !matches!(upper, Some(ActivityCursor::Outgoing(_))) || upper == lower
+    }
+}
+
 /// Owner-private observation DATA. A native caller projects and redacts it
 /// under a fresh publication check before handing it to presentation.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1246,7 +1359,11 @@ pub struct PassiveOriginalObservation {
     pub activity: ActivityItem,
     pub context: PassiveOriginalContext,
     pub observation: FeeCut,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_selection: Option<crate::Id>,
     pub inclusion: Option<FeeCut>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authenticated_settlement_time: Option<cec_core::block_context::ConsensusTime>,
     pub fees: Option<FeeFacts>,
     pub proof_dispatched: bool,
     pub submitted: bool,
@@ -1261,12 +1378,12 @@ impl PassiveOriginalObservation {
             && activity.original_request_sha256_hex.is_some()
             && activity.verified_height == self.observation.height
             && self.observed_at > 0
-            && context.wallet_id != [0; 32]
-            && hex_id(&context.nam_context_hex, 64)
-            && context.proof_hex == hex::encode(context.selection.profile)
-            && hex_id(&context.policy_hex, 64)
+            && context.valid()
             && self.observation.valid()
             && (activity.financial == FinancialState::VerifiedFinal) == self.inclusion.is_some()
+            && self.authenticated_settlement_time.is_none_or(|time| {
+                self.inclusion.is_some() && time.validate().is_ok()
+            })
             && self.inclusion.as_ref().is_none_or(|inclusion| {
                 inclusion.valid()
                     && inclusion.height > 0
@@ -1988,6 +2105,9 @@ pub enum Response {
         items: Vec<ActivityItem>,
         next_after: Option<String>,
     },
+    PassiveActivity {
+        page: PassiveActivityPage,
+    },
     IncomingActivity {
         facts: IncomingActivityFacts,
     },
@@ -2216,6 +2336,9 @@ impl Response {
                 (Self::Activity { items, .. }, Command::Activity { limit, .. }) => {
                     items.len() <= usize::from(*limit)
                 }
+                (Self::PassiveActivity { page }, Command::PassiveActivity { after, limit }) => {
+                    page.valid_for_page(after.as_deref(), *limit)
+                }
                 (Self::IncomingActivity { facts }, Command::IncomingActivity { tx_id_hex }) => {
                     &facts.transaction_id_hex == tx_id_hex
                 }
@@ -2347,6 +2470,7 @@ impl Response {
                         .as_ref()
                         .is_none_or(|id| activity_cursor(id).is_some())
             }
+            Self::PassiveActivity { page } => page.valid(),
             Self::IncomingActivity { facts } => facts.valid(),
             Self::RequestOriginal {
                 request_id,
@@ -2906,6 +3030,11 @@ enum CommandWire {
         after: Option<String>,
         limit: u16,
     },
+    /// Bounded census of authenticated originals and imported payment IDs.
+    PassiveActivity {
+        after: Option<String>,
+        limit: u16,
+    },
     IncomingActivity {
         tx_id_hex: String,
     },
@@ -3062,6 +3191,7 @@ impl<'de> Deserialize<'de> for Command {
             CommandWire::FeeFacts { command_id } => Self::FeeFacts { command_id },
             CommandWire::PreviewContribution { request } => Self::PreviewContribution { request },
             CommandWire::Activity { after, limit } => Self::Activity { after, limit },
+            CommandWire::PassiveActivity { after, limit } => Self::PassiveActivity { after, limit },
             CommandWire::IncomingActivity { tx_id_hex } => Self::IncomingActivity { tx_id_hex },
             CommandWire::CreateRequest {
                 command_id,

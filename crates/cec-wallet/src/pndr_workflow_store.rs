@@ -1869,32 +1869,40 @@ impl WalletStore {
         let value: Option<WorkflowOperation> =
             self.optional(command_key(OPERATION, command)?.as_bytes())?;
         if let Some(value) = &value {
-            if value.command != *command {
-                return Err(WalletError::Artifact);
-            }
-            self.check_workflow_operation(value)?;
-            self.check_workflow_retained(value)?;
-            if let Some(approval) = value.supply() {
-                let selected: Id = self.required(&supply_sequence_key(approval)?)?;
-                if selected != value.native_command {
-                    return Err(WalletError::RecoveryGuarded);
-                }
-            }
-            let selected: [u8; 16] =
-                self.required(current_key(NATIVE, &value.native_command)?.as_bytes())?;
-            if selected != *command {
-                return Err(WalletError::Artifact);
-            }
-            self.check_workflow_retained(&selected)?;
-            if value.delivery().request_id.is_some() {
-                let request = self.workflow_request_for_quote(value.payment_quote()?)?;
-                Self::check_request_association(value, &request)?;
-                if request.disposition() != &(RequestDisposition::Approved { command: *command }) {
-                    return Err(WalletError::Artifact);
-                }
-            }
+            self.check_workflow_current_row(command, value)?;
         }
         Ok(value)
+    }
+    fn check_workflow_current_row(
+        &mut self,
+        command: &[u8; 16],
+        value: &WorkflowOperation,
+    ) -> Result<()> {
+        if value.command != *command {
+            return Err(WalletError::Artifact);
+        }
+        self.check_workflow_operation(value)?;
+        self.check_workflow_retained(value)?;
+        if let Some(approval) = value.supply() {
+            let selected: Id = self.required(&supply_sequence_key(approval)?)?;
+            if selected != value.native_command {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        let selected: [u8; 16] =
+            self.required(current_key(NATIVE, &value.native_command)?.as_bytes())?;
+        if selected != *command {
+            return Err(WalletError::Artifact);
+        }
+        self.check_workflow_retained(&selected)?;
+        if value.delivery().request_id.is_some() {
+            let request = self.workflow_request_for_quote(value.payment_quote()?)?;
+            Self::check_request_association(value, &request)?;
+            if request.disposition() != &(RequestDisposition::Approved { command: *command }) {
+                return Err(WalletError::Artifact);
+            }
+        }
+        Ok(())
     }
     pub(crate) fn pndr_workflow_native_operation(
         &mut self,
@@ -5451,6 +5459,13 @@ impl WalletStore {
         after: Option<[u8; 16]>,
         limit: u16,
     ) -> Result<Vec<WorkflowOperation>> {
+        self.pndr_workflow_operation_page(after, limit).map(|(rows, _)| rows)
+    }
+    pub(crate) fn pndr_workflow_operation_page(
+        &mut self,
+        after: Option<[u8; 16]>,
+        limit: u16,
+    ) -> Result<(Vec<WorkflowOperation>, bool)> {
         self.ensure_committed()?;
         if limit == 0 || usize::from(limit) > PAGE {
             return Err(WalletError::Limit);
@@ -5478,12 +5493,10 @@ impl WalletStore {
             if k != command_key(OPERATION, &value.command)?.as_bytes() {
                 return Err(WalletError::Artifact);
             }
-            values.push(
-                self.pndr_workflow_operation(&value.command)?
-                    .ok_or(WalletError::Artifact)?,
-            );
+            self.check_workflow_current_row(&value.command, &value)?;
+            values.push(value);
         }
-        Ok(values)
+        Ok((values, page.next.is_some()))
     }
     fn workflow_protection_binding(&mut self, command: &Id) -> Result<(Id, Id)> {
         let outbox = self

@@ -46,6 +46,16 @@ pub use activity::*;
 mod incoming_activity;
 pub use incoming_activity::*;
 
+#[path = "native_logical_activity.rs"]
+mod logical_activity;
+pub use logical_activity::*;
+
+#[path = "native_activity_annotations.rs"]
+mod activity_annotations;
+pub use activity_annotations::{
+    ActivityAnnotation, ActivityAnnotationEdit, ActivityAnnotationMutation, ActivityAnnotationText,
+};
+
 #[path = "native_account_capabilities.rs"]
 mod account_capabilities;
 pub use account_capabilities::{
@@ -473,6 +483,7 @@ pub struct NativeNetwork {
     vault: Id,
     native: Option<(Arc<InteractiveAuthority>, Session)>,
     activity: activity::ActivityFlights,
+    logical_activity: logical_activity::ActivityWindows,
     uncertain: bool,
 }
 // Only a revocation bit escapes to the public RAM publisher. The registry is
@@ -523,6 +534,7 @@ impl NativeNetwork {
             vault: key.vault_id(),
             native: None,
             activity: activity::ActivityFlights::default(),
+            logical_activity: logical_activity::ActivityWindows::default(),
             uncertain: false,
         })
     }
@@ -572,6 +584,7 @@ impl NativeNetwork {
             vault: key.vault_id(),
             native: None,
             activity: activity::ActivityFlights::default(),
+            logical_activity: logical_activity::ActivityWindows::default(),
             uncertain: false,
         })
     }
@@ -609,6 +622,7 @@ impl NativeNetwork {
         self.native.as_ref().ok_or(WalletError::RecoveryGuarded)
     }
     fn revoke_public_receiving(&self) {
+        self.logical_activity.clear();
         if let Ok(mut signals) = public_signals().lock() {
             if let Some(signals) = signals.get_mut(&(self.directory.clone(), self.vault)) {
                 signals.retain(|signal| {
@@ -800,9 +814,7 @@ impl NativeNetwork {
         let (authority, session) = self.native()?;
         authority
             .publish_session(session, || match (&self.store, &self.snapshot) {
-                (Some(store), Some(snapshot)) => {
-                    store.publish_snapshot(snapshot, publish)
-                }
+                (Some(store), Some(snapshot)) => store.publish_snapshot(snapshot, publish),
                 (None, None) if (self.current)() => Ok(publish()),
                 _ => Err(WalletError::RecoveryGuarded),
             })
@@ -851,6 +863,7 @@ impl NativeNetwork {
         // Invalidate outstanding publications even if the local commit becomes
         // uncertain. Reopening reconciles that exact candidate; no reset occurs.
         self.generation = next_generation;
+        self.logical_activity.clear();
         let bytes = encode(&state)?;
         // A failed publication may already be durable. Conceal cached DATA
         // until fresh authentication reconciles the same original operation.

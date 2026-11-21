@@ -477,6 +477,7 @@ fn genuine_saved_viewing_package_projects_owning_validation() {
             operation: [45; 32],
             text: "private activity annotation".into(),
             categories: vec![],
+            friendly_label: None,
         }),
     };
     wallet

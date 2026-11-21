@@ -26,17 +26,24 @@ fn history(_: cec_abci::observer::ReplayError) -> WalletError {
 }
 
 pub(crate) fn fee_cut(view: &mut VerifiedIncremental, height: u64) -> Result<FeeCut> {
-    Ok(FeeCut {
+    fee_cut_with_time(view, height).map(|(cut, _)| cut)
+}
+
+pub(crate) fn fee_cut_with_time(
+    view: &mut VerifiedIncremental,
+    height: u64,
+) -> Result<(FeeCut, Option<cec_core::block_context::ConsensusTime>)> {
+    let (state, block, time) = if height == 0 {
+        (view.state_hash_at(height).map_err(history)?, None, None)
+    } else {
+        let (state, block, time) = view.native_block_anchor_at(height).map_err(history)?;
+        (state, Some(hex::encode(block)), time)
+    };
+    Ok((FeeCut {
         height,
-        state_hash_hex: hex::encode(view.state_hash_at(height).map_err(history)?),
-        block_hash_hex: if height == 0 {
-            None
-        } else {
-            Some(hex::encode(
-                view.native_block_hash_at(height).map_err(history)?,
-            ))
-        },
-    })
+        state_hash_hex: hex::encode(state),
+        block_hash_hex: block,
+    }, time))
 }
 fn fee_context(wallet: &mut WalletV2, view: &mut VerifiedIncremental) -> Result<FeeContext> {
     let (wallet_id, cut) = wallet.ordinary_plan_cut(view)?;

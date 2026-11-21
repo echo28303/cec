@@ -841,7 +841,7 @@ pub(super) fn run(
     drop(server);
 }
 
-fn retained_genesis(helper: &Path) -> (Arc<ApplicationGenesis>, PathBuf, PathBuf) {
+pub(super) fn retained_genesis(helper: &Path) -> (Arc<ApplicationGenesis>, PathBuf, PathBuf) {
     let authorization = fs::read(root().join("local-authorization.json")).unwrap();
     let manifest: Value = serde_json::from_slice(&authorization).unwrap();
     let identity = |key: &str| {

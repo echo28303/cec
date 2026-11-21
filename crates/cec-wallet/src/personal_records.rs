@@ -17,6 +17,7 @@ pub const MAX_TEXT_BYTES: usize = 4096;
 /// Includes the immutable original destination.
 pub const MAX_CONTACT_DESTINATIONS: usize = 8;
 pub const MAX_CONTACT_NOTE_BYTES: usize = MAX_TEXT_BYTES;
+pub const MAX_ANNOTATION_LABEL_BYTES: usize = 256;
 /// Bounded advisory patterns fit the existing per-record and snapshot budgets.
 pub const MAX_BATCH_TEMPLATE_LEGS: usize = 32;
 const MAX_RECORD_BYTES: usize = 16 * 1024;
@@ -141,6 +142,9 @@ pub enum PersonalValue {
         operation: Id,
         text: String,
         categories: Vec<Id>,
+        // Omission preserves existing v2 annotation bytes and revision IDs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        friendly_label: Option<String>,
     },
     Note {
         account: Option<PersonalAccount>,
@@ -247,6 +251,13 @@ pub struct PersonalRecord {
     pub value: Option<PersonalValue>,
     pub conflicted: bool,
 }
+pub(crate) struct PersonalRecordRef<'a> {
+    pub(crate) id: Id,
+    pub(crate) revision: Id,
+    pub(crate) value: Option<&'a PersonalValue>,
+    pub(crate) conflicted: bool,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct PersonalConflict {
     pub record_id: Id,
@@ -431,9 +442,15 @@ impl PersonalValue {
                 operation,
                 text: value,
                 categories,
+                friendly_label,
             } => {
                 account.validate(scope)?;
-                *operation != [0; 32] && text(value, MAX_TEXT_BYTES) && valid_categories(categories)
+                *operation != [0; 32]
+                    && text(value, MAX_TEXT_BYTES)
+                    && valid_categories(categories)
+                    && friendly_label.as_ref().is_none_or(|label| {
+                        !label.trim().is_empty() && contact_text(label, MAX_ANNOTATION_LABEL_BYTES)
+                    })
             }
             Self::Note {
                 account,
@@ -635,21 +652,39 @@ impl PersonalSnapshot {
         }
     }
     pub fn records(&self) -> Vec<PersonalRecord> {
-        self.heads()
-            .into_iter()
-            .map(|(id, heads)| {
-                if heads.len() == 1 {
-                    Self::record(heads[0])
-                } else {
-                    PersonalRecord {
-                        id,
-                        revision: [0; 32],
-                        value: None,
-                        conflicted: true,
-                    }
-                }
+        self.selected_records()
+            .map(|record| PersonalRecord {
+                id: record.id,
+                revision: record.revision,
+                value: record.value.cloned(),
+                conflicted: record.conflicted,
             })
             .collect()
+    }
+    pub(crate) fn selected_records(&self) -> impl Iterator<Item = PersonalRecordRef<'_>> {
+        self.heads().into_iter().map(|(id, heads)| {
+            let current = (heads.len() == 1).then(|| heads[0]);
+            PersonalRecordRef {
+                id,
+                revision: current.map_or([0; 32], |event| event.revision),
+                value: current.and_then(|event| event.mutation.value.as_ref()),
+                conflicted: current.is_none(),
+            }
+        })
+    }
+    pub(crate) fn record_origin(&self, id: Id) -> Option<&PersonalValue> {
+        // The authenticated canonical order puts this record's original first.
+        self.revisions
+            .iter()
+            .find(|event| event.mutation.record_id == id)
+            .and_then(|event| event.mutation.value.as_ref())
+    }
+    pub(crate) fn mutation_revision(&self, request_id: Id) -> Result<Id> {
+        self.revisions
+            .iter()
+            .find(|event| event.mutation.request_id == request_id)
+            .map(|event| event.revision)
+            .ok_or(WalletError::Artifact)
     }
     pub(crate) fn current_value(&self, record_id: Id, revision: Id) -> Result<&PersonalValue> {
         let heads = self.heads();
@@ -1035,23 +1070,10 @@ mod tests {
             private_note: "private note marker".into(),
         }
     }
-    #[test]
-    fn s04_batch_template_exact_amounts_and_retained_template_lineage() {
-        use cec_crypto::pndr_contacts::ContactIssuer;
+    fn derived_personal_account() -> PersonalAccount {
         use cec_wallet_keys::{DerivationPath, DerivationVersion, Purpose};
 
-        let mut first = ContactIssuer::generate()
-            .unwrap()
-            .public_key()
-            .contact_exchange_bytes();
-        // Both compressed encodings are valid receiving keys. In particular,
-        // the high bit is the sign of the point, not part of a field element.
-        first[31] &= 0x7f;
-        let mut second = first;
-        second[31] |= 0x80;
-        assert!(ContactPublicKey::parse(first).is_ok());
-        assert!(ContactPublicKey::parse(second).is_ok());
-        let account = PersonalAccount::Derived {
+        PersonalAccount::Derived {
             allocation: Receipt {
                 command: cec_wallet_catalog::Command {
                     scope: scope(),
@@ -1072,7 +1094,68 @@ mod tests {
                 },
             },
             identity: contact_destination(7, 1).identity,
+        }
+    }
+
+    #[test]
+    fn s01_annotation_default_preserves_original_bytes_and_revision() {
+        let account = serde_json::to_string(&derived_personal_account()).unwrap();
+        let operation = serde_json::to_string(&[37u8; 32]).unwrap();
+        // This is the v2 wire layout before the optional label existed.
+        let old_value = format!(
+            r#"{{"kind":"Annotation","account":{account},"operation":{operation},"text":"old note","categories":[]}}"#,
+        );
+        let value: PersonalValue = serde_json::from_str(&old_value).unwrap();
+        assert_eq!(serde_json::to_string(&value).unwrap(), old_value);
+        let request = PersonalMutation {
+            request_id: [38; 32],
+            record_id: [39; 32],
+            expected_parent: None,
+            value: Some(value),
         };
+        let old = PersonalSnapshot::empty(scope())
+            .unwrap()
+            .successor(&request)
+            .unwrap();
+        let bytes = old.canonical_bytes().unwrap();
+        let reopened = PersonalSnapshot::decode(&bytes, scope()).unwrap();
+        let revision = old.mutation_revision(request.request_id).unwrap();
+        let mut value = request.value.clone().unwrap();
+        if let PersonalValue::Annotation { friendly_label, .. } = &mut value {
+            *friendly_label = Some("New label".into());
+        }
+        let updated = reopened
+            .successor(&PersonalMutation {
+                request_id: [40; 32],
+                record_id: request.record_id,
+                expected_parent: Some(revision),
+                value: Some(value),
+            })
+            .unwrap();
+        assert_eq!(
+            updated.mutation_revision(request.request_id).unwrap(),
+            revision
+        );
+        assert_eq!(updated.successor(&request).unwrap(), updated);
+        assert_eq!(updated.sync_projection().unwrap(), updated);
+    }
+
+    #[test]
+    fn s04_batch_template_exact_amounts_and_retained_template_lineage() {
+        use cec_crypto::pndr_contacts::ContactIssuer;
+
+        let mut first = ContactIssuer::generate()
+            .unwrap()
+            .public_key()
+            .contact_exchange_bytes();
+        // Both compressed encodings are valid receiving keys. In particular,
+        // the high bit is the sign of the point, not part of a field element.
+        first[31] &= 0x7f;
+        let mut second = first;
+        second[31] |= 0x80;
+        assert!(ContactPublicKey::parse(first).is_ok());
+        assert!(ContactPublicKey::parse(second).is_ok());
+        let account = derived_personal_account();
         let legacy = PersonalMutation {
             request_id: [5; 32],
             record_id: [6; 32],

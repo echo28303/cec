@@ -241,45 +241,6 @@ pub struct S07HistoricalFeeDisplay {
     pub hidden: crate::native_network::NativeFeeDisplay,
 }
 
-fn open_fixture_guarded_store(
-    selected: &crate::protected_setup::SelectedOwner,
-) -> Result<crate::wallet_store::WalletStore> {
-    let original = selected.original()?.0;
-    let binding = |start: usize| -> Id {
-        original[start..start + 32]
-            .try_into()
-            .expect("fixed original")
-    };
-    let context = cec_abci::joint_head::Context {
-        network: binding(0),
-        config: binding(32),
-        profile: binding(64),
-        genesis: binding(96),
-    };
-    let wallet = selected.directory().join("wallet");
-    let keyring = selected.financial_keyring();
-    let indexed = wallet.join("indexed-objects-v2");
-    let head = cec_abci::joint_head::OpenedJointHead::open_guarded_custodied(
-        &keyring,
-        &indexed.join("objects"),
-        context,
-        binding(128),
-        selected.identity().clone(),
-        |opening, identity| {
-            crate::financial_custody::authenticate_selection(&wallet, &keyring, opening, identity)
-                .map_err(|_| cec_abci::joint_head::Error::Corrupt)
-        },
-    )
-    .map_err(crate::indexed_store::joint_error)?;
-    let mut store = crate::wallet_store::WalletStore::open_joint(&indexed, head)?;
-    selected.check_store(&mut store)?;
-    require(matches!(
-        store.check_native_writable(),
-        Err(WalletError::PersistenceUncertain)
-    ))?;
-    Ok(store)
-}
-
 impl NativeWallet {
     /// Read the three owned genesis funding notes before the managed actor takes
     /// the writer lease. Exact review still freshly verifies each chosen note.
@@ -442,7 +403,7 @@ impl NativeWallet {
         )?;
         require(original != [0; 16])?;
         let _lease = selected.setup_lease()?;
-        let mut store = checked("guarded open", open_fixture_guarded_store(selected))?;
+        let mut store = checked("guarded open", selected.open_guarded_financial_store())?;
         let retained_public_height = store
             .joint_head()?
             .replay_height()
@@ -534,7 +495,7 @@ impl NativeWallet {
                 && originals.iter().all(|id| *id != [0; 16]),
         )?;
         let _lease = selected.setup_lease()?;
-        let store = open_fixture_guarded_store(selected)?;
+        let store = selected.open_guarded_financial_store()?;
         let mut view = cec_abci::incremental::VerifiedIncremental::restore(
             &env.genesis,
             store.joint_head()?,

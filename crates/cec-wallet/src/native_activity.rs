@@ -85,6 +85,8 @@ pub struct NativeOutgoingActivity {
     pub confirmation: Option<NativeConfirmation>,
     pub observation: Option<NativeActivityCut>,
     pub observed_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authenticated_settlement_time: Option<cec_core::block_context::ConsensusTime>,
     pub amounts: DisplayValue<Vec<NativeActivityAmount>>,
     pub fees: NativeFeeDisplay,
 }
@@ -95,11 +97,11 @@ impl std::fmt::Debug for NativeOutgoingActivity {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct ActivitySource {
-    account: Id,
-    wallet: Id,
-    context: AccountContext,
+    pub(super) account: Id,
+    pub(super) wallet: Id,
+    pub(super) context: AccountContext,
 }
 
 #[derive(Ord, PartialOrd, Eq, PartialEq)]
@@ -160,7 +162,7 @@ impl<'a> NativeActivityRequest<'a> {
                 Some(retained) => retained,
                 None => self.original.resolve(self.client).ok()?,
             };
-            ActivityRead::read(self.original, self.client, retained).ok()
+            ActivityRead::read(self.original, self.client, retained, false).ok()
         });
     }
 }
@@ -186,10 +188,47 @@ pub(super) fn preforward_refusal(receipt: &RuntimeResponse) -> bool {
 }
 
 impl ActivityRead {
-    fn read(
+    pub(super) fn read(
         original: &OriginalCommandRoute,
         client: &RuntimeClient,
         retained: RetainedCommand,
+        owner_indexed: bool,
+    ) -> Result<Self> {
+        Self::read_with(
+            original,
+            client,
+            retained,
+            owner_indexed,
+            |retained| match original.observe_resolved_original(client, retained) {
+                Ok(response) => match response.contact_payment {
+                    Some(Response::PassiveOriginal { observation }) => Ok(Some(observation)),
+                    None if matches!(
+                        response.status,
+                        ResponseStatus::Deferred
+                            | ResponseStatus::Unknown
+                            | ResponseStatus::Refused
+                    ) =>
+                    {
+                        Ok(None)
+                    }
+                    _ => Err(WalletError::RecoveryGuarded),
+                },
+                Err(
+                    ClientError::UnknownQueryOriginal
+                    | ClientError::Deferred
+                    | ClientError::RuntimeRefused,
+                ) => Ok(None),
+                Err(error) => Err(refused(error)),
+            },
+        )
+    }
+
+    pub(super) fn read_with(
+        original: &OriginalCommandRoute,
+        client: &RuntimeClient,
+        retained: RetainedCommand,
+        owner_indexed: bool,
+        observe: impl FnOnce(&RetainedCommand) -> Result<Option<Box<PassiveOriginalObservation>>>,
     ) -> Result<Self> {
         let (historical, preforward_refusal) =
             match original.recorded_response_for_resolved_original(client, &retained) {
@@ -200,37 +239,30 @@ impl ActivityRead {
                 Err(ClientError::UnknownQueryOriginal) => (Some(ResponseStatus::Unknown), false),
                 Err(error) => return Err(refused(error)),
             };
-        let observation = if historical.is_none() || preforward_refusal {
+        let observation = if (historical.is_none() || preforward_refusal) && !owner_indexed {
             None
         } else {
-            match original.observe_resolved_original(client, &retained) {
-                Ok(response) => match response.contact_payment {
-                    Some(Response::PassiveOriginal { observation }) => Some(observation),
-                    None if matches!(
-                        response.status,
-                        ResponseStatus::Deferred
-                            | ResponseStatus::Unknown
-                            | ResponseStatus::Refused
-                    ) =>
-                    {
-                        None
-                    }
-                    _ => return Err(WalletError::RecoveryGuarded),
-                },
-                Err(
-                    ClientError::UnknownQueryOriginal
-                    | ClientError::Deferred
-                    | ClientError::RuntimeRefused,
-                ) => None,
-                Err(error) => return Err(refused(error)),
-            }
+            observe(&retained)?
         };
         Ok(Self {
             retained,
             historical,
-            preforward_refusal,
+            preforward_refusal: preforward_refusal && !owner_indexed,
             observation,
         })
+    }
+
+    pub(super) fn matches_snapshot(&self, selection: Id, cut: &FeeCut) -> bool {
+        self.observation.as_ref().is_none_or(|observation| {
+            observation.private_selection == Some(selection) && &observation.observation == cut
+        })
+    }
+
+    pub(super) fn operation(&self) -> Result<&Command> {
+        match self.retained.command() {
+            TypedRuntimeCommand::ContactPayment { operation } => Ok(operation),
+            _ => Err(WalletError::Artifact),
+        }
     }
 
     pub(super) fn project(
@@ -344,6 +376,8 @@ impl ActivityRead {
                 checkpoint: owner.observation.clone(),
             }),
             observed_at: observation.map(|owner| owner.observed_at),
+            authenticated_settlement_time: observation
+                .and_then(|owner| owner.authenticated_settlement_time),
             amounts,
             fees,
         })
@@ -375,15 +409,21 @@ fn project_status(
 }
 
 impl ActivitySource {
-    fn check_cut(&self, wallet: &NativeWallet, owner: &PassiveOriginalObservation) -> Result<bool> {
-        let selection = &owner.context.selection;
+    pub(super) fn check_owner(
+        &self,
+        owner: &crate::pndr_api::OwnerPaymentObservationContext,
+    ) -> Result<()> {
+        let selection = &owner.selection;
         require(
-            owner.context.wallet_id == self.wallet
+            owner.wallet_id == self.wallet
                 && selection.network == self.context.network
                 && selection.config == self.context.configuration
                 && selection.profile == self.context.profile
                 && selection.genesis == self.context.genesis,
-        )?;
+        )
+    }
+    fn check_cut(&self, wallet: &NativeWallet, owner: &PassiveOriginalObservation) -> Result<bool> {
+        self.check_owner(&owner.context)?;
         wallet
             .authority
             .chain_trust()

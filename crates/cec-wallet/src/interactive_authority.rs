@@ -1274,6 +1274,7 @@ pub(crate) fn classify(command: &TypedRuntimeCommand) -> ActionClass {
                 | C::FeeEvidence { .. }
                 | C::FeeFacts { .. }
                 | C::Activity { .. }
+                | C::PassiveActivity { .. }
                 | C::IncomingActivity { .. }
                 | C::InspectRequest { .. }
                 | C::InspectFixedRequest { .. }

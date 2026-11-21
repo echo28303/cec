@@ -712,6 +712,16 @@ fn lock(dir: &Path, create: bool) -> Result<File> {
     file.try_lock().map_err(|_| Error::Busy)?;
     Ok(file)
 }
+/// Hold the existing vault lock against CURRENT selection while published
+/// protected DATA is released. This opens no credential or mutation route.
+pub(crate) fn current_read_lease(dir: &Path) -> crate::Result<File> {
+    crate::secret_store::private_dir(dir)?;
+    let path = dir.join("LOCK");
+    let file = crate::secret_store::open_private(&path)?;
+    file.try_lock_shared().map_err(|_| crate::WalletError::Busy)?;
+    crate::wallet_recovery_package::files::lease_current(&path, &file)?;
+    Ok(file)
+}
 fn write_candidate(dir: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = io(OpenOptions::new()
         .write(true)

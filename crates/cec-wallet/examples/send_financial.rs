@@ -6,6 +6,8 @@ mod api;
 mod batch_fixture;
 #[path = "send_financial/fee_fixture.rs"]
 mod fee_fixture;
+#[path = "send_financial/logical_activity_fixture.rs"]
+mod logical_activity_fixture;
 #[allow(dead_code)]
 #[path = "support/nam_genesis.rs"]
 mod nam_genesis;
@@ -495,6 +497,16 @@ fn main() {
     .unwrap_or(Fixture::S03);
     FIXTURE.set(kind).unwrap();
     let workers: Workers = serde_json::from_value(selected["workers"].clone()).unwrap();
+    let phase = std::env::args().skip(2).collect::<Vec<_>>();
+    if phase.len() == 2
+        && phase[0] == "--phase"
+        && matches!(
+            phase[1].as_str(),
+            "w21-activity" | "w21-activity-cold" | "w21-activity-head-refusal"
+        )
+    {
+        return logical_activity_fixture::run(&config, &selected, &workers, &phase[1]);
+    }
     for pin in [
         &workers.archive,
         &workers.verifier,
@@ -520,7 +532,6 @@ fn main() {
         hex::encode(sha(&signed)),
         selected["signed_fixture"]["sha256_hex"]
     );
-    let phase = std::env::args().skip(2).collect::<Vec<_>>();
     if kind == Fixture::S05AtomicRepair && phase == ["--phase", "reconcile"] {
         batch_fixture::reconcile(&config, &selected, &workers, &helper);
         return;
@@ -1493,6 +1504,14 @@ fn open_retained_owner(env: &SetupEnvironment<'_>) -> Owner {
 }
 
 fn open_retained_role(env: &SetupEnvironment<'_>, role: Role) -> Owner {
+    open_retained_role_with_configuration(env, role, configuration)
+}
+
+fn open_retained_role_with_configuration(
+    env: &SetupEnvironment<'_>,
+    role: Role,
+    configuration: impl FnOnce(AccountContext) -> NetworkConfiguration,
+) -> Owner {
     use cec_wallet::protected_setup::ProtectedSetup;
     let selection: Value = serde_json::from_slice(
         &fs::read(root().join(format!("owner-{}.json", role.name()))).unwrap(),

@@ -53,6 +53,10 @@ pub(crate) use capture::{
 pub(crate) mod imports;
 pub use imports::{ImportedAccountApproval, ImportedSpending, ImportedViewing};
 
+pub(crate) fn current_read_lease(directory: &Path) -> Result<File> {
+    vault::current_read_lease(&directory.join(VAULT_DIRECTORY))
+}
+
 /// Exact bytes, including short passwords and whitespace. Blank is refused.
 pub enum Protection<'a> {
     Unprotected,

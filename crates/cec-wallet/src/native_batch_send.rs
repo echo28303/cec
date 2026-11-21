@@ -925,6 +925,41 @@ impl NativeNetwork {
 }
 
 impl NativeNetwork {
+    /// This is a checked-snapshot read. Call only with the account identity
+    /// and token captured by the owning Activity acquisition.
+    pub(super) fn activity_batch_records(
+        &self,
+        token: &ViewToken,
+        source: Id,
+    ) -> Result<impl Iterator<Item = &BatchRecord>> {
+        self.ordinary_balance_cached(token)?;
+        Ok(self.snapshot.iter().flat_map(move |snapshot| snapshot.account_batches(source)))
+    }
+
+    /// Open the account-bound immutable route and its request in one read.
+    pub(super) fn open_activity_original(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+        client: &Arc<RuntimeClient>,
+        id: &str,
+    ) -> Result<Option<(OriginalCommandRoute, RetainedCommand)>> {
+        self.require_writable()?;
+        account.check_wallet(wallet, session)?;
+        wallet.check_managed_client(session, client)?;
+        let Some((route, retained)) = client
+            .load_activity_original_route(&account.binding(), account.digest()?, id)
+            .map_err(refused)?
+        else {
+            return Ok(None);
+        };
+        let route = route
+            .guard_observation(wallet.authority.clone(), session.clone())
+            .map_err(refused)?;
+        Ok(Some((route, retained)))
+    }
+
     fn prior_batch_parts(
         &self,
         owner: &BatchOwner<'_>,
@@ -1072,23 +1107,35 @@ impl NativeNetwork {
             view.state = BatchOriginalState::AssociationUncertain;
             return Ok((view, None));
         }
-        let route = self.open_original_with_client(
-            owner.wallet,
-            owner.session,
-            owner.account,
-            client,
-            &view.original_id,
-        )?;
-        require(route.request_sha256_hex() == hex::encode(request_hash))?;
-        let retained = route.resolve(client).map_err(refused)?;
-        let (original, quote) = Self::batch_child_terms(&retained)?;
+        let (route, retained) = self
+            .open_activity_original(
+                owner.wallet,
+                owner.session,
+                owner.account,
+                client,
+                &view.original_id,
+            )?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        Self::check_activity_batch_child(record, index, &retained)?;
+        Ok((view, Some((route, retained))))
+    }
+
+    pub(super) fn check_activity_batch_child(
+        record: &BatchRecord,
+        index: usize,
+        retained: &RetainedCommand,
+    ) -> Result<()> {
+        let part = record.parts.get(index).ok_or(WalletError::RecoveryGuarded)?;
+        let original_id = record.child_id(index).ok_or(WalletError::RecoveryGuarded)?;
+        let request_hash = part.request_hash.ok_or(WalletError::RecoveryGuarded)?;
+        let (original, quote) = Self::batch_child_terms(retained)?;
         require(
-            original.command_id() == Some(view.original_id.as_str())
+            original.command_id() == Some(original_id.as_str())
+                && retained.request_sha256_hex() == hex::encode(request_hash)
                 && quote.request_id.is_none()
                 && quote.legs.len() == part.end - part.start
                 && part_intent(&quote.payments(), &quote.memo)? == part.intent,
-        )?;
-        Ok((view, Some((route, retained))))
+        )
     }
 
     fn batch_child_terms(retained: &RetainedCommand) -> Result<(&Command, &Quote)> {
@@ -1564,6 +1611,7 @@ mod tests {
                     checkpoint: observation.clone(),
                 }),
                 observed_at: Some(42),
+                authenticated_settlement_time: None,
                 amounts: DisplayValue::project(Vec::new(), hidden),
                 fees,
             }),

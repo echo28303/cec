@@ -81,6 +81,8 @@ pub enum PersonalValueView {
         operation: Id,
         text: String,
         categories: Vec<Id>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        friendly_label: Option<String>,
     },
     Note {
         account: Option<PersonalAccountView>,
@@ -217,11 +219,13 @@ pub(crate) fn record_view(r: crate::personal_records::PersonalRecord) -> Persona
             operation,
             text,
             categories,
+            friendly_label,
         } => PersonalValueView::Annotation {
             account: account(&a),
             operation,
             text,
             categories,
+            friendly_label,
         },
         PersonalValue::Note {
             account: a,
@@ -504,6 +508,14 @@ impl NativeWallet {
         self.authority
             .check_session(&records.session)
             .map_err(refused)
+    }
+    pub(crate) fn checked_activity_personal_store<'a>(
+        &self,
+        session: &Session,
+        records: &'a PersonalRecords,
+    ) -> Result<&'a PersonalStore> {
+        self.check_personal(session, records)?;
+        Ok(&records.store)
     }
     /// Authenticate once for this native capability. First use anchors an empty
     /// initialized store; ordinary reads and edits need only the live session.

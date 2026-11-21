@@ -40,6 +40,7 @@ impl WalletV2 {
                 policy_hex: hex::encode(nam.policy),
             },
             observation: fee_cut(view, view.height())?,
+            private_selection: Some(selection),
             availability: None,
             outputs: Vec::new(),
         };

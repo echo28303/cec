@@ -921,6 +921,17 @@ impl ProtectedReadLease {
     }
 }
 
+/// Check the identity of a previously authenticated selected head. This is
+/// a display invalidation check and does not open or authenticate a new head.
+pub fn check_retained_selection(keyring: &Path, expected: Hash) -> Result<()> {
+    directory_file(keyring)?;
+    let current = read_file(&keyring.join("current-head"), 0o600, MAX_HEAD)?;
+    if hash(&current) != expected {
+        return Err(Error::Stale);
+    }
+    Ok(())
+}
+
 /// Sole authority to select the protected head. No Clone, Deserialize, public
 /// constructor from decoded head, or constructor accepting a lock is provided.
 pub struct OpenedJointHead {

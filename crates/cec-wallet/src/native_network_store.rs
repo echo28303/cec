@@ -286,6 +286,10 @@ impl NetworkSnapshot {
     pub(crate) fn batch(&self, source: Id, draft: Id, revision: Id) -> Option<&BatchRecord> {
         self.batch_by_id(BatchRecord::group_id(source, draft, revision))
     }
+    pub(crate) fn account_batches(&self, source: Id) -> impl Iterator<Item = &BatchRecord> {
+        self.batches.iter().filter(move |batch| batch.source == source)
+    }
+
     pub(crate) fn batch_by_id(&self, id: Id) -> Option<&BatchRecord> {
         self.batches.iter().find(|batch| batch.id == id)
     }

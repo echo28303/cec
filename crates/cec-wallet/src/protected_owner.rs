@@ -3183,6 +3183,49 @@ impl SelectedOwner {
         }
         Ok(())
     }
+    /// Authenticate the stopped selected financial head without opening a
+    /// publication writer. The caller owns the scoped setup and head leases.
+    pub(crate) fn open_guarded_financial_store(&self) -> Result<WalletStore> {
+        if self.restored.is_some() || !self.enrolled {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let original = self.original()?.0;
+        let binding = |start: usize| -> Id {
+            original[start..start + 32]
+                .try_into()
+                .expect("fixed original")
+        };
+        let context = cec_abci::joint_head::Context {
+            network: binding(0),
+            config: binding(32),
+            profile: binding(64),
+            genesis: binding(96),
+        };
+        let wallet = self.directory().join("wallet");
+        let keyring = self.financial_keyring();
+        let indexed = wallet.join("indexed-objects-v2");
+        let head = cec_abci::joint_head::OpenedJointHead::open_guarded_custodied(
+            &keyring,
+            &indexed.join("objects"),
+            context,
+            binding(128),
+            self.identity().clone(),
+            |opening, identity| {
+                crate::financial_custody::authenticate_selection(&wallet, &keyring, opening, identity)
+                    .map_err(|_| cec_abci::joint_head::Error::Corrupt)
+            },
+        )
+        .map_err(crate::indexed_store::joint_error)?;
+        let mut store = crate::wallet_store::WalletStore::open_joint(&indexed, head)?;
+        self.check_store(&mut store)?;
+        if !matches!(
+            store.check_native_writable(),
+            Err(WalletError::PersistenceUncertain)
+        ) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(store)
+    }
     pub(crate) fn worker(
         &self,
         pin: &crate::pndr_recovery_kit::ArchiveWorkerPin,

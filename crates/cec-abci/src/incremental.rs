@@ -686,11 +686,21 @@ impl VerifiedIncremental {
     /// Native anchor in this authenticated prefix. The protected selection is
     /// checked on both sides of the read, as for historical application hashes.
     pub fn native_block_hash_at(&mut self, height: u64) -> Result<Id, ReplayError> {
+        self.native_block_anchor_at(height).map(|(_, block, _)| block)
+    }
+
+    /// Application hash, native block hash and optional signed consensus time
+    /// from one authenticated historical block. Height zero has no block.
+    pub fn native_block_anchor_at(
+        &mut self,
+        height: u64,
+    ) -> Result<(Id, Id, Option<cec_core::block_context::ConsensusTime>), ReplayError> {
         self.check_current()?;
         let result = if height == 0 || height > self.height() {
             Err(ReplayError::Evidence)
         } else {
-            evidence_at(&mut self.evidence, &self.evidence_root, height).map(|e| e.block_hash)
+            evidence_at(&mut self.evidence, &self.evidence_root, height)
+                .map(|e| (e.state_hash, e.block_hash, e.consensus_time))
         };
         self.check_current()?;
         result

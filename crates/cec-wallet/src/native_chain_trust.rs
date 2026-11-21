@@ -467,6 +467,7 @@ pub(crate) fn requires_current(command: &crate::runtime_ipc::TypedRuntimeCommand
                 crate::pndr_api::Command::Query { .. }
                 | crate::pndr_api::Command::ObserveOriginal { .. }
                 | crate::pndr_api::Command::Activity { .. }
+                | crate::pndr_api::Command::PassiveActivity { .. }
                 | crate::pndr_api::Command::IncomingActivity { .. }
                 | crate::pndr_api::Command::RequestOriginal { .. },
         } => false,

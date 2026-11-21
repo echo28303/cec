@@ -464,6 +464,10 @@ struct OriginalRouteRecord {
     /// Historical hash-only routes keep their separate request requirement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     request_json: Option<String>,
+    /// Local recording time for a newly retained original. Historical
+    /// requests have no trusted local timestamp and remain undated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retained_at_unix: Option<u64>,
 }
 #[cfg(all(target_os = "linux", feature = "wallet-accounts-candidate"))]
 impl OriginalRouteRecord {
@@ -543,6 +547,10 @@ impl OriginalCommandRoute {
     }
     pub fn request_sha256_hex(&self) -> &str {
         &self.record.request_sha256_hex
+    }
+
+    pub(crate) fn retained_at_unix(&self) -> Option<u64> {
+        self.record.retained_at_unix
     }
 
     /// Check a proposed client before any IPC, delivery lock, or receipt write.
@@ -2001,6 +2009,14 @@ impl RuntimeClient {
         }
     }
     fn read_original_route(&self, id: &str) -> Result<OriginalRouteRecord> {
+        let (record, account_owned) = self.read_original_route_data(id)?;
+        if !self.matches_original_client(&record, account_owned) {
+            return Err(ClientError::Context);
+        }
+        Ok(record)
+    }
+
+    fn read_original_route_data(&self, id: &str) -> Result<(OriginalRouteRecord, bool)> {
         if self.protection.is_none() {
             return Err(ClientError::Authorization);
         }
@@ -2010,9 +2026,11 @@ impl RuntimeClient {
                 .map_err(|_| ClientError::Invalid)?;
         if record.schema != "cec-wallet-original-route-v1"
             || record.local_request_id != id
-            || record.socket_path_sha256_hex != self.socket_hash
+            || !crate::pndr_api::hex_id(&record.socket_path_sha256_hex, 64)
+            || !crate::pndr_api::hex_id(&record.request_sha256_hex, 64)
+            || record.retained_at_unix == Some(0)
             || (account_owned
-                && (record.state_path_sha256_hex.as_ref() != Some(&self.state_path_hash())
+                && (record.state_path_sha256_hex.as_ref().is_none_or(|hash| !crate::pndr_api::hex_id(hash, 64))
                     || record.request_json.is_none()))
             || record
                 .request_json
@@ -2021,8 +2039,14 @@ impl RuntimeClient {
         {
             return Err(ClientError::Context);
         }
-        Ok(record)
+        Ok((record, account_owned))
     }
+
+    fn matches_original_client(&self, record: &OriginalRouteRecord, account_owned: bool) -> bool {
+        record.socket_path_sha256_hex == self.socket_hash
+            && (!account_owned || record.state_path_sha256_hex.as_ref() == Some(&self.state_path_hash()))
+    }
+
     fn load_route_request(&self, route: &OriginalRouteRecord) -> Result<RetainedCommand> {
         let id = &route.local_request_id;
         let retained = match fs::symlink_metadata(self.request_path(id)?) {
@@ -2088,7 +2112,7 @@ impl RuntimeClient {
         };
         let bytes = encode(&request)?;
         runtime_ipc::decode_request(&bytes).map_err(|_| ClientError::Invalid)?;
-        let candidate = OriginalRouteRecord {
+        let mut candidate = OriginalRouteRecord {
             schema: "cec-wallet-original-route-v1".into(),
             account,
             backend: binding.backend.clone(),
@@ -2101,11 +2125,13 @@ impl RuntimeClient {
             request_sha256_hex: hash(&bytes),
             state_path_sha256_hex: self.managed.as_ref().map(|_| self.state_path_hash()),
             request_json: Some(String::from_utf8(bytes).map_err(|_| ClientError::Invalid)?),
+            retained_at_unix: None,
         };
+        let expected_request = candidate.request_sha256_hex.clone();
         let read_existing = || {
             let existing = self.read_original_route(command_id)?;
             existing.verify_owner(binding, account)?;
-            if existing.request_sha256_hex != candidate.request_sha256_hex {
+            if existing.request_sha256_hex != expected_request {
                 return Err(ClientError::Context);
             }
             Ok(existing)
@@ -2119,6 +2145,14 @@ impl RuntimeClient {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(_) => return Err(ClientError::Io),
             }
+        };
+        candidate.retained_at_unix = match &existing {
+            Some(route) => route.retained_at_unix,
+            None => std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .map(|time| time.as_secs())
+                .filter(|&seconds| seconds != 0),
         };
         let record = if let Some(route) =
             existing.filter(|route| self.managed.is_none() || route.state_path_sha256_hex.is_some())
@@ -2208,15 +2242,84 @@ impl RuntimeClient {
         account: [u8; 32],
         id: &str,
     ) -> Result<OriginalCommandRoute> {
+        self.load_original_route_with_request(binding, account, id)
+            .map(|(route, _)| route)
+    }
+
+    fn load_original_route_with_request(
+        self: &Arc<Self>,
+        binding: &crate::wallet_accounts::AccountBinding,
+        account: [u8; 32],
+        id: &str,
+    ) -> Result<(OriginalCommandRoute, RetainedCommand)> {
         self.check_live()?;
         let record = self.read_original_route(id)?;
         record.verify_owner(binding, account)?;
-        self.load_route_request(&record)?;
-        Ok(OriginalCommandRoute {
+        self.checked_route_and_request(record)
+    }
+
+    /// A roster may include an older, authenticated route bound to a different
+    /// client endpoint. Keep its detail unavailable without discarding other
+    /// originals, while continuing to refuse malformed or unauthenticated data.
+    pub(crate) fn load_activity_original_route(
+        self: &Arc<Self>,
+        binding: &crate::wallet_accounts::AccountBinding,
+        account: [u8; 32],
+        id: &str,
+    ) -> Result<Option<(OriginalCommandRoute, RetainedCommand)>> {
+        if !self.has_original_route(id)? {
+            return Ok(None);
+        }
+        let (record, account_owned) = self.read_original_route_data(id)?;
+        record.verify_owner(binding, account)?;
+        if !self.matches_original_client(&record, account_owned) {
+            return Ok(None);
+        }
+        self.checked_route_and_request(record).map(Some)
+    }
+
+    fn checked_route_and_request(
+        self: &Arc<Self>,
+        record: OriginalRouteRecord,
+    ) -> Result<(OriginalCommandRoute, RetainedCommand)> {
+        let retained = self.load_route_request(&record)?;
+        let route = OriginalCommandRoute {
             client: self.clone(),
             record,
             observation: None,
-        })
+        };
+        let retained = route.publish_observation(self, retained)?;
+        Ok((route, retained))
+    }
+
+    /// One bounded directory sample supplies candidate IDs for local originals
+    /// that did not reach owner admission. Neither filenames nor a truncated
+    /// sample establish an original or complete local history.
+    pub(crate) fn activity_local_original_ids(&self) -> Result<(Vec<String>, bool)> {
+        self.managed_identity()?;
+        let key = self.protection.as_ref().ok_or(ClientError::Authorization)?;
+        const MAX_ENTRIES: usize = 256;
+        let mut ids = std::collections::BTreeSet::new();
+        let mut complete = true;
+        for (root, prefix) in [(key.root(), "native-original-"), (self.state.as_path(), "")] {
+            for (index, entry) in fs::read_dir(root).map_err(|_| ClientError::Io)?.enumerate() {
+                if index == MAX_ENTRIES {
+                    complete = false;
+                    break;
+                }
+                let entry = entry.map_err(|_| ClientError::Io)?;
+                let name = entry.file_name();
+                let id = name
+                    .to_str()
+                    .and_then(|name| name.strip_prefix(prefix))
+                    .and_then(|name| name.strip_suffix(".route.json"));
+                if let Some(id) = id.filter(|id| crate::pndr_api::hex_id(id, 32)) {
+                    ids.insert(id.to_owned());
+                }
+            }
+        }
+        self.check_live()?;
+        Ok((ids.into_iter().collect(), complete))
     }
 }
 
@@ -2782,7 +2885,8 @@ impl RuntimeClient {
                 operation: crate::pndr_api::Command::PreviewContribution { .. }
                     | crate::pndr_api::Command::PreviewBudgetedContribution { .. }
                     | crate::pndr_api::Command::FeeFacts { .. }
-                    | crate::pndr_api::Command::ObserveOriginal { .. },
+                    | crate::pndr_api::Command::ObserveOriginal { .. }
+                    | crate::pndr_api::Command::PassiveActivity { .. },
             } | TypedRuntimeCommand::OrdinaryBalances
                 | TypedRuntimeCommand::Assets { .. }
                 | TypedRuntimeCommand::DisclosurePreview { .. }
@@ -2907,7 +3011,8 @@ impl RuntimeClient {
                 operation: crate::pndr_api::Command::PreviewContribution { .. }
                     | crate::pndr_api::Command::PreviewBudgetedContribution { .. }
                     | crate::pndr_api::Command::FeeFacts { .. }
-                    | crate::pndr_api::Command::ObserveOriginal { .. },
+                    | crate::pndr_api::Command::ObserveOriginal { .. }
+                    | crate::pndr_api::Command::PassiveActivity { .. },
             } | TypedRuntimeCommand::OrdinaryBalances
                 | TypedRuntimeCommand::Assets { .. }
                 | TypedRuntimeCommand::DisclosurePreview { .. }
@@ -4135,6 +4240,23 @@ impl RuntimeClient {
             ResponseStatus::Deferred => Err(ClientError::Deferred),
             ResponseStatus::Unknown => Err(ClientError::UnknownQueryOriginal),
             _ => Err(ClientError::RuntimeRefused),
+        }
+    }
+
+    /// One bounded owner census, with no financial command or local retention.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn passive_activity_page(
+        &self,
+        after: Option<String>,
+        limit: u16,
+    ) -> Result<crate::pndr_api::PassiveActivityPage> {
+        use crate::pndr_api::{Command, Response};
+        self.managed_identity()?;
+        let response = self.contact_payment(Command::PassiveActivity { after, limit })?;
+        self.check_live()?;
+        match response {
+            Response::PassiveActivity { page } => Ok(page),
+            _ => Err(ClientError::Invalid),
         }
     }
 

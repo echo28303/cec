@@ -301,6 +301,14 @@ impl WalletStore {
         after: Option<Id>,
         limit: u16,
     ) -> Result<Vec<Id>> {
+        self.pndr_imported_associations(after, limit)
+            .map(|(rows, _)| rows.into_iter().map(|row| row.nullifier).collect())
+    }
+    pub(crate) fn pndr_imported_associations(
+        &mut self,
+        after: Option<Id>,
+        limit: u16,
+    ) -> Result<(Vec<ImportAssociation>, bool)> {
         self.ensure_committed()?;
         if limit == 0 || limit > 32 {
             return Err(WalletError::Limit);
@@ -319,15 +327,15 @@ impl WalletStore {
             usize::from(limit),
             indexed_store::MAX_PAGE_BYTES,
         )?;
-        let mut ids = Vec::with_capacity(page.rows.len());
+        let mut associations = Vec::with_capacity(page.rows.len());
         for (row, raw) in page.rows {
             let association: ImportAssociation = decode(&raw)?;
             if row != key(prefix, &association.nullifier) {
                 return Err(WalletError::Artifact);
             }
-            ids.push(association.nullifier);
+            associations.push(association);
         }
-        Ok(ids)
+        Ok((associations, page.next.is_some()))
     }
     pub(crate) fn pndr_spent_association(&mut self, nf: &Id) -> Result<Option<OwnedSpendData>> {
         self.ensure_committed()?;

@@ -1418,20 +1418,29 @@ impl ContactRuntime {
         view: &VerifiedIncremental,
         command_id: &str,
     ) -> Result<WorkflowOperation> {
+        Self::retained_original_at_context(wallet, view, &self.context, command_id)
+    }
+
+    pub(crate) fn retained_original_at_context(
+        wallet: &mut WalletV2,
+        view: &VerifiedIncremental,
+        context: &RequestContext,
+        command_id: &str,
+    ) -> Result<WorkflowOperation> {
         let operation = wallet
             .store
             .pndr_workflow_operation(&id(command_id)?)?
             .ok_or(WalletError::UnknownOperation)?;
         let quote = operation.delivery();
         if digest_quote(quote)? != quote.quote_id
-            || quote.network_hex != hex::encode(self.context.network)
-            || quote.config_hex != hex::encode(self.context.config)
-            || quote.profile_hex != hex::encode(self.context.profile)
-            || quote.genesis_hex != hex::encode(self.context.genesis)
-            || view.context().network != self.context.network
-            || view.context().config != self.context.config
-            || view.context().profile != self.context.profile
-            || view.genesis_hash() != self.context.genesis
+            || quote.network_hex != hex::encode(context.network)
+            || quote.config_hex != hex::encode(context.config)
+            || quote.profile_hex != hex::encode(context.profile)
+            || quote.genesis_hex != hex::encode(context.genesis)
+            || view.context().network != context.network
+            || view.context().config != context.config
+            || view.context().profile != context.profile
+            || view.genesis_hash() != context.genesis
         {
             return Err(WalletError::Network);
         }
@@ -1467,7 +1476,7 @@ impl ContactRuntime {
             Some(row) if !retired => wallet.pndr_retained_inclusion_height(view, row)?.is_some(),
             _ => false,
         };
-        self.retained_activity_at_cut(
+        Self::retained_activity_at_cut(
             wallet,
             view.height(),
             operation,
@@ -1478,7 +1487,6 @@ impl ContactRuntime {
     }
 
     pub(crate) fn retained_activity_at_cut(
-        &self,
         wallet: &mut WalletV2,
         height: u64,
         operation: &WorkflowOperation,

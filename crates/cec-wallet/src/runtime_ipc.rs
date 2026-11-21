@@ -152,6 +152,7 @@ pub(crate) fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, D
                     | crate::pndr_api::Command::FeeFacts { .. }
                     | crate::pndr_api::Command::ObserveOriginal { .. }
                     | crate::pndr_api::Command::Activity { .. }
+                    | crate::pndr_api::Command::PassiveActivity { .. }
                     | crate::pndr_api::Command::IncomingActivity { .. }
                     | crate::pndr_api::Command::CreateFixedRequest { .. }
                     | crate::pndr_api::Command::InspectFixedRequest { .. }
@@ -931,6 +932,7 @@ fn exclusive_contact_response_valid(
                 | C::PreviewBudgetedContribution { .. }
                 | C::FeeFacts { .. }
                 | C::ObserveOriginal { .. }
+                | C::PassiveActivity { .. }
                 | C::IncomingActivity { .. },
         }
     );
@@ -956,6 +958,7 @@ fn exclusive_contact_response_valid(
                 | R::BudgetedContributionPreview { .. }
                 | R::FeeFacts { .. }
                 | R::PassiveOriginal { .. }
+                | R::PassiveActivity { .. }
                 | R::IncomingActivity { .. }
         )
     );
@@ -2011,20 +2014,21 @@ fn serve_connection(
     #[cfg(feature = "pndr-send-candidate")]
     let private_delivery = result.private_control_delivery.clone();
     #[cfg(feature = "pndr-send-candidate")]
-    let passive_original = matches!(
+    let passive_activity = matches!(
         &disclosure_context,
         TypedRuntimeCommand::ContactPayment {
             operation: crate::pndr_api::Command::ObserveOriginal { .. }
+                | crate::pndr_api::Command::PassiveActivity { .. }
         }
     ) || matches!(
         &result.contact_payment,
-        Some(crate::pndr_api::Response::PassiveOriginal { .. })
+        Some(crate::pndr_api::Response::PassiveOriginal { .. } | crate::pndr_api::Response::PassiveActivity { .. })
     );
     #[cfg(feature = "pndr-send-candidate")]
     let disclosure_valid = disclosure_response_valid(&result, &disclosure_context)
         && ordinary_balances_response_valid(&result, &disclosure_context)
         && assets_response_valid(&result, &disclosure_context)
-        && (!passive_original || exclusive_contact_response_valid(&result, &disclosure_context));
+        && (!passive_activity || exclusive_contact_response_valid(&result, &disclosure_context));
     #[cfg(not(feature = "pndr-send-candidate"))]
     let disclosure_valid = true;
     if !spendability {
@@ -3172,6 +3176,72 @@ mod tests {
 
     #[cfg(feature = "pndr-send-candidate")]
     #[test]
+    fn passive_activity_ipc_checks_cursor_and_response_union() {
+        use crate::pndr_api::{self as api, Command, Response};
+
+        let after = format!("outgoing:{}", "11".repeat(16));
+        let command = TypedRuntimeCommand::ContactPayment {
+            operation: Command::PassiveActivity {
+                after: Some(after.clone()),
+                limit: 2,
+            },
+        };
+        let raw = serde_json::to_vec(&RuntimeRequest {
+            schema: SCHEMA.into(),
+            command: command.clone(),
+        })
+        .unwrap();
+        assert!(decode_request(&raw).is_ok());
+
+        let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+        let mut page = api::PassiveActivityPage {
+            context: api::PassiveOriginalContext {
+                wallet_id: [5; 32],
+                selection: cec_abci::joint_head::Context {
+                    network: [1; 32],
+                    config: [2; 32],
+                    profile: [3; 32],
+                    genesis: [4; 32],
+                },
+                nam_context_hex: "55".repeat(32),
+                proof_hex: "03".repeat(32),
+                policy_hex: "66".repeat(32),
+            },
+            observation: api::FeeCut {
+                height: 1,
+                state_hash_hex: "77".repeat(32),
+                block_hash_hex: Some("88".repeat(32)),
+            },
+            private_selection: [9; 32],
+            items: vec![api::PassiveActivityItem::Outgoing {
+                command_id: "22".repeat(16),
+                request_hash: Some([6; 32]),
+                kind: api::PassiveActivityKind::Payment,
+            }],
+            next_after: Some(format!("outgoing:{}", "22".repeat(16))),
+        };
+        response.contact_payment = Some(Response::PassiveActivity { page: page.clone() });
+        assert!(response.valid_for(&command));
+        assert!(!response.valid_for(&TypedRuntimeCommand::ContactPayment {
+            operation: Command::Activity { after: None, limit: 2 },
+        }));
+
+        page.next_after = Some(after);
+        response.contact_payment = Some(Response::PassiveActivity { page: page.clone() });
+        assert!(!response.valid_for(&command));
+
+        // A short page of skipped imported change can still advance.
+        page.items.clear();
+        page.next_after = Some(format!("incoming:{}", "33".repeat(32)));
+        response.contact_payment = Some(Response::PassiveActivity { page });
+        assert!(response.valid_for(&command));
+
+        response.status = ResponseStatus::Accepted;
+        assert!(!response.valid_for(&command));
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
     fn passive_original_ipc_requires_exact_request_and_keeps_its_independent_public_cut() {
         use crate::pndr_api::{self as api, Command, Response};
 
@@ -3239,7 +3309,12 @@ mod tests {
                 policy_hex: "66".repeat(32),
             },
             observation: cut(6, "66"),
+            private_selection: None,
             inclusion: Some(cut(5, "55")),
+            authenticated_settlement_time: Some(cec_core::block_context::ConsensusTime {
+                seconds: 5,
+                nanos: 200,
+            }),
             fees: None,
             proof_dispatched: true,
             submitted: false,
@@ -3267,6 +3342,10 @@ mod tests {
             (
                 "/contact_payment/observation/inclusion/height",
                 serde_json::json!(8),
+            ),
+            (
+                "/contact_payment/observation/authenticated_settlement_time/nanos",
+                serde_json::json!(1_000_000_000),
             ),
             ("/status", serde_json::json!("accepted")),
         ] {

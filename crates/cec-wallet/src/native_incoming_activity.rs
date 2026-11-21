@@ -5,7 +5,8 @@ use crate::{
     native_amounts::Amount,
     native_privacy_display::DisplayValue,
     ordinary_balances::OrdinaryBalanceCut,
-    pndr_api::{IncomingActivityFacts, Response},
+    pndr_api::{FeeCut, IncomingActivityFacts, Response},
+    runtime_client::ClientError,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -79,17 +80,37 @@ impl NativeNetwork {
         client: &RuntimeClient,
         tx_id_hex: &str,
     ) -> Result<NativeIncomingActivity> {
+        self.observe_selected_incoming_activity(wallet, session, account, client, tx_id_hex, None)
+    }
+
+    pub(super) fn observe_selected_incoming_activity(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+        client: &RuntimeClient,
+        tx_id_hex: &str,
+        snapshot: Option<(Id, &FeeCut)>,
+    ) -> Result<NativeIncomingActivity> {
         let (token, identity, owner, context) =
             self.ordinary_balance_binding(wallet, session, account)?;
         wallet.check_managed_client(session, client)?;
-        let response = client
-            .contact_payment(Command::IncomingActivity {
-                tx_id_hex: tx_id_hex.to_owned(),
-            })
-            .map_err(refused)?;
-        let Response::IncomingActivity { facts } = response else {
-            return Err(WalletError::Artifact);
+        let response = client.contact_payment(Command::IncomingActivity {
+            tx_id_hex: tx_id_hex.to_owned(),
+        });
+        let facts = match response {
+            Ok(Response::IncomingActivity { facts }) => facts,
+            Err(
+                ClientError::Deferred
+                | ClientError::UnknownQueryOriginal
+                | ClientError::RuntimeRefused,
+            ) if snapshot.is_some() => return Err(WalletError::UnknownOperation),
+            Err(error) => return Err(refused(error)),
+            _ => return Err(WalletError::Artifact),
         };
+        require(snapshot.is_none_or(|(selection, cut)| {
+            facts.private_selection == Some(selection) && facts.observation == *cut
+        }))?;
         let selected = &facts.context.selection;
         require(
             facts.context.wallet_id == owner

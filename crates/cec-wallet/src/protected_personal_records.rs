@@ -8,10 +8,91 @@ use crate::personal_records::{
 };
 use crate::protected_records::{OVERHEAD, RecordPurpose, SelectedRecordKey};
 use crate::wallet_recovery_package::files;
-use std::sync::Arc;
+use cec_wallet_catalog::{BackendReference, ImportedIdentity};
+use std::{os::unix::fs::MetadataExt, sync::Arc};
 
 const SELECTED: &str = "personal-records-v1";
 const CANDIDATE: &str = "personal-records-v1-candidate";
+
+/// Identity of ciphertext authenticated under the protected setup lease.
+#[derive(PartialEq, Eq)]
+pub(crate) struct PersonalSelection {
+    device: u64,
+    inode: u64,
+    len: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+pub(crate) struct ActivityPersonalSource<'a> {
+    pub(crate) scope: Scope,
+    pub(crate) allocation: Id,
+    pub(crate) identity: ImportedIdentity,
+    pub(crate) backend: &'a BackendReference,
+}
+
+/// S01 record names bind the allocation receipt and full operating identity
+/// to a domain-separated original. The wallet scope remains stable across a
+/// verified same-wallet copy even when its local custody ID changes.
+pub(crate) fn activity_record_id(
+    scope: Scope,
+    allocation: Id,
+    identity: &ImportedIdentity,
+    operation: Id,
+) -> Id {
+    let mut hash = Sha256::new();
+    hash.update(b"CEC-W21-ACTIVITY-ANNOTATION-RECORD-v1\0");
+    hash.update(scope.wallet_id);
+    hash.update(scope.root_ref);
+    hash.update(allocation);
+    hash.update(identity.digest());
+    hash.update(operation);
+    hash.finalize().into()
+}
+
+fn is_activity_record(id: Id, value: &PersonalValue) -> Result<bool> {
+    let PersonalValue::Annotation {
+        account: PersonalAccount::Derived {
+            allocation,
+            identity,
+        },
+        operation,
+        ..
+    } = value
+    else {
+        return Ok(false);
+    };
+    Ok(id
+        == activity_record_id(
+            allocation.command.scope,
+            network_store::allocation_receipt_digest(allocation)?,
+            identity,
+            *operation,
+        ))
+}
+
+/// Holds Catalog and setup until the caller safely publishes or drops this
+/// prepared personal CAS. No candidate is written while acquiring the guard.
+pub(crate) struct ActivityPersonalWrite<'a> {
+    store: &'a PersonalStore,
+    lease: File,
+    _catalog: Option<Catalog>,
+    account: PersonalAccount,
+    old: PersonalSnapshot,
+    candidate: PersonalSnapshot,
+    revision: Id,
+}
+
+impl ActivityPersonalWrite<'_> {
+    pub(crate) fn commit(
+        self,
+        current: impl Fn() -> Result<()>,
+    ) -> Result<(PersonalAccount, PersonalSnapshot, Id)> {
+        files::lease_current(&self.store.key.root().join("setup.lock"), &self.lease)?;
+        self.store.publish(&self.old, &self.candidate, &current)?;
+        Ok((self.account, self.candidate, self.revision))
+    }
+}
 
 /// Native-issued master-metadata capability. No key, source path, root or raw
 /// package serialization is exposed. Every call reopens authenticated files.
@@ -446,6 +527,60 @@ impl PersonalStore {
         self.check(&admit)?;
         Ok(snapshot)
     }
+    fn activity_selection(&self) -> Result<PersonalSelection> {
+        if !absent(&self.key.root().join(CANDIDATE))? {
+            return Err(WalletError::PersistenceUncertain);
+        }
+        let selected =
+            fs::symlink_metadata(self.key.root().join(SELECTED)).map_err(|_| WalletError::Io)?;
+        if !selected.is_file()
+            || selected.nlink() != 1
+            || selected.uid() != unsafe { libc::geteuid() }
+            || selected.mode() & 0o7777 != 0o600
+        {
+            return Err(refused());
+        }
+        Ok(PersonalSelection {
+            device: selected.dev(),
+            inode: selected.ino(),
+            len: selected.len(),
+            modified: (selected.mtime(), selected.mtime_nsec()),
+            changed: (selected.ctime(), selected.ctime_nsec()),
+        })
+    }
+    pub(crate) fn activity_snapshot(
+        &self,
+        source: &ActivityPersonalSource<'_>,
+        current: impl Fn() -> Result<()>,
+    ) -> Result<(PersonalAccount, PersonalSnapshot, PersonalSelection)> {
+        self.check(&current)?;
+        let catalog = self.catalog()?;
+        let lease = self.lease()?;
+        let account = self.activity_account(source, &catalog)?;
+        let selection = self.activity_selection()?;
+        let snapshot = self.read(false)?;
+        if self.activity_selection()? != selection {
+            return Err(refused());
+        }
+        files::lease_current(&self.key.root().join("setup.lock"), &lease)?;
+        self.check(&current)?;
+        Ok((account, snapshot, selection))
+    }
+    /// Revalidate the ciphertext selected when this snapshot was authenticated.
+    /// Keep the setup lease through publication without decoding it a second time.
+    pub(crate) fn publish_activity_snapshot<T>(
+        &self,
+        expected: &PersonalSelection,
+        publish: impl FnOnce() -> T,
+    ) -> Result<T> {
+        let lease = self.lease()?;
+        self.check(&|| Ok(()))?;
+        if self.activity_selection()? != *expected {
+            return Err(WalletError::PersonalConflict);
+        }
+        files::lease_current(&self.key.root().join("setup.lock"), &lease)?;
+        Ok(publish())
+    }
     /// Hold the ordinary writer lease through the caller's native proposal or
     /// draft CAS. The caller may use the network boundary and must not reenter
     /// the personal store.
@@ -559,6 +694,29 @@ impl PersonalStore {
         }
         Ok(())
     }
+    fn activity_account(
+        &self,
+        source: &ActivityPersonalSource<'_>,
+        catalog: &Option<Catalog>,
+    ) -> Result<PersonalAccount> {
+        if self.scope != source.scope {
+            return Err(refused());
+        }
+        let (allocation, identity) = self
+            .derived
+            .iter()
+            .find(|(_, identity)| *identity == source.identity)
+            .ok_or_else(refused)?;
+        if network_store::allocation_receipt_digest(allocation)? != source.allocation {
+            return Err(refused());
+        }
+        let account = PersonalAccount::Derived {
+            allocation: allocation.clone(),
+            identity: *identity,
+        };
+        self.account(&account, catalog, Some(source.backend))?;
+        Ok(account)
+    }
     fn value(&self, value: &PersonalValue, catalog: &Option<Catalog>) -> Result<()> {
         value.validate(self.scope)?;
         if let Some(account) = value.account() {
@@ -575,12 +733,71 @@ impl PersonalStore {
         let catalog = self.catalog()?;
         let _lease = self.lease()?;
         let old = self.read(true)?;
+        for value in old
+            .record_origin(mutation.record_id)
+            .into_iter()
+            .chain(mutation.value.as_ref())
+        {
+            if is_activity_record(mutation.record_id, value)? {
+                return Err(refused());
+            }
+        }
         if let Some(value) = &mutation.value {
             self.value(value, &catalog)?;
         }
         let candidate = old.successor(mutation)?;
         self.publish(&old, &candidate, &admit)?;
         Ok(candidate)
+    }
+    /// Lock Catalog and setup before taking the checked Activity session and
+    /// network selection in the caller. A captured sync store uses a separate
+    /// lifecycle path and cannot enter this managed native writer.
+    pub(crate) fn prepare_activity_write(
+        &self,
+        source: &ActivityPersonalSource<'_>,
+        operation: Id,
+        record_id: Id,
+        mutation: impl FnOnce(&PersonalAccount) -> PersonalMutation,
+        current: impl Fn() -> Result<()>,
+    ) -> Result<ActivityPersonalWrite<'_>> {
+        if self.sync_lifecycle.is_some() || self.captured.is_some() {
+            return Err(refused());
+        }
+        self.check(&current)?;
+        let catalog = self.catalog()?;
+        let lease = self.lease()?;
+        let account = self.activity_account(source, &catalog)?;
+        if record_id
+            != activity_record_id(source.scope, source.allocation, &source.identity, operation)
+        {
+            return Err(refused());
+        }
+        let old = self.read(true)?;
+        if old.record_origin(record_id).is_some_and(|value| {
+            !matches!(value, PersonalValue::Annotation { account: candidate, operation: original, .. }
+                if *candidate == account && *original == operation)
+        }) {
+            return Err(refused());
+        }
+        let mutation = mutation(&account);
+        if mutation.record_id != record_id || mutation.value.as_ref().is_some_and(|value| {
+            !matches!(value, PersonalValue::Annotation { account: candidate, operation: original, .. }
+                if *candidate == account && *original == operation)
+        }) {
+            return Err(refused());
+        }
+        let candidate = old.successor(&mutation)?;
+        let revision = candidate.mutation_revision(mutation.request_id)?;
+        self.check(&current)?;
+        Ok(ActivityPersonalWrite {
+            store: self,
+            lease,
+            _catalog: catalog,
+            account,
+            old,
+            candidate,
+            revision,
+        })
     }
     pub(crate) fn apply(
         &self,

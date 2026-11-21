@@ -1021,6 +1021,106 @@ impl DisclosureLocation {
         Ok(())
     }
 }
+/// Fact projection shared by the managed actor and the stopped protected owner.
+pub(crate) fn passive_original_at_cut(
+    wallet: &mut WalletV2,
+    view: &mut VerifiedIncremental,
+    operation: &WorkflowOperation,
+    observed_at: u64,
+) -> Result<api::PassiveOriginalObservation> {
+    use crate::pndr_fee_projection::fee_cut_with_time;
+
+    let selection = view.selection_hash();
+    wallet.store.check_joint_selection(selection)?;
+    let native = operation.native_command;
+    let outbox = wallet.store.pndr_outbox(&native)?;
+    let retirement = wallet.store.conditional_retirement(native)?;
+    let height = view.height();
+    let (observation, observation_time) = fee_cut_with_time(view, height)?;
+    let included_height = if let Some(row) = &outbox {
+        wallet.pndr_retained_inclusion_height(view, row)?
+    } else {
+        wallet.pndr_context(view)?;
+        None
+    };
+    if included_height.is_some() && retirement.is_some() {
+        return Err(WalletError::History);
+    }
+    let (inclusion, authenticated_settlement_time) = match included_height {
+        Some(included_height) if included_height == height => {
+            (Some(observation.clone()), observation_time)
+        }
+        Some(included_height) => {
+            let (cut, time) = fee_cut_with_time(view, included_height)?;
+            (Some(cut), time)
+        }
+        None => (None, None),
+    };
+    let activity = ContactRuntime::retained_activity_at_cut(
+        wallet,
+        height,
+        operation,
+        outbox.as_ref().map(|row| row.tx),
+        retirement.is_some(),
+        inclusion.is_some(),
+    )?;
+    let fees = match wallet.pndr_fee_facts_at_cut(
+        view,
+        operation,
+        outbox.as_ref(),
+        retirement.as_ref(),
+        observation.clone(),
+        inclusion.clone(),
+    ) {
+        Ok(facts) => Some(facts),
+        Err(WalletError::NotSynchronized) => {
+            if let Some(retired) = &retirement {
+                let state = view.state_hash_at(retired.observed_height)
+                    .map_err(|_| WalletError::History)?;
+                if state != retired.observed_state {
+                    return Err(WalletError::History);
+                }
+            }
+            None
+        }
+        Err(error) => return Err(error),
+    };
+    let selected = view.context();
+    let nam = view.network_descriptor().nam_context();
+    let context = api::PassiveOriginalContext {
+        wallet_id: if let Some(facts) = &fees {
+            facts.context.wallet_id
+        } else {
+            wallet.store.joint_head()?.wallet_identity()
+                .map_err(|_| WalletError::History)?
+        },
+        selection: cec_abci::joint_head::Context {
+            network: selected.network,
+            config: selected.config,
+            profile: selected.profile,
+            genesis: view.genesis_hash(),
+        },
+        nam_context_hex: hex::encode(nam.identity()),
+        proof_hex: hex::encode(nam.proof),
+        policy_hex: hex::encode(nam.policy),
+    };
+    let proof_dispatched = wallet.pndr_owner_proof_dispatched(native)?;
+    let submitted = wallet.store.pndr_submission_acknowledgment(&native, outbox.as_ref())?
+        .is_some();
+    wallet.store.check_joint_selection(selection)?;
+    Ok(api::PassiveOriginalObservation {
+        activity,
+        context,
+        observation,
+        private_selection: Some(selection),
+        inclusion,
+        authenticated_settlement_time,
+        fees,
+        proof_dispatched,
+        submitted,
+        observed_at,
+    })
+}
 fn project_remote_error(
     item: &mut api::ActivityItem,
     remote_started: bool,
@@ -2943,8 +3043,6 @@ impl PndrOwnerBackend {
         original_request_sha256_hex: &str,
         observed_at: u64,
     ) -> Result<api::PassiveOriginalObservation> {
-        use crate::pndr_fee_projection::fee_cut;
-
         if self.authority.is_none() {
             return Err(WalletError::RecoveryGuarded);
         }
@@ -2961,97 +3059,16 @@ impl PndrOwnerBackend {
         }) {
             return Err(WalletError::Busy);
         }
-        let native = operation.native_command;
-        let outbox = self.wallet.store.pndr_outbox(&native)?;
-        let retirement = self.wallet.store.conditional_retirement(native)?;
-        let height = self.view.height();
-        let observation = fee_cut(&mut self.view, height)?;
-        let included_height = if let Some(row) = &outbox {
-            self.wallet.pndr_retained_inclusion_height(&mut self.view, row)?
-        } else {
-            self.wallet.pndr_context(&mut self.view)?;
-            None
-        };
-        if included_height.is_some() && retirement.is_some() {
-            return Err(WalletError::History);
-        }
-        let inclusion = included_height
-            .map(|included_height| {
-                if included_height == height {
-                    Ok(observation.clone())
-                } else {
-                    fee_cut(&mut self.view, included_height)
-                }
-            })
-            .transpose()?;
-        let mut activity = self.contact.retained_activity_at_cut(
-            &mut self.wallet,
-            height,
-            &operation,
-            outbox.as_ref().map(|row| row.tx),
-            retirement.is_some(),
-            inclusion.is_some(),
-        )?;
+        let mut observation =
+            passive_original_at_cut(&mut self.wallet, &mut self.view, &operation, observed_at)?;
         if let Some(pending) = self
             .pending
             .as_ref()
             .filter(|p| p.operation.command == operation.command)
         {
-            project_remote_error(&mut activity, pending.remote_started, pending.error);
+            project_remote_error(&mut observation.activity, pending.remote_started, pending.error);
         }
-        let fees = match self.wallet.pndr_fee_facts_at_cut(
-            &mut self.view,
-            &operation,
-            outbox.as_ref(),
-            retirement.as_ref(),
-            observation.clone(),
-            inclusion.clone(),
-        ) {
-            Ok(facts) => Some(facts),
-            Err(WalletError::NotSynchronized) => {
-                if let Some(retired) = &retirement {
-                    let state = self.view.state_hash_at(retired.observed_height)
-                        .map_err(|_| WalletError::History)?;
-                    if state != retired.observed_state {
-                        return Err(WalletError::History);
-                    }
-                }
-                None
-            }
-            Err(error) => return Err(error),
-        };
-        let selected = self.view.context();
-        let nam = self.view.network_descriptor().nam_context();
-        let context = api::PassiveOriginalContext {
-            wallet_id: if let Some(facts) = &fees {
-                facts.context.wallet_id
-            } else {
-                self.wallet.store.joint_head()?.wallet_identity()
-                    .map_err(|_| WalletError::History)?
-            },
-            selection: cec_abci::joint_head::Context {
-                network: selected.network,
-                config: selected.config,
-                profile: selected.profile,
-                genesis: self.view.genesis_hash(),
-            },
-            nam_context_hex: hex::encode(nam.identity()),
-            proof_hex: hex::encode(nam.proof),
-            policy_hex: hex::encode(nam.policy),
-        };
-        let proof_dispatched = self.wallet.pndr_owner_proof_dispatched(native)?;
-        let submitted = self.wallet.store.pndr_submission_acknowledgment(&native, outbox.as_ref())?
-            .is_some();
-        Ok(api::PassiveOriginalObservation {
-            activity,
-            context,
-            observation,
-            inclusion,
-            fees,
-            proof_dispatched,
-            submitted,
-            observed_at,
-        })
+        Ok(observation)
     }
     fn incoming_activity_facts(&mut self, tx_id_hex: &str) -> Result<api::IncomingActivityFacts> {
         let service_valid_until = self.services.config.required_until;
@@ -3990,6 +4007,7 @@ impl PndrOwnerBackend {
                     | Command::Continue { .. }
                     | Command::ObserveOriginal { .. }
                     | Command::IncomingActivity { .. }
+                    | Command::PassiveActivity { .. }
             } | TypedRuntimeCommand::CommandStatus { .. }
         ) {
             self.queried_contact = None;
@@ -4397,7 +4415,10 @@ impl PndrOwnerBackend {
                 }
                 // Historical recipient import stays readable if service time
                 // cannot independently qualify fresh eligibility.
-                let now = if matches!(&operation, Command::IncomingActivity { .. }) {
+                let now = if matches!(
+                    &operation,
+                    Command::IncomingActivity { .. } | Command::PassiveActivity { .. }
+                ) {
                     0
                 } else {
                     self.services.trusted_now()?
@@ -5087,6 +5108,15 @@ impl PndrOwnerBackend {
                     Command::Activity { after, limit } => {
                         let page = self.activity_page(after.as_deref(), limit)?;
                         self.response(ResponseStatus::Observed, page, None)
+                    }
+                    Command::PassiveActivity { after, limit } => {
+                        if self.authority.is_none() || self.recovered_observation {
+                            return Err(WalletError::RecoveryGuarded);
+                        }
+                        let page = passive_activity_page(
+                            &mut self.wallet, &mut self.view, after.as_deref(), limit,
+                        )?;
+                        self.response(ResponseStatus::Observed, Response::PassiveActivity { page }, None)
                     }
                     Command::IncomingActivity { tx_id_hex } => {
                         let facts = self.incoming_activity_facts(&tx_id_hex)?;
@@ -8263,6 +8293,119 @@ fn receive_discovery_has_headroom(deadline: Option<Instant>, now: Instant) -> bo
     deadline.is_some_and(|end| {
         end.checked_duration_since(now)
             .is_some_and(|remaining| remaining > Duration::from_secs(75))
+    })
+}
+
+/// Reuse the protected workflow and imported-output indexes without invoking
+/// the generic Activity path's contribution reconciliation or pending-state updates.
+pub(crate) fn passive_activity_page(
+    wallet: &mut WalletV2,
+    view: &mut VerifiedIncremental,
+    after: Option<&str>,
+    limit: u16,
+) -> Result<api::PassiveActivityPage> {
+    use crate::wallet_store::pndr_workflow_store::WorkflowIntent;
+    use api::{ActivityCursor, PassiveActivityItem, PassiveActivityKind};
+
+    if limit == 0 || limit > api::MAX_ACTIVITY {
+        return Err(WalletError::Limit);
+    }
+    let cursor = after
+        .map(|value| api::activity_cursor(value).ok_or(WalletError::Request))
+        .transpose()?;
+    let selected = wallet.pndr_context(view)?;
+    let nam = view.network_descriptor().nam_context();
+    let selection = view.selection_hash();
+    let context = api::PassiveOriginalContext {
+        wallet_id: wallet.store.joint_head()?.wallet_identity()
+            .map_err(|_| WalletError::History)?,
+        selection: cec_abci::joint_head::Context {
+            network: selected.network_id,
+            config: selected.config_hash,
+            profile: selected.profile_id,
+            genesis: view.genesis_hash(),
+        },
+        nam_context_hex: hex::encode(nam.identity()),
+        proof_hex: hex::encode(nam.proof),
+        policy_hex: hex::encode(nam.policy),
+    };
+    let height = view.height();
+    let observation = crate::pndr_fee_projection::fee_cut(view, height)?;
+    let mut items = Vec::with_capacity(usize::from(limit));
+    let mut remaining = limit;
+    let mut next_after = None;
+    let incoming_after = match cursor {
+        Some(ActivityCursor::Incoming(nf)) => Some(nf),
+        previous => {
+            let after = match previous {
+                Some(ActivityCursor::Outgoing(id)) => Some(id),
+                _ => None,
+            };
+            let (operations, more) = wallet.store.pndr_workflow_operation_page(after, limit)?;
+            for operation in operations {
+                let kind = match &operation.intent {
+                    WorkflowIntent::Payment(_) => PassiveActivityKind::Payment,
+                    WorkflowIntent::ReservedPayment(_) => PassiveActivityKind::ReserveOnly,
+                    WorkflowIntent::Contribution(approval) if approval.request.certify_only => {
+                        PassiveActivityKind::CertifyOnlyContribution
+                    }
+                    WorkflowIntent::Contribution(_) => PassiveActivityKind::FeeContribution,
+                    WorkflowIntent::Supply(_) => PassiveActivityKind::Supply,
+                    WorkflowIntent::Swap(_) => PassiveActivityKind::Swap,
+                };
+                let request_hash = match kind {
+                    PassiveActivityKind::Supply | PassiveActivityKind::Swap => None,
+                    _ => Some(crate::native_session_operation_review::original_request_sha256(
+                        &operation.fee_original()?,
+                    )?),
+                };
+                let command_id = hex::encode(operation.command);
+                remaining -= 1;
+                items.push(PassiveActivityItem::Outgoing { command_id, request_hash, kind });
+            }
+            if more || remaining == 0 {
+                let Some(PassiveActivityItem::Outgoing { command_id, .. }) = items.last() else {
+                    return Err(WalletError::Artifact);
+                };
+                next_after = Some(format!("outgoing:{command_id}"));
+                remaining = 0;
+            }
+            None
+        }
+    };
+    if remaining > 0 {
+        let (associations, more) = wallet.store.pndr_imported_associations(incoming_after, remaining)?;
+        if more {
+            let last = associations.last().ok_or(WalletError::Artifact)?;
+            next_after = Some(format!("incoming:{}", hex::encode(last.nullifier)));
+        }
+        for association in associations {
+            let nf = association.nullifier;
+            let note = wallet.store.nam_note(&nf)?.ok_or(WalletError::Note)?;
+            if note.internal {
+                continue;
+            }
+            if association.tid != note.origin
+                || note.nullifier != nf
+                || association.commitment != note.commitment
+                || association.output_index != note.output_index
+                || association.position != note.position
+                || association.network != context.selection.network
+                || association.profile != context.selection.profile
+                || association.genesis != context.selection.genesis
+            {
+                return Err(WalletError::Note);
+            }
+            items.push(PassiveActivityItem::Incoming { tx_id_hex: hex::encode(note.origin) });
+        }
+    }
+    wallet.store.check_joint_selection(selection)?;
+    Ok(api::PassiveActivityPage {
+        context,
+        observation,
+        private_selection: selection,
+        items,
+        next_after,
     })
 }
 

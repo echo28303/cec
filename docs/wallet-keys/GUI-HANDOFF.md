@@ -61,6 +61,15 @@ executes `--s00` and publishes the allowlisted facts through the attached
 session and selection gate. Monetary and operational evidence keep their
 separate native owners.
 
+## W21–W27.03 S01 logical Activity
+
+Use the selected account's native operational owner to acquire Activity. Keep
+native cursor and operation references in the trusted host. Display coverage
+alongside results and keep exact original status, fees and protection evidence
+available in detail. The host applies lifecycle events immediately and conceals
+private copies on Lock, close or selection change. Reacquire after unlock or a
+binding change. [S01 Activity caller contract](W21-W27-03-BACKEND.md#s01-logical-activity)
+
 ## B06 current chain trust join
 
 The trusted native host can provision exact independent pin expectations through

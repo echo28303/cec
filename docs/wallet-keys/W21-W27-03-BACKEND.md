@@ -42,11 +42,185 @@ The example uses the normal Linux
 `wallet-accounts-candidate,pndr-local-network-candidate` closure. A standalone
 manifest isolates the normal dependency graph from workspace dev dependencies.
 
+## S01 logical Activity
+
+Activity uses the selected protected original Derived account and its existing
+native financial owner. The trusted host holds the wallet session, the
+authenticated `AccountRoute`, the current saved network selector, the full
+network, configuration, profile and genesis tuple, and the matching managed
+client. The S00 account-capability read can identify a methods-only session.
+Activity checks operational authority at acquisition. Imported, viewing-only,
+recovery-only, recovered and shared-writer accounts use their own native owners.
+The public Rust methods use the normal Linux
+`wallet-accounts-candidate,pndr-local-network-candidate` build. [Native Activity implementation](../../crates/cec-wallet/src/native_logical_activity.rs)
+
+### Acquiring and displaying a bounded window
+
+1. Attach the unlocked native session to `NativeNetwork`. Call
+   `acquire_logical_activity(wallet, session, account, client, personal)`
+   with the matching managed `Arc<RuntimeClient>` and optional authenticated
+   `PersonalRecords`. Keep the returned `NativeActivityWindow` and subsequent
+   cursor handles inside the trusted host.
+2. Call `publish_logical_activity_page(wallet, session, account, client, personal, window, filter, limit, cursor, present)`
+   for the current query. Use a limit from 1 through 32 and `None` for the
+   first page. Treat the page and its coverage as one result.
+   Reuse the captured window for filter and search changes and start a new
+   page sequence for the changed filter. Use `next` for the same filter within
+   that window. The native cursor is omitted from the serialized page.
+   A changed owner head or personal revision requires a new acquisition.
+   An empty filtered page describes its captured window.
+3. Use `publish_logical_activity_detail(wallet, session, account, client, personal, window, key, present)`
+   with the same bindings and the native operation key from the window. A
+   child or attached contribution is accessible by its own key in the parent
+   detail. Display captured observations as of their cuts. When the user checks
+   again, read the same exact original through its passive owner or acquire
+   a fresh window.
+
+`NativeActivityFilter` accepts direction, kind, status, exact account and
+full context, exact asset ID, local retention dates and text up to 256 bytes
+without control characters.
+The `Sent` direction includes outgoing originals at any stage. Use the row's
+separate status for the result. Date bounds apply to rows with a recorded local
+retention time. Account and context filters are limited to the already
+authorized selection. Text matches technical references, exact asset references
+including `CEC`, visible friendly labels and advisory contact names for an
+unambiguous scoped match. A child can match the complete filter on its own terms, returning the parent once. Keep note text out of search. Hide Amounts excludes
+concealed fields from matches before display.
+
+The native adapter enumerates references with the owner's bounded
+`PassiveActivity`, then uses exact `ObserveOriginal` and `IncomingActivity`
+reads for financial detail. Keep those owner responses in the trusted host.
+Legacy `Activity`, `Query` and `FeeFacts` can reconcile contribution state.
+Invoke those separate owner actions deliberately.
+
+After reauthentication of a stopped owner, call `open_retained_activity_owner`
+on `NativeWallet` with that owner's independently authenticated application
+genesis. Pass the opaque owner to
+`acquire_retained_activity(wallet, session, account, client, personal, owner)`.
+This path authenticates the retained store and signed checkpoint locally. It
+uses the matching managed client to open the original route and request records.
+Show the returned freshness with the retained observation. A current cut also
+requires independent chain trust. The stopped reader reports partial incoming
+coverage. Recipient receipt and current eligibility come from the selected live
+recipient owner. [Stopped owner implementation](../../crates/cec-wallet/src/native_retained_activity.rs)
+
+Rows sort by local route retention time descending with missing times last,
+then by authenticated inclusion or receive height descending with missing
+heights last, then by immutable operation key. The order describes the acquired
+window. Name the basis beside the date. A height orders checkpoint evidence
+without supplying a date. Keep observation time separate from initiation and
+settlement. The split parent uses the earliest recorded child retention time.
+A new observation or expired quote supplies no settlement time.
+
+Acquisition reads up to 32 owner pages of up to 32 references under one
+authenticated head. It checks a bounded local route index for pre-actor intents,
+joins the captured relationships and sorts the window before display pagination.
+Coverage gives the enumeration checkpoint, whether the scan reached its bound
+with a remaining owner cursor, and gaps in exact originals or incoming evidence.
+A fresh acquisition replaces the window. An unsupported family or missing
+original has its own unavailable reason.
+
+### Display fields and owning evidence
+
+Show one row for an atomic payment and expand the ordered intended payment legs
+under that row. Keep split parent and constituent identities distinct. A saved
+group supplies association and order. Each assigned original supplies its own
+fee, settlement and protection. Group completion requires verified finality and
+established initial protection for every assigned part. A conditional fee
+contribution has its own exact original and immutable fee. Its retained request
+supplies the target transaction identity. Attach the unique matching payment
+or Reserve-only original in the captured window. Keep the contribution
+inspectable with its exact target reference when the owning row is outside the
+window or ambiguous. The target's approved fee stays on its own original. Wallet change, proofs, progress observations and exact retries do
+not add financial rows. [Batch and fee contracts](W16-W20-BACKEND.md#s05--managed-batch-execution-and-guided-splits)
+
+Present independently observed transport, preparation, initial protection,
+submission and signed inclusion as separate fields. A retained transport reply
+describes what was returned for that exact request. It can remain `Unknown`
+when later owner evidence confirms the original. A prepared transaction ID
+identifies the candidate. Signed inclusion establishes confirmation at the
+checkpoint. Owner observation time uses the local clock. A profile that retains
+signed consensus time supplies it at the exact inclusion height under
+`authenticated_settlement_time`. The field is absent when the selected profile
+or retained evidence lacks that time. Current protection health and
+recoverability need their own checked evidence. Preserve verified historical facts even when current evidence is
+unavailable. [Passive original contract](W16-W20-BACKEND.md#s07--activity-passive-observation-and-wallet-lifecycle)
+
+| Field | Display meaning |
+| --- | --- |
+| Account, context and operation | Native authenticated account and configured network tuple. `original_id` and the full request hash identify an approved outgoing command. A local split uses its saved group identity, with exact independent children. |
+| Asset, recipient and amount | Exact asset IDs and canonical decimal strings of atomic units. Format names and precision using the independently authenticated registry for the same context when available. The outgoing leg carries the approved recipient root and intended amount. An incoming leg carries only the inspecting account's authenticated import. |
+| Approved fee and deadline | The immutable approved request provides `approved_cec`, any `approved_quote_valid_until_local_unix` and the retained admission policy when present. Quote expiry follows its local or service clock. A signed cutoff follows the supported candidate grammar and the retained network policy's basis. An explicit legacy contribution choice supplies no new signed deadline. |
+| Funding, reserve, collection and retirement | Funding shows owner-checked restricted input totals, principal and change by asset when available. A network Reserve appears as a separate observed fact. Collection includes a checked fee amount and checkpoint. Uncollected release has its own checked cut. Keep PNDR service funding separate. |
+| Recipient receipt and availability | `Received` requires the inspecting owner's authenticated output at its exact index. `AvailableAtCut` requires matched public/private scans and unspent, unlocked eligibility at acquisition. Keep earlier authenticated receipt when current eligibility is unavailable. Sender identity, incoming request `Paid` and sender-visible recipient reading stay unverified. |
+| Local label and note | Optional wallet-personal metadata bound to the immutable operation, allocation, wallet and full account context. Use it for local display. Recipient identity, payment messages and settlement come from their own sources. |
+
+Apply Hide Amounts at the native display boundary, including expanded detail
+and any display-derived search or copy. The ordinary detail supplies amounts,
+fees and free-text metadata to serialization only when the current privacy
+setting exposes them. Identifiers and asset references are also private wallet
+display data. Keep those results in the active unlocked view. Conceal copied
+lists, detail, results and in-progress annotation edits on Lock, close, OS
+revocation or selection/context change. The native publication boundary
+revalidates the active scope, custody CURRENT, captured financial head and
+optional PersonalRecords snapshot before releasing display data.
+An A→B→A selection requires a fresh acquisition, even if it ends on the same
+account and network. The presentation callback renders or copies DATA and
+returns before any native reentry.
+
+### Private annotations and actions
+
+Use `edit_activity_annotation(wallet, session, account, client, personal, window, key, edit)`
+with the current native window and exact operation key. The edit contains the
+request ID, expected revision and optional record. Open the authenticated
+`PersonalRecords` handle with `NativeWallet::open_personal_records`. If first
+initialization advances custody CURRENT, reacquire invalidated handles before
+starting the Activity window. `ActivityAnnotationText` accepts an optional
+nonblank friendly label up to 256 bytes without control characters and a note
+up to 4,096 bytes without NUL. Hide Amounts also conceals these free-text fields.
+Show an absent annotation, a removed record and a conflict as separate states.
+Existing annotations decode with the label absent. The protected encoding
+omits an absent label and preserves their original revision identity.
+
+Use the same request ID, expected revision and edit bytes after an uncertain
+reply. Exact replay acknowledges the original mutation revision and returns the
+current annotation state. Fresh writes compare the expected revision against
+the authenticated current head. Reacquire the window after an edit. Reacquire
+the protected wallet, selected view and original association after restart.
+A pending personal candidate can block the annotated read. Acquire the
+financial window with `personal = None`, then pass the authenticated
+`PersonalRecords` and the exact previous edit to the same metadata writer.
+Removal commits a terminal metadata tombstone for that operation's annotation.
+Earlier backups or synced copies can retain the text. Independent wallets sharing
+account authority have their own personal scope. Existing same-wallet personal
+sync and recovery flows require their own native actions. [Protected Activity annotations](../../crates/cec-wallet/src/native_activity_annotations.rs)
+
+The user can inspect the original, copy a permitted display identifier and
+explicitly check the same original's passive status when the operation exposes
+that action. Offer removal for private metadata only. Approved originals keep
+their fee, restrictions and delivery obligations through uncertain outcomes and
+restart. Deliberate reconciliation,
+continuation, additional fees and protection repair use their own native owners
+and approvals. Receipt sharing and export belong to S02. Repeat belongs to
+S13. [Pinned Activity decisions](https://github.com/echo28303/cec-wallet-design/blob/4203b4ca1ca4133800f72afa5e62548e147a9026/docs/archive/2026-11-13/REGISTER.md#w21--activity-transaction-details-receipts-and-exports)
+
+Current outgoing support covers ordinary payments, guided splits, Reserve-only
+originals and conditional contributions including certify-only requests.
+Staking, swaps and supply report unavailable owner coverage. Operator activity
+and provider service management each retain their owning paths. Use recipient
+Activity for the currently inspecting wallet's own import observations.
+An incoming transaction row contains only that owner's output indexes. The row
+uses `AvailableAtCut` when every included output qualifies at the checked cut.
+[Recipient and sender owner reads](../../crates/cec-wallet/PNDR-OWNER-API.md#passive-native-activity)
+
+The normal `send_financial` example provides `w21-activity` and
+`w21-activity-cold` phases for authenticated stopped-owner readback against
+the selected isolated fixture. [Native Activity example](../../crates/cec-wallet/examples/send_financial/logical_activity_fixture.rs)
+
 ## Native owners for later slices
 
 | Slice | Current owner and boundary |
 | --- | --- |
-| S01 Activity | `native_activity`, `native_incoming_activity` and optional history own bounded original observations. Logical grouping, search and annotation joins are future work. Recipient views keep unproved Paid and sender facts unknown. |
 | S02 Receipts and export | `native_secret_output` and the [disclosure contract](../disclosure/CONTRACT.md) own scoped consent and proof strength. Selected native Transfer and canonical Swap payout disclosure have different support. Deliberate exact local history export remains separate. |
 | S03 Service routes and privacy | `private_network` and `native_privacy_display` own purpose-bound routes and local masking. Tor-required profiles fail closed. Integrated service selection and local privacy composition require their own evidence. |
 | S04 Protection | `pndr_send_protection`, `pndr_archive_verifier` and `native_session_repair` own current evidence and narrowly scoped repair. Awaiting protection and unchecked services remain distinct. W22.04 fee and funding policy is deferred. |

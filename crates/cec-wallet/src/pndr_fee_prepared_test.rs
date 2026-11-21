@@ -6,18 +6,14 @@ use crate::{
         ContributionApproval, ContributionRequest, FinancialState, Quote, ServiceAllowance,
     },
     pndr_contact_runtime::ContactRuntime,
-    pndr_send_contact::PinnedContactWorker,
     wallet_v2::WalletV2,
 };
-use cec_crypto::pndr_contacts::RequestContext;
 use cec_nam::{
     note::{FieldBytes, NATIVE, Opening},
     operation::Candidate,
     proof::{Prover, SpendWitness},
 };
 use pndr_send_store::SendRequestData;
-use sha2::{Digest, Sha256};
-use std::os::unix::fs::PermissionsExt;
 
 #[test]
 #[ignore = "S10 real encrypted prepared fee intent and common-writer terminal proof"]
@@ -277,33 +273,17 @@ fn prepared_conditional_terminal_retains_unknown_proof_history_and_releases_only
         .unwrap()
         .unwrap();
     let generation = wallet.store.generation();
-    // This fixture exercises the same retained projection as S07 with the
-    // quorum/common-ledger cut established above. No contact worker is used.
-    let executable = root.join("unused-contact-worker");
-    let bytes = b"#!/bin/false\n";
-    fs::write(&executable, bytes).unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o500)).unwrap();
-    let contact = ContactRuntime {
-        own_root: [11; 32],
-        change_root: [12; 32],
-        context: RequestContext {
-            network: context.network,
-            config: context.config,
-            profile: context.profile,
-            genesis: genesis.genesis_hash(),
-        },
-        worker: PinnedContactWorker::pin(&executable, Sha256::digest(bytes).into()).unwrap(),
-    };
-    let observation = contact
-        .retained_activity_at_cut(
-            &mut wallet,
-            data.observed_height,
-            &operation,
-            None,
-            false,
-            false,
-        )
-        .unwrap();
+    // The quorum/common-ledger cut established above is sufficient for the
+    // retained projection. It does not need contact services.
+    let observation = ContactRuntime::retained_activity_at_cut(
+        &mut wallet,
+        data.observed_height,
+        &operation,
+        None,
+        false,
+        false,
+    )
+    .unwrap();
     assert!(observation.valid());
     assert!(observation.financial == FinancialState::Preparing);
     assert_eq!(observation.verified_height, data.observed_height);
