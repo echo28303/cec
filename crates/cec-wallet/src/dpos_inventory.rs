@@ -2,6 +2,10 @@
 //! and source-bound core/S06 entry consumers. This module returns no replay or writer capability.
 use super::*;
 use crate::dpos_owner::lifetime_value;
+use crate::restricted_holdings::{
+    EconomicValue, Quanta, StakingClaimQuantity, StakingClaimSource, StakingEntryStatus,
+    StakingInventory, StakingPosition, StakingWithdrawal,
+};
 use cec_ledger::{
     NetworkDescriptor,
     staking::{CommissionKind, ReserveResult, State},
@@ -78,6 +82,43 @@ pub(crate) struct InventorySummary {
     pub(crate) pools: Vec<serde_json::Value>,
     #[serde(skip)]
     pub(crate) restricted: Option<crate::restricted_holdings::StakingHoldings>,
+    #[serde(skip)]
+    staking: Option<StakingInventory>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Projection {
+    None,
+    Restricted,
+    Staking { signed_seconds: Option<u128> },
+}
+
+impl Projection {
+    fn staking(self) -> Option<StakingInventory> {
+        matches!(self, Self::Staking { .. }).then(StakingInventory::default)
+    }
+}
+
+impl StakingInventory {
+    fn push_position(&mut self, position: StakingPosition) -> Result<()> {
+        if self.positions.len() >= crate::restricted_holdings::MAX_RESTRICTED_POSITIONS {
+            return Err(WalletError::Limit);
+        }
+        self.positions.push(position);
+        Ok(())
+    }
+
+    fn pending_operation(&mut self, included: bool) -> Result<()> {
+        self.pending_operations = self
+            .pending_operations
+            .checked_add(1)
+            .ok_or(WalletError::Limit)?;
+        self.included_unconfirmed = self
+            .included_unconfirmed
+            .checked_add(u64::from(included))
+            .ok_or(WalletError::Limit)?;
+        Ok(())
+    }
 }
 #[derive(Clone, Copy)]
 enum Domain {
@@ -916,7 +957,7 @@ fn opening_summary(
     output: usize,
     secret: cec_nam::note::FieldBytes,
     state: &State,
-) -> Result<(serde_json::Value, Option<Units>)> {
+) -> Result<(serde_json::Value, Option<Units>, bool)> {
     let (cm, metadata) = s.outputs.get(output).ok_or(WalletError::Artifact)?;
     let nf = opening
         .nullifier(s.binding, s.profile, secret.field())
@@ -1010,7 +1051,7 @@ fn opening_summary(
                 .map(|r| lifetime_value(r.metadata.units.get()))
                 .into();
             row["target_atoms"] = selected.target_atoms.into();
-            return Ok((row, current_assets));
+            return Ok((row, current_assets, current));
         }
         let pool = state
             .pool_for(metadata.pool)
@@ -1054,7 +1095,107 @@ fn opening_summary(
         row["current_value_asset_quanta"] = total.get().into();
         row["target_atoms"] = selected.target_atoms.into();
     }
-    Ok((row, current_assets))
+    Ok((row, current_assets, current))
+}
+
+fn staking_position(
+    state: &State,
+    secret: cec_nam::note::FieldBytes,
+    statement: &Statement,
+    source: (Id, (u64, u32), usize),
+    assets: Units,
+    locked: bool,
+    signed_seconds: Option<u128>,
+) -> Result<StakingPosition> {
+    let (transaction, (height, transaction_index), output_index) = source;
+    let (commitment, metadata) = statement
+        .outputs
+        .get(output_index)
+        .ok_or(WalletError::History)?;
+    let class = metadata.class;
+    let mut id = [0; 32];
+    hkdf::Hkdf::<Sha256>::new(
+        Some(b"CEC/W23/private-staking-position/v1"),
+        &secret.bytes(),
+    )
+    .expand(&commitment.bytes(), &mut id)
+    .map_err(|_| WalletError::Crypto)?;
+    let units = cec_nam::amount::Atomic(metadata.units.get()).into();
+    let quantity = if class.is_shares()
+        || matches!(
+            class,
+            Class::Reserved | Class::TargetReserved | Class::MoveReserved
+        ) {
+        StakingClaimQuantity::Shares(units)
+    } else {
+        StakingClaimQuantity::AssetQuanta(Quanta(units))
+    };
+    // The PendingEntry metadata height is an initial-height sentinel. Only a
+    // checked entry decision supplies the effective height for its conversion.
+    let (pending_entry, effective_height) = if class == Class::PendingEntry {
+        let entry = state
+            .entry_record_checked(metadata.reservation)
+            .map_err(|_| WalletError::History)?
+            .ok_or(WalletError::History)?;
+        if entry.pending != *metadata {
+            return Err(WalletError::History);
+        }
+        match &entry.result {
+            Some(result) if result.quote.is_some() => (
+                Some(StakingEntryStatus::Accepted {
+                    effective_height: result.effective_height,
+                }),
+                Some(result.effective_height),
+            ),
+            Some(result) => (
+                Some(StakingEntryStatus::NoEntry {
+                    effective_height: result.effective_height,
+                }),
+                None,
+            ),
+            None => (Some(StakingEntryStatus::AwaitingDecision), None),
+        }
+    } else {
+        (None, Some(metadata.effective_height))
+    };
+    let maturity_seconds = (metadata.maturity_seconds != 0).then_some(metadata.maturity_seconds);
+    let withdrawal = if locked {
+        StakingWithdrawal::LocalLock
+    } else if maturity_seconds
+        .zip(signed_seconds)
+        .is_some_and(|(maturity, signed)| signed < maturity)
+    {
+        StakingWithdrawal::BeforeMaturity
+    } else if matches!(
+        class,
+        Class::Exit | Class::Resolved | Class::Mature | Class::EntryResidual
+    ) {
+        StakingWithdrawal::NotEvaluated
+    } else {
+        StakingWithdrawal::RestrictedClass
+    };
+    Ok(StakingPosition {
+        id,
+        pool: metadata.pool,
+        class,
+        role: metadata.role,
+        quantity,
+        value: EconomicValue::from_units(assets),
+        source: StakingClaimSource {
+            transaction,
+            height,
+            transaction_index,
+            output_index: u16::try_from(output_index).map_err(|_| WalletError::Limit)?,
+            action: statement.action,
+            commission_shares: statement.commission_selection.is_some(),
+        },
+        effective_height,
+        maturity_seconds,
+        pending_entry,
+        locked,
+        protocol_reserved: class.is_reserved(),
+        withdrawal,
+    })
 }
 
 pub(crate) fn audit_commission_inventory(
@@ -1063,7 +1204,7 @@ pub(crate) fn audit_commission_inventory(
     genesis: &cec_ledger::Ledger,
     completion: InventoryCompletion,
 ) -> Result<InventorySummary> {
-    audit_commission_inventory_inner(store, view, genesis, completion, false)
+    audit_commission_inventory_inner(store, view, genesis, completion, Projection::None)
 }
 
 fn audit_commission_inventory_inner(
@@ -1071,7 +1212,7 @@ fn audit_commission_inventory_inner(
     view: &mut impl DposRecoveryView,
     genesis: &cec_ledger::Ledger,
     completion: InventoryCompletion,
-    project_restricted: bool,
+    projection: Projection,
 ) -> Result<InventorySummary> {
     let d = genesis.descriptor();
     store.check_dpos_owner_ledger_format(genesis)?;
@@ -1083,7 +1224,7 @@ fn audit_commission_inventory_inner(
         return Err(WalletError::Network);
     }
     if d.dpos_b10_retained_frontier_local() {
-        return frontier_inventory::audit(store, view, genesis, completion, project_restricted);
+        return frontier_inventory::audit(store, view, genesis, completion, projection);
     }
     let domain = Domain::select(d)?;
     if !matches!(domain, Domain::MixedCore | Domain::FundedEntry)
@@ -1481,6 +1622,7 @@ fn audit_commission_inventory_inner(
         results: vec![],
         pools: vec![],
         restricted: None,
+        staking: projection.staking(),
     };
     #[cfg(test)]
     let mut b04_companion_statements = Vec::new();
@@ -1520,6 +1662,11 @@ fn audit_commission_inventory_inner(
             Some(c) => view.applied(&c.id)?,
             None => None,
         };
+        if let Some(inventory) = &mut summary.staking
+            && status.confirmed.is_none()
+        {
+            inventory.pending_operation(actual.is_some())?;
+        }
         if completion == InventoryCompletion::Complete && status.confirmed.is_none() {
             return Err(WalletError::RecoveryGuarded);
         }
@@ -1799,7 +1946,7 @@ fn audit_commission_inventory_inner(
             _ => return Err(WalletError::History),
         }
         for (output, opening) in witness.output_claims().iter().enumerate() {
-            let (mut row, assets) = opening_summary(opening, s, output, secret, &state)?;
+            let (mut row, assets, current) = opening_summary(opening, s, output, secret, &state)?;
             if status.confirmed.is_some() {
                 let private = store.dpos_claim(&s.outputs[output].0.bytes())?;
                 if private.plan != plan.id
@@ -1831,8 +1978,29 @@ fn audit_commission_inventory_inner(
             {
                 return Err(WalletError::History);
             }
-            if project_restricted {
+            if projection == Projection::Restricted {
                 restricted_claims.push((nf, opening.metadata.class as u8, assets));
+            }
+            if let (Projection::Staking { signed_seconds }, Some(inventory)) =
+                (projection, &mut summary.staking)
+                && status.confirmed.is_some()
+            {
+                if current {
+                    inventory.push_position(staking_position(
+                        &state,
+                        secret,
+                        s,
+                        (c.id, at, output),
+                        assets.ok_or(WalletError::History)?,
+                        store.dpos_claim_locked(&nf)?,
+                        signed_seconds,
+                    )?)?;
+                } else {
+                    inventory.spent_claims = inventory
+                        .spent_claims
+                        .checked_add(1)
+                        .ok_or(WalletError::Limit)?;
+                }
             }
             row["inclusion_height"] = at.0.into();
             row["inclusion_index"] = at.1.into();
@@ -2112,7 +2280,7 @@ fn audit_commission_inventory_inner(
     for statement in b04_companion_statements {
         b04_core_dispatch_companion(store, d, &statement)?;
     }
-    if monetary && project_restricted {
+    if monetary && projection == Projection::Restricted {
         use crate::restricted_holdings::{EconomicValue, RestrictedPosition, StakingHoldings};
         let mut holdings = StakingHoldings {
             positions: Vec::new(),
@@ -2157,10 +2325,54 @@ pub(crate) fn collect_staking_holdings(
     {
         return Ok(None);
     }
-    Ok(
-        audit_commission_inventory_inner(store, view, genesis, InventoryCompletion::Retain, true)?
-            .restricted,
-    )
+    Ok(audit_commission_inventory_inner(
+        store,
+        view,
+        genesis,
+        InventoryCompletion::Retain,
+        Projection::Restricted,
+    )?
+    .restricted)
+}
+
+/// Selected stopped-owner staking DATA. The shared owning audit still checks all
+/// applicable private history and public holdings before yielding bounded rows.
+pub(crate) fn collect_staking_inventory(
+    store: &mut WalletStore,
+    view: &mut cec_abci::client_trust::StoppedStakingInventory<'_>,
+    genesis: &cec_ledger::Ledger,
+) -> Result<Option<StakingInventory>> {
+    let descriptor = genesis.descriptor();
+    if (!descriptor.dpos_b10_retained_frontier_local() && !supports(descriptor))
+        || !genesis
+            .staking()
+            .is_some_and(|state| state.config().pr01_h())
+    {
+        return Ok(None);
+    }
+    let signed_seconds = view
+        .consensus_time()
+        .and_then(|time| u128::try_from(time.seconds).ok());
+    let mut inventory = audit_commission_inventory_inner(
+        store,
+        view,
+        genesis,
+        InventoryCompletion::Retain,
+        Projection::Staking { signed_seconds },
+    )?
+    .staking
+    .ok_or(WalletError::History)?;
+    inventory
+        .positions
+        .sort_unstable_by_key(|position| position.id);
+    if inventory
+        .positions
+        .windows(2)
+        .any(|pair| pair[0].id == pair[1].id)
+    {
+        return Err(WalletError::History);
+    }
+    Ok(Some(inventory))
 }
 
 type OrdinaryHistory = BTreeMap<Id, (cec_nam::operation::Candidate, (u64, u32), Vec<u8>)>;

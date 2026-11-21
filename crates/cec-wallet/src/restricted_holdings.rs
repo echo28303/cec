@@ -3,6 +3,13 @@ use crate::native_amounts::Amount;
 use cec_nam::{amount::Atomic, dpos::Units};
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "pndr-local-network-candidate")]
+use cec_nam::{
+    Id,
+    dpos::{Action, Class},
+    genesis_partition::Role,
+};
+
 pub const MAX_RESTRICTED_POSITIONS: usize = 256;
 
 /// Quanta have a separate dimension from payment atoms. Both use S01's strict
@@ -82,6 +89,150 @@ impl StakingHoldings {
                     && (1..=13).contains(&p.class)
             })
             && self.total().is_some()
+    }
+}
+
+/// Native-only facts about the selected owner's current confirmed claims. The
+/// display layer must apply its privacy setting before publishing any fields.
+#[cfg(feature = "pndr-local-network-candidate")]
+#[derive(Default, Serialize)]
+pub struct StakingInventory {
+    pub positions: Vec<StakingPosition>,
+    pub spent_claims: u64,
+    /// Unconfirmed owner operations, including any already included on chain.
+    pub pending_operations: u64,
+    /// Included outputs without confirmed owner adoption are outside this inventory.
+    pub included_unconfirmed: u64,
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+impl StakingInventory {
+    pub fn total(&self) -> Option<EconomicValue> {
+        self.positions
+            .iter()
+            .try_fold(0u128, |sum, position| {
+                sum.checked_add(position.value.quanta.0.atomic().0)
+            })
+            .map(EconomicValue::from_quanta)
+    }
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+#[derive(Serialize)]
+pub struct StakingPosition {
+    /// Keyed display identity. No raw commitment, nullifier or owner key.
+    #[serde(serialize_with = "serialize_id")]
+    pub id: Id,
+    #[serde(serialize_with = "serialize_id")]
+    pub pool: Id,
+    #[serde(serialize_with = "serialize_class")]
+    pub class: Class,
+    #[serde(serialize_with = "serialize_role")]
+    pub role: Role,
+    pub quantity: StakingClaimQuantity,
+    /// Current asset valuation from the ledger's native accountant.
+    pub value: EconomicValue,
+    pub source: StakingClaimSource,
+    pub effective_height: Option<u64>,
+    #[serde(serialize_with = "serialize_seconds")]
+    pub maturity_seconds: Option<u128>,
+    pub pending_entry: Option<StakingEntryStatus>,
+    pub locked: bool,
+    pub protocol_reserved: bool,
+    pub withdrawal: StakingWithdrawal,
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+#[derive(Serialize)]
+#[serde(tag = "dimension", content = "units", rename_all = "snake_case")]
+pub enum StakingClaimQuantity {
+    Shares(Amount),
+    AssetQuanta(Quanta),
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+#[derive(Serialize)]
+pub struct StakingClaimSource {
+    #[serde(serialize_with = "serialize_id")]
+    pub transaction: Id,
+    pub height: u64,
+    pub transaction_index: u32,
+    pub output_index: u16,
+    #[serde(serialize_with = "serialize_action")]
+    pub action: Action,
+    /// The exact accepted operation materialized an operator commission prefix.
+    pub commission_shares: bool,
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum StakingEntryStatus {
+    AwaitingDecision,
+    Accepted { effective_height: u64 },
+    NoEntry { effective_height: u64 },
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StakingWithdrawal {
+    LocalLock,
+    BeforeMaturity,
+    /// The current class has no direct withdrawal path.
+    RestrictedClass,
+    /// This read establishes no complete withdrawal admission or payment.
+    NotEvaluated,
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+fn serialize_id<S: serde::Serializer>(id: &Id, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&hex::encode(id))
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+fn serialize_class<S: serde::Serializer>(class: &Class, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(match class {
+        Class::Pending => "pending",
+        Class::Committed => "committed",
+        Class::Active => "active",
+        Class::Exit => "exit",
+        Class::Mature => "mature",
+        Class::Resolved => "resolved",
+        Class::Reserved => "reserved",
+        Class::BondedReserve => "bonded_reserve",
+        Class::TargetReserved => "target_reserved",
+        Class::ReserveReserved => "reserve_reserved",
+        Class::MoveReserved => "move_reserved",
+        Class::PendingEntry => "pending_entry",
+        Class::EntryResidual => "entry_residual",
+    })
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+fn serialize_role<S: serde::Serializer>(role: &Role, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(match role {
+        Role::SelfBond => "self_bond",
+        Role::Delegation => "delegation",
+    })
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+fn serialize_action<S: serde::Serializer>(
+    action: &Action,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_u8(*action as u8)
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+fn serialize_seconds<S: serde::Serializer>(
+    seconds: &Option<u128>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match seconds {
+        Some(seconds) => serializer.serialize_some(&seconds.to_string()),
+        None => serializer.serialize_none(),
     }
 }
 

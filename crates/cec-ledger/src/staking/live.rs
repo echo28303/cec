@@ -800,6 +800,50 @@ impl State {
             .ok_or(Reject::Context)?
             .commission(pool, height)
     }
+    /// Source record for the effective commission at a finalized height.
+    /// A pending decrease cannot replace the last applied record.
+    pub fn effective_commission_change_at(
+        &self,
+        pool: Id,
+        height: u64,
+    ) -> Result<Option<CommissionChange>> {
+        if height < self.live.get(&pool).ok_or(Reject::Context)?.registered_height
+            || height > self.height
+        {
+            return Err(Reject::Context);
+        }
+        if self.retained_controls.is_some() {
+            return self.retained_commission_at(pool, height);
+        }
+        let mut effective = None::<CommissionChange>;
+        for (id, receipt) in &self.controls {
+            if receipt.accepted_height > height {
+                continue;
+            }
+            let request = receipt.request()?;
+            if request.pool != pool {
+                continue;
+            }
+            if let ControlAction::Commission { current, maximum } = request.action {
+                let snapshot_height = self.routine_snapshot_including(receipt.accepted_height)?;
+                let effective_height = snapshot_height.checked_add(2).ok_or(Reject::Bounds)?;
+                if effective_height <= height
+                    && effective.as_ref().is_none_or(|old| {
+                        (old.accepted_height, old.request) < (receipt.accepted_height, *id)
+                    })
+                {
+                    effective = Some(CommissionChange {
+                        request: *id,
+                        accepted_height: receipt.accepted_height,
+                        snapshot_height,
+                        effective_height,
+                        terms: CommissionTerms { current, maximum },
+                    });
+                }
+            }
+        }
+        Ok(effective)
+    }
     /// Full signed rederivation belongs to cold/durable admission, never the
     /// unchanged live callback. All derived point indexes are checked exactly;
     /// the total selected key count also rejects orphaned extra rows.

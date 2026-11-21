@@ -892,6 +892,7 @@ impl ProtectedReadLease {
             PublicationMode::Enrolled(authority) => authority
                 .check_current(self.selected_sha)
                 .map_err(publication_error)?,
+            PublicationMode::LocalReadOnly => require_absent_publication_marker(&self.keyring)?,
             PublicationMode::Local
                 if crate::pndr_publication::marker_present(&self.keyring)
                     .map_err(publication_error)? =>
@@ -918,6 +919,39 @@ impl ProtectedReadLease {
     }
     pub fn wallet_identity(&self) -> Hash {
         self.wallet
+    }
+}
+
+/// The stopped wallet's authenticated replay cut under its actual writer lock.
+/// Current signed client trust must independently match this cut before use.
+#[cfg(feature = "pndr-local-network-candidate")]
+pub struct StoppedStakingSelection {
+    lease: ProtectedReadLease,
+    pub(crate) engine_genesis: Hash,
+    pub(crate) chain_id: String,
+    pub(crate) height: u64,
+    pub(crate) block: Hash,
+    pub(crate) time: cec_core::block_context::ConsensusTime,
+    pub(crate) state: Hash,
+    pub(crate) root: Hash,
+    pub(crate) tree_size: u64,
+    pub(crate) payment_count: u64,
+    pub(crate) public_record: Hash,
+    pub(crate) public_descriptor: Hash,
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+impl StoppedStakingSelection {
+    pub fn selection_hash(&self) -> Hash {
+        self.lease.selection_hash()
+    }
+
+    pub(crate) fn context(&self) -> &Context {
+        self.lease.expected_context()
+    }
+
+    pub(crate) fn check_current(&self) -> Result<()> {
+        self.lease.check_current()
     }
 }
 
@@ -1035,9 +1069,18 @@ impl OpeningSelection<'_> {
 #[derive(Clone)]
 enum PublicationMode {
     Local,
+    LocalReadOnly,
     Guarded,
     Recovering(Arc<crate::pndr_publication::Authority>),
     Enrolled(Arc<crate::pndr_publication::Authority>),
+}
+
+fn require_absent_publication_marker(keyring: &Path) -> Result<()> {
+    match fs::symlink_metadata(keyring.join(crate::pndr_publication::MARKER)) {
+        Ok(_) => Err(Error::Poisoned),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(Error::Io),
+    }
 }
 
 /// Exact durable candidate DATA under the current owned native lease. It is not
@@ -1121,6 +1164,30 @@ impl OpenedJointHead {
             context,
             wallet,
             PublicationMode::Guarded,
+            false,
+            None,
+            Some(identity),
+            authenticate,
+            false,
+        )
+    }
+
+    /// Stopped local reads hold the established writer lock for the authenticated
+    /// selection. Only an already rooted local head without pending publication is eligible.
+    pub fn open_local_read_custodied(
+        keyring: &Path,
+        objects: &Path,
+        context: Context,
+        wallet: Hash,
+        identity: x25519::Identity,
+        authenticate: impl FnOnce(&OpeningSelection<'_>, &x25519::Identity) -> Result<()>,
+    ) -> Result<Self> {
+        Self::open_mode_custody(
+            keyring,
+            objects,
+            context,
+            wallet,
+            PublicationMode::LocalReadOnly,
             false,
             None,
             Some(identity),
@@ -1458,6 +1525,7 @@ impl OpenedJointHead {
         crate::pndr_publication::initialize_guard(keyring).map_err(publication_error)
     }
     pub fn mark_recovery_guarded(&mut self) -> Result<()> {
+        self.check_effect_mode()?;
         if !crate::pndr_publication::marker_present(&self.keyring).map_err(publication_error)? {
             Self::initialize_recovery_guard(&self.keyring)?;
         }
@@ -1468,6 +1536,7 @@ impl OpenedJointHead {
         &mut self,
         authority: Arc<crate::pndr_publication::Authority>,
     ) -> Result<()> {
+        self.check_effect_mode()?;
         self.check_current()?;
         authority
             .check_native_context(&self.expected_context, self.expected_wallet)
@@ -1486,6 +1555,7 @@ impl OpenedJointHead {
         authority: Arc<crate::pndr_publication::Authority>,
         archive: Vec<u8>,
     ) -> Result<()> {
+        self.check_effect_mode()?;
         self.check_current()?;
         if matches!(self.publication, PublicationMode::Enrolled(_)) || authority.generation() != 1 {
             return Err(Error::Stale);
@@ -1566,6 +1636,7 @@ impl OpenedJointHead {
         self.activate_publication(authority)
     }
     fn check_new_publication_effect(&self) -> Result<()> {
+        self.check_effect_mode()?;
         match &self.publication {
             PublicationMode::Enrolled(authority) | PublicationMode::Recovering(authority) => {
                 authority
@@ -1592,7 +1663,14 @@ impl OpenedJointHead {
     pub fn requires_publication_archive(&self) -> bool {
         matches!(self.publication, PublicationMode::Enrolled(_))
     }
+    pub(crate) fn check_effect_mode(&self) -> Result<()> {
+        if matches!(self.publication, PublicationMode::LocalReadOnly) {
+            return Err(Error::Poisoned);
+        }
+        Ok(())
+    }
     pub fn check_writable(&self) -> Result<()> {
+        self.check_effect_mode()?;
         self.check_current()?;
         if matches!(
             self.publication,
@@ -1702,6 +1780,10 @@ impl OpenedJointHead {
         }
         let lock = open_file(&keyring.join("writer.lock"), false, 0o600, MAX_HEAD as u64)?;
         lock.try_lock().map_err(|_| Error::Busy)?;
+        let local_read_only = matches!(publication, PublicationMode::LocalReadOnly);
+        if local_read_only {
+            require_absent_publication_marker(&keyring)?;
+        }
         let identity = match supplied {
             Some(identity) => OpeningIdentity::Supplied(identity),
             None => {
@@ -1747,6 +1829,11 @@ impl OpenedJointHead {
             Err(_) => return Err(Error::Io),
         };
         let selected = decode_selection(&bytes, &context, wallet)?;
+        if local_read_only
+            && !matches!(&selected, Selected::Joint(head, _) if head.private_kind == 2)
+        {
+            return Err(Error::InitializationRequired);
+        }
         let selection = OpeningSelection {
             keyring: &keyring,
             objects: &objects,
@@ -1800,9 +1887,14 @@ impl OpenedJointHead {
             #[cfg(test)]
             fail_after_replace: false,
         };
+        if local_read_only {
+            opened.require_no_pending_private_publication()?;
+        }
         opened.validate_selected_objects()?;
         // Retry durability when reopening after an uncertain selected-head sync.
-        if !retained_data_only {
+        if local_read_only {
+            opened.check_current()?;
+        } else if !retained_data_only {
             opened.sync_directory(&opened.keyring)?;
             opened.sync_directory(&opened.objects)?;
         }
@@ -1914,6 +2006,7 @@ impl OpenedJointHead {
         deadline: std::time::Instant,
         publication: Option<cec_ledger::page_store::PublicationBudget>,
     ) -> Result<()> {
+        self.check_effect_mode()?;
         let manifest = self.public_history_inventory()?;
         let extension = match &self.selected {
             Selected::Joint(_, record) => {
@@ -2019,6 +2112,45 @@ impl OpenedJointHead {
             context: self.expected_context.clone(),
             wallet: self.expected_wallet,
             publication: self.publication.clone(),
+        })
+    }
+
+    /// Copy only the checked cut for the signed S01 inventory join. Borrowed
+    /// wallet reads can proceed while this selection retains the same lock.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn stopped_staking_selection(&self) -> Result<StoppedStakingSelection> {
+        if !matches!(self.publication, PublicationMode::LocalReadOnly) {
+            return Err(Error::Unsupported);
+        }
+        let lease = self.protected_read_lease()?;
+        let (head, record) = match &self.selected {
+            Selected::Joint(head, record) if head.private_kind == 2 && record.public_kind == 2 => {
+                (head, record)
+            }
+            _ => return Err(Error::InitializationRequired),
+        };
+        let tree = record.state_roots.first().ok_or(Error::Corrupt)?;
+        let payments = record
+            .state_roots
+            .iter()
+            .find(|root| root.namespace == "payments")
+            .ok_or(Error::Corrupt)?;
+        Ok(StoppedStakingSelection {
+            lease,
+            engine_genesis: record.engine_genesis_sha,
+            chain_id: record.chain_id.clone(),
+            height: record.height,
+            block: record.native_block_hash,
+            time: cec_core::block_context::ConsensusTime {
+                seconds: record.header_time_seconds,
+                nanos: record.header_time_nanos,
+            },
+            state: record.app_hash,
+            root: tree.root,
+            tree_size: tree.count,
+            payment_count: payments.count,
+            public_record: head.public_record,
+            public_descriptor: record.paged_descriptor_sha,
         })
     }
 
@@ -2666,6 +2798,10 @@ impl OpenedJointHead {
             PublicationMode::Enrolled(authority) => authority
                 .check_current(self.selected_hash)
                 .map_err(publication_error)?,
+            PublicationMode::LocalReadOnly => {
+                require_absent_publication_marker(&self.keyring)?;
+                self.require_no_pending_private_publication()?;
+            }
             PublicationMode::Local
                 if crate::pndr_publication::marker_present(&self.keyring)
                     .map_err(publication_error)? =>
@@ -2764,7 +2900,7 @@ impl OpenedJointHead {
                 _ => return Err(Error::Codec),
             }
             match record.public_kind {
-                1 if cfg!(test) => {
+                1 if cfg!(test) && !matches!(self.publication, PublicationMode::LocalReadOnly) => {
                     self.validate_closure_objects(&self.read_closure(record.closure)?)?
                 }
                 2 => {
@@ -2820,6 +2956,7 @@ impl OpenedJointHead {
         Ok(id)
     }
     fn publish(&self, bytes: &[u8]) -> Result<Hash> {
+        self.check_effect_mode()?;
         if bytes.len() as u64 > MAX_OBJECT {
             return Err(Error::Limit);
         }
@@ -5104,6 +5241,104 @@ mod tests {
         files.sort_by(|a, b| a.0.cmp(&b.0));
         files
     }
+
+    #[test]
+    fn stopped_local_read_holds_writer_lock_without_sync_or_promotion() {
+        let fixture = Fixture::new();
+        let writable = initialized_rooted_backup_fixture(&fixture);
+        let private = writable.private_selection().unwrap();
+        let before = retained_history_files(&writable);
+        let manifest = writable.public_history_inventory().unwrap();
+        drop(writable);
+
+        let mut read = OpenedJointHead::open_local_read_custodied(
+            &fixture.keyring,
+            &fixture.objects,
+            fixture.context.clone(),
+            fixture.wallet,
+            x25519::Identity::generate(),
+            |opening, _| {
+                assert!(matches!(fixture.open(), Err(Error::Busy)));
+                assert_eq!(opening.private_selection()?, private);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(read.private_selection().unwrap(), private);
+        assert_eq!(read.public_history_inventory().unwrap(), manifest);
+        assert_eq!(read.check_writable(), Err(Error::Poisoned));
+        assert_eq!(read.check_new_publication_effect(), Err(Error::Poisoned));
+        assert_eq!(read.mark_recovery_guarded(), Err(Error::Poisoned));
+        assert_eq!(read.commit_private(private), Err(Error::Poisoned));
+        assert_eq!(
+            read.stage_ciphertext_object(b"new immutable ciphertext"),
+            Err(Error::Poisoned)
+        );
+        let destination = fixture.root.join("refused-materialization");
+        assert_eq!(
+            read.materialize_public_history(
+                &destination,
+                &Arc::new(AtomicBool::new(false)),
+                std::time::Instant::now() + std::time::Duration::from_secs(1),
+                None,
+            ),
+            Err(Error::Poisoned)
+        );
+        assert!(!destination.exists());
+        assert_eq!(retained_history_files(&read), before);
+        let work = read.work();
+        assert_eq!(work.head_writes, 0);
+        assert_eq!(work.object_writes, 0);
+        assert_eq!(work.file_syncs, 0);
+        assert_eq!(work.directory_syncs, 0);
+        assert_eq!(work.provider_archive_publications, 0);
+
+        let lease = read.protected_read_lease().unwrap();
+        drop(read);
+        lease.check_current().unwrap();
+        assert!(matches!(fixture.open(), Err(Error::Busy)));
+        drop(lease);
+        fixture.open().unwrap().check_writable().unwrap();
+    }
+
+    #[test]
+    fn stopped_local_read_refuses_initial_pending_and_provider_marked_heads() {
+        let fixture = Fixture::new();
+        let open = || {
+            OpenedJointHead::open_local_read_custodied(
+                &fixture.keyring,
+                &fixture.objects,
+                fixture.context.clone(),
+                fixture.wallet,
+                x25519::Identity::generate(),
+                |_, _| Ok(()),
+            )
+        };
+        assert!(matches!(open(), Err(Error::InitializationRequired)));
+        let writable = initialized_rooted_backup_fixture(&fixture);
+        let parent = writable.selection_hash().unwrap();
+        drop(writable);
+
+        for kind in ["private", "history"] {
+            let path = fixture
+                .keyring
+                .join(format!("pndr-prepared-{kind}-{}", hex_hash(parent)));
+            durable_new(&path, b"retained intent presence", 0o400).unwrap();
+            assert!(matches!(open(), Err(Error::Poisoned)));
+            assert_eq!(fs::read(&path).unwrap(), b"retained intent presence");
+            fs::remove_file(path).unwrap();
+        }
+
+        let read = open().unwrap();
+        let lease = read.protected_read_lease().unwrap();
+        OpenedJointHead::initialize_recovery_guard(&fixture.keyring).unwrap();
+        assert_eq!(read.selection_hash(), Err(Error::Poisoned));
+        assert_eq!(lease.check_current(), Err(Error::Poisoned));
+        drop((lease, read));
+        assert!(matches!(open(), Err(Error::Poisoned)));
+        OpenedJointHead::validate_recovery_guard(&fixture.keyring).unwrap();
+    }
+
     #[test]
     fn retained_history_data_read_preserves_recovering_public_refusal_and_state() {
         use crate::pndr_publication::{

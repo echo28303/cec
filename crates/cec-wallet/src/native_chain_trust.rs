@@ -290,6 +290,61 @@ impl NativeChainTrust {
             Err(NativeTrustError::Snapshot)
         }
     }
+    /// Project public staking facts inside the independently verified replay.
+    #[cfg(all(
+        target_os = "linux",
+        feature = "wallet-accounts-candidate",
+        feature = "pndr-local-network-candidate"
+    ))]
+    pub(crate) fn staking_public(
+        &self,
+        query: &crate::native_staking_public::StakingPublicQuery,
+    ) -> Result<Option<crate::native_staking_public::StakingPublicRead>> {
+        query.validate()?;
+        let mut live = self.live.try_lock().map_err(|_| NativeTrustError::Required)?;
+        let Live { trust, clock } = &mut *live;
+        Ok(trust.with_current(clock, |ledger| {
+            crate::native_staking_public::project(ledger, query)
+        })??)
+    }
+    /// Reuse the signed replay as the public read owner for this stopped head.
+    #[cfg(all(
+        target_os = "linux",
+        feature = "wallet-accounts-candidate",
+        feature = "pndr-local-network-candidate"
+    ))]
+    pub(crate) fn read_stopped_staking<T>(
+        &self,
+        selection: &cec_abci::joint_head::StoppedStakingSelection,
+        read: impl FnOnce(&mut cec_abci::client_trust::StoppedStakingInventory<'_>) -> T,
+    ) -> Result<Option<T>> {
+        let mut live = self.live.try_lock().map_err(|_| NativeTrustError::Required)?;
+        let Live { trust, clock } = &mut *live;
+        Ok(trust.with_stopped_staking_inventory(clock, selection, read)?)
+    }
+
+    /// Check the latest trusted cut immediately before publication, excluding
+    /// renewal until the trusted host finishes the short publication callback.
+    #[cfg(all(
+        target_os = "linux",
+        feature = "wallet-accounts-candidate",
+        feature = "pndr-local-network-candidate"
+    ))]
+    pub(crate) fn with_staking_cut<T>(
+        &self,
+        cut: &crate::native_staking_public::StakingPublicCut,
+        publish: impl FnOnce() -> T,
+    ) -> Result<T> {
+        let mut live = self.live.try_lock().map_err(|_| NativeTrustError::Required)?;
+        let Live { trust, clock } = &mut *live;
+        let current = trust.with_current(clock, |ledger| {
+            crate::native_staking_public::StakingPublicCut::from_ledger(ledger)
+        })??;
+        if &current != cut {
+            return Err(NativeTrustError::Snapshot);
+        }
+        Ok(publish())
+    }
     /// The ordinary DTO cannot supply trusted ledger objects or roots. Bind its
     /// reviewed context/height to this native-owned current replay instead.
     #[cfg(feature = "pndr-send-candidate")]

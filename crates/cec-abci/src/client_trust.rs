@@ -234,6 +234,117 @@ pub enum ClientTrustError {
 }
 type Result<T> = std::result::Result<T, ClientTrustError>;
 
+/// Borrowed signed replay at the exact stopped S01 wallet cut. Construction
+/// requires live guarded client trust and the stopped wallet's held read lease.
+#[cfg(feature = "pndr-local-network-candidate")]
+pub struct StoppedStakingInventory<'a> {
+    replay: &'a VerifiedReplay,
+    checked: crate::incremental::CheckedDposInventory,
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+impl<'a> StoppedStakingInventory<'a> {
+    fn from_current(
+        replay: &'a VerifiedReplay,
+        selection: &crate::joint_head::StoppedStakingSelection,
+    ) -> Result<Option<Self>> {
+        let ledger = replay.ledger();
+        let context = ledger.context();
+        if selection.context()
+            != &(crate::joint_head::Context {
+                network: context.network,
+                config: context.config,
+                profile: context.profile,
+                genesis: ledger.genesis_hash(),
+            })
+            || selection.engine_genesis != replay.engine_genesis_sha256()
+            || selection.chain_id != ledger.chain_id()
+        {
+            return Err(ClientTrustError::Context);
+        }
+        if selection.height != ledger.height()
+            || selection.state != ledger.state_hash()
+            || selection.block != replay.native_tip()
+            || selection.root != ledger.root()
+            || selection.tree_size != ledger.tree_size()
+            || selection.payment_count != ledger.payment_count()
+            || Some(selection.time) != replay.consensus_time()
+        {
+            return Ok(None);
+        }
+        let checked =
+            crate::incremental::CheckedDposInventory::for_stopped_s01(replay, selection)?;
+        Ok(Some(Self { replay, checked }))
+    }
+
+    pub fn consensus_time(&self) -> Option<ConsensusTime> {
+        self.replay.consensus_time()
+    }
+
+    pub fn checked_dpos_inventory(&self) -> Result<crate::incremental::CheckedDposInventory> {
+        Ok(self.checked.clone())
+    }
+
+    pub fn note_tree(&self) -> Result<(Id, u64)> {
+        Ok(self.checked.note_tree())
+    }
+
+    pub fn commitment(&self, position: u64) -> Result<Id> {
+        Ok(self
+            .replay
+            .ledger()
+            .commitment_checked(position)
+            .map_err(ReplayError::from)?)
+    }
+
+    pub fn spend(&self, nullifier: &Id) -> Result<Option<Id>> {
+        Ok(self
+            .replay
+            .ledger()
+            .spend_checked(nullifier)
+            .map_err(ReplayError::from)?)
+    }
+
+    pub fn state_hash_at(&self, height: u64) -> Result<Id> {
+        if height == 0 {
+            return Ok(self.replay.genesis_state_hash());
+        }
+        Ok(self.replay.checkpoint(height)?.2)
+    }
+
+    pub fn staking(&self) -> Result<Option<cec_ledger::staking::State>> {
+        Ok(self.replay.ledger().staking().cloned())
+    }
+
+    pub fn accepted_root(&self, root: &Id) -> Result<bool> {
+        Ok(self
+            .replay
+            .ledger()
+            .accepted_root_checked(root)
+            .map_err(ReplayError::from)?)
+    }
+
+    pub fn applied(&self, transaction: &Id) -> Result<Option<(u64, u32)>> {
+        Ok(self
+            .replay
+            .ledger()
+            .applied_checked(transaction)
+            .map_err(ReplayError::from)?)
+    }
+
+    pub fn payment_count(&self) -> Result<u64> {
+        Ok(self.checked.payment_count())
+    }
+
+    pub fn payment(&self, index: u64) -> Result<cec_ledger::paged_state::PublicPaymentRow> {
+        Ok(self
+            .replay
+            .ledger()
+            .public_payment(index)
+            .map_err(ReplayError::from)?)
+    }
+}
+
 /// Same checked timestamp representation, a different authority: this input is
 /// LOCAL time. It never changes a consensus/economic clock. A hostile clock can
 /// defeat freshness; implementing this trait is not proof of clock security.

@@ -224,7 +224,7 @@ the selected isolated fixture. [Native Activity example](../../crates/cec-wallet
 | S02 Receipts and export | `native_secret_output` and the [disclosure contract](../disclosure/CONTRACT.md) own scoped consent and proof strength. Selected native Transfer and canonical Swap payout disclosure have different support. Deliberate exact local history export remains separate. |
 | S03 Service routes and privacy | `NativeNetwork` owns protected public-history route selection. `private_network` supplies the enrolled onion transport, and `native_privacy_display` continues to own local masking. |
 | S04 Protection | The managed PNDR owner checks the selected original through the sender archive and independently enrolled providers. Its local maintenance worker owns exact-copy repair. |
-| S05 Staking reads | `RuntimeClient::staking_status`, `dpos_owner` and the live registry own bounded position and pool evidence. Full holdings, reward and slashing presentation require their own checked coverage. |
+| S05 Staking reads | [Native staking](#s05-staking-reads) joins current signed public pools and block funding to the stopped selected account at the same verified cut. |
 | S06 Manual staking actions | `dpos_owner` and `pndr_owner_backend` own selected local actions. A8 membership and B04 recovery/action evidence are independently scoped. Unstake all needs an exact eligible cut and separate native approval per original. |
 | S07 External swap custody | `swap_owner`, `swap_recovery` and `swap_recovery_activation` own existing recovery and reservation seams. Dedicated BTC and ETH/Base custody still needs its own protection, refund, backup and device-loss contract. |
 | S08 Quotes | `swap_presentation` and [S09 offers](../swaps/s09-offers.md) own selected local signed terms. Fixed-cost review and deliberate discovery need qualified routes and sources. |
@@ -467,3 +467,49 @@ New provider trust, fee renewal, external provider repair and W22.04 funding
 remain outside the admitted maintenance operation.
 
 The normal Linux example is `send_financial --phase w21-protection-repair`.
+
+## S05 staking reads
+
+The Linux native host uses `NativeNetwork::staking_selection(&self) ->
+Result<StakingSelection>` and `NativeNetwork::publish_staking<T>(&self,
+&StakingSelection, &NativeWallet, &Session, &ApplicationGenesis,
+StakingAccount<'_>, &StakingPublicQuery, StakingDetail, Instant,
+impl FnOnce(&StakingView) -> T) -> Result<T>`. Authenticate the installed account route and provision
+native chain trust before collection. Use `StakingAccount::Selected(&route)`
+for the protected original account, `PublicOnly` for pools, or `ViewingOnly`
+to report the current private view-scope limitation.
+
+The public view uses the signed successor's independently verified state. The
+default pool order is full stable ID. An explicit sort and page size of 1–32
+control the census. Registered population and active voting power have separate
+coverage. Advanced and Expert can inspect the accepted and effective commission
+schedule, the selected authority and exact block reward allocations. Block
+funding distinguishes subsidy from collected fees. Mixed funding has one
+combined per-pool allocation and no authenticated per-pool source split.
+
+For the selected inactive S01 profile, the stopped original owner's
+authenticated joint head and existing inventory audit borrow the signed replay.
+The public and private state height, hash, commitment root, block and full
+context must agree. The owner retains the stopped head lease through publication.
+Private display covers confirmed claims with exact ledger valuation, shares or
+quanta, origin and applicable reservation, entry and maturity facts. Simple
+displays confirmed restricted value, pending entries, locks and coverage.
+
+Account reward totals, unmaterialized reserve and adoption rights, and other
+private profiles remain unqualified. An adopted commission share can carry its
+original materialization provenance. The selected delegation's account reward
+is Unknown. Spendable CEC remains with the ordinary balance owner.
+
+A finalized serious-evidence verdict can establish a pool event and public
+penalty. Account impact requires verified position attribution. The current
+selected read supplies an Unknown account impact and no account alert.
+Observation-only missing participation is outside the serious-evidence source.
+
+Keep the callback short and avoid reentering native authority. At publication
+the native host checks protected CURRENT, the selected network revision,
+the session, the deadline, the stopped head and the current signed cut. Clear
+private display on Lock or selection changes. Acquire again after a change or refusal.
+Hide Amounts removes the private position payload and public financial values
+and falls back to ID ordering for a financial sort. Staking results carry no
+financial command or approval. For the ordinary fixture caller see
+[`staking_read`](../../crates/cec-wallet/examples/staking_read.rs).

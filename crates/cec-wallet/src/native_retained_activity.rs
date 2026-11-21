@@ -71,6 +71,62 @@ impl NativeRetainedActivityOwner<'_> {
         Ok(())
     }
 
+    fn restore(
+        &self,
+        store: &crate::wallet_store::WalletStore,
+        directory: &std::path::Path,
+    ) -> Result<VerifiedIncremental> {
+        VerifiedIncremental::restore(
+            self.genesis,
+            store.joint_head()?,
+            &directory.join("public-pages"),
+        )
+        .map_err(|_| WalletError::History)
+    }
+
+    /// Keep the exact stopped head lease through native display publication.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) fn with_staking_read<T>(
+        &self,
+        chain: &crate::native_chain_trust::NativeChainTrust,
+        publish: impl FnOnce(crate::native_staking::AccountRead) -> Result<T>,
+    ) -> Result<T> {
+        use crate::native_staking::{AccountRead, StakingGap};
+        self.check_scope(self.wallet, self.session)?;
+        let genesis = self.genesis.ledger();
+        if !genesis.descriptor().dpos_s01_candidate() {
+            return publish(AccountRead::Gap(StakingGap::UnsupportedInventory));
+        }
+        let selected = self.wallet.selected(self.session)?;
+        let _setup = selected.setup_lease()?;
+        let mut store = match selected.open_local_staking_read_store(self.genesis) {
+            Ok(store) => store,
+            Err(WalletError::Busy | WalletError::PersistenceUncertain) => {
+                return publish(AccountRead::Gap(StakingGap::OwnerUnavailable));
+            }
+            Err(error) => return Err(error),
+        };
+        let selection = store
+            .joint_head()?
+            .stopped_staking_selection()
+            .map_err(crate::indexed_store::joint_error)?;
+        let inventory = chain
+            .read_stopped_staking(&selection, |view| {
+                crate::wallet_store::pndr_recovery::collect_staking_inventory(
+                    &mut store, view, genesis,
+                )
+            })
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        let read = match inventory.transpose()? {
+            Some(Some(inventory)) => AccountRead::Inventory(inventory),
+            Some(None) => AccountRead::Gap(StakingGap::UnsupportedInventory),
+            None => AccountRead::Gap(StakingGap::OwnerCutMismatch),
+        };
+        store.check_joint_selection(selection.selection_hash())?;
+        self.check_scope(self.wallet, self.session)?;
+        publish(read)
+    }
+
     pub(crate) fn with_read<T>(
         &self,
         read: impl FnOnce(&mut NativeRetainedActivityRead) -> Result<T>,
@@ -79,12 +135,7 @@ impl NativeRetainedActivityOwner<'_> {
         let selected = self.wallet.selected(self.session)?;
         let setup_lease = selected.setup_lease()?;
         let store = selected.open_guarded_financial_store()?;
-        let view = VerifiedIncremental::restore(
-            self.genesis,
-            store.joint_head()?,
-            &selected.directory().join("public-pages"),
-        )
-        .map_err(|_| WalletError::History)?;
+        let view = self.restore(&store, selected.directory())?;
         let context = view.context();
         let mut source = NativeRetainedActivityRead {
             // The existing disclosure consent digest uses the protected

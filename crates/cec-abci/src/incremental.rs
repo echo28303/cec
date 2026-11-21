@@ -157,8 +157,8 @@ pub struct FeeObservation {
     pub rates: Vec<[u128; 2]>,
 }
 /// Immutable DATA describing a complete checked public scope for owner inventory.
-/// Only the two owning protected replay handles can mint it, under fresh lease
-/// checks. It is not serialized and grants no signing, mutation or readiness.
+/// The owning replay and fresh selection checks authenticate this scope. It is
+/// not serialized and grants no signing, mutation or readiness.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckedDposInventory {
     context: Context,
@@ -176,6 +176,30 @@ pub struct CheckedDposInventory {
     payment_count: u64,
 }
 impl CheckedDposInventory {
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) fn for_stopped_s01(
+        replay: &crate::observer::VerifiedReplay,
+        selection: &joint_head::StoppedStakingSelection,
+    ) -> Result<Self, ReplayError> {
+        let ledger = replay.ledger();
+        let staking = ledger.staking().ok_or(ReplayError::ProtectedState)?;
+        Ok(Self {
+            context: ledger.context(),
+            genesis: ledger.genesis_hash(),
+            genesis_state: replay.genesis_state_hash(),
+            descriptor: cec_ledger::descriptor_digest(ledger.descriptor().bytes()),
+            staking_binding: staking.binding(),
+            selection: selection.selection_hash(),
+            source_public_record: Some(selection.public_record),
+            public_descriptor: selection.public_descriptor,
+            height: ledger.height(),
+            state_hash: ledger.state_hash(),
+            root: ledger.root(),
+            tree_size: ledger.tree_size(),
+            payment_count: ledger.payment_count(),
+        })
+    }
+
     pub fn matches_genesis(&self, genesis: &cec_ledger::Ledger) -> bool {
         self.context == genesis.context()
             && self.genesis == genesis.genesis_hash()
@@ -248,6 +272,8 @@ impl VerifiedIncremental {
         head: &OpenedJointHead,
         directory: &Path,
     ) -> Result<Self, ReplayError> {
+        head.check_effect_mode()
+            .map_err(|_| ReplayError::ProtectedState)?;
         let lease = head
             .protected_read_lease()
             .map_err(|_| ReplayError::ProtectedState)?;

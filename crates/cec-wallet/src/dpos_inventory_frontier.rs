@@ -223,9 +223,9 @@ fn plans(
     state: &State,
     completion: InventoryCompletion,
     secret: FieldBytes,
+    domain: Domain,
 ) -> Result<u64> {
     let d = genesis.descriptor();
-    let domain = Domain::select(d)?;
     let verifier = cec_nam::proof::Verifier::new(d.nam_context().clone(), d.nam_artifacts())
         .map_err(|_| WalletError::Artifact)?;
     let mut page = PlanPages::new(store)?;
@@ -817,7 +817,8 @@ fn current_claim(
     state: &State,
     secret: FieldBytes,
     retained: &ClaimData,
-) -> Result<(Id, serde_json::Value, Units)> {
+    projection: Projection,
+) -> Result<(Id, serde_json::Value, Units, Option<StakingPosition>)> {
     let opening = retained.opening()?;
     let plan = store.dpos_plan(&retained.plan)?;
     let s = plan.public()?;
@@ -840,20 +841,30 @@ fn current_claim(
         .nullifier(s.binding, s.profile, secret.field())
         .map_err(|_| WalletError::Crypto)?
         .bytes();
-    if state
-        .claim_spent_checked(nf)
-        .map_err(|_| WalletError::History)?
-    {
+    let (mut row, assets, current) = opening_summary(&opening, &s, index, secret, state)?;
+    if !current {
         return Err(WalletError::History);
     }
-    let (mut row, assets) = opening_summary(&opening, &s, index, secret, state)?;
+    let assets = assets.ok_or(WalletError::History)?;
     row["plan"] = hex::encode(plan.id).into();
     row["transaction"] = hex::encode(candidate.id).into();
     row["inclusion_height"] = at.0.into();
     row["inclusion_index"] = at.1.into();
     row["unspent"] = true.into();
     row["status"] = "CURRENT".into();
-    Ok((nf, row, assets.ok_or(WalletError::History)?))
+    let position = match projection {
+        Projection::Staking { signed_seconds } => Some(staking_position(
+            state,
+            secret,
+            &s,
+            (candidate.id, at, index),
+            assets,
+            store.dpos_claim_locked(&nf)?,
+            signed_seconds,
+        )?),
+        _ => None,
+    };
+    Ok((nf, row, assets, position))
 }
 
 pub(super) fn audit(
@@ -861,10 +872,10 @@ pub(super) fn audit(
     view: &mut impl DposRecoveryView,
     genesis: &cec_ledger::Ledger,
     completion: InventoryCompletion,
-    project_restricted: bool,
+    projection: Projection,
 ) -> Result<InventorySummary> {
     let mut owner = view.owning_dpos_inventory()?.ok_or(WalletError::History)?;
-    audit_owned(store, &mut owner, genesis, completion, project_restricted)
+    audit_owned(store, &mut owner, genesis, completion, projection)
 }
 
 fn audit_owned(
@@ -872,7 +883,7 @@ fn audit_owned(
     view: &mut crate::wallet_store::pndr_recovery::CheckedDposInventoryView<'_>,
     genesis: &cec_ledger::Ledger,
     completion: InventoryCompletion,
-    project_restricted: bool,
+    projection: Projection,
 ) -> Result<InventorySummary> {
     let checked = view.checked_dpos_inventory()?.ok_or(WalletError::History)?;
     if !checked.matches_genesis(genesis) {
@@ -916,23 +927,38 @@ fn audit_owned(
         cec_nam::note::owner(secret.field()).map_err(|_| WalletError::Crypto)?,
     );
     public_coverage(store, view, genesis, owner, checked.payment_count())?;
-    let spent_outputs = plans(store, view, genesis, &state, completion, secret)?;
+    // The retained-frontier format above authenticates the exact funded-entry
+    // owner and profile. The older closed-domain selector does not recognize
+    // its locally admitted live membership descriptors.
+    let domain = match projection {
+        Projection::Staking { .. } if state.config().pr01_h() => Domain::FundedEntry,
+        _ => Domain::select(genesis.descriptor())?,
+    };
+    let spent_outputs = plans(store, view, genesis, &state, completion, secret, domain)?;
     ordinary(store, view, genesis, &state, secret, completion)?;
     let mut summary = InventorySummary {
         claims: Vec::new(),
         results: Vec::new(),
         pools: Vec::new(),
         restricted: None,
+        staking: projection.staking(),
     };
+    if let Some(inventory) = &mut summary.staking {
+        inventory.spent_claims = spent_outputs;
+    }
     let mut positions = BTreeMap::new();
     for retained in store.dpos_current_claims()? {
-        let (nf, row, assets) = current_claim(store, view, &state, secret, &retained)?;
+        let (nf, row, assets, position) =
+            current_claim(store, view, &state, secret, &retained, projection)?;
         let opening = retained.opening()?;
         if positions
             .insert(nf, (opening.metadata.class as u8, assets))
             .is_some()
         {
             return Err(WalletError::History);
+        }
+        if let (Some(inventory), Some(position)) = (&mut summary.staking, position) {
+            inventory.push_position(position)?;
         }
         summary.claims.push(row);
     }
@@ -944,6 +970,9 @@ fn audit_owned(
         let witness = plan.witness(secret)?;
         let s = &witness.statement;
         let actual = status.tx.map(|tx| view.applied(&tx)).transpose()?.flatten();
+        if let Some(inventory) = &mut summary.staking {
+            inventory.pending_operation(actual.is_some())?;
+        }
         // A prepared successor retains the original inputs and locks until the
         // owning confirmation. Count unspent locked assets without presenting
         // unconfirmed hypothetical outputs as spendable current claims.
@@ -964,6 +993,19 @@ fn audit_owned(
                     .is_some()
                 {
                     return Err(WalletError::History);
+                }
+                if let Some(inventory) = &mut summary.staking {
+                    let cm = input
+                        .commitment(s.binding, s.profile)
+                        .map_err(|_| WalletError::Crypto)?;
+                    let retained = store.dpos_claim(&cm.bytes())?;
+                    let (checked_nf, _, checked_assets, position) =
+                        current_claim(store, view, &state, secret, &retained, projection)?;
+                    let position = position.ok_or(WalletError::History)?;
+                    if checked_nf != nf || checked_assets != assets || !position.locked {
+                        return Err(WalletError::History);
+                    }
+                    inventory.push_position(position)?;
                 }
             }
         }
@@ -1033,7 +1075,7 @@ fn audit_owned(
             "held_asset_quanta":diag.held_reserve.get(),"paid_asset_quanta":lifetime_value(diag.paid_native),
             "reserve_predecessor":diag.reserve_predecessor}));
     }
-    if project_restricted {
+    if projection == Projection::Restricted {
         use crate::restricted_holdings::{EconomicValue, RestrictedPosition, StakingHoldings};
         let mut holdings = StakingHoldings {
             positions: Vec::with_capacity(positions.len()),

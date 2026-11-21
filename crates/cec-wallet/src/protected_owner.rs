@@ -3225,6 +3225,39 @@ impl SelectedOwner {
     /// Authenticate the stopped selected financial head without opening a
     /// publication writer. The caller owns the scoped setup and head leases.
     pub(crate) fn open_guarded_financial_store(&self) -> Result<WalletStore> {
+        self.open_stopped_financial_store(None)
+    }
+
+    /// Authenticate the stopped, locally retained S01 owner store under the
+    /// selected custody. The caller holds the scoped setup lease throughout.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) fn open_local_staking_read_store(
+        &self,
+        genesis: &cec_abci::genesis::ApplicationGenesis,
+    ) -> Result<WalletStore> {
+        let ledger = genesis.ledger();
+        let descriptor = ledger.descriptor();
+        if !descriptor.dpos_s01_candidate()
+            || descriptor
+                .local_pndr_authorization()
+                .and_then(|authorization| authorization.retained_live())
+                .is_none()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let context = ledger.context();
+        self.open_stopped_financial_store(Some(cec_abci::joint_head::Context {
+            network: context.network,
+            config: context.config,
+            profile: context.profile,
+            genesis: ledger.genesis_hash(),
+        }))
+    }
+
+    fn open_stopped_financial_store(
+        &self,
+        local_context: Option<cec_abci::joint_head::Context>,
+    ) -> Result<WalletStore> {
         if self.restored.is_some() || !self.enrolled {
             return Err(WalletError::RecoveryGuarded);
         }
@@ -3240,18 +3273,31 @@ impl SelectedOwner {
             profile: binding(64),
             genesis: binding(96),
         };
+        if local_context
+            .as_ref()
+            .is_some_and(|expected| *expected != context)
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
         let wallet = self.directory().join("wallet");
         let keyring = self.financial_keyring();
         let indexed = wallet.join("indexed-objects-v2");
-        let head = cec_abci::joint_head::OpenedJointHead::open_guarded_custodied(
+        let open = if local_context.is_some() {
+            cec_abci::joint_head::OpenedJointHead::open_local_read_custodied
+        } else {
+            cec_abci::joint_head::OpenedJointHead::open_guarded_custodied
+        };
+        let head = open(
             &keyring,
             &indexed.join("objects"),
             context,
             binding(128),
             self.identity().clone(),
-            |opening, identity| {
-                crate::financial_custody::authenticate_selection(&wallet, &keyring, opening, identity)
-                    .map_err(|_| cec_abci::joint_head::Error::Corrupt)
+            |opening: &cec_abci::joint_head::OpeningSelection<'_>, identity: &x25519::Identity| {
+                crate::financial_custody::authenticate_selection(
+                    &wallet, &keyring, opening, identity,
+                )
+                .map_err(|_| cec_abci::joint_head::Error::Corrupt)
             },
         )
         .map_err(crate::indexed_store::joint_error)?;

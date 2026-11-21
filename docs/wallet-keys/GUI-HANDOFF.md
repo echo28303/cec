@@ -2046,3 +2046,22 @@ for that exact retained ID and captured route. Continue passive observation of
 the original. Leave any remaining restrictions under the owner that enforces them.
 
 See the [direct sample, invocation and capability limits](W16-W20-BACKEND.md#s08--direct-managed-send-and-cold-original-lookup).
+
+## W21–W27.03 S05 staking
+
+Use the protected Linux native selection and publish through
+`NativeNetwork::publish_staking`. Render only the callback result in the
+current wallet view. Discard it on Lock, account or network changes, or loss of
+current trust. Obtain a fresh `StakingSelection` for the next acquisition.
+The public census is available without selecting private inventory. Viewing
+credentials currently receive a typed private coverage gap.
+
+In Simple, present the signed cut, pool and position status, confirmed
+restricted value and reward scope. Advanced and Expert may open exact pool
+allocation, commission and owning claim details. Use the provided decimal
+strings for amounts and let the native view sort and page. Show unavailable
+fields and incomplete coverage. A pool reward is a public accounting fact.
+The current private reward attribution is Unknown. Render a finalized
+serious-evidence verdict at its verified pool scope and keep unknown account
+impact explicit. The passive view supplies no approval or staking action.
+[Native staking contract](W21-W27-03-BACKEND.md#s05-staking-reads).

@@ -13,7 +13,7 @@ mod dpos_inventory;
 pub(crate) use dpos_inventory::audit_sender_frame_inventory;
 #[cfg(feature = "pndr-local-network-candidate")]
 pub(crate) use dpos_inventory::{
-    InventoryCompletion, audit_commission_inventory, collect_staking_holdings,
+    InventoryCompletion, audit_commission_inventory, collect_staking_holdings, collect_staking_inventory,
 };
 pub(crate) const DESCRIPTOR_CAP: usize = 4096;
 
@@ -1201,93 +1201,71 @@ mod nam_inclusion_tests {
     }
 }
 
-/// A borrowed actual public owner, not a caller-implemented set of point
-/// methods. Private construction prevents a DATA adapter from pairing a real
-/// checkpoint with unrelated reads. The checkpoint itself remains immutable DATA.
-#[cfg(feature = "pndr-send-candidate")]
-pub(crate) struct CheckedDposInventoryView<'a> {
-    owner: InventoryOwner<'a>,
-}
-#[cfg(feature = "pndr-send-candidate")]
-enum InventoryOwner<'a> {
-    Incremental(&'a mut cec_abci::incremental::VerifiedIncremental),
-    Recovery(&'a mut cec_abci::incremental::GuardedRecoveryReplay),
-}
-#[cfg(feature = "pndr-send-candidate")]
-impl DposRecoveryView for CheckedDposInventoryView<'_> {
-    fn checked_dpos_inventory(
-        &self,
-    ) -> Result<Option<cec_abci::incremental::CheckedDposInventory>> {
-        match &self.owner {
-            InventoryOwner::Incremental(v) => DposRecoveryView::checked_dpos_inventory(&**v),
-            InventoryOwner::Recovery(v) => DposRecoveryView::checked_dpos_inventory(&**v),
-        }
-    }
-    fn note_tree(&mut self) -> Result<(Id, u64)> {
-        match &mut self.owner {
-            InventoryOwner::Incremental(v) => DposRecoveryView::note_tree(&mut **v),
-            InventoryOwner::Recovery(v) => DposRecoveryView::note_tree(&mut **v),
-        }
-    }
-    fn commitment(&mut self, p: u64) -> Result<Id> {
-        match &mut self.owner {
-            InventoryOwner::Incremental(v) => DposRecoveryView::commitment(&mut **v, p),
-            InventoryOwner::Recovery(v) => DposRecoveryView::commitment(&mut **v, p),
-        }
-    }
-    fn spend(&mut self, n: &Id) -> Result<Option<Id>> {
-        match &mut self.owner {
-            InventoryOwner::Incremental(v) => DposRecoveryView::spend(&mut **v, n),
-            InventoryOwner::Recovery(v) => DposRecoveryView::spend(&mut **v, n),
-        }
-    }
-    fn state_hash_at(&mut self, h: u64) -> Result<Id> {
-        match &mut self.owner {
-            InventoryOwner::Incremental(v) => DposRecoveryView::state_hash_at(&mut **v, h),
-            InventoryOwner::Recovery(v) => DposRecoveryView::state_hash_at(&mut **v, h),
-        }
-    }
-    fn staking(&mut self) -> Result<Option<cec_ledger::staking::State>> {
-        match &mut self.owner {
-            InventoryOwner::Incremental(v) => DposRecoveryView::staking(&mut **v),
-            InventoryOwner::Recovery(v) => DposRecoveryView::staking(&mut **v),
-        }
-    }
-    fn accepted_root(&mut self, r: &Id) -> Result<bool> {
-        match &mut self.owner {
-            InventoryOwner::Incremental(v) => DposRecoveryView::accepted_root(&mut **v, r),
-            InventoryOwner::Recovery(v) => DposRecoveryView::accepted_root(&mut **v, r),
-        }
-    }
-    fn applied(&mut self, t: &Id) -> Result<Option<(u64, u32)>> {
-        match &mut self.owner {
-            InventoryOwner::Incremental(v) => DposRecoveryView::applied(&mut **v, t),
-            InventoryOwner::Recovery(v) => DposRecoveryView::applied(&mut **v, t),
-        }
-    }
-    fn payment_count(&self) -> Result<u64> {
-        match &self.owner {
-            InventoryOwner::Incremental(v) => DposRecoveryView::payment_count(&**v),
-            InventoryOwner::Recovery(v) => DposRecoveryView::payment_count(&**v),
-        }
-    }
-    fn payment(&mut self, i: u64) -> Result<cec_ledger::paged_state::PublicPaymentRow> {
-        match &mut self.owner {
-            InventoryOwner::Incremental(v) => DposRecoveryView::payment(&mut **v, i),
-            InventoryOwner::Recovery(v) => DposRecoveryView::payment(&mut **v, i),
-        }
-    }
-    fn verify_fee_group_evidence(&mut self, g: &[u8]) -> Result<()> {
-        match &mut self.owner {
-            InventoryOwner::Incremental(v) => {
-                DposRecoveryView::verify_fee_group_evidence(&mut **v, g)
-            }
-            InventoryOwner::Recovery(v) => DposRecoveryView::verify_fee_group_evidence(&mut **v, g),
-        }
-    }
-}
 
-// The same audit reads only two existing authenticated replay types. Neither
+#[cfg(feature = "pndr-send-candidate")]
+mod checked_inventory {
+    use super::{DposRecoveryView, Id, Result};
+
+    /// A borrowed authenticated public owner. Only the checked replay implementations
+    /// below can pair this private adapter with a native inventory checkpoint.
+    pub(crate) struct CheckedDposInventoryView<'a> {
+        owner: &'a mut dyn DposRecoveryView,
+    }
+    impl<'a> CheckedDposInventoryView<'a> {
+        pub(super) fn incremental(owner: &'a mut cec_abci::incremental::VerifiedIncremental) -> Self {
+            Self { owner }
+        }
+        pub(super) fn recovery(owner: &'a mut cec_abci::incremental::GuardedRecoveryReplay) -> Self {
+            Self { owner }
+        }
+        #[cfg(feature = "pndr-local-network-candidate")]
+        pub(super) fn stopped(owner: &'a mut cec_abci::client_trust::StoppedStakingInventory<'_>) -> Self {
+            Self { owner }
+        }
+    }
+
+    impl DposRecoveryView for CheckedDposInventoryView<'_> {
+        fn checked_dpos_inventory(
+            &self,
+        ) -> Result<Option<cec_abci::incremental::CheckedDposInventory>> {
+            self.owner.checked_dpos_inventory()
+        }
+        fn note_tree(&mut self) -> Result<(Id, u64)> {
+            self.owner.note_tree()
+        }
+        fn commitment(&mut self, position: u64) -> Result<Id> {
+            self.owner.commitment(position)
+        }
+        fn spend(&mut self, nullifier: &Id) -> Result<Option<Id>> {
+            self.owner.spend(nullifier)
+        }
+        fn state_hash_at(&mut self, height: u64) -> Result<Id> {
+            self.owner.state_hash_at(height)
+        }
+        fn staking(&mut self) -> Result<Option<cec_ledger::staking::State>> {
+            self.owner.staking()
+        }
+        fn accepted_root(&mut self, root: &Id) -> Result<bool> {
+            self.owner.accepted_root(root)
+        }
+        fn applied(&mut self, tx: &Id) -> Result<Option<(u64, u32)>> {
+            self.owner.applied(tx)
+        }
+        fn payment_count(&self) -> Result<u64> {
+            self.owner.payment_count()
+        }
+        fn payment(&mut self, index: u64) -> Result<cec_ledger::paged_state::PublicPaymentRow> {
+            self.owner.payment(index)
+        }
+        fn verify_fee_group_evidence(&mut self, group: &[u8]) -> Result<()> {
+            self.owner.verify_fee_group_evidence(group)
+        }
+    }
+}
+#[cfg(feature = "pndr-send-candidate")]
+pub(crate) use checked_inventory::CheckedDposInventoryView;
+
+// The same audit reads only the authenticated replay types selected here. Neither
 // recovered DATA nor a caller readiness flag can implement this private port.
 #[cfg(feature = "pndr-send-candidate")]
 pub(crate) trait DposRecoveryView {
@@ -1317,9 +1295,7 @@ pub(crate) trait DposRecoveryView {
 #[cfg(feature = "pndr-send-candidate")]
 impl DposRecoveryView for cec_abci::incremental::GuardedRecoveryReplay {
     fn owning_dpos_inventory(&mut self) -> Result<Option<CheckedDposInventoryView<'_>>> {
-        Ok(Some(CheckedDposInventoryView {
-            owner: InventoryOwner::Recovery(self),
-        }))
+        Ok(Some(CheckedDposInventoryView::recovery(self)))
     }
     fn checked_dpos_inventory(
         &self,
@@ -1365,9 +1341,7 @@ impl DposRecoveryView for cec_abci::incremental::GuardedRecoveryReplay {
 #[cfg(feature = "pndr-send-candidate")]
 impl DposRecoveryView for cec_abci::incremental::VerifiedIncremental {
     fn owning_dpos_inventory(&mut self) -> Result<Option<CheckedDposInventoryView<'_>>> {
-        Ok(Some(CheckedDposInventoryView {
-            owner: InventoryOwner::Incremental(self),
-        }))
+        Ok(Some(CheckedDposInventoryView::incremental(self)))
     }
     fn checked_dpos_inventory(
         &self,
@@ -1407,6 +1381,53 @@ impl DposRecoveryView for cec_abci::incremental::VerifiedIncremental {
     }
     fn payment(&mut self, index: u64) -> Result<cec_ledger::paged_state::PublicPaymentRow> {
         self.payment(index).map_err(|_| WalletError::History)
+    }
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+impl DposRecoveryView for cec_abci::client_trust::StoppedStakingInventory<'_> {
+    fn owning_dpos_inventory(&mut self) -> Result<Option<CheckedDposInventoryView<'_>>> {
+        Ok(Some(CheckedDposInventoryView::stopped(self)))
+    }
+    fn checked_dpos_inventory(
+        &self,
+    ) -> Result<Option<cec_abci::incremental::CheckedDposInventory>> {
+        self.checked_dpos_inventory().map(Some).map_err(|_| WalletError::History)
+    }
+    fn note_tree(&mut self) -> Result<(Id, u64)> {
+        cec_abci::client_trust::StoppedStakingInventory::note_tree(self)
+            .map_err(|_| WalletError::History)
+    }
+    fn commitment(&mut self, position: u64) -> Result<Id> {
+        cec_abci::client_trust::StoppedStakingInventory::commitment(self, position)
+            .map_err(|_| WalletError::History)
+    }
+    fn spend(&mut self, nullifier: &Id) -> Result<Option<Id>> {
+        cec_abci::client_trust::StoppedStakingInventory::spend(self, nullifier)
+            .map_err(|_| WalletError::History)
+    }
+    fn state_hash_at(&mut self, height: u64) -> Result<Id> {
+        cec_abci::client_trust::StoppedStakingInventory::state_hash_at(self, height)
+            .map_err(|_| WalletError::History)
+    }
+    fn staking(&mut self) -> Result<Option<cec_ledger::staking::State>> {
+        cec_abci::client_trust::StoppedStakingInventory::staking(self)
+            .map_err(|_| WalletError::History)
+    }
+    fn accepted_root(&mut self, root: &Id) -> Result<bool> {
+        cec_abci::client_trust::StoppedStakingInventory::accepted_root(self, root)
+            .map_err(|_| WalletError::History)
+    }
+    fn applied(&mut self, tx: &Id) -> Result<Option<(u64, u32)>> {
+        cec_abci::client_trust::StoppedStakingInventory::applied(self, tx)
+            .map_err(|_| WalletError::History)
+    }
+    fn payment_count(&self) -> Result<u64> {
+        self.payment_count().map_err(|_| WalletError::History)
+    }
+    fn payment(&mut self, index: u64) -> Result<cec_ledger::paged_state::PublicPaymentRow> {
+        cec_abci::client_trust::StoppedStakingInventory::payment(self, index)
+            .map_err(|_| WalletError::History)
     }
 }
 

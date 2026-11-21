@@ -166,6 +166,18 @@ pub mod native_session_operation_review;
 pub(crate) mod native_session_recovered_master;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod native_setup;
+#[cfg(all(
+    target_os = "linux",
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate"
+))]
+pub mod native_staking;
+#[cfg(all(
+    target_os = "linux",
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate"
+))]
+pub mod native_staking_public;
 #[cfg(feature = "pndr-send-candidate")]
 pub mod ordinary_balances;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]

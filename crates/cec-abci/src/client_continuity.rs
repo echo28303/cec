@@ -318,6 +318,31 @@ impl GuardedClientTrust {
         Ok(data)
     }
 
+    /// Read the current signed S01 replay under the stopped wallet selection.
+    /// A different tip for the same chain leaves the owner cut unavailable.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn with_stopped_staking_inventory<T>(
+        &mut self,
+        clock: &mut impl ClientClock,
+        selection: &crate::joint_head::StoppedStakingSelection,
+        read: impl FnOnce(&mut StoppedStakingInventory<'_>) -> T,
+    ) -> Result<Option<T>> {
+        if self.trust.profile != ClientTrustProfile::DposS01Candidate {
+            return Err(ClientTrustError::Context);
+        }
+        self.observe(clock)?;
+        selection
+            .check_current()
+            .map_err(|_| ReplayError::ProtectedState)?;
+        let data = StoppedStakingInventory::from_current(&self.trust.replay, selection)?
+            .map(|mut view| read(&mut view));
+        self.observe(clock)?;
+        selection
+            .check_current()
+            .map_err(|_| ReplayError::ProtectedState)?;
+        Ok(data)
+    }
+
     pub fn renew(
         &mut self,
         genesis: &ApplicationGenesis,
