@@ -67,7 +67,15 @@ fn hash(bytes: &[u8]) -> String {
 }
 
 fn read(path: &Path, limit: usize) -> Vec<u8> {
-    secret_store::read_private(path, limit).unwrap()
+    secret_store::read_private(path, limit).unwrap_or_else(|error| {
+        let size = fs::symlink_metadata(path)
+            .ok()
+            .map(|metadata| metadata.len());
+        panic!(
+            "S02 fixture read path={} file_bytes={size:?} limit={limit} error={error}",
+            path.display()
+        );
+    })
 }
 
 fn pinned(pin: &PinnedFile, root: &Path, limit: usize) -> Vec<u8> {

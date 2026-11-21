@@ -25,7 +25,7 @@ use crate::{
     runtime_client::{RetainedCommand, RuntimeClient},
     runtime_ipc::{ResponseCode, ResponseStatus, RuntimeResponse, TypedRuntimeCommand},
     wallet_accounts::{AccountBinding, AccountContext},
-    wallet_w04_w05_s01b_native::{Role, ServiceProcess, path_blob},
+    wallet_w04_w05_s01b_native::{Role, ServiceProcess, path_blob, random},
 };
 use cec_abci::client_trust::{GuardMode, IndependentHeaderPin};
 use cec_core::{Id, conditional::FeeGroup, pndr_dpos_s02_binding as binding};
@@ -34,6 +34,8 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs,
+    io::{Read, Write},
+    os::unix::net::UnixStream,
     path::Path,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -62,7 +64,10 @@ fn physical_pin(path: &Path, maximum: usize) -> PinnedFile {
 
 fn selected_pin(selected: &SelectedOwner, name: &str, maximum: usize) -> PinnedFile {
     let path = selected.directory().join(name);
-    let bytes = selected.read(&path, maximum).unwrap();
+    let bytes = selected.read(&path, maximum).unwrap_or_else(|error| {
+        let size = fs::symlink_metadata(&path).ok().map(|metadata| metadata.len());
+        panic!("S02 protected fixture pin path={} file_bytes={size:?} plaintext_limit={maximum} error={error}",path.display());
+    });
     PinnedFile {
         path,
         sha256_hex: hash(&bytes),
@@ -82,6 +87,7 @@ fn services(
     selected: &SelectedOwner,
     coordinator: PinnedFile,
     provider: &cec_core::pndr_p6_binding::Binding,
+    resume: bool,
     deadline: Instant,
 ) -> (ServiceProcess, ServiceSettings) {
     let endpoint = binding::endpoint_root(root);
@@ -127,6 +133,15 @@ fn services(
     plan.extend([1, 0]);
     let plan_path = root.join("services.plan");
     retain(&plan_path, &plan);
+    let socket = endpoint.join("c.sock");
+    let label = if resume {
+        format!(
+            "s02-protected-coordinator-resumed-{}",
+            hex::encode(&random()[..8])
+        )
+    } else {
+        "s02-protected-coordinator".to_owned()
+    };
     let mut process = ServiceProcess::start_at(
         root,
         &Role {
@@ -137,15 +152,55 @@ fn services(
             std::ffi::OsStr::new("--local-current"),
             plan_path.as_os_str(),
         ],
-        "s02-protected-coordinator",
+        &label,
         selected,
         true,
     );
-    process.wait_path(
-        &endpoint.join("bootstrap-ready"),
-        deadline.min(Instant::now() + Duration::from_secs(180)),
-    );
-    process.wait_path(&endpoint.join("c.sock"), deadline);
+    let ready_deadline = deadline.min(Instant::now() + Duration::from_secs(180));
+    process.wait_path(&endpoint.join("bootstrap-ready"), ready_deadline);
+    loop {
+        process.wait_path(&socket, ready_deadline);
+        match UnixStream::connect(&socket) {
+            Ok(mut stream) => {
+                // As in the maintained NAM launcher, an empty framed op 25
+                // receives DENIED before any driver dispatch. An empty TCP/Unix
+                // connect-and-close would instead interrupt the frame reader.
+                let timeout = ready_deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_secs(5));
+                stream.set_read_timeout(Some(timeout)).unwrap();
+                stream.set_write_timeout(Some(timeout)).unwrap();
+                stream
+                    .write_all(b"PNDR-NATIVE-COORD-v1\n\x19\0\0\0\0\0\0\0\0")
+                    .unwrap();
+                let expected = b"PNDR-NATIVE-COORD-RESULT-v1\n\x06\0\0\0\0\0\0\0\0";
+                let mut received = [0; b"PNDR-NATIVE-COORD-RESULT-v1\n\x06\0\0\0\0\0\0\0\0".len()];
+                stream.read_exact(&mut received).unwrap();
+                assert!(
+                    received == *expected,
+                    "S02 coordinator readiness response framing"
+                );
+                break;
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                ) =>
+            {
+                assert!(
+                    Instant::now() < ready_deadline,
+                    "S02 coordinator socket did not become live: {}",
+                    socket.display()
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => panic!(
+                "S02 coordinator socket readiness path={} error={error}",
+                socket.display()
+            ),
+        }
+    }
     let receive = selected_pin(selected, "receive-key.cipher", 65536);
     let receive_enrollment = physical_pin(&endpoint.join("own-receive-enrollment"), 16384);
     let settings = ServiceSettings {
@@ -167,7 +222,7 @@ fn services(
             },
         )]),
         sender_key_cipher: selected_pin(selected, "change-key.cipher", 65536),
-        discovery_original: physical_pin(&endpoint.join("own-receive-original"), 160),
+        discovery_original: physical_pin(&endpoint.join("own-receive-original"), 16384),
         discovery_key_cipher: receive,
         archive_worker: archive,
         archive_verifier: role(provider, "verifier"),
@@ -177,6 +232,59 @@ fn services(
         required_until: origin + cec_core::pndr_publication::S28Local::FUNDED_SECONDS - 1,
     };
     (process, settings)
+}
+
+fn check_pre_protection_continuation(root: &Path) {
+    let owner = binding::owner_root(root);
+    for path in [
+        owner.join("protection-context"),
+        owner.join("saved"),
+        owner.join("runtime-client"),
+        owner.join("runtime-client-concurrent"),
+        root.join("protected-history-trust.json"),
+        root.join("owner-chain-guard"),
+        binding::restored_root(root),
+        root.join("fee-protected/await-settlement.json"),
+    ] {
+        assert!(
+            matches!(fs::symlink_metadata(&path),Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+            "S02 pre-protection continuation encountered a later-stage record: {}",
+            path.display()
+        );
+    }
+    for relative in [
+        "clock",
+        "funding-origin",
+        "services.plan",
+        "provider-setup-plan-p",
+        "provider-setup-inputs-p",
+        "service-a",
+        "service-b",
+        "domain-a",
+        "domain-b",
+        "session-a",
+        "catalog-provider-enrollment",
+        "p/bootstrap-ready",
+        "p/archive-worker-pin",
+        "p/own-receive-original",
+        "w/p/original",
+        "w/p/recovery-backend",
+        "w/p/receive-key.cipher",
+        "w/p/change-key.cipher",
+    ] {
+        let path = root.join(relative);
+        let metadata = fs::symlink_metadata(&path).unwrap_or_else(|error| {
+            panic!(
+                "S02 retained pre-protection input path={} error={error}",
+                path.display()
+            )
+        });
+        assert!(
+            metadata.is_file(),
+            "S02 retained pre-protection input kind: {}",
+            path.display()
+        );
+    }
 }
 
 struct Fixture<'a> {
@@ -966,20 +1074,26 @@ fn phase() {
     let file =
         std::path::PathBuf::from(std::env::var_os("CEC_DPOS_S02_PROTECTED_REQUEST").unwrap());
     let mut value: Value = serde_json::from_slice(&read(&file, 64 * 1024)).unwrap();
-    let coordinator: PinnedFile = serde_json::from_value(
-        value
-            .as_object_mut()
-            .unwrap()
-            .remove("coordinator")
-            .unwrap(),
-    )
-    .unwrap();
+    let fields = value.as_object_mut().unwrap();
+    let coordinator: PinnedFile =
+        serde_json::from_value(fields.remove("coordinator").unwrap()).unwrap();
+    let resume: bool = fields
+        .remove("resume_enrolled_before_protection")
+        .map(|value| serde_json::from_value(value).unwrap())
+        .unwrap_or(false);
+    let setup_height: Option<u64> = fields
+        .remove("setup_history_height")
+        .map(|value| serde_json::from_value(value).unwrap());
+    assert_eq!(setup_height.is_some(), resume);
     let native: Request = serde_json::from_value(value).unwrap();
     let root = &native.root;
     assert_eq!(native.phase, "protected");
     assert!(cec_core::dpos_s02_candidate::checked_run_root(root));
     assert!(file.starts_with(root) && file.canonicalize().unwrap() == file);
     crate::pndr_owner_setup::private_directory(root).unwrap();
+    if resume {
+        check_pre_protection_continuation(root);
+    }
     let timeout = native.timeout_seconds.unwrap_or(900);
     assert!((1..=1800).contains(&timeout));
     let deadline = Instant::now() + Duration::from_secs(timeout);
@@ -999,12 +1113,15 @@ fn phase() {
             .to_owned(),
     };
     let archive = &provider.workers["archive"];
+    let current_height = native.history_height.unwrap();
+    let original_height = setup_height.unwrap_or(current_height);
+    assert!(original_height > 0 && original_height <= current_height);
     let environment = SetupEnvironment {
         genesis: genesis.clone(),
         history_helper: helper_path,
         engine_genesis: native.engine_genesis.as_deref().unwrap(),
         history_blocks: &history,
-        original_height: native.history_height.unwrap(),
+        original_height,
         archive_worker: ArchiveWorkerPin {
             path: archive.path.clone(),
             sha256: archive.sha256,
@@ -1045,13 +1162,20 @@ fn phase() {
         directory: binding::owner_root(root),
         transport: TransportMode::Off,
     };
-    setup
-        .initialize(credential(), &account, &create, &environment)
-        .unwrap();
-    let selected = setup
-        .enroll(credential(), &account, &create, &environment)
-        .unwrap();
-    let (_process, service_settings) = services(root, &selected, coordinator, &provider, deadline);
+    let selected = if resume {
+        setup
+            .selected_owner(credential(), &account, &create, &environment)
+            .unwrap()
+    } else {
+        setup
+            .initialize(credential(), &account, &create, &environment)
+            .unwrap();
+        setup
+            .enroll(credential(), &account, &create, &environment)
+            .unwrap()
+    };
+    let (_process, service_settings) =
+        services(root, &selected, coordinator, &provider, resume, deadline);
     let history_trust = root.join("protected-history-trust.json");
     let trust = profile.trust();
     retain(&history_trust,&serde_json::to_vec(&json!({"schema":DPOS_S02_HISTORY_SOURCE_SCHEMA,
