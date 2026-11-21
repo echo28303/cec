@@ -468,7 +468,7 @@ class Live(a8.Live):
             nonlocal submission
             self.sample_phase()
             self.join_financial_cut(a8.ORIGINALS, 0)
-            for label in ("restored", "omitted"):
+            for label in ("winner", "restored", "omitted"):
                 marker = stage / f"await-{label}-history.json"
                 if not marker.is_file() or (stage / f"{label}-history.json").exists():
                     continue

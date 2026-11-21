@@ -3979,6 +3979,14 @@ impl PndrOwnerServices {
                 .and_then(|v| {
                     v.with_public_dependency(&config.engine_genesis, genesis.engine_sha256())
                 })
+                .and_then(|v| {
+                    let descriptor = genesis.ledger().descriptor();
+                    if descriptor.dpos_s02_candidate() {
+                        v.with_s02_contribution_scratch(descriptor)
+                    } else {
+                        Ok(v)
+                    }
+                })
                 .map_err(|_| WalletError::RecoveryGuarded)?;
                 let marker = custody.records.vault_id();
                 let archive = PinnedArchiveWorker::pin_protected(
@@ -5664,6 +5672,14 @@ impl PndrOwnerServices {
         })
         .and_then(|v| {
             v.with_public_dependency(&self.config.engine_genesis, self.genesis.engine_sha256())
+        })
+        .and_then(|v| {
+            let descriptor = self.genesis.ledger().descriptor();
+            if self.protected.is_some() && descriptor.dpos_s02_candidate() {
+                v.with_s02_contribution_scratch(descriptor)
+            } else {
+                Ok(v)
+            }
         })
         .map_err(|_| WalletError::RecoveryGuarded)?;
         if let Some(extra) = &self.supplemental_archive_verifier {

@@ -56,7 +56,10 @@ protected record key before opening its actor. A certificate under a
 newer roster leaves the original pending until the wallet selects
 authenticated history that covers it. The owning read uses the pinned
 node's retained certificate lookup and checks the exact original,
-target, Reserve and group under that history.
+target, Reserve and group under that history. The S02 payer's isolated
+archive verifier allows 24 GiB of tmpfs scratch. This fits the fixed
+maintenance floor, two existing completion credits, and the bounded
+archive during concurrent reservations and same-account recovery.
 
 ## T01 development run
 

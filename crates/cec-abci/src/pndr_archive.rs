@@ -35,6 +35,7 @@ pub struct Verifier {
     root: PathBuf,
     seconds: u64,
     deadline_limit: Option<Instant>,
+    scratch_size: &'static str,
     supplemental: Option<Box<Verifier>>,
     public_files: BTreeMap<PathBuf, Arc<File>>,
     #[cfg(test)]
@@ -100,6 +101,7 @@ impl Verifier {
             root: private_root.to_path_buf(),
             seconds,
             deadline_limit: None,
+            scratch_size: "21474836480", // 20 GiB
             supplemental: None,
             public_files,
             #[cfg(test)]
@@ -167,6 +169,20 @@ impl Verifier {
         self.public_files.insert(path.to_owned(), Arc::new(file));
         Ok(self)
     }
+    /// Two protected S02 reservations require their existing maintenance
+    /// floor and completion credits to fit simultaneously in verifier scratch.
+    /// The signed candidate admits this selection. Its other resource checks
+    /// and the pinned isolated verifier continue to enforce the archive.
+    pub fn with_s02_contribution_scratch(
+        mut self,
+        descriptor: &cec_ledger::descriptor::NetworkDescriptor,
+    ) -> Result<Self> {
+        if !descriptor.dpos_s02_candidate() || !descriptor.network_admission_allowed() {
+            return Err(Error::Guarded);
+        }
+        self.scratch_size = "25769803776"; // 24 GiB
+        Ok(self)
+    }
     fn sandbox_command(&self) -> Result<Command> {
         #[cfg(test)]
         if self.framing_fixture {
@@ -190,9 +206,9 @@ impl Verifier {
         // free scratch before retaining its encrypted restore journal. One
         // ordinary reservation adds 3,040,149,504 bytes of completion allowance,
         // requiring 20,973,223,936 bytes before bounded archive/work space.
-        // A finite 20 GiB ceiling covers that valid case; tmpfs allocates only
-        // pages actually written. The maintenance checks are unchanged.
-        // Larger unsupported maintenance obligations still refuse normally.
+        // The default 20 GiB ceiling covers that valid case. The S02 payer
+        // selection covers two full credits and bounded scratch in 24 GiB.
+        // Tmpfs allocates pages as written and the maintenance checks apply.
         command.args([
             "--die-with-parent",
             "--unshare-all",
@@ -204,7 +220,7 @@ impl Verifier {
             "--dev",
             "/dev",
             "--size",
-            "21474836480",
+            self.scratch_size,
             "--tmpfs",
             "/dev/shm",
             "--perms",

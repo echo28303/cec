@@ -1874,6 +1874,12 @@ fn publication_authority_with_dependencies_inner(
             60,
         )),
     )?;
+    if let Some(descriptor) = genesis
+        .map(|g| g.ledger().descriptor())
+        .filter(|descriptor| descriptor.dpos_s02_candidate())
+    {
+        verifier = guarded(verifier.with_s02_contribution_scratch(descriptor))?;
+    }
     for (path, expected) in dependencies {
         verifier = restore_stage(
             "PUBLICATION_PUBLIC_DEPENDENCY",
@@ -5637,22 +5643,30 @@ fn restore_mode_with_shared_completion(
                         {
                             let private_root = request.kit.workspace.join("native-import-verifier");
                             directory(&private_root)?;
-                            Arc::new(
-                                guarded(cec_abci::pndr_archive::Verifier::pin(
-                                    &request.archive_verifier.path,
-                                    request.archive_verifier.sha256,
-                                    &private_root,
-                                    60,
+                            let verifier = guarded(cec_abci::pndr_archive::Verifier::pin(
+                                &request.archive_verifier.path,
+                                request.archive_verifier.sha256,
+                                &private_root,
+                                60,
+                            ))?;
+                            let verifier = if dpos_s02 {
+                                guarded(verifier.with_s02_contribution_scratch(
+                                    genesis.ledger().descriptor(),
                                 ))?
-                                .with_public_dependency(
-                                    &request.history_helper.path,
-                                    request.history_helper.sha256,
-                                )
-                                .map_err(|_| WalletError::RecoveryGuarded)?
-                                .with_public_dependency(&request.engine_genesis, engine_hash)
-                                .map_err(|_| WalletError::RecoveryGuarded)?
-                                .with_public_dependency(&engine_path, engine_hash)
-                                .map_err(|_| WalletError::RecoveryGuarded)?,
+                            } else {
+                                verifier
+                            };
+                            Arc::new(
+                                verifier
+                                    .with_public_dependency(
+                                        &request.history_helper.path,
+                                        request.history_helper.sha256,
+                                    )
+                                    .map_err(|_| WalletError::RecoveryGuarded)?
+                                    .with_public_dependency(&request.engine_genesis, engine_hash)
+                                    .map_err(|_| WalletError::RecoveryGuarded)?
+                                    .with_public_dependency(&engine_path, engine_hash)
+                                    .map_err(|_| WalletError::RecoveryGuarded)?,
                             )
                         },
                         selected.vault_id,
