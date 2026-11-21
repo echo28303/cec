@@ -70,7 +70,7 @@ func operationalDescriptor(schema string) bool {
 	return schema == operationalDescriptorSchema || schema == lifecycleDescriptorSchema || continuityDescriptor(schema) || retainedLiveDescriptor(schema)
 }
 func operationalPossession(schema string) bool {
-	return schema == operationalGenesisPopSchema || schema == lifecycleGenesisPopSchema || schema == continuityGenesisPopSchema || schema == continuityLivePopSchema || schema == a7GenesisPopSchema || schema == a8GenesisPopSchema || schema == s01GenesisPopSchema
+	return schema == operationalGenesisPopSchema || schema == lifecycleGenesisPopSchema || schema == continuityGenesisPopSchema || schema == continuityLivePopSchema || schema == a7GenesisPopSchema || schema == a8GenesisPopSchema || schema == s01GenesisPopSchema || schema == s02GenesisPopSchema
 }
 
 const operationalDescriptorSchema = "cec-network-dpos-s08-operational-entry-local-v1"
@@ -84,16 +84,17 @@ const dposI5Profile = "355016fdfc09e9f46c95edfc167ff0375e28a48204e1982f4724cc691
 const dposP3Profile = "0ddd97fbfb11ce121cddf39900987fe31024545a4d3ae506cff39c41afee0654"
 
 type dposP3DescriptorData struct {
-	digest        string
-	a7Genesis     map[string]a7GenesisRegistration
-	s01Membership *s01Membership
-	Schema        string          `json:"schema_version"`
-	Genesis       string          `json:"genesis_artifact"`
-	Profile       string          `json:"profile_id"`
-	Limits        json.RawMessage `json:"consensus_limits"`
-	Resources     json.RawMessage `json:"resource_policy"`
-	Membership    json.RawMessage `json:"s01_membership,omitempty"`
-	Roster        []struct {
+	digest              string
+	a7Genesis           map[string]a7GenesisRegistration
+	syntheticMembership *syntheticMembership
+	Schema              string          `json:"schema_version"`
+	Genesis             string          `json:"genesis_artifact"`
+	Profile             string          `json:"profile_id"`
+	Limits              json.RawMessage `json:"consensus_limits"`
+	Resources           json.RawMessage `json:"resource_policy"`
+	S01Membership       json.RawMessage `json:"s01_membership,omitempty"`
+	S02Membership       json.RawMessage `json:"s02_membership,omitempty"`
+	Roster              []struct {
 		CEC       string `json:"cec_public_key_hex"`
 		Consensus string `json:"comet_public_key_hex"`
 		Peer      string `json:"transport_peer_id"`
@@ -108,26 +109,26 @@ type dposP3DescriptorData struct {
 	} `json:"staking"`
 }
 
-type s01Membership struct {
+type syntheticMembership struct {
 	Entrant   string
 	Financial string
 	Successor string
 	Operator  string
 }
 
-func (m s01Membership) pool(network string) string {
+func (m syntheticMembership) pool(network string) string {
 	rawNetwork, _ := hex.DecodeString(network)
 	operator, _ := hex.DecodeString(m.Operator)
 	return hex.EncodeToString(continuityDigest("NAM/DPoS/stable-pool/v1", rawNetwork, operator))
 }
 
-func (d *dposP3DescriptorData) loadS01Membership() error {
-	refused := errors.New("frozen S01 membership descriptor refused")
+func (d *dposP3DescriptorData) loadSyntheticMembership(raw json.RawMessage) error {
+	refused := errors.New("frozen synthetic membership descriptor refused")
 	var roles map[string]string
-	if strictJSON(d.Membership, &roles) != nil || len(roles) != 4 {
+	if strictJSON(raw, &roles) != nil || len(roles) != 4 {
 		return refused
 	}
-	selection := &s01Membership{
+	selection := &syntheticMembership{
 		Entrant: roles["entrant_consensus_key_hex"], Financial: roles["financial_key_hex"],
 		Successor: roles["successor_consensus_key_hex"], Operator: roles["operator_key_hex"],
 	}
@@ -143,7 +144,7 @@ func (d *dposP3DescriptorData) loadS01Membership() error {
 		}
 		used[key] = true
 	}
-	d.s01Membership = selection
+	d.syntheticMembership = selection
 	return nil
 }
 
@@ -197,7 +198,8 @@ func readDposP3Descriptor(genesis *types.GenesisDoc, config string) (*dposP3Desc
 	var descriptor dposP3DescriptorData
 	if strictJSON(raw, &descriptor) != nil || !lowerHex(descriptor.Genesis, 32) || !lowerHex(descriptor.Profile, 32) ||
 		len(descriptor.Roster) != len(genesis.Validators) ||
-		(descriptor.Schema != s01DescriptorSchema && len(descriptor.Membership) != 0) {
+		(descriptor.Schema != s01DescriptorSchema && len(descriptor.S01Membership) != 0) ||
+		(descriptor.Schema != s02DescriptorSchema && len(descriptor.S02Membership) != 0) {
 		return nil, refused
 	}
 	profile, ok := descriptorStakingProfile(descriptor.Schema)
@@ -264,12 +266,16 @@ func readDposP3Descriptor(genesis *types.GenesisDoc, config string) (*dposP3Desc
 			return nil, err
 		}
 	}
-	if descriptor.Schema == s01DescriptorSchema {
+	if syntheticDescriptor(descriptor.Schema) {
+		name, roles := "s01_membership", descriptor.S01Membership
+		if descriptor.Schema == s02DescriptorSchema {
+			name, roles = "s02_membership", descriptor.S02Membership
+		}
 		var names map[string]json.RawMessage
-		if json.Unmarshal(raw, &names) != nil || !bytes.Equal(names["s01_membership"], descriptor.Membership) || len(names) != 8 {
+		if json.Unmarshal(raw, &names) != nil || !bytes.Equal(names[name], roles) || len(names) != 8 {
 			return nil, refused
 		}
-		if err := descriptor.loadS01Membership(); err != nil {
+		if err := descriptor.loadSyntheticMembership(roles); err != nil {
 			return nil, err
 		}
 	}
@@ -291,6 +297,8 @@ func descriptorStakingProfile(schema string) (string, bool) {
 		return a8Profile, true
 	case s01DescriptorSchema:
 		return s01Profile, true
+	case s02DescriptorSchema:
+		return s02Profile, true
 	case b08DescriptorSchema:
 		return b08Profile, true
 	case continuityDescriptorSchema, b07DescriptorSchema:
@@ -374,7 +382,9 @@ func dposP3SyncKeys(genesis *types.GenesisDoc, bound binding, id identity, posse
 		return nil, nil
 	}
 	schema := "cec-dpos-s05-p3-genesis-pop-v1"
-	if descriptor.Schema == s01DescriptorSchema {
+	if descriptor.Schema == s02DescriptorSchema {
+		schema = s02GenesisPopSchema
+	} else if descriptor.Schema == s01DescriptorSchema {
 		schema = s01GenesisPopSchema
 	} else if descriptor.Schema == a8DescriptorSchema {
 		schema = a8GenesisPopSchema

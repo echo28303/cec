@@ -784,6 +784,9 @@ enum RequestWork {
 }
 pub(crate) struct PndrOwnerBackend {
     authority: Option<Arc<crate::interactive_authority::InteractiveAuthority>>,
+    // The budget is owned only by actual protected custody with one enrolled
+    // provider writer. A standalone or offline runtime cannot opt in.
+    contribution_custody: bool,
     // Process-local generation of admitted queued effects. Fresh chain trust
     // cannot revive their old approval; restart retains original durable duties.
     chain_work_epoch: Option<u64>,
@@ -859,6 +862,8 @@ fn backend_error_class(error: &WalletError) -> &'static str {
         WalletError::ContactExpired => "contact_expired",
         WalletError::ContactUnavailable => "contact_unavailable",
         WalletError::FeeAccelerationUnavailable => "fee_acceleration_unavailable",
+        WalletError::ContributionLimitsRequired => "contribution_limits_required",
+        WalletError::ContributionLimitExceeded => "contribution_limit_exceeded",
         WalletError::PersonalConflict => "personal_record_conflict",
         WalletError::PersonalDependency => "personal_dependency",
         WalletError::TerminalOperation => "terminal_operation",
@@ -936,6 +941,8 @@ fn code(error: &WalletError) -> ResponseCode {
         WalletError::ContactExpired => ResponseCode::ContactExpired,
         WalletError::ContactUnavailable => ResponseCode::ContactUnavailable,
         WalletError::FeeAccelerationUnavailable => ResponseCode::FeeAccelerationUnavailable,
+        WalletError::ContributionLimitsRequired => ResponseCode::ContributionLimitsRequired,
+        WalletError::ContributionLimitExceeded => ResponseCode::ContributionLimitExceeded,
         WalletError::Insufficient => ResponseCode::InsufficientValue,
         WalletError::Consolidation => ResponseCode::ConsolidationRequired,
         WalletError::Limit => ResponseCode::CapacityDeferred,
@@ -2352,6 +2359,7 @@ impl PndrOwnerBackend {
             custody.is_some_and(|selected| selected.recovered_observation_only());
         let mut backend = Self::new(wallet, view, contact, services, config)?;
         backend.recovered_observation = observation_only;
+        backend.contribution_custody = custody.is_some();
         Ok(backend)
     }
 
@@ -2482,6 +2490,7 @@ impl PndrOwnerBackend {
         // Reopen never infers permission to sign or release from a retained row.
         Ok(Self {
             authority: None,
+            contribution_custody: false,
             chain_work_epoch: None,
             #[cfg(feature = "pndr-local-network-candidate")]
             staking_reconciled: None,
@@ -3199,11 +3208,20 @@ impl PndrOwnerBackend {
         }
         Ok(())
     }
+    fn check_s02_contribution_authority(&mut self) -> Result<()> {
+        if !self.contribution_custody || self.authority.is_none() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.wallet.store.check_contribution_writer()
+    }
     fn queue_accepted_operation(
         &mut self,
         operation: &WorkflowOperation,
     ) -> Result<ResponseStatus> {
         if operation.contribution().is_some() {
+            if self.view.network_descriptor().dpos_s02_candidate() {
+                self.check_s02_contribution_authority()?;
+            }
             // Confirmation can just have committed a private workflow head.
             // Rebind the existing authenticated view before reconciliation
             // checks that exact selection, on admission and continuation alike.
@@ -4209,6 +4227,40 @@ impl PndrOwnerBackend {
                             None,
                         )
                     }
+                    Command::ContributionLimits => {
+                        self.check_s02_contribution_authority()?;
+                        let selection = self.wallet.store.pndr_contribution_limits()?;
+                        self.response(
+                            ResponseStatus::Observed,
+                            Response::ContributionLimits { selection },
+                            None,
+                        )
+                    }
+                    Command::SetContributionLimits {
+                        expected_generation,
+                        limits,
+                    } => {
+                        self.check_s02_contribution_authority()?;
+                        if self.frozen() {
+                            return Err(WalletError::Busy);
+                        }
+                        let gate = self.authority.clone().ok_or(WalletError::RecoveryGuarded)?;
+                        let wire = self.authorization.clone().ok_or(WalletError::RecoveryGuarded)?;
+                        let selected = gate
+                            .publish_wire(&wire, || {
+                                self.wallet
+                                    .store
+                                    .pndr_set_contribution_limits(expected_generation, limits)
+                            })
+                            .map_err(|_| WalletError::RecoveryGuarded)??;
+                        self.response(
+                            ResponseStatus::Observed,
+                            Response::ContributionLimits {
+                                selection: Some(selected),
+                            },
+                            None,
+                        )
+                    }
                     Command::Quote {
                         legs,
                         fee,
@@ -4301,12 +4353,22 @@ impl PndrOwnerBackend {
                     } => {
                         let id = local(&command_id)?;
                         self.check_payment_lane(id)?;
+                        let authorization = if self.view.network_descriptor().dpos_s02_candidate() {
+                            self.check_s02_contribution_authority()?;
+                            Some((
+                                self.authority.as_deref().ok_or(WalletError::RecoveryGuarded)?,
+                                self.authorization.as_ref().ok_or(WalletError::RecoveryGuarded)?,
+                            ))
+                        } else {
+                            None
+                        };
                         let (operation, _) = self.contact.confirm_contribution(
                             &mut self.wallet,
                             &mut self.view,
                             &command_id,
                             &request,
                             now,
+                            authorization,
                         )?;
                         let status = self.queue_accepted_operation(&operation)?;
                         let item = self.activity(&operation)?;

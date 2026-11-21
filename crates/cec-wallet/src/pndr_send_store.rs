@@ -288,7 +288,14 @@ impl WalletStore {
         if request.admission.is_some_and(|policy| !policy.valid()) {
             return Err(WalletError::Artifact);
         }
-        if let Some(operation) = self.pndr_workflow_native_operation(request.command)? {
+        let operation = self.pndr_workflow_native_operation(request.command)?;
+        if operation.is_none()
+            && request.contribution.is_some()
+            && self.is_budgeted_contribution_profile()?
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        if let Some(operation) = operation {
             // Normal Transfer has an independent native IPC local_command.
             // The retained owner reverse mapping joins the full native ID;
             // these two local command identifiers need not be equal.

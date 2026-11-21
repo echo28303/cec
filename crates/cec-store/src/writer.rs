@@ -1863,7 +1863,7 @@ impl State {
         resources: WriterResourceLimits,
     ) -> Result<Self, StoreError> {
         let selected_local_facts =
-            resources.a8_local_financial_facts || genesis.descriptor().dpos_s01_candidate();
+            resources.a8_local_financial_facts || genesis.descriptor().dpos_synthetic_candidate();
         if genesis.height() != 0
             || selected_local_facts
                 && (!genesis.descriptor().dpos_b10_live_membership_local()
@@ -1899,7 +1899,7 @@ impl State {
             if selected_local_facts {
                 local.enable_a8_local_financial_facts()?;
             }
-            if genesis.descriptor().dpos_s01_candidate() {
+            if genesis.descriptor().dpos_synthetic_candidate() {
                 local.enable_s01_financial_projection()?;
             }
         }
@@ -2721,7 +2721,7 @@ impl State {
                 self.pending_outbox.insert(seq);
             }
             Event::Delivered(id) => {
-                if self.ledger.descriptor().dpos_s01_candidate()
+                if self.ledger.descriptor().dpos_synthetic_candidate()
                     && let Some(mut vote) = self.financial.history.retired_ordinary_vote(*id)?
                 {
                     if vote.delivered {
@@ -3231,7 +3231,7 @@ fn check_s01_writer_selection(
     key: Id,
 ) -> Result<(), StoreError> {
     let descriptor = ledger.descriptor();
-    if !descriptor.dpos_s01_candidate() {
+    if !descriptor.dpos_synthetic_candidate() {
         return Ok(());
     }
     #[cfg(feature = "pndr-local-network-candidate")]
@@ -3613,7 +3613,7 @@ impl Inner {
         }
         let pending = self.state.pending_intent_count;
         if pending >= self.resources.max_pending_votes
-            || (!self.state.ledger.descriptor().dpos_s01_candidate()
+            || (!self.state.ledger.descriptor().dpos_synthetic_candidate()
                 && self.guard.len()? >= self.resources.max_journal_bytes)
         {
             return Err(StoreError::Busy);
@@ -3718,7 +3718,7 @@ impl Inner {
             Event::RetainedSegment(selection) if descriptor.dpos_b10_retained_live_local() => {
                 self.check_retained_live_execution(selection.height)?;
             }
-            Event::Stage { height, .. } if descriptor.dpos_s01_candidate() => {
+            Event::Stage { height, .. } if descriptor.dpos_synthetic_candidate() => {
                 self.check_retained_live_execution(*height)?;
             }
             _ => {}
@@ -5638,7 +5638,7 @@ impl DurableWriter {
         } else {
             planned.publish(&facts(payment), reserve)?
         };
-        if g.state.ledger.descriptor().dpos_s01_candidate()
+        if g.state.ledger.descriptor().dpos_synthetic_candidate()
             && planned_outcome == Outcome::AlreadyCheckpointed
         {
             return Ok(VoteOutcome::AlreadyCheckpointed);
@@ -5901,7 +5901,7 @@ impl DurableWriter {
                 let history = &g.state.financial.history;
                 if let Some((_, vote)) = history.vote(id)? {
                     vote.delivered
-                } else if g.state.ledger.descriptor().dpos_s01_candidate() {
+                } else if g.state.ledger.descriptor().dpos_synthetic_candidate() {
                     history
                         .retired_ordinary_vote(id)?
                         .ok_or(StoreError::NotFound)?
@@ -6046,7 +6046,7 @@ impl DurableWriter {
                 if g.state.ledger.state_hash() != snapshot.state_hash() {
                     return Err(StoreError::Busy);
                 }
-                if g.state.ledger.descriptor().dpos_s01_candidate() {
+                if g.state.ledger.descriptor().dpos_synthetic_candidate() {
                     g.check_retained_live_execution(height)?;
                 }
                 g.check_retained_storage(&g.state, None)?;
@@ -6206,7 +6206,7 @@ impl DurableWriter {
         if g.failed || g.state.integrity_halt {
             return Err(StoreError::SigningHalted);
         }
-        if g.state.ledger.descriptor().dpos_s01_candidate()
+        if g.state.ledger.descriptor().dpos_synthetic_candidate()
             && let Some(duties) = g.state.financial.history.settled_dependency(tx)?
         {
             return Ok(duties);

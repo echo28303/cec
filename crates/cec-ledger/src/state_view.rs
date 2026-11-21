@@ -1011,7 +1011,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                     return Err(LedgerError::Capacity);
                 }
                 if let Some(native) = &self.native {
-                    if (!self.descriptor.dpos_s01_candidate() && !native.evidence.is_empty())
+                    if (!self.descriptor.dpos_synthetic_candidate() && !native.evidence.is_empty())
                         || transition.native_input
                             != crate::retained_lifetime::Transition::native_binding(
                                 self.descriptor,

@@ -8,8 +8,9 @@ type Association = [u8; 140];
 type CatalogObjects = [(Association, Vec<u8>)];
 
 fn original_protected_archive_destination(destination: &Path) -> bool {
-    // Each S18 context admits its exact bound restored owner, with no aliases.
-    if cec_core::pndr_swaps_s18_binding::for_restored(destination).is_some() {
+    if cec_core::pndr_swaps_s18_binding::for_restored(destination).is_some()
+        || cec_core::pndr_dpos_s02_binding::run_for_restored(destination).is_some()
+    {
         return true;
     }
     [
@@ -567,6 +568,7 @@ impl PinnedArchiveWorker {
                     | crate::pndr_owner_restore::RecoveryProfile::SwapsS18
                     | crate::pndr_owner_restore::RecoveryProfile::SwapsS18R3
                     | crate::pndr_owner_restore::RecoveryProfile::DposB06
+                    | crate::pndr_owner_restore::RecoveryProfile::DposS02(_)
                     | crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S01b
                     | crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S09
                     | crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S10

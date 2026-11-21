@@ -5883,6 +5883,13 @@ mod descriptor_tests {
 #[cfg(feature = "pndr-send-candidate")]
 fn s09_protected_authority_scope(path: &Path) -> bool {
     #[cfg(feature = "pndr-local-network-candidate")]
+    if cec_core::pndr_dpos_s02_binding::run_for_owner(path).is_some()
+        || cec_core::pndr_dpos_s02_binding::run_for_endpoint(path).is_some()
+        || cec_core::pndr_dpos_s02_binding::run_for_restored(path).is_some()
+    {
+        return true;
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
     if path.parent().and_then(Path::parent).is_some_and(|root| {
         (cec_core::pndr_dpos_b10_a7_binding::checked_run_root(root)
             || cec_core::pndr_dpos_b10_a8_binding::checked_run_root(root)
@@ -5962,6 +5969,23 @@ fn s28_archive_run(path: &Path) -> Result<std::path::PathBuf> {
         })
     {
         return Err(WalletError::Permissions);
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    if let Some(run) = path
+        .ancestors()
+        .take(3)
+        .find(|run| cec_core::dpos_s02_candidate::checked_run_root(run))
+    {
+        use cec_core::pndr_dpos_s02_binding as s02;
+        return if path == run
+            || path == s02::owner_root(run)
+            || path == s02::endpoint_root(run)
+            || path == s02::restored_root(run)
+        {
+            Ok(run.to_owned())
+        } else {
+            Err(WalletError::Permissions)
+        };
     }
     for route in cec_core::pndr_swaps_s18_binding::ROUTES {
         let swaps_s18 = Path::new(route.root);
@@ -6093,6 +6117,7 @@ fn local_archive_capacity(path: &Path) -> Result<cec_core::pndr_publication::Cap
             || cec_core::pndr_nam_s12_binding::is_fixture_root(&run)
             || cec_core::pndr_dpos_s06_binding::is_fixture_root(&run)
             || cec_core::pndr_dpos_b06_binding::is_fixture_root(&run)
+            || cec_core::dpos_s02_candidate::checked_run_root(&run)
             || cec_core::pndr_swaps_s04_binding::is_fixture_root(&run)
             || cec_core::pndr_swaps_s05_binding::is_fixture_root(&run)
             || cec_core::pndr_swaps_s06_binding::is_fixture_root(&run)
@@ -6139,6 +6164,7 @@ fn s28_archive_roles(run: &Path, recovering: bool) -> &'static [&'static str] {
         || run == Path::new(cec_core::pndr_p10_binding::RUN_ROOT)
         || run == Path::new(cec_core::pndr_p11_binding::RUN_ROOT)
         || cec_core::pndr_dpos_b06_binding::is_fixture_root(run)
+        || cec_core::dpos_s02_candidate::checked_run_root(run)
         || cec_core::pndr_wallet_s08_binding::is_fixture_root(run)
         || cec_core::pndr_wallet_s09_binding::is_fixture_root(run)
         || cec_core::pndr_wallet_s10_binding::is_fixture_root(run)

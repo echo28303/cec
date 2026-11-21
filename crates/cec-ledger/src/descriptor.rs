@@ -5,6 +5,7 @@ use cec_core::{
     Id,
     certificate::{Certificate, Roster},
     cj,
+    dpos_synthetic_candidate::SyntheticCandidate,
 };
 use cec_nam::{
     dpos::admin::{ControlAction, ControlRequest},
@@ -64,7 +65,7 @@ pub struct RosterMember {
     pub transport_peer_id: PeerId,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct S01Membership {
+pub struct SyntheticMembership {
     pub entrant_consensus_key: Id,
     pub financial_key: Id,
     pub successor_consensus_key: Id,
@@ -72,7 +73,7 @@ pub struct S01Membership {
     pub pool: Id,
 }
 
-impl S01Membership {
+impl SyntheticMembership {
     fn parse(value: &Value, genesis: &Genesis, mut genesis_keys: BTreeSet<Id>) -> Result<Self> {
         let fields = cj::exact_fields(
             value,
@@ -150,7 +151,7 @@ pub struct NetworkDescriptor {
     dpos_b07_local: bool,
     dpos_b10_a7_live_local: bool,
     dpos_b10_a8_live_local: bool,
-    s01_membership: Option<S01Membership>,
+    synthetic_membership: Option<(SyntheticCandidate, SyntheticMembership)>,
     dpos_b08_local: bool,
     dpos_b10_integrated_local: bool,
     dpos_b10_lifetime_local: bool,
@@ -237,11 +238,12 @@ impl NetworkDescriptor {
             v["schema_version"] == cec_core::pndr_dpos_b10_a7_binding::DESCRIPTOR_SCHEMA;
         let dpos_b10_a8_live_local =
             v["schema_version"] == cec_core::pndr_dpos_b10_a8_binding::DESCRIPTOR_SCHEMA;
-        let dpos_s01_candidate =
-            v["schema_version"] == cec_core::dpos_s01_candidate::DESCRIPTOR_SCHEMA;
+        let synthetic_candidate = v["schema_version"]
+            .as_str()
+            .and_then(SyntheticCandidate::from_descriptor_schema);
         let dpos_b10_retained_frontier_local = dpos_b10_a7_live_local
             || dpos_b10_a8_live_local
-            || dpos_s01_candidate
+            || synthetic_candidate.is_some()
             || v["schema_version"]
                 == cec_core::pndr_dpos_b10_a6_binding::OWNER_FRONTIER_DESCRIPTOR_SCHEMA;
         let dpos_b10_retained_local = dpos_b10_retained_frontier_local
@@ -360,8 +362,8 @@ impl NetworkDescriptor {
         if dpos {
             names.push("staking");
         }
-        if dpos_s01_candidate {
-            names.push("s01_membership");
+        if let Some(candidate) = synthetic_candidate {
+            names.push(candidate.membership_field());
         }
         let m = cj::exact_fields(&v, &names)?;
         if (!dpos && m["schema_version"] != "cec-network-nam-v1")
@@ -442,8 +444,8 @@ impl NetworkDescriptor {
                         cec_core::pndr_dpos_b10_a7_binding::profile()
                     } else if dpos_b10_a8_live_local {
                         cec_core::pndr_dpos_b10_a8_binding::profile()
-                    } else if dpos_s01_candidate {
-                        cec_core::dpos_s01_candidate::profile()
+                    } else if let Some(candidate) = synthetic_candidate {
+                        candidate.profile()
                     } else if dpos_b10_retained_frontier_local {
                         cec_core::pndr_dpos_b10_a6_binding::owner_frontier_profile()
                     } else if dpos_b10_retained_local {
@@ -672,8 +674,11 @@ impl NetworkDescriptor {
                 return Err(LedgerError::Descriptor);
             }
         }
-        let s01_membership = dpos_s01_candidate
-            .then(|| S01Membership::parse(&m["s01_membership"], genesis, keys))
+        let synthetic_membership = synthetic_candidate
+            .map(|candidate| {
+                SyntheticMembership::parse(&m[candidate.membership_field()], genesis, keys)
+                    .map(|membership| (candidate, membership))
+            })
             .transpose()?;
         let roster =
             Roster::from_keys(&members.iter().map(|m| m.cec_public_key).collect::<Vec<_>>())?;
@@ -761,7 +766,7 @@ impl NetworkDescriptor {
             dpos_b07_local,
             dpos_b10_a7_live_local,
             dpos_b10_a8_live_local,
-            s01_membership,
+            synthetic_membership,
             dpos_b08_local,
             dpos_b10_integrated_local,
             dpos_b10_lifetime_local,
@@ -1002,13 +1007,27 @@ impl NetworkDescriptor {
         self.dpos_b10_a8_live_local
     }
     pub fn dpos_s01_candidate(&self) -> bool {
-        self.s01_membership.is_some()
+        self.synthetic_candidate() == Some(SyntheticCandidate::S01)
     }
-    pub fn s01_membership(&self) -> Option<S01Membership> {
-        self.s01_membership
+    pub fn dpos_s02_candidate(&self) -> bool {
+        self.synthetic_candidate() == Some(SyntheticCandidate::S02)
+    }
+    pub fn dpos_synthetic_candidate(&self) -> bool {
+        self.synthetic_membership.is_some()
+    }
+    pub fn synthetic_candidate(&self) -> Option<SyntheticCandidate> {
+        self.synthetic_membership.map(|(candidate, _)| candidate)
+    }
+    pub fn synthetic_membership(&self) -> Option<SyntheticMembership> {
+        self.synthetic_membership.map(|(_, membership)| membership)
+    }
+    pub fn s01_membership(&self) -> Option<SyntheticMembership> {
+        self.synthetic_membership
+            .filter(|(candidate, _)| *candidate == SyntheticCandidate::S01)
+            .map(|(_, membership)| membership)
     }
     pub fn dpos_b10_live_membership_local(&self) -> bool {
-        self.dpos_b10_a8_live_local || self.dpos_s01_candidate()
+        self.dpos_b10_a8_live_local || self.dpos_synthetic_candidate()
     }
     pub fn dpos_b10_retained_live_local(&self) -> bool {
         self.dpos_b10_a7_live_local || self.dpos_b10_live_membership_local()
@@ -1055,7 +1074,7 @@ impl NetworkDescriptor {
     /// A retained evaluator requires the checked permit even when its
     /// selected storage can grow through the native signed height domain.
     pub(crate) fn retained_evaluation_height_limit(&self) -> Option<u64> {
-        if !self.dpos_s01_candidate() {
+        if !self.dpos_synthetic_candidate() {
             return self.retained_execution_limit();
         }
         #[cfg(feature = "pndr-local-network-candidate")]
@@ -1240,7 +1259,7 @@ impl NetworkDescriptor {
         if let cec_nam::operation::Kind::DposAdmin { statement } = &candidate.body.kind {
             let request = ControlRequest::decode(statement).map_err(LedgerError::Nam)?;
             if self
-                .s01_membership
+                .synthetic_membership()
                 .is_some_and(|selected| !selected.allows(&request))
             {
                 return Err(LedgerError::UnsupportedKind);

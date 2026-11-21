@@ -3,7 +3,7 @@
 //! genesis at each startup. Compilation and caller assertions grant no permit.
 use crate::{Ledger, LedgerError, Result, descriptor};
 use cec_core::{
-    Id, cj, dpos_s01_candidate as s01, pndr_dpos_b10_a7_binding as a7,
+    Id, cj, dpos_synthetic_candidate::SyntheticCandidate, pndr_dpos_b10_a7_binding as a7,
     pndr_dpos_b10_a8_binding as a8,
 };
 use serde_json::Value;
@@ -82,7 +82,7 @@ impl RetainedLiveExecution {
     }
 
     /// Live effect owners enforce any historical operating lease against the
-    /// wall clock. Current native trust is checked independently for S01.
+    /// wall clock. Synthetic candidates independently check current native trust.
     pub fn check_clock(self) -> Result<()> {
         if self.historical.is_none() {
             return Ok(());
@@ -169,7 +169,10 @@ impl LocalPndrAuthorization {
     /// Called only after the full owning verifier. Canonical immutable bytes
     /// are hashed once here and the pin is reused by subsequent wallet gates.
     fn checked(manifest: Value) -> Result<Self> {
-        let candidate = manifest["schema_version"] == s01::AUTHORIZATION_SCHEMA;
+        let candidate = manifest["schema_version"]
+            .as_str()
+            .and_then(SyntheticCandidate::from_authorization_schema)
+            .is_some();
         let retained_live = (manifest["schema_version"] == a7::AUTHORIZATION_SCHEMA
             || manifest["schema_version"] == a8::AUTHORIZATION_SCHEMA
             || candidate)
@@ -454,14 +457,26 @@ impl Ledger {
         self.authorize_dpos_b10_retained_live_local(raw, expected_root, native_genesis_sha256)
     }
 
+    pub fn authorize_dpos_s02_candidate(
+        &mut self,
+        raw: &[u8],
+        expected_root: &Path,
+        native_genesis_sha256: Id,
+    ) -> Result<()> {
+        if !self.descriptor().dpos_s02_candidate() {
+            return Err(LedgerError::Descriptor);
+        }
+        self.authorize_dpos_b10_retained_live_local(raw, expected_root, native_genesis_sha256)
+    }
+
     fn authorize_dpos_b10_retained_live_local(
         &mut self,
         raw: &[u8],
         expected_root: &Path,
         native_genesis_sha256: Id,
     ) -> Result<()> {
-        let checked_root = if self.descriptor().dpos_s01_candidate() {
-            s01::checked_run_root(expected_root)
+        let checked_root = if let Some(candidate) = self.descriptor().synthetic_candidate() {
+            candidate.checked_run_root(expected_root)
         } else if self.descriptor().dpos_b10_a8_live_local() {
             a8::checked_run_root(expected_root)
         } else {
@@ -1329,7 +1344,9 @@ impl LocalPndrAuthorization {
         } else if descriptor.nam_fee_local() {
             fields.push("optional_selection");
         }
-        if descriptor.dpos_b06_local()
+        let s02_protected_owner = descriptor.dpos_s02_candidate() && manifest.get("pndr_binding").is_some();
+        if s02_protected_owner
+            || descriptor.dpos_b06_local()
             || descriptor.dpos_b04_local()
             || (descriptor.nam_fee_local() && !retained_live)
             || descriptor.dpos_owner_transfer()
@@ -1368,6 +1385,14 @@ impl LocalPndrAuthorization {
                     .is_some_and(|s| s.retained_frontier() && s.epoch_blocks() == a7::EPOCH_BLOCKS)
             {
                 return Err(LedgerError::Descriptor);
+            }
+            if s02_protected_owner {
+                cec_core::pndr_dpos_s02_binding::verify(
+                    &m["pndr_binding"],
+                    root,
+                    descriptor::hex_id(&m["owner_key_hex"])?,
+                )
+                .map_err(|_| LedgerError::Descriptor)?;
             }
             Some(root.to_path_buf())
         } else if descriptor.dpos_b08_local() {
@@ -1499,9 +1524,9 @@ impl LocalPndrAuthorization {
                 .map_err(|_| LedgerError::Descriptor)?;
         }
         let run_id = descriptor::text(&m["run_id"])?;
-        let correct_schema = if descriptor.dpos_s01_candidate() {
-            m["schema_version"] == s01::AUTHORIZATION_SCHEMA
-                && descriptor::hex_id(&m["local_profile_hex"])? == s01::profile()
+        let correct_schema = if let Some(candidate) = descriptor.synthetic_candidate() {
+            m["schema_version"] == candidate.authorization_schema()
+                && descriptor::hex_id(&m["local_profile_hex"])? == candidate.profile()
         } else if membership {
             m["schema_version"] == a8::AUTHORIZATION_SCHEMA
                 && descriptor::hex_id(&m["local_profile_hex"])? == a8::profile()
@@ -1669,11 +1694,7 @@ impl LocalPndrAuthorization {
             .as_array()
             .filter(|n| n.len() == role_count)
             .ok_or(LedgerError::Descriptor)?;
-        let selected_membership = if descriptor.dpos_s01_candidate() {
-            Some(descriptor.s01_membership().ok_or(LedgerError::Descriptor)?)
-        } else {
-            None
-        };
+        let selected_membership = descriptor.synthetic_membership();
         let mut addresses = BTreeSet::new();
         let mut engine_ids = BTreeSet::new();
         let mut config_paths = BTreeSet::new();
@@ -1889,7 +1910,7 @@ mod tests {
     fn s01_retained_execution_requires_only_exact_positive_resource_floors() {
         let execution = serde_json::json!({"min_free_bytes": 128, "min_free_inodes": 2});
         let permit = super::LocalPndrAuthorization::checked(serde_json::json!({
-            "schema_version": super::s01::AUTHORIZATION_SCHEMA,
+            "schema_version": cec_core::dpos_s01_candidate::AUTHORIZATION_SCHEMA,
             "execution": execution,
         }))
         .unwrap();

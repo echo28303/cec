@@ -170,7 +170,11 @@ func retainedLiveProjection(schema string) bool {
 }
 
 func membershipProjection(schema string) bool {
-	return schema == a8ProjectionSchema || schema == s01ProjectionSchema
+	return schema == a8ProjectionSchema || syntheticProjection(schema)
+}
+
+func syntheticProjection(schema string) bool {
+	return schema == s01ProjectionSchema || schema == s02ProjectionSchema
 }
 
 func (p operationalProjection) hasSelectedProfile() bool {
@@ -187,6 +191,8 @@ func (p operationalProjection) hasSelectedProfile() bool {
 		return p.ProfileHex == a8Profile
 	case s01ProjectionSchema:
 		return p.ProfileHex == s01Profile
+	case s02ProjectionSchema:
+		return p.ProfileHex == s02Profile
 	default:
 		return false
 	}
@@ -204,6 +210,9 @@ func (p operationalProjection) matchContext(gen *types.GenesisDoc, d *dposP3Desc
 		((d.Schema == s01DescriptorSchema) != (p.Schema == s01ProjectionSchema)) ||
 		(d.Schema == s01DescriptorSchema && b.S01ProfileHex != s01Profile) ||
 		(d.Schema != s01DescriptorSchema && b.S01ProfileHex != "") ||
+		((d.Schema == s02DescriptorSchema) != (p.Schema == s02ProjectionSchema)) ||
+		(d.Schema == s02DescriptorSchema && b.S02ProfileHex != s02Profile) ||
+		(d.Schema != s02DescriptorSchema && b.S02ProfileHex != "") ||
 		(membershipDescriptor(d.Schema) && (p.ProfileHex != d.Staking.Profile || !p.hasSelectedProfile() || !nonzeroRotationID(b.A8AuthorizationSHA256))) ||
 		p.GenesisHex != d.Genesis || p.ProofHex != d.Profile || len(p.Roster) != len(d.Roster) {
 		return errors.New("operational projection differs from frozen context")

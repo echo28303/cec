@@ -724,8 +724,8 @@ impl Node {
         let p7 = descriptor.dpos_commission_share() && !p11;
         let p10 = descriptor.dpos_reserve_recovery();
         let p9 = descriptor.dpos_reserve_capture() && !p10;
-        let expected_profile = if descriptor.dpos_s01_candidate() {
-            cec_core::dpos_s01_candidate::profile()
+        let expected_profile = if let Some(candidate) = descriptor.synthetic_candidate() {
+            candidate.profile()
         } else if descriptor.dpos_b10_a8_live_local() {
             cec_core::pndr_dpos_b10_a8_binding::profile()
         } else if retained_live {
@@ -817,8 +817,8 @@ impl Node {
                 permit.manifest(),
                 &self.engine,
                 &keys,
-                if descriptor.dpos_s01_candidate() {
-                    cec_core::dpos_s01_candidate::AUTHORIZATION_SCHEMA
+                if let Some(candidate) = descriptor.synthetic_candidate() {
+                    candidate.authorization_schema()
                 } else if descriptor.dpos_b10_a8_live_local() {
                     cec_core::pndr_dpos_b10_a8_binding::AUTHORIZATION_SCHEMA
                 } else if retained_live {
@@ -994,9 +994,9 @@ impl Node {
             Request::DposP10Control { action } => dpos_p5::control_p10(self.clone(), action, authorization.as_deref()).await,
             Request::GetNetwork => {
                 let mut network = json!({"network_descriptor_b64":cec_api::encode(self.descriptor.bytes()),"network_id_hex":hex::encode(self.context.network),"config_hash_hex":hex::encode(self.context.config),"profile_id_hex":hex::encode(self.context.profile),"genesis_hash_hex":hex::encode(self.genesis.ledger().genesis_hash()),"engine_genesis_sha256_hex":hex::encode(self.genesis.engine_sha256()),"mode":"cec"});
-                if self.descriptor.dpos_s01_candidate() {
-                    network["candidate"] = serde_json::from_slice(cec_core::dpos_s01_candidate::parameters())
-                        .expect("fixed S01 candidate capability");
+                if let Some(candidate) = self.descriptor.synthetic_candidate() {
+                    network["candidate"] = serde_json::from_slice(candidate.parameters())
+                        .expect("fixed synthetic candidate capability");
                 }
                 Ok(network)
             },
@@ -1283,6 +1283,7 @@ fn native_validators_exact_source(
         schema,
         cec_core::pndr_dpos_b10_a8_binding::AUTHORIZATION_SCHEMA
             | cec_core::dpos_s01_candidate::AUTHORIZATION_SCHEMA
+            | cec_core::dpos_s02_candidate::AUTHORIZATION_SCHEMA
     ) {
         cec_core::pndr_dpos_b10_a8_binding::ROLE_COUNT
     } else {

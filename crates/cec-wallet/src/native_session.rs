@@ -340,8 +340,8 @@ impl NativeWallet {
             })
             .ok_or(WalletError::Network)?;
         let (key, owner) = permit.b10_owner().ok_or(WalletError::Network)?;
-        let root = if descriptor.dpos_s01_candidate() {
-            cec_abci::genesis::dpos_s01_configured_root(env.engine_genesis)
+        let root = if let Some(candidate) = descriptor.synthetic_candidate() {
+            cec_abci::genesis::dpos_synthetic_configured_root(env.engine_genesis, candidate)
         } else if descriptor.dpos_b10_a8_live_local() {
             cec_abci::genesis::b10_a8_configured_root(env.engine_genesis)
         } else {
@@ -1378,7 +1378,8 @@ impl NativeWallet {
         }
         let selected = self.selected(session)?;
         let (mut current, _native_use) = if (env.genesis.ledger().descriptor().dpos_b06_local()
-            || env.genesis.ledger().descriptor().dpos_b04_local())
+            || env.genesis.ledger().descriptor().dpos_b04_local()
+            || env.genesis.ledger().descriptor().dpos_s02_candidate())
         {
             selected.restored_open_current_guarded(
                 request,
@@ -1444,7 +1445,8 @@ impl NativeWallet {
             .map_err(refused)?;
         let selected = self.selected(session)?;
         let (mut current, native_use) = if (env.genesis.ledger().descriptor().dpos_b06_local()
-            || env.genesis.ledger().descriptor().dpos_b04_local())
+            || env.genesis.ledger().descriptor().dpos_b04_local()
+            || env.genesis.ledger().descriptor().dpos_s02_candidate())
         {
             selected.restored_open_current_guarded(
                 request,

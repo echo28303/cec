@@ -458,14 +458,19 @@ fn load_admitted_genesis(
                 == cec_core::pndr_dpos_b10_a7_binding::AUTHORIZATION_SCHEMA;
             let a8 = manifest["schema_version"]
                 == cec_core::pndr_dpos_b10_a8_binding::AUTHORIZATION_SCHEMA;
-            let s01 =
-                manifest["schema_version"] == cec_core::dpos_s01_candidate::AUTHORIZATION_SCHEMA;
-            if a7 || a8 || s01 {
+            use cec_core::dpos_synthetic_candidate::SyntheticCandidate;
+            let synthetic_candidate = manifest["schema_version"]
+                .as_str()
+                .and_then(SyntheticCandidate::from_authorization_schema);
+            if a7 || a8 || synthetic_candidate.is_some() {
                 let root = path.parent().ok_or(Code::WrongProfile)?;
                 if path != &root.join("authorization.json")
-                    || !(if s01 {
-                        cec_abci::genesis::dpos_s01_configured_root(&config.engine_genesis).ok()
-                            == Some(root)
+                    || !(if let Some(candidate) = synthetic_candidate {
+                        cec_abci::genesis::dpos_synthetic_configured_root(
+                            &config.engine_genesis,
+                            candidate,
+                        )
+                        .ok() == Some(root)
                     } else if a8 {
                         cec_core::pndr_dpos_b10_a8_binding::checked_run_root(root)
                     } else {
@@ -476,7 +481,9 @@ fn load_admitted_genesis(
                 {
                     return Err(Code::WrongProfile);
                 }
-                let loader = if s01 {
+                let loader = if synthetic_candidate == Some(SyntheticCandidate::S02) {
+                    ApplicationGenesis::load_dpos_s02_candidate_with_cancel
+                } else if synthetic_candidate == Some(SyntheticCandidate::S01) {
                     ApplicationGenesis::load_dpos_s01_candidate_with_cancel
                 } else if a8 {
                     ApplicationGenesis::load_dpos_b10_a8_live_local_with_cancel
@@ -659,7 +666,7 @@ where
     let genesis = load_admitted_genesis(&config, &profile)?;
     let descriptor = genesis.ledger().descriptor().clone();
     #[cfg(feature = "pndr-local-network-candidate")]
-    let s01 = descriptor.dpos_s01_candidate();
+    let synthetic_candidate = descriptor.synthetic_candidate();
     let live_membership = descriptor.dpos_b10_live_membership_local();
     let retained_live = descriptor.dpos_b10_retained_live_local();
     let membership = live_a7::membership::Selection::for_configuration(&config, &descriptor)?;
@@ -1134,9 +1141,15 @@ where
             {
                 match &operational_launch {
                     Some(selected) => selected.provenance.clone(),
-                    None if s01 => crate::health::provenance_with_observer_lock(include_bytes!(
-                        "../../../artifacts/abci-observer-dpos-s01-lock.json"
-                    ))?,
+                    None if synthetic_candidate.is_some() => {
+                        use cec_core::dpos_synthetic_candidate::SyntheticCandidate;
+                        use cec_ledger::native_verifier::{DPOS_S01_OBSERVER_LOCK, DPOS_S02_OBSERVER_LOCK};
+                        let lock = match synthetic_candidate.expect("selected synthetic candidate") {
+                            SyntheticCandidate::S01 => DPOS_S01_OBSERVER_LOCK,
+                            SyntheticCandidate::S02 => DPOS_S02_OBSERVER_LOCK,
+                        };
+                        crate::health::provenance_with_observer_lock(lock)?
+                    }
                     None if live_membership => crate::health::provenance_with_observer_lock(
                         include_bytes!("../../../artifacts/abci-observer-b10-a8-lock.json"),
                     )?,

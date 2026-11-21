@@ -136,6 +136,36 @@ fn protected_roots() -> impl Iterator<Item = &'static str> {
     .chain(pndr_private::s28_grant::WALLET_W06_W10_S10_ROUTES.map(|r| r.protected_root))
     .chain(pndr_private::in_process_scope::ORDINARY_BALANCE_ROUTES.map(|r| r.worker))
 }
+fn s02_worker_root(path: &Path) -> Option<&Path> {
+    let text = path.to_str()?;
+    if text.len() > 1000
+        || !text
+            .split('/')
+            .skip(1)
+            .all(|part| !matches!(part, "" | "." | ".."))
+    {
+        return None;
+    }
+    let workspace = path.parent()?;
+    let run = workspace.parent()?;
+    let leaf = path.file_name()?.to_str()?;
+    (matches!(
+        leaf,
+        "request"
+            | "input-0"
+            | "input-1"
+            | "input-2"
+            | "input-3"
+            | "input-4"
+            | "input-5"
+            | "operation-0"
+            | "operation-1"
+            | "operation-2"
+            | "operation-3"
+    ) && workspace.as_os_str() == run.join("protected-worker").as_os_str()
+        && pndr_private::s28_grant::dpos_s02_checked_run_root(run))
+    .then_some(workspace)
+}
 const S28_LOCAL_TAG: &[u8] = b"PNDRS17A\x06";
 const DPOS_I5_TAG: &[u8] = b"PNDRS17A\x07";
 const RECEIVER_TAG: &[u8] = b"PNDRS17A\x09";
@@ -166,6 +196,14 @@ fn s28_scope(paths: &[&Path]) -> Result<()> {
         scope.check_current().map_err(|_| Error::Permission)?;
         return need(
             paths.iter().all(|path| scope.contains(path)),
+            Error::Permission,
+        );
+    }
+    if let Some(workspace) = paths.first().and_then(|path| s02_worker_root(path)) {
+        return need(
+            paths
+                .iter()
+                .all(|path| s02_worker_root(path) == Some(workspace)),
             Error::Permission,
         );
     }
@@ -209,6 +247,7 @@ struct Request<'a> {
     bytes: &'a [u8],
     at: usize,
     offline_root: Option<&'static str>,
+    s02_workspace: Option<PathBuf>,
     paths_read: usize,
 }
 impl<'a> Request<'a> {
@@ -223,6 +262,26 @@ impl<'a> Request<'a> {
         need(n > 0 && n <= 1000, Error::Bounds)?;
         let path = PathBuf::from(std::str::from_utf8(self.take(n)?).map_err(|_| Error::Encoding)?);
         inside(&path)?;
+        let s02_workspace = s02_worker_root(&path);
+        if self.paths_read == 0 {
+            self.s02_workspace = s02_workspace.map(Path::to_path_buf);
+        } else {
+            need(
+                s02_workspace == self.s02_workspace.as_deref(),
+                Error::Permission,
+            )?;
+        }
+        if let Some(workspace) = s02_workspace {
+            let name = if self.paths_read < 6 {
+                format!("input-{}", self.paths_read)
+            } else {
+                format!("operation-{}", self.paths_read - 6)
+            };
+            need(
+                path.as_os_str() == workspace.join(name).as_os_str(),
+                Error::Permission,
+            )?;
+        }
         if let Some(root) = self.offline_root {
             need(path.starts_with(root), Error::Permission)?;
         } else if self.paths_read >= 2 {
@@ -251,6 +310,9 @@ fn inside(path: &Path) -> Result<()> {
         }
         scope.check_current().map_err(|_| Error::Permission)?;
         return need(scope.contains(path), Error::Permission);
+    }
+    if s02_worker_root(path).is_some() {
+        return Ok(());
     }
     // R1 paths alone cannot choose this route: an exact checked marker/session
     // and its independently selected original must accompany every invocation.
@@ -303,6 +365,10 @@ fn inside(path: &Path) -> Result<()> {
 fn parent(path: &Path) -> Result<()> {
     inside(path)?;
     let directory = path.parent().ok_or(Error::Storage)?;
+    let s02_workspace = s02_worker_root(path);
+    if let Some(workspace) = s02_workspace {
+        protected_isolation(workspace)?;
+    }
     if let Some(root) = protected_roots()
         .chain([pndr_private::s28_grant::WALLET_W16_W20_S03_PROTECTED_WORKER_ROOT])
         .find(|root| path.starts_with(root))
@@ -315,7 +381,8 @@ fn parent(path: &Path) -> Result<()> {
             meta.is_dir() && !meta.file_type().is_symlink(),
             Error::Storage,
         )?;
-        if COMPONENT.get().is_some_and(|scope| scope.contains(part))
+        if s02_workspace == Some(part)
+            || COMPONENT.get().is_some_and(|scope| scope.contains(part))
             || local_roots()
                 .chain(pndr_private::s28_grant::SWAPS_S04_ROOTS)
                 .chain(pndr_private::s28_grant::SWAPS_S05_ROOTS)
@@ -490,6 +557,7 @@ fn run(raw: &[u8]) -> Result<u8> {
         bytes: raw,
         at: 0,
         offline_root: None,
+        s02_workspace: None,
         paths_read: 0,
     };
     let tag = r.take(TAG.len())?;
@@ -535,10 +603,14 @@ fn run(raw: &[u8]) -> Result<u8> {
     )?;
     let original_path = r.path()?;
     let backend_path = r.path()?;
+    if r.s02_workspace.is_some() {
+        need(tag == DPOS_I5_TAG, Error::Permission)?;
+    }
     r.offline_root = offline_scope(tag, role, &original_path, &backend_path)?;
     if local && tag != IN_PROCESS_TAG {
         need(
-            i5 == (protected_roots().any(|root| original_path.starts_with(root))
+            i5 == (r.s02_workspace.is_some()
+                || protected_roots().any(|root| original_path.starts_with(root))
                 || original_path.starts_with(NAM_S10_PREFLIGHT_ROOT)
                 || original_path.starts_with(NAM_S10_ROOT)
                 || original_path.starts_with(NAM_S12_PREFLIGHT_ROOT)
@@ -842,6 +914,9 @@ fn main() {
             PathBuf::from(first)
         };
         need(args.next().is_none(), Error::Encoding)?;
+        if let Some(workspace) = s02_worker_root(&request) {
+            need(request == workspace.join("request"), Error::Permission)?;
+        }
         run(&read(&request, REQUEST_CAP)?)
     })
     .unwrap_or(Err(Error::Storage));

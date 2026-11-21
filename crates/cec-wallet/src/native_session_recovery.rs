@@ -78,12 +78,13 @@ struct RestoreDestination {
 }
 impl RestoreDestination {
     fn capture(path: &Path, resume: bool, expected_root: &Path) -> Result<Self> {
-        if ![
+        if !([
             cec_core::pndr_wallet_s01b_binding::RESTORED_OWNER_ROOT,
             cec_core::pndr_dpos_b06_binding::RESTORED_OWNER_ROOT,
         ]
         .into_iter()
         .any(|root| expected_root.as_os_str() == Path::new(root).as_os_str())
+            || cec_core::pndr_dpos_s02_binding::run_for_restored(expected_root).is_some())
             || path.as_os_str() != expected_root.as_os_str()
         {
             return Err(WalletError::RecoveryGuarded);
@@ -127,9 +128,41 @@ fn checked_restore_root(
     owner_request: &setup::CreateWallet,
     env: &setup::SetupEnvironment<'_>,
     request: &OwnerRestoreRequest,
-) -> Result<&'static Path> {
+) -> Result<PathBuf> {
     use cec_core::{pndr_dpos_b06_binding as b06, pndr_wallet_s01b_binding as s01b};
     let descriptor = env.genesis.ledger().descriptor();
+    if descriptor.dpos_s02_candidate() {
+        let permit = descriptor
+            .local_pndr_authorization()
+            .filter(|permit| {
+                descriptor.network_admission_allowed() && permit.retained_live().is_some()
+            })
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let selected = cec_core::pndr_dpos_s02_binding::verify_manifest(permit.manifest())
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        let run = cec_core::pndr_dpos_s02_binding::run_for_restored(&request.destination)
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let owner = &selected.owners[0];
+        if owner.owner_root.as_os_str() != owner_request.directory.as_os_str()
+            || owner_request.directory.as_os_str() != source_vault.join("account").as_os_str()
+            || owner.endpoint_root.as_os_str() != run.join("p").as_os_str()
+            || request.coordinator.as_os_str() != owner.endpoint_root.join("c.sock").as_os_str()
+            || request.engine_genesis != env.engine_genesis
+            || !matches!(
+                owner_request.transport,
+                crate::pndr_recovery_kit::TransportMode::Off
+            )
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        setup::protected_request_bytes(owner_request, env)?;
+        check_b06_restore_context(
+            binding,
+            crate::wallet_accounts::AccountContext::from_setup(env),
+            &request.kit.trust.original,
+        )?;
+        return Ok(request.destination.clone());
+    }
     // B04 independently retained FullWallet factors use NativeOwnerRestore.
     // Its destination-owned authority cannot fall back to original-vault custody.
     if descriptor.dpos_b04_local()
@@ -180,10 +213,10 @@ fn checked_restore_root(
                 crate::wallet_accounts::AccountContext::from_setup(env),
                 &request.kit.trust.original,
             )?;
-            return Ok(Path::new(b06::RESTORED_OWNER_ROOT));
+            return Ok(PathBuf::from(b06::RESTORED_OWNER_ROOT));
         }
     }
-    Ok(Path::new(s01b::RESTORED_OWNER_ROOT))
+    Ok(PathBuf::from(s01b::RESTORED_OWNER_ROOT))
 }
 fn check_b06_restore_context(
     binding: &AccountBinding,
@@ -524,7 +557,7 @@ impl NativeWallet {
         let expected_root =
             checked_restore_root(&self.directory, binding, owner_request, env, &request)?;
         let destination =
-            RestoreDestination::capture(&request.destination, resume_existing, expected_root)?;
+            RestoreDestination::capture(&request.destination, resume_existing, &expected_root)?;
         let owner = owner_binding(binding, owner_request, env, self.configuration_generation)?;
         let source = source_binding(&request, card, &owner_request.directory)?;
         let exact = restore_binding(&request, card, owner, source, &destination, resume_existing)?;

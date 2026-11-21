@@ -16,7 +16,8 @@ use cec_abci::{
     genesis::ApplicationGenesis,
 };
 use cec_core::{
-    Id, dpos_s01_candidate as s01, pndr_dpos_b10_a7_binding as a7, pndr_dpos_b10_a8_binding as a8,
+    Id, dpos_s01_candidate as s01, dpos_s02_candidate as s02, pndr_dpos_b10_a7_binding as a7,
+    pndr_dpos_b10_a8_binding as a8,
 };
 use rand_core::{OsRng, RngCore};
 use serde::Deserialize;
@@ -165,7 +166,9 @@ fn load_genesis(
     );
     let rpc = format!("http://{}", node["engine_rpc"].as_str().unwrap());
     let profile = cec_abci::cli::NamProfileFiles::load(&request.profile_directory).unwrap();
-    let load = if s01::checked_run_root(root) {
+    let load = if s02::checked_run_root(root) {
+        ApplicationGenesis::load_dpos_s02_candidate_with_cancel
+    } else if s01::checked_run_root(root) {
         ApplicationGenesis::load_dpos_s01_candidate_with_cancel
     } else if a8::checked_run_root(root) {
         ApplicationGenesis::load_dpos_b10_a8_live_local_with_cancel
@@ -363,9 +366,12 @@ fn audit(root: &Path, request: &NativeRequest, genesis: &ApplicationGenesis, dea
     assert_eq!(pin.header_height(), request.history_height + 1);
     let mut clock = SystemClock;
     let start = Instant::now();
-    let bootstrap = if genesis.ledger().descriptor().dpos_s01_candidate() {
+    let descriptor = genesis.ledger().descriptor();
+    let bootstrap = if descriptor.dpos_s02_candidate() {
+        ClientTrust::bootstrap_dpos_s02_candidate
+    } else if descriptor.dpos_s01_candidate() {
         ClientTrust::bootstrap_dpos_s01_candidate
-    } else if genesis.ledger().descriptor().dpos_b10_a8_live_local() {
+    } else if descriptor.dpos_b10_a8_live_local() {
         ClientTrust::bootstrap_b10_a8_live_local
     } else {
         ClientTrust::bootstrap_b10_a7_live_local
@@ -462,8 +468,9 @@ async fn live_owner_phase() {
         serde_json::from_slice(&crate::secret_store::read_private(&config, 64 * 1024).unwrap())
             .unwrap();
     let membership = cec_core::pndr_dpos_b10_a8_binding::checked_run_root(&request.root);
-    let candidate = s01::checked_run_root(&request.root);
-    assert!(a7::checked_run_root(&request.root) || membership || candidate);
+    let s01_candidate = s01::checked_run_root(&request.root);
+    let s02_candidate = s02::checked_run_root(&request.root);
+    assert!(a7::checked_run_root(&request.root) || membership || s01_candidate || s02_candidate);
     assert!(config.starts_with(&request.root) && request.password_file.starts_with(&request.root));
     let deadline = Instant::now()
         .checked_add(Duration::from_secs(request.timeout_seconds))
@@ -491,7 +498,9 @@ async fn live_owner_phase() {
             },
             random(),
             namespace,
-            if candidate {
+            if s02_candidate {
+                "S02 fresh local staking owner"
+            } else if s01_candidate {
                 "S01 fresh local staking owner"
             } else if membership {
                 "B10 A8 fresh local staking owner"
@@ -613,7 +622,11 @@ async fn live_owner_phase() {
     };
     let trust = NativeTrustInput::new(
         digest(&native.history_pin.sha256_hex),
-        "A7 independently captured signed native successor".into(),
+        if s02_candidate {
+            "S02 independently captured signed native successor".into()
+        } else {
+            "A7 independently captured signed native successor".into()
+        },
         native.history_pin.path.clone(),
         native.history_helper.clone(),
         native.engine_genesis.clone(),

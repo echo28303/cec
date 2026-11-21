@@ -78,11 +78,13 @@ fn test_discard_contact_reply(
     retained: &RetainedCommand,
     response: &RuntimeResponse,
 ) -> Result<bool> {
-    let TypedRuntimeCommand::ContactPayment {
-        operation: crate::pndr_api::Command::Confirm { command_id, .. },
-    } = retained.command()
-    else {
+    use crate::pndr_api::Command;
+    let TypedRuntimeCommand::ContactPayment { operation } = retained.command() else {
         return Ok(false);
+    };
+    let command_id = match operation {
+        Command::Confirm { command_id, .. } | Command::Contribute { command_id, .. } => command_id,
+        _ => return Ok(false),
     };
     let workflow = DROP_CONTACT_REPLY_AFTER_WORKFLOW.with(|slot| {
         let mut slot = slot.borrow_mut();
@@ -106,14 +108,13 @@ fn test_discard_contact_reply(
                     && matches!(operation.financial,
                         crate::pndr_api::FinancialState::IntentRetained
                         | crate::pndr_api::FinancialState::Preparing))
-            && response.contact_payment.as_ref().is_some_and(|payment| {
-                match retained.command() {
-                    TypedRuntimeCommand::ContactPayment { operation } => {
-                        payment.valid_for(operation)
-                    }
-                    _ => false,
-                }
-            }));
+            && response
+                .contact_payment
+                .as_ref()
+                .is_some_and(|payment| payment.valid_for(operation)));
+    }
+    if !matches!(operation, Command::Confirm { .. }) {
+        return Ok(false);
     }
     let ready = DROP_CONTACT_REPLY_AFTER_RESERVATION.with(|slot| {
         let mut slot = slot.borrow_mut();
@@ -3717,6 +3718,7 @@ impl RuntimeClient {
                 | crate::pndr_api::Command::Confirm { .. }
                 | crate::pndr_api::Command::Supply { .. }
                 | crate::pndr_api::Command::Contribute { .. }
+                | crate::pndr_api::Command::SetContributionLimits { .. }
                 | crate::pndr_api::Command::Reserve { .. }
                 | crate::pndr_api::Command::Continue { .. }
                 | crate::pndr_api::Command::CreateRequest { .. }
@@ -3752,6 +3754,38 @@ impl RuntimeClient {
             ResponseStatus::Deferred => Err(ClientError::Deferred),
             ResponseStatus::Unknown => Err(ClientError::UnknownQueryOriginal),
             _ => Err(ClientError::RuntimeRefused),
+        }
+    }
+
+    /// Save the exact owner-confirmed limits through the managed current writer.
+    /// Query ContributionLimits to recover an uncertain response.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub fn set_contribution_limits_authorized(
+        &self,
+        expected_generation: u64,
+        limits: crate::pndr_api::ContributionLimits,
+        authorization: &WireAuthorization,
+    ) -> Result<crate::pndr_api::ContributionLimitsSelection> {
+        use crate::pndr_api::{Command, Response};
+        if self.managed.is_none() {
+            return Err(ClientError::Authorization);
+        }
+        let operation = Command::SetContributionLimits {
+            expected_generation,
+            limits,
+        };
+        let response = self.managed_call(
+            TypedRuntimeCommand::ContactPayment {
+                operation: operation.clone(),
+            },
+            Some(authorization),
+        )?;
+        if response.status != ResponseStatus::Observed {
+            return Err(ClientError::RuntimeRefused);
+        }
+        match response.contact_payment.filter(|reply| reply.valid_for(&operation)) {
+            Some(Response::ContributionLimits { selection: Some(selected) }) => Ok(selected),
+            _ => Err(ClientError::Invalid),
         }
     }
 

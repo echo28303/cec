@@ -1587,6 +1587,7 @@ pub fn verify_local_endpoint_files(
     let b06 = root.parent().is_some_and(|parent| {
         parent.as_os_str() == std::path::Path::new(DPOS_B06_ROOT).as_os_str()
     });
+    let s02 = dpos_s02_run_for_endpoint(&root).is_some();
     let s06 = root.parent().is_some_and(|parent| {
         S06_ROOTS
             .iter()
@@ -1609,6 +1610,7 @@ pub fn verify_local_endpoint_files(
             || s06
             || b06
             || b04
+            || s02
             || swaps
             || wallet_s01b
             || wallet_s08
@@ -1629,7 +1631,33 @@ pub fn verify_local_endpoint_files(
     let b = read_endpoint_authority(&root.join("sb/config"))?;
     verify_local_archive_authority(&original, &enrollment, &kit, [&a, &b], expected_capacity)
 }
+/// Shared local routing for the S02 provider and archive executables. This
+/// checks a path only. The signed enrollment and both service configurations
+/// remain independently required at the grant boundary.
+pub fn dpos_s02_checked_run_root(run: &std::path::Path) -> bool {
+    use std::path::Path;
+    run.is_absolute()
+        && run
+            .parent()
+            .is_some_and(|parent| parent.ends_with(Path::new(".local/dpos-s02")))
+        && run
+            .canonicalize()
+            .is_ok_and(|path| path.as_os_str() == run.as_os_str())
+}
+
+pub fn dpos_s02_run_for_endpoint(endpoint: &std::path::Path) -> Option<&std::path::Path> {
+    let run = endpoint.parent()?;
+    (endpoint.as_os_str() == run.join("p").as_os_str() && dpos_s02_checked_run_root(run))
+        .then_some(run)
+}
+
 fn s28_endpoint_root(endpoint: &std::path::Path) -> Result<std::path::PathBuf> {
+    if let Some(root) = endpoint.parent()
+        && dpos_s02_run_for_endpoint(root).is_some()
+        && endpoint.as_os_str() == root.join("c.sock").as_os_str()
+    {
+        return Ok(root.to_path_buf());
+    }
     for role in ["p", "q", "r"] {
         let root = std::path::Path::new(WALLET_W16_W20_S03_ROOT).join(role);
         if endpoint.as_os_str() == root.join("c.sock").as_os_str() {

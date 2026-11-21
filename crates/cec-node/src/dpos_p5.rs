@@ -103,8 +103,8 @@ pub(crate) async fn control_b07(
     }
     let profile = if node.descriptor.dpos_b08_local() {
         cec_core::pndr_dpos_b08_binding::profile()
-    } else if node.descriptor.dpos_s01_candidate() {
-        cec_core::dpos_s01_candidate::profile()
+    } else if let Some(candidate) = node.descriptor.synthetic_candidate() {
+        candidate.profile()
     } else if node.descriptor.dpos_b10_a8_live_local() {
         cec_core::pndr_dpos_b10_a8_binding::profile()
     } else if node.descriptor.dpos_b10_a7_live_local() {
@@ -429,7 +429,7 @@ async fn control_for_profile(
                     "max_report_bytes":capacity.max_report_bytes(),
                     "max_manifest_bytes":capacity.max_manifest_bytes(),
                     "max_completion_bytes":capacity.max_completion_bytes()}});
-            if node.descriptor.dpos_s01_candidate() {
+            if node.descriptor.dpos_synthetic_candidate() {
                 report["active_financial_dependencies"] = json!(status.active_financial_dependencies);
                 report["archived_financial_dependencies"] = json!(status.archived_financial_dependencies);
                 report["retained_public_generation"] = json!(status.retained_public_generation);
@@ -447,7 +447,7 @@ async fn control_for_profile(
                     report["checked_height"] = json!(evidence.checked_height);
                     report["checked_state_hash_hex"] = json!(hex::encode(evidence.checked_state_hash));
                     report["historical_duty"] = json!(evidence.historical_duty);
-                    if node.descriptor.dpos_s01_candidate() {
+                    if node.descriptor.dpos_synthetic_candidate() {
                         report["settled_archived"] = json!(evidence.settled_archived);
                     }
                 }

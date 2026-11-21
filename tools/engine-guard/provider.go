@@ -244,8 +244,11 @@ func validatedGenesisWithAuthorization(home string, id identity, opts launchOpti
 			*selected = *authorization
 		}
 		b.A7AuthorizationSHA256, b.A8AuthorizationSHA256 = opts.A7AuthorizationSHA256, opts.A8AuthorizationSHA256
-		if descriptor.Schema == s01DescriptorSchema {
+		switch descriptor.Schema {
+		case s01DescriptorSchema:
 			b.S01ProfileHex = s01Profile
+		case s02DescriptorSchema:
+			b.S02ProfileHex = s02Profile
 		}
 	} else if opts.A7AuthorizationSHA256 != "" || opts.A7SourceCommit != "" || opts.A8AuthorizationSHA256 != "" || opts.A8SourceCommit != "" {
 		return nil, binding{}, errors.New("live selection requires its native descriptor")
@@ -410,6 +413,9 @@ func (p *guardedProvider) provide(c *cfg.Config, logger log.Logger) (*node.Node,
 		}
 		if g.bound.S01ProfileHex == s01Profile {
 			event = "CEC_S01_PRIVATE_CUSTODY_AUDITED"
+		}
+		if g.bound.S02ProfileHex == s02Profile {
+			event = "CEC_S02_PRIVATE_CUSTODY_AUDITED"
 		}
 		logger.Info(event, "elapsed_ms", time.Since(auditStarted).Milliseconds(),
 			"records", g.journal.sequence, "journal_bytes", g.journal.size)

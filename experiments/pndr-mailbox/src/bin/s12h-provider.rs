@@ -19,6 +19,7 @@ fn run() -> Result<()> {
             let root = r.path()?;
             let clock = r.path()?;
             r.end()?;
+            l::need(!l::current_local_root(&root).is_some_and(|run| l::is_dpos_s02_root(&run)))?;
             // Only async-signal-safe atomic notification occurs in the handler.
             unsafe {
                 libc::signal(libc::SIGTERM, stop as *const () as usize);

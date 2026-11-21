@@ -297,9 +297,40 @@ fn b10_p7_current_selection_dispatch_and_independent_permit() {
             &a8_descriptor,
             &crypto,
         );
-        assert_s01_selected_membership(
+        assert_synthetic_selected_membership(
             &ledger,
             &s01_descriptor,
+            &crypto,
+            [&entrant, &financial, &successor, &operator],
+        );
+
+        use cec_core::dpos_s02_candidate as s02;
+        let mut successor_descriptor = live.clone();
+        successor_descriptor["schema_version"] = json!(s02::DESCRIPTOR_SCHEMA);
+        assert!(parse(&successor_descriptor).is_err());
+        successor_descriptor["staking"]["local_profile_hex"] = json!(hex::encode(s02::profile()));
+        assert!(parse(&successor_descriptor).is_err());
+        let membership = successor_descriptor.as_object_mut().unwrap().remove("s01_membership").unwrap();
+        successor_descriptor["s02_membership"] = membership;
+        let s02_descriptor = parse(&successor_descriptor).unwrap();
+        assert!(s02_descriptor.dpos_s02_candidate());
+        assert!(!s02_descriptor.dpos_s01_candidate());
+        assert!(s02_descriptor.dpos_b10_live_membership_local());
+        assert!(s02_descriptor.dpos_b10_retained_frontier_local());
+        assert!(!s02_descriptor.network_admission_allowed());
+        assert_eq!(s02_descriptor.staking_config().unwrap().epoch_blocks(), 5);
+        assert_ne!(s02_descriptor.configuration_id(), s01_descriptor.configuration_id());
+        assert!(s02_descriptor.s01_membership().is_none());
+        assert!(s02_descriptor.fee_acceleration_allowed());
+        assert!(s02_descriptor.conditional_admission());
+        assert!(s02_descriptor.admission_kind_supported(&Kind::FeeContribution {
+            target: [1; 32],
+            exclusion: [2; 32],
+        }));
+        assert_eq!(s02_descriptor.retained_evaluation_height_limit(), None);
+        assert_synthetic_selected_membership(
+            &ledger,
+            &s02_descriptor,
             &crypto,
             [&entrant, &financial, &successor, &operator],
         );
@@ -554,7 +585,7 @@ fn b10_p7_current_selection_dispatch_and_independent_permit() {
     std::fs::remove_dir_all(&area).unwrap();
 }
 
-fn assert_s01_selected_membership(
+fn assert_synthetic_selected_membership(
     ledger: &crate::Ledger,
     descriptor: &crate::NetworkDescriptor,
     crypto: &cec_crypto::NativeCrypto,
@@ -568,7 +599,7 @@ fn assert_s01_selected_membership(
     let unrelated = SigningKey::from_bytes(&[177; 32]);
     let context = descriptor.retirement_context(ledger.staking().unwrap());
     let pool = |admin| gp::stable_pool_id(context.network, admin);
-    let selected = descriptor.s01_membership().unwrap();
+    let selected = descriptor.synthetic_membership().unwrap();
     assert_eq!(selected.entrant_consensus_key, key(entrant));
     assert_eq!(selected.financial_key, key(financial));
     assert_eq!(selected.successor_consensus_key, key(successor));

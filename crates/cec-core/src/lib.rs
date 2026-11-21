@@ -14,6 +14,7 @@ pub mod pndr_directory;
 pub mod pndr_dpos_b04_binding;
 pub mod pndr_dpos_b04_capacity;
 pub mod pndr_dpos_b06_binding;
+pub mod pndr_dpos_s02_binding;
 pub mod pndr_dpos_s06_binding;
 pub mod pndr_nam_binding;
 pub mod pndr_nam_s10_binding;
@@ -100,6 +101,8 @@ pub enum Error {
 pub mod pndr_catalog_authority;
 
 pub mod dpos_s01_candidate;
+pub mod dpos_s02_candidate;
+pub mod dpos_synthetic_candidate;
 pub mod pndr_dpos_b07_binding;
 pub mod pndr_dpos_b08_binding;
 pub mod pndr_dpos_b10_a1_binding;

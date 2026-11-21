@@ -547,6 +547,10 @@ fn contribution_approval_retains_public_target_own_funding_and_exact_slot() {
         fee: 9,
     };
     assert!(request.valid());
+    assert_eq!(
+        request.target_id_hex().unwrap(),
+        hex::encode(target.identity().unwrap())
+    );
     let approval = crate::pndr_api::ContributionApproval {
         request: request.clone(),
         delivery: quote(9),
@@ -649,13 +653,40 @@ fn contribution_approval_retains_public_target_own_funding_and_exact_slot() {
         assert!(approval.valid());
         assert_ne!(exact, serde_json::to_vec(&approval).unwrap());
     }
-    let command = crate::pndr_api::Command::Contribute {
+    let contribution = |request| crate::pndr_api::Command::Contribute {
         command_id: "11".repeat(16),
         request,
     };
+    let command = contribution(request.clone());
     let json = serde_json::to_vec(&command).unwrap();
     let decoded: crate::pndr_api::Command = serde_json::from_slice(&json).unwrap();
     assert!(decoded == command && decoded.valid());
+
+    use crate::{interactive_authority::InteractiveAuthority, runtime_ipc::TypedRuntimeCommand};
+    let runtime = |operation| TypedRuntimeCommand::ContactPayment { operation };
+    let command = runtime(command);
+    let gate = InteractiveAuthority::new([1; 32], true, [2; 32]).unwrap();
+    let session = gate
+        .open_session_if(&gate.authentication_stamp().unwrap())
+        .unwrap();
+    let preview = gate.preview_runtime(&session, &command).unwrap();
+    let grant = gate.approve_ordinary(&session, &preview).unwrap();
+    let mut changed_fee = request.clone();
+    changed_fee.fee += 1;
+    assert!(
+        gate.check_runtime_grant(&grant, &runtime(contribution(changed_fee)))
+            .is_err()
+    );
+    let mut other_target = target;
+    other_target.body.fee += 1;
+    let mut changed_target = request;
+    changed_target.target_b64 = cec_api::encode(&other_target.encode().unwrap());
+    assert!(
+        gate.check_runtime_grant(&grant, &runtime(contribution(changed_target)))
+            .is_err()
+    );
+    gate.admit_runtime(Some(&grant), &command).unwrap();
+    assert!(gate.admit_runtime(Some(&grant), &command).is_err());
 }
 
 #[test]

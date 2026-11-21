@@ -419,9 +419,10 @@ pub(crate) fn imported_guarded_resume(destination: &Path) -> Result<bool> {
 /// Paths route untrusted data; the original kit and exact permit are still
 /// authenticated independently before a writable owner can be opened.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RecoveryProfile {
+pub(crate) enum RecoveryProfile<'a> {
     DposB04,
     DposB06,
+    DposS02(&'a Path),
     WalletW04W05S01b,
     WalletW04W05S09,
     WalletW04W05S10,
@@ -476,7 +477,7 @@ pub(crate) enum RecoveryProfile {
     SwapsS04R16,
     SwapsS04R17,
 }
-impl RecoveryProfile {
+impl<'a> RecoveryProfile<'a> {
     pub(crate) const WALLET_W03_S07_PROFILES: [Self; 4] = [
         Self::WalletW03S07P,
         Self::WalletW03S07Q,
@@ -487,6 +488,9 @@ impl RecoveryProfile {
         Self::WALLET_W03_S07_PROFILES.contains(&self)
     }
     pub(crate) fn selected_owner(self) -> &'static str {
+        if self.is_dpos_s02() {
+            return "payer";
+        }
         if matches!(
             self,
             Self::DposB04
@@ -538,13 +542,16 @@ impl RecoveryProfile {
         Self::SwapsS04R16,
         Self::SwapsS04R17,
     ];
-    pub(crate) fn from_destination(destination: &Path) -> Result<Self> {
+    pub(crate) fn from_destination(destination: &'a Path) -> Result<Self> {
         if destination.components().collect::<PathBuf>().as_os_str() != destination.as_os_str()
             || destination
                 .components()
                 .any(|part| matches!(part, Component::CurDir | Component::ParentDir))
         {
             return Err(WalletError::Network);
+        }
+        if cec_core::pndr_dpos_s02_binding::run_for_restored(destination).is_some() {
+            return Ok(Self::DposS02(destination));
         }
         if let Some(profile) = [
             Self::WalletW06W10S09Primary,
@@ -702,8 +709,11 @@ impl RecoveryProfile {
     pub(crate) fn is_dpos_recovery(self) -> bool {
         matches!(
             self,
-            Self::DposB04 | Self::DposB06 | Self::SwapsS18 | Self::SwapsS18R3
+            Self::DposB04 | Self::DposB06 | Self::DposS02(_) | Self::SwapsS18 | Self::SwapsS18R3
         ) || self.is_dpos_s06()
+    }
+    pub(crate) fn is_dpos_s02(self) -> bool {
+        matches!(self, Self::DposS02(_))
     }
     pub(crate) fn full_discovery(self) -> bool {
         self.is_nam_s12() || self.is_dpos_recovery() || self.is_swaps_local()
@@ -713,6 +723,7 @@ impl RecoveryProfile {
             self,
             Self::DposB04
                 | Self::DposB06
+                | Self::DposS02(_)
                 | Self::WalletW04W05S01b
                 | Self::WalletW04W05S09
                 | Self::WalletW04W05S10
@@ -799,7 +810,7 @@ impl RecoveryProfile {
             _ => None,
         }
     }
-    pub(crate) fn run_root(self) -> &'static Path {
+    pub(crate) fn run_root(self) -> &'a Path {
         Path::new(match self {
             Self::WalletW06W10S09Primary => cec_core::pndr_wallet_w06_s09_binding::PRIMARY.root,
             Self::WalletW06W10S09Replacement => {
@@ -814,6 +825,7 @@ impl RecoveryProfile {
             }
             Self::DposB04 => cec_core::pndr_dpos_b04_binding::RUN_ROOT,
             Self::DposB06 => cec_core::pndr_dpos_b06_binding::RUN_ROOT,
+            Self::DposS02(destination) => return destination.parent().unwrap().parent().unwrap(),
             Self::WalletW06W10S05b => cec_core::pndr_wallet_s05b_binding::RUN_ROOT,
             Self::WalletW06W10S06 => cec_core::pndr_wallet_w06_s06_binding::RUN_ROOT,
             Self::WalletW06W10S06R2Primary => {
@@ -878,7 +890,7 @@ impl RecoveryProfile {
             Self::SwapsS04Preflight => cec_core::pndr_swaps_s04_binding::PREFLIGHT_ROOT,
         })
     }
-    pub(crate) fn restored_root(self) -> &'static Path {
+    pub(crate) fn restored_root(self) -> &'a Path {
         Path::new(match self {
             Self::WalletW06W10S09Primary => cec_core::pndr_wallet_w06_s09_binding::PRIMARY.restored,
             Self::WalletW06W10S09Replacement => {
@@ -893,6 +905,7 @@ impl RecoveryProfile {
             }
             Self::DposB04 => cec_core::pndr_dpos_b04_binding::RESTORED_OWNER_ROOT,
             Self::DposB06 => cec_core::pndr_dpos_b06_binding::RESTORED_OWNER_ROOT,
+            Self::DposS02(destination) => return destination,
             Self::WalletW03S07P => {
                 "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w03/cec/.local/w03-s07/r1/restored/p"
             }
@@ -985,6 +998,9 @@ impl RecoveryProfile {
             }
             Self::DposB04 => cec_core::pndr_dpos_b04_binding::verify(value),
             Self::DposB06 => cec_core::pndr_dpos_b06_binding::verify(value),
+            Self::DposS02(_) => {
+                cec_core::pndr_dpos_s02_binding::verify_for_run(value, self.run_root())
+            }
             Self::SwapsS05 => cec_core::pndr_swaps_s05_binding::verify(value),
             Self::SwapsS08 => cec_core::pndr_swaps_s08_binding::verify(value),
             Self::SwapsS18 | Self::SwapsS18R3 => cec_core::pndr_swaps_s18_binding::verify(value),
@@ -1076,6 +1092,7 @@ impl RecoveryProfile {
             }
             Self::DposB04 => "cec-pndr-dpos-b04-stale-writer-request-v1",
             Self::DposB06 => "cec-pndr-dpos-b06-f1-stale-writer-request-v1",
+            Self::DposS02(_) => "cec-pndr-dpos-s02-stale-writer-request-v1",
             Self::SwapsS05 => SWAPS_S05_STALE_WRITER_SCHEMA,
             Self::SwapsS08 => SWAPS_S08_STALE_WRITER_SCHEMA,
             Self::SwapsS18 | Self::SwapsS18R3 => "cec-pndr-swaps-s18-stale-writer-request-v1",
@@ -1144,6 +1161,7 @@ impl RecoveryProfile {
         match self {
             Self::DposB04
             | Self::DposB06
+            | Self::DposS02(_)
             | Self::WalletW04W05S01b
             | Self::WalletW04W05S09
             | Self::WalletW04W05S10
@@ -2214,7 +2232,7 @@ struct P10StaleWriterRequest {
     requests_b64: [String; 2],
 }
 const P10_STALE_WRITER_SCHEMA: &str = "cec-pndr-p10-stale-writer-request-v1";
-fn recovery_stale_artifact(path: &Path) -> Result<RecoveryProfile> {
+fn recovery_stale_artifact(path: &Path) -> Result<RecoveryProfile<'_>> {
     let profile = [RecoveryProfile::ReserveP10, RecoveryProfile::ShareP11]
         .into_iter()
         .find(|profile| {
@@ -3377,6 +3395,7 @@ struct ProtectedRestoreContext<'a> {
     identity: &'a age::x25519::Identity,
     credential: &'a crate::protected_worker::OriginalBackendCredential,
     authority_root: &'a Path,
+    original_owner: Option<cec_core::Id>,
     device: Option<DeviceRestoreDecision<'a>>,
 }
 
@@ -3487,6 +3506,7 @@ pub(crate) fn restore_shared_destination(
         identity,
         credential,
         authority_root: destination_records.root(),
+        original_owner: None,
         device: Some(decision),
     };
     // A retained reconstruction may only be reopened by the exact guarded
@@ -3594,6 +3614,7 @@ pub(crate) fn restore_recovered_destination(
         identity,
         credential,
         authority_root: records.root(),
+        original_owner: None,
         device: None,
     };
     let (resume, _) = restore_stage(
@@ -3682,6 +3703,15 @@ fn check_protected_restore_pair(
     coordinator: &Path,
 ) -> Result<()> {
     use cec_core::{pndr_dpos_b06_binding as b06, pndr_wallet_s01b_binding as s01b};
+    if let Some(run) = cec_core::pndr_dpos_s02_binding::run_for_restored(destination) {
+        return if source.as_os_str() == cec_core::pndr_dpos_s02_binding::owner_root(run).as_os_str()
+            && coordinator.as_os_str() == run.join("p/c.sock").as_os_str()
+        {
+            Ok(())
+        } else {
+            Err(WalletError::RecoveryGuarded)
+        };
+    }
     let expected = if source.as_os_str() == Path::new(s01b::OWNER_ROOT).as_os_str() {
         (s01b::RESTORED_OWNER_ROOT, s01b::RUN_ROOT)
     } else if source.as_os_str() == Path::new(b06::OWNER_ROOT).as_os_str() {
@@ -3837,8 +3867,9 @@ fn restore_protected_mode(
         .map_err(|_| WalletError::RecoveryGuarded),
     )?;
     let resume_engine = if resume_existing
-        && custody.authority_root.as_os_str()
+        && (custody.authority_root.as_os_str()
             == Path::new(cec_core::pndr_dpos_b06_binding::OWNER_ROOT).as_os_str()
+            || cec_core::pndr_dpos_s02_binding::run_for_restored(&request.destination).is_some())
         && restore_stage(
             "PROTECTED_SETUP_SCAFFOLD",
             protected_setup_scaffold(&request.destination),
@@ -3872,6 +3903,7 @@ fn restore_protected_mode(
         identity: custody.identity,
         credential: custody.credential,
         authority_root: custody.authority_root,
+        original_owner: Some(custody.expected.owner),
         device: None,
     };
     restore_stage(
@@ -4254,7 +4286,7 @@ pub(crate) fn resume_p11_imported_to_fence(
 }
 fn resume_recovery_imported_to_fence(
     request: OwnerRestoreRequest,
-    profile: RecoveryProfile,
+    profile: RecoveryProfile<'_>,
 ) -> Result<OwnerRestoreReport> {
     if request.coordinator.as_os_str()
         != profile
@@ -4334,12 +4366,13 @@ fn restore_mode_with_shared_completion(
     // Only the typed selected route admits these exact destination/scratch
     // paths. Old file APIs still refuse new-format state before any effects.
     if protected.is_none()
-        && [
+        && ([
             cec_core::pndr_wallet_s01b_binding::RESTORED_OWNER_ROOT,
             cec_core::pndr_dpos_b06_binding::RESTORED_OWNER_ROOT,
         ]
         .into_iter()
         .any(|root| request.destination.as_os_str() == Path::new(root).as_os_str())
+            || cec_core::pndr_dpos_s02_binding::run_for_restored(&request.destination).is_some())
     {
         return restore_stage("RESTORE_EARLY_GUARD", Err(WalletError::RecoveryGuarded));
     }
@@ -4410,13 +4443,12 @@ fn restore_mode_with_shared_completion(
         });
     let selected_w03 = recovery_destination.is_some_and(|profile| profile.is_wallet_w03_s07());
     let selected_s08 = recovery_destination == Some(RecoveryProfile::SwapsS08);
-    // Original-vault B06 SavedKit custody is independent of the master route.
-    // Its source-denied provider nevertheless uses the same existing byte wire.
-    let protected_b06 = recovery_destination == Some(RecoveryProfile::DposB06)
+    // Original-vault SavedKit custody is independent of the master route.
+    // Its source-denied provider uses the same existing byte wire.
+    let protected_original = recovery_destination
+        .is_some_and(|profile| profile == RecoveryProfile::DposB06 || profile.is_dpos_s02())
         && protected.is_some_and(|selected| {
             selected.device.is_none()
-                && selected.authority_root.as_os_str()
-                    == Path::new(cec_core::pndr_dpos_b06_binding::OWNER_ROOT).as_os_str()
                 && check_protected_restore_pair(
                     selected.authority_root,
                     &request.destination,
@@ -4498,11 +4530,11 @@ fn restore_mode_with_shared_completion(
     // cache, quarantine, writer context or FENCE could be created by this path.
     // The separately recognized imported phase is still untrusted DATA. Other
     // partial states keep the existing exact-writer resume contract.
-    let protected_b06_prearchive = protected_b06
+    let protected_prearchive = protected_original
         && resume_existing
         && protected_b06_prearchive_resume(&request.destination, &request.engine_genesis)?;
     let shared_prearchive_phase =
-        if (shared || recovered_master || protected_b06) && resume_existing {
+        if (shared || recovered_master || protected_original) && resume_existing {
             shared_prearchive_phase(
                 &request.destination,
                 &request.engine_genesis,
@@ -4524,7 +4556,7 @@ fn restore_mode_with_shared_completion(
         && !resume_empty_archive
         && recovery_destination.is_some_and(|profile| profile.is_wallet_w03_s07())
         && w03_pre_archive_observer_resume(&request.destination)?;
-    let resume_before_import = protected_b06_prearchive
+    let resume_before_import = protected_prearchive
         || shared_prearchive
         || resume_pre_history
         || resume_empty_archive
@@ -4661,9 +4693,11 @@ fn restore_mode_with_shared_completion(
     }
     let b04 = current_history.profile == cec_core::pndr_dpos_b04_binding::PROFILE;
     let b06 = current_history.profile == cec_core::pndr_dpos_b06_binding::PROFILE;
+    let dpos_s02 = current_history.profile == cec_core::pndr_dpos_s02_binding::PROFILE;
     let protected_wallet = current_history.profile == "swaps-s18-local-v1"
         || b04
         || b06
+        || dpos_s02
         || w06_s09.is_some()
         || s08
         || current_history.profile == cec_core::pndr_wallet_s09_binding::PROFILE
@@ -4696,6 +4730,8 @@ fn restore_mode_with_shared_completion(
         || (!shared && s06 != recovery_destination.is_some_and(|p| p.is_dpos_recovery()))
         || b04 != recovery_destination.is_some_and(|p| p == RecoveryProfile::DposB04)
         || b06 != recovery_destination.is_some_and(|p| p == RecoveryProfile::DposB06)
+        || dpos_s02 != recovery_destination.is_some_and(RecoveryProfile::is_dpos_s02)
+        || dpos_s02 && !protected_original
         || nam != nam_destination
         || !matches!(
             (nam, request.archive_codec),
@@ -4881,20 +4917,48 @@ fn restore_mode_with_shared_completion(
     } else {
         ApplicationGenesis::load_dpos_i5_local_with_cancel
     };
+    let expected_config = original.0[32..64]
+        .try_into()
+        .map_err(|_| WalletError::Artifact)?;
     let genesis = Arc::new(guarded(
-        load(
-            &request.history_helper.path,
-            &engine_path,
-            engine_hash,
-            original.0[32..64]
-                .try_into()
-                .map_err(|_| WalletError::Artifact)?,
-            artifacts,
-            &trust,
-            &authorization,
-            Arc::new(AtomicBool::new(false)),
-            deadline,
-        )
+        if dpos_s02 {
+            let profile = recovery_destination.ok_or(WalletError::Network)?;
+            let manifest = cec_core::cj::parse(&authorization, MAX_HISTORY_SOURCE_BYTES)
+                .map_err(|_| WalletError::Artifact)?;
+            let (engine, rpc) = crate::pndr_owner_runtime::s02_native_endpoint(
+                &manifest,
+                &current_history.source.address.to_string(),
+            )
+            .map_err(|_| WalletError::Network)?;
+            if engine != request.engine_genesis {
+                return Err(WalletError::Network);
+            }
+            ApplicationGenesis::load_dpos_s02_candidate_with_cancel(
+                &request.history_helper.path,
+                &engine,
+                &format!("http://{rpc}"),
+                engine_hash,
+                expected_config,
+                artifacts,
+                &trust,
+                &authorization,
+                profile.run_root(),
+                Arc::new(AtomicBool::new(false)),
+                deadline,
+            )
+        } else {
+            load(
+                &request.history_helper.path,
+                &engine_path,
+                engine_hash,
+                expected_config,
+                artifacts,
+                &trust,
+                &authorization,
+                Arc::new(AtomicBool::new(false)),
+                deadline,
+            )
+        }
         .inspect_err(|error| {
             use cec_abci::genesis::BootstrapError;
             let class = match error {
@@ -4914,6 +4978,23 @@ fn restore_mode_with_shared_completion(
         || original.0[96..128] != genesis.ledger().genesis_hash()
     {
         return restore_stage("GENESIS_CONTEXT", Err(WalletError::Network));
+    }
+    if dpos_s02 {
+        let (owner, root) = genesis
+            .ledger()
+            .descriptor()
+            .local_pndr_authorization()
+            .and_then(|permit| permit.b10_owner())
+            .ok_or(WalletError::RecoveryGuarded)?;
+        if !protected.is_some_and(|custody| {
+            custody.original_owner == Some(owner)
+                && custody.authority_root.as_os_str() == Path::new(root).as_os_str()
+        }) {
+            return restore_stage(
+                "PROTECTED_ORIGINAL_OWNER",
+                Err(WalletError::RecoveryGuarded),
+            );
+        }
     }
     let enrollment = restore_stage(
         "ORIGINAL_ENROLLMENT",
@@ -4964,10 +5045,11 @@ fn restore_mode_with_shared_completion(
         // original-vault B06 SavedKit route (which is not master custody).
         // Transfer only the three exact original factors over the private
         // coordinator socket; never expose or mount source/tmpfs path aliases.
-        let rebind =
-            coordinator_rebind_body(&inputs, recovered_master || protected_b06, |path, max| {
-                read(path, max)
-            })?;
+        let rebind = coordinator_rebind_body(
+            &inputs,
+            recovered_master || protected_original,
+            |path, max| read(path, max),
+        )?;
         let rebound = restore_stage(
             "COORDINATOR_REBIND",
             guarded(protection::coordinator_request_for_capacity(
@@ -4990,7 +5072,7 @@ fn restore_mode_with_shared_completion(
     } else {
         request.destination.join("restored")
     };
-    let completed_b06 = (protected_b06 || (recovered_master && b04))
+    let completed_protected = (protected_original || (recovered_master && b04))
         && resume_writer
         && !stop_after_fence
         && protected_completed_restore(&request.destination)?;
@@ -5085,7 +5167,7 @@ fn restore_mode_with_shared_completion(
     } else {
         request.destination.join("public-pages")
     };
-    if protected_b06 {
+    if protected_original {
         // Public native page stores otherwise inherit the process umask. Keep
         // the selected protected restore directory private before first use;
         // existing unsafe metadata is refused, never silently chmod/replaced.
@@ -5262,7 +5344,7 @@ fn restore_mode_with_shared_completion(
     // until every opened handle is dropped, including all error returns.
     let mut _completed_read_scope = None;
     let (mut wallet, mut view, native) = if resume_writer {
-        if !completed_b06 {
+        if !completed_protected {
             restore_stage(
                 "ARCHIVE_OWNER_GUARD_RETAIN",
                 retain_exact(
@@ -5419,7 +5501,7 @@ fn restore_mode_with_shared_completion(
         let (wallet, view) = restore_stage(
             "WRITER_SUPPLIED_PUBLICATION_REOPEN",
             (|| {
-                if completed_b06 {
+                if completed_protected {
                     let selected = protected.ok_or(WalletError::RecoveryGuarded)?;
                     let indexed = quarantine.join("data");
                     let keyring = quarantine.join("keyring");
@@ -5640,7 +5722,7 @@ fn restore_mode_with_shared_completion(
         let guarded_wallet = restore_stage(
             "ARCHIVE_SELECTED_RECOVERY",
             (|| {
-                Ok(if recovered_master {
+                Ok(if recovered_master || dpos_s02 {
                     directory(&work)?;
                     archive.recover_original_protected_sender_archive(
                         &original,
@@ -5989,7 +6071,7 @@ fn restore_mode_with_shared_completion(
     if let Some(check) = selected_check.as_deref_mut() {
         restore_stage("W03_SELECTED_RECOVERED_IDENTITY", check(&mut wallet.store))?;
     }
-    if completed_b06 {
+    if completed_protected {
         let selected = protected.ok_or(WalletError::RecoveryGuarded)?;
         let owner_root = request.destination.join("owner");
         restore_stage(
@@ -7898,6 +7980,7 @@ pub const WALLET_S10_HISTORY_SOURCE_SCHEMA: &str =
     "cec-pndr-original-wallet-w04-w05-s10-history-source-v1";
 pub const DPOS_B04_HISTORY_SOURCE_SCHEMA: &str = "cec-pndr-original-dpos-b04-history-source-v1";
 pub const DPOS_B06_HISTORY_SOURCE_SCHEMA: &str = "cec-pndr-original-dpos-b06-f1-history-source-v1";
+pub const DPOS_S02_HISTORY_SOURCE_SCHEMA: &str = "cec-pndr-original-dpos-s02-history-source-v1";
 pub const WALLET_S09_HISTORY_SOURCE_SCHEMA: &str =
     "cec-pndr-original-wallet-w04-w05-s09-history-source-v1";
 pub const WALLET_S08_HISTORY_SOURCE_SCHEMA: &str =
@@ -7957,6 +8040,19 @@ pub(crate) fn decode_protected_wallet_history(
             cec_core::pndr_dpos_b06_binding::PROFILE,
             cec_core::pndr_dpos_b06_binding::verify,
         )?,
+        DPOS_S02_HISTORY_SOURCE_SCHEMA => {
+            let permit =
+                cec_core::cj::parse(&value.history.authorization()?, MAX_HISTORY_SOURCE_BYTES)
+                    .map_err(|_| WalletError::Artifact)?;
+            let run = Path::new(permit["run_root"].as_str().ok_or(WalletError::Network)?);
+            validate_original_pair_history(
+                &value,
+                original,
+                DPOS_S02_HISTORY_SOURCE_SCHEMA,
+                cec_core::pndr_dpos_s02_binding::PROFILE,
+                |binding| cec_core::pndr_dpos_s02_binding::verify_for_run(binding, run),
+            )?;
+        }
         WALLET_W06_S06_R2_HISTORY_SOURCE_SCHEMA
         | WALLET_W06_S06_R3_HISTORY_SOURCE_SCHEMA
         | WALLET_W06_S06_R4_HISTORY_SOURCE_SCHEMA
@@ -8402,7 +8498,7 @@ fn validate_original_pair_history(
     original: &[u8; 160],
     schema: &str,
     profile: &str,
-    verify: fn(&serde_json::Value) -> cec_core::Result<cec_core::pndr_p6_binding::Binding>,
+    verify: impl FnOnce(&serde_json::Value) -> cec_core::Result<cec_core::pndr_p6_binding::Binding>,
 ) -> Result<()> {
     if value.schema != schema
         || value.history.profile != profile
@@ -8544,6 +8640,7 @@ impl CurrentHistorySourceV2 {
         }
         if schema["schema"] == DPOS_B04_HISTORY_SOURCE_SCHEMA
             || schema["schema"] == DPOS_B06_HISTORY_SOURCE_SCHEMA
+            || schema["schema"] == DPOS_S02_HISTORY_SOURCE_SCHEMA
             || cec_core::pndr_wallet_w06_s09_binding::ROUTES
                 .into_iter()
                 .any(|route| schema["schema"] == route.history_schema)
@@ -8583,6 +8680,7 @@ impl CurrentHistorySourceV2 {
             value.profile.as_str(),
             cec_core::pndr_dpos_b04_binding::PROFILE
                 | cec_core::pndr_dpos_b06_binding::PROFILE
+                | cec_core::pndr_dpos_s02_binding::PROFILE
                 | "nam-local-v1"
                 | "nam-s12-local-v1"
                 | "dpos-s06-local-v3"
@@ -8658,6 +8756,7 @@ impl CurrentHistorySourceV2 {
                 self.profile.as_str(),
                 cec_core::pndr_dpos_b04_binding::PROFILE
                     | cec_core::pndr_dpos_b06_binding::PROFILE
+                    | cec_core::pndr_dpos_s02_binding::PROFILE
                     | "nam-local-v1"
                     | "nam-s10-local-v1"
                     | "nam-s12-local-v1"
@@ -8731,6 +8830,7 @@ impl CurrentHistorySourceV2 {
         let s06 = self.profile == "dpos-s06-local-v3";
         let b04 = self.profile == cec_core::pndr_dpos_b04_binding::PROFILE;
         let b06 = self.profile == cec_core::pndr_dpos_b06_binding::PROFILE;
+        let dpos_s02 = self.profile == cec_core::pndr_dpos_s02_binding::PROFILE;
         let swaps_s04 = self.profile == "swaps-s04-local-v1";
         let swaps_s05 = self.profile == "swaps-s05-local-v1";
         let swaps_s08 = self.profile == "swaps-s08-local-v1";
@@ -8747,6 +8847,8 @@ impl CurrentHistorySourceV2 {
             cec_core::pndr_dpos_b04_binding::AUTHORIZATION_SCHEMA
         } else if b06 {
             cec_core::pndr_dpos_b06_binding::AUTHORIZATION_SCHEMA
+        } else if dpos_s02 {
+            cec_core::dpos_s02_candidate::AUTHORIZATION_SCHEMA
         } else if let Some(route) = wallet_s09 {
             route.authorization
         } else if let Some(route) = wallet_r2 {
@@ -8807,7 +8909,9 @@ impl CurrentHistorySourceV2 {
         if permit["schema_version"] != expected_schema
             || permit["nodes"].as_array().is_none_or(|nodes| {
                 nodes.len()
-                    != if nam
+                    != if dpos_s02 {
+                        cec_core::pndr_dpos_b10_a8_binding::ROLE_COUNT
+                    } else if nam
                         || s10
                         || s12
                         || s06
@@ -8851,6 +8955,14 @@ impl CurrentHistorySourceV2 {
         } else if b06 {
             cec_core::pndr_dpos_b06_binding::verify(&permit["pndr_binding"])
                 .map_err(|_| WalletError::Network)?;
+        } else if dpos_s02 {
+            cec_core::pndr_dpos_s02_binding::verify_manifest(&permit)
+                .map_err(|_| WalletError::Network)?;
+            crate::pndr_owner_runtime::s02_native_endpoint(
+                &permit,
+                &self.source.address.to_string(),
+            )
+            .map_err(|_| WalletError::Network)?;
         } else if wallet_s09.is_some() {
             cec_core::pndr_wallet_w06_s09_binding::verify_manifest(&permit)
                 .map_err(|_| WalletError::Network)?;
@@ -9332,8 +9444,8 @@ mod original_i5_history_tests {
             .is_err()
         );
         assert!(SwapsS04HistorySourceV1::decode(&raw, &original).is_err());
-        let profile =
-            RecoveryProfile::from_destination(&Path::new(root).join("restored/bob")).unwrap();
+        let destination = Path::new(root).join("restored/bob");
+        let profile = RecoveryProfile::from_destination(&destination).unwrap();
         assert!(profile.is_swaps_s08());
         assert!(!profile.is_swaps_s04());
         assert!(!profile.is_swaps_s06());
@@ -9425,8 +9537,8 @@ mod original_i5_history_tests {
             .is_err()
         );
         assert!(SwapsS04HistorySourceV1::decode(&raw, &original).is_err());
-        let profile =
-            RecoveryProfile::from_destination(&Path::new(root).join("restored/bob")).unwrap();
+        let destination = Path::new(root).join("restored/bob");
+        let profile = RecoveryProfile::from_destination(&destination).unwrap();
         assert!(profile.is_swaps_s07());
         assert!(!profile.is_swaps_s04());
         assert!(!profile.is_swaps_s06());
@@ -9518,8 +9630,8 @@ mod original_i5_history_tests {
             .is_err()
         );
         assert!(SwapsS04HistorySourceV1::decode(&raw, &original).is_err());
-        let profile =
-            RecoveryProfile::from_destination(&Path::new(root).join("restored/bob")).unwrap();
+        let destination = Path::new(root).join("restored/bob");
+        let profile = RecoveryProfile::from_destination(&destination).unwrap();
         assert!(profile.is_swaps_s06());
         assert!(!profile.is_swaps_s04());
         assert!(profile.full_discovery());
@@ -9609,8 +9721,8 @@ mod original_i5_history_tests {
             .is_err()
         );
         assert!(SwapsS04HistorySourceV1::decode(&raw, &original).is_err());
-        let profile =
-            RecoveryProfile::from_destination(&Path::new(root).join("restored/bob")).unwrap();
+        let destination = Path::new(root).join("restored/bob");
+        let profile = RecoveryProfile::from_destination(&destination).unwrap();
         assert!(profile.is_swaps_s05());
         assert!(!profile.is_swaps_s04());
         assert!(profile.full_discovery());
@@ -9702,8 +9814,8 @@ mod original_i5_history_tests {
                 .is_err()
             );
             assert!(NamHistorySourceV1::decode(&raw, &original).is_err());
-            let profile =
-                RecoveryProfile::from_destination(&Path::new(root).join("restored/bob")).unwrap();
+            let destination = Path::new(root).join("restored/bob");
+            let profile = RecoveryProfile::from_destination(&destination).unwrap();
             assert!(profile.is_swaps_s04());
             assert!(profile.full_discovery());
             assert_eq!(profile.coordinator_role(), "q");
@@ -9718,9 +9830,8 @@ mod original_i5_history_tests {
             }
             assert!(profile.history(&raw, &original).is_ok());
             for other in ROOTS.into_iter().filter(|other| *other != root) {
-                let other =
-                    RecoveryProfile::from_destination(&Path::new(other).join("restored/bob"))
-                        .unwrap();
+                let other_destination = Path::new(other).join("restored/bob");
+                let other = RecoveryProfile::from_destination(&other_destination).unwrap();
                 assert!(other.history(&raw, &original).is_err());
             }
             let value = serde_json::to_value(&source).unwrap();
@@ -9799,8 +9910,8 @@ mod original_i5_history_tests {
                 .is_err()
             );
             assert!(NamHistorySourceV1::decode(&raw, &original).is_err());
-            let profile =
-                RecoveryProfile::from_destination(&Path::new(root).join("restored/bob")).unwrap();
+            let destination = Path::new(root).join("restored/bob");
+            let profile = RecoveryProfile::from_destination(&destination).unwrap();
             assert!(profile.is_nam_s12());
             assert!(profile.history(&raw, &original).is_ok());
             let other = if root == RUN_ROOT {
@@ -9977,8 +10088,8 @@ mod original_i5_history_tests {
                 .is_err()
             );
             assert!(NamHistorySourceV1::decode(&raw, &original).is_err());
-            let profile =
-                RecoveryProfile::from_destination(&Path::new(root).join("restored/bob")).unwrap();
+            let destination = Path::new(root).join("restored/bob");
+            let profile = RecoveryProfile::from_destination(&destination).unwrap();
             assert!(profile.is_dpos_s06());
             assert!(profile.full_discovery());
             assert_eq!(profile.coordinator_role(), "q");

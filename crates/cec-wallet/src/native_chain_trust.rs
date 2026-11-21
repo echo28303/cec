@@ -201,19 +201,22 @@ impl NativeChainTrust {
     ) -> Result<Arc<Self>> {
         let pin = input.pin()?; // independent digest comparison precedes history access
         let mut clock = NativeClock::new();
-        let profile = if genesis.ledger().descriptor().dpos_s01_candidate() {
+        let descriptor = genesis.ledger().descriptor();
+        let profile = if descriptor.dpos_s02_candidate() {
+            ClientTrustProfile::DposS02Candidate
+        } else if descriptor.dpos_s01_candidate() {
             ClientTrustProfile::DposS01Candidate
-        } else if genesis.ledger().descriptor().dpos_b10_a8_live_local() {
+        } else if descriptor.dpos_b10_a8_live_local() {
             ClientTrustProfile::B10A8LiveLocal
-        } else if genesis.ledger().descriptor().dpos_b10_a7_live_local() {
+        } else if descriptor.dpos_b10_a7_live_local() {
             ClientTrustProfile::B10A7LiveLocal
-        } else if genesis.ledger().descriptor().dpos_b10_retained_local() {
+        } else if descriptor.dpos_b10_retained_local() {
             ClientTrustProfile::B10RetainedLocal
-        } else if genesis.ledger().descriptor().dpos_b08_local() {
+        } else if descriptor.dpos_b08_local() {
             ClientTrustProfile::B08Local
-        } else if genesis.ledger().descriptor().dpos_b04_local() {
+        } else if descriptor.dpos_b04_local() {
             ClientTrustProfile::B04Local
-        } else if genesis.ledger().descriptor().dpos_b06_local() {
+        } else if descriptor.dpos_b06_local() {
             ClientTrustProfile::B06Local
         } else {
             ClientTrustProfile::CurrentDpos

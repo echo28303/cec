@@ -1008,6 +1008,10 @@ impl ContactRuntime {
         command_id: &str,
         request: &ContributionRequest,
         now: u64,
+        authorization: Option<(
+            &crate::interactive_authority::InteractiveAuthority,
+            &crate::interactive_authority::WireAuthorization,
+        )>,
     ) -> Result<(WorkflowOperation, bool)> {
         let command = id(command_id)?;
         if let Some(old) = wallet.store.pndr_workflow_operation(&command)? {
@@ -1016,6 +1020,11 @@ impl ContactRuntime {
             }
             return Ok((old, false));
         }
+        let authorization = if view.network_descriptor().dpos_s02_candidate() {
+            Some(authorization.ok_or(WalletError::RecoveryGuarded)?)
+        } else {
+            None
+        };
         wallet.pndr_preflight_contribution_funding(view, request)?;
         let admission = request.selected_admission(view.network_descriptor())?;
         let (mut delivery, _, _) =
@@ -1035,9 +1044,23 @@ impl ContactRuntime {
         hash.update(self.context.genesis);
         hash.update(self.own_root);
         hash.update(command);
-        wallet
-            .store
-            .pndr_workflow_confirm_contribution(command, &approval, hash.finalize().into())
+        let native_command = hash.finalize().into();
+        if let Some((gate, wire)) = authorization {
+            wallet.refresh_view(view)?;
+            gate.publish_wire(wire, || {
+                wallet.store.pndr_workflow_confirm_contribution(
+                    command,
+                    &approval,
+                    native_command,
+                    Some(view),
+                )
+            })
+            .map_err(|_| WalletError::RecoveryGuarded)?
+        } else {
+            wallet
+                .store
+                .pndr_workflow_confirm_contribution(command, &approval, native_command, None)
+        }
     }
     pub(crate) fn contribution_policy(
         &self,

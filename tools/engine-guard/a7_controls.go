@@ -17,6 +17,7 @@ const (
 	a7ProjectionSchema  = "cec-native-authority-b10-a7-live-v1"
 	a8ProjectionSchema  = "cec-native-authority-b10-a8-live-v1"
 	s01ProjectionSchema = "cec-native-authority-dpos-s01-v1"
+	s02ProjectionSchema = "cec-native-authority-dpos-s02-v1"
 	a7ControlsDir       = "cec-native-controls-a7"
 	a7ControlRows       = 32
 	a7CandidateBytes    = 67000
@@ -122,9 +123,9 @@ func (a *operationalAuthority) a7Keys(p operationalProjection, st sm.State, prev
 	}
 	c := previous
 	if c == nil {
-		var selection *s01Membership
+		var selection *syntheticMembership
 		if a.descriptor != nil {
-			selection = a.descriptor.s01Membership
+			selection = a.descriptor.syntheticMembership
 		}
 		fold, err := newContinuityFold(p, selection)
 		if err != nil {
@@ -169,11 +170,13 @@ func (a *operationalAuthority) a7Keys(p operationalProjection, st sm.State, prev
 	c.floor, c.root = current, p.ControlRootHex
 	if a.logger != nil && (previous == nil || c.stream.next != before) {
 		event := "CEC_A7_CONTROL_HISTORY_CHECKED"
-		if p.Schema == a8ProjectionSchema {
+		switch p.Schema {
+		case a8ProjectionSchema:
 			event = "CEC_A8_CONTROL_HISTORY_CHECKED"
-		}
-		if p.Schema == s01ProjectionSchema {
+		case s01ProjectionSchema:
 			event = "CEC_S01_CONTROL_HISTORY_CHECKED"
+		case s02ProjectionSchema:
+			event = "CEC_S02_CONTROL_HISTORY_CHECKED"
 		}
 		a.logger.Info(event, "from", from, "through", current.Height,
 			"controls", c.stream.next-before, "elapsed_ms", time.Since(started).Milliseconds())
@@ -260,7 +263,7 @@ func (a *operationalAuthority) a7CheckBlockControls(p operationalProjection, st 
 		if result.TxResults[i] == nil || result.TxResults[i].Code != 0 {
 			return errA7Controls
 		}
-		candidate, operations, err := a7EntryControl(entry, p.Schema == s01ProjectionSchema)
+		candidate, operations, err := a7EntryControl(entry, p.Schema)
 		if err != nil || operations > ^uint32(0)-position {
 			return errA7Controls
 		}
@@ -291,7 +294,7 @@ func a7WireBytes(raw []byte) (part, tail []byte, ok bool) {
 // Count flattened operations as the evaluator does. Admission markers and
 // retained segment controls are bookkeeping entries. A fee group contains
 // exactly one Transfer and its FeeContributions, with no administrative row.
-func a7EntryControl(raw types.Tx, s01 bool) ([]byte, uint32, error) {
+func a7EntryControl(raw types.Tx, schema string) ([]byte, uint32, error) {
 	body, tail, ok := a7WireBytes(raw)
 	if !ok || len(tail) != 0 || len(body) < 8 {
 		return nil, 0, errA7Controls
@@ -309,11 +312,11 @@ func a7EntryControl(raw types.Tx, s01 bool) ([]byte, uint32, error) {
 			if !ok {
 				return nil, 0, errA7Controls
 			}
-			if s01 && i == 0 && (len(part) < 5 || string(part[:4]) != "NAM3" || part[4] != 1) {
+			if syntheticProjection(schema) && i == 0 && (len(part) < 5 || string(part[:4]) != "NAM3" || part[4] != 1) {
 				return nil, 0, errA7Controls
 			}
 		}
-		if len(tail) == 0 || tail[0] > 8 || (s01 && tail[0] != 0) {
+		if len(tail) == 0 || tail[0] > 8 || (schema == s01ProjectionSchema && tail[0] != 0) {
 			return nil, 0, errA7Controls
 		}
 		n := uint32(tail[0])
@@ -323,11 +326,15 @@ func a7EntryControl(raw types.Tx, s01 bool) ([]byte, uint32, error) {
 				return nil, 0, errA7Controls
 			}
 			tail = tail[129:]
-			for j := 0; j < 2; j++ {
-				_, tail, ok = a7WireBytes(tail)
-				if !ok {
-					return nil, 0, errA7Controls
-				}
+			var payment []byte
+			payment, tail, ok = a7WireBytes(tail)
+			if !ok || (schema == s02ProjectionSchema && (len(payment) < 5 || string(payment[:4]) != "NAM3" || payment[4] != 2)) {
+				return nil, 0, errA7Controls
+			}
+			var certificate []byte
+			certificate, tail, ok = a7WireBytes(tail)
+			if !ok || (schema == s02ProjectionSchema && len(certificate) == 0) {
+				return nil, 0, errA7Controls
 			}
 		}
 		if len(tail) != 0 {
@@ -336,7 +343,7 @@ func a7EntryControl(raw types.Tx, s01 bool) ([]byte, uint32, error) {
 		return nil, n + 1, nil
 	}
 	candidate, tail, ok := a7WireBytes(body)
-	if !ok || len(candidate) < 5 || string(candidate[:4]) != "NAM3" || (s01 && candidate[4] == 2) {
+	if !ok || len(candidate) < 5 || string(candidate[:4]) != "NAM3" || (syntheticProjection(schema) && candidate[4] == 2) {
 		return nil, 0, errA7Controls
 	}
 	for i := 0; i < 2; i++ {

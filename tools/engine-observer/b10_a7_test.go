@@ -68,6 +68,34 @@ func TestDposS01CandidateObserverContext(t *testing.T) {
 	}
 }
 
+const s02ObserverFlag = "--cec-dpos-s02-candidate"
+
+func TestDposS02CandidateObserverEntryAndSuccession(t *testing.T) {
+	testLiveNativeObserver(t, s02ObserverFlag, dposS02Schema, dposS02Profile, true)
+}
+
+func TestDposS02CandidateObserverContext(t *testing.T) {
+	f := s07FreshFixture(t)
+	for _, test := range []struct {
+		schema, profile string
+		selector        knownSubsetCapability
+	}{
+		{dposS01Schema, dposS01Profile, dposS02CandidateCapability},
+		{dposS01Schema, dposS02Profile, dposS02CandidateCapability},
+		{dposS02Schema, dposS01Profile, dposS02CandidateCapability},
+		{dposS02Schema, dposS02Profile, dposS01CandidateCapability},
+		{dposS02Schema, dposS02Profile, 0},
+	} {
+		doc := s08RotationRemovalGenesis(t, f, test.schema, test.profile)
+		if _, err := selectNativeCapability(doc, test.selector); err == nil {
+			t.Fatal("crossed S02 native observer selection", test)
+		}
+	}
+	if err := observerCommand([]string{s01ObserverFlag, s02ObserverFlag}, strings.NewReader(""), io.Discard); err == nil || err.Error() != "crossed native capabilities" {
+		t.Fatal("S01 and S02 flags must be mutually exclusive", err)
+	}
+}
+
 func testLiveNativeObserver(t *testing.T, selector, schema, profile string, rotate bool) {
 	t.Helper()
 	f := s07FreshFixture(t)

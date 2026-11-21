@@ -1249,6 +1249,7 @@ fn staged_route_count_allowed(root: &Path, count: usize) -> bool {
         return (1..=2).contains(&count);
     }
     if l::is_wallet_s01b_root(root)
+        || l::is_dpos_s02_root(root)
         || l::is_wallet_s08_root(root)
         || l::is_dpos_b06_root(root)
         || l::is_wallet_s09_root(root)
@@ -1280,6 +1281,7 @@ pub(super) fn initialize_staged(
     let root = l::current_local_root(&driver.sender.work).ok_or(Error::Denied)?;
     l::need(staged_route_count_allowed(&root, peers.len()))?;
     if l::is_wallet_s01b_root(&root)
+        || l::is_dpos_s02_root(&root)
         || l::is_wallet_s08_root(&root)
         || (l::is_dpos_b04_root(&root) || l::is_dpos_b06_root(&root))
         || l::is_wallet_s09_root(&root)

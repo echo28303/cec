@@ -59,7 +59,7 @@ pub(super) fn check_selected_journal_headroom(
     credit: u64,
     resources: WriterResourceLimits,
 ) -> Result<(), StoreError> {
-    if ledger.descriptor().dpos_s01_candidate() {
+    if ledger.descriptor().dpos_synthetic_candidate() {
         journal.checked_add(credit).ok_or(StoreError::Limit)?;
         Ok(())
     } else {
@@ -160,7 +160,7 @@ fn retained_with_operating_floor(
     ledger: &Ledger,
     quote: RetainedSpaceQuote,
 ) -> Result<RetainedSpaceQuote, StoreError> {
-    if !ledger.descriptor().dpos_s01_candidate() {
+    if !ledger.descriptor().dpos_synthetic_candidate() {
         return Ok(quote);
     }
     #[cfg(feature = "pndr-local-network-candidate")]
@@ -307,7 +307,7 @@ pub(super) fn prepare_retained_audit(
         return Err(StoreError::Configuration);
     }
     let sample = retained_store_sample(store)?;
-    let journal = if genesis.descriptor().dpos_s01_candidate() {
+    let journal = if genesis.descriptor().dpos_synthetic_candidate() {
         let device = std::fs::metadata(store.db.path())?.dev();
         if std::fs::metadata(directory)?.dev() != device {
             return Err(StoreError::Configuration);
@@ -2276,7 +2276,7 @@ impl State {
         &mut self,
         transition: &Transition,
     ) -> Result<(), StoreError> {
-        if !self.ledger.descriptor().dpos_s01_candidate() || self.local.halted() {
+        if !self.ledger.descriptor().dpos_synthetic_candidate() || self.local.halted() {
             return Ok(());
         }
         let projection = self.local.handover_projection()?;
@@ -2429,7 +2429,7 @@ impl State {
         );
         if let Some(payment) = checked.and_then(|v| v.payment.as_ref()) {
             let tx = *payment.tx_id();
-            if self.ledger.descriptor().dpos_s01_candidate()
+            if self.ledger.descriptor().dpos_synthetic_candidate()
                 && !self.financial.dependencies.contains_key(&tx)
                 && self.ledger.applied_checked(&tx)?.is_some()
             {
@@ -4065,7 +4065,7 @@ impl DurableWriter {
         let g = self.lock()?;
         g.state.require_handover()?;
         let projection = g.state.local.handover_projection()?;
-        let settled_archived = g.state.ledger.descriptor().dpos_s01_candidate()
+        let settled_archived = g.state.ledger.descriptor().dpos_synthetic_candidate()
             && g.state.financial.history.settled_dependency(tx)?.is_some();
         let a8_evidence = if g.state.ledger.descriptor().dpos_b10_live_membership_local() {
             let historical_duty = Self::historical_payment_duties_locked(&g, tx)?.has_duty()
@@ -4177,7 +4177,7 @@ impl DurableWriter {
                 .any(|id| !g.state.financial.releases.contains_key(id)),
             installed,
             reserved_journal_bytes: g.state.financial.credit,
-            max_journal_bytes: if g.state.ledger.descriptor().dpos_s01_candidate() {
+            max_journal_bytes: if g.state.ledger.descriptor().dpos_synthetic_candidate() {
                 // Physical upper bound only. Actual admission also prices
                 // completion credit, audit overlap and publication headroom.
                 let (available, _, _) = retained_available(g.store.db.path())?;
@@ -4746,7 +4746,7 @@ impl DurableWriter {
         g.state
             .ledger
             .require_reservation_admission(p.nam_candidate().ok_or(StoreError::Configuration)?)?;
-        if g.state.ledger.descriptor().dpos_s01_candidate()
+        if g.state.ledger.descriptor().dpos_synthetic_candidate()
             && g.state.ledger.applied_checked(&tx)?.is_some()
         {
             return Ok(VoteOutcome::AlreadyCheckpointed);

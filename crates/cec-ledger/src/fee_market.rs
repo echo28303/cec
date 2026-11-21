@@ -567,6 +567,14 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         if cert.phase() != Phase::Reserve || cert.tx_id() != *p.tx_id() {
             return Err(cec_core::Error::InvalidCertificate.into());
         }
+        // In S02 the wallet uses this verdict before approving a new offer.
+        // A genuine historical Reserve establishes the exclusion, while the
+        // target's finite admission still comes from authenticated native state.
+        if self.descriptor.dpos_s02_candidate()
+            && !crate::admission::admitted(self.view, self.descriptor, &candidate)?
+        {
+            return Err(LedgerError::AdmissionRequired);
+        }
         Ok(*p.tx_id())
     }
     /// Terminality comes only from rooted applied/spend records.

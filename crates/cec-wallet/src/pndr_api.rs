@@ -51,6 +51,11 @@ pub enum Command {
         request: ContributionRequest,
         max_age_seconds: u64,
     },
+    ContributionLimits,
+    SetContributionLimits {
+        expected_generation: u64,
+        limits: ContributionLimits,
+    },
     Quote {
         legs: Vec<PaymentLeg>,
         memo: String,
@@ -258,6 +263,8 @@ impl Command {
                 request.valid()
                     && (1..=crate::fee_estimator::MAX_AGE_SECONDS).contains(max_age_seconds)
             }
+            Self::ContributionLimits => true,
+            Self::SetContributionLimits { limits, .. } => limits.valid(),
             Self::Confirm { command_id, quote } | Self::Reserve { command_id, quote } => {
                 hex_id(command_id, 32) && quote.valid()
             }
@@ -551,6 +558,30 @@ impl SupplyRequest {
         })
     }
 }
+/// User-selected limits for a rolling window of authenticated finalized blocks.
+/// A zero ceiling pauses new approvals. Existing approvals retain their duties.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContributionLimits {
+    pub window_blocks: u64,
+    #[serde(with = "atomic_fee")]
+    pub max_fee_atoms: u64,
+    pub max_offers: u32,
+    pub max_pending: u32,
+}
+impl ContributionLimits {
+    pub fn valid(&self) -> bool {
+        self.window_blocks > 0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContributionLimitsSelection {
+    pub generation: u64,
+    pub limits: ContributionLimits,
+}
+
 /// Public independently funded addition. Neither these bytes nor a valid shape
 /// establish live Reserve eligibility; the native evaluator must authenticate it.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -567,6 +598,14 @@ pub struct ContributionRequest {
     pub fee: u64,
 }
 impl ContributionRequest {
+    /// Exact transaction identifier to display with the separately approved fee.
+    pub fn target_id_hex(&self) -> crate::Result<String> {
+        self.target()?
+            .identity()
+            .map(hex::encode)
+            .map_err(|_| crate::WalletError::Request)
+    }
+
     /// Explicit current policy uses NAM3 only on its selected capability.
     /// Supported historical profiles retain NAM2 only for explicit NoExpiration.
     pub(crate) fn selected_admission(
@@ -1295,6 +1334,9 @@ pub enum Response {
         request: ContributionRequest,
         estimate: crate::fee_estimator::FeeEstimate,
     },
+    ContributionLimits {
+        selection: Option<ContributionLimitsSelection>,
+    },
     Quote {
         quote: Quote,
     },
@@ -1427,6 +1469,19 @@ impl Response {
                             .fresh_until
                             .checked_sub(estimate.estimated_at)
                             .is_some_and(|n| n <= *max_age_seconds)
+                }
+                (Self::ContributionLimits { .. }, Command::ContributionLimits) => true,
+                (
+                    Self::ContributionLimits {
+                        selection: Some(selected),
+                    },
+                    Command::SetContributionLimits {
+                        expected_generation,
+                        limits,
+                    },
+                ) => {
+                    expected_generation.checked_add(1) == Some(selected.generation)
+                        && *limits == selected.limits
                 }
                 (
                     Self::Quote { quote },
@@ -1595,6 +1650,8 @@ impl Response {
             Self::ContributionEstimate { request, estimate } => {
                 request.valid() && estimate.valid() && estimate.amounts.is_empty()
             }
+            Self::ContributionLimits { selection } => selection
+                .is_none_or(|selected| selected.generation > 0 && selected.limits.valid()),
             Self::Operation { operation } => operation.valid(),
             Self::FeeEvidence {
                 command_id,
@@ -2084,6 +2141,11 @@ enum CommandWire {
         request: ContributionRequest,
         max_age_seconds: u64,
     },
+    ContributionLimits,
+    SetContributionLimits {
+        expected_generation: u64,
+        limits: ContributionLimits,
+    },
     Quote {
         legs: Vec<PaymentLeg>,
         memo: String,
@@ -2221,6 +2283,14 @@ impl<'de> Deserialize<'de> for Command {
             } => Self::EstimateContribution {
                 request,
                 max_age_seconds,
+            },
+            CommandWire::ContributionLimits => Self::ContributionLimits,
+            CommandWire::SetContributionLimits {
+                expected_generation,
+                limits,
+            } => Self::SetContributionLimits {
+                expected_generation,
+                limits,
             },
             CommandWire::Quote {
                 legs,

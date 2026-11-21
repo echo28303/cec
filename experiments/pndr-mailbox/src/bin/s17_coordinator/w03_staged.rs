@@ -6,6 +6,7 @@ pub(super) const S08_TAG: &[u8] = b"PNDRW08STAGE\x01";
 const ROUTE: &[u8] = b"PNDRW03ROUTE\x01";
 pub(super) fn is_root(root: &Path) -> bool {
     if l::is_wallet_s01b_root(root)
+        || l::is_dpos_s02_root(root)
         || l::is_wallet_s08_root(root)
         || l::is_dpos_b04_root(root)
         || l::is_dpos_b06_root(root)
@@ -57,6 +58,7 @@ impl Selection {
                 && (1..=2).contains(&count),
         )?;
         let protected = l::is_wallet_s01b_root(&root)
+            || l::is_dpos_s02_root(&root)
             || l::is_dpos_b04_root(&root)
             || l::is_dpos_b06_root(&root)
             || l::is_wallet_s09_root(&root)
@@ -257,6 +259,7 @@ fn check_original_plan_binding(
 fn exports_initial_catalog_providers(root: &Path, mode: u8) -> bool {
     mode == 1
         && ((l::is_dpos_b04_root(root) || l::is_dpos_b06_root(root))
+            || l::is_dpos_s02_root(root)
             || l::is_wallet_s09_root(root)
             || l::is_wallet_s05b_root(root)
             || l::is_wallet_s07r1_root(root)
@@ -606,7 +609,12 @@ pub(super) fn run(raw: &[u8]) -> Result<()> {
         None
     };
     let mut peers = Vec::new();
-    for name in ["p", "q"] {
+    let peer_names: &[&str] = if l::is_dpos_s02_root(&s.root) {
+        &["p"]
+    } else {
+        &["p", "q"]
+    };
+    for name in peer_names {
         let endpoint = s.root.join(name);
         let path = endpoint.join("delivery-route");
         if !path.try_exists().map_err(|_| Error::StorageUnavailable)? {

@@ -1188,6 +1188,7 @@ pub(crate) fn classify(command: &TypedRuntimeCommand) -> ActionClass {
                 | C::PlanSend { .. }
                 | C::Estimate { .. }
                 | C::EstimateContribution { .. }
+                | C::ContributionLimits
                 | C::Quote { .. }
                 | C::Query { .. }
                 | C::FeeEvidence { .. }
@@ -1201,6 +1202,7 @@ pub(crate) fn classify(command: &TypedRuntimeCommand) -> ActionClass {
                 | C::Confirm { .. }
                 | C::Reserve { .. }
                 | C::Contribute { .. }
+                | C::SetContributionLimits { .. }
                 | C::Continue { .. }
                 | C::CreateRequest { .. }
                 | C::CreateFixedRequest { .. }

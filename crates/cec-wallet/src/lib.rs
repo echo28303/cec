@@ -78,6 +78,8 @@ mod dpos_b10_a4_tests;
 mod dpos_b10_a5_tests;
 #[cfg(all(test, feature = "pndr-local-network-candidate", feature = "local-fault-tests"))]
 mod dpos_b10_a6_tests;
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+mod dpos_s02_fee_fixture;
 #[cfg(feature = "pndr-local-network-candidate")]
 pub mod dpos_genesis;
 #[cfg(feature = "pndr-local-network-candidate")]
@@ -484,6 +486,10 @@ pub enum WalletError {
     ContactUnavailable,
     #[error("FEE_ACCELERATION_UNAVAILABLE")]
     FeeAccelerationUnavailable,
+    #[error("CONTRIBUTION_LIMITS_REQUIRED")]
+    ContributionLimitsRequired,
+    #[error("CONTRIBUTION_LIMIT_EXCEEDED")]
+    ContributionLimitExceeded,
     #[error("PERSONAL_RECORD_CONFLICT")]
     PersonalConflict,
     /// A bounded personal history is missing authenticated causal ancestry.

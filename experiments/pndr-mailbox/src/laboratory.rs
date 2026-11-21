@@ -97,6 +97,7 @@ pub fn is_dpos_b04_root(path: &Path) -> bool {
 pub fn is_dpos_b06_root(path: &Path) -> bool {
     path.as_os_str() == Path::new(crate::pndr_s28_grant::DPOS_B06_ROOT).as_os_str()
 }
+pub use crate::pndr_s28_grant::dpos_s02_checked_run_root as is_dpos_s02_root;
 pub fn is_wallet_s09_root(path: &Path) -> bool {
     path.as_os_str() == Path::new(crate::pndr_s28_grant::WALLET_W04_W05_S09_ROOT).as_os_str()
 }
@@ -169,6 +170,47 @@ fn is_wallet_s01b_provider_file(path: &Path, root: &Path) -> bool {
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
         && matches!(suffix, "plan" | "stdout" | "stderr" | "exit")
+}
+
+fn dpos_s02_local_root(path: &Path) -> Option<&Path> {
+    if !path
+        .to_str()?
+        .split('/')
+        .skip(1)
+        .all(|part| !matches!(part, "" | "." | ".."))
+    {
+        return None;
+    }
+    let root = path.ancestors().find(|root| {
+        root.parent()
+            .is_some_and(|parent| parent.ends_with(".local/dpos-s02"))
+    })?;
+    if !is_dpos_s02_root(root) {
+        return None;
+    }
+    let allowed = path.as_os_str() == root.as_os_str()
+        || path.starts_with(root.join("p"))
+        || [
+            "w/p/original",
+            "w/p/recovery-backend",
+            "w/p/receive-key.cipher",
+            "w/p/change-key.cipher",
+            "services.plan",
+            "clock",
+            "funding-origin",
+            "service-a",
+            "service-b",
+            "domain-a",
+            "domain-b",
+            "session-a",
+            "provider-setup-plan-p",
+            "provider-setup-inputs-p",
+            "catalog-provider-enrollment",
+        ]
+        .into_iter()
+        .any(|name| path.as_os_str() == root.join(name).as_os_str())
+        || is_wallet_s01b_provider_file(path, root);
+    allowed.then_some(root)
 }
 
 fn wallet_local_root(path: &Path) -> Option<&'static Path> {
@@ -319,7 +361,9 @@ pub fn is_swaps_s18_root(path: &Path) -> bool {
 }
 /// Fixed owner namespaces; the fourth belongs only to the exact S18 fixture.
 pub fn current_owner_names(root: &Path) -> &'static [&'static str] {
-    if is_swaps_s18_root(root) {
+    if is_dpos_s02_root(root) {
+        &["p"]
+    } else if is_swaps_s18_root(root) {
         &["p", "q", "r", "validator3"]
     } else {
         &["p", "q", "r"]
@@ -362,6 +406,7 @@ pub fn is_bob_same_pair_recovery_root(path: &Path) -> bool {
 pub fn is_current_same_pair_recovery_root(path: &Path) -> bool {
     is_bob_same_pair_recovery_root(path)
         || is_dpos_same_pair_recovery_root(path)
+        || is_dpos_s02_root(path)
         || is_wallet_s01b_root(path)
         || is_dpos_b04_root(path)
         || is_dpos_b06_root(path)
@@ -404,6 +449,7 @@ pub fn uses_dpos_local_capacity(path: &Path) -> bool {
     is_nam_s10_root(path)
         || is_nam_s12_root(path)
         || is_dpos_s06_root(path)
+        || is_dpos_s02_root(path)
         || is_wallet_s01b_root(path)
         || is_dpos_b04_root(path)
         || is_dpos_b06_root(path)
@@ -515,6 +561,9 @@ pub fn current_local_root(path: &Path) -> Option<PathBuf> {
     if crate::in_process::component_active() {
         return crate::in_process::component_root(path);
     }
+    if let Some(root) = dpos_s02_local_root(path) {
+        return Some(root.to_path_buf());
+    }
     if let Some(root) = wallet_local_root(path) {
         return Some(root.to_path_buf());
     }
@@ -597,6 +646,9 @@ pub fn is_s28_capacity_path(path: &Path) -> bool {
         return crate::in_process::component_root(path).is_some();
     }
     if wallet_local_root(path).is_some() {
+        return true;
+    }
+    if dpos_s02_local_root(path).is_some() {
         return true;
     }
     let parent = Path::new(PRIVATE_S28).parent().expect("fixed root");
@@ -900,6 +952,24 @@ pub fn inside(path: &Path) -> Result<()> {
     }
 
     need(is_s28_path(path))
+}
+pub fn require_protected_local_namespace(root: &Path) -> Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    for path in [Path::new("/"), root] {
+        let path = CString::new(path.as_os_str().as_bytes()).map_err(|_| Error::Denied)?;
+        let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+        need(
+            unsafe { libc::statfs(path.as_ptr(), &mut stat) } == 0
+                && stat.f_type == libc::TMPFS_MAGIC,
+        )?;
+    }
+    need(!Path::new("/home").exists() && !Path::new("/run").exists())?;
+    let interfaces = std::fs::read_to_string("/proc/net/dev").map_err(|_| Error::Denied)?;
+    need(interfaces.lines().skip(2).all(|line| {
+        line.split(':')
+            .next()
+            .is_some_and(|name| name.trim() == "lo")
+    }))
 }
 pub fn read(path: &Path, max: usize) -> Result<Zeroizing<Vec<u8>>> {
     inside(path)?;
@@ -2126,6 +2196,7 @@ pub fn provision_current_domain(
             && is_s28_capacity_path(root)
             && current_local_root(root) == current_local_root(clock_path),
     )?;
+    check_s02_domain_route(root, clock_path)?;
     provision_domain(
         root,
         network,
@@ -2152,6 +2223,7 @@ pub fn reopen_s28_domain(root: &Path, clock_path: &Path) -> Result<Original> {
             && is_s28_path(clock_path)
             && current_local_root(root) == current_local_root(clock_path),
     )?;
+    check_s02_domain_route(root, clock_path)?;
     let original = reopen_original_domain(root, clock_path)?;
     let expected = if current_local_root(root).is_some_and(|run| uses_dpos_local_capacity(&run)) {
         v::wire::Capacity::DposI5LocalV1
@@ -2160,6 +2232,19 @@ pub fn reopen_s28_domain(root: &Path, clock_path: &Path) -> Result<Original> {
     };
     need(original_capacity(&original) == expected)?;
     Ok(original)
+}
+
+fn check_s02_domain_route(root: &Path, clock: &Path) -> Result<()> {
+    if let Some(run) = dpos_s02_local_root(root) {
+        need(
+            clock.as_os_str() == run.join("clock").as_os_str()
+                && ["p/sa", "p/sb", "p/ra", "p/rb"]
+                    .into_iter()
+                    .any(|name| root.as_os_str() == run.join(name).as_os_str()),
+        )?;
+        require_protected_local_namespace(run)?;
+    }
+    Ok(())
 }
 
 fn reopen_original_domain(root: &Path, clock_path: &Path) -> Result<Original> {
@@ -2244,6 +2329,45 @@ fn reopen_original_domain(root: &Path, clock_path: &Path) -> Result<Original> {
 #[cfg(test)]
 mod current_local_policy_tests {
     use super::*;
+    #[test]
+    fn dpos_s02_routes_only_the_single_staged_payer() {
+        let base = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("cec-s02-route-{:x?}", random().unwrap()));
+        let run = base.join(".local/dpos-s02/selected");
+        std::fs::create_dir_all(&run).unwrap();
+        assert!(uses_dpos_local_capacity(&run));
+        assert!(is_current_same_pair_recovery_root(&run));
+        assert_eq!(current_owner_names(&run), &["p"]);
+        for leaf in [
+            "services.plan",
+            "clock",
+            "w/p/original",
+            "p/sa/config",
+            "p/restore-inputs/original",
+            "catalog-provider-enrollment",
+        ] {
+            let path = run.join(leaf);
+            assert_eq!(current_local_root(&path).as_deref(), Some(run.as_path()));
+            assert!(is_s28_capacity_path(&path));
+        }
+        for leaf in [
+            "q/send",
+            "w/q/original",
+            "w/p/unselected",
+            "owner/account/original",
+            "recovered/account/original",
+            "p/../p/send",
+            "provider-0.plan",
+        ] {
+            let path = run.join(leaf);
+            assert!(current_local_root(&path).is_none());
+            assert!(!is_s28_capacity_path(&path));
+        }
+        assert!(current_local_root(&base.join(".local/dpos-s02/other/p/send")).is_none());
+        std::fs::remove_dir_all(base).unwrap();
+    }
     #[test]
     fn contemporary_unix_domain_provisioning_uses_absolute_admission_cutoff() {
         use std::os::unix::fs::DirBuilderExt;

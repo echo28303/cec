@@ -352,6 +352,9 @@ impl CecApplication {
         if !genesis.ledger().descriptor().nam_fee_local() {
             return Err(cec_store::StoreError::Configuration);
         }
+        if genesis.ledger().descriptor().dpos_s02_candidate() {
+            return Self::new_dpos_native(writer, genesis, engine_genesis, engine_rpc);
+        }
         #[cfg(feature = "pndr-local-network-candidate")]
         {
             let permit = genesis
@@ -662,6 +665,10 @@ impl CecApplication {
             return Err(cec_store::StoreError::Configuration);
         }
         let crypto = writer.crypto();
+        let optional_selection = descriptor.dpos_s02_candidate().then(|| {
+            let policy = descriptor.resource_policy();
+            (policy.max_public_bytes, policy.max_work)
+        });
         let application = Self {
             #[cfg(not(test))]
             writer,
@@ -674,7 +681,7 @@ impl CecApplication {
             handshake_observed: Arc::new(AtomicBool::new(false)),
             native_source,
             operational_projection,
-            optional_selection: None,
+            optional_selection,
         };
         application.complete_a7_retained_interval(&snapshot)?;
         application.publish_operational_projection()?;
@@ -933,7 +940,7 @@ impl Application for CecApplication {
         if a7_requires_segment(&snapshot, context.height) {
             // S01's interval entry binds the prestate and selected authority.
             // The owning Finalize path authenticates the block's actual evidence.
-            if !snapshot.descriptor().dpos_s01_candidate() && !request.misbehavior.is_empty() {
+            if !snapshot.descriptor().dpos_synthetic_candidate() && !request.misbehavior.is_empty() {
                 return ResponsePrepareProposal::default();
             }
             let entry = require(a7_proposed_segment(&snapshot, context.height));
@@ -1082,7 +1089,10 @@ impl Application for CecApplication {
         ));
         let mut total_fee = 0u128;
         let mut optional_usage = cec_nam::fees::ResourceUsage::default();
-        let optional_open = !snapshot.descriptor().nam_fee_local()
+        // The S02 permit and descriptor bound the selection. Its wallet approval
+        // opens one contribution through the ordinary proposal path.
+        let optional_open = snapshot.descriptor().dpos_s02_candidate()
+            || !snapshot.descriptor().nam_fee_local()
             || require(self.writer.nam_s10_fee_window()) == request.height as u64;
         for (id, entry, checked, index, usage, _, fee) in candidates {
             if !checked.mandatory() && !optional_open {
@@ -1249,7 +1259,7 @@ impl Application for CecApplication {
                     };
                 };
                 if a7_requires_segment(&snapshot, height)
-                    && ((!snapshot.descriptor().dpos_s01_candidate()
+                    && ((!snapshot.descriptor().dpos_synthetic_candidate()
                         && !request.misbehavior.is_empty())
                         || !a7_proposed_segment(&snapshot, height)
                             .is_ok_and(|expected| a7_exact_segment(&request.txs, &expected)))
@@ -1377,7 +1387,7 @@ impl Application for CecApplication {
                     cec_ledger::retained_lifetime::Transition::prepare(&snapshot, &native)
                         .and_then(|transition| transition.encode()),
                 );
-                if (!snapshot.descriptor().dpos_s01_candidate()
+                if (!snapshot.descriptor().dpos_synthetic_candidate()
                     && (!native.evidence.is_empty()
                         || native.evidence_hash != a7_empty_native_evidence_hash()))
                     || !a7_exact_segment(&entries, &expected)

@@ -141,6 +141,8 @@ fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, Duration) {
                     | crate::pndr_api::Command::Estimate { .. }
                     | crate::pndr_api::Command::EstimateSupply { .. }
                     | crate::pndr_api::Command::EstimateContribution { .. }
+                    | crate::pndr_api::Command::ContributionLimits
+                    | crate::pndr_api::Command::SetContributionLimits { .. }
                     | crate::pndr_api::Command::Query { .. }
                     | crate::pndr_api::Command::FeeEvidence { .. }
                     | crate::pndr_api::Command::Activity { .. }
@@ -247,6 +249,8 @@ pub(crate) fn reply_response_diagnostic(
         Some(ResponseCode::ContactExpired) => "contact_expired",
         Some(ResponseCode::ContactUnavailable) => "contact_unavailable",
         Some(ResponseCode::FeeAccelerationUnavailable) => "fee_acceleration_unavailable",
+        Some(ResponseCode::ContributionLimitsRequired) => "contribution_limits_required",
+        Some(ResponseCode::ContributionLimitExceeded) => "contribution_limit_exceeded",
     };
     eprintln!(
         "S08_REPLY1 stage={stage} status={} error_code={code} elapsed_ms={}",
@@ -396,6 +400,8 @@ pub enum ResponseCode {
     ContactExpired,
     ContactUnavailable,
     FeeAccelerationUnavailable,
+    ContributionLimitsRequired,
+    ContributionLimitExceeded,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

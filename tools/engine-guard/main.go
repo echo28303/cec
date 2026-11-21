@@ -20,8 +20,8 @@ func options(command string, args []string) (launchOptions, error) {
 		f.StringVar(&o.GenesisSHA256, "genesis-sha256", "", "exact native genesis file SHA-256")
 		f.StringVar(&o.A7AuthorizationSHA256, "a7-authorization-sha256", "", "independently pinned A7 live permit")
 		f.StringVar(&o.A7SourceCommit, "a7-source-commit", "", "selected A7 executable source revision")
-		f.StringVar(&o.A8AuthorizationSHA256, "a8-authorization-sha256", "", "independently pinned A8 or S01 live permit")
-		f.StringVar(&o.A8SourceCommit, "a8-source-commit", "", "selected A8 or S01 executable source revision")
+		f.StringVar(&o.A8AuthorizationSHA256, "a8-authorization-sha256", "", "independently pinned A8, S01, or S02 live permit")
+		f.StringVar(&o.A8SourceCommit, "a8-source-commit", "", "selected A8, S01, or S02 executable source revision")
 	}
 	if command == "start" {
 		f.StringVar(&o.SuccessorHome, "successor-home", "", "bound successor FilePV home")

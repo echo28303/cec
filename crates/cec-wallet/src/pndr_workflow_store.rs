@@ -13,6 +13,8 @@ mod payment_request;
 #[path = "pndr_request_binding_store.rs"]
 mod request_binding;
 pub(crate) use payment_request::WorkflowPaymentRequest;
+#[path = "pndr_contribution_budget.rs"]
+mod contribution_budget;
 
 const CONTACT: &[u8] = b"s25-contact/";
 const CONTACT_ACCEPTANCE: &[u8] = b"s06-contact-acceptance/";
@@ -1872,6 +1874,7 @@ impl WalletStore {
             }
             self.check_workflow_operation(value)?;
             self.check_workflow_retained(value)?;
+            self.pndr_check_budgeted_original(value)?;
             if let Some(approval) = value.supply() {
                 let selected: Id = self.required(&supply_sequence_key(approval)?)?;
                 if selected != value.native_command {
@@ -4994,6 +4997,7 @@ impl WalletStore {
         command: [u8; 16],
         approval: &ContributionApproval,
         native_command: Id,
+        view: Option<&mut cec_abci::incremental::VerifiedIncremental>,
     ) -> Result<(WorkflowOperation, bool)> {
         self.ensure_committed()?;
         let value = WorkflowOperation {
@@ -5021,7 +5025,15 @@ impl WalletStore {
         {
             return Err(WalletError::Request);
         }
+        let budget = if self.is_budgeted_contribution_profile()? {
+            Some(self.pndr_budget_original(view.ok_or(WalletError::RecoveryGuarded)?, &value)?)
+        } else {
+            None
+        };
         let mut batch = self.batch();
+        if let Some(budget) = &budget {
+            Self::pndr_add_budgeted_original(&mut batch, budget)?;
+        }
         put(&mut batch, command_key(OPERATION, &command)?, &value)?;
         put(&mut batch, current_key(NATIVE, &native_command)?, &command)?;
         self.commit(batch)?;
@@ -5870,6 +5882,7 @@ impl WalletStore {
     ) -> Result<()> {
         self.ensure_committed()?;
         self.check_workflow_audit_context(expected)?;
+        self.audit_contribution_budget()?;
         let page = self.engine.prefix(
             CONTACT_TRANSFER_RECOVERY,
             None,

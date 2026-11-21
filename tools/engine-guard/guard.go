@@ -85,9 +85,9 @@ func openGuard(home, directory string, permitUnbound bool) (*guard, error) {
 		return nil, errors.New("native key already owned")
 	}
 	limit := int64(maxJournal)
-	if s01CustodyPaths(home, directory) {
-		// This only allows examining a file in the new namespace. The frame
-		// reader retains its legacy bound until it verifies the S01 BIND.
+	if syntheticCustodyPaths(home, directory, s01Namespace) || syntheticCustodyPaths(home, directory, s02Namespace) {
+		// The frame reader retains its legacy bound until it verifies the
+		// exact synthetic candidate BIND.
 		limit = math.MaxInt64
 	}
 	jf, err := openRegular(filepath.Join(directory, "journal.bin"), syscall.O_RDWR|syscall.O_APPEND, true, limit)
@@ -219,13 +219,20 @@ func (g *guard) acceptRecord(r record) error {
 		a7Genesis := g.genesisPopIntent != nil && g.genesisPopIntent.Schema == a7GenesisPopSchema
 		a8Genesis := g.genesisPopIntent != nil && g.genesisPopIntent.Schema == a8GenesisPopSchema
 		s01Genesis := g.genesisPopIntent != nil && g.genesisPopIntent.Schema == s01GenesisPopSchema
+		s02Genesis := g.genesisPopIntent != nil && g.genesisPopIntent.Schema == s02GenesisPopSchema
 		a8Member := b.ValidatorIndex == -1 && g.genesisPopIntent != nil && g.genesisPopIntent.Schema == continuityLivePopSchema
-		if s01Genesis || b.S01ProfileHex != "" {
-			if b.S01ProfileHex != s01Profile || !nonzeroRotationID(b.A8AuthorizationSHA256) || !b.Operational ||
-				!(s01Genesis && b.ValidatorIndex >= 0 || a8Member) || !s01CustodyPaths(g.id.Home, g.id.GuardDirectory) {
+		switch {
+		case s01Genesis || b.S01ProfileHex != "":
+			if b.S01ProfileHex != s01Profile || b.S02ProfileHex != "" || !nonzeroRotationID(b.A8AuthorizationSHA256) || !b.Operational ||
+				!(s01Genesis && b.ValidatorIndex >= 0 || a8Member) || !syntheticCustodyPaths(g.id.Home, g.id.GuardDirectory, s01Namespace) {
 				return errors.New("invalid S01 native binding")
 			}
-		} else if a8Genesis || b.A8AuthorizationSHA256 != "" {
+		case s02Genesis || b.S02ProfileHex != "":
+			if b.S02ProfileHex != s02Profile || !nonzeroRotationID(b.A8AuthorizationSHA256) || !b.Operational ||
+				!(s02Genesis && b.ValidatorIndex >= 0 || a8Member) || !syntheticCustodyPaths(g.id.Home, g.id.GuardDirectory, s02Namespace) {
+				return errors.New("invalid S02 native binding")
+			}
+		case a8Genesis || b.A8AuthorizationSHA256 != "":
 			if !b.Operational || !nonzeroRotationID(b.A8AuthorizationSHA256) ||
 				!(a8Genesis && b.ValidatorIndex >= 0 || a8Member) {
 				return errors.New("invalid A8 native binding")
@@ -236,8 +243,8 @@ func (g *guard) acceptRecord(r record) error {
 			return errors.New("invalid A7 native binding")
 		}
 		g.bound = &b
-		if b.S01ProfileHex == s01Profile && g.journal != nil {
-			g.journal.s01 = true
+		if (b.S01ProfileHex == s01Profile || b.S02ProfileHex == s02Profile) && g.journal != nil {
+			g.journal.growing = true
 		}
 	case "ROTATION_POP_INTENT", "ROTATION_POP_RESULT", "SUCCESSOR_BIND":
 		return g.acceptRotationCustodyRecord(r)
@@ -373,7 +380,7 @@ func (g *guard) validVoteIndex(index int32) bool {
 		// Decoding only bounds shape. Fresh signing and replay of PREPARE
 		// each check the exact index from their own height's authority.
 		maximum := int32(4)
-		if g.genesisPopIntent != nil && (g.genesisPopIntent.Schema == continuityLivePopSchema || g.genesisPopIntent.Schema == continuityGenesisPopSchema || g.genesisPopIntent.Schema == a7GenesisPopSchema || g.genesisPopIntent.Schema == a8GenesisPopSchema || g.genesisPopIntent.Schema == s01GenesisPopSchema) {
+		if g.genesisPopIntent != nil && (g.genesisPopIntent.Schema == continuityLivePopSchema || g.genesisPopIntent.Schema == continuityGenesisPopSchema || g.genesisPopIntent.Schema == a7GenesisPopSchema || g.genesisPopIntent.Schema == a8GenesisPopSchema || g.genesisPopIntent.Schema == s01GenesisPopSchema || g.genesisPopIntent.Schema == s02GenesisPopSchema) {
 			maximum = 32
 		}
 		return index >= 0 && index < maximum

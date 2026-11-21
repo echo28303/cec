@@ -1496,11 +1496,36 @@ impl WalletV2 {
         view.validate_fee_target(&target, &request.reserve()?)
             .map_err(history)
     }
+    fn pndr_check_contribution_deadline(
+        view: &mut VerifiedIncremental,
+        request: &crate::pndr_api::ContributionRequest,
+        retained_tx: Option<Id>,
+    ) -> Result<()> {
+        if view.network_descriptor().dpos_s02_candidate()
+            && let crate::WalletAdmissionPolicy::ThroughHeight(deadline) = request.admission
+            && view.height() >= deadline
+        {
+            // The next marker would be beyond the owner's inclusive cutoff.
+            // Previously admitted originals keep their exact authority.
+            let tx = retained_tx.ok_or(WalletError::RecoveryGuarded)?;
+            let permission = view
+                .staking()
+                .map_err(history)?
+                .ok_or(WalletError::Network)?
+                .admission_permission(&tx)
+                .map_err(|_| WalletError::History)?;
+            if permission.is_none_or(|height| height == 0 || height > deadline) {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        Ok(())
+    }
     pub(crate) fn pndr_preflight_contribution_funding(
         &mut self,
         view: &mut VerifiedIncremental,
         request: &crate::pndr_api::ContributionRequest,
     ) -> Result<()> {
+        Self::pndr_check_contribution_deadline(view, request, None)?;
         Self::pndr_check_contribution_target(view, request)?;
         let selected = request
             .funding
@@ -1654,6 +1679,14 @@ impl WalletV2 {
         }
         let contribution = operation.contribution().cloned();
         let command = operation.native_command;
+        if contribution.is_some() && view.network_descriptor().dpos_s02_candidate() {
+            self.store.check_contribution_writer()?;
+            if self.store.pndr_workflow_native_operation(command)?.as_ref() != Some(operation)
+                || self.store.conditional_retirement(command)?.is_some()
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
         let kind = match (&supply, &contribution) {
             (Some(s), None) => s.request.kind(s.nonce)?,
             (None, Some(c)) => {
@@ -1666,6 +1699,9 @@ impl WalletV2 {
         crate::check_wallet_admission(delivery.admission, view.network_descriptor(), &kind)?;
         if self.store.pndr_outbox(&command)?.is_some() {
             return Ok(PndrBegin::Retained);
+        }
+        if let Some(approval) = &contribution {
+            Self::pndr_check_contribution_deadline(view, &approval.request, None)?;
         }
         let request = crate::NamPaymentRequest {
             admission: delivery.admission,
@@ -2553,6 +2589,9 @@ impl WalletV2 {
             &request.kind()?,
         )?;
         self.store.pndr_check_admission_workflow(&request)?;
+        if let Some(approval) = &request.contribution {
+            Self::pndr_check_contribution_deadline(view, &approval.request, None)?;
+        }
         if request.admission != intent.admission
             || *view.network_descriptor().nam_context() != intent.context
             || intent.genesis != view.genesis_hash()
@@ -3107,6 +3146,7 @@ impl WalletV2 {
             .pndr_send_request(&command)?
             .ok_or(WalletError::Artifact)?;
         if let Some(c) = &request.contribution {
+            Self::pndr_check_contribution_deadline(view, &c.request, Some(row.tx))?;
             Self::pndr_check_contribution_target(view, &c.request)?;
         }
         let frames =

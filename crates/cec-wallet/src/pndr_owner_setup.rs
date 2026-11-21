@@ -2051,6 +2051,65 @@ fn protect_wallet_with_custody(
         joint_head::{Context as JointContext, OpenedJointHead},
     };
     let root = &request.directory;
+    let descriptor = env.genesis.ledger().descriptor();
+    if descriptor.dpos_s02_candidate() {
+        #[cfg(not(all(feature = "wallet-accounts-candidate", target_os = "linux")))]
+        return Err(WalletError::Network);
+        #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+        {
+            let ProtectionCustody::Selected(selected) = &custody else {
+                return Err(WalletError::Network);
+            };
+            let permit = descriptor
+                .local_pndr_authorization()
+                .filter(|permit| {
+                    descriptor.network_admission_allowed() && permit.retained_live().is_some()
+                })
+                .ok_or(WalletError::Network)?;
+            let binding = cec_core::pndr_dpos_s02_binding::verify_manifest(permit.manifest())
+                .map_err(|_| WalletError::Network)?;
+            let owner = &binding.owners[0];
+            let run = cec_core::pndr_dpos_s02_binding::run_for_endpoint(&owner.endpoint_root)
+                .ok_or(WalletError::Network)?;
+            if root != &owner.owner_root
+                || selected.public_owner()? != owner.owner_key
+                || settings.endpoint_root != owner.endpoint_root
+                || env.history_blocks != run.join("history")
+                || !matches!(
+                    settings.archive_codec,
+                    crate::pndr_owner_runtime::ArchiveCodecSettings::DposI5LocalV1
+                )
+                || settings
+                    .current_local_plan
+                    .as_ref()
+                    .map(|plan| plan.path.as_path())
+                    != Some(run.join("provider-setup-plan-p").as_path())
+                || settings.replacement_bootstrap.is_some()
+                || env.archive_worker.path != binding.workers["archive"].path
+                || env.archive_worker.sha256 != binding.workers["archive"].sha256
+            {
+                return Err(WalletError::Network);
+            }
+            for (role, pin) in [
+                ("archive", &settings.archive_worker),
+                ("verifier", &settings.archive_verifier),
+                ("envelope", &settings.envelope_worker),
+                ("provider", &settings.provider_worker),
+                (
+                    "current_discovery",
+                    settings
+                        .current_discovery_worker
+                        .as_ref()
+                        .ok_or(WalletError::Network)?,
+                ),
+            ] {
+                let expected = &binding.workers[role];
+                if pin.path != expected.path || pin.sha256_hex != hex::encode(expected.sha256) {
+                    return Err(WalletError::Artifact);
+                }
+            }
+        }
+    }
     let _lock = match &custody {
         ProtectionCustody::Legacy(identity) => {
             let lock = lock(root)?;

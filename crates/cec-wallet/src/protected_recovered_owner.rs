@@ -170,7 +170,7 @@ pub(crate) fn recovered_socket(directory: &Path) -> Result<PathBuf> {
         profile.run_root().join("r")
     })
 }
-fn recovery_profile(directory: &Path) -> Result<crate::pndr_owner_restore::RecoveryProfile> {
+fn recovery_profile(directory: &Path) -> Result<crate::pndr_owner_restore::RecoveryProfile<'_>> {
     use crate::pndr_owner_restore::RecoveryProfile;
     let profile = RecoveryProfile::from_destination(directory)?;
     if matches!(

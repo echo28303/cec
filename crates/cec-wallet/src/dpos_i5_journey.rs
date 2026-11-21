@@ -245,6 +245,8 @@ fn capacity_error_class(error: &crate::WalletError) -> &'static str {
         WalletError::PersonalDependency => "personal_dependency",
         WalletError::TerminalOperation => "terminal_operation",
         WalletError::FeeAccelerationUnavailable => "fee_acceleration_unavailable",
+        WalletError::ContributionLimitsRequired => "contribution_limits_required",
+        WalletError::ContributionLimitExceeded => "contribution_limit_exceeded",
     }
 }
 fn capacity_probe_report(

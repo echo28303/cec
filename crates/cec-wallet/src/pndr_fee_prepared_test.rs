@@ -174,7 +174,7 @@ fn prepared_conditional_terminal_retains_unknown_proof_history_and_releases_only
         },
     };
     store
-        .pndr_workflow_confirm_contribution(local, &approval, command)
+        .pndr_workflow_confirm_contribution(local, &approval, command, None)
         .unwrap();
     let request = SendRequestData {
         admission: None,

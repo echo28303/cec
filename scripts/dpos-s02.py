@@ -1,0 +1,468 @@
+#!/usr/bin/env python3
+"""Prepare and measure an inactive S02 synthetic candidate on isolated loopback."""
+
+import argparse
+from datetime import datetime
+import http.client
+import importlib.util
+import json
+import os
+from pathlib import Path
+import platform
+import struct
+import time
+
+from dpos_resource_sample import process_group, storage
+
+CHECKOUT = Path(__file__).resolve().parents[1]
+
+
+def load_module(name, path):
+    spec = importlib.util.spec_from_file_location(name, CHECKOUT / path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+s01 = load_module("s01", "scripts/dpos-s01.py")
+build = load_module("s02_build", "scripts/dpos-s02-build.py")
+a8, a7 = s01.a8, s01.a7
+artifacts, need, read, save, digest = s01.artifacts, s01.need, s01.read, s01.save, s01.digest
+ROOTS = CHECKOUT / ".local/dpos-s02"
+SELECTION = "cec-dpos-s02-selection-v1"
+NETWORK = "cec-dpos-s02-native-loopback-v1"
+FEE_FIXTURE = "dpos_s02_fee_fixture::live_fee_phase"
+PROTECTED_FIXTURE = "dpos_s02_fee_fixture::protected::phase"
+
+
+def root_path(name):
+    need(artifacts.NAME.fullmatch(name), "S02_SELECTION_NAME")
+    return artifacts.canonical(ROOTS / name)
+
+
+def load_build(selection):
+    need(artifacts.HEX.fullmatch(selection), "S02_EXACT_BUILD_ID")
+    store = artifacts.Store(create=False)
+    build_id, selected = store.select(selection)
+    roles = selected["roles"]
+    provenance = selected["provenance"]
+    need(set(roles) == {"engine", "guard", "helper", "node", "fixture", "owner", "archive"},
+         "S02_BUILD_ROLE_SET")
+    need(provenance["boundary"] == "DPOS-S02" and provenance["profile"] == build.PROFILE,
+         "S02_BUILD_PROFILE")
+    engine = read(CHECKOUT / "artifacts/abci-engine-lock.json")["engine"]["binary_sha256"]
+    observer = read(CHECKOUT / build.OBSERVER_LOCK)
+    need(roles["engine"]["sha256"] == engine and roles["helper"]["sha256"] == observer["binary_sha256"]
+         and observer["capability"] == build.CAPABILITY, "S02_NATIVE_ROLE_PIN")
+    for name in build.RUNNER + ("scripts/dpos-s01.py", "scripts/dpos-b10-a8.py", "scripts/dpos-b10-a7.py",
+                                "scripts/cec_artifacts.py"):
+        need(digest(CHECKOUT / name) == provenance["selected_source_sha256"][name], "S02_CONTROLLER_CHANGED_" + name)
+    return store, build_id, selected
+
+
+def protected_command(root, request, command, environment):
+    """Give the selected protected caller custody and public history only."""
+    shared = load_module("protected_launcher", "scripts/wallet-w04-w05-s01b.py")
+    view = root / "protected-view"
+    a8.b07.private_directory(view)
+    for relative in ("w", "w/p", "p", "a", "b", "c", "runtime-captures", "fee-custody", "recovered"):
+        a8.b07.private_directory(view / relative)
+    public_files = (
+        "authorization.json", "owner-identity.json", "owner-genesis-membership.json",
+        "owner-password.bin", "fee-custody/target.candidate", "fee-custody/target.reserve",
+        "v0/engine/config/genesis.json", "v0/engine/config/config.toml",
+    )
+    readonly = {root / path: root / path for path in (*public_files, "profile", "history", "bin")}
+    readonly[request] = request
+    history_pin = Path(read(request)["history_pin"]["path"])
+    need(history_pin.is_relative_to(root), "S02_PROTECTED_HISTORY_PIN_PATH")
+    readonly[history_pin] = history_pin
+    public_output = root / "fee-protected"
+    a8.b07.private_directory(public_output)
+    bwrap = Path("/usr/bin/bwrap")
+    loaders = {"/usr/bin/bwrap": bwrap, "/usr/bin/ldd": Path("/usr/bin/ldd"),
+               "/bin/bash": Path("/bin/bash").resolve(strict=True)}
+    bindings = read(root / "pndr-binding.json")["workers"]
+    executables = {*loaders.values(), root / "bin/owner", root / "bin/helper",
+                   *(Path(row["path"]) for row in bindings.values())}
+    for path in sorted(executables):
+        if path != Path("/usr/bin/ldd"):
+            loaders.update(shared.libraries(path))
+    sandbox = [bwrap, "--unshare-all", "--share-net", "--die-with-parent", "--new-session", "--cap-drop", "ALL",
+               "--clearenv", "--tmpfs", "/", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+               "--bind", view, root, "--bind", root / "owner", root / "owner",
+               "--bind", public_output, public_output]
+    for destination, source in {**loaders, **readonly}.items():
+        sandbox += ["--ro-bind", source, destination]
+    for key, value in {"PATH": "/usr/bin:/bin", "HOME": str(root), "TMPDIR": "/tmp", "LANG": "C",
+                       "RAYON_NUM_THREADS": "2", **environment}.items():
+        sandbox += ["--setenv", key, value]
+    return [*sandbox, "--chdir", root, "--", *command]
+
+
+def fee_phase(owned, root, name, *, label=None, seconds=210, while_running=None, protected=False, **fields):
+    label = ("protected-" if protected else "fee-") + (label or name)
+    request = owned.root / f"{label}.request.json"
+    save(request, {"phase": name, "root": str(root), "timeout_seconds": seconds - 20, **fields})
+    fixture = PROTECTED_FIXTURE if protected else FEE_FIXTURE
+    command = [root / "bin/owner", "--exact", fixture, "--ignored", "--nocapture", "--test-threads=1"]
+    environment = {"CEC_DPOS_S02_PROTECTED_REQUEST" if protected else "CEC_DPOS_S02_FEE_REQUEST": str(request)}
+    if protected:
+        command = protected_command(root, request, command, environment)
+    if while_running is None:
+        owned.finite(label, command, seconds, environment)
+    else:
+        started = time.monotonic()
+        process = owned.spawn(label, command, environment)
+        try:
+            while process.poll() is None and time.monotonic() < started + seconds - 15:
+                while_running()
+                if process.poll() is None:
+                    time.sleep(.5)
+            need(process.poll() == 0, "S02_EXACT_PHASE_CHILD_FAILED_" + label)
+        finally:
+            row = a8.b01.reaper.reap_owned_group(label, process, started + seconds)
+            row.update(elapsed_seconds=time.monotonic() - started, budget_seconds=seconds)
+            save(owned.root / f"{label}-finite.json", row)
+        need(row["group_empty"] and not row["forced"] and row["elapsed_seconds"] <= seconds,
+             "S02_EXACT_CHILD_CLEANUP")
+    lines = (owned.root / f"{label}.stdout").read_text().splitlines()
+    results = [json.loads(line.removeprefix("S02_FEE_RESULT ")) for line in lines
+               if line.startswith("S02_FEE_RESULT ")]
+    need(len(results) == 1 and results[0]["phase"] == name
+         and any("1 passed; 0 failed; 0 ignored" in line for line in lines), "S02_EXACT_FEE_PHASE")
+    return results[0], read(owned.root / f"{label}-finite.json")["elapsed_seconds"]
+
+
+def provision_protected_roles(root, build_id):
+    store = artifacts.Store(create=False)
+    selected_id, selected = build.load_workers(store, build_id)
+    native = read(root / "artifact-build.json")["build"]
+    need(native["provenance"]["protected_worker_build"] == selected_id
+         and native["roles"]["archive"] == selected["roles"]["archive"], "S02_PROTECTED_BUILD_BINDING")
+    workers = {}
+    for role, row in selected["roles"].items():
+        path = root / "bin" / ("pndr-" + role.replace("_", "-"))
+        store.materialize(row["sha256"], path, row["bytes"])
+        workers[role] = {"path": str(path), "sha256_hex": row["sha256"], "abi": build.WORKER_ABIS[role]}
+    owner = read(root / "owner-identity.json")
+    save(root / "pndr-binding.json", {
+        "schema_version": "cec-dpos-s02-protected-owner-binding-v1",
+        "capacity_id_hex": build.PROTECTED_CAPACITY,
+        "restored_owner_root": str(root / "recovered/account"),
+        "owners": [{"owner": "payer", "owner_key_hex": owner["owner_key_hex"],
+                    "owner_root": str(root / "owner/account"), "endpoint_root": str(root / "p")}],
+        "workers": workers,
+    })
+    save(root / "artifact-protected-build.json", {"build_id": selected_id, "build": selected})
+
+
+def prepare(args):
+    root = root_path(args.name)
+
+    def execution():
+        space = os.statvfs(root)
+        need(space.f_bavail * space.f_frsize >= args.min_free_bytes and space.f_favail >= args.min_free_inodes,
+             "S02_STORAGE_BEFORE_FEE_CUSTODY")
+        output = root / "fee-genesis"
+        a8.b07.private_directory(output)
+        owned = a8.b01.Owned(output, {**os.environ, "RAYON_NUM_THREADS": "2"})
+        try:
+            keys, _ = fee_phase(owned, root, "keys", seconds=45)
+            save(root / "fee-owner-keys.json", {key: keys[key] for key in
+                                              ("fee_payer_owner_key_hex", "fee_target_owner_key_hex")})
+        finally:
+            save(output / "cleanup.json", a8.b01.cleanup(owned))
+        if args.protected_build is not None:
+            provision_protected_roles(root, args.protected_build)
+        return {"min_free_bytes": args.min_free_bytes, "min_free_inodes": args.min_free_inodes}
+
+    need(args.min_free_bytes > 0 and args.min_free_inodes > 0, "S02_RESOURCE_FLOORS")
+    a8.prepare_loopback(root, args.build, args.support_commit, load_build, execution,
+                        selection_schema=SELECTION, network_schema=NETWORK, controller=Path(__file__))
+
+
+class Live(a8.Live):
+    build_loader = staticmethod(load_build)
+
+    def __init__(self, root, output):
+        super().__init__(root, output)
+        need(self.selection["schema"] == SELECTION and self.network["schema"] == NETWORK
+             and self.public["profile"] == build.PROFILE and self.network["block_interval_ms"] == 12000
+             and self.network["epoch_blocks"] == 5
+             and self.prepared["controller_sha256"] == digest(Path(__file__)), "S02_PREPARED_PROFILE")
+        self.observed_processes = {}
+        self.phase_peak = {}
+
+    def run_deadline(self):
+        return float("inf")
+
+    def pin_profile(self):
+        return build.PROFILE
+
+    def performance_counters(self):
+        connection = http.client.HTTPConnection(*a8.b07.address(self.nodes[0]["api"]), timeout=5)
+        try:
+            connection.request("POST", "/v0", b'{"operation":"get_metrics"}',
+                               {"Content-Type": "application/json", "Authorization": "Bearer " + self.tokens[0]})
+            response = connection.getresponse()
+            raw = response.read(2 * 1024 * 1024 + 1)
+            need(response.status == 200 and len(raw) <= 2 * 1024 * 1024, "S02_METRICS_RESPONSE")
+            value = json.loads(raw)
+            need(value["ok"], "S02_METRICS_AUTHORIZED")
+            return {field: value["data"][field] for field in (
+                "abci", "verification", "writer", "verification_work_pool", "transport", "network_admission")}
+        finally:
+            connection.close()
+
+    def resources(self, label, **facts):
+        live = process_group(os.getpid(), self.observed_processes)
+        self.observed_processes.update(live)
+        counters = ("cpu_ticks", "read_bytes", "write_bytes", "logical_read_bytes", "logical_write_bytes")
+        volume = os.statvfs(self.root)
+        if self.engines:
+            path = self.output / f"metrics-{label}.json"
+            save(path, self.performance_counters())
+            facts["node_metrics"] = path.name
+        stats = Path("/sys/class/net/lo/statistics")
+        network = {field: int((stats / field).read_text()) for field in ("rx_bytes", "tx_bytes")}
+        self.mark("t01_resources", label=label, disk=storage([self.root], excluded=(self.root / "bin",)),
+                  shared_artifacts_excluded=True, processes=len(live),
+                  rss_bytes=sum(row["rss_bytes"] for row in live.values()),
+                  fds=sum(row["fds"] for row in live.values()),
+                  counters={key: sum(row[key] for row in self.observed_processes.values()) for key in counters},
+                  cpu_ticks_per_second=os.sysconf("SC_CLK_TCK"), loadavg=os.getloadavg(),
+                  system_loopback_cumulative_bytes=network,
+                  free_bytes=volume.f_bavail * volume.f_frsize, free_inodes=volume.f_favail, **facts)
+
+    def sample_phase(self):
+        live = process_group(os.getpid(), self.observed_processes)
+        self.observed_processes.update(live)
+        for key in ("rss_bytes", "fds"):
+            self.phase_peak[key] = max(self.phase_peak.get(key, 0), sum(row[key] for row in live.values()))
+        self.phase_peak["samples"] = self.phase_peak.get("samples", 0) + 1
+
+    def idle(self):
+        heights = (1, 5, 10)
+        for height in heights:
+            self.observe_height(height, a8.ORIGINALS)
+            self.resources(f"launch-H{height}", height=height)
+            if height == 1:
+                self.checkpoint_probe()
+        self.readiness()
+        self.capture(heights[-1], 0)
+        block_times, tx_count = [], 0
+        for height in range(1, heights[-1] + 1):
+            block = read(self.root / f"history/block-{height}.json")["result"]["block"]
+            block_times.append(datetime.fromisoformat(block["header"]["time"]))
+            tx_count += len(block["data"]["txs"] or [])
+        _, peers = self.rpc(0, "/net_info")
+        self.mark("t01_idle", first_height=1, last_height=heights[-1], block_interval_ms=12000, epoch_blocks=5,
+                  seconds_between_headers=[(b-a).total_seconds() for a, b in zip(block_times, block_times[1:])],
+                  block_entries=tx_count, loopback_peers=int(peers["n_peers"]))
+
+    def checkpoint_probe(self):
+        media = "application/vnd.cec.checkpoints.v1+octet-stream"
+
+        def observed():
+            connection = http.client.HTTPConnection(*a8.b07.address(self.nodes[0]["api"]), timeout=5)
+            try:
+                connection.request("POST", "/v0", b'{"operation":"stream_checkpoints","from_height":1,"limit":1}',
+                                   {"Content-Type": "application/json", "Accept": media})
+                response = connection.getresponse()
+                raw = response.read(2 * 1024 * 1024 + 1)
+                need(response.status == 200 and len(raw) <= 2 * 1024 * 1024, "S02_CHECKPOINT_RESPONSE")
+                if response.getheader("Content-Type") != media or len(raw) <= 32:
+                    return None
+                need(raw[:12] == b"CECCHK1\x00\x02\x00\x00\x01" and struct.unpack_from(">Q", raw, 32)[0] == 1,
+                     "S02_BOUND_NATIVE_CHECKPOINT")
+                return len(raw)
+            finally:
+                connection.close()
+
+        size = self.wait(observed, "S02_WALLET_HISTORY_BOOTSTRAP_H1", 40)
+        self.mark("t01_wallet_history_source", authenticated_by_wallet_later=True, height=1, response_bytes=size)
+
+    def history_inputs(self):
+        signed_height = self.tip(a8.ORIGINALS)
+        self.capture(signed_height, 0)
+        pin = self.independent_pin(signed_height, 1)
+        return {"history_height": signed_height - 1,
+                "engine_genesis": str(self.root / "v0/engine/config/genesis.json"),
+                "engine_genesis_sha256_hex": self.prepared["genesis_sha256"],
+                "config_hash_hex": self.public["config_hash_hex"], "profile_directory": str(self.root / "profile"),
+                "history_helper": str(self.root / "bin/helper"),
+                "authorization": {"path": str(self.root / "authorization.json"),
+                                  "sha256_hex": self.prepared["permit_sha256"]},
+                "history_pin": {"path": str(pin), "sha256_hex": digest(pin)}}
+
+    def fee(self, phase, **fields):
+        self.phase_peak = {}
+        if phase in {"prepare", "additions", "audit"}:
+            fields["while_running"] = self.sample_phase
+        result, elapsed = fee_phase(self.owned, self.root, phase, api_address=self.nodes[0]["api"], **fields)
+        self.mark("t01_fee_phase", phase=phase, worker_process_seconds=elapsed,
+                  sampled_process_peak=self.phase_peak, result=result)
+        return result
+
+    def native_fee_attempt(self, phase):
+        attempt = 0
+
+        def observe():
+            nonlocal attempt
+            if not self.common_financial_cut(a8.ORIGINALS, 0):
+                return None
+            attempt += 1
+            result = self.fee(phase, label=f"{phase}-{attempt:02}", seconds=75)
+            if result["ok"]:
+                return result
+            need(result["code"] in {"NOT_READY", "BUSY", "UNAVAILABLE"}
+                 or result["observation"] == "TRANSPORT_UNKNOWN", f"S02_{phase}_REFUSED")
+            return None
+
+        return self.wait(observe, "S02_EXACT_ORIGINAL_" + phase, 200)
+
+    def terminal_fee_status(self):
+        attempt = 0
+
+        def observe():
+            nonlocal attempt
+            if not self.common_financial_cut(a8.ORIGINALS, 0):
+                return None
+            attempt += 1
+            result = self.fee("terminal", label=f"terminal-{attempt:02}", seconds=75)
+            rows = (result["winner"], result["omitted"])
+            if all(row["ok"] for row in rows):
+                return result
+            need(all(row["ok"] or row["code"] in {"NOT_READY", "BUSY", "UNAVAILABLE"}
+                     or row["observation"] == "TRANSPORT_UNKNOWN" for row in rows),
+                 "S02_TERMINAL_RECONCILIATION_REFUSED")
+            return None
+
+        return self.wait(observe, "S02_BOTH_EXACT_TERMINAL_ORIGINALS", 200)
+
+    def measure_fee_group(self):
+        self.wait(lambda: self.common_financial_cut(a8.ORIGINALS, 0), "S02_FIRST_FINANCIAL_CUT", 180)
+        target = self.fee("prepare", **self.history_inputs())
+        self.native_fee_attempt("reserve")
+        end = self.tip(a8.ORIGINALS) + 12
+        self.fee("additions", admit_through=end, **self.history_inputs())
+        self.wait(lambda: self.common_financial_cut(a8.ORIGINALS, 0), "S02_PRESSURE_COMMON_CUT", 180)
+        pressure = self.fee("pressure", seconds=100)
+        self.resources("concurrent-conditional-admission", height=self.tip(a8.ORIGINALS),
+                       submitted_requests=pressure["workers"], busy_replies=pressure["native_busy_replies"])
+        self.native_fee_attempt("certify-winner")
+        self.native_fee_attempt("certify-omitted")
+        self.resources("conditional-offers-certified", height=self.tip(a8.ORIGINALS))
+        height = self.observe_fee_settlement(target["target_id"], "submit")
+        self.terminal_fee_status()
+        audit = self.fee("audit", **self.history_inputs())
+        self.resources("conditional-group-audited", height=height)
+        return audit
+
+    def measure_protected_fee(self):
+        self.wait(lambda: self.common_financial_cut(a8.ORIGINALS, 0), "S02_PROTECTED_INITIAL_CUT", 180)
+        target = self.fee("prepare", **self.history_inputs())
+        self.native_fee_attempt("reserve")
+        provider = read(self.root / "pndr-binding.json")["workers"]["provider"]
+        self.phase_peak = {}
+
+        def keep_current():
+            self.sample_phase()
+            self.join_financial_cut(a8.ORIGINALS, 0)
+
+        result, elapsed = fee_phase(self.owned, self.root, "protected", seconds=1080,
+                                    while_running=keep_current, protected=True,
+                                    coordinator={key: provider[key] for key in ("path", "sha256_hex")},
+                                    api_address=self.nodes[0]["api"], **self.history_inputs())
+        need(result["ok"] and result["target_id"] == target["target_id"]
+             and result["no_policy_refused"] and result["no_approval_refused"]
+             and result["changed_fee_grant_refused"] and result["second_client_limit_refused"]
+             and result["reopened_actor_limit_refused"] and result["same_original_retained"]
+             and result["original_reply_suppressed_after_accepted_workflow"] and result["unknown_receipt_unchanged"]
+             and result["restored_generation"]["exact_original_restored"]
+             and result["restored_generation"]["independently_funded_new_offer_refused"],
+             "S02_PROTECTED_CONSENT_AND_REOPEN")
+        self.mark("t01_protected_approval", process_seconds=elapsed, sampled_process_peak=self.phase_peak, result=result)
+        height = self.observe_fee_settlement(result["target_id"], "submit-protected")
+        audit = self.fee("audit-protected", **self.history_inputs())
+        self.resources("protected-fee-settlement", height=height)
+        return audit
+
+    def observe_fee_settlement(self, target_id, submit_phase):
+        submit_started = time.monotonic()
+        submitted = self.native_fee_attempt(submit_phase)
+
+        def included():
+            reply = self.api(0, "get_payment_status", tx_id_hex=target_id)
+            status = reply.get("data") or {}
+            if status.get("status") == "CHECKPOINTED":
+                return status["checkpoint_height"]
+            self.join_financial_cut(a8.ORIGINALS, 0)
+            return None
+
+        height = self.wait(included, "S02_GROUP_NATIVE_INCLUSION", 180)
+        observed_seconds = time.monotonic() - submit_started
+        self.wait(lambda: self.tip(a8.ORIGINALS) >= height + 1, "S02_GROUP_SIGNED_SUCCESSOR", 60)
+        self.mark("t01_fee_native_confirmation", height=height, submit_to_observed_seconds=observed_seconds,
+                  submit_to_signed_successor_seconds=time.monotonic() - submit_started, result=submitted)
+        return height
+
+
+def run(args):
+    root = root_path(args.name)
+    output = root / "ordinary-live"
+    a8.b07.private_directory(output)
+    with s01.controller_lock(root):
+        live = Live(root, output)
+        try:
+            live.mark("t01_environment", qualification="DEV_HOST", machine=platform.machine(),
+                      kernel=platform.release(), cpu_affinity=len(os.sched_getaffinity(0)),
+                      memory_bytes=os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE"),
+                      network="isolated IPv4 loopback", clock="SystemClock with native signed header cadence",
+                      writer_copies=len(a8.ORIGINALS))
+            live.resources("before_launch")
+            live.launch(a8.ORIGINALS)
+            live.idle()
+            if (root / "artifact-protected-build.json").is_file():
+                live.measure_protected_fee()
+            else:
+                live.measure_fee_group()
+                live.deposit()
+                live.resources("protected-deposit-confirmed", height=live.tip(a8.ORIGINALS))
+            before = time.monotonic()
+            live.restart(1)
+            live.resources("same-custody-process-restart", height=live.tip(a8.ORIGINALS),
+                           reopen_and_successor_seconds=time.monotonic() - before,
+                           cache="ordinary OS cache")
+        finally:
+            try:
+                if live.apps or live.engines:
+                    live.stop(tuple(dict.fromkeys([*live.apps, *live.engines])), audit=False)
+            finally:
+                cleanup = a8.b01.cleanup(live.owned)
+                save(output / "cleanup.json", cleanup)
+                need(all(row["group_empty"] and not row["forced"] for row in cleanup), "S02_OWNED_GROUP_CLEANUP")
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    setup = commands.add_parser("prepare")
+    setup.add_argument("name")
+    setup.add_argument("--build", required=True)
+    setup.add_argument("--protected-build")
+    setup.add_argument("--support-commit", required=True)
+    setup.add_argument("--min-free-bytes", type=int, required=True)
+    setup.add_argument("--min-free-inodes", type=int, required=True)
+    setup.set_defaults(action=prepare)
+    measure = commands.add_parser("run")
+    measure.add_argument("name")
+    measure.set_defaults(action=run)
+    args = parser.parse_args()
+    args.action(args)
+
+
+if __name__ == "__main__":
+    main()

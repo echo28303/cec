@@ -898,11 +898,11 @@ fn current_nam_sender(work: &Path) -> bool {
         || l::current_local_root(work)
             .is_some_and(|root| l::is_dpos_b04_root(&root) && work == root.join("q/send"))
 }
-// Exact protected B06/B04 original-owner service staging only. Original enrollments, complete
+// Exact protected DPoS original-owner service staging only. Original enrollments, complete
 // signed ancestry and retained successor credentials still authorize the join.
 fn b06_same_pair_work(work: &Path) -> bool {
     l::current_local_root(work).is_some_and(|root| {
-        (l::is_dpos_b04_root(&root) || l::is_dpos_b06_root(&root))
+        (l::is_dpos_b04_root(&root) || l::is_dpos_b06_root(&root) || l::is_dpos_s02_root(&root))
             && work.as_os_str() == root.join("p/send").as_os_str()
     })
 }

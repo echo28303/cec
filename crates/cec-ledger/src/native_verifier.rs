@@ -18,6 +18,8 @@ use std::{
 
 pub const DPOS_S01_OBSERVER_LOCK: &[u8] =
     include_bytes!("../../../artifacts/abci-observer-dpos-s01-lock.json");
+pub const DPOS_S02_OBSERVER_LOCK: &[u8] =
+    include_bytes!("../../../artifacts/abci-observer-dpos-s02-lock.json");
 
 pub const DEFAULT_NATIVE_WAIT: Duration = Duration::from_secs(30 * 60);
 pub const MAX_NATIVE_JSON_LINE: usize = 128 * 1024 * 1024;
@@ -303,6 +305,7 @@ enum ObserverExecution {
     B10A7LiveLocal,
     B10A8LiveLocal,
     DposS01Candidate,
+    DposS02Candidate,
     B09Participation,
 }
 pub struct NativeExecutable {
@@ -675,6 +678,18 @@ impl NativeExecutable {
         }
         Ok(executable)
     }
+    pub fn pin_dpos_s02_candidate_controlled(
+        binary: &Path,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, NativeError> {
+        let executable =
+            Self::pin_evidence_controlled(binary, cancel, deadline, DPOS_S02_OBSERVER_LOCK)?;
+        if !matches!(executable.execution, ObserverExecution::DposS02Candidate) {
+            return Err(NativeError::BinaryPin);
+        }
+        Ok(executable)
+    }
     /// Fresh B08 helper pin; the historical B03 executable/lock remain unchanged.
     pub fn pin_b08_local_controlled(
         binary: &Path,
@@ -779,6 +794,7 @@ impl NativeExecutable {
             "cec-dpos-b10-a7-live-local-v1" => ObserverExecution::B10A7LiveLocal,
             "cec-dpos-b10-a8-live-membership-v1" => ObserverExecution::B10A8LiveLocal,
             "cec-dpos-s01-candidate-v1" => ObserverExecution::DposS01Candidate,
+            "cec-dpos-s02-candidate-v1" => ObserverExecution::DposS02Candidate,
             "cec-dpos-b09-participation-v1" => ObserverExecution::B09Participation,
             _ => return Err(NativeError::BinaryPin),
         };
@@ -1031,6 +1047,7 @@ impl NativeExecutable {
                 | ObserverExecution::B10A7LiveLocal
                 | ObserverExecution::B10A8LiveLocal
                 | ObserverExecution::DposS01Candidate
+                | ObserverExecution::DposS02Candidate
                 | ObserverExecution::B09Participation
         )
     }
@@ -1187,6 +1204,8 @@ impl NativeProcess {
             selected_arguments.push(std::ffi::OsStr::new("--cec-dpos-b10-a8-live-membership"));
         } else if matches!(executable.execution, ObserverExecution::DposS01Candidate) {
             selected_arguments.push(std::ffi::OsStr::new("--cec-dpos-s01-candidate"));
+        } else if matches!(executable.execution, ObserverExecution::DposS02Candidate) {
+            selected_arguments.push(std::ffi::OsStr::new("--cec-dpos-s02-candidate"));
         } else if executable.authority_continuity() {
             selected_arguments.push(std::ffi::OsStr::new("--cec-dpos-b03-authority-continuity"));
         }

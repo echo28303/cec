@@ -57,6 +57,8 @@ const b10A8MembershipProfile = "7f16e0ef3d711c0673e38c0b6e3ac44dd1d2cb30ab11999b
 const b10A8MaxActiveNative = 5
 const dposS01Schema = "cec-network-dpos-s01-synthetic-candidate-v1"
 const dposS01Profile = "78234d4a98243889157f164ec6a870e1adf4c071a0a485a3ad8f792fcd0ce412"
+const dposS02Schema = "cec-network-dpos-s02-synthetic-candidate-v1"
+const dposS02Profile = "cc84e4fa9855750ce4595327b35b96ad388183a94cb120fccc14502d6eb01ef4"
 const b10A6V2Schema = "cec-network-dpos-b10-retained-frontier-inactive-v2"
 const b10A6V2Profile = "8fbeeda83152f64ff5b0d0aa40bf593f490dfb700be0dcd3dec204cf96eb1e98"
 const b10LifetimeSchema = "cec-network-dpos-b10-lifetime-inactive-v1"
@@ -109,6 +111,7 @@ const (
 	b10A7LiveCapability
 	b10A8MembershipCapability
 	dposS01CandidateCapability
+	dposS02CandidateCapability
 )
 
 // The caller can select the closed subset lane, but only the authenticated
@@ -173,8 +176,13 @@ func (d nativeDescriptorSelection) dposS01Candidate() bool {
 	return d.Schema == dposS01Schema && d.Staking.Profile == dposS01Profile
 }
 
+func (d nativeDescriptorSelection) dposS02Candidate() bool {
+	return d.Schema == dposS02Schema && d.Staking.Profile == dposS02Profile
+}
+
 func (d nativeDescriptorSelection) claimsOperationalNative() bool {
-	return d.Schema == dposS01Schema || d.Staking.Profile == dposS01Profile ||
+	return d.Schema == dposS02Schema || d.Staking.Profile == dposS02Profile ||
+		d.Schema == dposS01Schema || d.Staking.Profile == dposS01Profile ||
 		d.Schema == b10A8MembershipSchema || d.Staking.Profile == b10A8MembershipProfile || d.Schema == b10A7LiveSchema || d.Staking.Profile == b10A7LiveProfile || d.Schema == swapsS18Schema || d.Staking.Profile == swapsS18Profile || d.Schema == b10A6V2Schema || d.Staking.Profile == b10A6V2Profile || d.Schema == b10RetainedSchema || d.Staking.Profile == b10RetainedProfile || d.Schema == b10LifetimeSchema || d.Staking.Profile == b10LifetimeProfile || d.Schema == b10IntegratedSchema || d.Staking.Profile == b10IntegratedProfile || d.Schema == b10SwapLocalSchema || d.Staking.Profile == b10SwapLocalProfile || d.Schema == b10ConditionalLocalSchema || d.Staking.Profile == b10ConditionalLocalProfile || d.Schema == b10SupplyVestingF1LocalSchema || d.Staking.Profile == b10SupplyVestingF1LocalProfile || d.Schema == b10SupplyVestingLocalSchema || d.Staking.Profile == b10SupplyVestingLocalProfile || d.Schema == b10OwnerLocalSchema || d.Staking.Profile == b10OwnerLocalProfile || d.Schema == b10LocalSchema || d.Staking.Profile == b10LocalProfile || d.Schema == b08LocalSchema || d.Staking.Profile == b08LocalProfile || d.Schema == b07LocalSchema || d.Schema == b03AuthorityContinuitySchema || d.Schema == b06LocalSchema || d.Schema == b04LocalSchema || d.Staking.Profile == b03AuthorityContinuityProfile || d.claimsOperationalEntry() || d.Schema == b01NativeLifecycleSchema || d.Staking.Profile == b01NativeLifecycleProfile
 }
 
@@ -188,6 +196,8 @@ func selectNativeCapability(genesis *types.GenesisDoc, keyed knownSubsetCapabili
 	}
 	var capability knownSubsetCapability
 	switch {
+	case keyed == dposS02CandidateCapability && descriptor.dposS02Candidate():
+		capability = dposS02CandidateCapability
 	case keyed == dposS01CandidateCapability && descriptor.dposS01Candidate():
 		capability = dposS01CandidateCapability
 	case keyed == b10A8MembershipCapability && descriptor.a8Membership():
@@ -270,7 +280,7 @@ func checkKnownSubsetGenesis(genesis *types.GenesisDoc) error {
 
 func (capability knownSubsetCapability) keyedValidatorMax() int {
 	switch capability {
-	case b10A8MembershipCapability, dposS01CandidateCapability:
+	case b10A8MembershipCapability, dposS01CandidateCapability, dposS02CandidateCapability:
 		return b10A8MaxActiveNative
 	case b03AuthorityContinuityCapability, b10A7LiveCapability:
 		return b03MaxActiveNative
@@ -283,7 +293,7 @@ func (capability knownSubsetCapability) keyedValidatorMax() int {
 // application schedule owns historical membership and permanent exclusions.
 func (capability knownSubsetCapability) keyedWindow() bool {
 	switch capability {
-	case b10A7LiveCapability, b10A8MembershipCapability, dposS01CandidateCapability:
+	case b10A7LiveCapability, b10A8MembershipCapability, dposS01CandidateCapability, dposS02CandidateCapability:
 		return true
 	default:
 		return false
@@ -292,7 +302,7 @@ func (capability knownSubsetCapability) keyedWindow() bool {
 
 func (capability knownSubsetCapability) operational() bool {
 	switch capability {
-	case s08OperationalEntryCapability, b01NativeLifecycleCapability, b03AuthorityContinuityCapability, b10A7LiveCapability, b10A8MembershipCapability, dposS01CandidateCapability:
+	case s08OperationalEntryCapability, b01NativeLifecycleCapability, b03AuthorityContinuityCapability, b10A7LiveCapability, b10A8MembershipCapability, dposS01CandidateCapability, dposS02CandidateCapability:
 		return true
 	default:
 		return false
@@ -301,7 +311,7 @@ func (capability knownSubsetCapability) operational() bool {
 
 func (capability knownSubsetCapability) acceptsCount(count int) bool {
 	switch capability {
-	case b03AuthorityContinuityCapability, b10A7LiveCapability, b10A8MembershipCapability, dposS01CandidateCapability:
+	case b03AuthorityContinuityCapability, b10A7LiveCapability, b10A8MembershipCapability, dposS01CandidateCapability, dposS02CandidateCapability:
 		return count >= 1 && count <= capability.keyedValidatorMax()
 	case s06SubsetCapability:
 		return count >= 3 && count <= 4
@@ -1984,6 +1994,7 @@ func observerCommand(arguments []string, input io.Reader, output io.Writer) erro
 	swapsS18 := flags.Bool("cec-swaps-s18", false, "closed S18 fixed-four reweighting live and retained verifier")
 	rotation := flags.Bool("cec-dpos-s08-rotation", false, "reviewed finite offline S08 key-rotation capability")
 	s01Candidate := flags.Bool("cec-dpos-s01-candidate", false, "inactive S01 synthetic candidate evidence and retained replay capability")
+	s02Candidate := flags.Bool("cec-dpos-s02-candidate", false, "inactive S02 synthetic candidate evidence and retained replay capability")
 	a8Membership := flags.Bool("cec-dpos-b10-a8-live-membership", false, "closed A8 live membership evidence and retained replay capability")
 	a7Live := flags.Bool("cec-dpos-b10-a7-live-local", false, "closed A7 live-local native evidence and retained replay capability")
 	continuity := flags.Bool("cec-dpos-b03-authority-continuity", false, "closed B03 authenticated dynamic membership and retained replay capability")
@@ -2005,11 +2016,17 @@ func observerCommand(arguments []string, input io.Reader, output io.Writer) erro
 		return errors.New("participation-v1 requires stream-v2 replay")
 	}
 	var keyed knownSubsetCapability
-	if *s01Candidate {
+	if *s02Candidate || *s01Candidate {
 		if *a8Membership || *a7Live || *swapsS18 || *continuity || *lifecycle || *operational || *rotation || *subset {
 			return errors.New("crossed native capabilities")
 		}
+		if *s01Candidate && *s02Candidate {
+			return errors.New("crossed native capabilities")
+		}
 		keyed = dposS01CandidateCapability
+		if *s02Candidate {
+			keyed = dposS02CandidateCapability
+		}
 	} else if *a8Membership {
 		if *a7Live || *swapsS18 || *continuity || *lifecycle || *operational || *rotation || *subset {
 			return errors.New("crossed native capabilities")
@@ -2227,7 +2244,9 @@ func (h *rotationKeyHistory) maxKeys() int {
 func newRotationKeyHistory(genesis *types.GenesisDoc) *rotationKeyHistory {
 	h := &rotationKeyHistory{used: make(map[string]bool), removed: make(map[string]bool)}
 	d, err := readNativeDescriptorSelection(genesis)
-	if err == nil && d.dposS01Candidate() {
+	if err == nil && d.dposS02Candidate() {
+		h.capability = dposS02CandidateCapability
+	} else if err == nil && d.dposS01Candidate() {
 		h.capability = dposS01CandidateCapability
 	} else if err == nil && d.a8Membership() {
 		h.capability = b10A8MembershipCapability

@@ -98,6 +98,9 @@ func namGenesisDigest(domain string, parts ...[]byte) []byte {
 	return h.Sum(nil)
 }
 func genesisPopResultSchema(requestSchema string) string {
+	if requestSchema == s02GenesisPopSchema {
+		return "cec-dpos-s02-genesis-pop-result-v1"
+	}
 	if requestSchema == s01GenesisPopSchema {
 		return "cec-dpos-s01-genesis-pop-result-v1"
 	}

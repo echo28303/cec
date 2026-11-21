@@ -170,17 +170,17 @@ func TestA7ControlMatchesOnlyNativeReceiptAndExactOperation(t *testing.T) {
 	body := frame(nil, candidate)
 	body = frame(body, []byte{1})
 	body = frame(body, []byte{2})
-	got, n, err := a7EntryControl(types.Tx(frame(nil, body)), false)
+	got, n, err := a7EntryControl(types.Tx(frame(nil, body)), a7ProjectionSchema)
 	if err != nil || n != 1 || !bytes.Equal(got, candidate) {
 		t.Fatal("ordinary control receipt failed native extraction", err)
 	}
 	for _, marker := range []string{"CECADM01", "CECADM02", "CECRSG01"} {
-		got, n, err = a7EntryControl(types.Tx(frame(nil, append([]byte(marker), body...))), false)
+		got, n, err = a7EntryControl(types.Tx(frame(nil, append([]byte(marker), body...))), a7ProjectionSchema)
 		if err != nil || len(got) != 0 || n != 0 {
 			t.Fatal("admission DATA counted as an accepted control", err)
 		}
 	}
-	if _, _, err := a7EntryControl(types.Tx(frame(nil, append(body, 1))), false); err == nil {
+	if _, _, err := a7EntryControl(types.Tx(frame(nil, append(body, 1))), a7ProjectionSchema); err == nil {
 		t.Fatal("corrupt receipt tail accepted")
 	}
 	group := frame([]byte("CEC-NAM-FEE-GROUP\x00"), []byte("NAM3\x01"))
@@ -191,26 +191,114 @@ func TestA7ControlMatchesOnlyNativeReceiptAndExactOperation(t *testing.T) {
 	contributed = append(contributed, make([]byte, 129)...)
 	contributed = frame(contributed, []byte{1})
 	contributed = frame(contributed, []byte{2})
-	got, n, err = a7EntryControl(types.Tx(frame(nil, contributed)), false)
+	got, n, err = a7EntryControl(types.Tx(frame(nil, contributed)), a7ProjectionSchema)
 	if err != nil || len(got) != 0 || n != 2 {
 		t.Fatal("fee group did not advance flattened operation position", err)
 	}
-	if _, _, err := a7EntryControl(types.Tx(frame(nil, contributed)), true); err == nil {
+	if _, _, err := a7EntryControl(types.Tx(frame(nil, contributed)), s01ProjectionSchema); err == nil {
 		t.Fatal("S01 joined a new group fee contribution")
 	}
-	got, n, err = a7EntryControl(types.Tx(frame(nil, append(group, 0))), true)
+	got, n, err = a7EntryControl(types.Tx(frame(nil, append(group, 0))), s01ProjectionSchema)
 	if err != nil || len(got) != 0 || n != 1 {
 		t.Fatal("S01 refused a group with only the original transfer", err)
 	}
 	direct := frame(nil, append([]byte("NAM3"), 2))
 	direct = frame(frame(direct, []byte{1}), []byte{2})
-	if _, _, err := a7EntryControl(types.Tx(frame(nil, direct)), true); err == nil {
+	if _, _, err := a7EntryControl(types.Tx(frame(nil, direct)), s01ProjectionSchema); err == nil {
 		t.Fatal("S01 joined a standalone fee contribution")
 	}
 	wrapped := frame([]byte("CEC-NAM-FEE-GROUP\x00"), []byte("NAM3\x02"))
 	wrapped = append(frame(frame(wrapped, []byte{1}), nil), 0)
-	if _, _, err := a7EntryControl(types.Tx(frame(nil, wrapped)), true); err == nil {
+	if _, _, err := a7EntryControl(types.Tx(frame(nil, wrapped)), s01ProjectionSchema); err == nil {
 		t.Fatal("S01 joined a contribution represented as a group target")
+	}
+	s02 := append(append([]byte(nil), group...), 1)
+	s02 = append(s02, make([]byte, 129)...)
+	s02 = frame(frame(s02, []byte("NAM3\x02")), []byte{2})
+	if got, n, err := a7EntryControl(types.Tx(frame(nil, s02)), s02ProjectionSchema); err != nil || len(got) != 0 || n != 2 {
+		t.Fatal("S02 failed to count a target and its contribution", err)
+	}
+	for _, raw := range [][]byte{contributed, direct, wrapped} {
+		if _, _, err := a7EntryControl(types.Tx(frame(nil, raw)), s02ProjectionSchema); err == nil {
+			t.Fatal("S02 accepted a wrong-kind or standalone fee contribution")
+		}
+	}
+
+}
+
+func TestS02OptionalProtectedOwnerBinding(t *testing.T) {
+	root := "/local-work/.local/dpos-s02/fixture"
+	key := sha([]byte("selected payer"))
+	binding := func() map[string]any {
+		roles := map[string]string{
+			"provider":          "pndr-s17-provider-request-file-v1",
+			"archive":           "pndr-s17-archive-request-file-v1",
+			"envelope":          "pndr-nd1-open-stdio-v1",
+			"seal":              "pndr-nd1-seal-stdio-v1",
+			"contact":           "pndr-contact-history-stdio-v1",
+			"verifier":          "pndr-native-archive-private-root-stdio-v1",
+			"current_discovery": "pndr-current-discovery-request-file-v1",
+		}
+		workers := map[string]map[string]string{}
+		for role, abi := range roles {
+			workers[role] = map[string]string{
+				"path": "/pins/" + role, "sha256_hex": sha([]byte(role)), "abi": abi,
+			}
+		}
+		return map[string]any{
+			"schema_version":      "cec-dpos-s02-protected-owner-binding-v1",
+			"restored_owner_root": root + "/recovered/account",
+			"capacity_id_hex":     "355016fdfc09e9f46c95edfc167ff0375e28a48204e1982f4724cc691a62c807",
+			"owners": []map[string]string{{
+				"owner": "payer", "owner_key_hex": key,
+				"owner_root": root + "/owner/account", "endpoint_root": root + "/p",
+			}},
+			"workers": workers,
+		}
+	}
+	check := func(schema, field string, value any) bool {
+		raw, err := json.Marshal(map[string]any{field: value})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var permit struct {
+			Binding json.RawMessage `json:"pndr_binding"`
+		}
+		return strictJSON(raw, &permit) == nil &&
+			optionalS02ProtectedOwnerBinding(schema, raw, permit.Binding, root, key)
+	}
+	if !optionalS02ProtectedOwnerBinding(s02DescriptorSchema, []byte("{}"), nil, root, key) ||
+		!check(s02DescriptorSchema, "pndr_binding", binding()) {
+		t.Fatal("S02 rejected an engine-only or exact protected owner permit")
+	}
+	if check(s01DescriptorSchema, "pndr_binding", binding()) ||
+		check(a8DescriptorSchema, "pndr_binding", binding()) ||
+		check(s02DescriptorSchema, "PNDR_BINDING", binding()) ||
+		check(s02DescriptorSchema, "pndr_binding", nil) {
+		t.Fatal("crossed, misspelled, or null protected binding accepted")
+	}
+	for _, change := range []func(map[string]any){
+		func(v map[string]any) { v["capacity_id_hex"] = sha([]byte("other capacity")) },
+		func(v map[string]any) { v["restored_owner_root"] = root + "/owner/account" },
+		func(v map[string]any) {
+			v["owners"].([]map[string]string)[0]["owner_key_hex"] = sha([]byte("other payer"))
+		},
+		func(v map[string]any) {
+			v["workers"].(map[string]map[string]string)["provider"]["path"] = "/pins/./provider"
+		},
+		func(v map[string]any) {
+			v["workers"].(map[string]map[string]string)["seal"]["abi"] = "pndr-nd1-open-stdio-v1"
+		},
+		func(v map[string]any) {
+			workers := v["workers"].(map[string]map[string]string)
+			workers["seal"]["sha256_hex"] = workers["envelope"]["sha256_hex"]
+		},
+	} {
+		changed := binding()
+		change(changed)
+		if check(s02DescriptorSchema, "pndr_binding", changed) {
+			t.Fatal("invalid protected owner/worker binding accepted")
+		}
 	}
 }
 
@@ -220,7 +308,7 @@ func TestS01ExactResourceOnlyExecutionPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	selection := a7Authorization{S01: true, Root: t.TempDir(), Execution: execution}
+	selection := a7Authorization{Synthetic: true, Root: t.TempDir(), Execution: execution}
 	if err := selection.check(time.Unix(-1, 0), nativeMaxHeight); err != nil {
 		t.Fatal("S01 failed a representable height without a lease deadline", err)
 	}
@@ -352,43 +440,45 @@ func TestA8RetainedPossessionBeforeEntry(t *testing.T) {
 	if err := fold.matchProjection(p); err != nil {
 		t.Fatal(err)
 	}
-	t.Run("S01 exact membership", func(t *testing.T) {
-		s01 := p
-		s01.Schema, s01.ProfileHex = s01ProjectionSchema, s01Profile
-		selected := s01Membership{
-			Entrant: entrant.PublicKey, Financial: hex.EncodeToString(financialKey),
-			Successor: successor.PublicKey, Operator: hex.EncodeToString(operatorKey),
-		}
-		if _, err := newContinuityFold(s01, nil); err == nil {
-			t.Fatal("S01 control fold accepted missing role selection")
-		}
-		checked, err := newContinuityFold(s01, &selected)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for i, control := range controls {
-			wrong := selected
-			switch i {
-			case 0:
-				wrong.Entrant = successor.PublicKey
-			case 1:
-				wrong.Financial = p.Roster[0].FinancialHex
-			case 2:
-				wrong.Successor = p.Roster[0].ConsensusHex
+	for schema, profile := range map[string]string{s01ProjectionSchema: s01Profile, s02ProjectionSchema: s02Profile} {
+		t.Run(schema, func(t *testing.T) {
+			candidate := p
+			candidate.Schema, candidate.ProfileHex = schema, profile
+			selected := syntheticMembership{
+				Entrant: entrant.PublicKey, Financial: hex.EncodeToString(financialKey),
+				Successor: successor.PublicKey, Operator: hex.EncodeToString(operatorKey),
 			}
-			checked.s01 = &wrong
-			if err := checked.apply(s01, control.coordinate, control.candidate, true); err == nil {
-				t.Fatalf("S01 accepted genuine signed control at height %d with crossed role", control.coordinate.AcceptedHeight)
+			if _, err := newContinuityFold(candidate, nil); err == nil {
+				t.Fatal("synthetic control fold accepted missing role selection")
 			}
-			checked.s01 = &selected
-			if err := checked.apply(s01, control.coordinate, control.candidate, true); err != nil {
+			checked, err := newContinuityFold(candidate, &selected)
+			if err != nil {
 				t.Fatal(err)
 			}
-		}
-		if err := checked.matchProjection(s01); err != nil {
-			t.Fatal(err)
-		}
-	})
+			for i, control := range controls {
+				wrong := selected
+				switch i {
+				case 0:
+					wrong.Entrant = successor.PublicKey
+				case 1:
+					wrong.Financial = p.Roster[0].FinancialHex
+				case 2:
+					wrong.Successor = p.Roster[0].ConsensusHex
+				}
+				checked.synthetic = &wrong
+				if err := checked.apply(candidate, control.coordinate, control.candidate, true); err == nil {
+					t.Fatalf("synthetic control fold accepted genuine signed control at height %d with crossed role", control.coordinate.AcceptedHeight)
+				}
+				checked.synthetic = &selected
+				if err := checked.apply(candidate, control.coordinate, control.candidate, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := checked.matchProjection(candidate); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
 	descriptor := &dposP3DescriptorData{Schema: a8DescriptorSchema, Genesis: p.GenesisHex, Profile: p.ProofHex}
 	bound := binding{ValidatorIndex: -1, A8AuthorizationSHA256: p.NetworkHex, CECConfigHash: p.ConfigHex}
 	variants := []struct {

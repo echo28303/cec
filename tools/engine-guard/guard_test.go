@@ -362,7 +362,18 @@ func TestBoundedJournalAndStrictInputs(t *testing.T) {
 }
 
 func TestS01JournalGrowthRequiresRetainedBinding(t *testing.T) {
-	root := filepath.Join(t.TempDir(), ".local", s01Namespace, "run", "v0")
+	testSyntheticJournalGrowth(t, s01Namespace, s01GenesisPopSchema, "cec-dpos-s01-genesis-pop-result-v1",
+		binding{S01ProfileHex: s01Profile})
+}
+
+func TestS02JournalGrowthRequiresRetainedBinding(t *testing.T) {
+	testSyntheticJournalGrowth(t, s02Namespace, s02GenesisPopSchema, "cec-dpos-s02-genesis-pop-result-v1",
+		binding{S02ProfileHex: s02Profile})
+}
+
+func testSyntheticJournalGrowth(t *testing.T, namespace, popSchema, resultSchema string, selected binding) {
+	t.Helper()
+	root := filepath.Join(t.TempDir(), ".local", namespace, "run", "v0")
 	if err := os.MkdirAll(root, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -371,26 +382,35 @@ func TestS01JournalGrowthRequiresRetainedBinding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pop := genesisPopRequest{Schema: s01GenesisPopSchema, Context: strings.Repeat("12", 32), Registration: genesisRegistration{
+	pop := genesisPopRequest{Schema: popSchema, Context: strings.Repeat("12", 32), Registration: genesisRegistration{
 		Pool: strings.Repeat("11", 32), Operator: strings.Repeat("21", 32), Consensus: id.PublicKey,
 		FinancialOwner: "01" + strings.Repeat("00", 31), SelfBondMinimum: 1_000_000, Metadata: "S05-P4 synthetic pool",
 	}}
 	result, err := signGenesisPop(home, directory, pop)
-	if err != nil || result.Schema != "cec-dpos-s01-genesis-pop-result-v1" {
-		t.Fatal("S01 possession did not use the selected schema", err)
+	if err != nil || result.Schema != resultSchema {
+		t.Fatal("possession did not use the selected schema", err)
 	}
 	g, err := openGuard(home, directory, true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer g.Close()
-	if g.journal.s01 {
-		t.Fatal("S01 path alone enabled growth")
+	if g.journal.growing {
+		t.Fatal("candidate path alone enabled growth")
 	}
 	b := binding{RunID: strings.Repeat("01", 16), CECConfigHash: strings.Repeat("02", 32),
-		GenesisSHA256: strings.Repeat("03", 32), ChainID: "test-s01", ValidatorIndex: 0,
+		GenesisSHA256: strings.Repeat("03", 32), ChainID: "test-synthetic", ValidatorIndex: 0,
 		NativeConfigSHA256: strings.Repeat("04", 32), Operational: true, LeaseInode: 1,
-		A8AuthorizationSHA256: strings.Repeat("05", 32), S01ProfileHex: s01Profile}
+		A8AuthorizationSHA256: strings.Repeat("05", 32), S01ProfileHex: selected.S01ProfileHex, S02ProfileHex: selected.S02ProfileHex}
+	crossed := b
+	crossed.S01ProfileHex, crossed.S02ProfileHex = s01Profile, s02Profile
+	wrong, err := json.Marshal(crossed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.acceptRecord(record{Sequence: 4, Kind: "BIND", Data: wrong}); err == nil || g.journal.growing || g.bound != nil {
+		t.Fatal("crossed synthetic profile binding accepted")
+	}
 	if _, err := g.journal.append("BIND", b, "binding"); err != nil {
 		t.Fatal(err)
 	}
@@ -400,25 +420,25 @@ func TestS01JournalGrowthRequiresRetainedBinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer g.Close()
-	if !g.journal.s01 || g.bound.S01ProfileHex != s01Profile || g.journal.sequence != 4 {
-		t.Fatal("complete S01 binding did not enable growth")
+	if !g.journal.growing || *g.bound != b || g.journal.sequence != 4 {
+		t.Fatal("complete synthetic binding did not enable growth")
 	}
 	cut := *g.journal
 	cut.size, cut.sequence = maxJournal, maxRecords
 	if !cut.fitsFrame(maxPrivateFile) || cut.fitsFrame(maxPrivateFile+1) {
-		t.Fatal("S01 still has a legacy total cutoff or lost its frame bound")
+		t.Fatal("synthetic journal still has a legacy total cutoff or lost its frame bound")
 	}
 	cut.size = math.MaxInt64
 	if cut.fitsFrame(1) {
-		t.Fatal("S01 accepted an unrepresentable file length")
+		t.Fatal("synthetic journal accepted an unrepresentable file length")
 	}
 	cut.size, cut.sequence = 0, math.MaxUint64
 	if cut.fitsFrame(1) {
-		t.Fatal("S01 accepted a wrapped sequence")
+		t.Fatal("synthetic journal accepted a wrapped sequence")
 	}
 	if reopened, err := openGuard(home, directory, false); err == nil {
 		reopened.Close()
-		t.Fatal("a second owner acquired S01 custody")
+		t.Fatal("a second owner acquired synthetic custody")
 	}
 	if _, err := g.journal.file.Write([]byte{0, 1}); err != nil {
 		t.Fatal(err)
@@ -426,7 +446,7 @@ func TestS01JournalGrowthRequiresRetainedBinding(t *testing.T) {
 	g.Close()
 	if reopened, err := openGuard(home, directory, false); err == nil {
 		reopened.Close()
-		t.Fatal("S01 accepted an incomplete final frame")
+		t.Fatal("synthetic journal accepted an incomplete final frame")
 	}
 }
 

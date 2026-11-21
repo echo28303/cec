@@ -77,7 +77,7 @@ impl Transition {
         descriptor: &crate::NetworkDescriptor,
         native: &NativeBlockInput,
     ) -> Result<Id> {
-        if descriptor.dpos_s01_candidate() {
+        if descriptor.dpos_synthetic_candidate() {
             // Prepare and Process do not have the finalized evidence bytes.
             // Finalization checks the complete input and records the selecting
             // block and its verified evidence in authenticated retained history.

@@ -112,12 +112,12 @@ type continuityFold struct {
 	previousHeight    int64
 	previousOperation uint32
 	a8Possessions     map[string]a8ControlPossession
-	s01               *s01Membership
-	s01Pool           string
+	synthetic         *syntheticMembership
+	syntheticPool     string
 }
 
-func newContinuityFold(p operationalProjection, selection *s01Membership) (*continuityFold, error) {
-	if (p.Schema == s01ProjectionSchema) != (selection != nil) {
+func newContinuityFold(p operationalProjection, selection *syntheticMembership) (*continuityFold, error) {
+	if syntheticProjection(p.Schema) != (selection != nil) {
 		return nil, errContinuityHistory
 	}
 	k := operationalKeys{original: map[string]bool{}, continuity: &continuityKeyHistory{pools: map[string]*continuityPool{}}}
@@ -145,7 +145,7 @@ func newContinuityFold(p operationalProjection, selection *s01Membership) (*cont
 		fold.a8Possessions = map[string]a8ControlPossession{}
 	}
 	if selection != nil {
-		fold.s01, fold.s01Pool = selection, selection.pool(p.NetworkHex)
+		fold.synthetic, fold.syntheticPool = selection, selection.pool(p.NetworkHex)
 	}
 	return fold, nil
 }
@@ -186,7 +186,7 @@ func (f *continuityFold) apply(p operationalProjection, c continuityControl, raw
 			return errContinuityHistory
 		}
 		op, key := hex.EncodeToString(reg[32:64]), hex.EncodeToString(reg[64:96])
-		if f.s01 != nil && (pool != f.s01Pool || op != f.s01.Operator || key != f.s01.Entrant) {
+		if f.synthetic != nil && (pool != f.syntheticPool || op != f.synthetic.Operator || key != f.synthetic.Entrant) {
 			return errContinuityHistory
 		}
 		network, _ := hex.DecodeString(p.NetworkHex)
@@ -250,7 +250,7 @@ func (f *continuityFold) apply(p operationalProjection, c continuityControl, raw
 			return errContinuityHistory
 		}
 		key := hex.EncodeToString(r[273:305])
-		if f.s01 != nil && (pool != f.s01Pool || key != f.s01.Financial) {
+		if f.synthetic != nil && (pool != f.syntheticPool || key != f.synthetic.Financial) {
 			return errContinuityHistory
 		}
 		if used[key] || roles[key] || enrolled[pool] || row.retired || len(mapping) >= 32 {
@@ -267,7 +267,7 @@ func (f *continuityFold) apply(p operationalProjection, c continuityControl, raw
 			return errContinuityHistory
 		}
 		key := hex.EncodeToString(r[305:337])
-		if f.s01 != nil && (pool != f.s01Pool || row.key != f.s01.Entrant || key != f.s01.Successor) {
+		if f.synthetic != nil && (pool != f.syntheticPool || row.key != f.synthetic.Entrant || key != f.synthetic.Successor) {
 			return errContinuityHistory
 		}
 		if used[key] || roles[key] {

@@ -41,6 +41,7 @@ pub enum ClientTrustProfile {
     B10A7LiveLocal,
     B10A8LiveLocal,
     DposS01Candidate,
+    DposS02Candidate,
 }
 impl ClientTrustProfile {
     fn check(self, ledger: &cec_ledger::Ledger) -> Result<()> {
@@ -132,6 +133,12 @@ impl ClientTrustProfile {
                     && config.retained_history()
                     && config.epoch_blocks() == cec_core::dpos_s01_candidate::EPOCH_BLOCKS
             }
+            Self::DposS02Candidate => {
+                ledger.descriptor().dpos_s02_candidate()
+                    && config.local_profile == cec_core::dpos_s02_candidate::profile()
+                    && config.retained_history()
+                    && config.epoch_blocks() == cec_core::dpos_s02_candidate::EPOCH_BLOCKS
+            }
             Self::B04Local => {
                 ledger.descriptor().dpos_b04_local()
                     && ledger.descriptor().dpos_authority_continuity()
@@ -152,6 +159,7 @@ impl ClientTrustProfile {
                         | Self::B10A7LiveLocal
                         | Self::B10A8LiveLocal
                         | Self::DposS01Candidate
+                        | Self::DposS02Candidate
                 )
             || config.trust_seconds != TRUST_SECONDS as u64
         {
@@ -648,6 +656,26 @@ impl ClientTrust {
             deadline,
         )
     }
+    pub fn bootstrap_dpos_s02_candidate(
+        genesis: &ApplicationGenesis,
+        helper: &Path,
+        engine: &Path,
+        blocks: &Path,
+        pin: IndependentHeaderPin,
+        clock: &mut impl ClientClock,
+        deadline: Instant,
+    ) -> Result<Self> {
+        Self::bootstrap_profile(
+            ClientTrustProfile::DposS02Candidate,
+            genesis,
+            helper,
+            engine,
+            blocks,
+            pin,
+            clock,
+            deadline,
+        )
+    }
     /// Inspect freshly verified state with live clock checks on both sides.
     /// The returned DATA cannot authorize a later asynchronous operation.
     pub fn with_current<T>(
@@ -812,6 +840,9 @@ impl ClientTrust {
                 ClientTrustProfile::DposS01Candidate => {
                     "cec-dpos-s01-current-client-observation-v1"
                 }
+                ClientTrustProfile::DposS02Candidate => {
+                    "cec-dpos-s02-current-client-observation-v1"
+                }
                 ClientTrustProfile::B10RetainedLocal => {
                     "cec-b10-retained-current-client-observation-v1"
                 }
@@ -839,6 +870,9 @@ impl ClientTrust {
                 }
                 ClientTrustProfile::DposS01Candidate => {
                     "DPOS_S01_CLIENT_TRUST_VALID_AT_CHECKED_TIME"
+                }
+                ClientTrustProfile::DposS02Candidate => {
+                    "DPOS_S02_CLIENT_TRUST_VALID_AT_CHECKED_TIME"
                 }
                 ClientTrustProfile::B10RetainedLocal => {
                     "B10_RETAINED_CLIENT_TRUST_VALID_AT_CHECKED_TIME"

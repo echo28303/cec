@@ -32,6 +32,11 @@ const (
 	s01Profile             = "78234d4a98243889157f164ec6a870e1adf4c071a0a485a3ad8f792fcd0ce412"
 	s01GenesisPopSchema    = "cec-dpos-s01-genesis-pop-v1"
 	s01Namespace           = "dpos-s01"
+	s02DescriptorSchema    = "cec-network-dpos-s02-synthetic-candidate-v1"
+	s02AuthorizationSchema = "cec-dpos-s02-isolated-authorization-v1"
+	s02Profile             = "cc84e4fa9855750ce4595327b35b96ad388183a94cb120fccc14502d6eb01ef4"
+	s02GenesisPopSchema    = "cec-dpos-s02-genesis-pop-v1"
+	s02Namespace           = "dpos-s02"
 	// The native height representation leaves room for bounded height offsets.
 	nativeMaxHeight = math.MaxInt64 - 7
 )
@@ -49,7 +54,7 @@ type a7Authorization struct {
 	Root      string
 	Network   string
 	Execution a7Execution
-	S01       bool
+	Synthetic bool
 	Member    *a8Member
 }
 
@@ -97,7 +102,11 @@ func retainedLiveDescriptor(schema string) bool {
 }
 
 func membershipDescriptor(schema string) bool {
-	return schema == a8DescriptorSchema || schema == s01DescriptorSchema
+	return schema == a8DescriptorSchema || syntheticDescriptor(schema)
+}
+
+func syntheticDescriptor(schema string) bool {
+	return schema == s01DescriptorSchema || schema == s02DescriptorSchema
 }
 
 func nativeRunNamespace(root, namespace string) bool {
@@ -105,12 +114,12 @@ func nativeRunNamespace(root, namespace string) bool {
 	return filepath.Base(area) == namespace && filepath.Base(filepath.Dir(area)) == ".local"
 }
 
-func s01CustodyPaths(home, directory string) bool {
+func syntheticCustodyPaths(home, directory, namespace string) bool {
 	slot := filepath.Dir(home)
 	switch filepath.Base(slot) {
 	case "v0", "v1", "v2", "v3", "v4", "v4-successor":
 		return home == filepath.Join(slot, "engine") && directory == filepath.Join(slot, "guard") &&
-			nativeRunNamespace(filepath.Dir(slot), s01Namespace)
+			nativeRunNamespace(filepath.Dir(slot), namespace)
 	default:
 		return false
 	}
@@ -118,6 +127,8 @@ func s01CustodyPaths(home, directory string) bool {
 
 func liveSelectionRefused(schema string) error {
 	switch schema {
+	case s02DescriptorSchema:
+		return errors.New("S02 exact synthetic-local selection refused")
 	case s01DescriptorSchema:
 		return errors.New("S01 exact synthetic-local selection refused")
 	case a8DescriptorSchema:
@@ -159,7 +170,7 @@ func readA7Authorization(opts launchOptions, id identity, d *dposP3DescriptorDat
 func readA7AuthorizationPinned(opts launchOptions, id identity, d *dposP3DescriptorData, b binding, guardImage func(string, string) bool) (*a7Authorization, error) {
 	refused := liveSelectionRefused(d.Schema)
 	membership := membershipDescriptor(d.Schema)
-	s01 := d.Schema == s01DescriptorSchema
+	synthetic := syntheticDescriptor(d.Schema)
 	digest, source := opts.A7AuthorizationSHA256, opts.A7SourceCommit
 	namespaceName, schema, profile := "dpos-b10-p7-a7", a7AuthorizationSchema, a7Profile
 	if membership {
@@ -168,8 +179,11 @@ func readA7AuthorizationPinned(opts launchOptions, id identity, d *dposP3Descrip
 		}
 		digest, source = opts.A8AuthorizationSHA256, opts.A8SourceCommit
 		namespaceName, schema, profile = "dpos-b10-p7-a8", a8AuthorizationSchema, a8Profile
-		if s01 {
+		switch d.Schema {
+		case s01DescriptorSchema:
 			namespaceName, schema, profile = s01Namespace, s01AuthorizationSchema, s01Profile
+		case s02DescriptorSchema:
+			namespaceName, schema, profile = s02Namespace, s02AuthorizationSchema, s02Profile
 		}
 	} else if d.Schema != a7DescriptorSchema || opts.A8AuthorizationSHA256 != "" || opts.A8SourceCommit != "" {
 		return nil, refused
@@ -219,6 +233,7 @@ func readA7AuthorizationPinned(opts launchOptions, id identity, d *dposP3Descrip
 		OwnerRoot       string          `json:"owner_root"`
 		OwnerKey        string          `json:"owner_key_hex"`
 		Execution       json.RawMessage `json:"execution"`
+		PNDRBinding     json.RawMessage `json:"pndr_binding,omitempty"`
 		Artifacts       struct {
 			Engine   string `json:"engine_sha256_hex"`
 			Guard    string `json:"guard_sha256_hex"`
@@ -236,8 +251,11 @@ func readA7AuthorizationPinned(opts launchOptions, id identity, d *dposP3Descrip
 		permit.OwnerRoot != filepath.Join(root, "owner", "account") || !nonzeroRotationID(permit.OwnerKey) {
 		return nil, refused
 	}
-	selection := &a7Authorization{Root: root, Network: permit.Network, S01: s01}
-	execution, err := liveExecution(permit.Execution, s01)
+	if !optionalS02ProtectedOwnerBinding(d.Schema, raw, permit.PNDRBinding, root, permit.OwnerKey) {
+		return nil, refused
+	}
+	selection := &a7Authorization{Root: root, Network: permit.Network, Synthetic: synthetic}
+	execution, err := liveExecution(permit.Execution, synthetic)
 	if err != nil {
 		return nil, refused
 	}
@@ -246,8 +264,8 @@ func readA7AuthorizationPinned(opts launchOptions, id identity, d *dposP3Descrip
 		if !checkA8PermitNodes(permit.Nodes, root) {
 			return nil, refused
 		}
-		if s01 && (d.s01Membership == nil || permit.Nodes[4].Consensus != d.s01Membership.Entrant ||
-			permit.Nodes[5].Consensus != d.s01Membership.Successor || permit.Nodes[4].CEC != d.s01Membership.Financial) {
+		if synthetic && (d.syntheticMembership == nil || permit.Nodes[4].Consensus != d.syntheticMembership.Entrant ||
+			permit.Nodes[5].Consensus != d.syntheticMembership.Successor || permit.Nodes[4].CEC != d.syntheticMembership.Financial) {
 			return nil, refused
 		}
 	} else if len(permit.Nodes) != len(d.Roster) {
@@ -279,11 +297,81 @@ func readA7AuthorizationPinned(opts launchOptions, id identity, d *dposP3Descrip
 		!nonzeroRotationID(permit.Artifacts.Node) || !guardImage(root, permit.Artifacts.Guard) {
 		return nil, refused
 	}
-	if s01 && selection.Member != nil {
-		selection.Member.Operator = d.s01Membership.Operator
-		selection.Member.Pool = d.s01Membership.pool(permit.Network)
+	if synthetic && selection.Member != nil {
+		selection.Member.Operator = d.syntheticMembership.Operator
+		selection.Member.Pool = d.syntheticMembership.pool(permit.Network)
 	}
 	return selection, nil
+}
+
+// The Guard uses only the public routing pins in the already hash-pinned
+// permit. The protected runtime independently checks actual worker files.
+func optionalS02ProtectedOwnerBinding(schema string, permit, binding json.RawMessage, root, ownerKey string) bool {
+	if len(binding) == 0 {
+		return true
+	}
+	if schema != s02DescriptorSchema || !nonzeroRotationID(ownerKey) {
+		return false
+	}
+	var permitFields map[string]json.RawMessage
+	if json.Unmarshal(permit, &permitFields) != nil || !bytes.Equal(permitFields["pndr_binding"], binding) {
+		return false
+	}
+	for name := range permitFields {
+		if name != "pndr_binding" && strings.EqualFold(name, "pndr_binding") {
+			return false
+		}
+	}
+	const bindingSchema = "cec-dpos-s02-protected-owner-binding-v1"
+	fields, ok := syncExactObject(binding, []string{"schema_version", "restored_owner_root", "capacity_id_hex", "owners", "workers"})
+	if !ok {
+		return false
+	}
+	var selectedSchema, restoredRoot, capacity string
+	if json.Unmarshal(fields["schema_version"], &selectedSchema) != nil || selectedSchema != bindingSchema ||
+		json.Unmarshal(fields["restored_owner_root"], &restoredRoot) != nil || restoredRoot != filepath.Join(root, "recovered", "account") ||
+		json.Unmarshal(fields["capacity_id_hex"], &capacity) != nil || capacity != dposI5Profile {
+		return false
+	}
+	var owners []json.RawMessage
+	if json.Unmarshal(fields["owners"], &owners) != nil || len(owners) != 1 {
+		return false
+	}
+	expectedOwner := map[string]string{
+		"owner": "payer", "owner_key_hex": ownerKey,
+		"owner_root": filepath.Join(root, "owner", "account"), "endpoint_root": filepath.Join(root, "p"),
+	}
+	var owner map[string]string
+	if json.Unmarshal(owners[0], &owner) != nil || len(owner) != len(expectedOwner) {
+		return false
+	}
+	for name, value := range expectedOwner {
+		if owner[name] != value {
+			return false
+		}
+	}
+	abis := map[string]string{
+		"provider":          "pndr-s17-provider-request-file-v1",
+		"archive":           "pndr-s17-archive-request-file-v1",
+		"envelope":          "pndr-nd1-open-stdio-v1",
+		"seal":              "pndr-nd1-seal-stdio-v1",
+		"contact":           "pndr-contact-history-stdio-v1",
+		"verifier":          "pndr-native-archive-private-root-stdio-v1",
+		"current_discovery": "pndr-current-discovery-request-file-v1",
+	}
+	var workers map[string]map[string]string
+	if json.Unmarshal(fields["workers"], &workers) != nil || len(workers) != len(abis) {
+		return false
+	}
+	for role, abi := range abis {
+		worker := workers[role]
+		path := worker["path"]
+		if len(worker) != 3 || worker["abi"] != abi || !nonzeroRotationID(worker["sha256_hex"]) ||
+			!filepath.IsAbs(path) || path == "/" || len(path) > 4096 || filepath.Clean(path) != path {
+			return false
+		}
+	}
+	return workers["seal"]["sha256_hex"] != workers["envelope"]["sha256_hex"]
 }
 
 func checkA8PermitNodes(nodes []livePermitNode, root string) bool {
@@ -371,9 +459,9 @@ func (e a7Execution) validAtHeight(height int64) bool {
 		e.MaxHeight <= nativeMaxHeight && e.MaxFreshWork > 0 && e.MinFreeBytes > 0 && e.MinFreeInodes > 0
 }
 
-func liveExecution(raw json.RawMessage, s01 bool) (a7Execution, error) {
+func liveExecution(raw json.RawMessage, synthetic bool) (a7Execution, error) {
 	var e a7Execution
-	if s01 {
+	if synthetic {
 		var reserves map[string]uint64
 		if strictJSON(raw, &reserves) == nil && len(reserves) == 2 {
 			e = a7Execution{
@@ -391,17 +479,17 @@ func liveExecution(raw json.RawMessage, s01 bool) (a7Execution, error) {
 
 func (a *a7Authorization) check(now time.Time, height int64) error {
 	e := a.Execution
-	if a.S01 {
+	if a.Synthetic {
 		if height < 1 || height > nativeMaxHeight || e.MinFreeBytes == 0 || e.MinFreeInodes == 0 {
-			return errors.New("S01 native signing height or resource policy")
+			return errors.New("synthetic candidate native signing height or resource policy")
 		}
 	} else if !e.validAtHeight(height) || now.Unix() < e.NotBefore || now.Unix() >= e.Expires {
 		return errors.New("A7 process lease or native height limit")
 	}
 	var fs syscall.Statfs_t
 	if syscall.Statfs(a.Root, &fs) != nil || fs.Bsize <= 0 || fs.Bavail < (e.MinFreeBytes-1)/uint64(fs.Bsize)+1 || fs.Ffree < e.MinFreeInodes {
-		if a.S01 {
-			return errors.New("S01 native free-space or inode reserve")
+		if a.Synthetic {
+			return errors.New("synthetic candidate native free-space or inode reserve")
 		}
 		return errors.New("A7 native free-space or inode reserve")
 	}

@@ -43,7 +43,7 @@ def category(path):
     return 'other'
 
 
-def storage(roots):
+def storage(roots, excluded=()):
     seen = set()
     totals = dict(logical_bytes=0, allocated_bytes=0, inodes=0, files=0,
                   racing_paths=0, unreadable_paths=0, symlinks=0)
@@ -52,6 +52,8 @@ def storage(roots):
         pending = [root]
         while pending:
             path = pending.pop()
+            if path in excluded:
+                continue
             try:
                 meta = path.lstat()
                 identity = (meta.st_dev, meta.st_ino)

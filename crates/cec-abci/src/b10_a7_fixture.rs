@@ -9,7 +9,8 @@ use crate::{
     s07_native_tests::config,
 };
 use cec_core::{
-    dpos_s01_candidate as s01,
+    dpos_s01_candidate as s01, dpos_s02_candidate as s02,
+    dpos_synthetic_candidate::SyntheticCandidate,
     handover::{Capacity, Completion, InstallAck, Manifest, Report, Transition},
     pndr_dpos_b10_a7_binding as a7, pndr_dpos_b10_a8_binding as a8,
     pndr_dpos_b10_p6_binding as integrated,
@@ -49,6 +50,12 @@ const SELECTION_SCHEMA: &str = "cec-b10-a7-selection-v1";
 const POP_SCHEMA: &str = "cec-dpos-b10-a7-genesis-pop-v1";
 const POP_RESULT_SCHEMA: &str = "cec-dpos-b10-a7-genesis-pop-result-v1";
 const MINIMUM: u64 = 1;
+const S02_PAYER_FUNDS: u64 = 300;
+const S02_TARGET_FUNDS: u64 = 100;
+const S02_PROTECTED_NOTES: [(u32, &str); 2] = [
+    (7, "fee-protected-0"),
+    (8, "fee-protected-1"),
+];
 const TRUST_SECONDS: u64 = 5 * 86_400;
 const EVIDENCE_SECONDS: u64 = 6 * 86_400;
 const UNBONDING_SECONDS: u64 = 7 * 86_400;
@@ -63,16 +70,30 @@ fn fixture_namespace(root: &Path) -> &str {
         .expect("checked isolated run namespace")
 }
 
+fn synthetic_candidate(root: &Path) -> Option<SyntheticCandidate> {
+    match fixture_namespace(root) {
+        s01::ROOT_NAMESPACE => Some(SyntheticCandidate::S01),
+        s02::ROOT_NAMESPACE => Some(SyntheticCandidate::S02),
+        _ => None,
+    }
+}
+
 fn is_s01(root: &Path) -> bool {
-    fixture_namespace(root) == s01::ROOT_NAMESPACE
+    synthetic_candidate(root) == Some(SyntheticCandidate::S01)
+}
+
+fn is_s02(root: &Path) -> bool {
+    synthetic_candidate(root) == Some(SyntheticCandidate::S02)
 }
 
 fn is_membership(root: &Path) -> bool {
-    is_s01(root) || fixture_namespace(root) == a8::ROOT_NAMESPACE
+    synthetic_candidate(root).is_some() || fixture_namespace(root) == a8::ROOT_NAMESPACE
 }
 
 fn descriptor_schema(root: &Path) -> &'static str {
-    if is_s01(root) {
+    if is_s02(root) {
+        s02::DESCRIPTOR_SCHEMA
+    } else if is_s01(root) {
         s01::DESCRIPTOR_SCHEMA
     } else if is_membership(root) {
         a8::DESCRIPTOR_SCHEMA
@@ -82,8 +103,8 @@ fn descriptor_schema(root: &Path) -> &'static str {
 }
 
 fn authorization_schema(root: &Path) -> &'static str {
-    if is_s01(root) {
-        s01::AUTHORIZATION_SCHEMA
+    if let Some(candidate) = synthetic_candidate(root) {
+        candidate.authorization_schema()
     } else if is_membership(root) {
         a8::AUTHORIZATION_SCHEMA
     } else {
@@ -92,8 +113,8 @@ fn authorization_schema(root: &Path) -> &'static str {
 }
 
 fn profile(root: &Path) -> Id {
-    if is_s01(root) {
-        s01::profile()
+    if let Some(candidate) = synthetic_candidate(root) {
+        candidate.profile()
     } else if is_membership(root) {
         a8::profile()
     } else {
@@ -110,7 +131,12 @@ fn role_home(root: &Path, index: usize) -> PathBuf {
 }
 
 fn genesis_pop_schema(root: &Path) -> (&'static str, &'static str) {
-    if is_s01(root) {
+    if is_s02(root) {
+        (
+            "cec-dpos-s02-genesis-pop-v1",
+            "cec-dpos-s02-genesis-pop-result-v1",
+        )
+    } else if is_s01(root) {
         (
             "cec-dpos-s01-genesis-pop-v1",
             "cec-dpos-s01-genesis-pop-result-v1",
@@ -224,7 +250,9 @@ fn network(root: &Path) -> Value {
     let network = read(&root.join("network.json"));
     assert_eq!(
         network["schema"],
-        if is_s01(root) {
+        if is_s02(root) {
+            "cec-dpos-s02-native-loopback-v1"
+        } else if is_s01(root) {
             "cec-dpos-s01-native-loopback-v1"
         } else if is_membership(root) {
             "cec-b10-a8-native-loopback-v1"
@@ -334,6 +362,17 @@ impl GenesisPlan {
         } else {
             0
         };
+        let protected_fee_funding = is_s02(root) && public["protected_fee_binding"].is_object();
+        let fee_funds = if is_s02(root) {
+            2 * S02_PAYER_FUNDS + S02_TARGET_FUNDS
+        } else {
+            0
+        };
+        let protected_funds = if protected_fee_funding {
+            S02_PROTECTED_NOTES.len() as u64 * S02_PAYER_FUNDS
+        } else {
+            0
+        };
         let mut allocations = vec![
             Allocation {
                 asset: NATIVE,
@@ -344,7 +383,7 @@ impl GenesisPlan {
             Allocation {
                 asset: NATIVE,
                 ordinal: 1,
-                amount: 150 * TRILLION - 1_000 - membership_funds,
+                amount: 150 * TRILLION - 1_000 - membership_funds - fee_funds - protected_funds,
                 owner: owner(bond),
             },
             Allocation {
@@ -367,6 +406,33 @@ impl GenesisPlan {
                 owner: owner(read_scalar("member-bond.secret")),
             });
             classes.push(AllocationClass::PublicRecipient);
+        }
+        if is_s02(root) {
+            let (payer, target) = fee_owners(&public["fee_owners"], owner_key);
+            for (ordinal, amount, owner) in [
+                (4, S02_PAYER_FUNDS, payer),
+                (5, S02_PAYER_FUNDS, payer),
+                (6, S02_TARGET_FUNDS, target),
+            ] {
+                allocations.push(Allocation {
+                    asset: NATIVE,
+                    ordinal,
+                    amount,
+                    owner,
+                });
+                classes.push(AllocationClass::PublicRecipient);
+            }
+        }
+        if protected_fee_funding {
+            for (ordinal, _) in S02_PROTECTED_NOTES {
+                allocations.push(Allocation {
+                    asset: NATIVE,
+                    ordinal,
+                    amount: S02_PAYER_FUNDS,
+                    owner: owner_key,
+                });
+                classes.push(AllocationClass::PublicRecipient);
+            }
         }
         let allocations = supply::encode_allocations(&allocations).unwrap();
         let plan = gp::Plan {
@@ -452,6 +518,34 @@ fn request(context: Id, r: &gp::Registration) -> Value {
     })
 }
 
+fn fee_owners(value: &Value, existing_owner: FieldBytes) -> (FieldBytes, FieldBytes) {
+    let fields = cec_core::cj::exact_fields(
+        value,
+        &["fee_payer_owner_key_hex", "fee_target_owner_key_hex"],
+    )
+    .unwrap();
+    let payer = FieldBytes::new(fixed(&fields["fee_payer_owner_key_hex"])).unwrap();
+    let target = FieldBytes::new(fixed(&fields["fee_target_owner_key_hex"])).unwrap();
+    assert_ne!(payer.bytes(), [0; 32]);
+    assert_ne!(target.bytes(), [0; 32]);
+    assert!(payer != target && payer != existing_owner && target != existing_owner);
+    (payer, target)
+}
+
+fn protected_fee_binding(root: &Path, owner_key: Id) -> Option<Value> {
+    let binding = root.join("pndr-binding.json");
+    match fs::symlink_metadata(&binding) {
+        Ok(_) => {
+            let raw = checked_file(&binding, 16 * 1024);
+            let value: Value = serde_json::from_slice(&raw).unwrap();
+            cec_core::pndr_dpos_s02_binding::verify(&value, root, owner_key).unwrap();
+            Some(value)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => panic!("opening the S02 protected owner binding: {error}"),
+    }
+}
+
 fn initialize(root: &Path) {
     let network = network(root);
     let selection = selection(root);
@@ -459,6 +553,15 @@ fn initialize(root: &Path) {
     let network_id: Id = fixed(&selection["network_id_hex"]);
     assert_ne!(owner_key.bytes(), [0; 32]);
     assert_ne!(network_id, [0; 32]);
+    let fee_owners = is_s02(root).then(|| {
+        let raw = checked_file(&root.join("fee-owner-keys.json"), 1024);
+        let value: Value = serde_json::from_slice(&raw).unwrap();
+        fee_owners(&value, owner_key);
+        value
+    });
+    let protected_fee_binding = is_s02(root)
+        .then(|| protected_fee_binding(root, owner_key.bytes()))
+        .flatten();
     let custody = root.join("fixture-custody");
     directory(&custody);
     for i in 0..a7::MEMBERS {
@@ -470,7 +573,7 @@ fn initialize(root: &Path) {
     if is_membership(root) {
         put(&custody.join("member-bond.secret"), &scalar().bytes());
     }
-    if is_s01(root) {
+    if synthetic_candidate(root).is_some() {
         put(&custody.join("member-operator.key"), &random());
     }
 
@@ -503,12 +606,18 @@ fn initialize(root: &Path) {
         }));
     }
     let artifacts = Artifacts::derive().unwrap();
-    let identities = json!({
+    let mut identities = json!({
         "network_id_hex": hex::encode(network_id),
         "owner_key_hex": hex::encode(owner_key.bytes()),
         "proof_profile_hex": hex::encode(artifacts.identity()),
         "nodes": roles,
     });
+    if let Some(fee_owners) = fee_owners {
+        identities["fee_owners"] = fee_owners;
+    }
+    if let Some(binding) = protected_fee_binding {
+        identities["protected_fee_binding"] = binding;
+    }
     let draft = GenesisPlan::read(root, &identities, &nodes[..a7::MEMBERS]);
     let config = draft.config();
     let allocations = AllocationState::initialize(&config, &config).unwrap();
@@ -703,10 +812,10 @@ fn finish_public(
             "local_profile_hex": hex::encode(profile(root))
         }
     });
-    if is_s01(root) {
+    if let Some(candidate) = synthetic_candidate(root) {
         let entrant = &roles[a8::FINANCIAL_SLOT];
         let successor = &roles[a8::ROLE_COUNT - 1];
-        descriptor["s01_membership"] = json!({
+        descriptor[candidate.membership_field()] = json!({
             "entrant_consensus_key_hex": entrant["native_public_key_hex"],
             "financial_key_hex": entrant["financial_public_key_hex"],
             "successor_consensus_key_hex": successor["native_public_key_hex"],
@@ -783,6 +892,37 @@ fn finish_public(
         }),
     );
 
+    if is_s02(root) {
+        let standard = [
+            (4, "fee-payer-0", S02_PAYER_FUNDS),
+            (5, "fee-payer-1", S02_PAYER_FUNDS),
+            (6, "fee-target", S02_TARGET_FUNDS),
+        ];
+        let protected = S02_PROTECTED_NOTES
+            .into_iter()
+            .filter(|_| identities["protected_fee_binding"].is_object())
+            .map(|(ordinal, label)| (ordinal, label, S02_PAYER_FUNDS));
+        for (ordinal, label, expected) in standard.into_iter().chain(protected) {
+            let genesis = ledger.descriptor().nam_genesis();
+            let position = genesis.partition().liquid_allocations().iter()
+                .position(|allocation| allocation.ordinal == ordinal)
+                .unwrap();
+            let opening = genesis.opening(position).unwrap();
+            let membership = ledger.tree().nam_witness(position as u64).unwrap();
+            assert_eq!(opening.amount, expected);
+            let commitment = opening.commitment().unwrap();
+            assert_eq!(membership.root(commitment).bytes(), ledger.root());
+            put(&root.join(format!("{label}.opening")), &opening.encode().unwrap());
+            save(
+                &root.join(format!("{label}-membership.json")),
+                &json!({
+                    "position": membership.position, "root_hex": hex::encode(ledger.root()),
+                    "commitment_hex": hex::encode(commitment.bytes()),
+                    "siblings_hex": membership.siblings.iter().map(|field| hex::encode(field.bytes())).collect::<Vec<_>>()
+                }),
+            );
+        }
+    }
     let trust_json = json!({
         "schema": "cec-nam-initialization-trust-v1",
         "genesis_artifact": hex::encode(trust.genesis.artifact),
@@ -865,7 +1005,9 @@ fn selection(root: &Path) -> Value {
     .unwrap();
     assert_eq!(
         fields["schema"],
-        if is_s01(root) {
+        if is_s02(root) {
+            "cec-dpos-s02-selection-v1"
+        } else if is_s01(root) {
             "cec-dpos-s01-selection-v1"
         } else if is_membership(root) {
             "cec-b10-a8-selection-v1"
@@ -893,7 +1035,7 @@ fn selection(root: &Path) -> Value {
     for digest in artifacts.values() {
         assert_ne!(fixed::<32>(digest), [0; 32]);
     }
-    let execution_fields: &[&str] = if is_s01(root) {
+    let execution_fields: &[&str] = if synthetic_candidate(root).is_some() {
         &["min_free_bytes", "min_free_inodes"]
     } else {
         &[
@@ -911,7 +1053,7 @@ fn selection(root: &Path) -> Value {
             .values()
             .all(|value| value.as_u64().is_some_and(|n| n > 0))
     );
-    if !is_s01(root) {
+    if synthetic_candidate(root).is_none() {
         assert!(
             execution["not_before_unix"].as_u64().unwrap()
                 < execution["expires_unix"].as_u64().unwrap()
@@ -1115,6 +1257,15 @@ fn prepare_config(root: &Path) {
     permit["engine_genesis_sha256_hex"] = json!(genesis_sha);
     permit["local_profile_hex"] = public["profile"].clone();
     permit["nodes"] = json!(local_nodes);
+    if is_s02(root) && let Some(binding) = identities.get("protected_fee_binding") {
+        cec_core::pndr_dpos_s02_binding::verify(
+            binding,
+            root,
+            fixed(&permit["owner_key_hex"]),
+        )
+        .unwrap();
+        permit["pndr_binding"] = binding.clone();
+    }
     save(&root.join("authorization.json"), &permit);
 
     let routes = local_nodes
@@ -1177,7 +1328,9 @@ fn checked_launch_genesis(root: &Path) -> ApplicationGenesis {
         "http://{}",
         permit["nodes"][0]["engine_rpc"].as_str().unwrap()
     );
-    let load = if is_s01(root) {
+    let load = if is_s02(root) {
+        ApplicationGenesis::load_dpos_s02_candidate_with_cancel
+    } else if is_s01(root) {
         ApplicationGenesis::load_dpos_s01_candidate_with_cancel
     } else if is_membership(root) {
         ApplicationGenesis::load_dpos_b10_a8_live_local_with_cancel
@@ -1551,11 +1704,14 @@ fn compose_handover(root: &Path, phase: &str) {
 }
 
 #[test]
-#[ignore = "selected A7, A8 and S01 launcher phases only"]
+#[ignore = "selected A7, A8 and synthetic candidate launcher phases only"]
 fn phase() {
     let root = PathBuf::from(std::env::var_os("CEC_B10_A7_ROOT").unwrap());
     assert!(
-        a7::checked_run_root(&root) || a8::checked_run_root(&root) || s01::checked_run_root(&root)
+        a7::checked_run_root(&root)
+            || a8::checked_run_root(&root)
+            || s01::checked_run_root(&root)
+            || s02::checked_run_root(&root)
     );
     let metadata = fs::symlink_metadata(&root).unwrap();
     assert!(metadata.is_dir());

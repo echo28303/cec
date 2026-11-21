@@ -14,7 +14,7 @@ const POP: &str = "cec-dpos-b03-live-key-possession-v1";
 const POP_RESULT: &str = "cec-dpos-b03-live-key-possession-result-v1";
 
 pub(super) fn operator(root: &Path) -> SigningKey {
-    let bytes = if is_s01(root) {
+    let bytes = if synthetic_candidate(root).is_some() {
         checked_file(&root.join("fixture-custody/member-operator.key"), 32)
             .try_into()
             .unwrap()
@@ -55,7 +55,9 @@ pub(super) fn prepare_possession(
         commission: 0,
         maximum_commission: 0,
         self_bond_minimum: MINIMUM,
-        metadata: if is_s01(root) {
+        metadata: if is_s02(root) {
+            "S02 synthetic bonded pool".into()
+        } else if is_s01(root) {
             "S01 synthetic bonded pool".into()
         } else {
             "A8 fresh bonded pool".into()
@@ -91,7 +93,7 @@ pub(super) fn prepare_possession(
     );
     let path = root.join("controls");
     directory(&path);
-    if !is_s01(root) {
+    if synthetic_candidate(root).is_none() {
         put(
             &root.join("fixture-custody/member-operator.key"),
             &operator.to_bytes(),

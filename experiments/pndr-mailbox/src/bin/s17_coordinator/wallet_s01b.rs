@@ -35,6 +35,7 @@ fn tmpfs(path: &Path) -> Result<()> {
 pub(super) fn admission(root: &Path) -> Result<()> {
     l::need(
         l::is_wallet_s01b_root(root)
+            || l::is_dpos_s02_root(root)
             || l::is_wallet_s08_root(root)
             || l::is_dpos_b04_root(root)
             || l::is_dpos_b06_root(root)
@@ -46,15 +47,7 @@ pub(super) fn admission(root: &Path) -> Result<()> {
             || l::is_wallet_w06_s10_root(root)
             || l::is_wallet_s10_root(root),
     )?;
-    tmpfs(Path::new("/"))?;
-    tmpfs(root)?;
-    l::need(!Path::new("/home").exists() && !Path::new("/run").exists())?;
-    let interfaces = std::fs::read_to_string("/proc/net/dev").map_err(|_| Error::Denied)?;
-    l::need(interfaces.lines().skip(2).all(|line| {
-        line.split(':')
-            .next()
-            .is_some_and(|name| name.trim() == "lo")
-    }))
+    l::require_protected_local_namespace(root)
 }
 
 pub(super) struct WorkerCall {
@@ -83,6 +76,7 @@ pub(super) fn worker(driver: &Driver, role: u8, paths: &[&Path]) -> Result<Worke
     let root = l::current_local_root(&driver.sender.work).ok_or(Error::Denied)?;
     admission(&root)?;
     let owner = driver.sender.work.parent().ok_or(Error::Denied)?;
+    let s02 = l::is_dpos_s02_root(&root);
     let selected_workspace = if l::is_dpos_b04_root(&root) {
         l::need(owner == root.join("p") || owner == root.join("q"))?;
         root.join(if owner == root.join("q") {
@@ -91,9 +85,11 @@ pub(super) fn worker(driver: &Driver, role: u8, paths: &[&Path]) -> Result<Worke
             "protected-worker"
         })
     } else {
+        l::need(!s02 || owner == root.join("p"))?;
         root.join("protected-worker")
     };
     let workspace = if (l::is_dpos_b04_root(&root) || l::is_dpos_b06_root(&root))
+        || s02
         || l::is_wallet_w06_s06_root(&root)
         || l::is_wallet_w06_s09_root(&root)
         || l::is_wallet_w06_s10_root(&root)
@@ -261,11 +257,13 @@ pub(super) fn worker(driver: &Driver, role: u8, paths: &[&Path]) -> Result<Worke
 pub(super) fn rebind_inputs(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
     let root = l::current_local_root(&driver.sender.work).ok_or(Error::Denied)?;
     admission(&root)?;
-    if l::is_dpos_b04_root(&root) {
+    let s02 = l::is_dpos_s02_root(&root);
+    if l::is_dpos_b04_root(&root) || s02 {
         l::need(driver.sender.work == root.join("p/send"))?;
     }
     let mut r = l::Cursor::new(body);
     if ((l::is_dpos_b04_root(&root) || l::is_dpos_b06_root(&root))
+        || s02
         || l::is_wallet_s09_root(&root)
         || l::is_wallet_s05b_root(&root)
         || (l::is_wallet_w06_s06_root(&root) || l::is_wallet_w06_s09_root(&root)))

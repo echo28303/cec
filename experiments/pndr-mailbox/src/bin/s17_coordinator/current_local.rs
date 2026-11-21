@@ -846,7 +846,7 @@ impl Plan {
         r.tag(if swaps_s18 { SWAPS_S18_TAG } else { TAG })?;
         l::need(r.byte()? == 1)?;
         let root = r.path()?;
-        l::need(l::is_swaps_s18_root(&root) == swaps_s18)?;
+        l::need(l::is_swaps_s18_root(&root) == swaps_s18 && !l::is_dpos_s02_root(&root))?;
         let clock = r.path()?;
         let worker = PathBuf::from(std::str::from_utf8(r.blob(1000)?).map_err(|_| Error::Invalid)?);
         let worker_hash = r.array()?;
@@ -1207,6 +1207,7 @@ pub(super) fn i5_recovery_inputs(driver: &Driver) -> Result<Option<[PathBuf; 3]>
     }
     if let Some(root) = l::current_local_root(&driver.sender.work).filter(|root| {
         l::is_wallet_s01b_root(root)
+            || l::is_dpos_s02_root(root)
             || ((l::is_dpos_b04_root(root) || l::is_dpos_b06_root(root))
                 || l::is_wallet_s09_root(root)
                 || l::is_wallet_s05b_root(root)
@@ -1487,13 +1488,17 @@ fn provider(raw: &[u8]) -> Result<()> {
             && domain < 2
             && l::is_swaps_s18_root(&root) == swaps_s18,
     )?;
+    let s02 = l::is_dpos_s02_root(&root);
+    if s02 {
+        super::wallet_s01b::admission(&root)?;
+    }
     let mut names: Vec<&str> = if w03_staged::is_root(&root) {
         let mut names = if domain == 0 {
             vec!["p/sa", "p/ra"]
         } else {
             vec!["p/sb", "p/rb"]
         };
-        if root.join("q/own-receive-enrollment").exists() {
+        if !s02 && root.join("q/own-receive-enrollment").exists() {
             names.extend(if domain == 0 {
                 ["q/sa", "q/ra"]
             } else {
@@ -1535,9 +1540,14 @@ fn provider(raw: &[u8]) -> Result<()> {
         });
     }
     let mut nodes = Vec::new();
+    let mut selected = Vec::new();
     for name in names {
         let path = r.path()?;
         l::need(path == root.join(name))?;
+        selected.push(path);
+    }
+    r.end()?;
+    for path in selected {
         s26::stale_socket(&path.join("m.sock"))?;
         let node = Node::open_with_clock(
             &path,
@@ -1549,7 +1559,6 @@ fn provider(raw: &[u8]) -> Result<()> {
         }
         nodes.push(node);
     }
-    r.end()?;
     unsafe {
         libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t);
         libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t);

@@ -41,6 +41,7 @@ type binding struct {
 	A7AuthorizationSHA256 string `json:"a7_authorization_sha256,omitempty"`
 	A8AuthorizationSHA256 string `json:"a8_authorization_sha256,omitempty"`
 	S01ProfileHex         string `json:"s01_profile_hex,omitempty"`
+	S02ProfileHex         string `json:"s02_profile_hex,omitempty"`
 }
 type intent struct {
 	Kind                string `json:"kind"`
@@ -69,7 +70,7 @@ type journal struct {
 	sequence uint64
 	tip      string
 	disk     diskOps
-	s01      bool
+	growing  bool
 }
 
 func newJournal(f *os.File, d diskOps) *journal {
@@ -82,7 +83,7 @@ func (j *journal) fitsFrame(length int64) bool {
 		j.size > math.MaxInt64-overhead-length {
 		return false
 	}
-	return j.s01 || (j.sequence < maxRecords && j.size <= maxJournal-overhead-length)
+	return j.growing || (j.sequence < maxRecords && j.size <= maxJournal-overhead-length)
 }
 
 func (j *journal) read(accept func(record) error) error {

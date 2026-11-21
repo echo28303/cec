@@ -19,6 +19,7 @@ use std::{
 };
 use tendermint_proto::v0_38::{abci::RequestInitChain, crypto::public_key::Sum};
 
+use cec_core::dpos_synthetic_candidate::SyntheticCandidate;
 use crate::native::{NativeError, NativeExecutable, NativeProcess, check_control};
 
 pub use cec_ledger::native_context::APP_STATE_SCHEMA;
@@ -116,6 +117,7 @@ enum ObserverProfile {
     B10A7LiveLocal,
     B10A8LiveLocal,
     DposS01Candidate,
+    DposS02Candidate,
     B04Local,
     SwapsS04,
     SwapsS08,
@@ -169,15 +171,24 @@ pub fn b10_a8_configured_root(engine_genesis: &Path) -> Result<&Path, BootstrapE
 
 /// Resolve an S01 role home only under the independent synthetic candidate namespace.
 pub fn dpos_s01_configured_root(engine_genesis: &Path) -> Result<&Path, BootstrapError> {
-    membership_configured_root(
-        engine_genesis,
-        cec_core::dpos_s01_candidate::checked_run_root,
-    )
+    dpos_synthetic_configured_root(engine_genesis, SyntheticCandidate::S01)
+}
+
+/// Resolve an S02 role home only under its independent namespace.
+pub fn dpos_s02_configured_root(engine_genesis: &Path) -> Result<&Path, BootstrapError> {
+    dpos_synthetic_configured_root(engine_genesis, SyntheticCandidate::S02)
+}
+
+pub fn dpos_synthetic_configured_root(
+    engine_genesis: &Path,
+    candidate: SyntheticCandidate,
+) -> Result<&Path, BootstrapError> {
+    membership_configured_root(engine_genesis, |root| candidate.checked_run_root(root))
 }
 
 fn membership_configured_root(
     engine_genesis: &Path,
-    check_root: fn(&Path) -> bool,
+    check_root: impl FnOnce(&Path) -> bool,
 ) -> Result<&Path, BootstrapError> {
     use cec_core::pndr_dpos_b10_a8_binding as a8;
     let role = retained_configured_root(engine_genesis)?;
@@ -193,8 +204,8 @@ pub(crate) fn retained_native_history_path(
     genesis: &ApplicationGenesis,
     engine_genesis: &Path,
 ) -> Result<std::path::PathBuf, BootstrapError> {
-    if genesis.ledger().descriptor().dpos_s01_candidate() {
-        Ok(dpos_s01_configured_root(engine_genesis)?.join("history"))
+    if let Some(candidate) = genesis.ledger().descriptor().synthetic_candidate() {
+        Ok(dpos_synthetic_configured_root(engine_genesis, candidate)?.join("history"))
     } else if genesis.ledger().descriptor().dpos_b10_a8_live_local() {
         Ok(b10_a8_configured_root(engine_genesis)?.join("history"))
     } else if genesis.ledger().descriptor().dpos_b10_a7_live_local() {
@@ -1520,6 +1531,36 @@ impl ApplicationGenesis {
     }
 
     #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_dpos_s02_candidate_with_cancel(
+        helper: &Path,
+        engine_genesis: &Path,
+        rpc: &str,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+        expected_root: &Path,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, BootstrapError> {
+        Self::load_dpos_b10_retained_live_local(
+            helper,
+            engine_genesis,
+            rpc,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            authorization,
+            expected_root,
+            cancel,
+            deadline,
+            ObserverProfile::DposS02Candidate,
+        )
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
     fn load_dpos_b10_retained_live_local(
         helper: &Path,
         engine_genesis: &Path,
@@ -1540,6 +1581,11 @@ impl ApplicationGenesis {
                 Ledger::authorize_dpos_s01_candidate
                     as fn(&mut Ledger, &[u8], &Path, Id) -> cec_ledger::Result<()>,
                 cec_ledger::native_verifier::DPOS_S01_OBSERVER_LOCK,
+            ),
+            ObserverProfile::DposS02Candidate => (
+                dpos_s02_configured_root(engine_genesis)?,
+                Ledger::authorize_dpos_s02_candidate,
+                cec_ledger::native_verifier::DPOS_S02_OBSERVER_LOCK,
             ),
             ObserverProfile::B10A8LiveLocal => (
                 b10_a8_configured_root(engine_genesis)?,
@@ -3215,6 +3261,13 @@ impl ApplicationGenesis {
                 cancel.clone(),
                 deadline,
             )?,
+            ObserverProfile::DposS02Candidate => {
+                NativeExecutable::pin_dpos_s02_candidate_controlled(
+                    helper,
+                    cancel.clone(),
+                    deadline,
+                )?
+            }
             ObserverProfile::DposS01Candidate => {
                 NativeExecutable::pin_dpos_s01_candidate_controlled(
                     helper,
@@ -3314,6 +3367,7 @@ impl ApplicationGenesis {
                 | ObserverProfile::B10A7LiveLocal
                 | ObserverProfile::B10A8LiveLocal
                 | ObserverProfile::DposS01Candidate
+                | ObserverProfile::DposS02Candidate
         ) {
             Ledger::initialize_nam_retained(
                 &crypto,
@@ -3372,6 +3426,7 @@ impl ApplicationGenesis {
                     | ObserverProfile::B10A7LiveLocal
                     | ObserverProfile::B10A8LiveLocal
                     | ObserverProfile::DposS01Candidate
+                    | ObserverProfile::DposS02Candidate
                     | ObserverProfile::B10Local
                     | ObserverProfile::B08Local
                     | ObserverProfile::B07Local
@@ -3436,6 +3491,7 @@ impl ApplicationGenesis {
                 | ObserverProfile::B10A7LiveLocal
                 | ObserverProfile::B10A8LiveLocal
                 | ObserverProfile::DposS01Candidate
+                | ObserverProfile::DposS02Candidate
                 | ObserverProfile::B10Local
                 | ObserverProfile::B08Local
                 | ObserverProfile::B07Local
@@ -3461,6 +3517,7 @@ impl ApplicationGenesis {
                         | ObserverProfile::B10A7LiveLocal
                         | ObserverProfile::B10A8LiveLocal
                         | ObserverProfile::DposS01Candidate
+                        | ObserverProfile::DposS02Candidate
                 ) != ledger.descriptor().dpos_b10_retained_local()
                 || matches!(
                     observer,
@@ -3468,6 +3525,7 @@ impl ApplicationGenesis {
                         | ObserverProfile::B10A7LiveLocal
                         | ObserverProfile::B10A8LiveLocal
                         | ObserverProfile::DposS01Candidate
+                        | ObserverProfile::DposS02Candidate
                 ) != ledger.descriptor().dpos_b10_retained_frontier_local()
                 || matches!(observer, ObserverProfile::B10A7LiveLocal)
                     != ledger.descriptor().dpos_b10_a7_live_local()
@@ -3475,6 +3533,8 @@ impl ApplicationGenesis {
                     != ledger.descriptor().dpos_b10_a8_live_local()
                 || matches!(observer, ObserverProfile::DposS01Candidate)
                     != ledger.descriptor().dpos_s01_candidate()
+                || matches!(observer, ObserverProfile::DposS02Candidate)
+                    != ledger.descriptor().dpos_s02_candidate()
                 || matches!(
                     observer,
                     ObserverProfile::B10SupplyVestingLocal
