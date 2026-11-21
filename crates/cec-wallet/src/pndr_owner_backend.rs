@@ -848,6 +848,7 @@ fn backend_error_class(error: &WalletError) -> &'static str {
         WalletError::Passkey(_) => "passkey",
         WalletError::Address => "address",
         WalletError::Network => "network",
+        WalletError::ServiceTransportRequired => "service_transport_required",
         WalletError::Artifact => "artifact",
         WalletError::NotSynchronized => "not_synchronized",
         WalletError::History => "history",

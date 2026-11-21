@@ -12,6 +12,7 @@ pub struct PublicHistoryRepairPlan {
     session: Session,
     scope: Id,
     generation: u64,
+    service_policy_revision: u64,
     genesis: Arc<cec_abci::genesis::ApplicationGenesis>,
     helper: PathBuf,
     engine: PathBuf,
@@ -94,7 +95,8 @@ impl NativeWallet {
         // Real selected reopening rechecks current authority and private state.
         // Missing/corrupt private evidence refuses here; it never reaches the
         // public-only downloader and is never reset/reconstructed.
-        let current = selected.open_current(request, env, settings, deadline)?;
+        let (current, service_policy_revision) =
+            selected.open_current_for_direct_history_repair(request, env, settings, deadline, None)?;
         let expected = PublicRepairCheckpoint::from_selected(&current.genesis, &current.view)
             .map_err(refused)?;
         if height > current.view.height() || current.view.height() > runtime_history::MAX_TURN {
@@ -114,6 +116,7 @@ impl NativeWallet {
                 session: session.clone(),
                 scope: selected.interaction_scope(),
                 generation: self.configuration_generation,
+                service_policy_revision,
                 genesis: current.genesis.clone(),
                 helper: current.config.native_observer.clone(),
                 engine: current.config.engine_genesis_file.clone(),
@@ -159,7 +162,13 @@ impl NativeWallet {
         // Reopen the actual selection for this operation and retain its writer
         // lease only through bounded execution. A stale plan cannot advance or
         // rewind a changed financial head, and an active actor causes Busy.
-        let current = selected.open_current(request, env, settings, deadline.min(plan.deadline))?;
+        let (current, _) = selected.open_current_for_direct_history_repair(
+            request,
+            env,
+            settings,
+            deadline.min(plan.deadline),
+            Some(plan.service_policy_revision),
+        )?;
         if plan.expected
             != PublicRepairCheckpoint::from_selected(&current.genesis, &current.view)
                 .map_err(refused)?

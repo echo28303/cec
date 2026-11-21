@@ -344,6 +344,8 @@ struct State {
     acceleration: AccelerationPreferences,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     locked_receiving: Option<LockedReceivingConsent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    history_routes: Vec<service_routes::ServicePreference>,
 }
 impl State {
     fn validate(&self) -> Result<()> {
@@ -354,6 +356,7 @@ impl State {
                 && self.drafts.len() <= MAX_DRAFTS
                 && self.acceleration.valid(),
         )?;
+        service_routes::validate_preferences(&self.history_routes)?;
         if let Some(consent) = &self.locked_receiving {
             require(
                 consent.selection == self.selected
@@ -484,6 +487,7 @@ pub struct NativeNetwork {
     native: Option<(Arc<InteractiveAuthority>, Session)>,
     activity: activity::ActivityFlights,
     logical_activity: logical_activity::ActivityWindows,
+    installed_service_routes: Option<Id>,
     uncertain: bool,
 }
 // Only a revocation bit escapes to the public RAM publisher. The registry is
@@ -535,6 +539,7 @@ impl NativeNetwork {
             native: None,
             activity: activity::ActivityFlights::default(),
             logical_activity: logical_activity::ActivityWindows::default(),
+            installed_service_routes: None,
             uncertain: false,
         })
     }
@@ -585,6 +590,7 @@ impl NativeNetwork {
             native: None,
             activity: activity::ActivityFlights::default(),
             logical_activity: logical_activity::ActivityWindows::default(),
+            installed_service_routes: None,
             uncertain: false,
         })
     }
@@ -603,6 +609,7 @@ impl NativeNetwork {
             hide_amounts: false,
             acceleration: AccelerationPreferences::default(),
             locked_receiving: None,
+            history_routes: Vec::new(),
         }
     }
     fn require_writable(&self) -> Result<()> {
@@ -1472,6 +1479,11 @@ redact!(
     PreparedBatch,
     NativeNetwork
 );
+
+#[path = "native_service_routes.rs"]
+mod service_routes;
+pub use service_routes::*;
+pub(crate) use service_routes::stored_tor_required;
 
 #[path = "native_batch_send.rs"]
 mod batch_send;

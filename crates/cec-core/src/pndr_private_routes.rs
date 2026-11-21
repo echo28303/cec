@@ -120,6 +120,12 @@ impl Binding {
 /// The 56 lower-case base32 characters encode 35 bytes, whose version must be 3.
 /// Checksum correctness is deliberately delegated to the selected upstream Tor.
 pub fn validate_onion(host: &str) -> Result<()> {
+    onion_identity(host).map(|_| ())
+}
+
+/// The key encoded in a syntactically valid v3 onion address. Actual Tor
+/// verifies the checksum and authenticates possession on connection.
+pub fn onion_identity(host: &str) -> Result<Id> {
     let bytes = host.as_bytes();
     if bytes.len() != 62 || bytes.get(56..) != Some(b".onion") {
         return Err(Error::Endpoint);
@@ -146,7 +152,7 @@ pub fn validate_onion(host: &str) -> Result<()> {
     if at != decoded.len() || bits != 0 || decoded[34] != 3 {
         return Err(Error::Endpoint);
     }
-    Ok(())
+    decoded[..32].try_into().map_err(|_| Error::Endpoint)
 }
 
 /// Operations are exact, role-scoped protocol IDs defined by the application

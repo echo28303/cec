@@ -134,6 +134,14 @@ pub use views::{AccountViewAction, AnnotationHandle, ObserverHandle, ObserverSum
 fn refused<T>(_: T) -> WalletError {
     WalletError::RecoveryGuarded
 }
+fn managed_start_error(error: crate::pndr_owner_runtime::Error) -> WalletError {
+    match error {
+        crate::pndr_owner_runtime::Error::ServiceTransportRequired => {
+            WalletError::ServiceTransportRequired
+        }
+        _ => WalletError::RecoveryGuarded,
+    }
+}
 fn configuration(generation: u64) -> Id {
     Sha256::digest(generation.to_le_bytes()).into()
 }
@@ -766,6 +774,21 @@ impl NativeWallet {
         }
         Ok(())
     }
+    pub(crate) fn with_stopped_service_owner<T>(
+        &self,
+        session: &Session,
+        change: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        self.check_account_capability_scope()?;
+        if self.runtime.is_some() {
+            return Err(WalletError::Busy);
+        }
+        let selected = self.selected(session)?;
+        let _setup = selected.setup_lease()?;
+        let _writer = cec_abci::joint_head::lease_stopped_writer(&selected.financial_keyring())
+            .map_err(crate::indexed_store::joint_error)?;
+        change()
+    }
     /// Native-only owning source; method-only/observer sessions cannot project funds.
     pub(crate) fn ordinary_balance_source(
         &self,
@@ -807,6 +830,18 @@ impl NativeWallet {
         }
         self.start_selected(session, config, deadline)
     }
+    fn selected_for_managed_start(&self, session: &Session) -> Result<&SelectedOwner> {
+        let selected = self.selected(session)?;
+        // Recognize the exact saved refusal even if legacy service setup is
+        // unavailable. Runtime admission rechecks policy under its setup lock.
+        selected
+            .direct_service_route_revision()
+            .map_err(|error| match error {
+                WalletError::ServiceTransportRequired => error,
+                _ => WalletError::RecoveryGuarded,
+            })?;
+        Ok(selected)
+    }
     /// Same selected managed owner and session, with a bounded local native
     /// readiness handoff. The hook schedules the existing release guard only.
     pub(crate) fn start_with_native_ready(
@@ -823,10 +858,10 @@ impl NativeWallet {
         if self.shared_writer.is_some() {
             return Err(WalletError::RecoveryGuarded);
         }
-        let selected = self.selected(session)?;
+        let selected = self.selected_for_managed_start(session)?;
         let handle = selected
             .start_managed_with_native_ready(config, deadline, self.authority.clone(), ready)
-            .map_err(refused)?;
+            .map_err(managed_start_error)?;
         if self.authority.check_session(session).is_err() {
             let _ = handle.stop();
             return Err(WalletError::RecoveryGuarded);
@@ -840,14 +875,14 @@ impl NativeWallet {
         config: OwnerRuntimeConfig,
         deadline: Instant,
     ) -> Result<()> {
-        let selected = self.selected(session)?;
+        let selected = self.selected_for_managed_start(session)?;
         let handle = selected
             .start_managed(config, deadline, self.authority.clone())
             .inspect_err(|_error| {
                 #[cfg(test)]
                 eprintln!("PNDR_MANAGED_START class={_error}");
             })
-            .map_err(refused)?;
+            .map_err(managed_start_error)?;
         if self.authority.check_session(session).is_err() {
             let _ = handle.stop();
             return Err(WalletError::RecoveryGuarded);

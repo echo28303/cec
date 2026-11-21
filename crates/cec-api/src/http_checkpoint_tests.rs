@@ -285,3 +285,200 @@ async fn checkpoint_private_same_route_media_and_original_deadline() {
         );
     }
 }
+
+#[tokio::test]
+async fn checkpoint_private_revocation_after_socks_prevents_application_write() {
+    let fixture = PrivateFixture::with_operation("native-api", "get_checkpoint", "/v0");
+    let config = fixture.config.clone();
+    let endpoint = fixture.endpoint.clone();
+    let client = tokio::task::spawn_blocking(move || {
+        let mut checks = 0;
+        post_checkpoints_blocking_guarded_private_until(
+            &config,
+            &endpoint,
+            &Request::GetCheckpoint { height: 7 },
+            1024,
+            Duration::from_secs(2),
+            Instant::now() + Duration::from_secs(5),
+            || {
+                checks += 1;
+                if checks <= 2 {
+                    Ok(())
+                } else {
+                    Err(Code::NotReady)
+                }
+            },
+        )
+    });
+    let (result, bytes) = tokio::time::timeout(Duration::from_secs(5), async {
+        let peer = async {
+            let mut stream = component_socks(&fixture.listener).await;
+            let mut bytes = Vec::new();
+            stream.read_to_end(&mut bytes).await.unwrap();
+            bytes
+        };
+        tokio::join!(client, peer)
+    })
+    .await
+    .unwrap();
+    assert!(matches!(result.unwrap(), Err(Code::Unavailable)));
+    assert!(bytes.is_empty());
+}
+
+#[tokio::test]
+async fn checkpoint_private_revocation_prevents_onion_selector_or_retry() {
+    for allow_first_connect in [false, true] {
+        let fixture = PrivateFixture::with_operation("native-api", "get_checkpoint", "/v0");
+        let config = fixture.config.clone();
+        let endpoint = fixture.endpoint.clone();
+        let client = tokio::task::spawn_blocking(move || {
+            let mut checks = 0;
+            post_checkpoints_blocking_guarded_private_until(
+                &config,
+                &endpoint,
+                &Request::GetCheckpoint { height: 7 },
+                1024,
+                Duration::from_secs(2),
+                Instant::now() + Duration::from_secs(5),
+                || {
+                    checks += 1;
+                    if checks <= 1 + usize::from(allow_first_connect) {
+                        Ok(())
+                    } else {
+                        Err(Code::NotReady)
+                    }
+                },
+            )
+        });
+        let (result, bytes) = tokio::time::timeout(Duration::from_secs(5), async {
+            let peer = async {
+                let mut stream = component_socks_auth(&fixture.listener).await;
+                if allow_first_connect {
+                    component_socks_reply(&mut stream, 4).await;
+                }
+                let mut bytes = Vec::new();
+                stream.read_to_end(&mut bytes).await.unwrap();
+                bytes
+            };
+            tokio::join!(client, peer)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(result.unwrap(), Err(Code::Unavailable)));
+        assert!(bytes.is_empty());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), fixture.listener.accept())
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn challenged_direct_rejects_missing_duplicate_and_noncanonical_signatures_and_redirects() {
+    let redirect = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redirect_address = redirect.local_addr().unwrap();
+    let signature = format!("{CHECKPOINT_SIGNATURE_HEADER}: {}\r\n", "ab".repeat(64));
+    for (status, headers, expected) in [
+        ("200 OK", signature.clone(), None),
+        ("200 OK", String::new(), Some(Code::Malformed)),
+        ("200 OK", signature.repeat(2), Some(Code::Malformed)),
+        (
+            "200 OK",
+            format!("{CHECKPOINT_SIGNATURE_HEADER}: {}\r\n", "AB".repeat(64)),
+            Some(Code::Malformed),
+        ),
+        (
+            "302 Found",
+            format!("Location: http://{redirect_address}/v0\r\n"),
+            Some(Code::Unavailable),
+        ),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = tokio::task::spawn_blocking(move || {
+            post_checkpoint_blocking_challenged_direct_until(
+                address,
+                7,
+                [3; 32],
+                1024,
+                Duration::from_secs(2),
+                Instant::now() + Duration::from_secs(3),
+                || Ok(()),
+            )
+        });
+        let result = tokio::time::timeout(Duration::from_secs(4), async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut next = [0; 512];
+            while !request.ends_with(br#"{"operation":"get_checkpoint","height":7}"#) {
+                let n = stream.read(&mut next).await.unwrap();
+                assert!(n > 0 && request.len() + n <= 4096);
+                request.extend_from_slice(&next[..n]);
+            }
+            let received = std::str::from_utf8(&request).unwrap();
+            assert!(received.starts_with("POST /v0 HTTP/1.1\r\n"));
+            assert!(received.contains(&format!(
+                "{CHECKPOINT_CHALLENGE_HEADER}: {}\r\n",
+                "03".repeat(32)
+            )));
+            let reply = format!(
+                "HTTP/1.1 {status}\r\n{headers}Content-Type: {}\r\nContent-Length: 1\r\nConnection: close\r\n\r\nz",
+                checkpoints::MEDIA_TYPE
+            );
+            stream.write_all(reply.as_bytes()).await.unwrap();
+            client.await.unwrap()
+        })
+        .await
+        .unwrap();
+        if let Some(expected) = expected {
+            assert_eq!(result.err(), Some(expected));
+        } else {
+            let result = result.unwrap();
+            assert_eq!(result.body, Bytes::from_static(b"z"));
+            assert_eq!(result.signature, [0xab; 64]);
+        }
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), redirect.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn challenged_direct_revocation_after_connect_prevents_application_write() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let client = tokio::task::spawn_blocking(move || {
+        let mut authorized = true;
+        post_checkpoint_blocking_challenged_direct_until(
+            address,
+            7,
+            [3; 32],
+            1024,
+            Duration::from_secs(2),
+            Instant::now() + Duration::from_secs(3),
+            || {
+                if std::mem::take(&mut authorized) {
+                    Ok(())
+                } else {
+                    Err(Code::NotReady)
+                }
+            },
+        )
+    });
+    let (result, bytes) = tokio::time::timeout(Duration::from_secs(4), async {
+        let read = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            stream.read_to_end(&mut bytes).await.unwrap();
+            bytes
+        };
+        tokio::join!(client, read)
+    })
+    .await
+    .unwrap();
+    assert!(matches!(result.unwrap(), Err(Code::Unavailable)));
+    assert!(bytes.is_empty());
+}

@@ -13,6 +13,8 @@ mod logical_activity_fixture;
 mod nam_genesis;
 #[path = "send_financial/reply_loss.rs"]
 mod reply_loss;
+#[path = "send_financial/service_routing_fixture.rs"]
+mod service_routing_fixture;
 
 use cec_abci::{
     genesis::{ApplicationGenesis, EngineAppState},
@@ -498,6 +500,9 @@ fn main() {
     FIXTURE.set(kind).unwrap();
     let workers: Workers = serde_json::from_value(selected["workers"].clone()).unwrap();
     let phase = std::env::args().skip(2).collect::<Vec<_>>();
+    if phase == ["--phase", "w21-service-routing"] {
+        return service_routing_fixture::run(&selected, &workers);
+    }
     if phase.len() == 2
         && phase[0] == "--phase"
         && matches!(
@@ -841,6 +846,17 @@ fn runtime_config_for_role(
         .wallet
         .fixture_retain_runtime_writer(&owner.session, fixture(), role)
         .unwrap();
+    runtime_config_with_settings(owner, env, workers, target, role, &settings)
+}
+
+fn runtime_config_with_settings(
+    owner: &Owner,
+    env: &SetupEnvironment<'_>,
+    workers: &Workers,
+    target: Option<u64>,
+    role: Role,
+    settings: &cec_wallet::pndr_owner_runtime::ServiceSettings,
+) -> cec_wallet::pndr_owner_runtime::OwnerRuntimeConfig {
     let context = owner.binding.context;
     let policies = owner
         .wallet
@@ -869,7 +885,7 @@ fn runtime_config_for_role(
             "127.0.0.1:29402",
         )
     };
-    serde_json::from_value(json!({"schema":cec_wallet::pndr_owner_runtime::SCHEMA,"owner_root":owner.request.directory,"wallet_directory":owner.request.directory.join("wallet"),"restored_indexed_directory":null,"keyring_directory":owner.request.directory.join("keyring"),"socket":owner.request.directory.join("actor.sock"),"open_mode":"published","receive_only":false,"expected":{"network_hex":hex::encode(context.network),"config_hex":hex::encode(context.configuration),"profile_hex":hex::encode(context.profile),"genesis_hex":hex::encode(context.genesis)},"own_contact_root_hex":own_root,"own_change_root_hex":change_root,"engine_genesis":pin(env.engine_genesis),"profile_directory":profile,"history_helper":pin(env.history_helper),"history_blocks":env.history_blocks,"public_pages":owner.request.directory.join("public-pages"),"contact_history_worker":workers.contact,"seal_worker":workers.seal,"escrow_worker":null,"services":settings_value(&settings),"release":{"mode":"local","authorization":pin(&authorization),"api_address":api_address,"maximum_response_bytes":1048576,"timeout_ms":30000},"requests":null,"startup_timeout_seconds":300,"proof_timeout_seconds":1800,"seal_timeout_ms":120000,"history_target":target})).unwrap()
+    serde_json::from_value(json!({"schema":cec_wallet::pndr_owner_runtime::SCHEMA,"owner_root":owner.request.directory,"wallet_directory":owner.request.directory.join("wallet"),"restored_indexed_directory":null,"keyring_directory":owner.request.directory.join("keyring"),"socket":owner.request.directory.join("actor.sock"),"open_mode":"published","receive_only":false,"expected":{"network_hex":hex::encode(context.network),"config_hex":hex::encode(context.configuration),"profile_hex":hex::encode(context.profile),"genesis_hex":hex::encode(context.genesis)},"own_contact_root_hex":own_root,"own_change_root_hex":change_root,"engine_genesis":pin(env.engine_genesis),"profile_directory":profile,"history_helper":pin(env.history_helper),"history_blocks":env.history_blocks,"public_pages":owner.request.directory.join("public-pages"),"contact_history_worker":workers.contact,"seal_worker":workers.seal,"escrow_worker":null,"services":settings_value(settings),"release":{"mode":"local","authorization":pin(&authorization),"api_address":api_address,"maximum_response_bytes":1048576,"timeout_ms":30000},"requests":null,"startup_timeout_seconds":300,"proof_timeout_seconds":1800,"seal_timeout_ms":120000,"history_target":target})).unwrap()
 }
 fn trust(
     owner: &Owner,

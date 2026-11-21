@@ -1523,6 +1523,8 @@ fn check_protected_wallet_restored_runtime(
 pub enum Error {
     #[error("PNDR_OWNER_CONFIGURATION")]
     Configuration,
+    #[error("SELECTED_SERVICE_TRANSPORT_REQUIRED")]
+    ServiceTransportRequired,
     #[error("PNDR_OWNER_PRIVATE_STATE")]
     PrivateState,
     #[error("PNDR_OWNER_ARTIFACT_PIN")]
@@ -1748,6 +1750,9 @@ pub(crate) trait ProtectedRuntimeCustody {
     fn directory(&self) -> &Path;
     fn check_config(&self, config: &OwnerRuntimeConfig) -> crate::Result<()>;
     fn setup_lease(&self) -> crate::Result<fs::File>;
+    fn check_start_service_policy(&self) -> crate::Result<()> {
+        Ok(())
+    }
     fn check_store(&self, store: &mut crate::wallet_store::WalletStore) -> crate::Result<()>;
     fn read_pin(&self, pin: &PinnedFile, max: usize) -> crate::Result<Zeroizing<Vec<u8>>>;
     fn identity(&self) -> &age::x25519::Identity;
@@ -2865,7 +2870,14 @@ impl OwnerRuntimeHandle {
             }
         };
         let setup_lease = if let Some(selected) = protected {
-            Some(selected.setup_lease().map_err(|_| Error::PrivateState)?)
+            let lease = selected.setup_lease().map_err(|_| Error::PrivateState)?;
+            selected
+                .check_start_service_policy()
+                .map_err(|error| match error {
+                    crate::WalletError::ServiceTransportRequired => Error::ServiceTransportRequired,
+                    _ => Error::Configuration,
+                })?;
+            Some(lease)
         } else if let Some(selected) = restored {
             selected
                 .check_runtime_config(&config)

@@ -1,7 +1,7 @@
 //! Hyper owns HTTP parsing; all endpoints, buffers, concurrency and durations
 //! are bounded here. No redirects, proxy environment, DNS or arbitrary URLs.
 use crate::checkpoints::{self, Decoded, Operation};
-use crate::private_transport::{PrivateEndpoint, PrivateTorConfig};
+use crate::private_transport::{PrivateEndpoint, PrivateTorConfig, PrivateTransportError};
 use crate::{Code, Request, Response, Result};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
@@ -25,6 +25,12 @@ use tokio::{
 };
 #[path = "http_bench.rs"]
 mod bench;
+#[path = "http_checkpoint_direct.rs"]
+mod checkpoint_direct;
+pub use checkpoint_direct::{
+    CHECKPOINT_CHALLENGE_HEADER, CHECKPOINT_SIGNATURE_HEADER, ChallengedCheckpoint,
+    post_checkpoint_blocking_challenged_direct_until,
+};
 #[path = "http_guarded_budget.rs"]
 mod guarded_budget;
 #[path = "http_guarded_diagnostic.rs"]
@@ -201,6 +207,53 @@ pub fn post_checkpoints_blocking_private_until(
     timeout: Duration,
     deadline: Instant,
 ) -> Result<Decoded> {
+    post_private_checkpoints_until(
+        config,
+        endpoint,
+        request,
+        max_response,
+        timeout,
+        deadline,
+        PrivatePost::Checkpoint,
+        || Ok(()),
+    )
+}
+
+/// Run a native checkpoint operation over the selected private route. The
+/// caller guard runs before each attempt, before its SOCKS CONNECT selector,
+/// and before HTTP socket writes. The original deadline and attempt bounds
+/// apply throughout.
+pub fn post_checkpoints_blocking_guarded_private_until<F: FnMut() -> Result<()>>(
+    config: &PrivateTorConfig,
+    endpoint: &PrivateEndpoint,
+    request: &Request,
+    max_response: usize,
+    timeout: Duration,
+    deadline: Instant,
+    guard: F,
+) -> Result<Decoded> {
+    post_private_checkpoints_until(
+        config,
+        endpoint,
+        request,
+        max_response,
+        timeout,
+        deadline,
+        PrivatePost::GuardedCheckpoint,
+        guard,
+    )
+}
+
+fn post_private_checkpoints_until<F: FnMut() -> Result<()>>(
+    config: &PrivateTorConfig,
+    endpoint: &PrivateEndpoint,
+    request: &Request,
+    max_response: usize,
+    timeout: Duration,
+    deadline: Instant,
+    mode: PrivatePost,
+    mut guard: F,
+) -> Result<Decoded> {
     let operation = Operation::from_request(request).ok_or(Code::Malformed)?;
     operation.validate()?;
     let body = serde_json::to_vec(request).map_err(|_| Code::Malformed)?;
@@ -220,8 +273,12 @@ pub fn post_checkpoints_blocking_private_until(
                 Some(deadline),
                 None,
                 None,
-                true,
-                || Ok(()),
+                mode,
+                || {
+                    remaining_private(deadline)?;
+                    guard()?;
+                    remaining_private(deadline).map(|_| ())
+                },
             )
             .await?;
             let decoded = checkpoints::decode_response(raw, operation);
@@ -745,7 +802,7 @@ pub async fn post_raw_private(
         None,
         None,
         None,
-        false,
+        PrivatePost::Ordinary,
         || Ok(()),
     )
     .await
@@ -764,14 +821,22 @@ async fn private_stream_until(
     endpoint: &PrivateEndpoint,
     parent_deadline: Option<Instant>,
 ) -> Result<tokio::net::UnixStream> {
-    private_stream_observed(config, endpoint, parent_deadline, None).await
+    private_stream_observed(
+        config,
+        endpoint,
+        parent_deadline,
+        None,
+        None::<&mut fn() -> Result<()>>,
+    )
+    .await
 }
 
-async fn private_stream_observed(
+async fn private_stream_observed<F: FnMut() -> Result<()>>(
     config: &PrivateTorConfig,
     endpoint: &PrivateEndpoint,
     parent_deadline: Option<Instant>,
     diagnostic: Option<&Diagnostic>,
+    mut connect_guard: Option<&mut F>,
 ) -> Result<tokio::net::UnixStream> {
     let deadline = Instant::now()
         .checked_add(config.handshake_timeout())
@@ -780,13 +845,47 @@ async fn private_stream_observed(
     let budget = remaining_private(deadline)?;
     let config = config.clone();
     let endpoint = endpoint.clone();
+    let (check, requests) = connect_guard
+        .is_some()
+        .then(|| tokio::sync::mpsc::channel::<(Instant, oneshot::Sender<bool>)>(1))
+        .unzip();
     // The connector has its own finite whole-handshake deadline. If this
     // future is cancelled, a running blocking worker finishes within that
     // bound and its returned socket is dropped; it never has HTTP bytes.
     let mut task = AbortConnection(tokio::task::spawn_blocking(move || {
-        config.connect_before(&endpoint, deadline)
+        let Some(check) = check else {
+            return config.connect_before(&endpoint, deadline);
+        };
+        config.connect_before_guarded(&endpoint, deadline, |attempt_deadline| {
+            let (reply, authorized) = oneshot::channel();
+            // The worker waits for this exact check on the native caller's
+            // thread. Dropping the future or the response refuses the attempt.
+            check
+                .blocking_send((attempt_deadline, reply))
+                .map_err(|_| PrivateTransportError::OperationNotAllowed)?;
+            if !authorized.blocking_recv().unwrap_or(false) {
+                return Err(PrivateTransportError::OperationNotAllowed);
+            }
+            Ok(())
+        })
     }));
-    let stream = tokio::time::timeout(budget, &mut task.0)
+    let connect = async {
+        let Some(mut requests) = requests else {
+            return (&mut task.0).await;
+        };
+        loop {
+            tokio::select! {
+                result = &mut task.0 => return result,
+                Some((attempt_deadline, reply)) = requests.recv() => {
+                    let authorized = Instant::now() < attempt_deadline
+                        && connect_guard.as_mut().is_some_and(|guard| guard().is_ok())
+                        && Instant::now() < attempt_deadline;
+                    let _ = reply.send(authorized);
+                }
+            }
+        }
+    };
+    let stream = tokio::time::timeout(budget, connect)
         .await
         .map_err(|_| Code::Unavailable)?
         .map_err(|_| Code::Unavailable)?
@@ -806,7 +905,7 @@ async fn private_stream_observed(
     tokio::net::UnixStream::from_std(stream).map_err(|_| Code::Unavailable)
 }
 
-fn private_connect_diagnostic(error: crate::private_transport::PrivateTransportError) -> String {
+fn private_connect_diagnostic(error: PrivateTransportError) -> String {
     let code = error
         .socks_reply()
         .map_or(0, crate::private_transport::SocksReply::code);
@@ -904,6 +1003,13 @@ pub async fn get_private_bytes(
         .map_err(|_| Code::Unavailable)?
 }
 
+#[derive(PartialEq, Eq)]
+enum PrivatePost {
+    Ordinary,
+    Checkpoint,
+    GuardedCheckpoint,
+}
+
 async fn post_private_body<F: FnMut() -> Result<()>>(
     config: &PrivateTorConfig,
     endpoint: &PrivateEndpoint,
@@ -915,7 +1021,7 @@ async fn post_private_body<F: FnMut() -> Result<()>>(
     deadline: Option<Instant>,
     io_budget: Option<guarded_budget::Budget>,
     diagnostic: Option<&Diagnostic>,
-    checkpoints: bool,
+    mode: PrivatePost,
     mut guard: F,
 ) -> Result<Bytes> {
     if let Some(diagnostic) = diagnostic {
@@ -941,13 +1047,19 @@ async fn post_private_body<F: FnMut() -> Result<()>>(
     if let Some(diagnostic) = diagnostic {
         diagnostic.stage(Stage::InitialGuard);
     }
-    guard()?;
+    let connect_guard = if mode == PrivatePost::GuardedCheckpoint {
+        Some(&mut guard)
+    } else {
+        guard()?;
+        None
+    };
     if let Some(diagnostic) = diagnostic {
         diagnostic.stage(Stage::SocksConnect);
     }
     // Phase caps remain distinct, but aggregate callers must fit both phases
     // inside their original deadline. Cancellation never implies nondelivery.
-    let stream = private_stream_observed(config, endpoint, deadline, diagnostic).await?;
+    let stream =
+        private_stream_observed(config, endpoint, deadline, diagnostic, connect_guard).await?;
     let timeout = match (deadline, io_budget.is_some()) {
         (Some(end), false) => timeout.min(remaining_private(end)?),
         _ => timeout,
@@ -961,7 +1073,20 @@ async fn post_private_body<F: FnMut() -> Result<()>>(
             }
         })?;
     }
-    let write_budget = io_budget.clone();
+    let write_budget = if mode == PrivatePost::GuardedCheckpoint {
+        // A synchronous checkpoint authorization can run past either
+        // deadline before Tokio has a chance to poll the outer timer again.
+        let fixed = deadline
+            .map(guarded_budget::Budget::with_deadline)
+            .transpose()?;
+        if let Some(budget) = &fixed {
+            budget.limit(timeout)?;
+        }
+        fixed
+    } else {
+        io_budget.clone()
+    };
+    let guard_budget = io_budget.clone();
     let task = async {
         let stream = GuardedIo {
             #[cfg(feature = "local-fault-tests")]
@@ -971,7 +1096,7 @@ async fn post_private_body<F: FnMut() -> Result<()>>(
                 budget: write_budget.clone(),
             },
             guard: Box::new(move || {
-                let result = match &write_budget {
+                let result = match &guard_budget {
                     Some(budget) => budget.guard(&mut guard),
                     None => guard(),
                 };
@@ -983,68 +1108,19 @@ async fn post_private_body<F: FnMut() -> Result<()>>(
                 result
             }),
         };
-        if let Some(diagnostic) = diagnostic {
-            diagnostic.stage(Stage::HttpHandshake);
-        }
-        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-            .await
-            .map_err(|_| Code::Unavailable)?;
-        let exchange = async {
-            let mut builder = hyper::Request::post(path)
-                .header(
-                    "host",
-                    format!("{}:{}", endpoint.hostname(), endpoint.port()),
-                )
-                .header("content-type", "application/json")
-                .header("connection", "close");
-            if checkpoints {
-                builder = builder.header("accept", checkpoints::MEDIA_TYPE);
-            }
-            if let Some(value) = authorization {
-                builder = builder.header("authorization", value);
-            }
-            let request = builder
-                .body(Full::new(Bytes::from(body)))
-                .map_err(|_| Code::Malformed)?;
-            if let Some(diagnostic) = diagnostic {
-                diagnostic.stage(Stage::HttpSendResponse);
-            }
-            let response = sender
-                .send_request(request)
-                .await
-                .map_err(|_| Code::Unavailable)?;
-            // Hyper's connection API does not follow redirects. Treat every
-            // non-success status as failure without opening another stream.
-            if let Some(diagnostic) = diagnostic {
-                diagnostic.http_status(response.status().as_u16());
-            }
-            if !response.status().is_success() {
-                if let Some(diagnostic) = diagnostic {
-                    diagnostic.stage(Stage::HttpStatus);
-                }
-                return Err(Code::Unavailable);
-            }
-            if let Some(diagnostic) = diagnostic {
-                diagnostic.stage(Stage::HttpBody);
-            }
-            if checkpoints {
-                checkpoints::validate_response_headers(response.headers())?;
-            }
-            let raw = Limited::new(response.into_body(), max_response)
-                .collect()
-                .await
-                .map_err(|_| Code::Malformed)?
-                .to_bytes();
-            Ok(raw)
-        };
-        let drive = async {
-            let _ = connection.await;
-            std::future::pending::<()>().await;
-        };
-        tokio::select! {
-            result = exchange => result,
-            _ = drive => unreachable!(),
-        }
+        post_connected_body(
+            stream,
+            format!("{}:{}", endpoint.hostname(), endpoint.port()),
+            path,
+            body,
+            max_response,
+            authorization,
+            mode != PrivatePost::Ordinary,
+            diagnostic,
+            None,
+        )
+        .await
+        .map(|(body, _)| body)
     };
     match io_budget {
         Some(budget) => {
@@ -1059,6 +1135,84 @@ async fn post_private_body<F: FnMut() -> Result<()>>(
         None => tokio::time::timeout(timeout, task)
             .await
             .map_err(|_| Code::Unavailable)?,
+    }
+}
+
+async fn post_connected_body(
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+    host: String,
+    path: &str,
+    body: Vec<u8>,
+    max_response: usize,
+    authorization: Option<&str>,
+    checkpoints: bool,
+    diagnostic: Option<&Diagnostic>,
+    challenge: Option<[u8; 32]>,
+) -> Result<(Bytes, Option<[u8; 64]>)> {
+    if let Some(diagnostic) = diagnostic {
+        diagnostic.stage(Stage::HttpHandshake);
+    }
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(|_| Code::Unavailable)?;
+    let exchange = async {
+        let mut builder = hyper::Request::post(path)
+            .header("host", host)
+            .header("content-type", "application/json")
+            .header("connection", "close");
+        if checkpoints {
+            builder = builder.header("accept", checkpoints::MEDIA_TYPE);
+        }
+        if let Some(value) = authorization {
+            builder = builder.header("authorization", value);
+        }
+        if let Some(challenge) = challenge {
+            builder = builder.header(CHECKPOINT_CHALLENGE_HEADER, hex::encode(challenge));
+        }
+        let request = builder
+            .body(Full::new(Bytes::from(body)))
+            .map_err(|_| Code::Malformed)?;
+        if let Some(diagnostic) = diagnostic {
+            diagnostic.stage(Stage::HttpSendResponse);
+        }
+        let response = sender
+            .send_request(request)
+            .await
+            .map_err(|_| Code::Unavailable)?;
+        // Hyper's connection API does not follow redirects. No failure opens
+        // a replacement stream.
+        if let Some(diagnostic) = diagnostic {
+            diagnostic.http_status(response.status().as_u16());
+        }
+        if !response.status().is_success() {
+            if let Some(diagnostic) = diagnostic {
+                diagnostic.stage(Stage::HttpStatus);
+            }
+            return Err(Code::Unavailable);
+        }
+        if let Some(diagnostic) = diagnostic {
+            diagnostic.stage(Stage::HttpBody);
+        }
+        if checkpoints {
+            checkpoints::validate_response_headers(response.headers())?;
+        }
+        let signature = challenge
+            .map(|_| checkpoint_direct::response_signature(response.headers()))
+            .transpose()?;
+        let body = Limited::new(response.into_body(), max_response)
+            .collect()
+            .await
+            .map_err(|_| Code::Malformed)?
+            .to_bytes();
+        Ok((body, signature))
+    };
+    let drive = async {
+        let _ = connection.await;
+        std::future::pending::<()>().await;
+    };
+    tokio::select! {
+        result = exchange => result,
+        _ = drive => unreachable!(),
     }
 }
 
@@ -1094,7 +1248,7 @@ pub async fn post_guarded_private<F: FnMut() -> Result<()>>(
         None,
         None,
         None,
-        false,
+        PrivatePost::Ordinary,
         guard,
     )
     .await?;
@@ -1130,7 +1284,7 @@ pub async fn post_private_until(
         Some(deadline),
         None,
         None,
-        false,
+        PrivatePost::Ordinary,
         || Ok(()),
     )
     .await?;
@@ -1195,7 +1349,7 @@ pub fn post_blocking_guarded_private_until<F: FnMut() -> Result<()>>(
                     Some(deadline),
                     Some(io_budget.clone()),
                     Some(&diagnostic),
-                    false,
+                    PrivatePost::Ordinary,
                     || {
                         diagnostic.guard(initial_guard, || {
                             remaining_private(deadline)
@@ -1722,6 +1876,12 @@ mod tests {
         }
     }
     async fn component_socks(listener: &tokio::net::UnixListener) -> tokio::net::UnixStream {
+        let mut stream = component_socks_auth(listener).await;
+        component_socks_reply(&mut stream, 0).await;
+        stream
+    }
+
+    async fn component_socks_auth(listener: &tokio::net::UnixListener) -> tokio::net::UnixStream {
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut greeting = [0; 3];
         stream.read_exact(&mut greeting).await.unwrap();
@@ -1734,6 +1894,10 @@ mod tests {
             (1, 32, 32)
         );
         stream.write_all(&[1, 0]).await.unwrap();
+        stream
+    }
+
+    async fn component_socks_reply(stream: &mut tokio::net::UnixStream, status: u8) {
         let mut connect = [0; 5];
         stream.read_exact(&mut connect).await.unwrap();
         assert_eq!(&connect[..4], &[5, 1, 0, 3]);
@@ -1742,10 +1906,9 @@ mod tests {
         assert_eq!(&destination[destination.len() - 2..], &80u16.to_be_bytes());
         // No HTTP bytes are accepted before this full SOCKS success reply.
         stream
-            .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 80])
+            .write_all(&[5, status, 0, 1, 127, 0, 0, 1, 0, 80])
             .await
             .unwrap();
-        stream
     }
 
     #[tokio::test]
@@ -1862,7 +2025,7 @@ mod tests {
             Some(deadline),
             Some(budget.clone()),
             Some(&diagnostic),
-            false,
+            PrivatePost::Ordinary,
             || {
                 let result = diagnostic.guard(initial, || Ok(()));
                 initial = false;

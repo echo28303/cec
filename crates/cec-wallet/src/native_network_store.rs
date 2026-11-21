@@ -218,6 +218,38 @@ pub(crate) struct NetworkStore {
     initial: Id,
     current: Arc<dyn Fn() -> bool + Send + Sync>,
 }
+
+pub(crate) enum ServicePolicyReader {
+    Absent(Arc<dyn Fn() -> bool + Send + Sync>),
+    Saved(NetworkStore),
+}
+
+impl ServicePolicyReader {
+    pub(crate) fn direct_revision(
+        &self,
+        custody: Id,
+        owner: Id,
+        context: crate::wallet_accounts::AccountContext,
+    ) -> Result<u64> {
+        match self {
+            Self::Absent(current) if current() => Ok(0),
+            Self::Absent(_) => Err(refused()),
+            Self::Saved(store) => {
+                let snapshot = store.snapshot()?;
+                if crate::native_network::stored_tor_required(
+                    snapshot.bytes(),
+                    custody,
+                    owner,
+                    context,
+                )? {
+                    return Err(WalletError::ServiceTransportRequired);
+                }
+                // The empty, uninitialized view has its own revision (zero).
+                Ok(snapshot.revision + 1)
+            }
+        }
+    }
+}
 /// Authenticated allocation identity, with an independently supplied local
 /// descriptor mapping. An uninitialized account does not imply runtime readiness.
 pub(crate) struct NetworkAccountBinding {
@@ -473,6 +505,13 @@ impl ProtectedSetup {
         if self.load()?.network_view_initialized.is_some() {
             return Err(refused());
         }
+        let check = self.network_view_absence_check()?;
+        if !check() {
+            return Err(refused());
+        }
+        Ok(check)
+    }
+    fn network_view_absence_check(&self) -> Result<Arc<dyn Fn() -> bool + Send + Sync>> {
         let current = self.configuration_check()?;
         let directory = self.directory.clone();
         let check: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
@@ -482,9 +521,6 @@ impl ProtectedSetup {
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound)
                 })
         });
-        if !check() {
-            return Err(refused());
-        }
         Ok(check)
     }
     fn network_view_key(&self, data: &Payload) -> Result<SelectedRecordKey> {
@@ -508,6 +544,12 @@ impl ProtectedSetup {
             initial: data.network_view_initialized.ok_or_else(refused)?,
             current: self.configuration_check()?,
         })
+    }
+    pub(super) fn service_policy_reader(&self, data: &Payload) -> Result<ServicePolicyReader> {
+        match data.network_view_initialized {
+            Some(_) => self.network_view_handle(data).map(ServicePolicyReader::Saved),
+            None => self.network_view_absence_check().map(ServicePolicyReader::Absent),
+        }
     }
     /// Read the batch candidate of an already anchored view. The caller opens
     /// existing protected custody with its current credential first.
@@ -791,13 +833,9 @@ impl NetworkStore {
         self.check()?;
         Ok((selected, pending))
     }
-    /// Hold the protected revision stable through a render-only callback.
-    /// Lifecycle is held by the caller, in the same order as a durable update.
-    pub(crate) fn publish_snapshot<T>(
-        &self,
-        expected: &NetworkSnapshot,
-        publish: impl FnOnce() -> T,
-    ) -> Result<T> {
+    /// Pin one authenticated revision against preference changes. Both shared
+    /// and exclusive acquisitions of this file use nonblocking flock.
+    pub(crate) fn lease_snapshot(&self, expected: &NetworkSnapshot) -> Result<File> {
         self.check()?;
         let guard = acquire_lease(self.key.root(), libc::LOCK_SH)?;
         let selected = self.read_path(&self.key.root().join(SELECTED))?;
@@ -806,6 +844,17 @@ impl NetworkStore {
         }
         files::lease_current(&self.key.root().join(LOCK), &guard)?;
         self.check()?;
+        Ok(guard)
+    }
+
+    /// Hold the protected revision stable through a render-only callback.
+    /// Lifecycle is held by the caller, in the same order as a durable update.
+    pub(crate) fn publish_snapshot<T>(
+        &self,
+        expected: &NetworkSnapshot,
+        publish: impl FnOnce() -> T,
+    ) -> Result<T> {
+        let _guard = self.lease_snapshot(expected)?;
         Ok(publish())
     }
 

@@ -222,7 +222,7 @@ the selected isolated fixture. [Native Activity example](../../crates/cec-wallet
 | Slice | Current owner and boundary |
 | --- | --- |
 | S02 Receipts and export | `native_secret_output` and the [disclosure contract](../disclosure/CONTRACT.md) own scoped consent and proof strength. Selected native Transfer and canonical Swap payout disclosure have different support. Deliberate exact local history export remains separate. |
-| S03 Service routes and privacy | `private_network` and `native_privacy_display` own purpose-bound routes and local masking. Tor-required profiles fail closed. Integrated service selection and local privacy composition require their own evidence. |
+| S03 Service routes and privacy | `NativeNetwork` owns protected public-history route selection. `private_network` supplies the enrolled onion transport, and `native_privacy_display` continues to own local masking. |
 | S04 Protection | `pndr_send_protection`, `pndr_archive_verifier` and `native_session_repair` own current evidence and narrowly scoped repair. Awaiting protection and unchecked services remain distinct. W22.04 fee and funding policy is deferred. |
 | S05 Staking reads | `RuntimeClient::staking_status`, `dpos_owner` and the live registry own bounded position and pool evidence. Full holdings, reward and slashing presentation require their own checked coverage. |
 | S06 Manual staking actions | `dpos_owner` and `pndr_owner_backend` own selected local actions. A8 membership and B04 recovery/action evidence are independently scoped. Unstake all needs an exact eligible cut and separate native approval per original. |
@@ -355,3 +355,70 @@ exercises this stopped-owner handoff. Export reuses Activity, the guarded
 selected-output reader and the native sensitive approval. There is no separate
 financial ledger, signing, financial dispatch or upload. Service profiles and
 provider routing belong to S03.
+
+## S03 selected service profiles
+
+The Linux trusted host opens the protected network view before issuing fresh
+wallet and account handles on first use. It attaches the selected operational
+Derived account session and binds an independently provisioned `ServiceRoutes`
+catalog once with `NativeNetwork::bind_service_routes`. A catalog supplies the
+qualified direct default and the explicitly available alternatives. No default
+service is compiled in. Each candidate originates in independently pinned
+native configuration. Installed network names only describe the local selector.
+
+`service_route` reports the full context, requested purpose, operation, transport,
+and enrolled key and original binding when available. `Qualified` means the
+current catalog and original enrollment authorize the route, with a safe local
+SOCKS socket path for Tor. The socket or server can still fail at request time.
+Ask for a `review_service_route` and show its exact choice before calling
+`select_service_route` with a fresh local operation ID after confirmation. The
+protected snapshot saves the account, full context and exact route and mode.
+The selected financial owner must be stopped for the preference write. If
+persistence is uncertain, reopen and reconcile the same operation ID with
+`NativeNetwork::open_saved`. A missing or expired saved route keeps its selected
+mode and reports unavailability. Explicitly choosing direct is a new action.
+
+The selected operation is `PublicHistory::GetCheckpoint`. The host calls
+`HistoryCheckpoint::authenticate` with independently verified application
+genesis, the selected native replay cut and signed successor, then passes that
+proof to `read_service_checkpoint`. The network request carries the operation,
+public height and, in direct mode, a fresh random challenge. The native wallet
+matches the returned block, commit and replay fields to that independent cut
+before `publish_service_checkpoint` can show the verified height. A later
+revision, CURRENT change or Lock retires the result. This read checks a
+historical cut and confers no current-tip, payment or recovery status.
+
+- Direct uses the exact enrolled numeric socket. Its independently pinned
+  directory key signs the original public-history enrollment, including the
+  full engine context, service key, socket and expiry. On `POST /v0` the
+  client sends `cec-checkpoint-challenge` as 64 lowercase hex characters. The
+  service uses `HistoryRoute::direct_response_message` to sign the exact
+  response digest and returns the Ed25519 signature as 128 lowercase hex
+  characters in `cec-checkpoint-signature`. The service proof binds the
+  enrollment, endpoint, operation, height and nonce. The public request and
+  response use HTTP with application authentication and are visible on the
+  direct path. This role requires a challenge-capable responder. The existing
+  ordinary node listener serves checkpoint DATA and lacks that response header.
+- Tor-required checks the original signed manifest against the separately
+  enrolled directory and history role. The exact v3 onion key must match the
+  signed service key. The selected SOCKS Unix socket, exact onion and port
+  carry the request. The existing finite same-route connector retry budget
+  remains in effect with current authorization before each attempt and onion
+  CONNECT. Failure yields unavailability. There is no direct connection, DNS
+  lookup, redirect, discovery or automatic alternate from this path.
+- Directory enrollment renewal, recipient discovery, own receiving, internal
+  change, PNDR delivery, provider and recovery, and financial submission use
+  their existing independent policy owners. The S03 selector reports those
+  purposes unavailable for remote operation. Legacy managed startup and local
+  TCP history repair refuse while this account has saved Tor-required policy.
+  Local IPC and separately managed validator or historical destination
+  custody retain their own scope. Original commands keep their own routes
+  and obligations. The new selector never runs an original continuation,
+  provider write, proof, payment, reservation release or renewal.
+
+Remote responses remain evidence for local verification. Viewing/spending
+keys, plaintext notes, account inventory, balances and proof witnesses stay
+with the local owners. The renderer gets the bounded route projection and
+verified cut only. Direct exposes IP and timing. Tor improves the path's
+metadata exposure and the service still sees a public selector and timing.
+The normal external caller is `send_financial --phase w21-service-routing`.

@@ -932,22 +932,27 @@ pub fn check_retained_selection(keyring: &Path, expected: Hash) -> Result<()> {
     Ok(())
 }
 
-/// Holds a previously authenticated local head stable for a short host-side
-/// publication. It acquires the existing writer lock without opening wallet
-/// DATA or granting authority to select another head.
+/// Holds the existing writer lock without opening wallet data or granting
+/// authority to select another head.
 pub struct StoppedSelectionLease {
     _lock: File,
 }
 
+pub fn lease_stopped_writer(keyring: &Path) -> Result<StoppedSelectionLease> {
+    private_dir_chain(keyring)?;
+    let lock = open_file(&keyring.join("writer.lock"), false, 0o600, MAX_HEAD as u64)?;
+    lock.try_lock().map_err(|_| Error::Busy)?;
+    Ok(StoppedSelectionLease { _lock: lock })
+}
+
+/// Holds a previously authenticated local head stable for a short publication.
 pub fn lease_stopped_retained_selection(
     keyring: &Path,
     expected: Hash,
 ) -> Result<StoppedSelectionLease> {
-    private_dir_chain(keyring)?;
-    let lock = open_file(&keyring.join("writer.lock"), false, 0o600, MAX_HEAD as u64)?;
-    lock.try_lock().map_err(|_| Error::Busy)?;
+    let lease = lease_stopped_writer(keyring)?;
     check_retained_selection(keyring, expected)?;
-    Ok(StoppedSelectionLease { _lock: lock })
+    Ok(lease)
 }
 
 /// Sole authority to select the protected head. No Clone, Deserialize, public

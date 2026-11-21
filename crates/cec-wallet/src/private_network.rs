@@ -86,7 +86,7 @@ pub(crate) fn context_identity(genesis: &ApplicationGenesis) -> [u8; 32] {
     hash.finalize().into()
 }
 
-fn now() -> cec_api::Result<u64> {
+pub(crate) fn now() -> cec_api::Result<u64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|value| value.as_secs())
@@ -397,6 +397,32 @@ pub(crate) fn operation(request: &Request) -> cec_api::Result<(RouteRole, u16)> 
     })
 }
 
+/// Common native API endpoint construction after the signed manifest has
+/// authorized the exact role, identity, alias and operation.
+pub(crate) fn native_api_endpoint(
+    context: [u8; 32],
+    route: &routes::Route,
+    request: &Request,
+) -> cec_api::Result<PrivateEndpoint> {
+    let (role, id) = operation(request)?;
+    if route.role != role || !route.allows(id) {
+        return Err(Code::Unavailable);
+    }
+    let key = route.service_key;
+    let name = request.operation_name();
+    let route = AuthenticatedRoute::new(
+        context,
+        key,
+        "native-api",
+        &route.onion,
+        route.port,
+        vec![AllowedOperation::new(name, "/v0").map_err(|_| Code::Malformed)?],
+    )
+    .map_err(|_| Code::Malformed)?;
+    PrivateEndpoint::checked(route, &context, &key, "native-api", name, "/v0")
+        .map_err(|_| Code::Malformed)
+}
+
 impl CheckedSelection {
     pub(crate) fn durable_pin(&self) -> &[u8] {
         &self.pin
@@ -424,27 +450,7 @@ impl CheckedSelection {
         let route = verified
             .route(role, key, alias, id, now()?)
             .map_err(|_| Code::Unavailable)?;
-        let route = AuthenticatedRoute::new(
-            self.binding.context,
-            *key,
-            "native-api",
-            &route.onion,
-            route.port,
-            vec![
-                AllowedOperation::new(request.operation_name(), "/v0")
-                    .map_err(|_| Code::Malformed)?,
-            ],
-        )
-        .map_err(|_| Code::Malformed)?;
-        PrivateEndpoint::checked(
-            route,
-            &self.binding.context,
-            key,
-            "native-api",
-            request.operation_name(),
-            "/v0",
-        )
-        .map_err(|_| Code::Malformed)
+        native_api_endpoint(self.binding.context, route, request)
     }
     pub(crate) fn post(
         &self,

@@ -2355,6 +2355,13 @@ impl VerifiedReplay {
     pub fn native_tip(&self) -> Id {
         self.native_tip
     }
+    /// The authenticated evidence for this replay's own tip. Works for both
+    /// full replay and compact current replay, which retain the tip row.
+    pub fn tip_evidence(&self) -> Option<&BlockEvidence> {
+        self.blocks
+            .last()
+            .filter(|row| row.height == self.ledger.height() && row.block_hash == self.native_tip)
+    }
     pub fn engine_genesis_sha256(&self) -> Id {
         self.engine_genesis_sha256
     }

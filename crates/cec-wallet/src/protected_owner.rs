@@ -142,6 +142,8 @@ pub struct SelectedOwner {
     recovery_key: Zeroizing<Id>,
     backend: Zeroizing<Vec<u8>>,
     original: Original,
+    service_policy: super::network_store::ServicePolicyReader,
+    account_context: crate::wallet_accounts::AccountContext,
     records: SelectedRecordKey,
     enrolled: bool,
     restored: Option<crate::pndr_owner_restore::OwnerRestoreReport>,
@@ -1859,6 +1861,8 @@ impl ProtectedSetup {
                     .try_into()
                     .map_err(|_| WalletError::Artifact)?,
             ),
+            service_policy: self.service_policy_reader(data)?,
+            account_context: binding.context,
             enrolled: op.phase == OperationPhase::Enrolled,
             restored: None,
         })
@@ -2373,8 +2377,37 @@ impl SelectedOwner {
         settings: &crate::pndr_owner_runtime::ServiceSettings,
         deadline: Instant,
     ) -> Result<crate::CurrentWallet> {
+        self.open_current_with(request, env, settings, deadline, || Ok(()))
+            .map(|(current, ())| current)
+    }
+    pub(crate) fn open_current_for_direct_history_repair(
+        &self,
+        request: &setup::CreateWallet,
+        env: &setup::SetupEnvironment<'_>,
+        settings: &crate::pndr_owner_runtime::ServiceSettings,
+        deadline: Instant,
+        expected_revision: Option<u64>,
+    ) -> Result<(crate::CurrentWallet, u64)> {
+        self.open_current_with(request, env, settings, deadline, || {
+            let revision = self.direct_service_route_revision()?;
+            if expected_revision.is_some_and(|expected| expected != revision) {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            Ok(revision)
+        })
+    }
+    fn open_current_with<T>(
+        &self,
+        request: &setup::CreateWallet,
+        env: &setup::SetupEnvironment<'_>,
+        settings: &crate::pndr_owner_runtime::ServiceSettings,
+        deadline: Instant,
+        check_route: impl Fn() -> Result<T>,
+    ) -> Result<(crate::CurrentWallet, T)> {
         if self.restored.is_some() {
-            return self.restored_open_current(request, env, settings, deadline);
+            check_route()?;
+            let current = self.restored_open_current(request, env, settings, deadline)?;
+            return Ok((current, check_route()?));
         }
         if request.directory != self.directory
             || <Id>::from(Sha256::digest(setup::protected_request_bytes_for_owner(
@@ -2386,6 +2419,7 @@ impl SelectedOwner {
             return Err(WalletError::RecoveryGuarded);
         }
         let _lease = self.setup_lease()?;
+        let route = check_route()?;
         let services = setup::selected_services(self, env, settings)?;
         let (mut wallet, view) = services.reopen_published(
             &self.directory.join("wallet/indexed-objects-v2"),
@@ -2394,7 +2428,7 @@ impl SelectedOwner {
             Some(deadline),
         )?;
         self.check_store(&mut wallet.store)?;
-        Ok(crate::CurrentWallet {
+        let current = crate::CurrentWallet {
             wallet,
             view,
             genesis: env.genesis.clone(),
@@ -2406,7 +2440,8 @@ impl SelectedOwner {
                 history_cache: env.history_blocks.into(),
                 public_pages_v2: Some(self.directory.join("public-pages")),
             },
-        })
+        };
+        Ok((current, route))
     }
     pub(crate) fn save_recovery(
         &self,
@@ -3175,6 +3210,10 @@ impl SelectedOwner {
         }
         setup::protected_setup_lease(&self.directory, self.vault_id)
     }
+    pub(crate) fn direct_service_route_revision(&self) -> Result<u64> {
+        self.service_policy
+            .direct_revision(self.vault_id, self.public_owner()?, self.account_context)
+    }
     pub(crate) fn check_store(&self, store: &mut WalletStore) -> Result<()> {
         if store.seed_copy()?.as_slice() != &self.secrets[..32]
             || crate::wallet_store::pndr_recovery::joint_enrollment(store)?.0 != self.original.0
@@ -3526,6 +3565,11 @@ impl crate::pndr_owner_runtime::ProtectedRuntimeCustody for SelectedOwner {
     }
     fn setup_lease(&self) -> Result<File> {
         self.setup_lease()
+    }
+    fn check_start_service_policy(&self) -> Result<()> {
+        // The legacy runtime includes provider and recovery routes that have
+        // no selected Tor-required admission, even with PrivateTorV1 release.
+        self.direct_service_route_revision().map(|_| ())
     }
     fn check_store(&self, store: &mut WalletStore) -> Result<()> {
         self.check_store(store)

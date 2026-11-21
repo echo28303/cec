@@ -84,6 +84,23 @@ save. History is for local bookkeeping. A plain receipt is self-reported.
 A selected-output CEC-VIEW file discloses the complete opening and is verified
 with independently selected signed history. [S02 caller and file contract](W21-W27-03-BACKEND.md#s02-local-history-and-selected-receipts)
 
+## W21–W27.03 S03 service routes
+
+Open or reconcile the protected `NativeNetwork`, issue the fresh selected
+wallet session and `AccountRoute`, and attach the session. Then call
+`bind_service_routes` with the installed native catalog. The renderer may
+choose a displayed candidate ID. The trusted host owns dependency pins,
+enrolled keys, full chain trust, endpoints and the SOCKS path.
+
+Display `service_route` for the requested purpose. Show the exact transport
+and service identity from `review_service_route` before saving a deliberate
+choice with `select_service_route`. Preserve the selected mode and show the
+reason when the service is unavailable. For a checked history read, hold the
+native result and render the verified cut only through
+`publish_service_checkpoint`. Retire route views and pending choices on Lock,
+account, network or protected revision changes. Inspect original operations
+through their existing owners. [S03 API and supported operations](W21-W27-03-BACKEND.md#s03-selected-service-profiles)
+
 ## B06 current chain trust join
 
 The trusted native host can provision exact independent pin expectations through

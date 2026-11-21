@@ -466,6 +466,15 @@ impl NativeWallet {
             "START_CONDITIONS",
             require(!self.recovered && !self.recovery_only && self.runtime.is_none()),
         )?;
+        // The original alternate writer cannot start through the unqualified
+        // coordinator while this selected owner requires Tor.
+        let _setup = if let Some(selected) = self.selected.as_ref() {
+            let lease = selected.setup_lease()?;
+            selected.direct_service_route_revision()?;
+            Some(lease)
+        } else {
+            None
+        };
         let shared = self
             .shared_writer
             .as_mut()

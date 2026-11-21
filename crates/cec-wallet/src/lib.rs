@@ -451,6 +451,8 @@ pub enum WalletError {
     Address,
     #[error("WRONG_NETWORK_OR_PROFILE")]
     Network,
+    #[error("SELECTED_SERVICE_TRANSPORT_REQUIRED")]
+    ServiceTransportRequired,
     #[error("INVALID_WALLET_ARTIFACT")]
     Artifact,
     #[error("WALLET_NOT_SYNCHRONIZED")]

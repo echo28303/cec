@@ -250,6 +250,11 @@ impl PrivateTorConfig {
         self.handshake_timeout
     }
 
+    /// Inspect the currently configured SOCKS path without dialing it.
+    pub fn check_socket_available(&self) -> Result<(), PrivateTransportError> {
+        checked_socket(&self.socks_socket).map(|_| ())
+    }
+
     pub fn new(
         socks_socket: impl Into<PathBuf>,
         handshake_timeout: Duration,
@@ -278,7 +283,7 @@ impl PrivateTorConfig {
         let deadline = Instant::now()
             .checked_add(self.handshake_timeout)
             .ok_or(PrivateTransportError::InvalidConfiguration)?;
-        self.connect_until(endpoint, deadline, CONNECT_ATTEMPT_TIMEOUT)
+        self.connect_until(endpoint, deadline, CONNECT_ATTEMPT_TIMEOUT, |_| Ok(()))
     }
 
     /// A parent's absolute deadline caps every attempt, including time spent
@@ -288,11 +293,20 @@ impl PrivateTorConfig {
         endpoint: &PrivateEndpoint,
         parent_deadline: Instant,
     ) -> Result<UnixStream, PrivateTransportError> {
+        self.connect_before_guarded(endpoint, parent_deadline, |_| Ok(()))
+    }
+
+    pub(crate) fn connect_before_guarded(
+        &self,
+        endpoint: &PrivateEndpoint,
+        parent_deadline: Instant,
+        guard: impl FnMut(Instant) -> Result<(), PrivateTransportError>,
+    ) -> Result<UnixStream, PrivateTransportError> {
         let deadline = Instant::now()
             .checked_add(self.handshake_timeout)
             .ok_or(PrivateTransportError::InvalidConfiguration)?
             .min(parent_deadline);
-        self.connect_until(endpoint, deadline, CONNECT_ATTEMPT_TIMEOUT)
+        self.connect_until(endpoint, deadline, CONNECT_ATTEMPT_TIMEOUT, guard)
     }
 
     fn connect_until(
@@ -300,6 +314,7 @@ impl PrivateTorConfig {
         endpoint: &PrivateEndpoint,
         deadline: Instant,
         attempt_timeout: Duration,
+        mut guard: impl FnMut(Instant) -> Result<(), PrivateTransportError>,
     ) -> Result<UnixStream, PrivateTransportError> {
         let mut exhausted = PrivateTransportError::DeadlineExceeded;
         for _ in 0..MAX_CONNECT_ATTEMPTS {
@@ -311,12 +326,13 @@ impl PrivateTorConfig {
             // Recheck the same explicit socket and peer on every attempt. No
             // destination, route, trust pin or transport fallback is selected.
             let identity = checked_socket(&self.socks_socket)?;
+            guard(attempt_deadline)?;
             let mut stream = platform::connect(&self.socks_socket, attempt_deadline)?;
             let after = checked_socket(&self.socks_socket)?;
             if identity != after || !platform::same_uid_peer(&stream)? {
                 return Err(PrivateTransportError::UnsafeSocket);
             }
-            match handshake(&mut stream, endpoint, attempt_deadline) {
+            match handshake(&mut stream, endpoint, attempt_deadline, &mut guard) {
                 Ok(()) => {
                     stream
                         .set_read_timeout(None)
@@ -515,6 +531,7 @@ fn handshake(
     stream: &mut UnixStream,
     endpoint: &PrivateEndpoint,
     deadline: Instant,
+    guard: &mut impl FnMut(Instant) -> Result<(), PrivateTransportError>,
 ) -> Result<(), HandshakeFailure> {
     let mut random = [0_u8; 32];
     File::open("/dev/urandom")
@@ -556,6 +573,7 @@ fn handshake(
     connect.extend_from_slice(&[5, 1, 0, 3, hostname.len() as u8]);
     connect.extend_from_slice(hostname);
     connect.extend_from_slice(&endpoint.port().to_be_bytes());
+    guard(deadline)?;
     write_all(stream, &connect, deadline)?;
     let mut header = [0_u8; 4];
     // A timeout after any reply byte is terminal. Only a complete validated
@@ -840,6 +858,7 @@ mod tests {
             &endpoint(),
             Instant::now() + config.handshake_timeout,
             attempt_timeout,
+            |_| Ok(()),
         )
     }
 
