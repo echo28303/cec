@@ -307,7 +307,40 @@ fn require_empty_private_directory(path: &Path) {
     );
 }
 
-fn check_saved_ready_continuation(root: &Path, open_guard: bool) {
+fn preview_client_original(owner: &Path) -> String {
+    let client = owner.join("runtime-client");
+    let concurrent = owner.join("runtime-client-concurrent");
+    for directory in [&client, &concurrent] {
+        crate::pndr_owner_setup::private_directory(directory).unwrap();
+    }
+    let files = |directory: &Path| {
+        fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                assert!(entry.file_type().unwrap().is_file());
+                entry.file_name().into_string().unwrap()
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(files(&concurrent), ["context.json".to_owned()].into());
+    let mut retained = files(&client);
+    assert!(retained.remove("context.json") && retained.len() == 1);
+    let original = retained
+        .iter()
+        .next()
+        .unwrap()
+        .strip_suffix(".request.json")
+        .unwrap();
+    assert!(pndr_api::hex_id(original, 32));
+    original.to_owned()
+}
+
+fn check_saved_ready_continuation(
+    root: &Path,
+    open_guard: bool,
+    resume_preview: bool,
+) -> Option<String> {
     let owner = binding::owner_root(root);
     let custody = root.join("fee-custody");
     let guard = root.join("owner-chain-guard");
@@ -341,14 +374,19 @@ fn check_saved_ready_continuation(root: &Path, open_guard: bool) {
             path.display()
         );
     }
-    for state in ["runtime-client", "runtime-client-concurrent"] {
-        let path = owner.join(state);
-        match fs::symlink_metadata(&path) {
-            Ok(_) => require_empty_private_directory(&path),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-            Err(error) => panic!("S02 retained client state metadata: {error}"),
+    let original = if resume_preview {
+        Some(preview_client_original(&owner))
+    } else {
+        for state in ["runtime-client", "runtime-client-concurrent"] {
+            let path = owner.join(state);
+            match fs::symlink_metadata(&path) {
+                Ok(_) => require_empty_private_directory(&path),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                Err(error) => panic!("S02 retained client state metadata: {error}"),
+            }
         }
-    }
+        None
+    };
     require_empty_private_directory(&root.join("fee-protected"));
     assert!(
         fs::symlink_metadata(root.join("protected-history-trust.json"))
@@ -356,6 +394,7 @@ fn check_saved_ready_continuation(root: &Path, open_guard: bool) {
             .is_file()
     );
     check_retained_service_inputs(root);
+    original
 }
 
 struct Fixture<'a> {
@@ -1034,6 +1073,7 @@ fn exercise(
     funding: &[Id],
     resume_saved: bool,
     initial_guard: GuardMode,
+    preview_original: Option<String>,
     deadline: Instant,
 ) -> Value {
     let root = &fixture.native.root;
@@ -1042,11 +1082,13 @@ fn exercise(
     let reserve = reserve_bytes(&custody);
     let state_a = fixture.request.directory.join("runtime-client");
     let state_b = fixture.request.directory.join("runtime-client-concurrent");
-    for state in [&state_a, &state_b] {
-        if resume_saved && fs::symlink_metadata(state).is_ok() {
-            require_empty_private_directory(state);
-        } else {
-            crate::pndr_owner_setup::new_directory(state).unwrap();
+    if preview_original.is_none() {
+        for state in [&state_a, &state_b] {
+            if resume_saved && fs::symlink_metadata(state).is_ok() {
+                require_empty_private_directory(state);
+            } else {
+                crate::pndr_owner_setup::new_directory(state).unwrap();
+            }
         }
     }
     let (wallet, session) = fixture.open(deadline, initial_guard);
@@ -1062,7 +1104,21 @@ fn exercise(
         command_id: client.new_contact_command_id().unwrap(),
         request,
     };
-    let no_policy = deliver(&wallet, &session, &client, fresh(&client, request.clone())).1;
+    let no_policy = if let Some(id) = preview_original {
+        let original = client.load(&id).unwrap();
+        assert!(matches!(original.command(),
+            TypedRuntimeCommand::ContactPayment { operation: Command::Contribute { command_id, request: saved } }
+            if command_id == &id && saved == &request));
+        assert!(client.recorded_response(&original).unwrap().is_none());
+        assert!(matches!(
+            client.query_original(&original).unwrap().status,
+            ResponseStatus::Refused
+        ));
+        let grant = approve(&wallet, &session, original.command());
+        client.deliver_once_authorized(&original, &grant).unwrap()
+    } else {
+        deliver(&wallet, &session, &client, fresh(&client, request.clone())).1
+    };
     check_refusal(&no_policy, ResponseCode::ContributionLimitsRequired);
     let selected = pndr_api::ContributionLimitsSelection {
         generation: 1,
@@ -1202,8 +1258,13 @@ fn phase() {
         .remove("open_retained_chain_guard")
         .map(|value| serde_json::from_value(value).unwrap())
         .unwrap_or(false);
+    let resume_preview: bool = fields
+        .remove("resume_retained_preview")
+        .map(|value| serde_json::from_value(value).unwrap())
+        .unwrap_or(false);
     assert!(!(resume_enrolled && resume_saved));
     assert!(!open_guard || resume_saved);
+    assert!(!resume_preview || open_guard);
     let resume = resume_enrolled || resume_saved;
     let setup_height: Option<u64> = fields
         .remove("setup_history_height")
@@ -1218,9 +1279,9 @@ fn phase() {
     if resume_enrolled {
         check_pre_protection_continuation(root);
     }
-    if resume_saved {
-        check_saved_ready_continuation(root, open_guard);
-    }
+    let preview_original = resume_saved
+        .then(|| check_saved_ready_continuation(root, open_guard, resume_preview))
+        .flatten();
     let timeout = native.timeout_seconds.unwrap_or(900);
     assert!((1..=1800).contains(&timeout));
     let deadline = Instant::now() + Duration::from_secs(timeout);
@@ -1366,6 +1427,13 @@ fn phase() {
     } else {
         GuardMode::Create
     };
-    let result = exercise(&fixture, &funding, resume_saved, initial_guard, deadline);
+    let result = exercise(
+        &fixture,
+        &funding,
+        resume_saved,
+        initial_guard,
+        preview_original,
+        deadline,
+    );
     println!("S02_FEE_RESULT {result}");
 }

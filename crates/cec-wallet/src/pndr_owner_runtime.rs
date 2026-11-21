@@ -3496,6 +3496,11 @@ impl OwnerRuntimeHandle {
             return Err(WalletError::FeeAccelerationUnavailable);
         }
         if response.status != ResponseStatus::Observed || !response.valid_for(&review) {
+            #[cfg(test)]
+            eprintln!(
+                "S02_CONTRIBUTION_PREVIEW {}",
+                serde_json::json!({"status": response.status, "code": response.error_code})
+            );
             return Err(WalletError::RecoveryGuarded);
         }
         let Some(Response::ContributionPreview { terms, .. }) = response.contact_payment else {

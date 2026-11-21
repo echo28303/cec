@@ -434,8 +434,18 @@ class Live(a8.Live):
             target_id, setup_height, retained_view, stage = retained
             flag = "resume_enrolled_before_protection" if stage == "enrolled" else "resume_saved_before_contribution"
             resume_fields = {flag: True, "setup_history_height": setup_height}
-            if stage == "guarded":
+            if stage in {"guarded", "preview"}:
                 resume_fields["open_retained_chain_guard"] = True
+            if stage == "preview":
+                resume_fields["resume_retained_preview"] = True
+        with (self.root / "fee-custody/target.reserve").open("rb") as certificate:
+            tag = certificate.read(41)
+        need(len(tag) == 41 and tag[0] & 0x80, "S02_TAGGED_TARGET_RESERVE")
+        # This height only schedules the independent signed capture. The
+        # protected actor still checks the complete historical certificate.
+        reserve_height = struct.unpack_from("<Q", tag, 1)[0]
+        need(reserve_height > 0, "S02_TARGET_RESERVE_HEIGHT")
+        self.wait(lambda: self.tip(a8.ORIGINALS) > reserve_height, "S02_SIGNED_RESERVE_AUTHORITY", 70)
         provider = read(self.root / "pndr-binding.json")["workers"]["provider"]
         self.phase_peak = {}
         submission = None
@@ -644,11 +654,12 @@ def protected_continuation(live, revision, *, initial, previous, stage):
              and not (view / "recovered/account").exists(), "S02_RETAINED_BEFORE_FIRST_CONTRIBUTION")
         guard = view / "owner-chain-guard"
         binding = live.root / "owner/chain-trust-binding"
-        if stage == "guarded":
-            prior = read(previous / "continuation.json")
-            need(prior["original_target"] == target and prior["original_setup_height"] == request["history_height"]
-                 and prior["saved_protection"] and guard.is_dir() and binding.is_file(),
-                 "S02_EXACT_RETAINED_PAYER_GUARD")
+        if stage in {"guarded", "preview"}:
+            need(guard.is_dir() and binding.is_file(), "S02_EXACT_RETAINED_PAYER_GUARD")
+            if stage == "guarded":
+                prior = read(previous / "continuation.json")
+                need(prior["original_target"] == target and prior["original_setup_height"] == request["history_height"]
+                     and prior["saved_protection"], "S02_EXACT_PRIOR_PAYER_CHECKPOINT")
         else:
             need(not guard.exists() and not binding.exists(), "S02_BEFORE_FIRST_PAYER_GUARD")
     floor = events[-2]["height"]
@@ -667,7 +678,7 @@ def protected_continuation(live, revision, *, initial, previous, stage):
         "previous": previous.name, "prior_cleanup_sha256": digest(previous / "cleanup.json"),
         "floor": floor, "stopped_native_floors": floors, "custody_sha256": custody,
         "original_target": target, "original_setup_height": setup_height,
-        "saved_protection": stage != "enrolled", "open_retained_chain_guard": stage == "guarded",
+        "saved_protection": stage != "enrolled", "open_retained_chain_guard": stage in {"guarded", "preview"},
         "protected_view": {"device": view_info.st_dev, "inode": view_info.st_ino},
         "owner_revision": {"build_id": revision_id, "source_commit": provenance["source_commit"],
                            "original_sha256": before["sha256"], "sha256": after["sha256"]},
@@ -678,12 +689,21 @@ def protected_continuation(live, revision, *, initial, previous, stage):
 def run(args):
     root = root_path(args.name)
     previous = root / "ordinary-live"
-    protected_revision = args.resume_protected or args.resume_protected_saved or args.resume_protected_guarded
+    protected_revision = (args.resume_protected or args.resume_protected_saved
+                          or args.resume_protected_guarded or args.resume_protected_preview)
     retained = args.resume_basic or args.resume_fee or protected_revision
-    output = (root / "ordinary-live-reopened" if args.resume_basic else root / "ordinary-live-fee-reopened"
-              if args.resume_fee else root / "ordinary-live-protected-guarded"
-              if args.resume_protected_guarded else root / "ordinary-live-protected-reopened"
-              if protected_revision else previous)
+    if args.resume_basic:
+        output = root / "ordinary-live-reopened"
+    elif args.resume_fee:
+        output = root / "ordinary-live-fee-reopened"
+    elif args.resume_protected_guarded:
+        output = root / "ordinary-live-protected-guarded"
+    elif args.resume_protected_preview:
+        output = root / "ordinary-live-protected-preview-reopened"
+    elif protected_revision:
+        output = root / "ordinary-live-protected-reopened"
+    else:
+        output = previous
     if args.attempt_label is not None:
         need(args.resume_protected_guarded and artifacts.NAME.fullmatch(args.attempt_label),
              "S02_GUARDED_ATTEMPT_LABEL")
@@ -702,7 +722,8 @@ def run(args):
             if args.resume_protected_guarded:
                 checkpoint, stage = root / "ordinary-live-protected-reopened", "guarded"
             else:
-                checkpoint, stage = previous, "saved" if args.resume_protected_saved else "enrolled"
+                checkpoint = previous
+                stage = "preview" if args.resume_protected_preview else "saved" if args.resume_protected_saved else "enrolled"
             protected = protected_continuation(live, protected_revision, initial=previous,
                                                 previous=checkpoint, stage=stage)
         try:
@@ -769,6 +790,7 @@ def main():
     continuation.add_argument("--resume-protected", metavar="OWNER_REVISION_BUILD")
     continuation.add_argument("--resume-protected-saved", metavar="OWNER_REVISION_BUILD")
     continuation.add_argument("--resume-protected-guarded", metavar="OWNER_REVISION_BUILD")
+    continuation.add_argument("--resume-protected-preview", metavar="OWNER_REVISION_BUILD")
     measure.add_argument("--attempt-label")
     measure.set_defaults(action=run)
     args = parser.parse_args()
