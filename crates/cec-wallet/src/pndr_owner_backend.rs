@@ -852,6 +852,7 @@ fn backend_error_class(error: &WalletError) -> &'static str {
         WalletError::NotSynchronized => "not_synchronized",
         WalletError::History => "history",
         WalletError::Receipt => "receipt",
+        WalletError::VerifiableReceiptUnavailable(_) => "verifiable_receipt_unavailable",
         WalletError::Request => "request",
         WalletError::Crypto => "crypto",
         WalletError::Note => "note",

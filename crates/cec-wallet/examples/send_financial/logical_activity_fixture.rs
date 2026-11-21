@@ -1,5 +1,8 @@
 //! Ordinary W21 Activity consumer for the stopped W16 atomic and split owners.
 //! The launcher gives this process private copies at the original bound paths.
+#[path = "logical_activity_fixture/history_export.rs"]
+mod history_export;
+
 use super::*;
 use cec_wallet::{
     native_network::{
@@ -190,7 +193,11 @@ fn check_original(
     ));
 }
 
-fn verify_history(env: &SetupEnvironment<'_>, expected: &Value) -> Value {
+fn verify_history(
+    env: &SetupEnvironment<'_>,
+    expected: &Value,
+    through_successor: bool,
+) -> (Value, VerifiedReplay) {
     let height = expected["verified_height"].as_u64().unwrap();
     let parts = expected["parts"].as_array().unwrap();
     let replay = VerifiedReplay::replay(
@@ -198,19 +205,25 @@ fn verify_history(env: &SetupEnvironment<'_>, expected: &Value) -> Value {
         env.history_helper,
         env.engine_genesis,
         env.history_blocks,
-        height,
+        height + u64::from(through_successor),
     )
     .unwrap();
-    let follow_on = replay
-        .verify_follow_on_until(
-            &env.genesis,
-            env.history_helper,
-            env.engine_genesis,
-            env.history_blocks,
-            Instant::now() + Duration::from_secs(60),
-        )
-        .unwrap();
+    let follow_on = if through_successor {
+        replay.blocks().last().unwrap().clone()
+    } else {
+        replay
+            .verify_follow_on_until(
+                &env.genesis,
+                env.history_helper,
+                env.engine_genesis,
+                env.history_blocks,
+                Instant::now() + Duration::from_secs(60),
+            )
+            .unwrap()
+    };
     assert_eq!(follow_on.height, height + 1);
+    let cut = &replay.blocks()[usize::try_from(height - 1).unwrap()];
+    assert_eq!(cut.height, height);
     let ledger = replay.ledger();
     assert_eq!(ledger.committed_payments().len(), parts.len());
     assert_eq!(ledger.collected_fees(), parts.len() as u128);
@@ -219,15 +232,16 @@ fn verify_history(env: &SetupEnvironment<'_>, expected: &Value) -> Value {
         let inclusion = part["verified_height"].as_u64().unwrap();
         assert_eq!(ledger.applied().get(&tx).unwrap().0, inclusion);
     }
-    json!({
+    let signed = json!({
         "height": height,
-        "native_tip": hex::encode(replay.native_tip()),
-        "state": hex::encode(ledger.state_hash()),
+        "native_tip": hex::encode(cut.block_hash),
+        "state": hex::encode(cut.state_hash),
         "follow_on": follow_on.height,
         "follow_on_hash": hex::encode(follow_on.block_hash),
         "verified_payments": parts.len(),
         "collected_cec": ledger.collected_fees().to_string(),
-    })
+    });
+    (signed, replay)
 }
 
 fn financial_row(
@@ -433,7 +447,12 @@ pub(super) fn run(selection: &Path, selected: &Value, workers: &Workers, phase: 
         serde_json::from_value(selected["history_helper"].clone()).unwrap();
     checked_pin(&helper);
     checked_pin(&workers.archive);
-    let evidence = std::env::var_os("CEC_S01_ACTIVITY_EVIDENCE")
+    let evidence_variable = if phase == "w21-history-export" {
+        "CEC_S02_EXPORT_EVIDENCE"
+    } else {
+        "CEC_S01_ACTIVITY_EVIDENCE"
+    };
+    let evidence = std::env::var_os(evidence_variable)
         .map(PathBuf::from)
         .unwrap();
     let copy = evidence.join("custody-copy");
@@ -462,6 +481,9 @@ pub(super) fn run(selection: &Path, selected: &Value, workers: &Workers, phase: 
         serde_json::from_slice(&fs::read(root().join("s05-financial-final.json")).unwrap())
             .unwrap();
     let split = fixture() == Fixture::S05SplitRepair;
+    if phase == "w21-history-export" {
+        return history_export::run(&env, &evidence, &finality, split);
+    }
     if phase == "w21-activity-head-refusal" {
         assert!(!split);
         return head_refusal(&env, &evidence);
@@ -524,7 +546,7 @@ pub(super) fn run(selection: &Path, selected: &Value, workers: &Workers, phase: 
         return;
     }
 
-    let signed = verify_history(&env, &finality);
+    let (signed, _) = verify_history(&env, &finality, false);
     let owner = open(&env, Role::Payer);
     let client = managed(&owner);
     let window = acquire(&owner, &env, &client, None);

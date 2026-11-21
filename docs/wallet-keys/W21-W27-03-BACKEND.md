@@ -245,3 +245,113 @@ covers a selected isolated direct Send and independent cold original readback. U
 owning calls and scope limits. The
 [pinned design decisions](https://github.com/echo28303/cec-wallet-design/blob/4203b4ca1ca4133800f72afa5e62548e147a9026/docs/decisions/W27-NAVIGATION.md)
 set the S00 cutoff.
+
+## S02 local history and selected receipts
+
+Use the trusted Linux host with the selected operational account unlocked and
+its financial owner stopped. Keep the same `NativeWallet`, session,
+`AccountRoute`, managed client, Activity window and optional `PersonalRecords`
+for the whole flow. Acquire the window using `acquire_retained_activity`.
+Stop and reacquire if an active financial writer prevents export. Exports
+require visible amounts. If Hide Amounts is on, the user can deliberately
+turn it off and acquire a new window before reviewing an export.
+
+1. For history, call `preview_history_export` with a
+   `NativeHistoryExportScope`, `NativeHistoryExportFormat::Csv` or `Json`,
+   and the absolute path to a new local file. An optional Activity key scopes
+   the export to that operation and its descendants. Typed direction, kind,
+   status, asset and local retention dates can narrow the selection. Free-text
+   Activity search can match private display metadata and is unavailable as
+   an export selector.
+2. For a plain receipt, call `preview_plain_receipt` with one Activity key,
+   an approved recipient leg index or authenticated incoming output index,
+   the intended audience and a new local path. An eligible outgoing payment
+   needs verified inclusion. The summary identifies the exact atomic amount,
+   full asset and wallet network context, inclusion height and observed cut.
+   It includes signed settlement time and initial protection when supported.
+   Outgoing details name the approved recipient root. The intended audience
+   appears only in the review.
+3. For a CEC-VIEW file, call `preview_retained_cec_view_receipt` with the
+   matching stopped owner and a separately selected `VerifiedReplay`. The
+   replay binds the authenticated initial state, profile and signed successor
+   R=F+1. The stopped owner may be at F when the public replay already holds R.
+   Missing compatible history or a missing eligible opening returns
+   `VerifiableReceiptUnavailable`. A plain summary requires its own selection
+   and approval.
+4. Present the callback's exact details, destination, length, SHA-256 and
+   warnings. Keep the opaque action and its attempt ID in trusted native
+   memory. Drop the action to cancel. A new review replaces a pending review
+   in the same Activity window. After explicit acceptance, use
+   `NativeWallet::authorize_sensitive` with the enrolled factor and the
+   action's `authorization_preview()`, then pass the action and that grant to
+   `save_activity_export`. The review callback must avoid native reentry.
+   Clear private display copies on Lock or selection change.
+
+### Saved history format
+
+Version 1 has a shared allowlisted record model. JSON contains `metadata` and
+`rows`. CSV uses the same ordered fields plus `metadata_json` in a leading
+`metadata` record. The fixed header lists every field. Both include the wallet,
+account and full installed context, requested scope, record and logical
+operation counts, known date ranges, history cut and explicit coverage gaps.
+Filtering uses the local retention date per operation. Rows without that date
+are excluded by date filters and counted. The asset filter narrows amount legs.
+An operation's CEC fee remains attached to that original.
+
+An operation or child owns its approved and collected fee, fee status, and
+available reservation and restriction evidence. A split group records
+association. Each selected child keeps its own original and group identifiers.
+Principal appears in leg rows keyed by their activity and recipient/output
+index. A contribution keeps its own fee and target transaction. Treat
+`amount_role` as the accounting meaning of a leg. A Reserve-only intent is
+different from a confirmed payment. Local retention and observation times have
+separate fields from authenticated inclusion height and signed settlement time.
+Absent quantities and times are JSON null or empty CSV cells. Unknown collection
+has an explicit fee state. A finite capture can be partial even when each selected
+record is complete.
+
+IDs are full lowercase hex. Atomic quantities and wide integers are decimal
+strings. CSV is UTF-8 with CRLF records and quoted cells. A reversible leading
+apostrophe protects a cell starting outside ASCII letters or digits. One
+leading apostrophe is removed when decoding those escaped CSV cells. Import
+quantities and identifiers into spreadsheets as **text** to preserve every
+digit. JSON preserves their exact strings. Both formats omit personal
+annotations, contact data, messages, recipient roots, opening material,
+credentials, raw commands, proofs and private paths.
+
+### Receipt scope and publication
+
+Plain receipts are self-reported summaries. CEC-VIEW uses the existing
+`CECVSP01` selected-output carrier, including the complete opening and its
+sensitive owner and rho fields. Show that release in the native review. The
+stopped Activity adapter authenticates the selected source, asset, amount,
+transaction and output against the guarded disclosure owner and checked replay.
+The existing verifier admits ordinary Transfer and qualified native Swap
+Claim/Refund payout index zero. The Activity adapter needs a genuine selected
+leg with available owner evidence. Outgoing Swap Activity currently lacks that
+projection. Swap Fund, change, nonzero Swap payout indexes, control and broader
+grants are outside this path. Only the selected historical output is disclosed.
+The file carries no claim about human identity, sender or reader
+acknowledgment, current spent status, or future spendability. Use the separate
+`cec-disclosure verify` with independently pinned trust to verify a saved file.
+[CEC-VIEW record and verifier](../disclosure/CONTRACT.md#standalone-authenticated-verifier)
+
+The destination must have an owner-private mode 0700 parent. Native code
+checks every path component without following symlinks, binds the parent
+identity, and refuses occupied destinations. Staging uses a mode 0600 anonymous
+Linux file where the filesystem supports it. Final no-clobber publication and
+sync hold the selected wallet's CURRENT, session, network and optional
+personal revision, as well as the stopped financial writer lock. A change to
+the captured head, selection or parent requires another review. Revocation
+before publication discards the staged file. Failure after linking returns
+`PersistenceUncertain`. Keep the original attempt, path, expected digest and
+length, reconcile the existing file privately, and require a fresh review for
+any subsequent save. Never overwrite the original file. Consider whether the
+local folder is shared or synced before saving. Share the file separately and
+deliberately.
+
+The ordinary external `send_financial --phase w21-history-export` consumer
+exercises this stopped-owner handoff. Export reuses Activity, the guarded
+selected-output reader and the native sensitive approval. There is no separate
+financial ledger, signing, financial dispatch or upload. Service profiles and
+provider routing belong to S03.

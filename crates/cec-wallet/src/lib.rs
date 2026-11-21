@@ -428,6 +428,17 @@ fn run_proof_builder<T: Send>(
     }
 }
 
+/// Safe native reason for declining a selected-output CEC-VIEW review.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum VerifiableReceiptReason {
+    #[error("independently authenticated history with the matching signed successor is required")]
+    IndependentHistoryRequired,
+    #[error("the exact original output or its authenticated opening is unavailable")]
+    SelectedOutputUnavailable,
+    #[error("the selected output origin or native profile is unsupported")]
+    UnsupportedOriginOrProfile,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum WalletError {
     #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
@@ -448,6 +459,8 @@ pub enum WalletError {
     History,
     #[error("INVALID_RECEIPT")]
     Receipt,
+    #[error("VERIFIABLE_RECEIPT_UNAVAILABLE: {0}")]
+    VerifiableReceiptUnavailable(VerifiableReceiptReason),
     #[error("RECIPIENT_OR_AMOUNT_MISMATCH")]
     Request,
     #[error("NATIVE_CRYPTOGRAPHY_FAILED")]

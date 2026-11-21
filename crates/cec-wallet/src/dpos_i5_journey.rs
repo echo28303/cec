@@ -222,6 +222,7 @@ fn capacity_error_class(error: &crate::WalletError) -> &'static str {
         WalletError::NotSynchronized => "not_synchronized",
         WalletError::History => "history",
         WalletError::Receipt => "receipt",
+        WalletError::VerifiableReceiptUnavailable(_) => "verifiable_receipt_unavailable",
         WalletError::Request => "request",
         WalletError::Crypto => "crypto",
         WalletError::Note => "note",

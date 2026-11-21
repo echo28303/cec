@@ -70,6 +70,20 @@ available in detail. The host applies lifecycle events immediately and conceals
 private copies on Lock, close or selection change. Reacquire after unlock or a
 binding change. [S01 Activity caller contract](W21-W27-03-BACKEND.md#s01-logical-activity)
 
+## W21–W27.03 S02 local exports and receipts
+
+Open the selected operational wallet with visible amounts and acquire retained
+Activity while the financial owner is stopped. The trusted host keeps the
+Activity window and file picker paths, and calls the native history or selected
+receipt preview. Show the precise scope, coverage, disclosed fields and new
+local target before requesting one fresh sensitive approval. Cancel by dropping
+the action and conceal private copies on Lock or selection change. Only a
+successful native save establishes a completed local output. Reconcile an
+uncertain result against its original path and digest before starting another
+save. History is for local bookkeeping. A plain receipt is self-reported.
+A selected-output CEC-VIEW file discloses the complete opening and is verified
+with independently selected signed history. [S02 caller and file contract](W21-W27-03-BACKEND.md#s02-local-history-and-selected-receipts)
+
 ## B06 current chain trust join
 
 The trusted native host can provision exact independent pin expectations through

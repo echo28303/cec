@@ -19,6 +19,20 @@ use std::{
     collections::{BTreeMap, BTreeSet},
 };
 
+#[path = "native_logical_activity/export.rs"]
+mod export;
+#[path = "native_logical_activity/export_file.rs"]
+mod export_file;
+#[path = "native_logical_activity/history_export.rs"]
+mod history_export;
+#[path = "native_logical_activity/receipt_proof.rs"]
+mod receipt_proof;
+
+pub use export::{
+    NativeActivityExportAction, NativeActivityExportPreview, NativeActivityExportSaved,
+};
+pub use history_export::{NativeHistoryExportFormat, NativeHistoryExportScope};
+
 /// The owner page and the displayed page are each bounded independently.
 pub const NATIVE_ACTIVITY_PAGE_MAX: u16 = crate::pndr_api::MAX_ACTIVITY;
 const SEARCH_BYTES_MAX: usize = 256;
@@ -185,6 +199,8 @@ pub enum NativeActivitySplitPartState {
 
 #[derive(Serialize)]
 pub struct NativeActivitySplitDetail {
+    #[serde(skip)]
+    batch_id: Id,
     pub parts: Vec<NativeActivitySplitPart>,
     /// Present only after collection and initial protection for every part.
     pub collected_fee_cec: Option<DisplayValue<Amount>>,
@@ -293,6 +309,8 @@ struct ActivityData {
     coverage: NativeActivityCoverage,
     owner: ActivityOwnerSnapshot,
     rows: Vec<NativeLogicalActivityDetail>,
+    hide_amounts: bool,
+    pending_export: Arc<Mutex<Option<export::PreparedExport>>>,
 }
 
 #[derive(Default)]
@@ -1084,6 +1102,8 @@ impl NativeNetwork {
                     coverage: collected.coverage,
                     owner: collected.owner,
                     rows: collected.rows,
+                    hide_amounts: scope.hide,
+                    pending_export: Arc::default(),
                 });
                 Ok(NativeActivityWindow(id))
             })?
@@ -1321,6 +1341,7 @@ fn project_split(
             dates,
         },
         body: NativeActivityBody::Split(NativeActivitySplitDetail {
+            batch_id: id,
             parts,
             collected_fee_cec,
         }),
@@ -1701,6 +1722,7 @@ mod tests {
         contribution.row.assets = vec![hex::encode(cec_nam::note::NATIVE)];
         child.follow_ups.push(contribution);
         split.body = NativeActivityBody::Split(NativeActivitySplitDetail {
+            batch_id: [3; 32],
             parts: vec![NativeActivitySplitPart {
                 assigned_part: 1,
                 original_id: child.row.original_id.clone().unwrap(),

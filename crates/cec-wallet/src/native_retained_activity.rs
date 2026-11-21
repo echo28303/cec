@@ -1,16 +1,18 @@
 //! Scoped Activity reads of a stopped protected native owner. The retained
 //! head establishes historical evidence without a provider or a wallet actor.
 use crate::{
-    Result, WalletError,
+    Id, Result, VerifiableReceiptReason, WalletError,
     native_session::{NativeWallet, Session},
-    pndr_api::{self, PassiveActivityPage, PassiveOriginalObservation},
+    pndr_api::{self, FeeCut, PassiveActivityPage, PassiveOriginalObservation},
     pndr_contact_runtime::ContactRuntime,
-    pndr_owner_backend::{passive_activity_page, passive_original_at_cut},
+    pndr_disclosure::{DisclosurePreview, DisclosureSelector},
+    pndr_owner_backend::{disclosure_selection, passive_activity_page, passive_original_at_cut},
     wallet_v2::WalletV2,
 };
 use cec_abci::{genesis::ApplicationGenesis, incremental::VerifiedIncremental};
 use cec_crypto::pndr_contacts::RequestContext;
 use std::time::{SystemTime, UNIX_EPOCH};
+use zeroize::Zeroizing;
 
 /// Opaque selection of a stopped owner's retained Activity source. No opened
 /// financial store, permission to sign, or provider state is retained here.
@@ -24,6 +26,7 @@ pub(crate) struct NativeRetainedActivityRead {
     wallet: WalletV2,
     view: VerifiedIncremental,
     context: RequestContext,
+    own_root: Id,
 }
 
 impl NativeWallet {
@@ -45,6 +48,10 @@ impl NativeWallet {
 }
 
 impl NativeRetainedActivityOwner<'_> {
+    pub(crate) fn genesis(&self) -> &ApplicationGenesis {
+        self.genesis
+    }
+
     pub(crate) fn check_scope(&self, wallet: &NativeWallet, session: &Session) -> Result<()> {
         if !std::ptr::eq(self.wallet, wallet) || !wallet.runtime_is_finished() {
             return Err(WalletError::RecoveryGuarded);
@@ -80,6 +87,11 @@ impl NativeRetainedActivityOwner<'_> {
         .map_err(|_| WalletError::History)?;
         let context = view.context();
         let mut source = NativeRetainedActivityRead {
+            // The existing disclosure consent digest uses the protected
+            // receiving root, which is distinct from the NAM financial owner.
+            own_root: selected.secrets()[128..160]
+                .try_into()
+                .map_err(|_| WalletError::Artifact)?,
             context: RequestContext {
                 network: context.network,
                 config: context.config,
@@ -134,5 +146,59 @@ impl NativeRetainedActivityRead {
             .map_err(|_| WalletError::History)?
             .as_secs();
         passive_original_at_cut(&mut self.wallet, &mut self.view, &operation, observed_at).map(Some)
+    }
+
+    pub(crate) fn check_receipt_observation(&self, observed: &FeeCut) -> Result<()> {
+        let block_hash =
+            observed
+                .block_hash_hex
+                .as_ref()
+                .ok_or(WalletError::VerifiableReceiptUnavailable(
+                    VerifiableReceiptReason::IndependentHistoryRequired,
+                ))?;
+        let (height, native_hash) = self
+            .view
+            .selected_native_anchor()
+            .map_err(|_| WalletError::History)?;
+        if observed.height != height
+            || observed.state_hash_hex != hex::encode(self.view.state_hash())
+            || *block_hash != hex::encode(native_hash)
+        {
+            return Err(WalletError::History);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn selected_receipt_opening(
+        &mut self,
+        selector: &DisclosureSelector,
+    ) -> Result<(DisclosurePreview, Zeroizing<Vec<u8>>)> {
+        if selector.include_change() || !selector.valid() {
+            return Err(WalletError::VerifiableReceiptUnavailable(
+                VerifiableReceiptReason::UnsupportedOriginOrProfile,
+            ));
+        }
+        // For outgoing Transfer, the same guarded outbox reader used by
+        // `select` checks that role=recipient and leg=i are bound to actual
+        // canonical output i and to quote leg i. Reuse that join.
+        let (preview, record) =
+            disclosure_selection::select(&mut self.wallet, &mut self.view, selector, self.own_root)
+                .map_err(|error| match error {
+                    WalletError::Request
+                    | WalletError::UnknownOperation
+                    | WalletError::NotSynchronized => WalletError::VerifiableReceiptUnavailable(
+                        VerifiableReceiptReason::SelectedOutputUnavailable,
+                    ),
+                    error => error,
+                })?;
+        if preview.origin != cec_disclosure::ReceiptOrigin::Transfer {
+            let profile = self.view.network_descriptor();
+            if !profile.swaps_freshness_component() && !profile.swaps_s18_local() {
+                return Err(WalletError::VerifiableReceiptUnavailable(
+                    VerifiableReceiptReason::UnsupportedOriginOrProfile,
+                ));
+            }
+        }
+        Ok((preview, record))
     }
 }

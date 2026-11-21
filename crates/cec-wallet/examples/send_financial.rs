@@ -502,7 +502,10 @@ fn main() {
         && phase[0] == "--phase"
         && matches!(
             phase[1].as_str(),
-            "w21-activity" | "w21-activity-cold" | "w21-activity-head-refusal"
+            "w21-activity"
+                | "w21-activity-cold"
+                | "w21-activity-head-refusal"
+                | "w21-history-export"
         )
     {
         return logical_activity_fixture::run(&config, &selected, &workers, &phase[1]);
