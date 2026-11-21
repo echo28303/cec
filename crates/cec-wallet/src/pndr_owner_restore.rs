@@ -1894,6 +1894,14 @@ fn publication_authority_with_dependencies_inner(
     // archive trust and FENCE/writer admission remain independent below/above.
     #[cfg(feature = "pndr-local-network-candidate")]
     let transport = match genesis {
+        Some(genesis) if genesis.ledger().descriptor().dpos_s02_candidate() => {
+            UnixTransport::new_s02_for_capacity_with_archive_codec(
+                endpoint,
+                pair.capacity,
+                codec,
+                genesis,
+            )
+        }
         Some(genesis) if genesis.ledger().descriptor().dpos_b04_local() => {
             UnixTransport::new_b04_for_capacity_with_archive_codec(
                 endpoint,

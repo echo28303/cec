@@ -60,6 +60,10 @@ target, Reserve and group under that history. The S02 payer's isolated
 archive verifier allows 24 GiB of tmpfs scratch. This fits the fixed
 maintenance floor, two existing completion credits, and the bounded
 archive during concurrent reservations and same-account recovery.
+Publication over the checked S02 owner endpoint can use the time
+remaining under its caller's original cutoff, bounded by the existing
+600-second maximum. A missing reply after dispatch leaves the decision
+uncertain.
 
 ## T01 development run
 

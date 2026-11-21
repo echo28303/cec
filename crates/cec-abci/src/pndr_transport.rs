@@ -199,7 +199,7 @@ fn admitted_deadline(budget: Duration) -> Result<Instant> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DeadlineMode {
     Legacy,
-    CheckedB06Publication,
+    CheckedPublication,
 }
 
 #[cfg(test)]
@@ -218,7 +218,7 @@ fn admitted_s28_deadline_mode(op: u8, mode: DeadlineMode) -> Result<Instant> {
             .map(|deadline| deadline.min(parent))
             .filter(|deadline| *deadline > Instant::now())
             .ok_or(Error::Unavailable),
-        (3, Some(parent)) if mode == DeadlineMode::CheckedB06Publication => Instant::now()
+        (3, Some(parent)) if mode == DeadlineMode::CheckedPublication => Instant::now()
             .checked_add(budget)
             .map(|deadline| deadline.min(parent))
             .filter(|deadline| *deadline > Instant::now())
@@ -630,7 +630,7 @@ impl UnixTransport {
         }
         let mut transport =
             Self::new_for_capacity_with_archive_codec(endpoint, capacity, archive_codec)?;
-        transport.deadline_mode = DeadlineMode::CheckedB06Publication;
+        transport.deadline_mode = DeadlineMode::CheckedPublication;
         Ok(transport)
     }
     /// B04's separate admitted owner/recipient domains share the bounded
@@ -670,7 +670,41 @@ impl UnixTransport {
         }
         let mut transport =
             Self::new_for_capacity_with_archive_codec(endpoint, capacity, archive_codec)?;
-        transport.deadline_mode = DeadlineMode::CheckedB06Publication;
+        transport.deadline_mode = DeadlineMode::CheckedPublication;
+        Ok(transport)
+    }
+    /// Select the same bounded publication behavior for the admitted S02
+    /// payer and its exact same-pair endpoint.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn new_s02_for_capacity_with_archive_codec(
+        endpoint: &Path,
+        capacity: Capacity,
+        archive_codec: ArchiveCodec,
+        genesis: &crate::genesis::ApplicationGenesis,
+    ) -> Result<Self> {
+        let descriptor = genesis.ledger().descriptor();
+        if !descriptor.dpos_s02_candidate()
+            || !descriptor.network_admission_allowed()
+            || capacity != Capacity::DposI5LocalV1
+            || archive_codec != ArchiveCodec::DposI5LocalV1
+        {
+            return Err(Error::Guarded);
+        }
+        let permit = descriptor.local_pndr_authorization().ok_or(Error::Guarded)?;
+        if permit.retained_live().is_none() || permit.b10_owner().is_none() {
+            return Err(Error::Guarded);
+        }
+        let binding = cec_core::pndr_dpos_s02_binding::verify_manifest(permit.manifest())
+            .map_err(|_| Error::Guarded)?;
+        if binding.capacity != capacity.identity()
+            || binding.owners.len() != 1
+            || endpoint != binding.owners[0].endpoint_root.join("c.sock")
+        {
+            return Err(Error::Guarded);
+        }
+        let mut transport =
+            Self::new_for_capacity_with_archive_codec(endpoint, capacity, archive_codec)?;
+        transport.deadline_mode = DeadlineMode::CheckedPublication;
         Ok(transport)
     }
     fn request(&self, op: u8, body: &[u8]) -> Result<Vec<u8>> {
@@ -763,7 +797,7 @@ fn selected_exchange_bounded(
     // Refuse before any request bytes; later reads stay unavailable and a lost
     // ESCAPE decision stays unknown under the existing classification below.
     if (matches!(op, 1 | 2 | 17)
-        || (op == 3 && deadline_mode == DeadlineMode::CheckedB06Publication))
+        || (op == 3 && deadline_mode == DeadlineMode::CheckedPublication))
         && started >= deadline
     {
         let _ = writeln!(
@@ -1494,7 +1528,7 @@ mod tests {
             let parent = Instant::now() + Duration::from_secs(2);
             let _scope = request_deadline_scope(parent);
             let legacy = admitted_s28_deadline(op);
-            let checked = admitted_s28_deadline_mode(op, DeadlineMode::CheckedB06Publication);
+            let checked = admitted_s28_deadline_mode(op, DeadlineMode::CheckedPublication);
             assert_eq!(
                 legacy,
                 if matches!(op, 1 | 2 | 17) {
@@ -1514,19 +1548,19 @@ mod tests {
             let _cannot_widen = request_deadline_scope(parent + Duration::from_secs(1000));
             assert_eq!(current_request_deadline(), Some(parent));
             assert_eq!(
-                admitted_s28_deadline_mode(3, DeadlineMode::CheckedB06Publication),
+                admitted_s28_deadline_mode(3, DeadlineMode::CheckedPublication),
                 Ok(parent)
             );
         }
         let before = Instant::now();
-        let unscoped = admitted_s28_deadline_mode(3, DeadlineMode::CheckedB06Publication).unwrap();
+        let unscoped = admitted_s28_deadline_mode(3, DeadlineMode::CheckedPublication).unwrap();
         assert!(
             unscoped >= before + Duration::from_secs(600)
                 && unscoped <= Instant::now() + Duration::from_secs(600)
         );
         let _expired = request_deadline_scope(Instant::now() - Duration::from_millis(1));
         assert_eq!(
-            admitted_s28_deadline_mode(3, DeadlineMode::CheckedB06Publication),
+            admitted_s28_deadline_mode(3, DeadlineMode::CheckedPublication),
             Err(Error::Unavailable)
         );
     }
@@ -1552,7 +1586,7 @@ mod tests {
         let parent = Instant::now() + Duration::from_secs(2);
         let _scope = request_deadline_scope(parent);
         assert_eq!(admitted_s28_deadline(3), Err(Error::Unavailable));
-        let deadline = admitted_s28_deadline_mode(3, DeadlineMode::CheckedB06Publication).unwrap();
+        let deadline = admitted_s28_deadline_mode(3, DeadlineMode::CheckedPublication).unwrap();
         assert_eq!(deadline, parent);
         assert_eq!(
             selected_exchange_bounded(
@@ -1562,7 +1596,7 @@ mod tests {
                 deadline,
                 MAX_RESPONSE,
                 false,
-                DeadlineMode::CheckedB06Publication
+                DeadlineMode::CheckedPublication
             )
             .unwrap(),
             b"reply"
@@ -1585,7 +1619,7 @@ mod tests {
                 Instant::now() - Duration::from_millis(1),
                 MAX_RESPONSE,
                 false,
-                DeadlineMode::CheckedB06Publication
+                DeadlineMode::CheckedPublication
             ),
             Err(Error::Unavailable)
         );
@@ -1613,7 +1647,7 @@ mod tests {
                 Instant::now() + Duration::from_secs(1),
                 MAX_RESPONSE,
                 false,
-                DeadlineMode::CheckedB06Publication
+                DeadlineMode::CheckedPublication
             ),
             Err(Error::UnknownDecision)
         );

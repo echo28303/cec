@@ -2705,6 +2705,18 @@ impl PndrOwnerServices {
     ) -> std::result::Result<UnixTransport, cec_abci::pndr_publication::Error> {
         let endpoint = self.config.endpoint_root.join("c.sock");
         #[cfg(feature = "pndr-local-network-candidate")]
+        if self.genesis.ledger().descriptor().dpos_s02_candidate() {
+            if self.protected.is_none() || self.receiver_evidence.is_some() {
+                return Err(cec_abci::pndr_publication::Error::Guarded);
+            }
+            return UnixTransport::new_s02_for_capacity_with_archive_codec(
+                &endpoint,
+                capacity,
+                self.config.archive_codec,
+                &self.genesis,
+            );
+        }
+        #[cfg(feature = "pndr-local-network-candidate")]
         if (self.genesis.ledger().descriptor().dpos_b06_local()
             || self.genesis.ledger().descriptor().dpos_b04_local())
         {
