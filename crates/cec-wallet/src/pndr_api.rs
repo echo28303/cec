@@ -51,6 +51,10 @@ pub enum Command {
         request: ContributionRequest,
         max_age_seconds: u64,
     },
+    PreviewContribution {
+        command_id: String,
+        request: ContributionRequest,
+    },
     ContributionLimits,
     SetContributionLimits {
         expected_generation: u64,
@@ -177,6 +181,7 @@ impl Command {
             Self::Confirm { command_id, .. }
             | Self::Supply { command_id, .. }
             | Self::Contribute { command_id, .. }
+            | Self::PreviewContribution { command_id, .. }
             | Self::Reserve { command_id, .. }
             | Self::FeeEvidence { command_id }
             | Self::Continue { command_id }
@@ -273,6 +278,10 @@ impl Command {
                 request,
             } => hex_id(command_id, 32) && request.valid(),
             Self::Contribute {
+                command_id,
+                request,
+            }
+            | Self::PreviewContribution {
                 command_id,
                 request,
             } => hex_id(command_id, 32) && request.valid(),
@@ -676,6 +685,34 @@ impl ContributionRequest {
         })
     }
 }
+
+/// Terms displayed before approving one exact contribution. The fee is the
+/// additional CEC amount in atoms and the profile belongs to the verified target.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContributionTerms {
+    pub target_id_hex: String,
+    #[serde(with = "atomic_fee")]
+    pub added_fee_atoms: u64,
+    pub profile_hex: String,
+}
+impl ContributionTerms {
+    fn valid(&self) -> bool {
+        hex_id(&self.target_id_hex, 64)
+            && self.added_fee_atoms > 0
+            && hex_id(&self.profile_hex, 64)
+    }
+
+    pub(crate) fn matches_request(&self, request: &ContributionRequest) -> bool {
+        self.added_fee_atoms == request.fee
+            && request.target().is_ok_and(|target| {
+                matches!(target.body.kind, cec_nam::operation::Kind::Transfer)
+                    && self.profile_hex == hex::encode(target.body.context.proof)
+                    && target.identity().is_ok_and(|id| self.target_id_hex == hex::encode(id))
+            })
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ContributionApproval {
@@ -1334,6 +1371,10 @@ pub enum Response {
         request: ContributionRequest,
         estimate: crate::fee_estimator::FeeEstimate,
     },
+    ContributionPreview {
+        command_id: String,
+        terms: ContributionTerms,
+    },
     ContributionLimits {
         selection: Option<ContributionLimitsSelection>,
     },
@@ -1470,6 +1511,16 @@ impl Response {
                             .checked_sub(estimate.estimated_at)
                             .is_some_and(|n| n <= *max_age_seconds)
                 }
+                (
+                    Self::ContributionPreview {
+                        command_id: observed,
+                        terms,
+                    },
+                    Command::PreviewContribution {
+                        command_id,
+                        request,
+                    },
+                ) => observed == command_id && terms.matches_request(request),
                 (Self::ContributionLimits { .. }, Command::ContributionLimits) => true,
                 (
                     Self::ContributionLimits {
@@ -1649,6 +1700,9 @@ impl Response {
             }
             Self::ContributionEstimate { request, estimate } => {
                 request.valid() && estimate.valid() && estimate.amounts.is_empty()
+            }
+            Self::ContributionPreview { command_id, terms } => {
+                hex_id(command_id, 32) && terms.valid()
             }
             Self::ContributionLimits { selection } => selection
                 .is_none_or(|selected| selected.generation > 0 && selected.limits.valid()),
@@ -2141,6 +2195,10 @@ enum CommandWire {
         request: ContributionRequest,
         max_age_seconds: u64,
     },
+    PreviewContribution {
+        command_id: String,
+        request: ContributionRequest,
+    },
     ContributionLimits,
     SetContributionLimits {
         expected_generation: u64,
@@ -2283,6 +2341,13 @@ impl<'de> Deserialize<'de> for Command {
             } => Self::EstimateContribution {
                 request,
                 max_age_seconds,
+            },
+            CommandWire::PreviewContribution {
+                command_id,
+                request,
+            } => Self::PreviewContribution {
+                command_id,
+                request,
             },
             CommandWire::ContributionLimits => Self::ContributionLimits,
             CommandWire::SetContributionLimits {

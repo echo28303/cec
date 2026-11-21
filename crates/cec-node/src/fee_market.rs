@@ -1,6 +1,10 @@
 //! Ordinary bounded fee-market API/peer dispatch. A Reserve response is exclusion
 //! evidence, and an engine submission is availability; neither is native finality.
-use crate::{Node, collector, error, peer, publish_reference, receipt_relay};
+use crate::{
+    Node, collector, error,
+    metrics::{Diagnostic, Origin, Outcome, Stage},
+    peer, publish_reference, receipt_relay,
+};
 use cec_api::{Code, Result};
 use cec_core::{
     Id,
@@ -103,33 +107,47 @@ async fn conditional(
         let payment = payment.clone();
         let reserve = reserve.clone();
         jobs.push(async move {
-            if peer == node.own_peer {
-                let local = node.clone();
-                node.collector_blocking(move || vote(&local, &target, &payment, &reserve, binding))
-                    .await
-            } else {
-                let packet = cec_network::fixed::encode(
-                    &node.context,
-                    15,
-                    collector::request_id()?,
-                    &body,
-                    node.descriptor.limits().max_frame_bytes,
-                )
-                .map_err(error::network)?;
-                let raw = node
-                    .network
-                    .request(peer, packet)
-                    .await
+            let mut origin = Origin::Local;
+            let result = async {
+                if peer == node.own_peer {
+                    let local = node.clone();
+                    node.collector_blocking(move || vote(&local, &target, &payment, &reserve, binding))
+                        .await
+                } else {
+                    origin = Origin::Transport;
+                    let packet = cec_network::fixed::encode(
+                        &node.context,
+                        15,
+                        collector::request_id()?,
+                        &body,
+                        node.descriptor.limits().max_frame_bytes,
+                    )
                     .map_err(error::network)?;
-                peer::parse_vote_with_roster(
-                    &node,
-                    &roster,
-                    &raw,
-                    index,
-                    Phase::ConditionalPublish,
-                    statement,
-                )
+                    let raw = node
+                        .network
+                        .request(peer, packet)
+                        .await
+                        .map_err(error::network)?;
+                    origin = Origin::Remote;
+                    peer::parse_vote_with_roster(
+                        &node,
+                        &roster,
+                        &raw,
+                        index,
+                        Phase::ConditionalPublish,
+                        statement,
+                    )
+                }
             }
+            .await;
+            // The offer may never have been published. Record its bounded
+            // result and public roster slot without identifying the original.
+            let mut diagnostic =
+                Diagnostic::new(None, Stage::ConditionalPublish, origin, Outcome::Started)
+                    .result(&result);
+            diagnostic.peer_index = Some(index);
+            node.metrics.diagnostic(diagnostic);
+            result
         });
     }
     let mut votes = Vec::new();

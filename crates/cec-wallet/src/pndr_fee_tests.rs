@@ -669,8 +669,38 @@ fn contribution_approval_retains_public_target_own_funding_and_exact_slot() {
     let session = gate
         .open_session_if(&gate.authentication_stamp().unwrap())
         .unwrap();
-    let preview = gate.preview_runtime(&session, &command).unwrap();
-    let grant = gate.approve_ordinary(&session, &preview).unwrap();
+    let terms = crate::pndr_api::ContributionTerms {
+        target_id_hex: hex::encode(target.identity().unwrap()),
+        added_fee_atoms: request.fee,
+        profile_hex: hex::encode(target.body.context.proof),
+    };
+    assert!(gate.preview_runtime(&session, &command).is_err());
+    let preview = gate
+        .preview_contribution(&session, &command, terms.clone())
+        .unwrap();
+    assert_eq!(preview.contribution_terms(), Some(&terms));
+    assert!(gate.approve_ordinary(&session, &preview).is_err());
+    for changed in [
+        crate::pndr_api::ContributionTerms {
+            target_id_hex: "ab".repeat(32),
+            ..terms.clone()
+        },
+        crate::pndr_api::ContributionTerms {
+            added_fee_atoms: request.fee + 1,
+            ..terms.clone()
+        },
+        crate::pndr_api::ContributionTerms {
+            profile_hex: "cd".repeat(32),
+            ..terms.clone()
+        },
+    ] {
+        assert!(
+            gate.preview_contribution(&session, &command, changed.clone())
+                .is_err()
+        );
+        assert!(gate.approve_contribution(&session, &preview, &changed).is_err());
+    }
+    let grant = gate.approve_contribution(&session, &preview, &terms).unwrap();
     let mut changed_fee = request.clone();
     changed_fee.fee += 1;
     assert!(

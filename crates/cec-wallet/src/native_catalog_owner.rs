@@ -752,6 +752,16 @@ impl RecoveredMasterWallet {
         self.lifecycle.check_pending()?;
         self.wallet.approve(&self.session, preview)
     }
+    /// Confirm the exact terms displayed from a contribution preview.
+    pub fn approve_contribution(
+        &self,
+        preview: &ActionPreview,
+        displayed: &crate::pndr_api::ContributionTerms,
+    ) -> Result<crate::interactive_authority::WireAuthorization> {
+        self.lifecycle.check_pending()?;
+        self.wallet
+            .approve_contribution(&self.session, preview, displayed)
+    }
     pub fn client(&self, socket: &Path, state: &Path) -> Result<RuntimeClient> {
         self.lifecycle.check_pending()?;
         self.wallet.client(&self.session, socket, state)

@@ -1,14 +1,14 @@
 //! Disposable continuation through the actual protected wallet actor and its
 //! selected provider archive. The controller owns the independent native node.
 use super::{
-    PROTECTED, RESPONSE_LIMIT, Request, TARGET, candidate, candidate_id, fee_file, hash, id,
-    pinned, read, reserve_bytes, retain,
+    PROTECTED, PROTECTED_OMITTED, RESPONSE_LIMIT, Request, TARGET, candidate, candidate_id,
+    fee_file, hash, id, pinned, read, reserve_bytes, retain,
 };
 use crate::{
     WalletAdmissionPolicy,
     native_chain_trust::NativeTrustInput,
     native_session::NativeWallet,
-    pndr_api::{self, Command, ContributionLimits, ContributionRequest, Response},
+    pndr_api::{self, Command, ContributionLimits, ContributionRequest, FinancialState, Response},
     pndr_owner_restore::{
         CURRENT_HISTORY_SOURCE_SCHEMA, DPOS_S02_HISTORY_SOURCE_SCHEMA, HISTORY_SOURCE_SCHEMA,
         OwnerRestoreRequest,
@@ -27,8 +27,9 @@ use crate::{
     wallet_accounts::{AccountBinding, AccountContext},
     wallet_w04_w05_s01b_native::{Role, ServiceProcess, path_blob},
 };
-use cec_abci::client_trust::GuardMode;
+use cec_abci::client_trust::{GuardMode, IndependentHeaderPin};
 use cec_core::{Id, conditional::FeeGroup, pndr_dpos_s02_binding as binding};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -41,6 +42,15 @@ use zeroize::Zeroizing;
 
 const SLOT: [u8; 16] = [0xa7; 16];
 const OFFER_FEE: u64 = 2;
+const OMIT_FEE: u64 = 1;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TerminalHistory {
+    group_height: u64,
+    history_height: u64,
+    history_pin: PinnedFile,
+}
 
 fn physical_pin(path: &Path, maximum: usize) -> PinnedFile {
     let bytes = read(path, maximum);
@@ -241,8 +251,7 @@ impl Fixture<'_> {
         }
     }
 
-    fn trust_input(&self, mode: GuardMode) -> NativeTrustInput {
-        let pin = self.native.history_pin.as_ref().unwrap();
+    fn trust_input(&self, pin: &PinnedFile, mode: GuardMode) -> NativeTrustInput {
         NativeTrustInput::new(
             id(&pin.sha256_hex),
             "S02 signed and independently captured successor".into(),
@@ -275,12 +284,72 @@ impl Fixture<'_> {
             .provision_chain_trust(
                 &session,
                 self.environment.genesis.clone(),
-                &self.trust_input(mode),
+                &self.trust_input(self.native.history_pin.as_ref().unwrap(), mode),
                 deadline,
             )
             .unwrap();
         wallet
             .start(&session, self.runtime_config(), deadline)
+            .unwrap();
+        (wallet, session)
+    }
+
+    fn open_restored(
+        &self,
+        height: u64,
+        pin: &PinnedFile,
+        deadline: Instant,
+    ) -> (NativeWallet, crate::interactive_authority::Session) {
+        let root = &self.native.root;
+        let (mut wallet, session) = NativeWallet::begin_open(&root.join("owner"), self.vault)
+            .unwrap()
+            .open_recovered(
+                self.credential(),
+                &self.account,
+                &self.request,
+                &self.environment,
+            )
+            .unwrap();
+        let mut config = wallet
+            .selected(&session)
+            .unwrap()
+            .configure_restored(self.runtime_config())
+            .unwrap();
+        let settings = config.services.clone();
+        assert_eq!(config.socket, root.join("r"));
+        config.history_target = Some(height);
+        wallet
+            .provision_chain_trust(
+                &session,
+                self.environment.genesis.clone(),
+                &self.trust_input(pin, GuardMode::Open),
+                deadline,
+            )
+            .unwrap();
+        let start = wallet
+            .recovered_start_preview(
+                &session,
+                &self.request,
+                &self.environment,
+                &settings,
+                false,
+                deadline,
+            )
+            .unwrap();
+        let grant = wallet
+            .authorize_sensitive(&session, start.authorization_preview(), self.credential())
+            .unwrap();
+        wallet
+            .start_recovered(
+                &session,
+                start,
+                &grant,
+                &self.request,
+                &self.environment,
+                &settings,
+                config,
+                deadline,
+            )
             .unwrap();
         (wallet, session)
     }
@@ -325,6 +394,30 @@ fn typed(operation: Command) -> TypedRuntimeCommand {
     TypedRuntimeCommand::ContactPayment { operation }
 }
 
+fn approve(
+    wallet: &NativeWallet,
+    session: &crate::interactive_authority::Session,
+    command: &TypedRuntimeCommand,
+) -> crate::interactive_authority::WireAuthorization {
+    let preview = wallet.preview_command(session, command).unwrap();
+    if let TypedRuntimeCommand::ContactPayment {
+        operation: Command::Contribute { request, .. },
+    } = command
+    {
+        let terms = preview.contribution_terms().unwrap();
+        let target = request.target().unwrap();
+        assert_eq!(terms.target_id_hex, hex::encode(target.identity().unwrap()));
+        assert_eq!(terms.added_fee_atoms, request.fee);
+        assert_eq!(terms.profile_hex, hex::encode(target.body.context.proof));
+        assert!(wallet.approve(session, &preview).is_err());
+        wallet
+            .approve_contribution(session, &preview, terms)
+            .unwrap()
+    } else {
+        wallet.approve(session, &preview).unwrap()
+    }
+}
+
 fn deliver(
     wallet: &NativeWallet,
     session: &crate::interactive_authority::Session,
@@ -332,8 +425,7 @@ fn deliver(
     command: Command,
 ) -> (RetainedCommand, RuntimeResponse) {
     let retained = client.retain(typed(command)).unwrap();
-    let preview = wallet.preview_command(session, retained.command()).unwrap();
-    let approval = wallet.approve(session, &preview).unwrap();
+    let approval = approve(wallet, session, retained.command());
     let response = client
         .deliver_once_authorized(&retained, &approval)
         .unwrap();
@@ -437,11 +529,139 @@ fn check_policy(client: &RuntimeClient, expected: Option<pndr_api::ContributionL
     assert_eq!(selection, expected);
 }
 
+fn retain_contribution(
+    custody: &Path,
+    evidence: &pndr_api::FeeReleaseEvidence,
+    request: &ContributionRequest,
+    label: &str,
+) -> Vec<u8> {
+    let raw = cec_api::decode(evidence.group_b64.as_deref().unwrap(), RESPONSE_LIMIT).unwrap();
+    let group = FeeGroup::decode(&raw).unwrap();
+    assert_eq!(cec_api::encode(&group.target), request.target_b64);
+    assert_eq!(cec_api::encode(&group.reserve), request.reserve_b64);
+    assert_eq!(group.additions.len(), 1);
+    let addition = &group.additions[0];
+    assert_eq!(addition.binding.slot, request.slot);
+    let offered = cec_nam::operation::Candidate::decode(&addition.payment).unwrap();
+    assert_eq!(offered.body.fee, request.fee);
+    assert_eq!(offered.body.nullifiers.len(), 1);
+    assert_eq!(
+        hex::encode(offered.body.nullifiers[0].bytes()),
+        request.funding[0]
+    );
+    assert_eq!(candidate_id(&addition.payment), evidence.transaction_id_hex);
+    retain(&fee_file(custody, label, "group"), &raw);
+    retain(&fee_file(custody, label, "candidate"), &addition.payment);
+    raw
+}
+
+fn watch_terminal_history(root: &Path, deadline: Instant) -> TerminalHistory {
+    let output = root.join("fee-protected");
+    let path = output.join("terminal-history.json");
+    while Instant::now() < deadline {
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {
+                let facts: TerminalHistory = serde_json::from_slice(&read(&path, 4096)).unwrap();
+                assert_eq!(facts.history_pin.path, output.join("terminal-pin.json"));
+                assert!(facts.group_height > 0 && facts.history_height >= facts.group_height);
+                let pin = IndependentHeaderPin::from_json(&pinned(&facts.history_pin, root, 4096))
+                    .unwrap();
+                assert_eq!(pin.header_height(), facts.history_height + 1);
+                return facts;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                thread::sleep(Duration::from_millis(200))
+            }
+            Err(error) => panic!("S02 terminal history selection: {error}"),
+        }
+    }
+    panic!("S02 signed terminal history never acquired");
+}
+
+fn owned_operation(client: &RuntimeClient, command: &str) -> pndr_api::ActivityItem {
+    let Response::Operation { operation } = client
+        .contact_payment(Command::Query {
+            command_id: command.into(),
+        })
+        .unwrap()
+    else {
+        panic!("S02 owning original operation unavailable");
+    };
+    assert_eq!(operation.command_id.as_deref(), Some(command));
+    operation
+}
+
+fn reserved_atoms(client: &RuntimeClient) -> u128 {
+    let balances = client.ordinary_balances().unwrap();
+    balances
+        .assets
+        .iter()
+        .find(|balance| balance.asset == cec_nam::note::NATIVE)
+        .unwrap()
+        .reserved_inputs
+        .atomic()
+        .0
+}
+
+fn verify_wallet_disposition(
+    fixture: &Fixture<'_>,
+    client_root: &Path,
+    selection: pndr_api::ContributionLimitsSelection,
+    originals: [(&str, &str, FinancialState); 2],
+    facts: &TerminalHistory,
+    deadline: Instant,
+) -> Value {
+    let started = Instant::now();
+    let root = &fixture.native.root;
+    let (wallet, session) =
+        fixture.open_restored(facts.history_height, &facts.history_pin, deadline);
+    let client = wallet
+        .runtime_client(&session, &root.join("r"), client_root)
+        .unwrap();
+    if client.status_details().unwrap().verified_height < facts.history_height {
+        let sync = client.sync().unwrap();
+        let approval = approve(&wallet, &session, sync.command());
+        assert!(matches!(
+            client
+                .deliver_once_authorized(&sync, &approval)
+                .unwrap()
+                .status,
+            ResponseStatus::Accepted
+        ));
+        while client.status_details().unwrap().verified_height < facts.history_height {
+            assert!(
+                Instant::now() < deadline,
+                "S02 protected wallet never reached the signed terminal cut"
+            );
+            thread::sleep(Duration::from_millis(200));
+        }
+    }
+    for (command, transaction, disposition) in originals {
+        let operation = owned_operation(&client, command);
+        assert_eq!(operation.transaction_id_hex.as_deref(), Some(transaction));
+        assert!(operation.verified_height >= facts.group_height);
+        assert!(
+            operation.financial == disposition,
+            "S02 unexpected authenticated wallet contribution disposition"
+        );
+        assert!(operation.initial_protection == pndr_api::InitialProtection::Established);
+    }
+    check_policy(&client, Some(selection));
+    let after = reserved_atoms(&client);
+    assert_eq!(after, 0);
+    wallet.close().unwrap();
+    json!({"winner_verified_final":true,"omitted_retired_uncollected":true,
+           "reserved_input_atoms_after":after.to_string(), "wallet_disposition_ms":started.elapsed().as_millis(),
+           "group_height":facts.group_height,"verified_height":facts.history_height, "signed_height":facts.history_height+1})
+}
+
 fn recovered_budget(
     fixture: &Fixture<'_>,
     selection: pndr_api::ContributionLimitsSelection,
     original_command: &str,
-    transaction: &str,
+    winner: &pndr_api::FeeReleaseEvidence,
+    target_id: &str,
+    winning_group: &[u8],
     blocked: ContributionRequest,
     deadline: Instant,
 ) -> Value {
@@ -481,91 +701,125 @@ fn recovered_budget(
     assert!(restored.join("restore-complete").is_file());
     let source_recovery_ms = started.elapsed().as_millis();
     let opened = Instant::now();
-    let (mut wallet, session) = NativeWallet::begin_open(&owner_root, fixture.vault)
-        .unwrap()
-        .open_recovered(
-            fixture.credential(),
-            &fixture.account,
-            &fixture.request,
-            &fixture.environment,
-        )
-        .unwrap();
-    let config = wallet
-        .selected(&session)
-        .unwrap()
-        .configure_restored(fixture.runtime_config())
-        .unwrap();
-    let settings = config.services.clone();
-    let socket = config.socket.clone();
-    assert_eq!(socket, root.join("r"));
-    wallet
-        .provision_chain_trust(
-            &session,
-            fixture.environment.genesis.clone(),
-            &fixture.trust_input(GuardMode::Open),
-            deadline,
-        )
-        .unwrap();
-    let start = wallet
-        .recovered_start_preview(
-            &session,
-            &fixture.request,
-            &fixture.environment,
-            &settings,
-            false,
-            deadline,
-        )
-        .unwrap();
-    let grant = wallet
-        .authorize_sensitive(
-            &session,
-            start.authorization_preview(),
-            fixture.credential(),
-        )
-        .unwrap();
-    wallet
-        .start_recovered(
-            &session,
-            start,
-            &grant,
-            &fixture.request,
-            &fixture.environment,
-            &settings,
-            config,
-            deadline,
-        )
-        .unwrap();
+    let (wallet, session) = fixture.open_restored(
+        fixture.native.history_height.unwrap(),
+        fixture.native.history_pin.as_ref().unwrap(),
+        deadline,
+    );
     let client_root = restored.join("runtime-client");
     crate::pndr_owner_setup::new_directory(&client_root).unwrap();
     let client = wallet
-        .runtime_client(&session, &socket, &client_root)
+        .runtime_client(&session, &root.join("r"), &client_root)
         .unwrap();
     check_policy(&client, Some(selection));
-    let Response::Operation { operation } = client
-        .contact_payment(Command::Query {
-            command_id: original_command.into(),
-        })
-        .unwrap()
-    else {
-        panic!("S02 restored original operation unavailable")
-    };
-    assert_eq!(operation.command_id.as_deref(), Some(original_command));
-    assert_eq!(operation.transaction_id_hex.as_deref(), Some(transaction));
+    let operation = owned_operation(&client, original_command);
+    assert_eq!(
+        operation.transaction_id_hex.as_deref(),
+        Some(winner.transaction_id_hex.as_str())
+    );
     let refused = deliver(
         &wallet,
         &session,
         &client,
         Command::Contribute {
             command_id: client.new_contact_command_id().unwrap(),
-            request: blocked,
+            request: blocked.clone(),
         },
     )
     .1;
     check_refusal(&refused, ResponseCode::ContributionLimitExceeded);
+    let reopened_ms = opened.elapsed().as_millis();
+
+    // The fixture operator makes a new selection through normal exact consent.
+    // The earlier command retains its own V1 terms while the second input
+    // funds a distinct V2 offer that will be omitted from the submitted group.
+    let selected = pndr_api::ContributionLimitsSelection {
+        generation: selection.generation + 1,
+        limits: ContributionLimits {
+            window_blocks: selection.limits.window_blocks,
+            max_fee_atoms: OFFER_FEE + OMIT_FEE,
+            max_offers: 2,
+            max_pending: 2,
+        },
+    };
+    let policy_response = deliver(
+        &wallet,
+        &session,
+        &client,
+        Command::SetContributionLimits {
+            expected_generation: selection.generation,
+            limits: selected.limits,
+        },
+    )
+    .1;
+    assert!(
+        !matches!(policy_response.status, ResponseStatus::Refused),
+        "S02 second payer policy refusal: {}",
+        response_code(&policy_response)
+    );
+    check_policy(&client, Some(selected));
+    let omitted_command = client.new_contact_command_id().unwrap();
+    let prepared = Instant::now();
+    let (omitted_request, response) = deliver(
+        &wallet,
+        &session,
+        &client,
+        Command::Contribute {
+            command_id: omitted_command.clone(),
+            request: blocked.clone(),
+        },
+    );
+    assert!(
+        matches!(response.status, ResponseStatus::Accepted),
+        "S02 omitted offer refusal: {}",
+        response_code(&response)
+    );
+    let omitted = fee_evidence(&client, &omitted_request, &omitted_command, deadline);
+    let omitted_certified_ms = prepared.elapsed().as_millis();
+    assert_ne!(winner.transaction_id_hex, omitted.transaction_id_hex);
+    let before = reserved_atoms(&client);
+    assert_eq!(before, 600);
     wallet.close().unwrap();
+
+    let custody = root.join("fee-custody");
+    let omitted_group = retain_contribution(&custody, &omitted, &blocked, PROTECTED_OMITTED);
+    let output = root.join("fee-protected");
+    let settlement_started = Instant::now();
+    crate::pndr_owner_setup::write_new(&output.join("await-settlement.json"), &serde_json::to_vec(&json!({
+         "target_id":target_id, "winning_id":winner.transaction_id_hex, "omitted_id":omitted.transaction_id_hex,
+         "group_sha256":hash(winning_group), "group_bytes":winning_group.len(),
+    })).unwrap()).unwrap();
+    let terminal = watch_terminal_history(root, deadline);
+    let settlement_to_signed_ms = settlement_started.elapsed().as_millis();
+    let disposition = verify_wallet_disposition(
+        fixture,
+        &client_root,
+        selected,
+        [
+            (
+                original_command,
+                &winner.transaction_id_hex,
+                FinancialState::VerifiedFinal,
+            ),
+            (
+                &omitted_command,
+                &omitted.transaction_id_hex,
+                FinancialState::RetiredUncollected,
+            ),
+        ],
+        &terminal,
+        deadline,
+    );
     json!({"same_pair_fence_sha256":hash(&fence),"restoration_ms":source_recovery_ms,
-           "recovered_actor_open_and_budget_ms":opened.elapsed().as_millis(),"policy_generation":selection.generation,
-           "exact_original_restored":true,"independently_funded_new_offer_refused":true})
+           "recovered_actor_open_and_budget_ms":reopened_ms,"policy_generation":selection.generation,
+           "selected_terminal_policy_generation":selected.generation,
+           "exact_original_restored":true,"independently_funded_new_offer_refused":true,
+           "omitted_id":omitted.transaction_id_hex, "omitted_offer_atoms":OMIT_FEE,
+           "omitted_group_sha256":hash(&omitted_group),
+           "omitted_approval_and_certificate_ms":omitted_certified_ms,
+           "reserved_input_atoms_before":before.to_string(),
+           "settlement_to_signed_ms":settlement_to_signed_ms,
+           "disposition":disposition})
 }
 
 fn exercise(fixture: &Fixture<'_>, funding: &[Id], deadline: Instant) -> Value {
@@ -619,29 +873,24 @@ fn exercise(fixture: &Fixture<'_>, funding: &[Id], deadline: Instant) -> Value {
     check_policy(&client, Some(selected));
     let mut changed = request.clone();
     changed.fee += 1;
-    let command = fresh(&client, request);
+    let command = fresh(&client, request.clone());
     let command_id = command.command_id().unwrap().to_owned();
     let original = client.retain(typed(command)).unwrap();
     assert!(client.deliver_once(&original).is_err());
-    let changed = wallet
-        .preview_command(
-            &session,
-            &typed(Command::Contribute {
-                command_id: command_id.clone(),
-                request: changed,
-            }),
-        )
-        .unwrap();
-    let wrong_grant = wallet.approve(&session, &changed).unwrap();
+    let wrong_grant = approve(
+        &wallet,
+        &session,
+        &typed(Command::Contribute {
+            command_id: command_id.clone(),
+            request: changed,
+        }),
+    );
     assert!(
         client
             .deliver_once_authorized(&original, &wrong_grant)
             .is_err()
     );
-    let preview = wallet
-        .preview_command(&session, original.command())
-        .unwrap();
-    let grant = wallet.approve(&session, &preview).unwrap();
+    let grant = approve(&wallet, &session, original.command());
     let started = Instant::now();
     let cut =
         crate::runtime_client::test_drop_contact_reply_after_workflow(command_id.clone()).unwrap();
@@ -655,7 +904,7 @@ fn exercise(fixture: &Fixture<'_>, funding: &[Id], deadline: Instant) -> Value {
     );
     let receipt = client.receipt_file(&original).unwrap();
     let unknown_cipher = fs::read(&receipt).unwrap();
-    let next = contribution(&funding[1], 1, 1, &target, &reserve);
+    let next = contribution(&funding[1], OMIT_FEE, 1, &target, &reserve);
     let denied = deliver(
         &wallet,
         &session,
@@ -688,37 +937,27 @@ fn exercise(fixture: &Fixture<'_>, funding: &[Id], deadline: Instant) -> Value {
     check_refusal(&denied, ResponseCode::ContributionLimitExceeded);
     let reopened_ms = restart.elapsed().as_millis();
     wallet.close().unwrap();
+    let target_id = candidate_id(&target);
+    let raw = retain_contribution(&custody, &evidence, &request, PROTECTED);
     let restoration = recovered_budget(
         fixture,
         selected,
         &command_id,
-        &evidence.transaction_id_hex,
+        &evidence,
+        &target_id,
+        &raw,
         next,
         deadline,
     );
-    let raw = cec_api::decode(evidence.group_b64.as_deref().unwrap(), RESPONSE_LIMIT).unwrap();
-    let group = FeeGroup::decode(&raw).unwrap();
-    assert!(group.target == target && group.reserve == reserve);
-    assert_eq!(group.additions.len(), 1);
-    let addition = &group.additions[0];
-    assert_eq!(addition.binding.slot, 0);
-    let offered = cec_nam::operation::Candidate::decode(&addition.payment).unwrap();
-    assert_eq!(offered.body.fee, OFFER_FEE);
-    assert_eq!(offered.body.nullifiers.len(), 1);
-    assert_eq!(offered.body.nullifiers[0].bytes(), funding[0]);
-    assert_eq!(candidate_id(&addition.payment), evidence.transaction_id_hex);
-    retain(&fee_file(&custody, PROTECTED, "group"), &raw);
-    retain(
-        &fee_file(&custody, PROTECTED, "candidate"),
-        &addition.payment,
-    );
     json!({"phase":"protected","ok":true,"approval_and_certificate_ms":protected_certified_ms,"same_runtime_reopen_ms":reopened_ms,
-           "target_id":candidate_id(&target),"protected_id":evidence.transaction_id_hex,
+           "target_id":target_id,"protected_id":evidence.transaction_id_hex,
            "group_sha256":hash(&raw),"group_bytes":raw.len(),"fee_atoms":OFFER_FEE,
+           "presented_s02_terms":{"target_id":target_id,"profile_hex":hex::encode(request.target().unwrap().body.context.proof),"added_fee_atoms":OFFER_FEE},
            "no_policy_refused":true,"no_approval_refused":true,"changed_fee_grant_refused":true,
            "second_client_limit_refused":true,"reopened_actor_limit_refused":true,"same_original_retained":true,
            "original_reply_suppressed_after_accepted_workflow":true,"unknown_receipt_unchanged":true,
-           "restored_generation":restoration})
+           "group_height":restoration["disposition"]["group_height"],"winner_verified_final":restoration["disposition"]["winner_verified_final"],
+           "omitted_retired_uncollected":restoration["disposition"]["omitted_retired_uncollected"],"restored_generation":restoration})
 }
 
 #[test]

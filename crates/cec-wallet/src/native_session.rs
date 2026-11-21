@@ -832,6 +832,7 @@ impl NativeWallet {
     }
     /// Preview binds the entire canonical typed command, including the original
     /// identifier and full native quote, rather than a renderer display digest.
+    /// A contribution also returns its checked target and added CEC fee for display.
     pub fn preview_command(
         &self,
         session: &Session,
@@ -846,6 +847,18 @@ impl NativeWallet {
         {
             return Err(WalletError::RecoveryGuarded);
         }
+        if matches!(
+            command,
+            TypedRuntimeCommand::ContactPayment {
+                operation: crate::pndr_api::Command::Contribute { .. }
+            }
+        ) {
+            return self
+                .runtime
+                .as_ref()
+                .ok_or(WalletError::RecoveryGuarded)?
+                .preview_contribution(&self.authority, session, command);
+        }
         self.authority
             .preview_runtime(session, command)
             .map_err(refused)
@@ -853,6 +866,19 @@ impl NativeWallet {
     pub fn approve(&self, session: &Session, preview: &ActionPreview) -> Result<WireAuthorization> {
         self.authority
             .approve_ordinary(session, preview)
+            .map_err(refused)
+    }
+    /// Confirm the exact target, profile and additional CEC amount displayed
+    /// from a contribution preview.
+    pub fn approve_contribution(
+        &self,
+        session: &Session,
+        preview: &ActionPreview,
+        displayed: &crate::pndr_api::ContributionTerms,
+    ) -> Result<WireAuthorization> {
+        self.runtime_records(session)?;
+        self.authority
+            .approve_contribution(session, preview, displayed)
             .map_err(refused)
     }
     /// Native enrolled-factor callback for one exact action. Failures leave any

@@ -41,6 +41,7 @@ pub(crate) enum Stage {
     RetainedReceipt,
     Reserve,
     Publish,
+    ConditionalPublish,
     ReceiptRetention,
     ReceiptRelay,
     EngineSubmit,

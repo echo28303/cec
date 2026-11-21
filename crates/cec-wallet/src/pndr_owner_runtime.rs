@@ -3427,6 +3427,62 @@ impl OwnerRuntimeHandle {
         self.contact_recovery.as_ref().ok_or(Error::Configuration)
     }
 
+    #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+    pub(crate) fn preview_contribution(
+        &self,
+        authority: &crate::interactive_authority::InteractiveAuthority,
+        session: &crate::interactive_authority::Session,
+        command: &crate::runtime_ipc::TypedRuntimeCommand,
+    ) -> crate::Result<crate::interactive_authority::ActionPreview> {
+        use crate::pndr_api::{Command, Response};
+        use crate::runtime_ipc::{ActorMessage, ResponseCode, ResponseStatus, TypedRuntimeCommand};
+        use crate::WalletError;
+
+        let TypedRuntimeCommand::ContactPayment {
+            operation: Command::Contribute { command_id, request },
+        } = command
+        else {
+            return Err(WalletError::Request);
+        };
+        let actor = self.actor.as_ref().ok_or(WalletError::RecoveryGuarded)?;
+        let operation = Command::PreviewContribution {
+            command_id: command_id.clone(),
+            request: request.clone(),
+        };
+        if !operation.valid() {
+            return Err(WalletError::Request);
+        }
+        let review = TypedRuntimeCommand::ContactPayment { operation };
+        let wire = authority
+            .session_wire(session)
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        let (reply, received) = std::sync::mpsc::sync_channel(1);
+        actor
+            .channels()
+            .normal
+            .try_send(ActorMessage {
+                authorization: Some(wire),
+                command: review.clone(),
+                reply,
+            })
+            .map_err(|_| WalletError::Busy)?;
+        let response = received
+            .recv_timeout(crate::runtime_ipc::command_reply_waits(&review).0)
+            .map_err(|_| WalletError::Busy)?;
+        if response.error_code == Some(ResponseCode::FeeAccelerationUnavailable) {
+            return Err(WalletError::FeeAccelerationUnavailable);
+        }
+        if response.status != ResponseStatus::Observed || !response.valid_for(&review) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let Some(Response::ContributionPreview { terms, .. }) = response.contact_payment else {
+            return Err(WalletError::Artifact);
+        };
+        authority
+            .preview_contribution(session, command, terms)
+            .map_err(|_| WalletError::RecoveryGuarded)
+    }
+
     /// Nonblocking actor liveness observation. It creates no work or authority.
     pub fn is_finished(&self) -> bool {
         self.actor.as_ref().is_none_or(RuntimeActor::is_finished)

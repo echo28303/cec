@@ -3,6 +3,8 @@
 
 import argparse
 from datetime import datetime
+from functools import partial
+import hashlib
 import http.client
 import importlib.util
 import json
@@ -10,6 +12,7 @@ import os
 from pathlib import Path
 import platform
 import struct
+import tempfile
 import time
 
 from dpos_resource_sample import process_group, storage
@@ -40,7 +43,7 @@ def root_path(name):
     return artifacts.canonical(ROOTS / name)
 
 
-def load_build(selection):
+def load_build(selection, retained_controller=None):
     need(artifacts.HEX.fullmatch(selection), "S02_EXACT_BUILD_ID")
     store = artifacts.Store(create=False)
     build_id, selected = store.select(selection)
@@ -56,15 +59,19 @@ def load_build(selection):
          and observer["capability"] == build.CAPABILITY, "S02_NATIVE_ROLE_PIN")
     for name in build.RUNNER + ("scripts/dpos-s01.py", "scripts/dpos-b10-a8.py", "scripts/dpos-b10-a7.py",
                                 "scripts/cec_artifacts.py"):
-        need(digest(CHECKOUT / name) == provenance["selected_source_sha256"][name], "S02_CONTROLLER_CHANGED_" + name)
+        expected = provenance["selected_source_sha256"][name]
+        if retained_controller is not None and name == "scripts/dpos-s02.py":
+            need(expected == retained_controller, "S02_RETAINED_CONTROLLER_PIN")
+        elif retained_controller is None or name not in {"scripts/cec_artifacts.py", "scripts/dpos-s02-build.py"}:
+            need(digest(CHECKOUT / name) == expected, "S02_CONTROLLER_CHANGED_" + name)
     return store, build_id, selected
 
 
 def protected_command(root, request, command, environment):
     """Give the selected protected caller custody and public history only."""
     shared = load_module("protected_launcher", "scripts/wallet-w04-w05-s01b.py")
-    view = root / "protected-view"
-    a8.b07.private_directory(view)
+    view = Path(tempfile.mkdtemp(prefix="cec-s02-protected-", dir="/dev/shm"))
+    save(root / "protected-view.json", {"path": str(view), "filesystem": "tmpfs"})
     for relative in ("w", "w/p", "p", "a", "b", "c", "runtime-captures", "fee-custody", "recovered"):
         a8.b07.private_directory(view / relative)
     public_files = (
@@ -89,7 +96,8 @@ def protected_command(root, request, command, environment):
         if path != Path("/usr/bin/ldd"):
             loaders.update(shared.libraries(path))
     sandbox = [bwrap, "--unshare-all", "--share-net", "--die-with-parent", "--new-session", "--cap-drop", "ALL",
-               "--clearenv", "--tmpfs", "/", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+               "--clearenv", "--tmpfs", "/", "--proc", "/proc", "--dev", "/dev",
+               "--tmpfs", "/dev/shm", "--tmpfs", "/tmp",
                "--bind", view, root, "--bind", root / "owner", root / "owner",
                "--bind", public_output, public_output]
     for destination, source in {**loaders, **readonly}.items():
@@ -127,8 +135,8 @@ def fee_phase(owned, root, name, *, label=None, seconds=210, while_running=None,
         need(row["group_empty"] and not row["forced"] and row["elapsed_seconds"] <= seconds,
              "S02_EXACT_CHILD_CLEANUP")
     lines = (owned.root / f"{label}.stdout").read_text().splitlines()
-    results = [json.loads(line.removeprefix("S02_FEE_RESULT ")) for line in lines
-               if line.startswith("S02_FEE_RESULT ")]
+    results = [json.loads(line.split("S02_FEE_RESULT ", 1)[1]) for line in lines
+               if "S02_FEE_RESULT " in line]
     need(len(results) == 1 and results[0]["phase"] == name
          and any("1 passed; 0 failed; 0 ignored" in line for line in lines), "S02_EXACT_FEE_PHASE")
     return results[0], read(owned.root / f"{label}-finite.json")["elapsed_seconds"]
@@ -173,8 +181,9 @@ def prepare(args):
                                               ("fee_payer_owner_key_hex", "fee_target_owner_key_hex")})
         finally:
             save(output / "cleanup.json", a8.b01.cleanup(owned))
-        if args.protected_build is not None:
-            provision_protected_roles(root, args.protected_build)
+        if not args.engine_only:
+            native = read(root / "artifact-build.json")["build"]
+            provision_protected_roles(root, native["provenance"]["protected_worker_build"])
         return {"min_free_bytes": args.min_free_bytes, "min_free_inodes": args.min_free_inodes}
 
     need(args.min_free_bytes > 0 and args.min_free_inodes > 0, "S02_RESOURCE_FLOORS")
@@ -185,12 +194,15 @@ def prepare(args):
 class Live(a8.Live):
     build_loader = staticmethod(load_build)
 
-    def __init__(self, root, output):
+    def __init__(self, root, output, retained_controller=None):
+        if retained_controller is not None:
+            self.build_loader = partial(load_build, retained_controller=retained_controller)
         super().__init__(root, output)
         need(self.selection["schema"] == SELECTION and self.network["schema"] == NETWORK
              and self.public["profile"] == build.PROFILE and self.network["block_interval_ms"] == 12000
              and self.network["epoch_blocks"] == 5
-             and self.prepared["controller_sha256"] == digest(Path(__file__)), "S02_PREPARED_PROFILE")
+             and self.prepared["controller_sha256"] == (retained_controller or digest(Path(__file__))),
+             "S02_PREPARED_PROFILE")
         self.observed_processes = {}
         self.phase_peak = {}
 
@@ -215,17 +227,25 @@ class Live(a8.Live):
         finally:
             connection.close()
 
-    def resources(self, label, **facts):
+    def resources(self, label, *, ready_metrics=True, **facts):
         live = process_group(os.getpid(), self.observed_processes)
         self.observed_processes.update(live)
         counters = ("cpu_ticks", "read_bytes", "write_bytes", "logical_read_bytes", "logical_write_bytes")
         volume = os.statvfs(self.root)
         if self.engines:
             path = self.output / f"metrics-{label}.json"
-            save(path, self.performance_counters())
-            facts["node_metrics"] = path.name
+            try:
+                save(path, self.performance_counters())
+                facts["node_metrics"] = path.name
+            except (OSError, TimeoutError) as error:
+                if ready_metrics:
+                    raise
+                facts["node_metrics_waiting_for_listener"] = type(error).__name__
         stats = Path("/sys/class/net/lo/statistics")
         network = {field: int((stats / field).read_text()) for field in ("rx_bytes", "tx_bytes")}
+        protected_view = self.root / "protected-view.json"
+        if protected_view.is_file():
+            facts["provider_tmpfs"] = storage([Path(read(protected_view)["path"])])
         self.mark("t01_resources", label=label, disk=storage([self.root], excluded=(self.root / "bin",)),
                   shared_artifacts_excluded=True, processes=len(live),
                   rss_bytes=sum(row["rss_bytes"] for row in live.values()),
@@ -245,11 +265,12 @@ class Live(a8.Live):
     def idle(self):
         heights = (1, 5, 10)
         for height in heights:
+            if height <= self.captured:
+                continue
             self.observe_height(height, a8.ORIGINALS)
-            self.resources(f"launch-H{height}", height=height)
-            if height == 1:
-                self.checkpoint_probe()
+            self.resources(f"launch-H{height}", ready_metrics=False, height=height)
         self.readiness()
+        self.checkpoint_probe()
         self.capture(heights[-1], 0)
         block_times, tx_count = [], 0
         for height in range(1, heights[-1] + 1):
@@ -307,11 +328,16 @@ class Live(a8.Live):
 
     def native_fee_attempt(self, phase):
         attempt = 0
+        previous_height = 0
 
         def observe():
-            nonlocal attempt
-            if not self.common_financial_cut(a8.ORIGINALS, 0):
+            nonlocal attempt, previous_height
+            if self.tip((0,)) <= previous_height:
                 return None
+            cuts = self.common_financial_cut(a8.ORIGINALS, 0)
+            if not cuts or cuts[0]["height"] <= previous_height:
+                return None
+            previous_height = cuts[0]["height"]
             attempt += 1
             result = self.fee(phase, label=f"{phase}-{attempt:02}", seconds=75)
             if result["ok"]:
@@ -351,10 +377,13 @@ class Live(a8.Live):
         pressure = self.fee("pressure", seconds=100)
         self.resources("concurrent-conditional-admission", height=self.tip(a8.ORIGINALS),
                        submitted_requests=pressure["workers"], busy_replies=pressure["native_busy_replies"])
+        return self.finish_fee_group(target["target_id"])
+
+    def finish_fee_group(self, target_id):
         self.native_fee_attempt("certify-winner")
         self.native_fee_attempt("certify-omitted")
         self.resources("conditional-offers-certified", height=self.tip(a8.ORIGINALS))
-        height = self.observe_fee_settlement(target["target_id"], "submit")
+        height = self.observe_fee_settlement(target_id, "submit")
         self.terminal_fee_status()
         audit = self.fee("audit", **self.history_inputs())
         self.resources("conditional-group-audited", height=height)
@@ -366,27 +395,55 @@ class Live(a8.Live):
         self.native_fee_attempt("reserve")
         provider = read(self.root / "pndr-binding.json")["workers"]["provider"]
         self.phase_peak = {}
+        submission = None
 
         def keep_current():
+            nonlocal submission
             self.sample_phase()
             self.join_financial_cut(a8.ORIGINALS, 0)
+            stage = self.root / "fee-protected"
+            marker = stage / "await-settlement.json"
+            if submission is not None or not marker.is_file():
+                return
+            original = read(marker)
+            need(original["target_id"] == target["target_id"]
+                 and all(artifacts.HEX.fullmatch(original[key]) for key in
+                         ("target_id", "winning_id", "omitted_id", "group_sha256"))
+                 and len({original["target_id"], original["winning_id"], original["omitted_id"]}) == 3
+                 and original["group_sha256"] == digest(stage / "protected.group")
+                 and original["group_bytes"] == (stage / "protected.group").stat().st_size,
+                 "S02_PROTECTED_EXACT_SETTLEMENT_MARKER")
+            protected_peak = self.phase_peak
+            try:
+                submission = self.observe_fee_settlement(original["target_id"], "submit-protected")
+            finally:
+                self.phase_peak = protected_peak
+            history = self.history_inputs()
+            pin = stage / "terminal-pin.json"
+            a8.put(pin, Path(history["history_pin"]["path"]).read_bytes())
+            need(digest(pin) == history["history_pin"]["sha256_hex"], "S02_SAME_TERMINAL_PIN_BYTES")
+            artifacts.write_json(stage / "terminal-history.json", {
+                "group_height": submission,
+                "history_height": history["history_height"],
+                "history_pin": {"path": str(pin), "sha256_hex": history["history_pin"]["sha256_hex"]},
+            })
 
         result, elapsed = fee_phase(self.owned, self.root, "protected", seconds=1080,
                                     while_running=keep_current, protected=True,
                                     coordinator={key: provider[key] for key in ("path", "sha256_hex")},
                                     api_address=self.nodes[0]["api"], **self.history_inputs())
         need(result["ok"] and result["target_id"] == target["target_id"]
-             and result["no_policy_refused"] and result["no_approval_refused"]
+             and submission == result["group_height"] and result["no_policy_refused"] and result["no_approval_refused"]
              and result["changed_fee_grant_refused"] and result["second_client_limit_refused"]
              and result["reopened_actor_limit_refused"] and result["same_original_retained"]
              and result["original_reply_suppressed_after_accepted_workflow"] and result["unknown_receipt_unchanged"]
+             and result["winner_verified_final"] and result["omitted_retired_uncollected"]
              and result["restored_generation"]["exact_original_restored"]
              and result["restored_generation"]["independently_funded_new_offer_refused"],
              "S02_PROTECTED_CONSENT_AND_REOPEN")
         self.mark("t01_protected_approval", process_seconds=elapsed, sampled_process_peak=self.phase_peak, result=result)
-        height = self.observe_fee_settlement(result["target_id"], "submit-protected")
         audit = self.fee("audit-protected", **self.history_inputs())
-        self.resources("protected-fee-settlement", height=height)
+        self.resources("protected-fee-settlement", height=submission)
         return audit
 
     def observe_fee_settlement(self, target_id, submit_phase):
@@ -409,12 +466,108 @@ class Live(a8.Live):
         return height
 
 
+def basic_continuation(live, previous):
+    rows = read(previous / "cleanup.json")
+    need(len(rows) == 8 and all(row["group_empty"] and not row["forced"] for row in rows),
+         "S02_PREVIOUS_BASIC_GROUPS_STOPPED")
+    events = [read(path) for path in sorted(previous.glob("event-*.json"))]
+    need([row["event"] for row in events[-3:]] == [
+        "committed", "failure_history_retained", "ordered_stop"], "S02_PREVIOUS_BASIC_FAILURE")
+    need(events[-3]["height"] == 1 and events[-2]["height"] == 2
+         and not list(previous.glob("fee-*.request.json"))
+         and not list(live.root.glob("owner-deposit-*.json")), "S02_NO_FEE_OR_DEPOSIT_ATTEMPT")
+    floors = {i: a8.b01.cut(live.root, str(i)) for i in a8.ORIGINALS}
+    need(all(row["floor_height"] == 2 and row["floor_sha256"] == floors[0]["floor_sha256"]
+             for row in floors.values()), "S02_RETAINED_AGREED_NATIVE_FLOOR")
+    live.captured = 2
+    save(live.output / "continuation.json", {
+        "reason": "Metrics listener refused during H1 bring-up",
+        "prior_cleanup_sha256": digest(previous / "cleanup.json"),
+        "original_controller_sha256": live.prepared["controller_sha256"],
+        "controller_sha256": digest(Path(__file__)),
+        "artifact_helper_sha256": digest(CHECKOUT / "scripts/cec_artifacts.py"),
+        "build_id": live.prepared["build_id"],
+        "stopped_native_floors": floors,
+    })
+
+
+def conditional_continuation(live, previous, revision):
+    rows = read(previous / "cleanup.json")
+    need(all(row["group_empty"] and not row["forced"] for row in rows)
+         and all(any(row["label"] == f"engine-create-{i}-1" for row in rows) for i in a8.ORIGINALS),
+         "S02_PREVIOUS_CONDITIONAL_GROUPS_STOPPED")
+    events = [read(path) for path in sorted(previous.glob("event-*.json"))]
+    need([row["event"] for row in events[-2:]] == ["failure_history_retained", "ordered_stop"]
+         and not any(row.get("phase") == "submit" for row in events)
+         and not (live.root / "fee-custody/winner.group").exists()
+         and not (live.root / "artifact-protected-build.json").exists(),
+         "S02_PREVIOUS_CONDITIONAL_BEFORE_SUBMIT")
+    target = [row["result"]["target_id"] for row in events if row.get("phase") == "prepare"]
+    need(len(target) == 1 and artifacts.HEX.fullmatch(target[0]), "S02_RETAINED_TARGET")
+    selected_files = ("target.candidate", "target.reserve", "winner.candidate", "omitted.candidate")
+    custody = {name: digest(live.root / "fee-custody" / name) for name in selected_files}
+    floor = events[-2]["height"]
+    need(floor >= 10, "S02_EXACT_CONDITIONAL_STOP_FLOOR")
+    floors = {i: a8.b01.cut(live.root, str(i)) for i in a8.ORIGINALS}
+    need(all(row["floor_height"] == floor and row["floor_sha256"] == floors[0]["floor_sha256"]
+             for row in floors.values()), "S02_CONDITIONAL_AGREED_NATIVE_FLOOR")
+    live.captured = floor
+    store = artifacts.Store(create=False)
+    need(artifacts.HEX.fullmatch(revision), "S02_EXACT_NODE_REVISION")
+    revision_id, selected = store.select(revision)
+    original = read(live.root / "artifact-build.json")
+    provenance = selected["provenance"]
+    before = original["build"]["roles"]
+    after = selected["roles"]
+    need(provenance["boundary"] == "DPOS-S02-NODE-REVISION" and provenance["profile"] == build.PROFILE
+         and provenance["original_build_id"] == original["build_id"] and after.keys() == before.keys()
+         and after["node"] != before["node"]
+         and all(after[name] == value for name, value in before.items() if name != "node"),
+         "S02_ONLY_NODE_REVISION")
+    build.build.verify_hashes(provenance["controllers"])
+    record = {
+        "schema_version": "cec-dpos-s02-node-role-revision-v1",
+        "run_root": str(live.root),
+        "original_authorization_sha256_hex": live.prepared["permit_sha256"],
+        "original_node_sha256_hex": before["node"]["sha256"],
+        "node_sha256_hex": after["node"]["sha256"],
+        "source_commit": provenance["source_commit"],
+        "build_id": revision_id,
+        "source_delta_sha256_hex": provenance["source"]["delta_sha256"],
+    }
+    raw = a8.b07.encoded(record).removesuffix(b"\n")
+    checksum = hashlib.sha256(raw).hexdigest()
+    directory = live.root / "role-revisions"
+    if not directory.exists():
+        a8.b07.private_directory(directory)
+    a8.put(directory / (checksum + ".json"), raw)
+    live.node = store.materialize(after["node"]["sha256"],
+                                  live.root / "bin" / ("node-s02-" + after["node"]["sha256"]),
+                                  after["node"]["bytes"])
+    live.owned.env["CEC_S02_NODE_REVISION_SHA256"] = checksum
+    save(live.output / "continuation.json", {
+        "previous": previous.name, "prior_cleanup_sha256": digest(previous / "cleanup.json"),
+        "floor": floor, "stopped_native_floors": floors, "custody_sha256": custody,
+        "original_target": target[0], "node_revision": record, "node_revision_sha256": checksum,
+    })
+    return target[0]
+
+
 def run(args):
     root = root_path(args.name)
-    output = root / "ordinary-live"
+    previous = root / "ordinary-live"
+    retained = args.resume_basic or args.resume_fee
+    output = (root / "ordinary-live-reopened" if args.resume_basic else root / "ordinary-live-fee-reopened"
+              if args.resume_fee else previous)
     a8.b07.private_directory(output)
     with s01.controller_lock(root):
-        live = Live(root, output)
+        prior_controller = read(root / "prepared.json")["controller_sha256"] if retained else None
+        live = Live(root, output, retained_controller=prior_controller)
+        exact_target = None
+        if args.resume_basic:
+            basic_continuation(live, previous)
+        elif args.resume_fee:
+            exact_target = conditional_continuation(live, root / "ordinary-live-reopened", args.resume_fee)
         try:
             live.mark("t01_environment", qualification="DEV_HOST", machine=platform.machine(),
                       kernel=platform.release(), cpu_affinity=len(os.sched_getaffinity(0)),
@@ -423,10 +576,17 @@ def run(args):
                       writer_copies=len(a8.ORIGINALS))
             live.resources("before_launch")
             live.launch(a8.ORIGINALS)
-            live.idle()
-            if (root / "artifact-protected-build.json").is_file():
+            if exact_target is not None:
+                live.wait(lambda: live.tip(a8.ORIGINALS) > live.captured, "S02_SAME_ORIGINAL_SIGNED_SUCCESSOR", 70)
+                live.readiness()
+                live.resources("conditional-original-reopened", height=live.tip(a8.ORIGINALS))
+                live.finish_fee_group(exact_target)
+                live.deposit()
+            elif (root / "artifact-protected-build.json").is_file():
+                live.idle()
                 live.measure_protected_fee()
             else:
+                live.idle()
                 live.measure_fee_group()
                 live.deposit()
                 live.resources("protected-deposit-confirmed", height=live.tip(a8.ORIGINALS))
@@ -452,13 +612,17 @@ def main():
     setup = commands.add_parser("prepare")
     setup.add_argument("name")
     setup.add_argument("--build", required=True)
-    setup.add_argument("--protected-build")
+    setup.add_argument("--engine-only", action="store_true",
+                       help="exercise native admission and accounting with disposable fixture inputs")
     setup.add_argument("--support-commit", required=True)
     setup.add_argument("--min-free-bytes", type=int, required=True)
     setup.add_argument("--min-free-inodes", type=int, required=True)
     setup.set_defaults(action=prepare)
     measure = commands.add_parser("run")
     measure.add_argument("name")
+    continuation = measure.add_mutually_exclusive_group()
+    continuation.add_argument("--resume-basic", action="store_true")
+    continuation.add_argument("--resume-fee", metavar="NODE_REVISION_BUILD")
     measure.set_defaults(action=run)
     args = parser.parse_args()
     args.action(args)

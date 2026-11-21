@@ -32,6 +32,7 @@ const TARGET: &str = "target";
 const WINNER: &str = "winner";
 const OMITTED: &str = "omitted";
 const PROTECTED: &str = "protected";
+const PROTECTED_OMITTED: &str = "protected-omitted";
 const TARGET_FEE: u64 = 1;
 const WINNER_FEE: u64 = 2;
 const OMITTED_FEE: u64 = 3;
@@ -179,7 +180,7 @@ fn candidate(custody: &Path, name: &str) -> Vec<u8> {
 }
 
 fn fee_file(custody: &Path, name: &str, extension: &str) -> PathBuf {
-    let base = if name == PROTECTED {
+    let base = if matches!(name, PROTECTED | PROTECTED_OMITTED) {
         custody.parent().unwrap().join("fee-protected")
     } else {
         custody.to_path_buf()
@@ -577,16 +578,19 @@ fn audit(request: &Request, custody: &Path, winning: &str, deadline: Instant) ->
     let target = Candidate::decode(&group.target).unwrap();
     let winner = Candidate::decode(&group.additions[0].payment).unwrap();
     let [target_id, winner_id] = [&target, &winner].map(|value| value.identity().unwrap());
-    let omitted = (winning == WINNER).then(|| {
-        let group = checked_group(
-            custody,
-            &read(&custody.join("omitted.group"), RESPONSE_LIMIT),
-            OMITTED,
-            1,
-        );
-        Candidate::decode(&group.additions[0].payment).unwrap()
-    });
-    let omitted_id = omitted.as_ref().map(|value| value.identity().unwrap());
+    let omitted_label = if winning == WINNER {
+        OMITTED
+    } else {
+        PROTECTED_OMITTED
+    };
+    let omitted_group = checked_group(
+        custody,
+        &read(&fee_file(custody, omitted_label, "group"), RESPONSE_LIMIT),
+        omitted_label,
+        1,
+    );
+    let omitted = Candidate::decode(&omitted_group.additions[0].payment).unwrap();
+    let omitted_id = omitted.identity().unwrap();
     let height = request.history_height.unwrap();
     let pin = IndependentHeaderPin::from_json(&pinned(
         request.history_pin.as_ref().unwrap(),
@@ -628,11 +632,8 @@ fn audit(request: &Request, custody: &Path, winning: &str, deadline: Instant) ->
             assert!(permission <= cutoff && permission < applied_winner.0);
             assert!(ledger.reservation_admitted(&group.additions[0].payment).unwrap());
         }
-        if let Some(id) = omitted_id {
-            assert!(ledger.applied_checked(&id).unwrap().is_none());
-        }
-        for (value, spent) in [(&target, Some(target_id)), (&winner, Some(winner_id))]
-            .into_iter().chain(omitted.iter().map(|candidate| (candidate, None))) {
+        assert!(ledger.applied_checked(&omitted_id).unwrap().is_none());
+        for (value, spent) in [(&target, Some(target_id)), (&winner, Some(winner_id)), (&omitted, None)] {
             assert_eq!(value.body.nullifiers.len(), 1);
             assert_eq!(ledger.spend_checked(&value.body.nullifiers[0].bytes()).unwrap(), spent);
             for output in &value.body.outputs {
@@ -650,7 +651,7 @@ fn audit(request: &Request, custody: &Path, winning: &str, deadline: Instant) ->
         json!({"ok":true,"height":height,"signed_height":height+1,"group_inclusion_height":applied_target.0,
             "target_index":applied_target.1,"winning_index":applied_winner.1,"exact_group_count":exact_group_count,
             "permission_height":permission_height,"target_id":hex::encode(target_id),"winning_id":hex::encode(winner_id),
-            "omitted_id":omitted_id.map(hex::encode),
+            "omitted_id":hex::encode(omitted_id),
             "group_bytes":winning_raw.len(),"frame_bytes":frame.len(),"frame_sha256":hash(&frame),
             "target_bytes":group.target.len(),"target_proof_bytes":target.proof.len(),
             "target_candidate_usage":target_usage.terms(),"target_candidate_work":candidate_work(target_usage),
@@ -658,8 +659,8 @@ fn audit(request: &Request, custody: &Path, winning: &str, deadline: Instant) ->
             "winning_candidate_usage":winning_usage.terms(),"winning_candidate_work":candidate_work(winning_usage),
             "block_max_public_bytes":policy.max_public_bytes,"block_max_work":policy.max_work.to_string(),
             "paid_fee_atoms":fee.to_string(),"distributed_fee_atoms":funded_fee_atoms.to_string(),
-            "holding_fee_atoms":outstanding_fee_atoms.to_string(),"omitted_fee_atoms":omitted_id.map(|_|"0"),
-            "omitted_funding_unspent":omitted_id.map(|_|true),"genesis_ms":genesis_ms,"replay_ms":replay_ms})
+            "holding_fee_atoms":outstanding_fee_atoms.to_string(),"omitted_fee_atoms":"0",
+            "omitted_funding_unspent":true,"genesis_ms":genesis_ms,"replay_ms":replay_ms})
     }).unwrap()
 }
 

@@ -110,9 +110,56 @@ def build_workers():
     print(build_id)
 
 
+def revise_node():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description="Build a compatible node for an owned original S02 selection.")
+    parser.add_argument("name")
+    parser.add_argument("--target-dir", type=Path, required=True)
+    parser.add_argument("--original-build", required=True)
+    args = parser.parse_args(sys.argv[2:])
+    build.need(build.NAME.fullmatch(args.name) and build.HEX.fullmatch(args.original_build),
+               "S02_EXACT_NODE_REVISION_INPUTS")
+    store = build.Store(create=False)
+    original_id, original = store.select(args.original_build)
+    provenance = original["provenance"]
+    build.need(provenance["boundary"] == "DPOS-S02" and provenance["profile"] == PROFILE
+               and "original_build_id" not in provenance, "S02_NATIVE_ORIGINAL_BUILD")
+    output = BUILDS / (args.name + "-node-revision")
+    output.mkdir(mode=0o700)
+    sources = build.rust_inputs()
+    settings = build.cargo_environment(args.target_dir)
+    artifacts = build.build_roles(output, "node", settings, {"node": ("cec-node", False)},
+                                  ["build", "--offline", "-p", "cec-node", "--bin", "cec-node", "--features",
+                                   "pndr-local-network-candidate"], store)
+    build.need(build.rust_inputs() == sources, "S02_NODE_REVISION_SOURCE_CHANGED")
+    roles = {role: store.verify(row["sha256"], row["bytes"]) for role, row in original["roles"].items()}
+    node = artifacts["node"]["binary_sha256"]
+    build.need(node != original["roles"]["node"]["sha256"], "S02_NODE_REVISION_UNCHANGED")
+    roles["node"] = store.verify(node)
+    record = {
+        "boundary": "DPOS-S02-NODE-REVISION",
+        "profile": PROFILE,
+        "source_commit": sources["head"],
+        "original_build_id": original_id,
+        "source": sources,
+        "node": artifacts["node"],
+        "rustc": subprocess.check_output(["rustc", "-vV"], text=True),
+        "cargo": subprocess.check_output(["cargo", "--version"], text=True).strip(),
+        "controllers": {name: build.sha(CHECKOUT / name) for name in
+                        ("scripts/dpos-s02.py", "scripts/dpos-s02-build.py", "scripts/cec_artifacts.py")},
+    }
+    build_id = store.publish_build(roles, record)
+    _, checked = store.select(build_id)
+    build.need(checked["roles"]["node"]["sha256"] == node, "S02_NODE_REVISION_ROLE_CHANGED")
+    build.write_json(output / "selected.json", {"build_id": build_id, "roles": checked["roles"]})
+    print(build_id)
+
+
 if __name__ == "__main__":
     if sys.argv[1:2] == ["workers"]:
         build_workers()
+    elif sys.argv[1:2] == ["revise-node"]:
+        revise_node()
     else:
         build.main(builds=BUILDS, boundary="DPOS-S02", profile=PROFILE, capability=CAPABILITY,
                    extra_runner=RUNNER, protected_worker_loader=load_workers,

@@ -4892,18 +4892,31 @@ impl DurableWriter {
         if dependencies.len() > capacity || extra_payments.len() > capacity {
             return Err(StoreError::Limit);
         }
-        let extra = extra_payments
-            .iter()
-            .map(|raw| Ok((ledger.descriptor().payment_id(raw)?, *raw)))
-            .collect::<Result<Vec<_>, StoreError>>()?;
+        let descriptor = ledger.descriptor();
         let mut statements = BTreeMap::new();
-        for (tx, raw) in dependencies
+        for (known_tx, raw) in dependencies
             .iter()
-            .map(|(tx, dependency)| (*tx, dependency.payment.as_slice()))
-            .chain(extra)
+            .map(|(tx, dependency)| (Some(*tx), dependency.payment.as_slice()))
+            .chain(extra_payments.iter().map(|raw| (None, *raw)))
         {
             let candidate =
-                cec_nam::operation::Candidate::decode(raw).map_err(|_| StoreError::Integrity)?;
+                cec_nam::operation::Candidate::decode(raw).map_err(|error| match known_tx {
+                    Some(_) => StoreError::Integrity,
+                    None => cec_ledger::LedgerError::Nam(error).into(),
+                })?;
+            if descriptor.conditional_admission()
+                && &candidate.body.context == descriptor.nam_context()
+                && matches!(candidate.body.kind, cec_nam::operation::Kind::FeeContribution { .. })
+            {
+                // A conditional fee dependency has no staking history to
+                // prepare. Its contextual proof/certificates remain owned by
+                // the conditional event, fee group or handover validation.
+                continue;
+            }
+            let tx = match known_tx {
+                Some(tx) => tx,
+                None => descriptor.payment_id(raw)?,
+            };
             if let cec_nam::operation::Kind::DposClaim { statement } = candidate.body.kind {
                 let statement = cec_nam::dpos::Statement::decode(&statement)
                     .map_err(|_| StoreError::Integrity)?;

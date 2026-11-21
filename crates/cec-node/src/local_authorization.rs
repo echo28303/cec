@@ -355,6 +355,7 @@ fn validate_current_snapshot_configuration(
 
 const A7_NODE_REVISION_ENV: &str = "CEC_A7_NODE_REVISION_SHA256";
 const A8_NODE_REVISION_ENV: &str = "CEC_A8_NODE_REVISION_SHA256";
+const S02_NODE_REVISION_ENV: &str = "CEC_S02_NODE_REVISION_SHA256";
 
 fn retained_live_node_role_revision(
     root: &Path,
@@ -454,13 +455,17 @@ pub(crate) fn validate_configuration(config: &Config, genesis: &ApplicationGenes
     let membership = descriptor.dpos_b10_live_membership_local();
     let a7_revision = std::env::var_os(A7_NODE_REVISION_ENV);
     let a8_revision = std::env::var_os(A8_NODE_REVISION_ENV);
+    let s02_revision = std::env::var_os(S02_NODE_REVISION_ENV);
     if a7_revision.is_some() && !descriptor.dpos_b10_a7_live_local()
         || a8_revision.is_some() && !descriptor.dpos_b10_a8_live_local()
+        || s02_revision.is_some() && !descriptor.dpos_s02_candidate()
     {
         return Err(Code::WrongProfile);
     }
-    let node_revision = a7_revision.or(a8_revision);
-    let (revision_schema, revision_prefix) = if membership {
+    let node_revision = a7_revision.or(a8_revision).or(s02_revision);
+    let (revision_schema, revision_prefix) = if descriptor.dpos_s02_candidate() {
+        ("cec-dpos-s02-node-role-revision-v1", "node-s02")
+    } else if membership {
         ("cec-dpos-b10-a8-node-role-revision-v1", "node-a8")
     } else {
         ("cec-dpos-b10-a7-node-role-revision-v1", "node-a7")

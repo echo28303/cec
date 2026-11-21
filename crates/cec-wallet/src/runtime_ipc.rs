@@ -35,7 +35,7 @@ const RESPONSE_WAIT: Duration = Duration::from_millis(200);
 pub(crate) static TEST_STOP_ADMISSIONS: (Mutex<u64>, std::sync::Condvar) =
     (Mutex::new(0), std::sync::Condvar::new());
 
-fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, Duration) {
+pub(crate) fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, Duration) {
     if matches!(command, TypedRuntimeCommand::Stop) {
         // One nonrenewable outer 15-second cleanup grace owns the helper and
         // terminal report too. This finite drain wait grants no action time.
@@ -141,6 +141,7 @@ fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, Duration) {
                     | crate::pndr_api::Command::Estimate { .. }
                     | crate::pndr_api::Command::EstimateSupply { .. }
                     | crate::pndr_api::Command::EstimateContribution { .. }
+                    | crate::pndr_api::Command::PreviewContribution { .. }
                     | crate::pndr_api::Command::ContributionLimits
                     | crate::pndr_api::Command::SetContributionLimits { .. }
                     | crate::pndr_api::Command::Query { .. }

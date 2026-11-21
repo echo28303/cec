@@ -13,7 +13,7 @@ use crate::{
     pndr_send_contact::CheckedReceivingPolicy,
     runtime_ipc::TypedRuntimeCommand,
     wallet_store::{pndr_send_store::RetainedOutput, pndr_workflow_store::WorkflowOperation},
-    wallet_v2::pndr_send::PndrBegin,
+    wallet_v2::{WalletV2, pndr_send::PndrBegin},
 };
 use cec_crypto::{NativeCrypto, pndr_nd1::Purpose};
 use cec_nam::{note::Opening, operation::Candidate, private::Payload};
@@ -139,15 +139,33 @@ impl Caller {
             private(&path, &bytes);
         }
     }
-    fn p4_consent(&self, typed: &TypedRuntimeCommand, changed: &TypedRuntimeCommand) {
+    fn p4_consent(&mut self, typed: &TypedRuntimeCommand, changed: &TypedRuntimeCommand) {
         let gate =
             InteractiveAuthority::new(self.view.genesis_hash(), false, self.view.selection_hash())
                 .unwrap();
         let session = gate
             .open_session_if(&gate.authentication_stamp().unwrap())
             .unwrap();
-        let preview = gate.preview_runtime(&session, typed).unwrap();
-        let grant = gate.approve_ordinary(&session, &preview).unwrap();
+        let grant = if let TypedRuntimeCommand::ContactPayment {
+            operation: api::Command::Contribute { request, .. },
+        } = typed
+        {
+            let terms = api::ContributionTerms {
+                target_id_hex: hex::encode(
+                    WalletV2::pndr_check_contribution_target(&mut self.view, request).unwrap(),
+                ),
+                added_fee_atoms: request.fee,
+                profile_hex: hex::encode(self.view.context().profile),
+            };
+            let preview = gate
+                .preview_contribution(&session, typed, terms.clone())
+                .unwrap();
+            gate.approve_contribution(&session, &preview, &terms)
+                .unwrap()
+        } else {
+            let preview = gate.preview_runtime(&session, typed).unwrap();
+            gate.approve_ordinary(&session, &preview).unwrap()
+        };
         assert!(gate.check_runtime_grant(&grant, changed).is_err());
         gate.admit_runtime(Some(&grant), typed).unwrap();
         assert!(gate.admit_runtime(Some(&grant), typed).is_err());

@@ -65,6 +65,12 @@ def execution_image(info):
             info.st_ctime_ns, info.st_mode, info.st_uid)
 
 
+def verified_execution(path, digest, image):
+    cache = getattr(sys, "_cec_s08_checked_executables", {})
+    return cache.get((str(path), digest)) == image or any(
+        expected == digest and observed == image for (_, expected), observed in tuple(cache.items()))
+
+
 def observe(path, expected=None, readonly=False, *, deadline=None):
     need(deadline is None or type(deadline) in (int, float), "EXECUTABLE_DEADLINE")
     if deadline is not None:
@@ -77,7 +83,9 @@ def observe(path, expected=None, readonly=False, *, deadline=None):
              and not before.st_mode & 0o002, "EXECUTABLE_METADATA")
         if readonly:
             need(stat.S_IMODE(before.st_mode) == 0o500, "READONLY_EXECUTABLE_REQUIRED")
-        if deadline is None:
+        if readonly and expected is not None and verified_execution(path, expected, execution_image(before)):
+            digest = expected
+        elif deadline is None:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
         else:
             hashed = hashlib.sha256()
@@ -196,10 +204,7 @@ class Store:
         # The shared receipt is process-local immutable DATA, never a build or
         # authority decision. Same-inode aliases may reuse the actual read.
         cache = getattr(sys, "_cec_s08_checked_executables", {})
-        checked = cache.get((str(path), digest)) == before or any(
-            expected == digest and observed == before
-            for (_, expected), observed in tuple(cache.items()))
-        if not checked:
+        if not verified_execution(path, digest, before):
             _, info = observe(path, digest, readonly=True, deadline=deadline)
             before = execution_image(info)
         need(execution_image(canonical(path).lstat()) == before, "SOURCE_CHANGED_DURING_READ")

@@ -2011,6 +2011,18 @@ impl NativeRecoveredWallet {
         {
             return Err(WalletError::RecoveryGuarded);
         }
+        if matches!(
+            command,
+            TypedRuntimeCommand::ContactPayment {
+                operation: crate::pndr_api::Command::Contribute { .. }
+            }
+        ) {
+            return self
+                .runtime
+                .as_ref()
+                .ok_or(WalletError::RecoveryGuarded)?
+                .preview_contribution(&self.authority, session, command);
+        }
         self.authority
             .preview_runtime(session, command)
             .map_err(refused)
@@ -2026,6 +2038,20 @@ impl NativeRecoveredWallet {
         }
         self.authority
             .approve_ordinary(session, preview)
+            .map_err(refused)
+    }
+    pub(crate) fn approve_contribution(
+        &self,
+        session: &Session,
+        preview: &ActionPreview,
+        displayed: &crate::pndr_api::ContributionTerms,
+    ) -> Result<WireAuthorization> {
+        self.selected(session)?;
+        if self.runtime.is_none() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.authority
+            .approve_contribution(session, preview, displayed)
             .map_err(refused)
     }
 

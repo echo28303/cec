@@ -4227,6 +4227,43 @@ impl PndrOwnerBackend {
                             None,
                         )
                     }
+                    Command::PreviewContribution {
+                        command_id,
+                        request,
+                    } => {
+                        if self.view.network_descriptor().dpos_s02_candidate() {
+                            self.check_s02_contribution_authority()?;
+                        }
+                        let target_id_hex = if let Some(original) = self
+                            .wallet
+                            .store
+                            .pndr_workflow_operation(&local(&command_id)?)?
+                        {
+                            let approval = original.contribution().ok_or(WalletError::Request)?;
+                            if approval.request != request {
+                                return Err(WalletError::Request);
+                            }
+                            approval.request.target_id_hex()?
+                        } else {
+                            hex::encode(WalletV2::pndr_check_contribution_target(
+                                &mut self.view,
+                                &request,
+                            )?)
+                        };
+                        let terms = api::ContributionTerms {
+                            target_id_hex,
+                            added_fee_atoms: request.fee,
+                            profile_hex: hex::encode(self.view.context().profile),
+                        };
+                        self.response(
+                            ResponseStatus::Observed,
+                            Response::ContributionPreview {
+                                command_id: command_id.clone(),
+                                terms,
+                            },
+                            Some(command_id),
+                        )
+                    }
                     Command::ContributionLimits => {
                         self.check_s02_contribution_authority()?;
                         let selection = self.wallet.store.pndr_contribution_limits()?;

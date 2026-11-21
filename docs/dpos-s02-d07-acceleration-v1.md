@@ -16,22 +16,35 @@ original authorized custody, with B09 participation observation and D06
 synthetic distribution. Earlier S01 signed evidence remains under the S01
 descriptor and its historical fee exclusion. [S01 candidate](dpos-s01-candidate-v1.md)
 
-Eligible ordinary Transfers can receive one or more independently funded
-CEC FeeContributions within the shared fee engine's limits. Each contribution
-requires its exact target, positive added fee and the payer's explicit
-approval. Ordinary fees include zero. Advice can inform the choice while
-valid. Fresh offers follow user-set total, rate, window and concurrent
-exposure limits, with absence of policy refusing admission. Protected
-accounting includes collectible and uncertain originals alongside settled
-fees in the window. Authenticated noncollection permits retirement. Existing
-approval, deadline, input restrictions and UNKNOWN survive a lost response
-or a change to the limits. The native engine verifies both proofs and the
-historical target Reserve, then settles an ordered group atomically.
+Eligible ordinary Transfers can receive up to eight independently funded
+CEC FeeContributions within the shared fee engine's limits. The supported
+S02 wallet caller uses the enrolled protected payer. The wallet presents the
+exact target and positive added fee for explicit approval. Ordinary fees
+include zero. Advice can inform the choice while valid. Fresh offers follow
+user-set total, rate, window and concurrent exposure limits, with absence of
+policy refusing wallet admission. Protected accounting includes collectible
+and uncertain originals alongside settled fees in the window. Authenticated
+noncollection permits retirement. Existing approval, deadline, input
+restrictions and UNKNOWN survive a lost response or a change to the limits.
 [Admission and handover contract](dpos-b10-conditional-admission.md)
+
+Native validators authenticate the monetary proofs, admission permission
+and historical target Reserve, then settle the ordered group atomically.
+The wallet owns its private consent and budget. The direct native fixture
+measures the shared engine with disposable independent inputs. The
+protected-fixture selection binds the approved payer and service workers
+and exercises the wallet policy at its owning interface.
+
+The native SDK's `preview_command` retrieves the terms from the selected
+wallet actor. A caller presents `ActionPreview::contribution_terms()`, which
+includes the verified Transfer ID, profile and added CEC atoms. It passes
+those same displayed terms to `approve_contribution` for a one-use grant.
+The restored wallet SDK uses the same interface. X01 tracks acceptance of
+the product's trusted caller and display.
 
 ## T01 development run
 
-The first measured environment is Linux Mint 22.3, kernel 7.0.0-43-generic,
+The selected development environment is Linux Mint 22.3, kernel 7.0.0-43-generic,
 Ryzen 9 9950X with 16 physical cores and 32 logical CPUs, 123 GiB physical
 memory, and WD Black SN850X NVMe with ext4. Four original validator processes
 and their corresponding writers use isolated IPv4 loopback with the system

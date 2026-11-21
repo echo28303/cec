@@ -39,6 +39,15 @@ pub struct Session {
 pub struct ActionPreview {
     session: Session,
     id: [u8; 32],
+    #[cfg(feature = "pndr-send-candidate")]
+    contribution_terms: Option<crate::pndr_api::ContributionTerms>,
+}
+#[cfg(feature = "pndr-send-candidate")]
+impl ActionPreview {
+    /// Display this exact target and additional CEC fee before approving.
+    pub fn contribution_terms(&self) -> Option<&crate::pndr_api::ContributionTerms> {
+        self.contribution_terms.as_ref()
+    }
 }
 /// This is only the ephemeral transport envelope, never canonical request DATA.
 #[derive(Clone)]
@@ -565,7 +574,37 @@ impl InteractiveAuthority {
         session: &Session,
         command: &TypedRuntimeCommand,
     ) -> Result<ActionPreview> {
+        #[cfg(feature = "pndr-send-candidate")]
+        if matches!(
+            command,
+            TypedRuntimeCommand::ContactPayment {
+                operation: crate::pndr_api::Command::Contribute { .. }
+            }
+        ) {
+            return Err(AuthorityError::Refused);
+        }
         self.preview_exact(session, classify(command), self.digest(command)?)
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn preview_contribution(
+        &self,
+        session: &Session,
+        command: &TypedRuntimeCommand,
+        terms: crate::pndr_api::ContributionTerms,
+    ) -> Result<ActionPreview> {
+        let TypedRuntimeCommand::ContactPayment {
+            operation: operation @ crate::pndr_api::Command::Contribute { request, .. },
+        } = command
+        else {
+            return Err(AuthorityError::Refused);
+        };
+        if !operation.valid() || !terms.matches_request(request) {
+            return Err(AuthorityError::Refused);
+        }
+        let mut preview = self.preview_exact(session, classify(command), self.digest(command)?)?;
+        preview.contribution_terms = Some(terms);
+        Ok(preview)
     }
     /// Binds native method/export source and destination bytes supplied by the
     /// coordinator. Prospective passwords must not be supplied here.
@@ -735,6 +774,8 @@ impl InteractiveAuthority {
         Ok(ActionPreview {
             session: session.clone(),
             id,
+            #[cfg(feature = "pndr-send-candidate")]
+            contribution_terms: None,
         })
     }
     pub(crate) fn approve_ordinary(
@@ -742,6 +783,22 @@ impl InteractiveAuthority {
         session: &Session,
         preview: &ActionPreview,
     ) -> Result<WireAuthorization> {
+        #[cfg(feature = "pndr-send-candidate")]
+        if preview.contribution_terms().is_some() {
+            return Err(AuthorityError::Refused);
+        }
+        self.approve(session, preview, false, false)
+    }
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn approve_contribution(
+        &self,
+        session: &Session,
+        preview: &ActionPreview,
+        displayed: &crate::pndr_api::ContributionTerms,
+    ) -> Result<WireAuthorization> {
+        if preview.contribution_terms() != Some(displayed) {
+            return Err(AuthorityError::Refused);
+        }
         self.approve(session, preview, false, false)
     }
     pub(crate) fn approve_sensitive_authenticated(
@@ -1188,6 +1245,7 @@ pub(crate) fn classify(command: &TypedRuntimeCommand) -> ActionClass {
                 | C::PlanSend { .. }
                 | C::Estimate { .. }
                 | C::EstimateContribution { .. }
+                | C::PreviewContribution { .. }
                 | C::ContributionLimits
                 | C::Quote { .. }
                 | C::Query { .. }
