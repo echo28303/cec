@@ -35,7 +35,7 @@ use std::{
     collections::BTreeMap,
     fs,
     io::{Read, Write},
-    os::unix::net::UnixStream,
+    os::unix::{fs::MetadataExt, net::UnixStream},
     path::Path,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -45,6 +45,12 @@ use zeroize::Zeroizing;
 const SLOT: [u8; 16] = [0xa7; 16];
 const OFFER_FEE: u64 = 2;
 const OMIT_FEE: u64 = 1;
+const UNKNOWN_PROBE_FILES: [&str; 3] = [".request.json", ".delivery.lock", ".receipt.json"];
+
+enum RetainedProbe {
+    Preview(String),
+    UnknownNoPolicy { id: String, records: [Vec<u8>; 3] },
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -307,7 +313,15 @@ fn require_empty_private_directory(path: &Path) {
     );
 }
 
-fn preview_client_original(owner: &Path) -> String {
+fn unknown_probe_records(client: &Path, id: &str) -> [Vec<u8>; 3] {
+    let maximum = crate::runtime_client::RECORD_BYTES + crate::protected_records::OVERHEAD;
+    let records =
+        UNKNOWN_PROBE_FILES.map(|suffix| read(&client.join(format!("{id}{suffix}")), maximum));
+    assert!(records[1].is_empty(), "S02 original delivery lock is not empty");
+    records
+}
+
+fn retained_client_original(owner: &Path, attempted: bool) -> RetainedProbe {
     let client = owner.join("runtime-client");
     let concurrent = owner.join("runtime-client-concurrent");
     for directory in [&client, &concurrent] {
@@ -318,29 +332,47 @@ fn preview_client_original(owner: &Path) -> String {
             .unwrap()
             .map(|entry| {
                 let entry = entry.unwrap();
-                assert!(entry.file_type().unwrap().is_file());
+                let metadata = fs::symlink_metadata(entry.path()).unwrap();
+                assert!(metadata.is_file());
+                // SAFETY: geteuid takes no arguments and has no preconditions.
+                assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
+                assert_eq!(metadata.mode() & 0o7777, 0o600);
+                assert_eq!(metadata.nlink(), 1);
                 entry.file_name().into_string().unwrap()
             })
             .collect::<std::collections::BTreeSet<_>>()
     };
-    assert_eq!(files(&concurrent), ["context.json".to_owned()].into());
+    assert!(files(&concurrent) == ["context.json".to_owned()].into());
     let mut retained = files(&client);
-    assert!(retained.remove("context.json") && retained.len() == 1);
+    assert!(retained.remove("context.json"));
     let original = retained
         .iter()
-        .next()
-        .unwrap()
-        .strip_suffix(".request.json")
+        .find_map(|name| name.strip_suffix(".request.json"))
         .unwrap();
     assert!(pndr_api::hex_id(original, 32));
-    original.to_owned()
+    if attempted {
+        assert_eq!(retained.len(), UNKNOWN_PROBE_FILES.len());
+        assert!(
+            UNKNOWN_PROBE_FILES
+                .iter()
+                .all(|suffix| retained.contains(&format!("{original}{suffix}")))
+        );
+        RetainedProbe::UnknownNoPolicy {
+            id: original.to_owned(),
+            records: unknown_probe_records(&client, original),
+        }
+    } else {
+        assert_eq!(retained.len(), 1);
+        RetainedProbe::Preview(original.to_owned())
+    }
 }
 
 fn check_saved_ready_continuation(
     root: &Path,
     open_guard: bool,
     resume_preview: bool,
-) -> Option<String> {
+    resume_unknown_no_policy: bool,
+) -> Option<RetainedProbe> {
     let owner = binding::owner_root(root);
     let custody = root.join("fee-custody");
     let guard = root.join("owner-chain-guard");
@@ -374,8 +406,8 @@ fn check_saved_ready_continuation(
             path.display()
         );
     }
-    let original = if resume_preview {
-        Some(preview_client_original(&owner))
+    let original = if resume_preview || resume_unknown_no_policy {
+        Some(retained_client_original(&owner, resume_unknown_no_policy))
     } else {
         for state in ["runtime-client", "runtime-client-concurrent"] {
             let path = owner.join(state);
@@ -1073,7 +1105,7 @@ fn exercise(
     funding: &[Id],
     resume_saved: bool,
     initial_guard: GuardMode,
-    preview_original: Option<String>,
+    retained_probe: Option<RetainedProbe>,
     deadline: Instant,
 ) -> Value {
     let root = &fixture.native.root;
@@ -1082,7 +1114,7 @@ fn exercise(
     let reserve = reserve_bytes(&custody);
     let state_a = fixture.request.directory.join("runtime-client");
     let state_b = fixture.request.directory.join("runtime-client-concurrent");
-    if preview_original.is_none() {
+    if retained_probe.is_none() {
         for state in [&state_a, &state_b] {
             if resume_saved && fs::symlink_metadata(state).is_ok() {
                 require_empty_private_directory(state);
@@ -1104,20 +1136,55 @@ fn exercise(
         command_id: client.new_contact_command_id().unwrap(),
         request,
     };
-    let no_policy = if let Some(id) = preview_original {
-        let original = client.load(&id).unwrap();
+    let load_probe = |id: &str| {
+        let original = client.load(id).unwrap();
         assert!(matches!(original.command(),
             TypedRuntimeCommand::ContactPayment { operation: Command::Contribute { command_id, request: saved } }
-            if command_id == &id && saved == &request));
-        assert!(client.recorded_response(&original).unwrap().is_none());
-        assert!(matches!(
-            client.query_original(&original).unwrap().status,
-            ResponseStatus::Refused
-        ));
-        let grant = approve(&wallet, &session, original.command());
-        client.deliver_once_authorized(&original, &grant).unwrap()
-    } else {
-        deliver(&wallet, &session, &client, fresh(&client, request.clone())).1
+            if command_id == id && saved == &request));
+        original
+    };
+    let retained_unknown_no_policy_unchanged =
+        matches!(&retained_probe, Some(RetainedProbe::UnknownNoPolicy { .. }));
+    let no_policy = match retained_probe {
+        Some(RetainedProbe::Preview(id)) => {
+            let original = load_probe(&id);
+            assert!(client.recorded_response(&original).unwrap().is_none());
+            assert!(matches!(
+                client.query_original(&original).unwrap().status,
+                ResponseStatus::Refused
+            ));
+            let grant = approve(&wallet, &session, original.command());
+            client.deliver_once_authorized(&original, &grant).unwrap()
+        }
+        Some(RetainedProbe::UnknownNoPolicy { id, records }) => {
+            let original = load_probe(&id);
+            assert!(client.test_original_receipt_is_unknown(&original).unwrap());
+            check_refusal(
+                &client.query_original(&original).unwrap(),
+                ResponseCode::RuntimeRefused,
+            );
+            let Response::Activity { items, next_after } = client
+                .contact_payment(Command::Activity {
+                    after: None,
+                    limit: 1,
+                })
+                .unwrap()
+            else {
+                panic!("wrong S02 owning activity response");
+            };
+            assert!(
+                items.is_empty() && next_after.is_none(),
+                "S02 retained no-policy probe has owning activity"
+            );
+            // The retained attempted receipt stays UNKNOWN. Only an unrelated
+            // command ID can exercise the refusal after these owning reads.
+            let new_probe = fresh(&client, request.clone());
+            assert!(new_probe.command_id() != Some(id.as_str()));
+            let response = deliver(&wallet, &session, &client, new_probe).1;
+            assert!(unknown_probe_records(&state_a, &id) == records);
+            response
+        }
+        None => deliver(&wallet, &session, &client, fresh(&client, request.clone())).1,
     };
     check_refusal(&no_policy, ResponseCode::ContributionLimitsRequired);
     let selected = pndr_api::ContributionLimitsSelection {
@@ -1230,7 +1297,8 @@ fn exercise(
            "target_id":target_id,"protected_id":evidence.transaction_id_hex,
            "group_sha256":hash(&raw),"group_bytes":raw.len(),"fee_atoms":OFFER_FEE,
            "presented_s02_terms":{"target_id":target_id,"profile_hex":hex::encode(request.target().unwrap().body.context.proof),"added_fee_atoms":OFFER_FEE},
-           "no_policy_refused":true,"no_approval_refused":true,"changed_fee_grant_refused":true,
+           "no_policy_refused":true,"retained_unknown_no_policy_unchanged":retained_unknown_no_policy_unchanged,
+           "no_approval_refused":true,"changed_fee_grant_refused":true,
            "second_client_limit_refused":true,"reopened_actor_limit_refused":true,"same_original_retained":true,
            "original_reply_suppressed_after_accepted_workflow":true,"unknown_receipt_unchanged":true,
            "group_height":restoration["disposition"]["group_height"],"winner_verified_final":restoration["disposition"]["winner_verified_final"],
@@ -1262,9 +1330,14 @@ fn phase() {
         .remove("resume_retained_preview")
         .map(|value| serde_json::from_value(value).unwrap())
         .unwrap_or(false);
+    let resume_unknown_no_policy: bool = fields
+        .remove("resume_unknown_no_policy")
+        .map(|value| serde_json::from_value(value).unwrap())
+        .unwrap_or(false);
     assert!(!(resume_enrolled && resume_saved));
     assert!(!open_guard || resume_saved);
-    assert!(!resume_preview || open_guard);
+    assert!(!(resume_preview && resume_unknown_no_policy));
+    assert!(!(resume_preview || resume_unknown_no_policy) || open_guard);
     let resume = resume_enrolled || resume_saved;
     let setup_height: Option<u64> = fields
         .remove("setup_history_height")
@@ -1279,8 +1352,10 @@ fn phase() {
     if resume_enrolled {
         check_pre_protection_continuation(root);
     }
-    let preview_original = resume_saved
-        .then(|| check_saved_ready_continuation(root, open_guard, resume_preview))
+    let retained_probe = resume_saved
+        .then(|| {
+            check_saved_ready_continuation(root, open_guard, resume_preview, resume_unknown_no_policy)
+        })
         .flatten();
     let timeout = native.timeout_seconds.unwrap_or(900);
     assert!((1..=1800).contains(&timeout));
@@ -1432,7 +1507,7 @@ fn phase() {
         &funding,
         resume_saved,
         initial_guard,
-        preview_original,
+        retained_probe,
         deadline,
     );
     println!("S02_FEE_RESULT {result}");

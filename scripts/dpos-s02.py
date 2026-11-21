@@ -434,10 +434,12 @@ class Live(a8.Live):
             target_id, setup_height, retained_view, stage = retained
             flag = "resume_enrolled_before_protection" if stage == "enrolled" else "resume_saved_before_contribution"
             resume_fields = {flag: True, "setup_history_height": setup_height}
-            if stage in {"guarded", "preview"}:
+            if stage in {"guarded", "preview", "no-policy"}:
                 resume_fields["open_retained_chain_guard"] = True
             if stage == "preview":
                 resume_fields["resume_retained_preview"] = True
+            if stage == "no-policy":
+                resume_fields["resume_unknown_no_policy"] = True
         with (self.root / "fee-custody/target.reserve").open("rb") as certificate:
             tag = certificate.read(41)
         need(len(tag) == 41 and tag[0] & 0x80, "S02_TAGGED_TARGET_RESERVE")
@@ -654,9 +656,9 @@ def protected_continuation(live, revision, *, initial, previous, stage):
              and not (view / "recovered/account").exists(), "S02_RETAINED_BEFORE_FIRST_CONTRIBUTION")
         guard = view / "owner-chain-guard"
         binding = live.root / "owner/chain-trust-binding"
-        if stage in {"guarded", "preview"}:
+        if stage in {"guarded", "preview", "no-policy"}:
             need(guard.is_dir() and binding.is_file(), "S02_EXACT_RETAINED_PAYER_GUARD")
-            if stage == "guarded":
+            if stage in {"guarded", "no-policy"}:
                 prior = read(previous / "continuation.json")
                 need(prior["original_target"] == target and prior["original_setup_height"] == request["history_height"]
                      and prior["saved_protection"], "S02_EXACT_PRIOR_PAYER_CHECKPOINT")
@@ -678,7 +680,8 @@ def protected_continuation(live, revision, *, initial, previous, stage):
         "previous": previous.name, "prior_cleanup_sha256": digest(previous / "cleanup.json"),
         "floor": floor, "stopped_native_floors": floors, "custody_sha256": custody,
         "original_target": target, "original_setup_height": setup_height,
-        "saved_protection": stage != "enrolled", "open_retained_chain_guard": stage in {"guarded", "preview"},
+        "saved_protection": stage != "enrolled",
+        "open_retained_chain_guard": stage in {"guarded", "preview", "no-policy"},
         "protected_view": {"device": view_info.st_dev, "inode": view_info.st_ino},
         "owner_revision": {"build_id": revision_id, "source_commit": provenance["source_commit"],
                            "original_sha256": before["sha256"], "sha256": after["sha256"]},
@@ -690,7 +693,8 @@ def run(args):
     root = root_path(args.name)
     previous = root / "ordinary-live"
     protected_revision = (args.resume_protected or args.resume_protected_saved
-                          or args.resume_protected_guarded or args.resume_protected_preview)
+                          or args.resume_protected_guarded or args.resume_protected_preview
+                          or args.resume_protected_no_policy)
     retained = args.resume_basic or args.resume_fee or protected_revision
     if args.resume_basic:
         output = root / "ordinary-live-reopened"
@@ -700,6 +704,8 @@ def run(args):
         output = root / "ordinary-live-protected-guarded"
     elif args.resume_protected_preview:
         output = root / "ordinary-live-protected-preview-reopened"
+    elif args.resume_protected_no_policy:
+        output = root / "ordinary-live-protected-no-policy-reopened"
     elif protected_revision:
         output = root / "ordinary-live-protected-reopened"
     else:
@@ -721,6 +727,8 @@ def run(args):
         elif protected_revision:
             if args.resume_protected_guarded:
                 checkpoint, stage = root / "ordinary-live-protected-reopened", "guarded"
+            elif args.resume_protected_no_policy:
+                checkpoint, stage = root / "ordinary-live-protected-preview-reopened", "no-policy"
             else:
                 checkpoint = previous
                 stage = "preview" if args.resume_protected_preview else "saved" if args.resume_protected_saved else "enrolled"
@@ -791,6 +799,7 @@ def main():
     continuation.add_argument("--resume-protected-saved", metavar="OWNER_REVISION_BUILD")
     continuation.add_argument("--resume-protected-guarded", metavar="OWNER_REVISION_BUILD")
     continuation.add_argument("--resume-protected-preview", metavar="OWNER_REVISION_BUILD")
+    continuation.add_argument("--resume-protected-no-policy", metavar="OWNER_REVISION_BUILD")
     measure.add_argument("--attempt-label")
     measure.set_defaults(action=run)
     args = parser.parse_args()

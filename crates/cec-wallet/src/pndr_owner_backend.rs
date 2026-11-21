@@ -3225,13 +3225,13 @@ impl PndrOwnerBackend {
         operation: &WorkflowOperation,
     ) -> Result<ResponseStatus> {
         if operation.contribution().is_some() {
-            if self.view.network_descriptor().dpos_s02_candidate() {
-                self.check_s02_contribution_authority()?;
-            }
             // Confirmation can just have committed a private workflow head.
             // Rebind the existing authenticated view before reconciliation
             // checks that exact selection, on admission and continuation alike.
             self.wallet.refresh_view(&mut self.view)?;
+            if self.view.network_descriptor().dpos_s02_candidate() {
+                self.check_s02_contribution_authority()?;
+            }
             self.wallet
                 .pndr_reconcile_contribution(&mut self.view, operation.native_command)?;
             if self
@@ -8431,6 +8431,9 @@ impl Backend for PndrOwnerBackend {
         };
         #[cfg(test)]
         let financial_kind = match &request.command {
+            TypedRuntimeCommand::ContactPayment {
+                operation: Command::Contribute { .. },
+            } => Some("CONTRIBUTE"),
             TypedRuntimeCommand::ContactPayment {
                 operation: Command::Supply { .. },
             } => Some("SUPPLY"),

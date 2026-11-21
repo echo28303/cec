@@ -142,6 +142,7 @@ pub(crate) fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, D
                     | crate::pndr_api::Command::EstimateSupply { .. }
                     | crate::pndr_api::Command::EstimateContribution { .. }
                     | crate::pndr_api::Command::PreviewContribution { .. }
+                    | crate::pndr_api::Command::Contribute { .. }
                     | crate::pndr_api::Command::ContributionLimits
                     | crate::pndr_api::Command::SetContributionLimits { .. }
                     | crate::pndr_api::Command::Query { .. }
@@ -158,8 +159,9 @@ pub(crate) fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, D
     // provider checks and can synchronously publish protected private state.
     // Observations perform current authenticated provider and policy checks.
     // Portable request admission also commits its original through the actual
-    // protected publisher; its reply must cover that durable operation. Neither
-    // this allowance nor original-ID reads grants financial authority.
+    // protected publisher; its reply must cover that durable operation. An S02
+    // contribution also publishes its exact approval and budget before reply.
+    // Reply delivery and original-ID reads grant no financial authority.
     // Framing and admission queues retain their existing finite bounds.
     if extended {
         // One existing worker-queue wave can precede this connection: each
