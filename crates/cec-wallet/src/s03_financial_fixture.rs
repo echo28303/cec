@@ -39,6 +39,9 @@ pub enum Fixture {
     S06FeesR3,
     S06FeesR4,
     S06FeesR5,
+    S07LifecycleR1,
+    S07LifecycleR2,
+    S07LifecycleR3,
 }
 impl Fixture {
     pub fn root(self) -> &'static Path {
@@ -55,7 +58,18 @@ impl Fixture {
             Self::S06FeesR3 => cec_core::pndr_dpos_s06_binding::FINANCIAL_ROOTS[2],
             Self::S06FeesR4 => cec_core::pndr_dpos_s06_binding::FINANCIAL_ROOTS[3],
             Self::S06FeesR5 => cec_core::pndr_dpos_s06_binding::FINANCIAL_ROOTS[4],
+            Self::S07LifecycleR1 => cec_core::pndr_dpos_s06_binding::LIFECYCLE_ROOT,
+            Self::S07LifecycleR2 => cec_core::pndr_dpos_s06_binding::LIFECYCLE_R2_ROOT,
+            Self::S07LifecycleR3 => cec_core::pndr_dpos_s06_binding::LIFECYCLE_R3_ROOT,
         })
+    }
+
+    pub fn is_dpos_financial_fixture(self) -> bool {
+        self.is_fee_fixture() || self.is_lifecycle_fixture()
+    }
+
+    pub fn is_lifecycle_fixture(self) -> bool {
+        matches!(self, Self::S07LifecycleR1 | Self::S07LifecycleR2 | Self::S07LifecycleR3)
     }
 
     pub fn is_fee_fixture(self) -> bool {
@@ -206,6 +220,17 @@ pub struct S06GuardedFeeReadback {
     pub fees: Vec<crate::pndr_api::FeeFacts>,
     pub balances: crate::ordinary_balances::OrdinaryBalances,
     pub originals: Vec<S06GuardedFeeOriginalEvidence>,
+}
+
+pub struct S07HistoricalFeePresentation<'a> {
+    pub network: &'a crate::native_network::NativeNetwork,
+    pub account: &'a crate::native_network::AccountRoute,
+    pub client: &'a std::sync::Arc<crate::runtime_client::RuntimeClient>,
+}
+
+pub struct S07HistoricalFeeDisplay {
+    pub selected: crate::native_network::NativeFeeDisplay,
+    pub hidden: crate::native_network::NativeFeeDisplay,
 }
 
 fn open_fixture_guarded_store(
@@ -545,6 +570,77 @@ impl NativeWallet {
         })
     }
 
+    /// Exercise the Activity fee projection over the retained R5 cut. It
+    /// uses a single guarded wallet read and the exact account's saved route.
+    /// The additional hidden view needs no installation preference mutation.
+    pub fn fixture_guarded_s07_fee_display(
+        &self,
+        session: &Session,
+        env: &SetupEnvironment<'_>,
+        originals: [[u8; 16]; 2],
+        presentation: S07HistoricalFeePresentation<'_>,
+    ) -> Result<(S06GuardedFeeReadback, Vec<S07HistoricalFeeDisplay>)> {
+        use crate::{
+            native_network::NativeFeeDisplay,
+            runtime_ipc::{ResponseStatus, TypedRuntimeCommand},
+        };
+        let S07HistoricalFeePresentation {
+            network,
+            account,
+            client,
+        } = presentation;
+        let (token, account_id, binding, _) = network.receiving_binding(self, session, account)?;
+        let readback =
+            self.fixture_guarded_s06_fee_readback(session, Fixture::S06FeesR5, env, originals)?;
+        let mut displays = Vec::with_capacity(readback.fees.len());
+        for facts in &readback.fees {
+            let route = network.open_original_with_client(
+                self,
+                session,
+                account,
+                client,
+                &facts.command_id,
+            )?;
+            require(
+                route.account_identity() == account_id
+                    && route.account_binding().backend == binding.backend
+                    && route.context() == binding.context
+                    && route.request_sha256_hex() == facts.original_request_sha256_hex,
+            )?;
+            let retained = route
+                .resolve(client)
+                .map_err(|_| WalletError::RecoveryGuarded)?;
+            let TypedRuntimeCommand::ContactPayment { operation } = retained.command() else {
+                return Err(WalletError::Artifact);
+            };
+            require(facts.valid_for_original(operation))?;
+            let historical = route
+                .recorded_response_for_resolved_original(client, &retained)
+                .map_err(|_| WalletError::RecoveryGuarded)?
+                .ok_or(WalletError::History)?
+                .status;
+            require(historical == ResponseStatus::Unknown)?;
+            let display = network.publish_activity(&token, |hide| {
+                let project = |hide| {
+                    NativeFeeDisplay::project(
+                        &retained,
+                        Some(historical),
+                        account_id,
+                        binding.context,
+                        Some(facts.clone()),
+                        hide,
+                    )
+                };
+                Ok::<_, WalletError>(S07HistoricalFeeDisplay {
+                    selected: project(hide)?,
+                    hidden: project(true)?,
+                })
+            })??;
+            displays.push(display);
+        }
+        Ok((readback, displays))
+    }
+
     /// Read the existing encrypted selected-owner status, including semantic
     /// saved-kit validation. The legacy plaintext status reader cannot inspect
     /// this custody and must never be treated as a readiness fallback.
@@ -588,7 +684,7 @@ impl NativeWallet {
         let permit = descriptor
             .local_pndr_authorization()
             .ok_or(WalletError::Network)?;
-        let admitted = if fixture.is_fee_fixture() {
+        let admitted = if fixture.is_dpos_financial_fixture() {
             require(descriptor.dpos_s06_local() && descriptor.nam_fee_local())?;
             let binding =
                 cec_core::pndr_dpos_s06_binding::verify(&permit.manifest()["pndr_binding"])
@@ -683,7 +779,7 @@ impl NativeWallet {
             .local_pndr_authorization()
             .ok_or(WalletError::Network)?;
         let trust = env.genesis.initialization_trust();
-        if fixture.is_fee_fixture() {
+        if fixture.is_dpos_financial_fixture() {
             let binding = &authorization.manifest()["pndr_binding"];
             let address = authorization.manifest()["nodes"][0]["api_address"]
                 .as_str()
@@ -813,7 +909,7 @@ impl NativeWallet {
             )?;
         }
         Ok(ServiceSettings {
-            archive_codec: if fixture.is_fee_fixture() {
+            archive_codec: if fixture.is_dpos_financial_fixture() {
                 ArchiveCodecSettings::DposI5LocalV1
             } else {
                 ArchiveCodecSettings::S28LocalV1
@@ -840,7 +936,7 @@ impl NativeWallet {
             archive_verifier: workers.verifier.clone(),
             envelope_worker: workers.envelope.clone(),
             provider_worker: workers.provider.clone(),
-            current_discovery_worker: fixture.is_fee_fixture().then(|| workers.provider.clone()),
+            current_discovery_worker: fixture.is_dpos_financial_fixture().then(|| workers.provider.clone()),
             required_until,
         })
     }

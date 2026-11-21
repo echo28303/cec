@@ -75,7 +75,7 @@ impl OriginalBackendCandidate {
 fn selected_endpoint_scope(endpoint: &Path) -> bool {
     if cec_core::pndr_s28_grant::W16_W20_FINANCIAL_ROOTS
         .into_iter()
-        .chain(cec_core::pndr_dpos_s06_binding::FINANCIAL_ROOTS)
+        .chain(cec_core::pndr_dpos_s06_binding::financial_fixture_roots())
         .any(|root| {
             ["p", "q", "r"]
                 .into_iter()

@@ -23,6 +23,100 @@ fn funding_cutoff_rechecks_fresh_clock_after_protection_and_before_writes() {
 use cec_api::{Code, Response};
 
 #[test]
+fn submission_acknowledgment_requires_the_exact_admission_reply() {
+    let transaction = [1; 32];
+    let admitted = serde_json::json!({
+        "tx_id_hex": hex::encode(transaction),
+        "status": "PENDING_UNKNOWN",
+    });
+    assert!(payment_admission_reply(
+        &Response::success(admitted.clone()),
+        transaction
+    ));
+    let mut readback = admitted.clone();
+    readback["checkpoint_height"] = serde_json::json!(9);
+    readback["receipt_b64"] = serde_json::Value::Null;
+    readback["last_error"] = serde_json::Value::Null;
+    assert!(!payment_admission_reply(
+        &Response::success(readback),
+        transaction
+    ));
+    assert!(!payment_admission_reply(
+        &Response::success(admitted.clone()),
+        [2; 32]
+    ));
+    assert!(!payment_admission_reply(
+        &Response {
+            ok: true,
+            code: Some(Code::NotReady),
+            data: Some(admitted),
+        },
+        transaction
+    ));
+    for status in ["ACCEPTED", "CHECKPOINTED", "RESERVED_NOT_PUBLISHED"] {
+        assert!(!payment_admission_reply(
+            &Response::success(serde_json::json!({
+                "tx_id_hex": hex::encode(transaction),
+                "status": status,
+            })),
+            transaction
+        ));
+    }
+}
+
+#[test]
+fn submission_acknowledgment_distinguishes_contribution_replies() {
+    use cec_core::conditional::{ConditionalBinding, ConditionalEntry, FeeGroup};
+    let binding = ConditionalBinding {
+        context: [1; 32],
+        target: [2; 32],
+        contribution: [3; 32],
+        exclusion: [4; 32],
+        slot: 0,
+    };
+    let transaction = binding.contribution;
+    let certificate = vec![5; 32];
+    let group_b64 = cec_api::encode(b"previously validated group");
+    let submitted = serde_json::json!({
+        "tx_id_hex": hex::encode(transaction),
+        "target_id_hex": hex::encode(binding.target),
+        "status": "ACCEPTED",
+        "binding_b64": cec_api::encode(&binding.encode().unwrap()),
+        "certificate_b64": cec_api::encode(&certificate),
+        "group_b64": group_b64,
+    });
+    // This tests reply association after the existing verified-group gate.
+    let group = FeeGroup {
+        target: Vec::new(),
+        reserve: Vec::new(),
+        publish: None,
+        additions: vec![ConditionalEntry {
+            payment: Vec::new(),
+            binding,
+            certificate,
+        }],
+    };
+    let matches = |data| {
+        contribution_submission_reply(&Response::success(data), transaction, &group_b64, &group)
+            .unwrap()
+    };
+    assert!(matches(submitted.clone()));
+    for (field, value) in [
+        ("status", "CERTIFIED_NOT_SUBMITTED"),
+        ("status", "CHECKPOINTED"),
+        ("status", "RETIRED_UNCOLLECTED"),
+        ("target_id_hex", "wrong target"),
+        ("binding_b64", "wrong binding"),
+        ("certificate_b64", "wrong certificate"),
+        ("group_b64", "wrong group"),
+    ] {
+        let mut changed = submitted.clone();
+        changed[field] = serde_json::json!(value);
+        assert!(!matches(changed));
+    }
+}
+
+#[test]
 fn prequeue_notready_retries_same_closure_with_one_io_allowance() {
     let mut calls = 0;
     let mut allowances = Vec::new();

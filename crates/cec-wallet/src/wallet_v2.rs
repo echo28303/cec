@@ -13,6 +13,9 @@ use zeroize::Zeroizing;
 #[path = "pndr_note_import.rs"]
 pub(crate) mod pndr_import;
 #[cfg(feature = "pndr-send-candidate")]
+#[path = "pndr_incoming_activity.rs"]
+mod pndr_incoming_activity;
+#[cfg(feature = "pndr-send-candidate")]
 #[path = "pndr_send.rs"]
 pub(crate) mod pndr_send;
 /// Complete proof verification bound to the independently selected native
@@ -154,26 +157,9 @@ impl WalletV2 {
                 verified_height: view.height(),
                 private_scan_height: private.height,
             };
-            let Some((height, index)) = view.applied(&tx).map_err(history)? else {
+            let Some(row) = self.checked_received_payment(view, &tx)? else {
                 return Ok(output);
             };
-            let position = self
-                .store
-                .payment_position(&tx)?
-                .ok_or(WalletError::NotSynchronized)?;
-            if position.global_index >= view.payment_count() {
-                return Err(WalletError::History);
-            }
-            let row = view.payment(position.global_index).map_err(history)?;
-            if row.tx != tx
-                || row.height != height
-                || row.index != index
-                || position.height != height
-                || position.index != index
-                || position.first_position != row.first_position
-            {
-                return Err(WalletError::History);
-            }
             let payment = native_verifier(view.network_descriptor())?
                 .verify(&row.payment)
                 .map_err(|_| WalletError::Crypto)?;
@@ -224,6 +210,35 @@ impl WalletV2 {
             output.included = true;
             Ok(output)
         }
+    }
+
+    #[cfg(feature = "pndr-note-import-candidate")]
+    fn checked_received_payment(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        tx: &Id,
+    ) -> Result<Option<cec_ledger::paged_state::PublicPaymentRow>> {
+        let Some((height, index)) = view.applied(tx).map_err(history)? else {
+            return Ok(None);
+        };
+        let position = self
+            .store
+            .payment_position(tx)?
+            .ok_or(WalletError::NotSynchronized)?;
+        if position.global_index >= view.payment_count() {
+            return Err(WalletError::History);
+        }
+        let row = view.payment(position.global_index).map_err(history)?;
+        if row.tx != *tx
+            || row.height != height
+            || row.index != index
+            || position.height != height
+            || position.index != index
+            || position.first_position != row.first_position
+        {
+            return Err(WalletError::History);
+        }
+        Ok(Some(row))
     }
 
     pub(crate) fn nam_secret(&mut self) -> Result<cec_nam::note::FieldBytes> {

@@ -180,6 +180,51 @@ fn draft(text: &str) -> DraftFields {
     }
 }
 #[test]
+fn activity_publication_requires_same_saved_selection_privacy_and_session() {
+    let (fixture, mut custody) = Fixture::new();
+    let mut reader = NativeNetwork::open(&mut custody, current(), configuration()).unwrap();
+    drop(custody);
+    let (mut wallet, session) = NativeWallet::begin_open(&fixture.directory, fixture.vault)
+        .unwrap()
+        .open_methods(current())
+        .unwrap();
+    reader.attach_native(&wallet, &session).unwrap();
+    reader.enable_testnet(random(), true).unwrap();
+    let pending = reader.token().unwrap();
+    let mut editor = NativeNetwork::open_saved(
+        &fixture.directory,
+        fixture.vault,
+        current(),
+        configuration(),
+        None,
+    )
+    .unwrap();
+    editor.attach_native(&wallet, &session).unwrap();
+    assert!(!reader.publish_activity(&pending, |hide| hide).unwrap());
+    editor.select(random(), [2; 32]).unwrap();
+    editor.select(random(), [1; 32]).unwrap();
+    assert!(
+        reader
+            .publish_activity(&pending, |_| panic!("old A result"))
+            .is_err()
+    );
+    let visible = editor.token().unwrap();
+    editor.set_hide_amounts(random(), true).unwrap();
+    assert!(
+        editor
+            .publish_activity(&visible, |_| panic!("old privacy result"))
+            .is_err()
+    );
+    let hidden = editor.token().unwrap();
+    assert!(editor.publish_activity(&hidden, |hide| hide).unwrap());
+    wallet.lock().unwrap();
+    assert!(
+        editor
+            .publish_activity(&hidden, |_| panic!("old session result"))
+            .is_err()
+    );
+}
+#[test]
 fn selection_candidate_cut_reopens_only_exact_original_and_keeps_both_drafts() {
     let (fixture, mut custody) = Fixture::new();
     let mut network = NativeNetwork::open(&mut custody, current(), configuration()).unwrap();

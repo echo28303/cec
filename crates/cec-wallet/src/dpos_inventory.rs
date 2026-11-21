@@ -3590,6 +3590,8 @@ fn s18_start_row(key: &[u8]) -> bool {
         (b"p/nam-send-request/", 32),
         (b"p/nam-send-outbox/", 32),
         (b"p/nam-send-evidence/", 32),
+        #[cfg(feature = "pndr-send-candidate")]
+        (pndr_send_store::SUBMISSION_ACKNOWLEDGMENT, 32),
         (b"p/nam-send-retired/", 32),
         (b"p/nd1-contact-observation/", 32),
         (b"p/s25-workflow/", 32),

@@ -1192,9 +1192,11 @@ pub(crate) fn classify(command: &TypedRuntimeCommand) -> ActionClass {
                 | C::PreviewContribution { .. }
                 | C::Quote { .. }
                 | C::Query { .. }
+                | C::ObserveOriginal { .. }
                 | C::FeeEvidence { .. }
                 | C::FeeFacts { .. }
                 | C::Activity { .. }
+                | C::IncomingActivity { .. }
                 | C::InspectRequest { .. }
                 | C::InspectFixedRequest { .. }
                 | C::RequestOriginal { .. }

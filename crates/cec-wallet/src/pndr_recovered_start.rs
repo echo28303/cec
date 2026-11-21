@@ -307,6 +307,15 @@ impl WalletStore {
                 let retained = self.operation(&outbox.tx)?.ok_or(WalletError::Artifact)?;
                 blobs.insert(retained.bytes.id, retained.bytes.clone());
                 allowed.insert(key(b"p/nam-send-outbox/", &op.native_command));
+                if self
+                    .pndr_submission_acknowledgment(&op.native_command, Some(&outbox))?
+                    .is_some()
+                {
+                    allowed.insert(key(
+                        pndr_send_store::SUBMISSION_ACKNOWLEDGMENT,
+                        &op.native_command,
+                    ));
+                }
                 allowed.insert(key(b"p/op/", &outbox.tx));
                 allowed.insert(sequence_key(OP_SEQUENCE, retained.sequence));
                 if self.required::<Id>(&key(b"p/credit-owner/", &outbox.tx))? != op.native_command {

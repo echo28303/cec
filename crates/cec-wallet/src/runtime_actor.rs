@@ -854,6 +854,10 @@ impl LateReadKey {
             | TypedRuntimeCommand::SnapshotStart { .. }
             | TypedRuntimeCommand::SnapshotCollect { .. }
             | TypedRuntimeCommand::SnapshotCancel { .. } => None,
+            #[cfg(feature = "pndr-send-candidate")]
+            TypedRuntimeCommand::ContactPayment {
+                operation: crate::pndr_api::Command::ObserveOriginal { .. },
+            } => None,
             TypedRuntimeCommand::Status => Some(Self::Status),
             #[cfg(feature = "pndr-local-network-candidate")]
             TypedRuntimeCommand::Staking {
@@ -3136,6 +3140,23 @@ mod late_read_tests {
             Ok(())
         }
     }
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn passive_original_has_read_authority_and_cannot_enter_the_late_cache() {
+        let command = TypedRuntimeCommand::ContactPayment {
+            operation: crate::pndr_api::Command::ObserveOriginal {
+                command_id: "11".repeat(16),
+                original_request_sha256_hex: "22".repeat(32),
+            },
+        };
+        assert!(
+            crate::interactive_authority::classify(&command)
+                == crate::interactive_authority::ActionClass::Read
+        );
+        assert!(!crate::native_chain_trust::requires_current(&command));
+        assert!(LateReadKey::command(&command).is_none());
+    }
+
     #[cfg(feature = "pndr-send-candidate")]
     #[test]
     fn slow_uncacheable_status_and_discovery_complete_through_real_ipc() {

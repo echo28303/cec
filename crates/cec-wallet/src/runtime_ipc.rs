@@ -147,7 +147,9 @@ fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, Duration) {
                     | crate::pndr_api::Command::Query { .. }
                     | crate::pndr_api::Command::FeeEvidence { .. }
                     | crate::pndr_api::Command::FeeFacts { .. }
+                    | crate::pndr_api::Command::ObserveOriginal { .. }
                     | crate::pndr_api::Command::Activity { .. }
+                    | crate::pndr_api::Command::IncomingActivity { .. }
                     | crate::pndr_api::Command::CreateFixedRequest { .. }
                     | crate::pndr_api::Command::InspectFixedRequest { .. }
                     | crate::pndr_api::Command::ImportFixedRequest { .. }
@@ -914,7 +916,11 @@ fn exclusive_contact_response_valid(
     let read = matches!(
         command,
         TypedRuntimeCommand::ContactPayment {
-            operation: C::PlanBatchSend { .. } | C::PreviewContribution { .. } | C::FeeFacts { .. },
+            operation: C::PlanBatchSend { .. }
+                | C::PreviewContribution { .. }
+                | C::FeeFacts { .. }
+                | C::ObserveOriginal { .. }
+                | C::IncomingActivity { .. },
         }
     );
     let selected = read
@@ -937,6 +943,8 @@ fn exclusive_contact_response_valid(
                 | R::BatchSendPlan { .. }
                 | R::ContributionPreview { .. }
                 | R::FeeFacts { .. }
+                | R::PassiveOriginal { .. }
+                | R::IncomingActivity { .. }
         )
     );
     if !selected && !payload {
@@ -1991,9 +1999,20 @@ fn serve_connection(
     #[cfg(feature = "pndr-send-candidate")]
     let private_delivery = result.private_control_delivery.clone();
     #[cfg(feature = "pndr-send-candidate")]
+    let passive_original = matches!(
+        &disclosure_context,
+        TypedRuntimeCommand::ContactPayment {
+            operation: crate::pndr_api::Command::ObserveOriginal { .. }
+        }
+    ) || matches!(
+        &result.contact_payment,
+        Some(crate::pndr_api::Response::PassiveOriginal { .. })
+    );
+    #[cfg(feature = "pndr-send-candidate")]
     let disclosure_valid = disclosure_response_valid(&result, &disclosure_context)
         && ordinary_balances_response_valid(&result, &disclosure_context)
-        && assets_response_valid(&result, &disclosure_context);
+        && assets_response_valid(&result, &disclosure_context)
+        && (!passive_original || exclusive_contact_response_valid(&result, &disclosure_context));
     #[cfg(not(feature = "pndr-send-candidate"))]
     let disclosure_valid = true;
     if !spendability {
@@ -3124,6 +3143,107 @@ mod tests {
             assert!(response.contact_payment == Some(payload));
             actor.join().unwrap();
         });
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn passive_original_ipc_requires_exact_request_and_keeps_its_independent_public_cut() {
+        use crate::pndr_api::{self as api, Command, Response};
+
+        let command_id = "11".repeat(16);
+        let hash = "22".repeat(32);
+        let command = TypedRuntimeCommand::ContactPayment {
+            operation: Command::ObserveOriginal {
+                command_id: command_id.clone(),
+                original_request_sha256_hex: hash.clone(),
+            },
+        };
+        let original = RuntimeRequest { schema: SCHEMA.into(), command: command.clone() };
+        let value = serde_json::to_value(&original).unwrap();
+        assert!(decode_request(&serde_json::to_vec(&value).unwrap()).is_ok());
+        for invalid_hash in [serde_json::Value::Null, serde_json::json!("22")] {
+            let mut invalid = value.clone();
+            invalid["command"]["operation"]["original_request_sha256_hex"] = invalid_hash;
+            assert!(decode_request(&serde_json::to_vec(&invalid).unwrap()).is_err());
+        }
+
+        let cut = |height, byte: &str| api::FeeCut {
+            height,
+            state_hash_hex: byte.repeat(32),
+            block_hash_hex: Some("99".repeat(32)),
+        };
+        let observation = api::PassiveOriginalObservation {
+            activity: api::ActivityItem {
+                activity_id: format!("outgoing:{command_id}"),
+                direction: api::ActivityDirection::Outgoing,
+                command_id: Some(command_id.clone()),
+                original_request_sha256_hex: Some(hash),
+                sender_identity: api::SenderIdentity::Unverified,
+                transaction_id_hex: Some("33".repeat(32)),
+                legs: vec![api::PaymentLeg {
+                    root_hex: "44".repeat(32),
+                    asset_hex: "00".repeat(32),
+                    amount: 10,
+                }],
+                supply: None,
+                contribution: None,
+                reserve_only: false,
+                fee: Some(1),
+                request_id: None,
+                financial: api::FinancialState::VerifiedFinal,
+                delivery: api::DeliveryState::NotDispatched,
+                protection: api::ProtectionState::NotEstablished,
+                initial_protection: api::InitialProtection::NotEstablished,
+                display: api::DisplayState::CheckingPayment,
+                freshness: api::Freshness::Cached,
+                verified_height: 6,
+            },
+            context: api::PassiveOriginalContext {
+                wallet_id: [0x55; 32],
+                selection: cec_abci::joint_head::Context {
+                    network: [1; 32],
+                    config: [2; 32],
+                    profile: [3; 32],
+                    genesis: [4; 32],
+                },
+                nam_context_hex: "55".repeat(32),
+                proof_hex: "03".repeat(32),
+                policy_hex: "66".repeat(32),
+            },
+            observation: cut(6, "66"),
+            inclusion: Some(cut(5, "55")),
+            fees: None,
+            proof_dispatched: true,
+            submitted: false,
+            observed_at: 7,
+        };
+        let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+        response.command_id = Some(command_id.clone());
+        response.contact_payment = Some(Response::PassiveOriginal {
+            observation: Box::new(observation),
+        });
+        assert!(response.valid_for(&command));
+        assert!(!response.valid_for(&TypedRuntimeCommand::ContactPayment {
+            operation: Command::Query { command_id },
+        }));
+        let valid_response = serde_json::to_value(&response).unwrap();
+        for (field, value) in [
+            (
+                "/contact_payment/observation/activity/original_request_sha256_hex",
+                serde_json::json!("77".repeat(32)),
+            ),
+            ("/contact_payment/observation/inclusion", serde_json::Value::Null),
+            (
+                "/contact_payment/observation/inclusion/height",
+                serde_json::json!(8),
+            ),
+            ("/status", serde_json::json!("accepted")),
+        ] {
+            let mut modified = valid_response.clone();
+            *modified.pointer_mut(field).unwrap() = value;
+            let wrong = serde_json::from_value::<RuntimeResponse>(modified).unwrap();
+            assert!(!wrong.valid_for(&command), "accepted replacement at {field}");
+        }
     }
 
     #[cfg(feature = "pndr-send-candidate")]

@@ -89,6 +89,11 @@ pub enum Command {
     Query {
         command_id: String,
     },
+    /// Read one immutable approved original without reconciliation.
+    ObserveOriginal {
+        command_id: String,
+        original_request_sha256_hex: String,
+    },
     FeeEvidence {
         command_id: String,
     },
@@ -98,6 +103,10 @@ pub enum Command {
     Activity {
         after: Option<String>,
         limit: u16,
+    },
+    /// Exact recipient-local read of ordinary imported outputs.
+    IncomingActivity {
+        tx_id_hex: String,
     },
     CreateRequest {
         command_id: String,
@@ -186,6 +195,7 @@ impl Command {
             | Self::FeeFacts { command_id }
             | Self::FeeEvidence { command_id }
             | Self::Continue { command_id }
+            | Self::ObserveOriginal { command_id, .. }
             | Self::CreateRequest { command_id, .. }
             | Self::CreateFixedRequest { command_id, .. }
             | Self::ExportFixedRequest { command_id }
@@ -282,6 +292,10 @@ impl Command {
                 command_id,
                 request,
             } => hex_id(command_id, 32) && request.valid(),
+            Self::ObserveOriginal {
+                command_id,
+                original_request_sha256_hex,
+            } => hex_id(command_id, 32) && hex_id(original_request_sha256_hex, 64),
             Self::Query { command_id }
             | Self::Continue { command_id }
             | Self::FeeFacts { command_id }
@@ -293,6 +307,7 @@ impl Command {
                         .as_ref()
                         .is_none_or(|id| activity_cursor(id).is_some())
             }
+            Self::IncomingActivity { tx_id_hex } => hex_id(tx_id_hex, 64),
             Self::CreateRequest {
                 command_id,
                 root_hex,
@@ -718,6 +733,74 @@ impl FeeCut {
     }
 }
 
+/// Owner-private DATA from the joined note and authenticated append indexes.
+/// The optional eligibility cut qualifies only the separate eligible flags.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IncomingActivityFacts {
+    pub transaction_id_hex: String,
+    pub context: OwnerPaymentObservationContext,
+    pub observation: FeeCut,
+    pub availability: Option<IncomingAvailability>,
+    pub outputs: Vec<IncomingActivityOutput>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IncomingAvailability {
+    pub cut: crate::ordinary_balances::OrdinaryBalanceCut,
+    pub service_valid_until_unix: u64,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IncomingActivityOutput {
+    pub output_index: u16,
+    pub received_height: u64,
+    pub asset: cec_core::Id,
+    pub amount: crate::native_amounts::Amount,
+    pub eligible_at_cut: bool,
+}
+
+impl IncomingActivityFacts {
+    fn valid(&self) -> bool {
+        let selection = &self.context.selection;
+        hex_id(&self.transaction_id_hex, 64)
+            && [
+                self.context.wallet_id, selection.network, selection.config, selection.profile,
+                selection.genesis,
+            ]
+                .iter()
+                .all(|id| *id != [0; 32])
+            && hex_id(&self.context.nam_context_hex, 64)
+            && self.context.proof_hex == hex::encode(selection.profile)
+            && hex_id(&self.context.policy_hex, 64)
+            && self.observation.valid()
+            && self.outputs.len() <= cec_nam::operation::MAX_OUTPUTS
+            && self.outputs.windows(2).all(|pair| pair[0].output_index < pair[1].output_index)
+            && self.outputs.iter().all(|output| {
+                usize::from(output.output_index) < cec_nam::operation::MAX_OUTPUTS
+                    && output.received_height > 0
+                    && output.received_height <= self.observation.height
+                    && output.amount.atomic().0 > 0
+                    && (!output.eligible_at_cut || self.availability.is_some())
+            })
+            && self.availability.as_ref().is_none_or(|available| {
+                let cut = &available.cut;
+                available.service_valid_until_unix > 0
+                    && cut.cut_id != [0; 32]
+                    && cut.private_generation > 0
+                    && cut.verified_height == self.observation.height
+                    && cut.private_scan_height == self.observation.height
+                    && cut.network == selection.network
+                    && cut.config == selection.config
+                    && cut.profile == selection.profile
+                    && cut.genesis == selection.genesis
+                    && self.outputs.iter().any(|output| output.eligible_at_cut)
+            })
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FeeFundingInput {
@@ -1060,6 +1143,89 @@ impl FeeFacts {
             && original.command_id() == Some(&self.command_id)
             && crate::native_session_operation_review::original_request_sha256(original)
                 .is_ok_and(|hash| hex::encode(hash) == self.original_request_sha256_hex)
+    }
+}
+
+/// Selection and proof context of the checked sender observation.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerPaymentObservationContext {
+    pub wallet_id: crate::Id,
+    pub selection: cec_abci::joint_head::Context,
+    pub nam_context_hex: String,
+    pub proof_hex: String,
+    pub policy_hex: String,
+}
+pub type PassiveOriginalContext = OwnerPaymentObservationContext;
+
+/// Owner-private observation DATA. A native caller projects and redacts it
+/// under a fresh publication check before handing it to presentation.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PassiveOriginalObservation {
+    pub activity: ActivityItem,
+    pub context: PassiveOriginalContext,
+    pub observation: FeeCut,
+    pub inclusion: Option<FeeCut>,
+    pub fees: Option<FeeFacts>,
+    pub proof_dispatched: bool,
+    pub submitted: bool,
+    pub observed_at: u64,
+}
+impl PassiveOriginalObservation {
+    fn valid(&self) -> bool {
+        let activity = &self.activity;
+        let context = &self.context;
+        activity.valid()
+            && activity.direction == ActivityDirection::Outgoing
+            && activity.original_request_sha256_hex.is_some()
+            && activity.verified_height == self.observation.height
+            && self.observed_at > 0
+            && context.wallet_id != [0; 32]
+            && hex_id(&context.nam_context_hex, 64)
+            && context.proof_hex == hex::encode(context.selection.profile)
+            && hex_id(&context.policy_hex, 64)
+            && self.observation.valid()
+            && (activity.financial == FinancialState::VerifiedFinal) == self.inclusion.is_some()
+            && self.inclusion.as_ref().is_none_or(|inclusion| {
+                inclusion.valid()
+                    && inclusion.height > 0
+                    && inclusion.height <= self.observation.height
+                    && (inclusion.height < self.observation.height || inclusion == &self.observation)
+            })
+            && (!self.submitted
+                || (activity.transaction_id_hex.is_some()
+                    && !activity.reserve_only
+                    && activity.contribution.as_ref().is_none_or(|request| !request.certify_only)))
+            && self.fees.as_ref().is_none_or(|fees| {
+                fees.valid()
+                    && activity.command_id.as_ref() == Some(&fees.command_id)
+                    && activity.original_request_sha256_hex.as_ref()
+                        == Some(&fees.original_request_sha256_hex)
+                    && activity.transaction_id_hex == fees.transaction_id_hex
+                    && activity.fee == Some(fees.approved_fee)
+                    && fees.observation == self.observation
+                    && fees.collected.as_ref().map(|value| &value.checkpoint) == self.inclusion.as_ref()
+                    && fees.context.wallet_id == context.wallet_id
+                    && fees.context.nam_context_hex == context.nam_context_hex
+                    && fees.context.proof_hex == context.proof_hex
+                    && fees.context.policy_hex == context.policy_hex
+                    && fees.context.cut.network == context.selection.network
+                    && fees.context.cut.config == context.selection.config
+                    && fees.context.cut.profile == context.selection.profile
+                    && fees.context.cut.genesis == context.selection.genesis
+            })
+    }
+
+    pub(crate) fn valid_for_original(&self, original: &Command) -> bool {
+        self.valid()
+            && Response::Operation { operation: self.activity.clone() }.valid_for(original)
+            && crate::native_session_operation_review::original_request_sha256(original)
+                .is_ok_and(|hash| {
+                    self.activity.original_request_sha256_hex.as_deref()
+                        == Some(&hex::encode(hash))
+                })
+            && self.fees.as_ref().is_none_or(|fees| fees.valid_for_original(original))
     }
 }
 
@@ -1721,6 +1887,9 @@ pub enum Response {
     Operation {
         operation: ActivityItem,
     },
+    PassiveOriginal {
+        observation: Box<PassiveOriginalObservation>,
+    },
     FeeEvidence {
         command_id: String,
         evidence: FeeReleaseEvidence,
@@ -1731,6 +1900,9 @@ pub enum Response {
     Activity {
         items: Vec<ActivityItem>,
         next_after: Option<String>,
+    },
+    IncomingActivity {
+        facts: IncomingActivityFacts,
     },
     Request {
         request: RequestView,
@@ -1765,6 +1937,14 @@ impl Response {
                 ) => review.request == *request,
                 (Self::FeeFacts { facts }, Command::FeeFacts { command_id }) => {
                     &facts.command_id == command_id
+                }
+                (
+                    Self::PassiveOriginal { observation },
+                    Command::ObserveOriginal { command_id, original_request_sha256_hex },
+                ) => {
+                    observation.activity.command_id.as_ref() == Some(command_id)
+                        && observation.activity.original_request_sha256_hex.as_ref()
+                            == Some(original_request_sha256_hex)
                 }
                 (Self::SendPlan { plan }, Command::PlanSend { request }) => plan.valid_for(request),
                 (Self::BatchSendPlan { plan }, Command::PlanBatchSend { request }) => {
@@ -1926,6 +2106,9 @@ impl Response {
                 (Self::Activity { items, .. }, Command::Activity { limit, .. }) => {
                     items.len() <= usize::from(*limit)
                 }
+                (Self::IncomingActivity { facts }, Command::IncomingActivity { tx_id_hex }) => {
+                    &facts.transaction_id_hex == tx_id_hex
+                }
                 (Self::FixedRequest { request }, Command::InspectFixedRequest { request_id }) => {
                     &request.request_id == request_id
                 }
@@ -2036,6 +2219,7 @@ impl Response {
             }
             Self::ContributionPreview { review } => review.valid(),
             Self::FeeFacts { facts } => facts.valid(),
+            Self::PassiveOriginal { observation } => observation.valid(),
             Self::Operation { operation } => operation.valid(),
             Self::FeeEvidence {
                 command_id,
@@ -2048,6 +2232,7 @@ impl Response {
                         .as_ref()
                         .is_none_or(|id| activity_cursor(id).is_some())
             }
+            Self::IncomingActivity { facts } => facts.valid(),
             Self::RequestOriginal {
                 request_id,
                 original_command_id,
@@ -2583,6 +2768,10 @@ enum CommandWire {
     Query {
         command_id: String,
     },
+    ObserveOriginal {
+        command_id: String,
+        original_request_sha256_hex: String,
+    },
     FeeEvidence {
         command_id: String,
     },
@@ -2592,6 +2781,9 @@ enum CommandWire {
     Activity {
         after: Option<String>,
         limit: u16,
+    },
+    IncomingActivity {
+        tx_id_hex: String,
     },
     CreateRequest {
         command_id: String,
@@ -2725,10 +2917,13 @@ impl<'de> Deserialize<'de> for Command {
             CommandWire::Reserve { command_id, quote } => Self::Reserve { command_id, quote },
             CommandWire::Continue { command_id } => Self::Continue { command_id },
             CommandWire::Query { command_id } => Self::Query { command_id },
+            CommandWire::ObserveOriginal { command_id, original_request_sha256_hex } =>
+                Self::ObserveOriginal { command_id, original_request_sha256_hex },
             CommandWire::FeeEvidence { command_id } => Self::FeeEvidence { command_id },
             CommandWire::FeeFacts { command_id } => Self::FeeFacts { command_id },
             CommandWire::PreviewContribution { request } => Self::PreviewContribution { request },
             CommandWire::Activity { after, limit } => Self::Activity { after, limit },
+            CommandWire::IncomingActivity { tx_id_hex } => Self::IncomingActivity { tx_id_hex },
             CommandWire::CreateRequest {
                 command_id,
                 root_hex,

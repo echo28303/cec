@@ -545,6 +545,16 @@ impl OriginalCommandRoute {
     /// Path equality alone is insufficient: the protected custody scope and the
     /// immutable encrypted route adjunct must also match the original owner.
     pub fn resolve(&self, client: &RuntimeClient) -> Result<RetainedCommand> {
+        self.check_route_client(client)?;
+        let stored = client.read_original_route(self.local_request_id())?;
+        if stored != self.record {
+            return Err(ClientError::Context);
+        }
+        let retained = client.load_route_request(&stored)?;
+        self.publish_observation(client, retained)
+    }
+
+    pub(crate) fn check_route_client(&self, client: &RuntimeClient) -> Result<()> {
         self.check_observation()?;
         self.client.check_live()?;
         client.check_live()?;
@@ -558,11 +568,10 @@ impl OriginalCommandRoute {
         {
             return Err(ClientError::Context);
         }
-        let stored = client.read_original_route(self.local_request_id())?;
-        if stored != self.record {
-            return Err(ClientError::Context);
-        }
-        let retained = client.load_route_request(&stored)?;
+        Ok(())
+    }
+
+    fn publish_observation<T>(&self, client: &RuntimeClient, value: T) -> Result<T> {
         // Publish private DATA while every owning lifecycle gate is held. An
         // observation/client gate can be the same authority; deduplicate it and
         // order distinct authorities to avoid recursive or reversed lock order.
@@ -578,18 +587,15 @@ impl OriginalCommandRoute {
         }
         gates.sort_by_key(|(authority, _)| Arc::as_ptr(authority));
         gates.dedup_by(|left, right| Arc::ptr_eq(left.0, right.0));
-        fn publish(
-            gates: &[(&Arc<InteractiveAuthority>, &Session)],
-            retained: RetainedCommand,
-        ) -> Result<RetainedCommand> {
+        fn publish<T>(gates: &[(&Arc<InteractiveAuthority>, &Session)], value: T) -> Result<T> {
             match gates.split_first() {
                 Some(((authority, session), rest)) => authority
-                    .publish_session(session, || publish(rest, retained))
+                    .publish_session(session, || publish(rest, value))
                     .map_err(|_| ClientError::Authorization)?,
-                None => Ok(retained),
+                None => Ok(value),
             }
         }
-        publish(&gates, retained)
+        publish(&gates, value)
     }
     /// Exact original discovery uses its captured client, never visible state.
     pub fn load_original(&self) -> Result<RetainedCommand> {
@@ -605,13 +611,60 @@ impl OriginalCommandRoute {
         client.managed_identity()?;
         client.query_resolved_original(&retained, true)
     }
+
+    /// Reuse the already authenticated request from this captured route.
+    pub(crate) fn observe_resolved_original(
+        &self,
+        client: &RuntimeClient,
+        retained: &RetainedCommand,
+    ) -> Result<RuntimeResponse> {
+        use crate::pndr_api::{Command, Response};
+        self.check_route_client(client)?;
+        self.record.verify_request(retained)?;
+        client.managed_identity()?;
+        let TypedRuntimeCommand::ContactPayment { operation: original } = retained.command() else {
+            return Err(ClientError::Context);
+        };
+        let command = TypedRuntimeCommand::ContactPayment {
+            operation: Command::ObserveOriginal {
+                command_id: self.local_request_id().into(),
+                original_request_sha256_hex: self.request_sha256_hex().into(),
+            },
+        };
+        let response = client.call_runtime(command)?;
+        if response.status == ResponseStatus::Observed {
+            let context = self.context();
+            if !matches!(&response.contact_payment,
+                Some(Response::PassiveOriginal { observation })
+                if observation.valid_for_original(original)
+                    && observation.context.selection.network == context.network
+                    && observation.context.selection.config == context.configuration
+                    && observation.context.selection.profile == context.profile
+                    && observation.context.selection.genesis == context.genesis)
+            {
+                return Err(ClientError::Context);
+            }
+        }
+        self.publish_observation(client, response)
+    }
+
+    pub(crate) fn recorded_response_for_resolved_original(
+        &self,
+        client: &RuntimeClient,
+        retained: &RetainedCommand,
+    ) -> Result<Option<RuntimeResponse>> {
+        self.check_route_client(client)?;
+        self.record.verify_request(retained)?;
+        let response = client.read_recorded_response(retained)?;
+        self.publish_observation(client, response)
+    }
     /// Read the historical transport receipt from this authenticated route.
     pub fn recorded_response_with_client(
         &self,
         client: &RuntimeClient,
     ) -> Result<Option<RuntimeResponse>> {
         let retained = self.resolve(client)?;
-        client.read_recorded_response(&retained)
+        self.recorded_response_for_resolved_original(client, &retained)
     }
     pub fn deliver_once_authorized(
         &self,
@@ -2665,7 +2718,8 @@ impl RuntimeClient {
             &command,
             TypedRuntimeCommand::ContactPayment {
                 operation: crate::pndr_api::Command::PreviewContribution { .. }
-                    | crate::pndr_api::Command::FeeFacts { .. },
+                    | crate::pndr_api::Command::FeeFacts { .. }
+                    | crate::pndr_api::Command::ObserveOriginal { .. },
             } | TypedRuntimeCommand::OrdinaryBalances
                 | TypedRuntimeCommand::Assets { .. }
                 | TypedRuntimeCommand::DisclosurePreview { .. }
@@ -2788,7 +2842,8 @@ impl RuntimeClient {
             &record.request.command,
             TypedRuntimeCommand::ContactPayment {
                 operation: crate::pndr_api::Command::PreviewContribution { .. }
-                    | crate::pndr_api::Command::FeeFacts { .. },
+                    | crate::pndr_api::Command::FeeFacts { .. }
+                    | crate::pndr_api::Command::ObserveOriginal { .. },
             } | TypedRuntimeCommand::OrdinaryBalances
                 | TypedRuntimeCommand::Assets { .. }
                 | TypedRuntimeCommand::DisclosurePreview { .. }
@@ -4053,6 +4108,7 @@ impl RuntimeClient {
                 | crate::pndr_api::Command::Continue { .. }
                 | crate::pndr_api::Command::CreateRequest { .. }
                 | crate::pndr_api::Command::CreateFixedRequest { .. }
+                | crate::pndr_api::Command::ObserveOriginal { .. }
                 | crate::pndr_api::Command::Discover { .. }
         ) {
             return Err(ClientError::Invalid);

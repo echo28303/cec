@@ -615,7 +615,7 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
             cec_core::pndr_wallet_s08_binding::RUN_ROOT,
         ]
         .into_iter()
-        .chain(cec_core::pndr_dpos_s06_binding::FINANCIAL_ROOTS)
+        .chain(cec_core::pndr_dpos_s06_binding::financial_fixture_roots())
         .chain(cec_core::pndr_swaps_s04_binding::ROOTS)
         .chain(cec_core::pndr_swaps_s05_binding::ROOTS)
         .chain(cec_core::pndr_swaps_s06_binding::ROOTS)
@@ -2418,8 +2418,8 @@ mod p3 {
 
     pub(super) fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
         let root = PathBuf::from(
-            if let Some(root) = cec_core::pndr_dpos_s06_binding::FINANCIAL_ROOTS
-                .into_iter().find(|root| input.starts_with(root) || output.starts_with(root))
+            if let Some(root) = cec_core::pndr_dpos_s06_binding::financial_fixture_roots()
+                .find(|root| input.starts_with(root) || output.starts_with(root))
             {
                 root
             } else if input.starts_with(cec_core::pndr_wallet_s08_binding::RUN_ROOT)

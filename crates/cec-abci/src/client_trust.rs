@@ -131,8 +131,9 @@ impl ClientTrustProfile {
                         && config.epoch_blocks()
                             == cec_core::pndr_s28_capacity::DposS06Local::EPOCH_BLOCKS
                         && descriptor.local_pndr_authorization().is_some_and(|permit| {
-                            permit.manifest()["pndr_binding"]["schema_version"]
-                                == cec_core::pndr_dpos_s06_binding::FINANCIAL_BINDING_SCHEMA
+                            cec_core::pndr_dpos_s06_binding::is_wallet_financial_schema(
+                                &permit.manifest()["pndr_binding"]["schema_version"],
+                            )
                         })
                 }
                 #[cfg(not(feature = "pndr-local-network-candidate"))]

@@ -433,7 +433,7 @@ fn protection_query_deferral(
     let command_id = match request {
         TypedRuntimeCommand::CommandStatus { command_id }
         | TypedRuntimeCommand::ContactPayment {
-            operation: Command::Query { command_id },
+            operation: Command::Query { command_id } | Command::ObserveOriginal { command_id, .. },
         } => command_id,
         _ => return None,
     };
@@ -2909,6 +2909,138 @@ impl PndrOwnerBackend {
         }
         Ok(item)
     }
+    fn passive_original(
+        &mut self,
+        command_id: &str,
+        original_request_sha256_hex: &str,
+        observed_at: u64,
+    ) -> Result<api::PassiveOriginalObservation> {
+        use crate::pndr_fee_projection::fee_cut;
+
+        if self.authority.is_none() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let operation = self.contact.retained_original(&mut self.wallet, &self.view, command_id)?;
+        if operation.fee_original_hash()? != original_request_sha256_hex
+            || (self.recovered_observation
+                && !recovered_payment_supported(&operation)
+                && !recovered_fee_observation_supported(&operation))
+        {
+            return Err(WalletError::UnknownOperation);
+        }
+        if self.pending.as_ref().is_some_and(|pending| {
+            pending.phase == Phase::ProofFlight && pending.operation.command != operation.command
+        }) {
+            return Err(WalletError::Busy);
+        }
+        let native = operation.native_command;
+        let outbox = self.wallet.store.pndr_outbox(&native)?;
+        let retirement = self.wallet.store.conditional_retirement(native)?;
+        let height = self.view.height();
+        let observation = fee_cut(&mut self.view, height)?;
+        let included_height = if let Some(row) = &outbox {
+            self.wallet.pndr_retained_inclusion_height(&mut self.view, row)?
+        } else {
+            self.wallet.pndr_context(&mut self.view)?;
+            None
+        };
+        if included_height.is_some() && retirement.is_some() {
+            return Err(WalletError::History);
+        }
+        let inclusion = included_height
+            .map(|included_height| {
+                if included_height == height {
+                    Ok(observation.clone())
+                } else {
+                    fee_cut(&mut self.view, included_height)
+                }
+            })
+            .transpose()?;
+        let mut activity = self.contact.retained_activity_at_cut(
+            &mut self.wallet,
+            height,
+            &operation,
+            outbox.as_ref().map(|row| row.tx),
+            retirement.is_some(),
+            inclusion.is_some(),
+        )?;
+        if let Some(pending) = self
+            .pending
+            .as_ref()
+            .filter(|p| p.operation.command == operation.command)
+        {
+            project_remote_error(&mut activity, pending.remote_started, pending.error);
+        }
+        let fees = match self.wallet.pndr_fee_facts_at_cut(
+            &mut self.view,
+            &operation,
+            outbox.as_ref(),
+            retirement.as_ref(),
+            observation.clone(),
+            inclusion.clone(),
+        ) {
+            Ok(facts) => Some(facts),
+            Err(WalletError::NotSynchronized) => {
+                if let Some(retired) = &retirement {
+                    let state = self.view.state_hash_at(retired.observed_height)
+                        .map_err(|_| WalletError::History)?;
+                    if state != retired.observed_state {
+                        return Err(WalletError::History);
+                    }
+                }
+                None
+            }
+            Err(error) => return Err(error),
+        };
+        let selected = self.view.context();
+        let nam = self.view.network_descriptor().nam_context();
+        let context = api::PassiveOriginalContext {
+            wallet_id: if let Some(facts) = &fees {
+                facts.context.wallet_id
+            } else {
+                self.wallet.store.joint_head()?.wallet_identity()
+                    .map_err(|_| WalletError::History)?
+            },
+            selection: cec_abci::joint_head::Context {
+                network: selected.network,
+                config: selected.config,
+                profile: selected.profile,
+                genesis: self.view.genesis_hash(),
+            },
+            nam_context_hex: hex::encode(nam.identity()),
+            proof_hex: hex::encode(nam.proof),
+            policy_hex: hex::encode(nam.policy),
+        };
+        let proof_dispatched = self.wallet.pndr_owner_proof_dispatched(native)?;
+        let submitted = self.wallet.store.pndr_submission_acknowledgment(&native, outbox.as_ref())?
+            .is_some();
+        Ok(api::PassiveOriginalObservation {
+            activity,
+            context,
+            observation,
+            inclusion,
+            fees,
+            proof_dispatched,
+            submitted,
+            observed_at,
+        })
+    }
+    fn incoming_activity_facts(&mut self, tx_id_hex: &str) -> Result<api::IncomingActivityFacts> {
+        let service_valid_until = self.services.config.required_until;
+        let current_service = !self.frozen()
+            && !self.policy.paused
+            && !self.config.receive_only
+            && !self.recovered_observation
+            && self.authority.is_some()
+            && self.config.observation_deadline.is_some_and(|end| Instant::now() < end)
+            && self.services.trusted_now().is_ok_and(|now| now < service_valid_until);
+        self.wallet.pndr_incoming_activity(
+            &mut self.view,
+            full_id(tx_id_hex)?,
+            current_service.then_some(service_valid_until),
+        )
+    }
+
     fn incoming_activity(&mut self, nf: Id) -> Result<Option<api::ActivityItem>> {
         let timed = self
             .config
@@ -3724,7 +3856,7 @@ impl PndrOwnerBackend {
                     recovered_payment_supported(&op) || recovered_fee_observation_supported(&op)
                 }),
             T::ContactPayment {
-                operation: Command::Activity { .. },
+                operation: Command::Activity { .. } | Command::ObserveOriginal { .. } | Command::IncomingActivity { .. },
             } => true,
             T::Sync => false,
             T::ReceivedSpendability { tx_id_hex } => {
@@ -3751,7 +3883,10 @@ impl PndrOwnerBackend {
         if !matches!(
             &command,
             TypedRuntimeCommand::ContactPayment {
-                operation: Command::Query { .. } | Command::Continue { .. }
+                operation: Command::Query { .. }
+                    | Command::Continue { .. }
+                    | Command::ObserveOriginal { .. }
+                    | Command::IncomingActivity { .. }
             } | TypedRuntimeCommand::CommandStatus { .. }
         ) {
             self.queried_contact = None;
@@ -3986,7 +4121,8 @@ impl PndrOwnerBackend {
                 Ok(RuntimeResponse::new(ResponseStatus::Accepted))
             }
             TypedRuntimeCommand::Sync
-                if self.config.history_target.is_none() && self.services.is_w16_w20_s06_history() =>
+                if self.config.history_target.is_none()
+                    && (self.services.is_w16_w20_s06_history() || self.services.is_w16_w20_s07_history()) =>
             {
                 if self.config.receive_only || self.recovered_observation {
                     return Err(WalletError::RecoveryGuarded);
@@ -3996,7 +4132,7 @@ impl PndrOwnerBackend {
                 }
                 let deadline =
                     history_observation_deadline(self.config.observation_deadline, Instant::now())?;
-                self.services.advance_w16_w20_s06_history(
+                self.services.advance_w16_w20_local_history(
                     &mut self.wallet,
                     &mut self.view,
                     deadline,
@@ -4156,7 +4292,13 @@ impl PndrOwnerBackend {
                 if !operation.valid() {
                     return Err(WalletError::Request);
                 }
-                let now = self.services.trusted_now()?;
+                // Historical recipient import stays readable if service time
+                // cannot independently qualify fresh eligibility.
+                let now = if matches!(&operation, Command::IncomingActivity { .. }) {
+                    0
+                } else {
+                    self.services.trusted_now()?
+                };
                 match operation {
                     Command::PreviewContact {
                         root_hex,
@@ -4476,6 +4618,18 @@ impl PndrOwnerBackend {
                         )?;
                         self.response(ResponseStatus::Observed, Response::ContributionPreview { review }, None)
                     }
+                    Command::ObserveOriginal {
+                        command_id,
+                        original_request_sha256_hex,
+                    } => {
+                        let observation =
+                            self.passive_original(&command_id, &original_request_sha256_hex, now)?;
+                        self.response(
+                            ResponseStatus::Observed,
+                            Response::PassiveOriginal { observation: Box::new(observation) },
+                            Some(command_id),
+                        )
+                    }
                     Command::FeeFacts { command_id } => {
                         let command = local(&command_id)?;
                         if self.pending.as_ref().is_some_and(|pending| {
@@ -4719,6 +4873,14 @@ impl PndrOwnerBackend {
                     Command::Activity { after, limit } => {
                         let page = self.activity_page(after.as_deref(), limit)?;
                         self.response(ResponseStatus::Observed, page, None)
+                    }
+                    Command::IncomingActivity { tx_id_hex } => {
+                        let facts = self.incoming_activity_facts(&tx_id_hex)?;
+                        self.response(
+                            ResponseStatus::Observed,
+                            Response::IncomingActivity { facts },
+                            None,
+                        )
                     }
                     Command::Discover { limit } => {
                         // The existing original-kit delivery worker returns a

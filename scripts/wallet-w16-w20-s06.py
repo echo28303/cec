@@ -70,11 +70,13 @@ def invoke(lab, argv, label, timeout, *, worker_threads="4"):
     return path
 
 
-def make_plan(lab, selected, build, artifacts, retained_r1=False):
+def make_plan(lab, selected, build=None, artifacts=None, retained_r1=False, *,
+              wallet=None, binding_schema=BINDING_SCHEMA):
     identities = ROOT / "identities.json"
     if not retained_r1:
-        wallet_role = build["roles"]["wallet"]
-        wallet = artifacts.verify(wallet_role["sha256"], wallet_role["bytes"])
+        if wallet is None:
+            wallet_role = build["roles"]["wallet"]
+            wallet = artifacts.verify(wallet_role["sha256"], wallet_role["bytes"])
         invoke(lab, [wallet, "dpos-genesis", "identity", ROOT / "identity-input.json", identities],
                "genesis-identities", 120)
     keys = read(identities)
@@ -120,7 +122,7 @@ def make_plan(lab, selected, build, artifacts, retained_r1=False):
     plan["dpos_s06"] = dict(initial_height=1, protocol_minimum=1_000_000,
                             trust_seconds=500, evidence_seconds=600, unbonding_seconds=700,
                             local_profile_hex=LOCAL_PROFILE)
-    plan["dpos_s06_binding"] = dict(schema_version=BINDING_SCHEMA, owners=owners, workers=workers,
+    plan["dpos_s06_binding"] = dict(schema_version=binding_schema, owners=owners, workers=workers,
                                     restored_owner_root=str(ROOT / "restored/bob"),
                                     capacity_id_hex=SERVICE_CAPACITY)
     plan["consensus_limits"].update(max_transaction_bytes=67000, max_frame_bytes=131072,

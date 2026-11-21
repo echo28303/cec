@@ -74,6 +74,19 @@ pub const WALLET_W16_W20_S06_ROOTS: [&str; 5] = [
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s06/r4",
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s06/r5",
 ];
+/// Exact fresh W16–W20 lifecycle fixture. Used only as routing DATA; original
+/// enrollment and signed service grants authenticate separately.
+pub const WALLET_W16_W20_S07_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s07/r1";
+pub const WALLET_W16_W20_S07_R2_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s07/r2";
+pub const WALLET_W16_W20_S07_R3_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s07/r3";
+pub fn w16_w20_dpos_financial_roots() -> impl Iterator<Item = &'static str> {
+    WALLET_W16_W20_S06_ROOTS
+        .into_iter()
+        .chain([WALLET_W16_W20_S07_ROOT, WALLET_W16_W20_S07_R2_ROOT, WALLET_W16_W20_S07_R3_ROOT])
+}
 /// One fresh protected S01B fixture. The path selects routing DATA only;
 /// original enrollment, native authority and service grants remain mandatory.
 pub const WALLET_W04_W05_S01B_ROOT: &str =
@@ -1621,14 +1634,14 @@ pub fn verify_local_endpoint_files(
     });
     let s06 = root.parent().is_some_and(|parent| {
         S06_ROOTS
-            .iter()
-            .chain(WALLET_W16_W20_S06_ROOTS.iter())
-            .chain(VIEW_S03_ROOTS.iter())
-            .chain(VIEW_S07_ROOTS.iter())
-            .chain(WALLET_W03_S03_ROOTS.iter())
-            .chain(WALLET_W03_S05_ROOTS.iter())
-            .chain(WALLET_W03_S07_ROOTS.iter())
-            .chain(WALLET_W03_S08_ROOTS.iter())
+            .into_iter()
+            .chain(w16_w20_dpos_financial_roots())
+            .chain(VIEW_S03_ROOTS)
+            .chain(VIEW_S07_ROOTS)
+            .chain(WALLET_W03_S03_ROOTS)
+            .chain(WALLET_W03_S05_ROOTS)
+            .chain(WALLET_W03_S07_ROOTS)
+            .chain(WALLET_W03_S08_ROOTS)
             .any(|run| parent == std::path::Path::new(run))
     });
     need(
@@ -1734,7 +1747,7 @@ fn s28_endpoint_root(endpoint: &std::path::Path) -> Result<std::path::PathBuf> {
         .into_iter()
         .chain(NAM_S12_ROOTS)
         .chain(S06_ROOTS)
-        .chain(WALLET_W16_W20_S06_ROOTS)
+        .chain(w16_w20_dpos_financial_roots())
         .chain(VIEW_S03_ROOTS)
         .chain(VIEW_S07_ROOTS)
         .chain(SWAPS_S04_ROOTS)

@@ -876,8 +876,12 @@ ordinary payment memos allow at most 512 bytes. The requester signature binds
 the intended payer, current context, complete asset ID, amount, memo, receiving arrangement and
 expiry. It authorizes no payment or debit.
 
-Call `discover_contact_payments(32)` to queue or observe discovery. The current
-owner adapter accepts only limit 32 for its complete bounded batch; `Activity`
+To queue or observe discovery through a managed client, retain the exact
+`ContactPayment::Discover` request with limit 32, preview and approve it in
+the active native session, and deliver it with its exact grant. The convenience
+`discover_contact_payments(32)` call serves the unmanaged owner route.
+The current owner adapter accepts only limit 32 for its complete bounded batch.
+`Activity`
 still accepts page limits from 1 through 32. Inspect the actual
 `RuntimeResponse.status`: `Accepted` is
 background admission. Combined request/payment discovery remains `Accepted`
@@ -918,6 +922,27 @@ contains no memo/request reference: incoming requests remain pending rather than
 inferring `Paid` from equal asset/amount. Owner-local memo and request association
 remain bound to the exact sender command. Request approval, mailbox receipts and
 successful decryption alone establish neither credit nor spendability.
+
+### Passive native Activity
+
+`ObserveOriginal` checks the exact existing original ID and complete saved
+request hash. It returns the protected owner's checked Activity and optional
+fee facts together with an authenticated public observation cut and exact
+inclusion when established. A retained admission reply and proof dispatch each
+have their own evidence. This command does not perform the retirement and
+continuation bookkeeping that explicit Query and FeeFacts can perform. It
+cannot produce a financial grant or use the generic late-result cache.
+
+`IncomingActivity` is a read of the inspecting owner's authenticated imports for
+one transaction. Each output joins the retained recipient note to the exact
+signed output and its index. Current availability additionally requires the
+owner's matched public and private scans, witness and unspent, unlocked
+eligibility. The native host rechecks its independently current signed cut and
+the selected account and privacy generation before publication. When current
+eligibility cannot be established, the native view can still show the earlier
+authenticated receipt. The owner wire response stays inside the trusted host.
+Use the [native caller contract](../../docs/wallet-keys/W16-W20-BACKEND.md#s07--activity-passive-observation-and-wallet-lifecycle)
+for the redacted display boundary and Lock handling.
 
 ## Privacy and scope
 

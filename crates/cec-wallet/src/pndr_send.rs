@@ -4,6 +4,7 @@ use super::*;
 use crate::pndr_send_contact::CheckedReceivingPolicy;
 use crate::wallet_store::pndr_send_store::{
     RecipientData, RetainedOutput, SendLegData, SendRequestData, SignedOutboxData,
+    SubmissionAcknowledgment, SubmissionDisposition,
 };
 use cec_crypto::pndr_nd1 as nd1;
 use rand_core::{OsRng, RngCore};
@@ -109,6 +110,49 @@ fn submit_with_prequeue_notready(
         }
     }
     unreachable!("nonzero bounded attempt count")
+}
+
+fn payment_admission_reply(response: &cec_api::Response, transaction: Id) -> bool {
+    response.ok
+        && response.code.is_none()
+        && response.data.as_ref()
+            == Some(&serde_json::json!({
+                "tx_id_hex": hex::encode(transaction),
+                "status": "PENDING_UNKNOWN",
+            }))
+}
+
+fn contribution_submission_reply(
+    response: &cec_api::Response,
+    transaction: Id,
+    group_b64: &str,
+    group: &cec_core::conditional::FeeGroup,
+) -> Result<bool> {
+    let Some(data) = response
+        .data
+        .as_ref()
+        .and_then(serde_json::Value::as_object)
+    else {
+        return Ok(false);
+    };
+    let Some(entry) = group
+        .additions
+        .iter()
+        .find(|entry| entry.binding.contribution == transaction)
+    else {
+        return Ok(false);
+    };
+    let binding = entry.binding.encode().map_err(|_| WalletError::Receipt)?;
+    let field = |name: &str| data.get(name).and_then(serde_json::Value::as_str);
+    Ok(response.ok
+        && response.code.is_none()
+        && data.len() == 6
+        && field("tx_id_hex") == Some(hex::encode(transaction).as_str())
+        && field("target_id_hex") == Some(hex::encode(entry.binding.target).as_str())
+        && field("status") == Some("ACCEPTED")
+        && field("binding_b64") == Some(cec_api::encode(&binding).as_str())
+        && field("certificate_b64") == Some(cec_api::encode(&entry.certificate).as_str())
+        && field("group_b64") == Some(group_b64))
 }
 
 /// A previously obtained Reserve is immutable owner evidence. Validate its
@@ -589,6 +633,7 @@ fn decode_contact_result_parts(
 /// flag: the private HTTP path rechecks its exact ESCAPE at every socket write.
 struct CheckedRelease {
     bytes: Zeroizing<Vec<u8>>,
+    transaction: Id,
     native_head: Id,
     native_generation: u64,
     escape: cec_core::pndr_send_protection::EscapeIntent,
@@ -2986,8 +3031,8 @@ impl WalletV2 {
     }
 
     /// Submit the exact retained private outbox at the real guarded HTTP write
-    /// boundary. The response is only an admission hint; authenticated native
-    /// history remains the sole authority for inclusion and final accounting.
+    /// boundary. A matching admission acknowledgment is historical evidence.
+    /// Authenticated native history owns inclusion and final accounting.
     pub(crate) fn pndr_submit_private(
         &mut self,
         view: &mut VerifiedIncremental,
@@ -3172,15 +3217,12 @@ impl WalletV2 {
         if !response.ok {
             return Err(WalletError::Io);
         }
+        let mut fee_evidence = None;
+        let mut disposition = None;
         if saved.reserve_only || saved.contribution.is_some() {
             let data = response.data.as_ref().ok_or(WalletError::Receipt)?;
             let evidence = crate::pndr_api::FeeReleaseEvidence {
-                transaction_id_hex: hex::encode(
-                    self.store
-                        .pndr_outbox(&command)?
-                        .ok_or(WalletError::Artifact)?
-                        .tx,
-                ),
+                transaction_id_hex: hex::encode(released.transaction),
                 reserve_b64: data
                     .get("reserve_b64")
                     .and_then(serde_json::Value::as_str)
@@ -3221,18 +3263,60 @@ impl WalletV2 {
                 )
                 .map_err(history)?;
             }
-            if let Some(group) = &evidence.group_b64 {
-                let raw = cec_api::decode(group, cec_core::conditional::MAX_GROUP_BYTES)
+            if let Some(group_b64) = &evidence.group_b64 {
+                let raw = cec_api::decode(group_b64, cec_core::conditional::MAX_GROUP_BYTES)
                     .map_err(|_| WalletError::Receipt)?;
                 view.verify_fee_group_evidence(&raw).map_err(history)?;
+                if matches!(request, cec_api::Request::SubmitFeeContribution { .. })
+                    && data.get("status").and_then(serde_json::Value::as_str) == Some("ACCEPTED")
+                {
+                    let group = cec_core::conditional::FeeGroup::decode(&raw)
+                        .map_err(|_| WalletError::Receipt)?;
+                    if contribution_submission_reply(
+                        &response,
+                        released.transaction,
+                        group_b64,
+                        &group,
+                    )? {
+                        disposition = Some(SubmissionDisposition::FeeContributionSubmitted);
+                    }
+                }
             }
             if fee_history.is_some()
                 && deadline.is_some_and(|end| std::time::Instant::now() >= end)
             {
                 return Err(WalletError::RecoveryGuarded);
             }
-            self.store
-                .pndr_retain_fee_release_evidence(command, &evidence)?;
+            fee_evidence = Some(evidence);
+        } else if matches!(request, cec_api::Request::SubmitPayment { .. })
+            && payment_admission_reply(&response, released.transaction)
+        {
+            disposition = Some(SubmissionDisposition::PaymentAdmitted);
+        }
+        let acknowledgment = disposition.map(|disposition| {
+            let context = view.context();
+            SubmissionAcknowledgment {
+                command,
+                transaction: released.transaction,
+                candidate_sha256: released.escape.candidate,
+                context: cec_abci::joint_head::Context {
+                    network: context.network,
+                    config: context.config,
+                    genesis: view.genesis_hash(),
+                    profile: context.profile,
+                },
+                transport_pin_sha256: Sha256::digest(selection.durable_pin()).into(),
+                disposition,
+            }
+        });
+        if fee_evidence.is_some() || acknowledgment.is_some() {
+            self.store.check_joint_selection(view.selection_hash())?;
+            self.store.pndr_retain_release_result(
+                command,
+                fee_evidence.as_ref(),
+                acknowledgment.as_ref(),
+            )?;
+            self.refresh_view(view)?;
         }
         Ok(response)
     }
@@ -3649,6 +3733,7 @@ impl WalletV2 {
         // never changes locks, fees, counters, candidate or retained frames.
         Ok(CheckedRelease {
             bytes: Zeroizing::new(row.bytes.clone()),
+            transaction: row.tx,
             native_head: native_selection,
             native_generation,
             escape,
@@ -3670,6 +3755,28 @@ impl WalletV2 {
             .store
             .pndr_outbox(&command)?
             .ok_or(WalletError::UnknownOperation)?;
+        self.pndr_check_outbox_inclusion(view, &row)
+    }
+
+    /// Reuse a retained outbox already loaded at this checked owner cut.
+    pub(crate) fn pndr_retained_inclusion_height(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        row: &SignedOutboxData,
+    ) -> Result<Option<u64>> {
+        self.pndr_context(view)?;
+        match self.pndr_check_outbox_inclusion(view, row) {
+            Ok(inclusion) => Ok(Some(inclusion.height)),
+            Err(WalletError::NotSynchronized) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn pndr_check_outbox_inclusion(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        row: &SignedOutboxData,
+    ) -> Result<CheckedInclusion> {
         let operation = self
             .store
             .operation(&row.tx)?

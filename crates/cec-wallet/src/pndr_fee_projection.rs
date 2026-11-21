@@ -7,7 +7,10 @@ use crate::{
         FeeRetirement, Quote,
     },
     pndr_contact_runtime::ContactRuntime,
-    wallet_store::pndr_workflow_store::WorkflowOperation,
+    wallet_store::{
+        ConditionalRetirementData, pndr_send_store::SignedOutboxData,
+        pndr_workflow_store::WorkflowOperation,
+    },
     wallet_v2::WalletV2,
 };
 use cec_abci::incremental::VerifiedIncremental;
@@ -22,7 +25,7 @@ fn history(_: cec_abci::observer::ReplayError) -> WalletError {
     WalletError::History
 }
 
-fn fee_cut(view: &mut VerifiedIncremental, height: u64) -> Result<FeeCut> {
+pub(crate) fn fee_cut(view: &mut VerifiedIncremental, height: u64) -> Result<FeeCut> {
     Ok(FeeCut {
         height,
         state_hash_hex: hex::encode(view.state_hash_at(height).map_err(history)?),
@@ -249,21 +252,37 @@ impl WalletV2 {
     pub(crate) fn pndr_fee_facts(
         &mut self,
         view: &mut VerifiedIncremental,
-        crypto: &NativeCrypto,
+        _crypto: &NativeCrypto,
         operation: &WorkflowOperation,
     ) -> Result<FeeFacts> {
         let command = operation.native_command;
-        let original_request_sha256_hex = operation.fee_original_hash()?;
         let outbox = self.store.pndr_outbox(&command)?;
-        let collected_height = if outbox.is_some() {
-            match self.pndr_inspect_inclusion(view, crypto, command) {
-                Ok(inclusion) => Some(inclusion.height),
-                Err(WalletError::NotSynchronized) => None,
-                Err(err) => return Err(err),
-            }
-        } else {
-            None
+        let inclusion = match &outbox {
+            Some(row) => self.pndr_retained_inclusion_height(view, row)?
+                .map(|height| fee_cut(view, height))
+                .transpose()?,
+            None => None,
         };
+        let retirement = self.store.conditional_retirement(command)?;
+        let observation = fee_cut(view, view.height())?;
+        self.pndr_fee_facts_at_cut(
+            view, operation, outbox.as_ref(), retirement.as_ref(), observation, inclusion,
+        )
+    }
+
+    /// Project optional private fee details over the already checked public cut.
+    pub(crate) fn pndr_fee_facts_at_cut(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        operation: &WorkflowOperation,
+        outbox: Option<&SignedOutboxData>,
+        retirement: Option<&ConditionalRetirementData>,
+        observation: FeeCut,
+        inclusion: Option<FeeCut>,
+    ) -> Result<FeeFacts> {
+        let context = fee_context(self, view)?;
+        let command = operation.native_command;
+        let original_request_sha256_hex = operation.fee_original_hash()?;
         let target = operation
             .contribution()
             .map(|approval| {
@@ -274,7 +293,6 @@ impl WalletV2 {
                     .map_err(|_| WalletError::Artifact)
             })
             .transpose()?;
-        let retirement = self.store.conditional_retirement(command)?;
         let input_ids = if self.store.intent_state(&command)?.is_some() {
             self.store.intent_data(&command)?.inputs
         } else {
@@ -288,7 +306,7 @@ impl WalletV2 {
         {
             return Err(WalletError::History);
         }
-        let guard = outbox.as_ref().map_or(command, |row| row.tx);
+        let guard = outbox.map_or(command, |row| row.tx);
         let mut locked = Vec::new();
         for nf in &input_ids {
             if self
@@ -335,7 +353,7 @@ impl WalletV2 {
             let checkpoint = fee_cut(view, retired.observed_height)?;
             if Some(retired.target) != target
                 || checkpoint.state_hash_hex != hex::encode(retired.observed_state)
-                || collected_height.is_some()
+                || inclusion.is_some()
             {
                 return Err(WalletError::History);
             }
@@ -351,7 +369,7 @@ impl WalletV2 {
                 }
             }
             Some(fee_retirement_projection(
-                &retired,
+                retired,
                 checkpoint,
                 self.retained_fee_inputs(view, &input_ids)?,
             )?)
@@ -364,7 +382,7 @@ impl WalletV2 {
                 &approval.request.target_b64,
                 &approval.request.reserve_b64,
             )?
-        } else if let Some(row) = &outbox {
+        } else if let Some(row) = outbox {
             match self
                 .store
                 .pndr_fee_release_evidence(&command)?
@@ -378,14 +396,10 @@ impl WalletV2 {
         } else {
             None
         };
-        let collected = collected_height
-            .map(|height| -> Result<FeeCollection> {
-                Ok(FeeCollection {
-                    checkpoint: fee_cut(view, height)?,
-                    fee: approved_fee,
-                })
-            })
-            .transpose()?;
+        let collected = inclusion.map(|checkpoint| FeeCollection {
+            checkpoint,
+            fee: approved_fee,
+        });
         let outcome_uncertain = collected.is_none()
             && released_uncollected.is_none()
             && (outbox.is_some() || self.pndr_owner_proof_dispatched(command)?);
@@ -394,8 +408,8 @@ impl WalletV2 {
             native_command_id_hex: hex::encode(command),
             original_request_sha256_hex,
             transaction_id_hex: outbox.map(|row| hex::encode(row.tx)),
-            context: fee_context(self, view)?,
-            observation: fee_cut(view, view.height())?,
+            context,
+            observation,
             approved_fee,
             quote_valid_until: operation.delivery().valid_until,
             target_id_hex: target.map(hex::encode),

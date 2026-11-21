@@ -2813,6 +2813,9 @@ impl PndrOwnerServices {
                                 cec_core::pndr_dpos_b04_binding::SCHEMA
                                     | cec_core::pndr_dpos_b06_binding::SCHEMA
                                     | cec_core::pndr_dpos_s06_binding::FINANCIAL_BINDING_SCHEMA
+                                    | cec_core::pndr_dpos_s06_binding::LIFECYCLE_BINDING_SCHEMA
+                                    | cec_core::pndr_dpos_s06_binding::LIFECYCLE_R2_BINDING_SCHEMA
+                                    | cec_core::pndr_dpos_s06_binding::LIFECYCLE_R3_BINDING_SCHEMA
                                     | cec_core::pndr_wallet_s01b_binding::SCHEMA
                                     | cec_core::pndr_wallet_s02_binding::SCHEMA
                                     | cec_core::pndr_wallet_s08_binding::SCHEMA
@@ -6689,16 +6692,36 @@ impl PndrOwnerServices {
             })
     }
 
+    pub(crate) fn is_w16_w20_s07_history(&self) -> bool {
+        let Some(root) = self.config.endpoint_root.parent() else {
+            return false;
+        };
+        let Some(schema) = cec_core::pndr_dpos_s06_binding::lifecycle_binding_schema(root) else {
+            return false;
+        };
+        let descriptor = self.genesis.ledger().descriptor();
+        self.protected.is_some()
+            && ["p", "q"].into_iter().any(|role| {
+                self.config.endpoint_root == root.join(role)
+                    && self.config.owner_root == root.join("custody").join(role).join("account")
+            })
+            && self.config.history_blocks == root.join("history")
+            && descriptor.dpos_s06_local()
+            && descriptor.local_pndr_authorization().is_some_and(|permit| {
+                permit.manifest()["pndr_binding"]["schema_version"] == schema
+            })
+    }
+
     /// The live fixture mirrors the selected node's canonical signed DATA.
     /// Coverage is only a replay target. Existing protected history admission
     /// verifies signatures, current authority and durable reconciliation.
-    pub(crate) fn advance_w16_w20_s06_history(
+    pub(crate) fn advance_w16_w20_local_history(
         &self,
         wallet: &mut WalletV2,
         view: &mut VerifiedIncremental,
         deadline: Instant,
     ) -> Result<()> {
-        if !self.is_w16_w20_s06_history() {
+        if !(self.is_w16_w20_s06_history() || self.is_w16_w20_s07_history()) {
             return Err(WalletError::RecoveryGuarded);
         }
         let height = self.available_w16_w20_s06_history(view.height());

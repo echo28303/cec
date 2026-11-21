@@ -484,6 +484,9 @@ fn main() {
         Fixture::S06FeesR3,
         Fixture::S06FeesR4,
         Fixture::S06FeesR5,
+        Fixture::S07LifecycleR1,
+        Fixture::S07LifecycleR2,
+        Fixture::S07LifecycleR3,
     ]
     .into_iter()
     .find(|kind| selected["fixture"].as_str() == kind.root().to_str())
@@ -501,7 +504,7 @@ fn main() {
     ] {
         checked_pin(pin)
     }
-    if kind.is_fee_fixture() {
+    if kind.is_dpos_financial_fixture() {
         fee_fixture::run(&workers);
         return;
     }
@@ -796,37 +799,59 @@ fn runtime_config(
     required_until: u64,
     target: impl Into<Option<u64>>,
 ) -> cec_wallet::pndr_owner_runtime::OwnerRuntimeConfig {
-    let target: Option<u64> = target.into();
+    runtime_config_for_role(
+        owner,
+        env,
+        workers,
+        required_until,
+        target.into(),
+        Role::Payer,
+    )
+}
+
+fn runtime_config_for_role(
+    owner: &Owner,
+    env: &SetupEnvironment<'_>,
+    workers: &Workers,
+    required_until: u64,
+    target: Option<u64>,
+    role: Role,
+) -> cec_wallet::pndr_owner_runtime::OwnerRuntimeConfig {
     let mut settings = owner
         .wallet
-        .fixture_service_settings(
-            &owner.session,
-            fixture(),
-            Role::Payer,
-            workers,
-            required_until,
-        )
+        .fixture_service_settings(&owner.session, fixture(), role, workers, required_until)
         .unwrap();
     settings.writer_context = owner
         .wallet
-        .fixture_retain_runtime_writer(&owner.session, fixture(), Role::Payer)
+        .fixture_retain_runtime_writer(&owner.session, fixture(), role)
         .unwrap();
     let context = owner.binding.context;
     let policies = owner
         .wallet
-        .fixture_signed_policies(&owner.session, fixture(), Role::Payer)
+        .fixture_signed_policies(&owner.session, fixture(), role)
         .unwrap();
     let own_root = hex::encode(&policies[0][11..43]);
     let change_root = hex::encode(&policies[1][11..43]);
-    let (profile, authorization, api_address) = if fixture().is_fee_fixture() {
-        let permit = env.genesis.ledger().descriptor().local_pndr_authorization().unwrap();
+    let (profile, authorization, api_address) = if fixture().is_dpos_financial_fixture() {
+        let permit = env
+            .genesis
+            .ledger()
+            .descriptor()
+            .local_pndr_authorization()
+            .unwrap();
         (
             root().join("native/profile"),
             root().join("native/pndr-local-authorization.json"),
-            permit.manifest()["nodes"][0]["api_address"].as_str().unwrap(),
+            permit.manifest()["nodes"][0]["api_address"]
+                .as_str()
+                .unwrap(),
         )
     } else {
-        (root().join("profile"), root().join("local-authorization.json"), "127.0.0.1:29402")
+        (
+            root().join("profile"),
+            root().join("local-authorization.json"),
+            "127.0.0.1:29402",
+        )
     };
     serde_json::from_value(json!({"schema":cec_wallet::pndr_owner_runtime::SCHEMA,"owner_root":owner.request.directory,"wallet_directory":owner.request.directory.join("wallet"),"restored_indexed_directory":null,"keyring_directory":owner.request.directory.join("keyring"),"socket":owner.request.directory.join("actor.sock"),"open_mode":"published","receive_only":false,"expected":{"network_hex":hex::encode(context.network),"config_hex":hex::encode(context.configuration),"profile_hex":hex::encode(context.profile),"genesis_hex":hex::encode(context.genesis)},"own_contact_root_hex":own_root,"own_change_root_hex":change_root,"engine_genesis":pin(env.engine_genesis),"profile_directory":profile,"history_helper":pin(env.history_helper),"history_blocks":env.history_blocks,"public_pages":owner.request.directory.join("public-pages"),"contact_history_worker":workers.contact,"seal_worker":workers.seal,"escrow_worker":null,"services":settings_value(&settings),"release":{"mode":"local","authorization":pin(&authorization),"api_address":api_address,"maximum_response_bytes":1048576,"timeout_ms":30000},"requests":null,"startup_timeout_seconds":300,"proof_timeout_seconds":1800,"seal_timeout_ms":120000,"history_target":target})).unwrap()
 }
@@ -1462,16 +1487,22 @@ impl Drop for WallClock {
     }
 }
 fn open_retained_owner(env: &SetupEnvironment<'_>) -> Owner {
+    open_retained_role(env, Role::Payer)
+}
+
+fn open_retained_role(env: &SetupEnvironment<'_>, role: Role) -> Owner {
     use cec_wallet::protected_setup::ProtectedSetup;
-    let selection: Value =
-        serde_json::from_slice(&fs::read(root().join("owner-p.json")).unwrap()).unwrap();
+    let selection: Value = serde_json::from_slice(
+        &fs::read(root().join(format!("owner-{}.json", role.name()))).unwrap(),
+    )
+    .unwrap();
     let vault: Id = serde_json::from_value(selection["vault"].clone()).unwrap();
     let context = AccountContext::from_setup(&env);
     let binding = AccountBinding {
         backend: serde_json::from_value(selection["backend"].clone()).unwrap(),
         context,
     };
-    let directory = root().join("custody/p");
+    let directory = root().join("custody").join(role.name());
     let request = CreateWallet {
         command_id: serde_json::from_value(selection["command_id"].clone()).unwrap(),
         directory: directory.join("account"),
@@ -1494,7 +1525,7 @@ fn open_retained_owner(env: &SetupEnvironment<'_>) -> Owner {
     .unwrap();
     network.attach_native(&wallet, &session).unwrap();
     let owner = Owner {
-        setup: NativeSetup::open(&root().join("setup-p")).unwrap(),
+        setup: NativeSetup::open(&root().join(format!("setup-{}", role.name()))).unwrap(),
         wallet,
         session,
         account,

@@ -1305,6 +1305,15 @@ impl ContactRuntime {
         view: &VerifiedIncremental,
         command_id: &str,
     ) -> Result<WorkflowOperation> {
+        self.retained_original(wallet, view, command_id)
+    }
+
+    pub(crate) fn retained_original(
+        &self,
+        wallet: &mut WalletV2,
+        view: &VerifiedIncremental,
+        command_id: &str,
+    ) -> Result<WorkflowOperation> {
         let operation = wallet
             .store
             .pndr_workflow_operation(&id(command_id)?)?
@@ -1342,7 +1351,7 @@ impl ContactRuntime {
         &self,
         wallet: &mut WalletV2,
         view: &mut VerifiedIncremental,
-        crypto: &NativeCrypto,
+        _crypto: &NativeCrypto,
         operation: &WorkflowOperation,
     ) -> Result<ActivityItem> {
         let outbox = wallet.store.pndr_outbox(&operation.native_command)?;
@@ -1350,15 +1359,29 @@ impl ContactRuntime {
             .store
             .conditional_retirement(operation.native_command)?
             .is_some();
-        let finality = if outbox.is_some() && !retired {
-            match wallet.pndr_inspect_inclusion(view, crypto, operation.native_command) {
-                Ok(_) => true,
-                Err(WalletError::NotSynchronized) => false,
-                Err(error) => return Err(error),
-            }
-        } else {
-            false
+        let finality = match &outbox {
+            Some(row) if !retired => wallet.pndr_retained_inclusion_height(view, row)?.is_some(),
+            _ => false,
         };
+        self.retained_activity_at_cut(
+            wallet,
+            view.height(),
+            operation,
+            outbox.map(|row| row.tx),
+            retired,
+            finality,
+        )
+    }
+
+    pub(crate) fn retained_activity_at_cut(
+        &self,
+        wallet: &mut WalletV2,
+        height: u64,
+        operation: &WorkflowOperation,
+        transaction: Option<Id>,
+        retired: bool,
+        finality: bool,
+    ) -> Result<ActivityItem> {
         let protected = wallet
             .store
             .pndr_workflow_initial_protection(&operation.native_command)?;
@@ -1371,7 +1394,7 @@ impl ContactRuntime {
             FinancialState::RetiredUncollected
         } else if finality {
             FinancialState::VerifiedFinal
-        } else if outbox.is_some() {
+        } else if transaction.is_some() {
             FinancialState::OutcomeUncertain
         } else if wallet
             .store
@@ -1394,7 +1417,7 @@ impl ContactRuntime {
             direction: ActivityDirection::Outgoing,
             command_id: Some(hex::encode(operation.command)),
             sender_identity: SenderIdentity::Unverified,
-            transaction_id_hex: outbox.map(|o| hex::encode(o.tx)),
+            transaction_id_hex: transaction.map(hex::encode),
             legs: operation.delivery().payments(),
             supply: operation.supply().map(|s| s.request.clone()),
             contribution: operation.contribution().map(|s| s.request.clone()),
@@ -1416,7 +1439,7 @@ impl ContactRuntime {
             initial_protection: initial,
             display: project_display(financial, initial),
             freshness: Freshness::Cached,
-            verified_height: view.height(),
+            verified_height: height,
         })
     }
 }

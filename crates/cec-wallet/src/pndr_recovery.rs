@@ -5904,7 +5904,7 @@ fn s09_protected_authority_scope(path: &Path) -> bool {
     if w16_w20_protected_scope(path).is_some() {
         return true;
     }
-    if cec_core::pndr_dpos_s06_binding::FINANCIAL_ROOTS.into_iter().any(|root| {
+    if cec_core::pndr_dpos_s06_binding::financial_fixture_roots().any(|root| {
         let root = Path::new(root);
         ["p", "q", "r"].into_iter().any(|role| {
             path == root.join(role) || path == root.join("custody").join(role).join("account")
@@ -6082,7 +6082,7 @@ fn s28_archive_run(path: &Path) -> Result<std::path::PathBuf> {
     ]
     .into_iter()
     .chain(cec_core::pndr_s28_grant::W16_W20_FINANCIAL_ROOTS)
-    .chain(cec_core::pndr_dpos_s06_binding::FINANCIAL_ROOTS)
+    .chain(cec_core::pndr_dpos_s06_binding::financial_fixture_roots())
     .chain(cec_core::pndr_wallet_w06_s09_binding::ROUTES.map(|route| route.root))
         .chain(cec_core::pndr_wallet_w06_s10_binding::ROUTES.map(|route| route.root))
         .chain(cec_core::pndr_swaps_s04_binding::ROOTS)

@@ -531,10 +531,10 @@ through their authenticated owner and preserve the association.
 
 `observe_batch` opens the protected group for the original source and draft
 revision, including when the working draft is absent. It uses the original
-route, exact request hash, and retained full Confirm to validate each owning
-Query's operation identity, ordered legs, fee and request association.
+route, exact request hash, and retained full Confirm to validate each child's
+passive Activity evidence, ordered legs, fee and request association.
 `BatchObservationView` presents each part's row membership, original ID,
-request hash, historical transport status and owning `ActivityItem` when
+request hash, historical transport status and redacted native Activity when
 available. It distinguishes unapproved, association uncertain, retained,
 attempted Unknown, pending, conclusively refused, retired and verified. A
 refused Query leaves the attempted original unresolved. A recorded pre-forward
@@ -580,7 +580,7 @@ The owner may reconcile an old contribution guard while answering a fee fact
 or original query. That reconciliation needs authenticated terminal history
 and the original input evidence. It grants no new approval or dispatch.
 
-The passive view follows the installation's Hide Amounts preference.
+The fee display follows the installation's Hide Amounts preference.
 `observe_batch` joins each assigned constituent to its own original fee detail.
 It includes a group approved or collected total when the relevant constituents
 establish that total. A collected total requires a coherent owner cut. Linked
@@ -644,3 +644,56 @@ For a stopped, settled fixture after the service window closes, the example's
 routes for data only. It matches their candidate proofs, Reserve certificate,
 fees and balance cut to the signed settlement. Historical IPC receipts retain
 their original status. The guarded reader grants no financial authority.
+
+## S07 — Activity, passive observation and wallet lifecycle
+
+Keep the owning account and protected original route when navigating away
+from Send. After explicit unlock in a fresh process, load the original with
+`open_original_with_client` and the same authenticated managed account.
+On the Activity, reconnect and other relevant availability events, call
+`observe_original_activity`. The explicit **Check original status** button
+calls `check_original_status`. Both use the same bounded passive read and
+coalesce overlapping requests for the exact original in the selected view.
+For a background read, acquire a request with `begin_original_activity` on
+the wallet thread, call the request's `read` off-thread and return it to
+`finish_original_activity` on the wallet thread. Final publication checks the
+original account, view generation, session and current privacy policy.
+Schedule only while access is active. Each completed read needs a new
+qualifying event before another automatic read. Pending and uncertain
+results stay in Activity.
+
+Display the primary status and expand the independent evidence as needed.
+The original IPC receipt remains historical. Preparation, durable proof
+dispatch, actual candidate preparation, initial private protection, exact
+admission and signed inclusion have independent owning evidence. The
+admission detail requires the retained reply from the exact guarded
+submission. Display financial confirmation at its signed cut, with the
+verified observation cut and time when available. Amounts and fees in
+passive Activity, copy and batch details follow the current Hide Amounts
+preference. Render exact amounts during a deliberate financial review.
+
+The new read leaves financial state, reservations and recovery eligibility
+untouched. Explicit owner Sync, Query and the existing FeeFacts route retain
+their owning reconciliation rules. A confirmed amount or released fee
+restriction in Activity comes from completed owning evidence. Batch parents
+keep the fixed membership and independent originals. Group completion
+requires each approved child to have verified inclusion and established
+initial protection. Contributions retain their own fees and results.
+
+The inspecting recipient calls `observe_incoming_activity` with its own
+managed account and the exact transaction. Received comes from the
+recipient's authenticated output association. Available additionally needs
+the same current public and private scan cut and actual unspent, unlocked
+eligibility. The recipient can still show the authenticated Received record
+when that cut is guarded. Sender Activity carries no recipient import or
+reading signal.
+
+For native Lock, trusted desktop lifecycle events and final-window close,
+revoke access before joining local work. With an asynchronous event, service
+`finish_pending_cleanup` and inspect its actual terminal error and unfinished
+worker counts. Preserve the exact original and its restrictions through
+revocation and restart. A pre-Lock release can settle independently. Enable
+draft discard only on unapproved drafts. Keep the same-original review
+and explicit continuation boundary for any consequential recovery.
+See the [native Activity example](../../crates/cec-wallet/examples/send_financial/activity_fixture.rs)
+and [owner API](../../crates/cec-wallet/PNDR-OWNER-API.md#requests-discovery-and-activity).

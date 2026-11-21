@@ -1903,7 +1903,7 @@ fn workflow_projection_until(
     if !l::current_local_root(work).as_deref().is_some_and(|root| {
         pndr_mailbox::pndr_s28_grant::W16_W20_FINANCIAL_ROOTS
             .into_iter()
-            .chain(pndr_mailbox::pndr_s28_grant::WALLET_W16_W20_S06_ROOTS)
+            .chain(pndr_mailbox::pndr_s28_grant::w16_w20_dpos_financial_roots())
             .any(|run| root == Path::new(run))
     }) {
         return Ok(required_until);

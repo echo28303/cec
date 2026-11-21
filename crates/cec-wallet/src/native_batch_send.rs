@@ -1,15 +1,15 @@
 //! Managed batch review and organizational linkage for the existing Send owner.
-use super::*;
+use super::{activity, *};
 use crate::{
     native_amounts::Amount,
     native_privacy_display::DisplayValue,
     native_send_planning::{NativeApprovedSend, NativeSendPlan, SendApprovalFailure, SendChoices},
     native_session_operation_review::{observed_confirm_operation, original_request_sha256},
-    pndr_api::{ActivityItem, FinancialState, InitialProtection, Quote, Response},
+    pndr_api::{FinancialState, InitialProtection, Quote, Response},
     pndr_send_contact::CheckedReceivingPolicy,
     protected_setup::network_store::BatchRecord,
-    runtime_client::ClientError,
-    runtime_ipc::{ResponseCode, ResponseStatus, RuntimeResponse},
+    runtime_client::{ClientError, RetainedCommand},
+    runtime_ipc::ResponseStatus,
     send_plan_policy::{Availability, FeeChoice, SelectedAdmission, SelectedFee},
     send_planning::{
         BatchAssessment, BatchChange, BatchPartPlan, BatchSendPlanData, BatchSendPlanRequest,
@@ -19,6 +19,11 @@ use crate::{
         BatchFinancialReviewView, BatchReviewChangeInput, BatchReviewInput, BatchReviewLegInput,
         ReviewAmount,
     },
+};
+#[cfg(test)]
+use crate::{
+    pndr_api::ActivityItem,
+    runtime_ipc::{ResponseCode, RuntimeResponse},
 };
 use cec_crypto::pndr_nd1::Purpose;
 use serde::Serialize;
@@ -231,8 +236,7 @@ pub struct BatchOriginalView {
     pub request_hash: Option<Id>,
     pub state: BatchOriginalState,
     pub historical_transport: Option<ResponseStatus>,
-    pub operation: Option<ActivityItem>,
-    pub fee_detail: Option<NativeFeeDisplay>,
+    pub operation: Option<NativeOutgoingActivity>,
 }
 
 struct BatchProposal {
@@ -943,22 +947,29 @@ impl NativeNetwork {
             _ => return Err(WalletError::RecoveryGuarded),
         }
         (0..index)
-            .map(|part| {
-                let (status, quote) =
-                    self.observe_batch_child(owner, client, record, part, None)?;
-                require(
-                    status.state == BatchOriginalState::Verified
-                        && status.operation.as_ref().is_some_and(|operation| {
-                            operation.initial_protection == InitialProtection::Established
-                        }),
-                )?;
-                quote.ok_or(WalletError::RecoveryGuarded)
+            .map(|index| {
+                let (_, original) = self.resolve_batch_child(owner, client, record, index)?;
+                let (route, retained) = original.ok_or(WalletError::RecoveryGuarded)?;
+                require(matches!(
+                    route.recorded_response_for_resolved_original(client, &retained),
+                    Ok(Some(_)) | Err(ClientError::UnknownQueryOriginal)
+                ))?;
+                let (original, quote) = Self::batch_child_terms(&retained)?;
+                // This deliberate financial review keeps the existing owning
+                // Query/reconciliation gate. Activity below uses the passive read.
+                let observation = client.query_original(&retained).map_err(refused)?;
+                let observed = observed_confirm_operation(original, &observation)?;
+                require(observed.is_some_and(|operation| {
+                    operation.financial == FinancialState::VerifiedFinal
+                        && operation.initial_protection == InitialProtection::Established
+                }))?;
+                Ok(quote.clone())
             })
             .collect()
     }
 
-    /// Read the exact protected group and its original owner results. The view
-    /// can be reopened without a working draft or an in-memory review handle.
+    /// Observe the exact protected group through the same passive original
+    /// route as single-payment Activity.
     pub fn observe_batch(
         &self,
         wallet: &NativeWallet,
@@ -974,48 +985,73 @@ impl NativeNetwork {
             account,
             client,
         };
-        let (token, fee_owner) = self.fee_display_owner(wallet, session, account, client)?;
+        let (token, source) = self.activity_binding(wallet, session, account, client)?;
         let record = self
             .batch_record(account.digest()?, id, revision)?
             .ok_or(WalletError::RecoveryGuarded)?;
-        let mut parts = Vec::with_capacity(record.parts.len());
+        let mut acquired = Vec::with_capacity(record.parts.len());
         for index in 0..record.parts.len() {
-            parts.push(
-                self.observe_batch_child(&owner, client, &record, index, Some(&fee_owner))?
-                    .0,
-            );
-        }
-        let complete = parts.iter().all(|part| {
-            part.state == BatchOriginalState::Verified
-                && part.operation.as_ref().is_some_and(|operation| {
-                    operation.initial_protection == InitialProtection::Established
+            let (view, original) = self.resolve_batch_child(&owner, client, &record, index)?;
+            let flight = original
+                .map(|(route, retained)| {
+                    self.acquire_original_activity(
+                        &token, source, account, client, &route, retained,
+                    )
                 })
-        });
-        let hidden = self.hide_amounts()?;
-        let fees = batch_fee_totals(&parts)?;
-        if hidden {
-            for part in &mut parts {
-                // ActivityItem carries raw amounts inside the exact legs.
-                // Publish financial status and redacted fee detail instead.
-                part.operation = None;
-            }
+                .transpose()?;
+            acquired.push((view, flight));
         }
-        self.ordinary_balance_publish(&token, || BatchObservationView {
-            batch: record.id,
-            complete,
-            parts,
-            fees,
-        })
+        account.check()?;
+        self.publish_activity(&token, |hide| {
+            let mut parts = Vec::with_capacity(acquired.len());
+            for (mut part, flight) in acquired {
+                if let Some(flight) = flight {
+                    let operation =
+                        activity::read_flight(&flight)?.project(source, wallet, hide)?;
+                    part.historical_transport = operation.historical_transport;
+                    part.state = match operation.status {
+                        NativeOutgoingStatus::Confirmed => BatchOriginalState::Verified,
+                        NativeOutgoingStatus::PreparingPayment
+                        | NativeOutgoingStatus::Submitted
+                        | NativeOutgoingStatus::AwaitingConfirmation => BatchOriginalState::Pending,
+                        NativeOutgoingStatus::RetiredUncollected => BatchOriginalState::Retired,
+                        NativeOutgoingStatus::Refused => BatchOriginalState::Refused,
+                        NativeOutgoingStatus::Unknown
+                            if operation.historical_transport.is_none() =>
+                        {
+                            BatchOriginalState::Retained
+                        }
+                        NativeOutgoingStatus::Unknown => BatchOriginalState::Unknown,
+                    };
+                    part.operation = Some(operation);
+                }
+                parts.push(part);
+            }
+            let complete = parts.iter().all(|part| {
+                part.operation.as_ref().is_some_and(|operation| {
+                    operation.status == NativeOutgoingStatus::Confirmed
+                        && operation.initial_protection == InitialProtection::Established
+                })
+            });
+            Ok(BatchObservationView {
+                batch: record.id,
+                complete,
+                fees: batch_fee_totals(&parts)?,
+                parts,
+            })
+        })?
     }
 
-    fn observe_batch_child(
+    fn resolve_batch_child(
         &self,
         owner: &BatchOwner<'_>,
         client: &Arc<RuntimeClient>,
         record: &BatchRecord,
         index: usize,
-        fee_owner: Option<&super::fee_states::FeeDisplayOwner<'_>>,
-    ) -> Result<(BatchOriginalView, Option<Quote>)> {
+    ) -> Result<(
+        BatchOriginalView,
+        Option<(OriginalCommandRoute, RetainedCommand)>,
+    )> {
         let part = &record.parts[index];
         let original_id = record.child_id(index).ok_or(WalletError::RecoveryGuarded)?;
         let mut view = BatchOriginalView {
@@ -1025,7 +1061,6 @@ impl NativeNetwork {
             state: BatchOriginalState::Unapproved,
             historical_transport: None,
             operation: None,
-            fee_detail: None,
         };
         let Some(request_hash) = part.request_hash else {
             return Ok((view, None));
@@ -1045,55 +1080,25 @@ impl NativeNetwork {
             &view.original_id,
         )?;
         require(route.request_sha256_hex() == hex::encode(request_hash))?;
-        let retained = route.load_original().map_err(refused)?;
-        let TypedRuntimeCommand::ContactPayment {
-            operation: original @ Command::Confirm { command_id, quote },
-        } = retained.command()
-        else {
-            return Err(WalletError::RecoveryGuarded);
-        };
+        let retained = route.resolve(client).map_err(refused)?;
+        let (original, quote) = Self::batch_child_terms(&retained)?;
         require(
-            command_id == &view.original_id
+            original.command_id() == Some(view.original_id.as_str())
                 && quote.request_id.is_none()
                 && quote.legs.len() == part.end - part.start
                 && part_intent(&quote.payments(), &quote.memo)? == part.intent,
         )?;
-        let (receipt, attempted) = match client.recorded_response(&retained) {
-            Ok(receipt) => {
-                let attempted = receipt.is_some();
-                (receipt, attempted)
-            }
-            Err(ClientError::UnknownQueryOriginal) => (None, true),
-            Err(error) => return Err(refused(error)),
+        Ok((view, Some((route, retained))))
+    }
+
+    fn batch_child_terms(retained: &RetainedCommand) -> Result<(&Command, &Quote)> {
+        let TypedRuntimeCommand::ContactPayment {
+            operation: original @ Command::Confirm { quote, .. },
+        } = retained.command()
+        else {
+            return Err(WalletError::RecoveryGuarded);
         };
-        view.historical_transport = attempted.then(|| {
-            receipt
-                .as_ref()
-                .map_or(ResponseStatus::Unknown, |reply| reply.status)
-        });
-        if !attempted {
-            view.state = BatchOriginalState::Retained;
-            view.fee_detail = fee_owner
-                .map(|owner| owner.observe_retained(&retained, None))
-                .transpose()?;
-            return Ok((view, Some(quote.clone())));
-        }
-        let observation = match client.query_original(&retained) {
-            Ok(response) => Some(response),
-            Err(ClientError::UnknownQueryOriginal) => None,
-            Err(error) => return Err(refused(error)),
-        };
-        let operation = observation
-            .as_ref()
-            .map(|response| observed_confirm_operation(original, response))
-            .transpose()?
-            .flatten();
-        view.state = classify_batch_child(operation, receipt.as_ref());
-        view.operation = operation.cloned();
-        view.fee_detail = fee_owner
-            .map(|owner| owner.observe_retained(&retained, view.historical_transport))
-            .transpose()?;
-        Ok((view, Some(quote.clone())))
+        Ok((original, quote))
     }
 }
 
@@ -1104,7 +1109,7 @@ fn batch_fee_totals(parts: &[BatchOriginalView]) -> Result<BatchFeeTotals> {
     };
     let Some(details) = parts
         .iter()
-        .map(|part| part.fee_detail.as_ref())
+        .map(|part| part.operation.as_ref().map(|operation| &operation.fees))
         .collect::<Option<Vec<_>>>()
     else {
         return Ok(totals);
@@ -1156,6 +1161,7 @@ fn sum_fees<'a>(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn classify_batch_child(
     operation: Option<&ActivityItem>,
     receipt: Option<&RuntimeResponse>,
@@ -1169,21 +1175,7 @@ pub(crate) fn classify_batch_child(
         // A refusal from the native backend can follow durable admission. Only
         // a recorded refusal at the pre-forward IPC boundary proves this
         // original did not reach its actor on the one permitted attempt.
-        None if receipt.is_some_and(|r| {
-            r.status == ResponseStatus::Refused
-                && matches!(
-                    r.error_code,
-                    Some(
-                        ResponseCode::InvalidFrame
-                            | ResponseCode::WrongLane
-                            | ResponseCode::UnauthorizedPeer
-                            | ResponseCode::ActorUnavailable
-                    )
-                )
-        }) =>
-        {
-            BatchOriginalState::Refused
-        }
+        None if receipt.is_some_and(activity::preforward_refusal) => BatchOriginalState::Refused,
         _ => BatchOriginalState::Unknown,
     }
 }
@@ -1487,6 +1479,176 @@ impl BatchPaymentPart {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        ordinary_balances::OrdinaryBalanceCut,
+        pndr_api::{FeeContext, FeeCut},
+    };
+
+    fn collected_child(
+        index: u8,
+        fee: u128,
+        cut: &FeeContext,
+        observation: &FeeCut,
+        hidden: bool,
+    ) -> BatchOriginalView {
+        let context = AccountContext {
+            network: cut.cut.network,
+            configuration: cut.cut.config,
+            profile: cut.cut.profile,
+            genesis: cut.cut.genesis,
+        };
+        let original_id = hex::encode([index + 1; 16]);
+        let request_hash = [index + 16; 32];
+        let transaction_id = hex::encode([index + 32; 32]);
+        let account = [9; 32];
+        let historical = Some(ResponseStatus::Unknown);
+        let mut inclusion = observation.clone();
+        if index == 0 {
+            inclusion.height -= 1;
+            inclusion.state_hash_hex = hex::encode([13; 32]);
+            inclusion.block_hash_hex = Some(hex::encode([14; 32]));
+        }
+        let fees = NativeFeeDisplay {
+            account,
+            context,
+            original_id: original_id.clone(),
+            request_hash,
+            transaction_id_hex: Some(transaction_id.clone()),
+            contribution_target_id_hex: None,
+            approved_fee_cec: DisplayValue::project(cec_nam::amount::Atomic(fee).into(), hidden),
+            approved_quote_valid_until: Some(100),
+            historical_transport: historical,
+            outcome_uncertain: false,
+            owning_cut: Some(cut.clone()),
+            checkpoint: Some(observation.clone()),
+            funding_restriction: None,
+            network_reserve: None,
+            collection: Some(NativeFeeCollection {
+                checkpoint: inclusion.clone(),
+                fee_cec: DisplayValue::project(cec_nam::amount::Atomic(fee).into(), hidden),
+            }),
+            released_uncollected: None,
+            pndr_service_funding: PndrServiceFunding::Separate,
+        };
+        BatchOriginalView {
+            rows: usize::from(index)..usize::from(index) + 1,
+            original_id: original_id.clone(),
+            request_hash: Some(request_hash),
+            state: BatchOriginalState::Verified,
+            historical_transport: historical,
+            operation: Some(NativeOutgoingActivity {
+                account,
+                context,
+                original_id,
+                request_hash,
+                kind: NativeOutgoingKind::Payment,
+                status: NativeOutgoingStatus::Confirmed,
+                freshness: NativeActivityFreshness::Current,
+                historical_transport: historical,
+                approval_retained: true,
+                proof_dispatched: true,
+                candidate_prepared: true,
+                transaction_id_hex: Some(transaction_id),
+                initial_protection: InitialProtection::Established,
+                current_protection_health: None,
+                submitted: true,
+                submission_uncertain: false,
+                confirmation: Some(NativeConfirmation {
+                    inclusion,
+                    observation: observation.clone(),
+                }),
+                observation: Some(NativeActivityCut {
+                    nam_context_hex: cut.nam_context_hex.clone(),
+                    proof_hex: cut.proof_hex.clone(),
+                    policy_hex: cut.policy_hex.clone(),
+                    checkpoint: observation.clone(),
+                }),
+                observed_at: Some(42),
+                amounts: DisplayValue::project(Vec::new(), hidden),
+                fees,
+            }),
+        }
+    }
+
+    #[test]
+    fn batch_fee_totals_project_exact_children_at_a_coherent_cut() {
+        let observation = FeeCut {
+            height: 12,
+            state_hash_hex: hex::encode([5; 32]),
+            block_hash_hex: Some(hex::encode([6; 32])),
+        };
+        let cut = FeeContext {
+            wallet_id: [7; 32],
+            cut: OrdinaryBalanceCut {
+                cut_id: [8; 32],
+                network: [1; 32],
+                config: [2; 32],
+                profile: [3; 32],
+                genesis: [4; 32],
+                verified_height: observation.height,
+                private_scan_height: observation.height,
+                private_generation: 1,
+                public_scan_count: observation.height,
+            },
+            nam_context_hex: hex::encode([10; 32]),
+            proof_hex: hex::encode([3; 32]),
+            policy_hex: hex::encode([11; 32]),
+        };
+        let make_children = |second_observation: &FeeCut, hidden| {
+            vec![
+                collected_child(0, 19_871, &cut, &observation, hidden),
+                collected_child(1, 27_327, &cut, second_observation, hidden),
+            ]
+        };
+        let visible = batch_fee_totals(&make_children(&observation, false)).unwrap();
+        let exact = |value: Option<DisplayValue<Amount>>| {
+            value.and_then(|value| value.exact().map(|amount| amount.atomic().0))
+        };
+        assert_eq!(exact(visible.approved_cec), Some(47_198));
+        assert_eq!(exact(visible.collected_cec), Some(47_198));
+
+        let mut conflicting = observation.clone();
+        conflicting.state_hash_hex = hex::encode([12; 32]);
+        let incompatible = batch_fee_totals(&make_children(&conflicting, false)).unwrap();
+        assert_eq!(exact(incompatible.approved_cec), Some(47_198));
+        assert!(incompatible.collected_cec.is_none());
+
+        let mut unresolved = make_children(&observation, false);
+        let still_unknown = &mut unresolved[1];
+        still_unknown.state = BatchOriginalState::Unknown;
+        let operation = still_unknown.operation.as_mut().unwrap();
+        operation.status = NativeOutgoingStatus::Unknown;
+        operation.confirmation = None;
+        operation.initial_protection = InitialProtection::NotEstablished;
+        operation.fees.outcome_uncertain = true;
+        operation.fees.collection = None;
+        let pending = batch_fee_totals(&unresolved).unwrap();
+        assert_eq!(exact(pending.approved_cec), Some(47_198));
+        assert!(pending.collected_cec.is_none());
+
+        let mut parts = make_children(&observation, true);
+        let totals = batch_fee_totals(&parts).unwrap();
+        assert!(matches!(&totals.approved_cec, Some(DisplayValue::Hidden)));
+        assert!(matches!(&totals.collected_cec, Some(DisplayValue::Hidden)));
+        let json = serde_json::to_string(&BatchObservationView {
+            batch: [15; 32],
+            complete: true,
+            parts: make_children(&observation, true),
+            fees: totals,
+        })
+        .unwrap();
+        for amount in ["19871", "27327", "47198"] {
+            assert!(!json.contains(amount));
+        }
+
+        parts[1].state = BatchOriginalState::Unapproved;
+        parts[1].request_hash = None;
+        parts[1].historical_transport = None;
+        parts[1].operation = None;
+        let partial = batch_fee_totals(&parts).unwrap();
+        assert!(partial.approved_cec.is_none());
+        assert!(partial.collected_cec.is_none());
+    }
 
     #[test]
     fn original_transport_refusal_is_distinct_from_unknown() {

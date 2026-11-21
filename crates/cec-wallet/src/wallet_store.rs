@@ -38,6 +38,7 @@ const MAX_BATCH_WRITES: usize = 64;
 const OP_SEQUENCE: &[u8] = b"p/op-seq/";
 const RECEIPT_SEQUENCE: &[u8] = b"p/receipt-seq/";
 const EVENT_SEQUENCE: &[u8] = b"p/event/";
+const PRIVATE_TRANSPORT_PIN: &[u8] = b"p/private-transport-v1/";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -696,7 +697,7 @@ impl WalletStore {
         self.metadata()?;
         let pin = self
             .engine
-            .read(b"p/private-transport-v1/")?
+            .read(PRIVATE_TRANSPORT_PIN)?
             .ok_or(WalletError::Artifact)?;
         let pin: Vec<u8> = decode(&pin)?;
         if pin.is_empty() || pin.len() > 64 * 1024 {
@@ -1420,11 +1421,10 @@ impl WalletStore {
     pub(crate) fn private_transport_pin(&mut self, selection: Option<&[u8]>) -> Result<()> {
         self.ensure_committed()?;
         self.metadata()?;
-        const KEY: &[u8] = b"p/private-transport-v1/";
         if selection.is_some_and(|pin| pin.is_empty() || pin.len() > 64 * 1024) {
             return Err(WalletError::Limit);
         }
-        if let Some(retained) = self.engine.read(KEY)? {
+        if let Some(retained) = self.engine.read(PRIVATE_TRANSPORT_PIN)? {
             let retained: Vec<u8> = decode(&retained)?;
             if selection != Some(retained.as_slice()) {
                 return Err(WalletError::Artifact);
@@ -1438,7 +1438,7 @@ impl WalletStore {
                 return Err(WalletError::Artifact);
             }
             let mut batch = self.batch();
-            batch.retained(KEY.to_vec(), &pin)?;
+            batch.retained(PRIVATE_TRANSPORT_PIN.to_vec(), &pin)?;
             self.commit(batch)?;
         }
         Ok(())

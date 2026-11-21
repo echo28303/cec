@@ -4,8 +4,8 @@ use super::*;
 use cec_crypto::{pndr_contacts::ContactPublicKey, pndr_nd1};
 use cec_wallet::{
     native_network::{
-        BatchOriginalState, BatchRowInput, BatchTerms, DraftView, ShareDraftChoice,
-        ShareDraftOutcome,
+        BatchOriginalState, BatchRowInput, BatchTerms, DraftView, NativeOutgoingStatus,
+        ShareDraftChoice, ShareDraftOutcome,
     },
     native_network_input::SignedInput,
     native_send_planning::SendChoices,
@@ -1139,10 +1139,16 @@ pub(super) fn cold(selected: &Value, workers: &Workers, helper: &Path) {
             assert!(actual.historical_transport == Some(ResponseStatus::Unknown));
         }
         let operation = actual.operation.as_ref().unwrap();
-        assert!(operation.financial == FinancialState::VerifiedFinal);
+        assert_eq!(operation.status, NativeOutgoingStatus::Confirmed);
         assert!(operation.initial_protection == InitialProtection::Established);
-        assert_eq!(operation.fee, Some(1));
-        assert_eq!(operation.verified_height, height);
+        assert_eq!(
+            operation.fees.approved_fee_cec.exact().unwrap().atomic().0,
+            1
+        );
+        assert_eq!(
+            operation.confirmation.as_ref().unwrap().observation.height,
+            height
+        );
         assert_eq!(
             operation.transaction_id_hex.as_deref(),
             expected["committed_transaction_id"].as_str()

@@ -433,6 +433,9 @@ impl NetworkSnapshot {
     }
 }
 fn lease(root: &Path) -> Result<File> {
+    acquire_lease(root, libc::LOCK_EX)
+}
+fn acquire_lease(root: &Path, mode: libc::c_int) -> Result<File> {
     let path = root.join(LOCK);
     let file = OpenOptions::new()
         .read(true)
@@ -444,7 +447,7 @@ fn lease(root: &Path) -> Result<File> {
         || m.nlink() != 1
         || m.uid() != unsafe { libc::geteuid() }
         || m.mode() & 0o7777 != 0o600
-        || unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0
+        || unsafe { libc::flock(file.as_raw_fd(), mode | libc::LOCK_NB) } != 0
     {
         return Err(refused());
     }
@@ -772,7 +775,7 @@ impl NetworkStore {
 
     fn snapshot_and_candidate(&self) -> Result<(NetworkSnapshot, Option<NetworkSnapshot>)> {
         self.check()?;
-        let guard = lease(self.key.root())?;
+        let guard = acquire_lease(self.key.root(), libc::LOCK_SH)?;
         let selected = self.read_path(&self.key.root().join(SELECTED))?;
         let pending = self.pending()?;
         if pending.as_ref().is_some_and(|p| !p.successor_of(&selected)) {
@@ -790,7 +793,7 @@ impl NetworkStore {
         publish: impl FnOnce() -> T,
     ) -> Result<T> {
         self.check()?;
-        let guard = lease(self.key.root())?;
+        let guard = acquire_lease(self.key.root(), libc::LOCK_SH)?;
         let selected = self.read_path(&self.key.root().join(SELECTED))?;
         if &selected != expected || self.pending()?.is_some() {
             return Err(refused());

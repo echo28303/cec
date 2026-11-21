@@ -246,6 +246,27 @@ pub(crate) enum ExposureObservation {
 const REQUEST: &[u8] = b"p/nam-send-request/";
 const OUTBOX: &[u8] = b"p/nam-send-outbox/";
 const FRAMES: &[u8] = b"p/nam-send-frames/";
+pub(super) const SUBMISSION_ACKNOWLEDGMENT: &[u8] = b"p/nam-send-submission/";
+
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) enum SubmissionDisposition {
+    PaymentAdmitted,
+    FeeContributionSubmitted,
+}
+
+/// A bounded observation from the actual guarded submission call. The
+/// authenticated journal binds the route and result to the exact outbox.
+/// This row grants no authority for finality, retries or spending.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SubmissionAcknowledgment {
+    pub command: Id,
+    pub transaction: Id,
+    pub candidate_sha256: Id,
+    pub context: cec_abci::joint_head::Context,
+    pub transport_pin_sha256: Id,
+    pub disposition: SubmissionDisposition,
+}
 
 pub(crate) fn frame_key(command: &Id, output: usize, purpose: nd1::Purpose) -> Result<Vec<u8>> {
     if output >= cec_nam::note::OUTPUTS {
@@ -508,17 +529,96 @@ impl WalletStore {
         command: Id,
         evidence: &crate::pndr_api::FeeReleaseEvidence,
     ) -> Result<()> {
-        self.check_native_writable()?;
-        self.pndr_check_fee_release_evidence(&command, evidence)?;
-        if let Some(old) = self.pndr_fee_release_evidence(&command)? {
-            return if old == *evidence {
-                Ok(())
-            } else {
-                Err(WalletError::History)
-            };
+        self.pndr_retain_release_result(command, Some(evidence), None)
+    }
+    pub(crate) fn pndr_submission_acknowledgment(
+        &mut self,
+        command: &Id,
+        outbox: Option<&SignedOutboxData>,
+    ) -> Result<Option<SubmissionAcknowledgment>> {
+        let row = self.optional(&key(SUBMISSION_ACKNOWLEDGMENT, command))?;
+        if let Some(row) = &row {
+            self.pndr_check_submission_acknowledgment(
+                command,
+                row,
+                outbox.ok_or(WalletError::Artifact)?,
+            )?;
         }
+        Ok(row)
+    }
+    fn pndr_check_submission_acknowledgment(
+        &mut self,
+        command: &Id,
+        row: &SubmissionAcknowledgment,
+        outbox: &SignedOutboxData,
+    ) -> Result<()> {
+        let request = self
+            .pndr_send_request(command)?
+            .ok_or(WalletError::Artifact)?;
+        let pin: Vec<u8> = self.required(PRIVATE_TRANSPORT_PIN)?;
+        let metadata = self.metadata()?;
+        let binding = metadata.binding.as_ref().ok_or(WalletError::Network)?;
+        let correct_disposition = match row.disposition {
+            SubmissionDisposition::PaymentAdmitted => {
+                !request.reserve_only && request.contribution.is_none()
+            }
+            SubmissionDisposition::FeeContributionSubmitted => request
+                .contribution
+                .as_ref()
+                .is_some_and(|approval| !approval.request.certify_only),
+        };
+        if row.command != *command
+            || outbox.command != *command
+            || row.transaction != outbox.tx
+            || row.candidate_sha256 != <Id>::from(Sha256::digest(&outbox.bytes))
+            || row.context.network != metadata.network
+            || row.context.config != binding.config
+            || row.context.genesis != binding.genesis
+            || row.context.profile != metadata.profile
+            || pin.is_empty()
+            || pin.len() > 64 * 1024
+            || row.transport_pin_sha256 != <Id>::from(Sha256::digest(&pin))
+            || !correct_disposition
+        {
+            return Err(WalletError::Artifact);
+        }
+        Ok(())
+    }
+    pub(crate) fn pndr_retain_release_result(
+        &mut self,
+        command: Id,
+        evidence: Option<&crate::pndr_api::FeeReleaseEvidence>,
+        acknowledgment: Option<&SubmissionAcknowledgment>,
+    ) -> Result<()> {
+        self.check_native_writable()?;
         let mut batch = self.batch();
-        batch.retained(key(b"p/nam-send-evidence/", &command), evidence)?;
+        if let Some(evidence) = evidence {
+            self.pndr_check_fee_release_evidence(&command, evidence)?;
+            let key = key(b"p/nam-send-evidence/", &command);
+            match self.optional::<crate::pndr_api::FeeReleaseEvidence>(&key)? {
+                Some(old) if old != *evidence => return Err(WalletError::History),
+                Some(_) => (),
+                None => batch.retained(key, evidence)?,
+            }
+        }
+        if let Some(row) = acknowledgment {
+            if (row.disposition == SubmissionDisposition::FeeContributionSubmitted)
+                != evidence.is_some()
+            {
+                return Err(WalletError::Artifact);
+            }
+            let outbox = self.pndr_outbox(&command)?.ok_or(WalletError::Artifact)?;
+            self.pndr_check_submission_acknowledgment(&command, row, &outbox)?;
+            let key = key(SUBMISSION_ACKNOWLEDGMENT, &command);
+            match self.optional::<SubmissionAcknowledgment>(&key)? {
+                Some(old) if old != *row => return Err(WalletError::History),
+                Some(_) => (),
+                None => batch.retained(key, row)?,
+            }
+        }
+        if batch.retained.is_empty() {
+            return Ok(());
+        }
         self.commit(batch)
     }
     /// Enumerate the recovered journal itself. A restorer is not supplied the
@@ -1075,7 +1175,33 @@ impl WalletStore {
                 break;
             }
         }
-        Ok(())
+        let mut cursor = None;
+        loop {
+            let page = self.engine.prefix(
+                SUBMISSION_ACKNOWLEDGMENT,
+                cursor.as_ref(),
+                32,
+                indexed_store::MAX_PAGE_BYTES,
+            )?;
+            for (key, raw) in page.rows {
+                let command = key
+                    .strip_prefix(SUBMISSION_ACKNOWLEDGMENT)
+                    .and_then(|suffix| <&Id>::try_from(suffix).ok())
+                    .ok_or(WalletError::Artifact)?;
+                let row: SubmissionAcknowledgment = decode(&raw)?;
+                let outbox = self.pndr_outbox(command)?.ok_or(WalletError::Artifact)?;
+                self.pndr_check_submission_acknowledgment(command, &row, &outbox)?;
+                if row.disposition == SubmissionDisposition::FeeContributionSubmitted
+                    && self.pndr_fee_release_evidence(command)?.is_none()
+                {
+                    return Err(WalletError::Artifact);
+                }
+            }
+            cursor = page.next;
+            if cursor.is_none() {
+                return Ok(());
+            }
+        }
     }
 }
 
@@ -1255,6 +1381,92 @@ mod audit_tests {
         }
         std::fs::remove_dir_all(directory).unwrap();
         result
+    }
+
+    #[test]
+    fn submission_acknowledgment_is_bound_to_exact_original_and_transport() {
+        let (metadata, context, wallet, mut rows, command, older_command) = signed_rotation_data();
+        let outbox: SignedOutboxData = decode(
+            &rows
+                .iter()
+                .find(|(k, _)| *k == key(OUTBOX, &command))
+                .unwrap()
+                .1,
+        )
+        .unwrap();
+        let pin = b"test transport selection".to_vec();
+        rows.push((
+            PRIVATE_TRANSPORT_PIN.to_vec(),
+            encode(&pin).unwrap().to_vec(),
+        ));
+        audit_rows(&metadata, &context, wallet, rows.clone()).unwrap();
+        let acknowledgment = SubmissionAcknowledgment {
+            command,
+            transaction: outbox.tx,
+            candidate_sha256: Sha256::digest(&outbox.bytes).into(),
+            context: context.clone(),
+            transport_pin_sha256: Sha256::digest(&pin).into(),
+            disposition: SubmissionDisposition::PaymentAdmitted,
+        };
+        let with_acknowledgment = |key_command, acknowledgment: &SubmissionAcknowledgment| {
+            let mut data = rows.clone();
+            data.push((
+                key(SUBMISSION_ACKNOWLEDGMENT, &key_command),
+                encode(acknowledgment).unwrap().to_vec(),
+            ));
+            data
+        };
+        audit_rows(
+            &metadata,
+            &context,
+            wallet,
+            with_acknowledgment(command, &acknowledgment),
+        )
+        .unwrap();
+        assert!(
+            audit_rows(
+                &metadata,
+                &context,
+                wallet,
+                with_acknowledgment(older_command, &acknowledgment),
+            )
+            .is_err()
+        );
+        for changed in [
+            SubmissionAcknowledgment {
+                transaction: [0; 32],
+                ..acknowledgment.clone()
+            },
+            SubmissionAcknowledgment {
+                candidate_sha256: [0; 32],
+                ..acknowledgment.clone()
+            },
+            SubmissionAcknowledgment {
+                transport_pin_sha256: [0; 32],
+                ..acknowledgment.clone()
+            },
+            SubmissionAcknowledgment {
+                context: cec_abci::joint_head::Context {
+                    genesis: [0; 32],
+                    ..context.clone()
+                },
+                ..acknowledgment.clone()
+            },
+            SubmissionAcknowledgment {
+                disposition: SubmissionDisposition::FeeContributionSubmitted,
+                ..acknowledgment.clone()
+            },
+        ] {
+            assert!(
+                audit_rows(
+                    &metadata,
+                    &context,
+                    wallet,
+                    with_acknowledgment(command, &changed),
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]

@@ -221,8 +221,9 @@ impl NativeChainTrust {
                 .descriptor()
                 .local_pndr_authorization()
                 .is_some_and(|permit| {
-                    permit.manifest()["pndr_binding"]["schema_version"]
-                        == cec_core::pndr_dpos_s06_binding::FINANCIAL_BINDING_SCHEMA
+                    cec_core::pndr_dpos_s06_binding::is_wallet_financial_schema(
+                        &permit.manifest()["pndr_binding"]["schema_version"],
+                    )
                 }) {
             ClientTrustProfile::WalletS06Local
         } else if genesis.ledger().staking().is_none() {
@@ -316,31 +317,102 @@ impl NativeChainTrust {
         fee: &crate::pndr_api::FeeContext,
         checkpoint: &crate::pndr_api::FeeCut,
     ) -> Result<()> {
-        let genesis = self.genesis.ledger();
-        let context = genesis.context();
-        let nam = genesis.descriptor().nam_context();
-        if fee.cut.network != context.network
-            || fee.cut.config != context.config
-            || fee.cut.profile != context.profile
-            || fee.cut.genesis != genesis.genesis_hash()
-            || fee.nam_context_hex != hex::encode(nam.identity())
-            || fee.proof_hex != hex::encode(nam.proof)
-            || fee.policy_hex != hex::encode(nam.policy)
-            || fee.cut.verified_height != checkpoint.height
-        {
+        if fee.cut.verified_height != checkpoint.height {
             return Err(NativeTrustError::Snapshot);
         }
+        let selection = cec_abci::joint_head::Context {
+            network: fee.cut.network,
+            config: fee.cut.config,
+            profile: fee.cut.profile,
+            genesis: fee.cut.genesis,
+        };
+        self.check_payment_cut_context(
+            &selection,
+            &fee.nam_context_hex,
+            &fee.proof_hex,
+            &fee.policy_hex,
+        )?;
         let mut live = self.live.lock().map_err(|_| NativeTrustError::Required)?;
-        let Live { trust, clock } = &mut *live;
-        if trust.with_current(clock, |ledger| {
-            ledger.height() == checkpoint.height
-                && hex::encode(ledger.state_hash()) == checkpoint.state_hash_hex
-                && ledger.block_context().engine_hash.map(hex::encode) == checkpoint.block_hash_hex
-        })? {
+        if Self::match_current_payment_cut(&mut live, checkpoint)? == Some(true) {
             Ok(())
         } else {
             Err(NativeTrustError::Snapshot)
         }
+    }
+    /// A verified actor cut can remain historical after the current native
+    /// cut advances or expires. A conflicting hash at the same height refuses.
+    #[cfg(all(target_os = "linux", feature = "wallet-accounts-candidate"))]
+    pub(crate) fn check_passive_original_cut(
+        &self,
+        owner: &crate::pndr_api::PassiveOriginalContext,
+        checkpoint: &crate::pndr_api::FeeCut,
+    ) -> Result<bool> {
+        self.check_owner_payment_cut(owner, checkpoint)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "wallet-accounts-candidate"))]
+    pub(crate) fn check_owner_payment_cut(
+        &self,
+        owner: &crate::pndr_api::OwnerPaymentObservationContext,
+        checkpoint: &crate::pndr_api::FeeCut,
+    ) -> Result<bool> {
+        self.check_payment_cut_context(
+            &owner.selection,
+            &owner.nam_context_hex,
+            &owner.proof_hex,
+            &owner.policy_hex,
+        )?;
+        // A concurrent trust renewal can own the replay for substantial work.
+        // Activity may fall back to historical DATA without holding lifecycle
+        // on that replay and delaying wallet Lock.
+        let mut live = match self.live.try_lock() {
+            Ok(live) => live,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
+            Err(std::sync::TryLockError::Poisoned(_)) => return Err(NativeTrustError::Required),
+        };
+        match Self::match_current_payment_cut(&mut live, checkpoint) {
+            Ok(Some(true)) => Ok(true),
+            Ok(None) | Err(NativeTrustError::Verification(_)) => Ok(false),
+            Ok(Some(false)) => Err(NativeTrustError::Snapshot),
+            Err(error) => Err(error),
+        }
+    }
+    #[cfg(all(target_os = "linux", feature = "wallet-accounts-candidate"))]
+    fn check_payment_cut_context(
+        &self,
+        selection: &cec_abci::joint_head::Context,
+        nam_context_hex: &str,
+        proof_hex: &str,
+        policy_hex: &str,
+    ) -> Result<()> {
+        let genesis = self.genesis.ledger();
+        let context = genesis.context();
+        let nam = genesis.descriptor().nam_context();
+        if selection.network != context.network
+            || selection.config != context.config
+            || selection.profile != context.profile
+            || selection.genesis != genesis.genesis_hash()
+            || nam_context_hex != hex::encode(nam.identity())
+            || proof_hex != hex::encode(nam.proof)
+            || policy_hex != hex::encode(nam.policy)
+        {
+            return Err(NativeTrustError::Snapshot);
+        }
+        Ok(())
+    }
+    #[cfg(all(target_os = "linux", feature = "wallet-accounts-candidate"))]
+    fn match_current_payment_cut(
+        live: &mut Live,
+        checkpoint: &crate::pndr_api::FeeCut,
+    ) -> Result<Option<bool>> {
+        let Live { trust, clock } = live;
+        Ok(trust.with_current(clock, |ledger| {
+            (ledger.height() == checkpoint.height).then(|| {
+                hex::encode(ledger.state_hash()) == checkpoint.state_hash_hex
+                    && ledger.block_context().engine_hash.map(hex::encode)
+                        == checkpoint.block_hash_hex
+            })
+        })?)
     }
     pub(crate) fn renew(
         &self,
@@ -389,7 +461,9 @@ pub(crate) fn requires_current(command: &crate::runtime_ipc::TypedRuntimeCommand
         T::ContactPayment {
             operation:
                 crate::pndr_api::Command::Query { .. }
+                | crate::pndr_api::Command::ObserveOriginal { .. }
                 | crate::pndr_api::Command::Activity { .. }
+                | crate::pndr_api::Command::IncomingActivity { .. }
                 | crate::pndr_api::Command::RequestOriginal { .. },
         } => false,
         #[cfg(feature = "pndr-send-candidate")]

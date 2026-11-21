@@ -1,13 +1,23 @@
 //! Real encrypted intent/proof-dispatch retirement after a lost worker result.
 //! Four-writer/common-ledger inputs are COMPONENT DATA, not native finality.
 use super::*;
-use crate::pndr_api::{ContributionApproval, ContributionRequest, Quote, ServiceAllowance};
+use crate::{
+    pndr_api::{
+        ContributionApproval, ContributionRequest, FinancialState, Quote, ServiceAllowance,
+    },
+    pndr_contact_runtime::ContactRuntime,
+    pndr_send_contact::PinnedContactWorker,
+    wallet_v2::WalletV2,
+};
+use cec_crypto::pndr_contacts::RequestContext;
 use cec_nam::{
     note::{FieldBytes, NATIVE, Opening},
     operation::Candidate,
     proof::{Prover, SpendWitness},
 };
 use pndr_send_store::SendRequestData;
+use sha2::{Digest, Sha256};
+use std::os::unix::fs::PermissionsExt;
 
 #[test]
 #[ignore = "S10 real encrypted prepared fee intent and common-writer terminal proof"]
@@ -260,6 +270,60 @@ fn prepared_conditional_terminal_retains_unknown_proof_history_and_releases_only
         observed_height: core.ledger.height(),
         observed_state: core.ledger.state_hash(),
     };
+    let mut wallet = WalletV2::from_store(store);
+    let operation = wallet
+        .store
+        .pndr_workflow_operation(&local)
+        .unwrap()
+        .unwrap();
+    let generation = wallet.store.generation();
+    // This fixture exercises the same retained projection as S07 with the
+    // quorum/common-ledger cut established above. No contact worker is used.
+    let executable = root.join("unused-contact-worker");
+    let bytes = b"#!/bin/false\n";
+    fs::write(&executable, bytes).unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o500)).unwrap();
+    let contact = ContactRuntime {
+        own_root: [11; 32],
+        change_root: [12; 32],
+        context: RequestContext {
+            network: context.network,
+            config: context.config,
+            profile: context.profile,
+            genesis: genesis.genesis_hash(),
+        },
+        worker: PinnedContactWorker::pin(&executable, Sha256::digest(bytes).into()).unwrap(),
+    };
+    let observation = contact
+        .retained_activity_at_cut(
+            &mut wallet,
+            data.observed_height,
+            &operation,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+    assert!(observation.valid());
+    assert!(observation.financial == FinancialState::Preparing);
+    assert_eq!(observation.verified_height, data.observed_height);
+    assert_eq!(
+        observation.original_request_sha256_hex,
+        Some(operation.fee_original_hash().unwrap())
+    );
+    let mut store = wallet.store;
+    assert_eq!(store.generation(), generation);
+    assert!(store.pndr_workflow_operation(&local).unwrap().as_ref() == Some(&operation));
+    assert_eq!(store.lock_data(&nf).unwrap().unwrap().original, command);
+    assert!(store.conditional_retirement(command).unwrap().is_none());
+    assert!(store.pndr_workflow_proof_dispatched(&command).unwrap());
+    assert!(store.pndr_outbox(&command).unwrap().is_none());
+    assert!(
+        store
+            .pndr_submission_acknowledgment(&command, None)
+            .unwrap()
+            .is_none()
+    );
     assert!(store.retire_prepared_conditional(command, &data).unwrap());
     assert!(store.lock_data(&nf).unwrap().is_none());
     assert!(store.pndr_workflow_proof_dispatched(&command).unwrap());
@@ -272,6 +336,9 @@ fn prepared_conditional_terminal_retains_unknown_proof_history_and_releases_only
     let before = store.generation();
     assert!(!store.retire_prepared_conditional(command, &data).unwrap());
     assert_eq!(store.generation(), before);
+    eprintln!(
+        "S07_PASSIVE_RETIREMENT_COMPONENT pass=checked_terminal_target_preserved_original_guard_before_explicit_retirement"
+    );
     drop(store);
     let mut reopened = from_engine(
         IndexedStore::component_reopen(&root.join("wallet"), super::context(&genesis), [51; 32])

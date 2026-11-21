@@ -38,6 +38,14 @@ pub use batch_editor::*;
 mod contribution;
 pub use contribution::{NativeContributionReview, NativeContributionView};
 
+#[path = "native_activity.rs"]
+mod activity;
+pub use activity::*;
+
+#[path = "native_incoming_activity.rs"]
+mod incoming_activity;
+pub use incoming_activity::*;
+
 pub const MAX_NETWORKS: usize = 8;
 pub const MAX_DRAFTS: usize = 16;
 pub const MAX_DRAFT_BYTES: usize = 64 * 1024;
@@ -453,6 +461,7 @@ pub struct NativeNetwork {
     batch_generation: u64,
     vault: Id,
     native: Option<(Arc<InteractiveAuthority>, Session)>,
+    activity: activity::ActivityFlights,
     uncertain: bool,
 }
 // Only a revocation bit escapes to the public RAM publisher. The registry is
@@ -502,6 +511,7 @@ impl NativeNetwork {
             directory: key.root().to_owned(),
             vault: key.vault_id(),
             native: None,
+            activity: activity::ActivityFlights::default(),
             uncertain: false,
         })
     }
@@ -550,6 +560,7 @@ impl NativeNetwork {
             directory: key.root().to_owned(),
             vault: key.vault_id(),
             native: None,
+            activity: activity::ActivityFlights::default(),
             uncertain: false,
         })
     }
@@ -760,6 +771,27 @@ impl NativeNetwork {
     pub(crate) fn ordinary_balance_cached(&self, token: &ViewToken) -> Result<()> {
         require(!self.uncertain)?;
         self.token_matches(token)
+    }
+
+    // Lock session first, then the same authenticated revision lease used by
+    // the writers. A concurrent selection/privacy change cannot slip between
+    // the revision check and release of Activity DATA.
+    pub(super) fn publish_activity<T>(
+        &self,
+        token: &ViewToken,
+        publish: impl FnOnce(bool) -> T,
+    ) -> Result<T> {
+        self.ordinary_balance_cached(token)?;
+        let (authority, session) = self.native()?;
+        authority
+            .publish_session(session, || match (&self.store, &self.snapshot) {
+                (Some(store), Some(snapshot)) => {
+                    store.publish_snapshot(snapshot, || publish(self.state.hide_amounts))
+                }
+                (None, None) if (self.current)() => Ok(publish(self.state.hide_amounts)),
+                _ => Err(WalletError::RecoveryGuarded),
+            })
+            .map_err(refused)?
     }
     fn replay(&mut self, operation: Id, intent: Id) -> Result<bool> {
         self.require_writable()?;

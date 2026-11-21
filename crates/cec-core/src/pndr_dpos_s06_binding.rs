@@ -9,8 +9,38 @@ pub const RUN_ROOT: &str = crate::pndr_s28_grant::S06_ROOTS[0];
 pub const PREFLIGHT_ROOT: &str = crate::pndr_s28_grant::S06_ROOTS[1];
 pub const FINANCIAL_ROOTS: [&str; 5] = crate::pndr_s28_grant::WALLET_W16_W20_S06_ROOTS;
 pub const FINANCIAL_BINDING_SCHEMA: &str = "cec-wallet-w16-w20-s06-binding-v1";
+pub const LIFECYCLE_ROOT: &str = crate::pndr_s28_grant::WALLET_W16_W20_S07_ROOT;
+pub const LIFECYCLE_BINDING_SCHEMA: &str = "cec-wallet-w16-w20-s07-activity-binding-v1";
+pub const LIFECYCLE_R2_ROOT: &str = crate::pndr_s28_grant::WALLET_W16_W20_S07_R2_ROOT;
+pub const LIFECYCLE_R2_BINDING_SCHEMA: &str = "cec-wallet-w16-w20-s07-activity-r2-binding-v1";
+pub const LIFECYCLE_R3_ROOT: &str = crate::pndr_s28_grant::WALLET_W16_W20_S07_R3_ROOT;
+pub const LIFECYCLE_R3_BINDING_SCHEMA: &str = "cec-wallet-w16-w20-s07-activity-r3-binding-v1";
+
+pub fn lifecycle_binding_schema(root: &std::path::Path) -> Option<&'static str> {
+    [
+        (LIFECYCLE_ROOT, LIFECYCLE_BINDING_SCHEMA),
+        (LIFECYCLE_R2_ROOT, LIFECYCLE_R2_BINDING_SCHEMA),
+        (LIFECYCLE_R3_ROOT, LIFECYCLE_R3_BINDING_SCHEMA),
+    ]
+        .into_iter()
+        .find_map(|(path, schema)| (root.as_os_str() == std::path::Path::new(path).as_os_str()).then_some(schema))
+}
+
+pub use crate::pndr_s28_grant::w16_w20_dpos_financial_roots as financial_fixture_roots;
+
 pub fn is_financial_fixture_root(root: &std::path::Path) -> bool {
-    FINANCIAL_ROOTS.iter().any(|allowed| root.as_os_str() == std::path::Path::new(allowed).as_os_str())
+    financial_fixture_roots().any(|allowed| root.as_os_str() == std::path::Path::new(allowed).as_os_str())
+}
+pub fn is_wallet_financial_schema(value: &Value) -> bool {
+    matches!(
+        value.as_str(),
+        Some(
+            FINANCIAL_BINDING_SCHEMA
+                | LIFECYCLE_BINDING_SCHEMA
+                | LIFECYCLE_R2_BINDING_SCHEMA
+                | LIFECYCLE_R3_BINDING_SCHEMA
+        )
+    )
 }
 pub const RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FAST/v1/run-02/restored/bob";
 pub const PREFLIGHT_RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FAST/v1/preflight-02/restored/bob";
@@ -146,12 +176,16 @@ fn verify_w03_s07(value: &Value) -> Result<Binding> {
         .ok_or(Error::InvalidAuthorization)
 }
 pub fn verify(value: &Value) -> Result<Binding> {
-    if value["schema_version"] == FINANCIAL_BINDING_SCHEMA {
+    if is_wallet_financial_schema(&value["schema_version"]) {
         let mut original = value.clone();
         let fields = original.as_object_mut().ok_or(Error::Malformed)?;
         fields.remove("schema_version");
         let restored = fields.remove("restored_owner_root").ok_or(Error::InvalidAuthorization)?;
-        let selected_root = FINANCIAL_ROOTS.into_iter()
+        let selected_root = financial_fixture_roots()
+            .filter(|allowed| {
+                let root = std::path::Path::new(allowed);
+                value["schema_version"] == lifecycle_binding_schema(root).unwrap_or(FINANCIAL_BINDING_SCHEMA)
+            })
             .find(|allowed| restored == serde_json::json!(std::path::Path::new(allowed).join("restored/bob")))
             .ok_or(Error::InvalidAuthorization)?;
         let root = std::path::Path::new(selected_root);
@@ -262,14 +296,28 @@ mod tests {
     }
     #[test]
     fn financial_binding_requires_its_exact_typed_root() {
-        for root in FINANCIAL_ROOTS {
+        for root in financial_fixture_roots() {
             let mut selected = binding(root);
             assert!(verify(&selected).is_err());
-            selected["schema_version"] = json!(FINANCIAL_BINDING_SCHEMA);
+            let schema = lifecycle_binding_schema(std::path::Path::new(root))
+                .unwrap_or(FINANCIAL_BINDING_SCHEMA);
+            selected["schema_version"] = json!(schema);
             for (index, role) in ["p", "q", "r"].into_iter().enumerate() {
                 selected["owners"][index]["owner_root"] = json!(format!("{root}/custody/{role}/account"));
             }
             assert!(verify(&selected).is_ok());
+            for crossed_schema in [
+                FINANCIAL_BINDING_SCHEMA,
+                LIFECYCLE_BINDING_SCHEMA,
+                LIFECYCLE_R2_BINDING_SCHEMA,
+                LIFECYCLE_R3_BINDING_SCHEMA,
+            ] {
+                if crossed_schema != schema {
+                    let mut crossed_schema_binding = selected.clone();
+                    crossed_schema_binding["schema_version"] = json!(crossed_schema);
+                    assert!(verify(&crossed_schema_binding).is_err());
+                }
+            }
             let mut crossed = binding(RUN_ROOT);
             crossed["schema_version"] = json!(FINANCIAL_BINDING_SCHEMA);
             assert!(verify(&crossed).is_err());

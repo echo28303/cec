@@ -4019,6 +4019,8 @@ def dpos_s06_run_path(path):
     financial = Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s06")
     return wallet_s08_run_path(path) or Path(path) in (financial / "r1/native", financial / "r2/native",
                           financial / "r3/native", financial / "r4/native", financial / "r5/native",
+                          financial.parent / "s07/r1/native", financial.parent / "s07/r2/native",
+                          financial.parent / "s07/r3/native",
                           wallet_w03_s08 / "r1/native",
                           wallet_w03_s07 / "r1/native", wallet_w03_s07 / "r2/native",
                           wallet_w03_s05 / "r1/native", wallet_w03_s05 / "r2/native",

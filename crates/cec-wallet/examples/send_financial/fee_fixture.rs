@@ -1,6 +1,8 @@
 //! Managed S06 caller using the actual loopback node, original protected account,
 //! durable writer certificates and independently replayed Comet checkpoints.
 use super::*;
+#[path = "activity_fixture.rs"]
+mod activity_fixture;
 use cec_abci::{cli::NamProfileFiles, client_trust::GuardMode};
 use cec_api::{Code, Request};
 use cec_core::{conditional::FeeGroup, pndr_s28_capacity::DposS06Local};
@@ -545,12 +547,7 @@ fn start_client(
     (client, transport)
 }
 
-fn create_target(
-    owner: &mut Owner,
-    client: &Arc<RuntimeClient>,
-    transport: &reply_loss::ReplyLoss,
-    receiving: &[u8],
-) -> OriginalCommandRoute {
+fn payment_draft(owner: &mut Owner, receiving: &[u8], memo: &str) -> (Id, Id) {
     let draft = random();
     let revision = random();
     owner
@@ -570,15 +567,19 @@ fn create_target(
                         amount: PRINCIPAL,
                     },
                 }],
-                memo: "S06 selected local original".into(),
+                memo: memo.into(),
                 private_note: String::new(),
                 request_id: None,
                 fee: TARGET_FEE,
             },
         )
         .unwrap();
+    (draft, revision)
+}
+
+fn payment_input_context(owner: &Owner) -> cec_crypto::pndr_nd1::Context {
     let context = owner.binding.context;
-    let delivery = cec_crypto::pndr_nd1::Context::new(
+    cec_crypto::pndr_nd1::Context::new(
         context.network,
         context.configuration,
         context.profile,
@@ -587,36 +588,61 @@ fn create_target(
         1,
         1,
     )
-    .unwrap();
-    let inputs = [SignedInput::Receiving {
+    .unwrap()
+}
+
+fn payment_input<'a>(
+    receiving: &'a [u8],
+    delivery: &'a cec_crypto::pndr_nd1::Context,
+) -> SignedInput<'a> {
+    SignedInput::Receiving {
         bytes: receiving,
         intended_contact: cec_crypto::pndr_contacts::ContactPublicKey::parse(
             receiving[11..43].try_into().unwrap(),
         )
         .unwrap(),
-        expected_delivery: &delivery,
-    }];
-    let plan = || {
-        owner
-            .network
-            .plan_send(
-                &owner.wallet,
-                &owner.session,
-                &owner.account,
-                client,
-                draft,
-                revision,
-                &inputs,
-                SendChoices {
-                    maximum: false,
-                    fee: FeeChoice::Custom {
-                        atoms: TARGET_FEE.to_string(),
-                    },
-                    deadline: DeadlineChoice::NoExpiration,
+        expected_delivery: delivery,
+    }
+}
+
+fn payment_plan(
+    owner: &Owner,
+    client: &Arc<RuntimeClient>,
+    draft: Id,
+    revision: Id,
+    inputs: &[SignedInput<'_>],
+) -> cec_wallet::native_send_planning::NativeSendPlan {
+    owner
+        .network
+        .plan_send(
+            &owner.wallet,
+            &owner.session,
+            &owner.account,
+            client,
+            draft,
+            revision,
+            inputs,
+            SendChoices {
+                maximum: false,
+                fee: FeeChoice::Custom {
+                    atoms: TARGET_FEE.to_string(),
                 },
-            )
-            .unwrap()
-    };
+                deadline: DeadlineChoice::NoExpiration,
+            },
+        )
+        .unwrap()
+}
+
+fn create_target(
+    owner: &mut Owner,
+    client: &Arc<RuntimeClient>,
+    transport: &reply_loss::ReplyLoss,
+    receiving: &[u8],
+) -> OriginalCommandRoute {
+    let (draft, revision) = payment_draft(owner, receiving, "S06 selected local original");
+    let delivery = payment_input_context(owner);
+    let inputs = [payment_input(receiving, &delivery)];
+    let plan = || payment_plan(owner, client, draft, revision, &inputs);
     let mut review = owner
         .network
         .review_reserve_send(
@@ -1516,11 +1542,23 @@ fn guarded_settled_readback(
     env: &SetupEnvironment<'_>,
     output: &Path,
     prior_accounting_hash: Option<&str>,
+    project_s07: bool,
 ) {
     let stopped: Value = load("native-stop.log");
     assert_eq!(stopped["status"], "STOPPED");
     assert_eq!(stopped["history_preserved"], true);
-    assert!(output.starts_with(root().join("settled-readback")));
+    if project_s07 {
+        assert_eq!(fixture(), Fixture::S06FeesR5);
+        let historical = Fixture::S07LifecycleR1
+            .root()
+            .parent()
+            .unwrap()
+            .join("historical-r5");
+        assert!(output.canonicalize().unwrap().starts_with(historical));
+        assert!(prior_accounting_hash.is_some());
+    } else {
+        assert!(output.starts_with(root().join("settled-readback")));
+    }
     let at: Value = load("fee-optional-window.json");
     let at = at["height"].as_u64().unwrap();
     let accounting: Value = if let Some(digest) = prior_accounting_hash {
@@ -1551,15 +1589,48 @@ fn guarded_settled_readback(
     let original_id = |original: &Value| {
         <[u8; 16]>::try_from(hex::decode(original["original"].as_str().unwrap()).unwrap()).unwrap()
     };
-    let readback = owner
-        .wallet
-        .fixture_guarded_s06_fee_readback(
-            &owner.session,
-            fixture(),
-            env,
-            originals.each_ref().map(original_id),
+    let ids = originals.each_ref().map(original_id);
+    let socket = owner.request.directory.join("client.sock");
+    let state = owner.request.directory.join("runtime-client");
+    assert!(state.join("context.json").is_file());
+    let client = Arc::new(
+        owner
+            .wallet
+            .runtime_client(&owner.session, &socket, &state)
+            .unwrap(),
+    );
+    let (readback, presentation) = if project_s07 {
+        let (readback, presentation) = owner
+            .wallet
+            .fixture_guarded_s07_fee_display(
+                &owner.session,
+                env,
+                ids,
+                cec_wallet::s03_financial_fixture::S07HistoricalFeePresentation {
+                    network: &owner.network,
+                    account: &owner.account,
+                    client: &client,
+                },
+            )
+            .unwrap();
+        assert_eq!(at, 69);
+        assert_eq!(accounting["successor"], 70);
+        assert_eq!(readback.balances.cut.verified_height, 70);
+        assert_eq!(accounting["group_fee"], 10);
+        assert_eq!(accounting["collected_fees"], 10);
+        assert_eq!(accounting["funded_fee"], 10);
+        assert_eq!(accounting["residual_fee_holding"], 0);
+        assert_eq!(accounting["funded_subsidy"], 4_000_000);
+        (readback, Some(presentation))
+    } else {
+        (
+            owner
+                .wallet
+                .fixture_guarded_s06_fee_readback(&owner.session, fixture(), env, ids)
+                .unwrap(),
+            None,
         )
-        .unwrap();
+    };
     let cec = readback
         .balances
         .assets
@@ -1570,34 +1641,10 @@ fn guarded_settled_readback(
     assert_eq!(cec.reserved_inputs.atomic().0, 0);
     assert_eq!(cec.available_at_cut, cec.ordinary_held);
 
-    let socket = owner.request.directory.join("client.sock");
-    let state = owner.request.directory.join("runtime-client");
-    assert!(state.join("context.json").is_file());
-    let client = Arc::new(
-        owner
-            .wallet
-            .runtime_client(&owner.session, &socket, &state)
-            .unwrap(),
-    );
     for (index, name) in names.into_iter().enumerate() {
         let original = &originals[index];
         let local = original["original"].as_str().unwrap();
         let hash = original["request_sha256"].as_str().unwrap();
-        let route = owner
-            .network
-            .open_original_with_client(
-                &owner.wallet,
-                &owner.session,
-                &owner.account,
-                &client,
-                local,
-            )
-            .unwrap();
-        assert_eq!(route.request_sha256_hex(), hash);
-        let receipt = route
-            .recorded_response_with_client(&client)
-            .unwrap()
-            .unwrap();
         let facts = &readback.fees[index];
         let evidence = &readback.originals[index];
         assert_eq!(facts.command_id, local);
@@ -1644,13 +1691,85 @@ fn guarded_settled_readback(
             accounting["reserve_sha256"].as_str(),
         );
         assert!(!facts.outcome_uncertain);
-        assert!(matches!(receipt.status, ResponseStatus::Unknown));
-        save_at(
-            &output.join(format!("{name}-cold-original.json")),
-            &json!({"fee_facts":facts,"protection":evidence,"historical_transport":receipt}),
-        );
+        if let Some(presentation) = &presentation {
+            use cec_wallet::native_network::NativeFeeStatus;
+            let projection = &presentation[index];
+            for view in [&projection.selected, &projection.hidden] {
+                assert_eq!(view.status(), NativeFeeStatus::Collected);
+                assert!(matches!(
+                    view.historical_transport,
+                    Some(ResponseStatus::Unknown)
+                ));
+                assert_eq!(view.original_id, local);
+                assert_eq!(hex::encode(view.request_hash), hash);
+                assert_eq!(view.transaction_id_hex, facts.transaction_id_hex);
+                assert_eq!(view.contribution_target_id_hex, facts.target_id_hex);
+                assert_eq!(view.checkpoint.as_ref().unwrap().height, 70);
+                assert_eq!(view.collection.as_ref().unwrap().checkpoint.height, 69);
+                assert!(view.funding_restriction.is_none());
+                assert!(view.released_uncollected.is_none());
+                let reserve = view.network_reserve.as_ref().unwrap();
+                assert_eq!(
+                    Some(reserve.target_id_hex.as_str()),
+                    accounting["target"].as_str()
+                );
+            }
+            let selected = &projection.selected;
+            let approved = selected
+                .approved_fee_cec
+                .exact()
+                .map(|amount| amount.atomic().0);
+            let collected = selected
+                .collection
+                .as_ref()
+                .and_then(|collection| collection.fee_cec.exact().map(|amount| amount.atomic().0));
+            assert!(approved.is_none() || approved == Some(u128::from(fee)));
+            assert_eq!(approved, collected);
+            let hidden = serde_json::to_value(&projection.hidden).unwrap();
+            let redacted = json!({"visibility":"hidden"});
+            assert_eq!(hidden["approved_fee_cec"], redacted);
+            assert_eq!(hidden["collection"]["fee_cec"], redacted);
+            assert!(hidden["network_reserve"].get("reserve_b64").is_none());
+            save_at(&output.join(format!("{name}-hidden-fees.json")), &hidden);
+        } else {
+            let route = owner
+                .network
+                .open_original_with_client(
+                    &owner.wallet,
+                    &owner.session,
+                    &owner.account,
+                    &client,
+                    local,
+                )
+                .unwrap();
+            assert_eq!(route.request_sha256_hex(), hash);
+            let receipt = route
+                .recorded_response_with_client(&client)
+                .unwrap()
+                .unwrap();
+            assert!(matches!(receipt.status, ResponseStatus::Unknown));
+            save_at(
+                &output.join(format!("{name}-cold-original.json")),
+                &json!({"fee_facts":facts,"protection":evidence,"historical_transport":receipt}),
+            );
+        }
     }
-    save_at(&output.join("cold-balances.json"), &readback.balances);
+    if project_s07 {
+        save_at(
+            &output.join("historical-fee-evidence.json"),
+            &json!({
+                "scope":"FRESH_GUARDED_DATA",
+                "inclusion_height":69,"guarded_observation_height":70,
+                "both_historical_receipts_unknown":true,
+                "payer_held_atoms":310,"payer_reserved_atoms":0,
+                "gross_collected_fee_atoms":10,"fee_atoms_funded_into_staking":10,
+                "separately_funded_subsidy_atoms":4_000_000,"residual_fee_holding_atoms":0,
+                "approved_and_collected_display_redacted":true,
+            }),
+        );
+    } else {
+        save_at(&output.join("cold-balances.json"), &readback.balances);
+    }
     drop(client);
     owner.wallet.close().unwrap();
     save_at(
@@ -1708,11 +1827,17 @@ pub(super) fn run(workers: &Workers) {
     };
     let selection = PathBuf::from(std::env::args_os().nth(1).unwrap());
     let setup: Value = serde_json::from_slice(&fs::read(&selection).unwrap()).unwrap();
-    if phase == ["--phase", "guarded-settled-readback"] {
+    if fixture().is_lifecycle_fixture() {
+        activity_fixture::run(&env, workers, &selection, &authorization, &phase);
+        return;
+    }
+    let project_s07 = phase == ["--phase", "s07-historical-fee-projection"];
+    if phase == ["--phase", "guarded-settled-readback"] || project_s07 {
         guarded_settled_readback(
             &env,
             selection.parent().unwrap(),
             setup["settled_readback"]["verified_accounting_sha256"].as_str(),
+            project_s07,
         );
         return;
     }

@@ -141,9 +141,7 @@ impl FeeDisplayOwner<'_> {
         self.observe_retained(&retained, receipt)
     }
 
-    /// Batch callers already resolved this exact original and its receipt by
-    /// the same account-bound route. Reuse those authenticated bytes.
-    pub(super) fn observe_retained(
+    fn observe_retained(
         &self,
         retained: &RetainedCommand,
         receipt: Option<ResponseStatus>,
@@ -151,46 +149,17 @@ impl FeeDisplayOwner<'_> {
         let TypedRuntimeCommand::ContactPayment { operation } = retained.command() else {
             return Err(WalletError::RecoveryGuarded);
         };
-        let (fee, target, valid_until) = match operation {
-            Command::Confirm { quote, .. } | Command::Reserve { quote, .. } => {
-                (quote.fee, None, Some(quote.valid_until))
-            }
-            Command::Contribute { request, .. } => (
-                request.fee,
-                Some(hex::encode(target_id(request)?)),
-                request.review.as_ref().map(|review| review.valid_until),
-            ),
-            _ => return Err(WalletError::Request),
-        };
-        let request_hash = hex::decode(retained.request_sha256_hex())
-            .map_err(refused)?
-            .try_into()
-            .map_err(refused)?;
-        let facts = if receipt.is_some() {
-            self.read_facts(operation, retained.local_request_id())?
-        } else {
-            None
-        };
-        let mut view = NativeFeeDisplay {
-            account: self.source,
-            context: self.context,
-            original_id: retained.local_request_id().to_owned(),
-            request_hash,
-            transaction_id_hex: None,
-            contribution_target_id_hex: target,
-            approved_fee_cec: DisplayValue::project(amount(fee.into()), self.hide),
-            approved_quote_valid_until: valid_until,
-            historical_transport: receipt,
-            outcome_uncertain: receipt.is_some(),
-            owning_cut: None,
-            checkpoint: None,
-            funding_restriction: None,
-            network_reserve: None,
-            collection: None,
-            released_uncollected: None,
-            pndr_service_funding: PndrServiceFunding::Separate,
-        };
-        if let Some(facts) = facts {
+        let mut view = NativeFeeDisplay::project(
+            retained,
+            receipt,
+            self.source,
+            self.context,
+            None,
+            self.hide,
+        )?;
+        if receipt.is_some()
+            && let Some(facts) = self.read_facts(operation, retained.local_request_id())?
+        {
             view.apply_owner_facts(facts, self.hide);
         }
         Ok(view)
@@ -228,6 +197,59 @@ impl FeeDisplayOwner<'_> {
 }
 
 impl NativeFeeDisplay {
+    /// Existing S06 financial facts are shared with the passive sender view.
+    /// Callers obtain and validate their own observation before projection.
+    pub(crate) fn project(
+        retained: &RetainedCommand,
+        receipt: Option<ResponseStatus>,
+        source: Id,
+        context: AccountContext,
+        facts: Option<FeeFacts>,
+        hide: bool,
+    ) -> Result<Self> {
+        let TypedRuntimeCommand::ContactPayment { operation } = retained.command() else {
+            return Err(WalletError::RecoveryGuarded);
+        };
+        let (fee, target, valid_until) = match operation {
+            Command::Confirm { quote, .. } | Command::Reserve { quote, .. } => {
+                (quote.fee, None, Some(quote.valid_until))
+            }
+            Command::Contribute { request, .. } => (
+                request.fee,
+                Some(hex::encode(target_id(request)?)),
+                request.review.as_ref().map(|review| review.valid_until),
+            ),
+            _ => return Err(WalletError::Request),
+        };
+        let request_hash = hex::decode(retained.request_sha256_hex())
+            .map_err(refused)?
+            .try_into()
+            .map_err(refused)?;
+        let mut view = NativeFeeDisplay {
+            account: source,
+            context,
+            original_id: retained.local_request_id().to_owned(),
+            request_hash,
+            transaction_id_hex: None,
+            contribution_target_id_hex: target,
+            approved_fee_cec: DisplayValue::project(amount(fee.into()), hide),
+            approved_quote_valid_until: valid_until,
+            historical_transport: receipt,
+            outcome_uncertain: receipt.is_some(),
+            owning_cut: None,
+            checkpoint: None,
+            funding_restriction: None,
+            network_reserve: None,
+            collection: None,
+            released_uncollected: None,
+            pndr_service_funding: PndrServiceFunding::Separate,
+        };
+        if let Some(facts) = facts {
+            view.apply_owner_facts(facts, hide);
+        }
+        Ok(view)
+    }
+
     pub fn status(&self) -> NativeFeeStatus {
         if self.collection.is_some() {
             NativeFeeStatus::Collected
@@ -437,7 +459,7 @@ fn amount(atoms: u128) -> Amount {
     Atomic(atoms).into()
 }
 
-fn serialize_account_context<S: serde::Serializer>(
+pub(super) fn serialize_account_context<S: serde::Serializer>(
     context: &AccountContext,
     serializer: S,
 ) -> std::result::Result<S::Ok, S::Error> {
