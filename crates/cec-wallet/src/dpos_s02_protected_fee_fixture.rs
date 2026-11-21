@@ -1087,6 +1087,11 @@ fn exercise(
     );
     let receipt = client.receipt_file(&original).unwrap();
     let unknown_cipher = fs::read(&receipt).unwrap();
+    // The owning actor serializes network jobs. Observe the exact certificate
+    // first so the next refusal demonstrates the durable cap while the first
+    // offer remains collectible, independent of the in-flight job limit.
+    let evidence = fee_evidence(&client, &original, &command_id, deadline);
+    let protected_certified_ms = started.elapsed().as_millis();
     let next = contribution(&funding[1], OMIT_FEE, 1, &target, &reserve);
     let denied = deliver(
         &wallet,
@@ -1096,8 +1101,6 @@ fn exercise(
     )
     .1;
     check_refusal(&denied, ResponseCode::ContributionLimitExceeded);
-    let evidence = fee_evidence(&client, &original, &command_id, deadline);
-    let protected_certified_ms = started.elapsed().as_millis();
     let request_id = original.local_request_id().to_owned();
     let digest = original.request_sha256_hex().to_owned();
     drop(concurrent);
