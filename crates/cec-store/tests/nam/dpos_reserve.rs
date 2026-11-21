@@ -711,7 +711,7 @@ fn genuine_capture_realization_exclusion_and_durable_replay() {
             .unwrap()
             .reserve_result(pool, result.source)
             .unwrap(),
-        &result
+        result
     );
     let realization_proof = prove(
         &artifacts,
@@ -832,7 +832,7 @@ fn genuine_capture_realization_exclusion_and_durable_replay() {
             .unwrap()
             .reserve_result(pool, result.source)
             .unwrap(),
-        &result
+        result
     );
     let target = memory.cec_roster_at(242).unwrap();
     assert_ne!(old.authority_tag(), target.authority_tag());
@@ -1013,7 +1013,7 @@ fn genuine_capture_realization_exclusion_and_durable_replay() {
         .unwrap()
         .reserve_result(empty_pool, empty_source)
         .unwrap();
-    assert_eq!(empty_after, &empty_result);
+    assert_eq!(empty_after, empty_result);
     assert!(
         memory
             .staking()
@@ -1177,7 +1177,7 @@ fn genuine_capture_realization_exclusion_and_durable_replay() {
         terminal.activate(&p).unwrap();
     }
     let before = terminal.staking().unwrap().clone();
-    assert_eq!(before.reserve_result(pool, second.source).unwrap(), &second);
+    assert_eq!(before.reserve_result(pool, second.source).unwrap(), second);
     let final_native = native(&terminal, last);
     let quote = terminal
         .prepare_with_native_context(&crypto, context(last), &[], &final_native)

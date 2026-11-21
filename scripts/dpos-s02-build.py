@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build and select the immutable managed roles for one inactive S02 candidate."""
+"""Build immutable managed roles for the inactive S02 profile and S03 recovery."""
 
 import argparse
 import importlib.util
@@ -18,6 +18,7 @@ CAPABILITY = "cec-dpos-s02-candidate-v1"
 OBSERVER_LOCK = "artifacts/abci-observer-dpos-s02-lock.json"
 RUNNER = ("scripts/dpos-s02-build.py", "scripts/dpos-s02.py", "scripts/dpos_resource_sample.py",
           "scripts/abci-observer-build.py", OBSERVER_LOCK)
+RECOVERY_RUNNER = ("scripts/wallet-w04-w05-s01b.py",)
 WORKER_ABIS = {
     "provider": "pndr-s17-provider-request-file-v1",
     "archive": "pndr-s17-archive-request-file-v1",
@@ -29,6 +30,7 @@ WORKER_ABIS = {
 }
 PROTECTED_CAPACITY = "355016fdfc09e9f46c95edfc167ff0375e28a48204e1982f4724cc691a62c807"
 BUILDS = CHECKOUT / ".local/dpos-s02-builds"
+RECOVERY_BOUNDARY = "DPOS-S03"
 PROVIDER = "experiments/pndr-mailbox"
 PRIVATE = "experiments/pndr-private"
 PROVIDER_BASELINE = "9c89aef34c1eeb4cd7424935f3481f694a6da9d6"
@@ -164,6 +166,11 @@ if __name__ == "__main__":
     elif sys.argv[1:2] in (["revise-node"], ["revise-owner"]):
         revise_role(sys.argv[1].removeprefix("revise-"))
     else:
-        build.main(builds=BUILDS, boundary="DPOS-S02", profile=PROFILE, capability=CAPABILITY,
-                   extra_runner=RUNNER, protected_worker_loader=load_workers,
+        boundary = "DPOS-S02"
+        if sys.argv[1:2] == ["s03"]:
+            del sys.argv[1]
+            boundary = RECOVERY_BOUNDARY
+        runner = RUNNER + RECOVERY_RUNNER if boundary == RECOVERY_BOUNDARY else RUNNER
+        build.main(builds=BUILDS, boundary=boundary, profile=PROFILE, capability=CAPABILITY,
+                   extra_runner=runner, protected_worker_loader=load_workers,
                    extra_owner_features=("local-fault-tests",))

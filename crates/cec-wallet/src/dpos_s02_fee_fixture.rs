@@ -54,6 +54,9 @@ struct Request {
     history_pin: Option<PinnedFile>,
     history_height: Option<u64>,
     admit_through: Option<u64>,
+    #[serde(default)]
+    coordinator_recovery: bool,
+    unspent_probe: Option<PathBuf>,
 }
 
 fn id(raw: &str) -> Id {
@@ -586,19 +589,59 @@ fn audit(request: &Request, custody: &Path, winning: &str, deadline: Instant) ->
     let target = Candidate::decode(&group.target).unwrap();
     let winner = Candidate::decode(&group.additions[0].payment).unwrap();
     let [target_id, winner_id] = [&target, &winner].map(|value| value.identity().unwrap());
-    let omitted_label = if winning == WINNER {
-        OMITTED
+    let (omitted, unspent_probe) = if request.coordinator_recovery {
+        assert_eq!(winning, PROTECTED);
+        let record: Value =
+            serde_json::from_slice(&read(&request.root.join("protected-view.json"), 4096)).unwrap();
+        let view = Path::new(record["path"].as_str().unwrap());
+        assert_eq!(record["filesystem"], "tmpfs");
+        assert_eq!(view.parent(), Some(Path::new("/dev/shm")));
+        assert!(
+            view.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("cec-s03-protected-")
+        );
+        assert_eq!(view.canonicalize().unwrap(), view);
+        let entry = fs::symlink_metadata(view).unwrap();
+        assert!(
+            entry.is_dir()
+                && entry.uid() == unsafe { libc::geteuid() }
+                && entry.mode() & 0o7777 == 0o700
+        );
+        assert_eq!(entry.dev(), fs::metadata("/dev/shm").unwrap().dev());
+        assert_eq!(record["device"].as_u64(), Some(entry.dev()));
+        assert_eq!(record["inode"].as_u64(), Some(entry.ino()));
+        let probe = view.join("fee-custody/s03-excess-nullifier");
+        assert_eq!(request.unspent_probe.as_deref(), Some(probe.as_path()));
+        let nullifier: Id = read(&probe, 32).try_into().unwrap();
+        assert!(
+            winner
+                .body
+                .nullifiers
+                .iter()
+                .all(|input| input.bytes() != nullifier)
+        );
+        (None, Some(nullifier))
     } else {
-        PROTECTED_OMITTED
+        assert!(request.unspent_probe.is_none());
+        let label = if winning == WINNER {
+            OMITTED
+        } else {
+            PROTECTED_OMITTED
+        };
+        let group = checked_group(
+            custody,
+            &read(&fee_file(custody, label, "group"), RESPONSE_LIMIT),
+            label,
+            1,
+        );
+        (
+            Some(Candidate::decode(&group.additions[0].payment).unwrap()),
+            None,
+        )
     };
-    let omitted_group = checked_group(
-        custody,
-        &read(&fee_file(custody, omitted_label, "group"), RESPONSE_LIMIT),
-        omitted_label,
-        1,
-    );
-    let omitted = Candidate::decode(&omitted_group.additions[0].payment).unwrap();
-    let omitted_id = omitted.identity().unwrap();
     let height = request.history_height.unwrap();
     let pin = IndependentHeaderPin::from_json(&pinned(
         request.history_pin.as_ref().unwrap(),
@@ -640,8 +683,16 @@ fn audit(request: &Request, custody: &Path, winning: &str, deadline: Instant) ->
             assert!(permission <= cutoff && permission < applied_winner.0);
             assert!(ledger.reservation_admitted(&group.additions[0].payment).unwrap());
         }
-        assert!(ledger.applied_checked(&omitted_id).unwrap().is_none());
-        for (value, spent) in [(&target, Some(target_id)), (&winner, Some(winner_id)), (&omitted, None)] {
+        let omitted_id = omitted.as_ref().map(|candidate| {
+            let id = candidate.identity().unwrap();
+            assert!(ledger.applied_checked(&id).unwrap().is_none());
+            id
+        });
+        if let Some(probe) = unspent_probe {
+            assert!(ledger.spend_checked(&probe).unwrap().is_none());
+        }
+        for (value, spent) in [(&target, Some(target_id)), (&winner, Some(winner_id))].into_iter()
+            .chain(omitted.as_ref().map(|candidate| (candidate, None))) {
             assert_eq!(value.body.nullifiers.len(), 1);
             assert_eq!(ledger.spend_checked(&value.body.nullifiers[0].bytes()).unwrap(), spent);
             for output in &value.body.outputs {
@@ -656,10 +707,9 @@ fn audit(request: &Request, custody: &Path, winning: &str, deadline: Instant) ->
         let target_usage = cec_nam::fees::candidate_resources(&target).unwrap();
         let winning_usage = cec_nam::fees::candidate_resources(&winner).unwrap();
         let candidate_work = |usage| policy.work(usage).unwrap().to_string();
-        json!({"ok":true,"height":height,"signed_height":height+1,"group_inclusion_height":applied_target.0,
+        let mut result = json!({"ok":true,"height":height,"signed_height":height+1,"group_inclusion_height":applied_target.0,
             "target_index":applied_target.1,"winning_index":applied_winner.1,"exact_group_count":exact_group_count,
             "permission_height":permission_height,"target_id":hex::encode(target_id),"winning_id":hex::encode(winner_id),
-            "omitted_id":hex::encode(omitted_id),
             "group_bytes":winning_raw.len(),"frame_bytes":frame.len(),"frame_sha256":hash(&frame),
             "target_bytes":group.target.len(),"target_proof_bytes":target.proof.len(),
             "target_candidate_usage":target_usage.terms(),"target_candidate_work":candidate_work(target_usage),
@@ -667,8 +717,22 @@ fn audit(request: &Request, custody: &Path, winning: &str, deadline: Instant) ->
             "winning_candidate_usage":winning_usage.terms(),"winning_candidate_work":candidate_work(winning_usage),
             "block_max_public_bytes":policy.max_public_bytes,"block_max_work":policy.max_work.to_string(),
             "paid_fee_atoms":fee.to_string(),"distributed_fee_atoms":funded_fee_atoms.to_string(),
-            "holding_fee_atoms":outstanding_fee_atoms.to_string(),"omitted_fee_atoms":"0",
-            "omitted_funding_unspent":true,"genesis_ms":genesis_ms,"replay_ms":replay_ms})
+            "holding_fee_atoms":outstanding_fee_atoms.to_string(),
+            "genesis_ms":genesis_ms,"replay_ms":replay_ms});
+        if let Some(id) = omitted_id {
+            result["omitted_id"] = json!(hex::encode(id));
+            result["omitted_fee_atoms"] = json!("0");
+            result["omitted_funding_unspent"] = json!(true);
+        } else {
+            result["excess_funding_unspent"] = json!(true);
+            let authority = |cut| {
+                let roster = staking.authority_snapshot(cut).unwrap();
+                json!({"effective_height":roster.effective_height, "sha256":hex::encode(roster.identity)})
+            };
+            result["group_authority"] = authority(applied_target.0);
+            result["signed_cut_authority"] = authority(height + 1);
+        }
+        result
     }).unwrap()
 }
 
@@ -711,4 +775,4 @@ fn live_fee_phase() {
     target_os = "linux"
 ))]
 #[path = "dpos_s02_protected_fee_fixture.rs"]
-mod protected;
+pub(crate) mod protected;

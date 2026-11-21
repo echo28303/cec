@@ -61,6 +61,7 @@ struct Driver {
     draft: Option<w::Statement>,
     owner_backend: PathBuf,
     owner_worker: File,
+    restored_s02: bool,
     publication_serial: u64,
     native_upload: [Upload; 2],
     native_copies: Vec<(u8, Vec<u8>)>,
@@ -525,6 +526,7 @@ fn assemble_driver_with_endpoints(
         draft: None,
         owner_backend,
         owner_worker,
+        restored_s02: false,
         publication_serial: 0,
         native_upload: std::array::from_fn(|_| Upload {
             members: vec![],
@@ -2131,7 +2133,10 @@ impl Driver {
         let name = format!("owner-{role}");
         let input = dir.join(format!("{name}.request"));
         if input.try_exists().map_err(|_| Error::StorageUnavailable)? {
-            l::need(l::read(&input, 8192)?.as_slice() == plan)?;
+            let retained = l::read(&input, 8192)?;
+            if retained.as_slice() != plan {
+                s19::check_s02_rebound_owner_request(self, role, paths, &retained)?;
+            }
             child_exit_success(&l::read(&dir.join(format!("{name}.exit")), 64)?)?;
             l::need(
                 l::read(&dir.join(format!("{name}.stderr")), 4096)?.is_empty()

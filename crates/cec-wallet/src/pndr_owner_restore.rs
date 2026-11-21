@@ -6038,6 +6038,17 @@ fn restore_mode_with_shared_completion(
         {
             retain_exact(&request.destination.join("same-pair-fence"), &raw)?;
         }
+        #[cfg(all(
+            test,
+            feature = "pndr-local-network-candidate",
+            feature = "wallet-accounts-candidate",
+            feature = "local-fault-tests",
+            target_os = "linux"
+        ))]
+        crate::dpos_s02_fee_fixture::protected::observe_before_fence(
+            discovered.current.statement().kind,
+            discovered.current_raw.as_deref(),
+        );
         let native = authority(
             &request,
             selected_pair,

@@ -1875,3 +1875,20 @@ proposed pending owner selection. B10 and external acceptance remain
 partial. The public network remains inactive.
 
 [S02 result](dpos-s02-d07-acceleration-v1.md) · [D05 proposal](dpos-s02-d05-recommendation-v1.md)
+
+### 2026-11-21 UTC — S03 protected coordinator restart
+
+A fresh inactive S03 selection demonstrated the same approved, uncertain
+contribution through the protected payer's same-pair FENCE handoff, shutdown of
+the original provider coordinator and guarded startup of a replacement. The
+restored wallet retained the fee cap and the original. The exact group settled
+at H43. A separate wallet process and independent native replay agreed
+through F43, authenticated by H44. The existing genuine NAM conditional
+handover and store-reopen case also passed after the integration build repair.
+
+B10 and formal T01 remain PARTIAL. D05 v1 is
+PROPOSED/OWNER_DECISION_PENDING. T02–T04 and X01–X04 stay open. D04 retains the
+original authorized custody policy and D07 retains manual approval and user-set
+limits. Public activation remains disabled.
+
+[S03 result and evidence](dpos-s03-coordinator-recovery.md)

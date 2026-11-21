@@ -199,7 +199,29 @@ impl WalletStore {
             .pndr_contribution_limits()?
             .ok_or(WalletError::ContributionLimitsRequired)?;
         let height = view.height();
-        let first = height.saturating_sub(limits.limits.window_blocks - 1);
+        let window = self.pndr_budget_window(view, limits.limits.window_blocks)?;
+        let fee = operation
+            .contribution()
+            .ok_or(WalletError::Artifact)?
+            .request
+            .fee;
+        window.admit(limits.limits, fee)?;
+        Ok(BudgetedContribution {
+            command: operation.command,
+            native_command: operation.native_command,
+            approved_height: height,
+            policy_generation: limits.generation,
+            fee,
+        })
+    }
+
+    fn pndr_budget_window(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        blocks: u64,
+    ) -> Result<Window> {
+        let height = view.height();
+        let first = height.saturating_sub(blocks - 1);
         let mut window = Window::default();
         let mut cursor = None;
         loop {
@@ -241,19 +263,23 @@ impl WalletStore {
                 break;
             }
         }
-        let fee = operation
-            .contribution()
-            .ok_or(WalletError::Artifact)?
-            .request
-            .fee;
-        window.admit(limits.limits, fee)?;
-        Ok(BudgetedContribution {
-            command: operation.command,
-            native_command: operation.native_command,
-            approved_height: height,
-            policy_generation: limits.generation,
-            fee,
-        })
+        Ok(window)
+    }
+
+    #[cfg(all(
+        test,
+        feature = "pndr-local-network-candidate",
+        feature = "wallet-accounts-candidate",
+        feature = "local-fault-tests",
+        target_os = "linux"
+    ))]
+    pub(crate) fn test_contribution_exposure(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        limits: ContributionLimitsSelection,
+    ) -> Result<(u128, u64, u64)> {
+        let window = self.pndr_budget_window(view, limits.limits.window_blocks)?;
+        Ok((window.fee, window.offers, window.pending))
     }
 
     pub(super) fn pndr_add_budgeted_original(

@@ -22,7 +22,7 @@ const S10_WORKSPACE: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/walle
 const S09_WORKSPACE: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w09r3/protected-worker";
 const WORKSPACE: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w04-w05-s01b-native/protected-worker";
 
-fn tmpfs(path: &Path) -> Result<()> {
+pub(super) fn tmpfs(path: &Path) -> Result<()> {
     let name = CString::new(path.as_os_str().as_bytes()).map_err(|_| Error::Denied)?;
     let mut info: libc::statfs = unsafe { std::mem::zeroed() };
     l::need(
@@ -123,7 +123,11 @@ pub(super) fn worker(driver: &Driver, role: u8, paths: &[&Path]) -> Result<Worke
         driver.sender.original.clone(),
         driver.owner_backend.clone(),
         endpoint.join("enrollment"),
-        endpoint.join("original-recovery-kit"),
+        if driver.restored_s02 {
+            endpoint.join("restore-inputs/service-recovery")
+        } else {
+            endpoint.join("original-recovery-kit")
+        },
         endpoint.join("sa/config"),
         endpoint.join("sb/config"),
     ];

@@ -4342,6 +4342,18 @@ impl PndrOwnerBackend {
                     Command::ContributionLimits => {
                         self.check_s02_contribution_authority()?;
                         let selection = self.wallet.store.pndr_contribution_limits()?;
+                        #[cfg(all(
+                            test,
+                            feature = "pndr-local-network-candidate",
+                            feature = "wallet-accounts-candidate",
+                            feature = "local-fault-tests",
+                            target_os = "linux"
+                        ))]
+                        crate::dpos_s02_fee_fixture::protected::observe_exposure(
+                            &mut self.wallet.store,
+                            &mut self.view,
+                            selection,
+                        )?;
                         self.response(
                             ResponseStatus::Observed,
                             Response::ContributionLimits { selection },

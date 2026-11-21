@@ -4,6 +4,7 @@ use super::*;
 pub(super) const TAG: &[u8] = b"PNDRW03STAGE\x01";
 pub(super) const S08_TAG: &[u8] = b"PNDRW08STAGE\x01";
 const ROUTE: &[u8] = b"PNDRW03ROUTE\x01";
+const S02_RESTORED: u8 = 4;
 pub(super) fn is_root(root: &Path) -> bool {
     if l::is_wallet_s01b_root(root)
         || l::is_dpos_s02_root(root)
@@ -32,6 +33,7 @@ struct Selection {
     worker: PathBuf,
     hash: p::Id,
     owners: Vec<usize>,
+    restored_fence: Option<p::Id>,
 }
 impl Selection {
     fn parse(raw: &[u8]) -> Result<Self> {
@@ -45,7 +47,7 @@ impl Selection {
         let hash = r.array()?;
         let count = r.byte()? as usize;
         l::need(
-            matches!(mode, 1..=3)
+            (matches!(mode, 1..=3) || (mode == S02_RESTORED && l::is_dpos_s02_root(&root)))
                 && is_root(&root)
                 && s08 == l::is_wallet_s08_root(&root)
                 && (!pndr_mailbox::pndr_s28_grant::WALLET_W03_S08_ROOTS
@@ -73,9 +75,11 @@ impl Selection {
             super::super::wallet_s01b::admission(&root)?;
             // Historical fixtures retain one original. B04 selects its two
             // independent originals, read-only providers, or one imported
-            // original. Provider/FENCE authority is checked separately.
+            // original. Only S02 selects its protected restored owner here.
             l::need(if l::is_dpos_b04_root(&root) {
                 (matches!(mode, 1 | 2) && (1..=2).contains(&count)) || (mode == 3 && count == 1)
+            } else if l::is_dpos_s02_root(&root) {
+                matches!(mode, 1 | S02_RESTORED) && count == 1
             } else {
                 mode == 1 && count == 1
             })?;
@@ -84,6 +88,13 @@ impl Selection {
         for _ in 0..count {
             owners.push(r.byte()? as usize);
         }
+        let restored_fence = if mode == S02_RESTORED {
+            let digest = r.array()?;
+            l::need(digest != [0; 32])?;
+            Some(digest)
+        } else {
+            None
+        };
         r.end()?;
         if protected {
             l::need(protected_owner_selection(&root, mode, &owners))?;
@@ -100,6 +111,7 @@ impl Selection {
             worker,
             hash,
             owners,
+            restored_fence,
         })
     }
     fn label(n: usize) -> &'static str {
@@ -153,6 +165,8 @@ fn protected_owner_selection(root: &Path, mode: u8, owners: &[usize]) -> bool {
             3 => owners == [0] || owners == [1],
             _ => false,
         }
+    } else if l::is_dpos_s02_root(root) {
+        matches!(mode, 1 | S02_RESTORED) && owners == [0]
     } else {
         mode == 1 && owners == [0]
     }
@@ -415,6 +429,65 @@ fn imported(s: &Selection, n: usize) -> Result<Driver> {
     )?);
     Ok(d)
 }
+
+fn reopen_s02(s: &Selection, fence_digest: p::Id) -> Result<(Driver, v::Transaction)> {
+    let endpoint = s.root.join("p");
+    let inputs = endpoint.join("restore-inputs");
+    wallet_s01b::tmpfs(&inputs)?;
+    let original = l::read(&inputs.join("original"), 160)?;
+    let backend = inputs.join("software-backend");
+    l::need(original.len() == 160 && l::read(&backend, 234)?.len() == 234)?;
+    let kit = l::read(&inputs.join("service-recovery"), 16384)?;
+
+    // The initial live rebind has already selected this existing service view.
+    // Keep its worker pin and retained public original identity byte-exact.
+    let mut pin = Vec::new();
+    path_blob(&mut pin, &s.worker)?;
+    pin.extend(s.hash);
+    l::need(
+        l::read(&endpoint.join("archive-worker-pin"), 2048)?.as_slice() == pin
+            && l::read(&endpoint.join("original"), 160)? == original,
+    )?;
+    for name in ["send", "recv", "own-recv"] {
+        pndr_mailbox::private_root(&endpoint.join(name))?;
+    }
+    let mut d = s19::load_original_bytes(
+        &kit,
+        &endpoint,
+        backend,
+        s.clock.clone(),
+        &s.worker,
+        s.hash,
+        true,
+    )?;
+    l::need(
+        d.sender.pair.original == d.recipient.pair.original
+            && d.sender.pair.original.as_slice() == original.as_slice()
+            && d.original_enrollment()? == l::read(&endpoint.join("enrollment"), 16384)?.as_slice(),
+    )?;
+    d.sender.original = inputs.join("original");
+    d.restored_s02 = true;
+    d.own_receive = Some(RecipientDelivery::from_recovery(
+        d.recipient.pair.clone(),
+        d.recipient.services.clone(),
+        endpoint.join("own-recv"),
+        s.clock.clone(),
+        true,
+    )?);
+
+    let directory = d.sender.work.join("fence");
+    let capacity = d.sender.pair.capacity;
+    let saved = l::read(&directory.join("committed"), capacity.max_body())?;
+    l::need(p::hash(&saved, &d.sender.m) == fence_digest)?;
+    let fence = v::Transaction::parse(&saved, &d.sender.pair)?;
+    let proof = certificate(&d.sender.pair, &fence)?;
+    let statement = proof.statement();
+    l::need(statement.kind == w::FENCE && statement.native.parent == statement.native.head)?;
+    let control = l::read(&directory.join("control"), control_bytes(capacity) as usize)?;
+    let intent = s26::open_rebound_control(&d, &endpoint, &control)?;
+    l::need(checked(intent.finish(statement.intents))? == *statement)?;
+    Ok((d, fence))
+}
 fn restored_rebind_request_with(
     s: &Selection,
     n: usize,
@@ -499,9 +572,11 @@ fn provider_paths(s: &Selection) -> (Vec<PathBuf>, Vec<(PathBuf, c::Enrollment)>
 }
 pub(super) fn run(raw: &[u8]) -> Result<()> {
     let s = startup("STAGED_PLAN", || Selection::parse(raw))?;
-    startup("STAGED_ARCHIVE_PIN", || {
-        l::need(immutable_executable_hash(&s.worker)? == s.hash)
-    })?;
+    if s.restored_fence.is_none() {
+        startup("STAGED_ARCHIVE_PIN", || {
+            l::need(immutable_executable_hash(&s.worker)? == s.hash)
+        })?;
+    }
     let (roots, mut scopes) = provider_paths(&s);
     if s.mode == 2 {
         // Dedicated service owner: opens no original wallet, kit, backend,
@@ -533,6 +608,7 @@ pub(super) fn run(raw: &[u8]) -> Result<()> {
         return providers.finish();
     }
     let mut drivers = Vec::new();
+    let mut restored_fence = None;
     if s.mode == 1 {
         let mut seeds = Zeroizing::new([
             *s26::retained_random(&s.root.join("service-a"))?,
@@ -558,6 +634,10 @@ pub(super) fn run(raw: &[u8]) -> Result<()> {
                 || initialize(&s, n, &seeds, domains),
             )?);
         }
+    } else if let Some(digest) = s.restored_fence {
+        let (driver, fence) = startup("S02_RESTORED_FACTORS", || reopen_s02(&s, digest))?;
+        drivers.push(driver);
+        restored_fence = Some(fence);
     } else {
         drivers.push(imported(&s, s.owners[0])?);
     }
@@ -601,8 +681,13 @@ pub(super) fn run(raw: &[u8]) -> Result<()> {
             s26::stable(&s.root.join(name), &providers)?;
         }
     }
-    let mut providers = if s.mode == 1 {
-        Some(startup("STAGED_PROVIDERS", || {
+    let mut providers = if s.mode == 1 || restored_fence.is_some() {
+        let stage = if restored_fence.is_some() {
+            "S02_RESTORED_PROVIDERS"
+        } else {
+            "STAGED_PROVIDERS"
+        };
+        Some(startup(stage, || {
             Providers::start(&s.root, &s.clock, &roots, &scopes)
         })?)
     } else {
@@ -632,6 +717,21 @@ pub(super) fn run(raw: &[u8]) -> Result<()> {
     let mut listeners = Vec::new();
     for (i, d) in drivers.iter_mut().enumerate() {
         let n = s.owners[i];
+        let endpoint = s.root.join(Selection::label(n));
+        if let Some(fence) = &restored_fence {
+            startup("S02_RESTORED_INVENTORY", || {
+                s19::discover_s02_restored_startup(d, fence)
+            })?;
+            startup("STAGED_ROUTES", || {
+                multi_routes::initialize_staged(
+                    d,
+                    &l::read(&endpoint.join("original-change-key-cipher"), 65536)?,
+                    &peers,
+                )
+            })?;
+            listeners.push(startup("STAGED_LISTENER", || s26::listener(&endpoint))?);
+            continue;
+        }
         let owner = if s.mode == 1 {
             s.original_owner(n)
         } else {
@@ -664,7 +764,6 @@ pub(super) fn run(raw: &[u8]) -> Result<()> {
                 )
             })?;
         }
-        let endpoint = s.root.join(Selection::label(n));
         listeners.push(startup("STAGED_LISTENER", || s26::listener(&endpoint))?);
         s26::stable(
             &endpoint.join("bootstrap-ready"),
@@ -755,6 +854,7 @@ fn restored_factor_normalization_requires_exact_selected_paths_and_all_three_byt
                 worker: PathBuf::from("/immutable/worker"),
                 hash: [1; 32],
                 owners: vec![n],
+                restored_fence: None,
             };
             let imported = PathBuf::from("imports").join(label).join("originals");
             let restored = PathBuf::from("restored")
@@ -839,6 +939,7 @@ fn b04_imported_coordinator_selects_one_original_and_preserves_old_profiles() {
             worker: "/immutable/archive".into(),
             hash: [7; 32],
             owners: vec![n],
+            restored_fence: None,
         };
         let imported = selection.imported_owner(n);
         let base = root
@@ -862,6 +963,7 @@ fn b04_imported_coordinator_requires_original_plan_and_input_hash() {
         worker: "/immutable/archive".into(),
         hash: [7; 32],
         owners: vec![0],
+        restored_fence: None,
     };
     let raw = selection.plan(0).unwrap();
     let mut inputs = raw.clone();
@@ -891,6 +993,7 @@ fn b04_imported_coordinator_normalizes_only_exact_retained_recovery_factors() {
         worker: "/immutable/archive".into(),
         hash: [7; 32],
         owners: vec![0],
+        restored_fence: None,
     };
     let input = root.join("imports/p/originals");
     let retained = root.join("p/restore-inputs");

@@ -278,6 +278,7 @@ pub(super) fn rebind(driver: &mut Driver, body: &[u8]) -> Result<Vec<u8>> {
             && proposed.recipient.pair == driver.recipient.pair,
     )?;
     proposed.sender.original = original.clone();
+    proposed.restored_s02 = driver.restored_s02;
     // Open a real existing owner control in fresh capture paths. An old cached
     // successful decrypt cannot validate a wrong or changed imported factor.
     let prefix = proposed.sender.catalog(0)?;
@@ -289,18 +290,7 @@ pub(super) fn rebind(driver: &mut Driver, body: &[u8]) -> Result<Vec<u8>> {
             break;
         }
     }
-    let cipher = cipher.ok_or(Error::MissingObject)?;
-    let validation = root.join(format!("rebind-{}", hex_id(&l::random()?)));
-    directory(&validation)?;
-    let input = validation.join("control");
-    let output = validation.join("intent");
-    proposed.sender.stable(&input, &cipher)?;
-    proposed.invoke_owner(&validation, 5, &[&input, &output])?;
-    let intent = checked(w::Intent::parse_for_capacity(
-        &l::read(&output, proposed.sender.pair.capacity.max_statement())?,
-        proposed.sender.pair.capacity,
-    ))?;
-    l::need(intent.template().pair == checked(proposed.sender.pair.identity())?)?;
+    open_rebound_control(&proposed, root, &cipher.ok_or(Error::MissingObject)?)?;
     if imported.is_some() {
         // The fresh real factor opening above is the only gate for replacing
         // these sources. Keep every current route, inventory, session, epoch,
@@ -311,6 +301,25 @@ pub(super) fn rebind(driver: &mut Driver, body: &[u8]) -> Result<Vec<u8>> {
         *driver = proposed;
     }
     Ok(b"PNDRS26REBIND\x01".to_vec())
+}
+
+pub(super) fn open_rebound_control(
+    driver: &Driver,
+    root: &Path,
+    cipher: &[u8],
+) -> Result<w::Intent> {
+    let validation = root.join(format!("rebind-{}", hex_id(&l::random()?)));
+    directory(&validation)?;
+    let input = validation.join("control");
+    let output = validation.join("intent");
+    driver.sender.stable(&input, cipher)?;
+    driver.invoke_owner(&validation, 5, &[&input, &output])?;
+    let intent = checked(w::Intent::parse_for_capacity(
+        &l::read(&output, driver.sender.pair.capacity.max_statement())?,
+        driver.sender.pair.capacity,
+    ))?;
+    l::need(intent.template().pair == checked(driver.sender.pair.identity())?)?;
+    Ok(intent)
 }
 pub(super) fn directory(path: &Path) -> Result<()> {
     l::need(l::is_s28_path(path))?;

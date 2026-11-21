@@ -375,6 +375,7 @@ pub(super) fn load_original_bytes(
         draft: None,
         owner_backend: backend,
         owner_worker,
+        restored_s02: false,
         publication_serial: 0,
         native_upload: std::array::from_fn(|_| empty_upload()),
         native_copies: vec![],
@@ -1439,6 +1440,98 @@ fn s18_rebound_staging_request(
     Ok(captured)
 }
 
+pub(super) fn check_s02_rebound_owner_request(
+    driver: &Driver,
+    role: u8,
+    paths: &[&Path],
+    retained: &[u8],
+) -> Result<()> {
+    l::need(driver.restored_s02)?;
+    s02_rebound_owner_request(
+        &driver.sender.work,
+        driver.sender.pair.capacity,
+        role,
+        [&driver.sender.original, &driver.owner_backend],
+        paths,
+        retained,
+    )
+}
+
+fn s02_rebound_owner_request(
+    work: &Path,
+    capacity: w::Capacity,
+    role: u8,
+    restored: [&Path; 2],
+    paths: &[&Path],
+    retained: &[u8],
+) -> Result<()> {
+    let run = l::current_local_root(work).ok_or(Error::Denied)?;
+    let owner = run.join("p");
+    let imported = owner.join("restore-inputs");
+    l::need(
+        l::is_dpos_s02_root(&run)
+            && work.as_os_str() == owner.join("send").as_os_str()
+            && capacity == w::Capacity::DposI5LocalV1
+            && restored[0].as_os_str() == imported.join("original").as_os_str()
+            && restored[1].as_os_str() == imported.join("software-backend").as_os_str()
+            && (2..=5).contains(&role),
+    )?;
+    let original = run.join("w/p");
+    // The protected restart opens the exact FENCE control with the restored
+    // factors before inventory recovery. Only the two original factor paths
+    // may differ in its earlier captures. Compare every other byte as saved.
+    l::need(
+        retained
+            == staging_owner_request(
+                capacity,
+                role,
+                [original.join("original"), original.join("recovery-backend")]
+                    .each_ref()
+                    .map(PathBuf::as_path),
+                &owner,
+                paths,
+            )?,
+    )
+}
+
+#[test]
+fn s02_restored_accepts_only_exact_original_owner_capture() -> Result<()> {
+    let scratch = std::env::temp_dir().join(format!("cec-s02-{}", hex_id(&l::random()?)));
+    let root = scratch.join(".local/dpos-s02/test");
+    std::fs::create_dir_all(&root).map_err(|_| Error::StorageUnavailable)?;
+    let owner = root.join("p");
+    let work = owner.join("send");
+    let input = work.join("fence/control");
+    let output = work.join("fence/control-restored");
+    let original = root.join("w/p");
+    let captured = [original.join("original"), original.join("recovery-backend")];
+    let imported = owner.join("restore-inputs");
+    let restored = [imported.join("original"), imported.join("software-backend")];
+    let files = [input.as_path(), output.as_path()];
+    let capacity = w::Capacity::DposI5LocalV1;
+    let plan = staging_owner_request(
+        capacity,
+        5,
+        captured.each_ref().map(PathBuf::as_path),
+        &owner,
+        &files,
+    )?;
+    let restored = restored.each_ref().map(PathBuf::as_path);
+    let check = |role, factors, paths: &[&Path], retained: &[u8]| {
+        s02_rebound_owner_request(&work, capacity, role, factors, paths, retained)
+    };
+    check(5, restored, &files, &plan)?;
+    // The adapter never opens either original file or rewrites the saved request.
+    assert!(!original.exists());
+    assert!(check(4, restored, &files, &plan).is_err());
+    assert!(check(5, [restored[1], restored[0]], &files, &plan).is_err());
+    assert!(check(5, restored, &[&output, &input], &plan).is_err());
+    let mut changed = plan;
+    changed.push(0);
+    assert!(check(5, restored, &files, &changed).is_err());
+    std::fs::remove_dir_all(&scratch).map_err(|_| Error::StorageUnavailable)
+}
+
 // invoke_owner may create a missing capture. Discovery only reads the exact
 // completed original capture; a fresh owner-open below uses a validation copy.
 fn check_staging_owner(driver: &Driver, dir: &Path, role: u8, paths: &[&Path]) -> Result<()> {
@@ -1452,7 +1545,9 @@ fn check_staging_owner(driver: &Driver, dir: &Path, role: u8, paths: &[&Path]) -
     )?;
     let name = format!("owner-{role}");
     let retained = l::read(&dir.join(format!("{name}.request")), 8192)?;
-    if retained.as_slice() != plan {
+    if retained.as_slice() != plan && driver.restored_s02 {
+        check_s02_rebound_owner_request(driver, role, paths, &retained)?;
+    } else if retained.as_slice() != plan {
         let captured = s18_rebound_staging_request(
             &driver.sender.work,
             driver.sender.pair.capacity,
@@ -6567,12 +6662,75 @@ pub(super) fn discover_current_startup(
     driver: &mut Driver,
     inventory: StartupSenderInventory,
 ) -> Result<()> {
+    discover_current_startup_at(driver, inventory, None)
+}
+
+pub(super) fn discover_s02_restored_startup(
+    driver: &mut Driver,
+    fence: &v::Transaction,
+) -> Result<()> {
+    let sender = &driver.sender;
+    l::need(
+        driver.restored_s02
+            && s12_same_pair_work(&sender.work)
+            && sender.s13.is_none()
+            && sender.pair.capacity == w::Capacity::DposI5LocalV1,
+    )?;
+    let proof = certificate(&sender.pair, fence)?;
+    let expected = proof.statement();
+    let current = sender.current()?;
+    let signed_current = certificate(&sender.pair, &current)?;
+    let selected = signed_current.statement();
+    let generation = expected.generation.checked_add(1).ok_or(Error::Invalid)?;
+    l::need(
+        expected.kind == w::FENCE
+            && expected.native.parent == expected.native.head
+            && (if selected.kind == w::FENCE {
+                current.encode()? == fence.encode()?
+            } else {
+                selected.kind == w::PUBLISH
+                    && selected.generation == generation
+                    && selected.session == expected.next_session
+            }),
+    )?;
+    let inventory = StartupSenderInventory::read(driver)?;
+    l::need(inventory.has_controls(sender.pair.capacity))?;
+    discover_current_startup_at(driver, inventory, Some(&current))?;
+    let sender = &driver.sender;
+    // Complete discovery checks the retained transition and its ancestry.
+    // Readiness also requires both installed writers to be its saved successor.
+    let installed = saved_fence_writers(sender, &proof)?;
+    for (service, writer) in sender.services.iter().zip(installed) {
+        l::need(
+            service
+                .writer
+                .as_ref()
+                .is_some_and(|actual| actual.bytes() == writer.bytes()),
+        )?;
+    }
+    let after = sender.current()?;
+    certificate(&sender.pair, &after)?;
+    l::need(after.encode()? == current.encode()?)
+}
+
+fn discover_current_startup_at(
+    driver: &mut Driver,
+    inventory: StartupSenderInventory,
+    selected_current: Option<&v::Transaction>,
+) -> Result<()> {
     // A stopped coordinator can lose its in-memory successor while CURRENT
     // remains the authenticated FENCE. Reuse both already-issued credentials;
     // no WRITER issuance or new FENCE is available on this restart path.
     if s12_same_pair_work(&driver.sender.work) {
-        let current = driver.sender.current()?;
-        let proof = certificate(&driver.sender.pair, &current)?;
+        let queried;
+        let current = match selected_current {
+            Some(current) => current,
+            None => {
+                queried = driver.sender.current()?;
+                &queried
+            }
+        };
+        let proof = certificate(&driver.sender.pair, current)?;
         if proof.statement().kind == w::FENCE {
             let retained = l::read(
                 &driver.sender.work.join("fence/committed"),

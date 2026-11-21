@@ -29,14 +29,20 @@ use crate::{
 };
 use cec_abci::client_trust::{GuardMode, IndependentHeaderPin};
 use cec_core::{Id, conditional::FeeGroup, pndr_dpos_s02_binding as binding};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{Read, Write},
-    os::unix::{fs::MetadataExt, net::UnixStream},
-    path::Path,
+    os::{
+        fd::AsRawFd,
+        unix::{fs::MetadataExt, net::UnixStream},
+    },
+    path::{Path, PathBuf},
+    process::Command as ChildCommand,
+    sync::Mutex,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -46,6 +52,38 @@ const SLOT: [u8; 16] = [0xa7; 16];
 const OFFER_FEE: u64 = 2;
 const OMIT_FEE: u64 = 1;
 const ATTEMPTED_PROBE_FILES: [&str; 3] = [".request.json", ".delivery.lock", ".receipt.json"];
+
+// One observation from the real wallet actor's checked history and store.
+static BUDGET_OBSERVATION: Mutex<Option<Option<(u128, u64, u64)>>> = Mutex::new(None);
+
+thread_local! {
+    static BEFORE_FENCE: RefCell<Option<Option<String>>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn observe_before_fence(kind: u8, current: Option<&[u8]>) {
+    BEFORE_FENCE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if matches!(*slot, Some(None)) {
+            assert_eq!(kind, cec_core::pndr_publication::PUBLISH);
+            *slot = Some(Some(hash(
+                current.expect("authenticated pre-FENCE CURRENT"),
+            )));
+        }
+    });
+}
+
+pub(crate) fn observe_exposure(
+    store: &mut crate::wallet_store::WalletStore,
+    view: &mut cec_abci::incremental::VerifiedIncremental,
+    selection: Option<pndr_api::ContributionLimitsSelection>,
+) -> crate::Result<()> {
+    let mut observation = BUDGET_OBSERVATION.lock().unwrap();
+    if matches!(*observation, Some(None)) {
+        let selection = selection.ok_or(crate::WalletError::ContributionLimitsRequired)?;
+        *observation = Some(Some(store.test_contribution_exposure(view, selection)?));
+    }
+    Ok(())
+}
 
 enum RetainedProbe {
     Preview(String),
@@ -71,6 +109,23 @@ struct TerminalHistory {
 struct SignedHistory {
     history_height: u64,
     history_pin: PinnedFile,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryOriginal {
+    command: String,
+    transaction: String,
+    request_id: Option<String>,
+    request: ContributionRequest,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct TerminalLookup {
+    original: RecoveryOriginal,
+    policy: pndr_api::ContributionLimitsSelection,
+    remaining_seconds: u64,
 }
 
 fn physical_pin(path: &Path, maximum: usize) -> PinnedFile {
@@ -104,7 +159,7 @@ fn role(services: &cec_core::pndr_p6_binding::Binding, name: &str) -> PinnedFile
 fn services(
     root: &Path,
     selected: &SelectedOwner,
-    coordinator: PinnedFile,
+    coordinator: &PinnedFile,
     provider: &cec_core::pndr_p6_binding::Binding,
     resume: bool,
     deadline: Instant,
@@ -164,8 +219,8 @@ fn services(
     let mut process = ServiceProcess::start_at(
         root,
         &Role {
-            path: coordinator.path,
-            sha256_hex: coordinator.sha256_hex,
+            path: coordinator.path.clone(),
+            sha256_hex: coordinator.sha256_hex.clone(),
         },
         &[
             std::ffi::OsStr::new("--local-current"),
@@ -177,6 +232,11 @@ fn services(
     );
     let ready_deadline = deadline.min(Instant::now() + Duration::from_secs(180));
     process.wait_path(&endpoint.join("bootstrap-ready"), ready_deadline);
+    coordinator_ready(&mut process, &socket, ready_deadline);
+    (process, service_settings(root, selected, provider))
+}
+
+fn coordinator_ready(process: &mut ServiceProcess, socket: &Path, ready_deadline: Instant) -> u32 {
     loop {
         process.wait_path(&socket, ready_deadline);
         match UnixStream::connect(&socket) {
@@ -199,7 +259,27 @@ fn services(
                     received == *expected,
                     "S02 coordinator readiness response framing"
                 );
-                break;
+                let mut peer = libc::ucred {
+                    pid: 0,
+                    uid: 0,
+                    gid: 0,
+                };
+                let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+                // SAFETY: the socket and correctly sized output storage remain live.
+                let status = unsafe {
+                    libc::getsockopt(
+                        stream.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_PEERCRED,
+                        (&mut peer as *mut libc::ucred).cast(),
+                        &mut len,
+                    )
+                };
+                assert_eq!(status, 0);
+                assert_eq!(len as usize, std::mem::size_of::<libc::ucred>());
+                assert_eq!(peer.uid, unsafe { libc::geteuid() });
+                assert!(peer.pid > 0);
+                return peer.pid as u32;
             }
             Err(error)
                 if matches!(
@@ -220,9 +300,19 @@ fn services(
             ),
         }
     }
+}
+
+fn service_settings(
+    root: &Path,
+    selected: &SelectedOwner,
+    provider: &cec_core::pndr_p6_binding::Binding,
+) -> ServiceSettings {
+    let endpoint = binding::endpoint_root(root);
+    let origin = u64::from_be_bytes(read(&root.join("funding-origin"), 8).try_into().unwrap());
+    let archive = role(provider, "archive");
     let receive = selected_pin(selected, "receive-key.cipher", 65536);
     let receive_enrollment = physical_pin(&endpoint.join("own-receive-enrollment"), 16384);
-    let settings = ServiceSettings {
+    ServiceSettings {
         archive_codec: ArchiveCodecSettings::DposI5LocalV1,
         current_local_plan: Some(physical_pin(&root.join("provider-setup-plan-p"), 16384)),
         endpoint_root: endpoint.clone(),
@@ -232,7 +322,7 @@ fn services(
         original: selected_pin(selected, "original", 160),
         replacement_bootstrap: None,
         recovery_backend: selected_pin(selected, "recovery-backend", 234),
-        clock,
+        clock: root.join("clock"),
         recipients: BTreeMap::from([(
             receive.sha256_hex.clone(),
             RecipientServiceSettings {
@@ -249,8 +339,156 @@ fn services(
         provider_worker: role(provider, "provider"),
         current_discovery_worker: Some(role(provider, "current_discovery")),
         required_until: origin + cec_core::pndr_publication::S28Local::FUNDED_SECONDS - 1,
+    }
+}
+
+fn process_start(pid: u32) -> Option<String> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(19)
+        .map(str::to_owned)
+}
+
+fn coordinator_identity(pid: u32, executable: &Path) -> Value {
+    let actual = fs::metadata(format!("/proc/{pid}/exe")).unwrap();
+    let expected = fs::metadata(executable).unwrap();
+    assert_eq!(
+        (actual.dev(), actual.ino()),
+        (expected.dev(), expected.ino())
+    );
+    json!({"pid": pid, "start_ticks": process_start(pid).unwrap()})
+}
+
+fn restart_coordinator(
+    fixture: &Fixture<'_>,
+    mut original: ServiceProcess,
+    coordinator: &PinnedFile,
+    fence: &[u8],
+    prior_publication: &str,
+    selected: &SelectedOwner,
+    deadline: Instant,
+) -> (ServiceProcess, Value) {
+    let root = &fixture.native.root;
+    let endpoint = binding::endpoint_root(root);
+    let socket = endpoint.join("c.sock");
+    let store_identity = || {
+        ["sa", "sb", "ra", "rb"].map(|provider| {
+            let entry = fs::metadata(endpoint.join(provider)).unwrap();
+            assert!(entry.is_dir());
+            (entry.dev(), entry.ino())
+        })
     };
-    (process, settings)
+    let stores = store_identity();
+    let pid = coordinator_ready(&mut original, &socket, deadline);
+    let old = coordinator_identity(pid, &coordinator.path);
+    let stop_started = Instant::now();
+    original.stop_peer(pid, stop_started + Duration::from_secs(30));
+    drop(original);
+    assert_ne!(process_start(pid).as_deref(), old["start_ticks"].as_str());
+    let listeners_stopped = || {
+        for name in ["c.sock", "sa/m.sock", "sb/m.sock", "ra/m.sock", "rb/m.sock"] {
+            assert!(
+                matches!(UnixStream::connect(endpoint.join(name)), Err(error) if matches!(error.kind(),
+                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound))
+            );
+        }
+    };
+    listeners_stopped();
+    let stop_ms = stop_started.elapsed().as_millis();
+
+    let mut plan = b"PNDRW03STAGE\x01".to_vec();
+    plan.push(4);
+    let archive = role(&fixture.provider, "archive");
+    for path in [
+        root.as_path(),
+        fixture.services.clock.as_path(),
+        archive.path.as_path(),
+    ] {
+        path_blob(&mut plan, path);
+    }
+    plan.extend(id(&archive.sha256_hex));
+    plan.extend([1, 0]);
+    let fence_digest = hash(fence);
+    assert_ne!(prior_publication, fence_digest);
+    let launch = |path: &Path, label, extra_mask| {
+        let mut hidden = vec![
+            "w",
+            "owner",
+            "restore-workspace",
+            "owner-password.bin",
+            "services.plan",
+            "provider-setup-plan-p",
+            "provider-setup-inputs-p",
+            "catalog-provider-enrollment",
+            "service-a",
+            "service-b",
+            "session-a",
+            "domain-a",
+            "domain-b",
+            "p/original-recovery-kit",
+        ];
+        hidden.extend(extra_mask);
+        ServiceProcess::start_in_view(
+            root,
+            &Role {
+                path: coordinator.path.clone(),
+                sha256_hex: coordinator.sha256_hex.clone(),
+            },
+            &[std::ffi::OsStr::new("--local-current"), path.as_os_str()],
+            label,
+            selected,
+            true,
+            &hidden,
+        )
+    };
+    let refused_started = Instant::now();
+    let stale = endpoint.join("services-pre-fence.plan");
+    let mut stale_plan = plan.clone();
+    stale_plan.extend(id(prior_publication));
+    crate::pndr_owner_setup::write_new(&stale, &stale_plan).unwrap();
+    let before = |path: &Path, label, extra_mask| {
+        let mut process = launch(path, label, extra_mask);
+        process.expect_startup_refusal(
+            "stage=S02_RESTORED_FACTORS",
+            deadline.min(Instant::now() + Duration::from_secs(30)),
+        );
+        drop(process);
+        listeners_stopped();
+        assert_eq!(stores, store_identity());
+    };
+    before(&stale, "s03-refused-pre-fence", None);
+    plan.extend(id(&fence_digest));
+    let path = endpoint.join("services-restored.plan");
+    crate::pndr_owner_setup::write_new(&path, &plan).unwrap();
+    let plan_digest = hash(&plan);
+    before(
+        &path,
+        "s03-refused-missing-factor",
+        Some("p/restore-inputs/service-recovery"),
+    );
+    let refusal_ms = refused_started.elapsed().as_millis();
+
+    let startup = Instant::now();
+    // Captures use the restored owner's protected records. The child sees only
+    // the provider's retained view and factors transferred during recovery.
+    let mut process = launch(&path, "s03-restored-coordinator", None);
+    let pid = coordinator_ready(
+        &mut process,
+        &socket,
+        deadline.min(startup + Duration::from_secs(180)),
+    );
+    let new = coordinator_identity(pid, &coordinator.path);
+    assert_ne!(old, new);
+    assert_eq!(stores, store_identity());
+    let evidence = json!({"original": old, "replacement": new,
+        "executable_sha256": coordinator.sha256_hex, "plan_sha256": plan_digest,
+        "original_listener_closed": true, "same_provider_stores": stores,
+        "stop_ms": stop_ms, "stale_selection_refused":true, "missing_factor_refused":true,
+        "refusal_checks_ms":refusal_ms, "replacement_start_and_readiness_ms": startup.elapsed().as_millis()});
+    eprintln!("S03_COORDINATOR_RESTART {evidence}");
+    (process, evidence)
 }
 
 fn check_pre_protection_continuation(root: &Path) {
@@ -585,6 +823,15 @@ impl Fixture<'_> {
         history: Option<(u64, &PinnedFile)>,
         deadline: Instant,
     ) -> (NativeWallet, crate::interactive_authority::Session, u64) {
+        self.open_restored_with(history, deadline, |_| {})
+    }
+
+    fn open_restored_with(
+        &self,
+        history: Option<(u64, &PinnedFile)>,
+        deadline: Instant,
+        start_services: impl FnOnce(&SelectedOwner),
+    ) -> (NativeWallet, crate::interactive_authority::Session, u64) {
         let root = &self.native.root;
         let (mut wallet, session) = NativeWallet::begin_open(&root.join("owner"), self.vault)
             .unwrap()
@@ -595,11 +842,9 @@ impl Fixture<'_> {
                 &self.environment,
             )
             .unwrap();
-        let mut config = wallet
-            .selected(&session)
-            .unwrap()
-            .configure_restored(self.runtime_config())
-            .unwrap();
+        let selected = wallet.selected(&session).unwrap();
+        let mut config = selected.configure_restored(self.runtime_config()).unwrap();
+        start_services(selected);
         let settings = config.services.clone();
         assert_eq!(config.socket, root.join("r"));
         let restored_floor = config.history_target.unwrap();
@@ -1132,24 +1377,7 @@ fn verify_wallet_disposition(
     let client = wallet
         .runtime_client(&session, &root.join("r"), client_root)
         .unwrap();
-    if client.status_details().unwrap().verified_height < facts.history_height {
-        let sync = client.sync().unwrap();
-        let approval = approve(&wallet, &session, sync.command());
-        assert!(matches!(
-            client
-                .deliver_once_authorized(&sync, &approval)
-                .unwrap()
-                .status,
-            ResponseStatus::Accepted
-        ));
-        while client.status_details().unwrap().verified_height < facts.history_height {
-            assert!(
-                Instant::now() < deadline,
-                "S02 protected wallet never reached the signed terminal cut"
-            );
-            thread::sleep(Duration::from_millis(200));
-        }
-    }
+    reach_terminal_cut(&wallet, &session, &client, facts, deadline);
     for (command, transaction, disposition) in originals {
         let operation = owned_operation(&client, command);
         assert_eq!(operation.transaction_id_hex.as_deref(), Some(transaction));
@@ -1169,17 +1397,34 @@ fn verify_wallet_disposition(
            "group_height":facts.group_height,"verified_height":facts.history_height, "signed_height":facts.history_height+1})
 }
 
-fn recovered_budget(
-    fixture: &Fixture<'_>,
-    selection: pndr_api::ContributionLimitsSelection,
-    original_command: &str,
-    winner: &pndr_api::FeeReleaseEvidence,
-    target_id: &str,
-    winning_group: &[u8],
-    blocked: ContributionRequest,
+fn reach_terminal_cut(
+    wallet: &NativeWallet,
+    session: &crate::interactive_authority::Session,
+    client: &RuntimeClient,
+    facts: &TerminalHistory,
     deadline: Instant,
-) -> Value {
-    let started = Instant::now();
+) {
+    if client.status_details().unwrap().verified_height < facts.history_height {
+        let sync = client.sync().unwrap();
+        let approval = approve(wallet, session, sync.command());
+        assert!(matches!(
+            client
+                .deliver_once_authorized(&sync, &approval)
+                .unwrap()
+                .status,
+            ResponseStatus::Accepted
+        ));
+        while client.status_details().unwrap().verified_height < facts.history_height {
+            assert!(
+                Instant::now() < deadline,
+                "S02 protected wallet never reached the signed terminal cut"
+            );
+            thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
+fn handoff(fixture: &Fixture<'_>, deadline: Instant) -> Vec<u8> {
     let root = &fixture.native.root;
     let owner_root = root.join("owner");
     let restored = binding::restored_root(root);
@@ -1213,6 +1458,23 @@ fn recovered_budget(
     let fence = read(&restored.join("same-pair-fence"), 262144);
     assert!(!fence.is_empty());
     assert!(restored.join("restore-complete").is_file());
+    fence
+}
+
+fn recovered_budget(
+    fixture: &Fixture<'_>,
+    selection: pndr_api::ContributionLimitsSelection,
+    original_command: &str,
+    winner: &pndr_api::FeeReleaseEvidence,
+    target_id: &str,
+    winning_group: &[u8],
+    blocked: ContributionRequest,
+    deadline: Instant,
+) -> Value {
+    let started = Instant::now();
+    let root = &fixture.native.root;
+    let restored = binding::restored_root(root);
+    let fence = handoff(fixture, deadline);
     let source_recovery_ms = started.elapsed().as_millis();
     let opened = Instant::now();
     let (wallet, session, restored_started_at) = fixture.open_restored(None, deadline);
@@ -1374,6 +1636,220 @@ fn recovered_budget(
            "reserved_input_atoms_before":before.to_string(),
            "settlement_to_signed_ms":settlement_to_signed_ms,
            "disposition":disposition})
+}
+
+fn check_recovered_original(
+    client: &RuntimeClient,
+    expected: &RecoveryOriginal,
+    disposition: FinancialState,
+) -> pndr_api::ActivityItem {
+    let operation = owned_operation(client, &expected.command);
+    assert!(operation.contribution.as_ref() == Some(&expected.request));
+    assert_eq!(
+        operation.transaction_id_hex.as_deref(),
+        Some(expected.transaction.as_str())
+    );
+    assert_eq!(operation.request_id, expected.request_id);
+    assert_eq!(operation.fee, Some(expected.request.fee));
+    assert!(operation.financial == disposition);
+    assert!(operation.initial_protection == pndr_api::InitialProtection::Established);
+    let Response::Activity { items, next_after } = client
+        .contact_payment(Command::Activity {
+            after: None,
+            limit: pndr_api::MAX_ACTIVITY,
+        })
+        .unwrap()
+    else {
+        panic!("S03 restored activity unavailable");
+    };
+    assert!(next_after.is_none());
+    let mut outgoing = items
+        .iter()
+        .filter(|item| item.direction == pndr_api::ActivityDirection::Outgoing);
+    assert!(
+        outgoing
+            .next()
+            .is_some_and(|item| item.command_id == operation.command_id)
+    );
+    assert!(outgoing.next().is_none());
+    operation
+}
+
+fn recover_with_coordinator_restart(
+    fixture: &Fixture<'_>,
+    coordinator: &PinnedFile,
+    original_process: ServiceProcess,
+    mut lookup: TerminalLookup,
+    excess: ContributionRequest,
+    winning_group: &[u8],
+    deadline: Instant,
+) -> Value {
+    let root = &fixture.native.root;
+    let output = root.join("fee-protected");
+    let restored = binding::restored_root(root);
+    let handoff_started = Instant::now();
+    BEFORE_FENCE.with(|slot| *slot.borrow_mut() = Some(None));
+    let fence = handoff(fixture, deadline);
+    let prior_publication = BEFORE_FENCE
+        .with(|slot| slot.borrow_mut().take().flatten())
+        .unwrap();
+    let handoff_ms = handoff_started.elapsed().as_millis();
+    let mut replacement = None;
+    let opened = Instant::now();
+    let mut checked_start = None;
+    let (wallet, session, restored_height) =
+        fixture.open_restored_with(None, deadline, |selected| {
+            let (process, evidence) = restart_coordinator(
+                fixture,
+                original_process,
+                coordinator,
+                &fence,
+                &prior_publication,
+                selected,
+                deadline,
+            );
+            replacement = Some(process);
+            checked_start = Some(evidence);
+        });
+    let actor_started_ms = opened.elapsed().as_millis();
+    let mut replacement = replacement.unwrap();
+    let client_root = restored.join("runtime-client");
+    crate::pndr_owner_setup::new_directory(&client_root).unwrap();
+    let client = wallet
+        .runtime_client(&session, &root.join("r"), &client_root)
+        .unwrap();
+    *BUDGET_OBSERVATION.lock().unwrap() = Some(None);
+    check_policy(&client, Some(lookup.policy));
+    assert_eq!(
+        BUDGET_OBSERVATION.lock().unwrap().take(),
+        Some(Some((u128::from(OFFER_FEE), 1, 1)))
+    );
+    let original = &lookup.original;
+    let verification_started = Instant::now();
+    check_recovered_original(&client, original, FinancialState::OutcomeUncertain);
+    let recovered =
+        observe_fee_evidence(&client, &original.command).expect("S03 exact certified original");
+    assert_eq!(recovered.transaction_id_hex, original.transaction);
+    let group = cec_api::decode(recovered.group_b64.as_ref().unwrap(), RESPONSE_LIMIT).unwrap();
+    assert!(
+        group == winning_group,
+        "S03 original group bytes changed after restart"
+    );
+    let before = reserved_atoms(&client);
+    assert_eq!(before, 300);
+    let response = deliver(
+        &wallet,
+        &session,
+        &client,
+        new_contribution(&client, excess.clone()),
+    )
+    .1;
+    check_refusal(&response, ResponseCode::ContributionLimitExceeded);
+    check_recovered_original(&client, original, FinancialState::OutcomeUncertain);
+    assert_eq!(reserved_atoms(&client), before);
+    drop(client);
+    wallet.close().unwrap();
+    let verification_ms = verification_started.elapsed().as_millis();
+
+    let excess = id(&excess.funding[0]);
+    retain(&root.join("fee-custody/s03-excess-nullifier"), &excess);
+    crate::pndr_owner_setup::write_new(&output.join("await-settlement.json"), &serde_json::to_vec(&json!({
+        "target_id":candidate_id(&FeeGroup::decode(winning_group).unwrap().target),
+        "winning_id":original.transaction, "group_sha256":hash(winning_group), "group_bytes":winning_group.len(),
+    })).unwrap()).unwrap();
+    let settlement = Instant::now();
+    let terminal = watch_terminal_history(root, deadline);
+    let settlement_ms = settlement.elapsed().as_millis();
+
+    lookup.remaining_seconds = deadline.saturating_duration_since(Instant::now()).as_secs();
+    assert!(lookup.remaining_seconds > 0);
+    let lookup_path = root.join("terminal-lookup-request.json");
+    crate::pndr_owner_setup::write_new(&lookup_path, &serde_json::to_vec(&lookup).unwrap())
+        .unwrap();
+    let child = ChildCommand::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "dpos_s02_fee_fixture::protected::phase",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("CEC_DPOS_S03_TERMINAL_LOOKUP", &lookup_path)
+        .output()
+        .unwrap();
+    for (label, bytes) in [("stdout", &child.stdout), ("stderr", &child.stderr)] {
+        retain(
+            &root.join(format!("runtime-captures/s03-terminal-lookup.{label}")),
+            bytes,
+        );
+    }
+    assert!(
+        child.status.success(),
+        "S03 separate terminal lookup failed: {}",
+        child.status
+    );
+    let stdout = std::str::from_utf8(&child.stdout).unwrap();
+    let disposition: Value = serde_json::from_str(
+        stdout
+            .lines()
+            .find_map(|line| {
+                line.split_once("S03_TERMINAL_LOOKUP ")
+                    .map(|(_, result)| result)
+            })
+            .unwrap(),
+    )
+    .unwrap();
+    assert_ne!(disposition["pid"], json!(std::process::id()));
+    assert_eq!(disposition["verified_height"], terminal.history_height);
+    let mut restart = checked_start.unwrap();
+    let peer = u32::try_from(restart["replacement"]["pid"].as_u64().unwrap()).unwrap();
+    assert_eq!(
+        coordinator_identity(peer, &coordinator.path),
+        restart["replacement"]
+    );
+    let stopping = Instant::now();
+    replacement.stop_peer(peer, stopping + Duration::from_secs(30));
+    drop(replacement);
+    assert_ne!(
+        process_start(peer).as_deref(),
+        restart["replacement"]["start_ticks"].as_str()
+    );
+    restart["replacement_stop_ms"] = json!(stopping.elapsed().as_millis());
+    json!({"same_pair_fence_sha256":hash(&fence), "restoration_ms":handoff_ms,
+        "coordinator_restart":restart, "recovered_actor_start_history_height":restored_height,
+        "recovered_start_and_history_ms":actor_started_ms, "pending_original_and_budget_ms":verification_ms,
+        "policy_generation":lookup.policy.generation, "exact_original_restored":true,
+        "independently_funded_new_offer_refused":true, "reserved_input_atoms_before":before.to_string(),
+        "settlement_to_signed_ms":settlement_ms, "disposition":disposition})
+}
+
+fn terminal_lookup(fixture: &Fixture<'_>, lookup: TerminalLookup, deadline: Instant) -> Value {
+    let began = Instant::now();
+    let root = &fixture.native.root;
+    let facts = watch_terminal_history(root, deadline);
+    let client_root = binding::restored_root(root).join("runtime-client");
+    let (wallet, session, _) =
+        fixture.open_restored(Some((facts.history_height, &facts.history_pin)), deadline);
+    let client = wallet
+        .runtime_client(&session, &root.join("r"), &client_root)
+        .unwrap();
+    reach_terminal_cut(&wallet, &session, &client, &facts, deadline);
+    let operation =
+        check_recovered_original(&client, &lookup.original, FinancialState::VerifiedFinal);
+    assert!(operation.verified_height >= facts.group_height);
+    *BUDGET_OBSERVATION.lock().unwrap() = Some(None);
+    check_policy(&client, Some(lookup.policy));
+    assert_eq!(
+        BUDGET_OBSERVATION.lock().unwrap().take(),
+        Some(Some((u128::from(OFFER_FEE), 1, 0)))
+    );
+    let after = reserved_atoms(&client);
+    assert_eq!(after, 0);
+    wallet.close().unwrap();
+    json!({"pid":std::process::id(), "winner_verified_final":true, "settled_fee_still_counts":true,
+        "reserved_input_atoms_after":after.to_string(), "wallet_disposition_ms":began.elapsed().as_millis(),
+        "group_height":facts.group_height, "verified_height":facts.history_height,
+        "signed_height":facts.history_height+1})
 }
 
 fn new_contribution(client: &RuntimeClient, request: ContributionRequest) -> Command {
@@ -1588,6 +2064,7 @@ fn exercise(
     resume_saved: bool,
     initial_guard: GuardMode,
     retained_probe: Option<RetainedProbe>,
+    restart: Option<(ServiceProcess, &PinnedFile)>,
     deadline: Instant,
 ) -> Value {
     let root = &fixture.native.root;
@@ -1711,10 +2188,26 @@ fn exercise(
     check_refusal(&denied, ResponseCode::ContributionLimitExceeded);
     let request_id = original.local_request_id().to_owned();
     let digest = original.request_sha256_hex().to_owned();
+    let pending = restart.as_ref().map(|_| {
+        let operation = owned_operation(&client, &command_id);
+        assert!(operation.financial == FinancialState::OutcomeUncertain);
+        assert!(operation.contribution.as_ref() == Some(&request));
+        assert_eq!(
+            operation.transaction_id_hex.as_deref(),
+            Some(evidence.transaction_id_hex.as_str())
+        );
+        assert_eq!(reserved_atoms(&client), 300);
+        RecoveryOriginal {
+            command: command_id.clone(),
+            transaction: evidence.transaction_id_hex.clone(),
+            request_id: operation.request_id,
+            request: request.clone(),
+        }
+    });
     drop(concurrent);
     drop(client);
     wallet.close().unwrap();
-    let restart = Instant::now();
+    let reopen_started = Instant::now();
     let (wallet, session) = fixture.open_at(deadline, GuardMode::Open, winner_history.as_ref());
     let client = wallet
         .runtime_client(&session, &root.join("o"), &state_a)
@@ -1735,20 +2228,50 @@ fn exercise(
     )
     .1;
     check_refusal(&denied, ResponseCode::ContributionLimitExceeded);
-    let reopened_ms = restart.elapsed().as_millis();
+    let reopened_ms = reopen_started.elapsed().as_millis();
     wallet.close().unwrap();
     let target_id = candidate_id(&target);
     let raw = retain_contribution(&custody, &evidence, &request, PROTECTED);
-    let restoration = recovered_budget(
-        fixture,
-        selected,
-        &command_id,
-        &evidence,
-        &target_id,
-        &raw,
-        next,
-        deadline,
-    );
+    let restoration = match (restart, pending) {
+        (Some((process, executable)), Some(original)) => {
+            let group = FeeGroup::decode(&raw).unwrap();
+            let offer = cec_nam::operation::Candidate::decode(&group.additions[0].payment).unwrap();
+            let receipt_digest = hash(&unknown_cipher);
+            let mut recovery = recover_with_coordinator_restart(
+                fixture,
+                executable,
+                process,
+                TerminalLookup {
+                    original,
+                    policy: selected,
+                    remaining_seconds: 0,
+                },
+                next,
+                &raw,
+                deadline,
+            );
+            assert!(fs::read(&receipt).unwrap() == unknown_cipher);
+            recovery["retained_original"] = json!({
+                "request_sha256": digest, "unknown_receipt_sha256": receipt_digest,
+                "target_id": target_id, "reserve_sha256": hash(&group.reserve),
+                "candidate_sha256": hash(&group.additions[0].payment), "proof_sha256": hash(&offer.proof),
+                "group_sha256": hash(&raw), "added_fee_atoms": request.fee,
+                "admission": request.admission, "required_until": fixture.services.required_until,
+            });
+            recovery
+        }
+        (None, None) => recovered_budget(
+            fixture,
+            selected,
+            &command_id,
+            &evidence,
+            &target_id,
+            &raw,
+            next,
+            deadline,
+        ),
+        _ => unreachable!(),
+    };
     json!({"phase":"protected","ok":true,"approval_and_certificate_ms":(!resumed_certified_original).then_some(certificate_ms),"same_runtime_reopen_ms":reopened_ms,
            "resumed_certified_original":resumed_certified_original,"certificate_reconciliation_ms":resumed_certified_original.then_some(certificate_ms),
            "winner_history_reconciliation_ms":winner_history_reconciliation_ms,
@@ -1772,6 +2295,10 @@ fn phase() {
     let fields = value.as_object_mut().unwrap();
     let coordinator: PinnedFile =
         serde_json::from_value(fields.remove("coordinator").unwrap()).unwrap();
+    let coordinator_recovery: bool = fields
+        .remove("coordinator_recovery")
+        .map(|value| serde_json::from_value(value).unwrap())
+        .unwrap_or(false);
     let resume_enrolled: bool = fields
         .remove("resume_enrolled_before_protection")
         .map(|value| serde_json::from_value(value).unwrap())
@@ -1809,6 +2336,10 @@ fn phase() {
     assert!(retained_modes <= 1);
     assert!(retained_modes == 0 || open_guard);
     let resume = resume_enrolled || resume_saved;
+    assert!(
+        !coordinator_recovery || !resume,
+        "S03 selection must be fresh"
+    );
     let setup_height: Option<u64> = fields
         .remove("setup_history_height")
         .map(|value| serde_json::from_value(value).unwrap());
@@ -1819,6 +2350,12 @@ fn phase() {
     assert!(cec_core::dpos_s02_candidate::checked_run_root(root));
     assert!(file.starts_with(root) && file.canonicalize().unwrap() == file);
     crate::pndr_owner_setup::private_directory(root).unwrap();
+    let terminal: Option<TerminalLookup> =
+        std::env::var_os("CEC_DPOS_S03_TERMINAL_LOOKUP").map(|path| {
+            let path = PathBuf::from(path);
+            assert!(coordinator_recovery && path == root.join("terminal-lookup-request.json"));
+            serde_json::from_slice(&read(&path, 64 * 1024)).unwrap()
+        });
     if resume_enrolled {
         check_pre_protection_continuation(root);
     }
@@ -1833,7 +2370,10 @@ fn phase() {
             )
         })
         .flatten();
-    let timeout = native.timeout_seconds.unwrap_or(900);
+    let configured_timeout = native.timeout_seconds.unwrap_or(900);
+    let timeout = terminal.as_ref().map_or(configured_timeout, |request| {
+        request.remaining_seconds.min(configured_timeout)
+    });
     assert!((1..=1800).contains(&timeout));
     let deadline = Instant::now() + Duration::from_secs(timeout);
     let (genesis, profile) = native.load_genesis(deadline);
@@ -1901,7 +2441,7 @@ fn phase() {
         directory: binding::owner_root(root),
         transport: TransportMode::Off,
     };
-    let selected = if resume {
+    let selected = if resume || terminal.is_some() {
         setup
             .selected_owner(credential(), &account, &create, &environment)
             .unwrap()
@@ -1914,19 +2454,26 @@ fn phase() {
             .unwrap()
     };
     assert_eq!(selected.public_owner().unwrap(), key);
-    let (_process, service_settings) =
-        services(root, &selected, coordinator, &provider, resume, deadline);
+    let (mut process, service_settings) = if terminal.is_some() {
+        (None, service_settings(root, &selected, &provider))
+    } else {
+        let (process, settings) =
+            services(root, &selected, &coordinator, &provider, resume, deadline);
+        (Some(process), settings)
+    };
     let history_trust = root.join("protected-history-trust.json");
     let trust = profile.trust();
-    retain(&history_trust,&serde_json::to_vec(&json!({"schema":DPOS_S02_HISTORY_SOURCE_SCHEMA,
+    if terminal.is_none() {
+        retain(&history_trust,&serde_json::to_vec(&json!({"schema":DPOS_S02_HISTORY_SOURCE_SCHEMA,
         "history":{"schema":CURRENT_HISTORY_SOURCE_SCHEMA,"profile":binding::PROFILE,
             "source":{"schema":HISTORY_SOURCE_SCHEMA,"address":native.api(),"engine_genesis_sha256_hex":native.engine_genesis_sha256_hex},
             "genesis_artifact_hex":hex::encode(trust.genesis.artifact),"proof_hex":hex::encode(trust.genesis.proof),
             "policy_hex":hex::encode(trust.genesis.policy),"descriptor_hex":hex::encode(trust.descriptor),
             "local_authorization_b64":cec_api::encode(&authorization)},
         "history_helper_path":helper.path,"history_helper_sha256_hex":helper.sha256_hex,"binding":manifest["pndr_binding"],
-    })).unwrap());
-    let card = if resume_saved {
+        })).unwrap());
+    }
+    let card = if resume_saved || terminal.is_some() {
         selected.retained_recovery_trust().unwrap()
     } else {
         let ready = selected
@@ -1953,14 +2500,16 @@ fn phase() {
         ready.recovery_card()
     };
     assert_eq!(card.required_until, service_settings.required_until);
-    let funding = selected_funding(
-        &selected,
-        &create,
-        &environment,
-        &service_settings,
-        resume_certified_original,
-        deadline,
-    );
+    let funding = terminal.is_none().then(|| {
+        selected_funding(
+            &selected,
+            &create,
+            &environment,
+            &service_settings,
+            resume_certified_original,
+            deadline,
+        )
+    });
     drop(setup);
     let fixture = Fixture {
         native: &native,
@@ -1974,6 +2523,13 @@ fn phase() {
         provider,
         card,
     };
+    if let Some(request) = terminal {
+        println!(
+            "S03_TERMINAL_LOOKUP {}",
+            terminal_lookup(&fixture, request, deadline)
+        );
+        return;
+    }
     let initial_guard = if open_guard {
         GuardMode::Open
     } else {
@@ -1981,10 +2537,11 @@ fn phase() {
     };
     let result = exercise(
         &fixture,
-        &funding,
+        funding.as_ref().unwrap(),
         resume_saved,
         initial_guard,
         retained_probe,
+        coordinator_recovery.then(|| (process.take().unwrap(), &coordinator)),
         deadline,
     );
     println!("S02_FEE_RESULT {result}");

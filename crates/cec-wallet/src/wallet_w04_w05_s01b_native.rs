@@ -1121,6 +1121,19 @@ impl ServiceProcess {
         selected: &crate::protected_setup::SelectedOwner,
         isolate_network: bool,
     ) -> Self {
+        Self::start_in_view(run, role, args, label, selected, isolate_network, &[])
+    }
+
+    pub(crate) fn start_in_view(
+        run: &Path,
+        role: &Role,
+        args: &[&std::ffi::OsStr],
+        label: &str,
+        selected: &crate::protected_setup::SelectedOwner,
+        isolate_network: bool,
+        hidden: &[&str],
+    ) -> Self {
+        assert!(isolate_network || hidden.is_empty());
         let captures = run.join("runtime-captures");
         if !captures.exists() {
             directory(&captures);
@@ -1163,6 +1176,23 @@ impl ServiceProcess {
                 .arg("--tmpfs")
                 .arg(run.join("c"))
                 .args(["--tmpfs", "/inputs"]);
+            for relative in hidden {
+                let path = run.join(relative);
+                match fs::symlink_metadata(&path) {
+                    Ok(entry) if entry.is_dir() => {
+                        sandbox
+                            .arg("--tmpfs")
+                            .arg(&path)
+                            .arg("--remount-ro")
+                            .arg(path);
+                    }
+                    Ok(entry) if entry.is_file() => {
+                        sandbox.args(["--ro-bind", "/dev/null"]).arg(path);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                    _ => panic!("unexpected service mask input"),
+                }
+            }
             sandbox.args(["--remount-ro", "/", "--"]).arg(&role.path);
             sandbox
         } else {
@@ -1217,6 +1247,42 @@ impl ServiceProcess {
                 "service stopped before readiness"
             );
             assert!(Instant::now() < deadline, "bounded service startup expired");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    pub(crate) fn expect_startup_refusal(&mut self, stage: &str, deadline: Instant) {
+        loop {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                assert!(!status.success(), "service accepted a refused startup");
+                let log = fs::read_to_string(self.1.with_extension("stderr")).unwrap();
+                assert!(
+                    log.lines()
+                        .any(|line| line.starts_with("CURRENT_LOCAL_STARTUP_FAIL stage=")
+                            && line.split_whitespace().nth(1) == Some(stage))
+                );
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "service did not terminate on refused startup"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    pub(crate) fn stop_peer(&mut self, pid: u32, deadline: Instant) {
+        let pid = i32::try_from(pid).unwrap();
+        assert!(pid > 0 && self.0.try_wait().unwrap().is_none());
+        // The socket peer is the real service. Signaling bwrap would
+        // bypass orderly shutdown of the service and its provider children.
+        assert_eq!(unsafe { libc::getpgid(pid) }, self.0.id() as i32);
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+        loop {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                assert!(status.success(), "service shutdown failed: {status}");
+                return;
+            }
+            assert!(Instant::now() < deadline, "service did not stop after TERM");
             std::thread::sleep(Duration::from_millis(20));
         }
     }

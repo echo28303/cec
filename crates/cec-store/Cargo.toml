@@ -21,6 +21,8 @@ rand_core = { version = "=0.6.4", features = ["getrandom"] }
 sha2.workspace = true
 
 [dev-dependencies]
+# The genuine NAM conditional fixture exercises the bounded offline storage audit.
+cec-ledger = { path = "../cec-ledger", version = "=0.1.0", features = ["pndr-ledger-candidate"] }
 libp2p-identity = { version = "=0.3.0", default-features = false, features = ["peerid", "ed25519", "rand"] }
 
 [features]
