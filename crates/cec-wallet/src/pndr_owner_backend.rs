@@ -15,6 +15,7 @@ use crate::{
     Id, Result, WalletError,
     pndr_api::{self as api, Command, Response},
     pndr_contact_runtime::ContactRuntime,
+    pndr_owner_runtime::wallet_escrow_worker_required,
     pndr_owner_services::{
         DiscoveredDeliveries, PndrOwnerServices, ProtectionJob, ProtectionNext, ProtectionResult,
     },
@@ -2376,7 +2377,9 @@ impl PndrOwnerBackend {
         services: Arc<PndrOwnerServices>,
         config: PndrOwnerBackendConfig,
     ) -> Result<Self> {
-        if view.network_descriptor().native_swap_admission() {
+        let descriptor = view.network_descriptor();
+        let escrow_required = wallet_escrow_worker_required(descriptor);
+        if escrow_required && descriptor.native_swap_admission() {
             crate::swap_owner::check_native_owner(&mut wallet, &view)?;
         }
         if view.network_descriptor().swaps_enabled() {
@@ -2395,9 +2398,7 @@ impl PndrOwnerBackend {
         )?;
         if config.seal_timeout.is_zero()
             || config.seal_timeout > Duration::from_secs(120)
-            || config.escrow_worker.is_some()
-                != (view.network_descriptor().swaps_local()
-                    || view.network_descriptor().native_swap_admission())
+            || config.escrow_worker.is_some() != escrow_required
             || config.proof_timeout.is_zero()
             || config.proof_timeout > Duration::from_secs(1800)
             || view.context().network != contact.context.network
@@ -6780,6 +6781,8 @@ impl PndrOwnerBackend {
         if !operation.valid()
             || !(self.view.network_descriptor().swaps_local()
                 || self.view.network_descriptor().native_swap_admission())
+            || (self.view.network_descriptor().dpos_s02_candidate()
+                && !matches!(&operation, Swap::Status { .. }))
         {
             return Err(WalletError::Network);
         }
@@ -7571,18 +7574,10 @@ impl PndrOwnerBackend {
         Ok(Some(chain))
     }
     pub(crate) fn check_chain_start(&self) -> Result<()> {
-        if (self
-            .config
-            .staking_genesis
-            .ledger()
-            .descriptor()
-            .dpos_b06_local()
-            || self
-                .config
-                .staking_genesis
-                .ledger()
-                .descriptor()
-                .dpos_b04_local())
+        let descriptor = self.config.staking_genesis.ledger().descriptor();
+        if descriptor.dpos_b06_local()
+            || descriptor.dpos_b04_local()
+            || descriptor.dpos_s02_candidate()
         {
             if self
                 .config

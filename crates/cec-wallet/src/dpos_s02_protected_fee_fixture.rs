@@ -300,12 +300,24 @@ fn require_empty_private_directory(path: &Path) {
     );
 }
 
-fn check_saved_ready_continuation(root: &Path) {
+fn check_saved_ready_continuation(root: &Path, open_guard: bool) {
     let owner = binding::owner_root(root);
     let custody = root.join("fee-custody");
+    let guard = root.join("owner-chain-guard");
+    let trust_binding = root.join("owner/chain-trust-binding");
+    if open_guard {
+        crate::pndr_owner_setup::private_directory(&guard).unwrap();
+        assert!(fs::symlink_metadata(&trust_binding).unwrap().is_file());
+    } else {
+        for path in [&guard, &trust_binding] {
+            assert!(
+                matches!(fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+                "S02 saved-ready continuation already has a trust binding: {}",
+                path.display()
+            );
+        }
+    }
     for path in [
-        root.join("owner-chain-guard"),
-        root.join("owner/chain-trust-binding"),
         root.join("o"),
         root.join("o.control"),
         root.join("r"),
@@ -982,7 +994,13 @@ fn recovered_budget(
            "disposition":disposition})
 }
 
-fn exercise(fixture: &Fixture<'_>, funding: &[Id], resume_saved: bool, deadline: Instant) -> Value {
+fn exercise(
+    fixture: &Fixture<'_>,
+    funding: &[Id],
+    resume_saved: bool,
+    initial_guard: GuardMode,
+    deadline: Instant,
+) -> Value {
     let root = &fixture.native.root;
     let custody = root.join("fee-custody");
     let target = candidate(&custody, TARGET);
@@ -996,7 +1014,7 @@ fn exercise(fixture: &Fixture<'_>, funding: &[Id], resume_saved: bool, deadline:
             crate::pndr_owner_setup::new_directory(state).unwrap();
         }
     }
-    let (wallet, session) = fixture.open(deadline, GuardMode::Create);
+    let (wallet, session) = fixture.open(deadline, initial_guard);
     let client = wallet
         .runtime_client(&session, &root.join("o"), &state_a)
         .unwrap();
@@ -1142,7 +1160,12 @@ fn phase() {
         .remove("resume_saved_before_contribution")
         .map(|value| serde_json::from_value(value).unwrap())
         .unwrap_or(false);
+    let open_guard: bool = fields
+        .remove("open_retained_chain_guard")
+        .map(|value| serde_json::from_value(value).unwrap())
+        .unwrap_or(false);
     assert!(!(resume_enrolled && resume_saved));
+    assert!(!open_guard || resume_saved);
     let resume = resume_enrolled || resume_saved;
     let setup_height: Option<u64> = fields
         .remove("setup_history_height")
@@ -1158,7 +1181,7 @@ fn phase() {
         check_pre_protection_continuation(root);
     }
     if resume_saved {
-        check_saved_ready_continuation(root);
+        check_saved_ready_continuation(root, open_guard);
     }
     let timeout = native.timeout_seconds.unwrap_or(900);
     assert!((1..=1800).contains(&timeout));
@@ -1300,6 +1323,11 @@ fn phase() {
         provider,
         card,
     };
-    let result = exercise(&fixture, &funding, resume_saved, deadline);
+    let initial_guard = if open_guard {
+        GuardMode::Open
+    } else {
+        GuardMode::Create
+    };
+    let result = exercise(&fixture, &funding, resume_saved, initial_guard, deadline);
     println!("S02_FEE_RESULT {result}");
 }

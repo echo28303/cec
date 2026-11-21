@@ -6425,20 +6425,27 @@ impl PndrOwnerServices {
         let native_use = native_check
             .as_ref()
             .map(|check| {
-                let result = if self.genesis.ledger().descriptor().dpos_b04_local() {
-                    authority.set_b04_native_use_guard(
+                let descriptor = self.genesis.ledger().descriptor();
+                let result = match (descriptor.dpos_s02_candidate(), descriptor.dpos_b04_local()) {
+                    #[cfg(feature = "pndr-local-network-candidate")]
+                    (true, false) => authority.set_dpos_s02_native_use_guard(
                         &self.genesis,
                         keyring,
                         wallet,
                         check.clone(),
-                    )
-                } else {
-                    authority.set_b06_native_use_guard(
+                    ),
+                    (false, true) => authority.set_b04_native_use_guard(
                         &self.genesis,
                         keyring,
                         wallet,
                         check.clone(),
-                    )
+                    ),
+                    _ => authority.set_b06_native_use_guard(
+                        &self.genesis,
+                        keyring,
+                        wallet,
+                        check.clone(),
+                    ),
                 };
                 result.map_err(|_| WalletError::RecoveryGuarded)
             })

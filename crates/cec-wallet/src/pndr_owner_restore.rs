@@ -5517,10 +5517,26 @@ fn restore_mode_with_shared_completion(
                             Ok(())
                         }
                     });
-                    _completed_read_scope = Some(guarded(if b04 {
-                        native.set_b04_native_use_guard(&genesis, &keyring, wallet_identity, check)
-                    } else {
-                        native.set_b06_native_use_guard(&genesis, &keyring, wallet_identity, check)
+                    _completed_read_scope = Some(guarded(match (dpos_s02, b04) {
+                        #[cfg(feature = "pndr-local-network-candidate")]
+                        (true, false) => native.set_dpos_s02_native_use_guard(
+                            &genesis,
+                            &keyring,
+                            wallet_identity,
+                            check,
+                        ),
+                        (false, true) => native.set_b04_native_use_guard(
+                            &genesis,
+                            &keyring,
+                            wallet_identity,
+                            check,
+                        ),
+                        _ => native.set_b06_native_use_guard(
+                            &genesis,
+                            &keyring,
+                            wallet_identity,
+                            check,
+                        ),
                     })?);
                     // Completed restoration must already be clean. Unlike an
                     // interrupted journal, it cannot publish/repair on reopen.

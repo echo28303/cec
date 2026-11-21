@@ -822,6 +822,10 @@ impl NativeWallet {
         let selected = self.selected(session)?;
         let handle = selected
             .start_managed(config, deadline, self.authority.clone())
+            .inspect_err(|_error| {
+                #[cfg(test)]
+                eprintln!("PNDR_MANAGED_START class={_error}");
+            })
             .map_err(refused)?;
         if self.authority.check_session(session).is_err() {
             let _ = handle.stop();

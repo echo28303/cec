@@ -2787,6 +2787,9 @@ impl WalletV2 {
         sink: &mut dyn std::io::Write,
         trusted_now: &dyn Fn() -> Result<u64>,
     ) -> Result<()> {
+        if view.network_descriptor().dpos_s02_candidate() {
+            return Err(WalletError::Network);
+        }
         let released = self.pndr_prepare_release(
             view,
             crypto,
@@ -2849,11 +2852,15 @@ impl WalletV2 {
         timeout: Duration,
         trusted_now: &dyn Fn() -> Result<u64>,
     ) -> Result<cec_api::Response> {
-        // Current Swap admission appoints only the checked native-only owner lane. Its
-        // permit contains no provider capability; this public/protected route
-        // cannot infer one or mark disclosure during provider preparation.
-        if view.network_descriptor().native_swap_admission() {
-            return Err(WalletError::Network);
+        let descriptor = view.network_descriptor();
+        if descriptor.native_swap_admission() || descriptor.dpos_s02_candidate() {
+            // Historical native Swap permits keep their native-only release.
+            // S02 appoints a separate, checked local protected fee transport.
+            match &selection {
+                #[cfg(feature = "pndr-local-network-candidate")]
+                SubmissionTransport::Local(_) if descriptor.dpos_s02_candidate() => (),
+                _ => return Err(WalletError::Network),
+            }
         }
         // The actor's original parent crosses the thread boundary explicitly.
         // Its scope also bounds preparation and every nested provider guard;
@@ -3145,6 +3152,16 @@ impl WalletV2 {
             .store
             .pndr_send_request(&command)?
             .ok_or(WalletError::Artifact)?;
+        let kind = request.kind()?;
+        if view.network_descriptor().dpos_s02_candidate()
+            && !matches!(
+                kind,
+                cec_nam::operation::Kind::Transfer
+                    | cec_nam::operation::Kind::FeeContribution { .. }
+            )
+        {
+            return Err(WalletError::Network);
+        }
         if let Some(c) = &request.contribution {
             Self::pndr_check_contribution_deadline(view, &c.request, Some(row.tx))?;
             Self::pndr_check_contribution_target(view, &c.request)?;
@@ -3167,7 +3184,7 @@ impl WalletV2 {
         let root = payment.body().root.bytes();
         if payment.body().needs_proof() && !view.accepted_root(&root).map_err(history)?
             || payment.identity() != row.tx
-            || payment.body().kind != request.kind()?
+            || payment.body().kind != kind
             || payment.body().admission != crate::wallet_admission(request.admission)
         {
             return Err(WalletError::History);

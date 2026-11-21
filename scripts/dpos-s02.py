@@ -431,9 +431,11 @@ class Live(a8.Live):
             target_id = self.fee("prepare", **self.history_inputs())["target_id"]
             self.native_fee_attempt("reserve")
         else:
-            target_id, setup_height, retained_view, saved = retained
-            flag = "resume_saved_before_contribution" if saved else "resume_enrolled_before_protection"
+            target_id, setup_height, retained_view, stage = retained
+            flag = "resume_enrolled_before_protection" if stage == "enrolled" else "resume_saved_before_contribution"
             resume_fields = {flag: True, "setup_history_height": setup_height}
+            if stage == "guarded":
+                resume_fields["open_retained_chain_guard"] = True
         provider = read(self.root / "pndr-binding.json")["workers"]["provider"]
         self.phase_peak = {}
         submission = None
@@ -600,35 +602,44 @@ def conditional_continuation(live, previous, revision):
     return target[0]
 
 
-def protected_continuation(live, previous, revision, *, saved_protection):
+def protected_continuation(live, initial, previous, revision, stage):
     rows = read(previous / "cleanup.json")
     need(all(row["group_empty"] and not row["forced"] for row in rows)
          and sum(row["label"] == "protected-protected" for row in rows) == 1,
          "S02_PREVIOUS_PROTECTED_GROUPS_STOPPED")
     events = [read(path) for path in sorted(previous.glob("event-*.json"))]
-    stage = live.root / "fee-protected"
+    output = live.root / "fee-protected"
     view = protected_view(live.root)
     need([row["event"] for row in events[-2:]] == ["failure_history_retained", "ordered_stop"]
          and not any(row["event"] == "t01_protected_approval" for row in events)
-         and stage.is_dir() and not any(stage.iterdir()), "S02_PREVIOUS_PROTECTED_BEFORE_SUBMIT")
-    targets = [row["result"] for row in events if row.get("phase") == "prepare"]
-    reserves = [row["result"] for row in events if row.get("phase") == "reserve" and row["result"]["ok"]]
+         and output.is_dir() and not any(output.iterdir()), "S02_PREVIOUS_PROTECTED_BEFORE_SUBMIT")
+    initial_events = events if initial == previous else [read(path) for path in sorted(initial.glob("event-*.json"))]
+    targets = [row["result"] for row in initial_events if row.get("phase") == "prepare"]
+    reserves = [row["result"] for row in initial_events if row.get("phase") == "reserve" and row["result"]["ok"]]
     need(len(targets) == len(reserves) == 1, "S02_RETAINED_PROTECTED_TARGET")
     target = targets[0]["target_id"]
     need(artifacts.HEX.fullmatch(target) and reserves[0]["tx_id_hex"] == target
          and reserves[0]["observation"] == "NATIVE_REPLY"
          and reserves[0]["status"] == "RESERVED_NOT_PUBLISHED", "S02_RETAINED_PROTECTED_RESERVE")
-    request = read(previous / "protected-protected.request.json")
+    request = read(initial / "protected-protected.request.json")
     need(request["phase"] == "protected" and request["root"] == str(live.root)
          and request["authorization"]["sha256_hex"] == live.prepared["permit_sha256"],
          "S02_RETAINED_PROTECTED_REQUEST")
-    if saved_protection:
+    if stage != "enrolled":
         account = live.root / "owner/account"
         saved_markers = ("protection-ready", "saved-recovery-selection", "saved-kit-exported",
                          "saved-kit-checked", "saved/original-kit.cec", "saved/original-card.cec")
         need(all((account / name).is_file() for name in saved_markers)
-             and not (view / "owner-chain-guard").exists()
              and not (view / "recovered/account").exists(), "S02_RETAINED_BEFORE_FIRST_CONTRIBUTION")
+        guard = view / "owner-chain-guard"
+        binding = live.root / "owner/chain-trust-binding"
+        if stage == "guarded":
+            prior = read(previous / "continuation.json")
+            need(prior["original_target"] == target and prior["original_setup_height"] == request["history_height"]
+                 and prior["saved_protection"] and guard.is_dir() and binding.is_file(),
+                 "S02_EXACT_RETAINED_PAYER_GUARD")
+        else:
+            need(not guard.exists() and not binding.exists(), "S02_BEFORE_FIRST_PAYER_GUARD")
     floor = events[-2]["height"]
     setup_height = request["history_height"]
     need(10 <= setup_height <= floor and digest(Path(request["history_pin"]["path"])) ==
@@ -644,21 +655,23 @@ def protected_continuation(live, previous, revision, *, saved_protection):
     save(live.output / "continuation.json", {
         "previous": previous.name, "prior_cleanup_sha256": digest(previous / "cleanup.json"),
         "floor": floor, "stopped_native_floors": floors, "custody_sha256": custody,
-        "original_target": target, "original_setup_height": setup_height, "saved_protection": saved_protection,
+        "original_target": target, "original_setup_height": setup_height,
+        "saved_protection": stage != "enrolled", "open_retained_chain_guard": stage == "guarded",
         "protected_view": {"device": view_info.st_dev, "inode": view_info.st_ino},
         "owner_revision": {"build_id": revision_id, "source_commit": provenance["source_commit"],
                            "original_sha256": before["sha256"], "sha256": after["sha256"]},
     })
-    return target, setup_height, view, saved_protection
+    return target, setup_height, view, stage
 
 
 def run(args):
     root = root_path(args.name)
     previous = root / "ordinary-live"
-    protected_revision = args.resume_protected or args.resume_protected_saved
+    protected_revision = args.resume_protected or args.resume_protected_saved or args.resume_protected_guarded
     retained = args.resume_basic or args.resume_fee or protected_revision
     output = (root / "ordinary-live-reopened" if args.resume_basic else root / "ordinary-live-fee-reopened"
-              if args.resume_fee else root / "ordinary-live-protected-reopened"
+              if args.resume_fee else root / "ordinary-live-protected-guarded"
+              if args.resume_protected_guarded else root / "ordinary-live-protected-reopened"
               if protected_revision else previous)
     a8.b07.private_directory(output)
     with s01.controller_lock(root):
@@ -671,8 +684,11 @@ def run(args):
         elif args.resume_fee:
             exact_target = conditional_continuation(live, root / "ordinary-live-reopened", args.resume_fee)
         elif protected_revision:
-            protected = protected_continuation(live, previous, protected_revision,
-                                                saved_protection=bool(args.resume_protected_saved))
+            if args.resume_protected_guarded:
+                checkpoint, stage = root / "ordinary-live-protected-reopened", "guarded"
+            else:
+                checkpoint, stage = previous, "saved" if args.resume_protected_saved else "enrolled"
+            protected = protected_continuation(live, previous, checkpoint, protected_revision, stage)
         try:
             live.mark("t01_environment", qualification="DEV_HOST", machine=platform.machine(),
                       kernel=platform.release(), cpu_affinity=len(os.sched_getaffinity(0)),
@@ -736,6 +752,7 @@ def main():
     continuation.add_argument("--resume-fee", metavar="NODE_REVISION_BUILD")
     continuation.add_argument("--resume-protected", metavar="OWNER_REVISION_BUILD")
     continuation.add_argument("--resume-protected-saved", metavar="OWNER_REVISION_BUILD")
+    continuation.add_argument("--resume-protected-guarded", metavar="OWNER_REVISION_BUILD")
     measure.set_defaults(action=run)
     args = parser.parse_args()
     args.action(args)

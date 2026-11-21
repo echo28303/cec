@@ -738,6 +738,43 @@ impl Authority {
         }
         self.set_selected_native_use_guard(genesis, keyring, wallet, check, true)
     }
+    /// Admit the exact protected S02 payer or its same-pair restored keyring.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn set_dpos_s02_native_use_guard(
+        self: &Arc<Self>,
+        genesis: &crate::genesis::ApplicationGenesis,
+        keyring: &Path,
+        wallet: Id,
+        check: Arc<dyn Fn() -> Result<()> + Send + Sync>,
+    ) -> Result<B06NativeUseGuard> {
+        use cec_core::pndr_dpos_s02_binding as s02;
+
+        let descriptor = genesis.ledger().descriptor();
+        if !descriptor.dpos_s02_candidate() || !descriptor.network_admission_allowed() {
+            return Err(Error::Protocol);
+        }
+        let permit = descriptor
+            .local_pndr_authorization()
+            .ok_or(Error::Protocol)?;
+        let binding = s02::verify_manifest(permit.manifest()).map_err(|_| Error::Protocol)?;
+        let owner = &binding.owners[0];
+        let run = s02::run_for_owner(&owner.owner_root).ok_or(Error::Protocol)?;
+        let expected = if self.generation == 1 {
+            owner.owner_root.join("keyring")
+        } else {
+            s02::restored_root(run).join("reconstruction/restored/keyring")
+        };
+        if keyring.as_os_str() != expected.as_os_str()
+            || keyring
+                .canonicalize()
+                .map_err(|_| Error::Permissions)?
+                .as_os_str()
+                != expected.as_os_str()
+        {
+            return Err(Error::Protocol);
+        }
+        self.set_selected_native_use_guard(genesis, keyring, wallet, check, false)
+    }
     fn set_selected_native_use_guard(
         self: &Arc<Self>,
         genesis: &crate::genesis::ApplicationGenesis,

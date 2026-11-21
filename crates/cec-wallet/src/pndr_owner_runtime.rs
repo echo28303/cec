@@ -956,6 +956,7 @@ fn check_selected_runtime_workers_with_custody(
                 ArchiveCodecSettings::DposI5LocalV1
             )
             || config.services.replacement_bootstrap.is_some()
+            || config.escrow_worker.is_some()
         {
             return Err(Error::Configuration);
         }
@@ -1899,12 +1900,20 @@ struct ComposedConfiguration {
     seal_pin: WorkerPin,
 }
 
-fn startup_configuration_diagnostic(stage: &'static str, error: crate::WalletError) {
-    // WalletError is a closed class; never print configuration or path values.
+fn startup_configuration_diagnostic(stage: &'static str, error: impl std::fmt::Display) {
+    // Callers pass closed error classes only. Never print configuration or paths.
     #[cfg(test)]
     eprintln!("PNDR_OWNER_STARTUP stage={stage} class={error}");
     #[cfg(not(test))]
     let _ = (stage, error);
+}
+
+pub(crate) fn wallet_escrow_worker_required(
+    descriptor: &cec_ledger::descriptor::NetworkDescriptor,
+) -> bool {
+    // The selected S02 owner permit supplies only the fee runtime workers.
+    !descriptor.dpos_s02_candidate()
+        && (descriptor.swaps_local() || descriptor.native_swap_admission())
 }
 
 fn check_runtime_configuration_modes(
@@ -2040,10 +2049,7 @@ fn compose_after_genesis(
                 .map_err(|_| Error::ArtifactPin)
         })
         .transpose()?;
-    if (genesis.ledger().descriptor().swaps_local()
-        || genesis.ledger().descriptor().native_swap_admission())
-        && escrow_worker.is_none()
-    {
+    if escrow_worker.is_some() != wallet_escrow_worker_required(genesis.ledger().descriptor()) {
         return Err(Error::Configuration);
     }
     if let Some(selected) = &config.swap_external {
@@ -3169,7 +3175,12 @@ impl OwnerRuntimeHandle {
             native_response,
             supplemental_auditor,
             protected,
-        )?;
+        )
+        .inspect_err(|error| {
+            if genesis.ledger().descriptor().dpos_s02_candidate() {
+                startup_configuration_diagnostic("S02_COMPOSE", error);
+            }
+        })?;
         let backend_owner_directory = swap_backend_owner_directory(
             &config.owner_root,
             &config.wallet_directory,
@@ -3238,7 +3249,10 @@ impl OwnerRuntimeHandle {
                         authority.as_ref().ok_or(Error::Configuration)?.clone(),
                         genesis.clone(),
                     )
-                    .map_err(|_| Error::Configuration)?;
+                    .map_err(|error| {
+                        startup_configuration_diagnostic("GUARDED_REOPEN_TRUST", error);
+                        Error::Configuration
+                    })?;
                     let (opened, scope) = services
                         .reopen_b06_for_start(
                             &indexed,
@@ -3247,7 +3261,10 @@ impl OwnerRuntimeHandle {
                             parent.ok_or(Error::Configuration)?,
                             chain,
                         )
-                        .map_err(|_| Error::Wallet)?;
+                        .map_err(|error| {
+                            startup_configuration_diagnostic("GUARDED_REOPEN", error);
+                            Error::Wallet
+                        })?;
                     startup_native_use = Some(scope);
                     Ok(opened)
                 } else {
@@ -3306,7 +3323,10 @@ impl OwnerRuntimeHandle {
                 authority.as_ref().ok_or(Error::Configuration)?.clone(),
                 genesis.clone(),
             )
-            .map_err(|_| Error::Configuration)?;
+            .map_err(|error| {
+                startup_configuration_diagnostic("GUARDED_CATCHUP_TRUST", error);
+                Error::Configuration
+            })?;
             services
                 .advance_b06_startup_history(
                     &mut wallet,
@@ -3315,7 +3335,10 @@ impl OwnerRuntimeHandle {
                     parent.ok_or(Error::Configuration)?,
                     startup_native_use.as_ref().ok_or(Error::Configuration)?,
                 )
-                .map_err(|_| Error::Wallet)?;
+                .map_err(|error| {
+                    startup_configuration_diagnostic("GUARDED_CATCHUP", error);
+                    Error::Wallet
+                })?;
         }
 
         let requests = config
