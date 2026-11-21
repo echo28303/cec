@@ -467,17 +467,25 @@ impl Node {
             #[cfg(test)]
             crate::low_disk_tests::readiness_handoff_tests::after_submit_validation(self, id).await;
             let attempt = self
-                .read(move |node| node.accept_checked(checked, reused))
+                .read(move |node| Ok(node.accept_checked(checked, reused)))
                 .await;
-            let inserted = if reused && attempt == Err(Code::NotFound) {
+            let inserted = if reused && attempt == Ok(Err(Code::NotFound)) {
                 // The last original lease finished during this duplicate's
                 // observation. A new acceptance must perform fresh admission.
                 let checked = self.validate_observed_for(payment.clone()).await?;
-                self.read(move |node| node.accept_checked(checked, false))
+                self.read(move |node| Ok(node.accept_checked(checked, false)))
                     .await
             } else {
                 attempt
             }
+            .map_err(|code| {
+                let origin = if code == Code::Busy {
+                    Origin::StorageReadPermit
+                } else {
+                    Origin::StorageRead
+                };
+                (code, origin)
+            })?
             .map_err(|code| (code, Origin::PaymentQueue))?;
             if inserted {
                 self.metrics.submitted.fetch_add(1, Ordering::Relaxed);
@@ -1080,7 +1088,9 @@ impl Node {
                     if let Some(extension) = extension { financial["operational_extension"] = extension; }
                     financial
                 } else { Value::Null };
-                let (queued, active) = node.admission.counts()?;
+                let (queued_charge, active_charge, ordinary_admission) = node.admission.observation(false)?;
+                let queued = queued_charge.count;
+                let active = active_charge.count;
                 let financial_ready = financial.get("ready").and_then(Value::as_bool);
                 let operator_service = node.admission.service.projection(node.b06_financial.is_some(), node.anchor_sync.admission.paused(), financial_ready, writer.signing_halted, head.height, queued, active)?;
                 let locally_ready = node.ready.load(Ordering::Acquire) && node.admission.service.fresh_ready();
@@ -1090,7 +1100,7 @@ impl Node {
                     locally_ready
                 };
                 Ok(
-                    json!({"operator_service":operator_service,"ready":current_financial_snapshot&&locally_ready&&(node.b06_financial.is_some()||consensus_ready)&&!node.anchor_sync.admission.paused()&&financial_ready!=Some(false)&&!writer.signing_halted,"consensus_ready":consensus_ready,"readiness_source":if node.descriptor.dpos_b04_local(){"b04-independent-signed-history"}else if node.b06_financial.is_some(){"b06-independent-signed-history"}else{"native-engine"},"financial":financial,"height":head.height,"state_hash_hex":hex::encode(head.state_hash),"config_hash_hex":hex::encode(node.context.config),"profile_id_hex":hex::encode(node.context.profile),"signing_halted":writer.signing_halted,"reserve_count":writer.reserve_count,"reserve_budget":writer.reserve_budget,"durable_sequence":writer.durable_sequence,"backlog":node.admission.len()?,"payment_backlog":payment_backlog,"verification_active":writer.active_verifications,"verification_queued":writer.queued_verifications,"version":env!("CARGO_PKG_VERSION"),"version_hashes":node.provenance,"disk":health::disk(&node.database),"minimum_free_disk_bytes":node.minimum_free_disk_bytes}),
+                    json!({"operator_service":operator_service,"ordinary_admission":ordinary_admission,"ready":current_financial_snapshot&&locally_ready&&(node.b06_financial.is_some()||consensus_ready)&&!node.anchor_sync.admission.paused()&&financial_ready!=Some(false)&&!writer.signing_halted,"consensus_ready":consensus_ready,"readiness_source":if node.descriptor.dpos_b04_local(){"b04-independent-signed-history"}else if node.b06_financial.is_some(){"b06-independent-signed-history"}else{"native-engine"},"financial":financial,"height":head.height,"state_hash_hex":hex::encode(head.state_hash),"config_hash_hex":hex::encode(node.context.config),"profile_id_hex":hex::encode(node.context.profile),"signing_halted":writer.signing_halted,"reserve_count":writer.reserve_count,"reserve_budget":writer.reserve_budget,"durable_sequence":writer.durable_sequence,"backlog":queued + active,"payment_backlog":payment_backlog,"verification_active":writer.active_verifications,"verification_queued":writer.queued_verifications,"version":env!("CARGO_PKG_VERSION"),"version_hashes":node.provenance,"disk":health::disk(&node.database),"minimum_free_disk_bytes":node.minimum_free_disk_bytes}),
                 )
             }).await,
             Request::GetMetrics => {
@@ -1098,6 +1108,7 @@ impl Node {
                     return Err(Code::LocalAuthRequired);
                 }
                 let mut value = self.metrics.snapshot();
+                value["ordinary_admission"] = self.admission.observation(true)?.2;
                 value["abci"] = cec_abci::callback_metrics::snapshot();
                 value["verification"] = self.writer.crypto().verification_stats().as_json();
                 value["certificates"] = self.descriptor.roster().verification_metrics();

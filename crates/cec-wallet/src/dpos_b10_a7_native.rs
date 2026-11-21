@@ -531,10 +531,12 @@ async fn live_owner_phase() {
     let start = Instant::now();
     let (genesis, addresses) = load_genesis(&native, root, deadline);
     timing("pinned_genesis_load", start);
+    let reserve_phase = request.phase == "reserve";
     let submit = match request.phase.as_str() {
         "submit" if !membership => true,
-        "reserve" if membership => true,
+        "reserve" if membership || s02_candidate => true,
         "continue" | "confirm" => false,
+        "continue-reserved" if s02_candidate => false,
         "confirm-retained" | "recover-reserve" if membership => false,
         "audit" => {
             audit(root, &native, &genesis, deadline);
@@ -705,7 +707,15 @@ async fn live_owner_phase() {
                 .unwrap();
             let prior = &retained["submission_reply"];
             let response = if prior["submission"]["status"] == "NOT_SUBMITTED" {
-                let dispatch = if membership {
+                let dispatch = if reserve_phase {
+                    if s02_candidate {
+                        wait_financial_window(
+                            native.api_address,
+                            &native.config_hash_hex,
+                            native.history_height,
+                            deadline,
+                        );
+                    }
                     Command::Reserve { plan }
                 } else {
                     Command::Submit { plan }
@@ -797,15 +807,17 @@ async fn live_owner_phase() {
                 wallet.close().unwrap();
                 return;
             }
-            if request.phase == "continue" {
+            if matches!(request.phase.as_str(), "continue" | "continue-reserved") {
                 assert!(native.deposit.is_none());
                 let transaction = checked["transaction"].as_str().unwrap();
                 let candidate = checked["candidate_sha256"].as_str().unwrap();
                 let original = load(root, "owner-deposit-submission.json");
                 assert_eq!(retained["submission_reply"], original);
-                if membership {
+                let carried_reserve = membership || request.phase == "continue-reserved";
+                if carried_reserve {
                     let status = original["submission"]["status"].as_str().unwrap();
                     if status != "RESERVED_NOT_PUBLISHED" {
+                        assert!(membership);
                         assert_eq!(
                             original["submission"],
                             json!({"status":"DEFERRED","observation":"NATIVE_ERROR_REPLY","api_code":"UNAVAILABLE"})
@@ -828,7 +840,7 @@ async fn live_owner_phase() {
                     transaction,
                     candidate,
                     digest(&native.config_hash_hex),
-                    membership,
+                    carried_reserve,
                 );
                 let binding = serde_json::to_value(&command).unwrap();
                 let prior = &retained["submission_continuation"];
@@ -852,7 +864,7 @@ async fn live_owner_phase() {
                     )
                 } else {
                     let start = Instant::now();
-                    let status = if membership {
+                    let status = if carried_reserve {
                         None
                     } else {
                         audit_original_writers(addresses, transaction, digest(candidate), deadline)
@@ -868,6 +880,21 @@ async fn live_owner_phase() {
                             native.history_height,
                             deadline,
                         );
+                        if request.phase == "continue-reserved" {
+                            let ready = json!({"transaction": transaction, "candidate_sha256": candidate,
+                                "ready_height": height});
+                            let release = "owner-deposit-optional-active.json";
+                            assert!(!present(&root.join(release)));
+                            save(root, "owner-deposit-continuation-ready.json", &ready);
+                            while !present(&root.join(release)) {
+                                assert!(
+                                    Instant::now() < deadline,
+                                    "S04 optional load did not start"
+                                );
+                                std::thread::sleep(Duration::from_millis(100));
+                            }
+                            assert_eq!(load(root, release), ready);
+                        }
                         let response =
                             run_approved(&wallet, &session, &mut staking, command, deadline)
                                 .unwrap();
@@ -895,7 +922,7 @@ async fn live_owner_phase() {
                 };
                 println!(
                     "A7_OWNER_RESULT {}",
-                    json!({"phase":"continue","transaction":transaction,"candidate_sha256":candidate,"submission":status,
+                    json!({"phase":request.phase,"transaction":transaction,"candidate_sha256":candidate,"submission":status,
                         "disposition":disposition,"ready_height":ready_height})
                 );
                 drop(staking);

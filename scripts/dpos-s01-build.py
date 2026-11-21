@@ -138,7 +138,8 @@ def reusable_roles(store, engine_lock_path, lock, reuse_archive=True):
 
 
 def freeze(output, args, *, boundary=BOUNDARY, profile=PROFILE,
-           capability="cec-dpos-s01-candidate-v1", extra_runner=(), protected_worker_loader=None):
+           capability="cec-dpos-s01-candidate-v1", extra_runner=(), protected_worker_loader=None,
+           observer_source_check=None):
     store = Store(create=False)
     rust_path = output / "rust-receipt.json"
     rust = read_json(rust_path)
@@ -170,7 +171,10 @@ def freeze(output, args, *, boundary=BOUNDARY, profile=PROFILE,
          and observer["capability"] == capability
          and observer["engine_commit"] == engine_lock["engine"]["commit"]
          and observer["engine_lock_sha256"] == sha(engine_lock_path), "S01_OBSERVER_ENGINE_LOCK")
-    verify_hashes(observer["sources_sha256"])
+    if observer_source_check is None:
+        verify_hashes(observer["sources_sha256"])
+    else:
+        extra_provenance["observer_source_scope"] = observer_source_check(observer["sources_sha256"])
     roles["helper"] = args.observer_evidence / "cec-engine-observer"
     observe(roles["helper"], observer["binary_sha256"])
 
@@ -197,7 +201,7 @@ def freeze(output, args, *, boundary=BOUNDARY, profile=PROFILE,
 
 def main(*, builds=BUILDS, boundary=BOUNDARY, profile=PROFILE,
          capability="cec-dpos-s01-candidate-v1", extra_runner=(), protected_worker_loader=None,
-         extra_owner_features=()):
+         extra_owner_features=(), observer_source_check=None):
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=f"Build immutable managed roles for {boundary}.")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -218,7 +222,8 @@ def main(*, builds=BUILDS, boundary=BOUNDARY, profile=PROFILE,
         rust_build(output, args.target_dir, boundary, extra_owner_features)
     else:
         freeze(output, args, boundary=boundary, profile=profile, capability=capability,
-               extra_runner=extra_runner, protected_worker_loader=protected_worker_loader)
+               extra_runner=extra_runner, protected_worker_loader=protected_worker_loader,
+               observer_source_check=observer_source_check)
 
 
 if __name__ == "__main__":

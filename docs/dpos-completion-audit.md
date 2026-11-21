@@ -1892,3 +1892,22 @@ original authorized custody policy and D07 retains manual approval and user-set
 limits. Public activation remains disabled.
 
 [S03 result and evidence](dpos-s03-coordinator-recovery.md)
+
+### 2026-11-21 UTC — S04 T01 operator-envelope trial
+
+`S04_T01_OPERATOR_ENVELOPE_PASS` on a `CONSTRAINED_PROXY`. A complete
+validator ran under enforced eight-CPU, 16 GiB and zero-swap limits while the
+original four-validator roster settled ordinary Transfers, the full eight-slot
+native fee group, and a protected Deposit under overlapping optional verifier
+load. Three original peers sustained consensus through the measured role's
+stop. The reopened role signed H115 with its original custody. Independent
+replay through F115, authenticated by signed H116, verified the group once,
+17 fee atoms distributed, zero held, and all eight omitted optional inputs
+unspent.
+
+D05 v2 is PROPOSED / OWNER_DECISION_PENDING. Formal T01 and B10 remain PARTIAL.
+X04 acceptance and the applicable B10 prerequisites remain open. The validator
+roles shared the host, storage and loopback network. T02–T04 remain open and
+public activation remains disabled.
+
+[S04 measurements and D05 v2 recommendation](dpos-s04-d05-recommendation-v2.md)

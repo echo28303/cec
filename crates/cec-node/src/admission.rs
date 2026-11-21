@@ -3,6 +3,7 @@ use cec_api::{Code, Result};
 use cec_core::{Id, wire::Context};
 use cec_ledger::NetworkDescriptor;
 use cec_nam::{fee_selection::compare_rates, fees::candidate_resources};
+use serde_json::{Value, json};
 use std::{
     cmp::Ordering,
     collections::BTreeMap,
@@ -85,6 +86,9 @@ impl Charge {
                 .ok_or(Code::SafetyHalt)?,
         })
     }
+    fn as_json(self) -> Value {
+        json!({"count": self.count, "bytes": self.bytes, "work": self.work.to_string()})
+    }
     fn fits(self, cap: Self) -> bool {
         self.count <= cap.count && self.bytes <= cap.bytes && self.work <= cap.work
     }
@@ -94,6 +98,15 @@ struct Entry {
     ordinal: u64,
     active: bool,
 }
+#[derive(Clone, Copy)]
+struct CapacityRefusal {
+    tx: Id,
+    generation: u64,
+    queued: Charge,
+    active: Charge,
+    attempted_queue: Charge,
+}
+
 pub(crate) struct State {
     entries: BTreeMap<Id, Entry>,
     pub generation: u64,
@@ -102,6 +115,8 @@ pub(crate) struct State {
     active: Charge,
     queued_cap: Charge,
     active_cap: Charge,
+    last_capacity_refusal: Option<CapacityRefusal>,
+    capacity_refusals: u64,
     per_bytes: usize,
     per_work: u128,
     pub ready: bool,
@@ -150,6 +165,8 @@ impl Registry {
                 active: Charge::default(),
                 queued_cap: cap(pending)?,
                 active_cap: cap(collectors)?,
+                last_capacity_refusal: None,
+                capacity_refusals: 0,
                 per_bytes: bytes,
                 per_work: work,
                 ready: true,
@@ -174,6 +191,45 @@ impl Registry {
     pub fn counts(&self) -> Result<(usize, usize)> {
         let state = self.state.lock().map_err(|_| Code::SafetyHalt)?;
         Ok((state.queued.count, state.active.count))
+    }
+    pub fn observation(&self, include_refusal: bool) -> Result<(Charge, Charge, Value)> {
+        let (queued, active, queued_cap, active_cap, refusals, last_refusal) = {
+            let state = self.state.lock().map_err(|_| Code::SafetyHalt)?;
+            (
+                state.queued,
+                state.active,
+                state.queued_cap,
+                state.active_cap,
+                state.capacity_refusals,
+                state.last_capacity_refusal,
+            )
+        };
+        let mut value = json!({
+            "schema": "cec-node-ordinary-admission-v1",
+            "scope": "verified ordinary admission registry; separate from HTTP, verifier, fee collector and writer",
+            "queued": queued.as_json(),
+            "active": active.as_json(),
+            "queued_limit": queued_cap.as_json(),
+            "active_limit": active_cap.as_json(),
+        });
+        if include_refusal {
+            value["capacity_refusals"] = json!(refusals.to_string());
+            value["last_capacity_refusal"] = json!(last_refusal.map(|refused| json!({
+                "tx_id_hex": hex::encode(refused.tx),
+                "generation": refused.generation.to_string(),
+                "code": Code::Busy,
+                "source": "ORDINARY_QUEUED_CAPACITY",
+                "queued": refused.queued.as_json(),
+                "active": refused.active.as_json(),
+                "attempted_queue": refused.attempted_queue.as_json(),
+                "binding": {
+                    "count": refused.attempted_queue.count > queued_cap.count,
+                    "bytes": refused.attempted_queue.bytes > queued_cap.bytes,
+                    "work": refused.attempted_queue.work > queued_cap.work,
+                },
+            })));
+        }
+        Ok((queued, active, value))
     }
     pub fn contains(&self, id: &Id) -> Result<bool> {
         Ok(self
@@ -290,6 +346,14 @@ impl State {
         }
         let queued = self.queued.add(&checked)?;
         if !queued.fits(self.queued_cap) {
+            self.capacity_refusals = self.capacity_refusals.saturating_add(1);
+            self.last_capacity_refusal = Some(CapacityRefusal {
+                tx: checked.id,
+                generation: self.generation,
+                queued: self.queued,
+                active: self.active,
+                attempted_queue: queued,
+            });
             return Err(Code::Busy);
         }
         let next = self.next.checked_add(1).ok_or(Code::Busy)?;
@@ -544,6 +608,16 @@ mod tests {
                 assert_eq!(s.queued, before);
                 assert_eq!(s.next, 1);
             }
+            let (_, _, observation) = r.observation(true).unwrap();
+            assert_eq!(observation["capacity_refusals"], "1");
+            let refused = &observation["last_capacity_refusal"];
+            assert_eq!(refused["tx_id_hex"], hex::encode([2; 32]));
+            assert_eq!(refused["queued"]["count"], 1);
+            assert_eq!(refused["attempted_queue"]["count"], 2);
+            assert_eq!(refused["binding"]["count"], dimension == 0);
+            assert_eq!(refused["binding"]["bytes"], dimension == 1);
+            assert_eq!(refused["binding"]["work"], dimension == 2);
+            assert!(r.observation(false).unwrap().2["last_capacity_refusal"].is_null());
         }
         for dimension in 0..2 {
             let r = Registry::bounded(2, 1, 10, 10).unwrap();

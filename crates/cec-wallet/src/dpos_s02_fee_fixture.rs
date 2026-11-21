@@ -776,3 +776,9 @@ fn live_fee_phase() {
 ))]
 #[path = "dpos_s02_protected_fee_fixture.rs"]
 pub(crate) mod protected;
+
+#[path = "dpos_s04_capacity_fixture.rs"]
+pub(crate) mod s04_capacity;
+
+#[path = "dpos_s04_fee_group.rs"]
+mod s04_group;

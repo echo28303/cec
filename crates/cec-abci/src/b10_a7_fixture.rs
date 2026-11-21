@@ -52,10 +52,9 @@ const POP_RESULT_SCHEMA: &str = "cec-dpos-b10-a7-genesis-pop-result-v1";
 const MINIMUM: u64 = 1;
 const S02_PAYER_FUNDS: u64 = 300;
 const S02_TARGET_FUNDS: u64 = 100;
-const S02_PROTECTED_NOTES: [(u32, &str); 2] = [
-    (7, "fee-protected-0"),
-    (8, "fee-protected-1"),
-];
+const S02_PROTECTED_NOTES: [(u32, &str); 2] = [(7, "fee-protected-0"), (8, "fee-protected-1")];
+const S04_FUNDING_SCHEMA: &str = "cec-dpos-s04-workload-funding-v1";
+const S04_LOAD_ATOMS: u64 = 1_000;
 const TRUST_SECONDS: u64 = 5 * 86_400;
 const EVIDENCE_SECONDS: u64 = 6 * 86_400;
 const UNBONDING_SECONDS: u64 = 7 * 86_400;
@@ -373,6 +372,12 @@ impl GenesisPlan {
         } else {
             0
         };
+        let workload = public.get("s04_funding").map_or_else(Vec::new, |funding| {
+            assert!(is_s02(root));
+            let (payer, target) = fee_owners(&public["fee_owners"], owner_key);
+            s04_allocations(funding, [owner_key, payer, target], protected_fee_funding)
+        });
+        let workload_funds: u64 = workload.iter().map(|(_, note)| note.amount).sum();
         let mut allocations = vec![
             Allocation {
                 asset: NATIVE,
@@ -383,7 +388,12 @@ impl GenesisPlan {
             Allocation {
                 asset: NATIVE,
                 ordinal: 1,
-                amount: 150 * TRILLION - 1_000 - membership_funds - fee_funds - protected_funds,
+                amount: 150 * TRILLION
+                    - 1_000
+                    - membership_funds
+                    - fee_funds
+                    - protected_funds
+                    - workload_funds,
                 owner: owner(bond),
             },
             Allocation {
@@ -433,6 +443,10 @@ impl GenesisPlan {
                 });
                 classes.push(AllocationClass::PublicRecipient);
             }
+        }
+        for (_, note) in workload {
+            allocations.push(note);
+            classes.push(AllocationClass::PublicRecipient);
         }
         let allocations = supply::encode_allocations(&allocations).unwrap();
         let plan = gp::Plan {
@@ -532,6 +546,73 @@ fn fee_owners(value: &Value, existing_owner: FieldBytes) -> (FieldBytes, FieldBy
     (payer, target)
 }
 
+fn s04_allocations(
+    value: &Value,
+    existing_owners: [FieldBytes; 3],
+    protected_fee_funding: bool,
+) -> Vec<(String, Allocation)> {
+    let fields = cec_core::cj::exact_fields(
+        value,
+        &[
+            "schema",
+            "load_owner_key_hex",
+            "load_note_count",
+            "target_owner_key_hex",
+            "contributor_owner_key_hex",
+        ],
+    )
+    .unwrap();
+    assert_eq!(fields["schema"], S04_FUNDING_SCHEMA);
+    let load_note_count: u32 = fields["load_note_count"]
+        .as_u64()
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert!((17..=256).contains(&load_note_count));
+    let mut owners: std::collections::BTreeSet<_> =
+        existing_owners.iter().map(|owner| owner.bytes()).collect();
+    let mut new_owner = |key: &Value| {
+        let bytes = fixed(key);
+        assert_ne!(bytes, [0; 32]);
+        assert!(owners.insert(bytes));
+        FieldBytes::new(bytes).unwrap()
+    };
+    let load = new_owner(&fields["load_owner_key_hex"]);
+    let target = new_owner(&fields["target_owner_key_hex"]);
+    let contributors = fields["contributor_owner_key_hex"].as_array().unwrap();
+    assert_eq!(contributors.len(), cec_core::conditional::MAX_CONTRIBUTIONS);
+    let base = if protected_fee_funding {
+        S02_PROTECTED_NOTES.last().unwrap().0 + 1
+    } else {
+        S02_PROTECTED_NOTES[0].0
+    };
+    let notes = std::iter::once(("fee-s04-target".into(), S02_TARGET_FUNDS, target))
+        .chain(contributors.iter().enumerate().map(|(slot, key)| {
+            (
+                format!("fee-s04-payer-{slot}"),
+                S02_PAYER_FUNDS,
+                new_owner(key),
+            )
+        }))
+        .chain(
+            (0..load_note_count).map(|index| (format!("fee-load-{index}"), S04_LOAD_ATOMS, load)),
+        );
+    notes
+        .enumerate()
+        .map(|(index, (label, amount, owner))| {
+            (
+                label,
+                Allocation {
+                    asset: NATIVE,
+                    ordinal: base + u32::try_from(index).unwrap(),
+                    amount,
+                    owner,
+                },
+            )
+        })
+        .collect()
+}
+
 fn protected_fee_binding(root: &Path, owner_key: Id) -> Option<Value> {
     let binding = root.join("pndr-binding.json");
     match fs::symlink_metadata(&binding) {
@@ -562,6 +643,16 @@ fn initialize(root: &Path) {
     let protected_fee_binding = is_s02(root)
         .then(|| protected_fee_binding(root, owner_key.bytes()))
         .flatten();
+    let s04_funding_path = root.join("s04-funding.json");
+    let s04_funding = match fs::symlink_metadata(&s04_funding_path) {
+        Ok(_) => {
+            assert!(is_s02(root));
+            let raw = checked_file(&s04_funding_path, 4096);
+            Some(serde_json::from_slice::<Value>(&raw).unwrap())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => panic!("opening S04 workload funding selection: {error}"),
+    };
     let custody = root.join("fixture-custody");
     directory(&custody);
     for i in 0..a7::MEMBERS {
@@ -617,6 +708,9 @@ fn initialize(root: &Path) {
     }
     if let Some(binding) = protected_fee_binding {
         identities["protected_fee_binding"] = binding;
+    }
+    if let Some(funding) = s04_funding {
+        identities["s04_funding"] = funding;
     }
     let draft = GenesisPlan::read(root, &identities, &nodes[..a7::MEMBERS]);
     let config = draft.config();
@@ -904,7 +998,10 @@ fn finish_public(
             .map(|(ordinal, label)| (ordinal, label, S02_PAYER_FUNDS));
         for (ordinal, label, expected) in standard.into_iter().chain(protected) {
             let genesis = ledger.descriptor().nam_genesis();
-            let position = genesis.partition().liquid_allocations().iter()
+            let position = genesis
+                .partition()
+                .liquid_allocations()
+                .iter()
                 .position(|allocation| allocation.ordinal == ordinal)
                 .unwrap();
             let opening = genesis.opening(position).unwrap();
@@ -912,7 +1009,10 @@ fn finish_public(
             assert_eq!(opening.amount, expected);
             let commitment = opening.commitment().unwrap();
             assert_eq!(membership.root(commitment).bytes(), ledger.root());
-            put(&root.join(format!("{label}.opening")), &opening.encode().unwrap());
+            put(
+                &root.join(format!("{label}.opening")),
+                &opening.encode().unwrap(),
+            );
             save(
                 &root.join(format!("{label}-membership.json")),
                 &json!({
@@ -921,6 +1021,30 @@ fn finish_public(
                     "siblings_hex": membership.siblings.iter().map(|field| hex::encode(field.bytes())).collect::<Vec<_>>()
                 }),
             );
+        }
+        if let Some(funding) = identities.get("s04_funding") {
+            let owner_key = FieldBytes::new(fixed(&identities["owner_key_hex"])).unwrap();
+            let (payer, target) = fee_owners(&identities["fee_owners"], owner_key);
+            let genesis = ledger.descriptor().nam_genesis();
+            for (label, expected) in s04_allocations(
+                funding,
+                [owner_key, payer, target],
+                identities["protected_fee_binding"].is_object(),
+            ) {
+                let position = genesis
+                    .partition()
+                    .liquid_allocations()
+                    .iter()
+                    .position(|allocation| allocation.ordinal == expected.ordinal)
+                    .unwrap();
+                let opening = genesis.opening(position).unwrap();
+                assert!(opening.asset == expected.asset && opening.owner == expected.owner);
+                assert_eq!(opening.amount, expected.amount);
+                put(
+                    &root.join(format!("{label}.opening")),
+                    &opening.encode().unwrap(),
+                );
+            }
         }
     }
     let trust_json = json!({
@@ -1257,13 +1381,11 @@ fn prepare_config(root: &Path) {
     permit["engine_genesis_sha256_hex"] = json!(genesis_sha);
     permit["local_profile_hex"] = public["profile"].clone();
     permit["nodes"] = json!(local_nodes);
-    if is_s02(root) && let Some(binding) = identities.get("protected_fee_binding") {
-        cec_core::pndr_dpos_s02_binding::verify(
-            binding,
-            root,
-            fixed(&permit["owner_key_hex"]),
-        )
-        .unwrap();
+    if is_s02(root)
+        && let Some(binding) = identities.get("protected_fee_binding")
+    {
+        cec_core::pndr_dpos_s02_binding::verify(binding, root, fixed(&permit["owner_key_hex"]))
+            .unwrap();
         permit["pndr_binding"] = binding.clone();
     }
     save(&root.join("authorization.json"), &permit);

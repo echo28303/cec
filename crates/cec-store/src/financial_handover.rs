@@ -3569,7 +3569,13 @@ fn selected_completion_padding(
     if new_optional && ledger.descriptor().supply_vesting_admission() && p3_terminal_event(event)? {
         return Ok(false);
     }
-    b04_completion_padding(new_optional, event, handover_capacity(ledger), b04)
+    profile_completion_padding(
+        new_optional,
+        event,
+        handover_capacity(ledger),
+        b04,
+        ledger.descriptor().dpos_s02_candidate(),
+    )
 }
 /// A retained Capture's full source-specific future is already priced by
 /// exit_completion_room, including unknown-positive results and carry Merges.
@@ -3630,12 +3636,30 @@ fn retained_move_padding(
     }
     Ok(None)
 }
-fn b04_completion_padding(
+fn profile_completion_padding(
     new_optional: bool,
     event: &Event,
     capacity: Capacity,
     b04: Option<&cec_core::pndr_dpos_b04_capacity::VerifiedB04LocalCapacity>,
+    s02_candidate: bool,
 ) -> Result<bool, StoreError> {
+    if new_optional
+        && s02_candidate
+        && matches!(
+            event,
+            Event::ConditionalPublish {
+                authority: None,
+                ..
+            }
+        )
+    {
+        // Validated binds this event to an exact Transfer Reserve and a
+        // FeeContribution. The contribution is a fresh authored dependency
+        // with retained input locks and change leaves, and its one group
+        // settlement creates no further owner claim or financial original.
+        // All exact dependency and actual completion headroom checks still run.
+        return Ok(false);
+    }
     if new_optional && capacity == Capacity::DposB03Local && b04.is_some() {
         if let Event::Reserve(raw) | Event::Publish { payment: raw, .. } = event {
             let candidate =
@@ -6071,6 +6095,67 @@ fn check_p8_dependency_capacity_with_local_limit(
 mod p8_capacity_tests {
     use super::*;
     #[test]
+    fn s02_conditional_originals_keep_exact_headroom_for_all_eight_slots() {
+        // This fixture constructs the event and prospective writer counters.
+        // Proof, target Reserve and binding validation belong to Validated.
+        let contribution = Event::ConditionalPublish {
+            target: vec![1],
+            payment: vec![2],
+            rc: vec![3],
+            binding: cec_core::conditional::ConditionalBinding {
+                context: [1; 32],
+                target: [2; 32],
+                contribution: [3; 32],
+                exclusion: [4; 32],
+                slot: 7,
+            },
+            authority: None,
+        };
+        let capacity = Capacity::DposB03Local;
+        let historical =
+            profile_completion_padding(true, &contribution, capacity, None, false).unwrap();
+        let current = profile_completion_padding(true, &contribution, capacity, None, true).unwrap();
+        assert!(historical);
+        assert!(!current);
+        assert!(
+            profile_completion_padding(true, &Event::Receipt(vec![]), capacity, None, true).unwrap()
+        );
+
+        let per = 16 * 1024 + 3 * (41 + AuthorityTag::SIZE + 4 + 32 * 64) + 128;
+        let local_limit = cec_core::pndr_dpos_b10_a8_binding::LOCAL_FINANCIAL_FACTS;
+        let originals = 1 + cec_core::conditional::MAX_CONTRIBUTIONS;
+        let check = |padding, typed_debt, bytes| {
+            check_p8_dependency_capacity_with_local_limit(
+                originals,
+                originals,
+                bytes,
+                bytes,
+                per,
+                padding,
+                typed_debt,
+                capacity,
+                local_limit,
+            )
+        };
+        let exact_bytes = originals * per;
+        assert!(matches!(
+            check(historical, 0, exact_bytes),
+            Err(StoreError::Busy)
+        ));
+        let typed_debt = local_limit - originals;
+        assert!(check(current, typed_debt, exact_bytes).is_ok());
+        assert!(matches!(
+            check(current, typed_debt + 1, exact_bytes),
+            Err(StoreError::Busy)
+        ));
+        let byte_bound = capacity.max_origin_dependency_bytes() - typed_debt * per;
+        assert!(check(current, typed_debt, byte_bound).is_ok());
+        assert!(matches!(
+            check(current, typed_debt, byte_bound + 1),
+            Err(StoreError::Busy)
+        ));
+    }
+    #[test]
     fn a8_local_provision_retains_count_byte_and_fresh_work_checks() {
         let capacity = Capacity::DposB03Local;
         let per = 16 * 1024 + 3 * (41 + AuthorityTag::SIZE + 4 + 32 * 64) + 128;
@@ -6513,7 +6598,9 @@ mod p8_capacity_tests {
                     Capacity::DposS06Local,
                 ] {
                     assert!(optional_completion_padding(true, &event, capacity).unwrap());
-                    assert!(b04_completion_padding(true, &event, capacity, None).unwrap());
+                    assert!(
+                        profile_completion_padding(true, &event, capacity, None, false).unwrap()
+                    );
                 }
                 assert!(
                     !optional_completion_padding(false, &event, Capacity::DposB03Local).unwrap()
@@ -6644,14 +6731,24 @@ mod p8_capacity_tests {
                 rc: vec![],
             },
         ] {
-            assert!(!b04_completion_padding(true, &event, capacity, Some(&extension)).unwrap());
-            assert!(b04_completion_padding(true, &event, capacity, None).unwrap());
             assert!(
-                b04_completion_padding(true, &event, Capacity::Legacy, Some(&extension)).unwrap()
+                !profile_completion_padding(true, &event, capacity, Some(&extension), false)
+                    .unwrap()
+            );
+            assert!(profile_completion_padding(true, &event, capacity, None, false).unwrap());
+            assert!(
+                profile_completion_padding(true, &event, Capacity::Legacy, Some(&extension), false)
+                    .unwrap()
             );
             assert!(
-                b04_completion_padding(true, &event, Capacity::DposS06Local, Some(&extension))
-                    .unwrap()
+                profile_completion_padding(
+                    true,
+                    &event,
+                    Capacity::DposS06Local,
+                    Some(&extension),
+                    false,
+                )
+                .unwrap()
             );
         }
     }
