@@ -602,7 +602,7 @@ def conditional_continuation(live, previous, revision):
     return target[0]
 
 
-def protected_continuation(live, initial, previous, revision, stage):
+def protected_continuation(live, revision, *, initial, previous, stage):
     rows = read(previous / "cleanup.json")
     need(all(row["group_empty"] and not row["forced"] for row in rows)
          and sum(row["label"] == "protected-protected" for row in rows) == 1,
@@ -673,6 +673,10 @@ def run(args):
               if args.resume_fee else root / "ordinary-live-protected-guarded"
               if args.resume_protected_guarded else root / "ordinary-live-protected-reopened"
               if protected_revision else previous)
+    if args.attempt_label is not None:
+        need(args.resume_protected_guarded and artifacts.NAME.fullmatch(args.attempt_label),
+             "S02_GUARDED_ATTEMPT_LABEL")
+        output = output.with_name(output.name + "-" + args.attempt_label)
     a8.b07.private_directory(output)
     with s01.controller_lock(root):
         prior_controller = read(root / "prepared.json")["controller_sha256"] if retained else None
@@ -688,7 +692,8 @@ def run(args):
                 checkpoint, stage = root / "ordinary-live-protected-reopened", "guarded"
             else:
                 checkpoint, stage = previous, "saved" if args.resume_protected_saved else "enrolled"
-            protected = protected_continuation(live, previous, checkpoint, protected_revision, stage)
+            protected = protected_continuation(live, protected_revision, initial=previous,
+                                                previous=checkpoint, stage=stage)
         try:
             live.mark("t01_environment", qualification="DEV_HOST", machine=platform.machine(),
                       kernel=platform.release(), cpu_affinity=len(os.sched_getaffinity(0)),
@@ -753,6 +758,7 @@ def main():
     continuation.add_argument("--resume-protected", metavar="OWNER_REVISION_BUILD")
     continuation.add_argument("--resume-protected-saved", metavar="OWNER_REVISION_BUILD")
     continuation.add_argument("--resume-protected-guarded", metavar="OWNER_REVISION_BUILD")
+    measure.add_argument("--attempt-label")
     measure.set_defaults(action=run)
     args = parser.parse_args()
     args.action(args)
