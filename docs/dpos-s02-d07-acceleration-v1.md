@@ -87,3 +87,33 @@ remain the owning paths. This avoids a second fee engine, shadow financial
 ledger or unverified clock. Storage samples describe the observed local
 allocation and warm-cache cost. Hardware qualification, final public D07
 numerical policy and final D05 approval remain pending.
+
+
+## Protected selection result
+
+The selected build executes source
+`08882544e3374a30c7e6bb3d1f25cf4d510bd6eb`. The enrolled wallet refused
+a missing policy, delivery without approval and a grant for a changed
+fee. It verified the approved two-atom original after a lost reply and
+kept its UNKNOWN receipt intact. The second client, reopened actor and
+same-pair restored payer each refused an independently funded excess
+offer. A separately approved policy change permitted a second,
+one-atom offer.
+
+The restored payer verified the second certificate at signed history
+floor 50. The first offer and its unchanged target settled at H57,
+authenticated by signed H58. The wallet recorded `VerifiedFinal` and
+`RetiredUncollected` for the two originals and reserved principal fell
+from 600 atoms to zero. Independent replay through F63 with signed H64
+found one exact group, three fee atoms distributed once, zero fee holding
+and the omitted input unspent. A survivor quorum signed H66 while a
+validator was stopped. The same validator custody reopened and signed
+H73 after 98.493 seconds with ordinary OS caches. All 51 live process
+groups and 34 preparation groups stopped without force.
+
+The protected journey used one continuously running provider coordinator
+across the same-pair handoff. The pinned coordinator has no supported
+restart path from the restored factors. The retained prior H105 and
+H56 preparations preserve the original requests and staged evidence.
+
+[Configuration proposal](dpos-s02-d05-recommendation-v1.md) · [S02 support report](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B10/S02/SUMMARY.md)

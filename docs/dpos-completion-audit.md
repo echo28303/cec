@@ -1858,3 +1858,20 @@ the inactive backend and the workload and dependency boundaries for S02/T01.
 Final D05 numbers, applicable external acceptance and T01–T04 release
 qualification remain outstanding. B10 remains PARTIAL and public activation
 remains disabled.
+
+
+### 2026-11-21 UTC — S02 protected manual fee acceleration
+
+The inactive S02 candidate implements the November 20 D07 amendment.
+The protected wallet approved the exact two-atom offer, retained its
+UNKNOWN receipt and enforced the selected cap across client and actor
+reopen and same-pair restore. The winning group settled at H57. Signed
+H58 authenticated the wallet's collected and uncollected dispositions.
+Independent replay found three fee atoms distributed once, zero held
+and the omitted input unspent.
+
+T01 remains provisional on the development host. D05 v1 remains
+proposed pending owner selection. B10 and external acceptance remain
+partial. The public network remains inactive.
+
+[S02 result](dpos-s02-d07-acceleration-v1.md) · [D05 proposal](dpos-s02-d05-recommendation-v1.md)
