@@ -340,14 +340,20 @@ impl LocalState {
                 .is_some_and(|cut| cut.released.is_none())
             || self.halted
             || self.learned.halted
-            || !self.conditional.is_empty()
-            || !self.learned.conditional.is_empty()
         {
             return Err(Error::InvalidState);
         }
         let retiring: BTreeSet<Id> = ids.iter().copied().collect();
         if retiring.len() != ids.len() {
             return Err(Error::InvalidState);
+        }
+        for binding in self.conditional.values().chain(&self.learned.conditional) {
+            if retiring.contains(&binding.target)
+                || retiring.contains(&binding.contribution)
+                || retiring.contains(&binding.statement_id()?)
+            {
+                return Err(Error::InvalidState);
+            }
         }
         for tx in &retiring {
             let fact = self.facts.get(tx).ok_or(Error::InvalidState)?;
@@ -1551,6 +1557,76 @@ mod completion_capacity_tests {
             assert_eq!(state.reserve(&facts(index)), Ok(Outcome::NewIntent));
         }
         assert_eq!(state.reserve(&facts(38)), Err(Error::CapacityExhausted));
+    }
+
+    #[test]
+    fn settled_ordinary_projection_retires_without_removing_conditional_evidence() {
+        let (_, context, keys, roster) = fixture();
+        let mut state = LocalState::new(context, 0, &roster).unwrap();
+        state
+            .enable_handover_with_capacity(Capacity::DposB03Local)
+            .unwrap();
+        state.enable_retained_handover_intervals().unwrap();
+        state.enable_a8_local_financial_facts().unwrap();
+        state.enable_s01_financial_projection().unwrap();
+
+        let note = |id, nullifier| PaymentFacts {
+            nullifiers: vec![[nullifier; 32]],
+            output_count: 1,
+            authority: None,
+            ..facts(id)
+        };
+        let target = note(1, 21);
+        let collected = note(2, 22);
+        let omitted = note(3, 23);
+        let reuse = note(4, 23);
+        let reserve = reserve_certificate(context, &keys, &roster, &target);
+        let binding = |contribution: &PaymentFacts, slot| crate::conditional::ConditionalBinding {
+            context: [41; 32],
+            target: target.tx,
+            contribution: contribution.tx,
+            exclusion: [42; 32],
+            slot,
+        };
+        let collected_binding = binding(&collected, 0);
+        let omitted_binding = binding(&omitted, 1);
+        state.reserve(&target).unwrap();
+        state
+            .conditional_publish(&target, &collected, collected_binding, &reserve)
+            .unwrap();
+        state
+            .conditional_publish(&target, &omitted, omitted_binding, &reserve)
+            .unwrap();
+        state.checkpoint(&[target.clone(), collected.clone()]).unwrap();
+        assert!(state.conditional_retired(&omitted.tx));
+        state.reserve(&reuse).unwrap();
+        state.checkpoint(std::slice::from_ref(&reuse)).unwrap();
+
+        // Projection-level DATA. The owning writer authenticates the actual
+        // completion, archive row, and exact inclusion at the shared cut.
+        state.learned = state.handover_projection().unwrap();
+        state.record_completed_handover([91; 32]).unwrap();
+        let before_retirement = state.clone();
+        for protected in [target.tx, collected.tx, omitted.tx] {
+            assert_eq!(
+                state.retire_checkpointed_financial_facts(&[reuse.tx, protected]),
+                Err(Error::InvalidState)
+            );
+            assert_eq!(state, before_retirement);
+        }
+        state.retire_checkpointed_financial_facts(&[reuse.tx]).unwrap();
+
+        let kept = state.handover_projection().unwrap();
+        assert_eq!(kept.conditional, before_retirement.handover_projection().unwrap().conditional);
+        assert_eq!(kept.payment_facts(), &[target.clone(), collected, omitted.clone()]);
+        assert!(state.target_terminal(&target.tx));
+        assert!(state.conditional_retired(&omitted.tx));
+        assert!(!state.signing_permitted(
+            Phase::ConditionalPublish,
+            omitted_binding.statement_id().unwrap()
+        ));
+        assert_eq!(state.checkpoint_spends().get(&reuse.nullifiers[0]), Some(&reuse.tx));
+        assert_eq!(state.reserve(&reuse), Ok(Outcome::AlreadyCheckpointed));
     }
 
     #[test]

@@ -2280,8 +2280,14 @@ impl State {
             return Ok(());
         }
         let projection = self.local.handover_projection()?;
-        if projection.halted || !projection.conditional.is_empty() {
+        if projection.halted {
             return Ok(());
+        }
+        // Conditional obligations and terminal evidence remain in the active
+        // projection, including their exact target, addition and vote IDs.
+        let mut conditional_ids = BTreeSet::new();
+        for binding in projection.conditional {
+            conditional_ids.extend([binding.target, binding.contribution, binding.statement_id()?]);
         }
         let cut = transition
             .target
@@ -2292,7 +2298,7 @@ impl State {
         let settled = self
             .dependency_inclusions()?
             .into_iter()
-            .filter(|(_, (height, _))| *height <= cut)
+            .filter(|(tx, (height, _))| *height <= cut && !conditional_ids.contains(tx))
             .collect::<Vec<_>>();
         if settled.is_empty() {
             return Ok(());

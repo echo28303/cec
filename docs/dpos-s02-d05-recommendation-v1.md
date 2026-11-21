@@ -1,0 +1,49 @@
+# S02 D05 configuration recommendation v1
+
+**D05_PROPOSED_NOT_FROZEN.** Owner selection remains pending. The measurements
+are from the S02 development workstation. X04 and formal T01 qualification
+remain pending. [S02 candidate and measurement contract](dpos-s02-d07-acceleration-v1.md)
+
+The first native measurement used four original validators and four writers
+on one Ryzen 9 9950X workstation with 123 GiB RAM and ext4 on NVMe. The
+isolated network used IPv4 loopback and signed native headers with SystemClock.
+Between H1 and H10, seven steady intervals were 12.334–12.408 seconds, with
+a median of 12.343 seconds. The two longer intervals were 198.700 seconds
+from the genesis timestamp to the first subsequent header and 194.752
+seconds across the controlled process stop and reopen. Both remain in the
+sample. At H10, the four-role cluster and controller used 2.96 GB sampled
+RSS, 328 MB allocated run storage excluding executable objects, and 2,032
+inodes. These observations include ordinary OS cache behavior.
+
+The corrected node completed the same original fee group at H22. Its 7,872-byte
+frame contained a 3,540-byte Transfer and a 3,612-byte contribution, each with
+a 3,296-byte proof. Candidate-only weighted work was 3,550 and 3,625. The
+shared group and checkpoint limits also account for framing, certificates
+and other state work. Submission took 0.587 seconds at the node. Inclusion
+was observed 11.303 seconds after submission began and its signed successor
+at 23.567 seconds. The independent F22 replay took 0.859 seconds after
+13.564 seconds of genesis loading. Three atoms were distributed once, the
+fee holding was zero at the checked cut, and the omitted input was unspent.
+
+| Parameter | Recommendation and basis |
+| --- | --- |
+| Cadence | **PROPOSED** 12 seconds and five blocks per epoch for the initial synthetic testnet. The measured steady range leaves an observed 0.334–0.408-second per-header overhead on this host. Repeat the workload under the accepted X04 network before freezing either value. |
+| Initial operator test envelope | **PROPOSED** validate a single validator on at least eight logical CPUs, 16 GiB RAM and durable local SSD storage with authenticated time and monitored free bytes/inodes. This is a target for X04 measurement. The S02 workstation hosted all four validators, and its sampled RSS included shared process pages. Keep provider copies on separately provisioned storage for release availability. |
+| Block and wire bounds | **MEASURED** settings of 1,048,576 checkpoint/public bytes, 2,000,000 weighted work, 64 transactions, 67,000 candidate bytes, 131,072 frame bytes and eight conditional slots. The committed permission validated the future eight-slot envelope. The measured group used one addition. **PROPOSED** retain these ceilings for the next representative test and establish loaded physical headroom before release. |
+| Verification and admission | **PROPOSED** start the next test with 12 pending requests and one collector per node, the current measured local settings. Two simultaneous real conditional requests produced one native BUSY reply. Native cadence continued while the writers deferred the optional work. |
+| Fees and manual exposure | **PROPOSED** retain ordinary CEC fees including zero, NAM3 NoExpiration or inclusive ThroughHeight, and exact manual Transfer contributions through the protected payer. User-chosen total atoms, approval count, block window and pending limits apply before each new offer. Numeric public defaults remain **NOT_ESTABLISHED**. PNDR service fees keep their independent policy. |
+| Eligibility and issuance | **PROPOSED** a positive one-atom self-bond eligibility floor for the controlled synthetic allocation, using the floor already exercised by the four-validator candidate. Open-admission anti-abuse economics and a public vesting/issuance schedule remain **NOT_ESTABLISHED**. Bind the intended synthetic inventory, authorized issuer and vesting schedule to the release descriptor before the corresponding tests. |
+| Trust, evidence and membership | **MEASURED** settings of five days of trust, six days of evidence and seven days of unbonding in the local profile. **PROPOSED** keep these values for the next synthetic test. Keep historical private signer slots, complete handovers, a recent independently authenticated header and original-custody recovery. The maintained profile bounds the active validator set at 32. S01 and A8 supply their original historical acceptance scopes. |
+| Retained state and operational response | **PROPOSED** preserve the Path A history obligations with measured growth, free-space refusal and original custody under D04. Label 64 GiB and 65,536 free inodes as local run floors. Permanent retention headroom and recovery after physical faults require the accepted deployment and T03 evidence. B09 participation remains observation-only. |
+
+Terminal noncollection releases the omitted input after authenticated
+reconciliation. An exact conditional binding and its duties still occupy
+retained financial history. The proposed release needs a measured bound
+for that growth. Completed handovers can archive unrelated settled facts
+without removing those conditional bindings.
+
+X01 owns the actual trusted product approval and limit-setting join. X02
+owns the public operator display. X03 owns the provider availability and
+retention commitment. X04 owns the representative deployment environment.
+X05 is inapplicable to the selected synthetic-only distribution. B10
+remains partial, with T02, T03 and T04 still separate.
