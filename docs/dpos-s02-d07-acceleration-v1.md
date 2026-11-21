@@ -50,7 +50,9 @@ FeeContribution. Its permit selects the exact payer and provider workers,
 and the same-pair restore checks the recovered writer's native-use guard.
 Contribution confirmation and proof preparation use the payer's enrolled
 protected change bundle. They verify its signed role, destination and
-context, and respect any retained contact history and time floor.
+context, and respect any retained contact history and time floor. The
+same-account handoff retains the signed bundle under the restored wallet's
+protected record key before opening its actor.
 
 ## T01 development run
 

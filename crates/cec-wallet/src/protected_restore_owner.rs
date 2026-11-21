@@ -14,6 +14,7 @@ const LOCK_RECORD: &str = "restored-runtime-lock";
 const LOCK_FILE: &str = "owner-runtime.lock";
 const SELECTION_MAX: usize = 4096;
 const LOCK_MAX: usize = 128;
+const CHANGE_BUNDLE_MAX: usize = cec_crypto::pndr_contacts::BUNDLE_BODY_LEN + 64;
 
 /// One native-owned opening. It cannot be serialized or reconstructed from a
 /// report. Preview remains read-only; exact Start consent precedes join().
@@ -248,6 +249,15 @@ impl SelectedOwner {
         {
             return Err(WalletError::RecoveryGuarded);
         }
+        let change_bundle = cec_core::pndr_dpos_s02_binding::run_for_owner(&self.directory)
+            .map(|_| {
+                record_read(
+                    &self.records,
+                    &self.directory.join("change-bundle"),
+                    CHANGE_BUNDLE_MAX,
+                )
+            })
+            .transpose()?;
         let report = self.with_kit_custody(trust, |custody| {
             crate::pndr_owner_restore::restore_protected(
                 request,
@@ -290,6 +300,14 @@ impl SelectedOwner {
             &lock,
             LOCK_MAX,
         )?;
+        if let Some(bundle) = change_bundle {
+            retain_record(
+                &destination_records,
+                &destination.join("change-bundle"),
+                &bundle,
+                CHANGE_BUNDLE_MAX,
+            )?;
+        }
         let selection = RestoredSelection {
             schema: "cec-selected-restored-owner-v1".into(),
             original: Sha256::digest(self.original.0).into(),
@@ -478,6 +496,9 @@ impl SelectedOwner {
         }
         encrypted_paths.insert(report.writer_context.clone());
         encrypted_paths.insert(self.directory.join("setup-secrets"));
+        if cec_core::pndr_dpos_s02_binding::run_for_restored(&self.directory).is_some() {
+            encrypted_paths.insert(self.directory.join("change-bundle"));
+        }
         Ok(crate::pndr_owner_services::SelectedServiceCustody {
             financial_identity: self.wrapping.clone(),
             backend: OriginalBackendCredential::from_custody(&self.backend)?,
