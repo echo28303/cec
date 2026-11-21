@@ -433,7 +433,9 @@ fn swap_fixture(branch: cec_nam::swap::Branch) -> (SelectedOutputDisclosureV1, C
     if branch == Branch::Funding {
         statement.nullifiers = vec![field(23)];
     }
-    candidate.body = statement.body(record.context.clone()).unwrap();
+    candidate.body = statement
+        .body(record.context.clone(), candidate.body.admission)
+        .unwrap();
     record.transaction = candidate.identity().unwrap();
     (record, candidate)
 }
