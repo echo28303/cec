@@ -128,8 +128,10 @@ pub(super) fn worker(driver: &Driver, role: u8, paths: &[&Path]) -> Result<Worke
         endpoint.join("sb/config"),
     ];
     let bounds = [160, 234, 16384, 16384, 16384, 16384];
-    let directory =
-        Path::new("/dev/shm").join(format!("cec-s01b-worker-{}", hex_id(&l::random()?)));
+    // S02's enclosing mount hides the historical fixture roots that select
+    // /dev/shm channels. The exact payer endpoint is already on checked tmpfs.
+    let scratch = if s02 { owner } else { Path::new("/dev/shm") };
+    let directory = scratch.join(format!("cec-s01b-worker-{}", hex_id(&l::random()?)));
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(&directory)

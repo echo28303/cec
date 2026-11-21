@@ -1,8 +1,9 @@
 # S02 D05 configuration recommendation v1
 
-**D05_PROPOSED_NOT_FROZEN.** Owner selection remains pending. The measurements
-are from the S02 development workstation. X04 and formal T01 qualification
-remain pending. [S02 candidate and measurement contract](dpos-s02-d07-acceleration-v1.md)
+**D05_PROPOSED_NOT_FROZEN / OWNER_DECISION_PENDING.** T01 measurements are
+`DEV_HOST` evidence from the S02 development workstation. The X04 deployment
+environment and formal T01 qualification remain pending.
+[S02 candidate and measurement contract](dpos-s02-d07-acceleration-v1.md)
 
 The first native measurement used four original validators and four writers
 on one Ryzen 9 9950X workstation with 123 GiB RAM and ext4 on NVMe. The
@@ -36,11 +37,11 @@ allocated with 4.37 MB of logical content. The snapshot reports both measures.
 | Parameter | Recommendation and basis |
 | --- | --- |
 | Cadence | **PROPOSED** 12 seconds and five blocks per epoch for the initial synthetic testnet. The measured steady range leaves an observed 0.334–0.408-second per-header overhead on this host. Repeat the workload under the accepted X04 network before freezing either value. |
-| Initial operator test envelope | **PROPOSED** validate a single validator on at least eight logical CPUs, 16 GiB RAM and durable local SSD storage with authenticated time and monitored free bytes/inodes. This is a target for X04 measurement. The S02 workstation hosted all four validators, and its sampled RSS included shared process pages. Keep provider copies on separately provisioned storage for release availability. |
+| Initial operator test envelope | **PROPOSED** validate a single validator on eight logical CPUs, 16 GiB RAM and at least 128 GiB of dedicated durable local SSD space, with 64 GiB free at the start of the selected test. Size memory to cover proof-verifier and replay bursts. Measure physical I/O with a separate provider host and a representative authenticated network and clock. S02 hosted all four validators together, and its sampled RSS includes shared process pages. The proposed SSD capacity is for the next bounded X04 test. |
 | Block and wire bounds | **MEASURED** settings of 1,048,576 checkpoint/public bytes, 2,000,000 weighted work, 64 transactions, 67,000 candidate bytes, 131,072 frame bytes and eight conditional slots. The committed permission validated the future eight-slot envelope. The measured group used one addition. **PROPOSED** retain these ceilings for the next representative test and establish loaded physical headroom before release. |
 | Verification and admission | **PROPOSED** start the next test with 12 pending requests and one collector per node, the current measured local settings. Two simultaneous real conditional requests produced one native BUSY reply. Native cadence continued while the writers deferred the optional work. |
 | Fees and manual exposure | **PROPOSED** retain ordinary CEC fees including zero, NAM3 NoExpiration or inclusive ThroughHeight, and exact manual Transfer contributions through the protected payer. User-chosen total atoms, approval count, block window and pending limits apply before each new offer. Numeric public defaults remain **NOT_ESTABLISHED**. PNDR service fees keep their independent policy. |
-| Eligibility and issuance | **PROPOSED** a positive one-atom self-bond eligibility floor for the controlled synthetic allocation, using the floor already exercised by the four-validator candidate. Open-admission anti-abuse economics and a public vesting/issuance schedule remain **NOT_ESTABLISHED**. Bind the intended synthetic inventory, authorized issuer and vesting schedule to the release descriptor before the corresponding tests. |
+| Eligibility and issuance | **PROPOSED** a positive one-atom self-bond eligibility floor for the controlled synthetic allocation, using the floor already exercised by the four-validator candidate. **PROPOSED** for the next bounded vesting test, origin height 0 and one block between each of 45 synthetic tranches, with eligibility at H1 through H45. The B08 fixture previously exercised this compressed schedule and verified zero issuance from delivery. Open-admission economics and a public vesting/issuance schedule remain **NOT_ESTABLISHED**. Bind the selected synthetic inventory, authorized issuer and vesting schedule in the release descriptor before its tests. [B08 fixture](dpos-b08-genesis-vesting-continuity.md#frozen-synthetic-fixture) |
 | Trust, evidence and membership | **MEASURED** settings of five days of trust, six days of evidence and seven days of unbonding in the local profile. **PROPOSED** keep these values for the next synthetic test. Keep historical private signer slots, complete handovers, a recent independently authenticated header and original-custody recovery. The maintained profile bounds the active validator set at 32. S01 and A8 supply their original historical acceptance scopes. |
 | Retained state and operational response | **PROPOSED** preserve the Path A history obligations with measured growth, free-space refusal and original custody under D04. Label 64 GiB and 65,536 free inodes as local run floors. Permanent retention headroom and recovery after physical faults require the accepted deployment and T03 evidence. B09 participation remains observation-only. |
 
