@@ -20,6 +20,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 pub(crate) const RECORD_BYTES: usize = 128 * 1024;
@@ -622,7 +623,10 @@ impl OriginalCommandRoute {
         self.check_route_client(client)?;
         self.record.verify_request(retained)?;
         client.managed_identity()?;
-        let TypedRuntimeCommand::ContactPayment { operation: original } = retained.command() else {
+        let TypedRuntimeCommand::ContactPayment {
+            operation: original,
+        } = retained.command()
+        else {
             return Err(ClientError::Context);
         };
         let command = TypedRuntimeCommand::ContactPayment {
@@ -704,6 +708,30 @@ pub struct RuntimeClient {
     public_budget: Option<cec_swap_core::public_store::SharedRoleBudget>,
     protection: Option<crate::protected_records::SelectedRecordKey>,
     managed: Option<ManagedSession>,
+    financial_dispatch_attempts: AtomicU64,
+    financial_dispatch_writes: AtomicU64,
+}
+
+fn is_pndr_financial_dispatch(command: &TypedRuntimeCommand) -> bool {
+    #[cfg(feature = "pndr-send-candidate")]
+    {
+        use crate::pndr_api::Command;
+        matches!(
+            command,
+            TypedRuntimeCommand::ContactPayment {
+                operation: Command::Confirm { .. }
+                    | Command::Supply { .. }
+                    | Command::Reserve { .. }
+                    | Command::Contribute { .. }
+                    | Command::Continue { .. },
+            } | TypedRuntimeCommand::RecoveredOperationContinue { .. }
+        )
+    }
+    #[cfg(not(feature = "pndr-send-candidate"))]
+    {
+        let _ = command;
+        false
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -2330,6 +2358,11 @@ impl RuntimeClient {
             return runtime_ipc::call_guarded(&self.socket, command, guard)
                 .map_err(|_| ClientError::UnknownQueryOriginal);
         };
+        let financial = is_pndr_financial_dispatch(&command);
+        if financial {
+            self.financial_dispatch_attempts
+                .fetch_add(1, Ordering::Relaxed);
+        }
         let cleanup = crate::interactive_authority::classify(&command) == ActionClass::Cleanup;
         if cleanup {
             return runtime_ipc::call(&self.socket, command)
@@ -2348,21 +2381,45 @@ impl RuntimeClient {
             }
         };
         let chain_command = command.clone();
-        let response = runtime_ipc::call_authorized_guarded(&self.socket, command, wire, || {
-            guard()?;
-            managed
-                .authority
-                .check_chain(&chain_command)
-                .map_err(|_| runtime_ipc::IpcError::Permissions)?;
-            managed
-                .check()
-                .map_err(|_| runtime_ipc::IpcError::Permissions)
-        })
+        let response = runtime_ipc::call_managed_guarded(
+            &self.socket,
+            command,
+            wire,
+            || {
+                guard()?;
+                managed
+                    .authority
+                    .check_chain(&chain_command)
+                    .map_err(|_| runtime_ipc::IpcError::Permissions)?;
+                managed
+                    .check()
+                    .map_err(|_| runtime_ipc::IpcError::Permissions)
+            },
+            || {
+                if financial {
+                    self.financial_dispatch_writes
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            },
+        )
         .map_err(|_| ClientError::UnknownQueryOriginal)?;
         managed
             .authority
             .publish_session(&managed.session, || response)
             .map_err(|_| ClientError::Authorization)
+    }
+
+    /// Process-local diagnostics for this managed client's PNDR payment
+    /// commands, including explicit recovery aliases. Returns calls reaching
+    /// IPC dispatch and complete request frames written to the socket.
+    /// Take comparisons outside in-flight calls. A write alone proves neither
+    /// actor acceptance nor a monetary effect. Local approval and durable
+    /// attempt gates precede this dispatch boundary.
+    pub fn financial_dispatch_counts(&self) -> (u64, u64) {
+        (
+            self.financial_dispatch_attempts.load(Ordering::Relaxed),
+            self.financial_dispatch_writes.load(Ordering::Relaxed),
+        )
     }
 
     #[cfg(feature = "pndr-send-candidate")]
@@ -2615,6 +2672,8 @@ impl RuntimeClient {
             public_budget,
             protection,
             managed,
+            financial_dispatch_attempts: AtomicU64::new(0),
+            financial_dispatch_writes: AtomicU64::new(0),
         })
     }
 
@@ -6530,10 +6589,11 @@ mod tests {
         ));
         let receipt_path = client.receipt_file(&retained).unwrap();
         let held_receipt = receipt_path.with_extension("held");
+        let before_missing_records = client.financial_dispatch_counts();
         fs::rename(&receipt_path, &held_receipt).unwrap();
         assert!(matches!(
             client.continue_original_contact_payment_authorized(&retained, &selection, &wire),
-            Err(ClientError::PrivateFile)
+            Err(ClientError::UnknownQueryOriginal)
         ));
         assert_eq!(
             fs::read(client.request_file(&retained).unwrap()).unwrap(),
@@ -6553,6 +6613,7 @@ mod tests {
         ));
         assert_eq!(fs::read(&receipt_path).unwrap(), receipt_bytes);
         fs::rename(&held_request, &request_path).unwrap();
+        assert_eq!(client.financial_dispatch_counts(), before_missing_records);
         let mut changed_cut = selection.clone();
         changed_cut.evidence = [93; 32];
         assert!(matches!(
@@ -6575,6 +6636,7 @@ mod tests {
             response.command_id = Some(id);
             message.reply.send(response).unwrap();
         });
+        let (attempts, writes) = client.financial_dispatch_counts();
         assert!(
             client
                 .continue_original_contact_payment_authorized(&retained, &selection, &wire)
@@ -6583,6 +6645,10 @@ mod tests {
                 == ResponseStatus::Unknown
         );
         actor.join().unwrap();
+        assert_eq!(
+            client.financial_dispatch_counts(),
+            (attempts + 1, writes + 1)
+        );
         assert!(matches!(
             client.continue_original_contact_payment_authorized(&retained, &selection, &wire),
             Err(ClientError::Authorization)

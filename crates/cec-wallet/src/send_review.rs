@@ -197,7 +197,7 @@ impl FinancialReviewView {
             plan_valid_until: plan.plan_valid_until,
             service_allowance: service_allowance(quote.service_allowance).into(),
             recipient_message: quote.memo.clone(),
-            message_audience: "Recipient-visible message for the exact recipient root/destination above, included in the approved payment delivery; not an owner-only annotation.".into(),
+            message_audience: "Intended for the exact recipient root and destination above. This payment cannot deliver message text.".into(),
             fee_estimate: plan.estimate.clone(),
             warnings,
             unavailable_facts,
@@ -508,7 +508,7 @@ impl BatchFinancialReviewView {
             plan_valid_until: plan.plan_valid_until,
             service_allowance: service_allowance(quote.service_allowance).into(),
             recipient_message: quote.memo.clone(),
-            message_audience: "Recipient-visible message for every exact recipient root and destination above, included in each recipient's payment delivery.".into(),
+            message_audience: "Intended for every exact recipient root and destination above. This payment cannot deliver message text.".into(),
             fee_estimate: plan.fee_estimate.cloned(),
             warnings,
             unavailable_facts: unavailable_facts(plan.fee_estimate),
@@ -864,7 +864,8 @@ mod tests {
         }
         assert!(text.contains("1.23456 units; 123456 atoms; precision 5"));
         assert!(text.contains("exact recipient message"));
-        assert!(text.contains("Message audience: Recipient-visible"));
+        assert!(text.contains("Message audience: Intended for the exact recipient"));
+        assert!(text.contains("This payment cannot deliver message text."));
         assert!(text.contains("1300"));
         assert!(text.contains("2500"));
         assert!(text.contains("2000"));
@@ -1022,7 +1023,8 @@ mod tests {
         assert_eq!(view.changes[0].decimal, "0.04242");
         let text = view.render_text();
         assert!(text.contains("exact recipient message"));
-        assert!(text.contains("Message audience: Recipient-visible"));
+        assert!(text.contains("Message audience: Intended for every exact recipient"));
+        assert!(text.contains("This payment cannot deliver message text."));
         assert!(text.contains("0.04242 units; 4242 atoms; precision 5"));
         assert!(text.contains(&hex::encode([27; 32])));
         assert!(text.contains("Recipient policy expires (service clock): 1600"));

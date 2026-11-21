@@ -178,30 +178,32 @@ def save_anchor(lab, history, kind):
         lab.atomic_json(answer, history.last)
 
 
-def observe_activity(lab, controller, history, handovers, executable, selection):
-    with (ROOT / "managed-activity-live.log").open("xb") as output:
+def observe_activity(lab, controller, history, handovers, executable, selection, *,
+                     phase, label, startup_budget):
+    with (ROOT / f"managed-{phase}.log").open("xb") as output:
         process = subprocess.Popen(
-            [str(executable), str(selection), "--phase", "activity-live"],
+            [str(executable), str(selection), "--phase", phase],
             cwd=SOURCE,
             env={**os.environ, "RAYON_NUM_THREADS": "4"},
             stdout=output,
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
-        deadline = time.monotonic() + 4200
+        deadline = time.monotonic() + startup_budget if startup_budget is not None else None
         funding = ROOT / "funding-origin"
         funded = False
         try:
             while process.poll() is None:
                 if not funded and funding.is_file() and funding.stat().st_size == 8:
-                    deadline = min(deadline, time.monotonic() +
-                                   max(0, controller.funded_until() - time.time()))
+                    cutoff = time.monotonic() + max(0, controller.funded_until() - time.time())
+                    deadline = min(deadline, cutoff) if deadline is not None else cutoff
                     funded = True
                 handovers.tick()
                 history.advance(history.current_height() - 1)
                 save_anchor(lab, history, "start")
                 save_anchor(lab, history, "cold")
-                lab.require(time.monotonic() < deadline, "S07_MANAGED_ACTIVITY_TIMEOUT")
+                lab.require(deadline is None or time.monotonic() < deadline,
+                            f"{label}_MANAGED_TIMEOUT")
                 time.sleep(1)
         finally:
             if process.poll() is None:
@@ -216,14 +218,14 @@ def observe_activity(lab, controller, history, handovers, executable, selection)
                     os.killpg(process.pid, signal.SIGTERM)
                 except ProcessLookupError:
                     pass
-        lab.require(process.returncode == 0, "S07_MANAGED_ACTIVITY_FAILED")
+        lab.require(process.returncode == 0, f"{label}_MANAGED_FAILED")
 
 
-def prepare(lab, controller, selection, selected):
+def prepare(lab, controller, selection, selected, label):
     executable = controller.pin(lab, selected["executable"])
     wallet = controller.pin(lab, selected["wallet"])
     guard = Path(selected["guard_candidate"])
-    lab.require(lab.digest(guard) == selected["guard_candidate_sha256_hex"], "S07_GUARD_CANDIDATE_PIN")
+    lab.require(lab.digest(guard) == selected["guard_candidate_sha256_hex"], f"{label}_GUARD_CANDIDATE_PIN")
     controller.invoke(lab, [executable, selection, "--phase", "identity"], "protected-identities", 180)
     plan = controller.make_plan(lab, selected, wallet=wallet, binding_schema=BINDING_SCHEMA)
     controller.invoke(
@@ -237,10 +239,10 @@ def prepare(lab, controller, selection, selected):
     return executable
 
 
-def run(lab, controller, selection, selected):
-    executable = prepare(lab, controller, selection, selected)
+def run(lab, controller, selection, selected, *, phase, label, startup_budget, monetary_gate):
+    executable = prepare(lab, controller, selection, selected, label)
     driver = NATIVE / "bin/cec-lab-driver.py"
-    lab = controller.load("s07_frozen_cec_lab", driver)
+    lab = controller.load("w16_w20_frozen_cec_lab", driver)
     native = lab.Run(NATIVE)
     history = controller.History(lab, native)
     manifest = native.manifest
@@ -250,7 +252,7 @@ def run(lab, controller, selection, selected):
         and manifest["resources"]["checkpoint_interval_ms"] == controller.BLOCK_INTERVAL_MS
         and permit["local_profile_hex"] == controller.LOCAL_PROFILE
         and permit["pndr_binding"]["schema_version"] == BINDING_SCHEMA,
-        "S07_NATIVE_SELECTION_BINDING",
+        f"{label}_NATIVE_SELECTION_BINDING",
     )
     controller.save(lab, ROOT / "proof-bindings.json", {
         "files_sha256": {name: manifest["immutable_files_sha256"][name] for name in (
@@ -270,13 +272,20 @@ def run(lab, controller, selection, selected):
         history.progress(handovers)
         deadline = time.monotonic() + 120
         while not handovers.tick():
-            lab.require(time.monotonic() < deadline, "S07_FINANCIAL_HANDOVER_READINESS")
+            lab.require(time.monotonic() < deadline, f"{label}_FINANCIAL_HANDOVER_READINESS")
             time.sleep(0.5)
-        controller.save(lab, ROOT / "monetary-counters-before.json", history.monetary_counts())
+        before = history.monetary_counts()
+        controller.save(lab, ROOT / "monetary-counters-before.json", before)
+        if monetary_gate:
+            lab.require(before == expected_counters(0), f"{label}_INITIAL_MONETARY_COUNTERS")
         try:
-            observe_activity(lab, controller, history, handovers, executable, selection)
+            observe_activity(lab, controller, history, handovers, executable, selection,
+                             phase=phase, label=label, startup_budget=startup_budget)
         finally:
-            controller.save(lab, ROOT / "monetary-counters-after.json", history.monetary_counts())
+            after = history.monetary_counts()
+            controller.save(lab, ROOT / "monetary-counters-after.json", after)
+        if monetary_gate:
+            lab.require(after == expected_counters(1), f"{label}_FINAL_MONETARY_COUNTERS")
     finally:
         try:
             handovers.stop()
@@ -284,48 +293,50 @@ def run(lab, controller, selection, selected):
             controller.invoke(lab, [*base, "stop", "--run", NATIVE], "native-stop", 90)
 
 
-def main():
+def launch(selections, service_scope, *, label, phase, startup_budget,
+           predecessor_checks, monetary_gate=False):
     global ROOT, NATIVE, HISTORY, BINDING_SCHEMA
     os.umask(0o077)
     os.environ["CEC_LAB_REPOSITORY"] = str(SOURCE)
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=f"Run the exact {label} managed wallet fixture.")
     parser.add_argument("selection", type=Path)
     parser.add_argument("--inside", action="store_true")
     args = parser.parse_args()
     selection = args.selection.resolve(strict=True)
     controller = load_controller()
-    lab = controller.load("s07_cec_lab", SOURCE / "scripts/cec-lab")
+    lab = controller.load("w16_w20_cec_lab", SOURCE / "scripts/cec-lab")
     selected = lab.read_json(selection)
     schema = selected["schema"]
-    lab.require(schema in SELECTIONS, "S07_EXACT_SELECTION_REQUIRED")
-    ROOT, BINDING_SCHEMA = SELECTIONS[schema]
-    lab.require(selected["fixture"] == str(ROOT), "S07_EXACT_SELECTION_REQUIRED")
+    lab.require(schema in selections, f"{label}_EXACT_SELECTION_REQUIRED")
+    ROOT, BINDING_SCHEMA = selections[schema]
+    lab.require(selected["fixture"] == str(ROOT), f"{label}_EXACT_SELECTION_REQUIRED")
     NATIVE, HISTORY = ROOT / "native", ROOT / "history"
     controller.ROOT, controller.NATIVE, controller.HISTORY = ROOT, NATIVE, HISTORY
     controller.RECORD, controller.PRIOR_REPLAY = ROOT, None
-    helpers = controller.load("s07_fixture_helpers", SOURCE / "scripts/wallet-w16-w20-s05.py")
+    helpers = controller.load("w16_w20_fixture_helpers", SOURCE / "scripts/wallet-w16-w20-s05.py")
     if args.inside:
         lab.require(
             os.getpid() <= 3 and ROOT.resolve(strict=True) == ROOT and selection == ROOT / "selection.json",
-            "S07_OWNED_NAMESPACE_REQUIRED",
+            f"{label}_OWNED_NAMESPACE_REQUIRED",
         )
         try:
-            run(lab, controller, selection, selected)
+            run(lab, controller, selection, selected, phase=phase, label=label,
+                startup_budget=startup_budget, monetary_gate=monetary_gate)
         finally:
             if (ROOT / "funding-origin").is_file():
-                helpers.retain_services(ROOT, ROOT, SERVICE_SCOPE)
+                helpers.retain_services(ROOT, ROOT, service_scope)
         return
 
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=SOURCE, text=True).strip()
-    lab.require(selected["source_head"] == head, "S07_SOURCE_HEAD")
+    lab.require(selected["source_head"] == head, f"{label}_SOURCE_HEAD")
     lab.require(set(selected["workers"]) == {
         "archive", "contact", "coordinator", "envelope", "provider", "seal", "verifier"
-    } and selected["workers"]["coordinator"] == selected["workers"]["provider"], "S07_WORKER_CLOSURE")
+    } and selected["workers"]["coordinator"] == selected["workers"]["provider"], f"{label}_WORKER_CLOSURE")
     for name, sha in selected["source_files"].items():
         source = (SOURCE / name).resolve(strict=True)
-        lab.require(source.is_relative_to(SOURCE) and lab.digest(source) == sha, "S07_SOURCE_PIN")
-    if predecessor := PREDECESSOR_CHECKS.get(schema):
-        lab.require(selected["predecessor"] == predecessor(lab), "S07_PREDECESSOR_PIN")
+        lab.require(source.is_relative_to(SOURCE) and lab.digest(source) == sha, f"{label}_SOURCE_PIN")
+    if predecessor := predecessor_checks.get(schema):
+        lab.require(selected["predecessor"] == predecessor(lab), f"{label}_PREDECESSOR_PIN")
     ROOT.mkdir(mode=0o700)
     HISTORY.mkdir(mode=0o700)
     selection = ROOT / "selection.json"
@@ -338,9 +349,10 @@ def main():
         path = ROOT / name
         path.mkdir(mode=0o700)
         command.extend(["--perms", "0700", "--tmpfs", str(path)])
-    command.extend([sys.executable, "-B", __file__, str(selection), "--inside"])
+    command.extend([sys.executable, "-B", Path(sys.argv[0]).resolve(strict=True), str(selection), "--inside"])
     raise SystemExit(subprocess.run(command, cwd=SOURCE).returncode)
 
 
 if __name__ == "__main__":
-    main()
+    launch(SELECTIONS, SERVICE_SCOPE, label="S07", phase="activity-live", startup_budget=4200,
+           predecessor_checks=PREDECESSOR_CHECKS)

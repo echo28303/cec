@@ -21,7 +21,7 @@ fn funded_deadline() -> Instant {
     Instant::now() + remaining
 }
 
-fn start(
+pub(super) fn start(
     owner: &mut Owner,
     env: &SetupEnvironment<'_>,
     workers: &Workers,
@@ -45,7 +45,7 @@ fn start(
     (owner.request.directory.join("actor.sock"), state)
 }
 
-fn cec_funding(balances: &OrdinaryBalances) -> (u128, u128, u128) {
+pub(super) fn cec_funding(balances: &OrdinaryBalances) -> (u128, u128, u128) {
     balances
         .assets
         .iter()
@@ -59,7 +59,7 @@ fn cec_funding(balances: &OrdinaryBalances) -> (u128, u128, u128) {
         })
 }
 
-fn lock(owner: &mut Owner, record: &str, event: LifecycleEvent) -> OwnerRuntimeReport {
+pub(super) fn lock(owner: &mut Owner, record: &str, event: LifecycleEvent) -> OwnerRuntimeReport {
     let start = Instant::now();
     assert!(owner.wallet.lifecycle_handle().notify(event).unwrap());
     let revoked = owner.wallet.interaction_status();
@@ -91,7 +91,7 @@ fn live(env: &SetupEnvironment<'_>, workers: &Workers, selection: &Path, authori
     let owner_keys = std::array::from_fn(|index| {
         cec_api::id(owners[index]["owner_key_hex"].as_str().unwrap()).unwrap()
     });
-    let (mut wallets, services, _clock) = enroll(env, owner_keys, workers);
+    let (mut wallets, services, _clock) = enroll(env, owner_keys, workers, |_| {});
     save(
         "wallet-start-anchor-request.json",
         &json!({"original_height":env.original_height}),
@@ -316,7 +316,7 @@ fn live(env: &SetupEnvironment<'_>, workers: &Workers, selection: &Path, authori
     services.stop().unwrap();
 }
 
-fn wait_for_admission(address: &str, authorization: &str) {
+pub(super) fn wait_for_admission(address: &str, authorization: &str) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

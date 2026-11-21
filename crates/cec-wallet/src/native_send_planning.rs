@@ -202,7 +202,7 @@ impl NativeSendPlan {
             } else {
                 "native_observation_at_owner_cut_requires_current_spending_review"
             },
-            message_audience: "memo_is_recipient_visible_private_note_stays_in_local_encrypted_draft",
+            message_audience: "Message intended for the recipient. This payment cannot deliver message text. The private note stays in the local encrypted draft.",
             recipient_message: &self.request.memo,
             plan: &self.data,
         }

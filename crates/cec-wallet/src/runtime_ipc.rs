@@ -2276,25 +2276,35 @@ pub fn call_guarded(
     command: TypedRuntimeCommand,
     guard: impl FnMut() -> Result<()>,
 ) -> Result<RuntimeResponse> {
-    call_inner(path, command, None, guard)
+    call_guarded_peer_until(path, command, None, guard, None, None, || {})
 }
+#[cfg(test)]
 pub(crate) fn call_authorized_guarded(
     path: &Path,
     command: TypedRuntimeCommand,
     authorization: &crate::interactive_authority::WireAuthorization,
     guard: impl FnMut() -> Result<()>,
 ) -> Result<RuntimeResponse> {
-    call_inner(path, command, Some(authorization), guard)
-}
-fn call_inner(
-    path: &Path,
-    command: TypedRuntimeCommand,
-    authorization: Option<&crate::interactive_authority::WireAuthorization>,
-    mut guard: impl FnMut() -> Result<()>,
-) -> Result<RuntimeResponse> {
-    call_guarded_peer_until(path, command, None, &mut guard, None, authorization)
+    call_managed_guarded(path, command, authorization, guard, || {})
 }
 
+pub(crate) fn call_managed_guarded(
+    path: &Path,
+    command: TypedRuntimeCommand,
+    authorization: &crate::interactive_authority::WireAuthorization,
+    guard: impl FnMut() -> Result<()>,
+    frame_written: impl FnOnce(),
+) -> Result<RuntimeResponse> {
+    call_guarded_peer_until(
+        path,
+        command,
+        None,
+        guard,
+        None,
+        Some(authorization),
+        frame_written,
+    )
+}
 /// Informational External Abort only. The local caller supplies its already
 /// selected absolute parent, never a new duration or a wire authority field.
 /// The independently configured actor scope is still required at the server.
@@ -2306,7 +2316,7 @@ pub(crate) fn call_until(
     if !is_informational_abort(&command) {
         return Err(IpcError::InvalidFrame);
     }
-    call_guarded_peer_until(path, command, None, || Ok(()), Some(deadline), None)
+    call_guarded_peer_until(path, command, None, || Ok(()), Some(deadline), None, || {})
 }
 
 fn call_guarded_peer(
@@ -2315,7 +2325,7 @@ fn call_guarded_peer(
     expected_pid: Option<u32>,
     guard: impl FnMut() -> Result<()>,
 ) -> Result<RuntimeResponse> {
-    call_guarded_peer_until(path, command, expected_pid, guard, None, None)
+    call_guarded_peer_until(path, command, expected_pid, guard, None, None, || {})
 }
 
 fn call_guarded_peer_until(
@@ -2325,6 +2335,7 @@ fn call_guarded_peer_until(
     mut guard: impl FnMut() -> Result<()>,
     parent: Option<Instant>,
     authorization: Option<&crate::interactive_authority::WireAuthorization>,
+    frame_written: impl FnOnce(),
 ) -> Result<RuntimeResponse> {
     command.validate()?;
     let started = Instant::now();
@@ -2390,9 +2401,11 @@ fn call_guarded_peer_until(
         return Err(IpcError::InvalidFrame);
     }
     endpoint_guard()?;
-    if write_frame_guarded_before(&mut stream, &bytes, &mut endpoint_guard, parent).is_err()
-        || stream.shutdown(std::net::Shutdown::Write).is_err()
-    {
+    let write = write_frame_guarded_before(&mut stream, &bytes, &mut endpoint_guard, parent);
+    if write.is_ok() {
+        frame_written();
+    }
+    if write.is_err() || stream.shutdown(std::net::Shutdown::Write).is_err() {
         if trace {
             reply_diagnostic("client_write", "failed", started, bytes.len());
         }
@@ -3158,7 +3171,10 @@ mod tests {
                 original_request_sha256_hex: hash.clone(),
             },
         };
-        let original = RuntimeRequest { schema: SCHEMA.into(), command: command.clone() };
+        let original = RuntimeRequest {
+            schema: SCHEMA.into(),
+            command: command.clone(),
+        };
         let value = serde_json::to_value(&original).unwrap();
         assert!(decode_request(&serde_json::to_vec(&value).unwrap()).is_ok());
         for invalid_hash in [serde_json::Value::Null, serde_json::json!("22")] {
@@ -3232,7 +3248,10 @@ mod tests {
                 "/contact_payment/observation/activity/original_request_sha256_hex",
                 serde_json::json!("77".repeat(32)),
             ),
-            ("/contact_payment/observation/inclusion", serde_json::Value::Null),
+            (
+                "/contact_payment/observation/inclusion",
+                serde_json::Value::Null,
+            ),
             (
                 "/contact_payment/observation/inclusion/height",
                 serde_json::json!(8),
@@ -3242,7 +3261,10 @@ mod tests {
             let mut modified = valid_response.clone();
             *modified.pointer_mut(field).unwrap() = value;
             let wrong = serde_json::from_value::<RuntimeResponse>(modified).unwrap();
-            assert!(!wrong.valid_for(&command), "accepted replacement at {field}");
+            assert!(
+                !wrong.valid_for(&command),
+                "accepted replacement at {field}"
+            );
         }
     }
 

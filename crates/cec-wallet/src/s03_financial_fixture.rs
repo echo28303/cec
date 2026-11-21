@@ -42,6 +42,8 @@ pub enum Fixture {
     S07LifecycleR1,
     S07LifecycleR2,
     S07LifecycleR3,
+    S08DirectR1,
+    S08DirectR2,
 }
 impl Fixture {
     pub fn root(self) -> &'static Path {
@@ -61,11 +63,17 @@ impl Fixture {
             Self::S07LifecycleR1 => cec_core::pndr_dpos_s06_binding::LIFECYCLE_ROOT,
             Self::S07LifecycleR2 => cec_core::pndr_dpos_s06_binding::LIFECYCLE_R2_ROOT,
             Self::S07LifecycleR3 => cec_core::pndr_dpos_s06_binding::LIFECYCLE_R3_ROOT,
+            Self::S08DirectR1 => cec_core::pndr_dpos_s06_binding::DIRECT_R1_ROOT,
+            Self::S08DirectR2 => cec_core::pndr_dpos_s06_binding::DIRECT_R2_ROOT,
         })
     }
 
     pub fn is_dpos_financial_fixture(self) -> bool {
-        self.is_fee_fixture() || self.is_lifecycle_fixture()
+        self.is_fee_fixture() || self.is_lifecycle_fixture() || self.is_direct_fixture()
+    }
+
+    pub fn is_direct_fixture(self) -> bool {
+        matches!(self, Self::S08DirectR1 | Self::S08DirectR2)
     }
 
     pub fn is_lifecycle_fixture(self) -> bool {
@@ -284,11 +292,29 @@ impl NativeWallet {
         deadline: Instant,
     ) -> Result<BTreeMap<u64, Id>> {
         let selected = self.selected(session)?;
-        require(
-            cec_core::pndr_dpos_s06_binding::FINANCIAL_ROOTS
-                .into_iter()
-                .any(|root| selected.directory() == Path::new(root).join("custody/p/account")),
-        )?;
+        let historical_fee_payer = cec_core::pndr_dpos_s06_binding::FINANCIAL_ROOTS
+            .into_iter()
+            .any(|root| selected.directory() == Path::new(root).join("custody/p/account"));
+        let direct = [Fixture::S08DirectR1, Fixture::S08DirectR2]
+            .into_iter()
+            .find(|fixture| selected.directory() == fixture.root().join("custody/p/account"));
+        let descriptor = env.genesis.ledger().descriptor();
+        let direct_payer = direct.is_some_and(|fixture| {
+            descriptor.dpos_s06_local()
+                && descriptor.local_pndr_authorization().is_some_and(|permit| {
+                    use cec_core::pndr_dpos_s06_binding::{lifecycle_binding_schema, verify};
+
+                    let binding = &permit.manifest()["pndr_binding"];
+                    binding["schema_version"].as_str() == lifecycle_binding_schema(fixture.root())
+                        && verify(binding).is_ok_and(|binding| {
+                            binding
+                                .owners
+                                .first()
+                                .is_some_and(|owner| owner.owner_root == selected.directory())
+                        })
+                })
+        });
+        require(historical_fee_payer || direct_payer)?;
         let mut current = selected.open_current(request, env, settings, deadline)?;
         let mut checked = current.wallet.pndr_ordinary_validation(&mut current.view)?;
         let mut funding = BTreeMap::new();

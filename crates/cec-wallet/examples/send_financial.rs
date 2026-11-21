@@ -487,6 +487,8 @@ fn main() {
         Fixture::S07LifecycleR1,
         Fixture::S07LifecycleR2,
         Fixture::S07LifecycleR3,
+        Fixture::S08DirectR1,
+        Fixture::S08DirectR2,
     ]
     .into_iter()
     .find(|kind| selected["fixture"].as_str() == kind.root().to_str())

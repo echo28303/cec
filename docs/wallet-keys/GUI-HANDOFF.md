@@ -1800,8 +1800,8 @@ Deliberate edited-field submissions autosave through `edit_draft` with exact
 ID/parent/revision. One draft occupies each source-account/full-context slot in
 this installation; separately authenticated account custody remains supported.
 
-Label `memo` as the payment-wide recipient-visible message and `private_note` as
-private to this installation. Keep returned fields inside the trusted native host
+Label `memo` as the payment-wide message intended for the recipient and
+`private_note` as private to this installation. Keep returned fields inside the trusted native host
 and conceal them on Lock. Signed intake Create yields Saved, Duplicate or Existing;
 a note-only edit still permits Duplicate without losing the note. Offer resume,
 or explicit replacement/discard bound to the displayed current revision.
@@ -1816,7 +1816,7 @@ it as a standalone consumer of the production library when proving a no-fault
 feature graph; ordinary Cargo example builds may unify the wallet's development
 features. S01 grants no quote, financial approval, reservation, proof, payment
 signature, dispatch or external application signing authority. Its caller is a
-native foundation, not a GUI Send acceptance; S02 and later phases remain separate.
+native draft foundation. Use the integrated sequence below for Send.
 
 ## W16–W20 S02 single-Send planning caller
 
@@ -1876,8 +1876,8 @@ authenticated `contact_payment::Response::Operation`, inspect the separate
 `VerifiedFinal` as checkpoint confirmed, and show recipient `Available` only from
 that recipient's own verified eligibility. Do not infer receipt by a person from
 the legacy `display` field or introduce read receipts. Attempted/Unknown keeps
-the original and reservations. Full Activity, GUI and platform qualification
-remain outside S03.
+the original and reservations. Use the integrated passive Activity sequence
+below for routine observation.
 
 The isolated S03 fixture separates its explicit 1,800-second requested coverage
 from the original authenticated seven-day funded storage horizon used for
@@ -1950,10 +1950,37 @@ the same draft preview. See the native table and template contract in
    original, historical attempt result and owning financial status according
    to the returned fields. Unknown remains unresolved. A verified part can
    stay visible while another is unresolved. Advance only after earlier
-   originals have owner-verified finality and initial protection. Recipient
-   retrieval and spendability have their own evidence.
+   originals have owner-verified finality and initial protection. Mark the
+   group complete only when every assigned part has both. Recipient retrieval
+   and spendability have their own evidence.
 
 The [S05 backend contract](W16-W20-BACKEND.md#s05--managed-batch-execution-and-guided-splits)
-defines the native entry points and observation requirements. This handoff
-describes the backend caller. GUI and native journey qualification remain
-pending.
+defines the native entry points and observation requirements.
+
+## W16–W20 S08 integrated native Send caller
+
+From the protected unapproved draft, call `plan_draft_payment` with the
+authenticated spending account, current saved revision, accepted recipient
+policy, fee and admission choices. The `Send` variant enters `review_send`,
+`publish_send_review`, and one explicit `approve_send`. Keep the opaque review
+native and render exact consent even under Hide Amounts. The payment message
+has a declared recipient audience. The installation-private note stays in the
+editor. Recipient message carriage remains unqualified for the ordinary
+final payload.
+
+Use the resulting `deliver_once` handle on the ordinary managed connection.
+Keep the exact original ID and historical receipt through navigation, a lost
+reply or a new session. Render Activity with `observe_original_activity`
+and the explicit Check action with `check_original_status`. Both are passive.
+Explicit owner Sync has its own authorization and may advance verified history
+and reconcile restrictions. Show the actual stage, verified cut and time
+when available. Sender confirmation and initial protection have distinct
+evidence. Received and Available come from the recipient's own evidence.
+
+On Lock or final close, clear private render copies, revoke access and inspect
+native cleanup. On explicit reopen in a new process, authenticate the same
+custody under the current service selection and call `open_original_with_client`
+for that exact retained ID and captured route. Continue passive observation of
+the original. Leave any remaining restrictions under the owner that enforces them.
+
+See the [direct sample, invocation and capability limits](W16-W20-BACKEND.md#s08--direct-managed-send-and-cold-original-lookup).

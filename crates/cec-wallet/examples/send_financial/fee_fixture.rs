@@ -3,6 +3,10 @@
 use super::*;
 #[path = "activity_fixture.rs"]
 mod activity_fixture;
+#[path = "capacity_fixture.rs"]
+mod capacity_fixture;
+#[path = "direct_send.rs"]
+mod direct_send;
 use cec_abci::{cli::NamProfileFiles, client_trust::GuardMode};
 use cec_api::{Code, Request};
 use cec_core::{conditional::FeeGroup, pndr_s28_capacity::DposS06Local};
@@ -105,6 +109,7 @@ fn enroll(
     env: &SetupEnvironment<'_>,
     source_owners: [Id; 3],
     workers: &Workers,
+    mut prepare_payer: impl FnMut(&mut Owner),
 ) -> (Vec<Owner>, Services, WallClock) {
     for name in ["p", "q", "r"] {
         mkdir(&root().join("w").join(name));
@@ -191,6 +196,11 @@ fn enroll(
     let required_until = time + FUNDED_SECONDS;
     for index in [1, 2, 0] {
         let owner = &mut owners[index];
+        // Recipients have published their signed policies. The payer's local
+        // contact reader still owns the pre-protection writer boundary.
+        if index == 0 {
+            prepare_payer(owner);
+        }
         let role = role(index);
         let settings = owner
             .wallet
@@ -1827,6 +1837,16 @@ pub(super) fn run(workers: &Workers) {
     };
     let selection = PathBuf::from(std::env::args_os().nth(1).unwrap());
     let setup: Value = serde_json::from_slice(&fs::read(&selection).unwrap()).unwrap();
+    if fixture().is_direct_fixture() {
+        let schema = match fixture() {
+            Fixture::S08DirectR1 => "cec-wallet-w16-w20-s08-direct-r1-selection-v1",
+            Fixture::S08DirectR2 => "cec-wallet-w16-w20-s08-direct-r2-selection-v1",
+            _ => unreachable!(),
+        };
+        assert_eq!(setup["schema"], schema);
+        direct_send::run(&env, workers, &selection, &authorization, &phase);
+        return;
+    }
     if fixture().is_lifecycle_fixture() {
         activity_fixture::run(&env, workers, &selection, &authorization, &phase);
         return;
@@ -1894,7 +1914,7 @@ pub(super) fn run(workers: &Workers) {
         let owners = std::array::from_fn(|index| {
             cec_api::id(owners[index]["owner_key_hex"].as_str().unwrap()).unwrap()
         });
-        let (mut wallets, service, clock) = enroll(&env, owners, workers);
+        let (mut wallets, service, clock) = enroll(&env, owners, workers, |_| {});
         let address = authorization["nodes"][0]["api_address"].as_str().unwrap();
         assert!(matches!(
             api(

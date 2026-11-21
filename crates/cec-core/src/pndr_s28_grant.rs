@@ -82,10 +82,21 @@ pub const WALLET_W16_W20_S07_R2_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s07/r2";
 pub const WALLET_W16_W20_S07_R3_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s07/r3";
+/// Fresh S08 direct Send routing. The bound permit and grants authorize use.
+pub const WALLET_W16_W20_S08_R1_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s08/r1";
+pub const WALLET_W16_W20_S08_R2_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s08/r2";
 pub fn w16_w20_dpos_financial_roots() -> impl Iterator<Item = &'static str> {
     WALLET_W16_W20_S06_ROOTS
         .into_iter()
-        .chain([WALLET_W16_W20_S07_ROOT, WALLET_W16_W20_S07_R2_ROOT, WALLET_W16_W20_S07_R3_ROOT])
+        .chain([
+            WALLET_W16_W20_S07_ROOT,
+            WALLET_W16_W20_S07_R2_ROOT,
+            WALLET_W16_W20_S07_R3_ROOT,
+            WALLET_W16_W20_S08_R1_ROOT,
+            WALLET_W16_W20_S08_R2_ROOT,
+        ])
 }
 /// One fresh protected S01B fixture. The path selects routing DATA only;
 /// original enrollment, native authority and service grants remain mandatory.
