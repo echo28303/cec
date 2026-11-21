@@ -1,6 +1,7 @@
 //! Normal-build external trusted Rust caller. Compile with wallet-accounts-candidate
 //! and pndr-local-network-candidate. `--s12 <fixture>` executes the bounded Linux
-//! foundation integration; the other functions below only type-check composition.
+//! foundation integration. `--s00 <fresh-fixture-dir>` executes the selected
+//! account capability read and refusals. The other functions below type-check composition.
 //! Hardware/FENCE/financial effects
 //! are construction-only here and require separate exact runtime admission.
 #![allow(dead_code, clippy::too_many_arguments)]
@@ -580,6 +581,14 @@ mod host {
 #[path = "../tests/support/native_foundation_host.rs"]
 mod foundation;
 
+#[cfg(all(
+    target_os = "linux",
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate"
+))]
+#[path = "../tests/support/native_capability_host.rs"]
+mod capabilities;
+
 fn main() {
     #[cfg(all(
         target_os = "linux",
@@ -587,9 +596,12 @@ fn main() {
         feature = "pndr-local-network-candidate"
     ))]
     if let Some(mode) = std::env::args().nth(1) {
-        assert!(mode == "--s12" || mode == "--s12-cold");
         let root = std::path::PathBuf::from(std::env::args_os().nth(2).expect("fixture root"));
-        foundation::run(&root, mode == "--s12-cold");
+        match mode.as_str() {
+            "--s00" => capabilities::run(&root),
+            "--s12" | "--s12-cold" => foundation::run(&root, mode == "--s12-cold"),
+            _ => panic!("unknown native host mode"),
+        }
         return;
     }
     println!("Native Rust host construction example; no runtime operations executed.");

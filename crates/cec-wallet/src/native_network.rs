@@ -46,6 +46,13 @@ pub use activity::*;
 mod incoming_activity;
 pub use incoming_activity::*;
 
+#[path = "native_account_capabilities.rs"]
+mod account_capabilities;
+pub use account_capabilities::{
+    AccountCapabilities, CapabilityEvidence, CapabilityGap, CapabilityRole, LocalSelection,
+    SendPrecondition,
+};
+
 pub const MAX_NETWORKS: usize = 8;
 pub const MAX_DRAFTS: usize = 16;
 pub const MAX_DRAFT_BYTES: usize = 64 * 1024;
@@ -205,6 +212,8 @@ pub struct AccountRoute {
     identity: AccountIdentity,
     key: SelectedRecordKey,
     current: Arc<dyn Fn() -> bool + Send + Sync>,
+    allocation_revision: u64,
+    verified_at: std::time::SystemTime,
 }
 impl AccountRoute {
     pub fn authenticate(custody: &ProtectedSetup, binding: &AccountBinding) -> Result<Self> {
@@ -221,6 +230,8 @@ impl AccountRoute {
             },
             key: b.key,
             current: b.current,
+            allocation_revision: b.allocation_revision,
+            verified_at: std::time::SystemTime::now(),
         })
     }
     pub fn context(&self) -> AccountContext {
@@ -773,22 +784,26 @@ impl NativeNetwork {
         self.token_matches(token)
     }
 
-    // Lock session first, then the same authenticated revision lease used by
-    // the writers. A concurrent selection/privacy change cannot slip between
-    // the revision check and release of Activity DATA.
     pub(super) fn publish_activity<T>(
         &self,
         token: &ViewToken,
         publish: impl FnOnce(bool) -> T,
     ) -> Result<T> {
+        self.publish_selected(token, || publish(self.state.hide_amounts))
+    }
+
+    // Lock session first, then the same authenticated revision lease used by
+    // the writers. A concurrent selection/privacy change cannot slip between
+    // the revision check and release of scoped DATA.
+    fn publish_selected<T>(&self, token: &ViewToken, publish: impl FnOnce() -> T) -> Result<T> {
         self.ordinary_balance_cached(token)?;
         let (authority, session) = self.native()?;
         authority
             .publish_session(session, || match (&self.store, &self.snapshot) {
                 (Some(store), Some(snapshot)) => {
-                    store.publish_snapshot(snapshot, || publish(self.state.hide_amounts))
+                    store.publish_snapshot(snapshot, publish)
                 }
-                (None, None) if (self.current)() => Ok(publish(self.state.hide_amounts)),
+                (None, None) if (self.current)() => Ok(publish()),
                 _ => Err(WalletError::RecoveryGuarded),
             })
             .map_err(refused)?

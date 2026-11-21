@@ -754,6 +754,18 @@ impl NativeWallet {
         }
         Ok(self.selected(session)?.records())
     }
+    /// The original Derived capability adapter has no recovery or shared
+    /// writer role. Those authorities retain their own admission boundaries.
+    pub(crate) fn check_account_capability_scope(&self) -> Result<()> {
+        if !self.protected || self.recovered || self.recovery_only {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        #[cfg(feature = "pndr-local-network-candidate")]
+        if self.shared_writer.is_some() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(())
+    }
     /// Native-only owning source; method-only/observer sessions cannot project funds.
     pub(crate) fn ordinary_balance_source(
         &self,

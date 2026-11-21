@@ -53,6 +53,14 @@ Authoritative details stay in the [authority inventory](README.md#current-author
 Those contracts own byte encodings and recovery dependencies; this handoff does not
 introduce a migration, fallback reader or replacement format.
 
+## W21–W27.03 S00 account capability read
+
+Use the [S00 native contract](W21-W27-03-BACKEND.md) for the protected selected
+Derived account and full configured network context. The ordinary host example
+executes `--s00` and publishes the allowlisted facts through the attached
+session and selection gate. Monetary and operational evidence keep their
+separate native owners.
+
 ## B06 current chain trust join
 
 The trusted native host can provision exact independent pin expectations through
