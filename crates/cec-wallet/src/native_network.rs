@@ -56,6 +56,9 @@ pub use activity_annotations::{
     ActivityAnnotation, ActivityAnnotationEdit, ActivityAnnotationMutation, ActivityAnnotationText,
 };
 
+#[path = "native_network/local_apps.rs"]
+pub mod local_apps;
+
 #[path = "native_account_capabilities.rs"]
 mod account_capabilities;
 pub use account_capabilities::{
@@ -359,6 +362,8 @@ struct State {
     locked_receiving: Option<LockedReceivingConsent>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     history_routes: Vec<service_routes::ServicePreference>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    app_drafts: Vec<local_apps::AppDraftReceipt>,
 }
 impl State {
     fn validate(&self) -> Result<()> {
@@ -370,6 +375,7 @@ impl State {
                 && self.acceleration.valid(),
         )?;
         service_routes::validate_preferences(&self.history_routes)?;
+        local_apps::validate_receipts(&self.app_drafts, &self.drafts)?;
         if let Some(consent) = &self.locked_receiving {
             require(
                 consent.selection == self.selected
@@ -460,6 +466,7 @@ pub struct DraftView {
     pub parent: Option<Id>,
     pub fields: DraftFields,
     pub selected_fee: Option<u64>,
+    pub app_source: Option<local_apps::LocalAppDraftSource>,
 }
 pub struct BatchPreparation {
     token: ViewToken,
@@ -624,6 +631,7 @@ impl NativeNetwork {
             acceleration: AccelerationPreferences::default(),
             locked_receiving: None,
             history_routes: Vec::new(),
+            app_drafts: Vec::new(),
         }
     }
     fn require_writable(&self) -> Result<()> {
@@ -1298,7 +1306,7 @@ impl NativeNetwork {
             require(snapshot.batch(source, old.id, old.revision).is_none())?;
             *old = next;
         } else {
-            require(next.parent.is_none())?;
+            require(next.parent.is_none() && !state.app_drafts.iter().any(|r| r.id == next.id))?;
             state.drafts.push(next);
         }
         // The same state validation and store CAS own occupancy for all formats.
@@ -1321,6 +1329,7 @@ impl NativeNetwork {
         if let Some(draft) = draft {
             require(draft.account == account.identity)?;
         }
+        let app_source = draft.and_then(|d| self.local_app_draft_source(account, d.id));
         let (authority, session) = self.native()?;
         authority
             .publish_session_cached(session, || {
@@ -1330,6 +1339,7 @@ impl NativeNetwork {
                     parent: d.parent,
                     fields: d.fields.clone(),
                     selected_fee: d.selected_fee(),
+                    app_source,
                 })
             })
             .map_err(refused)
@@ -1633,8 +1643,8 @@ redact!(
 
 #[path = "native_service_routes.rs"]
 mod service_routes;
-pub use service_routes::*;
 pub(crate) use service_routes::stored_tor_required;
+pub use service_routes::*;
 
 #[path = "native_batch_send.rs"]
 mod batch_send;

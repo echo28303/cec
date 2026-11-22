@@ -29,7 +29,7 @@ development fixtures, not application APIs.
 The [W06–W10 decision/evidence map](W06-W10-BACKEND.md) owns the 30 decisions and
 next-plan boundary. S15 hands off the foundation only: whole-wallet recovery and
 all-platform closure remain **PARTIAL**, public activation **DISABLED**, and
-S13/S14 **DEFERRED / CONDITIONAL_NOT_READY / NOT_STARTED**. There is no GUI,
+W06–W10 S13/S14 **DEFERRED / CONDITIONAL_NOT_READY / NOT_STARTED**. There is no GUI,
 HTTP/Tauri/JSON command service or new financial engine in this handoff.
 
 S11 adds the missing normal-build composition. It does not add a graphical wallet,
@@ -1621,7 +1621,7 @@ Recovery coverage has distinct exclusions:
 
 The existing [G1–G7 register](PREGENESIS-RECEIVING.md#prerequisite-and-decision-register)
 owns the permanent receiving/control/enrollment/launch/delivery decisions and
-their actual owners. S13/S14 remain **DEFERRED / CONDITIONAL_NOT_READY /
+their actual owners. W06–W10 S13/S14 remain **DEFERRED / CONDITIONAL_NOT_READY /
 NOT_STARTED**; W10.04–W10.06's approved intent is unmet operational behavior.
 The backend decision table names missing interfaces/evidence and reentry triggers.
 Only a separately selected task after the relevant reviewed prerequisites can
@@ -2264,3 +2264,33 @@ before considering any new action. In Send, show the copied receiver, asset
 and exact amount with the fee and deadline awaiting selection. Present the
 ordinary current exact review and require a separate approval. Reconcile any
 uncertain payment against its own durable original. [Native S13 contract](W21-W27-03-BACKEND.md#s13-manual-repeat-payment)
+
+## W21–W27.03 S14 Connected Apps
+
+Place **Connected Apps** in Settings for the selected protected local account.
+Show the app label, key fingerprint, account and network, exact granted
+permissions and revoked state from `local_app_grants`. Offer each permission
+separately as **Read readiness**, **Read own draft status** and **Create
+unapproved drafts**. Enrollment requires proof that the app holds the displayed
+Ed25519 key and fresh owner authentication of the exact preview. Revoke uses a
+fresh owner approval for the selected grant generation. Refresh the list after
+the native revocation result. Show **Unavailable** when grant continuity cannot
+be verified and require explicit enrollment before restoring app access.
+
+Keep the listener off on ordinary Open. When the owner enables integration, the
+trusted host owns the private Unix endpoint and its current native session.
+Close the endpoint on disable, Lock, account or network changes and wallet
+close. Hide Amounts denies app exchanges. Grants remain durable across ordinary
+reopen, and the host enables a fresh endpoint before serving new requests.
+Discard stale replies after Lock or a selection change. Keep peer waits and app
+credentials outside renderer and owner lifecycle locks.
+
+Open accepted drafts in ordinary Send or Drafts. Use the native `app_source`
+projection for **Requested by [app]** and **Requested by [app] (permission
+revoked)**. Revocation leaves the prior draft under the owner's control. On
+**Draft occupied**, keep the current draft available for the owner. On **Needs
+current recipient information**, use the ordinary recipient flow. Recover an
+uncertain write by its original draft revision. A lost reply preserves the
+selected draft and its receipt. The owner may review, edit or discard a draft.
+Sending requires the ordinary exact Send review and a separate owner approval.
+[Native S14 contract](W21-W27-03-BACKEND.md#s14-scoped-local-apps)

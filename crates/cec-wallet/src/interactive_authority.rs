@@ -129,6 +129,8 @@ pub(crate) enum LocalAction {
     LocalOperatorStop,
     #[cfg(all(target_os = "linux", feature = "s10-local-node-test"))]
     LocalOperatorMetadata,
+    LocalAppEnrollment,
+    LocalAppRevocation,
 }
 #[derive(Clone)]
 pub(crate) struct AuthenticationStamp {

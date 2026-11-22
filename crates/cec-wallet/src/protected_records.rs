@@ -35,6 +35,8 @@ pub enum RecordPurpose {
     NetworkView,
     ExternalSwapCustody,
     InactiveExternalSwap,
+    LocalAppGrants,
+    LocalAppGrantFence,
 }
 impl RecordPurpose {
     fn label(self) -> &'static str {
@@ -57,6 +59,8 @@ impl RecordPurpose {
             Self::NetworkView => "native-network-view-v1",
             Self::ExternalSwapCustody => "external-swap-custody-v1",
             Self::InactiveExternalSwap => "inactive-external-swap-v1",
+            Self::LocalAppGrants => "local-app-grants-v1",
+            Self::LocalAppGrantFence => "local-app-grant-fence-v1",
         }
     }
 }

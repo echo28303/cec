@@ -588,6 +588,11 @@ impl ProtectedSetup {
         let data = self.load()?;
         self.network_view_handle(&data)?.pending_batch_operation()
     }
+    pub(crate) fn pending_network_local_app_draft(&self) -> Result<Option<Id>> {
+        let data = self.load()?;
+        self.network_view_handle(&data)?.pending_local_app_draft()
+    }
+
     /// This separate cold-open path resumes only the exact optional S11 anchor.
     /// A selected/candidate draft mutation is reconciled explicitly by operation.
     pub(crate) fn open_network_view_custody(
@@ -838,6 +843,20 @@ impl NetworkStore {
         Ok((selected, operation))
     }
 
+    pub(crate) fn pending_local_app_draft(&self) -> Result<Option<Id>> {
+        let (selected, candidate) = self.snapshot_and_candidate()?;
+        let Some(candidate) = candidate else {
+            return Ok(None);
+        };
+        let op = candidate.operations.last().ok_or_else(refused)?;
+        crate::native_network::local_apps::pending_draft_revision(
+            selected.bytes(),
+            candidate.bytes(),
+            op.id,
+            op.intent,
+        )
+    }
+
     /// Discover the exact batch write after an interrupted process without
     /// selecting it or disclosing an unrelated draft mutation's identity.
     pub(crate) fn pending_batch_operation(&self) -> Result<Option<Id>> {
@@ -867,10 +886,29 @@ impl NetworkStore {
     /// Pin one authenticated revision against preference changes. Both shared
     /// and exclusive acquisitions of this file use nonblocking flock.
     pub(crate) fn lease_snapshot(&self, expected: &NetworkSnapshot) -> Result<File> {
+        self.lease_selected_snapshot(expected, false)
+    }
+
+    /// Owner permission administration may fence the selected revision while a
+    /// valid draft candidate still awaits recovery. The shared lease keeps
+    /// that exact selection stable and blocks publication of the candidate.
+    pub(crate) fn lease_app_admin_snapshot(&self, expected: &NetworkSnapshot) -> Result<File> {
+        self.lease_selected_snapshot(expected, true)
+    }
+
+    fn lease_selected_snapshot(
+        &self,
+        expected: &NetworkSnapshot,
+        allow_pending: bool,
+    ) -> Result<File> {
         self.check()?;
         let guard = acquire_lease(self.key.root(), libc::LOCK_SH)?;
         let selected = self.read_path(&self.key.root().join(SELECTED))?;
-        if &selected != expected || self.pending()?.is_some() {
+        if &selected != expected
+            || self
+                .pending()?
+                .is_some_and(|pending| !allow_pending || !pending.successor_of(&selected))
+        {
             return Err(refused());
         }
         files::lease_current(&self.key.root().join(LOCK), &guard)?;

@@ -1365,7 +1365,7 @@ fn checked_parent(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn authenticate(stream: &UnixStream) -> Result<()> {
+pub(crate) fn authenticate(stream: &UnixStream) -> Result<()> {
     authenticate_owner(stream, uid())
 }
 
@@ -1485,7 +1485,7 @@ fn read_frame_with_wait(
     read_frame_before(stream, maximum, require_eof, Instant::now() + wait)
 }
 
-fn read_frame_before(
+pub(crate) fn read_frame_before(
     stream: &mut UnixStream,
     maximum: usize,
     require_eof: bool,
@@ -1566,7 +1566,7 @@ fn write_frame_guarded(
     write_frame_guarded_before(stream, bytes, guard, None)
 }
 
-fn write_frame_guarded_before(
+pub(crate) fn write_frame_guarded_before(
     stream: &mut UnixStream,
     bytes: &[u8],
     guard: &mut impl FnMut() -> Result<()>,
@@ -1616,7 +1616,7 @@ fn write_frame_guarded_before(
     stream.set_nonblocking(false).map_err(|_| IpcError::Io)
 }
 
-fn connect_before(
+pub(crate) fn connect_before(
     path: &Path,
     parent: Option<Instant>,
 ) -> Result<(UnixStream, cec_core::local_socket::PinnedSocketPath)> {

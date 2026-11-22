@@ -234,7 +234,7 @@ the selected isolated fixture. [Native Activity example](../../crates/cec-wallet
 | S11 Signer | [Independent local signer](#s11-independent-local-signer) uses the existing guard and bounded local owner. Imported signer activation is unavailable. |
 | S12 Operator | The live registry and `cec-node` health own selected local evidence. Registration, edits and critical actions require their own authority and exact approval. S00 starts no operator role. |
 | S13 Repeat | `native_activity`, protected drafts and `native_send_planning` supply prerequisites. Manual Repeat still needs an eligible completed outgoing original and a fresh unapproved draft. Recurring schedules were removed in W26.01. |
-| S14 App grants | Native session, draft storage and runtime IPC supply internal seams. Authenticated per-app grants, attributed drafts and immediate durable revocation remain future work. Existing IPC supplies no external client grant. |
+| S14 App grants | [Scoped local apps](#s14-scoped-local-apps) use the selected protected account, explicit app grants and the ordinary draft store. The dedicated Unix endpoint is off until the host enables it. |
 | S15 Home and Wallets/Assets | `native_network`, `native_catalog`, `native_balances` and `native_assets` own selected scope and exact display data. W27.01–.03 cover navigation, payment-first Home and unified Wallets/Assets. W27.04 is unanswered. |
 | S16 Integrated host | The ordinary native host and W16–W20 financial example are the integration entry points. S16 owns later cross-feature and cold lifecycle evidence. |
 
@@ -1005,3 +1005,74 @@ or payment job. Use `plan_send`, `review_send`, `publish_send_review` and
 The approved revision has its own durable original. Reconcile any uncertain
 delivery against that original. The wallet has no recurring payment
 schedules, reminders, periodic drafts or unattended transfers.
+
+## S14 scoped local apps
+
+The trusted Linux host opens the protected original Derived account, authenticates
+its `AccountRoute` and attaches the live `NativeWallet` session to a saved
+`NativeNetwork` selector. An ordinary open leaves the integration off. The host
+may call `bind_local_apps` with that selection and an absolute private Unix socket
+path in a fresh directory. The returned `LocalAppEndpoint` belongs to that host
+process and selection. Drop it on disable, account or network change, Lock and
+close. An ordinary cold reopen retains durable grants and requires a fresh endpoint
+before serving peers. [Native local app API](../../crates/cec-wallet/src/native_network/local_apps.rs)
+
+In Connected Apps, use `preview_local_app_enrollment` for a particular Ed25519
+public key, display label and selected account and network. The owner selects
+each permission independently. `Ready` reports local readiness. `DraftStatus`
+looks up the requesting app's own submitted request ID. `CreateDraft` proposes
+an unapproved Send draft. Display the exact enrollment with its key fingerprint.
+The app signs `enrollment_challenge()` with its own private key. The owner
+authorizes `authorization_preview()` using a fresh current enrolled factor.
+`apply_local_app_grant` consumes that exact approval and verifies the enrollment
+proof. Use `local_app_grants` to list the selected account's grants and
+`preview_local_app_revocation` plus fresh owner authorization to revoke the exact
+generation. Revocation requires the owner's approval alone.
+
+Poll `LocalAppEndpoint::accept`, read `hello()` and authenticate the signed request
+with `LocalAppChallenge::authenticate` outside the host lock. Use
+`challenge_local_app` and `finish_local_app` with the same live endpoint and
+native selection. The app signature binds the exact canonical request to a
+fresh challenge, endpoint, wallet selection, app key and grant generation. The
+final guarded publication rechecks the live session, custody CURRENT, selected
+revision and grant. The final reply uses one nonblocking write while lifecycle,
+grant and selected state leases hold. Keep peer reads and waits outside the
+owner lock. Lock, Hide Amounts and a changed selection deny pending exchanges.
+The protocol contains only the three granted operations and their bounded replies.
+[Local app wire protocol](../../crates/cec-wallet/src/native_network/local_apps/wire.rs)
+
+`CreateDraft` checks the exact current signed receiver proposal against the
+selected network context and keeps its receiver bytes, asset ID and atomic amount.
+The ordinary draft store owns the empty-slot compare-and-swap and retains the
+source label, key fingerprint, grant generation and exact request identity.
+`DraftOccupied` preserves the existing draft. A reused request ID with different
+terms returns `RequestConflict`. After a lost response, an authorized app can
+retry the exact request or query its own request status with the corresponding
+permission. The selected store returns the same draft ID and revision. App
+permission is checked under the grant lease through the durable candidate write
+under the ordinary store's lock. If selection is uncertain, the owner uses
+`NativeNetwork::pending_local_app_draft` with authenticated protected custody to
+identify the exact admitted candidate, then reconciles that revision through
+`NativeNetwork::open_saved`. The
+app receives `DraftAccepted` only after the ordinary store selects and syncs the
+draft and a fresh grant check permits the reply.
+
+The protected grant registry persists over ordinary close and reopen. Its
+independent fence lives in a private installation directory beside the wallet,
+outside the wallet directory and saved-wallet recovery set. Their authenticated
+lineage, epoch and exact registry digest must agree. Revocation fences the exact
+durable selected view and syncs the external fence before publishing the registry.
+It can proceed while a draft candidate awaits reconciliation. An already
+admitted draft remains available to the owner. An exchange that reaches its final
+disclosure or draft admission after revocation is refused. Restoring older
+in-wallet grant files does not replace the independent fence. Missing or
+mismatched continuity denies app access until fresh owner enrollment. Recovery
+files carry no app authority. The trust model assumes the independently
+retained installation fence remains current. Physical and cross-host rollback
+resistance are outside this scope. [Grant registry and fence](../../crates/cec-wallet/src/native_network/local_apps/grants.rs)
+
+The ordinary Drafts view shows the retained app source. The revoked marker
+covers an original grant that is revoked or can no longer be verified. The
+wallet owner can review, edit or discard the unapproved draft. A payment still
+requires a fresh ordinary `plan_send`, exact review and explicit approval through
+the native Send owner.

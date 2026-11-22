@@ -906,12 +906,47 @@ fn s01_discard_candidate_reconciles_exact_original_and_replay_preserves_successo
     std::mem::forget(fixture);
 }
 
+fn signed_receiving_proposal(
+    c: AccountContext,
+    issued_at: u64,
+    valid_until: u64,
+) -> (cec_crypto::pndr_contacts::ContactIssuer, Vec<u8>) {
+    use cec_crypto::pndr_contacts::{BUNDLE_BODY_LEN, ContactIssuer};
+    let issuer = ContactIssuer::generate().unwrap();
+    let mut body = b"PNDRS08B\x02".to_vec();
+    body.extend(1u16.to_be_bytes());
+    body.extend(issuer.public_key().contact_exchange_bytes());
+    for id in [c.network, c.configuration, c.profile, c.genesis] {
+        body.extend(id);
+    }
+    body.extend(1u64.to_be_bytes());
+    body.extend([0; 32]);
+    body.extend(issued_at.to_be_bytes());
+    body.extend(valid_until.to_be_bytes());
+    body.push(4);
+    body.extend(crate::nam_owner_from_seed(&[7; 32]).unwrap());
+    body.extend(1u64.to_be_bytes());
+    // Genuine disposable contact signature over public codec DATA only; this
+    // does not claim protected receiving keys or delivery service readiness.
+    body.extend([5; 1216]);
+    body.extend(1u64.to_be_bytes());
+    body.extend([6; 1216]);
+    body.push(0);
+    for value in [0x647au16, 1, 3] {
+        body.extend(value.to_be_bytes());
+    }
+    for id in [[7; 32], [8; 32], [9; 32], [10; 32]] {
+        body.extend(id);
+    }
+    body.push(1);
+    assert_eq!(body.len(), BUNDLE_BODY_LEN);
+    body.extend(issuer.sign_bundle(&body).unwrap());
+    (issuer, body)
+}
+
 #[test]
 fn s01_private_annotation_never_enters_checked_quote_projection() {
-    use cec_crypto::{
-        pndr_contacts::{BUNDLE_BODY_LEN, ContactIssuer},
-        pndr_nd1::{Context as DeliveryContext, Purpose},
-    };
+    use cec_crypto::pndr_nd1::{Context as DeliveryContext, Purpose};
     let (fixture, mut custody) = Fixture::new();
     let mut network = NativeNetwork::open(&mut custody, current(), configuration()).unwrap();
     let account = AccountRoute::authenticate(&custody, &binding(10)).unwrap();
@@ -932,35 +967,7 @@ fn s01_private_annotation_never_enters_checked_quote_projection() {
         1,
     )
     .unwrap();
-    let issuer = ContactIssuer::generate().unwrap();
-    let mut body = b"PNDRS08B\x02".to_vec();
-    body.extend(1u16.to_be_bytes());
-    body.extend(issuer.public_key().contact_exchange_bytes());
-    for id in [c.network, c.configuration, c.profile, c.genesis] {
-        body.extend(id);
-    }
-    body.extend(1u64.to_be_bytes());
-    body.extend([0; 32]);
-    body.extend(100u64.to_be_bytes());
-    body.extend(200u64.to_be_bytes());
-    body.push(4);
-    body.extend(crate::nam_owner_from_seed(&[7; 32]).unwrap());
-    body.extend(1u64.to_be_bytes());
-    // Genuine disposable contact signature over public codec DATA only; this
-    // does not claim protected receiving keys or delivery service readiness.
-    body.extend([5; 1216]);
-    body.extend(1u64.to_be_bytes());
-    body.extend([6; 1216]);
-    body.push(0);
-    for value in [0x647au16, 1, 3] {
-        body.extend(value.to_be_bytes());
-    }
-    for id in [[7; 32], [8; 32], [9; 32], [10; 32]] {
-        body.extend(id);
-    }
-    body.push(1);
-    assert_eq!(body.len(), BUNDLE_BODY_LEN);
-    body.extend(issuer.sign_bundle(&body).unwrap());
+    let (issuer, body) = signed_receiving_proposal(c, 100, 200);
     let mut fields = draft("S01 recipient-visible payment-wide message");
     fields.rows.push(DraftRow {
         input: body.clone(),
@@ -1198,4 +1205,178 @@ fn s01_discard_preserves_real_protected_attempted_original_and_uncertainty() {
     assert!(!socket.exists());
     wallet.lock().unwrap();
     std::mem::forget(fixture);
+}
+
+#[test]
+fn s14_durable_app_candidate_precedes_revoke_and_recovers_exactly() {
+    use crate::protected_setup::network_store::fail_after_next_candidate;
+    use ed25519_dalek::{Signer, SigningKey};
+    use local_apps::{AppPermissions, ClientHandshake, Reply, Request, request_digest};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let (fixture, mut custody) = Fixture::new();
+    let mut network = NativeNetwork::open(&mut custody, current(), configuration()).unwrap();
+    let account = AccountRoute::authenticate(&custody, &binding(10)).unwrap();
+    drop(custody);
+    let (wallet, session) = NativeWallet::begin_open(&fixture.directory, fixture.vault)
+        .unwrap()
+        .open_methods(current())
+        .unwrap();
+    network.attach_native(&wallet, &session).unwrap();
+    let key = SigningKey::from_bytes(&random());
+    let public_key = key.verifying_key().to_bytes();
+    let enrollment = network
+        .preview_local_app_enrollment(
+            &wallet,
+            &session,
+            &account,
+            public_key,
+            "S14 test app",
+            AppPermissions {
+                create_draft: true,
+                ready: false,
+                read_own_draft: false,
+            },
+        )
+        .unwrap();
+    let approval = wallet
+        .authorize_sensitive(&session, enrollment.authorization_preview(), current())
+        .unwrap();
+    let proof = key.sign(&enrollment.enrollment_challenge().unwrap());
+    network
+        .apply_local_app_grant(
+            &wallet,
+            &session,
+            &account,
+            enrollment,
+            &approval,
+            Some(proof.to_bytes()),
+        )
+        .unwrap();
+
+    // A concurrent selector advances the durable view even though the account
+    // and configuration are unchanged. The older Settings view cannot revoke.
+    let stale_revoke = network
+        .preview_local_app_revocation(&wallet, &session, &account, public_key)
+        .unwrap();
+    let stale_approval = wallet
+        .authorize_sensitive(&session, stale_revoke.authorization_preview(), current())
+        .unwrap();
+    let mut fresh = NativeNetwork::open_saved(
+        &fixture.directory,
+        fixture.vault,
+        current(),
+        configuration(),
+        None,
+    )
+    .unwrap();
+    fresh.attach_native(&wallet, &session).unwrap();
+    fresh.set_hide_amounts(random(), false).unwrap();
+    assert!(
+        network
+            .local_app_grants(&wallet, &session, &account)
+            .is_err()
+    );
+    assert!(
+        network
+            .apply_local_app_grant(
+                &wallet,
+                &session,
+                &account,
+                stale_revoke,
+                &stale_approval,
+                None,
+            )
+            .is_err()
+    );
+    assert!(!fresh.local_app_grants(&wallet, &session, &account).unwrap()[0].revoked);
+    let mut network = fresh;
+
+    let path = fixture.root.join("app/socket");
+    let endpoint = network
+        .bind_local_apps(&wallet, &session, &account, &path)
+        .unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let (_, receiver) = signed_receiving_proposal(account.context(), now - 1, now + 60);
+    let request = Request::CreateDraft {
+        request_id: random(),
+        receiver,
+        asset: [0xff; 32],
+        atoms: u64::MAX,
+    };
+    let client = ClientHandshake::connect(&path, public_key).unwrap();
+    let hello = endpoint.accept().unwrap().unwrap().hello().unwrap();
+    let challenge = network
+        .challenge_local_app(&endpoint, &wallet, &session, &account, hello)
+        .unwrap();
+    let reply = client.challenge().unwrap().send(&key, &request).unwrap();
+    let authenticated = challenge.authenticate().unwrap();
+
+    let revoke = network
+        .preview_local_app_revocation(&wallet, &session, &account, public_key)
+        .unwrap();
+    let approval = wallet
+        .authorize_sensitive(&session, revoke.authorization_preview(), current())
+        .unwrap();
+    fail_after_next_candidate();
+    network
+        .finish_local_app(&endpoint, &wallet, &session, &account, authenticated)
+        .unwrap();
+    assert_eq!(reply.reply().unwrap(), Reply::Unavailable);
+    assert!(
+        network
+            .apply_local_app_grant(&wallet, &session, &account, revoke, &approval, None)
+            .unwrap()
+            .revoked
+    );
+
+    let custody = ProtectedSetup::open(&fixture.directory, fixture.vault, current()).unwrap();
+    let revision = NativeNetwork::pending_local_app_draft(&custody)
+        .unwrap()
+        .unwrap();
+    drop(endpoint);
+    drop(custody);
+    wallet.close().unwrap();
+    drop(network);
+
+    assert!(matches!(
+        NativeNetwork::open_saved(
+            &fixture.directory,
+            fixture.vault,
+            current(),
+            configuration(),
+            Some(random())
+        ),
+        Err(WalletError::PersistenceUncertain)
+    ));
+    let mut network = NativeNetwork::open_saved(
+        &fixture.directory,
+        fixture.vault,
+        current(),
+        configuration(),
+        Some(revision),
+    )
+    .unwrap();
+    let (wallet, session) = NativeWallet::begin_open(&fixture.directory, fixture.vault)
+        .unwrap()
+        .open_methods(current())
+        .unwrap();
+    network.attach_native(&wallet, &session).unwrap();
+    let retained = network
+        .working_draft(&network.token().unwrap(), &account)
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained.revision, revision);
+    let source = retained.app_source.unwrap();
+    assert_eq!(source.request_digest, request_digest(&request).unwrap());
+    assert!(source.permission_revoked);
+    assert_eq!(retained.fields.rows[0].payment.amount, u64::MAX);
+    assert_eq!(
+        retained.fields.rows[0].payment.asset_hex,
+        hex::encode([0xff; 32])
+    );
+    wallet.close().unwrap();
 }
