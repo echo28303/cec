@@ -614,6 +614,7 @@ pub(super) fn read_flight(flight: &Flight) -> Result<&ActivityRead> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pndr_api as api;
     use std::sync::{
         Barrier,
         atomic::{AtomicU64, Ordering},
@@ -656,6 +657,195 @@ mod tests {
         assert_eq!(invoked.load(Ordering::Relaxed), 1);
         drop(first);
         assert!(flights.join(key("first")).unwrap().get().is_none());
+    }
+
+    // These are typed component inputs for the selector. The native S13
+    // fixture independently establishes the financial and signed-history facts.
+    fn repeat_source_read(quote: api::Quote, reserve_only: bool) -> ActivityRead {
+        let command_id = "11".repeat(16);
+        let operation = if reserve_only {
+            Command::Reserve {
+                command_id: command_id.clone(),
+                quote: quote.clone(),
+            }
+        } else {
+            Command::Confirm {
+                command_id: command_id.clone(),
+                quote: quote.clone(),
+            }
+        };
+        let retained = RetainedCommand::for_activity_test(operation.clone());
+        let context = api::PassiveOriginalContext {
+            wallet_id: [5; 32],
+            selection: cec_abci::joint_head::Context {
+                network: [1; 32],
+                config: [2; 32],
+                profile: [3; 32],
+                genesis: [4; 32],
+            },
+            nam_context_hex: "66".repeat(32),
+            proof_hex: quote.profile_hex.clone(),
+            policy_hex: "77".repeat(32),
+        };
+        let cut = |height, byte: &str| FeeCut {
+            height,
+            state_hash_hex: byte.repeat(32),
+            block_hash_hex: Some(byte.repeat(32)),
+        };
+        let inclusion = cut(5, "55");
+        let observation = cut(6, "66");
+        let transaction_id_hex = Some("88".repeat(32));
+        let request_hash = retained.request_sha256_hex().to_owned();
+        let fees = api::FeeFacts {
+            command_id: command_id.clone(),
+            native_command_id_hex: "aa".repeat(32),
+            original_request_sha256_hex: request_hash.clone(),
+            transaction_id_hex: transaction_id_hex.clone(),
+            context: api::FeeContext {
+                wallet_id: context.wallet_id,
+                cut: crate::ordinary_balances::OrdinaryBalanceCut {
+                    cut_id: [9; 32],
+                    network: context.selection.network,
+                    config: context.selection.config,
+                    profile: context.selection.profile,
+                    genesis: context.selection.genesis,
+                    verified_height: observation.height,
+                    private_scan_height: observation.height,
+                    private_generation: 1,
+                    public_scan_count: 0,
+                },
+                nam_context_hex: context.nam_context_hex.clone(),
+                proof_hex: context.proof_hex.clone(),
+                policy_hex: context.policy_hex.clone(),
+            },
+            observation: observation.clone(),
+            approved_fee: quote.fee,
+            quote_valid_until: quote.valid_until,
+            target_id_hex: None,
+            locked_funding: None,
+            reserve: None,
+            collected: Some(api::FeeCollection {
+                checkpoint: inclusion.clone(),
+                fee: quote.fee,
+            }),
+            released_uncollected: None,
+            outcome_uncertain: false,
+        };
+        let observation = PassiveOriginalObservation {
+            activity: api::ActivityItem {
+                activity_id: format!("outgoing:{command_id}"),
+                direction: api::ActivityDirection::Outgoing,
+                command_id: Some(command_id),
+                original_request_sha256_hex: Some(request_hash),
+                sender_identity: api::SenderIdentity::Unverified,
+                transaction_id_hex,
+                legs: quote.payments(),
+                supply: None,
+                contribution: None,
+                reserve_only,
+                fee: Some(quote.fee),
+                request_id: quote.request_id,
+                financial: FinancialState::VerifiedFinal,
+                delivery: api::DeliveryState::Protected,
+                protection: ProtectionState::Protected,
+                initial_protection: InitialProtection::Established,
+                display: api::DisplayState::Sent,
+                freshness: api::Freshness::Cached,
+                verified_height: observation.height,
+            },
+            context,
+            observation,
+            private_selection: Some([8; 32]),
+            inclusion: Some(inclusion),
+            authenticated_settlement_time: None,
+            fees: Some(fees),
+            proof_dispatched: true,
+            submitted: !reserve_only,
+            observed_at: 100,
+        };
+        assert!(observation.valid_for_original(&operation));
+        ActivityRead {
+            retained,
+            historical: Some(ResponseStatus::Accepted),
+            preforward_refusal: false,
+            observation: Some(Box::new(observation)),
+        }
+    }
+
+    #[test]
+    fn repeat_source_requires_single_payment_with_complete_owner_evidence() {
+        let payment = api::PaymentLeg {
+            root_hex: "12".repeat(32),
+            asset_hex: "ab".repeat(32),
+            amount: 9_007_199_254_740_993,
+        };
+        let quote = api::Quote {
+            admission: None,
+            quote_id: "13".repeat(32),
+            legs: vec![api::QuoteLeg {
+                payment: payment.clone(),
+                bundle_id_hex: "14".repeat(32),
+                policy_commitment_hex: "15".repeat(32),
+                bundle_generation: 1,
+            }],
+            sender_bundle_id_hex: "16".repeat(32),
+            sender_policy_commitment_hex: "17".repeat(32),
+            sender_bundle_generation: 1,
+            network_hex: "01".repeat(32),
+            config_hex: "02".repeat(32),
+            profile_hex: "03".repeat(32),
+            genesis_hex: "04".repeat(32),
+            fee: 1,
+            memo: "historical message".into(),
+            request_id: None,
+            valid_until: 200,
+            service_allowance: api::ServiceAllowance::Covered,
+        };
+        let mut read = repeat_source_read(quote.clone(), false);
+        assert!(read.repeat_payment() == Some(payment));
+
+        let observation = read.observation.take().unwrap();
+        read.historical = Some(ResponseStatus::Unknown);
+        assert!(read.repeat_payment().is_none());
+        read.observation = Some(observation.clone());
+        read.preforward_refusal = true;
+        assert!(read.repeat_payment().is_none());
+        read.preforward_refusal = false;
+
+        type EvidenceChange = fn(&mut PassiveOriginalObservation);
+        let refusals: [(&str, EvidenceChange); 6] = [
+            ("unknown outcome", |o| {
+                o.activity.financial = FinancialState::OutcomeUncertain
+            }),
+            ("missing inclusion", |o| o.inclusion = None),
+            ("missing successor", |o| {
+                o.inclusion = Some(o.observation.clone())
+            }),
+            ("missing inclusion block", |o| {
+                o.inclusion.as_mut().unwrap().block_hash_hex = None
+            }),
+            ("missing observation block", |o| {
+                o.observation.block_hash_hex = None
+            }),
+            ("missing fee evidence", |o| o.fees = None),
+        ];
+        for (case, change) in refusals {
+            let mut incomplete = observation.clone();
+            change(&mut incomplete);
+            read.observation = Some(incomplete);
+            assert!(read.repeat_payment().is_none(), "{case}");
+        }
+
+        assert!(
+            repeat_source_read(quote.clone(), true)
+                .repeat_payment()
+                .is_none()
+        );
+        let mut multi = quote;
+        let mut second = multi.legs[0].clone();
+        second.payment.root_hex = "18".repeat(32);
+        multi.legs.push(second);
+        assert!(repeat_source_read(multi, false).repeat_payment().is_none());
     }
 
     #[test]

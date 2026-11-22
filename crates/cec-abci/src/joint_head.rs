@@ -4171,13 +4171,17 @@ mod tests {
         assert!(directory_file(&fixture.keyring).unwrap().try_lock().is_err());
         drop(lease);
 
-        let intent = fixture.keyring.join(format!("pndr-prepared-private-{}", hex_hash(selection)));
-        durable_new(&intent, b"pending", 0o600).unwrap();
-        assert!(matches!(
-            lease_retained_publication(&fixture.keyring, selection),
-            Err(Error::Poisoned)
-        ));
-        fs::remove_file(intent).unwrap();
+        for kind in ["private", "history"] {
+            let intent = fixture
+                .keyring
+                .join(format!("pndr-prepared-{kind}-{}", hex_hash(selection)));
+            durable_new(&intent, b"pending", 0o600).unwrap();
+            assert!(matches!(
+                lease_retained_publication(&fixture.keyring, selection),
+                Err(Error::Poisoned)
+            ));
+            fs::remove_file(intent).unwrap();
+        }
 
         let next = private(&opened, b"new-ciphertext".to_vec());
         opened.commit_fixture_private(next).unwrap();

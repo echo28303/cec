@@ -433,6 +433,26 @@ pub struct RetainedCommand {
     record: RequestRecord,
 }
 impl RetainedCommand {
+    #[cfg(all(test, target_os = "linux", feature = "wallet-accounts-candidate"))]
+    pub(crate) fn for_activity_test(operation: crate::pndr_api::Command) -> Self {
+        let local_request_id = operation.command_id().unwrap().to_owned();
+        let request = RuntimeRequest {
+            schema: runtime_ipc::SCHEMA.into(),
+            command: TypedRuntimeCommand::ContactPayment { operation },
+        };
+        let bytes = encode(&request).unwrap();
+        let request = runtime_ipc::decode_request(&bytes).unwrap();
+        Self {
+            record: RequestRecord {
+                schema: REQUEST_SCHEMA.into(),
+                local_request_id,
+                socket_path_sha256_hex: "99".repeat(32),
+                request_sha256_hex: hash(&bytes),
+                request,
+            },
+        }
+    }
+
     pub fn local_request_id(&self) -> &str {
         &self.record.local_request_id
     }
