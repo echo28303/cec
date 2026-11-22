@@ -8,6 +8,9 @@ const RESULT: &[u8] = b"p/dpos-reserve-result/";
 const STATUS: &[u8] = b"dpos-status/";
 const LOCK: &[u8] = b"dpos-lock/";
 const ADOPT: &[u8] = b"dpos-adopt/";
+const STAKE_GROUP: &[u8] = b"p/dpos-stake-guide/";
+const STAKE_GROUP_ORIGINAL: &[u8] = b"p/dpos-stake-guide-original/";
+const MAX_STAKE_GROUP_MANIFEST_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_PLANS: usize = 32;
 const _: () = assert!(MAX_PLANS == cec_core::pndr_dpos_b10_a6_binding::OWNER_ACTIVE_FRONTIER);
 pub(crate) const MAX_RESERVE_CAPTURES: usize = 3;
@@ -48,6 +51,91 @@ pub(crate) struct PlanData {
     pub funding: Vec<Id>,
     pub funding_paths: Vec<PathData>,
     pub fee_change: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OwnerStakeAssociation {
+    pub(crate) group: Id,
+    pub(crate) index: usize,
+}
+
+impl OwnerStakeAssociation {
+    fn key(self) -> Vec<u8> {
+        key(
+            STAKE_GROUP_ORIGINAL,
+            &cec_nam::digest(
+                b"CEC/DPoS/stake-guide-original/v1",
+                &[&self.group, &(self.index as u64).to_le_bytes()],
+            ),
+        )
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OwnerStakeGroupChild {
+    pub(crate) claim: Id,
+    pub(crate) pool: Id,
+    pub(crate) units: u128,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StakeGroupRecord {
+    group: Id,
+    manifest: String,
+    children: Vec<OwnerStakeGroupChild>,
+    fee: u64,
+    admission: crate::WalletAdmissionPolicy,
+}
+
+impl StakeGroupRecord {
+    fn check_terms(
+        group: Id,
+        manifest_len: usize,
+        children: &[OwnerStakeGroupChild],
+        admission: crate::WalletAdmissionPolicy,
+    ) -> Result<()> {
+        if group == [0; 32]
+            || manifest_len == 0
+            || manifest_len > MAX_STAKE_GROUP_MANIFEST_BYTES
+            || !admission.valid()
+            || children.is_empty()
+            || children.len() > MAX_PLANS
+        {
+            return Err(WalletError::Request);
+        }
+        let mut claims = std::collections::BTreeSet::new();
+        for child in children {
+            if child.claim == [0; 32]
+                || child.pool == [0; 32]
+                || child.units == 0
+                || child.units > cec_nam::dpos::MAX_CLAIM_SHARES
+                || !claims.insert(child.claim)
+            {
+                return Err(WalletError::Request);
+            }
+        }
+        Ok(())
+    }
+
+    fn checked_manifest(&self, group: Id) -> Result<Zeroizing<Vec<u8>>> {
+        if self.group != group {
+            return Err(WalletError::Artifact);
+        }
+        let manifest = decode_bytes(&self.manifest, MAX_STAKE_GROUP_MANIFEST_BYTES)?;
+        Self::check_terms(group, manifest.len(), &self.children, self.admission)
+            .map_err(|_| WalletError::Artifact)?;
+        Ok(manifest)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StakeGroupOriginal {
+    association: OwnerStakeAssociation,
+    plan: Id,
 }
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -1117,8 +1205,14 @@ impl WalletStore {
         self.ensure_committed()?;
         self.check_native_writable()?;
         if self.dpos_frontier_format()?.is_some() {
-            return self.dpos_frontier_reserve(plan);
+            return match self.dpos_frontier_reservation(plan)? {
+                Some(batch) => self.commit_dpos_checked(batch),
+                None => Ok(()),
+            };
         }
+        self.dpos_reserve_legacy(plan)
+    }
+    fn dpos_reserve_legacy(&mut self, plan: &PlanData) -> Result<()> {
         if let Some(retained) = self.optional::<PlanData>(&key(PLAN, &plan.id))? {
             return if retained == *plan {
                 Ok(())
@@ -1409,6 +1503,148 @@ impl WalletStore {
             batch.current(current_key(ADOPT, &source)?, &plan.id)?;
         }
         self.commit_dpos_checked(batch)
+    }
+    pub(crate) fn check_new_dpos_reservation(&mut self, plan: &PlanData) -> Result<()> {
+        self.ensure_committed()?;
+        self.check_native_writable()?;
+        if self.dpos_frontier_reservation(plan)?.is_none() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(())
+    }
+    pub(crate) fn reserve_new_dpos_action(
+        &mut self,
+        plan: &PlanData,
+        association: Option<OwnerStakeAssociation>,
+        guard: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        self.ensure_committed()?;
+        self.check_native_writable()?;
+        let mut batch = self
+            .dpos_frontier_reservation(plan)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        if let Some(association) = association {
+            let group = self
+                .staking_group_record(association.group)?
+                .ok_or(WalletError::RecoveryGuarded)?;
+            Self::check_staking_group_child(&group, association.index, plan)?;
+            let key = association.key();
+            if self.engine.read(&key)?.is_some() {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            batch.retained(
+                key,
+                &StakeGroupOriginal {
+                    association,
+                    plan: plan.id,
+                },
+            )?;
+        }
+        guard()?;
+        self.commit_dpos_checked(batch)
+    }
+    pub(crate) fn retain_staking_group(
+        &mut self,
+        group: Id,
+        manifest: &[u8],
+        children: Vec<OwnerStakeGroupChild>,
+        fee: u64,
+        admission: crate::WalletAdmissionPolicy,
+        guard: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        self.ensure_committed()?;
+        self.check_native_writable()?;
+        StakeGroupRecord::check_terms(group, manifest.len(), &children, admission)?;
+        let key = key(STAKE_GROUP, &group);
+        if self.engine.read(&key)?.is_some() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let mut batch = self.batch();
+        batch.retained(
+            key,
+            &StakeGroupRecord {
+                group,
+                manifest: cec_api::encode(manifest),
+                children,
+                fee,
+                admission,
+            },
+        )?;
+        guard()?;
+        self.commit_dpos_checked(batch)
+    }
+    fn staking_group_record(&mut self, group: Id) -> Result<Option<StakeGroupRecord>> {
+        self.ensure_committed()?;
+        let record: Option<StakeGroupRecord> = self.optional(&key(STAKE_GROUP, &group))?;
+        if record.as_ref().is_some_and(|record| record.group != group) {
+            return Err(WalletError::Artifact);
+        }
+        Ok(record)
+    }
+    pub(crate) fn read_staking_group(&mut self, group: Id) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        self.staking_group_record(group)?
+            .map(|record| record.checked_manifest(group))
+            .transpose()
+    }
+    pub(crate) fn read_staking_group_child(
+        &mut self,
+        association: OwnerStakeAssociation,
+    ) -> Result<Option<Id>> {
+        let group = self
+            .staking_group_record(association.group)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        if association.index >= group.children.len() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let record: Option<StakeGroupOriginal> = self.optional(&association.key())?;
+        let Some(record) = record else {
+            return Ok(None);
+        };
+        if record.association != association {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let plan = self.dpos_plan(&record.plan)?;
+        Self::check_staking_group_child(&group, association.index, &plan)?;
+        Ok(Some(record.plan))
+    }
+    fn check_staking_group_child(
+        group: &StakeGroupRecord,
+        index: usize,
+        plan: &PlanData,
+    ) -> Result<()> {
+        let child = group
+            .children
+            .get(index)
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let statement = plan.public()?;
+        let [metadata] = statement.inputs.as_slice() else {
+            return Err(WalletError::RecoveryGuarded);
+        };
+        let [(_, output)] = statement.outputs.as_slice() else {
+            return Err(WalletError::RecoveryGuarded);
+        };
+        let [input] = plan.inputs.as_slice() else {
+            return Err(WalletError::RecoveryGuarded);
+        };
+        let input = Claim::decode(&decode_bytes(input, cec_nam::dpos::MAX_CLAIM_BYTES)?)
+            .map_err(|_| WalletError::Artifact)?;
+        let claim = input
+            .commitment(statement.binding, statement.profile)
+            .map_err(|_| WalletError::Artifact)?;
+        if statement.action != cec_nam::dpos::Action::RequestExit
+            || metadata.role != cec_nam::genesis_partition::Role::Delegation
+            || metadata.class != cec_nam::dpos::Class::Active
+            || output.class != cec_nam::dpos::Class::Reserved
+            || metadata.pool != child.pool
+            || metadata.units.get() != child.units
+            || output.units != metadata.units
+            || claim.bytes() != child.claim
+            || plan.fee != group.fee
+            || plan.admission != group.admission
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(())
     }
     /// Once a worker may have produced authorization bytes, absence of its
     /// reply is not permission to produce a different randomized proof.

@@ -899,6 +899,53 @@ impl InteractiveAuthority {
             self.network_preparation_digest(binding),
         )
     }
+    #[cfg(all(
+        target_os = "linux",
+        feature = "wallet-accounts-candidate",
+        feature = "pndr-local-network-candidate"
+    ))]
+    fn staking_action_digest(&self, review: &[u8; 32]) -> [u8; 32] {
+        let mut digest = Sha256::new();
+        digest.update(b"CEC-W21-S06-STAKE-ACTION-v1\0");
+        digest.update(self.scope);
+        digest.update(review);
+        digest.finalize().into()
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        feature = "wallet-accounts-candidate",
+        feature = "pndr-local-network-candidate"
+    ))]
+    pub(crate) fn preview_staking_action(
+        &self,
+        session: &Session,
+        review: &[u8; 32],
+    ) -> Result<ActionPreview> {
+        self.preview_exact(
+            session,
+            ActionClass::Ordinary,
+            self.staking_action_digest(review),
+        )
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        feature = "wallet-accounts-candidate",
+        feature = "pndr-local-network-candidate"
+    ))]
+    pub(crate) fn consume_staking_action(
+        &self,
+        wire: &WireAuthorization,
+        review: &[u8; 32],
+    ) -> Result<()> {
+        self.consume(
+            Some(wire),
+            ActionClass::Ordinary,
+            self.staking_action_digest(review),
+        )
+    }
+
     fn preview_exact(
         &self,
         session: &Session,
@@ -1704,6 +1751,29 @@ mod tests {
             "factor refusal is not a session timer"
         );
     }
+    #[cfg(all(
+        target_os = "linux",
+        feature = "wallet-accounts-candidate",
+        feature = "pndr-local-network-candidate"
+    ))]
+    #[test]
+    fn staking_action_grant_binds_one_review_and_revokes() {
+        let (gate, session) = opened(true);
+        let exact = [1; 32];
+        let preview = gate.preview_staking_action(&session, &exact).unwrap();
+        let grant = gate.approve_ordinary(&session, &preview).unwrap();
+        assert!(gate.consume_staking_action(&grant, &[2; 32]).is_err());
+        assert!(gate.consume_staking_action(&grant, &exact).is_err());
+        let preview = gate.preview_staking_action(&session, &exact).unwrap();
+        let grant = gate.approve_ordinary(&session, &preview).unwrap();
+        gate.consume_staking_action(&grant, &exact).unwrap();
+        assert!(gate.consume_staking_action(&grant, &exact).is_err());
+        let preview = gate.preview_staking_action(&session, &exact).unwrap();
+        let grant = gate.approve_ordinary(&session, &preview).unwrap();
+        gate.revoke();
+        assert!(gate.consume_staking_action(&grant, &exact).is_err());
+    }
+
     #[test]
     fn current_session_exact_one_use_and_finite_pending() {
         let (gate, session) = opened(true);

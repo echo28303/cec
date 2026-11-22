@@ -1,6 +1,17 @@
 //! Trusted native application boundary over selected custody. Interactive
 //! handles are ephemeral; financial identities, commands and receipts are not.
 pub use crate::interactive_authority::{ActionPreview, Session, WireAuthorization};
+#[cfg(feature = "pndr-local-network-candidate")]
+#[path = "native_staking_actions.rs"]
+mod staking_actions;
+#[cfg(feature = "pndr-local-network-candidate")]
+pub use staking_actions::{
+    ApprovedStakeAction, DelegationRequest, ExitAmount, ExitRequest, StakeActionKind,
+    StakeActionPreview, StakeActionReview, StakeContinuation, StakeContinuationReview,
+    StakeOriginal, StakeOriginalPhase, StakeOriginalStatus, StakeRealization, StakeRealizationRequest,
+    StakeStage, StakeStageResult, StakeSubmissionObservation, UnstakeAllPreview, UnstakeAllReview,
+    UnstakeGroupStatus,
+};
 pub use crate::native_chain_trust::{NativeTrustError, NativeTrustInput};
 use crate::{
     Result, WalletError,

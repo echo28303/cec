@@ -12,8 +12,11 @@ mod dpos_inventory;
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
 pub(crate) use dpos_inventory::audit_sender_frame_inventory;
 #[cfg(feature = "pndr-local-network-candidate")]
+pub use dpos_inventory::StakingActionExclusionReason;
+#[cfg(feature = "pndr-local-network-candidate")]
 pub(crate) use dpos_inventory::{
-    InventoryCompletion, audit_commission_inventory, collect_staking_holdings, collect_staking_inventory,
+    InventoryCompletion, StakingActionCensus, StakingActionCut, audit_commission_inventory,
+    collect_staking_action_census, collect_staking_holdings, collect_staking_inventory,
 };
 pub(crate) const DESCRIPTOR_CAP: usize = 4096;
 

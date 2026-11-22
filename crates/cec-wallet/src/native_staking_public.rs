@@ -90,7 +90,7 @@ impl StakingPublicCut {
             block,
         })
     }
-    fn display(&self, simple: bool) -> StakingPublicCutDisplay {
+    pub(crate) fn display(&self, simple: bool) -> StakingPublicCutDisplay {
         StakingPublicCutDisplay {
             network_hex: hex::encode(self.context.network),
             config_hex: hex::encode(self.context.config),
@@ -388,6 +388,12 @@ pub(crate) struct StakingPublicRead {
 }
 
 impl StakingPublicRead {
+    /// Exact pool lookup for native monetary review, independent of UI page size.
+    pub(crate) fn into_pool(self, pool: Id) -> Option<StakingPoolRow> {
+        let pool = hex::encode(pool);
+        self.pools.into_iter().find(|row| row.pool_hex == pool)
+    }
+
     pub(crate) fn into_display(self, hide_amounts: bool, simple: bool) -> StakingPublicDisplay {
         let mut pools = self.pools;
         let sort = if hide_amounts && self.query.sort.is_financial() {

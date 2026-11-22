@@ -460,6 +460,99 @@ fn audit(root: &Path, request: &NativeRequest, genesis: &ApplicationGenesis, dea
     );
 }
 
+fn fixture_accounting(
+    phase: &str,
+    root: &Path,
+    request: &NativeRequest,
+    genesis: &ApplicationGenesis,
+    deadline: Instant,
+) {
+    use cec_nam::{
+        dpos,
+        operation::{Candidate, Kind},
+    };
+    let pin = IndependentHeaderPin::from_json(&checked_pin(&request.history_pin, 4096)).unwrap();
+    assert_eq!(pin.header_height(), request.history_height + 1);
+    let mut clock = SystemClock;
+    let mut current = ClientTrust::bootstrap_dpos_s01_candidate(
+        genesis,
+        &request.history_helper,
+        &request.engine_genesis,
+        &root.join("history"),
+        pin,
+        &mut clock,
+        deadline,
+    )
+    .unwrap();
+    let accounting = current.with_current(&mut clock, |ledger| {
+        assert_eq!(ledger.height(), request.history_height);
+        let staking = ledger.staking().unwrap();
+        let partition = ledger.descriptor().nam_genesis().partition();
+        let mut fees = 0;
+        let mut principal = 0;
+        let mut payouts = 0;
+        let mut originals = serde_json::Map::new();
+        for index in 0..ledger.payment_count() {
+            // ClientTrust already verified the included proof and its exact
+            // native coordinate. Decode that authenticated body for accounting.
+            let row = ledger.public_payment(index).unwrap();
+            let candidate = Candidate::decode(&row.payment).unwrap();
+            assert_eq!(candidate.identity().unwrap(), row.tx);
+            assert_eq!(ledger.applied_checked(&row.tx).unwrap(), Some((row.height, row.index)));
+            let Kind::DposClaim { statement } = &candidate.body.kind else {
+                panic!("unexpected non-staking transaction in fixture");
+            };
+            let claim = dpos::Statement::decode(statement).unwrap();
+            let amount = claim.principal_atoms().unwrap();
+            fees += u128::from(candidate.body.fee);
+            principal += u128::from(amount);
+            payouts += u128::from(claim.payout_atoms);
+            assert!(originals.insert(hex::encode(row.tx), json!({
+                "height":row.height, "index":row.index, "action":claim.action as u8,
+                "candidate_sha256":hex::encode(Sha256::digest(&row.payment)),
+                "fee":candidate.body.fee, "principal":amount, "payout":claim.payout_atoms,
+            })).is_none());
+        }
+        let quanta = u128::from(dpos::Q);
+        let mut pool_quanta = 0;
+        let pools = staking.pool_ids().into_iter().map(|pool| {
+            let initial = partition.pools().iter()
+                .find(|p| p.registration.pool == pool).unwrap();
+            let d = staking.diagnostics_for(pool).unwrap();
+            let stock = u128::from(d.backing.get()) + u128::from(d.commission_reserve.get())
+                + u128::from(d.held_reserve.get()) + u128::from(d.unbonded.get());
+            let flow = (initial.self_bond + initial.delegation) * quanta + d.funded_rewards
+                + d.funded_deposits + d.transfer_in - d.transfer_out;
+            assert_eq!(stock + d.paid_native, flow);
+            pool_quanta += stock;
+            json!({"pool":hex::encode(pool), "backing":d.backing.get(),
+                "commission_reserve":d.commission_reserve.get(), "held":d.held_reserve.get(),
+                "unbonded":d.unbonded.get(), "pending":d.pending_principal.get(),
+                "delegation_units":d.delegator_units.get(), "operator_units":d.operator_units.get(),
+                "funded_deposit_quanta":d.funded_deposits.to_string(), "paid_quanta":d.paid_native.to_string()})
+        }).collect::<Vec<_>>();
+        let fee_holding = ledger.collected_fees();
+        assert_eq!(fees, fee_holding + staking.funded_fee_atoms());
+        let totals = partition.totals();
+        let liquid = totals.liquid - principal - fees + payouts;
+        let current_quanta = pool_quanta + (liquid + totals.locked + fee_holding) * quanta;
+        let native = ledger.registry().native();
+        let issued_quanta = (native.genesis_issued + native.future_issued - native.burned) * quanta;
+        assert_eq!(current_quanta, issued_quanta);
+        json!({"height":ledger.height(), "state_hash":hex::encode(ledger.state_hash()),
+            "originals":originals, "pools":pools, "liquid_atoms":liquid.to_string(),
+            "locked_atoms":totals.locked.to_string(), "fee_holding_atoms":fee_holding.to_string(),
+            "funded_fee_atoms":staking.funded_fee_atoms().to_string(), "total_fee_atoms":fees.to_string(),
+            "funded_subsidy_atoms":staking.funded_subsidy_atoms().to_string(), "burned_atoms":native.burned.to_string(),
+            "principal_atoms":principal.to_string(), "payout_atoms":payouts.to_string(),
+            "current_quanta":current_quanta.to_string(), "issued_quanta":issued_quanta.to_string()})
+    }).unwrap();
+    println!(
+        "A7_OWNER_RESULT {}",
+        json!({"phase":phase, "accounting":accounting})
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires explicit fresh private A7 selection, matched normal worker and live signed history"]
 async fn live_owner_phase() {
@@ -531,10 +624,30 @@ async fn live_owner_phase() {
     let start = Instant::now();
     let (genesis, addresses) = load_genesis(&native, root, deadline);
     timing("pinned_genesis_load", start);
+    let enroll = request.phase == "fixture-enroll";
+    let accounting = matches!(
+        request.phase.as_str(),
+        "fixture-accounting-before" | "fixture-accounting-after"
+    );
+    if enroll || accounting {
+        assert!(
+            s01_candidate
+                && root
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("w21-s06-"))
+                && native.deposit.is_none(),
+            "W21 S06 fixture enrollment requires an independent S01 selection"
+        );
+    }
+    if accounting {
+        fixture_accounting(&request.phase, root, &native, &genesis, deadline);
+        return;
+    }
     let submit = match request.phase.as_str() {
         "submit" if !membership => true,
         "reserve" if membership => true,
-        "continue" | "confirm" => false,
+        "continue" | "confirm" | "fixture-enroll" => false,
         "confirm-retained" | "recover-reserve" if membership => false,
         "audit" => {
             audit(root, &native, &genesis, deadline);
@@ -561,7 +674,8 @@ async fn live_owner_phase() {
     );
     let history = root.join("history");
     let setup_name = "owner-setup.json";
-    let original_height = if submit && !present(&root.join(setup_name)) {
+    let initialize = submit || enroll;
+    let original_height = if initialize && !present(&root.join(setup_name)) {
         save(root, setup_name, &json!({"height":native.history_height}));
         native.history_height
     } else {
@@ -597,7 +711,7 @@ async fn live_owner_phase() {
         transport: TransportMode::Off,
     };
     let vault_id = digest(identity["vault_id_hex"].as_str().unwrap());
-    if submit {
+    if initialize {
         let start = Instant::now();
         let mut protected = ProtectedSetup::open(&vault, vault_id, credential(&password)).unwrap();
         protected
@@ -615,11 +729,12 @@ async fn live_owner_phase() {
         .unwrap();
     timing("same_owner_native_open", start);
     let guard = root.join("owner-chain-guard");
-    let trust_mode = if submit && !present(&vault.join("chain-trust-binding")) && !present(&guard) {
-        GuardMode::Create
-    } else {
-        GuardMode::Open
-    };
+    let trust_mode =
+        if initialize && !present(&vault.join("chain-trust-binding")) && !present(&guard) {
+            GuardMode::Create
+        } else {
+            GuardMode::Open
+        };
     let trust = NativeTrustInput::new(
         digest(&native.history_pin.sha256_hex),
         if s02_candidate {
@@ -656,7 +771,12 @@ async fn live_owner_phase() {
             deadline,
         )
         .unwrap();
-        if submit {
+        if enroll {
+            println!(
+                "A7_OWNER_RESULT {}",
+                json!({"phase":"fixture-enroll","height":native.history_height})
+            );
+        } else if submit {
             let deposit = native.deposit.expect("one selected original Deposit");
             assert!(matches!(deposit, Command::Deposit { .. }));
             let lookup = deposit.preparation_lookup().unwrap();

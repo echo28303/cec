@@ -307,6 +307,23 @@ impl NativeChainTrust {
             crate::native_staking_public::project(ledger, query)
         })??)
     }
+    #[cfg(all(
+        target_os = "linux",
+        feature = "wallet-accounts-candidate",
+        feature = "pndr-local-network-candidate"
+    ))]
+    pub(crate) fn staking_cut(&self) -> Result<crate::native_staking_public::StakingPublicCut> {
+        let mut live = self
+            .live
+            .try_lock()
+            .map_err(|_| NativeTrustError::Required)?;
+        let Live { trust, clock } = &mut *live;
+        Ok(trust.with_current(
+            clock,
+            crate::native_staking_public::StakingPublicCut::from_ledger,
+        )??)
+    }
+
     /// Reuse the signed replay as the public read owner for this stopped head.
     #[cfg(all(
         target_os = "linux",

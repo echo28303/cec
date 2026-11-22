@@ -717,6 +717,76 @@ mod tests {
         id
     }
     #[test]
+    fn nonpaged_records_reopen_economic_debits_in_native_order_with_exact_backlinks() {
+        use crate::staking::monetary_state::{EconomicDebit, EconomicDebitKind};
+
+        let fixture = Fixture::new();
+        let empty = Records::empty(fixture.store(), [8; 32]).unwrap();
+        let mut budget = work();
+        let debit = |height, operation_index, identity| EconomicDebit {
+            height,
+            operation_index,
+            statement: id(identity),
+            nullifier: id(identity + 100),
+            second_nullifier: None,
+            pool: id(4),
+            role: Role::Delegation,
+            kind: EconomicDebitKind::ReserveBranches { count: 2 },
+            input_units: Units::ZERO,
+            payout_atoms: 0,
+            carry: Units::ZERO,
+        };
+        let first = debit(57, 1, 1);
+        let second = debit(57, 2, 2);
+        let third = debit(58, 0, 3);
+        let records = empty
+            .append_economic_debit(&first, &mut budget)
+            .unwrap()
+            .append_economic_debit(&second, &mut budget)
+            .unwrap()
+            .append_economic_debit(&third, &mut budget)
+            .unwrap();
+        assert!(matches!(
+            records.append_economic_debit(&debit(57, 3, 4), &mut budget),
+            Err(Reject::Conflict)
+        ));
+        assert!(matches!(
+            records.append_economic_debit(&debit(59, 0, 1), &mut budget),
+            Err(Reject::Conflict)
+        ));
+        assert_eq!(empty.economic_debit_count().unwrap(), 0);
+        let raw = records.encode().unwrap();
+        assert_eq!(&raw[..8], MAGIC);
+        drop(records);
+        let reopened = Records::decode_data(fixture.store(), &raw).unwrap();
+        assert!(!reopened.paged_format());
+        assert_eq!(reopened.economic_debit_count().unwrap(), 3);
+        assert!(reopened.economic_debits_at(57).unwrap() == vec![first.clone(), second.clone()]);
+        assert!(reopened.economic_debits_at(56).unwrap().is_empty());
+        assert!(
+            reopened
+                .economic_debit_records()
+                .collect::<Result<Vec<_>>>()
+                .unwrap()
+                == vec![first.clone(), second, third]
+        );
+        let root = reopened
+            .store
+            .lock()
+            .unwrap()
+            .apply(
+                &reopened.root,
+                &[Change::Put(reopened.key(6, first.nullifier), vec![0; 12])],
+                edit_work(&mut budget, 1).unwrap(),
+            )
+            .unwrap();
+        let inconsistent = Records { root, ..reopened };
+        assert!(matches!(
+            inconsistent.economic_debits_at(57),
+            Err(Reject::State)
+        ));
+    }
+    #[test]
     fn records_logical_bytes_charge_reused_multi_index_publication() {
         let fixture = Fixture::new();
         let store = fixture.store();

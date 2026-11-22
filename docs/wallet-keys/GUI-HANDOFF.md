@@ -2065,3 +2065,27 @@ The current private reward attribution is Unknown. Render a finalized
 serious-evidence verdict at its verified pool scope and keep unknown account
 impact explicit. The passive view supplies no approval or staking action.
 [Native staking contract](W21-W27-03-BACKEND.md#s05-staking-reads).
+
+## W21–W27.03 S06 staking actions
+
+Enable Delegate, Exit and Unstake all from the current protected account
+capability. The owner explicitly chooses the pool and exact CEC principal for
+Delegate. Exit uses one authenticated Active Delegation claim and displays the
+reviewed value, protocol units, any retained stake, and exact separate fee.
+Show the exact native review even with Hide Amounts enabled. Clear pending
+review on Lock, a selection change, or a newer authenticated cut.
+
+Unstake all shows every eligible claim in the selected account, including
+multiple claims at one pool, plus the current exclusions and total. After
+scope consent, collect exact native approval for each original as it comes up.
+Show fresh value and funding in each child review. Keep the native group ID
+and each prepared original ID when the reply may be lost. Resume the
+protected wallet under the same context and look up those originals. An
+Unknown child stops the guide and leaves the independently confirmed children
+visible. There is no financial Cancel control after approval.
+
+Present confirmed Request, effective exit, realization, maturity, settlement
+and spendable payout only with their respective evidence. Disable actions in
+viewing-only and unqualified contexts. Pool accrual has no extra Claim or
+Reinvest control in the selected lane.
+[Native action contract and ordinary host](W21-W27-03-BACKEND.md#s06-staking-actions).

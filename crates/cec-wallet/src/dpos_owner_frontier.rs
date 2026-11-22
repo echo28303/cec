@@ -182,6 +182,108 @@ mod tests {
             .unwrap();
     }
     #[test]
+    fn v2_guided_reservation_commits_only_approved_original_and_association() {
+        let root = crate::tests::scratch();
+        let mut store = move_capacity_store(&root.join("draft-reservation"));
+        enroll(&mut store);
+        let adoption = move_capacity_adoption(7);
+        let input = adoption.output_claims()[0].clone();
+        let adopted = prepared(adoption);
+        store.dpos_reserve(&adopted).unwrap();
+        let tx = candidate(&mut store, &adopted);
+        store
+            .dpos_confirm_rows(&adopted, tx, (2, 0), None, None)
+            .unwrap();
+        let claim = input
+            .commitment([3; 32], cec_nam::dpos::Artifacts::profile())
+            .unwrap()
+            .bytes();
+        let child = OwnerStakeGroupChild {
+            claim,
+            pool: input.metadata.pool,
+            units: input.metadata.units.get(),
+        };
+        let plan = prepared(move_capacity_share_tail(input, 19).remove(0));
+        let association = OwnerStakeAssociation {
+            group: [21; 32],
+            index: 0,
+        };
+        store
+            .retain_staking_group(
+                association.group,
+                b"approved group fixture",
+                vec![child],
+                0,
+                crate::WalletAdmissionPolicy::NoExpiration,
+                || Ok(()),
+            )
+            .unwrap();
+        let generation = store.generation();
+
+        store.check_new_dpos_reservation(&plan).unwrap();
+        assert_eq!(store.generation(), generation);
+        assert!(matches!(
+            store.reserve_new_dpos_action(&plan, Some(association), || {
+                Err(WalletError::RecoveryGuarded)
+            }),
+            Err(WalletError::RecoveryGuarded)
+        ));
+        assert_eq!(store.generation(), generation);
+        assert!(
+            store
+                .read_staking_group_child(association)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            store.dpos_plan(&plan.id),
+            Err(WalletError::UnknownOperation)
+        ));
+
+        store
+            .reserve_new_dpos_action(&plan, Some(association), || Ok(()))
+            .unwrap();
+        assert!(store.dpos_plan(&plan.id).unwrap() == plan);
+        assert_eq!(
+            store.read_staking_group_child(association).unwrap(),
+            Some(plan.id)
+        );
+        store.dpos_owner_checked_generation = None;
+        store.audit_dpos_owner().unwrap();
+        assert_eq!(
+            store.read_staking_group_child(association).unwrap(),
+            Some(plan.id)
+        );
+        let committed = store.generation();
+        assert!(matches!(
+            store.reserve_new_dpos_action(&plan, Some(association), || {
+                panic!("repeat reached the grant guard")
+            }),
+            Err(WalletError::RecoveryGuarded)
+        ));
+        assert_eq!(store.generation(), committed);
+
+        let orphan = OwnerStakeAssociation {
+            group: [22; 32],
+            index: 0,
+        };
+        let mut corrupt = store.batch();
+        corrupt
+            .retained(
+                orphan.key(),
+                &StakeGroupOriginal {
+                    association: orphan,
+                    plan: plan.id,
+                },
+            )
+            .unwrap();
+        store.commit(corrupt).unwrap();
+        assert!(matches!(
+            store.audit_dpos_owner(),
+            Err(WalletError::Artifact)
+        ));
+    }
+    #[test]
     fn v2_retains_more_than32_originals_and_rebuilds_exact_unknown_carry_frontier() {
         let root = crate::tests::scratch();
         let path = root.join("owner-frontier");
@@ -832,11 +934,11 @@ impl WalletStore {
         }
         Ok(())
     }
-    pub(super) fn dpos_frontier_reserve(&mut self, plan: &PlanData) -> Result<()> {
+    pub(super) fn dpos_frontier_reservation(&mut self, plan: &PlanData) -> Result<Option<Batch>> {
         self.audit_dpos_owner()?;
         if let Some(retained) = self.optional::<PlanData>(&key(PLAN, &plan.id))? {
             return if retained == *plan {
-                Ok(())
+                Ok(None)
             } else {
                 Err(WalletError::RecoveryGuarded)
             };
@@ -969,7 +1071,7 @@ impl WalletStore {
             batch.current(current_key(ADOPT, &source)?, &plan.id)?;
         }
         Self::frontier_delta(&mut batch, &before, &after)?;
-        self.commit_dpos_checked(batch)
+        Ok(Some(batch))
     }
 
     pub(super) fn dpos_frontier_confirm(
@@ -1366,6 +1468,35 @@ impl WalletStore {
         if k == FORMAT {
             let _: OwnerFormat = decode(raw)?;
             return Ok(());
+        }
+        if k.starts_with(STAKE_GROUP) {
+            let group = id_after(k, STAKE_GROUP)?;
+            let row: StakeGroupRecord = decode(raw)?;
+            row.checked_manifest(group)?;
+            for child in &row.children {
+                let retained = self.dpos_claim(&child.claim)?;
+                let claim = retained.opening()?;
+                if self.dpos_status(&retained.plan)?.confirmed.is_none()
+                    || claim.metadata.class != Class::Active
+                    || claim.metadata.role != cec_nam::genesis_partition::Role::Delegation
+                    || claim.metadata.pool != child.pool
+                    || claim.metadata.units.get() != child.units
+                {
+                    return Err(WalletError::Artifact);
+                }
+            }
+            return Ok(());
+        }
+        if k.starts_with(STAKE_GROUP_ORIGINAL) {
+            let row: StakeGroupOriginal = decode(raw)?;
+            if k != row.association.key() {
+                return Err(WalletError::Artifact);
+            }
+            let group = self
+                .staking_group_record(row.association.group)?
+                .ok_or(WalletError::Artifact)?;
+            let plan = self.dpos_plan(&row.plan)?;
+            return Self::check_staking_group_child(&group, row.association.index, &plan);
         }
         for prefix in [
             PLAN,

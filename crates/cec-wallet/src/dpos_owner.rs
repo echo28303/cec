@@ -18,6 +18,15 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 pub const RUN_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01";
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+#[path = "dpos_owner_action.rs"]
+mod staking_action;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub(crate) use crate::wallet_store::dpos_owner_store::{
+    OwnerStakeAssociation, OwnerStakeGroupChild,
+};
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub(crate) use staking_action::OwnerStakeQuote;
 // Preserve the existing numeric representation in its supported range while
 // keeping lifetime flow exact even after repeated recycling exceeds u64 stock.
 pub(crate) fn lifetime_value(value: u128) -> serde_json::Value {
@@ -987,6 +996,12 @@ pub struct PlanSummary {
     pub reserve_selection: Option<ReserveSummary>,
     pub reserve_result: Option<String>,
     pub reserve_display: Option<ReserveDisplay>,
+}
+pub(crate) struct OwnerStakeConfirmation {
+    pub(crate) height: u64,
+    pub(crate) transaction: Id,
+    pub(crate) outputs: Vec<Id>,
+    pub(crate) fee_change: Option<Id>,
 }
 #[derive(Serialize)]
 pub struct ReserveDisplay {
@@ -2764,6 +2779,35 @@ impl DposOwnerContext<'_> {
         Ok(json!({"schema":"cec-dpos-owner-history-page-v2","plans":plans,"next":next}))
     }
     fn dpos_prepare(&mut self, command: Command) -> Result<PlanSummary> {
+        let (plan, estimate, display) = self.build_dpos_plan(command)?;
+        self.check_chain()?;
+        let s06 = self.genesis.ledger().descriptor().dpos_s06_local();
+        s06_prepare_stage(
+            s06,
+            PrepareStage::Reserve,
+            self.wallet.store.dpos_reserve(&plan),
+        )?;
+        s06_prepare_stage(
+            s06,
+            PrepareStage::Refresh,
+            self.wallet.refresh_view(self.view),
+        )?;
+        let mut summary = summary(
+            &plan,
+            self.view.network_descriptor().nam_context().policy,
+            estimate,
+        )?;
+        summary.reserve_display = display;
+        Ok(summary)
+    }
+    fn build_dpos_plan(
+        &mut self,
+        command: Command,
+    ) -> Result<(
+        PlanData,
+        crate::fee_estimator::FeeEstimate,
+        Option<ReserveDisplay>,
+    )> {
         let admission = command
             .admission()
             .filter(|policy| policy.valid())
@@ -3157,24 +3201,7 @@ impl DposOwnerContext<'_> {
                 )
             })(),
         )?;
-        self.check_chain()?;
-        s06_prepare_stage(
-            s06,
-            PrepareStage::Reserve,
-            self.wallet.store.dpos_reserve(&plan),
-        )?;
-        s06_prepare_stage(
-            s06,
-            PrepareStage::Refresh,
-            self.wallet.refresh_view(self.view),
-        )?;
-        let mut summary = summary(
-            &plan,
-            self.view.network_descriptor().nam_context().policy,
-            estimate,
-        )?;
-        summary.reserve_display = display;
-        Ok(summary)
+        Ok((plan, estimate, display))
     }
     fn dpos_prove(
         &mut self,
@@ -3997,6 +4024,14 @@ impl DposOwnerContext<'_> {
         Ok(value)
     }
     fn dpos_confirm(&mut self, id: Id, completed_only: bool) -> Result<Value> {
+        self.dpos_confirm_checked(id, completed_only)
+            .map(|(response, _)| response)
+    }
+    fn dpos_confirm_checked(
+        &mut self,
+        id: Id,
+        completed_only: bool,
+    ) -> Result<(Value, OwnerStakeConfirmation)> {
         let plan = self.wallet.store.dpos_plan(&id)?;
         self.check_selected_claim_actions(&plan.public()?)?;
         let retained = self
@@ -4137,9 +4172,15 @@ impl DposOwnerContext<'_> {
         if !completed_only {
             self.wallet.refresh_view(self.view)?;
         }
-        Ok(
+        Ok((
             json!({"plan":hex::encode(id),"transaction":hex::encode(retained.id),"height":inclusion.0,"action":statement.action as u8,"outputs":statement.outputs.len(),"payout_atoms":statement.payout_atoms,"payout_nullifier":note.as_ref().map(|(n,_)|hex::encode(n.nullifier)),"reserve_result":reserve_result.as_ref().map(|r|result_summary(r,captured_realized_height)).or(realized)}),
-        )
+            OwnerStakeConfirmation {
+                height: inclusion.0,
+                transaction: retained.id,
+                outputs: statement.outputs.iter().map(|(cm, _)| cm.bytes()).collect(),
+                fee_change: fee_note.as_ref().map(|(note, _)| note.commitment),
+            },
+        ))
     }
 }
 

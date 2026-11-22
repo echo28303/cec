@@ -84,6 +84,8 @@ pub(crate) struct InventorySummary {
     pub(crate) restricted: Option<crate::restricted_holdings::StakingHoldings>,
     #[serde(skip)]
     staking: Option<StakingInventory>,
+    #[serde(skip)]
+    staking_actions: Option<StakingActionRows>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -91,11 +93,141 @@ enum Projection {
     None,
     Restricted,
     Staking { signed_seconds: Option<u128> },
+    StakingAction,
 }
 
 impl Projection {
     fn staking(self) -> Option<StakingInventory> {
         matches!(self, Self::Staking { .. }).then(StakingInventory::default)
+    }
+
+    fn staking_actions(self) -> Option<StakingActionRows> {
+        (self == Self::StakingAction).then(StakingActionRows::default)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StakingActionCut {
+    pub(crate) height: u64,
+    pub(crate) state_hash: Id,
+    pub(crate) note_root: Id,
+    pub(crate) selection: Id,
+}
+
+pub(crate) struct StakingActionCensus {
+    pub(crate) cut: StakingActionCut,
+    pub(crate) eligible: Vec<StakingActionClaim>,
+    pub(crate) excluded: Vec<StakingActionExclusion>,
+}
+
+pub(crate) struct StakingActionClaim {
+    pub(crate) position_id: Id,
+    // Native command input. Display callers use position_id instead.
+    pub(crate) claim: Id,
+    pub(crate) pool: Id,
+    pub(crate) units: u128,
+    pub(crate) estimated_quanta: u128,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StakingActionExclusionReason {
+    LocalLock,
+    SelfBond,
+    PendingEntry,
+    PendingActivation,
+    Reserved,
+    ExitStage,
+    UnsupportedClaim,
+}
+
+pub(crate) struct StakingActionExclusion {
+    pub(crate) position_id: Id,
+    pub(crate) pool: Id,
+    pub(crate) reason: StakingActionExclusionReason,
+}
+
+#[derive(Default)]
+struct StakingActionRows {
+    seen: BTreeSet<Id>,
+    eligible: Vec<StakingActionClaim>,
+    excluded: Vec<StakingActionExclusion>,
+}
+
+fn exit_exclusion(class: Class, role: Role, locked: bool) -> Option<StakingActionExclusionReason> {
+    use StakingActionExclusionReason::*;
+    if locked {
+        return Some(LocalLock);
+    }
+    if role == Role::SelfBond {
+        return Some(SelfBond);
+    }
+    match class {
+        Class::Active => None,
+        Class::PendingEntry => Some(PendingEntry),
+        Class::Pending | Class::Committed => Some(PendingActivation),
+        Class::Reserved | Class::TargetReserved | Class::ReserveReserved | Class::MoveReserved => {
+            Some(Reserved)
+        }
+        Class::Exit | Class::Resolved | Class::Mature => Some(ExitStage),
+        Class::BondedReserve | Class::EntryResidual => Some(UnsupportedClaim),
+    }
+}
+
+impl StakingActionRows {
+    fn insert_identity(&mut self, position_id: Id) -> Result<()> {
+        if self.seen.len() >= cec_core::pndr_dpos_b10_a6_binding::OWNER_ACTIVE_FRONTIER {
+            return Err(WalletError::Limit);
+        }
+        if !self.seen.insert(position_id) {
+            return Err(WalletError::History);
+        }
+        Ok(())
+    }
+
+    fn record(
+        &mut self,
+        state: &State,
+        position_id: Id,
+        (claim, nullifier): (Id, Id),
+        metadata: &cec_nam::dpos::Metadata,
+        assets: Units,
+        locked: bool,
+    ) -> Result<()> {
+        self.insert_identity(position_id)?;
+        let pool = metadata.pool;
+        if let Some(reason) = exit_exclusion(metadata.class, metadata.role, locked) {
+            self.excluded.push(StakingActionExclusion {
+                position_id,
+                pool,
+                reason,
+            });
+        } else {
+            // Validate the exact full request with the same accountant as the
+            // native owner. Policy/capacity or missing lineage errors guard the
+            // entire census because the row cannot safely be classified.
+            state
+                .requested_metadata(metadata, metadata.units, nullifier)
+                .map_err(|_| WalletError::RecoveryGuarded)?;
+            self.eligible.push(StakingActionClaim {
+                position_id,
+                claim,
+                pool,
+                units: metadata.units.get(),
+                estimated_quanta: assets.get().into(),
+            });
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, cut: StakingActionCut) -> StakingActionCensus {
+        self.eligible.sort_unstable_by_key(|row| row.position_id);
+        self.excluded.sort_unstable_by_key(|row| row.position_id);
+        StakingActionCensus {
+            cut,
+            eligible: self.eligible,
+            excluded: self.excluded,
+        }
     }
 }
 
@@ -1098,6 +1230,17 @@ fn opening_summary(
     Ok((row, current_assets, current))
 }
 
+fn staking_position_id(secret: cec_nam::note::FieldBytes, commitment: Id) -> Result<Id> {
+    let mut id = [0; 32];
+    hkdf::Hkdf::<Sha256>::new(
+        Some(b"CEC/W23/private-staking-position/v1"),
+        &secret.bytes(),
+    )
+    .expand(&commitment, &mut id)
+    .map_err(|_| WalletError::Crypto)?;
+    Ok(id)
+}
+
 fn staking_position(
     state: &State,
     secret: cec_nam::note::FieldBytes,
@@ -1113,13 +1256,7 @@ fn staking_position(
         .get(output_index)
         .ok_or(WalletError::History)?;
     let class = metadata.class;
-    let mut id = [0; 32];
-    hkdf::Hkdf::<Sha256>::new(
-        Some(b"CEC/W23/private-staking-position/v1"),
-        &secret.bytes(),
-    )
-    .expand(&commitment.bytes(), &mut id)
-    .map_err(|_| WalletError::Crypto)?;
+    let id = staking_position_id(secret, commitment.bytes())?;
     let units = cec_nam::amount::Atomic(metadata.units.get()).into();
     let quantity = if class.is_shares()
         || matches!(
@@ -1623,6 +1760,7 @@ fn audit_commission_inventory_inner(
         pools: vec![],
         restricted: None,
         staking: projection.staking(),
+        staking_actions: None,
     };
     #[cfg(test)]
     let mut b04_companion_statements = Vec::new();
@@ -2373,6 +2511,44 @@ pub(crate) fn collect_staking_inventory(
         return Err(WalletError::History);
     }
     Ok(Some(inventory))
+}
+
+/// Complete selected-owner RequestExit census at a verified native cut.
+/// The calling session still owns admission checks, fee funding and approval.
+pub(crate) fn collect_staking_action_census(
+    store: &mut WalletStore,
+    view: &mut cec_abci::incremental::VerifiedIncremental,
+    genesis: &cec_ledger::Ledger,
+) -> Result<StakingActionCensus> {
+    let descriptor = genesis.descriptor();
+    if !descriptor.dpos_s01_candidate()
+        || !descriptor.dpos_b10_retained_frontier_local()
+        || !descriptor.network_admission_allowed()
+        || !genesis.staking().is_some_and(|state| state.config().pr01_h())
+        || view.context() != genesis.context()
+        || view.genesis_hash() != genesis.genesis_hash()
+        || view.network_descriptor().bytes() != descriptor.bytes()
+    {
+        return Err(WalletError::Network);
+    }
+    let cut = StakingActionCut {
+        height: view.height(),
+        state_hash: view.state_hash(),
+        note_root: view.root(),
+        selection: view.selection_hash(),
+    };
+    store.check_joint_selection(cut.selection)?;
+    let actions = audit_commission_inventory_inner(
+        store,
+        view,
+        genesis,
+        InventoryCompletion::Retain,
+        Projection::StakingAction,
+    )?
+    .staking_actions
+    .ok_or(WalletError::History)?;
+    store.check_joint_selection(cut.selection)?;
+    Ok(actions.finish(cut))
 }
 
 type OrdinaryHistory = BTreeMap<Id, (cec_nam::operation::Candidate, (u64, u32), Vec<u8>)>;
@@ -3437,6 +3613,52 @@ mod tests {
         note::FieldBytes,
     };
 
+    #[test]
+    fn staking_action_exclusion_preserves_claim_class_and_local_lock() {
+        use StakingActionExclusionReason::*;
+
+        assert_eq!(exit_exclusion(Class::Active, Role::Delegation, false), None);
+        assert_eq!(
+            exit_exclusion(Class::Active, Role::Delegation, true),
+            Some(LocalLock)
+        );
+        assert_eq!(
+            exit_exclusion(Class::Active, Role::SelfBond, false),
+            Some(SelfBond)
+        );
+        for (class, reason) in [
+            (Class::PendingEntry, PendingEntry),
+            (Class::Committed, PendingActivation),
+            (Class::Reserved, Reserved),
+            (Class::MoveReserved, Reserved),
+            (Class::Exit, ExitStage),
+            (Class::Resolved, ExitStage),
+            (Class::Mature, ExitStage),
+            (Class::EntryResidual, UnsupportedClaim),
+        ] {
+            assert_eq!(exit_exclusion(class, Role::Delegation, false), Some(reason));
+        }
+    }
+
+    #[test]
+    fn staking_action_identity_limit_refuses_duplicates_and_truncation() {
+        let mut positions = StakingActionRows::default();
+        positions.insert_identity([0; 32]).unwrap();
+        assert!(matches!(
+            positions.insert_identity([0; 32]),
+            Err(WalletError::History)
+        ));
+        let limit = cec_core::pndr_dpos_b10_a6_binding::OWNER_ACTIVE_FRONTIER;
+        for i in 1..limit {
+            let mut id = [0; 32];
+            id[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            positions.insert_identity(id).unwrap();
+        }
+        assert!(matches!(
+            positions.insert_identity([255; 32]),
+            Err(WalletError::Limit)
+        ));
+    }
     #[test]
     fn closed_core_full_request_and_merge_keep_live_policies_closed() {
         // Shape/partition DATA only. The joined lifecycle owns genuine proofs,

@@ -513,3 +513,60 @@ Hide Amounts removes the private position payload and public financial values
 and falls back to ID ordering for a financial sort. Staking results carry no
 financial command or approval. For the ordinary fixture caller see
 [`staking_read`](../../crates/cec-wallet/examples/staking_read.rs).
+
+## S06 staking actions
+
+The Linux host opens `NativeWallet::open_local_staking` for the admitted
+protected Derived owner. The action adapter also requires the original
+`AccountRoute`, the attached `NativeNetwork` selection, the admitted local
+S01 profile and the current independently signed staking cut. Sync the owner to
+that cut with `sync_stake_history`. A new cut, different account, changed
+protected CURRENT, or switching away and back invalidates outstanding review.
+
+For delegation, supply the selected pool, exact positive principal, fee and
+admission policy to `preview_delegation`. The owner checks and displays the
+actual eligible CEC funding selected for that review. S01 admits at most one
+activation per pool in a cohort. Another confirmed entry in that cohort can
+realize to a restricted residual. Read the signed result and owning claim
+class before enabling Exit.
+
+Use `preview_exit` with an owned Active Delegation claim and either
+`ExitAmount::All` or `ExitAmount::Atoms`.
+The owner refuses partial amounts that cannot be represented exactly at the
+reviewed cut by the protocol's share and exposure arithmetic. The review shows
+the protocol units and any remainder, with CEC amounts rendered as exact
+integers or quanta. Future settlement uses the effective cut's rules.
+
+Present the exact data from `publish_action_review` before collecting an
+explicit approval. `approve_action` checks the cut and owner funding again.
+`dispatch_action` reserves that immutable plan once and returns its original
+identity. Keep the ID supplied by the preview across response loss. Use
+`run_stake_stage` for deliberate proof, candidate check, submit and
+confirmation steps on that same original. Submit reports the native transport
+observation. `publish_stake_original` observes the retained plan and its
+authenticated confirmation independently of that reply. A missing reply or an
+uncertain submission supplies no replacement authority. A retained native
+readiness deferral with an unexpired admission policy can qualify for a fresh
+`preview_stake_continuation` review. The owner checks the original before its
+single same-candidate continuation. The original fee stays bound to those bytes.
+Entry and exit realization, where eligible, use
+`preview_stake_realization` and a separate exact review and approval.
+
+`preview_unstake_all` requires the complete owning claim inventory at one
+checked cut. It includes eligible claims from every pool, plus exclusions and
+checked value and fee totals. `accept_unstake_all` keeps the reviewed scope
+in the protected owner. `preview_unstake_child` selects the next claim in
+deterministic pool and claim order and refreshes its value and funding. It
+requires a separate review, approval and original. An unresolved child stops
+progress. `observe_unstake_all` reads durable membership and per-original
+progress after a cold reopen. Group completion means every listed exit request
+is confirmed. The owning inventory separately reports effective or realized
+exits, maturity and any remaining evidence hold.
+
+The host example is `staking_actions` with
+`wallet-accounts-candidate,pndr-local-network-candidate`. Its fixture driver
+selects the signed local profile and records independent history. The action
+surface grants no viewing-only or recovery-only signing, extra reward action,
+early withdrawal, or public activation. The S01 retained monetary store
+records exit reservation debits in its existing authenticated index,
+with the same ordering and replay checks used for other retained debits.

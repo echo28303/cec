@@ -615,11 +615,22 @@ fn ordinary(
             break;
         }
     }
-    let mut after = None;
+    let prefix = b"p/nam-note/";
+    let mut cursor = None;
     loop {
-        let notes = store.nam_notes(after, 32)?;
-        for n in &notes {
-            note(store, view, genesis, secret, n.nullifier)?;
+        let page = store.engine.prefix(
+            prefix,
+            cursor.as_ref(),
+            32,
+            crate::indexed_store::MAX_PAGE_BYTES,
+        )?;
+        for (row_key, _) in page.rows {
+            let nullifier: Id = row_key
+                .strip_prefix(prefix)
+                .ok_or(WalletError::History)?
+                .try_into()
+                .map_err(|_| WalletError::History)?;
+            let n = note(store, view, genesis, secret, nullifier)?;
             if let Some(tx) = view.spend(&n.nullifier)? {
                 let local = store
                     .operation(&tx)?
@@ -651,10 +662,10 @@ fn ordinary(
                 }
             }
         }
-        if notes.len() < 32 {
+        cursor = page.next;
+        if cursor.is_none() {
             break;
         }
-        after = notes.last().map(|n| n.nullifier);
     }
     // Reverse point checks preserve orphan/receipt-final and spent-row refusal
     // without constructing a second lifetime-sized expected-key representation.
@@ -818,6 +829,7 @@ fn current_claim(
     secret: FieldBytes,
     retained: &ClaimData,
     projection: Projection,
+    staking_actions: Option<&mut StakingActionRows>,
 ) -> Result<(Id, serde_json::Value, Units, Option<StakingPosition>)> {
     let opening = retained.opening()?;
     let plan = store.dpos_plan(&retained.plan)?;
@@ -852,6 +864,16 @@ fn current_claim(
     row["inclusion_index"] = at.1.into();
     row["unspent"] = true.into();
     row["status"] = "CURRENT".into();
+    if let Some(actions) = staking_actions {
+        actions.record(
+            state,
+            staking_position_id(secret, cm.bytes())?,
+            (cm.bytes(), nf),
+            &opening.metadata,
+            assets,
+            store.dpos_claim_locked(&nf)?,
+        )?;
+    }
     let position = match projection {
         Projection::Staking { signed_seconds } => Some(staking_position(
             state,
@@ -931,7 +953,9 @@ fn audit_owned(
     // owner and profile. The older closed-domain selector does not recognize
     // its locally admitted live membership descriptors.
     let domain = match projection {
-        Projection::Staking { .. } if state.config().pr01_h() => Domain::FundedEntry,
+        Projection::Staking { .. } | Projection::StakingAction if state.config().pr01_h() => {
+            Domain::FundedEntry
+        }
         _ => Domain::select(genesis.descriptor())?,
     };
     let spent_outputs = plans(store, view, genesis, &state, completion, secret, domain)?;
@@ -942,14 +966,22 @@ fn audit_owned(
         pools: Vec::new(),
         restricted: None,
         staking: projection.staking(),
+        staking_actions: projection.staking_actions(),
     };
     if let Some(inventory) = &mut summary.staking {
         inventory.spent_claims = spent_outputs;
     }
     let mut positions = BTreeMap::new();
     for retained in store.dpos_current_claims()? {
-        let (nf, row, assets, position) =
-            current_claim(store, view, &state, secret, &retained, projection)?;
+        let (nf, row, assets, position) = current_claim(
+            store,
+            view,
+            &state,
+            secret,
+            &retained,
+            projection,
+            summary.staking_actions.as_mut(),
+        )?;
         let opening = retained.opening()?;
         if positions
             .insert(nf, (opening.metadata.class as u8, assets))
@@ -970,6 +1002,11 @@ fn audit_owned(
         let witness = plan.witness(secret)?;
         let s = &witness.statement;
         let actual = status.tx.map(|tx| view.applied(&tx)).transpose()?.flatten();
+        if summary.staking_actions.is_some() && actual.is_some() {
+            // Accepted outputs may include new Active positions. The owner has
+            // yet to adopt the original, so the eligible set is incomplete.
+            return Err(WalletError::RecoveryGuarded);
+        }
         if let Some(inventory) = &mut summary.staking {
             inventory.pending_operation(actual.is_some())?;
         }
@@ -994,18 +1031,29 @@ fn audit_owned(
                 {
                     return Err(WalletError::History);
                 }
-                if let Some(inventory) = &mut summary.staking {
+                if summary.staking.is_some() || summary.staking_actions.is_some() {
                     let cm = input
                         .commitment(s.binding, s.profile)
                         .map_err(|_| WalletError::Crypto)?;
                     let retained = store.dpos_claim(&cm.bytes())?;
-                    let (checked_nf, _, checked_assets, position) =
-                        current_claim(store, view, &state, secret, &retained, projection)?;
-                    let position = position.ok_or(WalletError::History)?;
-                    if checked_nf != nf || checked_assets != assets || !position.locked {
+                    let (checked_nf, _, checked_assets, position) = current_claim(
+                        store,
+                        view,
+                        &state,
+                        secret,
+                        &retained,
+                        projection,
+                        summary.staking_actions.as_mut(),
+                    )?;
+                    if checked_nf != nf
+                        || checked_assets != assets
+                        || !store.dpos_claim_locked(&nf)?
+                    {
                         return Err(WalletError::History);
                     }
-                    inventory.push_position(position)?;
+                    if let Some(inventory) = &mut summary.staking {
+                        inventory.push_position(position.ok_or(WalletError::History)?)?;
+                    }
                 }
             }
         }
@@ -1032,6 +1080,13 @@ fn audit_owned(
         || positions.len() > maximum
     {
         return Err(WalletError::Limit);
+    }
+    if summary
+        .staking_actions
+        .as_ref()
+        .is_some_and(|rows| rows.seen.len() != positions.len())
+    {
+        return Err(WalletError::History);
     }
     // These scalars are from the same fully authenticated current accountant.
     // Historical actions are not re-folded into growing client maps.
