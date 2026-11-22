@@ -51,7 +51,7 @@ impl PreFundSwapPolicy {
         let expected =
             ExpectedTerms::decode_private(&inputs.expected_terms, inputs.role, inputs.identity)
                 .map_err(|_| WalletError::RecoveryGuarded)?;
-        check_beneficiaries(inputs, &signed.offer.terms, account)?;
+        check_swap_beneficiaries(inputs.role, inputs.owner, &signed.offer.terms, account)?;
         require(
             signed
                 .offer
@@ -62,7 +62,9 @@ impl PreFundSwapPolicy {
         )?;
         let preimage = check_preimage(inputs.role, signed.offer.terms.hashlock, preimage)?;
         let journal = match (self, &account.chain) {
-            (Self::Bitcoin(policy), ExternalChain::BitcoinRegtest { .. }) => {
+            (Self::Bitcoin(policy), ExternalChain::BitcoinRegtest { .. })
+                if inputs.backend == Backend::Bitcoin =>
+            {
                 cec_swap_btc::nam::LocalNamAdapter::validate_pre_fund_portable(
                     journal,
                     &signed,
@@ -78,7 +80,7 @@ impl PreFundSwapPolicy {
                     emergency_reserve,
                 },
                 ExternalChain::EvmLocal { identity },
-            ) => {
+            ) if inputs.backend == Backend::LocalEvm => {
                 require(policy.is_native_eth() && &policy.eth_identity() == identity)?;
                 cec_swap_base::nam::LocalNamAdapter::validate_pre_fund_portable(
                     journal,
@@ -336,12 +338,13 @@ fn read_terms(inputs: &CaptureInputs) -> Result<SignedTerms> {
     SignedTerms::from_canonical(&inputs.signed_terms).map_err(|_| WalletError::RecoveryGuarded)
 }
 
-fn check_beneficiaries(
-    inputs: &CaptureInputs,
+pub(crate) fn check_swap_beneficiaries(
+    role: Role,
+    owner: Id,
     terms: &Terms,
     account: &ExternalAccountIdentity,
 ) -> Result<()> {
-    let (native_owner, destination) = match inputs.role {
+    let (native_owner, destination) = match role {
         Role::NativeContributor => (
             terms.beneficiaries.native_refund,
             &terms.beneficiaries.external_claim,
@@ -351,7 +354,7 @@ fn check_beneficiaries(
             &terms.beneficiaries.external_refund,
         ),
     };
-    require(native_owner == inputs.owner)?;
+    require(native_owner == owner)?;
     let compatible = match (
         &account.chain,
         &account.address,
@@ -365,7 +368,7 @@ fn check_beneficiaries(
                 genesis: actual, ..
             },
             ExternalDestination::BitcoinScript(script),
-        ) => inputs.backend == Backend::Bitcoin && genesis == actual && script_pubkey == script,
+        ) => genesis == actual && script_pubkey == script,
         (
             ExternalChain::EvmLocal { identity },
             ExternalAddress::Evm { address },
@@ -379,8 +382,7 @@ fn check_beneficiaries(
             },
             ExternalDestination::EvmAddress(beneficiary),
         ) => {
-            inputs.backend == Backend::LocalEvm
-                && identity.chain == *chain_id
+            identity.chain == *chain_id
                 && identity.genesis == *genesis
                 && identity.escrow == *escrow
                 && identity.escrow_code_hash == *escrow_code_hash

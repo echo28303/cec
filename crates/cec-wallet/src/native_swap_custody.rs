@@ -11,6 +11,11 @@ use crate::{
 };
 #[path = "native_swap_custody_backup.rs"]
 mod backup;
+#[path = "native_swap_quote_route.rs"]
+mod quote_route;
+pub use quote_route::{
+    NativeSwapQuoteContext, SwapQuoteFindReview, SwapQuoteReadError, SwapQuoteReview,
+};
 pub use backup::{
     ExternalSwapBackup, ExternalSwapBackupPreview, ExternalSwapBackupReceipt, ExternalSwapCoverage,
     ExternalSwapOriginalPin, ExternalSwapOriginalSelection, ExternalSwapOriginalSource,
@@ -203,6 +208,15 @@ fn load_record(
 }
 
 impl NativeWallet {
+    fn check_external_swap_owner(&self) -> Result<()> {
+        require(
+            self.protected && !self.recovered && !self.recovery_only && self.runtime.is_none(),
+        )?;
+        #[cfg(feature = "pndr-local-network-candidate")]
+        require(self.shared_writer.is_none())?;
+        Ok(())
+    }
+
     fn external_swap_source(
         &self,
         session: &Session,
@@ -210,11 +224,7 @@ impl NativeWallet {
         token: &ViewToken,
         account: &AccountRoute,
     ) -> Result<(Id, Id)> {
-        require(
-            self.protected && !self.recovered && !self.recovery_only && self.runtime.is_none(),
-        )?;
-        #[cfg(feature = "pndr-local-network-candidate")]
-        require(self.shared_writer.is_none())?;
+        self.check_external_swap_owner()?;
         network.external_swap_binding(token, self, session, account)
     }
 
@@ -347,14 +357,33 @@ impl NativeWallet {
         account: &AccountRoute,
         current: Credential<'_>,
     ) -> Result<Option<ExternalSwapAccounts>> {
-        require(matches!(current, Credential::Password { .. }))?;
         let selection = network.token()?;
-        let (source, owner) = self.external_swap_source(session, network, &selection, account)?;
+        self.read_external_swap_record(
+            session,
+            network,
+            &selection,
+            account,
+            current,
+            |revision, record| record.accounts(revision),
+        )
+    }
+
+    fn read_external_swap_record<T>(
+        &self,
+        session: &Session,
+        network: &NativeNetwork,
+        selection: &ViewToken,
+        account: &AccountRoute,
+        current: Credential<'_>,
+        project: impl FnOnce(Id, &AccountRecord) -> Result<T>,
+    ) -> Result<Option<T>> {
+        require(matches!(current, Credential::Password { .. }))?;
+        let (source, owner) = self.external_swap_source(session, network, selection, account)?;
         let custody = self.open_external_swap_custody(current)?;
         account.authenticate_external_swap_source(&custody)?;
-        let _selection = network.original_protection_lease(&selection)?()?;
+        let _selection = network.original_protection_lease(selection)?()?;
         let result = load_record(&custody, source, owner)?
-            .map(|(revision, record)| record.accounts(revision))
+            .map(|(revision, record)| project(revision, &record))
             .transpose()?;
         self.authority
             .publish_session(session, || result)

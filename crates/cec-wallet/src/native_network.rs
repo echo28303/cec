@@ -770,8 +770,18 @@ impl NativeNetwork {
         account: &AccountRoute,
     ) -> Result<(Id, Id)> {
         self.ordinary_balance_sample()?;
+        self.external_swap_cached_binding(token, wallet, session, account)
+    }
+
+    pub(crate) fn external_swap_cached_binding(
+        &self,
+        token: &ViewToken,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+    ) -> Result<(Id, Id)> {
+        self.ordinary_balance_cached(token)?;
         self.require_writable()?;
-        self.token_matches(token)?;
         account.check_wallet(wallet, session)?;
         let (authority, attached) = self.native()?;
         require(

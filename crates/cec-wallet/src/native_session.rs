@@ -4,6 +4,9 @@ pub use crate::interactive_authority::{ActionPreview, Session, WireAuthorization
 #[path = "native_swap_custody.rs"]
 pub(crate) mod swap_custody;
 pub use swap_custody::{
+    NativeSwapQuoteContext, SwapQuoteFindReview, SwapQuoteReadError, SwapQuoteReview,
+};
+pub use swap_custody::{
     ExternalAccountIdentity, ExternalAddress, ExternalChain, ExternalSwapAccounts,
     ExternalSwapBackup, ExternalSwapBackupPreview, ExternalSwapBackupReceipt, ExternalSwapCoverage,
     ExternalSwapEnrollment, ExternalSwapEnrollmentPin, ExternalSwapOriginalPin, ExternalSwapOriginalSelection,

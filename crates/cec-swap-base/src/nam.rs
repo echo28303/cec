@@ -221,6 +221,16 @@ impl SelectedLocalPolicy {
             local_fixture: true,
         }
     }
+    /// Pure selected-policy check for a native ETH quote. No chain observation,
+    /// runtime, reserve, or financial action is selected here.
+    pub fn check_native_eth_quote(&self, terms: &nam::Terms) -> Result<()> {
+        if !self.is_native_eth() {
+            return Err(cec_swap_core::Error::Terms);
+        }
+        terms.validate()?;
+        self.check(terms).map(|_| ())
+    }
+
     fn check(&self, terms: &nam::Terms) -> Result<Terms> {
         let eth = self.is_native_eth();
         let expected = nam::External::Evm {

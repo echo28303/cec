@@ -163,6 +163,10 @@ pub mod native_session;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 mod native_swap_original;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub mod native_swap_quote;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub mod native_swap_quote_source;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 mod native_swap_signer;
 #[cfg(feature = "pndr-send-candidate")]
 pub mod native_session_operation_review;

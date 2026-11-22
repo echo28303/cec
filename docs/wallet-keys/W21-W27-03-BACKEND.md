@@ -227,7 +227,7 @@ the selected isolated fixture. [Native Activity example](../../crates/cec-wallet
 | S05 Staking reads | [Native staking](#s05-staking-reads) joins current signed public pools and block funding to the stopped selected account at the same verified cut. |
 | S06 Manual staking actions | `dpos_owner` and `pndr_owner_backend` own selected local actions. A8 membership and B04 recovery/action evidence are independently scoped. Unstake all needs an exact eligible cut and separate native approval per original. |
 | S07 External swap custody | [Protected external accounts and paired recovery](#s07-external-swap-custody-and-recovery) keep the selected BTC regtest and local EVM accounts and original journals in the native owner's scope. |
-| S08 Quotes | `swap_presentation` and [S09 offers](../swaps/s09-offers.md) own selected local signed terms. Fixed-cost review and deliberate discovery need qualified routes and sources. |
+| S08 Quotes | [Native fixed swap quotes](#s08-fixed-swap-quotes) verify direct offers and support deliberate discovery from one independently enrolled disposable source. Public discovery is unavailable. |
 | S09 Swap actions | `swap_owner` and [S18 integration](../swaps/s18-integration.md) own the selected local BTC/CEC lifecycle. The amended cooperative window passed and the original window fit failed. A passive host observation must avoid effectful reconciliation. |
 | S10 Node | `cec-node` runtime and [B07](../dpos-b07-operator-service.md) own selected local service lifecycle. Deliberate installation and operation require their own owner checks. Resource and closed-wallet policy remain open. |
 | S11 Signer | `tools/engine-guard` owns independent keys and durable signing history. Recovery needs original private signer custody and its qualified guard. |
@@ -656,3 +656,79 @@ Native Derived recovery factor. Bitcoin Core and Anvil use independently
 pinned loopback identities. Separate Linux namespaces check the saved pair
 and then reopen the protected destination with both backup files and
 their factors absent.
+
+## S08 fixed swap quotes
+
+The Linux native host calls `NativeWallet::open_swap_quote_context` for the
+current protected Derived allocation and its S07 external custody. It supplies
+the current session, installed network, exact account route and password.
+The host also supplies the full independently checked native context from its
+installation. Every review must match it, including bootstrap, policy, proof
+and engine genesis. The quote context retains the checked custody revision
+and public identities.
+It carries no external signer or financial authority.
+
+For a direct offer, call `preview_direct` with the selected route, canonical
+atomic pay amount and independently pinned `SwapQuotePolicy`. Supply the
+signed advertisement and, if available privately, its whole-fill
+`nam_offer::Acceptance`. Acceptance authenticates the same advertisement and
+the bilateral current-NAM Terms. A verified issuer cancellation refuses that
+offer. Without private Terms, the preview is indicative and has no complete fee
+review. The complete path checks independently reviewed Terms and local policy,
+including exact contributor role and native and external beneficiaries. Select
+these expectations from trusted native context and separately reviewed data.
+An incoming offer or a reply cannot appoint its own trust root.
+
+Call `publish_preview` with the opaque review for a current visible projection.
+For a native contributor the pay field is CEC atoms and the receive field is
+external atoms. The external contributor pays the external quantity and
+receives CEC. Both are base-10 strings and form the exact atomic-unit ratio.
+The selected pairs use CEC and Bitcoin regtest or native ETH on the pinned
+local deployment. The projection carries full identities and the signed
+expiry, last-new-exposure and reveal cutoffs. Current liquidity, offer-owner
+availability, chain eligibility and future liveness remain unverified. Review includes those
+missing dependencies, the cross-chain link through a future shared hashlock,
+and the need to meet verified claim windows or recover with additional fees.
+
+A complete quote shows all seven signed ceilings by payer, denomination and
+purpose. Funding, claim and refund expenses require their respective fee assets
+when incurred. Actual costs and estimates stay unknown without observations.
+Bitcoin has no separate withdrawal operation. The local ETH refund ceiling
+covers its refund-credit withdrawal, and the separate withdrawal ceiling
+covers claim credit. The local ETH policy reserve appears outside signed fees.
+A service charge is unknown. The caller must not sum unlike units or treat a
+ceiling as money already paid.
+
+### Local source lookup
+
+The default source selection is unavailable. The host can install one
+disposable local source with an independently selected signed enrollment on
+a private Linux network namespace with only loopback. The enrollment binds
+the exact numeric endpoint, source signing key, quote purpose, route, direction,
+validity window and fixture retention policy. No public source is qualified.
+This lookup does not use a PublicHistory or PNDR route.
+
+`prepare_find` renders the exact source and disclosure and returns an opaque
+one-use review. Call `approve_find` only after a deliberate user approval.
+The client first sends a fresh challenge and authenticates the live source on
+the same socket before releasing selectors. The selector contains the public
+route and asset identities, contributor direction, exact pay atoms and the
+challenge. Numeric loopback TCP uses no DNS, proxy, redirect or fallback.
+The source observes local socket addresses, ports, timing, byte counts and
+the disclosed request fields. The source retains no requests or logs. The verification host records request
+lengths, digests and outcomes in private evidence. The signed reply binds the exact request and enrollment and
+expires independently of the quote. The native host rechecks the same private
+Terms and custody after receipt. A signed absence produces no quote.
+
+Selection, CURRENT, Lock, Hide Amounts, source replacement, cancellation,
+expiry and a superseding review revoke display or lookup approval. Clear old
+values in the renderer on those changes and use a fresh preview for changed
+terms, price or fees. The review and Find-approval handles carry no spending
+authority. S09 will own explicit financial approval and its own fresh checks.
+Continue to preserve any existing original and its locks during uncertainty.
+
+The [native quote handoff example](../../crates/cec-wallet/examples/native_swap_quote_handoff.rs)
+uses the `wallet-accounts-candidate,pndr-local-network-candidate` features.
+The [S08 verifier](../../scripts/cec-wallet-w21-s08-verify.py) runs the
+selected binary by SHA-256 in a disposable namespace. It checks socket
+destinations, the allowed request fields and the protected fixture inventory.

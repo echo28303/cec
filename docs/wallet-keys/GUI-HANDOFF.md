@@ -2112,3 +2112,36 @@ exact destination, amount, fee and deadline for a fresh approval. Preserve
 original reconciliation obligations across Lock and close. The monitor only
 runs while the wallet is open, connected and allowed to inspect the original.
 [Native custody and paired recovery contract](W21-W27-03-BACKEND.md#s07-external-swap-custody-and-recovery).
+
+## W21–W27.03 S08 fixed swap quote review
+
+Use the selected protected Derived account with
+`NativeWallet::open_swap_quote_context`. Let the user choose the direction
+and enter an exact amount to pay. Render the receive amount from the checked
+quote and keep both quantities as atomic strings. Use their exact ratio and
+the explicit asset units for display. Show the source and peer, full route
+identities, expiry and timing details. Keep public discovery unavailable.
+
+For a shared offer, call `preview_direct` then `publish_preview`. Mark a
+signed advertisement as indicative and ask for private signed Terms when
+they are absent. Show a complete quote only after the backend authenticates
+the exact bilateral Terms. In the complete review show each signed ceiling,
+payer, fee asset and purpose, including refund and funding costs. Keep
+actual costs, estimates and source charges unknown where unobserved.
+Display funding and availability as unverified. Show the unmet dependencies,
+the pair linkage risk, and the timing and refund conditions carried by the
+review.
+
+For the installed disposable source, render `prepare_find` disclosure before
+the user approves the exact lookup. Include the source signing identity and
+endpoint, fields, local connection metadata and fixture retention policy.
+Send the one-use handle to `approve_find` only on the deliberate action.
+Render a current verified response through `publish_preview`. A signed
+absence or failed verification provides no quote.
+
+Clear previous amount and cost displays on Lock, Hide Amounts, selection
+changes, source changes and expiry. Open a new review for changed terms or
+fees. The quote screen provides no commitment or automatic negotiation.
+A future S09 action needs its own current approval. Keep any pending original
+with its current recovery obligations.
+[Native quote contract](W21-W27-03-BACKEND.md#s08-fixed-swap-quotes).
