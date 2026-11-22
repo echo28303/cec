@@ -6,6 +6,8 @@ mod api;
 mod batch_fixture;
 #[path = "send_financial/fee_fixture.rs"]
 mod fee_fixture;
+#[path = "send_financial/home_assets_fixture.rs"]
+mod home_assets_fixture;
 #[path = "send_financial/logical_activity_fixture.rs"]
 mod logical_activity_fixture;
 #[path = "send_financial/protection_repair_fixture.rs"]
@@ -537,6 +539,11 @@ fn main() {
     let protection_repair = kind == Fixture::W21ProtectionRepair;
     let resume_protection = phase == ["--phase", "w21-protection-resume-v6"];
     assert_eq!(protection_repair, resume_protection || phase == ["--phase", "w21-protection-repair"]);
+    if phase == ["--phase", "w21-home-assets"] || phase == ["--phase", "w21-home-assets-cold"] {
+        assert_eq!(kind, Fixture::W21RepeatR3);
+        home_assets_fixture::check_disposable_root();
+        return fee_fixture::run(&workers);
+    }
     if phase == ["--phase", "w21-service-routing"] {
         return service_routing_fixture::run(&selected, &workers);
     }

@@ -1076,3 +1076,81 @@ covers an original grant that is revoked or can no longer be verified. The
 wallet owner can review, edit or discard the unapproved draft. A payment still
 requires a fresh ordinary `plan_send`, exact review and explicit approval through
 the native Send owner.
+
+## S15 Home and Wallets/Assets
+
+One `native_network::presentation::PresentationOwner` belongs to the active
+native host selection. Call `select` with the attached `NativeNetwork`,
+protected `NativeWallet` and session, an authenticated Catalog `AccountRoute`,
+and an optional full asset ID for detail. Pass its opaque `PresentationToken`
+to every acquisition and publication. A failed selection clears private
+presentation. Selecting another wallet, account, network or detail retires the
+earlier token. Clear the owner on Lock or Close and reacquire after reopening
+or after a protected selection or privacy change. Catalog wallet and account
+identifiers are installation-scoped. The network choice and the canonical
+network, configuration, profile and genesis identify the operating context.
+The key derivation namespace stays with Catalog allocation.
+
+`acquire_assets` uses the enrolled managed wallet's existing asset reader.
+`acquire_retained_assets` uses the ordinary stopped owner's guarded read-only
+wallet, exact joint head and an independently verified signed replay with a
+successor. It uses the same asset collector. A protected methods-only
+selection publishes its identity and capability reasons with the owning read
+unavailable. The original Derived route currently supplies the owning
+private balance. Imported viewing accounts supply the coverage of their own
+viewing routes.
+
+```rust,ignore
+use cec_wallet::native_network::presentation::PresentationOwner;
+
+let mut pages = PresentationOwner::default();
+let token = pages.select(&network, &wallet, &session, &account, Some([0; 32]))?;
+pages.acquire_retained_assets(&token, &network, &wallet, &session, &account, &reader, &replay)?;
+let encoded = pages.publish_home(&token, &network, &wallet, &session, &account, None,
+    |home| serde_json::to_vec(&home))??;
+```
+
+The ordinary host reproduction extends `send_financial`. With the retained
+S13 R3 inputs and a pinned ordinary host binary, run
+`python3 crates/cec-wallet/examples/support/home_assets.py <new-run-dir> --binary <host> --sha256 <host-sha256>`.
+It opens a disposable custody copy and starts a separate cold process.
+
+`publish_home` emits available ordinary amounts at their verified balance
+cut, local enumeration and discovery coverage, independent Send and Receive
+requirements and a compact separately sourced Activity preview. Send
+continues through current planning and the existing separate exact Review.
+Receive continues through native authenticated receiving details. Home
+suggestions are optional, with a maximum of one. The owner-action list has its
+own verification coverage. A current S04 exact-original protection observation
+can supply a verified elapsed retention duty. It covers that original. A
+stopped owner without that observation reports that the duty census is
+unavailable. Neither path escalates routine pending or unknown payments.
+
+`publish_wallets_assets` exposes the scoped CEC, held and deliberately
+followed list. An unresolved ID carries its identity with unknown precision
+and amounts. Available means ordinary held atoms minus reserved atoms at the
+named cut. Unknown discovery and last-verified freshness limit the claim.
+The breakdown keeps staking quanta and carry separate from payment atoms and
+labels coverage for each restriction family. The asset detail accepts a
+bounded page from `acquire_retained_asset_activity` with its own signed
+checkpoint. The live legacy asset Activity command can reconcile originals.
+Use passive logical Activity for a live owner and the stopped asset-detail
+reader for the independently bound filtered page.
+
+The Wallets/Assets management entries route deliberate owner actions to the
+existing owners. Protected setup creation and initial allocation use
+`ProtectedSetup::create` and `allocate_initial_catalog`. Catalog management
+uses `NativeCatalog` and its current command/review rules. Reopen uses
+`NativeWallet::begin_open` and the selected credential method. Protected
+exchange import uses `preview_exchange_import` and `import_exchange`. Backup,
+restore and protection management use the existing native recovery, portable
+opening and method-review contracts. The presentation owner does not hold
+their approval handles.
+
+Publication callbacks receive renderer-safe DATA only after native checks.
+The host callback must stay short and avoid reentering native owners.
+Hide Amounts strips exact amounts and fees before publication, including
+nested asset, restriction and history values. On any failed publication or
+lifecycle event, the host conceals its previous private copy and waits for a
+new protected selection. The native reader paths never create payment
+originals or open optional services.

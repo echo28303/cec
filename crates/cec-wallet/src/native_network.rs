@@ -59,6 +59,9 @@ pub use activity_annotations::{
 #[path = "native_network/local_apps.rs"]
 pub mod local_apps;
 
+#[path = "native_presentation.rs"]
+pub mod presentation;
+
 #[path = "native_account_capabilities.rs"]
 mod account_capabilities;
 pub use account_capabilities::{
@@ -126,7 +129,8 @@ fn context_valid(c: AccountContext) -> bool {
         .all(|x| *x != [0; 32])
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum NetworkKind {
     Mainnet,
     Testnet,

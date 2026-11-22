@@ -461,6 +461,40 @@ impl NativeChainTrust {
         &self,
         cut: &crate::ordinary_balances::OrdinaryBalanceCut,
     ) -> Result<()> {
+        self.check_ordinary_context(cut)?;
+        let mut live = self.live.lock().map_err(|_| NativeTrustError::Required)?;
+        let Live { trust, clock, .. } = &mut *live;
+        if !trust.with_current(clock, |ledger| ledger.height() == cut.verified_height)? {
+            return Err(NativeTrustError::Snapshot);
+        }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "wallet-accounts-candidate"))]
+    pub(crate) fn check_presentation_balance_cut(
+        &self,
+        cut: &crate::ordinary_balances::OrdinaryBalanceCut,
+        nam_context: Id,
+        checkpoint: &crate::pndr_api::FeeCut,
+    ) -> Result<()> {
+        self.check_ordinary_context(cut)?;
+        if nam_context != self.genesis.ledger().descriptor().nam_context().identity()
+            || checkpoint.height != cut.verified_height
+        {
+            return Err(NativeTrustError::Snapshot);
+        }
+        let mut live = self.live.try_lock().map_err(|_| NativeTrustError::Required)?;
+        if Self::match_current_payment_cut(&mut live, checkpoint, true)? != Some(true) {
+            return Err(NativeTrustError::Snapshot);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    fn check_ordinary_context(
+        &self,
+        cut: &crate::ordinary_balances::OrdinaryBalanceCut,
+    ) -> Result<()> {
         let ledger = self.genesis.ledger();
         let context = ledger.context();
         if cut.network != context.network
@@ -468,11 +502,6 @@ impl NativeChainTrust {
             || cut.profile != context.profile
             || cut.genesis != ledger.genesis_hash()
         {
-            return Err(NativeTrustError::Snapshot);
-        }
-        let mut live = self.live.lock().map_err(|_| NativeTrustError::Required)?;
-        let Live { trust, clock, .. } = &mut *live;
-        if !trust.with_current(clock, |ledger| ledger.height() == cut.verified_height)? {
             return Err(NativeTrustError::Snapshot);
         }
         Ok(())
@@ -501,7 +530,7 @@ impl NativeChainTrust {
             &fee.policy_hex,
         )?;
         let mut live = self.live.lock().map_err(|_| NativeTrustError::Required)?;
-        if Self::match_current_payment_cut(&mut live, checkpoint)? == Some(true) {
+        if Self::match_current_payment_cut(&mut live, checkpoint, false)? == Some(true) {
             Ok(())
         } else {
             Err(NativeTrustError::Snapshot)
@@ -524,6 +553,37 @@ impl NativeChainTrust {
         owner: &crate::pndr_api::OwnerPaymentObservationContext,
         checkpoint: &crate::pndr_api::FeeCut,
     ) -> Result<bool> {
+        match self.match_owner_payment_cut(owner, checkpoint, false) {
+            Ok(Some(true)) => Ok(true),
+            Ok(None) | Err(NativeTrustError::Verification(_)) => Ok(false),
+            Ok(Some(false)) => Err(NativeTrustError::Snapshot),
+            Err(error) => Err(error),
+        }
+    }
+    /// Compare the selected Home Activity checkpoint with independent trust.
+    /// Expiry or an advanced independent cut leaves an authenticated owner
+    /// cut historical. A regressed or conflicting cut refuses publication.
+    #[cfg(all(target_os = "linux", feature = "wallet-accounts-candidate"))]
+    pub(crate) fn check_presentation_activity_cut(
+        &self,
+        owner: &crate::pndr_api::OwnerPaymentObservationContext,
+        checkpoint: &crate::pndr_api::FeeCut,
+    ) -> Result<bool> {
+        match self.match_owner_payment_cut(owner, checkpoint, true) {
+            Ok(Some(true)) => Ok(true),
+            Ok(None) | Err(NativeTrustError::Verification(ClientTrustError::Expired)) => Ok(false),
+            Ok(Some(false)) => Err(NativeTrustError::Snapshot),
+            Err(error) => Err(error),
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "wallet-accounts-candidate"))]
+    fn match_owner_payment_cut(
+        &self,
+        owner: &crate::pndr_api::OwnerPaymentObservationContext,
+        checkpoint: &crate::pndr_api::FeeCut,
+        strict: bool,
+    ) -> Result<Option<bool>> {
         self.check_payment_cut_context(
             &owner.selection,
             &owner.nam_context_hex,
@@ -531,20 +591,15 @@ impl NativeChainTrust {
             &owner.policy_hex,
         )?;
         // A concurrent trust renewal can own the replay for substantial work.
-        // Activity may fall back to historical DATA without holding lifecycle
-        // on that replay and delaying wallet Lock.
+        // The checked owner cut remains available as historical DATA.
         let mut live = match self.live.try_lock() {
             Ok(live) => live,
-            Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
-            Err(std::sync::TryLockError::Poisoned(_)) => return Err(NativeTrustError::Required),
+            Err(std::sync::TryLockError::WouldBlock) if !strict => return Ok(None),
+            Err(_) => return Err(NativeTrustError::Required),
         };
-        match Self::match_current_payment_cut(&mut live, checkpoint) {
-            Ok(Some(true)) => Ok(true),
-            Ok(None) | Err(NativeTrustError::Verification(_)) => Ok(false),
-            Ok(Some(false)) => Err(NativeTrustError::Snapshot),
-            Err(error) => Err(error),
-        }
+        Self::match_current_payment_cut(&mut live, checkpoint, strict)
     }
+
     #[cfg(all(target_os = "linux", feature = "wallet-accounts-candidate"))]
     fn check_payment_cut_context(
         &self,
@@ -572,9 +627,13 @@ impl NativeChainTrust {
     fn match_current_payment_cut(
         live: &mut Live,
         checkpoint: &crate::pndr_api::FeeCut,
+        strict: bool,
     ) -> Result<Option<bool>> {
         let Live { trust, clock, .. } = live;
         Ok(trust.with_current(clock, |ledger| {
+            if strict && ledger.height() < checkpoint.height {
+                return Some(false);
+            }
             (ledger.height() == checkpoint.height).then(|| {
                 hex::encode(ledger.state_hash()) == checkpoint.state_hash_hex
                     && ledger.block_context().engine_hash.map(hex::encode)

@@ -4057,6 +4057,8 @@ impl PndrOwnerBackend {
                     | Command::IncomingActivity { .. }
                     | Command::PassiveActivity { .. }
             } | TypedRuntimeCommand::CommandStatus { .. }
+                | TypedRuntimeCommand::Assets { .. }
+                | TypedRuntimeCommand::OrdinaryBalances
                 | TypedRuntimeCommand::Swap {
                     operation: crate::swap_owner::Command::ReviewNativeAction { .. },
                 }

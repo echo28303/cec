@@ -306,6 +306,10 @@ mod owner {
                 selection.clone(),
             )
             .map_err(|_| WalletError::Artifact)?;
+            result.owner_checkpoint = Some(crate::pndr_fee_projection::fee_cut(
+                view,
+                before.cut.verified_height,
+            )?);
             if let Some(request) = &selection.issuer_request {
                 result.issuer_advice =
                     Some(crate::asset_actions::inspect_issuer_request_at_registry(

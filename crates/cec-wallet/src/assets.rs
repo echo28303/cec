@@ -191,6 +191,10 @@ impl AssetRow {
 pub struct AssetSnapshot {
     /// Full runtime identity/cut, ordinary coverage and S03 restrictions.
     pub balances: OrdinaryBalances,
+    /// State and signed block identity reported by the same owning read.
+    /// Pure DATA and older owner replies can omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_checkpoint: Option<crate::pndr_api::FeeCut>,
     /// Digest of the distinct bootstrap/genesis/proof/policy NAM context.
     pub nam_context: Id,
     pub selection: AssetReadSelection,
@@ -255,6 +259,7 @@ impl AssetSnapshot {
         let detail = selection.detail.map(row).transpose()?;
         let result = Self {
             balances,
+            owner_checkpoint: None,
             nam_context: expected.identity(),
             issuer_advice: selection
                 .issuer_request
@@ -294,6 +299,9 @@ impl AssetSnapshot {
     pub fn valid(&self) -> bool {
         if !self.balances.valid()
             || !self.selection.valid()
+            || self.owner_checkpoint.as_ref().is_some_and(|checkpoint| {
+                !checkpoint.valid() || checkpoint.height != self.balances.cut.verified_height
+            })
             || self.nam_context == [0; 32]
             || self.rows.len() > MAX_ASSET_ROWS
             || self.selection.issuer_request.is_some() != self.issuer_advice.is_some()

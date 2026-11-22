@@ -958,25 +958,35 @@ impl StoppedStakingSelection {
 /// Check the identity of a previously authenticated selected head. This is
 /// a display invalidation check and does not open or authenticate a new head.
 pub fn check_retained_selection(keyring: &Path, expected: Hash) -> Result<()> {
-    directory_file(keyring)?;
-    let current = read_file(&keyring.join("current-head"), 0o600, MAX_HEAD)?;
-    if hash(&current) != expected {
+    if retained_selection_identity(keyring)? != expected {
         return Err(Error::Stale);
     }
     Ok(())
+}
+
+/// Sample the protected head identity for association with a native owning
+/// read. This hash alone authenticates neither the selected head nor its data.
+pub fn retained_selection_identity(keyring: &Path) -> Result<Hash> {
+    directory_file(keyring)?;
+    let current = read_file(&keyring.join("current-head"), 0o600, MAX_HEAD)?;
+    Ok(hash(&current))
 }
 
 /// Holds the existing writer lock without opening wallet data or granting
 /// authority to select another head.
 pub struct StoppedSelectionLease {
     _lock: File,
+    _publication: Option<File>,
 }
 
 pub fn lease_stopped_writer(keyring: &Path) -> Result<StoppedSelectionLease> {
     private_dir_chain(keyring)?;
     let lock = open_file(&keyring.join("writer.lock"), false, 0o600, MAX_HEAD as u64)?;
     lock.try_lock().map_err(|_| Error::Busy)?;
-    Ok(StoppedSelectionLease { _lock: lock })
+    Ok(StoppedSelectionLease {
+        _lock: lock,
+        _publication: None,
+    })
 }
 
 /// Holds a previously authenticated local head stable for a short publication.
@@ -984,8 +994,8 @@ pub fn lease_stopped_retained_selection(
     keyring: &Path,
     expected: Hash,
 ) -> Result<StoppedSelectionLease> {
-    let lease = lease_stopped_writer(keyring)?;
-    check_retained_selection(keyring, expected)?;
+    let mut lease = lease_stopped_writer(keyring)?;
+    lease._publication = Some(lease_retained_publication(keyring, expected)?);
     Ok(lease)
 }
 

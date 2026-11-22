@@ -2,15 +2,18 @@
 
 use super::{AccountRoute, NativeNetwork, NetworkKind, ViewToken, require};
 use crate::{Result, WalletError, native_session::NativeWallet};
+use serde::Serialize;
 use std::{sync::Arc, time::SystemTime};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LocalSelection {
     Saved,
     FixedReadOnly,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CapabilityRole {
     MethodsOnly,
     SelectedOwner,
@@ -41,7 +44,8 @@ pub enum CapabilityEvidence {
 
 /// Requirements for opening the normal Send review or executing its approved
 /// original. The projection never establishes review or effect readiness.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SendPrecondition {
     SelectedOwnerRequired,
     CurrentPlanAndExactReviewRequired,

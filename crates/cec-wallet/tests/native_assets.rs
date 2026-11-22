@@ -259,6 +259,15 @@ fn response_is_exclusive_exact_selected_private_read() {
     let decoded: RuntimeResponse =
         serde_json::from_slice(&serde_json::to_vec(&r).unwrap()).unwrap();
     assert!(decoded.valid_for(&command));
+    r.assets.as_mut().unwrap().owner_checkpoint = Some(cec_wallet::pndr_api::FeeCut {
+        height: 12,
+        state_hash_hex: "be".repeat(32),
+        block_hash_hex: Some("ca".repeat(32)),
+    });
+    assert!(r.valid_for(&command));
+    r.assets.as_mut().unwrap().owner_checkpoint.as_mut().unwrap().height = 11;
+    assert!(!r.valid_for(&command));
+    r.assets.as_mut().unwrap().owner_checkpoint = None;
     assert!(!r.valid_for(&TypedRuntimeCommand::OrdinaryBalances));
     r.ordinary_balances = Some(s.balances.clone());
     assert!(!r.valid_for(&command));

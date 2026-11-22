@@ -289,7 +289,7 @@ pub struct NativeActivityCursor {
     through: usize,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct NativeActivityCoverage {
     pub checkpoint: Option<FeeCut>,
     pub may_have_more_owner_history: bool,
@@ -726,6 +726,7 @@ struct ActivityOwnerSnapshot {
     keyring: PathBuf,
     selection: Id,
     cut: FeeCut,
+    context: crate::pndr_api::PassiveOriginalContext,
     retained: bool,
 }
 
@@ -817,6 +818,7 @@ impl NativeNetwork {
             keyring: scope.wallet.selected(scope.session)?.financial_keyring(),
             selection: page.private_selection,
             cut: page.observation.clone(),
+            context: page.context.clone(),
             retained,
         };
         let mut originals = BTreeMap::new();
@@ -824,7 +826,11 @@ impl NativeNetwork {
         // Collect the bounded roster before hydration and ordering. Its
         // command/nullifier cursor is an index order, never a display order.
         for index in 0..MAX_OWNER_PAGES {
-            require(page.private_selection == owner.selection && page.observation == owner.cut)?;
+            require(
+                page.private_selection == owner.selection
+                    && page.observation == owner.cut
+                    && page.context == owner.context,
+            )?;
             for item in std::mem::take(&mut page.items) {
                 match item {
                     PassiveActivityItem::Outgoing {
@@ -1509,6 +1515,23 @@ fn query_page<'a>(
     Ok((rows, next))
 }
 
+fn with_activity_personal_scope<T>(
+    wallet: &NativeWallet,
+    session: &Session,
+    selection: Option<Arc<PersonalSelection>>,
+    personal: Option<&PersonalRecords>,
+    publish: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    match (selection, personal) {
+        (Some(selection), Some(personal)) => {
+            let store = wallet.checked_activity_personal_store(session, personal)?;
+            store.publish_activity_snapshot(&selection, publish)?
+        }
+        (None, None) => publish(),
+        _ => Err(WalletError::RecoveryGuarded),
+    }
+}
+
 impl NativeNetwork {
     fn activity_cached_binding(
         &self,
@@ -1561,14 +1584,133 @@ impl NativeNetwork {
                 present(data)
             })?
         };
-        match (selection, personal) {
-            (Some(selection), Some(personal)) => {
-                let store = wallet.checked_activity_personal_store(session, personal)?;
-                store.publish_activity_snapshot(&selection, publish)?
-            }
-            (None, None) => publish(),
-            _ => Err(WalletError::RecoveryGuarded),
+        with_activity_personal_scope(wallet, session, selection, personal, publish)
+    }
+
+    /// Hold Home's CURRENT, grant, selection and Activity fences until
+    /// publication. The callback must avoid reentering native authority.
+    pub(super) fn publish_home_activity<T>(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+        expected_grants: local_apps::LocalAppGrantRevision,
+        activity: presentation::ActivityPresentation<'_>,
+        present: impl FnOnce(
+            presentation::RecentActivityPage,
+            presentation::VerifiedAttention,
+        ) -> Result<T>,
+    ) -> Result<T> {
+        use presentation::{
+            RecentActivityFreshness, RecentActivityPage, RecentActivityRow, RecentActivitySource,
+            VerifiedAttention,
+        };
+        const HOME_ACTIVITY_LIMIT: usize = 5;
+        let _current = crate::protected_setup::current_read_lease(&wallet.directory)?;
+        let (token, personal_selection) = self.activity_cached_binding(
+            wallet,
+            session,
+            account,
+            activity.client,
+            activity.window,
+        )?;
+        let protection = activity
+            .protection
+            .and_then(crate::native_protection::NativeProtectionDisplay::home_attention);
+        if let Some(protection) = protection {
+            self.ordinary_balance_cached(&protection.token)?;
         }
+        let publish = || {
+            self.ordinary_balance_cached(&token)?;
+            let (authority, attached) = self.native()?;
+            let render = || {
+                self.with_presentation_selection(account, |grants| {
+                    require(grants == expected_grants)?;
+                    let data = self.logical_activity.data.lock().map_err(refused)?;
+                    let data = data.as_ref().ok_or(WalletError::RecoveryGuarded)?;
+                    require(data.id == activity.window.0)?;
+                    let owner = &data.owner;
+                    require(!owner.retained || wallet.runtime_is_finished())?;
+                    let _owner_publication = cec_abci::joint_head::lease_retained_publication(
+                        &owner.keyring,
+                        owner.selection,
+                    )
+                    .map_err(refused)?;
+                    let current = authority
+                        .chain_trust()
+                        .map_err(refused)?
+                        .as_ref()
+                        .map(|chain| {
+                            chain.check_presentation_activity_cut(&owner.context, &owner.cut)
+                        })
+                        .transpose()
+                        .map_err(refused)?
+                        .unwrap_or(false);
+                    let page = RecentActivityPage {
+                        source: if owner.retained {
+                            RecentActivitySource::StoppedRetainedOwner
+                        } else {
+                            RecentActivitySource::ManagedOwner
+                        },
+                        freshness: if current {
+                            RecentActivityFreshness::MatchedNativeCutAtPublication
+                        } else {
+                            RecentActivityFreshness::LastVerifiedOwnerCut
+                        },
+                        coverage: data.coverage.clone(),
+                        rows: data
+                            .rows
+                            .iter()
+                            .take(HOME_ACTIVITY_LIMIT)
+                            .map(|detail| RecentActivityRow::from(&detail.row))
+                            .collect(),
+                        more_in_window: data.rows.len() > HOME_ACTIVITY_LIMIT,
+                    };
+                    let attention = match protection {
+                        Some(protection) => {
+                            require(
+                                !owner.retained
+                                    && !wallet.runtime_is_finished()
+                                    && protection.is_latest_reply()
+                                    && protection.account == data.source.account
+                                    && protection.context == data.source.context
+                                    && protection.client == data.client
+                                    && protection.chain_epoch == authority.chain_epoch().ok(),
+                            )?;
+                            let mut original = hex::decode(&protection.request.original_command_id)
+                                .map_err(refused)?;
+                            original.extend_from_slice(
+                                &hex::decode(&protection.request.original_request_sha256_hex)
+                                    .map_err(refused)?,
+                            );
+                            VerifiedAttention::original_protection_expired(row_key(
+                                data.source.account,
+                                b"outgoing",
+                                &original,
+                            ))
+                        }
+                        None => VerifiedAttention::unavailable(),
+                    };
+                    present(page, attention)
+                })
+            };
+            match protection {
+                Some(protection) => authority.publish_session_with_protection_ticket(
+                    attached,
+                    &protection.request,
+                    render,
+                ),
+                None => authority.publish_session(attached, render),
+            }
+            .map_err(refused)?
+        };
+        with_activity_personal_scope(
+            wallet,
+            session,
+            personal_selection,
+            activity.personal,
+            publish,
+        )
     }
 
     /// Render one recent-first page from the captured window. The callback must

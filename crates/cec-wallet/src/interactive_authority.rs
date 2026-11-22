@@ -578,6 +578,12 @@ impl InteractiveAuthority {
         h.push(hook);
         Ok(())
     }
+    #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+    pub(crate) fn remove_revoke(&self, hook: &Arc<dyn Fn() + Send + Sync>) {
+        if let Ok(mut hooks) = self.revocations.lock() {
+            hooks.retain(|registered| !Arc::ptr_eq(registered, hook));
+        }
+    }
     /// Private measurement seam: preserve the real CURRENT callback while
     /// counting invocations. This never supplies an alternate trust decision.
     #[cfg(test)]
@@ -864,6 +870,27 @@ impl InteractiveAuthority {
             return Err(AuthorityError::Refused);
         }
         let _lease = Self::checked_protection_lease(&state, request)?;
+        Ok(publish())
+    }
+
+    /// Home holds its own selected revision lease in the publication callback.
+    /// This gate keeps the exact current protection ticket selected until then.
+    #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+    pub(crate) fn publish_session_with_protection_ticket<T>(
+        &self,
+        session: &Session,
+        request: &crate::native_protection::ProtectionRequest,
+        publish: impl FnOnce() -> T,
+    ) -> Result<T> {
+        let state = self.checked_state()?;
+        if !self.session_valid(&state, session)
+            || !state
+                .protection_selection
+                .as_ref()
+                .is_some_and(|selected| selected.matches(request))
+        {
+            return Err(AuthorityError::Refused);
+        }
         Ok(publish())
     }
 

@@ -6,6 +6,7 @@ use super::*;
 use crate::{
     interactive_authority::InteractiveAuthority,
     native_protection::{
+        CURRENT_PROTECTION_OBSERVATION_AGE as CURRENT_OBSERVATION_AGE,
         ProtectionAction, ProtectionCheck, ProtectionCopyState, ProtectionNotice,
         ProtectionObservation, ProtectionPhase, ProtectionReason, ProtectionRepair,
         ProtectionRepairOutcome, ProtectionRequest, ProtectionResponse, ProtectionState,
@@ -15,8 +16,6 @@ use crate::{
     pndr_send_protection::{CheckedCopy, Error as EvidenceError},
 };
 use zeroize::Zeroizing;
-
-const CURRENT_OBSERVATION_AGE: Duration = Duration::from_secs(30);
 
 pub(super) struct Slot {
     request: ProtectionRequest,

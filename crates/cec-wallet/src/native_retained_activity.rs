@@ -1,15 +1,23 @@
-//! Scoped Activity reads of a stopped protected native owner. The retained
+//! Scoped historical reads of a stopped protected native owner. The retained
 //! head establishes historical evidence without a provider or a wallet actor.
 use crate::{
     Id, Result, VerifiableReceiptReason, WalletError,
+    asset_activity::{AssetActivityPage, filter_asset_activity},
+    assets::{AssetReadSelection, AssetSnapshot},
     native_session::{NativeWallet, Session},
-    pndr_api::{self, FeeCut, PassiveActivityPage, PassiveOriginalObservation},
-    pndr_contact_runtime::ContactRuntime,
+    pndr_api::{
+        self, FeeCut, OwnerPaymentObservationContext, PassiveActivityPage,
+        PassiveOriginalObservation,
+    },
+    pndr_contact_runtime::{ContactRuntime, digest_quote},
     pndr_disclosure::{DisclosurePreview, DisclosureSelector},
     pndr_owner_backend::{disclosure_selection, passive_activity_page, passive_original_at_cut},
+    wallet_store::NamNoteData,
     wallet_v2::WalletV2,
 };
-use cec_abci::{genesis::ApplicationGenesis, incremental::VerifiedIncremental};
+use cec_abci::{
+    genesis::ApplicationGenesis, incremental::VerifiedIncremental, observer::VerifiedReplay,
+};
 use cec_crypto::pndr_contacts::RequestContext;
 use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
@@ -163,6 +171,275 @@ impl NativeRetainedActivityOwner<'_> {
 }
 
 impl NativeRetainedActivityRead {
+    pub(crate) fn selection_hash(&self) -> Id {
+        self.view.selection_hash()
+    }
+
+    /// The independent full replay verified the successor's signed header
+    /// against the independently executed application state at this height.
+    /// The stopped wallet must also agree on the exact signed block at H.
+    pub(crate) fn independent_asset_cut(
+        &mut self,
+        genesis: &ApplicationGenesis,
+        replay: &VerifiedReplay,
+    ) -> Result<(OwnerPaymentObservationContext, FeeCut)> {
+        let expected = genesis.ledger();
+        let ledger = replay.ledger();
+        if ledger.context() != expected.context()
+            || ledger.genesis_hash() != expected.genesis_hash()
+            || ledger.descriptor().bytes() != expected.descriptor().bytes()
+            || replay.genesis_state_hash() != expected.state_hash()
+            || replay.engine_genesis_sha256() != genesis.engine_sha256()
+        {
+            return Err(WalletError::Network);
+        }
+
+        let height = self.view.height();
+        if ledger.height() <= height {
+            return Err(WalletError::History);
+        }
+        let blocks = replay.blocks();
+        let index = usize::try_from(height).map_err(|_| WalletError::History)?;
+        if blocks
+            .get(index)
+            .is_none_or(|block| block.height != height + 1)
+        {
+            return Err(WalletError::History);
+        }
+        let cut = crate::pndr_fee_projection::fee_cut(&mut self.view, height)?;
+        let (state, block) = match index.checked_sub(1) {
+            Some(index) => {
+                let block = blocks
+                    .get(index)
+                    .filter(|block| block.height == height)
+                    .ok_or(WalletError::History)?;
+                (block.state_hash, Some(hex::encode(block.block_hash)))
+            }
+            None => (replay.genesis_state_hash(), None),
+        };
+        if self.view.state_hash() != state
+            || cut.state_hash_hex != hex::encode(state)
+            || cut.block_hash_hex != block
+        {
+            return Err(WalletError::History);
+        }
+        let nam = self.view.network_descriptor().nam_context();
+        let context = OwnerPaymentObservationContext {
+            wallet_id: self
+                .wallet
+                .store
+                .joint_head()?
+                .wallet_identity()
+                .map_err(|_| WalletError::History)?,
+            selection: cec_abci::joint_head::Context {
+                network: self.context.network,
+                config: self.context.config,
+                profile: self.context.profile,
+                genesis: self.context.genesis,
+            },
+            nam_context_hex: hex::encode(nam.identity()),
+            proof_hex: hex::encode(nam.proof),
+            policy_hex: hex::encode(nam.policy),
+        };
+        Ok((context, cut))
+    }
+
+    pub(crate) fn assets(
+        &mut self,
+        genesis: &ApplicationGenesis,
+        selection: &AssetReadSelection,
+    ) -> Result<AssetSnapshot> {
+        self.wallet
+            .assets(&mut self.view, Some(genesis.ledger()), selection)
+    }
+
+    pub(crate) fn asset_activity(
+        &mut self,
+        asset: Id,
+        after: Option<String>,
+        limit: u16,
+    ) -> Result<AssetActivityPage> {
+        use pndr_api::{ActivityCursor, Command, Response};
+
+        let cursor = after.as_deref().and_then(pndr_api::activity_cursor);
+        let command = Command::Activity { after, limit };
+        if !command.valid() {
+            return Err(WalletError::Request);
+        }
+        self.wallet.pndr_context(&mut self.view)?;
+        let mut items = Vec::with_capacity(usize::from(limit));
+        let incoming_after = match cursor {
+            Some(ActivityCursor::Incoming(nullifier)) => Some(nullifier),
+            after => {
+                let after = match after {
+                    Some(ActivityCursor::Outgoing(command)) => Some(command),
+                    _ => None,
+                };
+                let (operations, more) = self
+                    .wallet
+                    .store
+                    .pndr_workflow_operation_page(after, limit)?;
+                for operation in operations {
+                    items.push(self.asset_outgoing(&operation)?);
+                }
+                if more || items.len() == usize::from(limit) {
+                    let next_after = Some(
+                        items
+                            .last()
+                            .ok_or(WalletError::Artifact)?
+                            .activity_id
+                            .clone(),
+                    );
+                    return filter_asset_activity(
+                        asset,
+                        &command,
+                        Response::Activity { items, next_after },
+                    )
+                    .map_err(|_| WalletError::Artifact);
+                }
+                None
+            }
+        };
+        let remaining = limit - u16::try_from(items.len()).map_err(|_| WalletError::Limit)?;
+        let (associations, more) = self
+            .wallet
+            .store
+            .pndr_imported_associations(incoming_after, remaining)?;
+        let next_after = if more {
+            let last = associations.last().ok_or(WalletError::Artifact)?;
+            Some(format!("incoming:{}", hex::encode(last.nullifier)))
+        } else {
+            None
+        };
+        let mut genesis_validation = None;
+        for association in associations {
+            let note = self
+                .wallet
+                .store
+                .nam_note(&association.nullifier)?
+                .ok_or(WalletError::Note)?;
+            if association.accepted_height == 0 {
+                // Genesis allocations belong to the ordinary balance index.
+                // Authenticate them before omitting them from payment history.
+                if note.internal || association.request.is_some() {
+                    return Err(WalletError::Note);
+                }
+                if genesis_validation.is_none() {
+                    genesis_validation =
+                        Some(self.wallet.pndr_ordinary_validation(&mut self.view)?);
+                }
+                let checked = genesis_validation.as_mut().ok_or(WalletError::Artifact)?;
+                self.wallet.pndr_eligible_note_at_cut(
+                    &mut self.view,
+                    &note,
+                    &association,
+                    checked,
+                )?;
+            } else if !note.internal {
+                items.push(self.asset_incoming(&note)?);
+            }
+        }
+        filter_asset_activity(asset, &command, Response::Activity { items, next_after })
+            .map_err(|_| WalletError::Artifact)
+    }
+
+    fn asset_outgoing(
+        &mut self,
+        operation: &crate::wallet_store::pndr_workflow_store::WorkflowOperation,
+    ) -> Result<pndr_api::ActivityItem> {
+        // The owning workflow page and anchored wallet context already bind
+        // the exact network/configuration/profile/genesis of this operation.
+        let quote = operation.delivery();
+        if digest_quote(quote)? != quote.quote_id {
+            return Err(WalletError::Artifact);
+        }
+        let native = operation.native_command;
+        let outbox = self.wallet.store.pndr_outbox(&native)?;
+        let retired = self.wallet.store.conditional_retirement(native)?.is_some();
+        let included = match &outbox {
+            Some(row) => self
+                .wallet
+                .pndr_retained_inclusion_height(&mut self.view, row)?
+                .is_some(),
+            None => false,
+        };
+        if included && retired {
+            return Err(WalletError::History);
+        }
+        ContactRuntime::retained_activity_at_cut(
+            &mut self.wallet,
+            self.view.height(),
+            operation,
+            outbox.map(|row| row.tx),
+            retired,
+            included,
+        )
+    }
+
+    fn asset_incoming(&mut self, note: &NamNoteData) -> Result<pndr_api::ActivityItem> {
+        use pndr_api::{
+            ActivityDirection, DeliveryState, FinancialState, Freshness, InitialProtection,
+            ProtectionState, SenderIdentity,
+        };
+
+        let nullifier = note.nullifier;
+        if self
+            .wallet
+            .store
+            .pndr_imported_nullifier_at_position(note.position)?
+            != Some(nullifier)
+        {
+            return Err(WalletError::Note);
+        }
+        let facts = self
+            .wallet
+            .pndr_incoming_activity(&mut self.view, note.origin, None)?;
+        let output = facts
+            .outputs
+            .iter()
+            .find(|output| output.output_index == note.output_index)
+            .ok_or(WalletError::Note)?;
+        let financial = if self
+            .view
+            .spend(&nullifier)
+            .map_err(|_| WalletError::History)?
+            .is_some()
+        {
+            FinancialState::ReceivedSpent
+        } else if self.wallet.store.lock_data(&nullifier)?.is_some() {
+            FinancialState::OwnedReserved
+        } else {
+            FinancialState::OwnedAwaitingEligibility
+        };
+        let initial = InitialProtection::NotEstablished;
+        Ok(pndr_api::ActivityItem {
+            original_request_sha256_hex: None,
+            activity_id: format!("incoming:{}", hex::encode(nullifier)),
+            direction: ActivityDirection::Incoming,
+            command_id: None,
+            sender_identity: SenderIdentity::Unverified,
+            transaction_id_hex: Some(facts.transaction_id_hex),
+            legs: vec![pndr_api::PaymentLeg {
+                root_hex: hex::encode(self.own_root),
+                asset_hex: hex::encode(output.asset),
+                amount: u64::try_from(output.amount.atomic().0)
+                    .map_err(|_| WalletError::Arithmetic)?,
+            }],
+            supply: None,
+            contribution: None,
+            reserve_only: false,
+            fee: None,
+            request_id: None,
+            financial,
+            delivery: DeliveryState::Retrieved,
+            protection: ProtectionState::NotEstablished,
+            initial_protection: initial,
+            display: pndr_api::project_display(financial, initial),
+            freshness: Freshness::Cached,
+            verified_height: self.view.height(),
+        })
+    }
+
     pub(crate) fn repeat_recipient(
         &mut self,
         leg: &pndr_api::PaymentLeg,

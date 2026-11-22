@@ -307,7 +307,30 @@ fn now() -> Result<u64> {
         .map_err(refused)
 }
 
+/// Equality-only identity of the authenticated installation-local grant state.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct LocalAppGrantRevision(Option<Id>);
+
 impl NativeNetwork {
+    /// Called under protected CURRENT and the attached native session. Match
+    /// S14's grant-before-selector lock order and keep both leases across the
+    /// callback, including when the installation has no app grants yet.
+    pub(super) fn with_presentation_selection<T>(
+        &self,
+        account: &AccountRoute,
+        publish: impl FnOnce(LocalAppGrantRevision) -> Result<T>,
+    ) -> Result<T> {
+        require(account.identity.context == self.state.selected.context)?;
+        account.check()?;
+        let grants = GrantStore::new(account.key.clone())?.read()?;
+        let _selected = match (&self.store, &self.snapshot) {
+            (Some(store), Some(snapshot)) => Some(store.lease_snapshot(snapshot)?),
+            (None, None) if (self.current)() => None,
+            _ => return Err(WalletError::RecoveryGuarded),
+        };
+        publish(LocalAppGrantRevision(grants.revision()))
+    }
+
     fn app_scope(
         &self,
         wallet: &NativeWallet,

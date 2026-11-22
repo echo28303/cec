@@ -2,6 +2,9 @@
 //! authenticates each observation and owns any eligible repair.
 
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
+
+pub(crate) const CURRENT_PROTECTION_OBSERVATION_AGE: Duration = Duration::from_secs(30);
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -280,6 +283,8 @@ mod native {
         wallet_accounts::AccountContext,
     };
     use rand_core::{OsRng, RngCore};
+    use std::sync::{Arc, Weak};
+    use std::time::Instant;
 
     /// Opaque and scoped to its original, managed account and native selection.
     /// A lost reply is collected through this same handle.
@@ -294,6 +299,7 @@ mod native {
         eligible: bool,
         published_notice: Option<(ProtectionPhase, ProtectionNotice, ProtectionReason)>,
         history: ProtectionHistory,
+        attention: Option<Arc<()>>,
     }
 
     #[derive(Default)]
@@ -320,6 +326,34 @@ mod native {
         pub coverage: NativeProtectionCoverage,
         pub observation: ProtectionObservation,
         pub next_action: NativeProtectionNextAction,
+        #[serde(skip)]
+        home_attention: Option<ProtectionAttention>,
+    }
+
+    /// Evidence from the exact original owner. Host-editable display fields
+    /// never participate in an affirmative Home duty.
+    pub(crate) struct ProtectionAttention {
+        pub(crate) request: ProtectionRequest,
+        pub(crate) token: ViewToken,
+        pub(crate) account: Id,
+        pub(crate) context: AccountContext,
+        pub(crate) client: Id,
+        pub(crate) chain_epoch: Option<u64>,
+        active: Weak<()>,
+        sampled: Instant,
+    }
+
+    impl ProtectionAttention {
+        pub(crate) fn is_latest_reply(&self) -> bool {
+            self.active.strong_count() != 0
+                && self.sampled.elapsed() < CURRENT_PROTECTION_OBSERVATION_AGE
+        }
+    }
+
+    impl NativeProtectionDisplay {
+        pub(crate) fn home_attention(&self) -> Option<&ProtectionAttention> {
+            self.home_attention.as_ref()
+        }
     }
 
     #[derive(Serialize)]
@@ -406,6 +440,7 @@ mod native {
                 eligible: false,
                 published_notice: None,
                 history: ProtectionHistory::default(),
+                attention: None,
             })
         }
 
@@ -512,6 +547,9 @@ mod native {
             // reply must not allow a new attempt or adopt an earlier Collect.
             query.phase = Some(phase);
             query.eligible = false;
+            query.attention = None;
+            let chain_epoch = wallet.authority.chain_epoch().ok();
+            let sampled = Instant::now();
             let response =
                 query
                     .client
@@ -546,6 +584,7 @@ mod native {
                 .original
                 .check_route_client(query.client)
                 .map_err(guarded)?;
+            let client_id = query.client.managed_identity().map_err(guarded)?;
             let progress = wallet
                 .authority
                 .publish_protection_selection(session, &request, || match state {
@@ -583,6 +622,31 @@ mod native {
                         };
                         query.eligible =
                             next_action == NativeProtectionNextAction::RepairEnrolledCopy;
+                        // The owner returns this definite failure only after
+                        // finding the original outbox and its elapsed local
+                        // retention deadline. Quiet or unverified failures
+                        // cannot mint Home evidence.
+                        let home_attention = (phase == ProtectionPhase::Observe
+                            && observation.status == ProtectionStatus::NeedsAttention
+                            && observation.reason == ProtectionReason::RetentionInsufficient
+                            && observation.retention == ProtectionCheck::Failed
+                            && observation.required_copies > 0
+                            && chain_epoch == wallet.authority.chain_epoch().ok())
+                            .then(|| {
+                                let active = Arc::new(());
+                                let evidence = ProtectionAttention {
+                                    request: request.clone(),
+                                    token: query.token.clone(),
+                                    account: query.account,
+                                    context: query.context,
+                                    client: client_id,
+                                    chain_epoch,
+                                    active: Arc::downgrade(&active),
+                                    sampled,
+                                };
+                                query.attention = Some(active);
+                                evidence
+                            });
                         NativeProtectionProgress::Complete(Box::new(NativeProtectionDisplay {
                             account: query.account,
                             context: NativeProtectionContext {
@@ -604,6 +668,7 @@ mod native {
                             },
                             observation: *observation,
                             next_action,
+                            home_attention,
                         }))
                     }
                 })

@@ -150,6 +150,7 @@ impl AssetDisplayRow {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct AssetDisplaySnapshot {
     pub balances: OrdinaryBalanceDisplay,
+    pub owner_checkpoint: Option<crate::pndr_api::FeeCut>,
     pub nam_context: Id,
     pub rows: Vec<AssetDisplayRow>,
     pub detail: Option<AssetDisplayRow>,
@@ -183,6 +184,7 @@ impl NativeAssetDisplay {
             );
             AssetDisplaySnapshot {
                 balances,
+                owner_checkpoint: s.owner_checkpoint,
                 nam_context: s.nam_context,
                 rows: s
                     .rows
@@ -299,6 +301,7 @@ mod tests {
             freshness: BalanceFreshness::LastVerifiedAtCut,
             latest_acquisition: BalanceAcquisition::TransientUnavailable,
             snapshot: Some(AssetSnapshot {
+                owner_checkpoint: None,
                 balances,
                 nam_context: [90; 32],
                 selection: AssetReadSelection {

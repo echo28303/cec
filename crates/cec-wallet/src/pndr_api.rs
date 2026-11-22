@@ -812,7 +812,7 @@ impl FeeContext {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FeeCut {
     pub height: u64,
@@ -820,7 +820,7 @@ pub struct FeeCut {
     pub block_hash_hex: Option<String>,
 }
 impl FeeCut {
-    fn valid(&self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         hex_id(&self.state_hash_hex, 64)
             && match &self.block_hash_hex {
                 Some(hash) => self.height > 0 && hex_id(hash, 64),

@@ -7,12 +7,20 @@ use crate::{
     interactive_authority::{InteractiveAuthority, Session},
     native_balances::{BalanceAcquisition, BalanceFreshness},
     native_network::{AccountRoute, NativeNetwork, ViewToken},
+    native_retained_activity::{NativeRetainedActivityOwner, NativeRetainedActivityRead},
     native_session::NativeWallet,
-    pndr_api::SupplyRequest,
+    pndr_api::{FeeCut, OwnerPaymentObservationContext, SupplyRequest},
     runtime_client::{ClientError, RuntimeClient},
     wallet_accounts::AccountContext,
 };
-use std::sync::{Arc, Mutex};
+use cec_abci::{
+    joint_head::{StoppedSelectionLease, lease_stopped_retained_selection},
+    observer::VerifiedReplay,
+};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 
 /// Native-only exact DATA; renderer callers use `cached_display` / `publish_display`.
 /// Last verified DATA at its original cut, never spending or issuer authority.
@@ -27,6 +35,47 @@ pub struct NativeAssetView {
 struct CacheState {
     successful: Option<AssetSnapshot>,
     latest: Option<BalanceAcquisition>,
+    retained: Option<RetainedAssetFence>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct RetainedAssetFence {
+    directory: PathBuf,
+    keyring: PathBuf,
+    selection: Id,
+    chain_epoch: Option<u64>,
+    context: OwnerPaymentObservationContext,
+    cut: FeeCut,
+}
+
+pub(crate) struct NativeRetainedAssetActivity {
+    pub(crate) page: AssetActivityPage,
+    pub(crate) cut: FeeCut,
+    fence: RetainedAssetFence,
+}
+
+impl RetainedAssetFence {
+    fn chain_epoch(authority: &InteractiveAuthority) -> Result<Option<u64>> {
+        authority
+            .chain_trust()
+            .map_err(refused)?
+            .map(|_| authority.chain_epoch().map_err(refused))
+            .transpose()
+    }
+
+    fn lease(&self, authority: &InteractiveAuthority) -> Result<StoppedSelectionLease> {
+        if self.chain_epoch != Self::chain_epoch(authority)? {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let lease = lease_stopped_retained_selection(&self.keyring, self.selection)
+            .map_err(crate::indexed_store::joint_error)?;
+        if let Some(chain) = authority.chain_trust().map_err(refused)? {
+            chain
+                .check_presentation_activity_cut(&self.context, &self.cut)
+                .map_err(refused)?;
+        }
+        Ok(lease)
+    }
 }
 /// Opaque RAM owner. No deserialize, renderer result setter, or conversion into
 /// a financial command or issuer authorization is provided.
@@ -40,6 +89,13 @@ pub struct NativeAssetCache {
     selection: AssetReadSelection,
     client: Option<Id>,
     state: Arc<Mutex<CacheState>>,
+    on_revoke: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Drop for NativeAssetCache {
+    fn drop(&mut self) {
+        self.authority.remove_revoke(&self.on_revoke);
+    }
 }
 fn refused<T>(_: T) -> WalletError {
     WalletError::RecoveryGuarded
@@ -117,16 +173,16 @@ impl NativeAssetCache {
         }
         let state = Arc::new(Mutex::new(CacheState::default()));
         let weak = Arc::downgrade(&state);
-        authority
-            .on_revoke(Arc::new(move || {
-                if let Some(state) = weak.upgrade() {
-                    if let Ok(mut state) = state.lock() {
-                        state.successful = None;
-                        state.latest = Some(BalanceAcquisition::Refused);
-                    }
-                }
-            }))
-            .map_err(refused)?;
+        let on_revoke: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(state) = weak.upgrade()
+                && let Ok(mut state) = state.lock()
+            {
+                state.successful = None;
+                state.latest = Some(BalanceAcquisition::Refused);
+                state.retained = None;
+            }
+        });
+        authority.on_revoke(on_revoke.clone()).map_err(refused)?;
         Ok(Self {
             authority,
             session,
@@ -137,22 +193,23 @@ impl NativeAssetCache {
             selection,
             client: None,
             state,
+            on_revoke,
         })
     }
     fn discard(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.successful = None;
             state.latest = Some(BalanceAcquisition::Refused);
+            state.retained = None;
         }
     }
-    fn capture_matches(
+    fn capture_scope(
         &self,
         network: &NativeNetwork,
         wallet: &NativeWallet,
         session: &Session,
         account: &AccountRoute,
-        client: &RuntimeClient,
-    ) -> Result<Id> {
+    ) -> Result<()> {
         network.ordinary_balance_cached(&self.token)?;
         self.authority
             .check_session(&self.session)
@@ -167,6 +224,20 @@ impl NativeAssetCache {
             || context != self.context
             || network.followed_assets()? != self.selection.followed
         {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(())
+    }
+    fn capture_matches(
+        &self,
+        network: &NativeNetwork,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+        client: &RuntimeClient,
+    ) -> Result<Id> {
+        self.capture_scope(network, wallet, session, account)?;
+        if self.state.lock().map_err(refused)?.retained.is_some() {
             return Err(WalletError::RecoveryGuarded);
         }
         client
@@ -243,6 +314,134 @@ impl NativeAssetCache {
         }
         result
     }
+    /// Read this cache's existing asset selection from a stopped ordinary
+    /// protected owner. The trusted native host supplies an independent
+    /// replay with its selected genesis, signature verifier and signed history.
+    /// The result is last verified at the exact retained cut.
+    #[allow(clippy::too_many_arguments)]
+    pub fn acquire_retained(
+        &mut self,
+        network: &NativeNetwork,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+        owner: &NativeRetainedActivityOwner<'_>,
+        replay: &VerifiedReplay,
+    ) -> Result<()> {
+        let result = (|| {
+            if self.selection.issuer_request.is_some() {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            let (value, cut, fence) =
+                self.read_retained(network, wallet, session, account, owner, replay, |read| {
+                    read.assets(owner.genesis(), &self.selection)
+                })?;
+            if value.owner_checkpoint.as_ref() != Some(&cut) {
+                return Err(WalletError::History);
+            }
+            let _current = crate::protected_setup::current_read_lease(&wallet.directory)?;
+            network.publish_activity(&self.token, |_| {
+                let _head = fence.lease(&self.authority)?;
+                self.install_snapshot(value, Some(fence))
+            })?
+        })();
+        if result.is_err() {
+            self.discard();
+        }
+        result
+    }
+
+    /// A bounded exact asset-filtered page, independently acquired and fenced.
+    /// The private ActivityItem payload stays in the native presentation path.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn retained_activity(
+        &self,
+        network: &NativeNetwork,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+        owner: &NativeRetainedActivityOwner<'_>,
+        replay: &VerifiedReplay,
+        after: Option<String>,
+        limit: u16,
+    ) -> Result<NativeRetainedAssetActivity> {
+        let asset = self.selection.detail.ok_or(WalletError::Request)?;
+        let (page, cut, fence) =
+            self.read_retained(network, wallet, session, account, owner, replay, |read| {
+                read.asset_activity(asset, after, limit)
+            })?;
+        Ok(NativeRetainedAssetActivity { page, cut, fence })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_retained<T>(
+        &self,
+        network: &NativeNetwork,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+        owner: &NativeRetainedActivityOwner<'_>,
+        replay: &VerifiedReplay,
+        read: impl FnOnce(&mut NativeRetainedActivityRead) -> Result<T>,
+    ) -> Result<(T, FeeCut, RetainedAssetFence)> {
+        if self.client.is_some() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.capture_scope(network, wallet, session, account)?;
+        owner.check_scope(wallet, session)?;
+        let chain_epoch = RetainedAssetFence::chain_epoch(&self.authority)?;
+        let keyring = wallet.selected(session)?.financial_keyring();
+        let data = owner.with_read(|source| {
+            let (context, cut) = source.independent_asset_cut(owner.genesis(), replay)?;
+            if context.wallet_id != self.wallet {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            let selection = source.selection_hash();
+            let value = read(source)?;
+            Ok((
+                value,
+                cut.clone(),
+                RetainedAssetFence {
+                    directory: wallet.directory.clone(),
+                    keyring,
+                    selection,
+                    chain_epoch,
+                    context,
+                    cut,
+                },
+            ))
+        })?;
+        self.capture_scope(network, wallet, session, account)?;
+        Ok(data)
+    }
+
+    /// An internal publication fence for already staged native data. Call
+    /// under CURRENT/session/network publication and keep the returned lease
+    /// until the outer callback returns.
+    pub(crate) fn lease_retained_publication(&self) -> Result<Option<StoppedSelectionLease>> {
+        let state = self.state.lock().map_err(refused)?;
+        state
+            .retained
+            .as_ref()
+            .map(|fence| fence.lease(&self.authority))
+            .transpose()
+    }
+
+    /// Join just the publication leases, leaving each observation's cut
+    /// separately labeled. If the private head has changed, reacquire the page.
+    pub(crate) fn lease_retained_activity_publication(
+        &self,
+        activity: &NativeRetainedAssetActivity,
+    ) -> Result<StoppedSelectionLease> {
+        let state = self.state.lock().map_err(refused)?;
+        if state.retained.as_ref() != Some(&activity.fence)
+            || self.selection.detail != Some(activity.page.asset)
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        activity.fence.lease(&self.authority)
+    }
+
     fn accepts(&self, value: &AssetSnapshot, previous: Option<&AssetSnapshot>) -> bool {
         let cut = &value.balances.cut;
         value.valid_for(&self.selection)
@@ -262,6 +461,24 @@ impl NativeAssetCache {
                         || (cut.cut_id == previous.cut_id && value.nam_context == old.nam_context))
             })
     }
+    fn install_snapshot(
+        &self,
+        value: AssetSnapshot,
+        retained: Option<RetainedAssetFence>,
+    ) -> Result<()> {
+        let mut state = self.state.lock().map_err(refused)?;
+        if !self.accepts(&value, state.successful.as_ref()) {
+            state.successful = None;
+            state.latest = Some(BalanceAcquisition::Refused);
+            state.retained = None;
+            return Err(WalletError::RecoveryGuarded);
+        }
+        state.successful = Some(value);
+        state.latest = Some(BalanceAcquisition::Succeeded);
+        state.retained = retained;
+        Ok(())
+    }
+
     // Shared by actual acquisition and the private producer-to-native DATA
     // fixture; there is no public installation route for constructed values.
     fn complete(
@@ -276,17 +493,7 @@ impl NativeAssetCache {
         match response {
             Ok(value) => self
                 .authority
-                .publish_session(&self.session, || {
-                    let mut state = self.state.lock().map_err(refused)?;
-                    if !self.accepts(&value, state.successful.as_ref()) {
-                        state.successful = None;
-                        state.latest = Some(BalanceAcquisition::Refused);
-                        return Err(WalletError::RecoveryGuarded);
-                    }
-                    state.successful = Some(value);
-                    state.latest = Some(BalanceAcquisition::Succeeded);
-                    Ok(())
-                })
+                .publish_session(&self.session, || self.install_snapshot(value, None))
                 .map_err(refused)?,
             Err(ClientError::Io | ClientError::Busy | ClientError::Deferred) => self
                 .authority
@@ -346,8 +553,7 @@ impl NativeAssetCache {
         network: &NativeNetwork,
         publish: impl FnOnce(crate::native_privacy_display::NativeAssetDisplay) -> T,
     ) -> Result<T> {
-        let hide = network.hide_amounts()?;
-        self.publish(network, |view| {
+        self.publish_inner(network, |view, hide| {
             publish(crate::native_privacy_display::NativeAssetDisplay::project(
                 view, hide,
             ))
@@ -359,6 +565,14 @@ impl NativeAssetCache {
         &self,
         network: &NativeNetwork,
         publish: impl FnOnce(NativeAssetView) -> T,
+    ) -> Result<T> {
+        self.publish_inner(network, |view, _| publish(view))
+    }
+
+    fn publish_inner<T>(
+        &self,
+        network: &NativeNetwork,
+        publish: impl FnOnce(NativeAssetView, bool) -> T,
     ) -> Result<T> {
         let mut view = self.cached_view(network)?;
         let advice = self
@@ -390,7 +604,24 @@ impl NativeAssetCache {
                 return Err(error);
             }
         }
-        match network.ordinary_balance_publish(&self.token, || publish(view)) {
+        let result = (|| {
+            let directory = self
+                .state
+                .lock()
+                .map_err(refused)?
+                .retained
+                .as_ref()
+                .map(|fence| fence.directory.clone());
+            let _current = directory
+                .as_deref()
+                .map(crate::protected_setup::current_read_lease)
+                .transpose()?;
+            network.publish_activity(&self.token, |hide| {
+                let _head = self.lease_retained_publication()?;
+                Ok(publish(view, hide))
+            })?
+        })();
+        match result {
             Ok(value) => Ok(value),
             Err(error) => {
                 self.discard();
@@ -851,6 +1082,10 @@ pub(crate) fn verify_asset_publication_data(
         .unwrap()
     };
     let cache = bind(&network);
+    // Repeated context/detail visits must release their revocation hooks.
+    for _ in 0..64 {
+        drop(bind(&network));
+    }
     let socket = root.join("read.sock");
     let state_directory = directory.join("client");
     fs::DirBuilder::new()

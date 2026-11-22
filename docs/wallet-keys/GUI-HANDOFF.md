@@ -2294,3 +2294,29 @@ uncertain write by its original draft revision. A lost reply preserves the
 selected draft and its receipt. The owner may review, edit or discard a draft.
 Sending requires the ordinary exact Send review and a separate owner approval.
 [Native S14 contract](W21-W27-03-BACKEND.md#s14-scoped-local-apps)
+
+## S15 payment-first native presentation
+
+Host one `native_network::presentation::PresentationOwner` beside the active
+protected wallet session. The native host explicitly selects its authenticated
+Catalog account, network and optional asset detail and keeps the returned
+`PresentationToken` in native code. Replace the selection when changing scope.
+Clear the old screen before selecting, and discard its DATA when the session
+locks, closes or refuses publication. Use the native network choices for the
+network selector and the existing protected wallet and Catalog openings for
+wallet and account selection.
+
+`publish_home` and `publish_wallets_assets` are allowlisted rendering
+boundaries. Render exact amounts as their atomic strings with the acquired
+precision. Show Last Verified with its balance cut and coverage. Activity has
+its own checkpoint and coverage even when heights happen to match. Preserve
+Unknown, unavailable and hidden values through formatting, serialization and
+copy. Use the separate native Send exact Review for consent, and the native
+receiving owner for receiving details. Follow changes are visibility edits.
+
+`Navigation::payment_wallet` supplies Home, Wallets/Assets, Send, Receive and
+Activity under Main, Staking and dedicated Swaps under Features, and Settings
+and Help even without a private session. An operator host can expose its
+deliberately enabled and qualified Node or Validator routes separately. Drafts
+are part of Send. The S15 handoff supplies the native data and lifecycle
+contract for W27.01 through W27.04. W27.05 stays open.

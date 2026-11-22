@@ -1836,6 +1836,9 @@ pub(super) fn run(workers: &Workers) {
         },
     };
     let selection = PathBuf::from(std::env::args_os().nth(1).unwrap());
+    if phase == ["--phase", "w21-home-assets"] || phase == ["--phase", "w21-home-assets-cold"] {
+        return home_assets_fixture::run(&env, &selection, phase[1] == "w21-home-assets-cold");
+    }
     let setup: Value = serde_json::from_slice(&fs::read(&selection).unwrap()).unwrap();
     if fixture().is_direct_fixture() {
         let schema = match fixture() {
