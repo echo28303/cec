@@ -577,13 +577,15 @@ impl OperatorNode {
         };
         let request = ControlRequest::decode(statement).map_err(|_| Code::Malformed)?;
         let context = self.selection.context();
+        // ControlRequest names the permit-pinned NAM artifact. The selected
+        // wallet and signed ledger cut separately name the ledger genesis.
         if !matches!(request.action, ControlAction::Metadata { .. })
             || candidate.body.fee != 0
             || candidate.body.admission != AdmissionPolicy::NoExpiration
             || request.context.network != context.network
             || request.context.configuration != context.configuration
             || request.context.profile != context.profile
-            || request.context.genesis != context.genesis
+            || request.context.genesis != self.selection.genesis_artifact
         {
             return Err(Code::WrongProfile);
         }

@@ -187,13 +187,17 @@ def exercise(live, wallet_image, wallet, manifest, selection):
     submitted = marker("wallet-admin-submitted.json", 60)
     candidate_sha = submitted["candidate_sha256"]
     need(artifacts.HEX.fullmatch(candidate_sha), "S12_CANONICAL_ORIGINAL_CANDIDATE_HASH")
+    if submitted["dispatch_reply"] == "Unknown":
+        live.owned.finite("cold-admin-original", [wallet_image, root, output, manifest, "--cold-admin"], 60)
     searched = header_height - 1
 
     def included():
         nonlocal searched
         tip = live.tip(roles)
+        if tip > searched:
+            s10.capture_history(live, tip, wallet)
         for height in range(searched + 1, tip + 1):
-            _, block = live.rpc(0, f"/block?height={height}")
+            block = read(root / "history" / f"block-{height}.json")["result"]
             transactions = block["block"]["data"]["txs"]
             if any(contains_candidate(base64.b64decode(raw, validate=True), candidate_sha)
                    for raw in transactions or []):

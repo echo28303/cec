@@ -18,7 +18,9 @@ mod linux {
         interactive_authority::Session,
         native_local_node::{
             self,
-            operator_admin::{Administrator, Edit, Intent, IntentReview, MetadataStatus},
+            operator_admin::{
+                Administrator, Edit, Intent, IntentReview, MetadataFacts, MetadataStatus,
+            },
             operator_stop::{StopOriginalId, StopOutcome, StopReview},
             signer_test_service::{Action, Selection, SignerState, SignerStatus},
         },
@@ -787,12 +789,17 @@ mod linux {
         }
     }
 
-    fn cold(output: &Path, selector: Id) -> Result<()> {
-        let binding: CustodyBinding = read_json(&output.join("fixture-custody.json"))?;
+    fn cold_custody(output: &Path) -> Result<(CustodyBinding, Zeroizing<Vec<u8>>)> {
+        let binding = read_json(&output.join("fixture-custody.json"))?;
         let factor = Zeroizing::new(stage(
             "cold private fixture factor",
             read_private(&output.join("fixture-factor.bin"), 32),
         )?);
+        Ok((binding, factor))
+    }
+
+    fn cold(output: &Path, selector: Id) -> Result<()> {
+        let (binding, factor) = cold_custody(output)?;
         let request: Value = read_json(&output.join("wallet-stop-original.json"))?;
         let original = StopOriginalId::from_id(id(request["original"]
             .as_str()
@@ -831,6 +838,98 @@ mod linux {
         )
     }
 
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct AdminDispatch {
+        transaction: String,
+        candidate_sha256: String,
+        request: String,
+        fee_atoms: u64,
+        dispatch_reply: String,
+    }
+
+    fn cold_admin(root: &Path, output: &Path, selector: Id) -> Result<()> {
+        let name = root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| io::Error::other("retained fixture root name"))?;
+        check(
+            name.starts_with("s12-")
+                && cec_core::dpos_s01_candidate::checked_run_root(root)
+                && output == root.with_file_name(format!("{name}-wallet"))
+                && output.canonicalize()? == output,
+            "cold Metadata requires the original S12 root and custody",
+        )?;
+        let manifest = stage(
+            "retained S12 installation manifest",
+            read_private(&root.join("s12-operator.json"), 4096),
+        )?;
+        check(
+            <Id>::from(Sha256::digest(&manifest)) == selector,
+            "cold Metadata installation pin mismatch",
+        )?;
+        // The original network selection must already exist. This lookup uses
+        // its protected CURRENT lease and never initializes a fresh selection.
+        check(
+            fs::symlink_metadata(output.join("custody/network-view-v1"))?.is_file(),
+            "cold Metadata network selection absent",
+        )?;
+        let (binding, factor) = cold_custody(output)?;
+        let review: MetadataFacts = read_json(&output.join("wallet-admin-review.json"))?;
+        let dispatch: AdminDispatch = read_json(&output.join("wallet-admin-submitted.json"))?;
+        let original = review.original;
+        let transaction = id(&dispatch.transaction)?;
+        let candidate_sha = id(&dispatch.candidate_sha256)?;
+        check(
+            original.request == id(&dispatch.request)?
+                && review.fee_atoms == dispatch.fee_atoms
+                && dispatch.dispatch_reply == "Unknown",
+            "retained Metadata review and unknown dispatch disagree",
+        )?;
+        let (mut wallet, session, network, route, other) = open(output, &binding, &factor)?;
+        check(
+            wallet
+                .local_test_signer_status(&session, &network, &route)?
+                .state
+                == SignerState::NotEnrolled,
+            "cold Metadata opened a signer owner",
+        )?;
+        let readback =
+            wallet.local_operator_metadata_original(&session, &network, &route, original)?;
+        check(
+            readback.facts == review
+                && readback.transaction == Some(transaction)
+                && readback.candidate_sha256 == Some(candidate_sha)
+                && readback.status == MetadataStatus::Unknown
+                && readback.receipt.is_none(),
+            "cold Metadata disagrees with the retained exact unknown original",
+        )?;
+        check(
+            wallet
+                .local_operator_metadata_original(&session, &network, &other, original)
+                .is_err(),
+            "different route could recover protected Metadata",
+        )?;
+        wallet.lock()?;
+        check(
+            wallet
+                .local_operator_metadata_original(&session, &network, &route, original)
+                .is_err(),
+            "locked session could recover protected Metadata",
+        )?;
+        println!(
+            "{}",
+            json!({
+                "pool": hex::encode(original.pool), "sequence": original.sequence,
+                "request": hex::encode(original.request), "transaction": hex::encode(transaction),
+                "candidate_sha256": hex::encode(candidate_sha), "fee_atoms": review.fee_atoms,
+                "status": readback.status, "receipt": readback.receipt, "signer_enrolled": false,
+                "wrong_route_refused": true, "locked_refused": true,
+            })
+        );
+        Ok(())
+    }
+
     pub fn run() -> Result<()> {
         let mut args = std::env::args_os().skip(1);
         let root = PathBuf::from(args.next().ok_or_else(|| io::Error::other("S12 root"))?);
@@ -845,11 +944,12 @@ mod linux {
             .to_str()
             .ok_or_else(|| io::Error::other("non-UTF8 manifest digest"))?)?;
         if let Some(flag) = args.next() {
-            check(
-                flag == "--cold" && args.next().is_none(),
-                "unsupported fixture options",
-            )?;
-            return cold(&output, selector);
+            check(args.next().is_none(), "unsupported fixture options")?;
+            return match flag.to_str() {
+                Some("--cold") => cold(&output, selector),
+                Some("--cold-admin") => cold_admin(&root, &output, selector),
+                _ => Err(io::Error::other("unsupported fixture option").into()),
+            };
         }
         check(
             native_local_node::availability()
