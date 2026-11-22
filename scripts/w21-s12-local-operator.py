@@ -56,7 +56,7 @@ def stopped_identity(home):
     return {name: s10.file_identity(home / name) for name in paths}
 
 
-def joined_operator_cut(live, height, block_hash):
+def joined_operator_cut(live, height, block_hash, *, financial=False):
     reply = live.api(MANAGED, "get_health")
     if not reply["ok"]:
         return False
@@ -73,6 +73,8 @@ def joined_operator_cut(live, height, block_hash):
             and str(guard.get("committed_height")) == str(height)
             and (guard.get("block_id_hash") or "").lower() == block_hash.lower()
             and guard.get("app_hash") == data["state_hash_hex"]
+            and (not financial or (data["ready"] and service["financial"]["ready"]
+                                   and not service["financial"]["signing_halted"]))
             and age is not None and age <= service["fresh_for_ms"])
 
 
@@ -119,8 +121,7 @@ def exercise(live, wallet_image, wallet, manifest, selection):
     first = live.wait(lambda: s10.managed_processes(root, wallet), "S12_OWNED_ACTORS", 30)
     s11.check_native_owner_locks(home, held=True)
 
-    # Capture incrementally. The native owner independently loads signed replay
-    # at H10 using H11, whose header binds H10's applied app hash.
+    # Capture the basic milestones before settling the actual S01 writer handover.
     for label, height in (("first_block", 1), ("one_epoch", 5), ("two_epochs", 10)):
         live.wait(lambda: live.tip(roles) >= height, f"S12_{label}", 150)
         observed = s10.observe_signed(live, height)
@@ -128,13 +129,29 @@ def exercise(live, wallet_image, wallet, manifest, selection):
         live.mark(label, **observed, verification_sha256=verification)
         seconds[label] = time.monotonic() - start
     marker("wallet-genesis-ready.json", 180)
-    header_height = max(11, live.tip(roles) + 1)
-    live.wait(lambda: live.tip(roles) >= header_height, "S12_TRUST_SUCCESSOR", 45)
-    s10.capture_history(live, header_height, wallet)
-    pin = live.independent_pin(header_height, 1)
-    anchor_hash = read(pin)["header_hash"]
-    live.wait(lambda: joined_operator_cut(live, header_height, anchor_hash),
-              "S12_SELECTED_SUCCESSOR_JOINED", 10)
+    financial_start = time.monotonic()
+
+    def financially_joined_successor():
+        # The maintained S01 controller completes the real pending transition
+        # when needed. No wallet review or admin signature exists at this step.
+        cuts = live.common_financial_cut(roles, MANAGED)
+        if not cuts or cuts[0]["height"] < 11:
+            return None
+        height = cuts[0]["height"]
+        s10.capture_history(live, height, wallet)
+        pin = live.independent_pin(height, 1)
+        anchor = read(pin)["header_hash"]
+        if not joined_operator_cut(live, height, anchor, financial=True):
+            return None
+        if not all((live.financial_status(role) or {}).get("financial_ready") for role in roles):
+            return None
+        return height, pin
+
+    header_height, pin = live.wait(financially_joined_successor, "S12_FINANCIALLY_READY_SIGNED_SUCCESSOR", 160,
+                                    [*live.apps.values(), *live.engines.values(), wallet])
+    seconds["financial_handover_and_current_successor"] = time.monotonic() - financial_start
+    live.mark("ready_admin_source", header_height=header_height, finalized_height=header_height - 1,
+              writer_roles=list(roles), pin_sha256=digest(pin))
     passive_before = passive_cut(live)
     save(output / "admin-ready.json", {"header_height": header_height, "pin_sha256": digest(pin),
                                       "pool": pool["pool_hex"], "administrator": pool["operator_hex"],
@@ -182,6 +199,9 @@ def exercise(live, wallet_image, wallet, manifest, selection):
                    for raw in transactions or []):
                 return height
             searched = height
+        # A later epoch can close financial admission while the collector owns
+        # the same original. Settle that transition without a second dispatch.
+        live.join_financial_cut(roles, MANAGED)
         return None
 
     inclusion = live.wait(included, "S12_EXACT_ADMIN_BYTES_INCLUDED", 150)
