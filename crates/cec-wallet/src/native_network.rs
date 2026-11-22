@@ -247,6 +247,10 @@ impl AccountRoute {
     pub fn context(&self) -> AccountContext {
         self.identity.context.into()
     }
+    #[cfg(all(target_os = "linux", feature = "s10-local-node-test"))]
+    pub(crate) fn operator_record_key(&self) -> &SelectedRecordKey {
+        &self.key
+    }
     fn digest(&self) -> Result<Id> {
         Ok(hash(&encode(&self.identity)?))
     }

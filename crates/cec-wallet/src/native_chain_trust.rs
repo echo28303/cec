@@ -169,6 +169,8 @@ impl ClientClock for NativeClock {
 struct Live {
     trust: GuardedClientTrust,
     clock: NativeClock,
+    #[cfg(all(target_os = "linux", feature = "s10-local-node-test"))]
+    operator_history: (PathBuf, PathBuf),
 }
 pub(crate) struct NativeChainTrust {
     genesis: Arc<ApplicationGenesis>,
@@ -227,8 +229,7 @@ impl NativeChainTrust {
                 cec_core::pndr_dpos_s06_binding::is_wallet_financial_schema(
                     &permit.manifest()["pndr_binding"]["schema_version"],
                 )
-            })
-        {
+            }) {
             ClientTrustProfile::WalletS06Local
         } else if genesis.ledger().staking().is_none() {
             // The sealed profile independently requires the exact checked NAM
@@ -253,19 +254,24 @@ impl NativeChainTrust {
             genesis,
             helper: input.helper.clone(),
             guard: input.guard.clone(),
-            live: Mutex::new(Live { trust, clock }),
+            live: Mutex::new(Live {
+                trust,
+                clock,
+                #[cfg(all(target_os = "linux", feature = "s10-local-node-test"))]
+                operator_history: (input.engine.clone(), input.blocks.clone()),
+            }),
         }))
     }
     pub(crate) fn observe(&self) -> Result<CurrentObservation> {
         let mut live = self.live.lock().map_err(|_| NativeTrustError::Required)?;
-        let Live { trust, clock } = &mut *live;
+        let Live { trust, clock, .. } = &mut *live;
         Ok(trust.observe(clock)?)
     }
     /// Read the exact live native target inside the sealed trust boundary.
     /// This private tuple never comes from a serialized observation or an RPC.
     pub(crate) fn startup_snapshot(&self, genesis: &ApplicationGenesis) -> Result<(u64, Id, Id)> {
         let mut live = self.live.lock().map_err(|_| NativeTrustError::Required)?;
-        let Live { trust, clock } = &mut *live;
+        let Live { trust, clock, .. } = &mut *live;
         trust.matches_genesis(genesis)?;
         Ok(trust.with_current(clock, |ledger| {
             (ledger.height(), ledger.state_hash(), ledger.root())
@@ -279,7 +285,7 @@ impl NativeChainTrust {
         root: Id,
     ) -> Result<()> {
         let mut live = self.live.lock().map_err(|_| NativeTrustError::Required)?;
-        let Live { trust, clock } = &mut *live;
+        let Live { trust, clock, .. } = &mut *live;
         trust.matches_genesis(genesis)?;
         let matches = trust.with_current(clock, |ledger| {
             ledger.height() == height && ledger.state_hash() == state && ledger.root() == root
@@ -301,12 +307,56 @@ impl NativeChainTrust {
         query: &crate::native_staking_public::StakingPublicQuery,
     ) -> Result<Option<crate::native_staking_public::StakingPublicRead>> {
         query.validate()?;
-        let mut live = self.live.try_lock().map_err(|_| NativeTrustError::Required)?;
-        let Live { trust, clock } = &mut *live;
+        let mut live = self
+            .live
+            .try_lock()
+            .map_err(|_| NativeTrustError::Required)?;
+        let Live { trust, clock, .. } = &mut *live;
         Ok(trust.with_current(clock, |ledger| {
             crate::native_staking_public::project(ledger, query)
         })??)
     }
+
+    #[cfg(all(target_os = "linux", feature = "s10-local-node-test"))]
+    pub(crate) fn operator_registry(
+        &self,
+    ) -> Result<crate::native_local_node::operator_registry::OperatorRegistry> {
+        let mut live = self
+            .live
+            .try_lock()
+            .map_err(|_| NativeTrustError::Required)?;
+        let Live { trust, clock, .. } = &mut *live;
+        let registry = trust.with_current_operator_anchor(clock, |ledger, anchor| {
+            crate::native_local_node::operator_registry::project_registry(
+                ledger,
+                self.genesis.engine_sha256(),
+                anchor,
+            )
+        })??;
+        Ok(registry)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "s10-local-node-test"))]
+    pub(crate) fn operator_metadata_receipt(
+        &self,
+        canonical_candidate_bytes: &[u8],
+    ) -> Result<Option<crate::native_local_node::operator_registry::OperatorMetadataReceipt>> {
+        let mut live = self
+            .live
+            .try_lock()
+            .map_err(|_| NativeTrustError::Required)?;
+        let Live { trust, clock, .. } = &mut *live;
+        let receipt = trust.with_current_operator_anchor(clock, |ledger, anchor| {
+            crate::native_local_node::operator_registry::project_metadata_receipt(
+                ledger,
+                self.genesis.engine_sha256(),
+                anchor,
+                canonical_candidate_bytes,
+            )
+        })??;
+        Ok(receipt)
+    }
+
     #[cfg(all(
         target_os = "linux",
         feature = "wallet-accounts-candidate",
@@ -317,10 +367,46 @@ impl NativeChainTrust {
             .live
             .try_lock()
             .map_err(|_| NativeTrustError::Required)?;
-        let Live { trust, clock } = &mut *live;
+        let Live { trust, clock, .. } = &mut *live;
         Ok(trust.with_current(
             clock,
             crate::native_staking_public::StakingPublicCut::from_ledger,
+        )??)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "s10-local-node-test"))]
+    pub(crate) fn operator_staking_public(
+        &self,
+        consensus: Id,
+        deadline: Instant,
+    ) -> Result<
+        Option<(
+            crate::native_staking_public::StakingPublicRead,
+            Option<cec_abci::participation::OperatorParticipation>,
+        )>,
+    > {
+        let mut live = self
+            .live
+            .try_lock()
+            .map_err(|_| NativeTrustError::Required)?;
+        let Live {
+            trust,
+            clock,
+            operator_history: (engine, blocks),
+        } = &mut *live;
+        let query = crate::native_staking_public::StakingPublicQuery::default();
+        Ok(trust.with_current_operator_participation(
+            clock,
+            &self.genesis,
+            &self.helper,
+            engine,
+            blocks,
+            consensus,
+            deadline,
+            |ledger, duty| {
+                crate::native_staking_public::project(ledger, &query)
+                    .map(|read| read.map(|read| (read, duty)))
+            },
         )??)
     }
 
@@ -335,8 +421,11 @@ impl NativeChainTrust {
         selection: &cec_abci::joint_head::StoppedStakingSelection,
         read: impl FnOnce(&mut cec_abci::client_trust::StoppedStakingInventory<'_>) -> T,
     ) -> Result<Option<T>> {
-        let mut live = self.live.try_lock().map_err(|_| NativeTrustError::Required)?;
-        let Live { trust, clock } = &mut *live;
+        let mut live = self
+            .live
+            .try_lock()
+            .map_err(|_| NativeTrustError::Required)?;
+        let Live { trust, clock, .. } = &mut *live;
         Ok(trust.with_stopped_staking_inventory(clock, selection, read)?)
     }
 
@@ -352,8 +441,11 @@ impl NativeChainTrust {
         cut: &crate::native_staking_public::StakingPublicCut,
         publish: impl FnOnce() -> T,
     ) -> Result<T> {
-        let mut live = self.live.try_lock().map_err(|_| NativeTrustError::Required)?;
-        let Live { trust, clock } = &mut *live;
+        let mut live = self
+            .live
+            .try_lock()
+            .map_err(|_| NativeTrustError::Required)?;
+        let Live { trust, clock, .. } = &mut *live;
         let current = trust.with_current(clock, |ledger| {
             crate::native_staking_public::StakingPublicCut::from_ledger(ledger)
         })??;
@@ -379,7 +471,7 @@ impl NativeChainTrust {
             return Err(NativeTrustError::Snapshot);
         }
         let mut live = self.live.lock().map_err(|_| NativeTrustError::Required)?;
-        let Live { trust, clock } = &mut *live;
+        let Live { trust, clock, .. } = &mut *live;
         if !trust.with_current(clock, |ledger| ledger.height() == cut.verified_height)? {
             return Err(NativeTrustError::Snapshot);
         }
@@ -481,7 +573,7 @@ impl NativeChainTrust {
         live: &mut Live,
         checkpoint: &crate::pndr_api::FeeCut,
     ) -> Result<Option<bool>> {
-        let Live { trust, clock } = live;
+        let Live { trust, clock, .. } = live;
         Ok(trust.with_current(clock, |ledger| {
             (ledger.height() == checkpoint.height).then(|| {
                 hex::encode(ledger.state_hash()) == checkpoint.state_hash_hex
@@ -498,8 +590,8 @@ impl NativeChainTrust {
         deadline: Instant,
     ) -> Result<()> {
         let mut live = self.live.lock().map_err(|_| NativeTrustError::Required)?;
-        let Live { trust, clock } = &mut *live;
-        Ok(trust.renew(
+        let Live { trust, clock, .. } = &mut *live;
+        trust.renew(
             &self.genesis,
             &self.helper,
             engine,
@@ -507,7 +599,12 @@ impl NativeChainTrust {
             height,
             clock,
             deadline,
-        )?)
+        )?;
+        #[cfg(all(target_os = "linux", feature = "s10-local-node-test"))]
+        {
+            live.operator_history = (engine.to_owned(), blocks.to_owned());
+        }
+        Ok(())
     }
     pub(crate) fn rebootstrap(&self, input: &NativeTrustInput, deadline: Instant) -> Result<()> {
         let pin = input.pin()?;
@@ -515,8 +612,8 @@ impl NativeChainTrust {
             return Err(NativeTrustError::Provisioning);
         }
         let mut live = self.live.lock().map_err(|_| NativeTrustError::Required)?;
-        let Live { trust, clock } = &mut *live;
-        Ok(trust.rebootstrap(
+        let Live { trust, clock, .. } = &mut *live;
+        trust.rebootstrap(
             &self.genesis,
             &self.helper,
             &input.engine,
@@ -524,7 +621,12 @@ impl NativeChainTrust {
             pin,
             clock,
             deadline,
-        )?)
+        )?;
+        #[cfg(all(target_os = "linux", feature = "s10-local-node-test"))]
+        {
+            live.operator_history = (input.engine.clone(), input.blocks.clone());
+        }
+        Ok(())
     }
 }
 /// Chain-dependent current projections/effects need current trust. Only explicit
@@ -535,7 +637,8 @@ pub(crate) fn requires_current(command: &crate::runtime_ipc::TypedRuntimeCommand
         T::Status | T::Stop | T::Pause | T::CommandStatus { .. } => false,
         #[cfg(feature = "pndr-send-candidate")]
         T::Swap {
-            operation: crate::swap_owner::Command::Timeline { .. }
+            operation:
+                crate::swap_owner::Command::Timeline { .. }
                 | crate::swap_owner::Command::NativeOriginal { .. },
         } => false,
         #[cfg(feature = "pndr-send-candidate")]

@@ -180,6 +180,9 @@ impl NativeWallet {
             let mut selected = self.local_node.try_lock().map_err(|_| WalletError::Busy)?;
             let selected = selected.as_mut().ok_or(WalletError::RecoveryGuarded)?;
             selected.check(signer, selection, account_id, context)?;
+            if action == Action::Stop && selected.owner.s12_operator() {
+                return Err(WalletError::RecoveryGuarded);
+            }
             let owner = selected.owner.action_binding(action).map_err(refused)?;
             let facts = selected.owner.preflight_for(action).map_err(refused)?;
             (owner, facts)
@@ -247,6 +250,9 @@ impl NativeWallet {
                         .try_lock()
                         .map_err(|_| AuthorityError::Unavailable)?;
                     let selected = slot.as_ref().ok_or(AuthorityError::Refused)?;
+                    if review.action == Action::Stop && selected.owner.s12_operator() {
+                        return Err(AuthorityError::Refused);
+                    }
                     selected
                         .check(signer, selection, account_id, context)
                         .map_err(|_| AuthorityError::Refused)?;

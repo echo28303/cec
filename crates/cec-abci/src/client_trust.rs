@@ -3,6 +3,7 @@
 use crate::{
     genesis::ApplicationGenesis,
     observer::{BlockEvidence, ReplayError, VerifiedReplay},
+    participation::{OperatorDutyCut, OperatorParticipation},
 };
 use cec_core::{Id, block_context::ConsensusTime};
 use serde::{Deserialize, Serialize};
@@ -272,8 +273,7 @@ impl<'a> StoppedStakingInventory<'a> {
         {
             return Ok(None);
         }
-        let checked =
-            crate::incremental::CheckedDposInventory::for_stopped_s01(replay, selection)?;
+        let checked = crate::incremental::CheckedDposInventory::for_stopped_s01(replay, selection)?;
         Ok(Some(Self { replay, checked }))
     }
 
@@ -517,9 +517,22 @@ impl IndependentHeaderPin {
 struct Anchor {
     height: u64,
     hash: Id,
+    state: Id,
+    operator_registry_unchanged: bool,
     time: ConsensusTime,
     expires: ConsensusTime,
 }
+
+/// S01's exact signed successor, with its independently executed application
+/// result and the operator fields compared at F and F+1.
+#[derive(Clone, Copy, Debug)]
+pub struct OperatorSignedSuccessor {
+    pub height: u64,
+    pub hash: Id,
+    pub state: Id,
+    pub registry_unchanged: bool,
+}
+
 impl Anchor {
     // Private: callers cannot turn public/serde-constructible BlockEvidence into
     // authority. Every call site obtains this header directly from the verifier.
@@ -535,6 +548,8 @@ impl Anchor {
         Ok(Self {
             height: header.height,
             hash: header.block_hash,
+            state: header.state_hash,
+            operator_registry_unchanged: false,
             time,
             expires,
         })
@@ -588,6 +603,7 @@ pub struct ClientTrust {
     replay: VerifiedReplay,
     anchor: Anchor,
     last_now: ConsensusTime,
+    operator_duty: Option<OperatorDutyCut>,
 }
 impl ClientTrust {
     /// Selected header DATA only. A caller must still cross the live clock and
@@ -885,6 +901,7 @@ impl ClientTrust {
             replay,
             anchor,
             last_now: before,
+            operator_duty: None,
         };
         anchor.usable(before)?;
         let after = trust.read_clock(clock)?;
@@ -923,29 +940,40 @@ impl ClientTrust {
                 deadline,
             )?
         };
-        let header = Self::verify_follow_on(&replay, genesis, helper, engine, blocks, deadline)?;
-        if header.height != pin.header_height || header.block_hash != pin.header_hash {
+        let anchor =
+            Self::verify_follow_on(profile, &replay, genesis, helper, engine, blocks, deadline)?;
+        if anchor.height != pin.header_height || anchor.hash != pin.header_hash {
             return Err(ClientTrustError::Pin);
         }
-        let anchor = Anchor::verified(&header, profile.trust_seconds(replay.ledger())?)?;
         Ok((replay, anchor))
     }
     fn verify_follow_on(
+        profile: ClientTrustProfile,
         replay: &VerifiedReplay,
         genesis: &ApplicationGenesis,
         helper: &Path,
         engine: &Path,
         blocks: &Path,
         deadline: Instant,
-    ) -> Result<BlockEvidence> {
+    ) -> Result<Anchor> {
+        let trust_seconds = profile.trust_seconds(replay.ledger())?;
+        if profile == ClientTrustProfile::DposS01Candidate {
+            let (block, unchanged) = replay
+                .verify_operator_follow_on_until(genesis, helper, engine, blocks, deadline)?;
+            return Ok(Anchor {
+                operator_registry_unchanged: unchanged,
+                ..Anchor::verified(&block, trust_seconds)?
+            });
+        }
         #[cfg(feature = "pndr-local-network-candidate")]
         if genesis.ledger().staking().is_none() {
             ClientTrustProfile::CurrentNamLocal.check(genesis.ledger())?;
-            return Ok(
-                replay.verify_nam_follow_on_until(genesis, helper, engine, blocks, deadline)?
-            );
+            let block =
+                replay.verify_nam_follow_on_until(genesis, helper, engine, blocks, deadline)?;
+            return Anchor::verified(&block, trust_seconds);
         }
-        Ok(replay.verify_follow_on_until(genesis, helper, engine, blocks, deadline)?)
+        let block = replay.verify_follow_on_until(genesis, helper, engine, blocks, deadline)?;
+        Anchor::verified(&block, trust_seconds)
     }
     fn read_clock(&mut self, clock: &mut impl ClientClock) -> Result<ConsensusTime> {
         let now = checked_time(clock.now()?)?;
@@ -960,6 +988,34 @@ impl ClientTrust {
             return Err(ClientTrustError::Context);
         }
         Ok(())
+    }
+    fn operator_participation(
+        &mut self,
+        genesis: &ApplicationGenesis,
+        helper: &Path,
+        engine: &Path,
+        blocks: &Path,
+        consensus: Id,
+        deadline: Instant,
+    ) -> Result<OperatorParticipation> {
+        if self.profile != ClientTrustProfile::DposS01Candidate {
+            return Err(ClientTrustError::Context);
+        }
+        self.same_context(genesis)?;
+        if self.operator_duty.is_none() {
+            let (successor, facts) = self
+                .replay
+                .operator_participation_until(genesis, helper, engine, blocks, deadline)?;
+            if successor.height != self.anchor.height || successor.block_hash != self.anchor.hash {
+                return Err(ClientTrustError::Pin);
+            }
+            self.operator_duty = Some(OperatorDutyCut::check(&self.replay, &successor, facts)?);
+        }
+        Ok(self
+            .operator_duty
+            .as_ref()
+            .ok_or(ClientTrustError::Staking)?
+            .for_key(consensus))
     }
     pub fn observe(&mut self, clock: &mut impl ClientClock) -> Result<CurrentObservation> {
         // Finish the bounded public projection before the existing use-time
@@ -1091,9 +1147,15 @@ impl ClientTrust {
             if replay.checkpoint(self.anchor.height)?.0 != self.anchor.hash {
                 return Err(ClientTrustError::Pin);
             }
-            let header =
-                Self::verify_follow_on(&replay, genesis, helper, engine, blocks, deadline)?;
-            let anchor = Anchor::verified(&header, self.profile.trust_seconds(replay.ledger())?)?;
+            let anchor = Self::verify_follow_on(
+                self.profile,
+                &replay,
+                genesis,
+                helper,
+                engine,
+                blocks,
+                deadline,
+            )?;
             Ok((replay, anchor))
         })();
         let after = self.read_clock(clock)?;
@@ -1102,6 +1164,7 @@ impl ClientTrust {
         anchor.usable(after)?;
         self.replay = replay;
         self.anchor = anchor;
+        self.operator_duty = None;
         Ok(())
     }
     /// Expired trust can recover only via a NEW independent expected pin and
@@ -1146,6 +1209,7 @@ impl ClientTrust {
         }
         self.replay = replay;
         self.anchor = anchor;
+        self.operator_duty = None;
         Ok(())
     }
 }

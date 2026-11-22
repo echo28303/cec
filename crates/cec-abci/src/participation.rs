@@ -57,6 +57,106 @@ impl From<CanonicalSlotKind> for ParticipationSlot {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatorSlot {
+    Commit,
+    SignedNil,
+    Absent,
+    NoDuty,
+}
+
+/// One observed duty from the signed successor. This DATA has no liveness
+/// enforcement, penalty or authorization semantics.
+#[derive(Debug, Serialize)]
+pub struct OperatorParticipation {
+    pub duty_height: u64,
+    pub duty_block_hex: String,
+    pub successor_height: u64,
+    pub successor_block_hex: String,
+    pub round: u32,
+    pub slot: OperatorSlot,
+    pub voting_power: Option<String>,
+}
+
+pub(super) struct OperatorDutyCut {
+    duty_height: u64,
+    duty_block: Id,
+    successor_height: u64,
+    successor_block: Id,
+    round: u32,
+    slots: Vec<(Id, u64, CanonicalSlotKind)>,
+}
+
+impl OperatorDutyCut {
+    pub(super) fn check(
+        replay: &VerifiedReplay,
+        successor: &BlockEvidence,
+        fact: CanonicalParticipation,
+    ) -> Result<Self, ReplayError> {
+        let duty = replay.tip_evidence().ok_or(ReplayError::Evidence)?;
+        let mut authority = replay
+            .ledger()
+            .staking()
+            .ok_or(ReplayError::Evidence)?
+            .authority_at(duty.height)
+            .map_err(|_| ReplayError::Evidence)?;
+        if fact.schema != FACT_SCHEMA
+            || fact.duty_height != duty.height
+            || duty.height.checked_add(1) != Some(successor.height)
+            || fact.round > i32::MAX as u32
+            || id(&fact.block_hash_hex)? != duty.block_hash
+            || id(&fact.validators_hash_hex)? != duty.validator_hash
+            || fact.slots.is_empty()
+            || fact.slots.len() > MAX_ACTIVE_ROWS
+            || fact.slots.len() != authority.len()
+        {
+            return Err(ReplayError::Evidence);
+        }
+        authority.sort_unstable_by_key(|power| power.consensus);
+        let mut slots = Vec::with_capacity(authority.len());
+        for (slot, power) in fact.slots.into_iter().zip(authority) {
+            let key = id(&slot.consensus_hex)?;
+            if key != power.consensus
+                || slot.power != power.power
+                || slots.last().is_some_and(|(prior, _, _)| prior >= &key)
+            {
+                return Err(ReplayError::Evidence);
+            }
+            slots.push((key, power.power, slot.slot));
+        }
+        Ok(Self {
+            duty_height: duty.height,
+            duty_block: duty.block_hash,
+            successor_height: successor.height,
+            successor_block: successor.block_hash,
+            round: fact.round,
+            slots,
+        })
+    }
+
+    pub(super) fn for_key(&self, key: Id) -> OperatorParticipation {
+        let slot = self
+            .slots
+            .iter()
+            .find(|(consensus, _, _)| *consensus == key);
+        OperatorParticipation {
+            duty_height: self.duty_height,
+            duty_block_hex: hex::encode(self.duty_block),
+            successor_height: self.successor_height,
+            successor_block_hex: hex::encode(self.successor_block),
+            round: self.round,
+            slot: match slot.map(|(_, _, slot)| slot) {
+                Some(CanonicalSlotKind::Commit) => OperatorSlot::Commit,
+                Some(CanonicalSlotKind::Nil) => OperatorSlot::SignedNil,
+                Some(CanonicalSlotKind::Absent) => OperatorSlot::Absent,
+                None => OperatorSlot::NoDuty,
+            },
+            voting_power: slot.map(|(_, power, _)| power.to_string()),
+        }
+    }
+}
+
 /// Constructed diagnostic output, deliberately not an accepted input format or
 /// a trust pin. Historical verification cannot attest current runtime policy.
 #[derive(Debug, Serialize)]

@@ -816,6 +816,10 @@ impl NativeWallet {
     pub(crate) fn local_node_cancelled(&self) -> bool {
         self.hardware_cancelled.load(Ordering::Acquire)
     }
+    #[cfg(feature = "s10-local-node-test")]
+    pub(crate) fn local_node_cancellation(&self) -> Arc<AtomicBool> {
+        self.hardware_cancelled.clone()
+    }
     pub(crate) fn with_stopped_service_owner<T>(
         &self,
         session: &Session,

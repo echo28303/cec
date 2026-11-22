@@ -41,14 +41,14 @@ SCRIPTS = (
 )
 
 
-def rust_build(output, target_dir):
+def rust_build(output, target_dir, *, rust_roles=RUST_ROLES, build_label="s11"):
     output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     output.mkdir(mode=0o700)
     store = artifacts.Store(create=False)
     before = build_source.rust_inputs()
     env = build_source.cargo_environment(target_dir)
     receipts = {}
-    for role, (name, is_test, options) in RUST_ROLES.items():
+    for role, (name, is_test, options) in rust_roles.items():
         features = {
             "node": "pndr-local-network-candidate",
             "fixture": "pndr-local-network-candidate",
@@ -56,7 +56,7 @@ def rust_build(output, target_dir):
             "wallet": "s10-local-node-test",
         }
         receipts.update(build_source.build_roles(
-            output, f"s11-{role}", env, {role: (name, is_test)},
+            output, f"{build_label}-{role}", env, {role: (name, is_test)},
             [*options, "--features", features[role], "--offline"], store,
         ))
         need(build_source.rust_inputs() == before, "S11_RUST_SOURCE_CHANGED_DURING_BUILD")
@@ -73,7 +73,7 @@ def rust_build(output, target_dir):
     })
 
 
-def freeze(output, candidate):
+def freeze(output, candidate, *, rust_roles=RUST_ROLES, build_label="s11", purpose=PURPOSE, scripts=SCRIPTS):
     store = artifacts.Store(create=False)
     _, inherited = store.select(s10.ORIGINAL_PINNED_BUILD)
     provenance = inherited["provenance"]
@@ -123,9 +123,9 @@ def freeze(output, candidate):
 
     rust_path = output / "rust-receipt.json"
     rust = read(rust_path)
-    need(rust["source"] == build_source.rust_inputs() and set(rust["roles"]) == set(RUST_ROLES),
+    need(rust["source"] == build_source.rust_inputs() and set(rust["roles"]) == set(rust_roles),
          "S11_CURRENT_RUST_INPUTS")
-    for role, (name, is_test, _) in RUST_ROLES.items():
+    for role, (name, is_test, _) in rust_roles.items():
         compiled = rust["roles"][role]
         entry = compiled["artifact"]
         target_kind = ["example"] if role == "wallet" else ["bin"] if role == "node" else ["lib"]
@@ -133,20 +133,20 @@ def freeze(output, candidate):
              and entry["profile"]["test"] is is_test and "pndr-local-network-candidate" in entry["features"]
              and ("s10-local-node-test" in entry["features"]) == (role == "wallet")
              and "local-fault-tests" not in entry["features"]
-             and digest(output / f"s11-{role}.jsonl") == compiled["log_sha256"], "S11_EXACT_CARGO_ARTIFACT")
+             and digest(output / f"{build_label}-{role}.jsonl") == compiled["log_sha256"], "S11_EXACT_CARGO_ARTIFACT")
         if role != "wallet":
             roles[role] = store.verify(compiled["binary_sha256"])
     wallet_sha = rust["roles"]["wallet"]["binary_sha256"]
     store.verify(wallet_sha)
 
-    sources = {f"scripts/{path}": digest(CHECKOUT / "scripts" / path) for path in SCRIPTS}
+    sources = {f"scripts/{path}": digest(CHECKOUT / "scripts" / path) for path in scripts}
     sources.update(guard_files)
     sources.update(guard["test_dependency_sha256"])
     sources.update({path: digest(CHECKOUT / path) for path in
                     ("artifacts/abci-engine-lock.json", inherited_source.OBSERVER_LOCK)})
     sources.update({path: value for path, value in rust["source"]["files"].items() if not Path(path).is_absolute()})
     build_id = store.publish_build(roles, {
-        "boundary": "DPOS-S01", "profile": s01.PROFILE, "purpose": PURPOSE,
+        "boundary": "DPOS-S01", "profile": s01.PROFILE, "purpose": purpose,
         "source_commit": rust["source"]["head"], "selected_source_sha256": sources,
         "rust": rust, "rust_receipt_sha256": digest(rust_path), "guard": guard,
         "guard_receipt_sha256": digest(candidate), "guard_commands_sha256": guard_commands,
@@ -162,12 +162,12 @@ def freeze(output, candidate):
     print(build_id)
 
 
-def select_wallet_signer(live, wallet_image):
+def signer_manifest(live, schema):
     root = live.root
     home = root / f"v{MANAGED}"
     key_path = home / "engine/config/priv_validator_key.json"
-    selection = {
-        "schema": SCHEMA, "source_commit": live.selection["source_commit"],
+    return {
+        "schema": schema, "source_commit": live.selection["source_commit"],
         "node_config_sha256_hex": digest(home / "node.json"),
         "authorization_sha256_hex": live.prepared["permit_sha256"],
         "signer_public_key_hex": live.nodes[MANAGED]["public_key_hex"],
@@ -178,6 +178,11 @@ def select_wallet_signer(live, wallet_image):
                   for role, field in (("node", "node"), ("guard", "guard"),
                                       ("engine", "engine"), ("helper", "observer"))},
     }
+
+
+def select_wallet_signer(live, wallet_image):
+    root = live.root
+    selection = signer_manifest(live, SCHEMA)
     wrong_key = live.nodes[PEERS[0]]["public_key_hex"]
     need(wrong_key != selection["signer_public_key_hex"], "S11_WRONG_KEY_PROBE_REQUIRES_DISTINCT_ROSTER")
     manifest = root / "s11-operator.json"
@@ -231,7 +236,7 @@ def check_native_owner_locks(home, *, held):
             os.close(fd)
 
 
-def check_financial_history(root, through):
+def check_financial_history(root, through, *, expected_payment=None):
     # The existing S01 app can put its sole retained-segment selection in a
     # block with no financial dispatch. Check its exact frame and context as
     # in the A8 retained controller and the native retained_lifetime reader.
@@ -240,17 +245,28 @@ def check_financial_history(root, through):
         "network_id_hex", "config_hash_hex", "proof_profile_id_hex",
         "genesis_hash_hex", "engine_genesis_sha256_hex",
     ))
-    segments = []
+    segments, payments = [], []
     for height in range(1, through + 1):
         block = read(root / f"history/block-{height}.json")["result"]["block"]
         transactions = block["data"]["txs"]
         if not transactions:
             continue
-        need(len(transactions) == 1 and height % 20 == 19, "S11_UNEXPECTED_FINANCIAL_HISTORY_ENTRY")
-        raw = base64.b64decode(transactions[0], validate=True)
+        entries = []
+        for tx in transactions:
+            raw = base64.b64decode(tx, validate=True)
+            need(len(raw) >= 4 and int.from_bytes(raw[:4], "little") == len(raw) - 4,
+                 "MALFORMED_FINANCIAL_HISTORY_ENTRY")
+            receipt = s01.journey.receipt_fields(raw[4:]) if expected_payment is not None else None
+            if receipt and receipt[1] and receipt[2] and hashlib.sha256(receipt[0]).hexdigest() == expected_payment:
+                payments.append(height)
+            else:
+                entries.append(raw)
+        if not entries:
+            continue
+        need(len(entries) == 1 and height % 20 == 19, "UNEXPECTED_FINANCIAL_HISTORY_ENTRY")
+        raw = entries[0]
         header = block["header"]
-        need(len(raw) == 388 and int.from_bytes(raw[:4], "little") == len(raw) - 4
-             and raw[4:12] == b"CECRSG01" and raw[44:204] == context
+        need(len(raw) == 388 and raw[4:12] == b"CECRSG01" and raw[44:204] == context
              and int.from_bytes(raw[204:212], "little") == (height + 1) // 20
              and int.from_bytes(raw[244:252], "little") == height + 1
              and int.from_bytes(raw[252:260], "little") == height - 1
@@ -258,7 +274,12 @@ def check_financial_history(root, through):
              and raw[292:324] == bytes.fromhex(header["last_block_id"]["hash"]),
              "S11_UNEXPECTED_RETAINED_SEGMENT_FRAME")
         segments.append({"height": height, "sha256": hashlib.sha256(raw).hexdigest()})
-    return {"through_height": through, "retained_segment_selections": segments, "financial_operations": 0}
+    result = {"through_height": through, "retained_segment_selections": segments,
+              "financial_operations": len(payments)}
+    if expected_payment is not None:
+        need(len(payments) == 1, "EXACT_ORIGINAL_FINANCIAL_ENTRY_COUNT")
+        result["included_payment_height"] = payments[0]
+    return result
 
 
 def checked_stop(receipt, live, wallet, current, *, earlier_sequence=0, signed_height=None):

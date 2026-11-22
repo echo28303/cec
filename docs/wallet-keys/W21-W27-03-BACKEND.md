@@ -918,3 +918,51 @@ activation command. Active restore, transfer, rotation and failover require
 complete original private history and enforced exclusive retirement across
 possible locations. Local locks protect the selected filesystem. Cross-host
 retirement and exceptional custody recovery require separate assurance.
+
+## S12 local Operator
+
+The protected Derived Linux host can select a fresh S12 installation with
+`SignerSelection::read_operator` under `s10-local-node-test`. The S12 selection
+has its own manifest and isolated S01 authorization. The profile binds a
+12-second block interval and five-block epochs. It uses independently enrolled
+consensus, financial and original pool administrator keys. The enrolled wallet
+factor authenticates local approval. The administrator signs the canonical
+protocol candidate with its own key.
+
+The native Register and Edit review exposes a Metadata edit for the verified
+original administrator of an existing pool in this profile. The review binds
+the pool, administrator, sequence, metadata, signed cut and terms. Its canonical
+control has a fee of zero atoms and carries no monetary inputs or outputs.
+Metadata becomes effective at the included ledger position. The operator
+keeps the approval and exact original under protected custody and uses the
+selected ordinary node for submission. Local admission can leave the original
+unknown. Display inclusion and effect only from the independently authenticated
+signed successor and its checked ledger receipt. Commission edits, registration,
+financial enrollment, bond adjustments, retirement and key rotation are
+unavailable through this operator.
+
+Read `local_test_operator_health` to sample the selected node and guard.
+The summary retains the source, cut and freshness for node lifecycle and
+sync, the guard's signing history, writer readiness, verified public registry
+and local resource facts. Treat crossed, stale and missing observations as
+such. A successful block observation does not establish a ready financial
+writer. The initial participation policy is observation-only. Samples grant
+neither penalty clearance nor a promise of duty coverage.
+
+Use `preview_local_operator_stop`, fresh local sensitive approval and
+`apply_local_operator_stop` for an explicit S12 Stop. This review fixes the
+current owned guard incarnation and public and private cuts. If the cut changes
+while approval is pending, return to a fresh review. The owner records the
+exact original before quiescing admission, joining the financial drain,
+stopping and checking the guard, then joining ABCI. It retains a protected
+receipt after the barriers. A failed or uncertain stop remains guarded.
+Use `local_operator_stop_original` under the original protected account to
+query the same ID, including from a cold host that never opens the signer.
+The receipt is historical and grants no activation authority. Resume still
+requires the incumbent selected owner with its original verified private state.
+Local Stop leaves protocol duties and existing obligations in force.
+
+Remote administration and active signer recovery, transfer and replacement
+are unavailable. Routine Open and readings leave the optional capability inert.
+The release-facing non-signing full node remains unavailable. Public admission,
+background policies and OS notification delivery remain outside this scope.

@@ -125,6 +125,10 @@ pub(crate) enum LocalAction {
     LocalSignerSetup,
     #[cfg(all(target_os = "linux", feature = "s10-local-node-test"))]
     LocalSignerLifecycle,
+    #[cfg(all(target_os = "linux", feature = "s10-local-node-test"))]
+    LocalOperatorStop,
+    #[cfg(all(target_os = "linux", feature = "s10-local-node-test"))]
+    LocalOperatorMetadata,
 }
 #[derive(Clone)]
 pub(crate) struct AuthenticationStamp {

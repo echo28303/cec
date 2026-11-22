@@ -318,6 +318,56 @@ impl GuardedClientTrust {
         Ok(data)
     }
 
+    /// Read the signed native successor of the verified ledger cut in the
+    /// same freshness and continuity scope as the ledger projection.
+    pub fn with_current_operator_anchor<T>(
+        &mut self,
+        clock: &mut impl ClientClock,
+        read: impl FnOnce(&cec_ledger::Ledger, OperatorSignedSuccessor) -> T,
+    ) -> Result<T> {
+        if self.trust.profile != ClientTrustProfile::DposS01Candidate {
+            return Err(ClientTrustError::Context);
+        }
+        self.observe(clock)?;
+        let anchor = self.trust.anchor;
+        let data = read(
+            self.trust.replay.ledger(),
+            OperatorSignedSuccessor {
+                height: anchor.height,
+                hash: anchor.hash,
+                state: anchor.state,
+                registry_unchanged: anchor.operator_registry_unchanged,
+            },
+        );
+        self.observe(clock)?;
+        Ok(data)
+    }
+
+    /// The S12 operator may read one authenticated duty at the same public
+    /// cut as its registry. A missing duty source leaves ordinary verified
+    /// staking DATA available. The currentness barrier applies to both.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_current_operator_participation<T>(
+        &mut self,
+        clock: &mut impl ClientClock,
+        genesis: &ApplicationGenesis,
+        helper: &Path,
+        engine: &Path,
+        blocks: &Path,
+        consensus: Id,
+        deadline: Instant,
+        read: impl FnOnce(&cec_ledger::Ledger, Option<crate::participation::OperatorParticipation>) -> T,
+    ) -> Result<T> {
+        self.observe(clock)?;
+        let duty = self
+            .trust
+            .operator_participation(genesis, helper, engine, blocks, consensus, deadline)
+            .ok();
+        let data = read(self.trust.replay.ledger(), duty);
+        self.observe(clock)?;
+        Ok(data)
+    }
+
     /// Read the current signed S01 replay under the stopped wallet selection.
     /// A different tip for the same chain leaves the owner cut unavailable.
     #[cfg(feature = "pndr-local-network-candidate")]

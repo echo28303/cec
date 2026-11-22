@@ -26,6 +26,18 @@ pub mod test_service;
 #[cfg(all(target_os = "linux", feature = "s10-local-node-test"))]
 pub mod signer_test_service;
 
+#[cfg(all(target_os = "linux", feature = "s10-local-node-test"))]
+pub mod operator_admin;
+
+#[cfg(all(target_os = "linux", feature = "s10-local-node-test"))]
+pub mod operator_health;
+
+#[cfg(all(target_os = "linux", feature = "s10-local-node-test"))]
+pub mod operator_registry;
+
+#[cfg(all(target_os = "linux", feature = "s10-local-node-test"))]
+pub mod operator_stop;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SignerRecovery {
     Unavailable,

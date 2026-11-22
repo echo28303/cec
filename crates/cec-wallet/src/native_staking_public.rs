@@ -637,7 +637,7 @@ pub(crate) fn project(
     }))
 }
 
-fn commission(
+pub(crate) fn commission(
     state: &State,
     row: &cec_ledger::staking::LiveCandidate,
 ) -> Result<StakingPoolCommission, ClientTrustError> {

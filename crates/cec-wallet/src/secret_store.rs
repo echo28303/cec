@@ -752,7 +752,7 @@ pub(crate) fn write_new_sync(path: &Path, bytes: &[u8]) -> Result<()> {
 /// First-enrollment records become visible only after the complete bytes are
 /// durable. A lost process may leave an unreferenced private temporary inode;
 /// it cannot leave a truncated identity, ciphertext, or head at the live path.
-fn write_new_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_new_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().ok_or(WalletError::Io)?;
     private_dir(parent)?;
     let mut random = [0; 16];

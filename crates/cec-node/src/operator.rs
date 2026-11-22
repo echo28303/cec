@@ -12,7 +12,7 @@ use cec_api::{Code, Request, Result};
 use cec_core::{Id, dpos_s01_candidate as profile};
 use process::{Actor, NativeCut, SigningAnchor, WriterCut};
 use rustix::process::Signal;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     fs,
@@ -72,6 +72,10 @@ pub struct SignerSelection(Selection);
 impl SignerSelection {
     pub fn read(root: &Path, expected_manifest_sha: Id) -> Result<Self> {
         Selection::read_signer(root, expected_manifest_sha).map(Self)
+    }
+
+    pub fn read_operator(root: &Path, expected_manifest_sha: Id) -> Result<Self> {
+        Selection::read_operator(root, expected_manifest_sha).map(Self)
     }
 
     pub fn context(&self) -> NetworkContext {
@@ -151,12 +155,18 @@ pub struct Health {
     pub consensus_ready: bool,
     pub ready: bool,
     pub native_state: String,
+    pub native_progress_state: Option<String>,
     pub sync_state: String,
     pub signer_state: String,
     pub financial_ready: Option<bool>,
     pub financial_signing_halted: bool,
     pub writer_height: u64,
+    pub writer_state_hash_hex: String,
+    pub writer_durable_sequence: u64,
     pub native_height: Option<u64>,
+    pub native_block_hash_hex: Option<String>,
+    pub native_app_hash_hex: Option<String>,
+    pub native_control_epoch: Option<u64>,
     pub private_signing_height: Option<u64>,
     pub complete_native_epochs: Option<u64>,
     pub incarnation: String,
@@ -193,7 +203,8 @@ pub struct ProcessResources {
     pub system_cpu_clock_ticks: Option<u64>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct StopReceipt {
     pub drain_durable_sequence: u64,
     pub final_durable_sequence: u64,
@@ -208,6 +219,38 @@ pub struct StopReceipt {
     pub financial_duties_clear: bool,
 }
 
+/// The exact process and committed/private cuts reviewed for a local Stop.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CriticalStopCut {
+    pub signer_public_key: Id,
+    pub owner_generation: u64,
+    pub control_epoch: u64,
+    pub incarnation: String,
+    pub committed_height: u64,
+    pub block_hash: Id,
+    pub app_hash: Id,
+    pub private_height: u64,
+    pub private_round: u32,
+    pub private_step: u8,
+    pub journal_sequence: u64,
+    pub journal_tip: Id,
+}
+
+/// The verified finalized writer cut and the independently signed successor
+/// that authenticates it. Both refer to the selected engine genesis.
+#[derive(Clone, Copy)]
+pub struct MetadataNodeCut {
+    pub height: u64,
+    pub block: Id,
+    pub state: Id,
+    pub anchor_height: u64,
+    pub anchor_block: Id,
+    pub anchor_state: Id,
+    pub anchor_registry_unchanged: bool,
+    pub engine_genesis: Id,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Observation {
     pub phase: Phase,
@@ -218,6 +261,8 @@ pub struct Observation {
     pub resources: Resources,
     pub last_stop: Option<StopReceipt>,
     pub failure: Option<Code>,
+    pub minimum_available_bytes: u64,
+    pub minimum_available_inodes: u64,
 }
 
 struct Stopped {
@@ -395,6 +440,20 @@ impl OperatorNode {
     }
 
     pub fn observe(&mut self) -> Observation {
+        self.observe_with_resources(true)
+    }
+
+    /// The read-only health panel needs process and free-space observations,
+    /// not a recursive allocation census of the selected database.
+    pub fn observe_health(&mut self) -> Observation {
+        self.observe_with_resources(false)
+    }
+
+    pub fn enrolled_signer_key(&self) -> Option<Id> {
+        self.selection.signer_public_key()
+    }
+
+    fn observe_with_resources(&mut self, include_allocation: bool) -> Observation {
         let mut health = None;
         let mut metrics = None;
         let mut failure = self.failure;
@@ -434,14 +493,174 @@ impl OperatorNode {
             last_verified_health: self.last_health.clone(),
             node_actor_running,
             guard_actor_running,
-            resources: self.resources(metrics.as_ref()),
+            resources: self.resources_with_allocation(metrics.as_ref(), include_allocation),
             last_stop: self.stopped.as_ref().map(|s| s.receipt.clone()),
             failure,
+            minimum_available_bytes: self.selection.minimum_available_bytes,
+            minimum_available_inodes: self.selection.minimum_available_inodes,
         }
     }
 
     pub fn signer_owner_generation(&self) -> u64 {
         self.generation
+    }
+
+    pub fn s12_operator(&self) -> bool {
+        self.selection.is_s12()
+    }
+
+    /// Match an independently verified signed cut to this owned writer.
+    pub fn metadata_route(&mut self, cut: MetadataNodeCut) -> Result<Id> {
+        if !self.s12_operator() || self.phase != Phase::Running || !self.actors_alive() {
+            return Err(Code::LocalAuthRequired);
+        }
+        self.selection.check()?;
+        if cec_api::id(&self.selection.config.engine_genesis_sha256_hex)? != cut.engine_genesis
+            || cut.height.checked_add(1) != Some(cut.anchor_height)
+        {
+            return Err(Code::WrongNetwork);
+        }
+        if !cut.anchor_registry_unchanged {
+            return Err(Code::NotReady);
+        }
+        let health = self.read_health()?;
+        let live_state = cec_api::id(&health.writer_state_hash_hex)?;
+        let live_block = health
+            .native_block_hash_hex
+            .as_deref()
+            .map(cec_api::id)
+            .transpose()?;
+        let at_finalized = health.writer_height == cut.height
+            && live_block == Some(cut.block)
+            && live_state == cut.state;
+        // The signed F+1 header authenticates F. The verifier also derives the
+        // F+1 application result and checks the registry reviewed at F.
+        let at_successor = health.writer_height == cut.anchor_height
+            && live_block == Some(cut.anchor_block)
+            && live_state == cut.anchor_state;
+        if !health.consensus_ready
+            || !health.ready
+            || health.financial_ready != Some(true)
+            || health.financial_signing_halted
+            || !(at_finalized || at_successor)
+        {
+            return Err(Code::NotReady);
+        }
+        Ok(cec_nam::digest(
+            b"CEC/S12/local-metadata-route/v1",
+            &[
+                &self.selection.digest,
+                &self.instance_nonce.ok_or(Code::Unavailable)?,
+                &self.generation.to_le_bytes(),
+                health.incarnation.as_bytes(),
+                &health.lifecycle_epoch.to_le_bytes(),
+            ],
+        ))
+    }
+
+    /// This adapter can submit only a zero-fee Metadata control through the
+    /// ordinary node API. The writer owns monetary evaluation and admission.
+    pub fn submit_metadata(
+        &mut self,
+        bytes: &[u8],
+        cut: MetadataNodeCut,
+        route: Id,
+        approval_end: Instant,
+        cancelled: impl Fn() -> bool + Sync,
+    ) -> Result<bool> {
+        use cec_nam::dpos::admin::{ControlAction, ControlRequest};
+        use cec_nam::operation::{AdmissionPolicy, Candidate, Kind};
+
+        let candidate = Candidate::decode(bytes).map_err(|_| Code::Malformed)?;
+        let Kind::DposAdmin { statement } = &candidate.body.kind else {
+            return Err(Code::Malformed);
+        };
+        let request = ControlRequest::decode(statement).map_err(|_| Code::Malformed)?;
+        let context = self.selection.context();
+        if !matches!(request.action, ControlAction::Metadata { .. })
+            || candidate.body.fee != 0
+            || candidate.body.admission != AdmissionPolicy::NoExpiration
+            || request.context.network != context.network
+            || request.context.configuration != context.configuration
+            || request.context.profile != context.profile
+            || request.context.genesis != context.genesis
+        {
+            return Err(Code::WrongProfile);
+        }
+        let transaction = candidate.identity().map_err(|_| Code::Malformed)?;
+        let address = self.selection.config.api_address;
+        let deadline = approval_end.min(Instant::now() + Duration::from_secs(8));
+        let response = std::thread::scope(|threads| {
+            threads
+                .spawn(|| {
+                    cec_api::http::post_blocking_guarded_local_until(
+                        address,
+                        &Request::SubmitPayment {
+                            payment_b64: cec_api::encode(bytes),
+                        },
+                        API_RESPONSE_MAX,
+                        API_TIMEOUT,
+                        deadline,
+                        || {
+                            if cancelled() || self.metadata_route(cut)? != route || cancelled() {
+                                return Err(Code::LocalAuthRequired);
+                            }
+                            Ok(())
+                        },
+                    )
+                })
+                .join()
+                .map_err(|_| Code::Unavailable)?
+        })?
+        .into_result()?;
+        Ok(response["status"] == "PENDING_UNKNOWN"
+            && response["tx_id_hex"]
+                .as_str()
+                .map(cec_api::id)
+                .transpose()?
+                == Some(transaction))
+    }
+
+    pub fn installation_digest(&self) -> Id {
+        self.selection.digest
+    }
+
+    pub fn critical_stop_cut(&mut self) -> Result<CriticalStopCut> {
+        if !self.s12_operator() || self.phase != Phase::Running {
+            return Err(Code::LocalAuthRequired);
+        }
+        let current = self.current_signer()?;
+        Ok(CriticalStopCut {
+            signer_public_key: cec_api::id(&current.public_key_hex)?,
+            owner_generation: current.owner_generation,
+            control_epoch: current.control_epoch,
+            incarnation: current.incarnation,
+            committed_height: current.committed_height,
+            block_hash: cec_api::id(&current.block_id_hash)?,
+            app_hash: cec_api::id(&current.app_hash)?,
+            private_height: current.height,
+            private_round: current.round,
+            private_step: current.step,
+            journal_sequence: current.journal_sequence,
+            journal_tip: cec_api::id(&current.journal_tip_sha256)?,
+        })
+    }
+
+    pub fn stop_receipt(&self) -> Result<StopReceipt> {
+        if self.phase != Phase::Stopped {
+            return Err(Code::RecoveryGuarded);
+        }
+        self.stopped
+            .as_ref()
+            .map(|stopped| stopped.receipt.clone())
+            .ok_or(Code::RecoveryGuarded)
+    }
+
+    /// The host could not retain this Stop's exact outcome. Keep the
+    /// original stopped state and prohibit normal Resume.
+    pub fn guard_unrecorded_stop(&mut self) {
+        self.phase = Phase::Unknown;
+        self.failure = Some(Code::RecoveryGuarded);
     }
 
     /// Sample the live owned guard. The public node API and historical stop
@@ -801,6 +1020,12 @@ impl OperatorNode {
         let service = &data["operator_service"];
         let native = &service["native"];
         let native_height = height(&native["guard"]["committed_height"]);
+        let native_id = |field| {
+            native["guard"][field]
+                .as_str()
+                .filter(|hex| cec_api::id(hex).is_ok())
+                .map(str::to_owned)
+        };
         let age = service["observation_age_ms"].as_u64();
         let freshness = service["fresh_for_ms"].as_u64().ok_or(Code::Malformed)?;
         let lifecycle = string_field(&service["lifecycle"]["state"])?;
@@ -808,6 +1033,8 @@ impl OperatorNode {
         let sync_state = string_field(&service["sync"]["state"])?;
         let incarnation = string_field(&service["incarnation_id"])?;
         let writer_height = data["height"].as_u64().ok_or(Code::Malformed)?;
+        let writer_state_hash_hex = string_field(&data["state_hash_hex"])?;
+        cec_api::id(&writer_state_hash_hex)?;
         if service["schema"] != "cec-operator-service-v1"
             || native["source"] != "native-rpc-abci-writer-and-owner-control"
             || data["readiness_source"] != "native-engine"
@@ -833,6 +1060,7 @@ impl OperatorNode {
                 && writer_height > 0,
             ready: data["ready"].as_bool().ok_or(Code::Malformed)?,
             native_state,
+            native_progress_state: native["progress"]["state"].as_str().map(str::to_owned),
             sync_state,
             signer_state: string_field(&service["signer"]["state"])?,
             financial_ready: service["financial"]["ready"].as_bool(),
@@ -840,7 +1068,12 @@ impl OperatorNode {
                 .as_bool()
                 .ok_or(Code::Malformed)?,
             writer_height,
+            writer_state_hash_hex,
+            writer_durable_sequence: data["durable_sequence"].as_u64().ok_or(Code::Malformed)?,
             native_height,
+            native_block_hash_hex: native_id("block_id_hash"),
+            native_app_hash_hex: native_id("app_hash"),
+            native_control_epoch: height(&native["guard"]["control_epoch"]),
             private_signing_height: height(&service["signer"]["native_private_signing_floor"]),
             complete_native_epochs: native_height.map(|height| height / profile::EPOCH_BLOCKS),
             incarnation,
@@ -898,10 +1131,20 @@ impl OperatorNode {
     }
 
     fn resources(&self, metrics: Option<&Value>) -> Resources {
+        self.resources_with_allocation(metrics, true)
+    }
+
+    fn resources_with_allocation(
+        &self,
+        metrics: Option<&Value>,
+        include_allocation: bool,
+    ) -> Resources {
         let s = &self.selection;
         let disk = rustix::fs::statvfs(&s.config.database).ok();
-        let (allocated_bytes, allocated_inodes) =
-            allocation(&s.slot).map_or((None, None), |(bytes, inodes)| (Some(bytes), Some(inodes)));
+        let (allocated_bytes, allocated_inodes) = include_allocation
+            .then(|| allocation(&s.slot))
+            .flatten()
+            .map_or((None, None), |(bytes, inodes)| (Some(bytes), Some(inodes)));
         Resources {
             sampled_unix_ms: unix_ms(),
             process_source: "Linux /proc VmRSS in bytes and cumulative user/system CPU clock ticks",

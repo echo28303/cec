@@ -2142,6 +2142,67 @@ impl VerifiedReplay {
         blocks_directory: &Path,
         deadline: Instant,
     ) -> Result<BlockEvidence, ReplayError> {
+        let extended = self.verified_follow_on(
+            genesis,
+            helper,
+            engine_genesis_file,
+            blocks_directory,
+            deadline,
+        )?;
+        extended.blocks.last().cloned().ok_or(ReplayError::Evidence)
+    }
+
+    /// The S01 host may serve at the signed successor of the finalized cut.
+    /// Reuse that one-block execution to check the reviewed registry inputs.
+    pub(crate) fn verify_operator_follow_on_until(
+        &self,
+        genesis: &ApplicationGenesis,
+        helper: &Path,
+        engine_genesis_file: &Path,
+        blocks_directory: &Path,
+        deadline: Instant,
+    ) -> Result<(BlockEvidence, bool), ReplayError> {
+        if !self.ledger.descriptor().dpos_s01_candidate() {
+            return Err(ReplayError::Evidence);
+        }
+        let extended = self.verified_follow_on(
+            genesis,
+            helper,
+            engine_genesis_file,
+            blocks_directory,
+            deadline,
+        )?;
+        fn admin_rows(
+            state: &cec_ledger::staking::State,
+        ) -> impl Iterator<Item = (&Id, u64, &Id, &str)> {
+            state.candidates().map(|(pool, row)| {
+                (
+                    pool,
+                    row.sequence,
+                    &row.origin.operator,
+                    row.metadata.as_str(),
+                )
+            })
+        }
+        let previous = self.ledger.staking().ok_or(ReplayError::Evidence)?;
+        let successor = extended.ledger.staking().ok_or(ReplayError::Evidence)?;
+        let unchanged = admin_rows(previous).eq(admin_rows(successor));
+        let block = extended
+            .blocks
+            .last()
+            .cloned()
+            .ok_or(ReplayError::Evidence)?;
+        Ok((block, unchanged))
+    }
+
+    fn verified_follow_on(
+        &self,
+        genesis: &ApplicationGenesis,
+        helper: &Path,
+        engine_genesis_file: &Path,
+        blocks_directory: &Path,
+        deadline: Instant,
+    ) -> Result<Self, ReplayError> {
         if self
             .ledger
             .staking()
@@ -2166,7 +2227,47 @@ impl VerifiedReplay {
         if block.height != target {
             return Err(ReplayError::Evidence);
         }
-        Ok(block.clone())
+        Ok(extended)
+    }
+
+    /// Opt in only to the single F+1 frame of an already verified S01 replay.
+    /// The caller checks the F+1 block against its independently selected anchor.
+    pub(crate) fn operator_participation_until(
+        &self,
+        genesis: &ApplicationGenesis,
+        helper: &Path,
+        engine_genesis_file: &Path,
+        blocks_directory: &Path,
+        deadline: Instant,
+    ) -> Result<(BlockEvidence, CanonicalParticipation), ReplayError> {
+        if !self.ledger.descriptor().dpos_s01_candidate() || genesis.native_executable().is_none() {
+            return Err(ReplayError::Evidence);
+        }
+        let target = self
+            .ledger
+            .height()
+            .checked_add(1)
+            .ok_or(ReplayError::Evidence)?;
+        let extended = self.extend_until_mode(
+            genesis,
+            helper,
+            engine_genesis_file,
+            blocks_directory,
+            target,
+            deadline,
+            true,
+        )?;
+        let block = extended
+            .tip_evidence()
+            .ok_or(ReplayError::Evidence)?
+            .clone();
+        let mut facts = extended
+            .canonical_participation
+            .ok_or(ReplayError::Evidence)?;
+        if block.height != target || facts.len() != 1 {
+            return Err(ReplayError::Evidence);
+        }
+        Ok((block, facts.pop().ok_or(ReplayError::Evidence)?))
     }
     /// NAM current-client trust uses the authenticated native timestamp without
     /// injecting a consensus/economic clock into the nonstaking ledger. Existing
@@ -2217,6 +2318,28 @@ impl VerifiedReplay {
         end_height: u64,
         deadline: Instant,
     ) -> Result<Self, ReplayError> {
+        self.extend_until_mode(
+            genesis,
+            helper,
+            engine_genesis_file,
+            blocks_directory,
+            end_height,
+            deadline,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn extend_until_mode(
+        &self,
+        genesis: &ApplicationGenesis,
+        helper: &Path,
+        engine_genesis_file: &Path,
+        blocks_directory: &Path,
+        end_height: u64,
+        deadline: Instant,
+        one_duty: bool,
+    ) -> Result<Self, ReplayError> {
         if end_height > self.ledger.height()
             && self
                 .ledger
@@ -2262,9 +2385,16 @@ impl VerifiedReplay {
             return Err(ReplayError::Evidence);
         }
         let mut blocks = self.blocks.clone();
-        let mut observations = self.canonical_participation.clone();
+        let mut observations = if one_duty {
+            Some(Vec::new())
+        } else {
+            self.canonical_participation.clone()
+        };
         let participation = observations.is_some();
-        if participation && end_height > crate::participation::MAX_OBSERVATION_DUTIES + 1 {
+        if participation
+            && !one_duty
+            && end_height > crate::participation::MAX_OBSERVATION_DUTIES + 1
+        {
             return Err(ReplayError::Evidence);
         }
         let mut prefix = self.prefix.clone();

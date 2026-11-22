@@ -1,4 +1,4 @@
-//! Exact private S10/S11 fixture selection. The caller supplies the separately
+//! Exact private local operator fixture selection. The caller supplies the separately
 //! selected manifest digest. No process arguments come from that manifest.
 use crate::runtime::{self, Config};
 use cec_api::{Code, Result, id};
@@ -126,6 +126,13 @@ impl FilePin {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fixture {
+    S10,
+    S11,
+    S12,
+}
+
 pub struct Selection {
     pub(super) root: PathBuf,
     pub(super) slot: PathBuf,
@@ -144,6 +151,7 @@ pub struct Selection {
     files: Vec<FilePin>,
     cache: Option<(PathBuf, Identity, FilePin, FilePin)>,
     signer: Option<SignerPins>,
+    fixture: Fixture,
 }
 
 struct SignerPins {
@@ -155,26 +163,34 @@ struct SignerPins {
 
 impl Selection {
     pub fn read(root: &Path, expected_manifest_sha: Id) -> Result<Self> {
-        Self::read_for(root, expected_manifest_sha, false)
+        Self::read_for(root, expected_manifest_sha, Fixture::S10)
     }
 
     pub(super) fn read_signer(root: &Path, expected_manifest_sha: Id) -> Result<Self> {
-        Self::read_for(root, expected_manifest_sha, true)
+        Self::read_for(root, expected_manifest_sha, Fixture::S11)
     }
 
-    fn read_for(root: &Path, expected_manifest_sha: Id, signer: bool) -> Result<Self> {
-        let (prefix, filename, schema) = if signer {
-            (
-                "s11-",
-                "s11-operator.json",
-                "cec-s11-local-signer-selection-v1",
-            )
-        } else {
-            (
+    pub(super) fn read_operator(root: &Path, expected_manifest_sha: Id) -> Result<Self> {
+        Self::read_for(root, expected_manifest_sha, Fixture::S12)
+    }
+
+    fn read_for(root: &Path, expected_manifest_sha: Id, fixture: Fixture) -> Result<Self> {
+        let (prefix, filename, schema) = match fixture {
+            Fixture::S10 => (
                 "s10-",
                 "s10-operator.json",
                 "cec-s10-local-node-selection-v1",
-            )
+            ),
+            Fixture::S11 => (
+                "s11-",
+                "s11-operator.json",
+                "cec-s11-local-signer-selection-v1",
+            ),
+            Fixture::S12 => (
+                "s12-",
+                "s12-operator.json",
+                "cec-s12-local-operator-selection-v1",
+            ),
         };
         if !runtime::local_operator_root_name(root).is_some_and(|name| name.starts_with(prefix)) {
             return Err(Code::WrongProfile);
@@ -350,7 +366,7 @@ impl Selection {
             .ok_or(Code::WrongProfile)?;
 
         let signer = match (
-            signer,
+            fixture != Fixture::S10,
             manifest.signer_public_key_hex,
             manifest.signer_key_file_sha256_hex,
             manifest.initial_journal_sha256_hex,
@@ -433,6 +449,7 @@ impl Selection {
             files,
             cache,
             signer,
+            fixture,
         };
         selected.check()?;
         Ok(selected)
@@ -440,6 +457,10 @@ impl Selection {
 
     pub fn context(&self) -> NetworkContext {
         self.context
+    }
+
+    pub(super) fn is_s12(&self) -> bool {
+        self.fixture == Fixture::S12
     }
 
     pub fn disjoint_from(&self, path: &Path) -> Result<bool> {

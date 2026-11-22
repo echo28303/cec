@@ -667,7 +667,7 @@ where
             .and_then(Path::parent)
             .is_some_and(|root| {
                 local_operator_root_name(root)
-                    .is_some_and(|name| name.starts_with("s10-") || name.starts_with("s11-"))
+                    .is_some_and(|name| ["s10-", "s11-", "s12-"].iter().any(|p| name.starts_with(p)))
                     && config.anchor_sync.guard_directory == root.join("v3/guard")
             });
     if publish_owner_startup {
@@ -1371,7 +1371,17 @@ where
                 // work that overlaps a newer request in this Rust process.
                 monitor_node.anchor_sync.admission.resume(token);
             }
-            let guard = barrier.as_ref().map(|status| serde_json::json!({"committed_height":status.native_height,"private_signing_height":status.private_signing_height.as_ref().filter(|h|!h.is_empty()),"signer_usable":status.signer_usable,"signer_reason":status.signer_reason,"block_sync":status.block_sync,"transition_pending":status.transition_pending,"control_epoch":status.control_epoch}));
+            let guard = barrier.as_ref().map(|status| serde_json::json!({
+                "committed_height":status.native_height,
+                "block_id_hash":status.block_id_hash,
+                "app_hash":status.app_hash,
+                "private_signing_height":status.private_signing_height.as_ref().filter(|h|!h.is_empty()),
+                "signer_usable":status.signer_usable,
+                "signer_reason":status.signer_reason,
+                "block_sync":status.block_sync,
+                "transition_pending":status.transition_pending,
+                "control_epoch":status.control_epoch
+            }));
             let _ = monitor_node.admission.service.observe(
                 epoch,
                 ready,

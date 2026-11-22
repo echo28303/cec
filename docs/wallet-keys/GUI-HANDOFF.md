@@ -2223,3 +2223,24 @@ process arguments, private signer material and consensus signing messages
 outside the renderer. Ordinary wallet and backup screens have no signer
 activation affordance. The current signer controls are confined to the
 isolated host. [Native S11 contract](W21-W27-03-BACKEND.md#s11-independent-local-signer)
+
+## W21–W27.03 S12 Operator
+
+The explicitly selected development Operator can display the verified pool
+inventory and show Edit public metadata for the eligible original administrator.
+Show the pool and administrator, exact proposed metadata, sequence, zero-atom
+fee and activation at inclusion. Ask for a fresh exact approval. Keep the
+original reference through an uncertain reply and read its signed ledger
+result. Show unavailable fields and actions without offering an executable
+control.
+
+Use the native health summary and its expandable source, time and cut evidence.
+Show Unknown or Guarded when the corresponding source says so. Show financial
+readiness independently from synchronization and signing. Keep process paths,
+credentials and private signing messages outside the renderer.
+
+Present local Stop as its own reviewed critical action with fresh local
+authentication. Show the exact reviewed guard cut and that validator duties
+can continue after the service stops. If the reply is lost, reopen and look up
+the same original. A historical Stop receipt does not authorize Resume or
+protocol exit. [Native S12 contract](W21-W27-03-BACKEND.md#s12-local-operator)
