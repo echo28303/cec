@@ -99,6 +99,7 @@ publish = false
 cec-wallet = {{ path = "../../../crates/cec-wallet", features = ["wallet-accounts-candidate", "{FEATURE}"] }}
 ed25519-dalek = {{ version = "=3.0.0", default-features = false, features = ["fast", "zeroize"] }}
 hex = "=0.4.3"
+libc = "=0.2.189"
 libp2p-identity = {{ version = "=0.3.0", default-features = false, features = ["ed25519", "peerid", "rand"] }}
 serde = {{ version = "=1.0.228", features = ["derive"] }}
 serde_json = "=1.0.145"

@@ -436,7 +436,7 @@ fn live(env: &SetupEnvironment<'_>, workers: &Workers, selection: &Path, authori
         }),
     );
     assert_status(&synchronized, &original, &receipt);
-    let remainder = 1070 - principal() - TARGET_FEE;
+    let remainder = u128::from(1070 - principal() - TARGET_FEE);
     assert_eq!(cec_funding(&verified), (remainder, 0, remainder));
     assert_eq!(
         verified.coverage.spent_notes,
